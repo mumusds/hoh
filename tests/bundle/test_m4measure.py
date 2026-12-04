@@ -756,65 +756,62 @@ class Exclusive(unittest.TestCase):
                                       capture_output=True,text=True,timeout=15).stdout.strip()
         self.assertNotEqual(state(marked),'active','the marked service outlived the cleanup')
         self.assertEqual(state(plain),'active','the cleanup touched a service it never registered')
-    def isolation_tools(self,deny=False):
-        tools,state,log=self.dir/'tools',self.dir/'iso',self.dir/'iso.log';tools.mkdir();state.mkdir()
-        (tools/'sudo').write_text('#!/bin/sh\n[ "$1" = -n ] || exit 2\nshift\n'
-                                  +('echo "sudo: a password is required" >&2; exit 1\n' if deny else 'exec "$@"\n'))
-        (tools/'systemctl').write_text(
-            '#!/usr/bin/env python3\nimport os, sys, time\n'
-            f'state, log = {str(state)!r}, {str(log)!r}\n'
-            'a = sys.argv[1:]\nopen(log, "a").write(f"{time.monotonic()} " + " ".join(a) + "\\n")\n'
-            'if a[:1] == ["show"]:\n    p = os.path.join(state, a[-1])\n    print(open(p).read() if os.path.exists(p) else "")\n'
-            'elif a[:2] == ["set-property", "--runtime"]:\n    open(os.path.join(state, a[2]), "w").write(a[3].split("=", 1)[1])\n'
-            'else:\n    sys.exit(3)\n')
-        for f in tools.iterdir():f.chmod(0o755)
-        return tools,state,log
-    def test_c5fix2_b_cpu_isolation_is_applied_for_the_work_and_restored_on_every_path(self):
-        # C5-FIX2 (b): with both locks held and before the guardian, the non-measurement slices are restricted from the
-        # measured CPUs at runtime (here through fake sudo/systemctl, the fixture seam), recorded, and restored after the
-        # proof and before the locks go, whatever the workload's exit.
-        tools,state,log=self.isolation_tools()
-        for cmd,code in ((['true'],(0,78)),(['bash','-c','exit 3'],(3,))):
-            with self.subTest(cmd=cmd):
-                for f in state.iterdir():f.unlink()
-                log.write_text('');shutil.rmtree(self.out,ignore_errors=True)
-                r=self.wrap(*cmd,extra=['--isolation-tools',str(tools),'--cpus','0,1'])
-                self.assertIn(r.returncode,code,r.stderr);rec=self.record();iso=rec['cpu_isolation']
-                self.assertTrue(iso['applied'],iso);units=[u['unit'] for u in iso['units']]
-                self.assertEqual(units[0],'system.slice');self.assertTrue(all(u=='system.slice' or u.startswith('session-') for u in units))
-                allowed=iso['allowed'];self.assertNotIn('0',allowed.split('-')[0].split(',')[0:1])
-                self.assertTrue(all(u['after']==allowed and u['before']=='' for u in iso['units']),iso)
-                self.assertTrue(iso['restore']['ok'],iso);self.assertEqual({f.read_text() for f in state.iterdir()},{''})
-                lines=[x.split(' ',1) for x in log.read_text().splitlines()]
-                sets=[float(t) for t,a in lines if a.startswith('set-property') and not a.endswith('AllowedCPUs=')]
-                resets=[float(t) for t,a in lines if a.endswith('AllowedCPUs=')]
-                hello=next(json.loads(x)['mono'] for x in (self.out/'guardian/guardian.jsonl').read_text().splitlines() if '"hello"' in x)
-                self.assertLess(max(sets),hello,'applied before the guardian began sampling')
-                self.assertLessEqual(max(resets),rec['released']['closed_mono'],'restored before the locks went')
-                self.assertEqual(len(resets),len(units))
-    def test_c5fix2_b_a_killed_wrapper_leaves_the_restore_to_the_guardian(self):
-        tools,state,log=self.isolation_tools()
-        p=self.wrap('sleep','600',extra=['--isolation-tools',str(tools)],wait=False)
-        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
-        wait_for(lambda:(self.out/'guardian/manifest.json').exists() and any(x['role']=='workload' for x in json.loads((self.out/'guardian/manifest.json').read_text())['manifest']['processes']),30,'workload')
-        self.assertTrue(all(f.read_text() for f in state.iterdir()),'applied')
-        os.kill(p.pid,signal.SIGKILL);p.wait()
-        wait_for(lambda:(self.out/'guardian/released.json').exists(),40,'the guardian released the locks')
-        self.assertEqual({f.read_text() for f in state.iterdir()},{''},'the guardian restored the isolation')
-        rows=[json.loads(x) for x in (self.out/'guardian/guardian.jsonl').read_text().splitlines()]
-        restored=next(r for r in rows if r['event']=='cpu_isolation_restored')
-        released=next(r for r in rows if r['event']=='locks_released')
-        self.assertTrue(restored['ok']);self.assertLess(restored['mono'],released['mono'])
-    def test_c5fix2_b_without_sudo_the_isolation_is_recorded_as_not_applied(self):
-        tools,state,log=self.isolation_tools(deny=True)
-        r=self.wrap('true',extra=['--isolation-tools',str(tools)])
-        self.assertIn(r.returncode,(0,78),r.stderr);iso=self.record()['cpu_isolation']
-        self.assertFalse(iso['applied']);self.assertIn('sudo -n',iso['reason'])
-        self.assertEqual(list(state.iterdir()),[]);self.assertNotIn('set-property',log.read_text() if log.exists() else '')
-        self.assertIn('not applied',r.stderr)
-    def test_c5fix2_b_machine_locks_refuse_the_isolation_tools_seam(self):
-        r=subprocess.run(CLI+['exclusive','--out',str(self.out),'--isolation-tools',str(self.dir),'--','true'],capture_output=True,text=True)
-        self.assertEqual(r.returncode,64,r.stderr)
+    def test_dc_c5_iso_the_wrapper_records_the_cpus_it_observed_at_admission_and_at_the_end(self):
+        # DC-C5-ISO: m4measure changes no unit's CPUs (the isolation is the operator's step, scripts/dev/
+        # measure_isolation.py); with both locks held it reads the AllowedCPUs and effective CPUs of the units outside the
+        # measurement, and again before the locks go, into wrapper.json.
+        r=self.wrap('true',extra=['--cpus','0,1'])
+        rec=self.record();self.assertEqual(r.returncode,self.expected_exit(rec),r.stderr)
+        iso=rec['cpu_isolation'];self.assertEqual((iso['mode'],iso['measured']),('observed','0-1'),iso)
+        self.assertNotIn('applied',iso)
+        for at in ('at_admission','at_end'):
+            units=[u['unit'] for u in iso[at]['units']]
+            self.assertIn('system.slice',units,iso[at]);self.assertNotIn('app.slice',units)
+            self.assertTrue(all({'allowed','effective','on_measured'}<=set(u) for u in iso[at]['units']),iso[at])
+        hello=next(json.loads(x)['mono'] for x in (self.out/'guardian/guardian.jsonl').read_text().splitlines() if '"hello"' in x)
+        self.assertLess(iso['at_admission']['mono'],hello,'observed with both locks held, before the guardian samples')
+        self.assertLessEqual(iso['at_end']['mono'],rec['released']['closed_mono'])
+        gone=subprocess.run(CLI+['exclusive','--fixture-locks',str(self.locks),'--out',str(self.dir/'o2'),
+                                 '--isolation-tools',str(self.dir),'--','true'],capture_output=True,text=True)
+        self.assertEqual(gone.returncode,2,'the --isolation-tools seam is gone with the step')
+    def test_c5fix_356_a_marked_service_with_restart_always_stays_stopped_after_the_cleanup(self):
+        # C5FIX-356: the cleanup ends a registered (marked) service through its manager, guarded by the InvocationID of
+        # its first sight: Restart=always does not bring it back after the proof, as it did after a cgroup kill alone.
+        go,exec_id=self.dir/'go',f'c5f356{os.getpid()}'
+        unit=f'hoh-c5fix356-{os.getpid()}.service'
+        self.addCleanup(lambda:subprocess.run(['systemctl','--user','stop',unit],capture_output=True,timeout=30))
+        script=(f'systemd-run --user --quiet --collect --unit={unit} -p RuntimeMaxSec=120 -p Restart=always '
+                f'-p RestartSec=200ms "--setenv=HOH_M4_ORIGIN=$HOH_M4_ORIGIN" -- sleep 600; '
+                f'while [ ! -e {go} ]; do sleep 0.05; done')
+        p=self.wrap('bash','-c',script,extra=['--exec-id',exec_id],wait=False)
+        def stop():
+            if p.poll() is None:
+                go.write_text('')
+                try:p.wait(timeout=90)
+                except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait()
+        self.addCleanup(stop)
+        def show(*props):
+            out=subprocess.run(['systemctl','--user','show',unit,'-p',','.join(props)],capture_output=True,text=True,
+                               timeout=15).stdout
+            return dict(line.split('=',1) for line in out.splitlines() if '=' in line)
+        wait_for(lambda:show('ActiveState').get('ActiveState')=='active',15,'the marked service runs')
+        cg=show('ControlGroup')['ControlGroup']
+        def sight():
+            path=self.out/'guardian/guardian.jsonl'
+            rows=[json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+            return next((r for r in rows if r.get('event')=='scope_first_sight' and r['cgroup']==cg),None)
+        wait_for(lambda:sight() is not None,15,'the guardian saw the marked service')
+        self.assertTrue(sight()['registered'],sight())
+        go.write_text('');p.wait(timeout=90)
+        rec=self.record();cleanup=json.loads((self.out/'guardian/cleanup.json').read_text())
+        self.assertTrue(cleanup['ok'],cleanup);self.assertTrue(rec['proof_ok'])
+        end=time.monotonic()+3
+        while time.monotonic()<end:  # RestartSec is 200 ms: a restart would show within this
+            state=show('LoadState','ActiveState','SubState','NRestarts')
+            self.assertNotIn(state.get('ActiveState'),('active','activating','reloading'),state)
+            time.sleep(0.1)
+        rows=[r for r in cleanup['steps']['scopes'] if r.get('name')==unit]
+        self.assertTrue(rows and all(r.get('manager',{}).get('stopped') for r in rows),rows)
     def test_c5fix_201_a_guardian_killed_after_a_registration_leaves_its_scope_to_the_wrappers_cleanup(self):
         # C5FIX-201/204: the guardian dies between a first-sight registration and its log (here it blocks on a FIFO in
         # place of guardian.jsonl and is SIGKILLed there). The registration is already durable, so the wrapper's own
@@ -2546,10 +2543,17 @@ class C5Fix1(unittest.TestCase):
         import scopes
         from unittest.mock import patch
         root=self.fake_root();pid=self.sleeper();self.scope_dir(root,'/u.slice/b.scope',[pid])
-        with patch.object(scopes,'cgroup_of',side_effect=['/u.slice/b.scope','/u.slice/park']):
-            self.assertIsNone(scopes.member(pid,os.getpid()))
-        with patch.object(scopes,'cgroup_of',side_effect=['/u.slice/b.scope','/u.slice/park']):
-            self.assertEqual(scopes.look('/u.slice/b.scope',os.getpid())['state'],'incomplete')
+        def moved_after_both_passes():
+            # C5FIX-304: the process leaves the scope only once both ancestry passes ran, so the test holds only if the
+            # second cgroup read comes after them (one moved before the passes would still read the scope).
+            passes,real=[0],scopes.lineage
+            def lineage(p,runner):
+                passes[0]+=1;return real(p,runner)
+            return {'lineage':lineage,'cgroup_of':lambda p:'/u.slice/park' if passes[0]>=2 else '/u.slice/b.scope'}
+        for look in (lambda:scopes.member(pid,os.getpid()),lambda:scopes.look('/u.slice/b.scope',os.getpid())['state']):
+            fakes=moved_after_both_passes()
+            with patch.object(scopes,'lineage',side_effect=fakes['lineage']),patch.object(scopes,'cgroup_of',side_effect=fakes['cgroup_of']):
+                self.assertIn(look(),(None,'incomplete'))
     def test_c5fix_102_a_new_inode_at_an_adopted_path_is_not_the_measurements(self):
         # C5FIX-102/200: a first sight decides for its (path, dev, ino); a task is adopted only when its own sample read
         # that inode at the path, so another cgroup made at the path later is never the tree's.
@@ -2609,14 +2613,18 @@ class C5Fix1(unittest.TestCase):
         root=self.fake_root();path='/user@1.service/app.slice/run-p40-i1.scope'
         g,sight=self.guardian_with_scope(root,path,self.sleeper(),[[39,'8'],[30,'3']])
         unit={'exit':0,'LoadState':'loaded','ActiveState':'active','ControlGroup':path,'Transient':'yes'}
-        def log(event,**_):
-            if event=='scope_first_sight':raise OSError(28,'No space left on device')
+        at_log=[]
+        def log(event,**_):  # what is on disk when the sight is logged; then the log fails, as on ENOSPC
+            if event=='scope_first_sight':
+                man=g.state/'manifest.json'
+                at_log.append(json.loads(man.read_text())['manifest']['scopes'] if man.exists() else None)
+                raise OSError(28,'No space left on device')
         with patch.object(scopes,'look',return_value=dict(sight)),patch.object(g.manifest,'scope_states',return_value={'run-p40-i1.scope':unit}),\
                 patch.object(g,'log',side_effect=log):
-            with self.assertRaises(OSError):g.first_sights()
-        self.assertTrue((g.state/'manifest.json').exists(),'the registration was not persisted before the log')
-        persisted=json.loads((g.state/'manifest.json').read_text())['manifest']['scopes']
-        self.assertEqual([(s['name'],s['role'],s['ino']) for s in persisted],[('run-p40-i1.scope','descendant',sight['ino'])])
+            g.first_sights()  # C5FIX-357: a record that cannot be written never ends the guardian
+        self.assertEqual(len(at_log),1,at_log)
+        self.assertIsNotNone(at_log[0],'the registration was not persisted before the log')
+        self.assertEqual([(s['name'],s['role'],s['ino']) for s in at_log[0]],[('run-p40-i1.scope','descendant',sight['ino'])])
     def test_c5fix_203_the_manager_is_asked_only_about_scopes_whose_processes_all_descend(self):
         # C5FIX-203: a scope whose look already fails the ancestry costs no systemctl call in the serve loop.
         import scopes
@@ -2679,7 +2687,8 @@ class C5Fix1(unittest.TestCase):
 
 class C5Fix2(unittest.TestCase):
     """C5-FIX2: (a) a transient service proven by the measurement's mark in its unit environment, read through the
-    manager; (b) the measurement CPU isolation step; (c) a task's identity held across the reads that attribute it."""
+    manager; (c) a task's identity held across the reads that attribute it. (b), the CPU isolation, left m4measure
+    (DC-C5-ISO): tests/bundle/test_measure_isolation.py and C5FixRound2."""
     fake_root=C5Fix1.fake_root
     scope_dir=C5Fix1.scope_dir
     sleeper=C5Fix1.sleeper
@@ -2756,15 +2765,6 @@ class C5Fix2(unittest.TestCase):
             if seen:return w
             time.sleep(0.02)
         self.fail(f'{pid} was never runnable in {tries} samples')
-    def test_c5fix2_c_a_task_whose_process_is_gone_before_its_cgroup_is_read_is_not_in_the_window(self):
-        # C5-FIX2 (c): a task is observed only with its process identity (pid, start time) read before its cgroup and
-        # again after its state; one gone before its cgroup could be read is no observation (counted, not classified).
-        pid=self.busy();real=proc.start_time
-        def gone(p):
-            if p==pid:raise FileNotFoundError(f'/proc/{p}/stat')
-            return real(p)
-        w=self.sampled(pid,{'start_time':gone})
-        self.assertNotIn(pid,[t['pid'] for t in w['tasks']]);self.assertGreaterEqual(w['vanished'],1)
     def test_c5fix2_c_a_task_whose_identity_changed_between_the_reads_is_unregistered(self):
         pid=self.busy();real=proc.start_time;calls={'n':0}
         def changed(p):
@@ -2781,45 +2781,226 @@ class C5Fix2(unittest.TestCase):
         pid=self.busy();w=self.sampled(pid,{})
         t=next(t for t in w['tasks'] if t['pid']==pid)
         self.assertEqual((t['identity'],t['cgroup'],t['runner_child']),('held',proc.cgroup_of(pid),True),t)
-    def test_c5fix2_b_the_plan_restricts_system_and_login_sessions_to_the_other_cpus(self):
+
+class C5FixRound2(unittest.TestCase):
+    """C5-FIX fix round 2 (lead's DC-C5-ISO; C5FIX-355, 356, 357, 360, 304): the sampler fails closed, a registered
+    service is stopped through its manager, a first-sight persist failure keeps the guardian serving, units listed after
+    the cleanup trigger are recorded, and m4measure only observes the CPU isolation an operator applied."""
+    fake_root=C5Fix1.fake_root
+    scope_dir=C5Fix1.scope_dir
+    sleeper=C5Fix1.sleeper
+    busy=C5Fix2.busy
+    def race(self,pid,after):
+        """A /proc race of `pid` (C5FIX-355): its process reads normally until one of its tasks has been read runnable,
+        then `after` holds: 'gone' (every later read of the process fails, as for one that ended) or 'sleeping' (its
+        tasks read S). Returns the patches for admission and the read log of `pid`."""
+        state={'R':False};log=[]
+        real_stat,real_start,real_cg,real_up,real_idents=(admission.stat_fields,admission.start_time,admission.cgroup_of,
+                                                         admission.ancestors,admission.idents)
+        def stat(p,t=None):
+            if p==pid and state['R'] and after=='gone':raise FileNotFoundError(f'/proc/{p}/task/{t}/stat')
+            f=real_stat(p,t)
+            if p==pid:
+                log.append('state')
+                if state['R'] and after=='sleeping':return ['S']+f[1:]
+                if f[0]=='R':state['R']=True
+            return f
+        def start(p):
+            if p==pid:
+                log.append('start')
+                if state['R'] and after=='gone':raise FileNotFoundError(f'/proc/{p}/stat')
+            return real_start(p)
+        def cgroup(p):
+            if p==pid:
+                log.append('cgroup')
+                if state['R'] and after=='gone':return ''
+            return real_cg(p)
+        def up(p=None):
+            if p==pid and state['R'] and after=='gone':raise FileNotFoundError(f'/proc/{p}/stat')
+            return real_up(p)
+        def idents(cg):
+            if cg==real_cg(pid):log.append('idents')
+            return real_idents(cg)
+        return {'stat_fields':stat,'start_time':start,'cgroup_of':cgroup,'ancestors':up,'idents':idents},log,state
+    def sample_race(self,pid,after,tries=50):
+        from unittest.mock import patch
+        import contextlib
+        cpus=set(range(os.cpu_count() or 1))
+        for _ in range(tries):
+            fakes,log,state=self.race(pid,after)
+            with contextlib.ExitStack() as stack:
+                for k,v in fakes.items():stack.enter_context(patch.object(admission,k,side_effect=v))
+                w=admission.sample(cpus,(os.getpid(),proc.start_time(os.getpid())),True)
+            if state['R']:return w,log
+            time.sleep(0.02)
+        self.fail(f'{pid} was never runnable in {tries} samples')
+    def test_c5fix_355_a_task_seen_runnable_whose_process_ended_right_after_is_unregistered_load(self):
+        # C5FIX-355 (fail closed, as the baseline counted a task whose cgroup it could no longer read): a task seen R on
+        # a measured CPU is one observation; its process gone before the reads that close its identity bracket makes it
+        # unregistered load with that reason, never a silent drop.
+        pid=self.busy();w,_=self.sample_race(pid,'gone')
+        mine=[t for t in w['tasks'] if t['pid']==pid]
+        self.assertTrue(mine,f'the runnable task of {pid} was dropped: {w}')
+        self.assertEqual({(t['identity'],t['lost']) for t in mine},{('lost','gone')},mine)
+        tree=dict(TREE,tree_cgroups=[proc.cgroup_of(pid)],runner_cgroup=proc.cgroup_of(pid))
+        v=admission.evaluate([w,window(w['mono']+1)],w['mono']-0.5,w['mono']+1.5,tree)
+        rows=[r for r in v['evidence'].get('unregistered_workload',[]) if r['pid']==pid]
+        self.assertEqual((v['status'],[r['lost'] for r in rows][:1]),('NOISE',['gone']),v)
+    def test_c5fix_355_a_task_seen_runnable_is_never_dropped_by_a_second_state_read(self):
+        # C5FIX-355: one state read per task decides; a task that sleeps right after it was read runnable stays in the
+        # window (the two-pass sampler dropped it when a re-read was not R).
+        pid=self.busy();w,_=self.sample_race(pid,'sleeping')
+        mine=[t for t in w['tasks'] if t['pid']==pid]
+        self.assertTrue(mine,f'the runnable task of {pid} was dropped: {w}')
+        self.assertEqual({t['identity'] for t in mine},{'held'},mine)
+    def test_c5fix_355_the_identity_bracket_is_read_around_the_state_read(self):
+        # C5FIX-355: start time, cgroup and unit identities before the state read, and again after it; a process whose
+        # first reads fail had no state read at all (it was never seen runnable).
+        pid=self.busy();_,log=self.sample_race(pid,'sleeping')
+        first,last=log.index('state'),len(log)-1-log[::-1].index('state')
+        own=[x for x in log if x!='idents']  # the unit identities are read per cgroup: possibly first for another pid
+        self.assertEqual(own,['start','cgroup']+['state']*own.count('state')+['cgroup','start'],log)
+        self.assertIn('idents',log[:first],'the unit identities are read before the state')
+        self.assertIn('idents',log[last+1:],'and again after it')
+        from unittest.mock import patch
+        real,states=proc.start_time,[]
+        def gone(p):
+            if p==pid:raise FileNotFoundError(f'/proc/{p}/stat')
+            return real(p)
+        def stat(p,t=None):
+            if p==pid:states.append(t)
+            return proc.stat_fields(p,t)
+        with patch.object(admission,'start_time',side_effect=gone),patch.object(admission,'stat_fields',side_effect=stat):
+            w=admission.sample(set(range(os.cpu_count() or 1)),None,True)
+        self.assertEqual(states,[],'a state was read for a process whose identity could not be read first')
+        self.assertNotIn(pid,[t['pid'] for t in w['tasks']])
+    def service_manifest(self,root,invocation='inv-a'):
+        path='/user@1.service/app.slice/hoh-test-1-1.service';d=root/path.lstrip('/')
+        if not d.exists():self.scope_dir(root,path)
+        (d/'cgroup.events').write_text('populated 0\nfrozen 0\n')
+        m=lifecycle.Manifest({'XDG_RUNTIME_DIR':'/run/user/x'});self.addCleanup(m.close)
+        m.register({'kind':'scope','name':'hoh-test-1-1.service','cgroup':path,'role':'descendant',
+                    'expect':list(lifecycle.cgroup_id(path)),'invocation_id':invocation,'mark':'x1'})
+        return m
+    def run_service_cleanup(self,m,answers):
+        """Manifest.cleanup with the manager answering `answers` in turn (the last one repeats) and every systemctl
+        call recorded."""
+        from unittest.mock import patch
+        calls,asked=[],[]
+        def show(name,runtime_dir=None,props=lifecycle.PROPS,bound_s=None):
+            asked.append((name,props));a=answers[min(len(asked)-1,len(answers)-1)]
+            return {'exit':0,**a}
+        def systemctl(args,rt):
+            calls.append(list(args));return {'argv':args,'exit':0,'stderr':''}
+        with patch.object(m,'scope_state',side_effect=show),patch.object(m,'systemctl',side_effect=systemctl):
+            proof=m.cleanup(time.monotonic()+5)
+        return proof,calls,asked
+    def test_c5fix_356_a_registered_service_is_stopped_through_its_manager_guarded_by_its_invocation(self):
+        # C5FIX-356: a marked service the guardian registered is stopped through the manager before its processes are
+        # signalled (a cgroup kill alone lets Restart= bring it back), guarded by the InvocationID of its first sight, and
+        # proven only when the manager answers it unloaded, or inactive/failed with no restart pending.
+        root=self.fake_root();name='hoh-test-1-1.service'
+        running={'LoadState':'loaded','ActiveState':'active','SubState':'running','InvocationID':'inv-a','Environment':'HOH_M4_ORIGIN=x1'}
+        dead={'LoadState':'loaded','ActiveState':'inactive','SubState':'dead','InvocationID':'inv-a','Environment':'HOH_M4_ORIGIN=x1'}
+        proof,calls,_=self.run_service_cleanup(self.service_manifest(root),[running,dead])
+        self.assertIn(['stop','--no-block',name],calls,calls);self.assertTrue(proof['ok'],proof)
+        restart=dict(running,ActiveState='activating',SubState='auto-restart')
+        proof,calls,_=self.run_service_cleanup(self.service_manifest(root),[running,restart])
+        self.assertFalse(proof['ok'],proof);self.assertTrue(any('restart' in p for p in proof['problems']),proof)
+        gone={'LoadState':'not-found','ActiveState':'inactive','SubState':'dead','InvocationID':'','Environment':''}
+        proof,calls,_=self.run_service_cleanup(self.service_manifest(root),[running,gone])
+        self.assertTrue(proof['ok'],proof)
+    def test_c5fix_356_another_invocation_is_stopped_only_when_the_manager_answers_this_measurements_mark(self):
+        root=self.fake_root();name='hoh-test-1-1.service'
+        theirs={'LoadState':'loaded','ActiveState':'active','SubState':'running','InvocationID':'inv-b','Environment':'A=1'}
+        proof,calls,_=self.run_service_cleanup(self.service_manifest(root),[theirs])
+        self.assertNotIn(['stop','--no-block',name],calls,'a unit of another origin at the name is never stopped')
+        self.assertTrue(proof['ok'],'the registered invocation is over: its cgroup object is empty')
+        restarted=dict(theirs,Environment='"HOH_M4_ORIGIN=outer x1"')
+        dead=dict(restarted,ActiveState='inactive',SubState='dead')
+        proof,calls,_=self.run_service_cleanup(self.service_manifest(root),[restarted,dead])
+        self.assertIn(['stop','--no-block',name],calls,'the same unit restarted carries the mark: it is stopped')
+        self.assertTrue(proof['ok'],proof)
+    def test_c5fix_356_the_first_sight_registers_a_service_with_its_invocation_and_mark(self):
+        import guardian,scopes
+        from unittest.mock import patch
+        root=self.fake_root();(root/'user@1.service/app.slice').mkdir(parents=True)
+        g=guardian.Guardian(tmpdir(self),tmpdir(self)/'sock')
+        g.hello={'declared_cgroups':[],'runner':{'pid':30,'start':'3'},'exec_id':'x1','cpus':[0]}
+        g.manifest=lifecycle.Manifest({});g.sample_start=time.monotonic()
+        g.watch=scopes.Watch('/user@1.service');self.addCleanup(g.watch.close)
+        path='/user@1.service/app.slice/hoh-test-1-1.service';self.scope_dir(root,path,[self.sleeper()])
+        g.watch.drain();g.watch.rescan()
+        unit={'exit':0,'LoadState':'loaded','ActiveState':'active','ControlGroup':path,'Transient':'yes',
+              'InvocationID':'inv-a','Environment':'HOH_M4_ORIGIN=x1'}
+        with patch.object(g.manifest,'scope_states',return_value={'hoh-test-1-1.service':unit}):g.first_sights()
+        self.assertEqual([(s['name'],s.get('invocation_id'),s.get('mark')) for s in g.manifest.scopes],
+                         [('hoh-test-1-1.service','inv-a','x1')])
+    def test_c5fix_357_a_persist_failure_at_a_first_sight_keeps_the_guardian_serving_and_is_retried(self):
+        # C5FIX-357: ENOSPC/EIO while persisting a first-sight registration never ends the guardian (the registration
+        # would live only in its memory); it is said on stderr and retried until the manifest holds it.
+        import scopes
+        from unittest.mock import patch
+        root=self.fake_root();path='/user@1.service/app.slice/run-p40-i1.scope'
+        g,sight=C5Fix1.guardian_with_scope(self,root,path,self.sleeper(),[[39,'8'],[30,'3']])
+        unit={'exit':0,'LoadState':'loaded','ActiveState':'active','ControlGroup':path,'Transient':'yes'}
+        real,fails=g.persist,[2]
+        def persist():
+            if fails[0]:
+                fails[0]-=1;raise OSError(28,'No space left on device')
+            real()
+        with patch.object(scopes,'look',return_value=dict(sight)),patch.object(g.manifest,'scope_states',return_value={'run-p40-i1.scope':unit}),\
+                patch.object(g,'persist',side_effect=persist):
+            g.first_sights()  # never raises
+            self.assertEqual([s['name'] for s in g.manifest.scopes],['run-p40-i1.scope'])
+            g.persist_pending()  # the serve loop's retry: still ENOSPC, still serving
+            self.assertFalse((g.state/'manifest.json').exists())
+            g.persist_pending()
+        persisted=json.loads((g.state/'manifest.json').read_text())['manifest']['scopes']
+        self.assertEqual([s['name'] for s in persisted],['run-p40-i1.scope'])
+        rows=[json.loads(x) for x in g.events.read_text().splitlines()]
+        self.assertTrue(any(r['event']=='scope_first_sight' and r['registered'] for r in rows),rows)
+    def test_c5fix_360_units_created_after_the_cleanup_trigger_are_recorded_until_its_kill_step(self):
+        # C5FIX-360: the watch keeps listing after the trigger; a unit cgroup a registered process makes before the
+        # cleanup's kill step is recorded (it is never registered: nothing is after the trigger).
+        from unittest.mock import patch
+        root=self.fake_root();path='/user@1.service/app.slice/run-p42-i1.scope'
+        g,_=C5Fix1.guardian_with_scope(self,root,path,self.sleeper(),[])
+        g.watch.pending.clear()
+        g.hello['deadlines']={'cleanup_mono':time.monotonic()+60,'proof_s':5}
+        late='/user@1.service/app.slice/run-p43-i1.scope'
+        def cleanup(deadline):  # a registered process makes a scope during the pass, before its kill step
+            self.scope_dir(root,late,[])
+            return {'ok':True,'problems':[],'steps':{}}
+        with patch.object(g.manifest,'cleanup',side_effect=cleanup):g.start_cleanup('requested')
+        rows=[json.loads(x) for x in g.events.read_text().splitlines()]
+        listed=[r for r in rows if r['event']=='unit_listed_after_trigger']
+        self.assertEqual([r['cgroup'] for r in listed],[late],rows)
+        self.assertEqual([s['name'] for s in g.manifest.scopes if s.get('role')=='descendant'],[])
+    def test_dc_c5_iso_the_wrapper_only_observes_the_cpus_of_the_units_outside_the_measurement(self):
+        # DC-C5-ISO: m4measure never changes AllowedCPUs; it reads, from cgroupfs, the AllowedCPUs (cpuset.cpus) and the
+        # effective CPUs of system.slice, every login session scope and the user manager's slices other than app.slice.
         import isolation
         root=self.fake_root()
-        for rel in ('system.slice','user.slice/user-1000.slice/session-c1.scope','user.slice/user-1000.slice/session-3.scope',
-                    'user.slice/user-1001.slice/session-9.scope','user.slice/user-1000.slice/user@1000.service/app.slice'):
-            (root/rel).mkdir(parents=True)
-        plan=isolation.plan([0,1,2,3],online='0-11')
-        self.assertEqual(plan['units'],['system.slice','session-3.scope','session-9.scope','session-c1.scope'])
-        self.assertEqual((plan['allowed'],plan['measured']),('4-11','0-3'))
-        self.assertEqual(isolation.plan([0,1],online='0-3,6')['allowed'],'2-3,6')
-        nothing=isolation.plan([0,1,2,3],online='0-3')
-        self.assertEqual(nothing['units'],[]);self.assertIn('no CPU',nothing['reason'])
-        self.assertEqual(isolation.cpulist({1,2,3,7,9,10}),'1-3,7,9-10');self.assertEqual(isolation.cpus('0-2,5'),{0,1,2,5})
-    def test_c5fix2_b_apply_and_restore_record_every_unit_and_roll_back_a_partial_apply(self):
-        import isolation
-        d=tmpdir(self);state=d/'state';state.mkdir();log=d/'log'
-        (d/'sudo').write_text('#!/bin/sh\n[ "$1" = -n ] || exit 2\nshift\nexec "$@"\n')
-        (d/'systemctl').write_text(
-            '#!/usr/bin/env python3\nimport os, sys\n'
-            f'state, log = {str(state)!r}, {str(log)!r}\n'
-            'a = sys.argv[1:]\nopen(log, "a").write(" ".join(a) + "\\n")\n'
-            'if a[:1] == ["show"]:\n    p = os.path.join(state, a[-1])\n    print(open(p).read() if os.path.exists(p) else "")\n'
-            'elif a[:2] == ["set-property", "--runtime"]:\n'
-            '    if a[2] == "session-bad.scope" and a[3] != "AllowedCPUs=":\n        print("refused", file=sys.stderr); sys.exit(1)\n'
-            '    open(os.path.join(state, a[2]), "w").write(a[3].split("=", 1)[1])\n')
-        for f in ('sudo','systemctl'):(d/f).chmod(0o755)
-        tools={'sudo':str(d/'sudo'),'systemctl':str(d/'systemctl')}
-        plan={'units':['system.slice','session-c1.scope'],'allowed':'4-11','measured':'0-3'}
-        rec=isolation.apply(plan,tools)
-        self.assertTrue(rec['applied'],rec)
-        self.assertEqual([(u['unit'],u['before'],u['after']) for u in rec['units']],[('system.slice','','4-11'),('session-c1.scope','','4-11')])
-        back=isolation.restore(rec,tools)
-        self.assertTrue(back['ok'],back);self.assertEqual({f.read_text() for f in state.iterdir()},{''})
-        self.assertEqual(isolation.restore({'applied':False},tools),{'ok':True,'units':[],'skipped':'not applied'})
-        for f in state.iterdir():f.unlink()
-        rec=isolation.apply(dict(plan,units=['system.slice','session-bad.scope']),tools)
-        self.assertFalse(rec['applied'],rec);self.assertIn('session-bad.scope',rec['reason'])
-        self.assertEqual({f.read_text() for f in state.iterdir()},{''},'the unit applied before the failure was restored')
-        self.assertTrue(rec['rollback']['ok'],rec)
+        (root/'cpuset.cpus.effective').write_text('0-11\n')
+        for rel,cpus in (('system.slice','4-11'),('user.slice/user-1000.slice/session-c1.scope',None),
+                         ('user.slice/user-1000.slice/user@1000.service/session.slice',''),
+                         ('user.slice/user-1000.slice/user@1000.service/app.slice',None)):
+            d=root/rel;d.mkdir(parents=True)
+            if cpus is not None:(d/'cpuset.cpus').write_text(cpus+'\n');(d/'cpuset.cpus.effective').write_text((cpus or '0-11')+'\n')
+        obs=isolation.observe([0,1,2,3])
+        rows={u['unit']:u for u in obs['units']}
+        self.assertEqual(sorted(rows),['session-c1.scope','session.slice','system.slice'])
+        self.assertEqual((rows['system.slice']['allowed'],rows['system.slice']['effective'],rows['system.slice']['on_measured']),
+                         ('4-11','4-11',False))
+        self.assertEqual((rows['session-c1.scope']['allowed'],rows['session-c1.scope']['effective'],
+                          rows['session-c1.scope']['on_measured']),(None,'0-11',True))
+        self.assertEqual(obs['measured'],'0-3');self.assertEqual(obs['on_measured'],['session-c1.scope','session.slice'])
+    def test_dc_c5_iso_no_m4measure_module_changes_a_units_cpus(self):
+        # DC-C5-ISO: no set-property in the wrapper, the guardian or the cleanup (any m4measure module).
+        for f in sorted(PKG.glob('*.py')):
+            with self.subTest(module=f.name):
+                self.assertNotIn('set-property',f.read_text())
 
 class GroupProof(unittest.TestCase):
     def test_failed_unit_stop_is_not_a_cleanup_proof(self):

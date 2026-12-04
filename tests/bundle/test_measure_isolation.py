@@ -1,0 +1,156 @@
+"""scripts/dev/measure_isolation.py: the measurement CPU isolation as an operator step (the lead's DC-C5-ISO, ADR-042
+decision 4b item 7). Every run goes through stand-ins of sudo and systemctl and a cgroup tree under a temporary
+directory (--tools, --cgroup-root, --intent): no test reaches the machine's sudo, systemctl or cgroups."""
+import json,os,signal,subprocess,sys,tempfile,time,unittest
+from pathlib import Path
+from helpers import ROOT
+
+TOOL=ROOT/'scripts/dev/measure_isolation.py'
+UNITS=('system.slice','session-3.scope','session-c1.scope')
+
+SYSTEMCTL='''#!/usr/bin/env python3
+"""systemctl stand-in: AllowedCPUs per unit in STATE/<unit>; STATE/gone-<unit> makes a unit not loaded; STATE/fail-<unit>
+makes its sets fail: 'always' every one without effect, 'restore' those back to '' without effect, 'after' a restricting
+one after it took effect; STATE/hang-<unit> makes a restricting set of it wait. Each set-property logs whether the
+intent file held the unit at that moment."""
+import json, os, sys, time
+STATE, LOG, INTENT = {state!r}, {log!r}, {intent!r}
+a = sys.argv[1:]
+def log(line):
+    with open(LOG, 'a') as f:
+        f.write(line + '\\n')
+if a[:1] == ['show']:
+    unit = a[-1]
+    if os.path.exists(os.path.join(STATE, 'gone-' + unit)):
+        print('LoadState=not-found\\nAllowedCPUs=')
+    else:
+        p = os.path.join(STATE, unit)
+        print('LoadState=loaded\\nAllowedCPUs=' + (open(p).read() if os.path.exists(p) else ''))
+    sys.exit(0)
+if a[:2] == ['set-property', '--runtime']:
+    unit, value = a[2], a[3].split('=', 1)[1]
+    try:
+        held = unit in [u['unit'] for u in json.load(open(INTENT))['units']]
+    except (OSError, ValueError):
+        held = False
+    log(f'set {{unit}} {{value!r}} intent={{held}}')
+    if value and os.path.exists(os.path.join(STATE, 'hang-' + unit)):
+        log(f'hang {{unit}}')
+        time.sleep(60)
+    fail = os.path.join(STATE, 'fail-' + unit)
+    mode = open(fail).read() if os.path.exists(fail) else None
+    if mode == 'always' or (mode == 'restore' and not value):
+        print('Failed to set unit properties', file=sys.stderr); sys.exit(1)
+    if os.path.exists(os.path.join(STATE, 'gone-' + unit)):
+        print('Unit not loaded', file=sys.stderr); sys.exit(1)
+    open(os.path.join(STATE, unit), 'w').write(value)
+    if mode == 'after' and value:
+        print('Failed after it took effect', file=sys.stderr); sys.exit(1)
+    sys.exit(0)
+sys.exit(3)
+'''
+SUDO='''#!/bin/sh
+[ "$1" = -n ] || exit 2
+shift
+[ -e {state}/deny ] && {{ echo "sudo: a password is required" >&2; exit 1; }}
+exec "$@"
+'''
+
+class MeasureIsolation(unittest.TestCase):
+    def setUp(self):
+        base=ROOT/'target'/'m4tmp';base.mkdir(parents=True,exist_ok=True)
+        self.dir=Path(tempfile.mkdtemp(prefix='measure-iso-',dir=base))
+        self.addCleanup(lambda:subprocess.run(['rm','-rf','--',str(self.dir)],check=False))
+        self.state,self.tools,self.cg=self.dir/'state',self.dir/'tools',self.dir/'cg'
+        for d in (self.state,self.tools,self.cg):d.mkdir()
+        self.log,self.intent=self.dir/'set.log',self.dir/'intent'/'isolation.json'
+        (self.tools/'systemctl').write_text(SYSTEMCTL.format(state=str(self.state),log=str(self.log),intent=str(self.intent)))
+        (self.tools/'sudo').write_text(SUDO.format(state=str(self.state)))
+        for f in self.tools.iterdir():f.chmod(0o755)
+        (self.cg/'cpuset.cpus.effective').write_text('0-11\n')
+        for rel in ('system.slice','user.slice/user-1000.slice/session-c1.scope','user.slice/user-1000.slice/session-3.scope',
+                    'user.slice/user-1000.slice/user@1000.service/app.slice'):
+            (self.cg/rel).mkdir(parents=True)
+    def tool(self,*args,env=None,wait=True):
+        argv=[sys.executable,str(TOOL),'--tools',str(self.tools),'--cgroup-root',str(self.cg),'--intent',str(self.intent),*args]
+        env=dict(os.environ if env is None else env,PYTHONDONTWRITEBYTECODE='1')
+        if not wait:
+            return subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env)
+        return subprocess.run(argv,capture_output=True,text=True,timeout=120,env=env)
+    def cpus(self):
+        return {u:((self.state/u).read_text() if (self.state/u).exists() else '') for u in UNITS}
+    def sets(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+    def test_apply_writes_its_intent_before_the_first_set_and_restore_removes_it_after_the_readback(self):
+        r=self.tool('apply','--note','C5 step 2 attempt 3')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.cpus(),{u:'4-11' for u in UNITS})
+        self.assertTrue(self.sets() and all(x.endswith('intent=True') for x in self.sets()),self.sets())
+        intent=json.loads(self.intent.read_text())
+        self.assertEqual([(u['unit'],u['before']) for u in intent['units']],[(u,'') for u in UNITS])
+        self.assertEqual((intent['measured'],intent['allowed'],intent['note']),('0-3','4-11','C5 step 2 attempt 3'))
+        self.assertTrue(intent['applied_at'] and intent['boot_id'] and intent['pid'])
+        s=self.tool('status');self.assertEqual(s.returncode,1,s.stderr)
+        self.assertEqual({u['unit']:u['allowed'] for u in json.loads(s.stdout)['units']},{u:'4-11' for u in UNITS})
+        r=self.tool('restore');self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.cpus(),{u:'' for u in UNITS});self.assertFalse(self.intent.exists())
+        s=self.tool('status');self.assertEqual(s.returncode,0,s.stderr);self.assertIsNone(json.loads(s.stdout)['intent'])
+    def test_a_leftover_intent_makes_apply_refuse(self):
+        self.assertEqual(self.tool('apply').returncode,0)
+        before=self.sets()
+        r=self.tool('apply');self.assertEqual(r.returncode,1);self.assertIn('run restore first',r.stderr)
+        self.assertEqual(self.sets(),before,'nothing was set')
+    def test_a_set_that_took_effect_and_then_failed_is_rolled_back_with_every_unit_of_the_intent(self):
+        (self.state/'fail-session-3.scope').write_text('after')
+        r=self.tool('apply');self.assertEqual(r.returncode,1,r.stderr);self.assertIn('rolling back',r.stderr)
+        self.assertEqual(self.cpus(),{u:'' for u in UNITS},'each unit, the failed one included, is back')
+        self.assertFalse(self.intent.exists(),'removed after the verified rollback')
+    def test_a_rollback_that_fails_keeps_the_intent_for_restore(self):
+        (self.state/'fail-session-3.scope').write_text('after');(self.state/'fail-system.slice').write_text('restore')
+        r=self.tool('apply');self.assertEqual(r.returncode,1,r.stderr);self.assertIn('the intent stays',r.stderr)
+        self.assertTrue(self.intent.exists());self.assertEqual(self.cpus()['system.slice'],'4-11')
+        r=self.tool('apply');self.assertEqual(r.returncode,1);self.assertIn('run restore first',r.stderr)
+        r=self.tool('restore');self.assertEqual(r.returncode,1,r.stderr);self.assertTrue(self.intent.exists())
+        for f in ('fail-session-3.scope','fail-system.slice'):(self.state/f).unlink()
+        r=self.tool('restore');self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.cpus(),{u:'' for u in UNITS});self.assertFalse(self.intent.exists())
+    def test_sigterm_during_apply_rolls_back_every_unit(self):
+        (self.state/'hang-session-3.scope').write_text('')
+        p=self.tool('apply',wait=False)
+        self.addCleanup(lambda:p.poll() is None and (p.kill(),p.wait()))
+        end=time.monotonic()+30
+        while not any(x.startswith('hang ') for x in self.sets()):
+            self.assertLess(time.monotonic(),end,'the set never started');time.sleep(0.05)
+        self.assertTrue(self.intent.exists(),'the intent is on disk while a set runs')
+        p.send_signal(signal.SIGTERM);_,err=p.communicate(timeout=60)
+        self.assertEqual(p.returncode,128+signal.SIGTERM,err)
+        self.assertEqual(self.cpus(),{u:'' for u in UNITS},err);self.assertFalse(self.intent.exists())
+    def test_without_sudo_apply_changes_nothing_and_writes_no_intent(self):
+        (self.state/'deny').write_text('')
+        r=self.tool('apply');self.assertEqual(r.returncode,1);self.assertIn('sudo -n',r.stderr)
+        self.assertEqual(self.sets(),[]);self.assertFalse(self.intent.exists())
+    def test_a_unit_already_off_the_measured_cpus_without_an_intent_is_refused_and_reported(self):
+        (self.state/'system.slice').write_text('4-11')
+        s=self.tool('status');self.assertEqual(s.returncode,3,s.stderr);self.assertIn('nobody',s.stderr)
+        r=self.tool('apply');self.assertEqual(r.returncode,1);self.assertIn('system.slice',r.stderr)
+        self.assertEqual(self.sets(),[]);self.assertFalse(self.intent.exists())
+    def test_restore_takes_a_unit_that_is_gone_as_restored(self):
+        self.assertEqual(self.tool('apply').returncode,0)
+        (self.state/'gone-session-3.scope').write_text('')
+        r=self.tool('restore');self.assertEqual(r.returncode,0,r.stderr);self.assertFalse(self.intent.exists())
+    def test_the_measured_cpus_and_the_online_ones_decide_the_allowed_set(self):
+        (self.cg/'cpuset.cpus.effective').write_text('0-3,6\n')
+        r=self.tool('--cpus','0,1','apply');self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(set(self.cpus().values()),{'2-3,6'})
+        (self.cg/'cpuset.cpus.effective').write_text('0-3\n')
+        self.assertEqual(self.tool('restore').returncode,0)
+        r=self.tool('apply');self.assertEqual(r.returncode,1);self.assertIn('nothing to restrict',r.stderr)
+    def test_the_default_intent_file_is_under_xdg_state_home(self):
+        env=dict(os.environ,XDG_STATE_HOME=str(self.dir/'xdg'))
+        argv=[sys.executable,str(TOOL),'--tools',str(self.tools),'--cgroup-root',str(self.cg),'status']
+        r=subprocess.run(argv,capture_output=True,text=True,timeout=60,env=env)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(r.stdout)['intent_file'],str(self.dir/'xdg/hoh-dev/measure-isolation.json'))
+
+if __name__=='__main__':
+    unittest.main()
