@@ -643,7 +643,8 @@ fn run_with(mut app: App, state: &State, conn: &Conn, mut link: Option<Link>) ->
     state.mark_said();
     let (signal, resized) = (state.signal(), state.resized());
     terminal::restore_on_panic();
-    // Default mouse is on (CR-028). A config that failed to load never reaches here.
+    // Default mouse is on (CR-028). Bare `hoh` returns before this when the config file fails
+    // to load. `attach` and `pick` do not read it first: a failed read falls back to mouse=true.
     let mouse = hoh_core::config::load(&conn.project)
         .map(|cfg| cfg.ui.mouse)
         .unwrap_or(true);

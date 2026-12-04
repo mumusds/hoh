@@ -227,6 +227,8 @@ pub fn reset_private_modes(out: &mut impl Write, steps: &Steps) -> io::Result<()
 /// enabled, bracketed paste off, normal screen and cursor shown, as far as armed; stops at the first error (later
 /// steps wait for the earlier ones). A cut frame is cancelled first so the leave is not parsed as part of it.
 pub fn close(out: &mut impl Write, steps: &Steps) -> io::Result<()> {
+    // Redundant defence (T07S2-105): the next teardown byte is ESC, which already restarts a cut
+    // CSI. CAN is still sent so a cut frame is ended even when a later step writes no ESC.
     if steps.frame.is_cut() {
         out.write_all(&[CAN])?;
         out.flush()?;
