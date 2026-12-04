@@ -3002,6 +3002,146 @@ class C5FixRound2(unittest.TestCase):
             with self.subTest(module=f.name):
                 self.assertNotIn('set-property',f.read_text())
 
+class C5FixRound3(unittest.TestCase):
+    """C5-FIX fix round 3 (C5FIX-401, 402, 357): an identity read that fails is never an identity held; a first-sight
+    registration is logged, and adopted by the wrapper's own verdict, only once the persisted manifest holds it; a state
+    directory where every write fails (ENOSPC, EIO) does not end the guardian."""
+    fake_root=C5Fix1.fake_root
+    scope_dir=C5Fix1.scope_dir
+    sleeper=C5Fix1.sleeper
+    def test_c5fix_401_a_unit_identity_read_that_fails_before_and_after_is_lost_changed(self):
+        # C5FIX-401: the identity of a unit cgroup on the task's path that cannot be read (EACCES, EIO) on both sides of
+        # the bracket is not an identity held: the task is lost=changed, so a tree cgroup path alone never attributes it.
+        from unittest.mock import patch
+        cg='/user.slice/m/app.slice/run-p40-i1.scope';pid=os.getpid();start=proc.start_time(pid)
+        def denied(path):raise PermissionError(13,'Permission denied',path)
+        w=window(1.0)
+        with patch.object(admission,'cgroup_of',return_value=cg),patch.object(lifecycle,'cgroup_id',side_effect=denied):
+            units=admission.idents(cg)
+            admission.observe(w,pid,start,cg,units,[(pid,proc.stat_fields(pid,pid))],None)
+        t=w['tasks'][0]
+        self.assertEqual((t['identity'],t.get('lost')),('lost','changed'),t)
+        v=admission.evaluate([w,window(2.0)],0.5,2.5,dict(TREE,tree_cgroups=[cg]))
+        self.assertEqual((v['status'],v['lost']),('NOISE',{'changed':1}),v)
+    def provable(self,path):
+        import scopes
+        from unittest.mock import patch
+        root=self.fake_root()
+        g,sight=C5Fix1.guardian_with_scope(self,root,path,self.sleeper(),[[39,'8'],[30,'3']])
+        unit={'exit':0,'LoadState':'loaded','ActiveState':'active','ControlGroup':path,'Transient':'yes'}
+        return g,[patch.object(scopes,'look',return_value=dict(sight)),
+                  patch.object(g.manifest,'scope_states',return_value={path.rsplit('/',1)[1]:unit})]
+    def events(self,g):
+        return [json.loads(x) for x in g.events.read_text().splitlines()] if g.events.exists() else []
+    def test_c5fix_402_a_first_sight_registration_is_logged_only_once_the_manifest_holds_it(self):
+        # C5FIX-402: while the persist of a first-sight registration fails, its scope_first_sight line (registered=true)
+        # is not written: the wrapper's own cleanup would not reach a scope that line lets its verdict adopt. The line
+        # follows the persist that succeeds, with the manifest then on disk holding the scope.
+        import contextlib
+        from unittest.mock import patch
+        g,patches=self.provable('/user@1.service/app.slice/run-p40-i1.scope')
+        real,fails,at_line=g.persist,[2],[]
+        def persist():
+            if fails[0]:
+                fails[0]-=1;raise OSError(28,'No space left on device')
+            real()
+        real_log=g.log
+        def log(event,**data):
+            if event=='scope_first_sight':
+                man=g.state/'manifest.json'
+                at_line.append([s['name'] for s in json.loads(man.read_text())['manifest']['scopes']] if man.exists() else None)
+            real_log(event,**data)
+        with contextlib.ExitStack() as stack:
+            for x in patches:stack.enter_context(x)
+            stack.enter_context(patch.object(g,'persist',side_effect=persist))
+            stack.enter_context(patch.object(g,'log',side_effect=log))
+            g.first_sights()
+            self.assertEqual([r for r in self.events(g) if r['event']=='scope_first_sight'],[],'logged before it was persisted')
+            g.persist_pending()
+            self.assertEqual([r for r in self.events(g) if r['event']=='scope_first_sight'],[])
+            g.persist_pending()
+        rows=[r for r in self.events(g) if r['event']=='scope_first_sight']
+        self.assertEqual([(r['scope'],r['registered']) for r in rows],[('run-p40-i1.scope',True)],rows)
+        self.assertEqual(at_line,[['run-p40-i1.scope']])
+    def test_c5fix_402_the_wrappers_own_verdict_adopts_only_a_registration_the_persisted_manifest_holds(self):
+        # C5FIX-402: a sight the guardian recorded as registered (in a window or its log) while its manifest did not yet
+        # hold it is not adopted by the wrapper's fallback verdict: the wrapper's cleanup works from that manifest.
+        import wrapper
+        state=tmpdir(self)/'guardian';state.mkdir()
+        cg='/user.slice/m/app.slice/run-p40-i1.scope'
+        sight={'cgroup':cg,'scope':'run-p40-i1.scope','state':'observed','dev':50,'ino':7,'registered':True,
+               'unit':{'LoadState':'loaded','ActiveState':'active','ControlGroup':cg,'Transient':'yes'},
+               'members':[{'pid':40,'start':'9','cgroup':cg,'chain':[[30,'3']]}]}
+        host={'pid':40,'tid':41,'start':'9','comm':'w','cgroup':cg,'idents':{cg:[50,7]},'kthread':False,'runner_descendant':False}
+        hello={'op':'hello','cpus':[0],'declared_cgroups':[],'runner':{'pid':30,'start':'3'}}
+        for carried in ('window','log'):
+            with self.subTest(carried=carried):
+                w1=window(1.0,[host]);w1['scopes']=[sight] if carried=='window' else []
+                (state/'manifest.json').write_text(json.dumps({'hello':hello,'manifest':{}}))
+                lines=[{'event':'hello','mono':0.5}]+([dict(sight,event='scope_first_sight')] if carried=='log' else [])
+                (state/'guardian.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in lines))
+                (state/'noise-samples.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in (w1,window(2.0))))
+                v,_=wrapper.fallback_verdict(state,'/g',{'scopes':[],'cgroups':[]},2.5)
+                self.assertEqual((v['status'],v['scopes']['adopted']),('NOISE',0),v)
+                held={'name':'run-p40-i1.scope','cgroup':cg,'dev':50,'ino':7,'role':'descendant'}
+                v,_=wrapper.fallback_verdict(state,'/g',{'scopes':[held],'cgroups':[]},2.5)
+                self.assertEqual((v['status'],v['scopes']['adopted']),('OK',1),v)
+    def test_c5fix_402_no_noise_verdict_file_adopts_a_registration_not_yet_persisted(self):
+        # C5FIX-402: the wrapper's fallback takes the guardian's noise-verdict.json first; it is written only while every
+        # registration is on disk, and once the persist succeeds.
+        import contextlib
+        from unittest.mock import patch
+        g,patches=self.provable('/user@1.service/app.slice/run-p41-i1.scope')
+        g.hello['deadlines']={'cleanup_mono':time.monotonic()+60,'proof_s':5}
+        real,fails=g.persist,[1]
+        def persist():
+            if fails[0]:
+                fails[0]-=1;raise OSError(28,'No space left on device')
+            real()
+        verdict=g.state/'noise-verdict.json'
+        with contextlib.ExitStack() as stack:
+            for x in patches:stack.enter_context(x)
+            stack.enter_context(patch.object(g,'persist',side_effect=persist))
+            g.first_sights()
+            self.assertTrue(g.unpersisted)
+            at_pass=[]
+            def cleanup(deadline):  # never raises: a raising pass is retried forever
+                at_pass.append(verdict.exists());return {'ok':True,'problems':[],'steps':{}}
+            stack.enter_context(patch.object(g.manifest,'cleanup',side_effect=cleanup))
+            fails[0]=10**6;g.start_cleanup('requested')
+            self.assertEqual(at_pass,[False],'noise-verdict.json written while a registration was not persisted')
+            self.assertFalse(verdict.exists())
+            fails[0]=0;g.persist_pending()
+        self.assertTrue(verdict.exists(),'written once the manifest holds every registration')
+    def test_c5fix_357_a_state_directory_where_every_write_fails_does_not_end_the_guardian(self):
+        # C5FIX-357: under ENOSPC/EIO every write in the state directory fails, not only the persist: the samples, the log,
+        # the records; none ends the guardian, which keeps the registration in memory, retries the persist, cleans up
+        # itself, and persists once the writes succeed again.
+        import contextlib,guardian
+        from unittest.mock import patch
+        g,patches=self.provable('/user@1.service/app.slice/run-p42-i1.scope')
+        g.hello.update(deadlines={'cleanup_mono':time.monotonic()+60,'proof_s':5,'work_mono':time.monotonic()+60},
+                       locks={n:{'path':'x','dev':1,'ino':1} for n in ('slot','measure')})
+        def full(*_a,**_k):raise OSError(28,'No space left on device')
+        with contextlib.ExitStack() as stack:
+            for x in patches:stack.enter_context(x)
+            for name in ('append_jsonl','write_json'):stack.enter_context(patch.object(guardian,name,side_effect=full))
+            stack.enter_context(patch.object(guardian,'holds_lock',return_value=True))
+            stack.enter_context(patch.object(admission,'sample',side_effect=lambda *a:window(time.monotonic())))
+            stack.enter_context(patch.object(g.manifest,'cleanup',return_value={'ok':True,'problems':[],'steps':{}}))
+            g.first_sights()
+            self.assertEqual([s['name'] for s in g.manifest.scopes],['run-p42-i1.scope'])
+            g.take_sample()
+            g.persist_pending()
+            g.record_timeout('measure',10,11.0,by='guardian')
+            g.start_cleanup('phase_timeout')
+            self.assertTrue(g.proof['ok'],g.proof)
+            g.release()
+            self.assertTrue(g.unpersisted)
+        g.persist_pending()
+        persisted=json.loads((g.state/'manifest.json').read_text())['manifest']['scopes']
+        self.assertEqual([s['name'] for s in persisted],['run-p42-i1.scope'])
+
 class GroupProof(unittest.TestCase):
     def test_failed_unit_stop_is_not_a_cleanup_proof(self):
         from unittest.mock import patch
