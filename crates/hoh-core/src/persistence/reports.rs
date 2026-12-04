@@ -2,12 +2,14 @@
 //! sessions and its native attempt, and kept as an `independent_reports` row CURRENT, STALE or REJECTED in the
 //! caller's transaction; a CURRENT row made STALE once its candidate is superseded.
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::runner::{ArtifactRow, artifact_id};
 use super::writer::{self, Commit, Intent, NewEvent};
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
 use crate::verification::classify::Report;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
 /// The native attempt statuses a report may come from: contracts/release-policy.json `accepted_attempt_statuses`
@@ -559,7 +561,7 @@ fn stale_reason(
 /// STALE or REJECTED one), merged FAIL > UNKNOWN > a round without one (NOT_RUN) > PASS; NOT_RUN for no round. With it,
 /// the findings' summaries of its FAIL reports (their `verification.report` events), sorted.
 pub(super) fn report_status(
-    tx: &Connection,
+    tx: &dyn Reads,
     rounds: &[Vec<String>],
     role: &str,
 ) -> Result<(Report, Vec<String>), PersistError> {
@@ -569,16 +571,8 @@ pub(super) fn report_status(
         let mut latest: Option<(String, Option<String>)> = None;
         for attempt in attempts {
             let found: Option<(String, Option<String>)> = tx
-                .query_row(
-                    "SELECT r.status, (SELECT json_extract(e.payload_json, '$.findings') FROM events e \
-                       WHERE e.run_id = r.run_id AND e.kind = 'verification.report' \
-                       AND json_extract(e.payload_json, '$.attempt_id') = r.attempt_id \
-                       ORDER BY e.seq DESC LIMIT 1) \
-                     FROM independent_reports r WHERE r.attempt_id = ?1 AND r.role = ?2 AND r.state = 'CURRENT' \
-                     ORDER BY r.rowid DESC LIMIT 1",
-                    params![attempt, role],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+                .statement(ReadSql::ReportStatus)?
+                .query_row(params![attempt, role], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()
                 .map_err(sqlite_error)?;
             if found.is_some() {

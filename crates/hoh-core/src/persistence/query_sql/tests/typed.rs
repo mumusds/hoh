@@ -111,7 +111,8 @@ pub(super) fn lex(src: &str) -> Vec<Tok> {
                 let from = if b.get(i + 1) == Some(&b'\\') {
                     i + 3
                 } else {
-                    i + 2
+                    // Byte offsets must remain on a UTF-8 boundary after the character (TS1-R-100).
+                    i + 1 + src[i + 1..].chars().next().map_or(0, char::len_utf8)
                 };
                 i = src
                     .get(from..)
@@ -497,6 +498,29 @@ fn dc_typed_g2_part1_template_refuses_each_negative() {
 }
 
 fn template_cases(b: &str) {
+    let slots = template(b, &stmt_ids()).expect("valid template case baseline");
+    let read_n = slots.read.all.len();
+    let all_pattern = regex::Regex::new(r"\[ReadSql; [0-9]+\] = \[[^\]]+\];").unwrap();
+    let read_all = all_pattern.find(b).expect("ReadSql ALL anchor").as_str();
+    let packed_all = format!(
+        "[ReadSql; {read_n}] = [{}];",
+        slots
+            .read
+            .all
+            .iter()
+            .map(|n| format!("ReadSql::{n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let multiline_all = format!(
+        "[ReadSql; {read_n}] = [\n{}    ];",
+        slots
+            .read
+            .all
+            .iter()
+            .map(|n| format!("        ReadSql::{n},\n"))
+            .collect::<String>()
+    );
     let h_arm = "ReadSql::H => \"SELECT coalesce(max(seq), 0) FROM events\",";
     let wm_arm = "RouteSql::Watermark => StmtId::Watermark,";
     let route_end = "    TaskRework,\n}\n";
@@ -688,7 +712,11 @@ fn template_cases(b: &str) {
         ),
         (
             "all_length_wrong",
-            mutate(b, "[ReadSql; 1]", "[ReadSql; 2]"),
+            mutate(
+                b,
+                &format!("[ReadSql; {read_n}]"),
+                &format!("[ReadSql; {}]", read_n + 1),
+            ),
         ),
         (
             "derive_changed",
@@ -767,8 +795,10 @@ fn template_cases(b: &str) {
             mutate(
                 &mutate(
                     &mutate(b, "\n    H,\n", "\n    BuildStatus,\n"),
-                    "[ReadSql::H]",
-                    "[ReadSql::BuildStatus]",
+                    read_all,
+                    &regex::Regex::new(r"\bReadSql::H\b")
+                        .unwrap()
+                        .replace_all(read_all, "ReadSql::BuildStatus"),
                 ),
                 "ReadSql::H =>",
                 "ReadSql::BuildStatus =>",
@@ -785,14 +815,8 @@ fn template_cases(b: &str) {
                 "ReadSql::H => {\n                \"SELECT coalesce(max(seq), 0) FROM events\"\n            }",
             ),
         ),
-        (
-            "rustfmt_packed_all",
-            mutate(
-                b,
-                "[ReadSql; 1] = [ReadSql::H];",
-                "[ReadSql; 1] = [\n        ReadSql::H,\n    ];",
-            ),
-        ),
+        ("rustfmt_packed_all", mutate(b, read_all, &packed_all)),
+        ("rustfmt_multiline_all", mutate(b, read_all, &multiline_all)),
         (
             "literal_containing_cfg",
             mutate(
@@ -837,19 +861,25 @@ fn template_cases(b: &str) {
 #[test]
 fn dc_typed_g2_s2a_template_cases_cover_an_expanded_register() {
     let b = READ_SQL;
-    let expanded = if b.contains("[ReadSql; 1]") {
-        b.replace("    H,\n}", "    H,\n    Probe,\n}")
-            .replace(
-                "[ReadSql; 1] = [ReadSql::H];",
-                "[ReadSql; 2] = [ReadSql::H, ReadSql::Probe];",
-            )
-            .replace(
-                "ReadSql::H =>",
-                "ReadSql::Probe => \"SELECT 1\",\n            ReadSql::H =>",
-            )
-    } else {
-        b.to_owned()
-    };
+    let count = template(b, &stmt_ids()).unwrap().read.all.len();
+    let pattern = regex::Regex::new(r"\[ReadSql; [0-9]+\] = \[[^\]]+\];").unwrap();
+    let all = pattern.find(b).unwrap().as_str();
+    let expanded_all = all.replace(
+        &format!("[ReadSql; {count}]"),
+        &format!("[ReadSql; {}]", count + 1),
+    );
+    let expanded_all = regex::Regex::new(r"\bReadSql::H\b")
+        .unwrap()
+        .replace_all(&expanded_all, "ReadSql::H, ReadSql::Probe");
+    let expanded = mutate(
+        &mutate(
+            &mutate(b, "    H,\n", "    H,\n    Probe,\n"),
+            all,
+            &expanded_all,
+        ),
+        "ReadSql::H => \"SELECT coalesce(max(seq), 0) FROM events\",",
+        "ReadSql::H => \"SELECT coalesce(max(seq), 0) FROM events\",\n            ReadSql::Probe => \"SELECT 1\",",
+    );
     assert!(
         template_problems(&expanded).is_empty(),
         "valid expanded fixture"

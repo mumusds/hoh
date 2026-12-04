@@ -5,6 +5,8 @@
 
 use super::attempts::{self, NewAttempt};
 use super::leases;
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::writer::{self, Change, Commit, Entity, Intent, NewEvent, NewOutbox, StateCas};
 use super::{PersistError, sqlite_error};
 use crate::decision::{
@@ -1139,7 +1141,7 @@ fn load_evidence(
 /// check whose outcome is the row's status (M2T02R-03). `load_evidence` asks it for ACCEPTED candidates, the join for
 /// the VERIFYING one, so the Runtime's acceptance and the Commander's gate are one function.
 pub(super) fn requirements_passed(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     spec_id: &str,
     candidate: &str,
@@ -1156,20 +1158,17 @@ pub(super) fn requirements_passed(
 
 /// The same evidence-bound judgement per AC, shared with net progress (ADR-037).
 pub(super) fn criteria_satisfied(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     spec_id: &str,
     candidate: &str,
 ) -> Result<std::collections::BTreeMap<(String, String), bool>, PersistError> {
     use crate::verification::acceptance::{self, Observation, RowFact, Standing};
     let found: Option<(String, bool, bool)> = conn
-        .query_row(
-            "SELECT c.state, c.spec_sha256 = s.sha256, EXISTS(SELECT 1 FROM evidence e \
-               WHERE e.candidate_id = c.candidate_id AND e.outcome = 'INVALID') \
-             FROM candidates c JOIN specs s ON s.spec_id = ?2 WHERE c.candidate_id = ?3 AND c.run_id = ?1",
-            params![run_id, spec_id, candidate],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        .statement(ReadSql::CriteriaCandidate)?
+        .query_row(params![run_id, spec_id, candidate], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()
         .map_err(sqlite_error)?;
     let Some((state, frozen_on_it, vetoed)) = found else {
@@ -1184,13 +1183,7 @@ pub(super) fn criteria_satisfied(
         "STALE" => Standing::Stale,
         _ => Standing::Usable,
     };
-    let mut statement = conn
-        .prepare(
-            "SELECT q.requirement_id, q.release_class = 'degradable', a.ac_id, a.check_id FROM requirements q \
-             JOIN acceptance_criteria a ON a.requirement_id = q.requirement_id AND a.spec_id = q.spec_id \
-             WHERE q.spec_id = ?1 ORDER BY q.requirement_id, a.ac_id",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::CriteriaScope)?;
     let criteria: Vec<(String, bool, String, String)> = statement
         .query_map(params![spec_id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -1198,13 +1191,7 @@ pub(super) fn criteria_satisfied(
         .map_err(sqlite_error)?
         .collect::<Result<_, _>>()
         .map_err(sqlite_error)?;
-    let mut rows = conn
-        .prepare(
-            "SELECT x.status, e.candidate_id = x.candidate_id AND e.check_id = ?4 AND e.outcome = x.status \
-             FROM acceptance_results x LEFT JOIN evidence e ON e.evidence_id = x.evidence_id \
-             WHERE x.ac_id = ?1 AND x.spec_id = ?2 AND x.candidate_id = ?3",
-        )
-        .map_err(sqlite_error)?;
+    let mut rows = conn.statement(ReadSql::CriteriaRows)?;
     let mut passed: std::collections::BTreeMap<(String, String), bool> =
         std::collections::BTreeMap::new();
     for (requirement, degradable, ac, check) in criteria {

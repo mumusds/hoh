@@ -9,6 +9,8 @@
 use super::blockers;
 use super::decide::{child_id, load_binding};
 use super::need::{self, SourceReason, TaskReason, VerifierReason, WorkReason};
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::writer::{self, Change, Commit, Ctx, Intent, NewEvent, StateCas};
 use super::{PersistError, sqlite_error};
 use crate::budget::{self, Budget};
@@ -1207,26 +1209,19 @@ pub(super) fn unfinished_attempts(
 }
 
 pub(super) fn run_cost(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
 ) -> Result<(Option<f64>, crate::protocol::CostStatus), PersistError> {
     use crate::protocol::CostStatus;
     let price_known: bool = conn
-        .query_row(
-            "SELECT price_known FROM budgets WHERE scope_kind = 'run' AND scope_id = ?1 AND kind = 'usd'",
-            params![run_id],
-            |r| r.get(0),
-        )
+        .statement(ReadSql::RunPriceKnown)?
+        .query_row(params![run_id], |r| r.get(0))
         .optional()
         .map_err(sqlite_error)?
         .unwrap_or(false);
     let (unbilled, total): (i64, f64) = conn
-        .query_row(
-            "SELECT count(*) FILTER (WHERE a.cost_usd IS NULL), COALESCE(sum(a.cost_usd), 0) FROM attempts a \
-             JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1",
-            params![run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .statement(ReadSql::RunCost)?
+        .query_row(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(sqlite_error)?;
     Ok(if price_known && unbilled == 0 {
         (Some(total), CostStatus::Known)
