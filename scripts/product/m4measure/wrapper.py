@@ -150,7 +150,9 @@ def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, 
             + persisted.get('retired_tree_cgroups', []),
             'declared_cgroups': hello.get('declared_cgroups', []), 'guardian_cgroup': guardian_cgroup,
             'runner_cgroup': cgroup_of(os.getpid()), 'runner': hello.get('runner')}
-    verdict = admission.evaluate(windows, start, end, tree)
+    # A first sight the guardian logged after its last window still decides (C5FIX-205).
+    sights = [e for e in events if e.get('event') == 'scope_first_sight']
+    verdict = admission.evaluate(windows, start, end, tree, sights=sights)
     return admission.exclude_dry_runs(verdict, persisted.get('phases', {}).values()), 'wrapper: noise-samples.jsonl'
 
 

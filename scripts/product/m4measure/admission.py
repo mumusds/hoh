@@ -8,15 +8,18 @@ cgroup) is the measurement's; a descendant of the runner counts only there or as
 children in the runner's own cgroup (its systemd-run and systemctl helpers); the guardian's cgroup holds the guardian
 and its helpers, none of which descends from the runner. A transient scope of the real user manager that a descendant
 of the runner started (the product's delegated host scope, a test's private manager) is part of the tree when its first
-sight proved it (`scope_proof`, ADR-042 decision 4 amendment C5F-2): every process in it then was a descendant of the
-runner by pid, start time and an ancestry chain read twice, and the guardian registered the scope, so the cleanup ends
-it. Each window carries the first sights made since the previous one; the first sight of a cgroup decides, once. A
-descendant of the runner anywhere else has left the tree it was started in (a self-made sibling cgroup, a unit the
-manager forked, a scope not proven at its first sight, the guardian's or the runner's cgroup below its direct children):
-the cleanup does not reach it, so it is unregistered load. `evaluate` is pure: the same function judges real windows and
-injected synthetic ones (test_064_01_noise). Three classes make the measurement MEASUREMENT_NOISE: an unregistered
-runnable workload, an observation gap > 2 s, and lock coverage that cannot be verified. HoH's own load is never noise: a
-product overrun stays FAIL.
+sight proved it (`scope_proof`, ADR-042 decisions 4a and 4b): every process in it then was a descendant of the runner by
+pid, start time and an ancestry chain read twice, and the guardian registered the scope, so the cleanup ends it.
+Each window carries the first sights made since the previous one; the first sight of a cgroup object (path, device,
+inode) decides, once, and a task belongs to a proven object only when its own sample read that object's identity at
+the path (C5FIX-102/200): another cgroup made at the path later is a new object. A descendant of the runner anywhere
+else has left the tree it was started in (a self-made sibling cgroup, a unit the manager forked, a scope not proven at
+its first sight, the guardian's or the runner's cgroup below its direct children): the cleanup does not reach it, so it
+is unregistered load.
+
+`evaluate` is pure: the same function judges real windows and injected synthetic ones (test_064_01_noise). Three
+classes make the measurement MEASUREMENT_NOISE: an unregistered runnable workload, an observation gap > 2 s, and lock
+coverage that cannot be verified. HoH's own load is never noise: a product overrun stays FAIL.
 
 `merge` applies a verdict to test-result rows: affected rows become SKIPPED with detail reason MEASUREMENT_BUSY or
 MEASUREMENT_NOISE, but an existing FAIL row is kept as FAIL; exit 78 for a skip, 1 whenever any row FAILS.
@@ -24,6 +27,7 @@ MEASUREMENT_NOISE, but an existing FAIL row is kept as FAIL; exit 78 for a skip,
 from __future__ import annotations
 import json, os, re, time
 from pathlib import Path
+import lifecycle
 from proc import ancestors, cgroup_of, stat_fields
 
 PF_KTHREAD = 0x00200000
@@ -60,8 +64,15 @@ def validate_declared(entries) -> list[str]:
     return out
 
 
+def norm(path: str) -> str:
+    """One spelling of a cgroup path (lifecycle.cgroup_path); the empty path (not read) stays empty."""
+    return lifecycle.cgroup_path(path) if path else ''
+
+
 def within(cg: str, roots) -> bool:
-    return any(cg == p or cg.startswith(p.rstrip('/') + '/') for p in roots if p)
+    """Whether the cgroup `cg` is one of `roots` or below one, compared in their normal form (C5FIX-103)."""
+    cg = norm(cg)
+    return bool(cg) and any(cg == r or cg.startswith(r.rstrip('/') + '/') for r in (norm(p) for p in roots if p))
 
 
 def classify(task: dict, tree: dict) -> str:
@@ -80,50 +91,78 @@ def classify(task: dict, tree: dict) -> str:
     return 'unregistered'
 
 
-def scope_proof(seen: dict, runner) -> dict:
-    """Whether the first sight `seen` of a transient scope (scopes.look plus the manager's answer and the guardian's
-    registration) proves it part of the measurement tree: a complete look at a loaded transient `.scope` unit whose
-    ControlGroup is that cgroup, with at least one process, every process in that cgroup's subtree and not the runner,
-    and the runner's exact (pid, start time) in every process's ancestry chain. A pid of the runner under another start
-    time is a reused pid, not the runner. Without a proof the scope is outside the tree for good."""
-    def no(why: str) -> dict:
-        return {'proven': False, 'why': why}
-    if not isinstance(runner, dict) or runner.get('pid') is None or runner.get('start') is None:
-        return no('no runner identity')
+def descent(seen: dict, runner) -> str | None:
+    """Why the processes of a scope's look do not all descend from the runner, or None when they do: at least one
+    process, every one inside the scope's cgroup and not the runner, the runner's exact (pid, start time) in each one's
+    ancestry chain. A pid of the runner under another start time is a reused pid, not the runner."""
     rpid, rstart = int(runner['pid']), str(runner['start'])
-    cg = seen.get('cgroup') or ''
-    if seen.get('state') != 'observed':
-        return no(f'first sight {seen.get("state") or "missing"}: no complete look at its processes')
-    if seen.get('dev') is None or seen.get('ino') is None:
-        return no('no cgroup identity')
-    unit = seen.get('unit') or {}
-    if not cg.endswith('.scope') or unit.get('LoadState') != 'loaded' or unit.get('Transient') != 'yes' \
-            or unit.get('ControlGroup') != cg:
-        return no('not a loaded transient scope of the manager at that cgroup')
+    cg = norm(seen.get('cgroup') or '')
     procs = seen.get('members') or []
     if not procs:
-        return no('no process')
+        return 'no process'
     for m in procs:
         try:
             ident = (int(m['pid']), str(m['start']))
             chain = [(int(p), str(s)) for p, s in m.get('chain') or []]
         except (KeyError, TypeError, ValueError):
-            return no('a process record without its identity or chain')
+            return 'a process record without its identity or chain'
         if not within(m.get('cgroup') or '', [cg]):
-            return no(f'process {ident[0]} is outside the scope')
+            return f'process {ident[0]} is outside the scope'
         if ident == (rpid, rstart):
-            return no('the runner itself is in the scope')
+            return 'the runner itself is in the scope'
         if (rpid, rstart) not in chain:
             if any(p == rpid for p, _ in chain):
-                return no(f'process {ident[0]}: the runner\'s pid {rpid} with another start time (a reused pid)')
-            return no(f'process {ident[0]} is not a descendant of the runner')
+                return f'process {ident[0]}: the runner\'s pid {rpid} with another start time (a reused pid)'
+            return f'process {ident[0]} is not a descendant of the runner'
+    return None
+
+
+def scope_proof(seen: dict, runner) -> dict:
+    """Whether the first sight `seen` of a transient scope (scopes.look plus the manager's answer and the guardian's
+    registration) proves it part of the measurement tree: a complete look with the cgroup's identity (device, inode),
+    every process a descendant of the runner (`descent`), a loaded transient `.scope` unit whose ControlGroup is that
+    cgroup, registered with the guardian for that identity. Without a proof the scope is outside the tree for good."""
+    def no(why: str) -> dict:
+        return {'proven': False, 'why': why}
+    if not isinstance(runner, dict) or runner.get('pid') is None or runner.get('start') is None:
+        return no('no runner identity')
+    cg = norm(seen.get('cgroup') or '')
+    if seen.get('state') != 'observed':
+        return no(f'first sight {seen.get("state") or "missing"}: no complete look at its processes')
+    if seen.get('dev') is None or seen.get('ino') is None:
+        return no('no cgroup identity')
+    if not cg.endswith('.scope'):
+        return no('not the cgroup of a transient scope')
+    why = descent(seen, runner)
+    if why:
+        return no(why)
+    unit = seen.get('unit') or {}
+    if unit.get('LoadState') != 'loaded' or unit.get('Transient') != 'yes' or norm(unit.get('ControlGroup') or '') != cg:
+        return no('not a loaded transient scope of the manager at that cgroup')
     if seen.get('registered') is not True:
         return no(f'not registered with the guardian: {seen.get("registration_error") or "no registration"}')
     return {'proven': True, 'why': None}
 
 
+def unit_paths(cg: str) -> list[str]:
+    """The prefixes of the cgroup path `cg` that are a unit's cgroup (a `.scope` or `.service` leaf), shortest first."""
+    parts = norm(cg).split('/')
+    return [p for p in ('/'.join(parts[:i]) for i in range(2, len(parts) + 1)) if p.endswith(('.scope', '.service'))]
+
+
+def idents(cg: str) -> dict:
+    """{path: [device, inode]} of every unit cgroup on the path of `cg` that exists now."""
+    out = {}
+    for p in unit_paths(cg):
+        ident = lifecycle.cgroup_id(p)
+        if ident is not None:
+            out[p] = list(ident)
+    return out
+
+
 def sample(cpus: set[int], runner: tuple[int, str] | None, lock_coverage: bool) -> dict:
-    """One window: the runnable tasks on `cpus` now, read from /proc."""
+    """One window: the runnable tasks on `cpus` now, read from /proc, each with the identities of the unit cgroups on its
+    cgroup path read after its cgroup (C5FIX-102/200)."""
     window = {'mono': time.monotonic(), 'wall': time.time(), 'lock_coverage': lock_coverage, 'tasks': []}
     for pid_name in os.listdir('/proc'):
         if not pid_name.isdigit():
@@ -153,38 +192,46 @@ def sample(cpus: set[int], runner: tuple[int, str] | None, lock_coverage: bool) 
                     descendant = me or tuple(runner) in up
                 except (OSError, IndexError):
                     descendant = child = False
+            cgroup = cgroup_of(pid)
             window['tasks'].append({'pid': pid, 'tid': int(tid_name), 'start': f[19], 'comm': comm, 'cpu': int(f[36]),
-                                    'cgroup': cgroup_of(pid), 'kthread': kthread, 'runner_descendant': descendant,
-                                    'runner_child': child})
+                                    'cgroup': cgroup, 'idents': idents(cgroup) if cgroup else {}, 'kthread': kthread,
+                                    'runner_descendant': descendant, 'runner_child': child})
     return window
 
 
-def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap: float = MAX_GAP) -> dict:
-    """The admission verdict over the windows of [start, end] (monotonic seconds)."""
+def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap: float = MAX_GAP,
+             sights=()) -> dict:
+    """The admission verdict over the windows of [start, end] (monotonic seconds). `sights` are first sights no window
+    carried yet (the guardian's final verdict, C5FIX-205)."""
     found: dict[str, list] = {c: [] for c in CLASSES}
-    decided: dict[str, dict] = {}
-    for w in windows:  # the first sight of each scope decides (C5F-2); it joins the tree for every window
-        for seen in w.get('scopes') or []:
-            cg = seen.get('cgroup')
-            if cg and cg not in decided:
-                decided[cg] = scope_proof(seen, tree.get('runner'))
-    adopted = [cg for cg, proof in decided.items() if proof['proven']]
-    tree = {**tree, 'tree_cgroups': list(tree.get('tree_cgroups', [])) + adopted}
+    decided: dict[tuple, dict] = {}
+    # The first sight of each cgroup object (path, device, inode) decides, once (C5F-2, C5FIX-102/200).
+    for seen in [s for w in windows for s in (w.get('scopes') or [])] + list(sights):
+        key = (norm(seen.get('cgroup') or ''), seen.get('dev'), seen.get('ino'))
+        if key[0] and key not in decided:
+            decided[key] = scope_proof(seen, tree.get('runner'))
+    adopted = [key for key, proof in decided.items() if proof['proven']]
     marks = [start] + [w['mono'] for w in windows] + [end]
     for a, b in zip(marks, marks[1:]):
         if b - a > max_gap:
             found['observation_gap'].append({'from': a, 'to': b, 'gap_s': round(b - a, 3)})
+    by_cgroup: dict[str, int] = {}
     for w in windows:
         if not w.get('lock_coverage', False):
             found['lock_coverage_unverifiable'].append({'mono': w['mono']})
         for t in w.get('tasks', []):
-            if classify(t, tree) == 'unregistered':
+            # A proven object is the tree's for a task whose own sample read that object's identity at its path.
+            own = t.get('idents') or {}
+            mine = [cg for cg, dev, ino in adopted if own.get(cg) is not None and list(own[cg]) == [dev, ino]]
+            if classify(t, {**tree, 'tree_cgroups': list(tree.get('tree_cgroups', [])) + mine}) == 'unregistered':
                 found['unregistered_workload'].append({'mono': w['mono'], **{k: t.get(k) for k in ('pid', 'tid', 'start', 'comm', 'cgroup')}})
+                by_cgroup[t.get('cgroup') or ''] = by_cgroup.get(t.get('cgroup') or '', 0) + 1
     classes = [c for c in CLASSES if found[c]]
-    unproven = [{'cgroup': cg, 'why': proof['why']} for cg, proof in decided.items() if not proof['proven']]
+    unproven = [{'cgroup': cg, 'dev': dev, 'ino': ino, 'why': proof['why']}
+                for (cg, dev, ino), proof in decided.items() if not proof['proven']]
     return {'status': 'NOISE' if classes else 'OK', 'reason': 'MEASUREMENT_NOISE' if classes else None,
             'classes': classes, 'windows': len(windows), 'evidence': {c: found[c][:20] for c in classes},
-            'counts': {c: len(found[c]) for c in CLASSES},
+            'counts': {c: len(found[c]) for c in CLASSES}, 'unregistered_by_cgroup': by_cgroup,
             'scopes': {'adopted': len(adopted), 'unproven': len(unproven), 'unproven_first': unproven[:20]}}
 
 
