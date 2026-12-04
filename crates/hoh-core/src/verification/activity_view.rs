@@ -71,6 +71,9 @@ pub struct BindingInput {
     pub role_epoch: i64,
     pub agent: Option<String>,
     pub session_id: Option<String>,
+    /// Actual model resolved by the newest attempt of this binding's session and epoch, if any.
+    /// Never populated from configured `role_bindings.model`.
+    pub resolved_model: Option<String>,
 }
 
 /// One attempt of the run. `pid` is the committed process id, absent when the row has none.
@@ -80,6 +83,7 @@ pub struct AttemptInput {
     pub role_epoch: i64,
     pub state: String,
     pub pid: Option<i64>,
+    pub resolved_model: Option<String>,
 }
 
 /// One committed fact at or before the getRun watermark, already restricted to the run, with
@@ -129,6 +133,8 @@ pub struct RoleActivity {
     pub role: String,
     pub role_epoch: i64,
     pub agent: Option<String>,
+    /// Actual resolved model observed from this binding's own attempts/facts (never configured model).
+    pub resolved_model: Option<String>,
     /// `tool_running`, `idle`, `compacting`, `waiting_service`, `queued`, `monitoring`, `unknown`, or
     /// null when nothing classified.
     pub state: Option<String>,
@@ -140,6 +146,9 @@ pub struct RoleActivity {
     pub analysis: Option<String>,
     /// Null when either side is missing, the limit is 0, or the fact is another identity.
     pub context: Option<ContextUse>,
+    /// Why `context` is null (`no_usage`, `missing_used`, `missing_limit`, `identity_mismatch`),
+    /// or null when `context` is present.
+    pub context_unknown_reason: Option<String>,
 }
 
 /// `used` is `input_tokens`, `limit` is `context_limit`, `percent` is integer `used * 100 / limit`.
@@ -174,6 +183,8 @@ pub struct MissingCost {
     pub role: String,
     pub role_epoch: i64,
     pub agent: Option<String>,
+    /// Why cost is unknown: `no_cost_usd`, `identity_mismatch`, or `no_usage`.
+    pub reason: String,
 }
 
 impl ActivityView {
@@ -222,6 +233,38 @@ pub fn project_with(
             .clone()
             .unwrap_or_else(|| UNKNOWN_TIME.to_owned());
         let context = scan.usage.as_ref().and_then(context_of);
+        let context_unknown_reason = if context.is_some() {
+            None
+        } else if let Some(usage) = &scan.usage {
+            if usage.used.is_none() {
+                Some("missing_used".to_owned())
+            } else {
+                Some("missing_limit".to_owned())
+            }
+        } else if scan.usage_mismatched {
+            Some("identity_mismatch".to_owned())
+        } else {
+            Some("no_usage".to_owned())
+        };
+        let resolved_model = scan
+            .resolved_model
+            .clone()
+            .or_else(|| {
+                attempts.iter().rev().find_map(|attempt| {
+                    (attempt.role == binding.role && attempt.role_epoch == binding.role_epoch)
+                        .then_some(attempt.resolved_model.as_deref())
+                        .flatten()
+                        .filter(|model| !model.is_empty())
+                        .map(str::to_owned)
+                })
+            })
+            .or_else(|| {
+                binding
+                    .resolved_model
+                    .as_deref()
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_owned)
+            });
         match scan.usage.as_ref().and_then(|usage| usage.cost) {
             Some(cost_usd) => known.push(KnownCost {
                 role: binding.role.clone(),
@@ -229,21 +272,33 @@ pub fn project_with(
                 agent: binding.agent.clone(),
                 cost_usd,
             }),
-            None => missing.push(MissingCost {
-                role: binding.role.clone(),
-                role_epoch: binding.role_epoch,
-                agent: binding.agent.clone(),
-            }),
+            None => {
+                let cost_reason = if scan.usage.is_some() {
+                    "no_cost_usd"
+                } else if scan.usage_mismatched {
+                    "identity_mismatch"
+                } else {
+                    "no_usage"
+                };
+                missing.push(MissingCost {
+                    role: binding.role.clone(),
+                    role_epoch: binding.role_epoch,
+                    agent: binding.agent.clone(),
+                    reason: cost_reason.to_owned(),
+                });
+            }
         }
         rows.push(RoleActivity {
             role: binding.role.clone(),
             role_epoch: binding.role_epoch,
             agent: binding.agent.clone(),
+            resolved_model,
             state,
             reason,
             last_activity_at,
             analysis,
             context,
+            context_unknown_reason,
         });
     }
     let status = match (known.is_empty(), missing.is_empty()) {
@@ -280,6 +335,8 @@ struct Scan {
     closed: bool,
     analysis: Option<String>,
     usage: Option<UsageSnap>,
+    usage_mismatched: bool,
+    resolved_model: Option<String>,
     /// The newest service wait or queue fact not yet ended by a later fact of the binding.
     waiting: Option<Wait>,
     /// The commit time of the newest activity fact (CTO ruling on M4T06S3-106).
@@ -299,6 +356,8 @@ fn scan_binding(binding: &BindingInput, facts: &[&FactInput], marks: &[&RoleMark
         closed: false,
         analysis: None,
         usage: None,
+        usage_mismatched: false,
+        resolved_model: None,
         waiting: None,
         last_activity: None,
     };
@@ -324,6 +383,11 @@ fn scan_binding(binding: &BindingInput, facts: &[&FactInput], marks: &[&RoleMark
 fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
     let kind = fact.kind.as_str();
     let payload = &fact.payload;
+    if let Some(model) = payload["model"].as_str().filter(|m| !m.is_empty())
+        && session_matches(payload, binding.session_id.as_deref())
+    {
+        scan.resolved_model = Some(model.to_owned());
+    }
     let at = || Some(fact.created_at.clone());
     match kind {
         "public.tool_started" => {
@@ -374,6 +438,8 @@ fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
         _ if is_usage(kind, payload) => {
             if session_matches(payload, binding.session_id.as_deref()) {
                 scan.usage = Some(usage_snap(payload));
+            } else {
+                scan.usage_mismatched = true;
             }
             scan.last_activity = at();
         }
@@ -553,6 +619,7 @@ mod tests {
             role_epoch: epoch,
             agent: Some("claude".to_owned()),
             session_id: None,
+            resolved_model: None,
         }
     }
 
@@ -618,6 +685,7 @@ mod tests {
                 role_epoch: 1,
                 state: "RUNNING".into(),
                 pid: Some(1),
+                resolved_model: None,
             }],
             &[
                 tool(1, "public.tool_started", "tool/call-1", "t1"),
@@ -700,6 +768,7 @@ mod tests {
             role_epoch: 1,
             state: "RUNNING".into(),
             pid: Some(9),
+            resolved_model: None,
         };
         let none = project(
             &[binding("developer", 1)],
@@ -885,6 +954,7 @@ mod tests {
             role_epoch: 1,
             state: state.into(),
             pid: Some(7),
+            resolved_model: None,
         }
     }
 
@@ -1363,5 +1433,62 @@ mod tests {
         let dev = row(&messaged, "developer");
         assert!(dev.state.is_none());
         assert_eq!(dev.last_activity_at, "t1");
+    }
+
+    /// M4-T06 S4: resolved_model comes from matching epoch facts/attempts only; unknown reasons
+    /// distinguish no_usage, missing_used, missing_limit, identity_mismatch, and no_cost_usd.
+    #[test]
+    fn resolved_model_and_unknown_reasons_are_explicit() {
+        let mut qa = binding("qa", 1);
+        qa.agent = Some("pi".into());
+        qa.session_id = Some("s-qa".into());
+        let view = project(
+            &[qa.clone()],
+            &[],
+            &[fact(
+                1,
+                "public.activity",
+                json!({
+                    "role": "qa",
+                    "role_epoch": 1,
+                    "session_id": "s-qa",
+                    "activity": "usage",
+                    "model": "resolved-Y",
+                    "usage": {"input_tokens": 10}
+                }),
+                "tu",
+            )],
+        );
+        let r = row(&view, "qa");
+        assert_eq!(r.resolved_model.as_deref(), Some("resolved-Y"));
+        assert!(r.context.is_none());
+        assert_eq!(r.context_unknown_reason.as_deref(), Some("missing_limit"));
+        assert_eq!(view.cost.missing[0].reason, "no_cost_usd");
+
+        let mismatch = project(
+            &[qa],
+            &[],
+            &[fact(
+                1,
+                "public.activity",
+                json!({
+                    "role": "qa",
+                    "role_epoch": 1,
+                    "session_id": "s-other",
+                    "activity": "usage",
+                    "model": "other-model",
+                    "usage": {"input_tokens": 10, "context_limit": 100, "cost_usd": 0.5}
+                }),
+                "tu",
+            )],
+        );
+        let rm = row(&mismatch, "qa");
+        assert!(rm.resolved_model.is_none());
+        assert!(rm.context.is_none());
+        assert_eq!(
+            rm.context_unknown_reason.as_deref(),
+            Some("identity_mismatch")
+        );
+        assert_eq!(mismatch.cost.missing[0].reason, "identity_mismatch");
     }
 }

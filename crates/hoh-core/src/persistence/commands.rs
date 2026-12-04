@@ -990,6 +990,7 @@ pub type RunProjection = (
     Vec<String>,
     crate::verification::requirement_progress::RequirementProgress,
     crate::verification::activity_view::ActivityView,
+    super::status_projection::StatusView,
 );
 
 /// An attempt of a run whose processes are tracked by the degraded /proc scan, as its `attempt.tracking` recorded it
@@ -1111,6 +1112,8 @@ pub(super) fn run_projection(
         // CR-028 activity and usage (AC-014-04). Same read. Rebuilding skips the fact tables.
         let activity =
             super::activity_projection::load(conn, run_id, watermark, &ui.index_status, &team)?;
+        // CR-028 statusline/status-page facts (AC-014-01, AC-014-03, AC-011-04). Same read.
+        let status = super::status_projection::load(conn, run_id, &run.project_id, watermark)?;
         Ok::<_, PersistError>(Some((
             run,
             team,
@@ -1128,6 +1131,7 @@ pub(super) fn run_projection(
             live,
             progress,
             activity,
+            status,
         )))
     })();
     // Ends the read transaction either way; nothing was written.

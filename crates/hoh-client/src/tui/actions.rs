@@ -41,6 +41,8 @@ pub(crate) enum Action {
     EvidenceDrawer,
     /// Toggle reused-session Focus filter across Attempts (REQ-011 / AC-011-02).
     FocusSession,
+    /// Cycle statusline level minimal -> standard -> custom and persist atomically (REQ-014 / AC-014-03).
+    StatuslineCycle,
 }
 
 /// The palette, in order. The first five keep the order of ADR-041 decision 2: users and tests
@@ -57,6 +59,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     Action::IssueDrawer,
     Action::EvidenceDrawer,
     Action::FocusSession,
+    Action::StatuslineCycle,
 ];
 
 impl Action {
@@ -74,6 +77,7 @@ impl Action {
             Action::IssueDrawer => ("drawer.issue", "Issue 清单"),
             Action::EvidenceDrawer => ("drawer.evidence", "Evidence 清单"),
             Action::FocusSession => ("focus.session", "聚焦 会话筛选"),
+            Action::StatuslineCycle => ("statusline.cycle", "状态行 切换档位"),
         };
         ActionSpec {
             id,

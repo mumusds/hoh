@@ -29,8 +29,10 @@ fn world(dir: &tempfile::TempDir, history: usize) -> R<(Connection, i64, i64)> {
          INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES ('s1', 'p1', '{sha}', 1);
          INSERT INTO runs(run_id, project_id, spec_id, state, mode, config_snapshot_json, created_at)
            VALUES ('{RUN}', 'p1', 's1', 'RUNNING', 'BUILD', '{{}}', '2026-12-03T00:00:00Z');
-         INSERT INTO role_bindings(run_id, role, agent, role_epoch, config_revision, bound_at)
-           VALUES ('{RUN}', '{ROLE}', 'claude', 1, 1, '2026-12-03T00:00:00Z');",
+         INSERT INTO sessions(session_id, agent, role, agent_version, capabilities_json)
+           VALUES ('sd-105', 'claude', '{ROLE}', '1', '{{}}');
+         INSERT INTO role_bindings(run_id, role, agent, session_id, role_epoch, config_revision, bound_at)
+           VALUES ('{RUN}', '{ROLE}', 'claude', 'sd-105', 1, 1, '2026-12-03T00:00:00Z');",
         sha = "a".repeat(64)
     ))?;
     let generation: i64 = conn.query_row(
@@ -70,8 +72,8 @@ fn world(dir: &tempfile::TempDir, history: usize) -> R<(Connection, i64, i64)> {
             params![task, RUN, if live { "RUNNING" } else { "ACCEPTED" }, ROLE],
         )?;
         conn.execute(
-            "INSERT INTO attempts(attempt_id, task_id, state, role_epoch, host_epoch, config_revision, pid) \
-             VALUES (?1, ?2, ?3, 1, 1, 1, ?4)",
+            "INSERT INTO attempts(attempt_id, task_id, session_id, state, role_epoch, host_epoch, config_revision, pid, resolved_model) \
+             VALUES (?1, ?2, 'sd-105', ?3, 1, 1, 1, ?4, 'claude-105')",
             params![attempt, task, if live { "RUNNING" } else { "SETTLED" }, live.then_some(4242)],
         )?;
         if live {
@@ -136,6 +138,11 @@ fn reads(
             ],
         ),
         ("IN_FLIGHT", IN_FLIGHT, vec![text(RUN)]),
+        (
+            "LATEST_SESSION_MODEL",
+            LATEST_SESSION_MODEL,
+            vec![text("sd-105")],
+        ),
         (
             "LATEST_ROUND_WAITED",
             LATEST_ROUND_WAITED,

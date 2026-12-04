@@ -1739,6 +1739,7 @@ async fn get_run_answer(shared: Arc<Shared>, run_id: String) -> Response {
             live,
             progress,
             activity,
+            status,
         ))) => {
             let label = serde_json::from_value::<RunState>(json!(run.state)).map_or_else(
                 |_| run.state.clone(),
@@ -1816,6 +1817,8 @@ async fn get_run_answer(shared: Arc<Shared>, run_id: String) -> Response {
                     // Classified activity and usage (CR-028 §3 item 6, AC-014-04). Sibling of the
                     // closed ui and progress objects. `last_activity` inside ui stays the raw fact.
                     "activity": activity,
+                    // Statusline and status-page same-H facts (CR-028 §3, AC-014-01, AC-014-03, AC-011-04).
+                    "status": status,
                 },
             })),
         )
