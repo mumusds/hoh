@@ -1517,6 +1517,8 @@ pub struct App {
     input_target: Option<String>,
     /// Why the last submission was refused, drawn pinned under the body until the next Enter.
     refusal: Option<String>,
+    /// A local editor/guard notice, shown only when no submission refusal is pinned.
+    input_hint: Option<String>,
     /// The refused submission's same-read tail is dropped, not typed (M4T02S4-104).
     drop_tail: bool,
     /// The Workspace's team summary shows one row instead of its role rows (CTO Q14).
@@ -1605,6 +1607,7 @@ impl App {
             seen_receipts: Vec::new(),
             input_target: None,
             refusal: None,
+            input_hint: None,
             drop_tail: false,
             team_collapsed: false,
             baseline_scroll: 0,
@@ -1946,12 +1949,12 @@ impl App {
         // A refusal pinned on the run left behind answers nothing on this one (M4T02S4-404), and
         // an echo drawn on it cannot be bound here.
         self.refusal = None;
+        self.input_hint = None;
         self.drop_tail = false;
         self.unlinked.clear();
         self.picker = None;
-        self.target_picker = None;
+        self.withdraw_target_picker();
         self.pop_layer(Layer::RunPicker);
-        self.pop_layer(Layer::Target);
         self.body_scroll = 0;
         self.scroll_doc = 0;
     }
@@ -3142,7 +3145,7 @@ impl App {
                 None
             }
             Input::PasteRefused(error) => {
-                self.refusal = Some(error.message().to_owned());
+                self.input_notice(error.message());
                 None
             }
             Input::Mouse(event) => {
@@ -3162,7 +3165,7 @@ impl App {
             self.confirm_edit(kind, before);
         }
         if let Some(error) = self.editor.take_error() {
-            self.refusal = Some(error.message().to_owned());
+            self.input_notice(error.message());
         }
         exit
     }
@@ -3177,13 +3180,13 @@ impl App {
     /// A refused Enter returns keyboard ownership to the editor without changing its text.
     /// Closing an overlay here is local UI state: no action or control command is invoked.
     fn not_sent(&mut self) {
+        self.withdraw_target_picker();
         self.stack.clear();
         self.search = None;
         self.slash = None;
         self.palette = None;
         self.menu = None;
         self.picker = None;
-        self.target_picker = None;
         self.question_choice = None;
         self.reject_note = None;
         self.settings = None;
@@ -3191,7 +3194,11 @@ impl App {
         self.focus_at = None;
         self.drawer = None;
         self.pending_drawer_read = None;
-        self.refusal = Some(guard::NOT_SENT_HINT.to_owned());
+        self.input_notice(guard::NOT_SENT_HINT);
+    }
+
+    fn input_notice(&mut self, line: &str) {
+        self.input_hint = Some(line.to_owned());
     }
 
     /// A drawn frame smaller than 2×2. The unset size `(0, 0)` is not tiny, so Ctrl+P still
@@ -3833,7 +3840,7 @@ impl App {
                 if let Some(search) = self.search.as_mut() {
                     search.found = None;
                 }
-                self.refusal = Some(error.message().to_owned());
+                self.input_notice(error.message());
             }
         }
     }
@@ -4032,6 +4039,7 @@ impl App {
     /// the history until the host accepts (ADR-041 S4 decision 35; M4T02S4-202).
     fn submit_pending(&mut self, raw: String) {
         self.refusal = None;
+        self.input_hint = None;
         self.drop_tail = false;
         self.slash = None;
         self.pop_layer(Layer::Slash);
@@ -4224,6 +4232,17 @@ impl App {
         self.push_request(exchange_id.to_owned(), Request::InputTo { role, text });
     }
 
+    /// Closing the picker withdraws its unposted submission. Posted commands remain owned by
+    /// the submission machine until their host facts arrive.
+    fn withdraw_target_picker(&mut self) -> Option<TargetPicker> {
+        let picker = self.target_picker.take();
+        self.pop_layer(Layer::Target);
+        if let Some(picker) = &picker {
+            self.settle(&picker.exchange_id, Fact::Withdrawn);
+        }
+        picker
+    }
+
     fn target_key(&mut self, key: KeyEvent) {
         let Some(picker) = self.target_picker.as_mut() else {
             return;
@@ -4251,18 +4270,13 @@ impl App {
                 }
             }
             KeyCode::Esc => {
-                let (draft, exchange_id) = (picker.draft.clone(), picker.exchange_id.clone());
-                self.target_picker = None;
-                self.pop_layer(Layer::Target);
-                self.editor.set(&draft);
-                self.settle(&exchange_id, Fact::Withdrawn);
+                if let Some(picker) = self.withdraw_target_picker() {
+                    self.editor.set(&picker.draft);
+                }
             }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let exchange_id = picker.exchange_id.clone();
-                self.target_picker = None;
-                self.pop_layer(Layer::Target);
+                self.withdraw_target_picker();
                 self.editor.clear();
-                self.settle(&exchange_id, Fact::Withdrawn);
             }
             _ => {}
         }
@@ -5019,7 +5033,7 @@ impl App {
         if self.submit_is_in_flight() {
             blocks.push(BodyBlock::Pinned("提交中…".to_owned()));
         }
-        if let Some(refusal) = &self.refusal {
+        if let Some(refusal) = self.refusal.as_ref().or(self.input_hint.as_ref()) {
             blocks.push(BodyBlock::Pinned(refusal.clone()));
         }
         blocks
