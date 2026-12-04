@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_methods)]
 
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::process::Command;
 
@@ -36,12 +37,23 @@ fn m4_setup_reaches_developer_running() -> R {
         return Ok(());
     }
     let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/m4_setup/driver.py");
+    // libtest's stdout is the integration check's parsed log: `test_results.py --check-stdout` refuses any line a child
+    // writes there (C5F-1). The driver and everything it starts inherit a file instead, which must stay empty.
+    let mut stdout = tempfile::tempfile()?;
     let status = Command::new("python3")
         .arg(driver)
         .arg(env!("CARGO_BIN_EXE_hoh"))
         .arg(std::env::current_exe()?)
         .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdout(stdout.try_clone()?)
         .status()?;
+    let mut leaked = String::new();
+    stdout.seek(SeekFrom::Start(0))?;
+    stdout.read_to_string(&mut leaked)?;
     assert!(status.success(), "setup driver: {status}");
+    assert!(
+        leaked.is_empty(),
+        "the setup driver wrote to its stdout, which is libtest's: {leaked}"
+    );
     Ok(())
 }
