@@ -416,7 +416,7 @@ fn fixture_normalizer(
     };
     use hoh_core::config::Agent;
 
-    // Fixture admission, not a live compatibility claim. T11 S1-g requires the channel's own
+    // Fixture admission, not a live compatibility claim. Batch2 T11 S1-d requires the channel's own
     // authorization; exercise the same constructor as production with a manifest made here.
     let transport = mode.transport();
     let agent = match transport {
@@ -710,6 +710,7 @@ async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
         "2.1.318",
         &[json!({
             "type": "result",
+            "subtype": "success",
             "uuid": "u-cost",
             "usage": { "input_tokens": 25, "output_tokens": 1 },
             "total_cost_usd": 1.25,
@@ -742,6 +743,7 @@ async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
         "2.1.318",
         &[json!({
             "type": "result",
+            "subtype": "success",
             "uuid": "u-noused",
             "usage": { "output_tokens": 1 },
             "modelUsage": { "claude-x": { "canonicalModel": "claude-x", "contextWindow": 100 } }
@@ -828,6 +830,7 @@ async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
         "2.1.318",
         &[json!({
             "type": "result",
+            "subtype": "success",
             "uuid": "u-epoch2",
             "usage": { "input_tokens": 50, "output_tokens": 1 },
             "total_cost_usd": 0.2,
