@@ -161,7 +161,8 @@ pub fn agent(agent: Agent, env: &ProbeEnv, manifest: Option<&CompatManifest>) ->
     };
     let (protocol, protocol_detail) = protocol(&entry, manifest, agent);
     let (auth_check, auth_note) = auth(agent, Path::new(&entry.launcher_path), env);
-    let remedy = remedy(protocol, auth_note);
+    let verdict = compat::verdict(manifest, agent.as_str(), &entry, &compat::SUITE_SET_SHA256);
+    let remedy = remedy(protocol, &verdict, auth_note);
     let read_only = read_only(agent, &entry, env, manifest);
     let public_stream = public_stream(agent, &entry, manifest);
     AgentItem {
@@ -215,18 +216,33 @@ pub(super) fn public_stream(
 }
 
 /// What doctor tells the user to do for an agent: the login's note, when its login is not known to work, and the compat
-/// suite's, when its protocol is unknown (M1QA-09).
-pub(super) fn remedy(protocol: Protocol, auth_note: Option<String>) -> Option<String> {
-    match (protocol, auth_note) {
-        (Protocol::Unknown, Some(note)) => Some(format!("{note}；{SUITE_NOTE}")),
-        (_, Some(note)) => Some(note),
-        (Protocol::Unknown, None) => Some(SUITE_NOTE.to_owned()),
+/// suite's, when its protocol is unknown (M1QA-09): a pending implementation waits for the suite in the next maintenance
+/// window; one whose suite failed or could not decide is not run again by itself (docs/adr/ADR-030.md decision 10,
+/// docs/adr/ADR-043.md decision 5).
+pub(super) fn remedy(
+    protocol: Protocol,
+    verdict: &Compat,
+    auth_note: Option<String>,
+) -> Option<String> {
+    let suite = match (protocol, verdict) {
+        (Protocol::Unknown, Compat::Failed(_) | Compat::Undecided(_)) => Some(SUITE_SETTLED_NOTE),
+        (Protocol::Unknown, _) => Some(SUITE_NOTE),
         _ => None,
+    };
+    match (suite, auth_note) {
+        (Some(suite), Some(note)) => Some(format!("{note}；{suite}")),
+        (None, Some(note)) => Some(note),
+        (Some(suite), None) => Some(suite.to_owned()),
+        (None, None) => None,
     }
 }
 
-/// The compat suite's note for an agent whose protocol is unknown.
+/// The compat suite's note for an agent whose protocol is unknown while its implementation waits for the suite.
 const SUITE_NOTE: &str = "host 在没有写租约时自动运行兼容套件；运行中的写任务结束后即登记该版本";
+
+/// The compat suite's note for an implementation the suite failed or could not decide: the same one is not run again.
+const SUITE_SETTLED_NOTE: &str =
+    "同一实现不再自动运行兼容套件：换用其他版本，或升级 HoH 后由 host 在没有写租约时重新验证";
 
 /// The Commander's read-only workspace profile on `agent`, probed as `entry` (docs/adr/ADR-032.md decisions 4 and 7):
 /// the parts the registry judges it by, each by the registry's own function — the probe rule (the entry's), the

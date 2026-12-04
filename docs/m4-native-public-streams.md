@@ -337,4 +337,4 @@ runner → host 公开排水 → writer → 项目数据库，另以子进程运
 `persistence::public::tests::test_011_05_a_running_attempts_part_past_its_bindings_epoch_is_not_current` 证明：Attempt 仍在
 运行、binding 被直接更新到下一个 epoch 之后，下一部分仍带 Attempt 自己的 epoch，`current=false`（原有的 `delivery_public`
 测试世界没有 role binding，只覆盖了 Attempt 已结束的情形）。这一读法待 lead 确认。
-Failed/Undecided 按原策略处理，由 staffing 的单元测试证明，本切片未新增。live 归 S2。
+Failed/Undecided 的选人按原策略处理，由 staffing 的单元测试证明，本切片未新增；它们的用户诊断按决定 5 修正：doctor 原先对所有未知协议都写“host 在没有写租约时自动运行兼容套件；运行中的写任务结束后即登记该版本”，现在只对 Pending 这样写，FAIL 或判不了的实现改为“同一实现不再自动运行兼容套件：换用其他版本，或升级 HoH 后由 host 在没有写租约时重新验证”（hoh-client doctor 的单元测试`only_a_pending_implementation_is_told_the_suite_runs_in_the_maintenance_window`）。live 归 S2。
