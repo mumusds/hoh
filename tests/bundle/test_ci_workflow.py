@@ -1872,6 +1872,27 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         with self.assertRaises(YamlParseError):
             validate_workflow_text(mutated_bad_escape, root=ROOT)
 
+    def test_mutant_21_cisplit300_301_302_any_character_outside_plain_ascii_is_refused(self):
+        # CISPLIT-300/301/302: Python's str.strip()/isspace() and line splitting treat U+00A0, U+3000 and U+0085,
+        # U+2028, U+2029 differently from YAML, GitHub's parser and bash, and a tab inside a folded block scalar is
+        # folded differently; a workflow carrying any of them could read one way here and run another way on GitHub.
+        # The contract reads plain printable ASCII and newlines only and refuses everything else outright.
+        cases = {
+            'NBSP after a run line': ('--locked\n', '--locked \u00a0\n'),
+            'ideographic space': ('--locked\n', '--locked\u3000\n'),
+            'NEL hiding if: false': ('# ', '# RustSec\u0085        if: false # '),
+            'LINE SEPARATOR': ('# ', '#\u2028'),
+            'PARAGRAPH SEPARATOR': ('# ', '#\u2029'),
+            'tab': ('  ', '\t', ),
+            'carriage return': ('\n', '\r\n'),
+        }
+        for label, (old, new) in cases.items():
+            with self.subTest(label):
+                self.assertIn(old, self.raw_text)
+                mutated = self.raw_text.replace(old, new, 1)
+                with self.assertRaises(YamlParseError):
+                    validate_workflow_text(mutated, root=ROOT)
+
     def test_mutant_20_cisplit200_raw_yaml_out_of_subset_constructs(self):
         cases = {
             'anchor_on_value': self.raw_text.replace(
