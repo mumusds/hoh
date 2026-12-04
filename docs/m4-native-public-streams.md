@@ -317,7 +317,7 @@ runner → host 公开排水 → writer → 项目数据库，另以子进程运
 - 扩展原有的升级测试 `test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease`：A 自己的套件记录了 App Server
   公开组且全 PASS，写任务 T1 以已授权的通道启动；PATH 上换成 B 之后注册表即为 Pending，新 Attempt 被拒且没有任何公开事件；
   T1 在被拒之后才放行，仍把录制回答 `HOH_SAMPLE_OK` 作为完整消息发布，事件带 e1、`current=true`，没有
-  `public_stream_unsupported`，且都在 B 的套件开始之前提交（运行中的 Attempt 保留启动时的授权）。Pending 期间 doctor 的
+  `public_stream_unsupported`，且都在 B 的套件开始之前提交（运行中的 Attempt 保留启动时的授权）；T1 在替换之前已提交的公开行（被拒之前提交）在放行后仍在，kind、seq 与 payload 不变，带 e1、`current=true`（保留已提交块）。Pending 期间 doctor 的
   `public_stream` 项写明 B 的版本原文、App Server、B 的 hash 与核心判定 Pending，`remedy` 与 `compat.suite_deferred.detail`
   写明维护窗口；绑定保持 ACTIVE/e1，整个测试中没有任何 `team.binding_blocked` 或 `team.binding_fallback`（Pending 是等待）。
   B 的套件在写租约释放后运行，`compat.suite_completed` 记录 B 自己的 App Server 公开组且全 PASS；Rebind 到 e1+1 之后，
@@ -336,5 +336,5 @@ runner → host 公开排水 → writer → 项目数据库，另以子进程运
 不会在 binding 离开它的 epoch 之后写入公开事件。writer 自身的守卫由新的 writer 层测试
 `persistence::public::tests::test_011_05_a_running_attempts_part_past_its_bindings_epoch_is_not_current` 证明：Attempt 仍在
 运行、binding 被直接更新到下一个 epoch 之后，下一部分仍带 Attempt 自己的 epoch，`current=false`（原有的 `delivery_public`
-测试世界没有 role binding，只覆盖了 Attempt 已结束的情形）。这一读法待 lead 确认。
-Failed/Undecided 的选人按原策略处理，由 staffing 的单元测试证明，本切片未新增；它们的用户诊断按决定 5 修正：doctor 原先对所有未知协议都写“host 在没有写租约时自动运行兼容套件；运行中的写任务结束后即登记该版本”，现在只对 Pending 这样写，FAIL 或判不了的实现改为“同一实现不再自动运行兼容套件：换用其他版本，或升级 HoH 后由 host 在没有写租约时重新验证”（hoh-client doctor 的单元测试`only_a_pending_implementation_is_told_the_suite_runs_in_the_maintenance_window`）。live 归 S2。
+测试世界没有 role binding，只覆盖了 Attempt 已结束的情形）。lead 已接受这一读法（选项 A：runner 侧证明前提，writer 层测试证明守卫），见 lead 决定记录 `.hoh-dev/m4t11/s1d-lead-decisions.md` 中 2026-12-04 的 S1-g 一条（Rulings: G7 option A accepted）。
+Failed/Undecided 的选人按原策略处理，由 staffing 的单元测试证明，本切片未新增；它们的用户诊断按决定 5 修正：doctor 原先对所有未知协议都写“host 在没有写租约时自动运行兼容套件；运行中的写任务结束后即登记该版本”，现在只对 Pending 这样写，FAIL 或判不了的实现改为“同一实现不再自动运行兼容套件：换用其他版本，或升级 HoH 后由 host 在没有写租约时重新验证”（hoh-client doctor 的单元测试`only_a_pending_implementation_is_told_the_suite_runs_in_the_maintenance_window`；经 `hoh doctor` 子进程的 `test_027_04_doctor_tells_only_a_pending_codex_that_the_suite_runs_in_the_maintenance_window` 以产品登记的 codex 条目各改一处（**synthetic**）构造 Pending、Failed、Undecided，断言各自独有的句子；升级测试的 Pending 断言也改用 Pending 独有的句子）。live 归 S2。
