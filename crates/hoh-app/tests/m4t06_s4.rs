@@ -373,20 +373,30 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             "process_alive must never be shown as 空闲:\n{dev_alive}"
         );
 
-        // Phase 2: Emit tool_use -> tool_running at t1.
+        // Phase 2: Emit tool_use -> tool_running at committed public.tool_started time t1.
         open_gate(&world, "dev-tool-start.gate")?;
         let s_tool = wait_run(&runtime, &host, &run, WAIT, |s| {
             binding(s, "developer").is_some_and(|b| b["state"].as_str() == Some("tool_running"))
         })?;
-        let t1 = binding(&s_tool, "developer")
-            .and_then(|b| b["last_activity_at"].as_str())
-            .ok_or("t1")?
-            .to_owned();
-        assert_ne!(t1, "unknown");
+        let committed_t1 = world.query(&format!(
+            "SELECT created_at FROM events WHERE run_id = '{run}' AND kind = 'public.tool_started' AND json_extract(payload_json, '$.role') = 'developer' ORDER BY seq DESC LIMIT 1"
+        ))?;
+        assert!(
+            !committed_t1.is_empty() && committed_t1 != "unknown",
+            "committed public.tool_started created_at missing"
+        );
+        assert_eq!(
+            binding(&s_tool, "developer").and_then(|b| b["last_activity_at"].as_str()),
+            Some(committed_t1.as_str()),
+            "getRun last_activity_at must match committed public.tool_started created_at"
+        );
         let dev_tool = pty::screen_until(&pty, 32, 140, WAIT, |s| {
-            s.contains("工具运行") && s.contains(&t1)
+            s.contains("工具运行") && s.contains(&format!("最近活动 {committed_t1}"))
         })?;
-        assert!(dev_tool.contains("工具运行"), "{dev_tool}");
+        assert!(
+            dev_tool.contains("工具运行") && dev_tool.contains(&format!("最近活动 {committed_t1}")),
+            "Developer Focus must show committed tool_started time {committed_t1}:\n{dev_tool}"
+        );
 
         // Phase 3: Emit conflicting assistant summary "任务已完成" while tool is still open ->
         // state stays tool_running, analysis is "任务已完成", requirements_accepted stays 0.
@@ -403,23 +413,32 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
         })?;
         assert!(dev_sum.contains("0/1 accepted"), "{dev_sum}");
 
-        // Phase 4: Wait >1s so RFC3339 timestamp advances, then emit tool_result -> idle at t2 != t1.
+        // Phase 4: Wait >1s so RFC3339 timestamp advances, then emit tool_result -> idle at
+        // committed public.tool_completed time t2 != t1.
         std::thread::sleep(Duration::from_millis(1100));
         open_gate(&world, "dev-tool-end.gate")?;
         let s_idle = wait_run(&runtime, &host, &run, WAIT, |s| {
             binding(s, "developer").is_some_and(|b| b["state"].as_str() == Some("idle"))
         })?;
-        let t2 = binding(&s_idle, "developer")
-            .and_then(|b| b["last_activity_at"].as_str())
-            .ok_or("t2")?
-            .to_owned();
+        let committed_t2 = world.query(&format!(
+            "SELECT created_at FROM events WHERE run_id = '{run}' AND kind = 'public.tool_completed' AND json_extract(payload_json, '$.role') = 'developer' ORDER BY seq DESC LIMIT 1"
+        ))?;
+        assert!(
+            !committed_t2.is_empty() && committed_t2 != "unknown",
+            "committed public.tool_completed created_at missing"
+        );
         assert_ne!(
-            t2, t1,
-            "tool_completed must advance last_activity_at t1={t1} t2={t2}"
+            committed_t2, committed_t1,
+            "committed tool_completed must advance last_activity_at t1={committed_t1} t2={committed_t2}"
+        );
+        assert_eq!(
+            binding(&s_idle, "developer").and_then(|b| b["last_activity_at"].as_str()),
+            Some(committed_t2.as_str()),
+            "getRun last_activity_at must match committed public.tool_completed created_at"
         );
         assert!(binding(&s_idle, "developer").is_some_and(|b| b["analysis"].is_null()));
         let dev_idle = pty::screen_until(&pty, 32, 140, WAIT, |s| {
-            s.contains("活动 空闲") && s.contains(&t2)
+            s.contains("活动 空闲") && s.contains(&format!("最近活动 {committed_t2}"))
         })?;
         assert!(
             !dev_idle.contains("分析：任务已完成"),

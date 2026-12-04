@@ -10081,6 +10081,10 @@ fn s4_statusline_levels_wrapping_focus_isolation_and_persistence() {
         "{narrow}"
     );
     let facts = app.status_facts().join("\n");
+    assert!(
+        facts.contains("phase implement") && facts.contains("task T-1"),
+        "{facts}"
+    );
     assert!(facts.contains("requirements 2/3 accepted"), "{facts}");
     assert!(
         facts.contains("blocked 2") && facts.contains("open 2") && facts.contains("reopened 1"),
@@ -10094,6 +10098,8 @@ fn s4_statusline_levels_wrapping_focus_isolation_and_persistence() {
     let diag = app.diagnosis();
     assert!(
         diag.is_ascii()
+            && diag.contains("phase=implement")
+            && diag.contains("task=T-1")
             && diag.contains("requirements=2/3")
             && diag.contains("blocked=2")
             && diag.contains("open=2")

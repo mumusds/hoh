@@ -1024,6 +1024,10 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
         "SELECT blocked_reasons_json FROM runs WHERE run_id = ?1",
     ),
     (
+        "budget_view.rs rows",
+        "SELECT kind,limit_value,used_value,reserved_value,price_known FROM budgets WHERE scope_kind=?1 AND scope_id=?2 ORDER BY kind",
+    ),
+    (
         "closing.rs closed",
         "SELECT json_extract(payload_json, '$.round_id'), json_extract(payload_json, '$.verdict') FROM events WHERE kind = ?1 AND run_id = ?2",
     ),
@@ -1194,10 +1198,6 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
     (
         "status_projection.rs blocked_tasks",
         "SELECT count(*) FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED'",
-    ),
-    (
-        "status_projection.rs budget_caps",
-        "SELECT kind, limit_value, used_value, reserved_value, price_known FROM budgets WHERE scope_kind = 'run' AND scope_id = ?1 ORDER BY kind",
     ),
     (
         "status_projection.rs budget_risks",
