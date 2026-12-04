@@ -2355,3 +2355,95 @@ fn cr046e_amendment2_the_text_guard_fails_closed_on_every_bypass_form() -> R {
     );
     Ok(())
 }
+
+/// ADR-044 D7 item 1 (CR-053 §3.1, S1): the text guard takes a `ReadSql` or `RouteSql` argument only as the path of
+/// a variant of its `ALL`, its text evaluated in process; a variable, `ALL[i]`, `ALL` itself, a name outside `ALL` and
+/// a ReadSql where a RouteSql goes are each reported at their call. Each mutant edits one call of the S1 tree.
+#[test]
+fn cr053_s1_item1_variant_arguments_fail_closed() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let base = sources(&root)?;
+    let listed = listed_texts()?;
+    let h = ".statement(ReadSql::H)";
+    let spec = "read_row_optional(db, RouteSql::UiRunSpec,";
+    let cases: [(&str, &str, &str, &str, &str); 9] = [
+        (
+            "a ReadSql variable",
+            "commands.rs",
+            h,
+            ".statement(variant)",
+            "`statement(`: argument `variant` is not a ReadSql::<variant>",
+        ),
+        (
+            "ReadSql::ALL[0]",
+            "commands.rs",
+            h,
+            ".statement(ReadSql::ALL[0])",
+            "`statement(`: argument `ReadSql::ALL[0]` is not a ReadSql::<variant>",
+        ),
+        (
+            "ReadSql::ALL",
+            "commands.rs",
+            h,
+            ".statement(ReadSql::ALL)",
+            "`statement(`: ReadSql::ALL is not a variant of ReadSql::ALL",
+        ),
+        (
+            "a ReadSql name outside ALL",
+            "commands.rs",
+            h,
+            ".statement(ReadSql::Nope)",
+            "`statement(`: ReadSql::Nope is not a variant of ReadSql::ALL",
+        ),
+        (
+            "a RouteSql variable",
+            "ui_projection.rs",
+            spec,
+            "read_row_optional(db, variant,",
+            "`read_row_optional(`: argument `variant` is not a RouteSql::<variant>",
+        ),
+        (
+            "RouteSql::ALL[1]",
+            "ui_projection.rs",
+            spec,
+            "read_row_optional(db, RouteSql::ALL[1],",
+            "`read_row_optional(`: argument `RouteSql::ALL[1]` is not a RouteSql::<variant>",
+        ),
+        (
+            "a RouteSql name outside ALL",
+            "ui_projection.rs",
+            spec,
+            "read_row_optional(db, RouteSql::Nope,",
+            "`read_row_optional(`: RouteSql::Nope is not a variant of RouteSql::ALL",
+        ),
+        (
+            "a ReadSql where a RouteSql goes",
+            "ui_projection.rs",
+            spec,
+            "read_row_optional(db, ReadSql::H,",
+            "`read_row_optional(`: argument `ReadSql::H` is not a RouteSql::<variant>",
+        ),
+        (
+            "a StmtId where a RouteSql goes",
+            "ui_projection.rs",
+            spec,
+            "read_row_optional(db, StmtId::UiRunSpec,",
+            "`read_row_optional(`: argument `StmtId::UiRunSpec` is not a RouteSql::<variant>",
+        ),
+    ];
+    let mut missed = Vec::new();
+    for (name, file, anchor, with, expected) in cases {
+        let mut src = base.clone();
+        let text = src.get_mut(Path::new(file)).ok_or(file)?;
+        assert_eq!(text.matches(anchor).count(), 1, "{name}: anchor {anchor:?}");
+        *text = text.replacen(anchor, with, 1);
+        let wrong = text_guard(&src, &listed)?;
+        let found = wrong.iter().find(|w| w.contains(expected));
+        println!("CR053-S1-ITEM1 {name}: expected {expected:?} found {found:?}");
+        if found.is_none() {
+            missed.push(name);
+        }
+    }
+    assert!(missed.is_empty(), "not reported at its call: {missed:?}");
+    Ok(())
+}
