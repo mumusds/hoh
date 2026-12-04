@@ -1731,7 +1731,19 @@ fn event_loop(
             dirty = true;
             paint(&mut terminal, app, &mut dirty)?;
         }
+        // Focus reads its pinned slice from `GET /v1/runs/{run_id}/timeline?level=agent&...`
+        // (read-only GET, never a command or spawn; AC-011-02 / AC-011-03).
+        if let Some(query) = app.take_pending_focus_read() {
+            load_focus_view(app, conn, &query);
+            dirty = true;
+            paint(&mut terminal, app, &mut dirty)?;
+        }
     }
+}
+
+fn load_focus_view(app: &mut App, conn: &Conn, query: &crate::focus::FocusQuery) {
+    let view = crate::focus::load_focus(&conn.host(), query).map_err(|err| err.to_string());
+    app.apply_focus_view(query, view);
 }
 
 /// The first page of a drawer's read-only route (`GET /v1/runs/{run_id}/{tasks|issues|evidence}`,

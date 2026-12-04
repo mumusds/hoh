@@ -35,6 +35,7 @@ mod client;
 pub mod debug_hold;
 mod doctor;
 pub mod exit;
+pub mod focus;
 mod follow;
 mod forward;
 mod help;

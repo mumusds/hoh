@@ -1,0 +1,604 @@
+//! AC-011-03 (`TEST-011-03`, integration per CTO Q10): drives `hoh_client::focus` query/fold and
+//! artifact-segment resolution over HTTP against an in-process product `Host` whose facts come
+//! solely from real producers (product runner, `team::checkpoint` + `handover` for H13, native
+//! `codex-app-server-v1` public stream normaliser, and sealed `public_segments`). Zero SQL seeding.
+
+#![forbid(clippy::disallowed_methods)]
+#![forbid(unsafe_code)]
+
+mod pty;
+mod world;
+
+use hoh_client::HostInfo;
+use hoh_client::focus::{FocusQuery, SegmentBody, load_focus, resolve_block};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const SECRET: &str = "S6_INTERNAL_SECRET_9f8e7d";
+
+fn host_info(host: &hoh_app::host::Host) -> HostInfo {
+    HostInfo {
+        pid: std::process::id(),
+        socket: host.socket.clone(),
+        token: host.token.clone(),
+    }
+}
+
+#[test]
+fn test_011_03_focus_query_fold_h13_and_missing_segment() -> R {
+    let world = world::World::named("focus-011-03")?;
+    world.commit_project(&world::fixture_spec())?;
+    // Same agent (`codex`) holds TWO roles (`developer` and `cto`); `developer` later rebinds to
+    // `claude`, giving three sessions S1 (developer/epoch1), S2 (developer/epoch2), S3 (cto/epoch1).
+    let team = [
+        ("commander", "claude"),
+        ("cto", "codex"),
+        ("developer", "codex"),
+        ("qa", "pi"),
+        ("reviewer", "pi"),
+        ("researcher", "pi"),
+    ];
+    world.configure(&team, "")?;
+    world.register()?;
+
+    let big_tool_output = format!("Authorization: Bearer {SECRET}\nA1_TOOL_LOG_LINE\n").repeat(600);
+    assert!(
+        big_tool_output.len() > 16 * 1024,
+        "tool output must exceed 16 KiB so persistence seals a real public_segments object"
+    );
+
+    let a1_extra_notes = json!([
+        {
+            "method": "item/started",
+            "params": {
+                "threadId": "$THREAD",
+                "turnId": "$TURN",
+                "item": {
+                    "type": "reasoning",
+                    "id": "item-secret-reasoning",
+                    "summary": [SECRET],
+                    "content": [SECRET]
+                },
+                "startedAtMs": 10
+            }
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "$THREAD",
+                "turnId": "$TURN",
+                "item": {
+                    "type": "reasoning",
+                    "id": "item-secret-reasoning",
+                    "summary": [SECRET],
+                    "content": [SECRET]
+                },
+                "completedAtMs": 11
+            }
+        },
+        {
+            "method": "item/started",
+            "params": {
+                "threadId": "$THREAD",
+                "turnId": "$TURN",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "item-s6-tool",
+                    "command": "echo a1-tool",
+                    "commandActions": [],
+                    "cwd": "/hoh-suite",
+                    "status": "inProgress"
+                },
+                "startedAtMs": 12
+            }
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "$THREAD",
+                "turnId": "$TURN",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "item-s6-tool",
+                    "command": "echo a1-tool",
+                    "commandActions": [],
+                    "cwd": "/hoh-suite",
+                    "status": "completed",
+                    "aggregatedOutput": big_tool_output,
+                    "exitCode": 0,
+                    "durationMs": 5
+                },
+                "completedAtMs": 13
+            }
+        },
+        {
+            "method": "error",
+            "params": {
+                "threadId": "$THREAD",
+                "turnId": "$TURN",
+                "willRetry": true,
+                "error": {
+                    "message": "A1_PUBLIC_ERROR_TEXT",
+                    "codexErrorInfo": null,
+                    "additionalDetails": null
+                }
+            }
+        }
+    ]);
+
+    world.setting(
+        &["commander", "plan"],
+        json!([
+            {"suffix": "t1", "role": "developer", "writer": false},
+            {"suffix": "cto", "role": "cto", "writer": false}
+        ]),
+    )?;
+    world.setting(
+        &["developer", "tasks"],
+        json!({
+            "t1": {
+                "commit": false,
+                "public_text": "A1_PUBLIC_MESSAGE_TEXT",
+                "extra_notes": a1_extra_notes
+            },
+            "cto": {
+                "work_as_developer": true,
+                "commit": false,
+                "public_text": "CTO_S3_PUBLIC_MESSAGE"
+            }
+        }),
+    )?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_host())?;
+    let outcome = (|| -> R {
+        world.seed_spec()?;
+        let run = runtime.block_on(world::start_run(&host, "s6-011-03", "focus query test"))?;
+        let a1 = format!("{run}-t1/attempt-1");
+        let a_cto = format!("{run}-cto/attempt-1");
+
+        // Wait for both A1 (developer/epoch1/S1) and A_cto (cto/epoch1/S3) to settle through real runner.
+        world.wait(
+            &format!("SELECT state FROM attempts WHERE attempt_id = '{a1}'"),
+            "SETTLED",
+            Duration::from_secs(90),
+        )?;
+        world.wait(
+            &format!("SELECT state FROM attempts WHERE attempt_id = '{a_cto}'"),
+            "SETTLED",
+            Duration::from_secs(90),
+        )?;
+
+        let s1 = world.query(&format!(
+            "SELECT session_id FROM attempts WHERE attempt_id = '{a1}'"
+        ))?;
+        let s3 = world.query(&format!(
+            "SELECT session_id FROM attempts WHERE attempt_id = '{a_cto}'"
+        ))?;
+        assert!(
+            !s1.is_empty() && !s3.is_empty() && s1 != s3,
+            "s1={s1} s3={s3}"
+        );
+
+        // Produce H13 through real ConfigureTeam + team::checkpoint + handover::prepare + bind_session + handover::settle.
+        let (_, snap) = runtime.block_on(world::exchange(
+            &host,
+            "GET",
+            &format!("/v1/runs/{run}"),
+            None,
+        ))?;
+        let team_rev = snap["projection"]["team_revision"]
+            .as_i64()
+            .ok_or("team_revision")?;
+        let rebind = json!({
+            "schema_version": "1.0",
+            "command_id": "s6-011-03-rebind",
+            "idempotency_key": "s6-011-03-rebind",
+            "expected_revision": team_rev,
+            "kind": "ConfigureTeam",
+            "run_id": run,
+            "payload": {"apply_at": "checkpoint", "bindings": {"developer": {"agent": "claude"}}}
+        });
+        let (status, reply) = runtime.block_on(world::exchange(
+            &host,
+            "POST",
+            "/v1/commands",
+            Some(&rebind),
+        ))?;
+        assert_eq!(status, 202, "rebind: {reply}");
+
+        // Wait for both real H13 events: handoff.prepared (h1) and handoff.delivered (h2).
+        world.wait(
+            &format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'handoff.prepared' \
+                 AND json_extract(payload_json, '$.role') = 'developer'"
+            ),
+            "1",
+            Duration::from_secs(30),
+        )?;
+        world.wait(
+            &format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'handoff.delivered' \
+                 AND json_extract(payload_json, '$.role') = 'developer'"
+            ),
+            "1",
+            Duration::from_secs(30),
+        )?;
+
+        // Pause the Run so no background runner activity alters counts during read-only Focus queries.
+        let (_, snap) = runtime.block_on(world::exchange(
+            &host,
+            "GET",
+            &format!("/v1/runs/{run}"),
+            None,
+        ))?;
+        let run_rev = snap["revision"].as_i64().ok_or("run revision")?;
+        let pause = json!({
+            "schema_version": "1.0",
+            "command_id": "s6-011-03-pause",
+            "idempotency_key": "s6-011-03-pause",
+            "expected_revision": run_rev,
+            "kind": "PauseRun",
+            "run_id": run,
+            "payload": {"reason": "freeze for read-only focus queries"}
+        });
+        let (status, reply) =
+            runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&pause)))?;
+        assert_eq!(status, 202, "pause: {reply}");
+        world.wait(
+            &format!("SELECT state FROM runs WHERE run_id = '{run}'"),
+            "PAUSED",
+            Duration::from_secs(30),
+        )?;
+
+        let s2 = world.query(&format!(
+            "SELECT session_id FROM role_bindings WHERE run_id = '{run}' AND role = 'developer' AND role_epoch = 2"
+        ))?;
+        assert!(
+            !s2.is_empty() && s2 != s1 && s2 != s3,
+            "three distinct sessions: {s1}, {s2}, {s3}"
+        );
+
+        let h1_seq: i64 = world
+            .query(&format!(
+                "SELECT seq FROM events WHERE run_id = '{run}' AND kind = 'handoff.prepared' \
+                 AND json_extract(payload_json, '$.role') = 'developer'"
+            ))?
+            .parse()?;
+        let h2_seq: i64 = world
+            .query(&format!(
+                "SELECT seq FROM events WHERE run_id = '{run}' AND kind = 'handoff.delivered' \
+                 AND json_extract(payload_json, '$.role') = 'developer'"
+            ))?
+            .parse()?;
+
+        // Verify the sealed public_segments object for A1's public.tool_completed exists, then unlink
+        // ONLY the backing file on disk to produce a genuine missing public log segment (missing_file).
+        let seg_rows = world.rows(&format!(
+            "SELECT ps.artifact_id, a.path FROM public_segments ps \
+             JOIN artifacts a ON a.artifact_id = ps.artifact_id \
+             WHERE ps.attempt_id = '{a1}' ORDER BY ps.created_seq, ps.first_offset"
+        ))?;
+        assert!(
+            !seg_rows.is_empty(),
+            "A1 must have a real sealed public_segments row from >16 KiB tool output"
+        );
+        let missing_artifact_id = seg_rows[0]["artifact_id"]
+            .as_str()
+            .ok_or("artifact_id")?
+            .to_owned();
+        let missing_rel_path = seg_rows[0]["path"].as_str().ok_or("path")?.to_owned();
+        let missing_abs_path = world.project().join(&missing_rel_path);
+        assert!(
+            missing_abs_path.is_file(),
+            "sealed object file must exist before simulating missing file: {}",
+            missing_abs_path.display()
+        );
+        std::fs::remove_file(&missing_abs_path)?;
+
+        // Snapshot counts before all Focus & artifact queries (must not spawn or write tasks/attempts).
+        let snapshot_counts = || -> R<(String, String, String, String, usize)> {
+            Ok((
+                world.query("SELECT count(*) FROM commands")?,
+                world.query("SELECT count(*) FROM tasks")?,
+                world.query("SELECT count(*) FROM attempts")?,
+                world.query("SELECT count(*) FROM events")?,
+                world.log("turns.jsonl")?.len(),
+            ))
+        };
+        let counts_before = snapshot_counts()?;
+
+        let info = host_info(&host);
+
+        // 1. Traverse Focus by A1 with small page size (limit=2) so client pagination + TimelineFold run.
+        let a1_view = load_focus(
+            &info,
+            &FocusQuery::for_attempt(&run, "developer", 1, &a1, Some(s1.clone())).with_limit(2),
+        )?;
+        assert!(
+            a1_view.pages_fetched >= 2,
+            "limit=2 must exercise real client pagination, got {} page(s)",
+            a1_view.pages_fetched
+        );
+        // Strictly ascending seq, no duplicates, no mixing role/epoch/attempt/session.
+        assert!(
+            a1_view.blocks.windows(2).all(|w| w[0].seq < w[1].seq),
+            "A1 blocks must be in strict seq order: {:?}",
+            a1_view.blocks
+        );
+        for block in &a1_view.blocks {
+            assert_eq!(block.role.as_deref(), Some("developer"), "{block:?}");
+            assert_eq!(block.role_epoch, Some(1), "{block:?}");
+            assert_eq!(block.attempt_id.as_deref(), Some(a1.as_str()), "{block:?}");
+            assert_eq!(block.session_id.as_deref(), Some(s1.as_str()), "{block:?}");
+        }
+        // Must contain A1's public tool start, tool end (with artifact ref), error, and message in order.
+        let tool_start = a1_view
+            .blocks
+            .iter()
+            .find(|b| b.kind == "public.tool_started")
+            .ok_or_else(|| {
+                format!(
+                    "missing public.tool_started in A1 focus: {:?}",
+                    a1_view.blocks
+                )
+            })?;
+        let tool_end = a1_view
+            .blocks
+            .iter()
+            .find(|b| b.kind == "public.tool_completed")
+            .ok_or_else(|| {
+                format!(
+                    "missing public.tool_completed in A1 focus: {:?}",
+                    a1_view.blocks
+                )
+            })?;
+        let pub_error = a1_view
+            .blocks
+            .iter()
+            .find(|b| {
+                (b.kind == "public.diagnostic" && b.summary.contains("A1_PUBLIC_ERROR_TEXT"))
+                    || b.kind == "adapter.error"
+            })
+            .ok_or_else(|| format!("missing public error in A1 focus: {:?}", a1_view.blocks))?;
+        let pub_msg = a1_view
+            .blocks
+            .iter()
+            .find(|b| b.kind == "public.message" && b.summary.contains("A1_PUBLIC_MESSAGE_TEXT"))
+            .ok_or_else(|| format!("missing public.message in A1 focus: {:?}", a1_view.blocks))?;
+        assert!(
+            tool_start.seq < tool_end.seq
+                && tool_end.seq < pub_error.seq
+                && pub_error.seq < pub_msg.seq,
+            "expected tool_start({}) < tool_end({}) < error({}) < message({})",
+            tool_start.seq,
+            tool_end.seq,
+            pub_error.seq,
+            pub_msg.seq
+        );
+        // Verify A1's public blocks are complete (every persisted public_native_parts row present in
+        // strict seq order) and that tool_start < tool_end < error < message in BOTH received_offset and seq.
+        let part_rows = world.rows(&format!(
+            "SELECT DISTINCT created_seq FROM public_native_parts WHERE attempt_id = '{a1}' ORDER BY created_seq"
+        ))?;
+        let all_part_seqs: Vec<i64> = part_rows
+            .iter()
+            .filter_map(|r| r["created_seq"].as_i64())
+            .collect();
+        let seen_public_seqs: Vec<i64> = a1_view
+            .blocks
+            .iter()
+            .filter(|b| b.kind.starts_with("public."))
+            .map(|b| b.seq)
+            .collect();
+        assert_eq!(
+            seen_public_seqs, all_part_seqs,
+            "A1 Focus must return every committed public part in seq order"
+        );
+        let offset_of = |seq: i64| -> R<i64> {
+            Ok(world
+                .query(&format!(
+                    "SELECT received_offset FROM public_native_parts WHERE attempt_id = '{a1}' AND created_seq = {seq}"
+                ))?
+                .parse()?)
+        };
+        assert!(
+            offset_of(tool_start.seq)? < offset_of(tool_end.seq)?
+                && offset_of(tool_end.seq)? < offset_of(pub_error.seq)?
+                && offset_of(pub_error.seq)? < offset_of(pub_msg.seq)?,
+            "A1 message/tool/error must also be ordered by received_offset"
+        );
+        // Attempt-only query (without session_id) also includes adapter.error and keeps handoffs empty.
+        let a1_no_sess = load_focus(
+            &info,
+            &FocusQuery::for_attempt(&run, "developer", 1, &a1, None),
+        )?;
+        assert!(
+            a1_no_sess.blocks.iter().any(|b| b.kind == "adapter.error"),
+            "attempt-only A1 Focus must include adapter.error: {:?}",
+            a1_no_sess.blocks
+        );
+        assert!(
+            a1_no_sess.handoffs.is_empty(),
+            "attempt-only A1 Focus must have empty handoffs"
+        );
+        assert!(
+            a1_view.handoffs.is_empty(),
+            "Attempt filter must have empty handoffs: {:?}",
+            a1_view.handoffs
+        );
+
+        // 2. H13 role/epoch and session views item by item, plus Attempt filter empty.
+        let handoff_seqs = |view: &hoh_client::focus::FocusView| -> Vec<i64> {
+            view.handoffs.iter().map(|b| b.seq).collect()
+        };
+        let dev_e1 = load_focus(
+            &info,
+            &FocusQuery::for_role_epoch(&run, "developer", 1).with_limit(2),
+        )?;
+        let dev_e2 = load_focus(
+            &info,
+            &FocusQuery::for_role_epoch(&run, "developer", 2).with_limit(2),
+        )?;
+        let sess_s1 = load_focus(&info, &FocusQuery::for_session(&run, &s1).with_limit(2))?;
+        let sess_s2 = load_focus(&info, &FocusQuery::for_session(&run, &s2).with_limit(2))?;
+        let mixed_e2_s1 = load_focus(
+            &info,
+            &FocusQuery::for_role_epoch_session(&run, "developer", 2, &s1),
+        )?;
+        let s1_with_a1 = load_focus(&info, &FocusQuery::for_session(&run, &s1).with_attempt(&a1))?;
+        let dev_e1_with_a1 = load_focus(
+            &info,
+            &FocusQuery::for_role_epoch(&run, "developer", 1).with_attempt(&a1),
+        )?;
+        let qa_e1 = load_focus(&info, &FocusQuery::for_role_epoch(&run, "qa", 1))?;
+        let cto_with_attempt = load_focus(
+            &info,
+            &FocusQuery::for_attempt(&run, "cto", 1, &a_cto, Some(s3.clone())),
+        )?;
+
+        assert_eq!(handoff_seqs(&dev_e1), vec![h1_seq], "developer/epoch1 H13");
+        assert_eq!(
+            handoff_seqs(&dev_e2),
+            vec![h1_seq, h2_seq],
+            "developer/epoch2 H13"
+        );
+        assert_eq!(handoff_seqs(&sess_s1), vec![h1_seq], "session S1 H13");
+        assert_eq!(handoff_seqs(&sess_s2), vec![h2_seq], "session S2 H13");
+        assert!(
+            handoff_seqs(&mixed_e2_s1).is_empty(),
+            "developer/epoch2/S1 must never mix from.session with to.epoch"
+        );
+        assert!(
+            handoff_seqs(&s1_with_a1).is_empty(),
+            "session S1 + attempt_id=A1 must have empty handoffs (never infer Attempt from session)"
+        );
+        assert!(
+            handoff_seqs(&dev_e1_with_a1).is_empty(),
+            "developer/epoch1 + attempt_id=A1 must have empty handoffs"
+        );
+        assert!(
+            handoff_seqs(&qa_e1).is_empty(),
+            "qa/epoch1 has no H13 handoffs"
+        );
+        assert!(
+            handoff_seqs(&cto_with_attempt).is_empty(),
+            "cto + attempt_id=A_cto has no handoffs"
+        );
+
+        // 3. Query the other role (`cto`, same agent `codex`, session S3): no mixing, empty handoffs.
+        let cto_role = load_focus(&info, &FocusQuery::for_role_epoch(&run, "cto", 1))?;
+        let cto_sess = load_focus(&info, &FocusQuery::for_session(&run, &s3))?;
+        assert!(
+            cto_role
+                .blocks
+                .iter()
+                .any(|b| b.kind == "public.message" && b.summary.contains("CTO_S3_PUBLIC_MESSAGE")),
+            "cto role view must show cto message: {:?}",
+            cto_role.blocks
+        );
+        assert!(
+            cto_sess
+                .blocks
+                .iter()
+                .any(|b| b.kind == "public.message" && b.summary.contains("CTO_S3_PUBLIC_MESSAGE")),
+            "S3 session view must show cto message: {:?}",
+            cto_sess.blocks
+        );
+        for b in &cto_role.blocks {
+            assert_eq!(b.role.as_deref(), Some("cto"), "{b:?}");
+            assert!(
+                b.session_id.is_none() || b.session_id.as_deref() == Some(s3.as_str()),
+                "cto role view must never mix developer sessions: {b:?}"
+            );
+            assert_ne!(b.attempt_id.as_deref(), Some(a1.as_str()), "{b:?}");
+        }
+        for b in &cto_sess.blocks {
+            assert_eq!(b.role.as_deref(), Some("cto"), "{b:?}");
+            assert_eq!(b.session_id.as_deref(), Some(s3.as_str()), "{b:?}");
+            assert_ne!(b.attempt_id.as_deref(), Some(a1.as_str()), "{b:?}");
+        }
+        assert!(cto_role.handoffs.is_empty());
+        assert!(cto_sess.handoffs.is_empty());
+
+        // 4. Internal fields & secrets absent from every response.
+        for view in [
+            &a1_view, &dev_e1, &dev_e2, &sess_s1, &sess_s2, &cto_role, &cto_sess,
+        ] {
+            let serialized = serde_json::to_string(&view.blocks)?;
+            assert!(
+                !serialized.contains(SECRET),
+                "internal secret leaked in Focus response: {serialized}"
+            );
+            for forbidden in [
+                "\"thinking\"",
+                "\"system_prompt\"",
+                "\"authorization\"",
+                "\"env\"",
+            ] {
+                assert!(
+                    !serialized.contains(forbidden),
+                    "internal field {forbidden} leaked in Focus response: {serialized}"
+                );
+            }
+        }
+
+        // 5. Missing segment: ARTIFACT_NOT_FOUND with descriptor keeping identity and missing note, never empty success.
+        assert!(
+            tool_end
+                .refs
+                .iter()
+                .any(|r| r.ref_type == "artifact" && r.id == missing_artifact_id),
+            "tool_end descriptor must reference the sealed segment {missing_artifact_id}: {:?}",
+            tool_end.refs
+        );
+        let resolved = resolve_block(&info, tool_end);
+        assert_eq!(
+            resolved.descriptor, *tool_end,
+            "resolved block must preserve full descriptor identity"
+        );
+        let (_, seg_body) = resolved
+            .segments
+            .iter()
+            .find(|(id, _)| id == &missing_artifact_id)
+            .ok_or("missing segment entry not resolved")?;
+        match seg_body {
+            SegmentBody::Missing {
+                status,
+                code,
+                reason,
+                note,
+            } => {
+                assert_eq!(*status, 404);
+                assert_eq!(code, "ARTIFACT_NOT_FOUND");
+                assert_eq!(reason.as_deref(), Some("missing_file"));
+                assert!(
+                    note.contains("ARTIFACT_NOT_FOUND") && note.contains(&missing_artifact_id),
+                    "missing note must name error and artifact identity: {note}"
+                );
+            }
+            other => {
+                return Err(format!(
+                    "missing public log segment must yield ARTIFACT_NOT_FOUND, never empty success: {other:?}"
+                )
+                .into());
+            }
+        }
+
+        // 6. Zero spawn or task/attempt/command writes during all Focus & artifact queries.
+        let counts_after = snapshot_counts()?;
+        assert_eq!(
+            counts_after, counts_before,
+            "Focus & artifact queries must not spawn agents or write commands/tasks/attempts/events"
+        );
+        let _: Value = json!({"a1_blocks": a1_view.blocks.len(), "h1": h1_seq, "h2": h2_seq});
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
