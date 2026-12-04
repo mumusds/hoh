@@ -33,7 +33,18 @@ Mutants (the review rounds' reproductions, anchors unchanged):
   where H's answer has it null (null -> absent). NULL-add: its twin, the answer gains an extra null key in
   run_baseline (absent -> null).
 
+ADR-044 S1 (DC-CR046-TYPED, D7 item 9): max_seq holds a `&dyn Reads` and the ui routes (ui_projection's six
+functions, ui_task's two, ui::status_counted, QueryStats::read_row*) a `&dyn RouteReads`; counted.rs holds the
+connection's address only. A mutant that ran SQL on the getRun connection inside one of them (S03..S19, O4-status,
+task-inner, DCa-M1, DCa-key-after, DCa-between, NEW-prepared-rework, NEW-observer-pragma) no longer compiles: it is
+killed by G1, and `g1` checks that, its typed form (the handle where the connection was) injected into an export of
+its own, by `cargo check`, every one of them failing to compile at its own line. The other-connection mutants in a
+route (R2-task, R4-baseline, OWN-second-reader, OWN-write-other, NEW-dup-other, X03..X19) open their connection from
+the store's path the root noted (the root still holds the connection in S1: R1, any code can learn the path); they
+still run and must still turn the tests red.
+
 usage:
+  cr046_one_h_mutants.py g1 --commit REV --export FRESH_DIR --target-dir FRESH_TARGET_DIR
   cr046_one_h_mutants.py prepare --commit REV --export FRESH_DIR
   (cd FRESH_DIR && CARGO_TARGET_DIR=FRESH_TARGET_DIR cargo test --locked -p hoh-app --test ui_queries --no-run)
   cr046_one_h_mutants.py run --binary UI_QUERIES_TEST_BINARY --export FRESH_DIR --out FRESH_DIR [--mutants ID,..]
@@ -73,27 +84,27 @@ pub(super) fn reviewer_mutant(id: &str) -> bool {
     }
     on
 }
-pub(super) fn reviewer_split(conn: &Connection, id: &str) -> Result<(), PersistError> {
+pub(super) fn reviewer_split(conn: &rusqlite::Connection, id: &str) -> Result<(), PersistError> {
     if reviewer_mutant(id) && conn.is_readonly("main").map_err(super::sqlite_error)? && !conn.is_autocommit() {
         eprintln!("REVIEW_MUTATION_APPLIED {id}");
         conn.execute_batch("COMMIT; BEGIN").map_err(super::sqlite_error)?;
     }
     Ok(())
 }
-pub(super) fn reviewer_other(conn: &Connection) -> Result<Connection, PersistError> {
-    let other = Connection::open_with_flags(conn.path().unwrap(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+pub(super) fn reviewer_other(conn: &rusqlite::Connection) -> Result<rusqlite::Connection, PersistError> {
+    let other = rusqlite::Connection::open_with_flags(conn.path().unwrap(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(super::sqlite_error)?;
     other.busy_timeout(std::time::Duration::from_secs(10)).map_err(super::sqlite_error)?;
     Ok(other)
 }
-pub(super) fn reviewer_raw_other(conn: &Connection, id: &str) -> Result<Option<Connection>, PersistError> {
+pub(super) fn reviewer_raw_other(conn: &rusqlite::Connection, id: &str) -> Result<Option<rusqlite::Connection>, PersistError> {
     if !reviewer_mutant(id) {
         return Ok(None);
     }
     eprintln!("REVIEW_MUTATION_APPLIED {id}");
     reviewer_other(conn).map(Some)
 }
-pub(super) fn reviewer_raw_other_quiet(conn: &Connection, id: &str) -> Result<Option<Connection>, PersistError> {
+pub(super) fn reviewer_raw_other_quiet(conn: &rusqlite::Connection, id: &str) -> Result<Option<rusqlite::Connection>, PersistError> {
     if !reviewer_mutant(id) {
         return Ok(None);
     }
@@ -101,6 +112,30 @@ pub(super) fn reviewer_raw_other_quiet(conn: &Connection, id: &str) -> Result<Op
 }
 pub(super) fn reviewer_text(name: &str) -> String {
     super::query_sql::debug_registered_sql(name).expect("a registered statement")
+}
+// ADR-044 S1: a route holds a &dyn RouteReads, which has no path; the root, which still holds the getRun
+// connection, notes the store's path for the other-connection mutants (R1: any code can learn it).
+thread_local! {
+    static REVIEW_PATH: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+pub(super) fn reviewer_note_path(conn: &rusqlite::Connection) {
+    REVIEW_PATH.with(|p| *p.borrow_mut() = conn.path().map(str::to_owned));
+}
+pub(super) fn reviewer_path() -> String {
+    REVIEW_PATH.with(|p| p.borrow().clone()).expect("the root noted the store's path")
+}
+pub(super) fn reviewer_other_at() -> Result<rusqlite::Connection, PersistError> {
+    let other = rusqlite::Connection::open_with_flags(reviewer_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(super::sqlite_error)?;
+    other.busy_timeout(std::time::Duration::from_secs(10)).map_err(super::sqlite_error)?;
+    Ok(other)
+}
+pub(super) fn reviewer_raw_other_at(id: &str) -> Result<Option<rusqlite::Connection>, PersistError> {
+    if !reviewer_mutant(id) {
+        return Ok(None);
+    }
+    eprintln!("REVIEW_MUTATION_APPLIED {id}");
+    reviewer_other_at().map(Some)
 }
 '''
 
@@ -111,7 +146,7 @@ SERVING = ('|r| Ok(super::ui::UiIndexStatus { generation: r.get(0)?, indexed_thr
 
 
 def other_read(mid: str, var: str, ty: str, sql: str, params: str, mapper: str, optional: bool = True,
-               tail: str = '') -> str:
+               tail: str = '', route: bool = True) -> str:
     """CR046I-400's shape: the read already ran on the getRun connection; a raw read-only connection opened
     now (after H) runs the same SQL text at the same parameters, and its answer replaces the read's."""
     if not sql.startswith('"'):
@@ -120,7 +155,9 @@ def other_read(mid: str, var: str, ty: str, sql: str, params: str, mapper: str, 
     if optional:
         query = f'rusqlite::OptionalExtension::optional({query})'
     typed = f': {ty}' if ty else ''
-    return (f'    let {var}{typed} = match super::ui_projection::reviewer_raw_other(conn, "{mid}")? {{\n'
+    opener = (f'super::ui_projection::reviewer_raw_other_at("{mid}")' if route
+              else f'super::ui_projection::reviewer_raw_other(conn, "{mid}")')
+    return (f'    let {var}{typed} = match {opener}? {{\n'
             f'        Some(other) => {query}.map_err(super::sqlite_error)?{tail},\n'
             f'        None => {var},\n'
             f'    }};\n')
@@ -130,7 +167,7 @@ def other_read(mid: str, var: str, ty: str, sql: str, params: str, mapper: str, 
 OTHER_READS = [
     (1, 'team.rs', '    let (team_revision, config) = match latest {\n',
      other_read('X01', 'latest', 'Option<(i64, String)>', TEAM_SQL, 'params![project_id]',
-                '|r| Ok((r.get(0)?, r.get(1)?))')),
+                '|r| Ok((r.get(0)?, r.get(1)?))', route=False)),
     (2, 'snapshot.rs', '            for a in &mut acs {\n',
      '            let links = match super::ui_projection::reviewer_raw_other(conn, "X02")? {\n'
      '                Some(other) => evidence_links(&other, acs.iter().flat_map(|a| &a.rows))?,\n'
@@ -193,6 +230,95 @@ OTHER_READS = [
 ]
 
 
+# ADR-044 S1: the files whose functions on getRun's chain hold a read handle, not a connection.
+ROUTE_FILES = ('ui_projection.rs', 'ui_task.rs')
+
+
+def g1_forms(x: 'Export') -> list[dict]:
+    """The typed forms (the handle where the connection was) of the mutants G1 kills: each one line, marked."""
+    forms = []
+
+    def put(mid: str, file: str, anchor: str, code: str, what: str, after: bool = False) -> None:
+        line = f'{code} // G1:{mid}\n'
+        (x.after if after else x.before)(file, anchor, line)
+        forms.append({'id': mid, 'file': file, 'what': what, 'typed_form': code.strip()})
+
+    for i, (key, file, anchor, stmt) in enumerate(inventory(x.root)[1:], 1):
+        if file in ROUTE_FILES:
+            put(f'S{i:02d}', file, json.loads(anchor), f'    super::ui_projection::reviewer_split(db, "S{i:02d}")?;',
+                f'COMMIT; BEGIN before inventory read {i}: {key}/{stmt}')
+    put('O4-status', 'ui.rs', '''pub(super) fn status_counted(
+    db: &dyn RouteReads,
+    stats: &mut super::pages::QueryStats,
+) -> Result<UiIndexStatus, PersistError> {
+''', '    super::ui_projection::reviewer_split(db, "O4-status")?;', 'COMMIT; BEGIN at the start of every status_counted',
+        after=True)
+    put('task-inner', 'ui_task.rs', '    let current_max: i64 = stats.read_row(db, RouteSql::Watermark, [], |r| r.get(0))?;\n',
+        '    super::ui_projection::reviewer_split(db, "task-inner")?;', "COMMIT; BEGIN before ui_task's Watermark read")
+    put('DCa-M1', 'ui_projection.rs', '    let spec = read_spec(db, run_id, stats)?;\n',
+        '    if reviewer_mutant("DCa-M1") { db.execute_batch("COMMIT").map_err(super::sqlite_error)?; }',
+        'the spec read outside the transaction')
+    put('DCa-key-after', 'ui_projection.rs',
+        '    let last_activity = read_last_activity(db, run_id, serving.generation, watermark, stats)?;\n',
+        '    if reviewer_mutant("DCa-key-after") { db.execute_batch("COMMIT").map_err(super::sqlite_error)?; }',
+        'the last_activity read outside the transaction')
+    put('DCa-between', 'ui_projection.rs',
+        '    let run_baseline = read_run_baseline(db, run_id, serving.generation, watermark, stats)?;\n',
+        '    reviewer_split(db, "DCa-between")?;', 'COMMIT; BEGIN between baseline and run_baseline')
+    put('NEW-prepared-rework', 'pages.rs', '        let result = statement.query_row(params, f).optional();\n        self.record_stmt(&statement);\n        result.map_err(sqlite_error)\n    }\n}\n',
+        '        if matches!(sql, RouteSql::TaskRework) { super::ui_projection::reviewer_split(db, "NEW-prepared-rework")?; }',
+        'COMMIT; BEGIN between preparing and running TaskRework (read_row_optional)')
+    put('NEW-observer-pragma', 'query_sql/counted.rs', '        get_run_trace::prepared(_connection, || format!("{_id:?}"));\n',
+        '        if super::super::ui_projection::reviewer_mutant("NEW-observer-pragma") { let _v: i64 = _connection.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap(); }',
+        'the per-prepare observation hook runs a pragma')
+    return forms
+
+
+def g1(args: argparse.Namespace) -> None:
+    export = Path(args.export)
+    if export.exists() and any(export.iterdir()):
+        raise SystemExit(f'{export}: not empty')
+    export.mkdir(parents=True, exist_ok=True)
+    commit = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', args.commit], check=True, capture_output=True,
+                            text=True).stdout.strip()
+    archive = subprocess.Popen(['git', '-C', str(ROOT), 'archive', commit], stdout=subprocess.PIPE)
+    subprocess.run(['tar', '-x', '-C', str(export)], stdin=archive.stdout, check=True)
+    if archive.wait() != 0:
+        raise SystemExit('git archive failed')
+    x = Export(export)
+    forms = g1_forms(x)
+    x.out[f'{PERSISTENCE}/ui_projection.rs'] += HELPER.replace('@EXPORT_MARKER@', 'g1')
+    (export / 'cr046-g1.patch').write_text(x.write())
+    env = dict(os.environ, CARGO_TARGET_DIR=args.target_dir)
+    proc = subprocess.run(['cargo', 'check', '--locked', '-p', 'hoh-core', '--lib'], cwd=export, env=env,
+                          capture_output=True, text=True)
+    (export / 'cr046-g1-check.log').write_text(proc.stdout + proc.stderr)
+    blocks, block = [], []
+    for line in proc.stderr.splitlines():
+        if line.startswith(('error', 'warning')) and block:
+            blocks.append(block)
+            block = []
+        block.append(line)
+    blocks.append(block)
+    for form in forms:
+        # The form's own line (rustc shortens a long source line, so its location, not its marker, is matched).
+        lines = (export / PERSISTENCE / form['file']).read_text().splitlines()
+        at = [i + 1 for i, line in enumerate(lines) if line.endswith(f'// G1:{form["id"]}')]
+        where = [f'--> {PERSISTENCE}/{form["file"]}:{n}:' for n in at]
+        form['line'] = at
+        form['errors'] = [b[0] for b in blocks if b and b[0].startswith('error[')
+                          and any(w in line for line in b for w in where)]
+    killed = [f for f in forms if f['errors']]
+    (export / 'cr046-g1.json').write_text(json.dumps({'commit': commit, 'cargo_check_exit': proc.returncode,
+                                                      'forms': forms}, indent=2) + '\n')
+    for form in forms:
+        print(json.dumps({'mutant': form['id'], 'errors': form['errors']}), flush=True)
+    print(f'g1: {len(killed)} of {len(forms)} typed forms fail to compile at their own line; cargo check exit '
+          f'{proc.returncode}')
+    if proc.returncode == 0 or len(killed) != len(forms):
+        raise SystemExit(1)
+
+
 class Export:
     def __init__(self, root: Path):
         self.root, self.orig, self.out = root, {}, {}
@@ -235,38 +361,32 @@ def inject(x: Export, export_marker: str) -> list[dict]:
     # S01..S19: split the read transaction before every inventory read after H.
     for i, (key, file, anchor, stmt) in enumerate(inventory(x.root)[1:], 1):
         mid = f'S{i:02d}'
+        if file in ROUTE_FILES:
+            continue  # ADR-044 S1: killed by G1 (see g1)
         x.before(file, json.loads(anchor), f'    super::ui_projection::reviewer_split(conn, "{mid}")?;\n')
         mutants.append({'id': mid, 'what': f'COMMIT; BEGIN before inventory read {i}: {key}/{stmt}'})
-    x.after('ui.rs', '''pub(super) fn status_counted(
-    conn: &Connection,
-    stats: &mut super::pages::QueryStats,
-) -> Result<UiIndexStatus, PersistError> {
-''', '    super::ui_projection::reviewer_split(conn, "O4-status")?;\n')
-    mutants.append({'id': 'O4-status', 'what': 'COMMIT; BEGIN at the start of every status_counted'})
-    x.before('ui_task.rs', '    let current_max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;\n',
-             '    super::ui_projection::reviewer_split(conn, "task-inner")?;\n')
-    mutants.append({'id': 'task-inner', 'what': "COMMIT; BEGIN before ui_task's Watermark read"})
+    # O4-status, task-inner: killed by G1 (see g1).
     x.after('ui_task.rs', '''pub(super) fn ui_task_in_counted(
-    conn: &Connection,
+    db: &dyn RouteReads,
     run_id: &str,
     watermark: i64,
     stats: &mut QueryStats,
 ) -> Result<Option<UiTask>, PersistError> {
 ''', '''    let other = if super::ui_projection::reviewer_mutant("R2-task") {
         eprintln!("REVIEW_MUTATION_APPLIED R2-task");
-        let c = super::ui_projection::reviewer_other(conn)?;
+        let c = super::ui_projection::reviewer_other_at()?;
         c.execute_batch("BEGIN").map_err(super::sqlite_error)?;
         Some(c)
     } else { None };
-    let conn = other.as_ref().unwrap_or(conn);
+    let db: &dyn RouteReads = match other.as_ref() { Some(c) => c, None => db };
 ''')
     mutants.append({'id': 'R2-task', 'what': 'the whole task read on a second connection'})
     x.before('ui_projection.rs', '    type BaselineFactRow = (Option<String>, Option<String>, Option<String>, Option<i64>);',
              '''    let other = if reviewer_mutant("R4-baseline") {
         eprintln!("REVIEW_MUTATION_APPLIED R4-baseline");
-        Some(reviewer_other(conn)?)
+        Some(reviewer_other_at()?)
     } else { None };
-    let conn = other.as_ref().unwrap_or(conn);
+    let db: &dyn RouteReads = match other.as_ref() { Some(c) => c, None => db };
 ''')
     mutants.append({'id': 'R4-baseline', 'what': 'the baseline read on a second connection'})
     x.before('commands.rs', '        let ui = super::ui_projection::read_in_tx(', '''        if super::ui_projection::reviewer_mutant("DCa-lower") {
@@ -276,20 +396,10 @@ def inject(x: Export, export_marker: str) -> list[dict]:
         }
 ''')
     mutants.append({'id': 'DCa-lower', 'what': 'lower-case commit/begin before read_in_tx'})
-    anchor = '    let spec = read_spec(conn, run_id, stats)?;\n'
-    x.edit(f'{PERSISTENCE}/ui_projection.rs', anchor, '''    if reviewer_mutant("DCa-M1") { eprintln!("REVIEW_MUTATION_APPLIED DCa-M1"); conn.execute_batch("COMMIT").map_err(super::sqlite_error)?; }
-''' + anchor + '''    if reviewer_mutant("DCa-M1") { conn.execute_batch("BEGIN").map_err(super::sqlite_error)?; }
-''')
-    mutants.append({'id': 'DCa-M1', 'what': 'the spec read outside the transaction'})
-    anchor = '    let last_activity = read_last_activity(conn, run_id, serving.generation, watermark, stats)?;\n'
-    x.edit(f'{PERSISTENCE}/ui_projection.rs', anchor, '''    if reviewer_mutant("DCa-key-after") { eprintln!("REVIEW_MUTATION_APPLIED DCa-key-after"); conn.execute_batch("COMMIT").map_err(super::sqlite_error)?; }
-''' + anchor + '''    if reviewer_mutant("DCa-key-after") { conn.execute_batch("BEGIN").map_err(super::sqlite_error)?; }
-''')
-    mutants.append({'id': 'DCa-key-after', 'what': 'the last_activity read outside the transaction'})
-    x.before('ui_projection.rs', '    let run_baseline = read_run_baseline(conn, run_id, serving.generation, watermark, stats)?;\n',
-             '    reviewer_split(conn, "DCa-between")?;\n')
-    mutants.append({'id': 'DCa-between', 'what': 'COMMIT; BEGIN between baseline and run_baseline'})
+    # DCa-M1, DCa-key-after, DCa-between: killed by G1 (see g1).
     # Round 2 (fix4's red set).
+    x.before('commands.rs', '    let read = (|| {\n        let watermark = max_seq(conn)?;\n',
+             '    super::ui_projection::reviewer_note_path(conn);\n')
     x.after('commands.rs', '    let read = (|| {\n        let watermark = max_seq(conn)?;\n', '''        if super::ui_projection::reviewer_mutant("NEW-H-gap") {
             eprintln!("REVIEW_MUTATION_APPLIED NEW-H-gap original H={watermark}");
             conn.execute_batch("COMMIT; BEGIN").map_err(sqlite_error)?;
@@ -305,17 +415,7 @@ def inject(x: Export, export_marker: str) -> list[dict]:
         } else { None };
 ''')
     mutants.append({'id': 'NEW-H-gap', 'what': 'max_seq(H), COMMIT; BEGIN, max_seq again'})
-    x.before('pages.rs', '        let result = statement.query_row(params, f).optional();', '''        if matches!(id, super::query_sql::StmtId::TaskRework) {
-            super::ui_projection::reviewer_split(conn, "NEW-prepared-rework")?;
-        }
-''')
-    mutants.append({'id': 'NEW-prepared-rework', 'what': 'COMMIT; BEGIN between preparing and running TaskRework'})
-    x.before('query_sql/counted.rs', '        get_run_trace::prepared(_conn as *const Connection as usize, || format!("{_id:?}"));\n', '''        if super::super::ui_projection::reviewer_mutant("NEW-observer-pragma") && _conn.is_readonly("main").unwrap_or(false) {
-            let version: i64 = _conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-            eprintln!("REVIEW_MUTATION_APPLIED NEW-observer-pragma user_version={version}");
-        }
-''')
-    mutants.append({'id': 'NEW-observer-pragma', 'what': 'the per-prepare observation hook runs a pragma'})
+    # NEW-prepared-rework, NEW-observer-pragma: killed by G1 (see g1).
     # Round 3 (DC-CR046e item 3).
     x.before('commands.rs', '        let Some(acceptance) = super::snapshot::view_in(conn, run_id, watermark)? else {', '''        let team = if let Some(other) = &reviewer_team_conn {
             let _ = team;
@@ -360,15 +460,15 @@ def inject(x: Export, export_marker: str) -> list[dict]:
     x.before('ui_projection.rs', '''    Ok(match found {
         Some((Some(run_id), Some(candidate_id), Some(commit), Some(seq))) => UiBaseline {''', '''    let found = if reviewer_mutant("OWN-second-reader") {
         eprintln!("REVIEW_MUTATION_APPLIED OWN-second-reader");
-        let other = reviewer_other(conn)?;
-        stats.registered_row_optional(&other, StmtId::UiProjectBaselineAtH,
+        let other = reviewer_other_at()?;
+        stats.registered_row_optional(&other, super::query_sql::StmtId::UiProjectBaselineAtH,
             params![generation, project_id, watermark], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
     } else { found };
 ''')
     mutants.append({'id': 'OWN-second-reader', 'what': 'the baseline read runs again on a second connection and '
                     'its row is used'})
-    x.before('ui_projection.rs', '    if reviewer_mutant("DCa-key-after") { eprintln!', '''    if reviewer_mutant("OWN-write-other") {
-        let c = Connection::open(conn.path().unwrap()).map_err(super::sqlite_error)?;
+    x.before('ui_projection.rs', '    let last_activity = read_last_activity(db, run_id, serving.generation, watermark, stats)?;\n', '''    if reviewer_mutant("OWN-write-other") {
+        let c = rusqlite::Connection::open(reviewer_path()).map_err(super::sqlite_error)?;
         c.busy_timeout(std::time::Duration::from_secs(10)).map_err(super::sqlite_error)?;
         let changed = c.execute("UPDATE runs SET revision=revision WHERE run_id=?1", [run_id]).map_err(super::sqlite_error)?;
         eprintln!("REVIEW_MUTATION_APPLIED OWN-write-other rows={changed}");
@@ -378,8 +478,8 @@ def inject(x: Export, export_marker: str) -> list[dict]:
                     'reads (documented limit: no answer changes)', 'expected': 'undetected'})
     x.before('ui_task.rs', '    stats.rows_read += usize::from(rework.is_some());', '''    let rework: Option<i64> = if super::ui_projection::reviewer_mutant("NEW-dup-other") {
         eprintln!("REVIEW_MUTATION_APPLIED NEW-dup-other");
-        let other = super::ui_projection::reviewer_other(conn)?;
-        stats.registered_row_optional(&other, StmtId::TaskRework,
+        let other = super::ui_projection::reviewer_other_at()?;
+        stats.registered_row_optional(&other, super::query_sql::StmtId::TaskRework,
             params![serving.generation, task.task_id, "task.rework", 0, watermark], |row| row.get(0))?
     } else { rework };
 ''')
@@ -508,6 +608,10 @@ def run(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
     sub = parser.add_subparsers(dest='cmd', required=True)
+    g = sub.add_parser('g1')
+    g.add_argument('--commit', required=True)
+    g.add_argument('--export', required=True)
+    g.add_argument('--target-dir', required=True)
     p = sub.add_parser('prepare')
     p.add_argument('--commit', required=True)
     p.add_argument('--export', required=True)
@@ -520,7 +624,7 @@ def main() -> None:
     r.add_argument('--tests')
     r.add_argument('--timeout', type=int, default=300)
     args = parser.parse_args()
-    {'prepare': prepare, 'run': run}[args.cmd](args)
+    {'g1': g1, 'prepare': prepare, 'run': run}[args.cmd](args)
 
 
 if __name__ == '__main__':
