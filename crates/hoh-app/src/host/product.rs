@@ -645,9 +645,7 @@ impl ProductExecutor {
         let a = &work.assignment;
         let mut facts = a.context.clone().unwrap_or_default();
         for input in &a.inputs {
-            facts
-                .scope
-                .push(format!("运行中输入（ASK 只回答，不改任务）：{input}"));
+            facts.scope.push(super::input_transport::prompt_line(input));
         }
         // What the store named and only the executor reads (docs/adr/ADR-028.md decision 14): registered objects by
         // their digests, and the candidate's changed files at its commit.

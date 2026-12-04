@@ -1342,10 +1342,21 @@ async fn inactivity(
     }
 }
 
+/// Which texts [`carry_inputs`] sends as files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Texts {
+    /// Those the prompt plan sends as files ([`super::input_transport::prompt_plan`]).
+    Planned,
+    /// Those, and every other one a file makes a shorter prompt line: the packer refused the planned prompt over its
+    /// run's context budget.
+    Shortest,
+}
+
 /// What became of an attempt's reserved inputs' texts (AC-015-03).
 enum Carried {
-    /// Ready for the prompt: each text inline, or replaced by the reference of its file.
-    Ready,
+    /// Ready for the prompt: each text inline, or replaced by the reference of its file; `shortenable` when a text
+    /// went inline that a file would make shorter.
+    Ready { shortenable: bool },
     /// The attempt must not start: `detail` is its transient end, and `rejected` names an input the attempt's
     /// reservation rejects by `reason` first (nothing of it was sent).
     Refused {
@@ -1355,25 +1366,41 @@ enum Carried {
 }
 
 /// The texts of attempt `id`'s reserved `inputs` as its prompt carries them (AC-015-03; CR-028 §4): a text the
-/// adapter's frame budget sends inline stays; any other is written to a file in the attempt's readable root and
-/// replaced by its reference. The store's low-space preflight runs before the file is written: on low space the
-/// attempt ends as transient and the input is released back to QUEUED with its STORAGE_LOW_SPACE diagnostic (never
-/// DELIVERED or APPLIED). A file that cannot be read back, or is not the text's, rejects the input by name.
+/// adapter's frame budget sends inline in its prompt line stays ([`super::input_transport::prompt_plan`]; with
+/// [`Texts::Shortest`], only when a file would not make its line shorter); any other is written to a file in the
+/// attempt's readable root and replaced by its reference. The store's low-space preflight runs before the file is
+/// written: on low space the attempt ends as transient and the input is released back to QUEUED with its
+/// STORAGE_LOW_SPACE diagnostic (never DELIVERED or APPLIED). A file that cannot be read back, or is not the text's,
+/// rejects the input by name.
 async fn carry_inputs(
     common: &Arc<Common>,
     id: &str,
     agent: Option<&str>,
     inputs: &mut [serde_json::Value],
+    texts: Texts,
 ) -> Carried {
     use super::input_transport::{Refused, Sent};
+    use hoh_agents::input_budget::Plan;
     let store = &common.shared.store;
     let project = &common.shared.root;
+    let mut shortenable = false;
     for input in inputs.iter_mut() {
         let (Some(input_id), Some(text)) = (input["input_id"].as_str(), input["text"].as_str())
         else {
             continue;
         };
-        let sent = super::input_transport::send(store, project, id, agent, input_id, text).await;
+        let plan = match super::input_transport::prompt_plan(agent, input) {
+            Plan::Inline if super::input_transport::shorter_as_file(project, id, input) => {
+                shortenable = true;
+                if texts == Texts::Shortest {
+                    Plan::File
+                } else {
+                    Plan::Inline
+                }
+            }
+            plan => plan,
+        };
+        let sent = super::input_transport::send(store, project, id, plan, input_id, text).await;
         let file = match sent {
             Ok(Sent::Inline) => None,
             Ok(Sent::Deferred) => {
@@ -1421,13 +1448,7 @@ async fn carry_inputs(
             continue;
         };
         // The file's last check before the prompt is packed for it.
-        let (reference, path, bytes, sha256, kind) = (
-            file.reference.clone(),
-            file.path.clone(),
-            file.bytes,
-            file.sha256.clone(),
-            input["kind"].clone(),
-        );
+        let carried = super::input_transport::carried_as_file(input, &file);
         // Debug builds only: the test seam the steer path has too (Host::debug_before_input_file_verify), before
         // the read-back.
         #[cfg(debug_assertions)]
@@ -1444,12 +1465,7 @@ async fn carry_inputs(
             super::begun::spawn_blocking(move || super::input_transport::verify(&file)).await;
         match checked {
             Ok(Ok(())) => {
-                *input = json!({
-                    "input_id": input_id,
-                    "kind": kind,
-                    "text": reference,
-                    "file": {"path": path, "bytes": bytes, "sha256": sha256},
-                });
+                *input = carried;
             }
             Ok(Err(refused)) => {
                 return Carried::Refused {
@@ -1465,7 +1481,7 @@ async fn carry_inputs(
             }
         }
     }
-    Carried::Ready
+    Carried::Ready { shortenable }
 }
 
 /// One attempt from its dispatch to its end.
@@ -1673,36 +1689,63 @@ async fn attempt(
         }
     };
     held.helpers = helpers.clone();
-    held.assignment.inputs = store
+    let reserved = store
         .route_input(hoh_core::persistence::InputRouting::Take {
             attempt: id.clone(),
         })
         .await?
         .inputs;
     // Each reserved input's text goes to the prompt inline or as the reference of a file in the attempt's readable
-    // root (AC-015-03): [`carry_inputs`].
+    // root (AC-015-03): [`carry_inputs`]. A prompt its packer refuses over the run's context budget is carried again
+    // once with every text a file shortens as a file (T07S5H-200): an inline text never ends its attempt on the
+    // budget while a file would have fitted.
     let agent = held.assignment.agent.clone();
-    match carry_inputs(common, &id, agent.as_deref(), &mut held.assignment.inputs).await {
-        Carried::Ready => {}
-        Carried::Refused { detail, rejected } => {
-            if let Some((input_id, reason)) = rejected {
-                store
-                    .route_input(hoh_core::persistence::InputRouting::Finish {
-                        input_id,
-                        attempt: id.clone(),
-                        outcome: hoh_core::persistence::InputOutcome::Rejected(reason),
-                    })
-                    .await?;
-            }
-            let ending = common.failed(detail);
-            finished(common, &id, None, ending, |e| store.runner_finished(&id, e)).await?;
-            remove_run_dir().await;
-            return Ok(());
-        }
-    }
-    let start = super::begun::spawn_blocking(move || executor.start(&held))
+    let mut texts = Texts::Planned;
+    let start = loop {
+        held.assignment.inputs = reserved.clone();
+        let shortenable = match carry_inputs(
+            common,
+            &id,
+            agent.as_deref(),
+            &mut held.assignment.inputs,
+            texts,
+        )
         .await
-        .unwrap_or_else(|e| Err(Refusal::from(format!("its start was lost: {e}"))));
+        {
+            Carried::Ready { shortenable } => shortenable,
+            Carried::Refused { detail, rejected } => {
+                if let Some((input_id, reason)) = rejected {
+                    store
+                        .route_input(hoh_core::persistence::InputRouting::Finish {
+                            input_id,
+                            attempt: id.clone(),
+                            outcome: hoh_core::persistence::InputOutcome::Rejected(reason),
+                        })
+                        .await?;
+                }
+                let ending = common.failed(detail);
+                finished(common, &id, None, ending, |e| store.runner_finished(&id, e)).await?;
+                remove_run_dir().await;
+                return Ok(());
+            }
+        };
+        let (executor, work) = (executor.clone(), held.clone());
+        let start = super::begun::spawn_blocking(move || executor.start(&work))
+            .await
+            .unwrap_or_else(|e| Err(Refusal::from(format!("its start was lost: {e}"))));
+        match start {
+            // The product's packer: the prompt's mandatory items over its run's budget (docs/adr/ADR-026.md
+            // decision 9); nothing was started or kept.
+            Err(refusal)
+                if refusal.reason == "CONTEXT_BUDGET_TOO_SMALL"
+                    && texts == Texts::Planned
+                    && shortenable =>
+            {
+                texts = Texts::Shortest;
+            }
+            start => break start,
+        }
+    };
     let started = match start {
         Ok(started) => started,
         Err(refusal) => {

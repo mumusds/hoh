@@ -449,6 +449,43 @@ fn a_turn_whose_mandatory_items_exceed_its_budget_is_refused_with_both_numbers()
 }
 
 #[test]
+fn a_reserved_input_is_packed_as_its_prompt_line_and_counts_against_the_runs_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    // T07S5H-200: the packer carries a reserved input in `input_transport::prompt_line` (the input's JSON, encoded
+    // again by the adapter), a mandatory item of the task layer: the reviewer's 256 KiB of quotes, inline by its own
+    // encoding, makes the prompt exceed the run's 32,000-token budget (CONTEXT_BUDGET_TOO_SMALL); its reference does
+    // not. The runner plans the prompt path on that line and carries a text as a file when the packer refuses.
+    let dir = tempfile::tempdir()?;
+    let small = serde_json::json!({"input_id": "i-1", "kind": "STEER", "text": "说\"hi\"\\"});
+    let mut w = work(None);
+    w.assignment.inputs = vec![small.clone()];
+    let (text, _, _) = executor(dir.path())
+        .pack(&w, &contract("Contract.\n\n"), None, false)
+        .map_err(|r| format!("{r:?}"))?;
+    assert!(
+        text.contains(&super::super::input_transport::prompt_line(&small)),
+        "{text}"
+    );
+    let quotes =
+        serde_json::json!({"input_id": "i-2", "kind": "STEER", "text": "\"".repeat(256 << 10)});
+    w.assignment.inputs = vec![quotes];
+    let refusal = executor(dir.path())
+        .pack(&w, &contract("Contract.\n\n"), None, false)
+        .err()
+        .ok_or("packed 256 KiB of quotes inline")?;
+    assert_eq!(refusal.reason, "CONTEXT_BUDGET_TOO_SMALL", "{refusal:?}");
+    let details = refusal.details.ok_or("no details")?;
+    assert_eq!(details["available"], 32_000, "{details}");
+    let reference = serde_json::json!({"input_id": "i-2", "kind": "STEER", "text": "以下用户输入正文已写入文件……读取该文件",
+        "file": {"path": "/p/.hoh/attempts/a/inputs/i-2.txt", "bytes": 262_144, "sha256": "0".repeat(64)}});
+    w.assignment.inputs = vec![reference];
+    executor(dir.path())
+        .pack(&w, &contract("Contract.\n\n"), None, false)
+        .map_err(|r| format!("{r:?}"))?;
+    Ok(())
+}
+
+#[test]
 fn a_first_input_found_in_place_is_taken_only_once_its_directory_is_synced()
 -> Result<(), Box<dyn std::error::Error>> {
     // M2T17R-102: the link is made and the directory's sync fails, so the keep fails; the notice given again finds the

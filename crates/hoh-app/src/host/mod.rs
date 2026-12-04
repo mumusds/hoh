@@ -42,6 +42,7 @@ mod suites;
 mod tests;
 mod watchdog;
 pub use http::{SseMetrics, command_event_payload, start_run_details};
+pub use input_transport::prompt_line as input_prompt_line;
 pub use processes::ATTEMPT_ENV;
 pub use query::cursor_expired_body;
 pub use reconcile::ReconcileSettings;
