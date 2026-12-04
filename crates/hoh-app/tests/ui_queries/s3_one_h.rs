@@ -297,32 +297,75 @@ fn between<'a>(text: &'a str, from: &str, to: &str) -> R<&'a str> {
     Ok(&rest[..end])
 }
 
-#[test]
-fn s3_m4t02s3_300_inventory_names_every_registered_ui_read() -> R {
-    // Each anchor is a real read, unique in its file, in execution order within the file.
+/// The inventory's source rules over the sources `source` gives: each anchor is a real read, unique in its file, in
+/// execution order within the file; every registered statement the projection.ui assembly and its callees use is in
+/// the inventory (team::view's inline SQL and max_seq are listed by name).
+fn inventory_problems(reads: &[&Read], source: &dyn Fn(&str) -> R<String>) -> R<Vec<String>> {
+    let mut out = Vec::new();
     let mut last: Option<(&str, usize)> = None;
-    for read in INVENTORY {
-        let source = persistence_source(read.file)?;
-        assert_eq!(
-            source.matches(read.at).count(),
-            1,
-            "{} {}: {:?}",
-            read.key,
-            read.file,
-            read.at
-        );
-        let at = source.find(read.at).ok_or("anchor")?;
+    for read in reads {
+        let text = source(read.file)?;
+        let found = text.matches(read.at).count();
+        if found != 1 {
+            out.push(format!(
+                "{} {}: {:?} is in the file {found} times, not once",
+                read.key, read.file, read.at
+            ));
+            continue;
+        }
+        let at = text.find(read.at).ok_or("anchor")?;
         if let Some((file, previous)) = last
             && file == read.file
+            && previous >= at
         {
-            assert!(
-                previous < at,
+            out.push(format!(
                 "{} {}: out of execution order",
-                read.key,
-                read.file
-            );
+                read.key, read.file
+            ));
         }
         last = Some((read.file, at));
+    }
+    let ui_projection = source("ui_projection.rs")?;
+    let ui_task = source("ui_task.rs")?;
+    let ui = source("ui.rs")?;
+    let bodies = [
+        between(
+            &ui_projection,
+            "pub(super) fn read_in_tx(",
+            "#[cfg(debug_assertions)]\nmod debug_barrier",
+        )?,
+        between(
+            &ui_task,
+            "fn ui_task_in_counted(",
+            "#[cfg(test)]\nfn task_phase(",
+        )?,
+        between(&ui, "pub(super) fn status_counted(", "fn exact_one(")?,
+    ];
+    let used: BTreeSet<&str> = bodies
+        .iter()
+        .flat_map(|body| body.split("StmtId::").skip(1))
+        .map(|tail| {
+            tail.split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("")
+        })
+        .collect();
+    let listed: BTreeSet<&str> = INVENTORY.iter().map(|read| read.stmt).collect();
+    let missing: Vec<_> = used.difference(&listed).collect();
+    if !missing.is_empty() {
+        out.push(format!(
+            "registered reads missing from the inventory: {missing:?}"
+        ));
+    }
+    Ok(out)
+}
+
+#[test]
+fn s3_m4t02s3_300_inventory_names_every_registered_ui_read() -> R {
+    let reads: Vec<&Read> = INVENTORY.iter().collect();
+    let problems = inventory_problems(&reads, &persistence_source)?;
+    assert!(problems.is_empty(), "{problems:#?}");
+    for read in INVENTORY {
         // Fix7: each read says what B-post writes and binds one parameter per `?N` of its SQL.
         assert!(
             !read.post.is_empty(),
@@ -348,39 +391,81 @@ fn s3_m4t02s3_300_inventory_names_every_registered_ui_read() -> R {
             }
         }
     }
-    // Completeness: every registered statement the projection.ui assembly and its callees use
-    // is in the inventory (team::view's inline SQL and max_seq are listed by name).
-    let ui_projection = persistence_source("ui_projection.rs")?;
-    let ui_task = persistence_source("ui_task.rs")?;
-    let ui = persistence_source("ui.rs")?;
-    let bodies = [
-        between(
-            &ui_projection,
-            "pub(super) fn read_in_tx(",
-            "#[cfg(debug_assertions)]\nmod debug_barrier",
-        )?,
-        between(
-            &ui_task,
-            "fn ui_task_in_counted(",
-            "#[cfg(test)]\nfn task_phase(",
-        )?,
-        between(&ui, "pub(super) fn status_counted(", "fn exact_one(")?,
-    ];
-    let used: BTreeSet<&str> = bodies
-        .iter()
-        .flat_map(|body| body.split("StmtId::").skip(1))
-        .map(|tail| {
-            tail.split(|c: char| !c.is_ascii_alphanumeric())
-                .next()
-                .unwrap_or("")
+    Ok(())
+}
+
+/// ADR-044 D7 item 6 (CR-053 §3.6, S1): a `RouteSql::X` in one of the three route bodies that the inventory does
+/// not name, a statement argument that is not a `RouteSql::<variant>` path, an anchor found twice and two anchors out
+/// of execution order are each reported (mutations of the real sources, or of the inventory's order).
+#[test]
+fn s3_cr053_s1_item6_inventory_negatives() -> R {
+    type Source = Box<dyn Fn(&str) -> R<String>>;
+    fn edited(file: &'static str, from: &'static str, to: String) -> Source {
+        Box::new(move |f: &str| {
+            let text = persistence_source(f)?;
+            if f != file {
+                return Ok(text);
+            }
+            assert_eq!(text.matches(from).count(), 1, "mutation anchor {from:?}");
+            Ok(text.replacen(from, &to, 1))
         })
-        .collect();
-    let listed: BTreeSet<&str> = INVENTORY.iter().map(|read| read.stmt).collect();
-    let missing: Vec<_> = used.difference(&listed).collect();
-    assert!(
-        missing.is_empty(),
-        "registered reads missing from the inventory: {missing:?}"
-    );
+    }
+    let reads: Vec<&Read> = INVENTORY.iter().collect();
+    let mut swapped = reads.clone();
+    let first = swapped
+        .iter()
+        .position(|r| r.file == "ui_task.rs")
+        .ok_or("a ui_task read")?;
+    swapped.swap(first, first + 1);
+    let spec = "stats.read_row_optional(db, RouteSql::UiRunSpec, params![run_id], |r| {";
+    let anchor = "    let spec = read_spec(db, run_id, stats)?;\n";
+    let cases: Vec<(&str, Vec<&Read>, Source, &str)> = vec![
+        (
+            "a RouteSql the inventory does not name",
+            reads.clone(),
+            edited(
+                "ui.rs",
+                "RouteSql::ServingGeneration",
+                "RouteSql::BuildStatus".into(),
+            ),
+            "missing from the inventory: [\"BuildStatus\"]",
+        ),
+        (
+            "a variable as the statement",
+            reads.clone(),
+            edited(
+                "ui_projection.rs",
+                spec,
+                format!(
+                    "let variant = RouteSql::UiRunSpec;\n    {}",
+                    spec.replace("RouteSql::UiRunSpec", "variant")
+                ),
+            ),
+            "`variant` is not a RouteSql::<variant>",
+        ),
+        (
+            "an anchor found twice",
+            reads.clone(),
+            edited("ui_projection.rs", anchor, format!("{anchor}{anchor}")),
+            "2 times, not once",
+        ),
+        (
+            "two anchors out of execution order",
+            swapped,
+            Box::new(persistence_source),
+            "out of execution order",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, reads, source, expected) in &cases {
+        let problems = inventory_problems(reads, source.as_ref())?;
+        let hit = problems.iter().any(|p| p.contains(expected));
+        println!("CR053-S1-ITEM6 {name}: expected {expected:?} reported={hit} {problems:?}");
+        if !hit {
+            wrong.push(*name);
+        }
+    }
+    assert!(wrong.is_empty(), "not reported: {wrong:?}");
     Ok(())
 }
 

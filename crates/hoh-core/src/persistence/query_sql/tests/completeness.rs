@@ -27,6 +27,54 @@ fn s5_impl5_701_reviewers_four_canaries_and_normalised_arguments() {
     assert!(missed.is_empty(), "guard missed: {missed:#?}");
 }
 
+/// The registered statements no production text references by `StmtId::X`.
+fn unreferenced(production: &str) -> Vec<StmtId> {
+    REGISTER
+        .iter()
+        .filter(|p| !production.contains(&format!("StmtId::{:?}", p.id)))
+        .map(|p| p.id)
+        .collect()
+}
+
+/// ADR-044 D7 item 4 (CR-053 §3.4, S1): a `RouteSql::X` outside query_sql/ is a production reference of
+/// `StmtId::X` when `RouteSql::X.id()` is `StmtId::X` in process; a variant nobody uses still fails (read_sql.rs is
+/// under query_sql/, so `ALL` and the arms are not uses), and so does any other name.
+#[test]
+fn cr053_s1_item4_a_route_variant_references_its_statement() -> R {
+    let reference =
+        "fn route(db: &dyn RouteReads) { stats.read_row(db, RouteSql::UiRunSpec, [], f) }";
+    let cases: [(&str, &str, bool); 6] = [
+        ("RouteSql::UiRunSpec", reference, true),
+        ("StmtId::UiRunSpec", "stmt(conn, StmtId::UiRunSpec)", true),
+        ("no reference", "fn route() {}", false),
+        (
+            "ReadSql::UiRunSpec",
+            "db.statement(ReadSql::UiRunSpec)",
+            false,
+        ),
+        (
+            "a name outside RouteSql::ALL",
+            "stats.read_row(db, RouteSql::UiRunSpecs, [], f)",
+            false,
+        ),
+        (
+            "another variant",
+            "stats.read_row(db, RouteSql::Watermark, [], f)",
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, production, referenced) in cases {
+        let found = !unreferenced(production).contains(&StmtId::UiRunSpec);
+        println!("CR053-S1-ITEM4 {name}: UiRunSpec referenced={found} (expected {referenced})");
+        if found != referenced {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    Ok(())
+}
+
 #[test]
 fn s5_impl5_703_every_stmtid_has_a_production_reference() -> R {
     fn visit(dir: &std::path::Path, text: &mut String) -> std::io::Result<()> {
@@ -102,11 +150,7 @@ fn s5_impl5_703_every_stmtid_has_a_production_reference() -> R {
         registered.iter().map(String::as_str).collect(),
         "every variant is registered"
     );
-    for p in REGISTER.iter() {
-        if !production.contains(&format!("StmtId::{:?}", p.id)) {
-            missing.push(p.id);
-        }
-    }
+    missing.extend(unreferenced(&production));
     assert!(missing.is_empty(), "retire unused statements: {missing:?}");
     let references = regex::Regex::new(r"StmtId::([A-Za-z_][A-Za-z0-9_]*)")?;
     let ui = include_str!("../../ui.rs");

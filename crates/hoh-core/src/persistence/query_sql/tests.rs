@@ -919,6 +919,70 @@ fn cr044_guard_refuses_external_connection_helpers_and_transaction_sql_bypass() 
     );
 }
 
+/// ADR-044 D7 item 3 (CR-053 §3.3, S1, CR053-R-103/104): the CR-044 route guard takes a `&dyn RouteReads`
+/// parameter, or a `let` alias of one, typed or not, as a binding: on it only `registered` and `is_autocommit`, its
+/// statements only of a `RouteSql::<variant>` path, passed only to the allowed callees (now with `stats.read_row*`);
+/// no `ReadSql`, `Reads`, `GetRunTx` or `.statement(` in a route's code; a `RouteSql` parameter only in pages.rs's
+/// `read_row*`. Each negative is also given without its function head. The positives are routes written the new
+/// way, `RouteReads` included, which the whole-identifier token rule leaves alone.
+#[test]
+fn cr053_s1_item3_route_handle_bindings_fail_closed() {
+    let negatives = [
+        "fn route(db: &dyn RouteReads) -> R { super::commands::max_seq(db); }",
+        "fn route(db: &dyn RouteReads) -> R { external::scan(db); }",
+        "fn route(db: &dyn RouteReads) -> R { let f = |d: &dyn RouteReads| d.is_autocommit(); f(db); }",
+        "fn route(db: &dyn RouteReads, stats: &mut QueryStats) -> R { stats.read_row(db, ReadSql::H, [], f)?; }",
+        "fn route(db: &dyn RouteReads) -> R { db.statement(ReadSql::H)?.query_row([], f)?; }",
+        "fn route(conn: &Connection) -> R { let _s = conn.statement(ReadSql::H)?; }",
+        "fn route(conn: &Connection) -> R { let _s = conn.registered(RouteSql::Watermark)?; }",
+        "fn route(db: &dyn RouteReads, stats: &mut QueryStats) -> R { stats.read_row(db, RouteSql::ALL[0], [], f)?; }",
+        "fn route(db: &dyn RouteReads) -> R { db.registered(RouteSql::ALL[0])?.query_row([], f)?; }",
+        "fn route(db: &dyn RouteReads) -> R { let v = RouteSql::Watermark; db.registered(v)?.query_row([], f)?; }",
+        "fn helper(db: &dyn RouteReads, sql: RouteSql) -> R { db.registered(sql)?.query_row([], f)?; }",
+        "fn read_row(db: &dyn RouteReads, sql: RouteSql) -> R { let mut statement = db.registered(sql)?; statement.query_row([], f)?; }",
+        "fn route(db: &dyn RouteReads) -> R { let r: &dyn RouteReads = db; super::commands::max_seq(r); }",
+        "fn route(db: &dyn RouteReads) -> R { let r: &dyn RouteReads = db; let mut s = r.registered(ReadSql::H)?; s.query_row([], f)?; }",
+        "fn route(db: &dyn RouteReads) -> R { let x = other(); let mut statement = x.registered(RouteSql::Watermark)?; statement.query_row([], f)?; }",
+        "fn route(db: &dyn RouteReads) -> R { let tx: &GetRunTx = handle(); }",
+        "fn route(db: &dyn Reads) -> R { super::commands::max_seq(db); }",
+    ];
+    let positives = [
+        "fn route(db: &dyn RouteReads, stats: &mut QueryStats) -> R { stats.read_row(db, RouteSql::Watermark, [], f)?; }",
+        "fn route(db: &dyn RouteReads, stats: &mut QueryStats) -> R { stats.read_row_optional(db, RouteSql::UiRunSpec, params![run_id], f)?; }",
+        "fn route(db: &dyn RouteReads) -> R { let mut statement = db.registered(RouteSql::UiRunSpec)?; statement.query_row(params, f)?; }",
+        "fn route(db: &dyn RouteReads) -> R { db.registered(RouteSql::Watermark)?.query_row([], f)?; }",
+        "fn route(db: &dyn RouteReads, stats: &mut QueryStats) -> R { if db.is_autocommit() { return x; } super::ui::status_counted(db, stats)?; }",
+        "use super::read_handle::RouteReads;\nfn route(db: &dyn RouteReads, stats: &mut QueryStats) -> R { local(db, stats) }\nfn local(db: &dyn RouteReads, stats: &mut QueryStats) -> R { stats.read_row(db, RouteSql::TaskRework, [], f) }",
+    ];
+    let mut wrong = Vec::new();
+    for source in negatives {
+        let headless = source
+            .split_once("fn route")
+            .map_or(source.to_owned(), |(_, rest)| rest.to_owned());
+        for (form, text) in [("with head", source.to_owned()), ("without head", headless)] {
+            let refused = unregistered(&text);
+            println!(
+                "CR053-S1-ITEM3 negative ({form}) {text:?}: {}",
+                if refused { "refused" } else { "ACCEPTED" }
+            );
+            if !refused {
+                wrong.push(format!("accepted ({form}): {text}"));
+            }
+        }
+    }
+    for source in positives {
+        let refused = unregistered(source);
+        println!(
+            "CR053-S1-ITEM3 positive {source:?}: {}",
+            if refused { "REFUSED" } else { "accepted" }
+        );
+        if refused {
+            wrong.push(format!("refused: {source}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 mod admission;
 mod call_chain;
 mod completeness;
