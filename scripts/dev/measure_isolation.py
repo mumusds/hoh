@@ -20,8 +20,9 @@ an intent file of an earlier boot is only a stale record: `restore` removes it a
 Every sudo or systemctl call runs in a process group of its own (C5FIX-400). One that times out or is interrupted has its
 group signalled (TERM, then KILL) and waited for until no process of it is left: sudo's command runs as root, which this
 user cannot signal, so a set-property can outlive the sudo that started it and still take effect. A group still not
-empty after GROUP_S may still restrict a unit later: the intent file then stays with that group (`unreaped_groups`), the
-tool says so and exits 1, and a later `restore` first waits for those groups to be gone (this boot only).
+empty after GROUP_S may still restrict a unit later: the intent file then stays with that group (`unreaped_groups`, of
+the boot `unreaped_boot_id`), written before the rollback starts (a second signal may end the tool during it), the tool
+says so and exits 1, and a later `restore` first waits for those groups to be gone (this boot only).
 
 Exit codes: 0 done (status: no intent and no unit restricted); 1 refused or failed (status: an intent file exists, or a
 unit's AllowedCPUs could not be read); 3 status found a unit whose AllowedCPUs leaves out a measured CPU without an intent
@@ -313,6 +314,8 @@ class Tool:
         except (Exception, Interrupted) as exc:  # noqa: BLE001 -- every failure rolls the whole intent back
             self.say(f'apply failed: {exc}; rolling back every unit of the intent')
             code = 128 + exc.signum if isinstance(exc, Interrupted) else 1
+            # Before the rollback, whose signals take their default action: a group not reaped is on disk for restore.
+            record = self.note_groups(record, self.unreaped)
             back = self.restore_from(record)
             return code if back == 0 else 1
         print(json.dumps({'applied': done, 'intent_file': str(self.intent), 'allowed': value,
@@ -358,7 +361,7 @@ class Tool:
         """Every unit of `intent` back to its prior AllowedCPUs and read back; the intent file goes only when every
         readback holds and no process group of a set-property (this tool's, or one the intent recorded in this boot) is
         left, since such a group may still restrict a unit after the readback (C5FIX-400)."""
-        recorded = (intent.get('unreaped_groups') or []) if intent.get('boot_id') == boot_id() else []
+        recorded = (intent.get('unreaped_groups') or []) if intent.get('unreaped_boot_id') == boot_id() else []
         left = self.settle(set(recorded) | self.unreaped)   # before the readbacks: a late set lands before them, or never
         probe = self.sudo_ok()
         if probe['exit'] != 0:
@@ -389,13 +392,22 @@ class Tool:
 
     def keep(self, intent: dict, left) -> int:
         """The intent stays (exit 1); with the process groups not reaped, of this boot, recorded for a later restore."""
-        groups = sorted(set(left))
-        if groups and (intent.get('unreaped_groups') != groups or intent.get('boot_id') != boot_id()):
-            try:
-                self.write_intent(dict(intent, unreaped_groups=groups, boot_id=boot_id()))
-            except OSError as exc:
-                self.say(f'could not record the process groups {groups} in the intent ({exc}); it stays as it was')
+        self.note_groups(intent, left)
         return 1
+
+    def note_groups(self, intent: dict, groups) -> dict:
+        """`intent` with the process groups `groups` not reaped recorded on disk, with this boot (`unreaped_boot_id`; the
+        intent's own `boot_id` stays the one of its apply), so a later restore waits for them."""
+        groups = sorted(set(groups))
+        if not groups or (intent.get('unreaped_groups') == groups and intent.get('unreaped_boot_id') == boot_id()):
+            return intent
+        noted = dict(intent, unreaped_groups=groups, unreaped_boot_id=boot_id())
+        try:
+            self.write_intent(noted)
+        except OSError as exc:
+            self.say(f'could not record the process groups {groups} in the intent ({exc}); it stays as it was')
+            return intent
+        return noted
 
 
 def main(argv=None) -> int:

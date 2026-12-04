@@ -218,7 +218,31 @@ class MeasureIsolation(unittest.TestCase):
         self.assertNotEqual(rc,0,err);self.assertTrue(self.intent.exists(),f'the intent went with a group left: {err}')
         self.assertIn('not reaped',err)
         self.assertEqual(self.cpus()['session-3.scope'],'4-11','the late restriction landed')
-        self.assertTrue(json.loads(self.intent.read_text()).get('unreaped_groups'))
+        intent=json.loads(self.intent.read_text())
+        self.assertTrue(intent.get('unreaped_groups'),intent)
+        boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        self.assertEqual((intent.get('unreaped_boot_id'),intent['boot_id']),(boot,boot),'the groups carry their own boot')
+        r=self.tool('restore');self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.cpus(),{u:'' for u in UNITS});self.assertFalse(self.intent.exists())
+    def test_c5fix_400_a_second_signal_during_the_rollback_leaves_the_unreaped_group_in_the_intent(self):
+        # C5FIX-400: the group not reaped is written into the intent before the rollback starts: a second signal that
+        # ends the tool during its rollback (default action there) still leaves a later restore waiting for that group.
+        (self.state/'fork').write_text('');(self.state/'hang-session-3.scope').write_text('5')
+        p=self.tool('apply',wait=False,driver=True,env=dict(os.environ,GROUP_S='1'))
+        self.addCleanup(lambda:p.poll() is None and (p.kill(),p.wait()))
+        end=time.monotonic()+30
+        while not any(x.startswith('hang ') for x in self.sets()):
+            self.assertLess(time.monotonic(),end,'the set never started');time.sleep(0.05)
+        p.send_signal(signal.SIGTERM)
+        while not any(x.startswith("set session-c1.scope '' ") for x in self.sets()):
+            self.assertLess(time.monotonic(),end,'the rollback never started');time.sleep(0.02)
+        p.send_signal(signal.SIGTERM);_,err=p.communicate(timeout=60)
+        self.assertEqual(p.returncode,-signal.SIGTERM,err)
+        intent=json.loads(self.intent.read_text())
+        self.assertTrue(intent.get('unreaped_groups'),f'a later restore would not wait for the group: {intent} {err}')
+        applied=lambda:self.applied.read_text().splitlines() if self.applied.exists() else []  # noqa: E731
+        while "session-3.scope '4-11'" not in applied():
+            self.assertLess(time.monotonic(),end+10,'the late set never landed');time.sleep(0.05)
         r=self.tool('restore');self.assertEqual(r.returncode,0,r.stderr)
         self.assertEqual(self.cpus(),{u:'' for u in UNITS});self.assertFalse(self.intent.exists())
     def test_c5fix_403_status_fails_and_names_the_unit_whose_show_failed(self):
