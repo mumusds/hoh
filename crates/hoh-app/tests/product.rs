@@ -6530,7 +6530,8 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
     // The public stream through the same upgrade (docs/adr/ADR-043.md decisions 1 and 5, slice S1-g; REQ-027 behaviour
     // 3): A's suite recorded its App Server public group all PASS, so T1 starts with a granted channel; the registry is
     // Pending from B's arrival to B's PASS, and T1, released after T2's refusal, still publishes the recorded answer
-    // complete, at e1 and current (a running Attempt keeps its authorization); the refused T2/attempt-1 has no channel;
+    // complete, at e1 and current (a running Attempt keeps its authorization), and the rows it committed before the
+    // replacement stay unchanged and current; the refused T2/attempt-1 has no channel;
     // doctor shows what waits (B's version, the App Server, B's hash, the core verdict Pending) and the maintenance window;
     // Pending is a wait, not a permanent failure: no binding is blocked or switched. B's own suite records B's App Server
     // public group all PASS and T2/attempt-2, in B's session at e1 + 1, publishes the answer complete; doctor then
@@ -6575,6 +6576,19 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
         }
         let lease_granted = writer_lease(&project)?;
         assert_eq!(lease_granted["attempt_id"], t1, "{lease_granted}");
+        // What T1 committed before the replacement (the frames before its held turn), to compare once it is released
+        // (T11S1G-102: a running Attempt's committed blocks stay through Pending, AC-011-05).
+        let end = Instant::now() + limit;
+        let t1_before = loop {
+            let rows = public_events(&project, t1)?;
+            if !rows.is_empty() {
+                break rows;
+            }
+            if Instant::now() > end {
+                return Err("T1 committed no public row before the replacement".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         let staged = stage_codex_b(&world)?;
         let sha_b = file_sha256(&staged)?;
         std::fs::rename(&staged, world.bin().join("codex"))?;
@@ -6613,10 +6627,12 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
                 && detail.contains("核心判定 Pending"),
             "{waiting}"
         );
+        // The pending note's own sentence, never the failed or undecided one's (T11S1G-100).
         assert!(
             doctor["agents"]["codex"]["remedy"]
                 .as_str()
-                .is_some_and(|remedy| remedy.contains("写租约")),
+                .is_some_and(|remedy| remedy.contains("运行中的写任务结束后即登记该版本")
+                    && !remedy.contains("不再自动运行兼容套件")),
             "{doctor}"
         );
         assert_eq!(public_events(&project, "T2/attempt-1")?, Vec::<Value>::new());
@@ -6745,6 +6761,15 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
             "T1's answer after T2's refusal (seq {refused_at}): {t1_public:?}"
         );
         assert!(unsupported_in(&t1_public).is_empty(), "{t1_public:?}");
+        // The rows T1 committed before the replacement, all before T2's refusal, are still there after its release:
+        // unchanged (kind, seq and payload) and current, at e1.
+        assert!(
+            t1_before.iter().all(|row| row["seq"].as_i64() < Some(refused_at)
+                && row["payload"]["role_epoch"] == e1
+                && row["payload"]["current"] == true
+                && t1_public.contains(row)),
+            "T1's rows before the replacement: {t1_before:?}; after its release: {t1_public:?}"
+        );
         let lease_released = writer_lease(&project)?;
         let t1_ended = query(&project, &format!("SELECT ended_at FROM attempts WHERE attempt_id = '{t1}'"))?;
         assert_eq!(
@@ -6935,7 +6960,7 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
                 "doctor": doctor, "suite_events": events.iter().map(|(seq, kind, payload)| json!([seq, kind, payload]))
                     .collect::<Vec<_>>(),
                 "t1_in_turn": in_turn, "b_calls": b_calls()?,
-                "public": {"t1": t1_public, "t2": t2_public, "rebind_seq": rebind_at,
+                "public": {"t1_before_replacement": t1_before, "t1": t1_public, "t2": t2_public, "rebind_seq": rebind_at,
                            "doctor_pending": waiting, "doctor_after": admitted},
             }),
         )?;
