@@ -781,7 +781,7 @@
     {"glyph": "辅", "code_points": ["8F85"], "sources": ["literal:hoh-client","literal:hoh-core"]},
     {"glyph": "辑", "code_points": ["8F91"], "sources": ["literal:hoh-client","literal:hoh-core"]},
     {"glyph": "输", "code_points": ["8F93"], "sources": ["literal:hoh-agents","literal:hoh-app","literal:hoh-client","literal:hoh-core"]},
-    {"glyph": "边", "code_points": ["8FB9"], "sources": ["literal:hoh-core"]},
+    {"glyph": "边", "code_points": ["8FB9"], "sources": ["literal:hoh-client","literal:hoh-core"]},
     {"glyph": "达", "code_points": ["8FBE"], "sources": ["literal:hoh-client","literal:hoh-core"]},
     {"glyph": "迁", "code_points": ["8FC1"], "sources": ["literal:hoh-client","literal:hoh-core"]},
     {"glyph": "过", "code_points": ["8FC7"], "sources": ["literal:hoh-app","literal:hoh-client","literal:hoh-core"]},
