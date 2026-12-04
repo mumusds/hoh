@@ -490,6 +490,7 @@ fn m4t06s3_203_the_plan_check_refuses_an_unbounded_search_and_an_unnamed_virtual
 
 use crate::decision::Context;
 use crate::persistence::{AttemptFacts, Ending};
+use crate::public_output::{PublicKind, PublicPart};
 use crate::retry::FailureClass;
 use std::time::{Duration, SystemTime};
 
@@ -743,12 +744,87 @@ async fn m4t06s3_102_a_retry_after_is_waiting_service_until_the_retry_starts() -
         .await?
         .dispatched
         .ok_or("the retry was not dispatched")?;
-    start(&store, &retry.attempt_id, later).await?;
-    assert_ne!(
-        activity_of(&store, "developer")?.state.as_deref(),
-        Some("waiting_service")
+    // M4T06S3-500: the retry's start also ends the failed attempt's terminal idle. STARTING with
+    // no newer fact has no state; RUNNING with its committed pid is unknown / process_alive; the
+    // time stays the binding's newest activity fact (a start is not one).
+    received(&store, &retry.attempt_id, later).await?;
+    let starting = activity_of(&store, "developer")?;
+    assert!(
+        store
+            .runner_running(
+                &retry.attempt_id,
+                AttemptFacts {
+                    pid: Some(4242),
+                    ..AttemptFacts::default()
+                },
+                json!({"kind": "proc"}),
+            )
+            .await?
+    );
+    let running = activity_of(&store, "developer")?;
+    assert_eq!(
+        (
+            starting.state.as_deref(),
+            starting.reason.as_deref(),
+            running.state.as_deref(),
+            running.reason.as_deref()
+        ),
+        (None, None, Some("unknown"), Some("process_alive")),
+        "the retry STARTING then RUNNING with a pid: {starting:?} {running:?}"
+    );
+    assert_eq!(starting.last_activity_at, paced_at);
+    assert_eq!(running.last_activity_at, paced_at);
+    // A newer fact of the retry classifies as usual: its tool start is tool_running, its end idle
+    // at the end's commit time.
+    store
+        .record_public(&retry.attempt_id, 1, tool_part(PublicKind::ToolStart, 0))
+        .await?;
+    let tooling = activity_of(&store, "developer")?;
+    assert_eq!(
+        tooling.state.as_deref(),
+        Some("tool_running"),
+        "{tooling:?}"
+    );
+    assert_eq!(
+        tooling.last_activity_at,
+        committed_at(&store, "public.tool_started")?
+    );
+    store
+        .record_public(&retry.attempt_id, 1, tool_part(PublicKind::ToolEnd, 1))
+        .await?;
+    let ended = activity_of(&store, "developer")?;
+    assert_eq!(ended.state.as_deref(), Some("idle"), "{ended:?}");
+    assert_eq!(
+        ended.last_activity_at,
+        committed_at(&store, "public.tool_completed")?
     );
     Ok(())
+}
+
+/// One part of the native tool call `call-1` (both parts on one block), as the runner's drain hands it to
+/// `Store::record_public`.
+fn tool_part(kind: PublicKind, part: u64) -> PublicPart {
+    PublicPart {
+        native_stream: "claude".into(),
+        native_item_id: "call-1".into(),
+        part,
+        received_offset: part,
+        block_key: "call-1".into(),
+        stream: "tool".into(),
+        first_offset: 0,
+        kind,
+        speaker: None,
+        name: Some("Bash".into()),
+        text: String::new(),
+        activity: None,
+        model: None,
+        usage: None,
+        redacted: false,
+        complete: kind == PublicKind::ToolEnd,
+        frame_kind: None,
+        count: None,
+        input_id: None,
+    }
 }
 
 // M4T06S3-200: the activity window is the binding's own (run, role, role_epoch), by an index
