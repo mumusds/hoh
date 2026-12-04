@@ -3661,25 +3661,327 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
     outcome
 }
 
-/// M4A-1504. The four progress facts are not a pass while the status page prints `unknown`.
-/// T06 removes this ignore after shared progress and the real status page exist, and asserts
-/// requirements, blocked, open and reopened from that progress. Running it earlier must fail.
+/// M4A-1504 / AC-011-04. Real-producer proof of all four progress fact groups (`requirements`,
+/// `blocked`, `open`, `reopened`) in both the 40×8 scrollable status page and the 1×1 ASCII
+/// diagnosis, together with small-screen draft/input preservation, 120×32 restoration, removed
+/// role marking, Ctrl+C detach, and zero write side effects.
 #[test]
-#[ignore = "M4A-1504: requirements, blocked, open and reopened stay unknown until shared progress; unknown is not a pass"]
-fn test_011_04_progress_facts_requirements_blocked_open_reopened() {
-    // T06 replaces these with the status page and the 1×1 diagnosis once shared progress
-    // exists. Until then each fact is still the unknown placeholder, so this must fail.
-    let status = "requirements unknown\nblocked unknown\nopen unknown\nreopened unknown";
-    let diagnosis = "requirements=unknown blocked=unknown open=unknown reopened=unknown";
-    for field in ["requirements", "blocked", "open", "reopened"] {
-        let status_unknown = format!("{field} unknown");
-        let diagnosis_unknown = format!("{field}=unknown");
+fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
+    use serde_json::json;
+    use std::time::Instant;
+    let world = world::World::named("m4t06-01104")?;
+    let spec = vec![
+        world::Requirement {
+            id: "REQ-901".to_owned(),
+            title: "核心需求一".to_owned(),
+            criteria: vec![world::Criterion {
+                id: "AC-901-01".to_owned(),
+                body: "核心需求一通过".to_owned(),
+                test_id: "TEST-901-01".to_owned(),
+                passes: true,
+            }],
+        },
+        world::Requirement {
+            id: "REQ-902".to_owned(),
+            title: "核心需求二".to_owned(),
+            criteria: vec![world::Criterion {
+                id: "AC-902-01".to_owned(),
+                body: "核心需求二未纳入".to_owned(),
+                test_id: "TEST-902-01".to_owned(),
+                passes: true,
+            }],
+        },
+    ];
+    let spec_sha = world.commit_project(&spec)?;
+    world.configure(
+        &[
+            ("commander", "codex"),
+            ("cto", "claude"),
+            ("developer", "claude"),
+            ("qa", "claude"),
+            ("researcher", "pi"),
+            ("reviewer", "claude"),
+        ],
+        "",
+    )?;
+    world.setting(
+        &["commander", "plan"],
+        json!([
+            {"suffix": "d1", "requirement_ids": ["REQ-901"]},
+            {"suffix": "d2", "depends_on": ["d1"], "requirement_ids": ["REQ-901"]},
+            {"suffix": "blk", "depends_on": ["d2"], "requirement_ids": ["REQ-901"]},
+        ]),
+    )?;
+    world.setting(
+        &["developer", "tasks", "blk"],
+        json!({"status": "BLOCKED", "commit": false}),
+    )?;
+    world.setting(
+        &["verifiers", "qa"],
+        json!({"checks": ["check-ac-901-01"], "report": "PASS", "scope": ["AC-901-01"]}),
+    )?;
+    world.setting(
+        &["verifiers", "reviewer"],
+        json!({
+            "report": "PASS",
+            "scope": ["AC-901-01"],
+            "turns": [
+                {
+                    "report": "FAIL",
+                    "findings": [
+                        {"id": "f-reopen", "severity": "high", "summary": "reopen-target-finding"}
+                    ]
+                },
+                {
+                    "report": "PASS",
+                    "findings": [],
+                    "confirmations": [{"issue_id": "$ISSUE:reopen-target-finding", "state": "RESOLVED", "observed": "verified fixed"}]
+                },
+                {
+                    "report": "PASS",
+                    "findings": [
+                        {"id": "$ISSUE:reopen-target-finding", "severity": "low", "summary": "stay-open-finding"}
+                    ]
+                }
+            ]
+        }),
+    )?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_host())?;
+    let outcome = (|| -> R {
+        let run = s4_approve_first_and_start_run(&runtime, &host, "s4-01104", "BUILD", &spec_sha)?;
+        // Add and remove auditor through real ConfigureTeam + team_checkpoint.
+        let team_rev = || -> R<i64> {
+            Ok(world
+                .query("SELECT coalesce(max(revision),0) FROM team_revisions")?
+                .parse()?)
+        };
+        let configure = |key: &str, rev: i64, bindings: serde_json::Value| {
+            json!({"schema_version":"1.0","command_id":key,"idempotency_key":key,
+                "expected_revision":rev,"kind":"ConfigureTeam","run_id":null,
+                "payload":{"bindings":bindings,"apply_at":"checkpoint"}})
+        };
+        let (st, reply) = runtime.block_on(world::exchange(
+            &host,
+            "POST",
+            "/v1/commands",
+            Some(&configure(
+                "add-auditor-01104",
+                team_rev()?,
+                json!({"auditor": {"agent": "pi", "prompt": "builtin:qa"}}),
+            )),
+        ))?;
+        assert_eq!(st, 202, "{reply}");
+        runtime.block_on(
+            host.store()
+                .team_checkpoint(&run, std::collections::BTreeSet::<String>::new()),
+        )?;
+        let (st, reply) = runtime.block_on(world::exchange(
+            &host,
+            "POST",
+            "/v1/commands",
+            Some(&configure(
+                "remove-auditor-01104",
+                team_rev()?,
+                json!({"auditor": null}),
+            )),
+        ))?;
+        assert_eq!(st, 202, "{reply}");
+        runtime.block_on(
+            host.store()
+                .team_checkpoint(&run, std::collections::BTreeSet::<String>::new()),
+        )?;
+
+        // Wait for all 3 developer tasks + verification rounds (C3 ACCEPTED) and blk BLOCKED.
+        let snap = s4_wait_run(&runtime, &host, &run, Duration::from_secs(90), |s| {
+            let p = &s["projection"]["progress"];
+            let blocked_db = world
+                .query(&format!(
+                    "SELECT count(*) FROM tasks WHERE run_id='{run}' AND state='BLOCKED'"
+                ))
+                .unwrap_or_default();
+            p["requirements_accepted"].as_i64() == Some(1)
+                && p["requirements_total"].as_i64() == Some(2)
+                && p["issues_open"].as_i64() == Some(1)
+                && p["issues_reopened"].as_i64() == Some(1)
+                && blocked_db == "1"
+        })?;
+        let state = snap["state"].as_str().unwrap_or("RUNNING").to_owned();
+        let revision = world.query(&format!("SELECT revision FROM runs WHERE run_id = '{run}'"))?;
+        let commands = world.query("SELECT count(*) FROM commands")?;
+
+        let watermark: i64 = world
+            .query(&format!(
+                "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
+            ))?
+            .parse()?;
+
+        let mut pty = Pty::new(24, 80)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        pty::screen_until(&pty, 24, 80, Duration::from_secs(20), |screen| {
+            status_seq(screen).is_some_and(|seq| seq >= watermark)
+        })?;
+        pty.send("稿".as_bytes())?;
+        pty::screen_until(&pty, 24, 80, WAIT, |screen| screen.contains('稿'))?;
+        pty.send(&[0x0e])?;
+        let anchored = pty::screen_until(&pty, 24, 80, WAIT, |screen| screen.contains("锚 "))?;
         assert!(
-            !status.contains(status_unknown.as_str())
-                && !diagnosis.contains(diagnosis_unknown.as_str()),
-            "M4A-1504: {field} is still unknown; that is not a pass"
+            !anchored.contains("event:m4t06-01104:"),
+            "the directory name is not the anchor project:\n{anchored}"
         );
-    }
+        let anchor = anchored
+            .lines()
+            .find_map(|line| line.split_once("锚 ").map(|(_, rest)| rest))
+            .and_then(|rest| rest.split_whitespace().next())
+            .ok_or("anchor")?
+            .to_owned();
+        assert!(
+            anchor.ends_with("/1"),
+            "expected anchor offset /1: {anchor}"
+        );
+
+        // 40×8 compact screen: preserve draft, accept input, open status page and verify all 4 real fact groups.
+        pty.resize(8, 40)?;
+        let compact = pty::screen_until(&pty, 8, 40, WAIT, |screen| {
+            screen.contains("窗口过小") && screen.contains("输入 / Ctrl+C退出")
+        })?;
+        assert!(!compact.contains("host 已连接"), "{compact}");
+        pty.send(b"a")?;
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains('a'))?;
+        let status_text = s4_read_status_page(&mut pty, 8, 40)?;
+        assert!(status_text.contains("mode BUILD"), "{status_text}");
+        assert!(
+            status_text.contains("requirements 1/2 accepted"),
+            "AC-011-04 real requirements fact missing:\n{status_text}"
+        );
+        assert!(
+            status_text.contains("blocked 1"),
+            "AC-011-04 real blocked fact missing:\n{status_text}"
+        );
+        assert!(
+            status_text.contains("open 1"),
+            "AC-011-04 real open fact missing:\n{status_text}"
+        );
+        assert!(
+            status_text.contains("reopened 1"),
+            "AC-011-04 real reopened fact missing:\n{status_text}"
+        );
+        for forbidden in [
+            "requirements unknown",
+            "blocked unknown",
+            "open unknown",
+            "reopened unknown",
+            "acceptance",
+        ] {
+            assert!(
+                !status_text.contains(forbidden),
+                "forbidden placeholder {forbidden} in status page:\n{status_text}"
+            );
+        }
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("窗口过小"))?;
+
+        // 1×1 tiny screen: ASCII "!", accept input, scroll full ASCII diagnosis and verify all 4 real groups.
+        pty.resize(1, 1)?;
+        let bang = pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+        assert!(bang.is_ascii(), "{bang}");
+        pty.send(b"a")?;
+        pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+        pty.send(&[0x10])?;
+        let mut diagnosis = String::new();
+        let first = pty::screen_until(&pty, 1, 1, WAIT, |screen| screen != "!")?;
+        diagnosis.push(first.chars().next().unwrap_or(' '));
+        while !diagnosis.contains("reopened=1") {
+            if diagnosis.len() > 400 {
+                return Err(format!("1x1 diagnosis did not reach reopened=1: {diagnosis}").into());
+            }
+            pty.send(b"\x1b[B")?;
+            let previous = diagnosis.chars().last().unwrap_or(' ');
+            let deadline = Instant::now() + Duration::from_millis(600);
+            let shown = loop {
+                let shown = pty::snapshot(&pty.output(), 1, 1)?
+                    .chars()
+                    .next()
+                    .unwrap_or(' ');
+                if shown != previous || Instant::now() >= deadline {
+                    break shown;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            diagnosis.push(shown);
+        }
+        assert!(
+            diagnosis.starts_with("small terminal/input/Ctrl+C exit"),
+            "{diagnosis}"
+        );
+        assert!(diagnosis.is_ascii(), "{diagnosis}");
+        for field in [
+            "mode=BUILD",
+            "requirements=1/2",
+            "blocked=1",
+            "open=1",
+            "reopened=1",
+        ] {
+            assert!(diagnosis.contains(field), "{field} in {diagnosis}");
+        }
+        assert!(
+            diagnosis.contains("phase=") && diagnosis.contains("task="),
+            "phase/task missing in {diagnosis} (state={state})"
+        );
+        for forbidden in [
+            "requirements=unknown",
+            "blocked=unknown",
+            "open=unknown",
+            "reopened=unknown",
+        ] {
+            assert!(!diagnosis.contains(forbidden), "{forbidden} in {diagnosis}");
+        }
+        pty.send(b"\x1b")?;
+        pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+
+        // 120×32 restoration: draft `稿aa`, anchor, removed role `auditor`, Ctrl+C detach, zero writes.
+        pty.resize(32, 120)?;
+        let restored = pty::screen_until(&pty, 32, 120, Duration::from_secs(20), |screen| {
+            screen.contains("稿aa") && screen.contains(&anchor)
+        })?;
+        assert!(!restored.contains("窗口过小"), "{restored}");
+        let focused = s4_focus_role(&mut pty, 32, 120, "auditor")?;
+        assert!(focused.contains("已移除"), "{focused}");
+        assert!(focused.contains(&anchor), "{focused}");
+        assert!(focused.contains("稿aa"), "{focused}");
+
+        pty.resize(8, 40)?;
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("窗口过小"))?;
+        pty.send(&[0x03])?;
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| !screen.contains("稿aa"))?;
+        pty.send(&[0x03])?;
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("脱离"))?;
+        pty.send(b"\x1b")?;
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| {
+            screen.contains("窗口过小") && !screen.contains("脱离")
+        })?;
+        pty.resize(1, 1)?;
+        pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+        pty.send(&[0x03])?;
+        pty.send(b"\r")?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(0));
+        assert_eq!(
+            world.query(&format!("SELECT revision FROM runs WHERE run_id = '{run}'"))?,
+            revision,
+            "resize, status and detach must not change run revision"
+        );
+        assert_eq!(
+            world.query("SELECT count(*) FROM commands")?,
+            commands,
+            "the shell must post nothing for resize, status, removed role or detach"
+        );
+        pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
 }
 
 /// Small-terminal shell. A normal 80×24 shell has a draft and an anchor. 40×8 and 1×1 keep that
@@ -3868,7 +4170,7 @@ fn small_terminal_keeps_draft_and_shows_the_shell() -> R {
         let mut diagnosis = String::new();
         let first = pty::screen_until(&pty, 1, 1, WAIT, |screen| screen != "!")?;
         diagnosis.push(first.chars().next().unwrap_or(' '));
-        while !diagnosis.contains("reopened=unknown") {
+        while !diagnosis.contains("reopened=0") {
             if diagnosis.len() > 400 {
                 return Err(format!("diagnosis did not finish: {diagnosis}").into());
             }
@@ -9266,6 +9568,824 @@ fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
         signal(&child, Signal::TERM)?;
         assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
         pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
+fn s4_start_run(
+    runtime: &tokio::runtime::Runtime,
+    host: &hoh_app::host::Host,
+    key: &str,
+    mode: &str,
+) -> R<String> {
+    let body = serde_json::json!({
+        "schema_version": "1.0",
+        "command_id": format!("cmd-{key}"),
+        "idempotency_key": key,
+        "expected_revision": 0,
+        "kind": "StartRun",
+        "run_id": null,
+        "payload": {"goal": key, "mode": mode, "interactive": true}
+    });
+    let (status, accepted) =
+        runtime.block_on(world::exchange(host, "POST", "/v1/commands", Some(&body)))?;
+    assert_eq!(status, 202, "StartRun {key}: {accepted}");
+    Ok(accepted["run_id"].as_str().ok_or("run_id")?.to_owned())
+}
+
+fn s4_run_command(
+    runtime: &tokio::runtime::Runtime,
+    host: &hoh_app::host::Host,
+    run: &str,
+    key: &str,
+    kind: &str,
+    payload: serde_json::Value,
+) -> R<serde_json::Value> {
+    let (st, snap) = runtime.block_on(world::exchange(
+        host,
+        "GET",
+        &format!("/v1/runs/{run}"),
+        None,
+    ))?;
+    assert_eq!(st, 200, "getRun before {kind}: {snap}");
+    let body = serde_json::json!({
+        "schema_version": "1.0",
+        "command_id": format!("cmd-{key}"),
+        "idempotency_key": key,
+        "expected_revision": snap["revision"],
+        "kind": kind,
+        "run_id": run,
+        "payload": payload
+    });
+    let (status, reply) =
+        runtime.block_on(world::exchange(host, "POST", "/v1/commands", Some(&body)))?;
+    assert_eq!(status, 202, "{kind} {key}: {reply}");
+    Ok(reply)
+}
+
+fn s4_approve_spec(
+    runtime: &tokio::runtime::Runtime,
+    host: &hoh_app::host::Host,
+    run: &str,
+    key: &str,
+    sha: &str,
+) -> R {
+    s4_run_command(
+        runtime,
+        host,
+        run,
+        key,
+        "ApproveSpec",
+        serde_json::json!({"spec_sha256": sha, "decision": "APPROVE_ONLY"}),
+    )?;
+    Ok(())
+}
+
+/// Approve revision 1 on a bootstrap run through the real ApproveSpec command, then start the
+/// measured run already bound to revision 1 (zero SQL seeding, no no_spec block).
+fn s4_approve_first_and_start_run(
+    runtime: &tokio::runtime::Runtime,
+    host: &hoh_app::host::Host,
+    key: &str,
+    mode: &str,
+    sha: &str,
+) -> R<String> {
+    let first = s4_start_run(runtime, host, &format!("{key}-bootstrap"), mode)?;
+    s4_approve_spec(runtime, host, &first, &format!("{key}-approve-r1"), sha)?;
+    s4_start_run(runtime, host, key, mode)
+}
+
+fn s4_wait_run(
+    runtime: &tokio::runtime::Runtime,
+    host: &hoh_app::host::Host,
+    run: &str,
+    limit: Duration,
+    mut ready: impl FnMut(&serde_json::Value) -> bool,
+) -> R<serde_json::Value> {
+    let end = std::time::Instant::now() + limit;
+    let mut last = serde_json::Value::Null;
+    while std::time::Instant::now() < end {
+        let (status, snap) = runtime.block_on(world::exchange(
+            host,
+            "GET",
+            &format!("/v1/runs/{run}"),
+            None,
+        ))?;
+        if status == 200 {
+            if ready(&snap) {
+                return Ok(snap);
+            }
+            last = snap;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    Err(format!("timed out waiting for run {run}: {last}").into())
+}
+
+fn s4_write_spec_revision(world: &world::World, spec: &[world::Requirement]) -> R<String> {
+    let mut markdown =
+        "# 用户\nFixture\n# 范围\nFixture\n# 非目标\n无\n# 决策\n无\n# 开放问题\n无\n# 需求\n"
+            .to_owned();
+    for r in spec {
+        markdown.push_str(&format!("## {} {}\n", r.id, r.title));
+        for c in &r.criteria {
+            markdown.push_str(&format!(
+                "### {}\ngiven: fixture\nwhen: checked\nthen: {}\ncheck: {}\n",
+                c.id,
+                c.body,
+                c.check_id()
+            ));
+        }
+    }
+    let source = hoh_core::specindex::Source {
+        path: "docs/spec/fixture.md".to_owned(),
+        bytes: markdown.into_bytes(),
+    };
+    let index = hoh_core::specindex::generate_index(std::slice::from_ref(&source))?;
+    std::fs::write(world.project().join(&source.path), &source.bytes)?;
+    std::fs::write(world.project().join("docs/spec/index.json"), index.bytes())?;
+    let mut checks = serde_json::Map::new();
+    for c in spec.iter().flat_map(|r| &r.criteria) {
+        let status = if c.passes { "PASS" } else { "FAIL" };
+        let line = serde_json::json!({
+            "schema_version": "1.0",
+            "test_id": c.test_id,
+            "name": format!("{}_world", c.test_id.to_lowercase().replace('-', "_")),
+            "status": status
+        });
+        checks.insert(
+            c.check_id(),
+            serde_json::json!({
+                "mode": "product",
+                "artifacts": ["test-results.jsonl"],
+                "timeout_seconds": 60,
+                "argv": ["sh", "-c", format!("printf '%s\\n' '{line}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"; test {status} = PASS")]
+            }),
+        );
+    }
+    let plan =
+        serde_json::json!({"schema_version": "1.0", "plan_id": "m2t13-world", "checks": checks});
+    std::fs::write(
+        world.project().join("tests/check-plan.json"),
+        format!("{}\n", serde_json::to_string_pretty(&plan)?),
+    )?;
+    world.git(&["add", "docs/spec", "tests/check-plan.json"])?;
+    world.git(&["commit", "-q", "-m", "spec revision"])?;
+    Ok(index.sha256().to_owned())
+}
+
+/// Open Ctrl+P -> Status page (index 4), scroll through every line, collect all unique lines, then Esc.
+fn s4_read_status_page(pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
+    pty.send(&[0x10])?;
+    for _ in 0..4 {
+        pty.send(b"\x1b[B")?;
+    }
+    pty.send(b"\r")?;
+    let mut screen = pty::screen_until(pty, rows, cols, Duration::from_secs(15), |s| {
+        s.contains("mode ")
+    })?;
+    let mut seen: Vec<String> = Vec::new();
+    let mut add = |text: &str| {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !seen.iter().any(|existing| existing == trimmed) {
+                seen.push(trimmed.to_owned());
+            }
+        }
+    };
+    add(&screen);
+    for _ in 0..45 {
+        let prev = screen.clone();
+        pty.send(b"\x1b[B")?;
+        std::thread::sleep(Duration::from_millis(80));
+        screen = pty::snapshot(&pty.output(), rows, cols)?;
+        add(&screen);
+        if screen == prev {
+            break;
+        }
+    }
+    pty.send(b"\x1b")?;
+    std::thread::sleep(Duration::from_millis(120));
+    Ok(seen.join("\n"))
+}
+
+/// Open Ctrl+P -> Team (index 1), move selection to `role`, press Enter to Focus on `role`
+/// (handling the shared-agent disambiguation picker when the agent owns multiple roles).
+fn s4_focus_role(pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
+    let want = format!("> {role}");
+    let focused_head = format!("聚焦 {role}");
+    pty.send(&[0x10])?;
+    pty.send(b"\x1b[B")?;
+    pty.send(b"\r")?;
+    pty::screen_until(pty, rows, cols, WAIT, |s| s.contains("团队"))?;
+    for _ in 0..10 {
+        pty.send(b"\x1b[A")?;
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    let mut screen = pty::snapshot(&pty.output(), rows, cols)?;
+    for _ in 0..16 {
+        if screen.contains(&want) {
+            break;
+        }
+        pty.send(b"\x1b[B")?;
+        std::thread::sleep(Duration::from_millis(80));
+        screen = pty::snapshot(&pty.output(), rows, cols)?;
+    }
+    assert!(
+        screen.contains(&want),
+        "could not select {want} in:\n{screen}"
+    );
+    pty.send(b"\r")?;
+    let after = pty::screen_until(pty, rows, cols, Duration::from_secs(15), |s| {
+        s.contains(&focused_head) || s.contains("选择聚焦")
+    })?;
+    if after.contains(&focused_head) {
+        return Ok(after);
+    }
+    let mut picker = after;
+    for _ in 0..16 {
+        if picker.contains(&want) {
+            break;
+        }
+        pty.send(b"\x1b[B")?;
+        std::thread::sleep(Duration::from_millis(80));
+        picker = pty::snapshot(&pty.output(), rows, cols)?;
+    }
+    assert!(
+        picker.contains(&want),
+        "could not pick {want} in focus picker:\n{picker}"
+    );
+    pty.send(b"\r")?;
+    pty::screen_until(pty, rows, cols, Duration::from_secs(15), |s| {
+        s.contains(&focused_head)
+    })
+}
+
+/// AC-014-01 end-to-end (real producers + PTY): requirement-level `2/3 accepted` (vs 3/4 ACs and
+/// out-of-scope RQ3), 5 done + 2 blocked tasks separate from Run-level `blocked_reason`, OPEN=2 /
+/// REOPENED=1 / RESOLVED=1, Focus showing `resolved-Y` (never configured `requested-X`) and
+/// `未知（qa/pi，...）` (never `0`/`$0`/`0%`), C2 reset to `0/3` with `budget.risk`, and spec r2
+/// (+1/-1) with historical `2/3` preserved only in history.
+#[test]
+fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
+    use serde_json::json;
+    let world = world::World::named("m4t06-01401")?;
+    let spec_r1 = vec![
+        world::Requirement {
+            id: "REQ-101".to_owned(),
+            title: "需求一".to_owned(),
+            criteria: vec![
+                world::Criterion {
+                    id: "AC-101-01".to_owned(),
+                    body: "标准一".to_owned(),
+                    test_id: "TEST-101-01".to_owned(),
+                    passes: true,
+                },
+                world::Criterion {
+                    id: "AC-101-02".to_owned(),
+                    body: "标准二".to_owned(),
+                    test_id: "TEST-101-02".to_owned(),
+                    passes: true,
+                },
+            ],
+        },
+        world::Requirement {
+            id: "REQ-102".to_owned(),
+            title: "需求二".to_owned(),
+            criteria: vec![world::Criterion {
+                id: "AC-102-01".to_owned(),
+                body: "标准三".to_owned(),
+                test_id: "TEST-102-01".to_owned(),
+                passes: true,
+            }],
+        },
+        world::Requirement {
+            id: "REQ-103".to_owned(),
+            title: "需求三".to_owned(),
+            criteria: vec![world::Criterion {
+                id: "AC-103-01".to_owned(),
+                body: "标准四".to_owned(),
+                test_id: "TEST-103-01".to_owned(),
+                passes: true,
+            }],
+        },
+    ];
+    let sha_r1 = world.commit_project(&spec_r1)?;
+    world.configure(
+        &[
+            ("commander", "codex"),
+            ("cto", "claude"),
+            ("developer", "claude"),
+            ("researcher", "pi"),
+            ("reviewer", "claude"),
+        ],
+        "[team.qa]\nagent = \"pi\"\nmodel = \"requested-X\"\n\n[budget]\nmax_iterations = 7\n",
+    )?;
+    world.setting(&["pi_state_model"], json!("resolved-Y"))?;
+    world.setting(
+        &["commander", "plan"],
+        json!([
+            {"suffix": "t1", "requirement_ids": ["REQ-101", "REQ-102"]},
+            {"suffix": "t2", "depends_on": ["t1"], "requirement_ids": ["REQ-101", "REQ-102"]},
+            {"suffix": "t3", "depends_on": ["t2"], "requirement_ids": ["REQ-101", "REQ-102"]},
+            {"suffix": "t4", "depends_on": ["t3"], "requirement_ids": ["REQ-101", "REQ-102"]},
+            {"suffix": "t5", "depends_on": ["t4"], "requirement_ids": ["REQ-101", "REQ-102"]},
+            {"suffix": "blk1", "depends_on": ["t5"], "requirement_ids": ["REQ-101"]},
+            {"suffix": "blk2", "depends_on": ["t5"], "requirement_ids": ["REQ-102"]},
+        ]),
+    )?;
+    world.setting(
+        &["commander", "more"],
+        json!({
+            "on": "TRIGGER_C6_FROZEN",
+            "tasks": [{"suffix": "t6", "requirement_ids": ["REQ-101", "REQ-102"]}]
+        }),
+    )?;
+    world.setting(
+        &["developer", "tasks", "blk1"],
+        json!({"status": "BLOCKED", "commit": false, "on_retry_complete": true}),
+    )?;
+    world.setting(
+        &["developer", "tasks", "blk2"],
+        json!({"status": "BLOCKED", "commit": false}),
+    )?;
+    // 6 verification rounds before C6: t1-round1 (repair) + t1-round2 (accepted) + t2..t5 (accepted) = 6/7 iterations -> budget.risk!
+    world.setting(
+        &["verifiers", "qa"],
+        json!({
+            "checks": ["check-ac-101-01", "check-ac-101-02", "check-ac-102-01"],
+            "report": "PASS",
+            "scope": ["AC-101-01", "AC-101-02", "AC-102-01"],
+            "resolved_model": "resolved-Y",
+            "result_usage": {"input": 10},
+            "result_cost_usd": null,
+            "turns": [
+                {}, {}, {}, {}, {}, {},
+                {"hold_gate": "release-c6-qa.gate"}
+            ]
+        }),
+    )?;
+    world.setting(
+        &["verifiers", "reviewer"],
+        json!({
+            "report": "PASS",
+            "scope": ["AC-101-01", "AC-101-02", "AC-102-01"],
+            "turns": [
+                {
+                    "report": "FAIL",
+                    "findings": [
+                        {"id": "f-open-a", "severity": "low", "summary": "s4-open-a"},
+                        {"id": "f-reopen-c", "severity": "high", "summary": "s4-reopen-c"},
+                        {"id": "f-resolve-d", "severity": "high", "summary": "s4-resolve-d"}
+                    ]
+                },
+                {
+                    "report": "PASS",
+                    "findings": [],
+                    "confirmations": [
+                        {"issue_id": "$ISSUE:s4-reopen-c", "state": "RESOLVED", "observed": "verified fixed"},
+                        {"issue_id": "$ISSUE:s4-resolve-d", "state": "RESOLVED", "observed": "verified fixed"}
+                    ]
+                },
+                {"report": "PASS", "findings": []},
+                {"report": "PASS", "findings": []},
+                {"report": "PASS", "findings": []},
+                {
+                    "report": "PASS",
+                    "findings": [
+                        {"id": "$ISSUE:s4-reopen-c", "severity": "low", "summary": "s4-open-b"}
+                    ]
+                },
+                {"hold_gate": "release-c6-rev.gate"}
+            ]
+        }),
+    )?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_host())?;
+    let outcome = (|| -> R {
+        let run = s4_approve_first_and_start_run(&runtime, &host, "s4-01401", "BUILD", &sha_r1)?;
+
+        // Wait until 5 tasks ACCEPTED (C5 ACCEPTED, iterations=6/7 triggering budget.risk) and 2 BLOCKED.
+        let snap1 = s4_wait_run(&runtime, &host, &run, Duration::from_secs(120), |s| {
+            let p = &s["projection"]["progress"];
+            let st = &s["projection"]["status"];
+            p["requirements_accepted"].as_i64() == Some(2)
+                && p["requirements_total"].as_i64() == Some(3)
+                && p["issues_open"].as_i64() == Some(2)
+                && p["issues_reopened"].as_i64() == Some(1)
+                && st["blocked_tasks"].as_i64() == Some(2)
+                && st["budget"]["risks"]
+                    .as_array()
+                    .is_some_and(|r| !r.is_empty())
+        })?;
+        assert_eq!(
+            snap1["projection"]["status"]["blocked_tasks"].as_i64(),
+            Some(2),
+            "getRun must expose projection.status.blocked_tasks=2: {}",
+            snap1["projection"]
+        );
+        assert!(
+            snap1["projection"]["status"]["budget"]["risks"]
+                .as_array()
+                .is_some_and(|r| !r.is_empty()),
+            "getRun must expose projection.status.budget.risks: {}",
+            snap1["projection"]
+        );
+        let c5 = snap1["projection"]["progress"]["candidate_id"]
+            .as_str()
+            .ok_or("c5 candidate_id")?
+            .to_owned();
+        assert_eq!(
+            snap1["projection"]["acceptance"]["accepted"].as_i64(),
+            Some(3),
+            "3 of 4 ACs passed while 2 of 3 requirements accepted"
+        );
+        assert_eq!(snap1["projection"]["acceptance"]["total"].as_i64(), Some(4));
+
+        let mut pty = Pty::new(32, 120)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        let screen1 = pty::screen_until(&pty, 32, 120, Duration::from_secs(20), |s| {
+            s.contains("2/3 accepted") && s.contains("blocked=2 open=2 reopened=1")
+        })?;
+        assert!(
+            !screen1.contains("3/4 accepted"),
+            "statusline must show requirement 2/3, never AC 3/4:\n{screen1}"
+        );
+        assert!(
+            !screen1.contains("blocked=3"),
+            "Run-level blocked_reason must not be added to blocked task count:\n{screen1}"
+        );
+
+        let status1 = s4_read_status_page(&mut pty, 32, 120)?;
+        assert!(status1.contains("requirements 2/3 accepted"), "{status1}");
+        assert!(status1.contains("blocked 2"), "{status1}");
+        assert!(status1.contains("open 2"), "{status1}");
+        assert!(status1.contains("reopened 1"), "{status1}");
+        assert!(
+            status1.contains("预算 风险 max_iterations 6/7"),
+            "budget.risk missing on status page:\n{status1}"
+        );
+        assert!(
+            status1.contains(&format!("历史 ACCEPTED {c5} (r1): 2/3 accepted")),
+            "historical ACCEPTED missing:\n{status1}"
+        );
+
+        // Verify configured requested-X is kept only in team/config details, while Focus shows resolved-Y.
+        let qa_team = snap1["projection"]["team"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|m| m["role"] == "qa"))
+            .ok_or("qa team entry")?;
+        assert_eq!(qa_team["model"], "requested-X");
+
+        // Focus on qa (pi): must display resolved-Y (never requested-X) and explicit unknown for context & cost.
+        let qa_focus = s4_focus_role(&mut pty, 32, 120, "qa")?;
+        assert!(
+            qa_focus.contains("resolved-Y"),
+            "Focus must show resolved_model resolved-Y:\n{qa_focus}"
+        );
+        assert!(
+            !qa_focus.contains("requested-X"),
+            "Focus must never substitute configured requested-X:\n{qa_focus}"
+        );
+        assert!(
+            qa_focus.contains("未知（qa/pi，"),
+            "Focus must show 未知（qa/pi，原因） for unknown usage/cost:\n{qa_focus}"
+        );
+        assert!(
+            !qa_focus.contains("$0") && !qa_focus.contains("0%"),
+            "Focus must never render $0 or 0% for unknown:\n{qa_focus}"
+        );
+        // Return to Workspace before triggering C6.
+        pty.send(&[0x10])?;
+        pty.send(b"\r")?;
+
+        // Trigger C6 (FROZEN/VERIFYING, held before qa finishes) by continuing blk1 -> attempt-2 commits & freezes C6.
+        let blk1_qid = snap1["projection"]["questions"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find_map(|q| {
+                    q["task_id"]
+                        .as_str()
+                        .filter(|t| t.ends_with("-blk1"))
+                        .and_then(|_| q["question_id"].as_str())
+                        .map(str::to_owned)
+                })
+            })
+            .ok_or_else(|| {
+                format!(
+                    "missing blk1 question in {}",
+                    snap1["projection"]["questions"]
+                )
+            })?;
+        s4_run_command(
+            &runtime,
+            &host,
+            &run,
+            "s4-01401-c6",
+            "AnswerQuestion",
+            json!({"question_id": blk1_qid, "choice_id": "continue", "answer": "continue"}),
+        )?;
+        let snap2 = s4_wait_run(&runtime, &host, &run, Duration::from_secs(60), |s| {
+            let p = &s["projection"]["progress"];
+            p["candidate_id"].as_str().is_some_and(|cid| cid != c5)
+                && p["requirements_accepted"].as_i64() == Some(0)
+        })?;
+        assert_eq!(snap2["projection"]["progress"]["requirements_total"], 3);
+        pty::screen_until(&pty, 32, 120, Duration::from_secs(20), |s| {
+            s.contains("0/3 accepted")
+        })?;
+        let status2 = s4_read_status_page(&mut pty, 32, 120)?;
+        assert!(status2.contains("requirements 0/3 accepted"), "{status2}");
+        assert!(
+            status2.contains(&format!("历史 ACCEPTED {c5} (r1): 2/3 accepted")),
+            "historical 2/3 must remain only in history after C6 freeze:\n{status2}"
+        );
+
+        // Spec r2: add REQ-104, remove REQ-103 -> 3 requirements, +1/-1, 0/3 accepted.
+        let spec_r2 = vec![
+            spec_r1[0].clone(),
+            spec_r1[1].clone(),
+            world::Requirement {
+                id: "REQ-104".to_owned(),
+                title: "需求四".to_owned(),
+                criteria: vec![world::Criterion {
+                    id: "AC-104-01".to_owned(),
+                    body: "标准五".to_owned(),
+                    test_id: "TEST-104-01".to_owned(),
+                    passes: true,
+                }],
+            },
+        ];
+        let sha_r2 = s4_write_spec_revision(&world, &spec_r2)?;
+        s4_run_command(
+            &runtime,
+            &host,
+            &run,
+            "s4-01401-propose-r2",
+            "ProposeSpecChange",
+            json!({"spec_sha256": sha_r2, "reason": "add REQ-104 remove REQ-103"}),
+        )?;
+        s4_approve_spec(&runtime, &host, &run, "s4-01401-approve-r2", &sha_r2)?;
+        let snap3 = s4_wait_run(&runtime, &host, &run, Duration::from_secs(20), |s| {
+            s["projection"]["progress"]["spec_revision"].as_i64() == Some(2)
+        })?;
+        assert_eq!(snap3["projection"]["progress"]["requirements_accepted"], 0);
+        assert_eq!(snap3["projection"]["progress"]["requirements_total"], 3);
+        assert_eq!(snap3["projection"]["progress"]["scope_added"], 1);
+        assert_eq!(snap3["projection"]["progress"]["scope_removed"], 1);
+
+        let screen3 = pty::screen_until(&pty, 32, 120, Duration::from_secs(20), |s| {
+            s.contains("0/3 accepted") && s.contains("r2 +1/-1")
+        })?;
+        assert!(screen3.contains("r2 +1/-1"), "{screen3}");
+        let status3 = s4_read_status_page(&mut pty, 32, 120)?;
+        assert!(status3.contains("requirements 0/3 accepted"), "{status3}");
+        assert!(
+            status3.contains("spec revision 2 added 1 removed 1"),
+            "spec diff missing:\n{status3}"
+        );
+        assert!(
+            status3.contains(&format!("历史 ACCEPTED {c5} (r1): 2/3 accepted")),
+            "historical 2/3 must remain only under history after r2:\n{status3}"
+        );
+
+        // Release held verifiers before shutdown.
+        let _ = std::fs::write(world.fakes().join("release-c6-qa.gate"), "go\n");
+        let _ = std::fs::write(world.fakes().join("release-c6-rev.gate"), "go\n");
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
+/// AC-014-03 end-to-end (real producers + PTY): three statusline levels (`minimal`, `standard`,
+/// `custom`), 80/120/180×32 wrapping & status-page overflow, atomic `.hoh/config.toml` persistence
+/// across reopen, Focus-only fields (`agent`/`model`/`context`) isolation, single `getRun` H with
+/// separate Timeline `last_applied_seq`, and invalid `statusline_fields` refusal keeping old config.
+#[test]
+fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusal() -> R {
+    use serde_json::json;
+    let world = world::World::named("m4t06-01403")?;
+    let spec = world::fixture_spec();
+    let sha = world.commit_project(&spec)?;
+    world.configure(
+        &world::TEAM,
+        "# keep-comment-01403\n[budget]\nmax_iterations = 5\n",
+    )?;
+    world.setting(
+        &["developer"],
+        json!({
+            "resolved_model": "claude-s4-01403",
+            "result_usage": {"input_tokens": 30, "output_tokens": 5},
+            "result_context_limit": 100,
+            "result_cost_usd": 0.42
+        }),
+    )?;
+    world.setting(
+        &["verifiers", "qa"],
+        json!({"checks": ["check-ac-901-01"], "report": "PASS", "scope": ["AC-901-01"]}),
+    )?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_host())?;
+    let outcome = (|| -> R {
+        let run = s4_approve_first_and_start_run(&runtime, &host, "s4-01403", "BUILD", &sha)?;
+        let snap = s4_wait_run(&runtime, &host, &run, Duration::from_secs(60), |s| {
+            s["projection"]["progress"]["requirements_accepted"].as_i64() == Some(1)
+        })?;
+        let cand = snap["projection"]["progress"]["candidate_id"]
+            .as_str()
+            .ok_or("candidate_id")?
+            .to_owned();
+        let branch = world
+            .git(&["rev-parse", "--abbrev-ref", "HEAD"])?
+            .trim()
+            .to_owned();
+
+        // 180×32 default standard: mandatory + git + candidate + elapsed + budget all visible.
+        let mut pty = Pty::new(32, 180)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        let wide = pty::screen_until(&pty, 32, 180, Duration::from_secs(20), |s| {
+            s.contains("1/1 accepted")
+                && s.contains(&format!("git {branch}"))
+                && s.contains(&format!("candidate {cand}"))
+                && s.contains("elapsed ")
+                && s.contains("budget ")
+        })?;
+        assert!(wide.contains("H"), "getRun H marker missing:\n{wide}");
+        assert!(
+            wide.contains("事件 ") && wide.contains(" · #"),
+            "Timeline seq missing:\n{wide}"
+        );
+        let p_git = wide.find(&format!("git {branch}")).ok_or("git pos")?;
+        let p_cand = wide.find(&format!("candidate {cand}")).ok_or("cand pos")?;
+        let p_elapsed = wide.find("elapsed ").ok_or("elapsed pos")?;
+        let p_budget = wide.find("budget ").ok_or("budget pos")?;
+        assert!(
+            p_git < p_cand && p_cand < p_elapsed && p_elapsed < p_budget,
+            "standard statusline fields must be in order git < candidate < elapsed < budget:\n{wide}"
+        );
+
+        // 120×32 and 80×32 narrow wrapping: mandatory fields preserved, overflow listed on Status page.
+        pty.resize(32, 120)?;
+        let mid = pty::screen_until(&pty, 32, 120, WAIT, |s| s.contains("1/1 accepted"))?;
+        assert!(mid.contains("blocked=0 open=0 reopened=0"), "{mid}");
+        pty.resize(32, 80)?;
+        let narrow = pty::screen_until(&pty, 32, 80, WAIT, |s| {
+            s.contains("1/1 accepted") && s.contains("blocked=0 open=0 reopened=0")
+        })?;
+        assert!(narrow.contains("BUILD"), "{narrow}");
+        let status_narrow = s4_read_status_page(&mut pty, 32, 80)?;
+        assert!(
+            status_narrow.contains(&format!("git {branch}"))
+                && status_narrow.contains(&format!("candidate {cand}")),
+            "Status page must hold all overflow fields:\n{status_narrow}"
+        );
+        pty.resize(32, 180)?;
+        pty::screen_until(&pty, 32, 180, WAIT, |s| {
+            s.contains(&format!("git {branch}"))
+        })?;
+
+        // Switch to minimal via /statusline minimal -> persists to .hoh/config.toml atomically.
+        pty.send(b"/statusline minimal\r")?;
+        let minimal_screen = pty::screen_until(&pty, 32, 180, WAIT, |s| {
+            s.contains("1/1 accepted") && !s.contains(&format!("git {branch}"))
+        })?;
+        assert!(
+            !minimal_screen.contains(&format!("candidate {cand}")),
+            "{minimal_screen}"
+        );
+        assert!(!minimal_screen.contains("elapsed "), "{minimal_screen}");
+        assert!(!minimal_screen.contains("budget "), "{minimal_screen}");
+        let cfg_text = std::fs::read_to_string(world.project().join(".hoh/config.toml"))?;
+        assert!(cfg_text.contains("# keep-comment-01403"), "{cfg_text}");
+        assert!(cfg_text.contains("statusline = \"minimal\""), "{cfg_text}");
+
+        // Reopen attach: minimal persists.
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        let mut pty2 = Pty::new(32, 180)?;
+        let mut child2 = world.hoh_pty(&pty2, &["attach", &run])?;
+        let reopened_min = pty::screen_until(&pty2, 32, 180, Duration::from_secs(20), |s| {
+            s.contains("1/1 accepted")
+        })?;
+        assert!(
+            !reopened_min.contains(&format!("git {branch}"))
+                && !reopened_min.contains(&format!("candidate {cand}")),
+            "minimal did not persist across reopen:\n{reopened_min}"
+        );
+
+        // Switch to custom [budget, candidate] -> persists across reopen.
+        pty2.send(b"/statusline custom budget candidate\r")?;
+        let custom_screen = pty::screen_until(&pty2, 32, 180, WAIT, |s| {
+            s.contains("budget ") && s.contains(&format!("candidate {cand}"))
+        })?;
+        assert!(
+            !custom_screen.contains(&format!("git {branch}")),
+            "{custom_screen}"
+        );
+        assert!(!custom_screen.contains("elapsed "), "{custom_screen}");
+        let c_budget = custom_screen.find("budget ").ok_or("custom budget pos")?;
+        let c_cand = custom_screen
+            .find(&format!("candidate {cand}"))
+            .ok_or("custom cand pos")?;
+        assert!(
+            c_budget < c_cand,
+            "custom [budget, candidate] must preserve configured order:\n{custom_screen}"
+        );
+        let cfg_custom = std::fs::read_to_string(world.project().join(".hoh/config.toml"))?;
+        assert!(
+            cfg_custom.contains("statusline = \"custom\""),
+            "{cfg_custom}"
+        );
+        assert!(
+            cfg_custom.contains("budget") && cfg_custom.contains("candidate"),
+            "{cfg_custom}"
+        );
+
+        // Invalid statusline_fields (unknown, duplicate, >8) refused; old valid config stays intact.
+        for bad in [
+            "/statusline custom git bogus_field\r",
+            "/statusline custom git git\r",
+            "/statusline custom git candidate elapsed budget agent model context activity git\r",
+        ] {
+            pty2.send(bad.as_bytes())?;
+            pty::screen_until(&pty2, 32, 180, WAIT, |s| {
+                s.contains("statusline") && s.contains("拒绝")
+            })?;
+        }
+        let cfg_after_bad = std::fs::read_to_string(world.project().join(".hoh/config.toml"))?;
+        assert_eq!(
+            cfg_after_bad, cfg_custom,
+            "invalid update must not overwrite config"
+        );
+
+        // Reopen attach: custom [budget, candidate] persists.
+        signal(&child2, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child2, WAIT)?.code(), Some(143));
+        pty2.drained(WAIT)?;
+        let mut pty3 = Pty::new(32, 180)?;
+        let mut child3 = world.hoh_pty(&pty3, &["attach", &run])?;
+        let reopened_custom = pty::screen_until(&pty3, 32, 180, Duration::from_secs(20), |s| {
+            s.contains("budget ") && s.contains(&format!("candidate {cand}"))
+        })?;
+        assert!(
+            !reopened_custom.contains(&format!("git {branch}")),
+            "{reopened_custom}"
+        );
+
+        // Focus-only fields (agent/model/context): absent in Workspace, shown in Focus.
+        pty3.send(b"/statusline custom agent model context\r")?;
+        let ws_focus_fields = pty::screen_until(&pty3, 32, 180, WAIT, |s| {
+            s.contains("1/1 accepted") && !s.contains(&format!("candidate {cand}"))
+        })?;
+        assert!(
+            !ws_focus_fields.contains("agent developer/claude")
+                && !ws_focus_fields.contains("model claude-s4-01403")
+                && !ws_focus_fields.contains("context 30%"),
+            "Focus-only fields must not appear without Focus:\n{ws_focus_fields}"
+        );
+        let dev_focus = s4_focus_role(&mut pty3, 32, 180, "developer")?;
+        assert!(
+            dev_focus.contains("agent developer/claude")
+                && dev_focus.contains("model claude-s4-01403")
+                && dev_focus.contains("context 30% (30/100)"),
+            "Focus-only fields must appear in Focus:\n{dev_focus}"
+        );
+
+        // Single getRun H & separate Timeline last_applied_seq: send an input so SSE seq advances.
+        let before_seq = status_seq(&dev_focus).unwrap_or(0);
+        s4_run_command(
+            &runtime,
+            &host,
+            &run,
+            "s4-01403-sse",
+            "SendInput",
+            json!({"text": "sse-advance-01403", "target_role": null, "input_kind": "ASK"}),
+        )?;
+        let advanced = pty::screen_until(&pty3, 32, 180, WAIT, |s| {
+            status_seq(s).is_some_and(|seq| seq > before_seq)
+        })?;
+        let page = s4_read_status_page(&mut pty3, 32, 180)?;
+        assert!(
+            page.contains("snapshot_h ") && page.contains("last_applied_seq "),
+            "Status page must show getRun H separately from Timeline last_applied_seq:\n{page}\n{advanced}"
+        );
+
+        signal(&child3, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child3, WAIT)?.code(), Some(143));
+        pty3.drained(WAIT)?;
         Ok(())
     })();
     runtime.block_on(host.shutdown());

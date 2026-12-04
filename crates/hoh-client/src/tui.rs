@@ -17,6 +17,7 @@ mod input;
 #[cfg(test)]
 mod mouse_tests;
 mod settings;
+mod statusline;
 mod terminal;
 #[cfg(test)]
 mod tests;
@@ -737,26 +738,22 @@ fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -
                 app.say(format!("{why}；之后的事件不再跟随（脱离后重新附着可再试）"));
             }
             Got::Event(event) => {
-                let applied = app.event(&event);
-                if applied {
-                    if app.is_stale() {
-                        app.defer_snapshot_refresh();
-                    } else if !yield_now() {
-                        refresh_snapshot(app, link);
-                    } else {
-                        // Ctrl+C or PageUp arrived while this event was queued. The key is
-                        // read first; the refresh waits for the next turn (ADR-041 decision 30).
-                        app.defer_snapshot_refresh();
-                    }
+                if app.event(&event) {
+                    app.defer_snapshot_refresh();
                 }
             }
         }
         let yielding = yield_now();
-        settle_stale(app, link, yielding);
+        if app.maybe_clear_stale() {
+            any = true;
+        }
         // A key already waiting (Ctrl+C during an event storm) is handled before the next getRun.
         if yielding {
-            break;
+            return any;
         }
+    }
+    if settle_stale(app, link, yield_now()) {
+        any = true;
     }
     any
 }

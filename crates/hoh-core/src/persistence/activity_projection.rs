@@ -35,8 +35,12 @@ const WINDOW: usize = 256;
 /// whatever the history of the Run, of other Runs and of older epochs (M4T06S3-105, -200).
 const BINDING_WINDOW: &str = "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq FROM ui_event_index INDEXED BY ui_events_binding_seq WHERE generation = ?1 AND run_id = ?4 AND role = ?2 AND role_epoch = ?5 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq";
 
-/// The Run's in-flight attempts (role, epoch, state, pid).
-const IN_FLIGHT: &str = "SELECT t.role, a.role_epoch, a.state, a.pid FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')";
+/// The Run's in-flight attempts (role, epoch, state, pid, resolved_model).
+const IN_FLIGHT: &str = "SELECT t.role, a.role_epoch, a.state, a.pid, a.resolved_model FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')";
+
+/// The newest attempt's epoch and resolved model for a binding's session, bounded by LIMIT 1 on
+/// `attempts_session` (M4T06S3-105).
+const LATEST_SESSION_MODEL: &str = "SELECT a.role_epoch, a.resolved_model FROM (SELECT rowid FROM attempts WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1) w JOIN attempts a ON a.rowid = w.rowid";
 
 /// The roles of the tasks the Run's latest `schedule.round` at seq <= `?2` waited, with its seq and time.
 const LATEST_ROUND_WAITED: &str = "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'schedule.round' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waited') JOIN tasks t ON t.task_id = json_each.value";
@@ -55,17 +59,21 @@ pub(super) fn load(
     let super::ui_projection::UiServingIndexStatus::Ready { generation, .. } = index else {
         return Ok(ActivityView::rebuilding());
     };
-    let bindings = team
-        .members
-        .iter()
-        .filter(|member| !member.removed)
-        .map(|member| BindingInput {
+    let mut bindings = Vec::new();
+    for member in team.members.iter().filter(|member| !member.removed) {
+        let resolved_model = latest_session_model(
+            conn,
+            member.session_id.as_deref().unwrap_or(""),
+            member.role_epoch,
+        )?;
+        bindings.push(BindingInput {
             role: member.role.clone(),
             role_epoch: member.role_epoch,
             agent: member.agent.clone(),
             session_id: member.session_id.clone(),
-        })
-        .collect::<Vec<_>>();
+            resolved_model,
+        });
+    }
     let mut facts = Vec::new();
     // (role, oldest seq) of each binding whose window is full: it covers only its rows from there.
     // The oldest is the window's minimum seq, not its first row: it does not rest on the row order
@@ -153,10 +161,31 @@ fn in_flight(conn: &Connection, run_id: &str) -> Result<Vec<AttemptInput>, Persi
                 role_epoch: row.get(1)?,
                 state: row.get(2)?,
                 pid: row.get(3)?,
+                resolved_model: row.get(4)?,
             })
         })
         .map_err(sqlite_error)?;
     rows.collect::<Result<_, _>>().map_err(sqlite_error)
+}
+
+fn latest_session_model(
+    conn: &Connection,
+    session_id: &str,
+    role_epoch: i64,
+) -> Result<Option<String>, PersistError> {
+    let mut statement = conn.prepare(LATEST_SESSION_MODEL).map_err(sqlite_error)?;
+    let mut rows = statement
+        .query_map(params![session_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(sqlite_error)?;
+    if let Some(row) = rows.next() {
+        let (epoch, model) = row.map_err(sqlite_error)?;
+        if epoch == role_epoch {
+            return Ok(model);
+        }
+    }
+    Ok(None)
 }
 
 fn latest_marks(

@@ -60,7 +60,11 @@ pub mod questions;
 mod read_handle;
 mod readiness;
 mod requirement_progress;
+mod status_projection;
 mod timeline;
+pub use status_projection::{
+    BudgetCapView, BudgetRiskView, BudgetStatusView, LastAcceptedView, StatusView,
+};
 mod ui;
 #[cfg_attr(not(test), allow(dead_code))] // CR-044 backfill consumer follows the producer audit.
 mod ui_payload;

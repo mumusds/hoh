@@ -309,11 +309,11 @@ def bridge_write(path, record):
         f.write(json.dumps(record, ensure_ascii=False) + '\n')
 
 
-def task_result(ident, status, summary, next_action):
+def task_result(ident, status, summary, next_action, issues=None):
     bridge_write(ident['输出文件'], {
         'schema_version': '1.0', 'run_id': ident['run_id'], 'task_id': ident['task_id'],
         'attempt_id': ident['attempt_id'], 'role': ident['role'], 'role_epoch': int(ident['role_epoch']),
-        'status': status, 'summary': summary, 'candidate_id': None, 'evidence': [], 'issues': [],
+        'status': status, 'summary': summary, 'candidate_id': None, 'evidence': [], 'issues': issues or [],
         'next_action': next_action})
 
 
@@ -371,7 +371,7 @@ def plan(run, tasks, basis, reqs):
     payload = {'kind': 'create_tasks', 'plan': {'tasks': [
         {'task_id': run + '-' + t['suffix'], 'title': 'fixture ' + t['suffix'], 'role': t.get('role', 'developer'),
          'writer': t.get('writer', True), 'depends_on': [run + '-' + d for d in t.get('depends_on', [])],
-         'requirement_ids': reqs} for t in tasks]}}
+         'requirement_ids': t.get('requirement_ids', reqs)} for t in tasks]}}
     if basis:
         payload['basis'] = basis
     return payload
@@ -515,19 +515,76 @@ def developer(ident, cfg):
         while not os.path.exists(gate):
             time.sleep(0.05)
     time.sleep(float(d.get('seconds', 0)))
-    if d.get('commit', True):
+    is_retry = not (ident.get('attempt_id') or '').endswith('/attempt-1')
+    commit = d.get('commit', True)
+    status = d.get('status', 'COMPLETED')
+    if is_retry and d.get('on_retry_complete'):
+        commit = True
+        status = 'COMPLETED'
+    if commit:
         with open('fake-work.txt', 'a', encoding='utf-8') as f:
             f.write(ident['attempt_id'] + '\n')
         git = ['git', '-c', 'user.name=fake', '-c', 'user.email=fake@example.invalid']
         subprocess.run(git + ['add', 'fake-work.txt'], check=True, stdout=subprocess.DEVNULL)
         subprocess.run(git + ['commit', '-q', '-m', 'fake work ' + ident['attempt_id']], check=True,
                        stdout=subprocess.DEVNULL)
-    task_result(ident, d.get('status', 'COMPLETED'), 'done by the fake developer', 'verify')
+    task_result(ident, status, 'done by the fake developer', 'verify')
     return '已完成'
 
 
-def verifier(role, ident, text, cfg):
+def verifier_cfg(cfg, role, advance=False):
     v = cfg.get('verifiers', {}).get(role, {})
+    turns = v.get('turns')
+    if not turns:
+        return v
+    counter = os.path.join(WORLD, 'verifier-' + role + '.count')
+    try:
+        with open(counter, encoding='utf-8') as f:
+            idx = int(f.read().strip() or '0')
+    except FileNotFoundError:
+        idx = 0
+    if advance:
+        with open(counter, 'w', encoding='utf-8') as f:
+            f.write(str(idx + 1))
+    picked = turns[idx] if idx < len(turns) else turns[-1]
+    return dict(v, **picked)
+
+
+def is_spec_review(ident):
+    tid = ident.get('task_id') or ''
+    return '/review/' in tid and tid.endswith('/task')
+
+
+def role_behaviour(cfg, ident):
+    role = ident.get('role', '')
+    if is_spec_review(ident):
+        return {}
+    if role in ('qa', 'reviewer'):
+        return verifier_cfg(cfg, role, advance=False)
+    return behaviour(cfg, ident)
+
+
+def run_stream_steps(steps, emit_fn):
+    for step in steps or []:
+        gate = step.get('gate')
+        if gate:
+            path = os.path.join(WORLD, gate)
+            while not os.path.exists(path):
+                time.sleep(0.05)
+        for frame in step.get('frames') or []:
+            emit_fn(json.loads(json.dumps(frame)))
+        done = step.get('done')
+        if done:
+            with open(os.path.join(WORLD, done), 'w', encoding='utf-8') as f:
+                f.write('done\n')
+
+
+def verifier(role, ident, text, cfg):
+    if is_spec_review(ident):
+        task_result(ident, 'COMPLETED', 'spec reviewed by fake ' + role, 'report')
+        block = {'role': role, 'status': 'PASS', 'scope': ['docs/spec'], 'findings': []}
+        return '规格审查完成\n```hoh-report\n' + json.dumps(block, ensure_ascii=False) + '\n```\n'
+    v = verifier_cfg(cfg, role, advance=True)
     # FLAKE-17: wait before the check and the report. A passable join, and the supervision it wakes, stays unwritten
     # until the test creates this file under the world's fakes.
     if v.get('hold_gate'):
@@ -541,8 +598,52 @@ def verifier(role, ident, text, cfg):
                                 'check': check, 'exit': done.returncode,
                                 'output': done.stdout.decode('utf-8', 'replace')[-2000:]})
     scope = v.get('scope') or [k for k in section(text, '#### 验收标准') if k.startswith('AC-')] or ['fixture']
-    block = {'role': role, 'status': v.get('report', 'PASS'), 'scope': scope, 'findings': v.get('findings', [])}
-    task_result(ident, v.get('result', 'COMPLETED'), 'verified by the fake ' + role, 'report')
+    raw_findings = v.get('findings', [])
+    findings = []
+    confirmations = []
+    if any(isinstance(f, dict) and str(f.get('id', '')).startswith('$ISSUE:') for f in raw_findings) or v.get('confirmations'):
+        root = cfg.get('project') or os.getcwd()
+        db = sqlite3.connect(os.path.join(root, '.hoh', 'state.db'), timeout=10)
+        try:
+            def lookup_issue(spec):
+                needle = spec[len('$ISSUE:'):]
+                row = db.execute(
+                    'SELECT issue_id FROM issues WHERE run_id = ? AND instr(description, ?) > 0 ORDER BY rowid DESC LIMIT 1',
+                    (ident.get('run_id'), needle),
+                ).fetchone()
+                return row[0] if row else None
+
+            for f in raw_findings:
+                f = dict(f)
+                fid = str(f.get('id', ''))
+                if fid.startswith('$ISSUE:'):
+                    resolved_id = lookup_issue(fid)
+                    if resolved_id:
+                        f['id'] = resolved_id
+                findings.append(f)
+            for item in v.get('confirmations') or []:
+                iid = item.get('issue_id', '')
+                if iid.startswith('$ISSUE:'):
+                    resolved_id = lookup_issue(iid)
+                    if resolved_id:
+                        confirmations.append({
+                            'issue_id': resolved_id,
+                            'state': item.get('state', 'RESOLVED'),
+                            'observed': item.get('observed', 'verified in fixture'),
+                        })
+                elif iid:
+                    entry = dict(item)
+                    entry.setdefault('observed', 'verified in fixture')
+                    confirmations.append(entry)
+        finally:
+            db.close()
+    else:
+        findings = raw_findings
+    block = {'role': role, 'status': v.get('report', 'PASS'), 'scope': scope, 'findings': findings}
+    if confirmations:
+        task_result(ident, v.get('result', 'COMPLETED'), 'verified by the fake ' + role, 'report', confirmations)
+    else:
+        task_result(ident, v.get('result', 'COMPLETED'), 'verified by the fake ' + role, 'report')
     return '验证完成\n```hoh-report\n' + json.dumps(block, ensure_ascii=False) + '\n```\n'
 
 
@@ -604,9 +705,15 @@ def claude():
         emit(frame)
 
     recorded = frames('claude', '2.1.318', 'success', 'stdout.jsonl')
-    b = behaviour(settings(), section(texts(prompt), '#### 本次 Attempt'))
+    ident = section(texts(prompt), '#### 本次 Attempt')
+    b = role_behaviour(settings(), ident)
     if b.get('public_text'):
         recorded = [replaced(f, 'HOH_SAMPLE_OK', b['public_text']) for f in recorded]
+    if 'resolved_model' in b:
+        if b['resolved_model'] is None:
+            recorded[0].pop('model', None)
+        else:
+            recorded[0]['model'] = b['resolved_model']
     out(recorded[0])
     # `assistant_first`: the recording's frames before its result go out before the turn works, so its public
     # assistant message is published while the attempt still runs.
@@ -615,6 +722,7 @@ def claude():
         for frame in recorded[1:]:
             if frame.get('type') != 'result':
                 out(frame)
+    run_stream_steps(b.get('stream_steps'), out)
     final, failure = turn(prompt)
     if failure == 'crash':
         return 1
@@ -625,8 +733,41 @@ def claude():
     for frame in recorded[1:]:
         if early and frame.get('type') != 'result':
             continue
-        if frame.get('type') == 'result' and final is not None:
-            frame['result'] = final
+        if frame.get('type') == 'assistant' and isinstance(frame.get('message'), dict) and 'resolved_model' in b:
+            if b['resolved_model'] is None:
+                frame['message'].pop('model', None)
+            else:
+                frame['message']['model'] = b['resolved_model']
+        if frame.get('type') == 'result':
+            if final is not None:
+                frame['result'] = final
+            if 'result_usage' in b:
+                if b['result_usage'] is None:
+                    frame.pop('usage', None)
+                else:
+                    frame['usage'] = b['result_usage']
+            if 'result_cost_usd' in b:
+                if b['result_cost_usd'] is None:
+                    frame.pop('total_cost_usd', None)
+                else:
+                    frame['total_cost_usd'] = b['result_cost_usd']
+            if 'result_context_limit' in b:
+                if b['result_context_limit'] is None:
+                    frame.pop('modelUsage', None)
+                else:
+                    mname = b.get('resolved_model') or recorded[0].get('model') or 'claude-resolved'
+                    frame['modelUsage'] = {mname: {'canonicalModel': mname, 'contextWindow': b['result_context_limit']}}
+            elif 'resolved_model' in b:
+                if b['resolved_model'] is None:
+                    frame.pop('modelUsage', None)
+                else:
+                    mname = b['resolved_model']
+                    existing = frame.get('modelUsage') or {}
+                    cw = next((v.get('contextWindow') for v in existing.values() if isinstance(v, dict) and v.get('contextWindow')), None)
+                    entry = {'canonicalModel': mname}
+                    if cw is not None:
+                        entry['contextWindow'] = cw
+                    frame['modelUsage'] = {mname: entry}
         out(frame)
     return 0
 
@@ -797,17 +938,47 @@ def pi():
             state = json.loads(json.dumps(recorded[0]))
             state['id'] = m.get('id')
             state['data']['sessionId'], state['data']['sessionFile'] = session, found
+            pi_cfg = settings()
+            if 'pi_state_model' in pi_cfg:
+                if pi_cfg['pi_state_model'] is None:
+                    state['data'].pop('model', None)
+                else:
+                    state['data'].setdefault('model', {})['id'] = pi_cfg['pi_state_model']
             emit(state)
         elif m.get('type') == 'prompt':
             emit(dict(recorded[1], id=m.get('id')))
-            final, failure = turn(m.get('message', ''))
+            prompt_msg = m.get('message', '')
+            ident = section(texts(prompt_msg), '#### 本次 Attempt')
+            b = role_behaviour(settings(), ident)
+            run_stream_steps(b.get('stream_steps'), emit)
+            final, failure = turn(prompt_msg)
             first_delta = True
             for frame in recorded[2:]:
+                frame = json.loads(json.dumps(frame))
                 event = frame.get('assistantMessageEvent', {})
                 if final is not None and event.get('type') == 'text_delta':
                     event['delta'], first_delta = (final if first_delta else ''), False
                 if final is not None:
                     frame = json.loads(json.dumps(frame).replace('"HOH_SAMPLE_OK"', json.dumps(final)))
+                if frame.get('type') == 'message_end' and isinstance(frame.get('message'), dict):
+                    msg = frame['message']
+                    if 'resolved_model' in b:
+                        if b['resolved_model'] is None:
+                            msg.pop('model', None)
+                        else:
+                            msg['model'] = b['resolved_model']
+                    if 'result_usage' in b:
+                        if b['result_usage'] is None:
+                            msg.pop('usage', None)
+                        else:
+                            msg['usage'] = b['result_usage']
+                    if 'result_cost_usd' in b:
+                        usage_obj = msg.get('usage')
+                        if isinstance(usage_obj, dict):
+                            if b['result_cost_usd'] is None:
+                                usage_obj.pop('cost', None)
+                            else:
+                                usage_obj['cost'] = {'total': b['result_cost_usd']}
                 emit(frame)
     return 0
 

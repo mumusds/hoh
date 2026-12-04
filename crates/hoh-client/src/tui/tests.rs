@@ -9020,7 +9020,7 @@ fn s5_a_failure_refuses_the_submission_it_names() {
 
 /// The palette rows the S5 registry must give, in order, written from CR-028 §4 and CTO Q13/Q14
 /// (the first five keep ADR-041 decision 2's order), not read from the registry.
-const S5_PALETTE: [&str; 11] = [
+const S5_PALETTE: [&str; 12] = [
     "工作区",
     "团队",
     "聚焦",
@@ -9032,6 +9032,7 @@ const S5_PALETTE: [&str; 11] = [
     "Issue 清单",
     "Evidence 清单",
     "聚焦 会话筛选",
+    "状态行 切换档位",
 ];
 
 /// The palette row of each action. No wildcard arm: a new `Action` fails to compile here until
@@ -9050,6 +9051,7 @@ fn s5_row_of(action: super::actions::Action) -> usize {
         Action::IssueDrawer => 8,
         Action::EvidenceDrawer => 9,
         Action::FocusSession => 10,
+        Action::StatuslineCycle => 11,
     }
 }
 
@@ -9939,5 +9941,224 @@ fn s6_team_pending_historical_focus_and_session_boundaries() {
     assert!(
         app.take_requests().is_empty(),
         "Focus navigation must post nothing"
+    );
+}
+
+#[test]
+fn s4_statusline_levels_wrapping_focus_isolation_and_persistence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join(".hoh")).expect("mkdir .hoh");
+    std::fs::write(
+        dir.path().join(".hoh/config.toml"),
+        "# keep-unit-comment\nconfig_version = \"1.0\"\n[ui]\nstatusline = \"standard\"\nstatusline_fields = []\n",
+    )
+    .expect("write config");
+    let mut app = App::open(dir.path());
+    app.attach("R-s4", "RUNNING");
+    app.projection(&serde_json::json!({
+        "state": "RUNNING",
+        "revision": 5,
+        "watermark": 42,
+        "projection": {
+            "mode": "BUILD",
+            "blocked_reason": "NEED_DECISION",
+            "active_roles": ["developer"],
+            "team": [
+                {"role": "commander", "agent": "codex", "model": null, "role_epoch": 1, "session_id": "s-cmd"},
+                {"role": "developer", "agent": "claude", "model": "req-dev", "role_epoch": 1, "session_id": "s-dev"},
+                {"role": "qa", "agent": "pi", "model": "requested-X", "role_epoch": 1, "session_id": "s-qa"}
+            ],
+            "acceptance": {"candidate_id": "CAND-1", "candidate_state": "ACCEPTED", "spec_revision": 1, "accepted": 3, "passing": 3, "total": 4},
+            "ui": {
+                "baseline": {"commit": null, "source": null},
+                "run_baseline": {"head": "abcdef1234567890", "baseline_complete": true, "dirty": []},
+                "task": {"task_id": "T-1", "phase": "implement"},
+                "index_status": {"state": "ready", "generation": 1, "indexed_through": 42}
+            },
+            "progress": {
+                "spec_id": "spec-1",
+                "spec_revision": 1,
+                "candidate_id": "CAND-1",
+                "requirements_total": 3,
+                "requirements_accepted": 2,
+                "requirements_degraded": 0,
+                "issues_open": 2,
+                "issues_reopened": 1,
+                "scope_added": 0,
+                "scope_removed": 0
+            },
+            "status": {
+                "blocked_tasks": 2,
+                "started_at": "2026-12-04T00:00:00Z",
+                "git_branch": "feature/s4",
+                "budget": {
+                    "deadline_at": null,
+                    "caps": [{"kind": "iterations", "limit": 7.0, "used": 6.0, "reserved": 0.0, "price_known": true}],
+                    "risks": [{"seq": 40, "kind": "iterations", "used": 6, "limit": 7, "unit": "iterations", "threshold": 0.8, "at": "2026-12-04T01:00:00Z"}]
+                },
+                "last_accepted": {
+                    "candidate_id": "CAND-1",
+                    "spec_id": "spec-1",
+                    "spec_revision": 1,
+                    "requirements_total": 3,
+                    "requirements_accepted": 2,
+                    "requirements_degraded": 0
+                }
+            },
+            "activity": {
+                "bindings": [
+                    {
+                        "role": "commander",
+                        "role_epoch": 1,
+                        "agent": "codex",
+                        "resolved_model": null,
+                        "state": "monitoring",
+                        "reason": null,
+                        "last_activity_at": "unknown",
+                        "analysis": null,
+                        "context": null,
+                        "context_unknown_reason": "no_usage"
+                    },
+                    {
+                        "role": "developer",
+                        "role_epoch": 1,
+                        "agent": "claude",
+                        "resolved_model": "claude-real",
+                        "state": "tool_running",
+                        "reason": null,
+                        "last_activity_at": "2026-12-04T01:02:03Z",
+                        "analysis": "任务已完成",
+                        "context": {"used": 25, "limit": 100, "percent": 25},
+                        "context_unknown_reason": null
+                    },
+                    {
+                        "role": "qa",
+                        "role_epoch": 1,
+                        "agent": "pi",
+                        "resolved_model": "resolved-Y",
+                        "state": "idle",
+                        "reason": null,
+                        "last_activity_at": "2026-12-04T01:03:00Z",
+                        "analysis": null,
+                        "context": null,
+                        "context_unknown_reason": "missing_limit"
+                    }
+                ],
+                "cost": {
+                    "status": "known_partial",
+                    "known": [{"role": "developer", "role_epoch": 1, "agent": "claude", "cost_usd": 1.25}],
+                    "missing": [
+                        {"role": "commander", "role_epoch": 1, "agent": "codex", "reason": "no_usage"},
+                        {"role": "qa", "role_epoch": 1, "agent": "pi", "reason": "no_cost_usd"}
+                    ]
+                }
+            }
+        }
+    }));
+
+    // Wide standard (180×24): requirement 2/3 (not AC 3/4), blocked=2 (not 3), git, candidate, elapsed, budget, H42.
+    let wide = screen(&app, 180, 24).join("\n");
+    assert!(
+        wide.contains("2/3 accepted") && !wide.contains("3/4 accepted"),
+        "{wide}"
+    );
+    assert!(
+        wide.contains("blocked=2 open=2 reopened=1") && !wide.contains("blocked=3"),
+        "{wide}"
+    );
+    assert!(
+        wide.contains("git feature/s4")
+            && wide.contains("candidate CAND-1")
+            && wide.contains("H42"),
+        "{wide}"
+    );
+    assert!(wide.contains("风险 iterations 6/7"), "{wide}");
+
+    // Narrow standard (80×24): mandatory fields stay intact; omitted fields move to Status page.
+    let narrow = screen(&app, 80, 24).join("\n");
+    assert!(
+        narrow.contains("2/3 accepted") && narrow.contains("blocked=2 open=2 reopened=1"),
+        "{narrow}"
+    );
+    let facts = app.status_facts().join("\n");
+    assert!(facts.contains("requirements 2/3 accepted"), "{facts}");
+    assert!(
+        facts.contains("blocked 2") && facts.contains("open 2") && facts.contains("reopened 1"),
+        "{facts}"
+    );
+    assert!(facts.contains("run_blocked NEED_DECISION"), "{facts}");
+    assert!(
+        facts.contains("费用 已知部分") && facts.contains("$1.25") && !facts.contains("总计"),
+        "{facts}"
+    );
+    let diag = app.diagnosis();
+    assert!(
+        diag.is_ascii()
+            && diag.contains("requirements=2/3")
+            && diag.contains("blocked=2")
+            && diag.contains("open=2")
+            && diag.contains("reopened=1"),
+        "{diag}"
+    );
+
+    // Switch to minimal via /statusline minimal -> persists atomically and preserves comment.
+    for c in "/statusline minimal".chars() {
+        app.key(key(KeyCode::Char(c)));
+    }
+    app.key(key(KeyCode::Enter));
+    let min_screen = screen(&app, 180, 24).join("\n");
+    assert!(
+        min_screen.contains("2/3 accepted") && !min_screen.contains("git feature/s4"),
+        "{min_screen}"
+    );
+    let saved = std::fs::read_to_string(dir.path().join(".hoh/config.toml")).expect("read config");
+    assert!(
+        saved.contains("# keep-unit-comment") && saved.contains("statusline = \"minimal\""),
+        "{saved}"
+    );
+
+    // Invalid /statusline custom with unknown/duplicate field refused without overwriting config.
+    for bad in ["/statusline custom bogus", "/statusline custom git git"] {
+        for c in bad.chars() {
+            app.key(key(KeyCode::Char(c)));
+        }
+        app.key(key(KeyCode::Enter));
+    }
+    let after_bad =
+        std::fs::read_to_string(dir.path().join(".hoh/config.toml")).expect("read config");
+    assert_eq!(
+        after_bad, saved,
+        "invalid statusline must keep previous valid config"
+    );
+
+    // Custom Focus-only fields (agent/model/context): absent without Focus, shown in Focus on qa.
+    for c in "/statusline custom agent model context".chars() {
+        app.key(key(KeyCode::Char(c)));
+    }
+    app.key(key(KeyCode::Enter));
+    let ws = screen(&app, 180, 24).join("\n");
+    assert!(
+        !ws.contains("model resolved-Y") && !ws.contains("agent qa/pi"),
+        "{ws}"
+    );
+
+    // Focus qa: shows resolved-Y (never requested-X) and explicit unknown with reason.
+    s5_open_row(&mut app, s5_row_of(super::actions::Action::Team));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    let qa_screen = screen(&app, 180, 24).join("\n");
+    assert!(
+        qa_screen.contains("model resolved-Y") && !qa_screen.contains("requested-X"),
+        "{qa_screen}"
+    );
+    assert!(
+        qa_screen.contains("未知（qa/pi，缺上下文上限）")
+            && qa_screen.contains("未知（qa/pi，底座未提供费用）"),
+        "{qa_screen}"
+    );
+    assert!(
+        !qa_screen.contains("$0") && !qa_screen.contains("0%"),
+        "{qa_screen}"
     );
 }

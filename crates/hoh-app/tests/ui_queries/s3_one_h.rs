@@ -977,7 +977,11 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
     ),
     (
         "activity_projection.rs in_flight",
-        "SELECT t.role, a.role_epoch, a.state, a.pid FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')",
+        "SELECT t.role, a.role_epoch, a.state, a.pid, a.resolved_model FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')",
+    ),
+    (
+        "activity_projection.rs latest_session_model",
+        "SELECT a.role_epoch, a.resolved_model FROM (SELECT rowid FROM attempts WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1) w JOIN attempts a ON a.rowid = w.rowid",
     ),
     (
         "activity_projection.rs load (latest run.waiting)",
@@ -1188,6 +1192,30 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
         "SELECT candidate_id, state FROM candidates WHERE run_id = ?1 ORDER BY rowid",
     ),
     (
+        "status_projection.rs blocked_tasks",
+        "SELECT count(*) FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED'",
+    ),
+    (
+        "status_projection.rs budget_caps",
+        "SELECT kind, limit_value, used_value, reserved_value, price_known FROM budgets WHERE scope_kind = 'run' AND scope_id = ?1 ORDER BY kind",
+    ),
+    (
+        "status_projection.rs budget_risks",
+        "SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'budget.risk' AND seq <= ?2 ORDER BY seq DESC LIMIT 8",
+    ),
+    (
+        "status_projection.rs last_accepted",
+        "SELECT c.candidate_id, c.spec_sha256 FROM events e JOIN candidates c ON c.candidate_id = json_extract(e.payload_json, '$.candidate_id') AND c.run_id = e.run_id WHERE e.run_id = ?1 AND e.kind = 'candidate.accepted' AND e.seq <= ?2 ORDER BY e.seq DESC LIMIT 1",
+    ),
+    (
+        "status_projection.rs project_repo",
+        "SELECT repo_path FROM projects WHERE project_id = ?1",
+    ),
+    (
+        "status_projection.rs run_times",
+        "SELECT created_at, deadline_at FROM runs WHERE run_id = ?1",
+    ),
+    (
         "team.rs at_revision",
         "SELECT config_json FROM team_revisions WHERE project_id = ?1 AND revision = ?2",
     ),
@@ -1352,6 +1380,11 @@ const BRANCHES: &[(&str, &str, &str)] = &[
         "readiness.rs:248-258: a spec review report of the Run's revision",
         "spec_review",
     ),
+    (
+        "status_projection.rs last_accepted (spec_by_sha, spec_task_requirements, candidate_ac_rows)",
+        "status_projection.rs: a candidate.accepted event at seq <= H",
+        "accepted",
+    ),
 ];
 
 /// Statements that only a matrix variant runs: the function, the variant and the exact text the
@@ -1453,6 +1486,21 @@ const CONDITIONAL_READS: &[(&str, &str, &str)] = &[
         "spec_review.rs identities_of",
         "spec_review",
         "SELECT s.agent, s.native_id FROM sessions s WHERE s.session_id = ?1 AND s.native_id IS NOT NULL UNION SELECT s.agent, json_extract(e.payload_json, '$.native_id') FROM events e JOIN sessions s ON s.session_id = json_extract(e.payload_json, '$.session_id') WHERE s.session_id = ?1 AND e.kind = 'session.native' AND json_extract(e.payload_json, '$.native_id') IS NOT NULL",
+    ),
+    (
+        "status_projection.rs candidate_ac_rows",
+        "accepted",
+        "SELECT ar.ac_id, ar.status, e.candidate_id = ar.candidate_id AND e.outcome = ar.status AND a.artifact_id IS NOT NULL FROM acceptance_results ar LEFT JOIN evidence e ON e.evidence_id = ar.evidence_id LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE ar.candidate_id = ?1 AND ar.spec_id = ?2 ORDER BY ar.rowid",
+    ),
+    (
+        "status_projection.rs spec_by_sha",
+        "accepted",
+        "SELECT spec_id, revision FROM specs WHERE project_id = ?1 AND sha256 = ?2 ORDER BY revision DESC LIMIT 1",
+    ),
+    (
+        "status_projection.rs spec_task_requirements",
+        "accepted",
+        "SELECT DISTINCT q.requirement_id FROM task_requirements q JOIN tasks t ON t.task_id = q.task_id WHERE t.run_id = ?1 AND q.spec_id = ?2",
     ),
     (
         "team.rs verdicts (count)",

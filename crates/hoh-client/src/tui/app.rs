@@ -430,7 +430,13 @@ struct FrameBody {
     band: Rect,
     band_lines: Vec<String>,
     editor: Rect,
+    /// Factual statusline bar above the editor (standard frames with `projection.progress`).
+    status_bar: Rect,
     status: Rect,
+    /// Factual statusline lines rendered from one getRun H.
+    status_lines: Vec<String>,
+    /// Optional statusline field names omitted on narrow screens (listed on the Status page).
+    status_omitted: Vec<String>,
 }
 
 impl Default for FrameBody {
@@ -449,7 +455,10 @@ impl Default for FrameBody {
             band: Rect::default(),
             band_lines: Vec::new(),
             editor: Rect::default(),
+            status_bar: Rect::default(),
             status: Rect::default(),
+            status_lines: Vec::new(),
+            status_omitted: Vec::new(),
         }
     }
 }
@@ -1529,6 +1538,10 @@ pub struct App {
     drawer: Option<Drawer>,
     /// A drawer read the event loop owes after the frame.
     pending_drawer_read: Option<DrawerRead>,
+    /// Active statusline level (`minimal`, `standard`, `custom`), loaded from `.hoh/config.toml`.
+    statusline: String,
+    /// Custom statusline fields (0-8 distinct items), loaded from `.hoh/config.toml`.
+    statusline_fields: Vec<String>,
 }
 
 /// `/agent`, `@role`, plain input and a new-run goal stay in the editor until 202.
@@ -1537,7 +1550,7 @@ fn keeps_draft_until_accepted(command: &str) -> bool {
     let head = command.split_whitespace().next().unwrap_or("");
     match head {
         "/settings" | "/plan" | "/build" | "/auto" | "/resume" | "/status" | "/help" | "/team"
-        | "/model" => false,
+        | "/model" | "/statusline" => false,
         "/agent" => true,
         _ => !command.starts_with('/'),
     }
@@ -1613,6 +1626,8 @@ impl App {
             baseline_scroll: 0,
             drawer: None,
             pending_drawer_read: None,
+            statusline: hoh_core::config::Config::default().ui.statusline,
+            statusline_fields: hoh_core::config::Config::default().ui.statusline_fields,
         }
     }
 
@@ -1640,6 +1655,8 @@ impl App {
         app.root = Some(project.to_path_buf());
         if let Ok(config) = hoh_core::config::load(project) {
             app.mode_cycle = config.ui.mode_cycle;
+            app.statusline = config.ui.statusline;
+            app.statusline_fields = config.ui.statusline_fields;
         }
         app
     }
@@ -2554,7 +2571,25 @@ impl App {
         kind.starts_with("question.")
             || kind.starts_with("run.")
             || kind.starts_with("team.")
-            || matches!(kind.as_str(), "attempt.moved" | "attempt.ended")
+            || kind.starts_with("candidate.")
+            || kind.starts_with("issue.")
+            || kind.starts_with("spec.")
+            || kind.starts_with("budget.")
+            || matches!(
+                kind.as_str(),
+                "attempt.created"
+                    | "attempt.moved"
+                    | "attempt.ended"
+                    | "attempt.provider_reset"
+                    | "public.tool_started"
+                    | "public.tool_completed"
+                    | "public.activity"
+                    | "public.usage"
+                    | "schedule.round"
+                    | "task.moved"
+                    | "task.retry_scheduled"
+            )
+            || (kind == "public.message" && ev_attempt_id.is_some())
     }
 
     /// The first event carrying `command_id` is its receipt (M4A-250). The id belongs to a
@@ -4008,6 +4043,9 @@ impl App {
                 }
             }
             "/status" | "/help" | "/team" | "/model" => self.information(&id, command),
+            _ if command.split_whitespace().next() == Some("/statusline") => {
+                self.apply_statusline_command(&id, command);
+            }
             _ if command.split_whitespace().next() == Some("/agent") => {
                 let rest = command.strip_prefix("/agent").unwrap_or_default().trim();
                 let (role, body) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -4589,6 +4627,16 @@ impl App {
         if target.removed {
             lines.push("已移除".to_owned());
         }
+        let snapshot = self.run.as_ref().map(|r| &r.snapshot);
+        lines.extend(super::statusline::focus_header_lines(
+            snapshot,
+            super::statusline::FocusId {
+                role: &target.role,
+                agent: &target.agent,
+                epoch: target.epoch,
+                historical,
+            },
+        ));
         match &self.focus_view {
             Some((_, Ok(view))) => {
                 let groups: Vec<(Option<&str>, Vec<&hoh_core::persistence::BlockDescriptor>)> =
@@ -4733,7 +4781,91 @@ impl App {
                     self.push_layer(Layer::Focus);
                 }
             }
+            Action::StatuslineCycle => self.cycle_statusline(),
         }
+    }
+
+    fn apply_statusline_command(&mut self, id: &str, command: &str) {
+        let rest = command
+            .strip_prefix("/statusline")
+            .unwrap_or_default()
+            .trim();
+        let mut tokens = rest.split_whitespace();
+        let Some(level) = tokens.next() else {
+            self.outcome(
+                id,
+                Outcome::error(
+                    "statusline 参数无效",
+                    "statusline 拒绝：需要 minimal、standard 或 custom。",
+                ),
+            );
+            return;
+        };
+        let extra: Vec<String> = tokens
+            .flat_map(|t| t.split(','))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if level != "custom" && !extra.is_empty() {
+            self.outcome(
+                id,
+                Outcome::error(
+                    "statusline 参数无效",
+                    format!("statusline 拒绝：{level} 不接受字段列表。"),
+                ),
+            );
+            return;
+        }
+        let fields_to_check = if level == "custom" && !extra.is_empty() {
+            extra.clone()
+        } else {
+            self.statusline_fields.clone()
+        };
+        if let Err(err) = hoh_core::config::validate_statusline(level, Some(&fields_to_check)) {
+            self.outcome(
+                id,
+                Outcome::error("statusline 参数无效", format!("statusline 拒绝：{err}")),
+            );
+            return;
+        }
+        let persist_fields = (level == "custom" && !extra.is_empty()).then_some(extra.as_slice());
+        if let Some(root) = &self.root
+            && let Err(err) =
+                hoh_core::config::ui_save::update_statusline::<String>(root, level, persist_fields)
+        {
+            self.outcome(
+                id,
+                Outcome::error("无法保存状态行配置", format!("statusline 拒绝：{err}")),
+            );
+            return;
+        }
+        self.statusline = level.to_owned();
+        if let Some(new_fields) = persist_fields {
+            self.statusline_fields = new_fields.to_vec();
+        }
+        self.outcome(id, Outcome::answer(format!("状态行已切换：{level}")));
+    }
+
+    fn cycle_statusline(&mut self) {
+        let next = match self.statusline.as_str() {
+            "minimal" => "standard",
+            "standard" => "custom",
+            _ => "minimal",
+        };
+        if let Err(err) = hoh_core::config::validate_statusline(next, Some(&self.statusline_fields))
+        {
+            self.note(format!("statusline 拒绝：{err}"));
+            return;
+        }
+        if let Some(root) = &self.root
+            && let Err(err) =
+                hoh_core::config::ui_save::update_statusline::<String>(root, next, None)
+        {
+            self.note(format!("无法保存状态行配置：{err}"));
+            return;
+        }
+        self.statusline = next.to_owned();
+        self.note(format!("状态行已切换：{next}"));
     }
 
     /// Open `kind`'s drawer over the body and ask the event loop for its first page. Without an
@@ -5091,7 +5223,10 @@ impl App {
                 band: Rect::default(),
                 band_lines: Vec::new(),
                 editor: Rect::default(),
+                status_bar: Rect::default(),
                 status: Rect::default(),
+                status_lines: Vec::new(),
+                status_omitted: Vec::new(),
             };
         }
         if area.width < 80 || area.height < 12 {
@@ -5153,7 +5288,10 @@ impl App {
                 band: Rect::default(),
                 band_lines: Vec::new(),
                 editor,
+                status_bar: Rect::default(),
                 status,
+                status_lines: Vec::new(),
+                status_omitted: Vec::new(),
             };
         }
         // The team summary takes rows only on a frame of at least TEAM_BAND_MIN_ROWS: a shorter
@@ -5163,10 +5301,20 @@ impl App {
         } else {
             Vec::new()
         };
-        let [top, band, body, editor, status] = Layout::vertical([
+        let has_progress = self
+            .run
+            .as_ref()
+            .is_some_and(|r| r.snapshot["projection"]["progress"].is_object());
+        let (status_lines, status_omitted) = if self.picker.is_some() || !has_progress {
+            (Vec::new(), Vec::new())
+        } else {
+            self.render_statusline_rows(usize::from(area.width))
+        };
+        let [top, band, body, status_bar, editor, status] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(u16::try_from(band_lines.len()).unwrap_or(0)),
             Constraint::Min(0),
+            Constraint::Length(u16::try_from(status_lines.len()).unwrap_or(0)),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -5237,7 +5385,10 @@ impl App {
             band,
             band_lines,
             editor,
+            status_bar,
             status,
+            status_lines,
+            status_omitted,
         }
     }
 
@@ -5329,6 +5480,14 @@ impl App {
                 self.mode()
             ),
         };
+        if planned.status_bar.height > 0 {
+            let fact_rows: Vec<Line> = planned
+                .status_lines
+                .iter()
+                .map(|row| Line::from(row.clone()))
+                .collect();
+            frame.render_widget(Paragraph::new(fact_rows).style(bar), planned.status_bar);
+        }
         frame.render_widget(Paragraph::new(line).style(bar), planned.status);
         self.cover(frame, planned.cover);
         if !self.covers() {
@@ -5741,63 +5900,97 @@ impl App {
         frame.set_cursor_position((area.x, area.y.min(area.bottom().saturating_sub(1))));
     }
 
-    /// `(phase, task)` from `projection.ui.task` at getRun's H, falling back to `state` / `unknown`.
-    fn ui_task_and_phase(&self) -> (&str, &str) {
-        let task_obj = self
-            .run
-            .as_ref()
-            .map(|run| &run.snapshot["projection"]["ui"]["task"]);
-        let task = task_obj
-            .and_then(|task| task["task_id"].as_str().or_else(|| task.as_str()))
-            .unwrap_or("unknown");
-        let phase = task_obj
-            .and_then(|task| task["phase"].as_str())
-            .or_else(|| {
-                self.run
-                    .as_ref()
-                    .and_then(|run| run.snapshot["state"].as_str())
-            })
-            .unwrap_or("unknown");
-        (phase, task)
+    fn focus_identity(&self) -> Option<(String, String, i64, bool)> {
+        if self.view != View::Focus || self.focus_at.is_some() {
+            return None;
+        }
+        let target = self.focus_target.as_ref()?;
+        let current = self.members().into_iter().find(|m| m.role == target.role);
+        let historical = current.as_ref().is_some_and(|cur| {
+            cur.epoch != target.epoch || cur.agent != target.agent || cur.session != target.session
+        });
+        Some((
+            target.role.clone(),
+            target.agent.clone(),
+            target.epoch,
+            historical,
+        ))
     }
 
-    /// mode, phase/task, requirements n/m, and the three issue counts. n/m and the counts stay `unknown`
-    /// until `projection.progress` exists (ADR-041). Never `acceptance.accepted/total`.
-    fn status_facts(&self) -> Vec<String> {
-        let (phase, task) = self.ui_task_and_phase();
-        vec![
-            format!("mode {}", self.mode()),
-            format!("phase {phase}"),
-            format!("task {task}"),
-            "requirements unknown".to_owned(),
-            "blocked unknown".to_owned(),
-            "open unknown".to_owned(),
-            "reopened unknown".to_owned(),
-        ]
+    fn render_statusline_rows(&self, width: usize) -> (Vec<String>, Vec<String>) {
+        let mode_label = self.mode_label();
+        let focus = self.focus_identity();
+        let input = super::statusline::StatusInput {
+            mode_label: &mode_label,
+            mode_plain: self.mode(),
+            level: &self.statusline,
+            fields: &self.statusline_fields,
+            snapshot: self.run.as_ref().map(|r| &r.snapshot),
+            run_label: self.run.as_ref().map(|r| r.label.as_str()),
+            last_applied_seq: self.run.as_ref().map(|r| r.last),
+            focused: focus
+                .as_ref()
+                .map(|(r, a, e, h)| super::statusline::FocusId {
+                    role: r,
+                    agent: a,
+                    epoch: *e,
+                    historical: *h,
+                }),
+            now_epoch_secs: None,
+        };
+        super::statusline::render_factual_lines(&input, width)
     }
 
-    /// The 1×1 diagnosis. Non-ASCII and controls become `?` so one cell is one character.
-    fn diagnosis(&self) -> String {
-        let (phase, task) = self.ui_task_and_phase();
-        format!(
-            "small terminal/input/Ctrl+C exit mode={} phase={} task={} requirements=unknown blocked=unknown open=unknown reopened=unknown",
-            Self::ascii_token(self.mode()),
-            Self::ascii_token(phase),
-            Self::ascii_token(task),
-        )
+    /// Real status page facts from one getRun H (`projection.progress`, `projection.status`,
+    /// `projection.activity`) plus any fields omitted from the narrow statusline (AC-011-04, AC-014-01, AC-014-03).
+    pub(super) fn status_facts(&self) -> Vec<String> {
+        let mode_label = self.mode_label();
+        let focus = self.focus_identity();
+        let omitted = self.frame_body.borrow().status_omitted.clone();
+        let input = super::statusline::StatusInput {
+            mode_label: &mode_label,
+            mode_plain: self.mode(),
+            level: &self.statusline,
+            fields: &self.statusline_fields,
+            snapshot: self.run.as_ref().map(|r| &r.snapshot),
+            run_label: self.run.as_ref().map(|r| r.label.as_str()),
+            last_applied_seq: self.run.as_ref().map(|r| r.last),
+            focused: focus
+                .as_ref()
+                .map(|(r, a, e, h)| super::statusline::FocusId {
+                    role: r,
+                    agent: a,
+                    epoch: *e,
+                    historical: *h,
+                }),
+            now_epoch_secs: None,
+        };
+        super::statusline::status_page_facts(&input, &omitted)
     }
 
-    fn ascii_token(value: &str) -> String {
-        value
-            .chars()
-            .map(|c| {
-                if c.is_ascii() && !c.is_control() {
-                    c
-                } else {
-                    '?'
-                }
-            })
-            .collect()
+    /// The 1×1 ASCII diagnosis carrying real `projection.progress` and `projection.status` facts.
+    pub(super) fn diagnosis(&self) -> String {
+        let mode_label = self.mode_label();
+        let focus = self.focus_identity();
+        let input = super::statusline::StatusInput {
+            mode_label: &mode_label,
+            mode_plain: self.mode(),
+            level: &self.statusline,
+            fields: &self.statusline_fields,
+            snapshot: self.run.as_ref().map(|r| &r.snapshot),
+            run_label: self.run.as_ref().map(|r| r.label.as_str()),
+            last_applied_seq: self.run.as_ref().map(|r| r.last),
+            focused: focus
+                .as_ref()
+                .map(|(r, a, e, h)| super::statusline::FocusId {
+                    role: r,
+                    agent: a,
+                    epoch: *e,
+                    historical: *h,
+                }),
+            now_epoch_secs: None,
+        };
+        super::statusline::diagnosis_line(&input)
     }
 
     fn draw_team(frame: &mut Frame, body: Rect, members: &[Member], selected: usize) {
