@@ -940,3 +940,109 @@ fn m4t06s3_200_the_binding_window_walks_only_its_binding() -> R {
     );
     Ok(())
 }
+
+/// M4T06S3-303: the window is the binding's NEWEST rows. 300 assistant messages at 01:00 fill more
+/// than the window, then the binding's newest fact is a tool start at 05:00: the state and
+/// last_activity_at come from it (a window of the oldest 256 rows would miss it: the reviewer's MW4).
+#[test]
+fn m4t06s3_303_a_long_binding_is_classified_by_its_newest_fact() -> R {
+    let dir = tempfile::tempdir()?;
+    let world = Marks::new(&dir, 1)?;
+    for _ in 0..300 {
+        world.message("R1", 1, "2026-12-03T01:00:00Z")?;
+    }
+    world.fact(
+        "R1",
+        Some(("developer", 1)),
+        "public.tool_started",
+        json!({"run_id": "R1", "role": "developer", "role_epoch": 1, "block_id": "tool/303"}),
+        "2026-12-03T05:00:00Z",
+    )?;
+    let row = world.developer()?;
+    assert_eq!(row.state.as_deref(), Some("tool_running"), "{row:?}");
+    assert_eq!(row.last_activity_at, "2026-12-03T05:00:00Z", "{row:?}");
+    Ok(())
+}
+
+/// M4T06S3-304: the plan check's own cases for what a LIMIT does not bound. A sort (`USE TEMP
+/// B-TREE`) inside a LIMIT co-routine means the LIMIT applies after every matching row is read
+/// (the reviewer's MW1, its plan as logged); an automatic index is built from a whole table; and
+/// a LIMIT counts only at the subquery's own level, not inside a nested subquery. The window's
+/// own plan, with the outer sort of its at most 256 rows, is admitted.
+#[test]
+fn m4t06s3_304_the_plan_check_refuses_a_sort_or_automatic_index_under_a_limit() {
+    let row = |id: i64, parent: i64, detail: &str| (id, parent, detail.to_owned());
+    let unique = |_: &str, _: &str| false;
+    let mut wrong = Vec::new();
+    let window = [
+        row(2, 0, "CO-ROUTINE w"),
+        row(
+            7,
+            2,
+            "SEARCH ui_event_index USING COVERING INDEX ui_events_binding_seq (generation=? AND run_id=? AND role=? AND role_epoch=? AND seq<?)",
+        ),
+        row(36, 0, "SCAN w"),
+        row(39, 0, "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"),
+        row(49, 0, "USE TEMP B-TREE FOR ORDER BY"),
+    ];
+    let admitted = plan_problems("BINDING_WINDOW", BINDING_WINDOW, &window, &unique);
+    if !admitted.is_empty() {
+        wrong.push(format!("the window's own plan is refused: {admitted:?}"));
+    }
+    let mw1_sql = "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq FROM ui_event_index INDEXED BY ui_events_binding_seq WHERE generation = ?1 AND run_id = ?4 AND role = ?2 AND ?5 = ?5 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq";
+    let mw1 = [
+        row(2, 0, "CO-ROUTINE w"),
+        row(
+            7,
+            2,
+            "SEARCH ui_event_index USING COVERING INDEX ui_events_binding_seq (generation=? AND run_id=? AND role=?)",
+        ),
+        row(28, 2, "USE TEMP B-TREE FOR ORDER BY"),
+        row(36, 0, "SCAN w"),
+        row(39, 0, "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"),
+        row(49, 0, "USE TEMP B-TREE FOR ORDER BY"),
+    ];
+    let found = plan_problems("BINDING_WINDOW", mw1_sql, &mw1, &unique);
+    if found.len() != 1 || !found[0].contains("TEMP B-TREE") {
+        wrong.push(format!(
+            "MW1: the sort under the LIMIT co-routine is not the one problem: {found:?}"
+        ));
+    }
+    let automatic = [
+        row(2, 0, "CO-ROUTINE w"),
+        row(7, 2, "SEARCH t USING AUTOMATIC COVERING INDEX (task_id=?)"),
+        row(20, 0, "SCAN w"),
+    ];
+    let found = plan_problems(
+        "R",
+        "SELECT w.seq FROM (SELECT seq FROM t WHERE task_id = ?1 ORDER BY seq DESC LIMIT 5) w",
+        &automatic,
+        &unique,
+    );
+    if found.len() != 1 || !found[0].contains("AUTOMATIC") {
+        wrong.push(format!(
+            "an automatic index under a LIMIT is not the one problem: {found:?}"
+        ));
+    }
+    let nested = [
+        row(2, 0, "CO-ROUTINE w"),
+        row(
+            5,
+            2,
+            "SEARCH ui_event_index USING INDEX ui4_events_role_seq (generation=? AND role=?)",
+        ),
+        row(20, 0, "SCAN w"),
+    ];
+    let found = plan_problems(
+        "R",
+        "SELECT w.seq FROM (SELECT seq FROM ui_event_index WHERE generation = ?1 AND role = ?2 AND seq IN (SELECT seq FROM events ORDER BY seq DESC LIMIT 5)) w",
+        &nested,
+        &unique,
+    );
+    if found.len() != 1 {
+        wrong.push(format!(
+            "a LIMIT of a nested subquery bounds the outer subquery: {found:?}"
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

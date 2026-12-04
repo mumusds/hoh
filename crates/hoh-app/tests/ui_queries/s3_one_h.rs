@@ -1663,6 +1663,76 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
             ],
         )
         .await?;
+        // commander (M4T06S3-302): the Run blocked by two Commander requests for a person, each as
+        // outputs.rs person (outputs.rs:602-660) leaves it: its decisions row PROPOSED (decide.rs:220),
+        // its claim commander:<id> NEED_DECISION with the open-claims snapshot (blockers.rs record),
+        // the Run BLOCKED (NEED_DECISION). The first has its question.asked; the second is a request
+        // asked before M2-T13, without one, so asked_seq reads its claim (questions.rs asked_seq).
+        let commander_run = matrix_run(&host, &db, "cr046e-commander", Some(SPEC_A)).await?;
+        let requests = [child_id(&commander_run, "decision/1"), child_id(&commander_run, "decision/2")];
+        let request = |n: usize| {
+            json!({"kind": "request_user_decision", "question_id": format!("q-{n}"), "question": format!("matrix question {n}"),
+                "choices": [{"choice_id": "a", "label": "A"}, {"choice_id": "b", "label": "B"}], "requires_user": true})
+        };
+        seed_sql(
+            &db,
+            &format!(
+                "UPDATE runs SET state='BLOCKED', blocked_reason='NEED_DECISION', resume_state='RUNNING',
+                   blocked_reasons_json='[\"NEED_DECISION\"]' WHERE run_id='{commander_run}';
+                 INSERT INTO decisions(decision_id,run_id,role_epoch,expected_revision,payload_json,state)
+                   VALUES('{d1}','{commander_run}',1,0,'{p1}','PROPOSED'), ('{d2}','{commander_run}',1,0,'{p2}','PROPOSED');",
+                d1 = requests[0],
+                d2 = requests[1],
+                p1 = request(1),
+                p2 = request(2),
+            ),
+        )?;
+        let claim = |n: usize| format!("commander:{}", requests[n]);
+        let mut asked = request(1);
+        asked["commander_question_id"] = asked["question_id"].take();
+        asked["question_id"] = json!(requests[0]);
+        asked.as_object_mut().ok_or("request")?.remove("kind");
+        matrix_commit(
+            &host,
+            vec![
+                event(&host, &commander_run, child_id(&commander_run, "claim/1"), ProducedEventKind::RunBlockerClaimed,
+                    json!({"reason": "NEED_DECISION", "source": claim(0), "open": [[claim(0), "NEED_DECISION"]], "n": 0})),
+                event(&host, &commander_run, child_id(&requests[0], "asked"), ProducedEventKind::QuestionAsked, asked),
+                event(&host, &commander_run, child_id(&commander_run, "claim/2"), ProducedEventKind::RunBlockerClaimed,
+                    json!({"reason": "NEED_DECISION", "source": claim(1),
+                        "open": [[claim(0), "NEED_DECISION"], [claim(1), "NEED_DECISION"]], "n": 1})),
+            ],
+        )
+        .await?;
+        // spec_review (M4T06S3-302): revision 3 of the project's spec, reviewed: its review opened by
+        // the Run on it and its CURRENT PASS report, with the producers' payloads (spec_review.rs:113
+        // opened, spec_review.rs:479 reported) and the reviewer's session.
+        let review_spec = "cr046e-review";
+        seed_sql(
+            &db,
+            &format!(
+                "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('{review_spec}','{project}','{sha}',3);
+                 INSERT INTO sessions(session_id,agent,role,agent_version,capabilities_json)
+                   VALUES('cr046e-review-session','pi','reviewer','1','{{}}');",
+                project = host.project_id,
+                sha = "c".repeat(64),
+            ),
+        )?;
+        let review_run = matrix_run(&host, &db, "cr046e-spec-review", Some(review_spec)).await?;
+        let review_id = child_id(&review_run, "spec-review");
+        matrix_commit(
+            &host,
+            vec![
+                event(&host, &review_run, child_id(&review_id, "opened"), ProducedEventKind::SpecReviewOpened,
+                    json!({"review_id": review_id, "run_id": review_run, "spec_id": review_spec, "spec_revision": 3,
+                        "spec_sha256": "c".repeat(64), "git_commit": format!("{:040}", 16), "task_id": format!("{review_run}/review")})),
+                event(&host, &review_run, child_id(&review_id, "reported"), ProducedEventKind::SpecReviewReported,
+                    json!({"review_id": review_id, "spec_id": review_spec, "spec_revision": 3, "status": "PASS",
+                        "state": "CURRENT", "reasons": [], "session_id": "cr046e-review-session",
+                        "attempt_id": format!("{review_run}/review-att"), "findings": []})),
+            ],
+        )
+        .await?;
         let ready = host.store().ui_backfill().await?;
         assert!(ready.index_ready, "the serving generation covers the variants");
         let mut failures = Vec::new();
@@ -1693,6 +1763,8 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
             ("question", &question_run),
             ("refused", &refused_run),
             ("source_round", &source_run),
+            ("commander", &commander_run),
+            ("spec_review", &review_run),
         ] {
             match traced_get(&host, run).await {
                 Ok((_, trace)) => {
@@ -1702,6 +1774,55 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
                 }
                 Err(error) => failures.push(format!("{variant}: {error}")),
             }
+        }
+        // team_change (M4T06S3-302), after every other variant: the project's team moves to a revision
+        // that changes the Commander's agent, and the Run's checkpoint (team.rs, the real producer)
+        // refuses the change, the new agent being unavailable, so its binding stays at the older
+        // revision and getRun reads the verdicts (team.rs view). The revision is the project's, so
+        // the variants above are traced before it; rebuild below sees it too.
+        let team_run = matrix_run(&host, &db, "cr046e-team-change", Some(SPEC_A)).await?;
+        seed_sql(
+            &db,
+            &format!(
+                "INSERT OR IGNORE INTO role_bindings(run_id,role,agent,role_epoch,config_revision,bound_at)
+                   SELECT '{team_run}', 'commander', json_extract(config_json, '$.team.commander.agent'), 1, revision, '2026-11-30T01:00:00Z'
+                   FROM team_revisions WHERE project_id='{project}' AND state='APPLIED' ORDER BY revision DESC LIMIT 1;
+                 INSERT INTO team_revisions(project_id,revision,config_json,state,created_at,applied_at)
+                   SELECT project_id, revision + 1,
+                     json_set(config_json, '$.team.commander.agent',
+                       CASE json_extract(config_json, '$.team.commander.agent') WHEN 'codex' THEN 'claude' ELSE 'codex' END),
+                     'APPLIED', created_at, applied_at
+                   FROM team_revisions WHERE project_id='{project}' AND state='APPLIED' ORDER BY revision DESC LIMIT 1;",
+                project = host.project_id,
+            ),
+        )?;
+        let wanted = sql_json(
+            &db,
+            &format!(
+                "SELECT json_extract(config_json, '$.team.commander.agent') FROM team_revisions
+                   WHERE project_id='{}' AND state='APPLIED' ORDER BY revision DESC LIMIT 1",
+                host.project_id
+            ),
+        )?;
+        let wanted = wanted[0][0].as_str().ok_or("no commander agent")?.to_owned();
+        host.store()
+            .team_checkpoint(&team_run, BTreeSet::from([wanted]))
+            .await?;
+        let refusals = sql_json(
+            &db,
+            &format!("SELECT count(*) FROM events WHERE run_id='{team_run}' AND kind='team.binding_refused'"),
+        )?;
+        if refusals != json!([[1]]) {
+            failures.push(format!("team_change: the checkpoint did not refuse the change once: {refusals}"));
+        }
+        let ready = host.store().ui_backfill().await?;
+        match traced_get(&host, &team_run).await {
+            Ok((_, trace)) => {
+                failures.extend(transaction_shape(&trace).into_iter().map(|w| format!("team_change: {w}")));
+                failures.extend(variant_stream("team_change", &trace));
+                streams.push(("team_change", trace.statements));
+            }
+            Err(error) => failures.push(format!("team_change: {error}")),
         }
         // rebuild (M4T06S3-104): no serving generation covers H; projection.activity is
         // unavailable, its bindings empty, and none of its fact reads runs.
@@ -1726,7 +1847,10 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
             Err(error) => failures.push(format!("rebuild: {error}")),
         }
         // The branch list names a variant or why there is none, for every conditional read.
-        let variants = ["issue", "accepted", "round", "no_spec", "rev2", "stale", "question", "refused", "source_round", "rebuild"];
+        let variants = [
+            "issue", "accepted", "round", "no_spec", "rev2", "stale", "question", "refused", "source_round", "commander",
+            "spec_review", "team_change", "rebuild",
+        ];
         for (function, _, variant) in BRANCHES {
             if !variants.contains(variant) && !variant.starts_with("none: ") {
                 failures.push(format!("{function}: names no matrix variant: {variant}"));
