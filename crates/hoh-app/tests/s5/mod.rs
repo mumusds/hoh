@@ -613,10 +613,30 @@ fn test_017_04_role_resolution_and_stale_epoch() -> R {
 
 #[test]
 fn test_017_04_ambiguous_agent_picker_cancel_and_select() -> R {
+    // This test's host must stop on an early error or assertion panic too.
+    struct StopHost<'a> {
+        runtime: &'a tokio::runtime::Runtime,
+        host: Option<Host>,
+    }
+    impl Drop for StopHost<'_> {
+        fn drop(&mut self) {
+            if let Some(host) = self.host.take() {
+                let stopped = self.runtime.block_on(host.shutdown());
+                assert!(
+                    stopped || std::thread::panicking(),
+                    "picker host shutdown incomplete"
+                );
+            }
+        }
+    }
     let runtime = runtime()?;
     let world = world::World::named("s5-picker")?;
     let agent = Arc::new(RecordingAgent::default());
     let host = fixture(&runtime, &world, false, agent, None)?;
+    let _stop_host = StopHost {
+        runtime: &runtime,
+        host: Some(host),
+    };
     let (mut pty, mut child) = attached(&world)?;
     pty.send("@claude 先写测试\r".as_bytes())?;
     let screen = pty::screen_until(&pty, 34, 150, WAIT, |s| s.contains("选择目标职位"))?;
@@ -632,7 +652,20 @@ fn test_017_04_ambiguous_agent_picker_cancel_and_select() -> R {
         !s.contains("选择目标职位") && s.lines().any(|s| s == "> @claude 先写测试")
     })?;
     assert_eq!(world.query("SELECT count(*) FROM input_queue")?, "0");
+    // AC-015-02: Esc disarms; an unchanged Enter cannot reopen the picker. Observe
+    // either new frame so a broken guard fails the assertion instead of just timing out.
     pty.send(b"\r")?;
+    let refused = pty::screen_until(&pty, 34, 150, WAIT, |s| {
+        s.contains("已返回编辑，未发送") || s.contains("选择目标职位")
+    })?;
+    assert!(
+        refused.contains("已返回编辑，未发送")
+            && !refused.contains("选择目标职位")
+            && refused.lines().any(|line| line == "> @claude 先写测试"),
+        "unchanged Enter after Esc must remain disarmed: {refused}"
+    );
+    assert_eq!(world.query("SELECT count(*) FROM input_queue")?, "0");
+    pty.send(b"!\r")?;
     pty::screen_until(&pty, 34, 150, WAIT, |s| s.contains("选择目标职位"))?;
     // Down and Enter in one write used to confirm `cto` before the highlight moved.
     pty.send(b"\x1b[B")?;
@@ -657,8 +690,12 @@ fn test_017_04_ambiguous_agent_picker_cancel_and_select() -> R {
         "{screen}"
     );
     assert!(screen.contains("→ developer"), "{screen}");
+    assert_eq!(
+        world.query("SELECT json_extract(payload_json,'$.text') FROM input_queue")?,
+        "先写测试!",
+        "the confirmed edit and selected target reach the same input"
+    );
     evidence("test-017-04-picker.txt", &screen)?;
     stop(&mut pty, &mut child)?;
-    runtime.block_on(host.shutdown());
     Ok(())
 }
