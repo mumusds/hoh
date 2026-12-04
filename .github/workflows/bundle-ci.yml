@@ -38,10 +38,10 @@ jobs:
       # No native model credentials; these are NOT product/live acceptance tests.
   product-static:
     # Parallel shard of the required `product` check (CI-SPLIT, REQ-062): static check + cargo deny advisories.
-    # Measured ~15 min on ubuntu-24.04 (2.2 min setup/cargo-deny install, 12.7 min static.sh, 0.5 min cargo deny).
-    # Verified at the end of `product` via scripts/dev/verify_ci_jobs.py (branch protection stays `product` + `bundle`).
+    # Measured on PR #180 (ubuntu-24.04 4-vCPU): ~15.3 min total (2.15 min setup/cargo-deny install, 12.68 min
+    # static.sh, ~0.5 min cargo deny check). Timeouts: 45 min job (2.9x), 30 min static (2.4x), 10 min deny.
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       # The static check's persistence scan reads git metadata; full checkout keeps git state identical across jobs.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -58,73 +58,18 @@ jobs:
       # The static check as the frozen check plan runs it (TEST-062-05): fmt, clippy with warnings denied on the dev and
       # the release profile in a cleared environment, the AC-062-05 clippy canary, cargo deny and the persistence scan.
       - name: static check
-        timeout-minutes: 25
+        timeout-minutes: 30
         run: bash scripts/product/static.sh
       - name: cargo deny advisories
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: cargo deny --locked check
-  product-client:
-    # Parallel shard of the required `product` check (CI-SPLIT, REQ-062): all hoh-client tests including
-    # ui_glyph_inventory (rustc MIR/HIR of every shipped target in dev and release). Measured ~25 min on PR #180
-    # before `-Zno-codegen` (~18 min expected after). Verified at the end of `product`.
+  product-app:
+    # Parallel shard of the required `product` check (CI-SPLIT, REQ-062): hoh-app (and any future workspace member)
+    # tests plus db_faults --ignored and all prerequisites the single `product` job ran that are not in another shard.
+    # Measured on PR #180 (ubuntu-24.04 4-vCPU): ~47-48 min total (~1.6 min setup/strace/linger/m4-only, 44.24 min
+    # workspace tests [3.37 min build + 40.87 min hoh-app], ~1.5-2 min db_faults --ignored).
+    # Timeouts: 100 min job (keeps old single-job limit, 2.1x), 80 min workspace tests (1.8x), 10 min fault matrix.
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-      - run: rustup toolchain install  # installs the channel and components from rust-toolchain.toml
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: python -m pip install -r requirements-dev.txt
-      - name: hoh-client tests (including ui_glyph_inventory)
-        timeout-minutes: 40
-        run: cargo test -p hoh-client --locked
-  product-core-agents:
-    # Parallel shard of the required `product` check (CI-SPLIT, REQ-062): hoh-core, hoh-agents, hoh-terminal-width
-    # tests plus the hoh-core fault-matrix item 7 self-test on a real mount. Measured ~18 min on PR #180.
-    # Verified at the end of `product`.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-      - run: rustup toolchain install  # installs the channel and components from rust-toolchain.toml
-      # The Rust tests cross-check shapes with Python's jsonschema, date-time formats included (requirements-dev.txt).
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: python -m pip install -r requirements-dev.txt
-      - name: user systemd manager
-        run: |
-          sudo loginctl enable-linger "$USER"
-          runtime="/run/user/$(id -u)"
-          for _ in $(seq 1 100); do [ -S "$runtime/systemd/private" ] && break; sleep 0.1; done
-          [ -S "$runtime/systemd/private" ]
-          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
-      - name: hoh-core, hoh-agents and hoh-terminal-width tests
-        timeout-minutes: 35
-        run: cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked
-      # docs/09 fault matrix item 7 (hoh-core selftest on a small tmpfs mounted with sudo -n); fails, never skips.
-      - name: fault matrix item 7 selftest (sudo -n)
-        timeout-minutes: 5
-        run: |
-          sudo -n true
-          cargo test -p hoh-core --locked --lib -- --ignored --exact \
-            persistence::selftest::tests::a_file_system_that_fills_before_the_probes_commit_is_db_full
-  product:
-    # Rust workspace checks (M0-T02, CI-SPLIT). Branch protection requires `bundle (3.11..3.14)` and `product` only.
-    # On PR #180 (2026-12-03), running everything in one job took ~98-101 min (workspace tests >80 min, ui_glyph_inventory
-    # 1015 s). Static checks, hoh-client (incl. ui_glyph_inventory) and hoh-core/hoh-agents/hoh-terminal-width now run
-    # in parallel sibling jobs on separate 4-vCPU runners; `product` runs `--workspace --exclude ...` (hoh-app plus any
-    # future workspace member, ~44 min on PR #180), `db_faults --ignored`, and verifies every sibling succeeded via the
-    # GitHub API before succeeding. Job timeout stays 100 min (no timeout lowered).
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      actions: read
     timeout-minutes: 100
     steps:
       # The m4measure tests read blobs of the pinned old commit (fixture/pin.py).
@@ -132,6 +77,7 @@ jobs:
         with:
           fetch-depth: 0
       - run: rustup toolchain install  # installs the channel and components from rust-toolchain.toml
+      # The Rust tests cross-check shapes with Python's jsonschema, date-time formats included (requirements-dev.txt).
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
@@ -156,9 +102,8 @@ jobs:
           echo "HOH_ENOSPC_MOUNT=$mount" >> "$GITHUB_ENV"
       # Keep HOH_TEST_ALLOW_MISSING_PREREQUISITES unset: this job provides linger and the user manager.
       # Using `--workspace --exclude ...` ensures any new workspace crate added later is tested automatically here.
-      # Measured 44.2 min (3.4 min build + 40.9 min tests) on PR #180; 70 min gives +58% headroom while bounding hangs.
       - name: workspace tests (hoh-app and any future member)
-        timeout-minutes: 70
+        timeout-minutes: 80
         run: >
           cargo test --workspace
           --exclude hoh-core
@@ -174,21 +119,101 @@ jobs:
         run: |
           sudo -n true
           cargo test -p hoh-app --locked --test db_faults -- --ignored
-      # Fail-closed verification of every parallel product shard: waits with a bound if still running; fails `product`
-      # on any missing, cancelled, timed-out, skipped, failed, SHA-mismatched or ambiguous sibling job.
-      - name: verify parallel product jobs
-        timeout-minutes: 25
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOH_EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  product-client:
+    # Parallel shard of the required `product` check (CI-SPLIT, REQ-062): all hoh-client tests including
+    # ui_glyph_inventory (rustc MIR/HIR of every shipped target in dev and release).
+    # Measured on PR #180 before `-Zno-codegen`: ~26 min cargo test (2.5-3 min build + 6.24 min non-inventory +
+    # 16.91 min ui_glyph_inventory), ~28 min job; expected ~21 min step / ~23 min job after `-Zno-codegen` (-30.9%
+    # locally). Timeouts: 55 min job (2.0x pre / 2.4x post), 45 min step (1.7x pre / 2.1x post).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install  # installs the channel and components from rust-toolchain.toml
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      - name: hoh-client tests (including ui_glyph_inventory)
+        timeout-minutes: 45
+        run: cargo test -p hoh-client --locked
+  product-core-agents:
+    # Parallel shard of the required `product` check (CI-SPLIT, REQ-062): hoh-core, hoh-agents, hoh-terminal-width
+    # tests plus the hoh-core fault-matrix item 7 self-test on a real mount.
+    # Measured on PR #180: ~19-20 min total (~1.6 min setup/linger, ~16-18 min cargo test [build + 3.31 min
+    # hoh-agents + ~10-11 min hoh-core + <0.5 min hoh-terminal-width], <1 min selftest).
+    # Timeouts: 55 min job (2.8x), 40 min cargo test (2.2x-2.5x), 10 min fault matrix selftest.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install  # installs the channel and components from rust-toolchain.toml
+      # The Rust tests cross-check shapes with Python's jsonschema, date-time formats included (requirements-dev.txt).
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      - name: user systemd manager
         run: |
-          python3 scripts/dev/verify_ci_jobs.py \
-            --job product-static \
-            --job product-client \
-            --job product-core-agents \
-            --timeout-seconds 1200 \
-            --missing-grace-seconds 60 \
-            --poll-seconds 15
+          sudo loginctl enable-linger "$USER"
+          runtime="/run/user/$(id -u)"
+          for _ in $(seq 1 100); do [ -S "$runtime/systemd/private" ] && break; sleep 0.1; done
+          [ -S "$runtime/systemd/private" ]
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+      - name: hoh-core, hoh-agents and hoh-terminal-width tests
+        timeout-minutes: 40
+        run: cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked
+      # docs/09 fault matrix item 7 (hoh-core selftest on a small tmpfs mounted with sudo -n); fails, never skips.
+      - name: fault matrix item 7 selftest (sudo -n)
+        timeout-minutes: 10
+        run: |
+          sudo -n true
+          cargo test -p hoh-core --locked --lib -- --ignored --exact \
+            persistence::selftest::tests::a_file_system_that_fills_before_the_probes_commit_is_db_full
+  product:
+    # Required check aggregator (M0-T02, CI-SPLIT, REQ-062). Branch protection requires `bundle (3.11..3.14)` and
+    # `product` only. All heavy work runs in parallel across the four `product-*` shards on separate 4-vCPU runners;
+    # this light final job depends on every shard via `needs:` (no API calls, default `contents: read` permissions).
+    # Dependent re-run guarantee: when a failed job or any single shard is re-run, GitHub automatically re-runs the
+    # jobs that depend on it (`product`), so re-running a shard cannot leave a stale green `product` status:
+    # https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs
+    # `if: always()` ensures `product` still runs and exits non-zero whenever any shard fails, is cancelled, or is
+    # skipped (instead of being marked `skipped`, which branch protection treats as passing).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [product-static, product-app, product-client, product-core-agents]
+    if: always()
+    steps:
+      - name: verify all product shards succeeded
+        timeout-minutes: 2
+        env:
+          RESULT_PRODUCT_STATIC: ${{ needs.product-static.result }}
+          RESULT_PRODUCT_APP: ${{ needs.product-app.result }}
+          RESULT_PRODUCT_CLIENT: ${{ needs.product-client.result }}
+          RESULT_PRODUCT_CORE_AGENTS: ${{ needs.product-core-agents.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          check() {
+            local name="$1"
+            local result="$2"
+            printf '%s: %s\n' "$name" "$result"
+            if [ "$result" != "success" ]; then
+              failed=1
+            fi
+          }
+          check "product-static" "${RESULT_PRODUCT_STATIC:-}"
+          check "product-app" "${RESULT_PRODUCT_APP:-}"
+          check "product-client" "${RESULT_PRODUCT_CLIENT:-}"
+          check "product-core-agents" "${RESULT_PRODUCT_CORE_AGENTS:-}"
+          if [ "$failed" -ne 0 ]; then
+            echo "One or more product shards did not succeed." >&2
+            exit 1
+          fi
   deployment:
     # TEST-005-06 (M2-T14, docs/adr/ADR-023.md decision 13): the release bundle built from this commit, installed into a
     # temporary HOME under a private user manager in a delegated scope of the runner user's manager.
