@@ -7,7 +7,7 @@
 //! from FUNCTIONS). Any other opcode, one a later SQLite adds included, refuses the text. The tables are the TCB's
 //! (§0): adding to one loosens this check and is reviewed as a TCB change, citing the opcode's or function's
 //! definition in the bundled sqlite3.c.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
@@ -20,11 +20,210 @@ use crate::persistence::read_handle::{Reads, RouteReads};
 /// A rusqlite or libsqlite3-sys version change is a TCB change: two reviewers, and the tables are checked again.
 const SQLITE_VERSION: &str = "3.54.1";
 
-/// S1 red: the read-only allowlist is not written yet.
-pub(super) const READ_ONLY: &[&str] = &[];
+/// Opcodes whose documented effect (sqlite3.c 3.54.1 `** Opcode:` comments) stays in registers, in cursors this
+/// program opened for reading or on its own transient tables, or in control flow.
+pub(super) const READ_ONLY: &[&str] = &[
+    // control flow and subroutines
+    "Init",
+    "Goto",
+    "Gosub",
+    "Return",
+    "InitCoroutine",
+    "Yield",
+    "EndCoroutine",
+    "BeginSubrtn",
+    "Once",
+    "If",
+    "IfNot",
+    "IsType",
+    "Not",
+    "IfNullRow",
+    "MustBeInt",
+    "Jump",
+    "Halt",
+    "HaltIfNull",
+    "Noop",
+    "Explain",
+    "Abortable",
+    "ReleaseReg",
+    // read cursors: open, seek, step, read
+    "OpenRead",
+    "ReopenIdx",
+    "SeekLT",
+    "SeekLE",
+    "SeekGE",
+    "SeekGT",
+    "SeekRowid",
+    "NotExists",
+    "IfNoHope",
+    "NoConflict",
+    "NotFound",
+    "Found",
+    "IFindKey",
+    "Last",
+    "Rewind",
+    "Sort",
+    "IfEmpty",
+    "IfSizeBetween",
+    "Next",
+    "Prev",
+    "IdxLE",
+    "IdxGT",
+    "IdxLT",
+    "IdxGE",
+    "DeferredSeek",
+    "IdxRowid",
+    "FinishSeek",
+    "SeekScan",
+    "SeekHit",
+    "Column",
+    "Rowid",
+    "RowData",
+    "NullRow",
+    "Offset",
+    "Count",
+    "ColumnsUsed",
+    "CursorHint",
+    "Close",
+    // the program's own transient tables, sorters and pseudo-tables (opened here; writes into them are checked)
+    "OpenEphemeral",
+    "OpenAutoindex",
+    "OpenDup",
+    "SorterOpen",
+    "OpenPseudo",
+    "SorterSort",
+    "SorterNext",
+    "SorterCompare",
+    "SorterData",
+    "Sequence",
+    "SequenceTest",
+    // registers: values, arithmetic, comparison, records
+    "Integer",
+    "Int64",
+    "Real",
+    "String",
+    "String8",
+    "Null",
+    "SoftNull",
+    "Blob",
+    "Variable",
+    "Move",
+    "Copy",
+    "SCopy",
+    "IntCopy",
+    "ResultRow",
+    "Or",
+    "And",
+    "BitAnd",
+    "BitOr",
+    "ShiftLeft",
+    "ShiftRight",
+    "Add",
+    "Subtract",
+    "Multiply",
+    "Divide",
+    "Remainder",
+    "Concat",
+    "BitNot",
+    "IsNull",
+    "NotNull",
+    "Ne",
+    "Eq",
+    "Gt",
+    "Le",
+    "Lt",
+    "Ge",
+    "ElseEq",
+    "IfPos",
+    "IfNotZero",
+    "DecrJumpZero",
+    "IsTrue",
+    "ZeroOrNull",
+    "Compare",
+    "Permutation",
+    "CollSeq",
+    "Cast",
+    "RealAffinity",
+    "Affinity",
+    "TypeCheck",
+    "MakeRecord",
+    "AddImm",
+    "MemMax",
+    "OffsetLimit",
+    "RowSetAdd",
+    "RowSetRead",
+    "RowSetTest",
+    "Filter",
+    "FilterAdd",
+    "ClrSubtype",
+    "GetSubtype",
+    "SetSubtype",
+    // a virtual-table cursor, which only a checked VOpen opens
+    "VFilter",
+    "VColumn",
+    "VNext",
+    "VInitIn",
+];
 
-/// S1 red: the conditional opcodes are not written yet.
-pub(super) const CONDITIONAL: &[&str] = &[];
+/// Opcodes admitted only when their condition holds (see `problems`).
+pub(super) const CONDITIONAL: &[&str] = &[
+    "Transaction",
+    "VOpen",
+    "Function",
+    "PureFunc",
+    "AggStep",
+    "AggStep1",
+    "AggValue",
+    "AggFinal",
+    "AggInverse",
+    "Insert",
+    "IdxInsert",
+    "SorterInsert",
+    "NewRowid",
+    "Delete",
+    "IdxDelete",
+    "ResetSorter",
+    "SeekEnd",
+];
+
+/// Write opcodes that are admitted only on a transient table this program opened itself.
+const TRANSIENT_WRITES: &[&str] = &[
+    "Insert",
+    "IdxInsert",
+    "SorterInsert",
+    "NewRowid",
+    "Delete",
+    "IdxDelete",
+    "ResetSorter",
+    "SeekEnd",
+];
+const TRANSIENT_OPENERS: &[&str] = &["OpenEphemeral", "OpenAutoindex", "SorterOpen", "OpenDup"];
+const FUNCTION_OPS: &[&str] = &[
+    "Function",
+    "PureFunc",
+    "AggStep",
+    "AggStep1",
+    "AggValue",
+    "AggFinal",
+    "AggInverse",
+];
+
+/// Built-in functions the admitted texts call, as EXPLAIN shows them (`name(nArg)` without the argument count).
+pub(super) const FUNCTIONS: &[&str] = &[
+    "count",
+    "glob",
+    "json_extract",
+    "json_group_array",
+    "json_valid",
+    "length",
+    "max",
+    "min",
+    "substr",
+    "sum",
+];
+
+/// The virtual tables a text may read.
+pub(super) const VTABS: &[&str] = &["json_each", "json_tree"];
 
 #[derive(Debug, Clone)]
 pub(super) struct Op {
@@ -62,6 +261,23 @@ pub(super) fn program(conn: &Connection, sql: &str) -> Result<Vec<Op>, String> {
     Ok(out)
 }
 
+/// The vtab pointer (VOpen's P4, `vtab:0x…`) this connection uses for each allowed virtual table.
+pub(super) fn allowed_vtabs(conn: &Connection) -> Result<BTreeMap<String, &'static str>, String> {
+    let mut out = BTreeMap::new();
+    for name in VTABS {
+        let ops = program(conn, &format!("SELECT key FROM {name}('[1]')"))?;
+        let opened: Vec<&Op> = ops.iter().filter(|o| o.opcode == "VOpen").collect();
+        let [one] = opened.as_slice() else {
+            return Err(format!(
+                "{name}: {} VOpen in its reference program",
+                opened.len()
+            ));
+        };
+        out.insert(one.p4.clone(), *name);
+    }
+    Ok(out)
+}
+
 /// DCT-RR2-401: after optional ASCII whitespace only (no comment), SELECT or WITH, then ASCII whitespace.
 pub(super) fn starts_with_select_or_with(sql: &str) -> bool {
     let rest = sql.trim_start_matches(|c: char| c.is_ascii_whitespace());
@@ -74,20 +290,97 @@ pub(super) fn starts_with_select_or_with(sql: &str) -> bool {
 
 /// The program check alone (no text pre-check): every reason the program is not admitted.
 pub(super) fn program_problems(conn: &Connection, sql: &str) -> Vec<String> {
-    // S1 red: the program is read, not judged yet.
-    if let Ok(ops) = program(conn, sql) {
-        for op in ops {
-            let _ = (op.addr, op.p1, op.p2, op.p4);
+    let ops = match program(conn, sql) {
+        Ok(ops) => ops,
+        Err(e) => return vec![e],
+    };
+    let vtabs = match allowed_vtabs(conn) {
+        Ok(v) => v,
+        Err(e) => return vec![e],
+    };
+    let mut openers: BTreeMap<i64, BTreeSet<&str>> = BTreeMap::new();
+    for op in &ops {
+        if op.opcode.starts_with("Open")
+            || op.opcode == "SorterOpen"
+            || op.opcode == "ReopenIdx"
+            || op.opcode == "VOpen"
+        {
+            openers.entry(op.p1).or_default().insert(op.opcode.as_str());
         }
     }
-    Vec::new()
+    let mut out = Vec::new();
+    for op in &ops {
+        let at = format!("{} {}", op.addr, op.opcode);
+        let o = op.opcode.as_str();
+        if READ_ONLY.contains(&o) {
+            continue;
+        }
+        if o == "Transaction" {
+            if op.p2 != 0 {
+                out.push(format!("{at}: a write transaction (P2={})", op.p2));
+            }
+            if op.p1 != 0 {
+                out.push(format!(
+                    "{at}: a transaction on database {} (only main is read)",
+                    op.p1
+                ));
+            }
+        } else if o == "VOpen" {
+            if !vtabs.contains_key(&op.p4) {
+                out.push(format!(
+                    "{at}: virtual table {} is not json_each or json_tree",
+                    op.p4
+                ));
+            }
+        } else if FUNCTION_OPS.contains(&o) {
+            let name = op.p4.split('(').next().unwrap_or_default();
+            if !FUNCTIONS.contains(&name) {
+                out.push(format!(
+                    "{at}: function {} is not in the allowed list",
+                    op.p4
+                ));
+            }
+        } else if TRANSIENT_WRITES.contains(&o) {
+            let transient = openers.get(&op.p1).is_some_and(|set| {
+                !set.is_empty() && set.iter().all(|x| TRANSIENT_OPENERS.contains(x))
+            });
+            if !transient {
+                out.push(format!(
+                    "{at}: writes cursor {} that is not this program's transient table",
+                    op.p1
+                ));
+            }
+        } else {
+            out.push(format!(
+                "{at}: opcode {o} is not in the read-only allowlist"
+            ));
+        }
+    }
+    out
 }
 
 /// The whole admission: pre-checks, then the program. Empty means admitted.
 pub(super) fn admission_problems(conn: &Connection, sql: &str) -> Vec<String> {
-    // S1 red: the admission check is not written yet.
-    let _ = (conn, sql);
-    Vec::new()
+    let mut out = Vec::new();
+    // ADR-044 §13 item 1 (DCT-F-200): SQLite does not read past a NUL, so the text after it would be neither prepared
+    // nor judged; a registered text has none.
+    if sql.contains('\0') {
+        out.push("pre-check: contains NUL".to_owned());
+    }
+    if !starts_with_select_or_with(sql) {
+        out.push("pre-check: does not start with SELECT or WITH after ASCII whitespace".to_owned());
+    }
+    match conn.prepare(sql) {
+        Ok(s) if !s.readonly() => out.push("pre-check: readonly() is false".to_owned()),
+        Ok(_) => {}
+        Err(e) => out.push(format!("pre-check: does not prepare as one statement: {e}")),
+    }
+    out.extend(
+        program_problems(conn, sql)
+            .into_iter()
+            .map(|p| format!("program: {p}")),
+    );
+    out
 }
 
 /// Opcodes no admitted program may contain (documented effect: transaction control, schema or file changes,
@@ -616,10 +909,26 @@ fn dc_typed_g2_part2_both_registers_are_admitted_as_they_execute() {
         let (a, b) = (opcodes(&empty, &e.text), opcodes(&analysed, &e.text));
         if a != b {
             changed += 1;
-            let only_a: BTreeSet<&String> = a.iter().filter(|o| !b.contains(o)).collect();
-            let only_b: BTreeSet<&String> = b.iter().filter(|o| !a.contains(o)).collect();
+            let count = |ops: &[String]| {
+                let mut out: BTreeMap<String, i64> = BTreeMap::new();
+                for op in ops {
+                    *out.entry(op.clone()).or_default() += 1;
+                }
+                out
+            };
+            let (ca, cb) = (count(&a), count(&b));
+            let delta: Vec<String> = ca
+                .keys()
+                .chain(cb.keys())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|op| {
+                    let d = cb.get(op).copied().unwrap_or(0) - ca.get(op).copied().unwrap_or(0);
+                    (d != 0).then(|| format!("{op} {d:+}"))
+                })
+                .collect();
             println!(
-                "G2 part 2 plan change {}: {} -> {} opcodes; only empty {only_a:?}; only analysed {only_b:?}",
+                "G2 part 2 plan change {}: {} -> {} opcodes, per opcode {delta:?}",
                 e.name,
                 a.len(),
                 b.len()
