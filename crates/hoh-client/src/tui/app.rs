@@ -3730,8 +3730,8 @@ impl App {
         self.dispatch(Input::Paste(text.to_owned()));
     }
 
-    /// One mouse event, routed through the same stack. Mouse mode stays off (ADR-041 Q6); this
-    /// does not move a selection or change the editor.
+    /// One mouse event, routed through the same stack. Mouse reporting is on by default
+    /// (AC-015-04). This handler still does not move a selection or change the editor.
     pub fn mouse(&mut self, event: MouseEvent) {
         self.dispatch(Input::Mouse(event));
     }

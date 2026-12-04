@@ -719,6 +719,27 @@ fn carried_out(bytes: &[u8]) -> Vec<String> {
     done
 }
 
+/// True when a VT-style parse of `bytes` is back in the ground state (no CSI left open).
+fn ends_in_ground(bytes: &[u8]) -> bool {
+    enum State {
+        Ground,
+        Escape,
+        Csi,
+    }
+    let mut state = State::Ground;
+    for &b in bytes {
+        state = match (state, b) {
+            (_, 0x1b) => State::Escape,
+            (_, 0x18) => State::Ground,
+            (State::Escape, b'[') => State::Csi,
+            (State::Escape, _) | (State::Ground, _) => State::Ground,
+            (State::Csi, b) if (0x40..=0x7e).contains(&b) => State::Ground,
+            (State::Csi, _) => State::Csi,
+        };
+    }
+    matches!(state, State::Ground)
+}
+
 /// Each restore sequence takes effect exactly once, whatever fails in between: one that went out is never sent again
 /// (a second "leave the alternate screen" puts the saved cursor back over what was printed since; M1T08R-07); one cut
 /// short is sent again from its start after a CAN, which ends what the terminal was still parsing, so a diagnostic
@@ -807,9 +828,11 @@ fn start_reset_and_mouse_pairing_do_not_leave_the_screen_early() {
         !text[..enter].contains("\u{1b}[?1049") && !text[..enter].contains("\u{1b}[?1047"),
         "screen switch before entry: {text:?}"
     );
-    assert!(text[..enter].starts_with(
-        "\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1006l\u{1b}[?2004l\u{1b}[?25h"
-    ));
+    assert_eq!(
+        &text[..enter],
+        "\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1006l\u{1b}[?2004l\u{1b}[?25h",
+        "the bytes before 1049h are the six reset sequences and nothing else (CSI 4 l would not match)"
+    );
     assert_eq!(text.matches("\u{1b}[?1049h").count(), 1);
     assert_eq!(text.matches("\u{1b}[?1049l").count(), 1);
     assert_eq!(text.matches("\u{1b}[?1003h").count(), 0);
@@ -835,6 +858,70 @@ fn start_reset_and_mouse_pairing_do_not_leave_the_screen_early() {
     let before = out.len();
     close(&mut out, &steps).expect("second close");
     assert_eq!(out.len(), before, "a second restore sends nothing");
+}
+
+/// A failure at every byte of the start reset and of `open_with(true)` must not leave a sequence
+/// open, and must not turn off a mode whose enable never completed (T07S2-103). Arming an off
+/// before its enable is fully out, or dropping the CAN that ends a cut reset, fails here.
+#[test]
+fn a_cut_reset_and_mouse_enable_leave_no_open_sequence_and_no_unarmed_off() {
+    use super::terminal::{Steps, close, open_with, reset_private_modes};
+    let steps = Steps::new();
+    let mut full = Vec::new();
+    reset_private_modes(&mut full, &steps).expect("reset");
+    let reset_len = full.len();
+    let steps = Steps::new();
+    let mut full = Vec::new();
+    open_with(&mut full, &steps, true).expect("open");
+    let open_len = full.len();
+    assert!(
+        reset_len > 1 && open_len > 1,
+        "reset {reset_len} open {open_len}"
+    );
+    for at in 0..reset_len {
+        let steps = Steps::new();
+        let mut out = Flaky::new(1);
+        out.fail_at = vec![at];
+        assert!(
+            reset_private_modes(&mut out, &steps).is_err(),
+            "reset fails at byte {at}"
+        );
+        close(&mut out, &steps).unwrap_or_else(|e| panic!("close after reset {at}: {e}"));
+        assert!(
+            ends_in_ground(&out.out),
+            "reset cut at {at} left a sequence open: {:?}",
+            String::from_utf8_lossy(&out.out)
+        );
+        let done = carried_out(&out.out);
+        assert!(
+            done.iter().all(|s| !s.contains("1049")),
+            "reset at {at} switched screens: {done:?}"
+        );
+    }
+    for at in 0..open_len {
+        let steps = Steps::new();
+        let mut out = Flaky::new(1);
+        out.fail_at = vec![at];
+        assert!(
+            open_with(&mut out, &steps, true).is_err(),
+            "open fails at byte {at}"
+        );
+        close(&mut out, &steps).unwrap_or_else(|e| panic!("close after open {at}: {e}"));
+        assert!(
+            ends_in_ground(&out.out),
+            "open cut at {at} left a sequence open: {:?}",
+            String::from_utf8_lossy(&out.out)
+        );
+        let done = carried_out(&out.out);
+        for mode in ["1000", "1002", "1006", "2004", "1049"] {
+            let on = done.iter().filter(|s| *s == &format!("?{mode}h")).count();
+            let off = done.iter().filter(|s| *s == &format!("?{mode}l")).count();
+            assert!(
+                off <= on,
+                "mode {mode} off {off} after {on} complete enable(s) at byte {at}: {done:?}"
+            );
+        }
+    }
 }
 
 /// A normal exit tries the restore a bounded number of times (M1T08R-05).
@@ -939,6 +1026,35 @@ fn a_frame_cut_short_is_ended_before_a_diagnostic() {
     let mut tty = Flaky::new(64);
     settle_on(&mut tty, &steps);
     assert_eq!(tty.out, b"", "nothing left open");
+}
+
+/// `close` emits CAN when the frame was cut. ESC would already restart that CSI (the next teardown
+/// byte is ESC), so the CAN is redundant defence, not the only interrupt (T07S2-105).
+#[test]
+fn a_cut_frame_is_cancelled_on_close_before_teardown() {
+    use super::terminal::{Output, Steps, close};
+    use std::io::Write;
+    // The CUP completes. The following `\x1b[` is cut, and the next ESC restarts it, so `?1006l`
+    // is carried out without a CAN. CAN is still what `close` sends (checked below).
+    let without_can = b"\x1b[1;1H\x1b[\x1b[?1006l";
+    assert_eq!(carried_out(without_can), ["1;1H", "?1006l"]);
+    assert!(
+        ends_in_ground(without_can),
+        "ESC alone returns a cut CSI to ground"
+    );
+    let steps = Steps::new();
+    // One byte per write, so the fault at offset 4 lands inside the cut CSI.
+    let mut out = Output::over(Flaky::new(1), &steps);
+    out.write_all(b"\x1b[1;1H\x1b[").expect("buffered");
+    out.inner_mut().fail_at = vec![4];
+    assert!(out.flush().is_err(), "the frame is cut");
+    let mut tty = Vec::new();
+    close(&mut tty, &steps).expect("close");
+    assert_eq!(
+        tty.first().copied(),
+        Some(0x18),
+        "close emits CAN before teardown: {tty:?}"
+    );
 }
 
 /// A signal ends the handling of a batch between two events: what was read after it is not acted on, so a long batch
