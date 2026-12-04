@@ -411,6 +411,14 @@ def commander(text, wake, cfg):
     # names it), whatever the run's state; else it opens the pinned script.
     assume_on = c.get('assume_on')
     fingerprint = re.search(r'本次唤醒要回答的问题：唤醒 [^（]*（种类 [^，]*，严重度 [^，]*，指纹 ([^）]*)）', text)
+    # FLAKE-17: a test names `hold_gate` and `hold_fingerprints`. This turn waits, before any decision, while the
+    # wake's fingerprint starts with one of those prefixes. The host has already allocated the task and the attempt;
+    # the process staying in flight is what keeps the next supervision turn from being allocated.
+    held_print = fingerprint.group(1) if fingerprint else ''
+    if c.get('hold_gate') and any(held_print.startswith(p) for p in (c.get('hold_fingerprints') or [])):
+        gate = os.path.join(WORLD, c['hold_gate'])
+        while not os.path.exists(gate):
+            time.sleep(0.05)
     assumption = {'kind': 'record_assumption', 'statement': c.get('statement', 'fixture'),
                   'basis': c.get('basis', 'assumptions.world')}
     payloads = []
@@ -520,6 +528,12 @@ def developer(ident, cfg):
 
 def verifier(role, ident, text, cfg):
     v = cfg.get('verifiers', {}).get(role, {})
+    # FLAKE-17: wait before the check and the report. A passable join, and the supervision it wakes, stays unwritten
+    # until the test creates this file under the world's fakes.
+    if v.get('hold_gate'):
+        gate = os.path.join(WORLD, v['hold_gate'])
+        while not os.path.exists(gate):
+            time.sleep(0.05)
     for check in v.get('checks', []):
         done = subprocess.run([os.environ['HOH_RUN_CHECK'], check], stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT)
@@ -1529,7 +1543,9 @@ impl World {
     /// whose prompt carries `on`) and `complete` (RUNNING/VERIFYING → COMPLETED on the run's ACCEPTED candidate); the
     /// Developer's `tasks.<suffix>` (`fail_gate`: the first attempt waits for that file under the world's fakes and
     /// fails with no TaskResult; `assistant_first`: claude's recorded assistant frame goes out before the work;
-    /// `seconds`, `commit`, `status` for that task only).
+    /// `seconds`, `commit`, `status` for that task only). A verifier role's `hold_gate` waits before its check and
+    /// report; the Commander's `hold_gate` with `hold_fingerprints` waits, before its decisions, while the wake
+    /// fingerprint starts with one of those prefixes. Both poll a file of that name under the world's fakes.
     pub fn setting(&self, path: &[&str], value: Value) -> R {
         self.set(path, value)
     }
