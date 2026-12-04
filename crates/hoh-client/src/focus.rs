@@ -483,4 +483,93 @@ mod tests {
         assert_eq!(filtered.blocks.len(), 2);
         assert!(filtered.handoffs.is_empty());
     }
+
+    /// M4T02S6-101. Mock socket host, not a live host: it answers the first page with cursor `c1`, the `c1` page with
+    /// `c2` and the `c2` page with `c1` again, for at most eight requests. `load_focus` stops at the first cursor it has
+    /// already seen instead of alternating between the two until the host goes away.
+    #[test]
+    fn s6_load_focus_stops_on_a_cursor_it_has_already_seen() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::sync::{Arc, Mutex};
+        const MAX_REQUESTS: usize = 8;
+        let dir = tempfile::Builder::new()
+            .prefix("m4t02-s6-cursor-")
+            .tempdir()
+            .expect("tempdir");
+        let socket = dir.path().join("host.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&seen_paths);
+        let served = std::thread::spawn(move || {
+            for _ in 0..MAX_REQUESTS {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("a socket clone"));
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let (seq, next) = if path.contains("&cursor=c1") {
+                    (2, "c2")
+                } else if path.contains("&cursor=c2") {
+                    (3, "c1")
+                } else {
+                    (1, "c1")
+                };
+                recorded.lock().expect("paths").push(path);
+                let page = TimelinePage {
+                    items: vec![block(seq, "public.message", Some("A1"), Some("S1"))],
+                    next_cursor: Some(next.to_owned()),
+                    watermark: 9,
+                };
+                let body = serde_json::to_string(&page).expect("page json");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let host = HostInfo {
+            pid: std::process::id(),
+            socket,
+            token: "s6-cursor-token".to_owned(),
+        };
+        let query = FocusQuery::for_attempt("r1", "developer", 1, "A1", None).with_limit(1);
+        let outcome = load_focus(&host, &query);
+        let paths = seen_paths.lock().expect("paths").clone();
+        drop(host);
+        // Wake the server if it still waits in accept, so the thread ends.
+        for _ in paths.len()..MAX_REQUESTS {
+            if std::os::unix::net::UnixStream::connect(dir.path().join("host.sock")).is_err() {
+                break;
+            }
+        }
+        served.join().expect("server thread");
+        let view = outcome.unwrap_or_else(|e| {
+            panic!(
+                "load_focus must stop at the first repeated cursor, got {e} after {} request(s): {paths:?}",
+                paths.len()
+            )
+        });
+        assert_eq!(paths.len(), 3, "one request per distinct cursor: {paths:?}");
+        assert!(!paths[0].contains("cursor="), "{paths:?}");
+        assert!(paths[1].ends_with("&cursor=c1"), "{paths:?}");
+        assert!(paths[2].ends_with("&cursor=c2"), "{paths:?}");
+        assert_eq!(view.pages_fetched, 3);
+        assert_eq!(
+            view.blocks.iter().map(|b| b.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
 }

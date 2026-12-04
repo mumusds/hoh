@@ -9068,29 +9068,43 @@ fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
                 && a3_boundary_pos < a3_msg_pos,
             "Attempt boundaries and content must stay layered in order A2 < A3:\n{sess_focus}"
         );
-        // Every `#<seq>` block row in the Focus detail pane is directly preceded by `块 <attempt_id>`.
+        // Every `#<seq>` block row in the Focus detail pane is directly preceded by its own
+        // `块 <attempt_id>` (M4T02S6-102): A2's message row by `块 {a2}`, A3's by `块 {a3}`, any
+        // other Attempt row by one of the two, and `块 无` only above a handoff row.
         let detail_lines: Vec<&str> = sess_focus.lines().collect();
-        let mut block_rows = 0usize;
+        let (mut block_rows, mut a2_msg_rows, mut a3_msg_rows) = (0usize, 0usize, 0usize);
         for (idx, line) in detail_lines.iter().enumerate() {
             let trimmed = line.trim();
-            if trimmed.starts_with('#') {
-                block_rows += 1;
-                let prev = idx
-                    .checked_sub(1)
-                    .and_then(|p| detail_lines.get(p))
-                    .map(|l| l.trim())
-                    .unwrap_or_default();
-                assert!(
-                    prev == format!("块 {a2}") || prev == format!("块 {a3}") || prev == "块 无",
-                    "every block under session filter must keep its attempt_id; row '{trimmed}' had prev '{prev}':\n{sess_focus}"
-                );
+            if !trimmed.starts_with('#') {
+                continue;
             }
+            block_rows += 1;
+            let prev = idx
+                .checked_sub(1)
+                .and_then(|p| detail_lines.get(p))
+                .map(|l| l.trim())
+                .unwrap_or_default();
+            let kind = trimmed.split_whitespace().nth(1).unwrap_or_default();
+            let handoff = kind.starts_with("handoff.") || kind == "session.start";
+            let expected: Vec<String> = if trimmed.contains(a2_msg) {
+                a2_msg_rows += 1;
+                vec![format!("块 {a2}")]
+            } else if trimmed.contains(a3_msg) {
+                a3_msg_rows += 1;
+                vec![format!("块 {a3}")]
+            } else if handoff {
+                vec!["块 无".to_owned()]
+            } else {
+                vec![format!("块 {a2}"), format!("块 {a3}")]
+            };
+            assert!(
+                expected.iter().any(|want| prev == want),
+                "every block under session filter must sit under its own attempt_id; row '{trimmed}' had prev '{prev}', expected one of {expected:?}:\n{sess_focus}"
+            );
         }
         assert!(
-            block_rows >= 2
-                && sess_focus.contains(&format!("块 {a2}"))
-                && sess_focus.contains(&format!("块 {a3}")),
-            "session filter across Attempts must keep attempt_id on every block (block_rows={block_rows}):\n{sess_focus}"
+            block_rows >= 2 && a2_msg_rows == 1 && a3_msg_rows == 1,
+            "session filter across Attempts must show one message row each for A2 and A3 (block_rows={block_rows}, a2={a2_msg_rows}, a3={a3_msg_rows}):\n{sess_focus}"
         );
         assert!(
             !sess_focus.contains(a1_msg) && !sess_focus.contains(&a1) && !sess_focus.contains(&s1),
