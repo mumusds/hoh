@@ -8579,6 +8579,61 @@ fn t010_workspace_from_real_producers() -> R {
     outcome
 }
 
+/// FLAKE-17: the passable join writes `iteration.completed`, `milestone_ready` and `release_request` in one
+/// observation. Each is a normal commander wake, and each allocates its own task and attempt once the previous
+/// turn has settled. Focus navigation is comparable only after those three turns are settled and nothing is pending.
+fn await_011_02_supervision_settled(world: &world::World, run: &str) -> R {
+    let quiet = format!(
+        "SELECT CASE WHEN \
+         (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'iteration.completed') >= 1 \
+         AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'milestone_ready') >= 1 \
+         AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'release_request') >= 1 \
+         AND (SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING') = 0 \
+         AND (SELECT count(DISTINCT fingerprint) FROM supervisor_triggers st \
+              WHERE st.run_id = '{run}' AND st.state = 'HANDLED' \
+              AND (st.fingerprint LIKE 'iteration.completed/%' \
+                   OR st.fingerprint LIKE 'milestone_ready/%' \
+                   OR st.fingerprint LIKE 'release_request/%') \
+              AND EXISTS (SELECT 1 FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
+                          WHERE t.task_id LIKE st.trigger_id || '/turn/%' AND a.state = 'SETTLED')) = 3 \
+         AND (SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+              WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = 0 \
+         AND (SELECT count(*) FROM tasks WHERE run_id = '{run}' AND role = 'commander' \
+              AND state NOT IN ('IMPLEMENTED', 'CANCELLED', 'ACCEPTED')) = 0 \
+         AND CAST((SELECT coalesce(last_handled_seq, -1) FROM supervisor_cursor WHERE run_id = '{run}') AS INTEGER) \
+             >= CAST((SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}') AS INTEGER) \
+         AND (SELECT count(*) FROM events o WHERE o.run_id = '{run}' AND o.kind = 'supervisor.output' \
+              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = '{run}' \
+                  AND e.kind IN ('supervisor.output_disposed', 'decision.applied', 'decision.rejected') \
+                  AND json_extract(e.payload_json, '$.output_id') = json_extract(o.payload_json, '$.output_id'))) = 0 \
+         THEN '1' ELSE '0' END"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if world.query(&quiet)? == "1" {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            let commands = world.query("SELECT count(*) FROM commands")?;
+            let tasks = world.query("SELECT count(*) FROM tasks")?;
+            let attempts = world.query("SELECT count(*) FROM attempts")?;
+            let pending = world.query(&format!(
+                "SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING'"
+            ))?;
+            let inflight = world.query(&format!(
+                "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+                 WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
+            ))?;
+            return Err(format!(
+                "supervision not quiescent within 60s: commands={commands} tasks={tasks} \
+                 attempts={attempts} pending_triggers={pending} in_flight_attempts={inflight}"
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// AC-011-02 (S6): seven roles incl. `security_reviewer`, real `ROLE_BINDING_PENDING` refused
 /// dispatch of READY `T2`, pending card keeping `claude`/`A1` and pending `codex`, historical
 /// Focus staying on `A1`/`epoch 1` until current (`A2`/`epoch 2`) is selected without mixing
@@ -8603,9 +8658,17 @@ fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
         ("reviewer", "pi"),
         ("researcher", "pi"),
     ];
-    let security_toml =
-        "[team.security_reviewer]\nagent = \"codex\"\nprompt = \".hoh/prompts/security.md\"\n";
-    world.configure(&team, security_toml)?;
+    // FLAKE-17 hold keeps the verifiers in their reader slots until A3 has settled. The default two
+    // reader slots would stay full, so writer:false t3 could never start. Eight leaves room for both
+    // verification rounds and t3. The ungated run does not set this.
+    let flake17_hold = std::env::var_os("HOH_FLAKE17_HOLD").is_some();
+    let mut security_toml =
+        "[team.security_reviewer]\nagent = \"codex\"\nprompt = \".hoh/prompts/security.md\"\n"
+            .to_owned();
+    if flake17_hold {
+        security_toml.push_str("[execution]\nreader_slots = 8\n");
+    }
+    world.configure(&team, &security_toml)?;
     world.register()?;
     world.verifier(
         "qa",
@@ -8660,6 +8723,24 @@ fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
             }
         }),
     )?;
+    // FLAKE-17: hold the verifiers, so the passable join stays unwritten, and hold the commander turns
+    // those three fingerprints allocate. Both gates are released before the quiescence wait.
+    if flake17_hold {
+        world.setting(&["verifiers", "qa", "hold_gate"], json!("flake17-verify"))?;
+        world.setting(
+            &["verifiers", "reviewer", "hold_gate"],
+            json!("flake17-verify"),
+        )?;
+        world.setting(&["commander", "hold_gate"], json!("flake17-commander"))?;
+        world.setting(
+            &["commander", "hold_fingerprints"],
+            json!([
+                "iteration.completed/",
+                "milestone_ready/",
+                "release_request/"
+            ]),
+        )?;
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -9028,6 +9109,14 @@ fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
             "SELECT session_id FROM attempts WHERE attempt_id = '{a3}'"
         ))?;
         assert_eq!(s2_a3, s2, "A3 must reuse session S2");
+
+        // The host's supervision of the passable join is not a client write. Release a held run, then
+        // wait until those commander turns have settled, and only then snapshot.
+        if flake17_hold {
+            std::fs::write(world.fakes().join("flake17-verify"), "go\n")?;
+            std::fs::write(world.fakes().join("flake17-commander"), "go\n")?;
+        }
+        await_011_02_supervision_settled(&world, &run)?;
 
         // Snapshot DB counts before session-filter navigation (zero POST/task/attempt writes).
         let counts = || -> R<(String, String, String)> {
