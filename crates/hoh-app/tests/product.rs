@@ -6536,7 +6536,7 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
     // public group all PASS and T2/attempt-2, in B's session at e1 + 1, publishes the answer complete; doctor then
     // admits the App Server's family and claims no live result. The epoch moves only after the old epoch's attempt ended:
     // every public event of T1 is e1 and committed before the rebind, every one of T2/attempt-2 is e1 + 1 (the runner's
-    // side of "an old epoch does not update the current activity", .hoh-dev/self-tests/m4t11/s1g-plan.md (c)).
+    // side of "an old epoch does not update the current activity", docs/m4-native-public-streams.md S1-g).
     let points = std::sync::Arc::new(Points::default());
     let (observed, hook) = observed();
     let (world, host, _, _) = codex_world_with(&points, Some(hook)).await?;

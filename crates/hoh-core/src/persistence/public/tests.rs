@@ -913,8 +913,8 @@ async fn test_064_03_collected_body_republished_clears_tombstone() -> R {
     Ok(())
 }
 
-/// TEST-011-05 "旧epoch不更新当前活动" at the writer (docs/adr/ADR-043.md slice S1-g, .hoh-dev/self-tests/m4t11/s1g-plan.md
-/// (c)): a part of a RUNNING attempt is current only while its run's role binding is still at the attempt's epoch. The
+/// TEST-011-05 "旧epoch不更新当前活动" at the writer (docs/adr/ADR-043.md slice S1-g; docs/m4-native-public-streams.md,
+/// S1-g): a part of a RUNNING attempt is current only while its run's role binding is still at the attempt's epoch. The
 /// binding is moved past it by a direct update here: in the product every epoch change waits while the role has an
 /// attempt in flight (staffing's Rebind/Switch, a team change), so this guard is the writer's own, not a path the
 /// runner reaches. The part after the move keeps the attempt's epoch and is history (`current` false).
