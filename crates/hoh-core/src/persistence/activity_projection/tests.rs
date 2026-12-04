@@ -801,8 +801,8 @@ async fn m4t06s3_102_a_retry_after_is_waiting_service_until_the_retry_starts() -
     Ok(())
 }
 
-/// One part of the native tool call `call-1` (both parts on one block), as the runner's drain hands it to
-/// `Store::record_public`.
+/// One part of the native tool call `call-1` for `Store::record_public`: the start and the end share one
+/// block, so the end closes the start.
 fn tool_part(kind: PublicKind, part: u64) -> PublicPart {
     PublicPart {
         native_stream: "claude".into(),
