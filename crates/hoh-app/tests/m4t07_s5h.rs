@@ -541,18 +541,23 @@ impl Drop for Cleanup {
     }
 }
 
-/// The low-space seam of M4-T03's tests (fault injection): `available_bytes` as the store's object preflight sees it.
+/// The store's fault seam in these tests: the low-space seam of M4-T03's tests (fault injection), `available_bytes`
+/// as the store's object preflight sees it; and the gate on the runner's writes ([`EndGate`]).
 #[derive(Debug)]
-struct SpaceFault(std::sync::atomic::AtomicU64);
+struct SpaceFault {
+    available: std::sync::atomic::AtomicU64,
+    end: EndGate,
+}
 
 impl SpaceFault {
     fn new(available: Option<u64>) -> Arc<Self> {
-        Arc::new(Self(std::sync::atomic::AtomicU64::new(
-            available.unwrap_or(u64::MAX),
-        )))
+        Arc::new(Self {
+            available: std::sync::atomic::AtomicU64::new(available.unwrap_or(u64::MAX)),
+            end: EndGate::default(),
+        })
     }
     fn set_available(&self, bytes: Option<u64>) {
-        self.0.store(
+        self.available.store(
             bytes.unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::SeqCst,
         );
@@ -561,8 +566,98 @@ impl SpaceFault {
 
 impl FaultHooks for SpaceFault {
     fn public_available_bytes(&self) -> Option<u64> {
-        let v = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        let v = self.available.load(std::sync::atomic::Ordering::SeqCst);
         (v != u64::MAX).then_some(v)
+    }
+
+    fn before_job(&self, job: &'static str) {
+        self.end.before_job(job);
+    }
+}
+
+/// Holds the first of the runner's writes (the writer's `Runner` requests: an attempt's end, a tick's look) that the
+/// writer takes once `fact` holds in the project's database, until the test opens it (T07S5H-300). An attempt that
+/// ends before it starts commits its end (FAILED, its inputs' InputReleased) in such a write, after the write that
+/// made `fact` true (an input's low-space diagnostic, its REJECTED); the writer takes one request at a time, so while
+/// the gate holds, that end has not committed, whatever the timing. A test that read the end after waiting only for
+/// `fact` would read it here, before it exists.
+#[derive(Debug, Default)]
+struct EndGate {
+    state: Mutex<Gate>,
+    cond: std::sync::Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Gate {
+    /// The project's database and the fact (a query answering `1`) after which a runner write is held.
+    armed: Option<(PathBuf, String)>,
+    held: bool,
+    open: bool,
+}
+
+impl EndGate {
+    fn arm(&self, db: PathBuf, fact: String) {
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = Gate {
+            armed: Some((db, fact)),
+            held: false,
+            open: false,
+        };
+    }
+
+    /// The writer's thread, before it takes request `job`.
+    fn before_job(&self, job: &'static str) {
+        if job != "Runner" {
+            return;
+        }
+        let armed = {
+            let gate = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if gate.held || gate.open {
+                return;
+            }
+            gate.armed.clone()
+        };
+        let Some((db, fact)) = armed else {
+            return;
+        };
+        if (0..3).find_map(|_| query(&db, &fact).ok()).as_deref() != Some("1") {
+            return;
+        }
+        let mut gate = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        gate.held = true;
+        self.cond.notify_all();
+        // Bounded: a test that failed before it opened the gate opens it when it unwinds ([`OpenEndOnDrop`]).
+        drop(
+            self.cond
+                .wait_timeout_while(gate, 2 * WAIT, |g| !g.open)
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+    }
+
+    /// Waits until a runner write is held at the gate.
+    fn wait_held(&self, timeout: Duration) -> R {
+        let gate = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (gate, result) = self
+            .cond
+            .wait_timeout_while(gate, timeout, |g| !g.held)
+            .unwrap_or_else(|p| p.into_inner());
+        if gate.held {
+            Ok(())
+        } else {
+            Err(format!("no runner write was held within {timeout:?} ({result:?})").into())
+        }
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).open = true;
+        self.cond.notify_all();
+    }
+}
+
+/// Opens the [`EndGate`] on every path out of a test, before its host stops.
+struct OpenEndOnDrop(Arc<SpaceFault>);
+impl Drop for OpenEndOnDrop {
+    fn drop(&mut self) {
+        self.0.end.open();
     }
 }
 
@@ -1239,11 +1334,12 @@ struct PromptWorld<'a> {
 /// Holds the developer's first attempt right after its dispatch was acknowledged ([`RunnerPoint::AfterAck`], the
 /// seam of drafting.rs's DraftBarrier): before it reserves inputs, so the inputs loop, finding no RUNNING attempt,
 /// marks the QUEUED inputs `next_attempt` and acknowledges their rows first; the prompt path then carries them.
-/// [`DispatchHold::release`] lets the attempt go on.
+/// [`DispatchHold::release`] lets the attempt go on; [`DispatchHold::attempt`] names it.
 #[derive(Debug, Default)]
 struct DispatchHold {
     armed: std::sync::atomic::AtomicBool,
     entered: Mutex<bool>,
+    attempt: Mutex<Option<String>>,
     released: Mutex<bool>,
     cond: std::sync::Condvar,
 }
@@ -1270,6 +1366,16 @@ impl DispatchHold {
             Err(format!("the attempt was not dispatched within {timeout:?} ({result:?})").into())
         }
     }
+
+    /// The attempt held at its dispatch.
+    fn attempt(&self) -> R<String> {
+        Ok(self
+            .attempt
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or("no attempt was held at its dispatch")?)
+    }
 }
 
 impl hoh_app::host::HostHooks for DispatchHold {
@@ -1282,6 +1388,7 @@ impl hoh_app::host::HostHooks for DispatchHold {
         {
             return;
         }
+        *self.attempt.lock().unwrap_or_else(|p| p.into_inner()) = Some(attempt_id.to_owned());
         let mut entered = self.entered.lock().unwrap_or_else(|p| p.into_inner());
         *entered = true;
         self.cond.notify_all();
@@ -1382,7 +1489,14 @@ fn the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_
     )?;
     let _cleanup = Cleanup(recording.clone());
     let _release = ReleaseDispatchOnDrop(hold.clone());
+    let _open = OpenEndOnDrop(faults.clone());
     let (inline_id, large_id) = (ids[0].clone(), ids[1].clone());
+    let diagnosed = format!(
+        "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.input_id')='{large_id}' AND json_extract(payload_json,'$.reason')='STORAGE_LOW_SPACE'"
+    );
+    // The diagnostic and the attempt's end are two writes: the end is held after the diagnostic until the test lets
+    // it go (T07S5H-300).
+    faults.end.arm(db(&world.project()), diagnosed.clone());
     // The attempt goes on under low space.
     hold.release();
     assert_eq!(
@@ -1394,14 +1508,26 @@ fn the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_
     // input stays QUEUED with its diagnostic, and nothing is DELIVERED or APPLIED. (Low space before the dispatch
     // holds the writing attempt back in the round: M4-T03's STORAGE_LOW_SPACE, the task waiting, no input
     // diagnostic.)
-    world.wait(
-        &format!(
-            "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.input_id')='{large_id}' AND json_extract(payload_json,'$.reason')='STORAGE_LOW_SPACE'"
-        ),
-        "1",
-        WAIT,
-    )
-    .map_err(|e| format!("no low-space diagnostic: {e}\n{}", dump(&world, &recording, &ids)))?;
+    world.wait(&diagnosed, "1", WAIT).map_err(|e| {
+        format!(
+            "no low-space diagnostic: {e}\n{}",
+            dump(&world, &recording, &ids)
+        )
+    })?;
+    // The diagnostic tells nothing of the attempt's end: that is a later write, held here.
+    let first = hold.attempt()?;
+    faults
+        .end
+        .wait_held(WAIT)
+        .map_err(|e| format!("{e}\n{}", dump(&world, &recording, &ids)))?;
+    assert_eq!(
+        world.query(&format!(
+            "SELECT state || '/' || ifnull(failure_reason, '') FROM attempts WHERE attempt_id='{first}'"
+        ))?,
+        "STARTING/",
+        "not ended yet when its diagnostic is: {}",
+        dump(&world, &recording, &ids)
+    );
     assert_eq!(
         world.query(&format!(
             "SELECT state FROM input_queue WHERE input_id='{large_id}'"
@@ -1423,9 +1549,34 @@ fn the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_
             .map(|(id, _)| id)
             .collect::<Vec<_>>()
     );
-    let failure = world.query(
-        "SELECT failure_reason FROM attempts WHERE task_id='T1' AND state<>'RUNNING' ORDER BY rowid LIMIT 1",
-    )?;
+    // Its end, in one write: the attempt FAILED and both inputs it reserved released back to QUEUED. What the end
+    // says is read once it is there.
+    faults.end.open();
+    world
+        .wait(
+            &format!("SELECT state FROM attempts WHERE attempt_id='{first}'"),
+            "FAILED",
+            WAIT,
+        )
+        .map_err(|e| format!("{e}\n{}", dump(&world, &recording, &ids)))?;
+    world
+        .wait(
+            &format!(
+                "SELECT count(*) FROM events WHERE kind='input.released' AND json_extract(payload_json,'$.attempt_id')='{first}' AND json_extract(payload_json,'$.input_id') IN ('{inline_id}','{large_id}')"
+            ),
+            "2",
+            WAIT,
+        )
+        .map_err(|e| format!("{e}\n{}", dump(&world, &recording, &ids)))?;
+    assert_eq!(
+        world.query("SELECT count(*) FROM input_queue WHERE state='QUEUED'")?,
+        "2",
+        "released back to QUEUED: {}",
+        dump(&world, &recording, &ids)
+    );
+    let failure = world.query(&format!(
+        "SELECT failure_reason FROM attempts WHERE attempt_id='{first}'"
+    ))?;
     assert!(
         failure.contains("STORAGE_LOW_SPACE"),
         "the attempt ended transient on it: {failure}"
@@ -1736,7 +1887,7 @@ fn an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explic
             world,
             mut host,
             recording,
-            faults: _faults,
+            faults,
             ids,
             hold,
         } = prompt_attempt(
@@ -1749,6 +1900,7 @@ fn an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explic
         )?;
         let _cleanup = Cleanup(recording.clone());
         let _release = ReleaseDispatchOnDrop(hold.clone());
+        let _open = OpenEndOnDrop(faults.clone());
         let large_id = ids[0].clone();
         host.host()
             .debug_before_input_file_verify(move |path| match case {
@@ -1764,6 +1916,14 @@ fn an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explic
                     std::fs::set_permissions(path, permissions).unwrap();
                 }
             });
+        // The input's REJECTED and the attempt's end are two writes: the end is held after the rejection until the
+        // test lets it go (T07S5H-300).
+        faults.end.arm(
+            db(&world.project()),
+            format!(
+                "SELECT count(*) FROM input_queue WHERE input_id='{large_id}' AND state='REJECTED'"
+            ),
+        );
         // The attempt goes on: it reserves the input and finds its file changed or unreadable.
         hold.release();
         world
@@ -1807,9 +1967,32 @@ fn an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explic
             recording.steers().is_empty(),
             "{case}: the agent was sent nothing"
         );
-        let failure = world.query(
-            "SELECT failure_reason FROM attempts WHERE task_id='T1' AND state<>'RUNNING' ORDER BY rowid LIMIT 1",
-        )?;
+        // The REJECTED tells nothing of the attempt's end: that is a later write, held here.
+        let first = hold.attempt()?;
+        faults
+            .end
+            .wait_held(WAIT)
+            .map_err(|e| format!("{case}: {e}\n{}", dump(&world, &recording, &ids)))?;
+        assert_eq!(
+            world.query(&format!(
+                "SELECT state || '/' || ifnull(failure_reason, '') FROM attempts WHERE attempt_id='{first}'"
+            ))?,
+            "STARTING/",
+            "{case}: not ended yet when its input is rejected: {}",
+            dump(&world, &recording, &ids)
+        );
+        // What the end says is read once it is there.
+        faults.end.open();
+        world
+            .wait(
+                &format!("SELECT state FROM attempts WHERE attempt_id='{first}'"),
+                "FAILED",
+                WAIT,
+            )
+            .map_err(|e| format!("{case}: {e}\n{}", dump(&world, &recording, &ids)))?;
+        let failure = world.query(&format!(
+            "SELECT failure_reason FROM attempts WHERE attempt_id='{first}'"
+        ))?;
         assert!(
             failure.contains(want),
             "{case}: the attempt ended on it: {failure}"
