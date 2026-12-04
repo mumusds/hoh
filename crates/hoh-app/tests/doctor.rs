@@ -2085,6 +2085,84 @@ fn a_hung_git_init_does_not_hold_up_live() -> R {
     Ok(())
 }
 
+/// What `hoh doctor` (so `assess::agent`, the verdict it passes to the remedy included) tells the user to do about a
+/// codex of unknown protocol, by the core verdict this build gives it (docs/adr/ADR-043.md decision 5 "Failed/Undecided
+/// 显示实际失败/未知，不反复假报待自动重试", docs/adr/ADR-030.md decision 10; T11S1G-100): a pending implementation is told
+/// the host runs the suite once no write lease holds and registers it after the running write task; one whose suite
+/// failed or could not decide is told the same implementation is not run again and what makes it run, never the
+/// maintenance window. Each manifest is the product's registered codex entry with one change, SYNTHETIC and
+/// schema-valid: another build's suite set (Pending); the suite FAIL with one core case FAIL (Failed); the suite NOT_RUN
+/// with its run time kept and one core case NOT_RUN (Undecided). The protocol detail names the verdict, so a wrong
+/// stimulus cannot pass.
+#[test]
+fn test_027_04_doctor_tells_only_a_pending_codex_that_the_suite_runs_in_the_maintenance_window() -> R
+{
+    use hoh_agents::compat::{admission, public};
+    // A sentence only the pending note has, and the two only the failed/undecided one has.
+    const PENDING_ONLY: &str = "运行中的写任务结束后即登记该版本";
+    const SETTLED_ONLY: [&str; 2] = ["同一实现不再自动运行兼容套件", "换用其他版本"];
+    let s = Sandbox::new()?;
+    s.codex(Status::LoggedIn)?;
+    s.register(&[Agent::Codex])?;
+    let path = s.project.path().join(".hoh/compat-manifest.json");
+    let registered: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let suite = &registered["agents"]["codex"]["suite"];
+    assert!(suite["run_at"].is_string(), "{suite}");
+    let core = suite["cases"]
+        .as_array()
+        .ok_or("codex has no cases")?
+        .iter()
+        .position(|c| {
+            let case = c["case"].as_str().unwrap_or_default();
+            !public::is_public(case) && !admission::is_supplemental(case)
+        })
+        .ok_or("codex has no core case")?;
+    for (verdict, detail) in [
+        ("Pending", "该版本未经本构建的兼容套件验证"),
+        ("Failed", "该版本的兼容套件未通过"),
+        ("Undecided", "兼容套件无法判定该版本"),
+    ] {
+        let mut manifest = registered.clone();
+        let suite = &mut manifest["agents"]["codex"]["suite"];
+        match verdict {
+            "Pending" => suite["fixture_set_sha256"] = Value::from("0".repeat(64)),
+            "Failed" => {
+                suite["status"] = Value::from("FAIL");
+                suite["cases"][core]["status"] = Value::from("FAIL");
+            }
+            _ => {
+                suite["status"] = Value::from("NOT_RUN");
+                suite["cases"][core]["status"] = Value::from("NOT_RUN");
+            }
+        }
+        if let Err(errors) = hoh_core::schema::compat_manifest().validate(&manifest) {
+            return Err(format!("{verdict}: the manifest is not schema-valid: {errors:?}").into());
+        }
+        std::fs::write(&path, serde_json::to_vec_pretty(&manifest)?)?;
+        let (_, report, _) = s.doctor()?;
+        let codex = &report["agents"]["codex"];
+        assert!(
+            codex["protocol"] == "unknown"
+                && codex["protocol_detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains(detail)),
+            "{verdict}: {codex}"
+        );
+        let remedy = codex["remedy"].as_str().unwrap_or_default();
+        match verdict {
+            "Pending" => assert!(
+                remedy.contains(PENDING_ONLY) && !remedy.contains(SETTLED_ONLY[0]),
+                "{verdict}: {remedy}"
+            ),
+            _ => assert!(
+                !remedy.contains(PENDING_ONLY) && SETTLED_ONLY.iter().all(|n| remedy.contains(n)),
+                "{verdict}: {remedy}"
+            ),
+        }
+    }
+    Ok(())
+}
+
 /// The Commander's read-only workspace profile on each agent (docs/adr/ADR-032.md decisions 4 and 7): doctor's
 /// `read_only` item gives `workspace` and its parts, the same as the host's registry judges them on the same binaries
 /// and manifest (whether `granted` has `read_only_workspace`), with how it is enforced and codex's host check; the exit
