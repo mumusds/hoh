@@ -34,6 +34,8 @@ from typing import Any
 from helpers import ROOT
 
 WORKFLOW = ROOT / '.github/workflows/bundle-ci.yml'
+# Pinned digest of WORKFLOW (test_workflow_is_pinned_by_digest): any edit updates it in the same commit.
+WORKFLOW_SHA256 = 'f58428a6e3de1d85247a557f6ae76f0300924fa6dc2f6eba286e6f244a0b8e24'
 OLD_VERIFIER = ROOT / 'scripts/dev/verify_ci_jobs.py'
 RERUN_DOCS_URL = 'https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs'
 EXPECTED_SHARDS = frozenset({'product-static', 'product-app', 'product-client', 'product-core-agents'})
@@ -558,6 +560,10 @@ class _YamlParser:
             if _is_document_marker(line):
                 break
             if not line.strip():
+                if line:
+                    # CISPLIT-500: spaces beyond the block indent are content for YAML and bash; refuse them
+                    # instead of reading the line as empty (write a truly empty line).
+                    raise YamlParseError(f'Whitespace-only line in a block scalar on line {self.pos + 1}: {line!r}')
                 raw_lines.append('')
                 self.pos += 1
                 continue
@@ -1444,6 +1450,38 @@ def check_timeouts_and_rerun_doc_comment(workflow: dict[str, Any], raw_text: str
                     )
 
 
+# CISPLIT-502: GitHub runs a step with its `shell:` (or a `defaults.run.shell`), which can turn a check into a
+# syntax-only run; CISPLIT-501: a required command inside a here-document or a function that is never called still
+# reads as a top-level line. The contract refuses these forms instead of modelling shell semantics.
+_SHARD_SCRIPT_FORBIDDEN = (
+    (re.compile(r'<<'), 'here-document'),
+    (re.compile(r'(^|[\s;&|])[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)'), 'function definition'),
+    (re.compile(r'(^|[\s;&|])function\s'), 'function definition'),
+    (re.compile(r'(^|[\s;&|])(eval|source|exec)\s'), 'eval/source/exec'),
+)
+
+
+def check_no_custom_shell_and_plain_shard_scripts(workflow: dict[str, Any]) -> None:
+    if 'defaults' in workflow:
+        raise ContractViolation('Workflow-level `defaults` is not accepted (a default shell would change every step)')
+    jobs = workflow.get('jobs') or {}
+    for job_name, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        if 'defaults' in job:
+            raise ContractViolation(f'{job_name}: job-level `defaults` is not accepted')
+        for idx, step in enumerate(job.get('steps') or []):
+            if not isinstance(step, dict):
+                continue
+            if 'shell' in step:
+                raise ContractViolation(f'{job_name} step {idx}: a custom `shell:` is not accepted')
+            run = step.get('run')
+            if job_name.startswith('product-') and isinstance(run, str):
+                for pat, what in _SHARD_SCRIPT_FORBIDDEN:
+                    if pat.search(run):
+                        raise ContractViolation(f'{job_name} step {idx}: {what} is not accepted in a shard script: {run!r}')
+
+
 def validate_workflow_text(raw_text: str, root: Path = ROOT) -> dict[str, Any]:
     """Run all structural & behavioral contract checks on a workflow YAML string."""
     doc = parse_yaml(raw_text)
@@ -1455,6 +1493,7 @@ def validate_workflow_text(raw_text: str, root: Path = ROOT) -> dict[str, Any]:
     check_shard_steps_unconditional_and_runnable(doc)
     check_package_and_test_target_partition(doc, root=root)
     check_timeouts_and_rerun_doc_comment(doc, raw_text)
+    check_no_custom_shell_and_plain_shard_scripts(doc)
     return doc
 
 
