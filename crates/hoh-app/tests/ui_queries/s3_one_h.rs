@@ -908,7 +908,7 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
         "SELECT json_extract(payload_json, '$.attempt_id'), coalesce(json_extract(payload_json, '$.reason'), '') FROM events WHERE run_id = ?1 AND kind = 'attempt.tracking' AND json_extract(payload_json, '$.tracking') = 'proc' ORDER BY seq",
     ),
     (
-        "commands.rs run_live_attempts (DCF35-INT-1: which held proofs proof_held keeps)",
+        "commands.rs run_live_attempts (batch1 DCF35-INT-1: base and every matrix variant; which held proofs proof_held keeps)",
         "SELECT a.attempt_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1 AND a.state IN ('PREPARED', 'STARTING', 'RUNNING') ORDER BY a.attempt_id",
     ),
     (
@@ -1968,16 +1968,19 @@ async fn s3_dcf35_int1_get_run_holding_proofs_is_one_read_transaction() -> R {
     outcome
 }
 
-/// DCF35-INT1-01 (deferred medium, folded in by DC-CR046e item 3): the getRun handler reaches the
-/// store only through the one `read` whose closure calls `Reader::run_projection`, the function
-/// the debug statement trace records; a read through another store path in the handler would be
-/// invisible to every trace assertion above.
+/// DCF35-INT1-01 (DC-CR046e item 3, replayed onto batch1 DCF35-INT-1): the getRun wrapper and its
+/// answer function together reach the store only through one `read` calling `Reader::run_projection`.
+/// The runtime trace observes every `read` of the request; this source guard also rejects direct
+/// store access in either function. Every negative case is applied to each function separately.
 #[test]
 fn s3_cr046e_get_run_handler_reads_only_through_the_traced_read() -> R {
     let http =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/host/http.rs"))?;
-    let body = between(&http, "\nasync fn get_run(", "\n}\n")?;
-    assert_eq!(handler_store_access(body), Ok(()), "getRun handler");
+    let wrapper = between(&http, "\nasync fn get_run(", "\n}\n")?;
+    let answer = between(&http, "\nasync fn get_run_answer(", "\n}\n")?;
+    assert_eq!(wrapper.matches("get_run_answer(shared, run_id)").count(), 1);
+    let body = format!("{wrapper}\n{answer}");
+    assert_eq!(handler_store_access(&body), Ok(()), "getRun handler");
     for (bad, why) in [
         ("let x = shared.store.reader()?;", "a reader of its own"),
         (
@@ -1991,15 +1994,17 @@ fn s3_cr046e_get_run_handler_reads_only_through_the_traced_read() -> R {
         ),
         ("let s = shared.store().watermark();", "the store handle"),
     ] {
-        let mutated = body.replacen(
-            "let wanted = run_id.clone();",
-            &format!("let wanted = run_id.clone();\n    {bad}"),
-            1,
-        );
-        assert!(
-            handler_store_access(&mutated).is_err(),
-            "canary passed: {why}"
-        );
+        for (function, anchor) in [
+            ("get_run", "let answer = get_run_answer(shared, run_id);"),
+            ("get_run_answer", "let wanted = run_id.clone();"),
+        ] {
+            assert_eq!(body.matches(anchor).count(), 1, "{function} anchor");
+            let mutated = body.replacen(anchor, &format!("{anchor}\n    {bad}"), 1);
+            assert!(
+                handler_store_access(&mutated).is_err(),
+                "canary passed in {function}: {why}"
+            );
+        }
     }
     Ok(())
 }
