@@ -19,10 +19,12 @@ verdict exits 78 (MEASUREMENT_NOISE) unless the run already failed. Every record
 Residuals of the same user (ADR-021; no privilege can prevent them, so they are detected, not contained): a workload
 process can leave the work scope without the cleanup reaching it, either through a systemd-run --user unit it starts
 and never registers (SA-F2-01) or by writing a descendant into a cgroup it made itself beside the work scope under the
-user manager's app.slice, whose cgroup.procs it may write (M4T03A-502). Such a process can outlive the proof and the
-released locks. While it runs, the noise sampler counts it as unregistered load (admission.classify: a runner descendant
-outside every registered tree cgroup), so a formal measurement it shares CPUs with fails closed as MEASUREMENT_NOISE
-(78), never PASS.
+user manager's app.slice, whose cgroup.procs it may write (M4T03A-502). A transient scope whose every process the
+guardian saw, at its first sight, descend from this wrapper (the product's delegated host scope) is no longer one of
+them: the guardian registers it, and the cleanup ends and proves it (C5F-2, ADR-042 decision 4 amendment). Any other
+such process can outlive the proof and the released locks. While it runs, the noise sampler counts it as unregistered
+load (admission.classify: a runner descendant outside every registered tree cgroup), so a formal measurement it shares
+CPUs with fails closed as MEASUREMENT_NOISE (78), never PASS.
 """
 from __future__ import annotations
 import json, os, secrets, signal, subprocess, sys, time
@@ -141,11 +143,13 @@ def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, 
         return unverifiable('no hello recorded'), 'wrapper: no hello'
     if not windows:
         return unverifiable('no noise sample recorded'), 'wrapper: no samples'
-    tree = {'tree_cgroups': [x['cgroup'] for x in described.get('scopes', []) + described.get('units', []) if x.get('cgroup')]
+    # As the guardian's tree: a scope registered at its first sight joins through that sight in the samples (C5F-2).
+    tree = {'tree_cgroups': [x['cgroup'] for x in described.get('scopes', []) + described.get('units', [])
+                             if x.get('cgroup') and x.get('role') != 'descendant']
             + [x['path'] for x in described.get('cgroups', [])]
             + persisted.get('retired_tree_cgroups', []),
             'declared_cgroups': hello.get('declared_cgroups', []), 'guardian_cgroup': guardian_cgroup,
-            'runner_cgroup': cgroup_of(os.getpid())}
+            'runner_cgroup': cgroup_of(os.getpid()), 'runner': hello.get('runner')}
     verdict = admission.evaluate(windows, start, end, tree)
     return admission.exclude_dry_runs(verdict, persisted.get('phases', {}).values()), 'wrapper: noise-samples.jsonl'
 

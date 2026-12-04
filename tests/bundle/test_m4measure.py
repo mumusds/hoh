@@ -693,6 +693,7 @@ class Exclusive(unittest.TestCase):
             rows=[json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
             return {r['cgroup']:r for r in rows if r.get('event')=='scope_first_sight'}
         wait_for(lambda:ours in sights() and theirs in sights(),10,'both scopes were first seen')
+        time.sleep(1.5)  # past the sampling period: a noise window carries both first sights
         go.write_text('');p.wait(timeout=90)
         seen=sights();rec=self.record();cleanup=json.loads((self.out/'guardian/cleanup.json').read_text())
         self.assertTrue(seen[ours]['proof']['proven'],seen[ours]);self.assertTrue(seen[ours]['registered'])
