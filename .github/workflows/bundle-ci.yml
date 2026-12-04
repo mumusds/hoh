@@ -136,6 +136,11 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements-dev.txt
+      # ui_glyph_inventory runs `cargo metadata --offline`, which needs every package of Cargo.lock, including the
+      # other platforms' and other crates' dev-dependencies that `cargo test -p hoh-client` never downloads (the
+      # single job got them from `cargo deny` in static.sh; PR #182's first runs failed on crossterm_winapi).
+      - name: fetch every package of Cargo.lock for all targets
+        run: cargo fetch --locked
       - name: hoh-client tests (including ui_glyph_inventory)
         timeout-minutes: 45
         run: cargo test -p hoh-client --locked
