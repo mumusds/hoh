@@ -27,11 +27,24 @@ fn s5_impl5_701_reviewers_four_canaries_and_normalised_arguments() {
     assert!(missed.is_empty(), "guard missed: {missed:#?}");
 }
 
-/// The registered statements no production text references by `StmtId::X`.
+/// The registered statements no production text references: by `StmtId::X`, or (ADR-044 D7 item 4, S1) by a
+/// `RouteSql::X` whose `id()` is `StmtId::X`, evaluated in process (D2's same-name rule).
 fn unreferenced(production: &str) -> Vec<StmtId> {
+    let route = |id: StmtId| {
+        read_sql::RouteSql::ALL
+            .iter()
+            .filter(|v| v.id() == id)
+            .any(|v| {
+                let path = format!("RouteSql::{v:?}");
+                production.match_indices(&path).any(|(at, _)| {
+                    !production[at + path.len()..]
+                        .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+            })
+    };
     REGISTER
         .iter()
-        .filter(|p| !production.contains(&format!("StmtId::{:?}", p.id)))
+        .filter(|p| !production.contains(&format!("StmtId::{:?}", p.id)) && !route(p.id))
         .map(|p| p.id)
         .collect()
 }

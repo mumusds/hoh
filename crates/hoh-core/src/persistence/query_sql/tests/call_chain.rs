@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::persistence::query_sql::read_sql::{ReadSql, RouteSql};
+
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Replace comment bytes and string/char literal contents with ASCII filler, keeping offsets,
@@ -532,6 +534,11 @@ enum Arg {
     StmtId,
     /// SQL text: each call passes a whole literal or a constant, as any SQL-executing call does.
     Text,
+    /// ADR-044 D2: a `ReadSql` (Plain): each call passes the path `ReadSql::<variant>`; its text is `sql()`.
+    ReadSql,
+    /// ADR-044 D2: a `RouteSql` (Registered): each call passes the path `RouteSql::<variant>`; its text is the
+    /// REGISTER text of its `id()`.
+    RouteSql,
 }
 
 /// The SQL helpers of persistence (reviewed, DC-CR046e amendment 2 (a)): (module, function, its
@@ -569,6 +576,73 @@ const SQL_HELPERS: &[Helper] = &[
     ),
     Helper("closing", "evidence_where", None, 1, Arg::Text, &["sql"]),
     Helper("results", "ids", None, 1, Arg::Text, &["sql"]),
+    // ADR-044 D7 item 1 (CR-053 §3.1, S1): the read handles' two preparations, entered through `Reads::statement`
+    // and `RouteReads::registered` of Connection and Transaction (S3 adds GetRunTx and RouteTx), each passing on its
+    // own statement argument; `QueryStats::read_row*` pass theirs to `registered`.
+    Helper(
+        "read_handle",
+        "statement",
+        Some("Connection"),
+        0,
+        Arg::ReadSql,
+        &["sql"],
+    ),
+    Helper(
+        "read_handle",
+        "statement",
+        Some("Transaction"),
+        0,
+        Arg::ReadSql,
+        &["sql"],
+    ),
+    Helper(
+        "read_handle",
+        "registered",
+        Some("Connection"),
+        0,
+        Arg::RouteSql,
+        &["sql"],
+    ),
+    Helper(
+        "read_handle",
+        "registered",
+        Some("Transaction"),
+        0,
+        Arg::RouteSql,
+        &["sql"],
+    ),
+    Helper(
+        "read_handle",
+        "prepare_read",
+        None,
+        1,
+        Arg::ReadSql,
+        &["sql.sql()"],
+    ),
+    Helper(
+        "read_handle",
+        "prepare_route",
+        None,
+        1,
+        Arg::RouteSql,
+        &["sql.id()"],
+    ),
+    Helper(
+        "pages",
+        "read_row",
+        Some("QueryStats"),
+        1,
+        Arg::RouteSql,
+        &["sql", "params"],
+    ),
+    Helper(
+        "pages",
+        "read_row_optional",
+        Some("QueryStats"),
+        1,
+        Arg::RouteSql,
+        &["sql", "params"],
+    ),
 ];
 
 /// One row of [`SQL_HELPERS`].
@@ -1074,6 +1148,16 @@ impl Tree {
                     own.is_some_and(|own| own.contains(&a.trim_start_matches('&').trim()))
                 }) {
                     // The helper's own statement argument, passed on.
+                    continue;
+                }
+                if matches!(kind, Arg::ReadSql | Arg::RouteSql) {
+                    match args.get(at) {
+                        Some((from, to)) => match variant_text(kind, &item.code[*from..*to]) {
+                            Ok(text) => out.texts.push(text),
+                            Err(why) => out.wrong.push(format!("`{callee}(`: {why}")),
+                        },
+                        None => out.wrong.push(format!("`{callee}(` without argument {at}")),
+                    }
                     continue;
                 }
                 if kind == Arg::Text {
@@ -1726,6 +1810,45 @@ fn first_word(text: &str) -> String {
 
 fn is_statement(text: &str) -> bool {
     matches!(first_word(text).as_str(), "SELECT" | "WITH")
+}
+
+/// ADR-044 D7 item 1 (CR-053 §3.1): the text a `ReadSql::Name` or `RouteSql::Name` argument runs, evaluated in
+/// process: `ReadSql::sql()`, or the REGISTER text of `RouteSql::id()` trimmed as `registered_sql` trims it. Any
+/// other form (a variable, `ALL[i]`, a name outside `ALL`) fails, as a non-`StmtId` argument does.
+fn variant_text(kind: Arg, arg: &str) -> Result<(String, String), String> {
+    let head = if kind == Arg::ReadSql {
+        "ReadSql"
+    } else {
+        "RouteSql"
+    };
+    let shown = arg.split_whitespace().collect::<Vec<_>>().join(" ");
+    let path = regex::Regex::new(&format!(
+        r"^(?:[A-Za-z_]\w*\s*::\s*)*{head}\s*::\s*([A-Z]\w*)$"
+    ))
+    .expect("variant regex");
+    let Some(found) = path.captures(arg.trim()) else {
+        return Err(format!("argument `{shown}` is not a {head}::<variant>"));
+    };
+    let name = &found[1];
+    let text = if kind == Arg::ReadSql {
+        ReadSql::ALL
+            .iter()
+            .find(|v| format!("{v:?}") == name)
+            .map(|v| v.sql().to_owned())
+    } else {
+        RouteSql::ALL
+            .iter()
+            .find(|v| format!("{v:?}") == name)
+            .and_then(|v| {
+                let id = v.id();
+                crate::persistence::query_sql::REGISTER
+                    .iter()
+                    .find(|path| path.id == id)
+                    .map(|path| path.sql.trim().to_owned())
+            })
+    };
+    text.map(|text| (format!("{head}::{name}"), text))
+        .ok_or(format!("{head}::{name} is not a variant of {head}::ALL"))
 }
 
 /// The SQL text of the registered statement whose `StmtId` is `name` (as `debug_registered_sql`,
