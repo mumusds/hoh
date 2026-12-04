@@ -1,7 +1,7 @@
 # CR-053 · getRun 读取路径的类型化（ADR-044）对现有守卫的改动
 
 ID：CR-053
-状态：待审查（草稿）
+状态：APPROVED（2026-12-04，CTO 依 CR-003 D1 预授权批准；独立 Review 会话 Pi `01a241c2-503c-71ad-8850-692ef7476743` 判定 PASS、无 critical/high；审查记录 `reports/reviews/M4-CR-053.md`）
 批准人：未批准。独立审查判定 PASS、且确认本 CR 不放宽任何检查后，由 lead（CTO）依 CR-003 D1 批准；审查认定某处是放宽或拿不准时，交项目所有者批准（docs/21）
 日期：2026-12-04
 基线：起草于 `task/M4-dc-cr046-typed` `8c0b78be`（ADR-044 已采纳；HOH-BASELINE-1.1 第 39 版，分支起点 `main` `a16b7251`）。现有检查的测试名、文件与行号都取自 `main` `db2b9acc`（第 40 版），经只读副本 `/home/ai/dev/hoh-wt/m4t06-s3-review` 读取。不改任何受锁文件，不 relock，不登记入锁（先例 CR-020、CR-034、CR-051）。不改 `tests/check-plan.json`、`scripts/product/persistence_scan.py` 的规则和 `clippy.toml`。`scripts/product/persistence-whitelist.json`（不在锁内）由 S3 加一条（§9）。
@@ -404,4 +404,14 @@ G6 的运行期断言可能与现有测试冲突：某个屏障闭包若在 getR
 
 ## 14. 审查与批准
 
-待独立审查。审查范围是本 CR 全文、ADR-044 的 D6、D7、D9、§8、§13，以及 `db2b9acc` 上 §3 列出的测试与判定函数。通过条件：没有 critical/high；逐条对照 CR-003 D1 第 3 条，判定每一项是否收窄。
+已审查并批准（见文首状态）。审查的 7 个低项 CR053-R-100..106 作为实施条件，见 §15。原审查说明：审查范围是本 CR 全文、ADR-044 的 D6、D7、D9、§8、§13，以及 `db2b9acc` 上 §3 列出的测试与判定函数。通过条件：没有 critical/high；逐条对照 CR-003 D1 第 3 条，判定每一项是否收窄。
+
+## 15. 实施条件（批准时由 lead 加入，来自审查低项 CR053-R-100..106）
+
+1. **`route` 的豁免（R-100）。** S3 在红灯记录中写明 `GetRunTx::route` 的调用是否真需要第 1 项的豁免；需要时只豁免这一个键（`read_handle`、`route`、`GetRunTx`）和承载它的那一个函数，写明在哪个判定函数里。
+2. **第 2 项自足（R-101）。** S4 让 `cr044_m4t02s3_300_*` 自己断言 `Reach::wrong` 与 `unresolved_uses` 为空，或在两处测试的文档注释中写明第 2 项的失败即拒绝依赖第 1 项；默认前者。
+3. **`variant_stream` 的查找失败（R-102）。** S3 把 `inventory_sql` 改为取自快照时，`variant_stream` 与 `whole_stream`、`one_read_transaction` 一样传播查找失败。
+4. **记号规则按完整标识符（R-103）。** S1 第 3 项第 6 条的记号规则按完整标识符匹配（`RouteReads` 不是 `Reads`），并有一个正例证明正确的代码不变红。
+5. **绑定识别（R-104）。** S1 写明 `let mut s = X.registered(RouteSql::Name)?` 只在 X 是已识别的 `&dyn RouteReads` 绑定时算语句绑定；`let r: &dyn RouteReads = conn;` 这类带类型标注的别名作为 S1 的负例。
+6. **白名单条目（R-105）。** `scripts/dev/cr046_typed_mutants.py` 的白名单条目是按名字新接受的一个文件，带理由，不改变任何现有文件的扫描结论；记入审查记录。
+7. **S2b 的审查（R-106）。** S2b 改动现有检查（变异体重锚、§3.10 的测试），由两名互补的审查者审查；S2a 照 §10.8 一名，但审查任务书逐项列出本 CR 规定在 S2 中改动的检查及其前后记录。
