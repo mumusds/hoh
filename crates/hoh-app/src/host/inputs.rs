@@ -140,7 +140,7 @@ impl HostTransport<'_> {
             store,
             &self.shared.root,
             &work.attempt_id,
-            work.assignment.agent.as_deref(),
+            super::input_transport::plan(work.assignment.agent.as_deref(), &text),
             &row.message_id,
             &text,
         )

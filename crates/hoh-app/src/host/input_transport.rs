@@ -115,20 +115,97 @@ pub(crate) fn plan(agent: Option<&str>, text: &str) -> Plan {
     }
 }
 
-/// Whether `text` needs a file at all.
-pub(crate) fn needs_file(agent: Option<&str>, text: &str) -> bool {
-    plan(agent, text) == Plan::File
+/// The line a prompt carries reserved input `input` in (as the store reserved it, or as the runner's `carry_inputs`
+/// replaced its text): an item of its task layer's scope, the input's JSON after a fixed label. The product's packer
+/// renders exactly this; the line is then encoded once more in the adapter's frame.
+pub fn prompt_line(input: &serde_json::Value) -> String {
+    format!("运行中输入（ASK 只回答，不改任务）：{input}")
+}
+
+/// The plan for reserved input `input` (its `text`) that a prompt carries, on `agent`: inline only when the text's own
+/// [`plan`] is and so is its line's, the adapter's frame of a prompt that is only its [`prompt_line`] within
+/// [`input_budget::INLINE_FRAME_LIMIT`]: the line holds the text inside the input's JSON, which the adapter encodes
+/// once more, so a quote or a backslash costs four bytes there, not two (T07S5H-200). Whether the packed prompt then
+/// fits its run's context budget is the packer's answer: the runner carries its texts as files when it refuses.
+pub(crate) fn prompt_plan(agent: Option<&str>, input: &serde_json::Value) -> Plan {
+    let text = input["text"].as_str().unwrap_or_default();
+    match agent.and_then(hoh_core::config::Agent::named) {
+        Some(named)
+            if input_budget::plan(named, text) == Plan::Inline
+                && input_budget::frame_bytes(named, &prompt_line(input))
+                    <= input_budget::INLINE_FRAME_LIMIT =>
+        {
+            Plan::Inline
+        }
+        _ => Plan::File,
+    }
+}
+
+/// The file `text` of input `input_id` has under attempt `attempt_id` of `project` once written, and its reference:
+/// known before anything is written.
+fn planned_file(
+    project: &Path,
+    attempt_id: &str,
+    input_id: &str,
+    text: &str,
+) -> Result<InputFile, Refused> {
+    let file = InputFile {
+        path: file_path(project, attempt_id, input_id),
+        bytes: text.len() as u64,
+        sha256: hoh_core::specindex::digest(text.as_bytes()),
+        reference: String::new(),
+    };
+    match reference(&file) {
+        Ok(reference) => Ok(InputFile { reference, ..file }),
+        Err(e) => Err(Refused::Reference(e)),
+    }
+}
+
+/// Reserved input `input` as a prompt carries it once its text is in `file`: the reference in the text's place, and
+/// the file.
+pub(crate) fn carried_as_file(input: &serde_json::Value, file: &InputFile) -> serde_json::Value {
+    serde_json::json!({
+        "input_id": input["input_id"],
+        "kind": input["kind"],
+        "text": file.reference,
+        "file": {"path": file.path, "bytes": file.bytes, "sha256": file.sha256},
+    })
+}
+
+/// Whether reserved input `input` of attempt `attempt_id` makes a shorter prompt line as a file than inline (nothing
+/// is written to tell).
+pub(crate) fn shorter_as_file(project: &Path, attempt_id: &str, input: &serde_json::Value) -> bool {
+    let (Some(input_id), Some(text)) = (input["input_id"].as_str(), input["text"].as_str()) else {
+        return false;
+    };
+    planned_file(project, attempt_id, input_id, text).is_ok_and(|file| {
+        prompt_line(&carried_as_file(input, &file)).len() < prompt_line(input).len()
+    })
 }
 
 /// Write `text` to its file under `project`'s attempt `attempt_id`, atomically: a temporary file in the inputs
-/// directory, written and fsynced, renamed over the final name, the directory fsynced; a reader never sees a torn
-/// or partial file, and a retry of the same input rewrites the same bytes. The file is then read back and its digest
-/// checked. Blocking.
+/// directory, written and fsynced, renamed over the final name, then that directory and each parent up to `.hoh`
+/// fsynced; a reader never sees a torn or partial file, and a retry of the same input rewrites the same bytes. The
+/// file is then read back and its digest checked. Blocking.
 pub(crate) fn materialise(
     project: &Path,
     attempt_id: &str,
     input_id: &str,
     text: &str,
+) -> Result<InputFile, Refused> {
+    materialise_with(project, attempt_id, input_id, text, &|dir| {
+        std::fs::File::open(dir)?.sync_all()
+    })
+}
+
+/// [`materialise`] with `sync_dir` as the fsync of a directory (a unit test records which are synced; the product's
+/// is the real one).
+fn materialise_with(
+    project: &Path,
+    attempt_id: &str,
+    input_id: &str,
+    text: &str,
+    sync_dir: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Result<InputFile, Refused> {
     let dir = inputs_dir(project, attempt_id);
     std::fs::create_dir_all(&dir).map_err(|error| Refused::Write {
@@ -136,35 +213,39 @@ pub(crate) fn materialise(
         error,
     })?;
     let path = file_path(project, attempt_id, input_id);
-    let temporary = dir.join(format!(
-        ".{}.{}.{}.tmp",
-        component(input_id),
-        std::process::id(),
-        random()
-    ));
-    let written = write_whole(&temporary, text.as_bytes()).and_then(|()| {
-        std::fs::rename(&temporary, &path)
-            .map_err(|error| Refused::Write {
-                path: path.clone(),
-                error,
-            })
-            .and_then(|()| sync_dir(&dir, &path))
+    let temporary = dir.join(temporary_name(input_id));
+    // A create that fails made nothing: no name of this call is removed (T07S5H-203).
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| Refused::Write {
+            path: temporary.clone(),
+            error,
+        })?;
+    let written = write_whole(file, &temporary, text.as_bytes()).and_then(|()| {
+        std::fs::rename(&temporary, &path).map_err(|error| Refused::Write {
+            path: path.clone(),
+            error,
+        })
     });
     if let Err(refused) = written {
-        // Only the temporary file this call made, by its exact path.
+        // Only the temporary file this call created above, by its exact path.
         let _ = std::fs::remove_file(&temporary);
         return Err(refused);
     }
-    let file = InputFile {
-        path: path.clone(),
-        bytes: text.len() as u64,
-        sha256: hoh_core::specindex::digest(text.as_bytes()),
-        reference: String::new(),
-    };
-    let file = match reference(&file) {
-        Ok(reference) => InputFile { reference, ..file },
-        Err(e) => return Err(Refused::Reference(e)),
-    };
+    // The new name's directory, then each parent up to .hoh, as an object's (objects.rs): a crash keeps the entries
+    // made for it, the inputs directory included (T07S5H-201).
+    let top = project.join(".hoh");
+    let mut at = Some(dir.as_path());
+    while let Some(d) = at.filter(|d| d.starts_with(&top)) {
+        sync_dir(d).map_err(|error| Refused::Write {
+            path: path.clone(),
+            error,
+        })?;
+        at = if d == top { None } else { d.parent() };
+    }
+    let file = planned_file(project, attempt_id, input_id, text)?;
     verify(&file)?;
     Ok(file)
 }
@@ -191,52 +272,47 @@ pub(crate) fn verify(file: &InputFile) -> Result<(), Refused> {
     Ok(())
 }
 
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Refused> {
+/// Writes `bytes` to `file`, just created at `path`, and fsyncs it.
+fn write_whole(mut file: std::fs::File, path: &Path, bytes: &[u8]) -> Result<(), Refused> {
     use std::io::Write as _;
     let refused = |error: std::io::Error| Refused::Write {
         path: path.to_path_buf(),
         error,
     };
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(refused)?;
     file.write_all(bytes).map_err(refused)?;
     file.sync_all().map_err(refused)?;
     Ok(())
 }
 
-fn sync_dir(dir: &Path, path: &Path) -> Result<(), Refused> {
-    let opened = std::fs::File::open(dir).and_then(|d| d.sync_all());
-    opened.map_err(|error| Refused::Write {
-        path: path.to_path_buf(),
-        error,
-    })
+/// The name of a new temporary file of `input_id` in its inputs directory.
+fn temporary_name(input_id: &str) -> String {
+    #[cfg(test)]
+    if let Some(name) = tests::NEXT_TEMPORARY.with(|next| next.borrow_mut().take()) {
+        return name;
+    }
+    // The process's own counter: no two calls of this process share a name, whatever the clock (T07S5H-203). A name
+    // a crashed process with the same pid left makes the create fail, and the next try takes the next number.
+    static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        ".{}.{}.{}.tmp",
+        component(input_id),
+        std::process::id(),
+        TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
-/// A name no other temporary file of this input has (the pid alone would repeat after a restart).
-fn random() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let nanos = u64::try_from(nanos).unwrap_or(u64::MAX);
-    (nanos ^ (u64::from(std::process::id()) << 32)) | 1
-}
-
-/// How `text` of input `input_id` is sent to `agent` from attempt `attempt_id` of `project`: inline, to a file (the
-/// store's low-space preflight first), or deferred by that preflight.
+/// How `text` of input `input_id` is sent by `plan` ([`plan`] for a steer, [`prompt_plan`] for a prompt) from attempt
+/// `attempt_id` of `project`: inline, to a file (the store's low-space preflight first), or deferred by that
+/// preflight.
 pub(crate) async fn send(
     store: &Store,
     project: &Path,
     attempt_id: &str,
-    agent: Option<&str>,
+    plan: Plan,
     input_id: &str,
     text: &str,
 ) -> Result<Sent, Refused> {
-    if !needs_file(agent, text) {
+    if plan == Plan::Inline {
         return Ok(Sent::Inline);
     }
     let deferred = store
@@ -269,6 +345,11 @@ mod tests {
     use hoh_core::config::Agent;
 
     const KIB: usize = 1 << 10;
+
+    thread_local! {
+        /// The name the next temporary file of this thread is given (a collision on purpose), once.
+        pub(super) static NEXT_TEMPORARY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir =
@@ -373,6 +454,155 @@ mod tests {
     }
 
     #[test]
+    fn the_file_and_every_directory_up_to_hoh_are_synced_after_the_rename() {
+        // T07S5H-201: a crash after the write must not lose a directory entry made for it (the new inputs/ directory
+        // and its parents), as objects.rs syncs every directory up to .hoh.
+        let project = temp("synced");
+        let synced = std::sync::Mutex::new(Vec::new());
+        let file = materialise_with(&project, "a/1", "i", "the text", &|dir| {
+            synced.lock().unwrap().push(dir.to_path_buf());
+            std::fs::File::open(dir)?.sync_all()
+        })
+        .unwrap();
+        assert!(file.path.is_file());
+        let attempt = project.join(".hoh/attempts").join(component("a/1"));
+        assert_eq!(
+            synced.into_inner().unwrap(),
+            [
+                attempt.join("inputs"),
+                attempt.clone(),
+                project.join(".hoh/attempts"),
+                project.join(".hoh"),
+            ],
+            "the inputs directory, then each parent up to .hoh"
+        );
+        // A directory sync that fails refuses the write, and the file's temporary name is gone.
+        let refused = materialise_with(&project, "a/1", "j", "x", &|_| {
+            Err(std::io::Error::other("injected"))
+        })
+        .unwrap_err();
+        assert!(matches!(refused, Refused::Write { .. }), "{refused:?}");
+        let left: Vec<String> = std::fs::read_dir(attempt.join("inputs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn a_create_that_finds_its_name_taken_removes_nothing_and_names_never_repeat() {
+        // T07S5H-203: a temporary name another writer holds is not this call's to remove.
+        let project = temp("taken");
+        let dir = inputs_dir(&project, "a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let theirs = dir.join(".i.theirs.tmp");
+        std::fs::write(&theirs, "the other writer's bytes").unwrap();
+        NEXT_TEMPORARY.with(|next| *next.borrow_mut() = Some(".i.theirs.tmp".to_owned()));
+        let refused = materialise(&project, "a", "i", "mine").unwrap_err();
+        assert!(matches!(refused, Refused::Write { .. }), "{refused:?}");
+        assert_eq!(
+            std::fs::read_to_string(&theirs).unwrap(),
+            "the other writer's bytes",
+            "the other writer's temporary file is left as it is"
+        );
+        assert!(!file_path(&project, "a", "i").exists());
+        // The next try has its own name and succeeds.
+        let file = materialise(&project, "a", "i", "mine").unwrap();
+        assert_eq!(std::fs::read_to_string(&file.path).unwrap(), "mine");
+        // Names of one input from many threads at once never repeat (a counter, not the clock).
+        let names: Vec<String> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| (0..2000).map(|_| temporary_name("i")).collect::<Vec<_>>()))
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect()
+        });
+        let distinct: std::collections::BTreeSet<&String> = names.iter().collect();
+        assert_eq!(distinct.len(), names.len(), "a temporary name repeated");
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    fn reserved(text: &str) -> serde_json::Value {
+        serde_json::json!({"input_id": "i", "kind": "STEER", "text": text})
+    }
+
+    #[test]
+    fn the_prompt_plan_counts_the_second_encoding_of_its_line() {
+        // T07S5H-200: the prompt carries a text inside its input's JSON, encoded again by the adapter.
+        let quotes = "\"".repeat(256 * KIB);
+        for agent in ["claude", "codex", "pi"] {
+            assert_eq!(
+                plan(Some(agent), &quotes),
+                Plan::Inline,
+                "{agent}: its own encoding fits"
+            );
+            assert_eq!(
+                prompt_plan(Some(agent), &reserved(&quotes)),
+                Plan::File,
+                "{agent}: its line's frame does not"
+            );
+            assert_eq!(
+                prompt_plan(Some(agent), &reserved(&"a".repeat(256 * KIB))),
+                Plan::Inline,
+                "{agent}"
+            );
+            assert_eq!(
+                prompt_plan(Some(agent), &reserved(&"\0".repeat(256 * KIB))),
+                Plan::File,
+                "{agent}"
+            );
+            assert_eq!(
+                prompt_plan(Some(agent), &reserved("short")),
+                Plan::Inline,
+                "{agent}"
+            );
+        }
+        assert_eq!(prompt_plan(None, &reserved("short")), Plan::File);
+        assert_eq!(prompt_plan(Some("nobody"), &reserved("short")), Plan::File);
+        // A packed prompt within its run's budget (three bytes a token at most) fits one frame even with every byte
+        // escaped: what keeps the frame of a prompt the packer accepted under 1 MiB.
+        let budget = hoh_core::context::CONTEXT_V1.budget_tokens as usize;
+        for agent in [Agent::Codex, Agent::Claude, Agent::Pi] {
+            let frame = input_budget::frame_bytes(agent, &"\0".repeat(3 * budget));
+            assert!(
+                frame <= hoh_agents::frame::FRAME_LIMIT,
+                "{agent:?}: {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_is_shorter_as_a_file_only_when_its_carried_line_is() {
+        let project = temp("shorter");
+        assert!(!shorter_as_file(&project, "a", &reserved("short")));
+        let text = "x".repeat(4 * KIB);
+        assert!(shorter_as_file(&project, "a", &reserved(&text)));
+        assert!(!shorter_as_file(
+            &project,
+            "a",
+            &serde_json::json!({"input_id": "i"})
+        ));
+        assert!(
+            !project.join(".hoh").exists(),
+            "nothing was written to tell"
+        );
+        // As a file, the line carries the reference, the file's path, bytes and digest, and nothing of the text.
+        let file = materialise(&project, "a", "i", &text).unwrap();
+        let carried = carried_as_file(&reserved(&text), &file);
+        assert_eq!(
+            carried,
+            serde_json::json!({"input_id": "i", "kind": "STEER", "text": file.reference,
+                "file": {"path": file.path, "bytes": 4 * KIB, "sha256": file.sha256}})
+        );
+        assert!(prompt_line(&carried).len() < prompt_line(&reserved(&text)).len());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
     fn the_plan_is_the_budget_plans_and_an_unknown_agent_gets_a_file() {
         assert_eq!(plan(Some("claude"), &"a".repeat(256 * KIB)), Plan::Inline);
         assert_eq!(plan(Some("claude"), &"a".repeat(256 * KIB + 1)), Plan::File);
@@ -380,7 +610,6 @@ mod tests {
         assert_eq!(plan(Some("pi"), &"a".repeat(1 << 20)), Plan::File);
         assert_eq!(plan(None, "short"), Plan::File);
         assert_eq!(plan(Some("nobody"), "short"), Plan::File);
-        assert!(needs_file(Some("nobody"), "short"));
-        assert!(!needs_file(Some("pi"), "short"));
+        assert_eq!(plan(Some("pi"), "short"), Plan::Inline);
     }
 }

@@ -369,6 +369,13 @@ struct RecordingAgent {
     releases: Arc<Mutex<Vec<std::process::ChildStdin>>>,
     /// Set when the test is over: a start after it is refused, so no fake outlives the test.
     halted: std::sync::atomic::AtomicBool,
+    /// When set, a start is refused as the product's packer refuses a prompt over its run's context budget
+    /// (CONTEXT_BUDGET_TOO_SMALL, Decision; product.rs, docs/adr/ADR-026.md decision 9) when the estimated tokens of
+    /// the lines its inputs are carried in ([`hoh_app::host::input_prompt_line`], the packer's own rendering) exceed
+    /// it. This fake packs nothing else, so the inputs' lines are the whole of what it measures.
+    budget: Option<u64>,
+    /// Each start refused on that budget: `(attempt_id, the estimated tokens of its inputs' lines)`.
+    over_budget: Mutex<Vec<(String, u64)>>,
 }
 
 impl Executor for RecordingAgent {
@@ -385,6 +392,30 @@ impl Executor for RecordingAgent {
         use std::os::unix::process::CommandExt as _;
         if self.halted.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("the test is over: no new fake attempt".to_owned().into());
+        }
+        if let Some(budget) = self.budget {
+            let required: u64 = work
+                .assignment
+                .inputs
+                .iter()
+                .map(|input| hoh_core::context::estimate(&hoh_app::host::input_prompt_line(input)))
+                .sum();
+            if required > budget {
+                self.over_budget
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .push((work.attempt_id.clone(), required));
+                return Err(hoh_app::host::Refusal {
+                    reason: "CONTEXT_BUDGET_TOO_SMALL".to_owned(),
+                    class: hoh_core::retry::FailureClass::Decision,
+                    detail: Some(format!(
+                        "the inputs' lines need {required} estimated tokens, the budget is {budget}"
+                    )),
+                    details: Some(
+                        json!({"required": required, "available": budget, "estimated": true}),
+                    ),
+                });
+            }
         }
         self.prompts
             .lock()
@@ -1100,6 +1131,7 @@ fn prompt_attempt<'a>(
     agent: &str,
     texts: &[(&str, &str)],
     available: Option<u64>,
+    budget: Option<u64>,
 ) -> R<PromptWorld<'a>> {
     let world = seeded_developer_world(runtime, name, agent)?;
     let faults = SpaceFault::new(None);
@@ -1122,8 +1154,10 @@ fn prompt_attempt<'a>(
             ))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    faults.set_available(available);
-    let recording = Arc::new(RecordingAgent::default());
+    let recording = Arc::new(RecordingAgent {
+        budget,
+        ..RecordingAgent::default()
+    });
     let hold = Arc::new(DispatchHold::default());
     hold.arm();
     let config = runner_config(
@@ -1134,7 +1168,11 @@ fn prompt_attempt<'a>(
     );
     let host = Owner::start(runtime, config)?;
     let release = ReleaseDispatchOnDrop(hold.clone());
-    hold.wait_entered(WAIT)?;
+    // With room: a new writing attempt needs min_free plus its own reserve (CR-028 §5), so the space the test asks
+    // for is set only once the attempt was dispatched and acknowledged, before it reserves its inputs
+    // (T07S5H-100/204).
+    hold.wait_entered(WAIT)
+        .map_err(|e| format!("{e}\n{}", dispatch_state(&world, &faults)))?;
     let quoted = ids
         .iter()
         .map(|id| format!("'{id}'"))
@@ -1154,6 +1192,7 @@ fn prompt_attempt<'a>(
         ids.len().to_string(),
         "the inputs wait for the next attempt, reserved by none"
     );
+    faults.set_available(available);
     std::mem::forget(release);
     Ok(PromptWorld {
         world,
@@ -1163,6 +1202,28 @@ fn prompt_attempt<'a>(
         ids,
         hold,
     })
+}
+
+/// Why T1's attempt may not have been dispatched: its attempts, the space the store's seam reports, and the rounds'
+/// low-space refusals (a writing attempt refused STORAGE_LOW_SPACE, M4-T03, with its byte counts). The runner's tick
+/// errors themselves go to this test's stderr (`hoh host: the runner: ...`).
+fn dispatch_state(world: &world::World, faults: &SpaceFault) -> String {
+    let rows = |sql: &str| {
+        python(
+            &db(&world.project()),
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print([tuple(r) for r in c.execute(sys.stdin.read()).fetchall()])",
+            sql,
+        )
+        .unwrap_or_else(|e| format!("query failed: {e}"))
+    };
+    format!(
+        "attempts={}\navailable={:?} min_free={MIN_FREE}\nround refusals={}",
+        rows("SELECT attempt_id,state,failure_reason FROM attempts WHERE task_id='T1'"),
+        faults.public_available_bytes(),
+        rows(
+            "SELECT seq,json_extract(payload_json,'$.rejected') FROM events WHERE kind='schedule.round' AND json_array_length(json_extract(payload_json,'$.rejected'))>0 ORDER BY seq DESC LIMIT 3"
+        ),
+    )
 }
 
 /// What [`prompt_attempt`] returns; bound in this order so that the owner drops before the world.
@@ -1317,6 +1378,7 @@ fn the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_
         "claude",
         &[("inline", &inline), ("large", &large)],
         Some(ROOM),
+        None,
     )?;
     let _cleanup = Cleanup(recording.clone());
     let _release = ReleaseDispatchOnDrop(hold.clone());
@@ -1328,10 +1390,10 @@ fn the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_
         "2",
         "accepted, queued for the next attempt of the developer"
     );
-    // Low space before the file: the attempt is dispatched (its small context object fits in the room left over
-    // min_free) but does not start (its prompt carried nothing), the input stays QUEUED with its diagnostic, and
-    // nothing is DELIVERED or APPLIED. (With no room at all over min_free the dispatch itself fails on its context
-    // object, as before this change: M4-T03's STORAGE_LOW_SPACE on the tick, the task waiting, no input diagnostic.)
+    // Low space before the file: the attempt, dispatched with room, does not start (its prompt carried nothing), the
+    // input stays QUEUED with its diagnostic, and nothing is DELIVERED or APPLIED. (Low space before the dispatch
+    // holds the writing attempt back in the round: M4-T03's STORAGE_LOW_SPACE, the task waiting, no input
+    // diagnostic.)
     world.wait(
         &format!(
             "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.input_id')='{large_id}' AND json_extract(payload_json,'$.reason')='STORAGE_LOW_SPACE'"
@@ -1465,6 +1527,120 @@ fn the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_
     Ok(())
 }
 
+#[test]
+fn a_prompt_text_that_would_overflow_its_frame_or_the_context_budget_is_carried_as_a_file() -> R {
+    // T07S5H-200: on the prompt path a text is in its line's JSON, which the adapter encodes once more, and the line
+    // is a mandatory item of a prompt packed within the run's context budget. The reviewer's 256 KiB of quotes fits
+    // inline by its own encoding (about 512 KiB) but its line's frame is over 1 MiB and its line alone is about
+    // 175,000 estimated tokens; 128 KiB of plain text has a small frame, yet its line alone is over the 32,000-token
+    // budget. Each goes to a file: the attempt starts (it does not end CONTEXT_BUDGET_TOO_SMALL with the inputs
+    // stuck), and its prompt carries their references.
+    use hoh_agents::input_budget::{INLINE_FRAME_LIMIT, INLINE_TEXT_LIMIT, Plan, REFERENCE_LIMIT};
+    let claude = hoh_core::config::Agent::named("claude").ok_or("claude")?;
+    let quotes = "\"".repeat(INLINE_TEXT_LIMIT);
+    let plain = "x".repeat(128 << 10);
+    for text in [&quotes, &plain] {
+        assert_eq!(
+            hoh_agents::input_budget::plan(claude, text),
+            Plan::Inline,
+            "inline by its own encoding"
+        );
+    }
+    let budget = hoh_core::context::CONTEXT_V1.budget_tokens;
+    let runtime = runtime()?;
+    let PromptWorld {
+        world,
+        mut host,
+        recording,
+        faults: _faults,
+        ids,
+        hold,
+    } = prompt_attempt(
+        &runtime,
+        "s5h-prompt-budget",
+        "claude",
+        &[("quotes", &quotes), ("plain", &plain)],
+        None,
+        Some(budget),
+    )?;
+    let _cleanup = Cleanup(recording.clone());
+    let _release = ReleaseDispatchOnDrop(hold.clone());
+    hold.release();
+    // Its first attempt either starts or ends (a Decision end does not come back for the task).
+    world
+        .wait(
+            "SELECT count(*) FROM attempts WHERE task_id='T1' AND state IN ('RUNNING','FAILED')",
+            "1",
+            WAIT,
+        )
+        .map_err(|e| format!("{e}\n{}", dump(&world, &recording, &ids)))?;
+    assert_eq!(
+        world.query("SELECT count(*) FROM attempts WHERE task_id='T1' AND state='RUNNING'")?,
+        "1",
+        "the attempt started, not ended on its inputs: {}",
+        dump(&world, &recording, &ids)
+    );
+    let attempt =
+        world.query("SELECT attempt_id FROM attempts WHERE task_id='T1' AND state='RUNNING'")?;
+    let carried = recording
+        .prompt_of(&attempt)
+        .ok_or("the running attempt's start was not recorded")?;
+    assert_eq!(carried.len(), 2, "{carried:?}");
+    for ((input, text), id) in carried.iter().zip([&quotes, &plain]).zip(&ids) {
+        assert_eq!(&input["input_id"], id, "{input}");
+        let reference = input["text"].as_str().ok_or("the reference")?;
+        assert!(reference.len() <= REFERENCE_LIMIT, "{}", reference.len());
+        assert!(reference.contains("读取该文件"), "{reference}");
+        assert_eq!(input["file"]["bytes"], text.len(), "{input}");
+        let path = Path::new(input["file"]["path"].as_str().ok_or("the path")?);
+        assert_eq!(
+            path,
+            &project_inputs(&world, &attempt)
+                .join(format!("{}.txt", hoh_core::layout::component(id))),
+        );
+        let seen = base_fixture_reads(path, text)?;
+        assert!(reference.contains(&seen), "{reference}");
+        // What the prompt carries for it fits one frame and the budget.
+        let line = hoh_app::host::input_prompt_line(input);
+        assert!(
+            hoh_agents::input_budget::frame_bytes(claude, &line) <= INLINE_FRAME_LIMIT,
+            "{} bytes of frame",
+            hoh_agents::input_budget::frame_bytes(claude, &line)
+        );
+    }
+    let lines: u64 = carried
+        .iter()
+        .map(|input| hoh_core::context::estimate(&hoh_app::host::input_prompt_line(input)))
+        .sum();
+    assert!(lines <= budget, "{lines} estimated tokens of input lines");
+    // The plain text's line was over the budget in the attempt's first packing: one refused start, then the start
+    // with both files. The quotes went to a file before it.
+    let over = recording
+        .over_budget
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert_eq!(over[0].0, attempt, "{over:?}");
+    for id in &ids {
+        assert_eq!(
+            world.query(&format!(
+                "SELECT state FROM input_queue WHERE input_id='{id}'"
+            ))?,
+            "DELIVERED",
+            "{}",
+            dump(&world, &recording, &ids)
+        );
+    }
+    assert_eq!(
+        world.query("SELECT count(*) FROM attempts WHERE task_id='T1'")?,
+        "1",
+        "one attempt"
+    );
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
 /// The `inputs` directory of `attempt`'s readable root.
 fn project_inputs(world: &world::World, attempt: &str) -> PathBuf {
     world
@@ -1568,6 +1744,7 @@ fn an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explic
             &format!("s5h-prompt-reject-{case}"),
             "claude",
             &[("large", &large)],
+            None,
             None,
         )?;
         let _cleanup = Cleanup(recording.clone());
