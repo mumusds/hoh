@@ -70,12 +70,18 @@ class Guardian:
         # since the last noise window, which that window carries for admission.evaluate.
         self.watch: scopes.Watch | None = None
         self.sights: list[dict] = []
-        # C5FIX-357: a first-sight registration not yet on disk (its persist failed): retried by the serve loop.
+        # C5FIX-357: a manifest change not yet on disk (its persist failed): retried by the serve loop and each cleanup
+        # pass. C5FIX-402: the first-sight lines of registrations not yet on disk, and whether noise-verdict.json waits
+        # for them, written once the persist succeeds.
         self.unpersisted = False
         self.persist_failing = False
+        self.unlogged: list[dict] = []
+        self.verdict_pending = False
 
     def log(self, event: str, **data) -> None:
-        append_jsonl(self.events, {'event': event, **now(), **data})
+        """One line of guardian.jsonl. A line that cannot be written (ENOSPC, EIO) is said on stderr, never raised: no
+        write in the state directory ends this guardian (C5FIX-357)."""
+        self.record(lambda: append_jsonl(self.events, {'event': event, **now(), **data}))
 
     # -- protocol ---------------------------------------------------------------------------------------------------
     def receive(self, conn: socket.socket) -> tuple[dict, list[int]]:
@@ -108,7 +114,9 @@ class Guardian:
             except (ValueError, KeyError) as exc:
                 return {'ok': False, 'error': str(exc)}
             self.log('register', item=rec)
-            self.persist()
+            if not self.persist_soon():  # C5FIX-357: kept and cleaned up here, but acknowledged only once durable
+                return {'ok': False, 'error': 'registered here, but the manifest could not be persisted (retried; this '
+                                              'guardian ends it at its cleanup)'}
             return {'ok': True, 'item': rec}
         if op == 'phase_start':
             return self.on_phase_start(msg)
@@ -117,7 +125,7 @@ class Guardian:
             if ph:
                 ph.update(ended=now(), status=msg.get('status'), elapsed_s=msg.get('elapsed_s'))
             self.log('phase_end', phase=msg.get('phase'), status=msg.get('status'), elapsed_s=msg.get('elapsed_s'))
-            self.persist()
+            self.persist_soon()
             return {'ok': True}
         if op == 'phase_timeout':
             self.record_timeout(msg['phase'], msg['limit_seconds'], msg['elapsed_seconds'], by='phase_runner')
@@ -136,7 +144,7 @@ class Guardian:
                     return {'ok': False, 'error': 'teardown_not_finished'}
                 self.window_end = time.monotonic()
                 self.final_verdict = self.verdict(self.window_end)
-                write_json(self.state / 'noise-verdict.json', self.final_verdict)
+                self.write_verdict()
             return {'ok': True, 'verdict': self.verdict(time.monotonic()), 'timeouts': self.timeouts,
                     'window_end_mono': self.window_end}
         if op == 'cleanup':
@@ -179,7 +187,7 @@ class Guardian:
                  guardian=me, fixture=msg.get('fixture'),
                  scope_watch={'root': root, 'mode': self.watch.mode if self.watch else 'none: not a service of a user manager',
                               'baseline': self.watch.baseline if self.watch else []})
-        self.persist()
+        self.persist_soon()
         return {'ok': True, 'guardian': me}
 
     def on_phase_start(self, msg: dict) -> dict:
@@ -207,7 +215,7 @@ class Guardian:
                              'deadline_mono': msg['started_mono'] + msg['limit_seconds'] + PHASE_GRACE,
                              'started': now(), 'ended': None, 'dry_run': bool(msg.get('dry_run'))}
         self.log('phase_start', phase=name, limit_seconds=msg['limit_seconds'])
-        self.persist()
+        self.persist_soon()
         return {'ok': True}
 
     def on_teardown(self, msg):
@@ -284,7 +292,7 @@ class Guardian:
                 self.retired_tree_cgroups.extend(c['path'] for c in snapshot.cgroups)
                 self.retired_tree_cgroups.extend(s['cgroup'] for s in snapshot.scopes + snapshot.units if s.get('cgroup'))
                 self.manifest.forget_group(group)
-                self.persist()
+                self.persist_soon()
             self.teardown_proof = proof
 
     def register_envelope(self, item: dict) -> dict:
@@ -319,8 +327,9 @@ class Guardian:
             for v in found_violations:
                 v.update(mono=mono, slice=rec['cgroup'], post_window=self.window_end is not None)
             self.envelope_violations.extend(found_violations)
-            append_jsonl(self.state / 'envelope-samples.jsonl', {'mono': mono, 'slice': rec['cgroup'],
-                         'pids': len(found['pids']), 'cgroups': len(found['cgroups']), 'violations': found_violations})
+            sample = {'mono': mono, 'slice': rec['cgroup'], 'pids': len(found['pids']), 'cgroups': len(found['cgroups']),
+                      'violations': found_violations}
+            self.record(lambda sample=sample: append_jsonl(self.state / 'envelope-samples.jsonl', sample))
 
     def record_timeout(self, phase: str, limit: float, elapsed: float, by: str) -> None:
         if any(t['phase'] == phase for t in self.timeouts):
@@ -329,8 +338,8 @@ class Guardian:
                'by': by, **now()}
         self.timeouts.append(rec)
         self.log('phase_timeout', **rec)
-        write_json(self.state / f'phase-timeout-{phase}.json', rec)
-        self.persist()
+        self.record(lambda: write_json(self.state / f'phase-timeout-{phase}.json', rec))
+        self.persist_soon()
 
     # -- noise ------------------------------------------------------------------------------------------------------
     def tree(self) -> dict:
@@ -355,7 +364,9 @@ class Guardian:
         and decided as it is then. Every pending one is looked at before the manager is asked, in one `systemctl show`
         bounded by SIGHT_SHOW_S, about the scopes whose processes all descend from the runner and the services (their
         mark is in the manager) only (C5FIX-203); the cgroup must still be the object looked at after that answer. A
-        proven registration is persisted at once, before its log or any other sight (C5FIX-201)."""
+        proven registration is persisted at once, before its log or any other sight (C5FIX-201), and its first-sight line
+        is written only once the manifest holding it is on disk (C5FIX-402): while that persist fails, the line waits
+        (persist_pending writes it), so no record lets the wrapper's own verdict adopt a scope its cleanup cannot reach."""
         if self.watch is None or self.manifest is None:
             return
         self.watch.drain()
@@ -377,7 +388,7 @@ class Guardian:
             seen = scopes.look_unit(path, ident) if service else scopes.look(path, int(runner['pid']), ident)
             if seen['state'] == 'gone':
                 del self.watch.pending[(path, ident)]
-                self.log('scope_gone_unseen', cgroup=path, dev=ident[0], ino=ident[1])
+                self.log('scope_gone_unseen', cgroup=path, dev=ident[0], ino=ident[1])  # never raises (C5FIX-357)
                 continue
             if seen['state'] != 'observed' and not final and not Deadline.after(scopes.YOUNG_S, first).reached():
                 continue
@@ -414,17 +425,27 @@ class Guardian:
                         self.persist_pending()
             proof = admission.scope_proof(seen, runner)
             self.sights.append(seen)
+            line = dict(cgroup=seen['cgroup'], scope=seen['scope'], kind=seen['kind'], dev=seen.get('dev'),
+                        ino=seen.get('ino'), proof=proof, registered=seen['registered'], members=seen.get('members'),
+                        unit=seen.get('unit'), state=seen['state'])
+            if seen['registered'] and self.unpersisted:
+                self.unlogged.append(line)  # C5FIX-402: written by persist_pending once the manifest holds it
+                continue
             # C5FIX-357: a log that cannot be written (ENOSPC, EIO) is said on stderr, never the end of this guardian.
-            self.record(lambda seen=seen, proof=proof: self.log(
-                'scope_first_sight', cgroup=seen['cgroup'], scope=seen['scope'], kind=seen['kind'], dev=seen.get('dev'),
-                ino=seen.get('ino'), proof=proof, registered=seen['registered'], members=seen.get('members'),
-                unit=seen.get('unit'), state=seen['state']))
+            self.record(lambda line=line: self.log('scope_first_sight', **line))
+
+    def persist_soon(self) -> bool:
+        """Persist the manifest now; a failure is retried by persist_pending (C5FIX-357). True when it is on disk."""
+        self.unpersisted = True
+        self.persist_pending()
+        return not self.unpersisted
 
     def persist_pending(self) -> None:
-        """Persist the manifest while a first-sight registration is not yet on disk (C5FIX-201, C5FIX-357): right after
-        the registration, and again on every turn of the serve loop and at the cleanup until it succeeds. A failure
-        (ENOSPC, EIO) never ends this guardian, which holds the registration and cleans it up itself; it is said on
-        stderr once per failing stretch, and the wrapper's own cleanup reads the manifest once it is written."""
+        """Persist the manifest while a change of it is not yet on disk (C5FIX-201, C5FIX-357): right after the change,
+        and again on every turn of the serve loop and after each cleanup pass until it succeeds. A failure (ENOSPC, EIO)
+        never ends this guardian, which holds the registration and cleans it up itself; it is said on stderr once per
+        failing stretch, and the wrapper's own cleanup reads the manifest once it is written. Once it succeeds, the
+        first-sight lines that waited for it and a noise-verdict.json held back are written (C5FIX-402)."""
         if not self.unpersisted:
             return
         try:
@@ -436,6 +457,11 @@ class Guardian:
                          f'retrying')
             return
         self.unpersisted = False
+        lines, self.unlogged = self.unlogged, []
+        for line in lines:
+            self.record(lambda line=line: self.log('scope_first_sight', **line))
+        if self.verdict_pending:
+            self.write_verdict()
         if self.persist_failing:
             self.persist_failing = False
             self.record(lambda: self.log('manifest_persisted_after_retry'))
@@ -459,7 +485,20 @@ class Guardian:
         w['scopes'], self.sights = self.sights, []
         w['post_window'] = self.window_end is not None
         self.windows.append(w)
-        append_jsonl(self.state / 'noise-samples.jsonl', w)
+        # C5FIX-357: a sample that cannot be written (ENOSPC, EIO) stays in memory for the verdict; said on stderr.
+        self.record(lambda: append_jsonl(self.state / 'noise-samples.jsonl', w))
+
+    def write_verdict(self) -> None:
+        """noise-verdict.json, the verdict the wrapper's own cleanup takes first (wrapper.fallback_verdict): written only
+        while the manifest on disk holds every registration, else once persist_pending succeeds (C5FIX-402), since it may
+        adopt a first-sight scope; one that cannot be written is said on stderr (C5FIX-357)."""
+        if self.final_verdict is None:
+            return
+        if self.unpersisted:
+            self.verdict_pending = True
+            return
+        self.verdict_pending = False
+        self.record(lambda: write_json(self.state / 'noise-verdict.json', self.final_verdict))
 
     def verdict(self, end: float) -> dict:
         if self.final_verdict is not None:
@@ -488,16 +527,16 @@ class Guardian:
                 self.teardown_thread.join()
             if self.teardown_proof is not None:
                 self.teardown_proof.update(ok=False, reason=reason)
-                write_json(self.state / 'teardown.json', self.teardown_proof)
+                self.record(lambda: write_json(self.state / 'teardown.json', self.teardown_proof))
         elif reason == 'guardian_sigterm' and self.teardown_proof is not None \
                 and self.teardown_proof.get('ok') is not True and not self.teardown_proof.get('reason'):
             # SIGTERM to this service also kills the systemctl stop it is waiting on, so the worker can publish
             # the failed stop and exit before this loop runs. The stop still belongs to that signal.
             self.teardown_proof.update(ok=False, reason=reason)
-            write_json(self.state / 'teardown.json', self.teardown_proof)
+            self.record(lambda: write_json(self.state / 'teardown.json', self.teardown_proof))
         self.last_look()
         self.final_verdict = self.verdict(time.monotonic())
-        write_json(self.state / 'noise-verdict.json', self.final_verdict)
+        self.write_verdict()
         barrier = self.hello.get('barrier')
         if barrier:  # fixture seam only (the wrapper refuses it on the machine locks)
             cleanup_end = Deadline(self.hello['deadlines']['cleanup_mono'])
@@ -538,7 +577,7 @@ class Guardian:
         result.update(trigger=self.trigger, finished=now(), passes_failed=failed is not None,
                       proof_s=round(time.monotonic() - self.trigger['mono'], 3), manifest=self.manifest.describe())
         self.proof = result
-        write_json(self.state / 'cleanup.json', result)
+        self.record(lambda: write_json(self.state / 'cleanup.json', result))  # the proof itself is the reply's
         self.log('cleanup_done', ok=result['ok'], problems=result['problems'], proof_s=result['proof_s'])
 
     def last_look(self) -> None:
@@ -576,7 +615,7 @@ class Guardian:
     @staticmethod
     def record(write) -> None:
         """A record that cannot be written (ENOSPC, EIO) is said on stderr, never raised: neither the cleanup (a failed
-        pass, M4T03A-401) nor the serve loop (a first sight, C5FIX-357) ends on it."""
+        pass, M4T03A-401) nor the serve loop (a sample, a log line, a first sight: C5FIX-357) ends on it."""
         try:
             write()
         except Exception as exc:  # noqa: BLE001
@@ -595,7 +634,7 @@ class Guardian:
             os.close(fd)
         self.lock_fds = []
         self.released = {'released': now(), 'pid': os.getpid()}
-        write_json(self.state / 'released.json', self.released)
+        self.record(lambda: write_json(self.state / 'released.json', self.released))  # the locks are closed either way
         self.log('locks_released', **self.released)
 
     def persist(self) -> None:
