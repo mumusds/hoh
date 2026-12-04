@@ -10,6 +10,11 @@ pid and start time (held by pidfd), cgroups by path and inode, units of the priv
 sight because every process in a scope descended from the runner, or a service carried the measurement's mark, role
 `descendant`, ADR-042 decisions 4a and 4b), and the test root. Cleanup touches only those exact objects:
 
+0. every registered service (a `descendant` .service) is stopped through the real manager first (`stop --no-block`):
+   the stop job cancels any pending Restart=, which a signal or a cgroup kill alone would trigger (C5FIX-356). It is
+   stopped only while the manager answers the InvocationID of its first sight, or, for an invocation of it that sight
+   did not see (it restarted), the measurement's mark in the unit environment; a unit of another origin at the name is
+   never stopped;
 1. every registered process still alive gets SIGTERM through its pidfd;
 2. every registered cgroup that is still the registered inode gets cgroup.kill; every process in a registered scope's
    cgroup gets SIGTERM through a pidfd opened for it and confirmed in that cgroup after the open;
@@ -19,7 +24,9 @@ sight because every process in a scope descended from the runner, or a service c
    still populated through cgroup.kill (the cgroup opened and its inode checked first, the file written beneath it);
 6. the proof: every pidfd reports its process ended; every registered cgroup is gone, empty (populated=0), or a cgroup of
    another inode at its path (the registered object was deleted, ADR-021; the newcomer is never touched); a scope
-   registered before it had a cgroup proves empty only by systemd answering that no such unit is loaded;
+   registered before it had a cgroup proves empty only by systemd answering that no such unit is loaded; a registered
+   service proves stopped only by the manager answering it not loaded, or inactive or failed with no restart pending
+   (or the unit at the name being of another origin);
 7. only after that proof the registered test root is removed.
 
 A pid or a PGID alone is never signalled (no kill, no killpg): a process whose start time did not match at registration
@@ -27,7 +34,7 @@ gets no pidfd and no signal. Should the wrapper and the guardian both die, the w
 user manager end the workload (the lock files are then free, the workload bounded by its scope).
 """
 from __future__ import annotations
-import errno, math, os, select, shutil, signal, subprocess, time
+import errno, math, os, select, shlex, shutil, signal, subprocess, time
 from pathlib import Path
 from proc import Gated, alive_as, cgroup_of, start_time
 
@@ -43,6 +50,21 @@ SYSTEMCTL_S = 15      # one systemctl call of a cleanup, clamped to the cleanup'
 SCOPED_S = 10.0       # a gated child reaching its transient scope's cgroup
 ABORT_S = 10.0        # an aborted gate's systemd-run ending
 PROPS = 'LoadState,ActiveState,ControlGroup,InvocationID,MainPID,Transient'  # what scope_state asks the manager
+SERVICE_PROPS = 'LoadState,ActiveState,SubState,InvocationID,Environment'  # a registered service's stop and readback
+RESTARTING = ('auto-restart', 'auto-restart-queued')  # the SubStates of a service waiting to be started again
+MARK = 'HOH_M4_ORIGIN'  # the measurement's mark in a transient service's unit environment (decision 4b)
+
+
+def marked(environment: str | None, exec_id: str | None) -> bool:
+    """Whether a unit's Environment (as `systemctl show` prints it: assignments separated by spaces, quoted when they
+    hold one) sets MARK to a list of exec ids holding `exec_id` (decision 4b)."""
+    if not environment or not exec_id:
+        return False
+    try:
+        words = shlex.split(environment)
+    except ValueError:
+        return False
+    return any(w.startswith(MARK + '=') and exec_id in w.split('=', 1)[1].split() for w in words)
 
 
 def pidfd_for(pid: int, start: str) -> int | None:
@@ -349,6 +371,9 @@ class Manifest:
                     raise ValueError(f'scope {rec["name"]}: cgroup {rec["cgroup"]} is not the one seen ({ident} != '
                                      f'{tuple(item["expect"])})')
                 rec['dev'], rec['ino'] = ident
+            for k in ('invocation_id', 'mark'):  # a service the guardian proved by its mark (C5FIX-356)
+                if item.get(k) is not None:
+                    rec[k] = item[k]
             existing = next((s for s in self.scopes if s['name'] == rec['name']), None)
             if existing and item.get('expect') is not None and existing.get('ino') is not None \
                     and (existing['dev'], existing['ino']) != (rec['dev'], rec['ino']):
@@ -472,6 +497,56 @@ class Manifest:
         return {n: {'exit': 0, **dict(line.split('=', 1) for line in b.splitlines() if '=' in line)}
                 for n, b in zip(names, blocks)}
 
+    def services(self) -> list[dict]:
+        """The registered services (C5FIX-356): `descendant` rows of a .service, each to be stopped through its manager."""
+        return [s for s in self.scopes if s.get('role') == 'descendant' and s['name'].endswith('.service')]
+
+    @staticmethod
+    def service_view(state: dict, mark: str | None) -> dict:
+        """What a record keeps of the manager's answer about a service: never its environment, only whether it holds
+        the mark."""
+        return {**{k: state.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'SubState', 'InvocationID', 'error')},
+                'marked': marked(state.get('Environment'), mark)}
+
+    @staticmethod
+    def service_ours(s: dict, state: dict) -> bool:
+        """Whether the loaded unit at the registered service's name is that service: the InvocationID of its first
+        sight, or (an invocation the sight did not see: it restarted) the measurement's mark in its environment."""
+        if state.get('exit') != 0 or state.get('LoadState') != 'loaded':
+            return False
+        if s.get('invocation_id') and state.get('InvocationID') == s['invocation_id']:
+            return True
+        return marked(state.get('Environment'), s.get('mark'))
+
+    def stop_service(self, s: dict) -> dict:
+        """Cleanup step 0 for one registered service: `systemctl --user stop --no-block` while the manager's unit at its
+        name is that service (`service_ours`); the stop job ends a pending Restart= and runs beside the signals of the
+        later steps."""
+        state = self.scope_state(s['name'], props=SERVICE_PROPS)
+        row = {'name': s['name'], 'invocation_id': s.get('invocation_id'), 'seen': self.service_view(state, s.get('mark')),
+               'stopped': False}
+        if state.get('exit') != 0:
+            row['result'] = 'unreadable'
+        elif state.get('LoadState') != 'loaded':
+            row['result'] = 'not_loaded'
+        elif not self.service_ours(s, state):
+            row['result'] = 'another_unit'
+        else:
+            row['stop'] = self.systemctl(['stop', '--no-block', s['name']], self.real_env.get('XDG_RUNTIME_DIR', ''))
+            row['stopped'] = row['stop'].get('exit') == 0
+            row['result'] = 'stop_queued' if row['stopped'] else 'stop_failed'
+        return row
+
+    def service_stopped(self, s: dict) -> tuple[bool, dict]:
+        """Whether the manager answers the registered service stopped for good: not loaded, inactive or failed with no
+        restart pending, or the unit at its name of another origin; and what it answered."""
+        state = self.scope_state(s['name'], props=SERVICE_PROPS)
+        done = state.get('exit') == 0 and (
+            state.get('LoadState') == 'not-found'
+            or (state.get('ActiveState') in ('inactive', 'failed') and state.get('SubState') not in RESTARTING)
+            or (state.get('LoadState') == 'loaded' and not self.service_ours(s, state)))
+        return done, self.service_view(state, s.get('mark'))
+
     def held_cgroups(self) -> list[dict]:
         """Every registered cgroup with an identity: the cgroup rows and the scopes that have their cgroup."""
         rows = [{'kind': 'cgroup', 'path': c['path'], 'id': (c['dev'], c['ino']), 'role': c['role'], 'name': None}
@@ -492,6 +567,8 @@ class Manifest:
                     'elapsed_s': time.monotonic()-t0}
         steps: dict = {'cgroups': [], 'units': [], 'scopes': [], 'processes': [], 'roots': []}
         problems: list[str] = []
+        # Step 0 (C5FIX-356): the registered services are stopped through their manager before any signal reaches them.
+        services = {(s['name'], s.get('dev'), s.get('ino')): self.stop_service(s) for s in self.services()}
         procs = [{'row': p, 'signals': []} for p in self.processes]
         for t in procs:
             if interrupted():
@@ -549,9 +626,26 @@ class Manifest:
                 if not done:
                     problems.append(f'process {row["pid"]} ({row["role"]}) did not end')
             for c in cgs:
+                manager = services.get((c['name'], *c['id'])) if c['kind'] == 'scope' else None
+                if manager is not None:
+                    # A registered service: the manager must answer it stopped with no restart pending (C5FIX-356).
+                    s = next(x for x in self.services() if (x['name'], x.get('dev'), x.get('ino')) == (c['name'], *c['id']))
+                    last: dict = {}
+
+                    def stopped(s=s, last=last):
+                        done, last['view'] = self.service_stopped(s)
+                        return done
+                    got = Deadline.after(SCOPE_STOP_S).earliest(bound).wait(stopped, 0.1)
+                    manager['readback'] = last.get('view')
+                    manager['readback_result'] = 'stopped' if got.ok else ('late' if got.value else 'unconfirmed')
+                    if not got.ok:
+                        problems.append(f'service {c["name"]}: the manager does not answer it stopped with no restart '
+                                        f'pending within the cleanup ({manager["readback_result"]}): {last.get("view")}')
                 state = cgroup_state(c['path'], c['id'])
                 row = {'path': c['path'], 'role': c['role'], 'registered_id': list(c['id']), 'actions': c['actions'],
                        'result': state}
+                if manager is not None:
+                    row['manager'] = manager
                 if c['kind'] == 'scope':
                     row['name'] = c['name']
                     steps['scopes'].append(row)

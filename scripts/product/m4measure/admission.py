@@ -20,10 +20,13 @@ else has left the tree it was started in (a self-made sibling cgroup, a unit the
 its first sight, the guardian's or the runner's cgroup below its direct children): the cleanup does not reach it, so it
 is unregistered load.
 
-A sampled task is attributed only with its process identity held (C5-FIX2 (c)): its (pid, start time) is read before its
-cgroup and again after its state, and its cgroup and the identities of the unit cgroups on that path twice around the
-state; a process gone before its cgroup could be read is no observation (counted as `vanished`), one whose identity or
-cgroup changed between the reads is unregistered load whatever its cgroup.
+A sampled task is attributed only inside its process's identity bracket (C5-FIX2 (c), C5FIX-355): the process's start
+time, its cgroup and the identities of the unit cgroups on that path are read before its tasks' states and again after
+them. Every task read runnable on a measured CPU is an observation and stays in its window (fail closed): it is
+attributed to its cgroup only when every read after equals the one before (`identity` `held`); otherwise it is
+unregistered load whatever its cgroup (`identity` `lost`, with `lost` `gone` when the process ended before its closing
+reads, as the baseline counted a task whose cgroup it could no longer read, or `changed`). A process gone before its
+first reads had no state read: it was never seen runnable.
 
 `evaluate` is pure: the same function judges real windows and injected synthetic ones (test_064_01_noise). Three
 classes make the measurement MEASUREMENT_NOISE: an unregistered runnable workload, an observation gap > 2 s, and lock
@@ -171,53 +174,56 @@ def idents(cg: str) -> dict:
     """{path: [device, inode]} of every unit cgroup on the path of `cg` that exists now."""
     out = {}
     for p in unit_paths(cg):
-        ident = lifecycle.cgroup_id(p)
+        try:
+            ident = lifecycle.cgroup_id(p)
+        except OSError:  # not readable: no identity, so no proven object can adopt a task there (fail closed)
+            continue
         if ident is not None:
             out[p] = list(ident)
     return out
 
 
 def sample(cpus: set[int], runner: tuple[int, str] | None, lock_coverage: bool) -> dict:
-    """One window: the runnable tasks on `cpus` now, read from /proc. A first pass lists the candidates (state R on a
-    measured CPU); each candidate's process is then read with its identity held (`observe`), and the window holds the
-    tasks of that read."""
-    window = {'mono': time.monotonic(), 'wall': time.time(), 'lock_coverage': lock_coverage, 'tasks': [], 'vanished': 0}
-    candidates: dict[int, list[int]] = {}
+    """One window: every task runnable now (state R) on one of `cpus`, from /proc, each read once inside its process's
+    identity bracket (C5FIX-355): per process its start time, its cgroup and the identities of the unit cgroups on that
+    path, then its tasks' states, then (`observe`, for a process with a task seen runnable) the cgroup, the unit
+    identities and the start time again. The unit identities of a cgroup path are read once per window, before the
+    first state read of a process in it, and that before-reading serves every later process of the window there."""
+    window = {'mono': time.monotonic(), 'wall': time.time(), 'lock_coverage': lock_coverage, 'tasks': []}
+    before: dict[str, dict] = {}
     for pid_name in os.listdir('/proc'):
         if not pid_name.isdigit():
             continue
         pid = int(pid_name)
         try:
+            start = start_time(pid)
+            cgroup = cgroup_of(pid)
+            if not cgroup:
+                raise ProcessLookupError(pid)
             tids = os.listdir(f'/proc/{pid}/task')
-        except OSError:
-            continue
+            if cgroup not in before:
+                before[cgroup] = idents(cgroup)
+        except (OSError, ValueError, IndexError):
+            continue  # gone before its first reads: no state of it was read, it was never seen runnable
+        seen = []
         for tid_name in tids:
             try:
                 f = stat_fields(pid, int(tid_name))
             except (OSError, ValueError):
-                continue
+                continue  # a task gone before its state read: never seen runnable
             if f[0] == 'R' and int(f[36]) in cpus:
-                candidates.setdefault(pid, []).append(int(tid_name))
-    for pid, tids in candidates.items():
-        observe(window, pid, tids, cpus, runner)
+                seen.append((int(tid_name), f))
+        if seen:
+            observe(window, pid, start, cgroup, before[cgroup], seen, runner)
     return window
 
 
-def observe(window: dict, pid: int, tids: list[int], cpus: set[int], runner: tuple[int, str] | None) -> None:
-    """The candidate tasks `tids` of `pid` read with the process identity held (C5-FIX2 (c)): (pid, start time), then its
-    cgroup and the identities of the unit cgroups on that path, its ancestry, the tasks' states, then the cgroup, the
-    unit identities and the start time again. A process gone before its cgroup could be read, or a task gone before its
-    state, is no observation (`vanished`); a task still R on a measured CPU is one, `identity` `held` only when every
-    second read equals the first (else `lost`, which classify counts as unregistered load)."""
-    try:
-        start = start_time(pid)
-        cgroup = cgroup_of(pid)
-        if not cgroup:
-            raise ProcessLookupError(pid)
-        units = idents(cgroup)
-    except (OSError, ValueError, IndexError):
-        window['vanished'] += len(tids)
-        return
+def observe(window: dict, pid: int, start: str, cgroup: str, units: dict, seen: list, runner: tuple[int, str] | None) -> None:
+    """The tasks `seen` runnable (tid, stat fields) of `pid`, whose start time, cgroup and unit identities were read
+    before their states: each one is an observation in `window` (fail closed, C5FIX-355). Its ancestry is read, then the
+    closing reads of the bracket, the cgroup, the unit identities and the start time: `identity` is `held` only when each
+    equals its reading before the states, else `lost` with `lost` the reason, `gone` (the process ended before its
+    closing reads) or `changed`, which classify counts as unregistered load."""
     descendant = child = False
     if runner:
         try:
@@ -226,30 +232,28 @@ def observe(window: dict, pid: int, tids: list[int], cpus: set[int], runner: tup
             descendant = me or tuple(runner) in up
         except (OSError, IndexError):
             descendant = child = False
-    found = []
-    for tid in tids:
-        try:
-            f = stat_fields(pid, tid)
-        except (OSError, ValueError):
-            window['vanished'] += 1
-            continue
-        if f[0] != 'R' or int(f[36]) not in cpus:
-            continue
+    lost = None
+    try:
+        again = cgroup_of(pid)
+        if not again:
+            raise ProcessLookupError(pid)
+        units_again = idents(again)
+        if start_time(pid) != start or again != cgroup or units_again != units:
+            lost = 'changed'
+    except (OSError, ValueError, IndexError):
+        lost = 'gone'
+    for tid, f in seen:
         try:
             comm = Path(f'/proc/{pid}/task/{tid}/comm').read_text().strip()
         except OSError:
             comm = '?'
         kthread = bool(int(f[6]) & PF_KTHREAD)
-        found.append({'pid': pid, 'tid': tid, 'start': f[19], 'comm': comm, 'cpu': int(f[36]), 'cgroup': cgroup,
-                      'idents': units, 'kthread': kthread, 'runner_descendant': descendant and not kthread,
-                      'runner_child': child and not kthread})
-    try:
-        held = cgroup_of(pid) == cgroup and idents(cgroup) == units and start_time(pid) == start
-    except (OSError, ValueError, IndexError):
-        held = False
-    for t in found:
-        t['identity'] = 'held' if held else 'lost'
-    window['tasks'].extend(found)
+        task = {'pid': pid, 'tid': tid, 'start': f[19], 'comm': comm, 'cpu': int(f[36]), 'cgroup': cgroup,
+                'idents': units, 'kthread': kthread, 'runner_descendant': descendant and not kthread,
+                'runner_child': child and not kthread, 'identity': 'lost' if lost else 'held'}
+        if lost:
+            task['lost'] = lost
+        window['tasks'].append(task)
 
 
 def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap: float = MAX_GAP,
@@ -269,6 +273,7 @@ def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap:
         if b - a > max_gap:
             found['observation_gap'].append({'from': a, 'to': b, 'gap_s': round(b - a, 3)})
     by_cgroup: dict[str, int] = {}
+    lost: dict[str, int] = {}  # tasks counted whose identity bracket did not hold, by reason (C5FIX-355)
     for w in windows:
         if not w.get('lock_coverage', False):
             found['lock_coverage_unverifiable'].append({'mono': w['mono']})
@@ -277,7 +282,10 @@ def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap:
             own = t.get('idents') or {}
             mine = [cg for cg, dev, ino in adopted if own.get(cg) is not None and list(own[cg]) == [dev, ino]]
             if classify(t, {**tree, 'tree_cgroups': list(tree.get('tree_cgroups', [])) + mine}) == 'unregistered':
-                found['unregistered_workload'].append({'mono': w['mono'], **{k: t.get(k) for k in ('pid', 'tid', 'start', 'comm', 'cgroup')}})
+                found['unregistered_workload'].append({'mono': w['mono'], **{k: t.get(k) for k in ('pid', 'tid', 'start', 'comm', 'cgroup')},
+                                                       **({'lost': t['lost']} if t.get('lost') else {})})
+                if t.get('lost'):
+                    lost[t['lost']] = lost.get(t['lost'], 0) + 1
                 by_cgroup[t.get('cgroup') or ''] = by_cgroup.get(t.get('cgroup') or '', 0) + 1
     classes = [c for c in CLASSES if found[c]]
     unproven = [{'cgroup': cg, 'dev': dev, 'ino': ino, 'why': proof['why']}
@@ -285,7 +293,7 @@ def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap:
     return {'status': 'NOISE' if classes else 'OK', 'reason': 'MEASUREMENT_NOISE' if classes else None,
             'classes': classes, 'windows': len(windows), 'evidence': {c: found[c][:20] for c in classes},
             'counts': {c: len(found[c]) for c in CLASSES}, 'unregistered_by_cgroup': by_cgroup,
-            'vanished': sum(w.get('vanished', 0) for w in windows),
+            'lost': lost,
             'scopes': {'adopted': len(adopted), 'unproven': len(unproven), 'unproven_first': unproven[:20]}}
 
 
