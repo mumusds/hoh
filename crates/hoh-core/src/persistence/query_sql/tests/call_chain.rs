@@ -176,6 +176,8 @@ struct Module {
 /// on (a path that starts with one of them is outside persistence).
 struct Tree {
     fns: Fns,
+    /// The structs, enums and unions persistence defines (not its traits).
+    concrete: BTreeSet<String>,
     /// Type aliases (`type X = ..`): a receiver of one may be any type's.
     aliases: BTreeSet<String>,
     mods: BTreeMap<String, Module>,
@@ -502,8 +504,19 @@ fn tree(src: &Sources) -> R<Tree> {
                 .collect::<Vec<_>>()
         })
         .collect();
+    let concrete_re = regex::Regex::new(r"\b(?:struct|enum|union)\s+([A-Z]\w*)")?;
+    let concrete = src
+        .values()
+        .flat_map(|raw| {
+            concrete_re
+                .captures_iter(&without_test_items(&code_only(raw)))
+                .map(|c| c[1].to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
     Ok(Tree {
         fns,
+        concrete,
         aliases,
         mods,
         crates: crates()?,
@@ -1322,7 +1335,15 @@ impl Tree {
                     .get(name)
                     .into_iter()
                     .flatten()
-                    .filter(|i| i.has_self && (owner.is_none() || i.owner == owner))
+                    .filter(|i| {
+                        // A typed receiver excludes only other concrete persistence types'
+                        // methods: a trait's default method, a blanket impl (`impl<T> E for T`)
+                        // or an impl for a reference (`impl E for &Connection`, owner `E`) stay.
+                        i.has_self
+                            && (owner.is_none()
+                                || i.owner == owner
+                                || !i.owner.as_ref().is_some_and(|o| self.concrete.contains(o)))
+                    })
                     .map(|i| (i.module.clone(), name.to_owned(), i.owner.clone()))
                     .collect();
                 // A method's arguments do not count its receiver.
@@ -2266,6 +2287,26 @@ fn cr046e_amendment2_the_text_guard_fails_closed_on_every_bypass_form() -> R {
                         "questions.rs",
                         TASK_QUESTION,
                         "    let refusal = refused.contains(task);\n    let _probe = <super::closing::Probe>::probe_rows(&super::closing::Probe, conn).map_err(sqlite_error)?;\n",
+                    ),
+                ],
+            ),
+            (
+                "an extension trait's default method on a Connection",
+                vec![
+                    (
+                        "closing.rs",
+                        CLOSING_TAIL,
+                        "\npub(super) trait ProbeExt {\n    fn probe_ext(&self, conn: &Connection) -> rusqlite::Result<i64> {\n        conn.query_row(\"SELECT count(*) FROM runs\", [], |r| r.get(0))\n    }\n}\nimpl ProbeExt for Connection {}\n\n#[cfg(test)]\npub(super) mod tests;\n",
+                    ),
+                    (
+                        "questions.rs",
+                        QUESTIONS_USE,
+                        "use super::blockers::{self, Claims};\nuse super::closing::ProbeExt as _;\n",
+                    ),
+                    (
+                        "questions.rs",
+                        TASK_QUESTION,
+                        "    let refusal = refused.contains(task);\n    let _probe = conn.probe_ext(conn).map_err(sqlite_error)?;\n",
                     ),
                 ],
             ),
