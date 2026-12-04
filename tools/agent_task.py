@@ -79,6 +79,9 @@ def command_for(agent:str,session_dir:Path,model:str|None,help_output:str|None=N
     else:
         cmd=['pi','--mode','json','--session-dir',str(session_dir)]
         if help_output and flag_supported(help_output,'--approve'):cmd+=['--approve']
+        # pi-lens (an extension the user may have installed) runs `cargo test` after a turn that edits Rust, outside
+        # the machine's test slot, and left hosts running (LEAK-S5H): a delegated Pi starts with it off when offered.
+        if help_output and flag_supported(help_output,'--no-lens'):cmd+=['--no-lens']
     if model:
         # Keep stdin marker last for Codex; never shell-interpolate the model name.
         if agent in ('codex','agy'):cmd[-1:-1]=['--model',model]
