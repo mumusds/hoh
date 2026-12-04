@@ -7,6 +7,8 @@
 //! its event and outbox message, and the exact accepted result is stored with the command. Only accepted commands get
 //! a row (`accepted_at` is required): a rejected command is decided again when it is retried.
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::writer::{self, Change, Commit, Intent, NewEvent, NewOutbox, StateCas};
 use super::{PersistError, sqlite_error};
 use crate::lifecycle::Lifecycle as _;
@@ -895,14 +897,14 @@ pub(super) fn begin_host(
 }
 
 /// The highest event seq, 0 before the first event.
-pub(super) fn max_seq(conn: &Connection) -> Result<i64, PersistError> {
-    let watermark = conn
-        .query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))
-        .map_err(sqlite_error);
+pub(super) fn max_seq(db: &dyn Reads) -> Result<i64, PersistError> {
+    let watermark = db
+        .statement(ReadSql::H)
+        .and_then(|mut statement| statement.query_row([], |r| r.get(0)).map_err(sqlite_error));
     // DC-CR046e B-post: when this is a hooked getRun's H read, a test commits here, after the H
     // statement returned and before control returns to any caller; no part of the answer may show it.
     #[cfg(debug_assertions)]
-    super::ui_projection::debug_after_h(conn as *const Connection as usize);
+    super::ui_projection::debug_after_h(db.debug_address());
     watermark
 }
 

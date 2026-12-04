@@ -57,6 +57,7 @@ mod plan;
 mod public;
 mod query_sql;
 pub mod questions;
+mod read_handle;
 mod readiness;
 mod requirement_progress;
 mod timeline;
@@ -76,7 +77,7 @@ pub use get_run_trace::{
 pub use input_page::{InputSourceRef, InputStateItem, InputsPage};
 pub use pages::{Cursor, CursorError, InputStatePageRef, QueryError, query_digest};
 #[cfg(debug_assertions)]
-pub use query_sql::debug_registered_sql;
+pub use query_sql::{debug_get_run_sql, debug_get_run_sql_names, debug_registered_sql};
 pub use readiness::SpecQuestion;
 pub use timeline::{BlockDescriptor, BlockRef, TimelineFilter, TimelinePage};
 pub use ui::{UiIdentity, UiIndexStatus};

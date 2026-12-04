@@ -919,8 +919,10 @@ fn cr044_guard_refuses_external_connection_helpers_and_transaction_sql_bypass() 
     );
 }
 
+mod admission;
 mod call_chain;
 mod completeness;
+mod typed;
 
 // Run cache checks through the real per-connection configuration on a private WAL database.
 pub(in crate::persistence) fn configured_copy(

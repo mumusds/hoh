@@ -1,0 +1,142 @@
+//! ADR-044 D1-D3 (DC-CR046-TYPED): the read handles of getRun's chain. A trusted file (§0): G2 pins it by digest and
+//! shape (query_sql/tests/typed.rs). No `mod`; the handles hand out statements, never a connection.
+use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
+
+use rusqlite::{Connection, Statement, Transaction};
+
+use super::query_sql::counted::CountedStatement;
+use super::query_sql::read_sql::{ReadSql, RouteSql};
+use super::query_sql::stmt;
+use super::{PersistError, sqlite_error};
+
+/// DCT-R-103: only this file can name `Sealed`, so only the types below implement `Reads` and `RouteReads`.
+trait Sealed {}
+
+/// D3: what a shared read of getRun's chain holds; it runs `ReadSql` (Plain) statements only.
+#[allow(private_bounds)] // Sealed is private on purpose (DCT-R-103): only this file implements Reads.
+pub(in crate::persistence) trait Reads: Sealed {
+    fn statement(&self, sql: ReadSql) -> Result<ReadStatement<'_>, PersistError>;
+    fn project_root(&self) -> Option<PathBuf>;
+    #[cfg(debug_assertions)]
+    fn debug_address(&self) -> usize;
+}
+
+/// D3 (DCT-RR2-450): what a CR-044 route holds; it runs `RouteSql` (Registered) statements only.
+#[allow(private_bounds)] // The same seal: only this file implements RouteReads.
+pub(in crate::persistence) trait RouteReads: Sealed {
+    fn registered(&self, sql: RouteSql) -> Result<ReadStatement<'_>, PersistError>;
+    fn is_autocommit(&self) -> bool;
+}
+
+/// D3: built only here. Deref and DerefMut (query_row and query_map take `&mut self`) to rusqlite's Statement.
+pub(in crate::persistence) struct ReadStatement<'c>(Inner<'c>);
+
+enum Inner<'c> {
+    Plain(Statement<'c>),
+    Registered(CountedStatement<'c>),
+}
+
+impl<'c> Deref for ReadStatement<'c> {
+    type Target = Statement<'c>;
+    fn deref(&self) -> &Statement<'c> {
+        match &self.0 {
+            Inner::Plain(statement) => statement,
+            Inner::Registered(statement) => statement,
+        }
+    }
+}
+
+impl<'c> DerefMut for ReadStatement<'c> {
+    fn deref_mut(&mut self) -> &mut Statement<'c> {
+        match &mut self.0 {
+            Inner::Plain(statement) => statement,
+            Inner::Registered(statement) => statement,
+        }
+    }
+}
+
+/// The one Plain preparation: uncached, the literal of `ReadSql::sql`, as the chain's `query_row` and `prepare` were.
+fn prepare_read<'c>(conn: &'c Connection, sql: ReadSql) -> Result<ReadStatement<'c>, PersistError> {
+    // The execution gate (D2 item 4): a variant outside ReadSql::ALL runs nothing, in every build.
+    if ReadSql::ALL.get(sql as usize) != Some(&sql) {
+        return Err(PersistError::Storage(format!(
+            "read statement {sql:?} is not in ReadSql::ALL"
+        )));
+    }
+    Ok(ReadStatement(Inner::Plain(
+        conn.prepare(sql.sql()).map_err(sqlite_error)?,
+    )))
+}
+
+/// The one Registered preparation: query_sql::stmt (CR-044 REGISTER, prepare_cached, CR-047's prepared hook).
+fn prepare_route<'c>(
+    conn: &'c Connection,
+    sql: RouteSql,
+) -> Result<ReadStatement<'c>, PersistError> {
+    // The execution gate (D2 item 4) of the route register.
+    if RouteSql::ALL.get(sql as usize) != Some(&sql) {
+        return Err(PersistError::Storage(format!(
+            "route statement {sql:?} is not in RouteSql::ALL"
+        )));
+    }
+    Ok(ReadStatement(Inner::Registered(stmt(conn, sql.id())?)))
+}
+
+/// The project root of the store at `conn`, as trace::project_root: the parent of its `.hoh/`.
+fn project_root_of(conn: &Connection) -> Option<PathBuf> {
+    let db = std::path::Path::new(conn.path()?);
+    let state = db.parent()?;
+    Some(if state.file_name().is_some_and(|n| n == ".hoh") {
+        state.parent().unwrap_or(state).to_owned()
+    } else {
+        state.to_owned()
+    })
+}
+
+impl Sealed for Connection {}
+impl Sealed for Transaction<'_> {}
+
+impl Reads for Connection {
+    fn statement(&self, sql: ReadSql) -> Result<ReadStatement<'_>, PersistError> {
+        prepare_read(self, sql)
+    }
+    fn project_root(&self) -> Option<PathBuf> {
+        project_root_of(self)
+    }
+    #[cfg(debug_assertions)]
+    fn debug_address(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+}
+
+impl Reads for Transaction<'_> {
+    fn statement(&self, sql: ReadSql) -> Result<ReadStatement<'_>, PersistError> {
+        prepare_read(self, sql)
+    }
+    fn project_root(&self) -> Option<PathBuf> {
+        project_root_of(self)
+    }
+    #[cfg(debug_assertions)]
+    fn debug_address(&self) -> usize {
+        std::ptr::from_ref::<Connection>(self) as usize
+    }
+}
+
+impl RouteReads for Connection {
+    fn registered(&self, sql: RouteSql) -> Result<ReadStatement<'_>, PersistError> {
+        prepare_route(self, sql)
+    }
+    fn is_autocommit(&self) -> bool {
+        Connection::is_autocommit(self)
+    }
+}
+
+impl RouteReads for Transaction<'_> {
+    fn registered(&self, sql: RouteSql) -> Result<ReadStatement<'_>, PersistError> {
+        prepare_route(self, sql)
+    }
+    fn is_autocommit(&self) -> bool {
+        Connection::is_autocommit(self)
+    }
+}

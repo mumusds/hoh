@@ -2,10 +2,11 @@
 
 use super::PersistError;
 use super::pages::{InputStatePageRef, QueryStats};
-use super::query_sql::StmtId;
+use super::query_sql::read_sql::RouteSql;
+use super::read_handle::RouteReads;
 use super::ui_task::UiTask;
 use crate::ids::child_id;
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -56,14 +57,14 @@ pub struct UiProjection {
 
 /// Assemble `projection.ui` inside the caller's active read transaction at `watermark`.
 pub(super) fn read_in_tx(
-    conn: &Connection,
+    db: &dyn RouteReads,
     run_id: &str,
     project_id: &str,
     watermark: i64,
     team_revision: i64,
 ) -> Result<UiProjection, PersistError> {
     read_in_tx_counted(
-        conn,
+        db,
         run_id,
         project_id,
         watermark,
@@ -75,20 +76,20 @@ pub(super) fn read_in_tx(
 /// `read_in_tx` with the caller's stats, so the CR-046 N/16N proof counts every statement of the
 /// real read path, including `ui_task`'s own Watermark and ServingGeneration reads.
 pub(super) fn read_in_tx_counted(
-    conn: &Connection,
+    db: &dyn RouteReads,
     run_id: &str,
     project_id: &str,
     watermark: i64,
     team_revision: i64,
     stats: &mut QueryStats,
 ) -> Result<UiProjection, PersistError> {
-    if conn.is_autocommit() {
+    if db.is_autocommit() {
         return Err(PersistError::BadRequest(
             "ui_projection::read_in_tx requires an active read transaction".into(),
         ));
     }
     // CR046-012: the only production caller passes the snapshot's max_seq as H.
-    let max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;
+    let max: i64 = stats.read_row(db, RouteSql::Watermark, [], |r| r.get(0))?;
     if watermark != max {
         return Err(PersistError::IntegrityViolation(
             "getRun projection.ui requires H equal to the read snapshot watermark".into(),
@@ -96,10 +97,10 @@ pub(super) fn read_in_tx_counted(
     }
     #[cfg(debug_assertions)]
     debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeSpec);
-    let spec = read_spec(conn, run_id, stats)?;
+    let spec = read_spec(db, run_id, stats)?;
     #[cfg(debug_assertions)]
     debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeIndexStatus);
-    let mut serving = super::ui::status_counted(conn, stats)?;
+    let mut serving = super::ui::status_counted(db, stats)?;
     serving.index_ready &= serving.indexed_through >= watermark;
 
     // No read: the page reference is built from the run id and H alone.
@@ -135,16 +136,16 @@ pub(super) fn read_in_tx_counted(
     }
     #[cfg(debug_assertions)]
     debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeBaseline);
-    let baseline = read_project_baseline(conn, project_id, serving.generation, watermark, stats)?;
+    let baseline = read_project_baseline(db, project_id, serving.generation, watermark, stats)?;
     #[cfg(debug_assertions)]
     debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeRunBaseline);
-    let run_baseline = read_run_baseline(conn, run_id, serving.generation, watermark, stats)?;
+    let run_baseline = read_run_baseline(db, run_id, serving.generation, watermark, stats)?;
     #[cfg(debug_assertions)]
     debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeLastActivity);
-    let last_activity = read_last_activity(conn, run_id, serving.generation, watermark, stats)?;
+    let last_activity = read_last_activity(db, run_id, serving.generation, watermark, stats)?;
     #[cfg(debug_assertions)]
     debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeTask);
-    let task = super::ui_task::ui_task_in_counted(conn, run_id, watermark, stats)?;
+    let task = super::ui_task::ui_task_in_counted(db, run_id, watermark, stats)?;
     Ok(UiProjection {
         spec,
         baseline,
@@ -161,11 +162,11 @@ pub(super) fn read_in_tx_counted(
 }
 
 fn read_spec(
-    conn: &Connection,
+    db: &dyn RouteReads,
     run_id: &str,
     stats: &mut QueryStats,
 ) -> Result<Option<UiSpecIdentity>, PersistError> {
-    stats.registered_row_optional(conn, StmtId::UiRunSpec, params![run_id], |r| {
+    stats.read_row_optional(db, RouteSql::UiRunSpec, params![run_id], |r| {
         Ok(UiSpecIdentity {
             id: Some(r.get::<_, String>(0)?),
             revision: Some(r.get::<_, i64>(1)?),
@@ -175,16 +176,16 @@ fn read_spec(
 }
 
 fn read_project_baseline(
-    conn: &Connection,
+    db: &dyn RouteReads,
     project_id: &str,
     generation: i64,
     watermark: i64,
     stats: &mut QueryStats,
 ) -> Result<UiBaseline, PersistError> {
     type BaselineFactRow = (Option<String>, Option<String>, Option<String>, Option<i64>);
-    let found: Option<BaselineFactRow> = stats.registered_row_optional(
-        conn,
-        StmtId::UiProjectBaselineAtH,
+    let found: Option<BaselineFactRow> = stats.read_row_optional(
+        db,
+        RouteSql::UiProjectBaselineAtH,
         params![generation, project_id, watermark],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
@@ -201,15 +202,15 @@ fn read_project_baseline(
 }
 
 fn read_run_baseline(
-    conn: &Connection,
+    db: &dyn RouteReads,
     run_id: &str,
     generation: i64,
     watermark: i64,
     stats: &mut QueryStats,
 ) -> Result<Option<Value>, PersistError> {
-    let raw: Option<String> = stats.registered_row_optional(
-        conn,
-        StmtId::UiEventPayloadAtH,
+    let raw: Option<String> = stats.read_row_optional(
+        db,
+        RouteSql::UiEventPayloadAtH,
         params![child_id(run_id, "baseline"), watermark],
         |r| r.get(0),
     )?;
@@ -228,17 +229,17 @@ fn read_run_baseline(
         }
     };
 
-    let tested_raw: Option<String> = stats.registered_row_optional(
-        conn,
-        StmtId::UiEventPayloadAtH,
+    let tested_raw: Option<String> = stats.read_row_optional(
+        db,
+        RouteSql::UiEventPayloadAtH,
         params![child_id(run_id, "baseline/commands"), watermark],
         |r| r.get(0),
     )?;
     let tested: Option<Value> = tested_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
 
-    let unsettled: Option<i64> = stats.registered_row_optional(
-        conn,
-        StmtId::UiRunBaselineUnsettledAtH,
+    let unsettled: Option<i64> = stats.read_row_optional(
+        db,
+        RouteSql::UiRunBaselineUnsettledAtH,
         params![generation, run_id, watermark],
         |r| r.get(0),
     )?;
@@ -251,9 +252,9 @@ fn read_run_baseline(
                 c["incomplete"] != Value::Bool(true) && c["timed_out"] != Value::Bool(true)
             })
         } else {
-            let asked: Option<String> = stats.registered_row_optional(
-                conn,
-                StmtId::UiEventPayloadAtH,
+            let asked: Option<String> = stats.read_row_optional(
+                db,
+                RouteSql::UiEventPayloadAtH,
                 params![child_id(run_id, "baseline_tests/question"), watermark],
                 |r| r.get(0),
             )?;
@@ -266,15 +267,15 @@ fn read_run_baseline(
 }
 
 fn read_last_activity(
-    conn: &Connection,
+    db: &dyn RouteReads,
     run_id: &str,
     generation: i64,
     watermark: i64,
     stats: &mut QueryStats,
 ) -> Result<Option<Value>, PersistError> {
-    let latest: Option<(i64, String, String, String)> = stats.registered_row_optional(
-        conn,
-        StmtId::UiRunLastActivityAtH,
+    let latest: Option<(i64, String, String, String)> = stats.read_row_optional(
+        db,
+        RouteSql::UiRunLastActivityAtH,
         params![generation, run_id, watermark],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;

@@ -3,6 +3,7 @@ use super::{PersistError, sqlite_error};
 use crate::kinds::{Layer, ProducedEventKind};
 use rusqlite::{Connection, StatementStatus};
 pub(super) mod counted;
+pub(super) mod read_sql;
 use std::sync::{LazyLock, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +156,49 @@ pub fn debug_registered_sql(name: &str) -> Option<String> {
         .map(|path| path.sql.clone())
 }
 
+/// ADR-044 D2 (DCT-RR1-301): the REGISTER text a route variant runs, kept outside the pinned read_sql.rs. Test and
+/// debug builds only; the execution path never uses it (it prepares through `stmt`). No unwrap: G2 asserts that every
+/// variant has one.
+#[cfg(any(test, debug_assertions))]
+impl read_sql::RouteSql {
+    pub(in crate::persistence) fn text(self) -> Option<&'static str> {
+        let id = self.id();
+        REGISTER
+            .iter()
+            .find(|path| path.id == id)
+            .map(|path| path.sql.as_str())
+    }
+}
+
+/// ADR-044 D6: the text the variant named `name` of either getRun register runs, for G3 and the trace comparison.
+/// Reads the registers only; issues no SQL.
+#[cfg(debug_assertions)]
+pub fn debug_get_run_sql(name: &str) -> Option<String> {
+    let plain = read_sql::ReadSql::ALL
+        .iter()
+        .find(|variant| format!("{variant:?}") == name)
+        .map(|variant| variant.sql());
+    let route = read_sql::RouteSql::ALL
+        .iter()
+        .find(|variant| format!("{variant:?}") == name)
+        .and_then(|variant| variant.text());
+    plain.or(route).map(str::to_owned)
+}
+
+/// ADR-044 D6: every variant's name of the two getRun registers, ReadSql's then RouteSql's, in declaration order.
+#[cfg(debug_assertions)]
+pub fn debug_get_run_sql_names() -> Vec<String> {
+    read_sql::ReadSql::ALL
+        .iter()
+        .map(|variant| format!("{variant:?}"))
+        .chain(
+            read_sql::RouteSql::ALL
+                .iter()
+                .map(|variant| format!("{variant:?}")),
+        )
+        .collect()
+}
+
 pub(super) fn stmt(
     conn: &Connection,
     id: StmtId,
@@ -175,7 +219,12 @@ pub(super) fn stmt(
     ] {
         statement.reset_status(status);
     }
-    Ok(counted::CountedStatement::new(statement, conn, id))
+    // ADR-044 D4 (DCT-RR3-551): counted.rs gets the connection's address, never the connection.
+    Ok(counted::CountedStatement::new(
+        statement,
+        std::ptr::from_ref(conn) as usize,
+        id,
+    ))
 }
 
 /// Pre-formatted SQL kind lists derived directly from the central slice-2 [`ProducedEventKind`]

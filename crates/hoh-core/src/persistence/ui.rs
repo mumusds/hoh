@@ -1,5 +1,7 @@
 //! Rebuildable event identities. The engineering iteration counter and Task ownership are never changed here.
+use super::query_sql::read_sql::RouteSql;
 use super::query_sql::{StmtId, stmt};
+use super::read_handle::RouteReads;
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -385,11 +387,11 @@ pub(super) fn status(conn: &Connection) -> Result<UiIndexStatus, PersistError> {
 
 /// Only an active, ready v5 generation is a reader's snapshot source.
 pub(super) fn status_counted(
-    conn: &Connection,
+    db: &dyn RouteReads,
     stats: &mut super::pages::QueryStats,
 ) -> Result<UiIndexStatus, PersistError> {
     stats
-        .registered_row_optional(conn, StmtId::ServingGeneration, [], |r| {
+        .read_row_optional(db, RouteSql::ServingGeneration, [], |r| {
             Ok(UiIndexStatus {
                 generation: r.get(0)?,
                 indexed_through: r.get(1)?,
