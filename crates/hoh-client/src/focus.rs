@@ -299,9 +299,11 @@ pub fn fetch_page(
 }
 
 /// Fetch all pages of `query` at one watermark `H` and fold them through [`TimelineFold`].
+/// A `next_cursor` already followed ends the pages, so a host repeating cursors never loops the client (M4T02S6-101).
 pub fn load_focus(host: &HostInfo, query: &FocusQuery) -> Result<FocusView, FocusError> {
     let mut pages = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut followed = std::collections::BTreeSet::new();
     let mut pinned_watermark = query.watermark;
     loop {
         let page = fetch_page(host, query, pinned_watermark, cursor.as_deref())?;
@@ -311,7 +313,7 @@ pub fn load_focus(host: &HostInfo, query: &FocusQuery) -> Result<FocusView, Focu
         let next = page.next_cursor.clone();
         pages.push(page);
         match next {
-            Some(c) if Some(c.as_str()) != cursor.as_deref() => {
+            Some(c) if followed.insert(c.clone()) => {
                 cursor = Some(c);
             }
             _ => break,
