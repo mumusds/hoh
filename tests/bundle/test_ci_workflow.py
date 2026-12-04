@@ -300,7 +300,14 @@ def _split_flow_items(inner: str) -> list[str]:
 
 
 def _parse_double_quoted_inner(inner: str) -> tuple[str, bool]:
-    """Decode YAML 1.2 double-quoted escapes strictly; return (decoded, had_escape)."""
+    """Read a double-quoted scalar; return (text, had_escape).
+
+    CISPLIT-400 root-cause correction: the contract accepts NO escape in a double-quoted scalar. A plain-ASCII escape
+    decodes to characters (U+0085, U+2028, U+2029, controls, Unicode spaces) that bash, GitHub's parser and this
+    contract read differently, so any backslash fails closed; the workflow writes such values plainly.
+    """
+    if '\\' in inner:
+        raise YamlParseError(f'Escapes are not accepted in a double-quoted scalar (write it plainly): {inner!r}')
     out: list[str] = []
     had_escape = False
     i = 0
@@ -726,9 +733,24 @@ def _refuse_outside_plain_ascii(text: str) -> None:
             raise YamlParseError(f'line {line}: character U+{ord(ch):04X} is outside plain printable ASCII and LF')
 
 
+def _refuse_parsed_strings_outside_plain_ascii(node: Any) -> None:
+    """Every parsed key and string value satisfies the same plain-ASCII/LF invariant as the raw text (CISPLIT-400)."""
+    if isinstance(node, str):
+        _refuse_outside_plain_ascii(node)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            _refuse_parsed_strings_outside_plain_ascii(key)
+            _refuse_parsed_strings_outside_plain_ascii(value)
+    elif isinstance(node, list):
+        for item in node:
+            _refuse_parsed_strings_outside_plain_ascii(item)
+
+
 def parse_yaml(text: str) -> Any:
     _refuse_outside_plain_ascii(text)
-    return _YamlParser(text).parse()
+    doc = _YamlParser(text).parse()
+    _refuse_parsed_strings_outside_plain_ascii(doc)
+    return doc
 
 
 # ---------------------------------------------------------------------------
@@ -813,8 +835,8 @@ def _logical_shell_lines(script: str) -> list[str]:
     """Join backslash continuations and drop empty/comment-only lines."""
     joined: list[str] = []
     buf = ''
-    for raw in script.splitlines():
-        stripped = raw.strip()
+    for raw in script.split('\n'):
+        stripped = raw.strip(' ')
         if not buf and (not stripped or stripped.startswith('#')):
             continue
         if stripped.endswith('\\') and not stripped.endswith('\\\\'):
@@ -1478,30 +1500,27 @@ jobs:
         with self.assertRaises(YamlParseError):
             parse_yaml('a: 1\na: 2\n')
 
-    def test_decodes_yaml12_double_quoted_escapes_in_values(self):
-        sample = (
-            'u_shard: "\\u0070roduct-extra"\n'
-            'u_if: "i\\u0066"\n'
-            'x_if: "\\x69\\x66"\n'
-            'U_shard: "\\U00000070roduct-extra"\n'
-            'U_emoji: "\\U0001F600"\n'
-            'simple: "\\0\\a\\b\\t\\n\\v\\f\\r\\e\\ \\"\\/\\\\\\N\\_\\L\\P"\n'
-            'flow_list: ["\\u0070roduct-static", "\\x61\\x62"]\n'
-            'flow_map: {k: "i\\u0066"}\n'
-            'plain_quote_key: {"if": false}\n'
-        )
-        doc = parse_yaml(sample)
-        self.assertEqual(doc['u_shard'], 'product-extra')
-        self.assertEqual(doc['u_if'], 'if')
-        self.assertEqual(doc['x_if'], 'if')
-        self.assertEqual(doc['U_shard'], 'product-extra')
-        self.assertEqual(doc['U_emoji'], '\U0001F600')
-        self.assertEqual(
-            doc['simple'],
-            '\0\a\b\t\n\v\f\r\x1b "/\\\u0085\u00a0\u2028\u2029',
-        )
-        self.assertEqual(doc['flow_list'], ['product-static', 'ab'])
-        self.assertEqual(doc['flow_map'], {'k': 'if'})
+    def test_refuses_every_double_quoted_escape_in_values(self):
+        # CISPLIT-400 root-cause correction: no escape is accepted, even one YAML 1.2 defines; plain double-quoted
+        # text without a backslash still parses.
+        escaped = [
+            'u_shard: "\\u0070roduct-extra"\n',
+            'u_if: "i\\u0066"\n',
+            'x_if: "\\x69\\x66"\n',
+            'U_shard: "\\U00000070roduct-extra"\n',
+            'simple: "\\n"\n',
+            'nel: "\\N"\n',
+            'quote: "\\""\n',
+            'backslash: "\\\\"\n',
+            'flow_list: ["\\u0070roduct-static", "ab"]\n',
+            'flow_map: {k: "i\\u0066"}\n',
+        ]
+        for doc in escaped:
+            with self.subTest(doc):
+                with self.assertRaises(YamlParseError):
+                    parse_yaml(doc)
+        doc = parse_yaml('plain: "product-extra"\nplain_quote_key: {"if": false}\n')
+        self.assertEqual(doc['plain'], 'product-extra')
         self.assertEqual(doc['plain_quote_key'], {'if': False})
 
     def test_rejects_unsupported_and_malformed_double_quoted_escapes(self):
@@ -1867,15 +1886,22 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
             validate_workflow_text(mutated_plain_quoted, root=ROOT)
 
     def test_mutant_19_cisplit200_escaped_value_and_unsupported_escape_in_workflow(self):
-        # Valid YAML 1.2 escape in a step's `run:` value must decode identically to GitHub/PyYAML
-        # so shell error suppression disguised via \u escapes still fails the contract.
+        # Shell error suppression disguised by an escape is refused before parsing (CISPLIT-400: no escape is
+        # accepted); written plainly it still fails the contract.
         mutated_suppression = self.raw_text.replace(
             '        run: bash scripts/product/static.sh\n',
             '        run: "bash scripts/product/static.sh || \\u0074rue"\n',
             1,
         )
-        with self.assertRaises(ContractViolation):
+        with self.assertRaises(YamlParseError):
             validate_workflow_text(mutated_suppression, root=ROOT)
+        mutated_plain = self.raw_text.replace(
+            '        run: bash scripts/product/static.sh\n',
+            '        run: "bash scripts/product/static.sh || true"\n',
+            1,
+        )
+        with self.assertRaises(ContractViolation):
+            validate_workflow_text(mutated_plain, root=ROOT)
 
         # Unsupported escape in a double-quoted value must fail closed with YamlParseError.
         mutated_bad_escape = self.raw_text.replace(
