@@ -292,12 +292,13 @@ writer → 项目数据库，断言只读持久化的行与公开对象，不注
   公开事件或对象。诊断每条发现一行、键名加引号：四种模式都写出该键名，Claude 与 exec 还写出 `env`、`authorization`、
   `system_prompt`、`thinking`，各一次，均未被去敏（T11S1F-101；修复前这两种模式的发现含 `…/authorization: …`，整行被换成
   `[redacted]`，诊断一个键名也不列）。App Server 与 Pi 的回答先以增量流出：已提交的前缀在 Attempt 结束前即可读到，保留尾部在流结束时也不发布。
-  同一回合的工具与用量照常落库，Attempt 正常结束。存储重开后这些行不变；同一批帧经离线受守卫核心重放（Claude、exec，
-  无合并）由同一 writer 记录，不新增行。
+  同一回合的工具与用量照常落库，Attempt 正常结束。四种模式在存储重开后这些行都不变（T11S1F-102）；同一批帧经离线受守卫核心
+  重放（Claude、exec，无合并；离线核心加一次直接的 writer 调用，不经 runner）由同一 writer 记录，不新增行。
 - Claude `keep_alive` 只落聚合诊断（首条 count 1，结束汇总为累计数），不产生活动、用量、wait、工具或消息完成；其间运行的
   最后活动（ui 索引的 current 事实）停在压缩（t1），结果的用量（t2）才推进它；没有 `modelUsage` 时 `context_limit` 为 null。
 - Pi 1.5.0 录制的 429 重试回合（`_provider-faults/pi/1.5.0/rpc-fault-429-retry-after`）：保持在最后一个 `auto_retry_end` 之后时
-  Attempt 仍在运行，重试活动已提交且为 current；在该处截断（`agent_settled` 之前 EOF）则 Attempt 失败，并落
+  Attempt 仍在运行，重试活动已提交且为 current，释放后 pi 以录制的 429 结束，Attempt 为 `FAILED`，失败原因是该错误的 provider
+  类（`PERMANENT_EXTERNAL`，`adapter.turn_failed` 记同一类与错误正文），没有结束 gap（T11S1F-103）；在该处截断（`agent_settled` 之前 EOF）则 Attempt 失败，并落
   `native_stream_unfinished` gap。重试与 `agent_end` 都不算 settled。
 - 旧补丁号列表之外的 claude 2.1.333 经自身验证后，其录制的读文件回合经真实链路落库；报告 0.171.0 的 codex（录制的 help 与
   App Server schema）照常运行，App Server 公开组 NOT_RUN（`schema_closed`），只落 `public_stream_unsupported` 诊断，正文含
