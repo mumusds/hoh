@@ -279,6 +279,13 @@ impl Decoy {
         let n = DECOYS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let unit = format!("hoh-test-{}-k{n}", std::process::id());
         let (trigger, out) = (dir.join(format!("k{n}.go")), dir.join(format!("k{n}.d")));
+        // Under an M4 measurement the unit carries its mark (docs/adr/ADR-042.md decision 4b), so its guardian
+        // registers the decoy and its cleanup ends it.
+        let mark = std::env::var_os("HOH_M4_ORIGIN").map(|m| {
+            let mut set = std::ffi::OsString::from("--setenv=HOH_M4_ORIGIN=");
+            set.push(m);
+            set
+        });
         let started = std::process::Command::new("systemd-run")
             .args([
                 "--user",
@@ -289,8 +296,9 @@ impl Decoy {
                     "--property=RuntimeMaxSec={}",
                     world::product_host::UNIT_LIVES_AT_MOST
                 ),
-                "--",
             ])
+            .args(mark)
+            .arg("--")
             .arg(on_path("python3")?)
             .args(["-c", HOLDER_PY])
             .arg(&trigger)

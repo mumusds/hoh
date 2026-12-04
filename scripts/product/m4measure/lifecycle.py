@@ -6,9 +6,9 @@ manager (hoh-m4-work-<exec>.scope, RuntimeMaxSec bounded) and each measured phas
 A forked, setsid or daemonized descendant stays in its scope's cgroup however its leader ends, so nothing is found by
 PGID, by session or by name. The guardian keeps the manifest of everything the measured run registered: processes by
 pid and start time (held by pidfd), cgroups by path and inode, units of the private manager, scopes of the real manager
-(with their cgroup and inode; among them the transient scopes the guardian registered at their first sight because
-every process in them descended from the runner, role `descendant`, ADR-042 decisions 4a and 4b), and the test root.
-Cleanup touches only those exact objects:
+(with their cgroup and inode; among them the transient scopes and services the guardian registered at their first
+sight because every process in a scope descended from the runner, or a service carried the measurement's mark, role
+`descendant`, ADR-042 decisions 4a and 4b), and the test root. Cleanup touches only those exact objects:
 
 1. every registered process still alive gets SIGTERM through its pidfd;
 2. every registered cgroup that is still the registered inode gets cgroup.kill; every process in a registered scope's
@@ -456,11 +456,11 @@ class Manifest:
         return bound if bound_s is None else bound.earliest(Deadline.after(bound_s))
 
     def scope_states(self, names: list[str], bound_s: float | None = None) -> dict[str, dict]:
-        """scope_state of each of `names` from one `systemctl --user show` of them all (one block per unit, in the order
-        asked, separated by an empty line), each call within `bound_s` when given; a reply that does not split into one
-        block per unit is asked unit by unit."""
+        """scope_state, with the unit's Environment, of each of `names` from one `systemctl --user show` of them all (one
+        block per unit, in the order asked, separated by an empty line), each call within `bound_s` when given; a reply
+        that does not split into one block per unit is asked unit by unit."""
         env = {k: v for k, v in self.real_env.items() if k != 'DBUS_SESSION_BUS_ADDRESS'}
-        props = PROPS
+        props = PROPS + ',Environment'
         try:
             r = owned.run(['systemctl', '--user', 'show', *names, '-p', props],
                           env=env, capture_output=True, text=True, timeout=self.query_bound(bound_s).remaining(floor=0.01))

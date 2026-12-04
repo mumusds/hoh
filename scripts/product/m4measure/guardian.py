@@ -15,9 +15,9 @@ before it closes its copies.
 Protocol: one JSON object per connection and one reply. The first connection is `hello` with the two descriptors.
 """
 from __future__ import annotations
-import json, os, select, signal, socket, sys, time, threading
+import json, os, select, shlex, signal, socket, sys, time, threading
 from pathlib import Path
-import admission, envelope, lifecycle, scopes
+import admission, envelope, isolation, lifecycle, scopes
 from locks import holds_lock
 from proc import append_jsonl, cgroup_of, identity, now, start_time, write_json
 from deadline import Deadline, ordered
@@ -29,6 +29,7 @@ SERVE_POLL_S = 0.2      # the serve loop's select: one pacing step between its d
 SIGHT_POLL_S = 0.01     # the same step while a new transient scope waits for its first process (C5F-2)
 REQUEST_S = 10.0        # one client connection's request and reply
 SIGHT_SHOW_S = 5.0      # the manager's answer about the units first seen together, in the serve loop (C5FIX-203)
+MARK = 'HOH_M4_ORIGIN'  # the measurement's mark in a transient service's unit environment (decision 4b)
 
 
 class Guardian:
@@ -69,6 +70,7 @@ class Guardian:
         # since the last noise window, which that window carries for admission.evaluate.
         self.watch: scopes.Watch | None = None
         self.sights: list[dict] = []
+        self.isolation_restore: dict | None = None
 
     def log(self, event: str, **data) -> None:
         append_jsonl(self.events, {'event': event, **now(), **data})
@@ -172,7 +174,7 @@ class Guardian:
         if root is not None:
             self.watch = scopes.Watch(root)
         self.log('hello', exec_id=msg['exec_id'], runner=runner, locks=msg['locks'], deadlines=msg['deadlines'],
-                 guardian=me, fixture=msg.get('fixture'),
+                 guardian=me, fixture=msg.get('fixture'), cpu_isolation=msg.get('cpu_isolation'),
                  scope_watch={'root': root, 'mode': self.watch.mode if self.watch else 'none: not a service of a user manager',
                               'baseline': self.watch.baseline if self.watch else []})
         self.persist()
@@ -344,14 +346,14 @@ class Guardian:
                 'runner': self.hello.get('runner')}
 
     def first_sights(self, rescan: bool = False, final: bool = False) -> None:
-        """Look once at each new transient scope of the real manager (decisions 4a and 4b): register it when its first
-        sight proves it a descendant's (admission.scope_proof), record every decision. A scope the wrapper registered by
-        name, or inside the registered tree, needs no sight; one still empty or unreadable is looked at again while it
-        is young (unless `final`: the last look at the cleanup trigger), at a sample afterwards, and decided as it is
-        then. Every pending one is looked at before the manager is asked, in one `systemctl show` bounded by
-        SIGHT_SHOW_S, about the scopes whose processes all descend from the runner only (C5FIX-203); the cgroup must
-        still be the object looked at after that answer. A proven registration is persisted at once, before its log or
-        any other sight (C5FIX-201)."""
+        """Look once at each new transient unit cgroup of the real manager (decisions 4a and 4b): register it when its
+        first sight proves it the measurement's (admission.scope_proof), record every decision. A cgroup of a unit the
+        wrapper registered by name, or inside the registered tree, needs no sight; one still empty or unreadable is
+        looked at again while it is young (unless `final`: the last look at the cleanup trigger), at a sample afterwards,
+        and decided as it is then. Every pending one is looked at before the manager is asked, in one `systemctl show`
+        bounded by SIGHT_SHOW_S, about the scopes whose processes all descend from the runner and the services (their
+        mark is in the manager) only (C5FIX-203); the cgroup must still be the object looked at after that answer. A
+        proven registration is persisted at once, before its log or any other sight (C5FIX-201)."""
         if self.watch is None or self.manifest is None:
             return
         self.watch.drain()
@@ -369,7 +371,8 @@ class Guardian:
             if name in named or admission.within(path, tree):
                 del self.watch.pending[(path, ident)]
                 continue
-            seen = scopes.look(path, int(runner['pid']), ident)
+            service = name.endswith('.service')
+            seen = scopes.look_unit(path, ident) if service else scopes.look(path, int(runner['pid']), ident)
             if seen['state'] == 'gone':
                 del self.watch.pending[(path, ident)]
                 self.log('scope_gone_unseen', cgroup=path, dev=ident[0], ino=ident[1])
@@ -377,14 +380,18 @@ class Guardian:
             if seen['state'] != 'observed' and not final and not Deadline.after(scopes.YOUNG_S, first).reached():
                 continue
             del self.watch.pending[(path, ident)]
-            seen.update(cgroup=path, scope=name, kind='scope', first_listed_mono=first, registered=False, **now())
+            seen.update(cgroup=path, scope=name, kind='service' if service else 'scope', first_listed_mono=first,
+                        registered=False, **now())
             decided.append(seen)
-        ask = [s['scope'] for s in decided if s['state'] == 'observed' and admission.descent(s, runner) is None]
+        ask = [s['scope'] for s in decided if s['state'] == 'observed'
+               and (s['kind'] == 'service' or admission.descent(s, runner) is None)]
         units = self.manifest.scope_states(ask, bound_s=SIGHT_SHOW_S) if ask else {}
         for seen in decided:
             if seen['scope'] in ask:
                 unit = units.get(seen['scope']) or {}
                 seen['unit'] = {k: unit.get(k) for k in ('LoadState', 'ActiveState', 'ControlGroup', 'Transient')}
+                if seen['kind'] == 'service':  # the mark only, never the environment itself, goes into the records
+                    seen['unit']['marked'] = marked(unit.get('Environment'), self.hello.get('exec_id'))
                 if lifecycle.cgroup_id(seen['cgroup']) != (seen['dev'], seen['ino']):
                     seen.update(state='incomplete', replaced_after_answer=True)
             if admission.scope_proof({**seen, 'registered': True}, runner)['proven']:
@@ -509,6 +516,18 @@ class Guardian:
             self.record(lambda: self.log('scope_unseen_at_cleanup', cgroup=path, dev=ident[0], ino=ident[1],
                                          first_listed_mono=first))
 
+    def restore_isolation(self) -> None:
+        """Decision 4b: the CPU isolation the wrapper applied, restored here only when the wrapper died (it restores it
+        itself otherwise), before this guardian closes its lock descriptors."""
+        iso = (self.hello or {}).get('cpu_isolation') or {}
+        if self.isolation_restore is not None or not iso.get('applied') or (self.trigger or {}).get('reason') != 'runner_died':
+            return
+        try:
+            self.isolation_restore = isolation.restore(iso)
+        except Exception as exc:  # noqa: BLE001 -- recorded; the locks are released after the proof regardless
+            self.isolation_restore = {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+        self.record(lambda: self.log('cpu_isolation_restored', **self.isolation_restore))
+
     @staticmethod
     def record(write) -> None:
         try:
@@ -600,6 +619,7 @@ class Guardian:
                     self.take_envelope_sample()
                 self.check_deadlines()
             if self.proof is not None and self.proof['ok'] and self.over:
+                self.restore_isolation()
                 self.release()
                 srv.close()
                 try:
@@ -610,6 +630,18 @@ class Guardian:
                 if self.watch is not None:
                     self.watch.close()
                 return 0
+
+
+def marked(environment: str | None, exec_id: str | None) -> bool:
+    """Whether a unit's Environment (as `systemctl show` prints it: assignments separated by spaces, quoted when they
+    hold one) sets MARK to a list of exec ids holding `exec_id` (decision 4b)."""
+    if not environment or not exec_id:
+        return False
+    try:
+        words = shlex.split(environment)
+    except ValueError:
+        return False
+    return any(w.startswith(MARK + '=') and exec_id in w.split('=', 1)[1].split() for w in words)
 
 
 def main(state: Path, sock: Path) -> int:

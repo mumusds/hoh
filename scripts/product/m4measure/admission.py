@@ -10,12 +10,20 @@ and its helpers, none of which descends from the runner. A transient scope of th
 of the runner started (the product's delegated host scope, a test's private manager) is part of the tree when its first
 sight proved it (`scope_proof`, ADR-042 decisions 4a and 4b): every process in it then was a descendant of the runner by
 pid, start time and an ancestry chain read twice, and the guardian registered the scope, so the cleanup ends it.
+A transient service of the real manager is part of the tree when its first sight proved it by the measurement's mark
+(HOH_M4_ORIGIN holding this execution's exec id) in its unit environment, read through the manager: the manager forks a
+service, so no ancestry can prove it.
 Each window carries the first sights made since the previous one; the first sight of a cgroup object (path, device,
 inode) decides, once, and a task belongs to a proven object only when its own sample read that object's identity at
 the path (C5FIX-102/200): another cgroup made at the path later is a new object. A descendant of the runner anywhere
-else has left the tree it was started in (a self-made sibling cgroup, a unit the manager forked, a scope not proven at
+else has left the tree it was started in (a self-made sibling cgroup, a unit the manager forked without the mark, a scope not proven at
 its first sight, the guardian's or the runner's cgroup below its direct children): the cleanup does not reach it, so it
 is unregistered load.
+
+A sampled task is attributed only with its process identity held (C5-FIX2 (c)): its (pid, start time) is read before its
+cgroup and again after its state, and its cgroup and the identities of the unit cgroups on that path twice around the
+state; a process gone before its cgroup could be read is no observation (counted as `vanished`), one whose identity or
+cgroup changed between the reads is unregistered load whatever its cgroup.
 
 `evaluate` is pure: the same function judges real windows and injected synthetic ones (test_064_01_noise). Three
 classes make the measurement MEASUREMENT_NOISE: an unregistered runnable workload, an observation gap > 2 s, and lock
@@ -28,7 +36,7 @@ from __future__ import annotations
 import json, os, re, time
 from pathlib import Path
 import lifecycle
-from proc import ancestors, cgroup_of, stat_fields
+from proc import ancestors, cgroup_of, start_time, stat_fields
 
 PF_KTHREAD = 0x00200000
 MAX_GAP = 2.0
@@ -78,6 +86,8 @@ def within(cg: str, roots) -> bool:
 def classify(task: dict, tree: dict) -> str:
     if task.get('kthread'):
         return 'kernel'
+    if task.get('identity') == 'lost':  # C5-FIX2 (c): not one process across the reads that attribute it
+        return 'unregistered'
     cg = task.get('cgroup') or ''
     if within(cg, tree.get('tree_cgroups', [])):
         return 'measurement'
@@ -118,27 +128,34 @@ def descent(seen: dict, runner) -> str | None:
 
 
 def scope_proof(seen: dict, runner) -> dict:
-    """Whether the first sight `seen` of a transient scope (scopes.look plus the manager's answer and the guardian's
-    registration) proves it part of the measurement tree: a complete look with the cgroup's identity (device, inode),
-    every process a descendant of the runner (`descent`), a loaded transient `.scope` unit whose ControlGroup is that
-    cgroup, registered with the guardian for that identity. Without a proof the scope is outside the tree for good."""
+    """Whether the first sight `seen` of a transient unit's cgroup (scopes.look plus the manager's answer and the
+    guardian's registration) proves it part of the measurement tree. Both kinds need a complete look with the cgroup's
+    identity (device, inode) and a loaded transient unit whose ControlGroup is that cgroup, registered with the guardian
+    for that identity. A `.scope` is proven by its processes (`descent`: each one a descendant of the runner); a
+    `.service` is forked by the manager, so it is proven only by the measurement's mark in its unit environment (`marked`,
+    read by the guardian through the manager), whatever its processes. Without a proof the object is outside the tree
+    for good."""
     def no(why: str) -> dict:
         return {'proven': False, 'why': why}
     if not isinstance(runner, dict) or runner.get('pid') is None or runner.get('start') is None:
         return no('no runner identity')
     cg = norm(seen.get('cgroup') or '')
+    service = cg.endswith('.service')
     if seen.get('state') != 'observed':
         return no(f'first sight {seen.get("state") or "missing"}: no complete look at its processes')
     if seen.get('dev') is None or seen.get('ino') is None:
         return no('no cgroup identity')
-    if not cg.endswith('.scope'):
-        return no('not the cgroup of a transient scope')
-    why = descent(seen, runner)
+    if not (service or cg.endswith('.scope')):
+        return no('not the cgroup of a transient scope or service')
+    why = None if service else descent(seen, runner)
     if why:
         return no(why)
     unit = seen.get('unit') or {}
     if unit.get('LoadState') != 'loaded' or unit.get('Transient') != 'yes' or norm(unit.get('ControlGroup') or '') != cg:
-        return no('not a loaded transient scope of the manager at that cgroup')
+        return no('not a loaded transient scope or service of the manager at that cgroup')
+    if service and unit.get('marked') is not True:
+        return no('a service without the mark of this measurement (HOH_M4_ORIGIN with its exec id) in its unit '
+                  'environment')
     if seen.get('registered') is not True:
         return no(f'not registered with the guardian: {seen.get("registration_error") or "no registration"}')
     return {'proven': True, 'why': None}
@@ -161,9 +178,11 @@ def idents(cg: str) -> dict:
 
 
 def sample(cpus: set[int], runner: tuple[int, str] | None, lock_coverage: bool) -> dict:
-    """One window: the runnable tasks on `cpus` now, read from /proc, each with the identities of the unit cgroups on its
-    cgroup path read after its cgroup (C5FIX-102/200)."""
-    window = {'mono': time.monotonic(), 'wall': time.time(), 'lock_coverage': lock_coverage, 'tasks': []}
+    """One window: the runnable tasks on `cpus` now, read from /proc. A first pass lists the candidates (state R on a
+    measured CPU); each candidate's process is then read with its identity held (`observe`), and the window holds the
+    tasks of that read."""
+    window = {'mono': time.monotonic(), 'wall': time.time(), 'lock_coverage': lock_coverage, 'tasks': [], 'vanished': 0}
+    candidates: dict[int, list[int]] = {}
     for pid_name in os.listdir('/proc'):
         if not pid_name.isdigit():
             continue
@@ -177,26 +196,60 @@ def sample(cpus: set[int], runner: tuple[int, str] | None, lock_coverage: bool) 
                 f = stat_fields(pid, int(tid_name))
             except (OSError, ValueError):
                 continue
-            if f[0] != 'R' or int(f[36]) not in cpus:
-                continue
-            try:
-                comm = Path(f'/proc/{pid}/task/{tid_name}/comm').read_text().strip()
-            except OSError:
-                comm = '?'
-            kthread = bool(int(f[6]) & PF_KTHREAD)
-            descendant = child = False
-            if runner and not kthread:
-                try:
-                    up, me = ancestors(pid), (pid, f[19]) == tuple(runner)
-                    child = me or up[:1] == [tuple(runner)]
-                    descendant = me or tuple(runner) in up
-                except (OSError, IndexError):
-                    descendant = child = False
-            cgroup = cgroup_of(pid)
-            window['tasks'].append({'pid': pid, 'tid': int(tid_name), 'start': f[19], 'comm': comm, 'cpu': int(f[36]),
-                                    'cgroup': cgroup, 'idents': idents(cgroup) if cgroup else {}, 'kthread': kthread,
-                                    'runner_descendant': descendant, 'runner_child': child})
+            if f[0] == 'R' and int(f[36]) in cpus:
+                candidates.setdefault(pid, []).append(int(tid_name))
+    for pid, tids in candidates.items():
+        observe(window, pid, tids, cpus, runner)
     return window
+
+
+def observe(window: dict, pid: int, tids: list[int], cpus: set[int], runner: tuple[int, str] | None) -> None:
+    """The candidate tasks `tids` of `pid` read with the process identity held (C5-FIX2 (c)): (pid, start time), then its
+    cgroup and the identities of the unit cgroups on that path, its ancestry, the tasks' states, then the cgroup, the
+    unit identities and the start time again. A process gone before its cgroup could be read, or a task gone before its
+    state, is no observation (`vanished`); a task still R on a measured CPU is one, `identity` `held` only when every
+    second read equals the first (else `lost`, which classify counts as unregistered load)."""
+    try:
+        start = start_time(pid)
+        cgroup = cgroup_of(pid)
+        if not cgroup:
+            raise ProcessLookupError(pid)
+        units = idents(cgroup)
+    except (OSError, ValueError, IndexError):
+        window['vanished'] += len(tids)
+        return
+    descendant = child = False
+    if runner:
+        try:
+            up, me = ancestors(pid), (pid, start) == tuple(runner)
+            child = me or up[:1] == [tuple(runner)]
+            descendant = me or tuple(runner) in up
+        except (OSError, IndexError):
+            descendant = child = False
+    found = []
+    for tid in tids:
+        try:
+            f = stat_fields(pid, tid)
+        except (OSError, ValueError):
+            window['vanished'] += 1
+            continue
+        if f[0] != 'R' or int(f[36]) not in cpus:
+            continue
+        try:
+            comm = Path(f'/proc/{pid}/task/{tid}/comm').read_text().strip()
+        except OSError:
+            comm = '?'
+        kthread = bool(int(f[6]) & PF_KTHREAD)
+        found.append({'pid': pid, 'tid': tid, 'start': f[19], 'comm': comm, 'cpu': int(f[36]), 'cgroup': cgroup,
+                      'idents': units, 'kthread': kthread, 'runner_descendant': descendant and not kthread,
+                      'runner_child': child and not kthread})
+    try:
+        held = cgroup_of(pid) == cgroup and idents(cgroup) == units and start_time(pid) == start
+    except (OSError, ValueError, IndexError):
+        held = False
+    for t in found:
+        t['identity'] = 'held' if held else 'lost'
+    window['tasks'].extend(found)
 
 
 def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap: float = MAX_GAP,
@@ -232,6 +285,7 @@ def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap:
     return {'status': 'NOISE' if classes else 'OK', 'reason': 'MEASUREMENT_NOISE' if classes else None,
             'classes': classes, 'windows': len(windows), 'evidence': {c: found[c][:20] for c in classes},
             'counts': {c: len(found[c]) for c in CLASSES}, 'unregistered_by_cgroup': by_cgroup,
+            'vanished': sum(w.get('vanished', 0) for w in windows),
             'scopes': {'adopted': len(adopted), 'unproven': len(unproven), 'unproven_first': unproven[:20]}}
 
 

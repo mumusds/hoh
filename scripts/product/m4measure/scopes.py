@@ -1,22 +1,22 @@
-"""Transient scopes the measured run starts in the real user manager (ADR-042 decisions 4a and 4b).
+"""Transient scopes and services the measured run starts in the real user manager (ADR-042 decisions 4a and 4b).
 
 The product starts its host in a transient scope of the user's manager (`systemd-run --user --scope -p Delegate=yes`,
 hoh-client), and tests start private managers and nested measurements the same way: each lands in a slice of the real
 manager (app.slice by default), outside the work and phase scopes the measurement registered. The guardian watches the
 manager's slices (inotify IN_CREATE, and a rescan at each noise sample for anything the event queue missed) and looks at
-each new scope once, at its first sight: the cgroup's path and (device, inode), and each process in its cgroup
+each new unit cgroup once, at its first sight: the cgroup's path and (device, inode), and each process in its cgroup
 subtree with its start time, its cgroup and its ancestry chain, read twice so that the second read confirms every link
 (pid and start time) of the first, and its cgroup read again after both (one snapshot, C5FIX-101). A member list that
 cannot be read, or a child cgroup the walk cannot enter, makes the look incomplete (C5FIX-100). admission.scope_proof
-judges that observation; the guardian registers a proven scope (role `descendant`), so that from then on its load is
+judges that observation; the guardian registers a proven unit (role `descendant`), so that from then on its load is
 HoH's and the cleanup ends and proves it like every registered scope. A cgroup object not proven at its first sight is
 never looked at again: its runnable tasks stay unregistered load.
 
 What the watch lists is a cgroup object, (path, device, inode): a cgroup made at the path of one listed before is a new
 candidate (C5FIX-200). Objects that existed when the watch began (the baseline) are never first seen: whatever runs in
-them stays outside the tree. Only `.scope` directories below the manager's `.slice` directories are candidates: a
-service unit (forked by the manager, never a descendant of the runner) and a cgroup a process made for itself (no unit)
-are not.
+them stays outside the tree. Only `.scope` and `.service` directories below the manager's `.slice` directories are
+candidates (a cgroup a process made for itself has no unit); a service is forked by the manager, so only the
+measurement's mark in its unit environment can prove it (decision 4b).
 """
 from __future__ import annotations
 import ctypes, errno, os, re, struct, time
@@ -191,9 +191,18 @@ def look(path: str, runner_pid: int, expect: tuple[int, int] | None = None) -> d
     return {'state': 'observed', 'dev': ident[0], 'ino': ident[1], 'members': found}
 
 
+def look_unit(path: str, expect: tuple[int, int]) -> dict:
+    """The first look at a service's cgroup (decision 4b): only its identity. The manager forked its processes, so they
+    prove nothing either way; its proof is the mark the manager answers for, read after this."""
+    ident = lifecycle.cgroup_id(path)
+    if ident is None or tuple(ident) != tuple(expect):
+        return {'state': 'gone'}
+    return {'state': 'observed', 'dev': ident[0], 'ino': ident[1]}
+
+
 class Watch:
-    """New `.scope` cgroup objects (path, device, inode) below the real manager's slices since the watch began, each to
-    be looked at once."""
+    """New `.scope` and `.service` cgroup objects (path, device, inode) below the real manager's slices since the watch
+    began, each to be looked at once."""
     def __init__(self, root: str):
         self.root = lifecycle.cgroup_path(root)
         self.slices: dict[int, str] = {}
@@ -242,7 +251,7 @@ class Watch:
         if name.endswith('.slice'):
             self._slice(path)
             return
-        if not name.endswith('.scope'):
+        if not name.endswith(('.scope', '.service')):
             return
         ident = lifecycle.cgroup_id(path)
         if ident is None or (path, ident) in self.seen:
