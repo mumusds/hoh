@@ -6,8 +6,132 @@
 //! negatives are mutations of the product's own file (ADR-044 §13 item 2): the baseline is the file itself.
 use std::collections::BTreeSet;
 
+use sha2::{Digest, Sha256};
+
 use super::super::REGISTER;
 use super::super::read_sql::{ReadSql, RouteSql};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Tok {
+    Word(String),
+    Punct(char),
+    Str(String),
+    Doc(String),
+    Other(&'static str),
+}
+
+fn ident(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// D2's small lexer: whitespace is dropped; a comment, a string, raw string or char literal is one token, its content
+/// not read further; block comments nest as in Rust.
+pub(super) fn lex(src: &str) -> Vec<Tok> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if b[i..].starts_with(b"//") {
+            let end = src[i..].find('\n').map_or(b.len(), |n| i + n);
+            let line = src[i..end].trim_end();
+            let doc =
+                (line.starts_with("///") && !line.starts_with("////")) || line.starts_with("//!");
+            out.push(if doc {
+                Tok::Doc(line.to_owned())
+            } else {
+                Tok::Other("comment")
+            });
+            i = end;
+        } else if b[i..].starts_with(b"/*") {
+            out.push(Tok::Other("block comment"));
+            let (mut depth, mut k) = (1, i + 2);
+            while k < b.len() && depth > 0 {
+                if b[k..].starts_with(b"/*") {
+                    depth += 1;
+                    k += 2;
+                } else if b[k..].starts_with(b"*/") {
+                    depth -= 1;
+                    k += 2;
+                } else {
+                    k += 1;
+                }
+            }
+            i = k;
+        } else if c == b'"' {
+            let mut j = i + 1;
+            while j < b.len() && b[j] != b'"' {
+                j += if b[j] == b'\\' { 2 } else { 1 };
+            }
+            let end = (j + 1).min(b.len());
+            out.push(Tok::Str(src[i..end].to_owned()));
+            i = end;
+        } else if (c == b'r' || c == b'b') && (i == 0 || !ident(b[i - 1])) && {
+            let mut j = i + 1;
+            if c == b'b' && b.get(j) == Some(&b'r') {
+                j += 1;
+            }
+            let hashes = b[j..].iter().take_while(|d| **d == b'#').count();
+            b.get(j + hashes) == Some(&b'"')
+        } {
+            let mut j = i + 1;
+            if c == b'b' && b.get(j) == Some(&b'r') {
+                j += 1;
+            }
+            let hashes = b[j..].iter().take_while(|d| **d == b'#').count();
+            let close = format!("\"{}", "#".repeat(hashes));
+            let body = j + hashes + 1;
+            out.push(Tok::Other("raw or byte string"));
+            i = src[body..]
+                .find(&close)
+                .map_or(b.len(), |n| body + n + close.len());
+        } else if c == b'r'
+            && b.get(i + 1) == Some(&b'#')
+            && b.get(i + 2).is_some_and(|d| ident(*d))
+        {
+            let mut k = i + 2;
+            while k < b.len() && ident(b[k]) {
+                k += 1;
+            }
+            out.push(Tok::Word(src[i + 2..k].to_owned()));
+            i = k;
+        } else if c == b'\'' {
+            let mut k = i + 1;
+            while k < b.len() && ident(b[k]) {
+                k += 1;
+            }
+            if k > i + 1 && b.get(k) != Some(&b'\'') {
+                // a lifetime
+                out.push(Tok::Word(src[i..k].to_owned()));
+                i = k;
+            } else {
+                out.push(Tok::Other("char literal"));
+                let from = if b.get(i + 1) == Some(&b'\\') {
+                    i + 3
+                } else {
+                    i + 2
+                };
+                i = src
+                    .get(from..)
+                    .and_then(|r| r.find('\''))
+                    .map_or(b.len(), |n| from + n + 1);
+            }
+        } else if ident(c) {
+            let mut k = i;
+            while k < b.len() && ident(b[k]) {
+                k += 1;
+            }
+            out.push(Tok::Word(src[i..k].to_owned()));
+            i = k;
+        } else {
+            out.push(Tok::Punct(c as char));
+            i += 1;
+        }
+    }
+    out
+}
 
 /// `base` with the one occurrence of `from` replaced: a negative is a mutation of the product file, and a mutation
 /// that no longer applies fails here rather than testing the unchanged file.
@@ -44,9 +168,72 @@ pub(super) fn wrong_verdicts(
 
 // ---- Part 1: read_sql.rs is D2's template ----------------------------------------------------------------------
 
+/// The whole of read_sql.rs (ADR-044 D2). The `@` slots are the only parts that vary; whitespace is free (rustfmt),
+/// every other token is fixed.
+const TEMPLATE: &str = r#"//! ADR-044 D2: the closed registers of the statements getRun's chain may run.
+//! G2 pins this file as a template: only the variants, the `ALL` arrays and the match arms vary.
+use super::StmtId;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::persistence) enum ReadSql {
+    @READ_VARIANTS
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::persistence) enum RouteSql {
+    @ROUTE_VARIANTS
+}
+
+impl ReadSql {
+    pub(in crate::persistence) const ALL: [ReadSql; @READ_N] = [
+        @READ_ALL
+    ];
+
+    pub(in crate::persistence) const fn sql(self) -> &'static str {
+        match self {
+            @READ_ARMS
+        }
+    }
+}
+
+impl RouteSql {
+    pub(in crate::persistence) const ALL: [RouteSql; @ROUTE_N] = [
+        @ROUTE_ALL
+    ];
+
+    pub(in crate::persistence) const fn id(self) -> StmtId {
+        match self {
+            @ROUTE_ARMS
+        }
+    }
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < ReadSql::ALL.len() {
+        assert!(
+            ReadSql::ALL[i] as usize == i,
+            "ReadSql::ALL is not the declaration order"
+        );
+        i += 1;
+    }
+    let mut j = 0;
+    while j < RouteSql::ALL.len() {
+        assert!(
+            RouteSql::ALL[j] as usize == j,
+            "RouteSql::ALL is not the declaration order"
+        );
+        j += 1;
+    }
+};
+"#;
+
 #[derive(Debug, Default)]
 struct Register {
     variants: Vec<String>,
+    n: Option<usize>,
+    all: Vec<String>,
+    arms: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -55,12 +242,186 @@ struct Slots {
     route: Register,
 }
 
+fn variant_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_uppercase()) && s.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn expect(f: &[Tok], j: usize, want: &Tok) -> Result<usize, String> {
+    match f.get(j) {
+        Some(tok) if tok == want => Ok(j + 1),
+        other => Err(format!("token {j}: expected {want:?}, found {other:?}")),
+    }
+}
+
+fn is_word(f: &[Tok], j: usize, w: &str) -> bool {
+    matches!(f.get(j), Some(Tok::Word(x)) if x == w)
+}
+
+/// `head::Name`.
+fn path(f: &[Tok], j: usize, head: &str) -> Result<(String, usize), String> {
+    let mut j = expect(f, j, &Tok::Word(head.to_owned()))?;
+    j = expect(f, j, &Tok::Punct(':'))?;
+    j = expect(f, j, &Tok::Punct(':'))?;
+    match f.get(j) {
+        Some(Tok::Word(name)) if variant_name(name) => Ok((name.clone(), j + 1)),
+        other => Err(format!(
+            "token {j}: expected a {head} variant name, found {other:?}"
+        )),
+    }
+}
+
+/// The variant slots: `///` lines and `Name,`.
+fn slot_variants(f: &[Tok], mut j: usize, out: &mut Vec<String>) -> Result<usize, String> {
+    loop {
+        match f.get(j) {
+            Some(Tok::Doc(d)) if d.starts_with("///") => j += 1,
+            Some(Tok::Word(w)) if variant_name(w) => {
+                out.push(w.clone());
+                j = expect(f, j + 1, &Tok::Punct(','))?;
+            }
+            _ => return Ok(j),
+        }
+    }
+}
+
+/// The `ALL` slots: `Head::Name` separated by commas, the trailing comma optional.
+fn slot_all(f: &[Tok], mut j: usize, head: &str, out: &mut Vec<String>) -> Result<usize, String> {
+    while is_word(f, j, head) {
+        let (name, k) = path(f, j, head)?;
+        out.push(name);
+        j = k;
+        if f.get(j) == Some(&Tok::Punct(',')) {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    Ok(j)
+}
+
+/// The arm slots. ReadSql: `ReadSql::Name => "literal"`; RouteSql: `RouteSql::Name => StmtId::Name`, the same name.
+/// The right side may sit in braces (rustfmt); an arm ends with `,` unless it is a braced or the last one.
+fn slot_arms(f: &[Tok], mut j: usize, head: &str, out: &mut Vec<String>) -> Result<usize, String> {
+    while is_word(f, j, head) {
+        let (name, k) = path(f, j, head)?;
+        j = expect(f, k, &Tok::Punct('='))?;
+        j = expect(f, j, &Tok::Punct('>'))?;
+        let block = f.get(j) == Some(&Tok::Punct('{'));
+        if block {
+            j += 1;
+        }
+        if head == "ReadSql" {
+            match f.get(j) {
+                Some(Tok::Str(_)) => j += 1,
+                other => {
+                    return Err(format!(
+                        "token {j}: {name}: a ReadSql arm is one string literal, found {other:?}"
+                    ));
+                }
+            }
+        } else {
+            let (id, k) = path(f, j, "StmtId")?;
+            if id != name {
+                return Err(format!(
+                    "token {j}: a RouteSql variant takes its StmtId's name: {name} names {id}"
+                ));
+            }
+            j = k;
+        }
+        if block {
+            j = expect(f, j, &Tok::Punct('}'))?;
+        }
+        if f.get(j) == Some(&Tok::Punct(',')) {
+            j += 1;
+        } else if !block && f.get(j) != Some(&Tok::Punct('}')) {
+            return Err(format!("token {j}: {name}: an arm ends with `,`"));
+        }
+        out.push(name);
+    }
+    Ok(j)
+}
+
+fn register_consistent(what: &str, r: &Register) -> Result<(), String> {
+    if r.variants != r.all {
+        return Err(format!(
+            "{what}: declared {:?} != ALL {:?}",
+            r.variants, r.all
+        ));
+    }
+    if r.arms != r.variants {
+        return Err(format!(
+            "{what}: arms {:?} != declared {:?}",
+            r.arms, r.variants
+        ));
+    }
+    if r.n != Some(r.all.len()) {
+        return Err(format!(
+            "{what}: ALL's length {:?} != {} entries",
+            r.n,
+            r.all.len()
+        ));
+    }
+    Ok(())
+}
+
 /// The slots of `file` if it is the template with valid slots, else the first difference. `stmt_ids` are the names
 /// of the CR-044 statements: a ReadSql variant takes none of them (CR-053 §3.8).
 fn template(file: &str, stmt_ids: &BTreeSet<String>) -> Result<Slots, String> {
-    // S1 red: the template check is not written yet.
-    let _ = (file, stmt_ids);
-    Ok(Slots::default())
+    let t = lex(TEMPLATE);
+    let f = lex(file);
+    let (mut i, mut j) = (0, 0);
+    let mut slots = Slots::default();
+    while i < t.len() {
+        if t[i] == Tok::Punct('@') {
+            let Some(Tok::Word(slot)) = t.get(i + 1) else {
+                return Err("template: @ without a slot name".into());
+            };
+            let number = |j: usize| match f.get(j) {
+                Some(Tok::Word(w)) if w.bytes().all(|c| c.is_ascii_digit()) => Ok(w.parse().ok()),
+                other => Err(format!("token {j}: ALL's length, found {other:?}")),
+            };
+            j = match slot.as_str() {
+                "READ_VARIANTS" => slot_variants(&f, j, &mut slots.read.variants)?,
+                "ROUTE_VARIANTS" => slot_variants(&f, j, &mut slots.route.variants)?,
+                "READ_ALL" => slot_all(&f, j, "ReadSql", &mut slots.read.all)?,
+                "ROUTE_ALL" => slot_all(&f, j, "RouteSql", &mut slots.route.all)?,
+                "READ_ARMS" => slot_arms(&f, j, "ReadSql", &mut slots.read.arms)?,
+                "ROUTE_ARMS" => slot_arms(&f, j, "RouteSql", &mut slots.route.arms)?,
+                "READ_N" => {
+                    slots.read.n = number(j)?;
+                    j + 1
+                }
+                "ROUTE_N" => {
+                    slots.route.n = number(j)?;
+                    j + 1
+                }
+                other => return Err(format!("template: unknown slot {other}")),
+            };
+            i += 2;
+            continue;
+        }
+        j = expect(&f, j, &t[i])?;
+        i += 1;
+    }
+    if j != f.len() {
+        return Err(format!("token {j}: after the template's end: {:?}", f[j]));
+    }
+    register_consistent("ReadSql", &slots.read)?;
+    register_consistent("RouteSql", &slots.route)?;
+    if let Some(both) = slots
+        .read
+        .variants
+        .iter()
+        .find(|v| slots.route.variants.contains(v))
+    {
+        return Err(format!("{both} is a variant of both registers"));
+    }
+    if let Some(named) = slots.read.variants.iter().find(|v| stmt_ids.contains(*v)) {
+        return Err(format!(
+            "ReadSql::{named} takes a StmtId's name (CR-053 §3.8)"
+        ));
+    }
+    Ok(slots)
 }
 
 /// The names of REGISTER's statements (every StmtId: s5_impl5_703 asserts that REGISTER declares them all).
@@ -357,12 +718,16 @@ fn dc_typed_g2_part1_template_refuses_each_negative() {
             "name_in_both_registers",
             mutate(
                 &mutate(
-                    &mutate(b, route_end, "    TaskRework,\n    H,\n}\n"),
-                    "const ALL: [RouteSql; 12] = [",
-                    "const ALL: [RouteSql; 13] = [\n        RouteSql::H,",
+                    &mutate(
+                        &mutate(b, route_end, "    TaskRework,\n    H,\n}\n"),
+                        "const ALL: [RouteSql; 12] = [",
+                        "const ALL: [RouteSql; 13] = [",
+                    ),
+                    "        RouteSql::TaskRework,\n    ];",
+                    "        RouteSql::TaskRework,\n        RouteSql::H,\n    ];",
                 ),
-                "match self {\n            RouteSql::Watermark",
-                "match self {\n            RouteSql::H => StmtId::H,\n            RouteSql::Watermark",
+                "RouteSql::TaskRework => StmtId::TaskRework,",
+                "RouteSql::TaskRework => StmtId::TaskRework,\n            RouteSql::H => StmtId::H,",
             ),
         ),
         (
@@ -441,9 +806,12 @@ fn dc_typed_g2_part1_template_refuses_each_negative() {
 /// The parent file contains the plain top-level line `decl` exactly once. That is all this states: it catches a
 /// renamed, removed or duplicated declaration, not a wrapped one (§0, R6).
 fn mod_declaration(parent: &str, decl: &str) -> Result<(), String> {
-    // S1 red: the declaration check is not written yet.
-    let _ = (parent, decl);
-    Ok(())
+    match parent.lines().filter(|line| *line == decl).count() {
+        1 => Ok(()),
+        n => Err(format!(
+            "`{decl}` is a line of the parent {n} times, not once"
+        )),
+    }
 }
 
 const QUERY_SQL_DECLARATIONS: [&str; 3] = [
@@ -530,13 +898,210 @@ fn dc_typed_g2_part3_declaration_negatives() {
 
 // ---- Part 4: read_handle.rs pinned by digest and shape ----------------------------------------------------------
 
+/// read_handle.rs at its reviewed digest. A change is a TCB edit (two reviewers, docs/19); the shape below is
+/// checked again whenever an approved edit updates this digest.
+const READ_HANDLE_SHA256: &str = "0126cb9e2a04d18bdab3a856792cad162b539fb2398210aeff8405f44ce5fd2d";
 const READ_HANDLE: &str = include_str!("../../read_handle.rs");
+
+/// The `fn` names of read_handle.rs (S1: no GetRunTx, RouteTx or route yet; ADR-044 D7 G2 part 4).
+const READ_HANDLE_FNS: [&str; 10] = [
+    "debug_address",
+    "deref",
+    "deref_mut",
+    "is_autocommit",
+    "prepare_read",
+    "prepare_route",
+    "project_root",
+    "project_root_of",
+    "registered",
+    "statement",
+];
+
+/// The `impl Trait for Type` pairs of read_handle.rs (S1): the seal and the two traits for Connection and
+/// Transaction only, Deref and DerefMut for ReadStatement only.
+const READ_HANDLE_IMPLS: [(&str, &str); 8] = [
+    ("Deref", "ReadStatement"),
+    ("DerefMut", "ReadStatement"),
+    ("Reads", "Connection"),
+    ("Reads", "Transaction"),
+    ("RouteReads", "Connection"),
+    ("RouteReads", "Transaction"),
+    ("Sealed", "Connection"),
+    ("Sealed", "Transaction"),
+];
+
+/// The token range of the body of each `fn name` in `t`, braces included.
+fn fn_bodies(t: &[Tok], name: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    for i in 0..t.len() {
+        if t[i] != Tok::Word("fn".into()) || t.get(i + 1) != Some(&Tok::Word(name.into())) {
+            continue;
+        }
+        let Some(open) = (i..t.len()).find(|&k| matches!(t[k], Tok::Punct('{') | Tok::Punct(';')))
+        else {
+            continue;
+        };
+        if t[open] == Tok::Punct(';') {
+            continue;
+        }
+        let mut depth = 0;
+        for (k, tok) in t.iter().enumerate().skip(open) {
+            match tok {
+                Tok::Punct('{') => depth += 1,
+                Tok::Punct('}') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.push(open..k + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn words(s: &str) -> Vec<Tok> {
+    lex(s)
+}
+
+fn find_seq(t: &[Tok], seq: &[Tok]) -> Vec<usize> {
+    if seq.is_empty() || t.len() < seq.len() {
+        return Vec::new();
+    }
+    (0..=t.len() - seq.len())
+        .filter(|&i| t[i..i + seq.len()] == *seq)
+        .collect()
+}
+
+fn digest(src: &str) -> String {
+    Sha256::digest(src.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// The digest, then the shape (ADR-044 D7 G2 part 4, the S1 form).
 fn read_handle_problems(src: &str) -> Vec<String> {
-    // S1 red: the digest and shape check is not written yet.
-    let _ = src;
-    Vec::new()
+    let mut out = Vec::new();
+    let sha = digest(src);
+    if sha != READ_HANDLE_SHA256 {
+        out.push(format!(
+            "read_handle.rs changed (sha256 {sha}): a TCB edit, two reviewers"
+        ));
+    }
+    let t = lex(src);
+    let count = |tok: Tok| t.iter().filter(|x| **x == tok).count();
+    // S1: no transaction at all yet (S3 adds GetRunTx's one BEGIN and one COMMIT); no other execution entry point.
+    for (tok, want) in [
+        (Tok::Str("\"BEGIN\"".into()), 0),
+        (Tok::Str("\"COMMIT\"".into()), 0),
+        (Tok::Word("execute_batch".into()), 0),
+        (Tok::Word("execute".into()), 0),
+        (Tok::Word("transaction".into()), 0),
+        (Tok::Word("unchecked_transaction".into()), 0),
+        (Tok::Word("savepoint".into()), 0),
+        (Tok::Word("mod".into()), 0),
+        (Tok::Word("macro_rules".into()), 0),
+    ] {
+        let n = count(tok.clone());
+        if n != want {
+            out.push(format!("read_handle.rs: {tok:?} {n} times, not {want}"));
+        }
+    }
+    // The fn names.
+    let fns: BTreeSet<String> = t
+        .windows(2)
+        .filter_map(|w| match w {
+            [Tok::Word(f), Tok::Word(name)] if f == "fn" => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let want: BTreeSet<String> = READ_HANDLE_FNS.iter().map(|s| (*s).to_owned()).collect();
+    if fns != want {
+        out.push(format!("read_handle.rs: fn names {fns:?}, not {want:?}"));
+    }
+    // The impl pairs: `impl [<..>] Trait for Type`.
+    let mut impls = BTreeSet::new();
+    for (i, tok) in t.iter().enumerate() {
+        if *tok != Tok::Word("impl".into()) {
+            continue;
+        }
+        let mut k = i + 1;
+        if t.get(k) == Some(&Tok::Punct('<')) {
+            while k < t.len() && t[k] != Tok::Punct('>') {
+                k += 1;
+            }
+            k += 1;
+        }
+        let (Some(Tok::Word(tr)), Some(Tok::Word(f)), Some(Tok::Word(ty))) =
+            (t.get(k), t.get(k + 1), t.get(k + 2))
+        else {
+            out.push(format!(
+                "read_handle.rs: an impl at token {i} that is not `impl Trait for Type`"
+            ));
+            continue;
+        };
+        if f != "for" {
+            out.push(format!(
+                "read_handle.rs: an inherent or unusual impl `{tr} {f} {ty}`"
+            ));
+            continue;
+        }
+        impls.insert((tr.clone(), ty.clone()));
+    }
+    let want: BTreeSet<(String, String)> = READ_HANDLE_IMPLS
+        .iter()
+        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+        .collect();
+    if impls != want {
+        out.push(format!("read_handle.rs: impls {impls:?}, not {want:?}"));
+    }
+    // ReadStatement's one field is private.
+    let field = words("struct ReadStatement < 'c > ( Inner < 'c > ) ;");
+    if find_seq(&t, &field).len() != 1 {
+        out.push("read_handle.rs: ReadStatement is not `struct ReadStatement<'c>(Inner<'c>);` (a private field)".into());
+    }
+    // Each preparation has its execution gate, and builds the one kind of statement it may build.
+    for (function, gate, built, other) in [
+        (
+            "prepare_read",
+            "if ReadSql :: ALL . get ( sql as usize ) != Some ( & sql ) { return Err (",
+            "ReadStatement ( Inner :: Plain (",
+            "ReadStatement ( Inner :: Registered (",
+        ),
+        (
+            "prepare_route",
+            "if RouteSql :: ALL . get ( sql as usize ) != Some ( & sql ) { return Err (",
+            "ReadStatement ( Inner :: Registered (",
+            "ReadStatement ( Inner :: Plain (",
+        ),
+    ] {
+        let bodies = fn_bodies(&t, function);
+        let [body] = bodies.as_slice() else {
+            out.push(format!(
+                "read_handle.rs: {} `fn {function}` bodies, not one",
+                bodies.len()
+            ));
+            continue;
+        };
+        let inside = &t[body.clone()];
+        if find_seq(inside, &words(gate)).len() != 1 {
+            out.push(format!(
+                "read_handle.rs: {function} lost its execution gate"
+            ));
+        }
+        if find_seq(inside, &words(built)).len() != 1 || find_seq(&t, &words(built)).len() != 1 {
+            out.push(format!(
+                "read_handle.rs: `{built}` is built once, in {function} only"
+            ));
+        }
+        if !find_seq(inside, &words(other)).is_empty() {
+            out.push(format!("read_handle.rs: {function} builds `{other}`"));
+        }
+    }
+    out
 }
 
 #[test]
@@ -671,17 +1236,121 @@ const QUERY_SQL_CFG: [&str; 7] = [
 /// exactly the attributes of QUERY_SQL_CFG, none of them `cfg!`, `debug_assert*!`, `env!`, `option_env!`,
 /// `include*!`. Comments and literals are single tokens, so these words inside them do not count.
 fn register_file_problems(name: &str, src: &str, allowed_cfg: &[&str]) -> Vec<String> {
-    // S1 red: the build-independence check is not written yet.
-    let _ = (name, src, allowed_cfg);
-    Vec::new()
+    let t = lex(src);
+    let mut out = Vec::new();
+    let mut attrs = Vec::new();
+    for (i, tok) in t.iter().enumerate() {
+        let Tok::Word(w) = tok else { continue };
+        let bang = t.get(i + 1) == Some(&Tok::Punct('!'));
+        if bang
+            && matches!(
+                w.as_str(),
+                "cfg"
+                    | "debug_assert"
+                    | "debug_assert_eq"
+                    | "debug_assert_ne"
+                    | "env"
+                    | "option_env"
+                    | "include"
+                    | "include_str"
+                    | "include_bytes"
+            )
+        {
+            out.push(format!("{name}: `{w}!` makes the file build-dependent"));
+        }
+        if (w == "cfg" || w == "cfg_attr") && !bang {
+            let start = i.saturating_sub(2);
+            if t.get(start) != Some(&Tok::Punct('#')) || t.get(start + 1) != Some(&Tok::Punct('['))
+            {
+                out.push(format!("{name}: `{w}` outside a plain outer attribute"));
+                continue;
+            }
+            let mut depth = 0;
+            let mut text = String::new();
+            for tok in &t[start..] {
+                match tok {
+                    Tok::Punct(c) => {
+                        text.push(*c);
+                        if *c == '[' {
+                            depth += 1;
+                        } else if *c == ']' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    Tok::Word(w) => text.push_str(w),
+                    other => text.push_str(&format!("{other:?}")),
+                }
+            }
+            attrs.push(text);
+        }
+    }
+    let mut want: Vec<String> = allowed_cfg.iter().map(|s| (*s).to_owned()).collect();
+    want.sort();
+    attrs.sort();
+    if attrs != want {
+        out.push(format!("{name}: cfg attributes {attrs:?}, not {want:?}"));
+    }
+    out
+}
+
+/// A string-literal token decoded as rustc decodes the escapes the REGISTER files use; None for any other escape.
+fn literal_value(tok: &str) -> Option<String> {
+    let body = tok.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            '\n' => {
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// Every RouteSql's REGISTER text is one whole string literal of one of the REGISTER files, so the file list is
 /// complete: a text built elsewhere (format!, another file's constant) fails.
 fn register_literal_problems(files: &[(&str, &str)]) -> Vec<String> {
-    // S1 red: the whole-literal check is not written yet.
-    let _ = files;
-    Vec::new()
+    let mut literals = BTreeSet::new();
+    for (_, src) in files {
+        for tok in lex(src) {
+            if let Tok::Str(s) = tok
+                && let Some(v) = literal_value(&s)
+            {
+                literals.insert(v);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for v in RouteSql::ALL {
+        let id = v.id();
+        match REGISTER.iter().find(|p| p.id == id) {
+            Some(path) if literals.contains(&path.sql) => {}
+            Some(path) => out.push(format!(
+                "{v:?}: its REGISTER text is not one literal of a REGISTER file: {:?}",
+                path.sql
+            )),
+            None => out.push(format!("{v:?}: not registered")),
+        }
+    }
+    out
 }
 
 fn part5_problems(query_sql: &str, identities: &str, readers: &str) -> Vec<String> {
