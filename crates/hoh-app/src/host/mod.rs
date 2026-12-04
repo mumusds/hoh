@@ -25,6 +25,7 @@ pub(crate) use completion::inputs as completion_inputs;
 pub(crate) mod control;
 mod http;
 mod index_worker;
+mod input_transport;
 mod inputs;
 pub mod log;
 mod origin;
