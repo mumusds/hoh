@@ -563,7 +563,9 @@ def turn(prompt):
         while not os.path.exists(gate):
             time.sleep(0.05)
         failure = 'crash'
-    elif role == 'developer' or (role == 'cto' and behaviour(cfg, ident).get('work_as_developer')):
+    elif role == 'cto' and behaviour(cfg, ident).get('work_as_developer'):
+        final = developer(ident, cfg)
+    elif role == 'developer':
         final = developer(ident, cfg)
     elif role in ('qa', 'reviewer'):
         final = verifier(role, ident, text, cfg)
