@@ -8850,7 +8850,7 @@ fn s5_a_failure_refuses_the_submission_it_names() {
 
 /// The palette rows the S5 registry must give, in order, written from CR-028 §4 and CTO Q13/Q14
 /// (the first five keep ADR-041 decision 2's order), not read from the registry.
-const S5_PALETTE: [&str; 10] = [
+const S5_PALETTE: [&str; 11] = [
     "工作区",
     "团队",
     "聚焦",
@@ -8861,6 +8861,7 @@ const S5_PALETTE: [&str; 10] = [
     "Task 清单",
     "Issue 清单",
     "Evidence 清单",
+    "聚焦 会话筛选",
 ];
 
 /// The palette row of each action. No wildcard arm: a new `Action` fails to compile here until
@@ -8878,6 +8879,7 @@ fn s5_row_of(action: super::actions::Action) -> usize {
         Action::TaskDrawer => 7,
         Action::IssueDrawer => 8,
         Action::EvidenceDrawer => 9,
+        Action::FocusSession => 10,
     }
 }
 
@@ -9577,4 +9579,195 @@ fn s5_workspace_names_the_assistant_and_the_activity() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}\n{shown}");
+}
+
+/// AC-011-02 (S6 unit): Team pending card shows current claude/A1 and pending codex; pinned
+/// historical Focus stays on A1/epoch 1 after projection moves to A2/epoch 2 until current is
+/// explicitly chosen; Action::FocusSession toggles reused-session view with Attempt boundaries
+/// and attempt_id on every block.
+#[test]
+fn s6_team_pending_historical_focus_and_session_boundaries() {
+    use crate::focus::{FocusQuery, fold_focus_pages};
+    use hoh_core::persistence::TimelinePage;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R1", "RUNNING");
+    app.projection(&serde_json::json!({
+        "state": "RUNNING", "revision": 2, "watermark": 10,
+        "projection": {"mode": "AUTO", "active_roles": ["developer"], "team": [
+            {"role": "commander", "agent": "codex", "role_epoch": 1, "session_id": "R1/session/commander/1"},
+            {"role": "developer", "agent": "claude", "role_epoch": 1, "session_id": "R1/session/developer/1",
+             "pending": {"agent": "codex", "remove": false}},
+            {"role": "security_reviewer", "agent": "codex", "role_epoch": 1, "session_id": "R1/session/security_reviewer/1"}
+        ]}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 1, "event_id": "e1", "kind": "plan.imported",
+        "payload": {"tasks": [{"task_id": "R1-t1", "role": "developer"}]}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 2, "event_id": "e2", "kind": "attempt.created",
+        "payload": {"attempt_id": "R1-t1/attempt-1", "task_id": "R1-t1", "state": "PREPARED", "session_id": "R1/session/developer/1"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 3, "event_id": "e3", "kind": "attempt.moved",
+        "payload": {"attempt_id": "R1-t1/attempt-1", "task_id": "R1-t1", "from": "PREPARED", "to": "RUNNING"}
+    }));
+
+    // 1. Open Team -> pending card keeps claude + A1 + 待换绑 codex.
+    s5_open_row(&mut app, s5_row_of(super::actions::Action::Team));
+    let team = screen(&app, 120, 32).join("\n");
+    assert!(team.contains("security_reviewer"), "{team}");
+    assert!(
+        team.contains("developer · claude · epoch 1")
+            && team.contains("在途 R1-t1/attempt-1 · 待换绑 codex"),
+        "pending card must keep claude, A1 and 待换绑 codex:\n{team}"
+    );
+
+    // 2. Select developer -> Focus pins A1/epoch 1 and requests attempt query.
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    let q1 = app.take_pending_focus_read().expect("focus read for A1");
+    assert_eq!(
+        q1,
+        FocusQuery::for_attempt(
+            "R1",
+            "developer",
+            1,
+            "R1-t1/attempt-1",
+            Some("R1/session/developer/1".to_owned()),
+        )
+    );
+    let page = |watermark: i64, items: serde_json::Value| -> TimelinePage {
+        serde_json::from_value(serde_json::json!({
+            "watermark": watermark,
+            "items": items,
+            "next_cursor": null
+        }))
+        .expect("timeline page")
+    };
+    let v1 = fold_focus_pages(
+        &[page(
+            10,
+            serde_json::json!([{
+                "seq": 4, "event_id": "e4", "kind": "public.message", "level": "agent",
+                "role": "developer", "role_epoch": 1, "session_id": "R1/session/developer/1",
+                "attempt_id": "R1-t1/attempt-1", "block_id": "R1-t1/attempt-1/public/text/0",
+                "summary": "A1_UNIT_MSG", "refs": []
+            }]),
+        )],
+        Some("R1-t1/attempt-1"),
+    )
+    .expect("v1");
+    app.apply_focus_view(&q1, Ok(v1));
+
+    // 3. Projection moves developer to codex/epoch 2/S2 and A2 runs -> historical Focus stays A1/epoch 1.
+    app.event(&serde_json::json!({
+        "seq": 5, "event_id": "e5", "kind": "attempt.moved",
+        "payload": {"attempt_id": "R1-t1/attempt-1", "task_id": "R1-t1", "from": "RUNNING", "to": "SETTLED"}
+    }));
+    app.projection(&serde_json::json!({
+        "state": "RUNNING", "revision": 3, "watermark": 20,
+        "projection": {"mode": "AUTO", "active_roles": [], "team": [
+            {"role": "commander", "agent": "codex", "role_epoch": 1, "session_id": "R1/session/commander/1"},
+            {"role": "developer", "agent": "codex", "role_epoch": 2, "session_id": "R1/session/developer/2"},
+            {"role": "security_reviewer", "agent": "codex", "role_epoch": 1, "session_id": "R1/session/security_reviewer/1"}
+        ]}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 6, "event_id": "e6", "kind": "attempt.created",
+        "payload": {"attempt_id": "R1-t2/attempt-1", "task_id": "R1-t2", "state": "PREPARED", "session_id": "R1/session/developer/2"}
+    }));
+    let hist = screen(&app, 120, 32).join("\n");
+    assert!(
+        hist.contains("聚焦 developer · 历史")
+            && hist.contains("epoch 1 · claude")
+            && hist.contains("R1-t1/attempt-1")
+            && hist.contains("A1_UNIT_MSG"),
+        "historical Focus must stay on A1/epoch 1:\n{hist}"
+    );
+    assert!(!hist.contains("epoch 2 · codex"), "{hist}");
+
+    // 4. Explicitly re-select developer from Team -> codex Focus picker -> developer (row 1).
+    s5_open_row(&mut app, s5_row_of(super::actions::Action::Team));
+    app.key(key(KeyCode::Enter));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    let q2 = app.take_pending_focus_read().expect("focus read for A2");
+    assert_eq!(
+        q2,
+        FocusQuery::for_attempt(
+            "R1",
+            "developer",
+            2,
+            "R1-t2/attempt-1",
+            Some("R1/session/developer/2".to_owned()),
+        )
+    );
+    let v2 = fold_focus_pages(
+        &[page(
+            20,
+            serde_json::json!([{
+                "seq": 7, "event_id": "e7", "kind": "public.message", "level": "agent",
+                "role": "developer", "role_epoch": 2, "session_id": "R1/session/developer/2",
+                "attempt_id": "R1-t2/attempt-1", "block_id": "R1-t2/attempt-1/public/text/0",
+                "summary": "A2_UNIT_MSG", "refs": []
+            }]),
+        )],
+        Some("R1-t2/attempt-1"),
+    )
+    .expect("v2");
+    app.apply_focus_view(&q2, Ok(v2));
+    let cur = screen(&app, 120, 32).join("\n");
+    assert!(
+        cur.contains("epoch 2 · codex")
+            && cur.contains("A2_UNIT_MSG")
+            && !cur.contains("A1_UNIT_MSG"),
+        "current Focus must show A2/epoch 2 without A1:\n{cur}"
+    );
+
+    // 5. Toggle Action::FocusSession -> session query across A2 & A3 with boundaries and per-block attempt_id.
+    s5_open_row(&mut app, s5_row_of(super::actions::Action::FocusSession));
+    let q_sess = app.take_pending_focus_read().expect("session focus read");
+    assert_eq!(
+        q_sess,
+        FocusQuery::for_session("R1", "R1/session/developer/2")
+    );
+    let v_sess = fold_focus_pages(
+        &[page(
+            30,
+            serde_json::json!([
+                {
+                    "seq": 7, "event_id": "e7", "kind": "public.message", "level": "agent",
+                    "role": "developer", "role_epoch": 2, "session_id": "R1/session/developer/2",
+                    "attempt_id": "R1-t2/attempt-1", "block_id": "R1-t2/attempt-1/public/text/0",
+                    "summary": "A2_UNIT_MSG", "refs": []
+                },
+                {
+                    "seq": 9, "event_id": "e9", "kind": "public.message", "level": "agent",
+                    "role": "developer", "role_epoch": 2, "session_id": "R1/session/developer/2",
+                    "attempt_id": "R1-t3/attempt-1", "block_id": "R1-t3/attempt-1/public/text/0",
+                    "summary": "A3_UNIT_MSG", "refs": []
+                }
+            ]),
+        )],
+        None,
+    )
+    .expect("v_sess");
+    app.apply_focus_view(&q_sess, Ok(v_sess));
+    let sess = screen(&app, 120, 32).join("\n");
+    assert!(
+        sess.contains("会话筛选")
+            && sess.contains("边界 R1-t2/attempt-1")
+            && sess.contains("边界 R1-t3/attempt-1")
+            && sess.contains("块 R1-t2/attempt-1")
+            && sess.contains("块 R1-t3/attempt-1")
+            && sess.contains("A2_UNIT_MSG")
+            && sess.contains("A3_UNIT_MSG"),
+        "session filter must show Attempt boundaries and attempt_id per block:\n{sess}"
+    );
+    assert!(
+        app.take_requests().is_empty(),
+        "Focus navigation must post nothing"
+    );
 }

@@ -1229,7 +1229,8 @@ fn columns(width: u16, split: bool, detail: bool) -> (&'static str, u8) {
     }
 }
 
-/// One role as getRun's `projection.team` gives it.
+/// One role as getRun's `projection.team` gives it, enriched with in-flight attempt tracking from
+/// committed SSE events (REQ-011 / AC-011-02).
 #[derive(Debug, Clone)]
 struct Member {
     role: String,
@@ -1237,6 +1238,57 @@ struct Member {
     epoch: i64,
     session: String,
     removed: bool,
+    /// Pending checkpoint change from `projection.team[i].pending`:
+    /// `Some(Some(agent))` = pending rebind to `agent`; `Some(None)` = pending removal.
+    pending: Option<Option<String>>,
+    /// Currently in-flight attempt (`PREPARED | STARTING | RUNNING`) bound to this role/session.
+    active_attempt: Option<String>,
+    /// Latest known attempt (active or finished) for this role's current session.
+    latest_attempt: Option<String>,
+}
+
+/// Attempt lifecycle fact tracked from committed Run events (`plan.imported`, `attempt.created`,
+/// `attempt.moved`, `attempt.ended`, `public.*`). Never synthesized from guesses.
+#[derive(Debug, Clone)]
+struct AttemptTrack {
+    attempt_id: String,
+    role: Option<String>,
+    session_id: Option<String>,
+    state: String,
+    last_seq: i64,
+}
+
+/// Pinned Focus identity selected by the user (AC-011-02). `projection()` refreshes never overwrite
+/// it: when the role's current binding moves to a newer epoch/agent/session, this pinned target
+/// stays historical until the user explicitly selects the current binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FocusTarget {
+    role: String,
+    agent: String,
+    epoch: i64,
+    session: String,
+    removed: bool,
+    attempt_id: Option<String>,
+    session_filter: bool,
+}
+
+fn is_focus_display_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "public.message"
+            | "public.tool_started"
+            | "public.tool_completed"
+            | "public.diagnostic"
+            | "public.gap"
+            | "adapter.error"
+    ) || crate::focus::is_handoff_kind(kind)
+}
+
+fn is_focus_display_block(block: &hoh_core::persistence::BlockDescriptor) -> bool {
+    if !is_focus_display_kind(&block.kind) {
+        return false;
+    }
+    !(block.kind == "public.diagnostic" && block.summary == "private_or_unmapped_native_frame")
 }
 
 /// Pagination cursor state for the attached run's committed input history at watermark H (CTO Q6).
@@ -1282,6 +1334,10 @@ struct Attached {
     /// a later Enter, so it bounds the echo heuristic (M4T02S4-109). Not used for stale.
     seen_watermark: i64,
     held: std::collections::BTreeMap<String, usize>,
+    /// `task_id -> role` recorded from committed `plan.imported` events.
+    task_roles: std::collections::BTreeMap<String, String>,
+    /// Attempt states and session/role links tracked from committed SSE events.
+    attempts: std::collections::BTreeMap<String, AttemptTrack>,
 }
 
 /// A public block id is resolved. An event id is resolved only with a non-empty
@@ -1394,8 +1450,16 @@ pub struct App {
     view: View,
     /// Three columns only after the user picks 分屏. Returning to the Workspace clears it.
     split: bool,
-    /// The role Focus shows. None until the user picks one. A shared agent never fills this in.
-    focus_role: Option<String>,
+    /// The pinned Focus target. None until the user picks one. A shared agent never fills this in,
+    /// and a `projection()` refresh never overwrites a historical pin with a newer epoch.
+    focus_target: Option<FocusTarget>,
+    /// The Focus timeline result loaded via `GET /v1/runs/{run_id}/timeline?level=agent&...`.
+    focus_view: Option<(
+        crate::focus::FocusQuery,
+        Result<crate::focus::FocusView, String>,
+    )>,
+    /// Next read-only Focus timeline query owed after this frame.
+    pending_focus_read: Option<crate::focus::FocusQuery>,
     /// The agent whose roles the open Focus picker lists.
     focus_agent: Option<String>,
     /// Selected row while the Focus picker is open.
@@ -1510,7 +1574,9 @@ impl App {
             global_root: None,
             view: View::Workspace,
             split: false,
-            focus_role: None,
+            focus_target: None,
+            focus_view: None,
+            pending_focus_read: None,
             focus_agent: None,
             focus_at: None,
             team_at: 0,
@@ -1865,8 +1931,13 @@ impl App {
             refresh_pending: false,
             seen_watermark: 0,
             held: std::collections::BTreeMap::new(),
+            task_roles: std::collections::BTreeMap::new(),
+            attempts: std::collections::BTreeMap::new(),
         });
         self.pending_inputs_page = None;
+        self.focus_target = None;
+        self.focus_view = None;
+        self.pending_focus_read = None;
         self.messages.clear();
         // A refusal pinned on the run left behind answers nothing on this one (M4T02S4-404), and
         // an echo drawn on it cannot be bound here.
@@ -2216,6 +2287,64 @@ impl App {
             run.events += 1;
             let kind = event["kind"].as_str().unwrap_or_default();
             let payload = &event["payload"];
+            if kind == "plan.imported"
+                && let Some(tasks) = payload["tasks"].as_array()
+            {
+                for task in tasks {
+                    if let (Some(tid), Some(role)) =
+                        (task["task_id"].as_str(), task["role"].as_str())
+                    {
+                        run.task_roles.insert(tid.to_owned(), role.to_owned());
+                    }
+                }
+            }
+            if let Some(aid) = payload["attempt_id"].as_str().filter(|s| !s.is_empty()) {
+                let task_role = payload["task_id"]
+                    .as_str()
+                    .and_then(|tid| run.task_roles.get(tid))
+                    .cloned();
+                let payload_role = payload["role"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let payload_session = payload["session_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let entry = run
+                    .attempts
+                    .entry(aid.to_owned())
+                    .or_insert_with(|| AttemptTrack {
+                        attempt_id: aid.to_owned(),
+                        role: payload_role.clone().or_else(|| task_role.clone()),
+                        session_id: payload_session.clone(),
+                        state: String::new(),
+                        last_seq: seq,
+                    });
+                entry.last_seq = entry.last_seq.max(seq);
+                if entry.role.is_none() {
+                    entry.role = payload_role.or(task_role);
+                }
+                if entry.session_id.is_none() {
+                    entry.session_id = payload_session;
+                }
+                match kind {
+                    "attempt.created" => {
+                        if let Some(st) = payload["state"].as_str() {
+                            entry.state = st.to_owned();
+                        }
+                    }
+                    "attempt.moved" => {
+                        if let Some(st) = payload["to"].as_str() {
+                            entry.state = st.to_owned();
+                        }
+                    }
+                    "attempt.ended" => {
+                        entry.state = "ENDED".to_owned();
+                    }
+                    _ => {}
+                }
+            }
             let pending_mode = if let Some(mode) = payload["to"].as_str() {
                 if kind == "run.mode_changed" {
                     run.mode = mode.to_owned();
@@ -2312,10 +2441,25 @@ impl App {
                 payload["reason"].as_str().map(str::to_owned),
                 payload["question_id"].as_str().map(str::to_owned),
                 pending_mode,
+                payload["attempt_id"].as_str().map(str::to_owned),
+                payload["session_id"].as_str().map(str::to_owned),
+                payload["role"].as_str().map(str::to_owned),
             )
         };
-        let (kind, line, user_echo, command_id, input_id, answer, reason, question, pending_mode) =
-            applied;
+        let (
+            kind,
+            line,
+            user_echo,
+            command_id,
+            input_id,
+            answer,
+            reason,
+            question,
+            pending_mode,
+            ev_attempt_id,
+            ev_session_id,
+            ev_role,
+        ) = applied;
         if let Some(mode) = pending_mode {
             self.note(format!("模式 {mode} 待当前写任务结束后生效"));
         }
@@ -2376,6 +2520,29 @@ impl App {
                 None => "已排队".to_owned(),
             };
             self.receipt(command, &text);
+        }
+        if self.view == View::Focus
+            && is_focus_display_kind(&kind)
+            && let Some(target) = &self.focus_target
+        {
+            let matches = if target.session_filter {
+                ev_session_id.as_deref() == Some(target.session.as_str())
+                    || ev_attempt_id.as_deref().is_some_and(|aid| {
+                        self.run
+                            .as_ref()
+                            .and_then(|r| r.attempts.get(aid))
+                            .and_then(|t| t.session_id.as_deref())
+                            == Some(target.session.as_str())
+                    })
+            } else if let Some(aid) = &target.attempt_id {
+                ev_attempt_id.as_deref() == Some(aid.as_str())
+            } else {
+                ev_role.as_deref() == Some(target.role.as_str())
+                    && ev_session_id.as_deref() == Some(target.session.as_str())
+            };
+            if matches {
+                self.request_focus_read();
+            }
         }
         kind.starts_with("question.")
             || kind.starts_with("run.")
@@ -4058,17 +4225,59 @@ impl App {
         let Some(run) = &self.run else {
             return Vec::new();
         };
+        let is_active = |state: &str| matches!(state, "PREPARED" | "STARTING" | "RUNNING");
         run.snapshot["projection"]["team"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|member| {
+                let role = member["role"].as_str()?.to_owned();
+                let session = member["session_id"].as_str().unwrap_or("无").to_owned();
+                let pending = member.get("pending").and_then(|p| {
+                    let obj = p.as_object()?;
+                    if obj.get("remove") == Some(&Value::Bool(true))
+                        || obj.get("agent").is_none_or(Value::is_null)
+                    {
+                        Some(None)
+                    } else {
+                        Some(obj.get("agent").and_then(Value::as_str).map(str::to_owned))
+                    }
+                });
+                let active_attempt = run
+                    .attempts
+                    .values()
+                    .filter(|t| is_active(&t.state))
+                    .filter(|t| {
+                        (session != "无" && t.session_id.as_deref() == Some(session.as_str()))
+                            || t.role.as_deref() == Some(role.as_str())
+                    })
+                    .max_by_key(|t| {
+                        (
+                            session != "无" && t.session_id.as_deref() == Some(session.as_str()),
+                            t.last_seq,
+                        )
+                    })
+                    .map(|t| t.attempt_id.clone());
+                let latest_attempt = active_attempt.clone().or_else(|| {
+                    (session != "无")
+                        .then(|| {
+                            run.attempts
+                                .values()
+                                .filter(|t| t.session_id.as_deref() == Some(session.as_str()))
+                                .max_by_key(|t| t.last_seq)
+                                .map(|t| t.attempt_id.clone())
+                        })
+                        .flatten()
+                });
                 Some(Member {
-                    role: member["role"].as_str()?.to_owned(),
+                    role,
                     agent: member["agent"].as_str().unwrap_or("未绑定").to_owned(),
                     epoch: member["role_epoch"].as_i64().unwrap_or(0),
-                    session: member["session_id"].as_str().unwrap_or("无").to_owned(),
+                    session,
                     removed: member["removed"] == true,
+                    pending,
+                    active_attempt,
+                    latest_attempt,
                 })
             })
             .collect()
@@ -4085,6 +4294,21 @@ impl App {
         )
     }
 
+    /// Pending rebind/remove line for a Team card, shown right beneath the role's primary row
+    /// when a checkpoint change is waiting (AC-011-02). Keeps the in-flight attempt id and the
+    /// pending target visible without clipping the primary row at 120 columns.
+    fn member_pending_line(member: &Member) -> Option<String> {
+        let pending = member.pending.as_ref()?;
+        let target = match pending {
+            Some(agent) => format!("待换绑 {agent}"),
+            None => "待移除".to_owned(),
+        };
+        match &member.active_attempt {
+            Some(attempt) => Some(format!("在途 {attempt} · {target}")),
+            None => Some(target),
+        }
+    }
+
     fn focus_members(&self) -> Vec<Member> {
         let members = self.members();
         match &self.focus_agent {
@@ -4096,26 +4320,157 @@ impl App {
         }
     }
 
-    /// Lines of the Focus detail. Empty until a role is chosen, and only that role afterwards.
+    fn pin_focus(&mut self, member: Member) {
+        self.focus_target = Some(FocusTarget {
+            role: member.role,
+            agent: member.agent,
+            epoch: member.epoch,
+            session: member.session,
+            removed: member.removed,
+            attempt_id: member.latest_attempt,
+            session_filter: false,
+        });
+        self.focus_view = None;
+        self.request_focus_read();
+    }
+
+    fn focus_query(&self) -> Option<crate::focus::FocusQuery> {
+        let run_id = self.run.as_ref()?.run_id.as_str();
+        let target = self.focus_target.as_ref()?;
+        if target.session_filter && target.session != "无" {
+            Some(crate::focus::FocusQuery::for_session(
+                run_id,
+                &target.session,
+            ))
+        } else if let Some(aid) = &target.attempt_id {
+            Some(crate::focus::FocusQuery::for_attempt(
+                run_id,
+                &target.role,
+                target.epoch,
+                aid,
+                (target.session != "无").then(|| target.session.clone()),
+            ))
+        } else if target.epoch > 0 {
+            Some(crate::focus::FocusQuery::for_role_epoch(
+                run_id,
+                &target.role,
+                target.epoch,
+            ))
+        } else if target.session != "无" {
+            Some(crate::focus::FocusQuery::for_session(
+                run_id,
+                &target.session,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn request_focus_read(&mut self) {
+        self.pending_focus_read = self.focus_query();
+    }
+
+    /// The read-only Focus timeline query owed after this frame, taken once.
+    pub fn take_pending_focus_read(&mut self) -> Option<crate::focus::FocusQuery> {
+        self.pending_focus_read.take()
+    }
+
+    /// Apply the host's answer to `query`. Ignored when the pinned Focus target has moved on.
+    pub fn apply_focus_view(
+        &mut self,
+        query: &crate::focus::FocusQuery,
+        view: Result<crate::focus::FocusView, String>,
+    ) {
+        if self.focus_query().as_ref() == Some(query) {
+            self.focus_view = Some((query.clone(), view));
+        }
+    }
+
+    /// Lines of the Focus detail. Empty until a role is chosen, pinned to the selected
+    /// `(role, agent, epoch, session, attempt)` until the user explicitly chooses another binding
+    /// or toggles `Action::FocusSession` (AC-011-02).
     fn focus_lines(&self) -> Vec<String> {
         if self.view != View::Focus {
             return Vec::new();
         }
-        if self.focus_at.is_some() || self.focus_role.is_none() {
+        let Some(target) = self
+            .focus_target
+            .as_ref()
+            .filter(|_| self.focus_at.is_none())
+        else {
             return vec!["聚焦内容为空".to_owned(), "选择聚焦 · 未选择".to_owned()];
-        }
-        let role = self.focus_role.as_deref().unwrap_or_default();
-        let Some(member) = self.members().into_iter().find(|m| m.role == role) else {
-            return vec![format!("聚焦 {role}")];
         };
-        // The session is its own line so a detail pane still shows the whole id.
+        let current = self.members().into_iter().find(|m| m.role == target.role);
+        let historical = current.as_ref().is_some_and(|cur| {
+            cur.epoch != target.epoch || cur.agent != target.agent || cur.session != target.session
+        });
+        let mut title = format!("聚焦 {}", target.role);
+        if historical {
+            title.push_str(" · 历史");
+        }
+        if target.session_filter {
+            title.push_str(" · 会话筛选");
+        }
+        // The session and attempt ids each keep their own line so a 56-column detail pane shows
+        // them unbroken.
         let mut lines = vec![
-            format!("聚焦 {role}"),
-            member.session.clone(),
-            format!("epoch {}", member.epoch),
+            title,
+            target.session.clone(),
+            format!("epoch {} · {}", target.epoch, target.agent),
         ];
-        if member.removed {
+        if !target.session_filter
+            && let Some(aid) = &target.attempt_id
+        {
+            lines.push(aid.clone());
+        }
+        if target.removed {
             lines.push("已移除".to_owned());
+        }
+        match &self.focus_view {
+            Some((_, Ok(view))) => {
+                let groups: Vec<(Option<&str>, Vec<&hoh_core::persistence::BlockDescriptor>)> =
+                    view.groups
+                        .iter()
+                        .filter_map(|group| {
+                            let shown: Vec<&hoh_core::persistence::BlockDescriptor> = group
+                                .blocks
+                                .iter()
+                                .filter(|b| is_focus_display_block(b))
+                                .collect();
+                            (!shown.is_empty()).then_some((group.attempt_id.as_deref(), shown))
+                        })
+                        .collect();
+                let attempt_groups = groups.iter().filter(|(aid, _)| aid.is_some()).count();
+                let show_boundaries = target.session_filter || attempt_groups > 1;
+                for (aid, blocks) in groups {
+                    if show_boundaries {
+                        if let Some(aid) = aid {
+                            lines.push("Attempt 边界".to_owned());
+                            lines.push(format!("边界 {aid}"));
+                        } else {
+                            lines.push("会话交接".to_owned());
+                        }
+                    }
+                    for block in blocks {
+                        if target.session_filter {
+                            lines.push(format!(
+                                "块 {}",
+                                block.attempt_id.as_deref().unwrap_or("无")
+                            ));
+                        }
+                        lines.push(format!(
+                            "#{} {} {}",
+                            block.seq,
+                            block.kind,
+                            super::fold::visible(&block.summary)
+                        ));
+                    }
+                }
+            }
+            Some((_, Err(why))) => {
+                lines.push(format!("未能读取：{}", super::fold::visible(why)));
+            }
+            None => {}
         }
         lines
     }
@@ -4176,12 +4531,13 @@ impl App {
             Action::Focus => {
                 self.view = View::Focus;
                 self.pop_layer(Layer::Team);
-                if self.focus_role.is_none() {
+                if self.focus_target.is_none() {
                     self.focus_at = Some(0);
                     self.push_layer(Layer::Focus);
                 } else {
                     self.focus_at = None;
                     self.pop_layer(Layer::Focus);
+                    self.request_focus_read();
                 }
             }
             Action::Split => self.split = true,
@@ -4198,6 +4554,22 @@ impl App {
             Action::TaskDrawer => self.open_drawer(DrawerKind::Task),
             Action::IssueDrawer => self.open_drawer(DrawerKind::Issue),
             Action::EvidenceDrawer => self.open_drawer(DrawerKind::Evidence),
+            Action::FocusSession => {
+                self.view = View::Focus;
+                self.pop_layer(Layer::Team);
+                if let Some(target) = self.focus_target.as_mut() {
+                    if target.session != "无" {
+                        target.session_filter = !target.session_filter;
+                    }
+                    self.focus_at = None;
+                    self.pop_layer(Layer::Focus);
+                    self.focus_view = None;
+                    self.request_focus_read();
+                } else {
+                    self.focus_at = Some(0);
+                    self.push_layer(Layer::Focus);
+                }
+            }
         }
     }
 
@@ -4278,8 +4650,8 @@ impl App {
             KeyCode::Up => self.focus_at = Some(selected.saturating_sub(1)),
             KeyCode::Down => self.focus_at = Some((selected + 1).min(last)),
             KeyCode::Enter => {
-                if let Some(member) = self.focus_members().get(selected) {
-                    self.focus_role = Some(member.role.clone());
+                if let Some(member) = self.focus_members().get(selected).cloned() {
+                    self.pin_focus(member);
                 }
                 self.focus_at = None;
                 self.pop_layer(Layer::Focus);
@@ -4287,7 +4659,9 @@ impl App {
             }
             KeyCode::Esc => {
                 self.focus_at = None;
-                self.focus_role = None;
+                self.focus_target = None;
+                self.focus_view = None;
+                self.pending_focus_read = None;
                 self.pop_layer(Layer::Focus);
                 self.view = View::Team;
                 self.push_layer(Layer::Team);
@@ -4340,14 +4714,16 @@ impl App {
             .iter()
             .filter(|other| other.agent == member.agent && other.agent != "未绑定")
             .count();
-        self.focus_agent = Some(member.agent);
+        self.focus_agent = Some(member.agent.clone());
         self.view = View::Focus;
         if shared > 1 {
-            self.focus_role = None;
+            self.focus_target = None;
+            self.focus_view = None;
+            self.pending_focus_read = None;
             self.focus_at = Some(0);
             self.push_layer(Layer::Focus);
         } else {
-            self.focus_role = Some(member.role);
+            self.pin_focus(member);
             self.focus_at = None;
             self.pop_layer(Layer::Focus);
             self.pop_layer(Layer::Team);
@@ -4917,15 +5293,8 @@ impl App {
                     }
                 }
                 Layer::Team => {
-                    let options: Vec<String> =
-                        self.members().iter().map(Self::member_line).collect();
-                    Self::draw_options(
-                        frame,
-                        body,
-                        " 团队 · ↑↓ 选择 · Enter 聚焦 · Esc 工作区 ",
-                        &options,
-                        self.team_at,
-                    );
+                    let members = self.members();
+                    Self::draw_team(frame, body, &members, self.team_at);
                 }
                 Layer::Focus => {
                     if let Some(selected) = self.focus_at {
@@ -5263,6 +5632,47 @@ impl App {
                 }
             })
             .collect()
+    }
+
+    fn draw_team(frame: &mut Frame, body: Rect, members: &[Member], selected: usize) {
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .title(" 团队 · ↑↓ 选择 · Enter 聚焦 · Esc 工作区 ");
+        let inner = block.inner(body);
+        let mut rows: Vec<(usize, String)> = Vec::new();
+        let mut cursor_row = 0usize;
+        for (i, member) in members.iter().enumerate() {
+            if i == selected {
+                cursor_row = rows.len();
+            }
+            rows.push((
+                i,
+                format!(
+                    "{} {}",
+                    if i == selected { ">" } else { " " },
+                    Self::member_line(member)
+                ),
+            ));
+            if let Some(detail) = Self::member_pending_line(member) {
+                rows.push((i, format!("    {detail}")));
+            }
+        }
+        let first = cursor_row.saturating_sub(usize::from(inner.height).saturating_sub(1));
+        let lines: Vec<Line> = rows
+            .iter()
+            .skip(first)
+            .take(usize::from(inner.height))
+            .map(|(_, text)| Line::from(text.clone()))
+            .collect();
+        frame.render_widget(Clear, body);
+        frame.render_widget(Paragraph::new(lines).block(block), body);
+        frame.set_cursor_position((
+            inner.x,
+            inner
+                .y
+                .saturating_add(u16::try_from(cursor_row.saturating_sub(first)).unwrap_or(0))
+                .min(body.bottom().saturating_sub(1)),
+        ));
     }
 
     fn draw_options(

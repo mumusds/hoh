@@ -1,0 +1,486 @@
+//! Focus query, fold, Attempt-boundary grouping and segment resolution (REQ-011, AC-011-02/03).
+//!
+//! Speaks only read-only HTTP (`GET /v1/runs/{run_id}/timeline`, `GET /v1/artifacts/{artifact_id}`)
+//! through [`crate::client::HostInfo`]. Never POSTs, spawns, or writes tasks/attempts.
+
+use crate::artifact::failure_status;
+use crate::client::{HostInfo, call, encode, exchange};
+use crate::timeline::TimelineFold;
+use hoh_core::persistence::{BlockDescriptor, BlockRef, TimelinePage};
+use sha2::{Digest, Sha256};
+
+/// Failure of a read-only Focus query or fold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusError {
+    pub status: Option<u16>,
+    pub code: String,
+    pub message: String,
+    pub snapshot_watermark: Option<i64>,
+}
+
+impl std::fmt::Display for FocusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            Some(status) => write!(f, "HTTP {status} {}: {}", self.code, self.message),
+            None => write!(f, "{}: {}", self.code, self.message),
+        }
+    }
+}
+
+impl std::error::Error for FocusError {}
+
+/// Read-only Focus query over `GET /v1/runs/{run_id}/timeline` (`level=agent`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusQuery {
+    pub run_id: String,
+    pub role: Option<String>,
+    pub role_epoch: Option<i64>,
+    pub attempt_id: Option<String>,
+    pub session_id: Option<String>,
+    pub watermark: Option<i64>,
+    pub limit: usize,
+}
+
+impl FocusQuery {
+    /// Attempt-scoped Focus (`role`, `role_epoch`, `attempt_id`, optional `session_id`).
+    pub fn for_attempt(
+        run_id: impl Into<String>,
+        role: impl Into<String>,
+        role_epoch: i64,
+        attempt_id: impl Into<String>,
+        session_id: Option<String>,
+    ) -> Self {
+        Self {
+            run_id: run_id.into(),
+            role: Some(role.into()),
+            role_epoch: Some(role_epoch),
+            attempt_id: Some(attempt_id.into()),
+            session_id,
+            watermark: None,
+            limit: 100,
+        }
+    }
+
+    /// Role/epoch Focus without an Attempt filter (shows H13 handoffs matching that role/epoch).
+    pub fn for_role_epoch(
+        run_id: impl Into<String>,
+        role: impl Into<String>,
+        role_epoch: i64,
+    ) -> Self {
+        Self {
+            run_id: run_id.into(),
+            role: Some(role.into()),
+            role_epoch: Some(role_epoch),
+            attempt_id: None,
+            session_id: None,
+            watermark: None,
+            limit: 100,
+        }
+    }
+
+    /// Session-filtered Focus across Attempts (no `attempt_id`, keeps `attempt_id` on every block).
+    pub fn for_session(run_id: impl Into<String>, session_id: impl Into<String>) -> Self {
+        Self {
+            run_id: run_id.into(),
+            role: None,
+            role_epoch: None,
+            attempt_id: None,
+            session_id: Some(session_id.into()),
+            watermark: None,
+            limit: 100,
+        }
+    }
+
+    /// Combined `(role, role_epoch, session_id)` tuple query (e.g. H13 cross-tuple negative check).
+    pub fn for_role_epoch_session(
+        run_id: impl Into<String>,
+        role: impl Into<String>,
+        role_epoch: i64,
+        session_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            run_id: run_id.into(),
+            role: Some(role.into()),
+            role_epoch: Some(role_epoch),
+            attempt_id: None,
+            session_id: Some(session_id.into()),
+            watermark: None,
+            limit: 100,
+        }
+    }
+
+    pub fn with_attempt(mut self, attempt_id: impl Into<String>) -> Self {
+        self.attempt_id = Some(attempt_id.into());
+        self
+    }
+
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub fn with_watermark(mut self, watermark: i64) -> Self {
+        self.watermark = Some(watermark);
+        self
+    }
+
+    /// Build the read-only `GET /v1/runs/{run_id}/timeline` path for this query and optional cursor.
+    pub fn path(&self, watermark: Option<i64>, cursor: Option<&str>) -> String {
+        let limit = self.limit.clamp(1, 500);
+        let mut path = format!(
+            "/v1/runs/{}/timeline?level=agent&limit={limit}",
+            encode(&self.run_id)
+        );
+        if let Some(role) = &self.role {
+            path.push_str("&role=");
+            path.push_str(&encode(role));
+        }
+        if let Some(epoch) = self.role_epoch {
+            path.push_str(&format!("&role_epoch={epoch}"));
+        }
+        if let Some(attempt_id) = &self.attempt_id {
+            path.push_str("&attempt_id=");
+            path.push_str(&encode(attempt_id));
+        }
+        if let Some(session_id) = &self.session_id {
+            path.push_str("&session_id=");
+            path.push_str(&encode(session_id));
+        }
+        if let Some(h) = watermark.or(self.watermark) {
+            path.push_str(&format!("&watermark={h}"));
+        }
+        if let Some(cursor) = cursor {
+            path.push_str("&cursor=");
+            path.push_str(&encode(cursor));
+        }
+        path
+    }
+}
+
+/// Contiguous blocks sharing one `attempt_id` boundary in `seq` order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptGroup {
+    pub attempt_id: Option<String>,
+    pub blocks: Vec<BlockDescriptor>,
+}
+
+/// Folded Focus view at one committed watermark `H`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FocusView {
+    pub watermark: i64,
+    pub pages_fetched: usize,
+    pub blocks: Vec<BlockDescriptor>,
+    pub groups: Vec<AttemptGroup>,
+    pub handoffs: Vec<BlockDescriptor>,
+}
+
+/// Result of reading one referenced artifact segment of a Focus block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SegmentBody {
+    Loaded(Vec<u8>),
+    Missing {
+        status: u16,
+        code: String,
+        reason: Option<String>,
+        note: String,
+    },
+    Error {
+        status: Option<u16>,
+        code: String,
+        detail: String,
+    },
+}
+
+/// A Focus block descriptor paired with its resolved artifact segments.
+/// The descriptor always keeps its full identity even when a segment is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBlock {
+    pub descriptor: BlockDescriptor,
+    pub segments: Vec<(String, SegmentBody)>,
+}
+
+/// Whether `kind` is one of the H13 handoff event kinds.
+pub fn is_handoff_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "handoff.prepared"
+            | "handoff.delivered"
+            | "handoff.undelivered"
+            | "handoff.superseded"
+            | "session.start"
+    )
+}
+
+/// Group blocks in `seq` order into contiguous [`AttemptGroup`] slices by `attempt_id`.
+/// Each block keeps its own `attempt_id` unchanged (never inferred from `session_id`).
+pub fn group_by_attempt(blocks: &[BlockDescriptor]) -> Vec<AttemptGroup> {
+    let mut groups: Vec<AttemptGroup> = Vec::new();
+    for block in blocks {
+        match groups.last_mut() {
+            Some(last) if last.attempt_id == block.attempt_id => {
+                last.blocks.push(block.clone());
+            }
+            _ => {
+                groups.push(AttemptGroup {
+                    attempt_id: block.attempt_id.clone(),
+                    blocks: vec![block.clone()],
+                });
+            }
+        }
+    }
+    groups
+}
+
+/// Fold one snapshot of Focus [`TimelinePage`]s through [`TimelineFold::from_snapshot`].
+/// When `attempt_filter` is set, only blocks carrying that exact `attempt_id` are kept and
+/// handoffs without an `attempt_id` are never inferred from `session_id`.
+pub fn fold_focus_pages(
+    pages: &[TimelinePage],
+    attempt_filter: Option<&str>,
+) -> Result<FocusView, FocusError> {
+    let fold = TimelineFold::from_snapshot(pages).map_err(|e| FocusError {
+        status: None,
+        code: "FOLD_CONFLICT".to_owned(),
+        message: e.to_string(),
+        snapshot_watermark: None,
+    })?;
+    let blocks: Vec<BlockDescriptor> = fold
+        .blocks()
+        .filter(|b| match attempt_filter {
+            Some(want) => b.attempt_id.as_deref() == Some(want),
+            None => true,
+        })
+        .cloned()
+        .collect();
+    let handoffs: Vec<BlockDescriptor> = blocks
+        .iter()
+        .filter(|b| is_handoff_kind(&b.kind))
+        .cloned()
+        .collect();
+    let groups = group_by_attempt(&blocks);
+    Ok(FocusView {
+        watermark: fold.watermark(),
+        pages_fetched: pages.len(),
+        blocks,
+        groups,
+        handoffs,
+    })
+}
+
+/// Fetch one Focus timeline page (`GET /v1/runs/{run_id}/timeline?level=agent&...`).
+pub fn fetch_page(
+    host: &HostInfo,
+    query: &FocusQuery,
+    watermark: Option<i64>,
+    cursor: Option<&str>,
+) -> Result<TimelinePage, FocusError> {
+    let path = query.path(watermark, cursor);
+    let reply = call(host, "GET", &path, None).map_err(|e| FocusError {
+        status: None,
+        code: "UNREACHABLE".to_owned(),
+        message: format!("the host did not answer: {e}"),
+        snapshot_watermark: None,
+    })?;
+    if reply.status == 200 {
+        return serde_json::from_slice(&reply.body).map_err(|e| FocusError {
+            status: Some(200),
+            code: "INVALID_RESPONSE".to_owned(),
+            message: format!("invalid timeline page json: {e}"),
+            snapshot_watermark: None,
+        });
+    }
+    let body = reply.json();
+    Err(FocusError {
+        status: Some(reply.status),
+        code: body["code"].as_str().unwrap_or("ERROR").to_owned(),
+        message: body["message"].as_str().unwrap_or("refused").to_owned(),
+        snapshot_watermark: body["snapshot_watermark"].as_i64(),
+    })
+}
+
+/// Fetch all pages of `query` at one watermark `H` and fold them through [`TimelineFold`].
+pub fn load_focus(host: &HostInfo, query: &FocusQuery) -> Result<FocusView, FocusError> {
+    let mut pages = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pinned_watermark = query.watermark;
+    loop {
+        let page = fetch_page(host, query, pinned_watermark, cursor.as_deref())?;
+        if pinned_watermark.is_none() {
+            pinned_watermark = Some(page.watermark);
+        }
+        let next = page.next_cursor.clone();
+        pages.push(page);
+        match next {
+            Some(c) if Some(c.as_str()) != cursor.as_deref() => {
+                cursor = Some(c);
+            }
+            _ => break,
+        }
+    }
+    fold_focus_pages(&pages, query.attempt_id.as_deref())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn etag_matches(headers: &[(String, String)], expected_sha256: &str) -> bool {
+    let Some((_, raw)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag")) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    let bare = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
+    let quoted = bare
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(bare);
+    quoted == expected_sha256
+}
+
+/// Resolve one artifact reference via `GET /v1/artifacts/{id}`.
+/// A 404 `ARTIFACT_NOT_FOUND` yields [`SegmentBody::Missing`] with the error code, reason and
+/// missing note — never an empty [`SegmentBody::Loaded`].
+pub fn load_segment(host: &HostInfo, artifact_ref: &BlockRef) -> SegmentBody {
+    let path = format!("/v1/artifacts/{}", encode(&artifact_ref.id));
+    let reply = match exchange(host, "GET", &path, &[]) {
+        Ok(reply) => reply,
+        Err(e) => {
+            return SegmentBody::Error {
+                status: None,
+                code: "TRANSPORT_ERROR".to_owned(),
+                detail: e.to_string(),
+            };
+        }
+    };
+    if reply.status == 200 {
+        if let Some(expected) = artifact_ref.sha256.as_deref() {
+            if !etag_matches(&reply.headers, expected) {
+                return SegmentBody::Error {
+                    status: Some(200),
+                    code: "BINDING_MISMATCH".to_owned(),
+                    detail: format!("ETag mismatch for {}", artifact_ref.id),
+                };
+            }
+            if sha256_hex(&reply.body) != expected {
+                return SegmentBody::Error {
+                    status: Some(200),
+                    code: "BINDING_MISMATCH".to_owned(),
+                    detail: format!("body sha256 mismatch for {}", artifact_ref.id),
+                };
+            }
+        }
+        return SegmentBody::Loaded(reply.body);
+    }
+    let failure = failure_status(reply.status, &reply.body, false);
+    if reply.status == 404 && failure.code == "ARTIFACT_NOT_FOUND" {
+        let reason_text = failure.reason.as_deref().unwrap_or("missing");
+        let note = format!(
+            "缺失段：ARTIFACT_NOT_FOUND ({reason_text}) {}",
+            artifact_ref.id
+        );
+        return SegmentBody::Missing {
+            status: 404,
+            code: failure.code,
+            reason: failure.reason,
+            note,
+        };
+    }
+    SegmentBody::Error {
+        status: failure.status,
+        code: failure.code,
+        detail: failure.detail,
+    }
+}
+
+/// Resolve every `ref_type == "artifact"` reference of `descriptor`, preserving descriptor identity.
+pub fn resolve_block(host: &HostInfo, descriptor: &BlockDescriptor) -> ResolvedBlock {
+    let segments = descriptor
+        .refs
+        .iter()
+        .filter(|r| r.ref_type == "artifact")
+        .map(|r| (r.id.clone(), load_segment(host, r)))
+        .collect();
+    ResolvedBlock {
+        descriptor: descriptor.clone(),
+        segments,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(
+        seq: i64,
+        kind: &str,
+        attempt: Option<&str>,
+        session: Option<&str>,
+    ) -> BlockDescriptor {
+        BlockDescriptor {
+            block_id: format!("blk-{seq}"),
+            seq,
+            kind: kind.to_owned(),
+            run_id: Some("r1".to_owned()),
+            iteration_id: Some("r1/iteration/1".to_owned()),
+            role: Some("developer".to_owned()),
+            attempt_id: attempt.map(str::to_owned),
+            session_id: session.map(str::to_owned),
+            spec_id: None,
+            candidate_id: None,
+            role_epoch: Some(1),
+            summary: format!("summary-{seq}"),
+            refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn s6_focus_query_path_encodes_every_identity_filter() {
+        let q = FocusQuery::for_attempt("r/1", "developer", 2, "a/1", Some("s/2".to_owned()))
+            .with_limit(25)
+            .with_watermark(99);
+        let p = q.path(None, Some("cur/1"));
+        assert_eq!(
+            p,
+            "/v1/runs/r%2F1/timeline?level=agent&limit=25&role=developer&role_epoch=2&attempt_id=a%2F1&session_id=s%2F2&watermark=99&cursor=cur%2F1"
+        );
+    }
+
+    #[test]
+    fn s6_fold_groups_reused_session_by_attempt_boundary_and_keeps_attempt_id_on_every_block() {
+        let p1 = TimelinePage {
+            items: vec![
+                block(10, "public.tool_started", Some("A2"), Some("S2")),
+                block(11, "public.message", Some("A2"), Some("S2")),
+            ],
+            next_cursor: Some("c1".to_owned()),
+            watermark: 20,
+        };
+        let p2 = TimelinePage {
+            items: vec![
+                block(12, "public.message", Some("A3"), Some("S2")),
+                block(13, "handoff.delivered", None, Some("S2")),
+            ],
+            next_cursor: None,
+            watermark: 20,
+        };
+        let view = fold_focus_pages(&[p1.clone(), p2.clone()], None).expect("fold");
+        assert_eq!(view.watermark, 20);
+        assert_eq!(view.pages_fetched, 2);
+        assert_eq!(view.groups.len(), 3);
+        assert_eq!(view.groups[0].attempt_id.as_deref(), Some("A2"));
+        assert_eq!(view.groups[0].blocks.len(), 2);
+        assert_eq!(view.groups[1].attempt_id.as_deref(), Some("A3"));
+        assert_eq!(view.groups[1].blocks.len(), 1);
+        assert_eq!(view.groups[2].attempt_id, None);
+        assert_eq!(view.handoffs.len(), 1);
+        assert_eq!(view.handoffs[0].seq, 13);
+
+        // Attempt filter never infers Attempt for a handoff without attempt_id.
+        let filtered = fold_focus_pages(&[p1, p2], Some("A2")).expect("attempt fold");
+        assert_eq!(filtered.blocks.len(), 2);
+        assert!(filtered.handoffs.is_empty());
+    }
+}

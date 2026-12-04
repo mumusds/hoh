@@ -431,6 +431,15 @@ def commander(text, wake, cfg):
     if more and state == 'RUNNING' and more['on'] in text \
             and not any(run + '-' + t['suffix'] in planned for t in more['tasks']):
         payloads.append(plan(run, more['tasks'], more.get('basis'), requirements(wake, c)))
+    # `dispatch_on`: explicit dispatch proposals triggered by a user input marker while RUNNING.
+    dispatch_on = c.get('dispatch_on') or []
+    if isinstance(dispatch_on, dict):
+        dispatch_on = [dispatch_on]
+    for item in dispatch_on:
+        target_task = run + '-' + item['task']
+        if state == 'RUNNING' and item['on'] in text \
+                and not any(m['payload'].get('kind') == 'dispatch' and m['payload'].get('task_id') == target_task for _, m in before):
+            payloads.append({'kind': 'dispatch', 'task_id': target_task, 'role': item.get('role', 'developer')})
     # `complete`: a RUNNING or VERIFYING run whose candidate the verification join ACCEPTED is completed on it.
     if accepted and state in ('RUNNING', 'VERIFYING'):
         if state == 'RUNNING':
@@ -493,6 +502,10 @@ def developer(ident, cfg):
         sys.stderr.buffer.flush()
     if d.get('shell'):
         subprocess.run(['sh', '-c', d['shell']], check=True)
+    if d.get('hold_gate'):
+        gate = os.path.join(WORLD, d['hold_gate'])
+        while not os.path.exists(gate):
+            time.sleep(0.05)
     time.sleep(float(d.get('seconds', 0)))
     if d.get('commit', True):
         with open('fake-work.txt', 'a', encoding='utf-8') as f:
@@ -550,7 +563,7 @@ def turn(prompt):
         while not os.path.exists(gate):
             time.sleep(0.05)
         failure = 'crash'
-    elif role == 'developer':
+    elif role == 'developer' or (role == 'cto' and behaviour(cfg, ident).get('work_as_developer')):
         final = developer(ident, cfg)
     elif role in ('qa', 'reviewer'):
         final = verifier(role, ident, text, cfg)
@@ -575,10 +588,13 @@ def claude():
         emit(frame)
 
     recorded = frames('claude', '2.1.318', 'success', 'stdout.jsonl')
+    b = behaviour(settings(), section(texts(prompt), '#### 本次 Attempt'))
+    if b.get('public_text'):
+        recorded = [replaced(f, 'HOH_SAMPLE_OK', b['public_text']) for f in recorded]
     out(recorded[0])
     # `assistant_first`: the recording's frames before its result go out before the turn works, so its public
     # assistant message is published while the attempt still runs.
-    early = behaviour(settings(), section(texts(prompt), '#### 本次 Attempt')).get('assistant_first')
+    early = b.get('assistant_first')
     if early:
         for frame in recorded[1:]:
             if frame.get('type') != 'result':
@@ -672,19 +688,31 @@ def codex_app_server():
             for note in notes[:started + 1]:
                 emit(note)
             prompt = ''.join(i.get('text', '') for i in m['params'].get('input', []) if i.get('type') == 'text')
+            b = behaviour(settings(), section(texts(prompt), '#### 本次 Attempt'))
             final, failure = turn(prompt)
+            shown = b.get('public_text') if b.get('public_text') is not None else final
+            extra_notes = b.get('extra_notes') or []
+            extras_sent = False
             first_delta = True
             for note in notes[started + 1:]:
                 kind, params = note.get('method'), note.get('params', {})
                 item = params.get('item', {})
-                if kind == 'item/agentMessage/delta' and final is not None:
-                    params['delta'], first_delta = (final if first_delta else ''), False
-                if item.get('type') == 'agentMessage' and kind == 'item/completed' and final is not None:
-                    item['text'] = final
+                if not extras_sent and (kind == 'item/agentMessage/delta' or (item.get('type') == 'agentMessage' and kind in ('item/started', 'item/completed'))):
+                    extras_sent = True
+                    for extra in extra_notes:
+                        emit(replaced(replaced(extra, '$THREAD', thread or recorded_thread), '$TURN', new_turn))
+                if kind == 'item/agentMessage/delta' and shown is not None:
+                    params['delta'], first_delta = (shown if first_delta else ''), False
+                if item.get('type') == 'agentMessage' and kind == 'item/completed' and shown is not None:
+                    item['text'] = shown
                 if kind == 'turn/completed':
+                    if not extras_sent:
+                        extras_sent = True
+                        for extra in extra_notes:
+                            emit(replaced(replaced(extra, '$THREAD', thread or recorded_thread), '$TURN', new_turn))
                     for it in params['turn'].get('items', []):
-                        if it.get('type') == 'agentMessage' and final is not None:
-                            it['text'] = final
+                        if it.get('type') == 'agentMessage' and shown is not None:
+                            it['text'] = shown
                     if failure:
                         params['turn']['status'] = 'failed'
                         params['turn']['error'] = {'message': '401 Unauthorized', 'codexErrorInfo': 'unauthorized',

@@ -8576,3 +8576,533 @@ fn t010_workspace_from_real_producers() -> R {
     runtime.block_on(host.shutdown());
     outcome
 }
+
+/// AC-011-02 (S6): seven roles incl. `security_reviewer`, real `ROLE_BINDING_PENDING` refused
+/// dispatch of READY `T2`, pending card keeping `claude`/`A1` and pending `codex`, historical
+/// Focus staying on `A1`/`epoch 1` until current (`A2`/`epoch 2`) is selected without mixing
+/// content, and reused session `S2` across `A2`+`A3` shown by Attempt boundaries with `attempt_id`
+/// on every block. Every fact comes from real producers (zero SQL seeding).
+#[test]
+fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
+    use serde_json::json;
+    let world = world::World::named("t011-02")?;
+    world.commit_project(&world::fixture_spec())?;
+    let prompt_dir = world.project().join(".hoh/prompts");
+    std::fs::create_dir_all(&prompt_dir)?;
+    std::fs::write(
+        prompt_dir.join("security.md"),
+        "# Security Reviewer\nReview security boundaries only.\n",
+    )?;
+    let team = [
+        ("commander", "codex"),
+        ("cto", "claude"),
+        ("developer", "claude"),
+        ("qa", "pi"),
+        ("reviewer", "pi"),
+        ("researcher", "pi"),
+    ];
+    let security_toml =
+        "[team.security_reviewer]\nagent = \"codex\"\nprompt = \".hoh/prompts/security.md\"\n";
+    world.configure(&team, security_toml)?;
+    world.register()?;
+    world.verifier(
+        "qa",
+        &world::Verifier {
+            checks: vec![world::fixture_spec()[0].criteria[0].check_id()],
+            ..world::Verifier::default()
+        },
+    )?;
+
+    let gate_a1 = "s6-release-a1";
+    let dispatch_mark = "S6-DISPATCH-T2";
+    let plan_t3_mark = "S6-PLAN-T3";
+    let a1_msg = "A1_CLAUDE_EPOCH1_MSG";
+    let a2_msg = "A2_CODEX_EPOCH2_MSG";
+    let a3_msg = "A3_CODEX_REUSED_S2_MSG";
+
+    world.setting(
+        &["commander", "plan"],
+        json!([
+            {"suffix": "t1", "role": "developer", "writer": true},
+            {"suffix": "t2", "role": "developer", "writer": true}
+        ]),
+    )?;
+    world.setting(
+        &["commander", "dispatch_on"],
+        json!([{"on": dispatch_mark, "task": "t2", "role": "developer"}]),
+    )?;
+    world.setting(
+        &["commander", "more"],
+        json!({
+            "on": plan_t3_mark,
+            "basis": "reuse developer epoch 2 session for t3",
+            "tasks": [{"suffix": "t3", "role": "developer", "writer": false}]
+        }),
+    )?;
+    world.setting(
+        &["developer", "tasks"],
+        json!({
+            "t1": {
+                "assistant_first": true,
+                "public_text": a1_msg,
+                "hold_gate": gate_a1,
+                "commit": true
+            },
+            "t2": {
+                "public_text": a2_msg,
+                "commit": true
+            },
+            "t3": {
+                "public_text": a3_msg,
+                "commit": false
+            }
+        }),
+    )?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_host())?;
+    let outcome = (|| -> R {
+        world.seed_spec()?;
+        let run = runtime.block_on(world::start_run(&host, "s6-011-02", "team focus s6"))?;
+        let t1 = format!("{run}-t1");
+        let t2 = format!("{run}-t2");
+        let t3 = format!("{run}-t3");
+        let a1 = format!("{t1}/attempt-1");
+        let a2 = format!("{t2}/attempt-1");
+        let a3 = format!("{t3}/attempt-1");
+
+        // Wait for A1 in flight and its public assistant message committed while T2 stays READY.
+        world.wait(
+            &format!("SELECT state FROM attempts WHERE attempt_id = '{a1}'"),
+            "RUNNING",
+            Duration::from_secs(90),
+        )?;
+        world.wait(
+            &format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'public.message' \
+                 AND json_extract(payload_json, '$.attempt_id') = '{a1}' \
+                 AND json_extract(payload_json, '$.text') = '{a1_msg}'"
+            ),
+            "1",
+            Duration::from_secs(30),
+        )?;
+        assert_eq!(
+            world.query(&format!("SELECT state FROM tasks WHERE task_id = '{t2}'"))?,
+            "READY"
+        );
+        let s1 = world.query(&format!(
+            "SELECT session_id FROM attempts WHERE attempt_id = '{a1}'"
+        ))?;
+        assert!(!s1.is_empty(), "A1 must have session S1");
+
+        // Submit ConfigureTeam moving developer to codex while A1 is in flight -> pending checkpoint.
+        let (_, snap) = runtime.block_on(world::exchange(
+            &host,
+            "GET",
+            &format!("/v1/runs/{run}"),
+            None,
+        ))?;
+        let team_rev = snap["projection"]["team_revision"]
+            .as_i64()
+            .ok_or("team_revision")?;
+        let rebind = json!({
+            "schema_version": "1.0",
+            "command_id": "s6-011-02-rebind",
+            "idempotency_key": "s6-011-02-rebind",
+            "expected_revision": team_rev,
+            "kind": "ConfigureTeam",
+            "run_id": run,
+            "payload": {"apply_at": "checkpoint", "bindings": {"developer": {"agent": "codex"}}}
+        });
+        let (status, reply) = runtime.block_on(world::exchange(
+            &host,
+            "POST",
+            "/v1/commands",
+            Some(&rebind),
+        ))?;
+        assert_eq!(status, 202, "rebind: {reply}");
+
+        // Confirm team projection shows 7 roles and developer pending codex while keeping claude/epoch 1/S1.
+        let (_, snap) = runtime.block_on(world::exchange(
+            &host,
+            "GET",
+            &format!("/v1/runs/{run}"),
+            None,
+        ))?;
+        let team_members = snap["projection"]["team"]
+            .as_array()
+            .ok_or("projection.team")?;
+        assert_eq!(
+            team_members.len(),
+            7,
+            "seven roles incl. security_reviewer: {team_members:?}"
+        );
+        let dev_member = team_members
+            .iter()
+            .find(|m| m["role"] == "developer")
+            .ok_or("developer member")?;
+        assert_eq!(dev_member["agent"], "claude");
+        assert_eq!(dev_member["role_epoch"], 1);
+        assert_eq!(dev_member["pending"]["agent"], "codex");
+
+        // Attach real TUI in 120x32 PTY.
+        let (rows, cols) = (32u16, 120u16);
+        let mut pty = Pty::new(rows, cols)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.lines().next().is_some_and(|top| top.contains(&run)) && s.contains(a1_msg)
+        })?;
+
+        // 1. Open Team: all 7 roles incl. security_reviewer visible; developer pending card keeps claude/A1/pending codex.
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B\r")?;
+        let team_screen = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("团队 ·") && s.contains("security_reviewer")
+        })?;
+        for role in [
+            "commander",
+            "cto",
+            "developer",
+            "qa",
+            "reviewer",
+            "researcher",
+            "security_reviewer",
+        ] {
+            assert!(
+                team_screen.contains(role),
+                "Team view must list {role}:\n{team_screen}"
+            );
+        }
+        let team_lines: Vec<&str> = team_screen.lines().collect();
+        let dev_idx = team_lines
+            .iter()
+            .position(|l| l.contains("developer"))
+            .ok_or_else(|| format!("no developer row in Team view:\n{team_screen}"))?;
+        let dev_line = team_lines[dev_idx];
+        let dev_pending_line = team_lines.get(dev_idx + 1).copied().unwrap_or_default();
+        assert!(
+            dev_line.contains("claude")
+                && dev_line.contains("epoch 1")
+                && dev_pending_line.contains(&a1)
+                && dev_pending_line.contains("待换绑 codex"),
+            "pending card must keep claude/epoch 1 and show A1 ({a1}) + 待换绑 codex right beneath; got:\n{dev_line}\n{dev_pending_line}\nfull:\n{team_screen}"
+        );
+
+        let detail_pane = |screen: &str| -> String {
+            use unicode_width::UnicodeWidthChar as _;
+            let lines: Vec<&str> = screen.lines().collect();
+            let end = lines.len().saturating_sub(2);
+            lines
+                .iter()
+                .skip(1)
+                .take(end.saturating_sub(1))
+                .map(|line| {
+                    let mut col = 0usize;
+                    let mut out = String::new();
+                    for ch in line.chars() {
+                        let w = ch.width().unwrap_or(0);
+                        if col >= 64 {
+                            out.push(ch);
+                        }
+                        col += w;
+                    }
+                    out.trim_end().to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Navigate down 6 rows to security_reviewer (row 6) -> Focus picker (commander, security_reviewer) -> choose security_reviewer.
+        pty.send(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("选择聚焦") && s.contains("security_reviewer")
+        })?;
+        pty.send(b"\x1b[B\r")?;
+        let sec_focus = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("聚焦 security_reviewer")
+        })?;
+        assert!(sec_focus.contains("security_reviewer"), "{sec_focus}");
+
+        // 2. Return to Team, move up 4 rows to developer (row 2), pick developer (claude shared with cto) -> Focus pins A1/epoch1.
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B\r")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("团队 ·"))?;
+        pty.send(b"\x1b[A\x1b[A\x1b[A\x1b[A\r")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("选择聚焦") && s.contains("developer")
+        })?;
+        pty.send(b"\x1b[B\r")?;
+        let a1_focus_screen = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            let d = detail_pane(s);
+            d.contains("聚焦 developer") && d.contains(a1_msg)
+        })?;
+        let a1_focus = detail_pane(&a1_focus_screen);
+        assert!(
+            a1_focus.contains("epoch 1 · claude")
+                && a1_focus.contains(&s1)
+                && a1_focus.contains(&a1),
+            "initial Focus detail pane must show A1/epoch 1/claude/S1/content:\n{a1_focus}"
+        );
+
+        // 3. Trigger real refused dispatch of READY T2 -> ROLE_BINDING_PENDING from decide.rs.
+        let (_, snap) = runtime.block_on(world::exchange(
+            &host,
+            "GET",
+            &format!("/v1/runs/{run}"),
+            None,
+        ))?;
+        let rev = snap["revision"].as_i64().ok_or("revision")?;
+        let wake_dispatch = json!({
+            "schema_version": "1.0",
+            "command_id": "s6-011-02-wake-dispatch",
+            "idempotency_key": "s6-011-02-wake-dispatch",
+            "expected_revision": rev,
+            "kind": "SendInput",
+            "run_id": run,
+            "payload": {"text": dispatch_mark, "target_role": "commander", "input_kind": "REPLY"}
+        });
+        let (status, reply) = runtime.block_on(world::exchange(
+            &host,
+            "POST",
+            "/v1/commands",
+            Some(&wake_dispatch),
+        ))?;
+        assert_eq!(status, 202, "wake dispatch: {reply}");
+        world.wait(
+            &format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'decision.rejected' \
+                 AND json_extract(payload_json, '$.reason_code') = 'ROLE_BINDING_PENDING' \
+                 AND json_extract(payload_json, '$.payload.kind') = 'dispatch' \
+                 AND json_extract(payload_json, '$.payload.task_id') = '{t2}'"
+            ),
+            "1",
+            Duration::from_secs(60),
+        )?;
+        assert_eq!(
+            world.query(&format!("SELECT state FROM tasks WHERE task_id = '{t2}'"))?,
+            "READY",
+            "T2 must stay READY while developer rebind is pending"
+        );
+
+        // 4. Release A1 -> epoch 2 (codex, S2) takes effect and A2 runs and settles.
+        std::fs::write(world.fakes().join(gate_a1), "go\n")?;
+        world.wait(
+            &format!("SELECT state FROM attempts WHERE attempt_id = '{a1}'"),
+            "SETTLED",
+            Duration::from_secs(60),
+        )?;
+        world.wait(
+            &format!(
+                "SELECT role_epoch FROM role_bindings WHERE run_id = '{run}' AND role = 'developer'"
+            ),
+            "2",
+            Duration::from_secs(60),
+        )?;
+        world.wait(
+            &format!("SELECT state FROM attempts WHERE attempt_id = '{a2}'"),
+            "SETTLED",
+            Duration::from_secs(90),
+        )?;
+        world.wait(
+            &format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'public.message' \
+                 AND json_extract(payload_json, '$.attempt_id') = '{a2}' \
+                 AND json_extract(payload_json, '$.text') = '{a2_msg}'"
+            ),
+            "1",
+            Duration::from_secs(30),
+        )?;
+        let s2 = world.query(&format!(
+            "SELECT session_id FROM attempts WHERE attempt_id = '{a2}'"
+        ))?;
+        assert!(
+            !s2.is_empty() && s2 != s1,
+            "epoch 2 must have its own session S2"
+        );
+
+        // 5. Historical Focus MUST still show A1/epoch1/S1/A1 content (NEVER mixed with A2/epoch2).
+        let hist_focus_screen = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            let d = detail_pane(s);
+            d.contains("聚焦 developer") && d.contains("历史")
+        })?;
+        let hist_focus = detail_pane(&hist_focus_screen);
+        assert!(
+            hist_focus.contains("epoch 1 · claude")
+                && hist_focus.contains(&a1)
+                && hist_focus.contains(&s1)
+                && hist_focus.contains(a1_msg),
+            "historical Focus detail pane must stay on A1/epoch1/claude/S1:\n{hist_focus}"
+        );
+        assert!(
+            !hist_focus.contains("epoch 2")
+                && !hist_focus.contains("codex")
+                && !hist_focus.contains(&a2)
+                && !hist_focus.contains(&s2)
+                && !hist_focus.contains(a2_msg),
+            "historical Focus detail pane must not mix A2/epoch2/codex/S2 content:\n{hist_focus}"
+        );
+
+        // 6. Explicitly select current developer from Team -> Focus picker (commander, developer, security_reviewer) -> A2/epoch2.
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B\r")?;
+        let team_after = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("团队 ·") && s.contains(&s2)
+        })?;
+        let dev_after = team_after
+            .lines()
+            .find(|l| l.contains("developer"))
+            .ok_or("developer after rebind")?;
+        assert!(
+            dev_after.contains("codex")
+                && dev_after.contains("epoch 2")
+                && !team_after.contains("待换绑"),
+            "developer card after checkpoint must be codex epoch 2 without pending:\n{dev_after}"
+        );
+        // team_at is still at row 2 (developer); Enter opens codex Focus picker; Down once selects developer.
+        pty.send(b"\r")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("选择聚焦") && s.contains(&s2)
+        })?;
+        pty.send(b"\x1b[B\r")?;
+        let cur_focus_screen = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            let d = detail_pane(s);
+            d.contains("聚焦 developer") && d.contains("epoch 2") && d.contains(a2_msg)
+        })?;
+        let cur_focus = detail_pane(&cur_focus_screen);
+        assert!(
+            cur_focus.contains("epoch 2 · codex")
+                && cur_focus.contains(&a2)
+                && cur_focus.contains(&s2)
+                && !cur_focus.contains("历史")
+                && !cur_focus.contains("epoch 1")
+                && !cur_focus.contains("claude")
+                && !cur_focus.contains(a1_msg)
+                && !cur_focus.contains(&a1),
+            "current Focus detail pane must show A2/epoch2/codex/S2 without mixing A1:\n{cur_focus}"
+        );
+
+        // 7. Trigger T3 so A3 reuses session S2 (same role=developer, epoch=2, session_id=S2).
+        let (_, snap) = runtime.block_on(world::exchange(
+            &host,
+            "GET",
+            &format!("/v1/runs/{run}"),
+            None,
+        ))?;
+        let rev = snap["revision"].as_i64().ok_or("revision")?;
+        let wake_t3 = json!({
+            "schema_version": "1.0",
+            "command_id": "s6-011-02-wake-t3",
+            "idempotency_key": "s6-011-02-wake-t3",
+            "expected_revision": rev,
+            "kind": "SendInput",
+            "run_id": run,
+            "payload": {"text": plan_t3_mark, "target_role": "commander", "input_kind": "REPLY"}
+        });
+        let (status, reply) = runtime.block_on(world::exchange(
+            &host,
+            "POST",
+            "/v1/commands",
+            Some(&wake_t3),
+        ))?;
+        assert_eq!(status, 202, "wake t3: {reply}");
+        world.wait(
+            &format!("SELECT state FROM attempts WHERE attempt_id = '{a3}'"),
+            "SETTLED",
+            Duration::from_secs(90),
+        )?;
+        world.wait(
+            &format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'public.message' \
+                 AND json_extract(payload_json, '$.attempt_id') = '{a3}' \
+                 AND json_extract(payload_json, '$.text') = '{a3_msg}'"
+            ),
+            "1",
+            Duration::from_secs(30),
+        )?;
+        let s2_a3 = world.query(&format!(
+            "SELECT session_id FROM attempts WHERE attempt_id = '{a3}'"
+        ))?;
+        assert_eq!(s2_a3, s2, "A3 must reuse session S2");
+
+        // Snapshot DB counts before session-filter navigation (zero POST/task/attempt writes).
+        let counts = || -> R<(String, String, String)> {
+            Ok((
+                world.query("SELECT count(*) FROM commands")?,
+                world.query("SELECT count(*) FROM tasks")?,
+                world.query("SELECT count(*) FROM attempts")?,
+            ))
+        };
+        let counts_before = counts()?;
+
+        // 8. Toggle Action::FocusSession (palette row 10: 10 Downs + Enter) -> reused session S2 across A2 & A3.
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r")?;
+        let sess_focus_screen = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            let d = detail_pane(s);
+            d.contains("会话筛选") && d.contains(a2_msg) && d.contains(a3_msg)
+        })?;
+        let sess_focus = detail_pane(&sess_focus_screen);
+        // Verify Attempt boundaries for both A2 and A3 in order, with each block carrying its attempt_id.
+        let a2_boundary_mark = format!("边界 {a2}");
+        let a3_boundary_mark = format!("边界 {a3}");
+        assert!(
+            sess_focus.contains("Attempt 边界")
+                && sess_focus.contains(&a2_boundary_mark)
+                && sess_focus.contains(&a3_boundary_mark),
+            "reused session must show Attempt boundaries for A2 and A3:\n{sess_focus}"
+        );
+        let a2_boundary_pos = sess_focus
+            .find(&a2_boundary_mark)
+            .ok_or("A2 boundary pos")?;
+        let a3_boundary_pos = sess_focus
+            .find(&a3_boundary_mark)
+            .ok_or("A3 boundary pos")?;
+        let a2_msg_pos = sess_focus.find(a2_msg).ok_or("A2 msg pos")?;
+        let a3_msg_pos = sess_focus.find(a3_msg).ok_or("A3 msg pos")?;
+        assert!(
+            a2_boundary_pos < a2_msg_pos
+                && a2_msg_pos < a3_boundary_pos
+                && a3_boundary_pos < a3_msg_pos,
+            "Attempt boundaries and content must stay layered in order A2 < A3:\n{sess_focus}"
+        );
+        // Every `#<seq>` block row in the Focus detail pane is directly preceded by `块 <attempt_id>`.
+        let detail_lines: Vec<&str> = sess_focus.lines().collect();
+        let mut block_rows = 0usize;
+        for (idx, line) in detail_lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                block_rows += 1;
+                let prev = idx
+                    .checked_sub(1)
+                    .and_then(|p| detail_lines.get(p))
+                    .map(|l| l.trim())
+                    .unwrap_or_default();
+                assert!(
+                    prev == format!("块 {a2}") || prev == format!("块 {a3}") || prev == "块 无",
+                    "every block under session filter must keep its attempt_id; row '{trimmed}' had prev '{prev}':\n{sess_focus}"
+                );
+            }
+        }
+        assert!(
+            block_rows >= 2
+                && sess_focus.contains(&format!("块 {a2}"))
+                && sess_focus.contains(&format!("块 {a3}")),
+            "session filter across Attempts must keep attempt_id on every block (block_rows={block_rows}):\n{sess_focus}"
+        );
+        assert!(
+            !sess_focus.contains(a1_msg) && !sess_focus.contains(&a1) && !sess_focus.contains(&s1),
+            "S2 session filter must never mix A1/S1 content:\n{sess_focus}"
+        );
+        assert_eq!(counts()?, counts_before, "Focus navigation must not write");
+
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
