@@ -22,7 +22,10 @@
 //!   `compaction_end`) is `compacting`;
 //! - a tool end, a compaction end or a terminal attempt (SETTLED, FAILED, CANCELLED) with nothing
 //!   left open is `idle`; an attempt boundary closes what the attempt left open;
-//! - a RUNNING attempt that has a pid and no classifying fact is `unknown` / `process_alive`;
+//! - the next attempt's start (`attempt.moved` to STARTING or RUNNING) also ends that `idle`: the
+//!   previous attempt's terminal fact no longer classifies the binding (M4T06S3-500);
+//! - a RUNNING attempt that has a pid and no classifying fact since its start is `unknown` /
+//!   `process_alive`; a STARTING one has no state;
 //! - a commander binding with no PREPARED, STARTING or RUNNING attempt is `monitoring`.
 //!
 //! `last_activity_at` is the commit time of the binding's newest activity fact: a tool start or
@@ -272,7 +275,8 @@ struct UsageSnap {
 struct Scan {
     tools: Vec<OpenBlock>,
     compactions: Vec<OpenBlock>,
-    /// A tool end, a compaction end or a terminal attempt was seen (idle when nothing is open).
+    /// A tool end, a compaction end or a terminal attempt was seen since the binding's latest
+    /// attempt start (idle when nothing is open).
     closed: bool,
     analysis: Option<String>,
     usage: Option<UsageSnap>,
@@ -350,11 +354,13 @@ fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
             scan.last_activity = at();
         }
         "attempt.moved" => match payload["to"].as_str() {
-            // An attempt boundary closes what the attempt left open and ends a wait.
+            // An attempt boundary closes what the attempt left open, ends a wait and ends the
+            // previous attempt's idle (M4T06S3-500).
             Some("STARTING" | "RUNNING") => {
                 scan.tools.clear();
                 scan.compactions.clear();
                 scan.waiting = None;
+                scan.closed = false;
             }
             Some("SETTLED" | "FAILED" | "CANCELLED") => {
                 scan.tools.clear();
