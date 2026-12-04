@@ -6,7 +6,9 @@ manager (hoh-m4-work-<exec>.scope, RuntimeMaxSec bounded) and each measured phas
 A forked, setsid or daemonized descendant stays in its scope's cgroup however its leader ends, so nothing is found by
 PGID, by session or by name. The guardian keeps the manifest of everything the measured run registered: processes by
 pid and start time (held by pidfd), cgroups by path and inode, units of the private manager, scopes of the real manager
-(with their cgroup and inode), and the test root. Cleanup touches only those exact objects:
+(with their cgroup and inode; among them the transient scopes the guardian registered at their first sight because
+every process in them descended from the runner, role `descendant`, C5F-2), and the test root. Cleanup touches only
+those exact objects:
 
 1. every registered process still alive gets SIGTERM through its pidfd;
 2. every registered cgroup that is still the registered inode gets cgroup.kill; every process in a registered scope's
@@ -341,6 +343,10 @@ class Manifest:
                 ident = cgroup_id(rec['cgroup'])
                 if ident is None:
                     raise ValueError(f'scope {rec["name"]}: cgroup {rec["cgroup"]} does not exist')
+                if item.get('expect') is not None and list(ident) != list(item['expect']):
+                    # C5F-2: a scope registered for what its first sight saw, never for a cgroup made at its path since.
+                    raise ValueError(f'scope {rec["name"]}: cgroup {rec["cgroup"]} is not the one seen ({ident} != '
+                                     f'{tuple(item["expect"])})')
                 rec['dev'], rec['ino'] = ident
             existing = next((s for s in self.scopes if s['name'] == rec['name']), None)
             if existing:  # the intent registered before the scope existed, now with its cgroup
@@ -431,12 +437,29 @@ class Manifest:
         if runtime_dir is not None:
             env['XDG_RUNTIME_DIR'] = runtime_dir
         try:
-            r = owned.run(['systemctl', '--user', 'show', name, '-p', 'LoadState,ActiveState,ControlGroup,InvocationID,MainPID'],
+            r = owned.run(['systemctl', '--user', 'show', name, '-p',
+                           'LoadState,ActiveState,ControlGroup,InvocationID,MainPID,Transient'],
                           env=env, capture_output=True, text=True, timeout=self.command_bound().remaining(floor=0.01))
         except subprocess.TimeoutExpired:
             return {'exit': None, 'error': 'timeout'}
         props = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
         return {'exit': r.returncode, **props, **({'error': r.stderr.strip()[-500:]} if r.returncode else {})}
+
+    def scope_states(self, names: list[str]) -> dict[str, dict]:
+        """scope_state of each of `names` from one `systemctl --user show` of them all (one block per unit, in the order
+        asked, separated by an empty line); a reply that does not split into one block per unit is asked unit by unit."""
+        env = {k: v for k, v in self.real_env.items() if k != 'DBUS_SESSION_BUS_ADDRESS'}
+        try:
+            r = owned.run(['systemctl', '--user', 'show', *names, '-p',
+                           'LoadState,ActiveState,ControlGroup,InvocationID,MainPID,Transient'],
+                          env=env, capture_output=True, text=True, timeout=self.command_bound().remaining(floor=0.01))
+        except subprocess.TimeoutExpired:
+            return {n: {'exit': None, 'error': 'timeout'} for n in names}
+        blocks = r.stdout.rstrip('\n').split('\n\n')
+        if r.returncode != 0 or len(blocks) != len(names):
+            return {n: self.scope_state(n) for n in names}
+        return {n: {'exit': 0, **dict(line.split('=', 1) for line in b.splitlines() if '=' in line)}
+                for n, b in zip(names, blocks)}
 
     def held_cgroups(self) -> list[dict]:
         """Every registered cgroup with an identity: the cgroup rows and the scopes that have their cgroup."""

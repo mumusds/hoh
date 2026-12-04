@@ -17,7 +17,7 @@ Protocol: one JSON object per connection and one reply. The first connection is 
 from __future__ import annotations
 import json, os, select, signal, socket, sys, time, threading
 from pathlib import Path
-import admission, envelope, lifecycle
+import admission, envelope, lifecycle, scopes
 from locks import holds_lock
 from proc import append_jsonl, cgroup_of, identity, now, start_time, write_json
 from deadline import Deadline, ordered
@@ -26,6 +26,7 @@ PHASE_GRACE = 5.0
 SAMPLE_EVERY = 1.0
 HELLO_WAIT_S = 60.0     # a wrapper that never says hello
 SERVE_POLL_S = 0.2      # the serve loop's select: one pacing step between its deadline checks and samples
+SIGHT_POLL_S = 0.01     # the same step while a new transient scope waits for its first process (C5F-2)
 REQUEST_S = 10.0        # one client connection's request and reply
 
 
@@ -63,6 +64,10 @@ class Guardian:
         # ADR-042 R2: the registered slices' envelope sampling and what it found.
         self.envelopes: list[dict] = []
         self.envelope_violations: list[dict] = []
+        # C5F-2: the real manager's new transient scopes, each looked at once (scopes.Watch), and the first sights made
+        # since the last noise window, which that window carries for admission.evaluate.
+        self.watch: scopes.Watch | None = None
+        self.sights: list[dict] = []
 
     def log(self, event: str, **data) -> None:
         append_jsonl(self.events, {'event': event, **now(), **data})
@@ -162,8 +167,13 @@ class Guardian:
         self.manifest = lifecycle.Manifest(msg['real_env'], [cgroup_of(os.getpid()), self.runner_cgroup])
         self.sample_start = time.monotonic()
         me = identity(os.getpid())
+        root = scopes.manager_root(me['cgroup'])
+        if root is not None:
+            self.watch = scopes.Watch(root)
         self.log('hello', exec_id=msg['exec_id'], runner=runner, locks=msg['locks'], deadlines=msg['deadlines'],
-                 guardian=me, fixture=msg.get('fixture'))
+                 guardian=me, fixture=msg.get('fixture'),
+                 scope_watch={'root': root, 'mode': self.watch.mode if self.watch else 'none: not a service of a user manager',
+                              'baseline': self.watch.baseline if self.watch else []})
         self.persist()
         return {'ok': True, 'guardian': me}
 
@@ -323,16 +333,79 @@ class Guardian:
             return self._tree()
 
     def _tree(self):
-        cgroups = [s['cgroup'] for s in self.manifest.scopes + self.manifest.units if s.get('cgroup')]
+        # A scope registered at its first sight (role `descendant`) joins the tree through that sight, which the windows
+        # carry (admission.evaluate), never through this list (C5F-2).
+        cgroups = [s['cgroup'] for s in self.manifest.scopes + self.manifest.units
+                   if s.get('cgroup') and s.get('role') != 'descendant']
         cgroups += [c['path'] for c in self.manifest.cgroups] + self.retired_tree_cgroups
         return {'tree_cgroups': cgroups, 'declared_cgroups': self.hello.get('declared_cgroups', []),
-                'guardian_cgroup': cgroup_of(os.getpid()), 'runner_cgroup': self.runner_cgroup}
+                'guardian_cgroup': cgroup_of(os.getpid()), 'runner_cgroup': self.runner_cgroup,
+                'runner': self.hello.get('runner')}
+
+    def first_sights(self, rescan: bool = False) -> None:
+        """Look once at each new transient scope of the real manager (C5F-2): register it when its first sight proves
+        it a descendant's (admission.scope_proof), record every decision. A scope already registered by name, or inside
+        the registered tree, needs no sight; one still empty or unreadable is looked at again while it is young, at a
+        sample afterwards, and decided as it is then. Every pending scope is looked at before the manager is asked about
+        any of them (one `systemctl show` for all), so the processes are read while their ancestors still live."""
+        if self.watch is None or self.manifest is None:
+            return
+        self.watch.drain()
+        if rescan:
+            self.watch.rescan()
+        if not self.watch.pending:
+            return
+        runner = self.hello['runner']
+        with self.state_lock:
+            tree = self._tree()['tree_cgroups']
+            names = {s['name'] for s in self.manifest.scopes}
+        decided = []
+        for path, first in list(self.watch.pending.items()):
+            name = path.rsplit('/', 1)[1]
+            if name in names or admission.within(path, tree):
+                del self.watch.pending[path]
+                continue
+            seen = scopes.look(path, int(runner['pid']))
+            if seen['state'] == 'gone':
+                del self.watch.pending[path]
+                self.log('scope_gone_unseen', cgroup=path)
+                continue
+            if seen['state'] != 'observed' and not Deadline.after(scopes.YOUNG_S, first).reached():
+                continue
+            del self.watch.pending[path]
+            seen.update(cgroup=path, scope=name, first_listed_mono=first, registered=False, **now())
+            decided.append(seen)
+        observed = [seen['scope'] for seen in decided if seen['state'] == 'observed']
+        units = self.manifest.scope_states(observed) if observed else {}
+        registered = False
+        for seen in decided:
+            if seen['state'] == 'observed':
+                unit = units.get(seen['scope']) or {}
+                seen['unit'] = {k: unit.get(k) for k in ('LoadState', 'ActiveState', 'ControlGroup', 'Transient')}
+                if admission.scope_proof({**seen, 'registered': True}, runner)['proven']:  # its descent is proven
+                    with self.state_lock:
+                        try:
+                            self.manifest.register({'kind': 'scope', 'name': seen['scope'], 'cgroup': seen['cgroup'],
+                                                    'role': 'descendant', 'expect': [seen['dev'], seen['ino']]})
+                            seen['registered'] = registered = True
+                        except ValueError as exc:
+                            seen['registration_error'] = str(exc)
+            proof = admission.scope_proof(seen, runner)
+            self.log('scope_first_sight', cgroup=seen['cgroup'], scope=seen['scope'], proof=proof,
+                     registered=seen['registered'], members=seen.get('members'), unit=seen.get('unit'),
+                     state=seen['state'])
+            self.sights.append(seen)
+        if registered:
+            self.persist()
 
     def take_sample(self) -> None:
         cover = all(holds_lock(os.getpid(), self.hello['locks'][n]['path'], True,
                                (self.hello['locks'][n]['dev'], self.hello['locks'][n]['ino'])) for n in ('slot', 'measure'))
         r = self.hello['runner']
         w = admission.sample(set(self.hello.get('cpus', [0, 1, 2, 3])), (int(r['pid']), str(r['start'])), cover)
+        # After the task read: a scope that held one of these tasks is looked at now if no event announced it (C5F-2).
+        self.first_sights(rescan=True)
+        w['scopes'], self.sights = self.sights, []
         w['post_window'] = self.window_end is not None
         self.windows.append(w)
         append_jsonl(self.state / 'noise-samples.jsonl', w)
@@ -466,7 +539,12 @@ class Guardian:
         idle = Deadline.after(HELLO_WAIT_S)  # a wrapper that never says hello
         while True:
             fds = [srv] + ([self.runner_fd] if self.runner_fd is not None else [])
-            ready, _, _ = select.select(fds, [], [], SERVE_POLL_S)
+            watching = self.watch is not None and self.watch.fileno() is not None and not self.trigger
+            if watching:
+                fds.append(self.watch.fileno())
+            # A new scope still waiting for its first process is looked at again soon (C5F-2).
+            pace = SIGHT_POLL_S if watching and self.watch.young() else SERVE_POLL_S
+            ready, _, _ = select.select(fds, [], [], pace)
             if self.hello is None and (self.term or idle.expired()):
                 self.log('no_hello')
                 srv.close()
@@ -492,6 +570,7 @@ class Guardian:
                 finally:
                     conn.close()
             if self.hello and not self.trigger:
+                self.first_sights()
                 if Deadline(self.next_sample).reached():
                     self.next_sample = time.monotonic() + SAMPLE_EVERY
                     self.take_sample()
@@ -505,6 +584,8 @@ class Guardian:
                 except FileNotFoundError:
                     pass
                 self.manifest.close()
+                if self.watch is not None:
+                    self.watch.close()
                 return 0
 
 
