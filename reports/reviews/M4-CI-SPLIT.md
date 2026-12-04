@@ -39,3 +39,18 @@ Lead decisions:
   reviewed edits, not a proof that an arbitrary workflow text runs what it appears to run.
 - The first PR run with the new workflow must show the four shards and `product` with the expected results; the lead
   checks the job graph and durations there.
+
+## After the review: the first PR run (lead, 2026-12-04)
+
+- PR #182's first runs failed in `product-client`: `ui_glyph_inventory` runs `cargo metadata --offline`, which needs
+  every package of `Cargo.lock` for all targets; `cargo test -p hoh-client` downloads only what it builds, and the
+  single job had the rest from `cargo deny` in `static.sh`. Reproduced with an empty `CARGO_HOME` (a host-target-only
+  fetch leaves `cargo metadata --offline` at rc 101; `cargo fetch --locked` makes it rc 0). Lead fix: the shard fetches
+  every package before its tests (`cargo fetch --locked`), `WORKFLOW_SHA256` follows; commit "M4: CI-SPLIT the
+  product-client shard fetches every package of Cargo.lock before its tests". Lead-checked (red/green reproduction,
+  the contract test fails on the old digest and passes on the new one), no review round: a one-step workflow addition
+  inside the modelled forms.
+- The rerun showed the expected job graph: four shards and `product` green on both the push and the pull_request run
+  (product-static ~12 min, product-client ~16 min, product-core-agents ~12-14 min, product-app 33-38 min). One push
+  run's `product-app` hung in `apt-get update` for the 100-min job timeout (infrastructure; CI-APT-HANG in the M4 low
+  package: a step timeout for the strace install); its rerun passed.
