@@ -1,0 +1,208 @@
+{
+  "agent": "pi",
+  "cli_version": "1.8.0",
+  "case": "rpc-fault-503-retry-after",
+  "argv": [
+    "<node>",
+    "<pi-coding-agent>/dist/bundle/cli.js",
+    "--mode",
+    "rpc",
+    "--session-dir",
+    "<temp>/pi-sessions",
+    "--provider",
+    "fake",
+    "--model",
+    "fake-model"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 0,
+  "recorded_at": "2026-12-05T17:02:06.232556+00:00",
+  "mode": "fake-provider",
+  "notes": "models.json provider \"fake\" (anthropic-messages) at the fake provider; every request answered 503 overloaded_error with Retry-After: 3; get_state then one prompt until agent_settled",
+  "env_overrides": [
+    "PI_CODING_AGENT_DIR=<fresh task dir> holding only models.json",
+    "PI_OFFLINE=1",
+    "PI_SKIP_VERSION_CHECK=1",
+    "PI_TELEMETRY=0",
+    "TMPDIR=<fresh task dir>",
+    "HOME and XDG_*_HOME=<fresh empty temp dirs>",
+    "no inherited PI_*",
+    "pi's package entry under pi's own node through record.py's helper (setpriv --no-new-privs), never the launcher",
+    "<C'> (the agent snapshot) read-only in the private mount namespace",
+    "PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin"
+  ],
+  "provider": {
+    "scenario": "pi-503",
+    "answers": {
+      "routes": [
+        {
+          "method": "POST",
+          "path_prefix": "/v1/messages",
+          "responses": [
+            {
+              "status": 503,
+              "headers": {
+                "retry-after": "3",
+                "request-id": "req_fake_pi_503"
+              },
+              "body": {
+                "type": "error",
+                "error": {
+                  "type": "overloaded_error",
+                  "message": "Overloaded"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "default": {
+        "status": 404,
+        "body": {
+          "type": "error",
+          "error": {
+            "type": "not_found_error",
+            "message": "fake provider: no route"
+          }
+        }
+      }
+    },
+    "requests": [
+      {
+        "at": 1796490111.7038195,
+        "method": "POST",
+        "path": "/v1/messages?beta=true",
+        "status": 503,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "3",
+          "request-id": "req_fake_pi_503"
+        },
+        "model": "fake-model",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "accept-language",
+          "anthropic-dangerous-direct-browser-access",
+          "anthropic-version",
+          "connection",
+          "content-length",
+          "content-type",
+          "host",
+          "sec-fetch-mode",
+          "user-agent",
+          "x-stainless-arch",
+          "x-stainless-lang",
+          "x-stainless-os",
+          "x-stainless-package-version",
+          "x-stainless-retry-count",
+          "x-stainless-runtime",
+          "x-stainless-runtime-version",
+          "x-stainless-timeout"
+        ]
+      },
+      {
+        "at": 1796490113.7153227,
+        "method": "POST",
+        "path": "/v1/messages?beta=true",
+        "status": 503,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "3",
+          "request-id": "req_fake_pi_503"
+        },
+        "model": "fake-model",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "accept-language",
+          "anthropic-dangerous-direct-browser-access",
+          "anthropic-version",
+          "connection",
+          "content-length",
+          "content-type",
+          "host",
+          "sec-fetch-mode",
+          "user-agent",
+          "x-stainless-arch",
+          "x-stainless-lang",
+          "x-stainless-os",
+          "x-stainless-package-version",
+          "x-stainless-retry-count",
+          "x-stainless-runtime",
+          "x-stainless-runtime-version",
+          "x-stainless-timeout"
+        ]
+      },
+      {
+        "at": 1796490117.7223155,
+        "method": "POST",
+        "path": "/v1/messages?beta=true",
+        "status": 503,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "3",
+          "request-id": "req_fake_pi_503"
+        },
+        "model": "fake-model",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "accept-language",
+          "anthropic-dangerous-direct-browser-access",
+          "anthropic-version",
+          "connection",
+          "content-length",
+          "content-type",
+          "host",
+          "sec-fetch-mode",
+          "user-agent",
+          "x-stainless-arch",
+          "x-stainless-lang",
+          "x-stainless-os",
+          "x-stainless-package-version",
+          "x-stainless-retry-count",
+          "x-stainless-runtime",
+          "x-stainless-runtime-version",
+          "x-stainless-timeout"
+        ]
+      },
+      {
+        "at": 1796490125.7311432,
+        "method": "POST",
+        "path": "/v1/messages?beta=true",
+        "status": 503,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "3",
+          "request-id": "req_fake_pi_503"
+        },
+        "model": "fake-model",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "accept-language",
+          "anthropic-dangerous-direct-browser-access",
+          "anthropic-version",
+          "connection",
+          "content-length",
+          "content-type",
+          "host",
+          "sec-fetch-mode",
+          "user-agent",
+          "x-stainless-arch",
+          "x-stainless-lang",
+          "x-stainless-os",
+          "x-stainless-package-version",
+          "x-stainless-retry-count",
+          "x-stainless-runtime",
+          "x-stainless-runtime-version",
+          "x-stainless-timeout"
+        ]
+      }
+    ]
+  },
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}

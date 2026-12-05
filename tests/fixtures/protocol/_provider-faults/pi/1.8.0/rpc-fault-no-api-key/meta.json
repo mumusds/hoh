@@ -1,0 +1,70 @@
+{
+  "agent": "pi",
+  "cli_version": "1.8.0",
+  "case": "rpc-fault-no-api-key",
+  "argv": [
+    "<node>",
+    "<pi-coding-agent>/dist/bundle/cli.js",
+    "--mode",
+    "rpc",
+    "--session-dir",
+    "<temp>/pi-sessions"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 0,
+  "recorded_at": "2026-12-05T17:02:24.693491+00:00",
+  "mode": "fake-provider",
+  "notes": "empty agent dir (no models.json, settings or auth), no provider key variables, no --provider/--model; a request, if any, would be answered 401; get_state then one prompt until both responses",
+  "env_overrides": [
+    "PI_CODING_AGENT_DIR=<fresh task dir> (empty)",
+    "PI_OFFLINE=1",
+    "PI_SKIP_VERSION_CHECK=1",
+    "PI_TELEMETRY=0",
+    "TMPDIR=<fresh task dir>",
+    "HOME and XDG_*_HOME=<fresh empty temp dirs>",
+    "no inherited PI_*",
+    "pi's package entry under pi's own node through record.py's helper (setpriv --no-new-privs), never the launcher",
+    "<C'> (the agent snapshot) read-only in the private mount namespace",
+    "PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin"
+  ],
+  "provider": {
+    "scenario": "pi-401",
+    "answers": {
+      "routes": [
+        {
+          "method": "POST",
+          "path_prefix": "/v1/messages",
+          "responses": [
+            {
+              "status": 401,
+              "headers": {
+                "request-id": "req_fake_pi_401"
+              },
+              "body": {
+                "type": "error",
+                "error": {
+                  "type": "authentication_error",
+                  "message": "invalid x-api-key"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "default": {
+        "status": 404,
+        "body": {
+          "type": "error",
+          "error": {
+            "type": "not_found_error",
+            "message": "fake provider: no route"
+          }
+        }
+      }
+    },
+    "requests": []
+  },
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}

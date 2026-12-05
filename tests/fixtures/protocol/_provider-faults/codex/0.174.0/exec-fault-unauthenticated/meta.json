@@ -1,0 +1,454 @@
+{
+  "agent": "codex",
+  "cli_version": "0.174.0",
+  "case": "exec-fault-unauthenticated",
+  "argv": [
+    "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/bin/codex",
+    "exec",
+    "-c",
+    "openai_base_url=\"<fake provider>/v1\"",
+    "--json",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "-"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 1,
+  "recorded_at": "2026-12-05T18:03:38.147252+00:00",
+  "mode": "fake-provider",
+  "notes": "exec --json, empty CODEX_HOME, the built-in provider at the fake provider (-c openai_base_url); every request answered 401 as to a client without credentials",
+  "env_overrides": [
+    "CODEX_HOME=<fresh empty temp dir>: no login, config file or key",
+    "HOME, XDG_*_HOME and TMPDIR=<fresh empty temp dirs>",
+    "PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin",
+    "DISABLE_AUTOUPDATER=1",
+    "DISABLE_UPDATES=1"
+  ],
+  "provider": {
+    "scenario": "codex-unauthenticated",
+    "answers": {
+      "routes": [
+        {
+          "path_prefix": "/",
+          "responses": [
+            {
+              "status": 401,
+              "headers": {
+                "x-request-id": "req_fake_unauthenticated"
+              },
+              "body": {
+                "error": {
+                  "message": "Missing bearer or basic authentication in header",
+                  "type": "invalid_request_error",
+                  "param": null,
+                  "code": null
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "requests": [
+      {
+        "at": 1796493804.7316842,
+        "method": "GET",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": null,
+        "request_headers": [
+          "connection",
+          "host",
+          "openai-beta",
+          "originator",
+          "sec-websocket-extensions",
+          "sec-websocket-key",
+          "sec-websocket-version",
+          "session-id",
+          "thread-id",
+          "upgrade",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493804.7986605,
+        "method": "GET",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": null,
+        "request_headers": [
+          "connection",
+          "host",
+          "openai-beta",
+          "originator",
+          "sec-websocket-extensions",
+          "sec-websocket-key",
+          "sec-websocket-version",
+          "session-id",
+          "thread-id",
+          "upgrade",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493805.0008461,
+        "method": "GET",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": null,
+        "request_headers": [
+          "connection",
+          "host",
+          "openai-beta",
+          "originator",
+          "sec-websocket-extensions",
+          "sec-websocket-key",
+          "sec-websocket-version",
+          "session-id",
+          "thread-id",
+          "upgrade",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493805.440495,
+        "method": "GET",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": null,
+        "request_headers": [
+          "connection",
+          "host",
+          "openai-beta",
+          "originator",
+          "sec-websocket-extensions",
+          "sec-websocket-key",
+          "sec-websocket-version",
+          "session-id",
+          "thread-id",
+          "upgrade",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493806.208538,
+        "method": "GET",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": null,
+        "request_headers": [
+          "connection",
+          "host",
+          "openai-beta",
+          "originator",
+          "sec-websocket-extensions",
+          "sec-websocket-key",
+          "sec-websocket-version",
+          "session-id",
+          "thread-id",
+          "upgrade",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493807.792942,
+        "method": "GET",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": null,
+        "request_headers": [
+          "connection",
+          "host",
+          "openai-beta",
+          "originator",
+          "sec-websocket-extensions",
+          "sec-websocket-key",
+          "sec-websocket-version",
+          "session-id",
+          "thread-id",
+          "upgrade",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493811.085393,
+        "method": "GET",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": null,
+        "request_headers": [
+          "connection",
+          "host",
+          "openai-beta",
+          "originator",
+          "sec-websocket-extensions",
+          "sec-websocket-key",
+          "sec-websocket-version",
+          "session-id",
+          "thread-id",
+          "upgrade",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493811.0937629,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": "gpt-6.2-sol",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id",
+          "x-openai-internal-codex-responses-lite"
+        ]
+      },
+      {
+        "at": 1796493811.3164117,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": "gpt-6.2-sol",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id",
+          "x-openai-internal-codex-responses-lite"
+        ]
+      },
+      {
+        "at": 1796493811.683992,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": "gpt-6.2-sol",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id",
+          "x-openai-internal-codex-responses-lite"
+        ]
+      },
+      {
+        "at": 1796493812.5444217,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": "gpt-6.2-sol",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id",
+          "x-openai-internal-codex-responses-lite"
+        ]
+      },
+      {
+        "at": 1796493814.1908345,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": "gpt-6.2-sol",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id",
+          "x-openai-internal-codex-responses-lite"
+        ]
+      },
+      {
+        "at": 1796493817.6455965,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "x-request-id": "req_fake_unauthenticated"
+        },
+        "model": "gpt-6.2-sol",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "version",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id",
+          "x-openai-internal-codex-responses-lite"
+        ]
+      }
+    ]
+  },
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}

@@ -1,0 +1,14 @@
+{"type":"thread.started","thread_id":"01a24760-04af-7180-854c-b3db0385621b"}
+{"type":"turn.started"}
+{"type":"error","message":"Reconnecting... 2/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: ws://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated)"}
+{"type":"error","message":"Reconnecting... 3/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: ws://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated)"}
+{"type":"error","message":"Reconnecting... 4/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: ws://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated)"}
+{"type":"error","message":"Reconnecting... 5/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: ws://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated)"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Falling back from WebSockets to HTTPS transport. unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: ws://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated"}}
+{"type":"error","message":"Reconnecting... 1/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: http://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated)"}
+{"type":"error","message":"Reconnecting... 2/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: http://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated)"}
+{"type":"error","message":"Reconnecting... 3/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: http://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated)"}
+{"type":"error","message":"Reconnecting... 4/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: http://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated)"}
+{"type":"error","message":"Reconnecting... 5/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: http://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated)"}
+{"type":"error","message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: http://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated"}
+{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: http://127.0.0.1:36541/v1/responses, request id: req_fake_unauthenticated"}}
