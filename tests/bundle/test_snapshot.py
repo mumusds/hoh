@@ -11,10 +11,13 @@ TRACED=('HOME','TMPDIR','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME','XDG_
         'PI_CODING_AGENT_DIR','DISABLE_AUTOUPDATER','DISABLE_UPDATES','PI_SKIP_VERSION_CHECK','PI_OFFLINE','PI_TELEMETRY','PATH')
 SENTINEL='sentinel-value-never-recorded'
 
+# The stand-ins name the switches split, so a stand-in without the Claude switch literals really lacks them.
+KEEP='['+','.join(repr(k).replace("'DISABLE_","'DISABLE_'+'") for k in TRACED)+']'
+
 def trace_head(trace: Path, name: str) -> str:
     return (f'import json,os,sys\n'
             f'with open({str(trace)!r},"a") as _f:_f.write(json.dumps({{"name":{name!r},"argv0":os.path.abspath(sys.argv[0]),'
-            f'"args":sys.argv[1:],"env":{{k:os.environ.get(k) for k in {TRACED!r}}},"names":sorted(os.environ)}})+"\\n")\n'
+            f'"args":sys.argv[1:],"env":{{k:os.environ.get(k) for k in {KEEP}}},"names":sorted(os.environ)}})+"\\n")\n'
             f'a=sys.argv[1:]\n')
 
 def write(path: Path, text: str, mode: int=0o644, shebang: str|None=None) -> Path:
@@ -86,6 +89,10 @@ class StandIn:
     def calls(self) -> list[dict]:
         return [json.loads(l) for l in self.trace.read_text().splitlines()] if self.trace.exists() else []
 
+def drop_agent(reg: dict) -> dict:
+    """A registration that no longer names pi (its files stay in the manifest)."""
+    reg=dict(reg);reg['agents']={k:v for k,v in reg['agents'].items() if k!='pi'};return reg
+
 def tree_state(path: Path) -> dict:
     """Every entry under path with its lstat mode, size, link target and content hash: 'nothing changed' evidence."""
     out={}
@@ -137,6 +144,13 @@ class RootRule(unittest.TestCase):
         self.assertTrue(snap.root_problems(Path('/tmp/hoh-agent-snapshots')))
         self.assertTrue(snap.root_problems(Path('relative')))
         self.assertEqual(snap.root_problems(ROOT.parent/'hoh-agent-snapshots-test-only'),[])
+
+class RootRefusal(unittest.TestCase):
+    def test_t11s2b_make_refuses_a_tmp_root_before_creating_anything(self):
+        root=Path(tempfile.gettempdir()).resolve()/'hoh-agent-snapshots-refused-t11s2b'
+        with patch.object(snap,'TMP_ROOTS',(Path(tempfile.gettempdir()),)):
+            with self.assertRaises(snap.Blocked):snap.make(root,{'PATH':'/usr/bin:/bin'},task='t11s2b')
+        self.assertFalse(os.path.lexists(root))
 
 class Manifest(Base):
     def tree(self) -> Path:
@@ -321,6 +335,16 @@ class Make(Base):
         msg=str(c.exception);self.assertIn('stray',msg)
         left=self.staging_children();self.assertEqual(len(left),1)
         self.assertTrue((self.root/'.staging'/left[0]/'stray').exists())
+    def test_t11s2b_a_user_installation_changing_during_make_fails(self):
+        s=StandIn(self.base/'install');real=snap.observe;n={'i':0}
+        def changing(environ):
+            n['i']+=1;o=real(environ)
+            if n['i']==2:o['pi']['install_entries'].append('update.lock')
+            return o
+        with patch.object(snap,'observe',side_effect=changing):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertIn('user installation changed',str(c.exception));self.assertEqual(self.staging_children(),[])
+        self.assertEqual([n for n in os.listdir(self.root) if n.startswith('snap-')],[])
     def test_t11s2b_user_installation_is_unchanged_and_observed(self):
         s=StandIn(self.base/'install');before=tree_state(s.base/'home');nvm=tree_state(s.base/'nvm')
         r=snap.make(self.root,s.environ,task='t11s2b')
@@ -368,6 +392,7 @@ class Verify(Base):
             'extra entry':('bin/extra',lambda p:write(p,'x',0o444)),
             'snapshot.json writable':('snapshot.json',lambda p:os.chmod(p,0o644)),
             'snapshot.json hard link':('snapshot.json',lambda p:os.link(p,p.parent/'node/bin/../../sj-twin')),
+            'agent missing from the registration':('snapshot.json',lambda p:(os.unlink(p),write(p,json.dumps(drop_agent(json.loads(Path(str(self.c)+'.json-orig').read_text()))),0o444))),
             'snapshot.json id':('snapshot.json',lambda p:(os.unlink(p),write(p,json.dumps({**json.loads(Path(str(self.c)+'.json-orig').read_text()),'snapshot_id':'snap-20260101-'+self.r['closure_sha256'][:12]}),0o444))),
         }
         Path(str(self.c)+'.json-orig').write_text((self.c/'snapshot.json').read_text())
@@ -443,6 +468,9 @@ class Delete(Base):
         self.assertTrue((self.c/'snapshot.json').exists());self.assertGreater(r['remaining'],0)
         self.assertEqual(r['deleted']+r['remaining'],len(json.loads((self.c/'snapshot.json').read_text())['manifest'])+1)
         self.assertNotEqual(snap.verify(self.c)['result'],'OK')
+    def test_t11s2b_a_locks_symlink_is_refused_not_a_crash(self):
+        os.rmdir(self.root/'.locks');os.symlink(str(self.base),self.root/'.locks')
+        self.assertIn('.locks',self.refused(self.c)['reason'])
     def test_t11s2b_cli_delete(self):
         p=subprocess.run([PY,str(ROOT/'tools/agent_snapshot.py'),'delete','--path',str(self.c),'--root',str(self.root)],capture_output=True,text=True)
         self.assertEqual(p.returncode,0,p.stderr);self.assertEqual(json.loads(p.stdout)['status'],'DELETED')
@@ -460,7 +488,9 @@ class Preflight(Base):
         if trace.exists():trace.unlink()
         env={k:v for k,v in os.environ.items() if k!='HOH_AGENT_SNAPSHOT'};env['PATH']=path;env.update(env_extra or {})
         p=subprocess.run([PY,str(ROOT/'tools/preflight.py'),'--output',str(out),*args],capture_output=True,text=True,env=env)
-        calls=[json.loads(l)['name'] for l in trace.read_text().splitlines()] if trace.exists() else []
+        seen=[json.loads(l) for l in trace.read_text().splitlines()] if trace.exists() else []
+        # A preflight probe of npm runs node as its interpreter; only a direct `node --version` is a node probe.
+        calls=[c['name'] for c in seen if c['name']!='node' or c['args']==['--version']]
         return p,(json.loads(out.read_text()) if out.exists() else None),calls
     def test_t11s2b_preflight_with_a_snapshot_runs_no_agent_cli_and_writes_the_block(self):
         s,r=self.made();c=Path(r['path'])
