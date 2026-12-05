@@ -3,7 +3,7 @@
  "family": "pi-rpc-v1",
  "mapping_revision": 2,
  "frame_key": "type",
- "sources": "pi 1.6.0 recordings rpc-prompt, rpc-abort, rpc-invalid-model; pi 1.6.1 rpc-read-file-success; pi-agent-core dist/types.d.ts (AgentEvent, AgentToolResult; sha256 dbdda5a3f7d873b07c9aa0502ab165672d898c9114767a95c28e987daab0075d in 1.6.0 and 1.6.1) and pi-coding-agent dist/core/agent-session.d.ts (compaction_*, auto_retry_*). mapped = read by public_stream.rs's pi normaliser; input_id is HoH's SendInput correlation. required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads, non-optional in pi-agent-core types.d.ts (toolCallId; the tool end's result and its AgentToolResult content, T11S1E-100; TextDeltaEvent contentIndex/delta; TextContent text). result.details is a tool-defined open bag (AgentToolResult<T>.details: T) whose only read field is fullOutputError (pi-coding-agent 1.6.1 dist/core/tools/bash.d.ts BashToolDetails: why the full output could not be saved), read only to keep that tool end incomplete.",
+ "sources": "pi 1.6.0 recordings rpc-prompt, rpc-abort, rpc-invalid-model; pi 1.6.1 rpc-read-file-success; pi 1.8.0 rpc-read-file-success (agent snapshot, S2-b3); pi-agent-core dist/types.d.ts (AgentEvent, AgentToolResult; sha256 dbdda5a3f7d873b07c9aa0502ab165672d898c9114767a95c28e987daab0075d in 1.6.0, 1.6.1 and 1.8.0); pi-ai 1.8.0 dist/types.d.ts (sha256 c45636137a8c466472cbb6bba498d9bece52956809ec4cb314c0112a1936f8ef) Usage.imageOutput, optional image output tokens and a subset of output like reasoning: reviewed_ignored (S2-b3) and pi-coding-agent dist/core/agent-session.d.ts (compaction_*, auto_retry_*). mapped = read by public_stream.rs's pi normaliser; input_id is HoH's SendInput correlation. required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads, non-optional in pi-agent-core types.d.ts (toolCallId; the tool end's result and its AgentToolResult content, T11S1E-100; TextDeltaEvent contentIndex/delta; TextContent text). result.details is a tool-defined open bag (AgentToolResult<T>.details: T) whose only read field is fullOutputError (pi-coding-agent 1.6.1 dist/core/tools/bash.d.ts BashToolDetails: why the full output could not be saved), read only to keep that tool end incomplete.",
  "unprojected": ["agent_end", "agent_settled", "agent_start", "bash_execution_update", "entry_appended",
    "extension_error", "extension_ui_request", "queue_update", "session_info_changed",
    "summarization_retry_attempt_start", "summarization_retry_finished", "summarization_retry_scheduled",
@@ -33,7 +33,7 @@
      "arrays": {"content": {"discriminator": "type", "unprojected": ["thinking", "toolCall"], "variants": {"text": {"mapped": {"type": "string", "text": "string"}, "required": ["text"]}}}},
      "objects": {"usage": {
       "mapped": {"input": "integer", "output": "integer", "totalTokens": "integer", "cost": "object"},
-      "reviewed_ignored": ["cacheRead", "cacheWrite", "reasoning"],
+      "reviewed_ignored": ["cacheRead", "cacheWrite", "imageOutput", "reasoning"],
       "objects": {"cost": {"mapped": {"total": "number"}, "reviewed_ignored": ["cacheRead", "cacheWrite", "input", "output", "totalFromProvider"]}}
      }}
     },

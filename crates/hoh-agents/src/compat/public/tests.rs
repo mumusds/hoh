@@ -168,6 +168,12 @@ fn test_027_01_s2b3_the_snapshot_s_recordings_pass_and_an_unreviewed_member_in_t
         }
         assert!(checked > 0, "{id}: no projected frame in {path}");
     }
+    // The one new stream member of pi 1.8.0's type sources (pi-ai dist/types.d.ts Usage.imageOutput, a subset of output
+    // like reasoning) is reviewed_ignored in the assistant message_end's usage.
+    let pi = keys_of("pi-rpc-v1");
+    let frame = json!({"type": "message_end", "message": {"role": "assistant", "content": [], "usage":
+        {"input": 1, "output": 2, "totalTokens": 3, "imageOutput": 1, "cost": {"total": 0.0}}}});
+    assert_eq!(pi.check(&frame), []);
 }
 
 #[test]

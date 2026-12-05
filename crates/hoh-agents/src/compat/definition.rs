@@ -262,4 +262,13 @@ pub(crate) const FILES: &[(&str, &[u8])] = &[
         "tests/fixtures/protocol/pi/1.6.1/known-frames.json",
         include_bytes!("../../../../tests/fixtures/protocol/pi/1.6.1/known-frames.json") as &[u8],
     ),
+    (
+        "tests/fixtures/protocol/codex/0.174.0/known-frames.json",
+        include_bytes!("../../../../tests/fixtures/protocol/codex/0.174.0/known-frames.json")
+            as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/pi/1.8.0/known-frames.json",
+        include_bytes!("../../../../tests/fixtures/protocol/pi/1.8.0/known-frames.json") as &[u8],
+    ),
 ];

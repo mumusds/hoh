@@ -792,11 +792,16 @@ fn the_read_only_case_decides_read_only_workspace_and_never_the_suite() -> R {
 
 /// The codex 0.171.0 as recorded (its helps), its App Server's schema export served from `export`.
 fn codex_0_171_0(bin: &Bin, export: &Path) -> R {
-    let f = protocol().join("codex/0.171.0");
+    codex_as_recorded(bin, "0.171.0", export)
+}
+
+/// A codex `version` as recorded (its helps), its App Server's schema export served from `export`.
+fn codex_as_recorded(bin: &Bin, version: &str, export: &Path) -> R {
+    let f = protocol().join("codex").join(version);
     bin.script(
         "codex",
         &format!(
-            "#!/bin/sh\ncase \"$1\" in\n --version) echo 'codex-cli 0.171.0';;\n --help) cat '{f}/help.txt';;\n \
+            "#!/bin/sh\ncase \"$1\" in\n --version) echo 'codex-cli {version}';;\n --help) cat '{f}/help.txt';;\n \
              exec) [ \"$2\" = --help ] && cat '{f}/help-exec.txt';;\n \
              app-server) case \"$2\" in\n  --help) cat '{f}/help-app-server.txt';;\n  \
              generate-json-schema) [ \"$3\" = --out ] && mkdir -p \"$4\" && cp -R '{export}/.' \"$4/\";;\n  \
@@ -961,6 +966,50 @@ fn test_027_01_codex_0_171_0_selects_the_family_but_its_public_group_is_not_run(
     assert_eq!(summary.status, SuiteStatus::NotRun);
     assert_eq!(summary.not_run, ["schema_closed"]);
     // exec's group of the same implementation is its own and passes.
+    assert_eq!(
+        public::summarize(&cases, Transport::Exec).status,
+        SuiteStatus::Pass
+    );
+    Ok(())
+}
+
+#[test]
+fn test_027_01_s2b3_codex_0_174_0_selects_the_family_but_its_app_server_group_is_not_run() -> R {
+    // M4-T11 S2-b3: the agent snapshot's codex 0.174.0 as recorded (helps and schema export). The members its subgraph
+    // has beyond the reviewed snapshot (agentMessage moderation/display among them; S2-b' decides them) keep
+    // schema_closed NOT_RUN and so its App Server group NOT_RUN, while the core cases decide the status on their own;
+    // its exec group passes. The detail is printed for the slice's record (--nocapture).
+    let bin = Bin::new()?;
+    codex_as_recorded(
+        &bin,
+        "0.174.0",
+        &protocol().join("codex/0.174.0/app-server-schema"),
+    )?;
+    let (looked, ran) = bin.suite(Agent::Codex)?;
+    let result = ran?;
+    assert_eq!(looked.transport, Transport::AppServer);
+    assert_eq!(core_status(&result), result.entry.suite.status);
+    let closed = result
+        .case(&public::case_name(
+            Transport::AppServer,
+            "codex-app-server-v1",
+            "schema_closed",
+        ))
+        .expect("schema_closed");
+    assert_eq!(closed.status, SuiteStatus::NotRun, "{:#?}", closed.findings);
+    let detail = &closed.findings[0].detail;
+    println!("codex 0.174.0 schema_closed NOT_RUN: {detail}");
+    for named in [
+        "moderation",
+        "def/AgentMessageModeration",
+        "def/AgentMessageDisplay",
+    ] {
+        assert!(detail.contains(named), "{named} in {detail}");
+    }
+    let cases = result.entry.suite.cases.clone().unwrap_or_default();
+    let summary = public::summarize(&cases, Transport::AppServer);
+    assert_eq!(summary.status, SuiteStatus::NotRun);
+    assert_eq!(summary.not_run, ["schema_closed"]);
     assert_eq!(
         public::summarize(&cases, Transport::Exec).status,
         SuiteStatus::Pass
