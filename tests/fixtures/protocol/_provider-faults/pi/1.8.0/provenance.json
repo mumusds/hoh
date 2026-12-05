@@ -1,0 +1,45 @@
+{
+  "cli_version": "1.8.0",
+  "recording_started_at": "2026-12-05T17:01:36.574497+00:00",
+  "recorded_at": "2026-12-05T17:02:25.683176+00:00",
+  "recorder": "tests/fixtures/protocol/record_faults.py",
+  "namespace": {
+    "how": "sudo -n unshare -n --mount --propagation private; ip link set lo up; the agent snapshot <C'> bind-mounted read-only; setpriv back to the calling user",
+    "interfaces": [
+      "lo"
+    ],
+    "route_out": "ENETUNREACH",
+    "probed": [
+      "192.0.2.1:443",
+      "2001:db8::1:443"
+    ],
+    "agent_snapshot": {
+      "path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a",
+      "snapshot_id": "snap-20261205-ac36c23c147a",
+      "closure_sha256": "ac36c23c147a396f0493dd85f3f2b84d14019ca5a594177b8efb1d65b76f5fb2",
+      "snapshot_json_sha256": "a1cab32f99c5c6e98fe05c23500ca4e5f4605f95cf3f977509574e9b6c188f10"
+    },
+    "path": "<C'>/bin:<C'>/node/bin:/usr/bin:/bin"
+  },
+  "provider": "FakeProvider of record_faults.py on 127.0.0.1",
+  "agent_snapshot": {
+    "path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a",
+    "snapshot_id": "snap-20261205-ac36c23c147a",
+    "closure_sha256": "ac36c23c147a396f0493dd85f3f2b84d14019ca5a594177b8efb1d65b76f5fb2",
+    "snapshot_json_sha256": "a1cab32f99c5c6e98fe05c23500ca4e5f4605f95cf3f977509574e9b6c188f10"
+  },
+  "launcher_relpath": "bin/pi",
+  "launcher_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+  "implementation_relpath": "pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+  "implementation_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+  "node_relpath": "node/bin/node",
+  "node_sha256": "0adde40d1b7dfa57c8bc83cbc319758c3ec6ebba21363bb2fa752ea6b267ad1b",
+  "entry_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/bin/pi",
+  "entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+  "package_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent",
+  "package_tree_sha256": "c5f46f34eedc598e4b435dbaa9cf0dd8410c00a57dcefaf60bbd2c378f5ea368",
+  "executed_entry_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+  "executed_entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+  "node_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+  "release": "1.8.0"
+}

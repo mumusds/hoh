@@ -1,0 +1,70 @@
+{
+  "agent": "claude",
+  "cli_version": "2.1.333",
+  "case": "fault-unauthenticated",
+  "argv": [
+    "env",
+    "--unset=XDG_RUNTIME_DIR",
+    "--unset=DBUS_SESSION_BUS_ADDRESS",
+    "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/bin/claude",
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--dangerously-skip-permissions"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 1,
+  "recorded_at": "2026-12-05T17:01:50.037074+00:00",
+  "mode": "fake-provider",
+  "notes": "no key, token or login at all (fresh HOME); a request, if any, would be answered 401",
+  "env_overrides": [
+    "ANTHROPIC_BASE_URL=<fake provider>",
+    "HOME, XDG_*_HOME and TMPDIR=<fresh empty temp dirs>",
+    "DISABLE_AUTOUPDATER=1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+    "PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin",
+    "DISABLE_AUTOUPDATER=1",
+    "DISABLE_UPDATES=1"
+  ],
+  "provider": {
+    "scenario": "claude-401",
+    "answers": {
+      "routes": [
+        {
+          "method": "POST",
+          "path_prefix": "/v1/messages",
+          "responses": [
+            {
+              "status": 401,
+              "headers": {
+                "request-id": "req_fake_401"
+              },
+              "body": {
+                "type": "error",
+                "error": {
+                  "type": "authentication_error",
+                  "message": "invalid x-api-key"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "default": {
+        "status": 404,
+        "body": {
+          "type": "error",
+          "error": {
+            "type": "not_found_error",
+            "message": "fake provider: no route"
+          }
+        }
+      }
+    },
+    "requests": []
+  },
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}

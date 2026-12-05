@@ -1,0 +1,933 @@
+{
+  "agent": "codex",
+  "cli_version": "0.174.0",
+  "case": "app-server-fault-500-retry-after",
+  "argv": [
+    "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/bin/codex",
+    "app-server"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 0,
+  "recorded_at": "2026-12-05T18:02:11.420868+00:00",
+  "mode": "fake-provider",
+  "notes": "every request answered 500 server_error with Retry-After: 2; initialize, thread/start, one turn/start",
+  "env_overrides": [
+    "CODEX_HOME=<fresh temp dir> holding only config.toml: model_provider \"fake\" at the fake provider",
+    "HOH_FAKE_PROVIDER_KEY=<dummy>",
+    "HOME, XDG_*_HOME and TMPDIR=<fresh empty temp dirs>",
+    "PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin",
+    "DISABLE_AUTOUPDATER=1",
+    "DISABLE_UPDATES=1"
+  ],
+  "provider": {
+    "scenario": "codex-500",
+    "answers": {
+      "routes": [
+        {
+          "method": "POST",
+          "path_prefix": "/v1/responses",
+          "responses": [
+            {
+              "status": 500,
+              "headers": {
+                "retry-after": "2",
+                "x-request-id": "req_fake_500"
+              },
+              "body": {
+                "error": {
+                  "type": "server_error",
+                  "code": "server_error",
+                  "message": "The server had an error while processing your request."
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "default": {
+        "status": 404,
+        "body": {
+          "error": {
+            "type": "not_found",
+            "message": "fake provider: no route"
+          }
+        }
+      }
+    },
+    "requests": [
+      {
+        "at": 1796493672.8203042,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493674.822386,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493676.8244145,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493678.8267267,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493680.8281922,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493682.840799,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493684.8435848,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493686.8453488,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493688.8474836,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493690.8531141,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493692.8631747,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493694.864478,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493696.8669906,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493698.8704507,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493700.8721073,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493702.8802245,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493704.8817604,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493706.8838866,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493708.8853452,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493710.888022,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493712.8964233,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493714.898482,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493716.9003308,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493718.9026635,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493720.9048207,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493722.9115264,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493724.9130535,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493726.9150624,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493728.9172695,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493730.9194882,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 500,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_500"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      }
+    ]
+  },
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}

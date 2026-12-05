@@ -1,0 +1,237 @@
+{
+  "agent": "codex",
+  "cli_version": "0.174.0",
+  "case": "app-server-fault-429-retry-after",
+  "argv": [
+    "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/bin/codex",
+    "app-server"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 0,
+  "recorded_at": "2026-12-05T18:00:03.580093+00:00",
+  "mode": "fake-provider",
+  "notes": "every request answered 429 with Retry-After: 2 (header only); initialize, thread/start, one turn/start",
+  "env_overrides": [
+    "CODEX_HOME=<fresh temp dir> holding only config.toml: model_provider \"fake\" at the fake provider",
+    "HOH_FAKE_PROVIDER_KEY=<dummy>",
+    "HOME, XDG_*_HOME and TMPDIR=<fresh empty temp dirs>",
+    "PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin",
+    "DISABLE_AUTOUPDATER=1",
+    "DISABLE_UPDATES=1"
+  ],
+  "provider": {
+    "scenario": "codex-429",
+    "answers": {
+      "routes": [
+        {
+          "method": "POST",
+          "path_prefix": "/v1/responses",
+          "responses": [
+            {
+              "status": 429,
+              "headers": {
+                "retry-after": "2",
+                "x-request-id": "req_fake_429"
+              },
+              "body": {
+                "error": {
+                  "type": "requests",
+                  "code": "rate_limit_exceeded",
+                  "message": "Rate limit reached for requests."
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "default": {
+        "status": 404,
+        "body": {
+          "error": {
+            "type": "not_found",
+            "message": "fake provider: no route"
+          }
+        }
+      }
+    },
+    "requests": [
+      {
+        "at": 1796493593.0333622,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 429,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_429"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493595.040453,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 429,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_429"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493597.0513003,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 429,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_429"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493599.0612628,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 429,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_429"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493601.0724802,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 429,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_429"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      },
+      {
+        "at": 1796493603.0794475,
+        "method": "POST",
+        "path": "/v1/responses",
+        "status": 429,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "2",
+          "x-request-id": "req_fake_429"
+        },
+        "model": "gpt-fake-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "content-length",
+          "content-type",
+          "host",
+          "originator",
+          "session-id",
+          "thread-id",
+          "user-agent",
+          "x-client-request-id",
+          "x-codex-beta-features",
+          "x-codex-exclude",
+          "x-codex-exclude-stream-fields",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ]
+      }
+    ]
+  },
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}

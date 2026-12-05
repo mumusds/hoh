@@ -1,0 +1,258 @@
+{
+  "agent": "pi",
+  "cli_version": "1.8.0",
+  "case": "rpc-fault-usage-limit",
+  "argv": [
+    "<node>",
+    "<pi-coding-agent>/dist/bundle/cli.js",
+    "--mode",
+    "rpc",
+    "--session-dir",
+    "<temp>/pi-sessions",
+    "--provider",
+    "fake",
+    "--model",
+    "fake-model"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 0,
+  "recorded_at": "2026-12-05T17:02:21.041167+00:00",
+  "mode": "fake-provider",
+  "notes": "models.json provider \"fake\" (anthropic-messages) at the fake provider; every request answered 429 with the unified headers of a rejected 5-hour limit; get_state then one prompt until agent_settled",
+  "env_overrides": [
+    "PI_CODING_AGENT_DIR=<fresh task dir> holding only models.json",
+    "PI_OFFLINE=1",
+    "PI_SKIP_VERSION_CHECK=1",
+    "PI_TELEMETRY=0",
+    "TMPDIR=<fresh task dir>",
+    "HOME and XDG_*_HOME=<fresh empty temp dirs>",
+    "no inherited PI_*",
+    "pi's package entry under pi's own node through record.py's helper (setpriv --no-new-privs), never the launcher",
+    "<C'> (the agent snapshot) read-only in the private mount namespace",
+    "PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin"
+  ],
+  "provider": {
+    "scenario": "pi-usage-limit",
+    "answers": {
+      "routes": [
+        {
+          "method": "POST",
+          "path_prefix": "/v1/messages",
+          "responses": [
+            {
+              "status": 429,
+              "headers": {
+                "request-id": "req_fake_pi_usage_limit",
+                "anthropic-ratelimit-unified-status": "rejected",
+                "anthropic-ratelimit-unified-reset": "{now+7200}",
+                "anthropic-ratelimit-unified-representative-claim": "five_hour",
+                "anthropic-ratelimit-unified-5h-status": "rejected",
+                "anthropic-ratelimit-unified-5h-reset": "{now+7200}",
+                "anthropic-ratelimit-unified-5h-utilization": "1.0",
+                "anthropic-ratelimit-unified-7d-status": "allowed",
+                "anthropic-ratelimit-unified-7d-reset": "{now+400000}",
+                "anthropic-ratelimit-unified-7d-utilization": "0.4",
+                "anthropic-ratelimit-unified-overage-status": "rejected",
+                "anthropic-ratelimit-unified-overage-disabled-reason": "org_level_disabled"
+              },
+              "body": {
+                "type": "error",
+                "error": {
+                  "type": "rate_limit_error",
+                  "message": "This request would exceed your account's rate limit. Please try again later."
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "default": {
+        "status": 404,
+        "body": {
+          "type": "error",
+          "error": {
+            "type": "not_found_error",
+            "message": "fake provider: no route"
+          }
+        }
+      }
+    },
+    "requests": [
+      {
+        "at": 1796490126.5076118,
+        "method": "POST",
+        "path": "/v1/messages?beta=true",
+        "status": 429,
+        "headers": {
+          "content-type": "application/json",
+          "request-id": "req_fake_pi_usage_limit",
+          "anthropic-ratelimit-unified-status": "rejected",
+          "anthropic-ratelimit-unified-reset": "1796497326",
+          "anthropic-ratelimit-unified-representative-claim": "five_hour",
+          "anthropic-ratelimit-unified-5h-status": "rejected",
+          "anthropic-ratelimit-unified-5h-reset": "1796497326",
+          "anthropic-ratelimit-unified-5h-utilization": "1.0",
+          "anthropic-ratelimit-unified-7d-status": "allowed",
+          "anthropic-ratelimit-unified-7d-reset": "1796890126",
+          "anthropic-ratelimit-unified-7d-utilization": "0.4",
+          "anthropic-ratelimit-unified-overage-status": "rejected",
+          "anthropic-ratelimit-unified-overage-disabled-reason": "org_level_disabled"
+        },
+        "model": "fake-model",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "accept-language",
+          "anthropic-dangerous-direct-browser-access",
+          "anthropic-version",
+          "connection",
+          "content-length",
+          "content-type",
+          "host",
+          "sec-fetch-mode",
+          "user-agent",
+          "x-stainless-arch",
+          "x-stainless-lang",
+          "x-stainless-os",
+          "x-stainless-package-version",
+          "x-stainless-retry-count",
+          "x-stainless-runtime",
+          "x-stainless-runtime-version",
+          "x-stainless-timeout"
+        ]
+      },
+      {
+        "at": 1796490128.5197327,
+        "method": "POST",
+        "path": "/v1/messages?beta=true",
+        "status": 429,
+        "headers": {
+          "content-type": "application/json",
+          "request-id": "req_fake_pi_usage_limit",
+          "anthropic-ratelimit-unified-status": "rejected",
+          "anthropic-ratelimit-unified-reset": "1796497328",
+          "anthropic-ratelimit-unified-representative-claim": "five_hour",
+          "anthropic-ratelimit-unified-5h-status": "rejected",
+          "anthropic-ratelimit-unified-5h-reset": "1796497328",
+          "anthropic-ratelimit-unified-5h-utilization": "1.0",
+          "anthropic-ratelimit-unified-7d-status": "allowed",
+          "anthropic-ratelimit-unified-7d-reset": "1796890128",
+          "anthropic-ratelimit-unified-7d-utilization": "0.4",
+          "anthropic-ratelimit-unified-overage-status": "rejected",
+          "anthropic-ratelimit-unified-overage-disabled-reason": "org_level_disabled"
+        },
+        "model": "fake-model",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "accept-language",
+          "anthropic-dangerous-direct-browser-access",
+          "anthropic-version",
+          "connection",
+          "content-length",
+          "content-type",
+          "host",
+          "sec-fetch-mode",
+          "user-agent",
+          "x-stainless-arch",
+          "x-stainless-lang",
+          "x-stainless-os",
+          "x-stainless-package-version",
+          "x-stainless-retry-count",
+          "x-stainless-runtime",
+          "x-stainless-runtime-version",
+          "x-stainless-timeout"
+        ]
+      },
+      {
+        "at": 1796490132.5294375,
+        "method": "POST",
+        "path": "/v1/messages?beta=true",
+        "status": 429,
+        "headers": {
+          "content-type": "application/json",
+          "request-id": "req_fake_pi_usage_limit",
+          "anthropic-ratelimit-unified-status": "rejected",
+          "anthropic-ratelimit-unified-reset": "1796497332",
+          "anthropic-ratelimit-unified-representative-claim": "five_hour",
+          "anthropic-ratelimit-unified-5h-status": "rejected",
+          "anthropic-ratelimit-unified-5h-reset": "1796497332",
+          "anthropic-ratelimit-unified-5h-utilization": "1.0",
+          "anthropic-ratelimit-unified-7d-status": "allowed",
+          "anthropic-ratelimit-unified-7d-reset": "1796890132",
+          "anthropic-ratelimit-unified-7d-utilization": "0.4",
+          "anthropic-ratelimit-unified-overage-status": "rejected",
+          "anthropic-ratelimit-unified-overage-disabled-reason": "org_level_disabled"
+        },
+        "model": "fake-model",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "accept-language",
+          "anthropic-dangerous-direct-browser-access",
+          "anthropic-version",
+          "connection",
+          "content-length",
+          "content-type",
+          "host",
+          "sec-fetch-mode",
+          "user-agent",
+          "x-stainless-arch",
+          "x-stainless-lang",
+          "x-stainless-os",
+          "x-stainless-package-version",
+          "x-stainless-retry-count",
+          "x-stainless-runtime",
+          "x-stainless-runtime-version",
+          "x-stainless-timeout"
+        ]
+      },
+      {
+        "at": 1796490140.5393114,
+        "method": "POST",
+        "path": "/v1/messages?beta=true",
+        "status": 429,
+        "headers": {
+          "content-type": "application/json",
+          "request-id": "req_fake_pi_usage_limit",
+          "anthropic-ratelimit-unified-status": "rejected",
+          "anthropic-ratelimit-unified-reset": "1796497340",
+          "anthropic-ratelimit-unified-representative-claim": "five_hour",
+          "anthropic-ratelimit-unified-5h-status": "rejected",
+          "anthropic-ratelimit-unified-5h-reset": "1796497340",
+          "anthropic-ratelimit-unified-5h-utilization": "1.0",
+          "anthropic-ratelimit-unified-7d-status": "allowed",
+          "anthropic-ratelimit-unified-7d-reset": "1796890140",
+          "anthropic-ratelimit-unified-7d-utilization": "0.4",
+          "anthropic-ratelimit-unified-overage-status": "rejected",
+          "anthropic-ratelimit-unified-overage-disabled-reason": "org_level_disabled"
+        },
+        "model": "fake-model",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "accept-language",
+          "anthropic-dangerous-direct-browser-access",
+          "anthropic-version",
+          "connection",
+          "content-length",
+          "content-type",
+          "host",
+          "sec-fetch-mode",
+          "user-agent",
+          "x-stainless-arch",
+          "x-stainless-lang",
+          "x-stainless-os",
+          "x-stainless-package-version",
+          "x-stainless-retry-count",
+          "x-stainless-runtime",
+          "x-stainless-runtime-version",
+          "x-stainless-timeout"
+        ]
+      }
+    ]
+  },
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}

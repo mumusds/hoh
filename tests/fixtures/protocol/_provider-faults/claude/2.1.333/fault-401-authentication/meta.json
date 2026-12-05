@@ -1,0 +1,172 @@
+{
+  "agent": "claude",
+  "cli_version": "2.1.333",
+  "case": "fault-401-authentication",
+  "argv": [
+    "env",
+    "--unset=XDG_RUNTIME_DIR",
+    "--unset=DBUS_SESSION_BUS_ADDRESS",
+    "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/bin/claude",
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--dangerously-skip-permissions"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 1,
+  "recorded_at": "2026-12-05T17:01:48.720714+00:00",
+  "mode": "fake-provider",
+  "notes": "API key; every request answered 401 authentication_error; claude retries a 401 itself (10 times with backoff by default), two retries allowed to keep the case short",
+  "env_overrides": [
+    "ANTHROPIC_BASE_URL=<fake provider>",
+    "HOME, XDG_*_HOME and TMPDIR=<fresh empty temp dirs>",
+    "DISABLE_AUTOUPDATER=1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+    "PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin",
+    "DISABLE_AUTOUPDATER=1",
+    "DISABLE_UPDATES=1",
+    "ANTHROPIC_API_KEY=<dummy>",
+    "CLAUDE_CODE_MAX_RETRIES=2"
+  ],
+  "provider": {
+    "scenario": "claude-401",
+    "answers": {
+      "routes": [
+        {
+          "method": "POST",
+          "path_prefix": "/v1/messages",
+          "responses": [
+            {
+              "status": 401,
+              "headers": {
+                "request-id": "req_fake_401"
+              },
+              "body": {
+                "type": "error",
+                "error": {
+                  "type": "authentication_error",
+                  "message": "invalid x-api-key"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "default": {
+        "status": 404,
+        "body": {
+          "type": "error",
+          "error": {
+            "type": "not_found_error",
+            "message": "fake provider: no route"
+          }
+        }
+      }
+    },
+    "requests": [
+      {
+        "at": 1796490106.7181957,
+        "method": "POST",
+        "path": "/v1/messages?beta=true",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "request-id": "req_fake_401"
+        },
+        "model": "claude-opus-5-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "anthropic-beta",
+          "anthropic-dangerous-direct-browser-access",
+          "anthropic-version",
+          "connection",
+          "content-length",
+          "content-type",
+          "host",
+          "user-agent",
+          "x-app",
+          "x-claude-code-session-id",
+          "x-stainless-arch",
+          "x-stainless-lang",
+          "x-stainless-os",
+          "x-stainless-package-version",
+          "x-stainless-retry-count",
+          "x-stainless-runtime",
+          "x-stainless-runtime-version",
+          "x-stainless-timeout"
+        ]
+      },
+      {
+        "at": 1796490107.3265047,
+        "method": "POST",
+        "path": "/v1/messages?beta=true",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "request-id": "req_fake_401"
+        },
+        "model": "claude-opus-5-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "anthropic-beta",
+          "anthropic-dangerous-direct-browser-access",
+          "anthropic-version",
+          "connection",
+          "content-length",
+          "content-type",
+          "host",
+          "user-agent",
+          "x-app",
+          "x-claude-code-session-id",
+          "x-stainless-arch",
+          "x-stainless-lang",
+          "x-stainless-os",
+          "x-stainless-package-version",
+          "x-stainless-retry-count",
+          "x-stainless-runtime",
+          "x-stainless-runtime-version",
+          "x-stainless-timeout"
+        ]
+      },
+      {
+        "at": 1796490108.3618612,
+        "method": "POST",
+        "path": "/v1/messages?beta=true",
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "request-id": "req_fake_401"
+        },
+        "model": "claude-opus-5-5",
+        "request_headers": [
+          "accept",
+          "accept-encoding",
+          "anthropic-beta",
+          "anthropic-dangerous-direct-browser-access",
+          "anthropic-version",
+          "connection",
+          "content-length",
+          "content-type",
+          "host",
+          "user-agent",
+          "x-app",
+          "x-claude-code-session-id",
+          "x-stainless-arch",
+          "x-stainless-lang",
+          "x-stainless-os",
+          "x-stainless-package-version",
+          "x-stainless-retry-count",
+          "x-stainless-runtime",
+          "x-stainless-runtime-version",
+          "x-stainless-timeout"
+        ]
+      }
+    ]
+  },
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}

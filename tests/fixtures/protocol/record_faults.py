@@ -15,6 +15,14 @@ meta.json with `mode: fake-provider` and the fake provider's log of every reques
 `_provider-faults/<agent>/<version>/<case>/`, and a version directory is published in one rename only when every case
 is valid. The leading `_` keeps these directories out of compat-manifest.json and of the live recorder's cases: they
 are not a CLI version's verification.
+
+    python3 tests/fixtures/protocol/record_faults.py --agent-snapshot <C'> [--agents ...]   (or HOH_AGENT_SNAPSHOT=<C'>)
+
+records the copies in a registered agent snapshot C' (docs/adr/ADR-045.md decision 2, S2-b): `agent_snapshot.py verify`
+must say OK before anything starts (again inside the namespace and after the run), each agent is the copy snapshot.json
+registers (`<C'>/<launcher_relpath>`; pi's `<C'>/node/bin/node <C'>/<implementation_relpath>`) with
+PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin, no user launcher and nothing under ~/.pi is read or run, <C'> itself is
+bind-mounted read-only in the namespace, and the version directory is the registered version.
 """
 from __future__ import annotations
 
@@ -38,6 +46,7 @@ _spec = importlib.util.spec_from_file_location('record', HERE / 'record.py')
 record = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(record)
 expect, typed = record.expect, record.typed
+import agent_snapshot  # noqa: E402  (tools/ is on sys.path through record.py)
 
 # --- the fake provider ---------------------------------------------------------------------------------------------
 
@@ -173,6 +182,30 @@ SCENARIOS['pi-billing'] = anthropic(400, {'request-id': 'req_fake_pi_billing'}, 
                                     'Your credit balance is too low to access the Anthropic API. '
                                     'Please go to Plans & Billing to upgrade or purchase credits.')
 
+# The shapes ADR-045 decision 6's rule table had no recording of (S2-b, handover row "无录制"): authentication and
+# permission refusals, a payment refusal, and a 5xx that is not the overloaded code.
+SCENARIOS['claude-401'] = anthropic(401, {'request-id': 'req_fake_401'}, 'authentication_error', 'invalid x-api-key')
+SCENARIOS['claude-403'] = anthropic(403, {'request-id': 'req_fake_403'}, 'permission_error',
+                                    'Your API key does not have permission to use the specified resource.')
+SCENARIOS['codex-401'] = responses_api(401, {'x-request-id': 'req_fake_401'}, {
+    'type': 'invalid_request_error', 'code': 'invalid_api_key',
+    'message': 'Incorrect API key provided: fake-key***. You can find your API key at the provider.'})
+SCENARIOS['codex-500'] = responses_api(500, {'retry-after': '2', 'x-request-id': 'req_fake_500'}, {
+    'type': 'server_error', 'code': 'server_error', 'message': 'The server had an error while processing your request.'})
+SCENARIOS['codex-502'] = {'routes': [{'method': 'POST', 'path_prefix': '/v1/responses', 'responses': [
+    {'status': 502, 'headers': {'retry-after': '2', 'x-request-id': 'req_fake_502'}, 'body': {'error': {'message': 'Bad gateway'}}}]}],
+    'default': {'status': 404, 'body': {'error': {'type': 'not_found', 'message': 'fake provider: no route'}}}}
+# What the provider answers a client that sends no credentials at all, on every path and method (a WebSocket upgrade too).
+SCENARIOS['codex-unauthenticated'] = {'routes': [{'path_prefix': '/', 'responses': [
+    {'status': 401, 'headers': {'x-request-id': 'req_fake_unauthenticated'},
+     'body': {'error': {'message': 'Missing bearer or basic authentication in header', 'type': 'invalid_request_error',
+                        'param': None, 'code': None}}}]}]}
+SCENARIOS['pi-401'] = anthropic(401, {'request-id': 'req_fake_pi_401'}, 'authentication_error', 'invalid x-api-key')
+SCENARIOS['pi-403'] = anthropic(403, {'request-id': 'req_fake_pi_403'}, 'permission_error',
+                                'Your API key does not have permission to use the specified resource.')
+SCENARIOS['pi-402'] = anthropic(402, {'request-id': 'req_fake_pi_402'}, 'billing_error',
+                                'Payment required: your account has an outstanding balance.')
+
 # --- validators: each case's own check of the outcome it claims ----------------------------------------------------
 
 
@@ -270,6 +303,34 @@ def v_claude_usage_limit(fs, rc, meta, sent, ctx):
     return out
 
 
+def v_claude_auth(status: int, retries: int):
+    """An API-key refusal: the final assistant `authentication_failed` and the failed result both carry the status (the
+    rule table keys on them, S2-b). Claude 2.1.333 retries a 401 itself (`system/api_retry` with the same error and
+    status, CLAUDE_CODE_MAX_RETRIES of them; 10 with backoff when unset) and does not retry a 403."""
+    def check(fs, rc, meta, sent, ctx):
+        out: list[str] = []
+        claude_api_error(fs, rc, out, status, 'authentication_failed')
+        retried = [f for f in typed(fs, 'system') if f.get('subtype') == 'api_retry']
+        expect(out, len(retried) == retries, f'{len(retried)} api_retry frames, not {retries}')
+        for f in retried:
+            expect(out, f.get('error_status') == status and f.get('error') == 'authentication_failed', f'api_retry {f}')
+        expect(out, statuses(meta) == [status] * (retries + 1), f'the fake provider answered {statuses(meta)}, not {retries + 1} {status}')
+        return out
+    return check
+
+
+def v_claude_unauthenticated(fs, rc, meta, sent, ctx):
+    """No credentials at all: claude refuses before any request, with the authentication failure on the stream."""
+    out: list[str] = []
+    errs = [f for f in typed(fs, 'assistant') if f.get('error')]
+    expect(out, [f.get('error') for f in errs] == ['authentication_failed'], f'assistant errors {[f.get("error") for f in errs]}')
+    result = record.claude_result(fs, rc, out)
+    expect(out, result.get('is_error') is True, 'result is not an error')
+    expect(out, rc not in (0, None), f'exit code {rc}')
+    expect(out, statuses(meta) == [], f'the fake provider was asked {statuses(meta)}: a request without credentials')
+    return out
+
+
 def notifications(fs: list[dict], method: str) -> list[dict]:
     return [f.get('params', {}) for f in fs if f.get('method') == method]
 
@@ -327,6 +388,70 @@ def v_codex_app_usage_limit(fs, rc, meta, sent, ctx):
     error = codex_failed_turn(fs, out)
     expect(out, error.get('codexErrorInfo') == 'usageLimitExceeded', f'codexErrorInfo {error.get("codexErrorInfo")}')
     expect(out, statuses(meta) == [429], f'the fake provider answered {statuses(meta)}, not one 429')
+    return out
+
+
+def codex_final_error(fs: list[dict], out: list[str], info) -> None:
+    """The one final `error` notification (willRetry false) and the failed turn both carry `info`."""
+    final = [e for e in notifications(fs, 'error') if e.get('willRetry') is False]
+    expect(out, [e.get('error', {}).get('codexErrorInfo') for e in final] == [info], f'final error notifications {final}')
+    error = codex_failed_turn(fs, out)
+    expect(out, error.get('codexErrorInfo') == info, f'codexErrorInfo {error.get("codexErrorInfo")}')
+
+
+def v_codex_app_401(fs, rc, meta, sent, ctx):
+    """A configured provider's key refused (401): codex 0.174.0 retries it as a stream disconnect five times, then
+    ends with httpConnectionFailed{401} (not `unauthorized`)."""
+    out: list[str] = []
+    codex_retried(fs, out, {'responseStreamDisconnected': {'httpStatusCode': 401}})
+    codex_final_error(fs, out, {'httpConnectionFailed': {'httpStatusCode': 401}})
+    expect(out, statuses(meta) == [401] * 6, f'the fake provider answered {statuses(meta)}, not six 401s')
+    return out
+
+
+def v_codex_app_unauthenticated(fs, rc, meta, sent, ctx):
+    """No login and no key (empty CODEX_HOME), the built-in provider at the fake provider: the WebSocket upgrade (GET)
+    then, after codex falls back, HTTP (POST) are refused with 401, each retried by codex as a stream disconnect
+    {401}; the turn ends with httpConnectionFailed{401} (0.174.0 sends no `unauthorized` here either)."""
+    out: list[str] = []
+    retrying = [e for e in notifications(fs, 'error') if e.get('willRetry') is True]
+    expect(out, bool(retrying) and all(e.get('error', {}).get('codexErrorInfo') == {'responseStreamDisconnected': {'httpStatusCode': 401}}
+                                       for e in retrying), f'retrying errors {[e.get("error", {}).get("codexErrorInfo") for e in retrying]}')
+    codex_final_error(fs, out, {'httpConnectionFailed': {'httpStatusCode': 401}})
+    expect(out, bool(statuses(meta)) and set(statuses(meta)) == {401}, f'the fake provider answered {statuses(meta)}, not only 401s')
+    methods = {r.get('method') for r in requests(meta)}
+    expect(out, methods == {'GET', 'POST'}, f'request methods {sorted(map(str, methods))}: not the WebSocket upgrade and the HTTP fallback')
+    return out
+
+
+def v_codex_app_5xx(status: int, retried, info, count: int):
+    """A 5xx that is not the overloaded code: retried as a stream disconnect five times (`retried`), `count` requests
+    Retry-After apart, then `info`."""
+    def check(fs, rc, meta, sent, ctx):
+        out: list[str] = []
+        codex_retried(fs, out, {'responseStreamDisconnected': {'httpStatusCode': retried}})
+        codex_final_error(fs, out, info)
+        expect(out, statuses(meta) == [status] * count, f'the fake provider answered {statuses(meta)}, not {count} {status}s')
+        expect(out, all(g >= 1.9 for g in gaps(meta)), f'requests {gaps(meta)} s apart: Retry-After not waited')
+        return out
+    return check
+
+
+EXEC_401 = 'unexpected status 401 Unauthorized'
+
+
+def v_codex_exec_unauthenticated(fs, rc, meta, sent, ctx):
+    """No login and no key (empty CODEX_HOME): the terminal error and turn.failed start with the 401 text; every
+    earlier error frame is codex's own `Reconnecting...` retry."""
+    out: list[str] = []
+    errors = [str(f.get('message', '')) for f in typed(fs, 'error')]
+    final = [m for m in errors if not m.startswith('Reconnecting...')]
+    expect(out, len(final) == 1 and final[0].startswith(EXEC_401), f'terminal error frames {final}')
+    expect(out, bool(errors) and errors[-1] == (final or [''])[-1], 'the terminal error is not the last error frame')
+    failed = typed(fs, 'turn.failed')
+    expect(out, len(failed) == 1 and str(failed[0].get('error', {}).get('message', '')).startswith(EXEC_401), f'turn.failed {failed}')
+    expect(out, rc not in (0, None), f'exit code {rc}')
+    expect(out, bool(statuses(meta)) and set(statuses(meta)) == {401}, f'the fake provider answered {statuses(meta)}, not only 401s')
     return out
 
 
@@ -393,6 +518,27 @@ def v_pi_billing(fs, rc, meta, sent, ctx):
     return out
 
 
+def v_pi_auth(status: int):
+    def check(fs, rc, meta, sent, ctx):
+        out: list[str] = []
+        pi_failed_run(fs, meta, out, status, retried=False)
+        return out
+    return check
+
+
+def v_pi_no_api_key(fs, rc, meta, sent, ctx):
+    """No provider key anywhere (empty agent dir, no key variables): pi refuses the prompt itself, no request."""
+    out: list[str] = []
+    state = [f for f in typed(fs, 'response') if f.get('id') == 's1']
+    expect(out, len(state) == 1 and state[0].get('success') is True, f'get_state response {state}')
+    prompt = [f for f in typed(fs, 'response') if f.get('id') == 'p1']
+    expect(out, len(prompt) == 1 and prompt[0].get('success') is False
+           and str(prompt[0].get('error', '')).startswith('No API key found'), f'prompt response {prompt}')
+    expect(out, not typed(fs, 'agent_end'), 'an agent_end after a refused prompt')
+    expect(out, statuses(meta) == [], f'the fake provider was asked {statuses(meta)}')
+    return out
+
+
 VALIDATORS = {
     ('claude', 'fault-429-retry-after-long'): v_claude_429_long,
     ('claude', 'fault-429-retry-after-short'): v_claude_429_short,
@@ -406,21 +552,110 @@ VALIDATORS = {
     ('pi', 'rpc-fault-503-retry-after'): v_pi_503,
     ('pi', 'rpc-fault-usage-limit'): v_pi_usage_limit,
     ('pi', 'rpc-fault-billing-no-retry'): v_pi_billing,
+    ('claude', 'fault-401-authentication'): v_claude_auth(401, 2),
+    ('claude', 'fault-403-permission'): v_claude_auth(403, 0),
+    ('claude', 'fault-unauthenticated'): v_claude_unauthenticated,
+    ('codex', 'app-server-fault-401-invalid-key'): v_codex_app_401,
+    ('codex', 'app-server-fault-500-retry-after'): v_codex_app_5xx(500, None, 'internalServerError', 30),
+    ('codex', 'app-server-fault-502-retry-after'): v_codex_app_5xx(502, 502, {'httpConnectionFailed': {'httpStatusCode': 502}}, 30),
+    ('codex', 'app-server-fault-unauthenticated'): v_codex_app_unauthenticated,
+    ('codex', 'exec-fault-unauthenticated'): v_codex_exec_unauthenticated,
+    ('pi', 'rpc-fault-401-authentication'): v_pi_auth(401),
+    ('pi', 'rpc-fault-403-permission'): v_pi_auth(403),
+    ('pi', 'rpc-fault-402-payment'): v_pi_auth(402),
+    ('pi', 'rpc-fault-no-api-key'): v_pi_no_api_key,
 }
 record.VALIDATORS.update(VALIDATORS)  # record.Recording.save judges each case by its validator (this module's copy)
+
+# --- the agent snapshot C' (ADR-045 decision 2) ---------------------------------------------------------------------
+
+SNAPSHOT_TAIL = '/usr/bin:/bin'
+SWITCHES = {'DISABLE_AUTOUPDATER': '1', 'DISABLE_UPDATES': '1'}  # the E-probe update switches (decision 2)
+
+
+class SnapshotRefused(RuntimeError):
+    """The agent snapshot does not verify OK (NOT_REGISTERED or MODIFIED), or changed during the run."""
+
+
+class Snapshot:
+    """A registered agent snapshot: verified OK on construction, every agent resolved from its snapshot.json."""
+
+    def __init__(self, path: Path | str):
+        res, reg = agent_snapshot.verify_registration(Path(path))
+        if res['result'] != 'OK' or reg is None:
+            raise SnapshotRefused(f'agent snapshot {path}: verify {res["result"]}: {res["detail"]}')
+        self.verified, self.reg, self.path = res, reg, Path(res['path'])
+
+    @property
+    def env_path(self) -> str:
+        return f'{self.path}/bin:{self.path}/node/bin:{SNAPSHOT_TAIL}'
+
+    def launcher(self, agent: str) -> Path:
+        return self.path / self.reg['agents'][agent]['launcher_relpath']
+
+    def implementation(self, agent: str) -> Path:
+        return self.path / self.reg['agents'][agent]['implementation_relpath']
+
+    def node(self) -> Path:
+        return self.path / self.reg['node']['relpath']
+
+    def version(self, agent: str) -> str:
+        return self.reg['agents'][agent]['semver']
+
+    def version_line(self, agent: str) -> str:
+        return self.reg['agents'][agent]['version_line']
+
+    def identity(self, agent: str) -> dict:
+        """The snapshot's identity and the agent's registered copies, hashed now (before == after is required)."""
+        a = self.reg['agents'][agent]
+        return {'agent_snapshot': {k: self.verified[k] for k in ('path', 'snapshot_id', 'closure_sha256', 'snapshot_json_sha256')},
+                'launcher_relpath': a['launcher_relpath'], 'launcher_sha256': record.file_sha256(self.launcher(agent)),
+                'implementation_relpath': a['implementation_relpath'],
+                'implementation_sha256': record.file_sha256(self.implementation(agent)),
+                'node_relpath': self.reg['node']['relpath'], 'node_sha256': record.file_sha256(self.node())}
+
+    def check(self) -> None:
+        """verify again: still OK and still the same registration."""
+        res = agent_snapshot.verify(self.path)
+        if res['result'] != 'OK' or any(res[k] != self.verified[k] for k in ('snapshot_id', 'closure_sha256', 'snapshot_json_sha256')):
+            raise SnapshotRefused(f'agent snapshot {self.path} changed: verify {res["result"]} {res["closure_sha256"]}: {res["detail"]}')
+
+
+SNAPSHOT: Snapshot | None = None  # set by inside() when the run records a snapshot's copies
+
+
+def agent_command(agent: str) -> str:
+    """The agent's argv[0]: the registered copy in the snapshot, else the name on PATH (the legacy recordings)."""
+    return str(SNAPSHOT.launcher(agent)) if SNAPSHOT is not None else agent
+
+
+def snapshot_version(agent: str) -> str:
+    """The copy's `--version` in an isolated environment, which must print the registered version line; its semver."""
+    env, home = isolated()
+    out, err, rc, how = record.run(record.claude_isolated_argv([agent_command(agent), '--version']), b'', home, timeout=60,
+                                   env=env, descendant_grace=1)
+    lines = out.decode('utf-8', 'replace').strip().splitlines()
+    line = lines[0].strip() if lines else ''
+    if rc != 0 or line != SNAPSHOT.version_line(agent):
+        raise record.RecordingFailed(f'{agent_command(agent)} --version exited {rc} ({how}) printing {line!r}; '
+                                     f'the snapshot registers {SNAPSHOT.version_line(agent)!r}')
+    return SNAPSHOT.version(agent)
+
 
 # --- the sealed namespace ------------------------------------------------------------------------------------------
 
 # What the outer process passes to the inner one; nothing that could name a key, a login or the operator's home.
+# TMPDIR places the recorder's own temporary directories (the agents get fresh ones of their own).
 KEEP = ('PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TZ', 'USER', 'LOGNAME', 'SHELL', 'XDG_RUNTIME_DIR',
-        'DBUS_SESSION_BUS_ADDRESS', 'HOH_FAULTS_PI_NODE')
+        'DBUS_SESSION_BUS_ADDRESS', 'HOH_FAULTS_PI_NODE', 'TMPDIR')
 # TEST-NET addresses (RFC 5737, RFC 3849): nothing answers them; a sealed namespace has no route to them.
 PROBES = (('192.0.2.1', 443, socket.AF_INET), ('2001:db8::1', 443, socket.AF_INET6))
 
 
 def outer_command(argv: list[str], env: dict[str, str], uid: int, gid: int, python: str, pi_home: Path | None = None) -> list[str]:
     """This script again, inside a new network namespace with only loopback up, as `uid`/`gid`. With `pi_home` (pi
-    selected) the namespace is also a private mount namespace in which pi_home is bind-mounted read-only."""
+    selected, or the agent snapshot) the namespace is also a private mount namespace in which it is bind-mounted
+    read-only."""
     passed = [f'{k}={v}' for k, v in sorted(env.items()) if k in KEEP]
     inner = ['env', '-i', *passed, python, '-I', str(Path(__file__).resolve()), '--inside', *argv]
     become = f'exec setpriv --reuid={uid} --regid={gid} --init-groups -- "$@"'
@@ -458,8 +693,11 @@ PROMPT = f'Reply with exactly {record.TOKEN} and nothing else.'
 
 def isolated() -> tuple[dict[str, str], Path]:
     """An environment with a fresh HOME (XDG and temporary directories in it) and no key, login or config of the
-    operator's: record.py's allow-list for an unauthenticated claude."""
+    operator's: record.py's allow-list for an unauthenticated claude. For a snapshot, its PATH and both update
+    switches (the E-probe's)."""
     env = record.claude_isolated_env(record.ENV)
+    if SNAPSHOT is not None:
+        env |= {'PATH': SNAPSHOT.env_path, **SWITCHES}
     return env, Path(env['HOME'])
 
 
@@ -475,8 +713,12 @@ def case(rec, name: str, scenario: str, run, notes: str, env_overrides: list[str
     return rec.save(name, argv, sent, out, err, rc, notes, extra, stop=how)
 
 
+def snapshot_shown() -> list[str]:
+    return ["PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin", 'DISABLE_AUTOUPDATER=1', 'DISABLE_UPDATES=1'] if SNAPSHOT is not None else []
+
+
 def claude(rec) -> None:
-    base = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions']
+    base = [agent_command('claude'), '-p', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions']
     api_key = {'ANTHROPIC_API_KEY': 'sk-ant-api03-fake-key-for-a-local-fake-provider'}
     oauth = {'CLAUDE_CODE_OAUTH_TOKEN': 'sk-ant-oat01-fake-token-for-a-local-fake-provider'}
 
@@ -491,7 +733,7 @@ def claude(rec) -> None:
         return run
 
     shown = ['ANTHROPIC_BASE_URL=<fake provider>', 'HOME, XDG_*_HOME and TMPDIR=<fresh empty temp dirs>',
-             'DISABLE_AUTOUPDATER=1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1']
+             'DISABLE_AUTOUPDATER=1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1'] + snapshot_shown()
     case(rec, 'fault-429-retry-after-long', 'claude-429-long', runner(api_key),
          'API key; every request answered 429 with Retry-After: 120', shown + ['ANTHROPIC_API_KEY=<dummy>'])
     case(rec, 'fault-429-retry-after-short', 'claude-429-short', runner(api_key, {'CLAUDE_CODE_MAX_RETRIES': '2'}),
@@ -502,6 +744,14 @@ def claude(rec) -> None:
     case(rec, 'fault-usage-limit', 'claude-usage-limit', runner(oauth),
          'subscriber (OAuth token); every request answered 429 with the unified headers of a rejected 5-hour limit',
          shown + ['CLAUDE_CODE_OAUTH_TOKEN=<dummy>'])
+    case(rec, 'fault-401-authentication', 'claude-401', runner(api_key, {'CLAUDE_CODE_MAX_RETRIES': '2'}),
+         'API key; every request answered 401 authentication_error; claude retries a 401 itself (10 times with backoff '
+         'by default), two retries allowed to keep the case short',
+         shown + ['ANTHROPIC_API_KEY=<dummy>', 'CLAUDE_CODE_MAX_RETRIES=2'])
+    case(rec, 'fault-403-permission', 'claude-403', runner(api_key),
+         'API key; every request answered 403 permission_error', shown + ['ANTHROPIC_API_KEY=<dummy>'])
+    case(rec, 'fault-unauthenticated', 'claude-401', runner({}),
+         'no key, token or login at all (fresh HOME); a request, if any, would be answered 401', shown)
 
 
 CODEX_CONFIG = '''model = "gpt-fake-5"
@@ -515,6 +765,19 @@ wire_api = "responses"
 '''
 
 
+def codex_unauthenticated_env(url: str) -> dict[str, str]:
+    """An empty CODEX_HOME: no login, no config file, no key (the built-in provider is pointed at the fake provider on
+    the command line, `-c openai_base_url=...`: 0.174.0 does not read OPENAI_BASE_URL for it)."""
+    env, home = isolated()
+    codex_home = home / '.codex'
+    codex_home.mkdir()
+    return env | {'CODEX_HOME': str(codex_home)}
+
+
+def base_url_override(url: str) -> list[str]:
+    return ['-c', f'openai_base_url="{url}/v1"']
+
+
 def codex_env(url: str) -> dict[str, str]:
     env, home = isolated()
     codex_home = home / '.codex'
@@ -526,29 +789,43 @@ def codex_env(url: str) -> dict[str, str]:
 class AppServer(record.AppServer):
     """record.py's App Server driver in an environment of its own."""
 
-    def __init__(self, cwd: Path, env: dict[str, str]):
-        self.p = record.Proc(record.claude_isolated_argv(['codex', 'app-server']), cwd, env)
+    def __init__(self, cwd: Path, env: dict[str, str], more: list[str] | None = None):
+        self.p = record.Proc(record.claude_isolated_argv([agent_command('codex'), 'app-server', *(more or [])]), cwd, env)
         self.next_id = 0
 
 
 def codex(rec) -> None:
-    def app_server(url: str):
-        s = AppServer(record.workdir(), codex_env(url))
-        s.start()
-        thread = s.thread({'approvalPolicy': 'never', 'sandbox': 'danger-full-access'})
-        s.send('turn/start', {'threadId': thread, 'input': record.text(PROMPT)})
-        s.wait(record.turn_done(thread), timeout=300)
-        how = s.p.stop(grace=20)
-        return ['codex', 'app-server'], s.p.sent, s.p.out, s.p.err, s.p.returncode, how
+    command = agent_command('codex')
 
-    def exec_(url: str):
-        argv = ['codex', 'exec', '--json', '--dangerously-bypass-approvals-and-sandbox', '-']
-        out, err, rc, how = record.run(record.claude_isolated_argv(argv), PROMPT.encode(), record.workdir(), timeout=300,
-                                       env=codex_env(url))
-        return argv, PROMPT.encode(), out, err, rc, how
+    def app_server_with(env_of, override=None):
+        def app_server(url: str):
+            more = override(url) if override else []
+            s = AppServer(record.workdir(), env_of(url), more)
+            s.start()
+            thread = s.thread({'approvalPolicy': 'never', 'sandbox': 'danger-full-access'})
+            s.send('turn/start', {'threadId': thread, 'input': record.text(PROMPT)})
+            s.wait(record.turn_done(thread), timeout=300)
+            how = s.p.stop(grace=20)
+            shown = [command, 'app-server', *(['-c', 'openai_base_url="<fake provider>/v1"'] if more else [])]
+            return shown, s.p.sent, s.p.out, s.p.err, s.p.returncode, how
+        return app_server
 
+    def exec_with(env_of, override=None):
+        def exec_(url: str):
+            more = override(url) if override else []
+            argv = [command, 'exec', *more, '--json', '--dangerously-bypass-approvals-and-sandbox', '-']
+            out, err, rc, how = record.run(record.claude_isolated_argv(argv), PROMPT.encode(), record.workdir(), timeout=300,
+                                           env=env_of(url))
+            shown = [command, 'exec', *(['-c', 'openai_base_url="<fake provider>/v1"'] if more else []),
+                     '--json', '--dangerously-bypass-approvals-and-sandbox', '-']
+            return shown, PROMPT.encode(), out, err, rc, how
+        return exec_
+
+    app_server, exec_ = app_server_with(codex_env), exec_with(codex_env)
     shown = ['CODEX_HOME=<fresh temp dir> holding only config.toml: model_provider "fake" at the fake provider',
-             'HOH_FAKE_PROVIDER_KEY=<dummy>', 'HOME, XDG_*_HOME and TMPDIR=<fresh empty temp dirs>']
+             'HOH_FAKE_PROVIDER_KEY=<dummy>', 'HOME, XDG_*_HOME and TMPDIR=<fresh empty temp dirs>'] + snapshot_shown()
+    empty = ['CODEX_HOME=<fresh empty temp dir>: no login, config file or key',
+             'HOME, XDG_*_HOME and TMPDIR=<fresh empty temp dirs>'] + snapshot_shown()
     case(rec, 'app-server-fault-429-retry-after', 'codex-429', app_server,
          'every request answered 429 with Retry-After: 2 (header only); initialize, thread/start, one turn/start', shown)
     case(rec, 'app-server-fault-503-retry-after', 'codex-503', app_server,
@@ -557,6 +834,19 @@ def codex(rec) -> None:
          'every request answered 429 usage_limit_reached with x-codex primary/secondary window headers', shown)
     case(rec, 'exec-fault-usage-limit', 'codex-usage-limit', exec_,
          'exec --json; every request answered 429 usage_limit_reached with x-codex window headers', shown)
+    case(rec, 'app-server-fault-401-invalid-key', 'codex-401', app_server,
+         'every request answered 401 invalid_api_key; initialize, thread/start, one turn/start', shown)
+    case(rec, 'app-server-fault-500-retry-after', 'codex-500', app_server,
+         'every request answered 500 server_error with Retry-After: 2; initialize, thread/start, one turn/start', shown)
+    case(rec, 'app-server-fault-502-retry-after', 'codex-502', app_server,
+         'every request answered 502 with Retry-After: 2 and no error code; initialize, thread/start, one turn/start', shown)
+    case(rec, 'app-server-fault-unauthenticated', 'codex-unauthenticated',
+         app_server_with(codex_unauthenticated_env, base_url_override),
+         'empty CODEX_HOME, the built-in provider at the fake provider (-c openai_base_url); every request (any path, a '
+         'WebSocket upgrade too) answered 401 as to a client without credentials; initialize, thread/start, one turn/start', empty)
+    case(rec, 'exec-fault-unauthenticated', 'codex-unauthenticated', exec_with(codex_unauthenticated_env, base_url_override),
+         'exec --json, empty CODEX_HOME, the built-in provider at the fake provider (-c openai_base_url); every request '
+         'answered 401 as to a client without credentials', empty)
 
 
 def pi_path() -> str:
@@ -581,6 +871,11 @@ class PiEntry:
     record.py's helper exec'ing the entry with a recorder-written environment, never the launcher (T11S1B-102)."""
 
     def __init__(self) -> None:
+        if SNAPSHOT is not None:  # the registered copies: never ~/.pi (pi_entry reads its install), C' is the read-only bind
+            self.path, self.launcher, self.entry = SNAPSHOT.env_path, SNAPSHOT.launcher('pi'), SNAPSHOT.implementation('pi')
+            self.release, self.package = SNAPSHOT.version('pi'), SNAPSHOT.implementation('pi').parents[2]
+            self.node, self.home = str(SNAPSHOT.node()), SNAPSHOT.path
+            return
         self.path = pi_path()
         link, node = shutil.which('pi', path=self.path), shutil.which('node', path=self.path)
         if not link or not node:
@@ -629,10 +924,22 @@ def pi(rec) -> None:
                  '--provider', 'fake', '--model', 'fake-model']
         return shown, p.sent, p.out, p.err, p.returncode, how
 
+    def no_key(url: str):
+        iso, env = entry.isolation()  # an empty agent dir: no models.json, settings or auth; no key variables
+        cwd = record.workdir()
+        args = ['--mode', 'rpc', '--session-dir', str(cwd / 'pi-sessions')]
+        p, how = record.pi_session(iso.local(args), cwd,
+                                   [{'id': 's1', 'type': 'get_state'}, {'id': 'p1', 'type': 'prompt', 'message': PROMPT}],
+                                   until='response', timeout=60, env=env)
+        record.pi_reports_checked(iso, [])
+        return ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', '--mode', 'rpc', '--session-dir', '<temp>/pi-sessions'], \
+            p.sent, p.out, p.err, p.returncode, how
+
+    bound = "<C'> (the agent snapshot)" if SNAPSHOT is not None else '~/.pi'
     shown = ['PI_CODING_AGENT_DIR=<fresh task dir> holding only models.json', 'PI_OFFLINE=1', 'PI_SKIP_VERSION_CHECK=1',
              'PI_TELEMETRY=0', 'TMPDIR=<fresh task dir>', 'HOME and XDG_*_HOME=<fresh empty temp dirs>', 'no inherited PI_*',
              "pi's package entry under pi's own node through record.py's helper (setpriv --no-new-privs), never the launcher",
-             '~/.pi read-only in the private mount namespace']
+             f'{bound} read-only in the private mount namespace'] + snapshot_shown()[:1]
     common = 'models.json provider "fake" (anthropic-messages) at the fake provider; '
     until = '; get_state then one prompt until agent_settled'
     case(rec, 'rpc-fault-429-retry-after', 'pi-429', run,
@@ -643,6 +950,16 @@ def pi(rec) -> None:
          common + 'every request answered 429 with the unified headers of a rejected 5-hour limit' + until, shown)
     case(rec, 'rpc-fault-billing-no-retry', 'pi-billing', run,
          common + 'every request answered 400 invalid_request_error: credit balance too low (billing)' + until, shown)
+    case(rec, 'rpc-fault-401-authentication', 'pi-401', run,
+         common + 'every request answered 401 authentication_error' + until, shown)
+    case(rec, 'rpc-fault-403-permission', 'pi-403', run,
+         common + 'every request answered 403 permission_error' + until, shown)
+    case(rec, 'rpc-fault-402-payment', 'pi-402', run,
+         common + 'every request answered 402 billing_error' + until, shown)
+    case(rec, 'rpc-fault-no-api-key', 'pi-401', no_key,
+         'empty agent dir (no models.json, settings or auth), no provider key variables, no --provider/--model; a request, '
+         'if any, would be answered 401; get_state then one prompt until both responses',
+         [s.replace(' holding only models.json', ' (empty)') for s in shown])
 
 
 AGENTS = {'claude': claude, 'codex': codex, 'pi': pi}
@@ -655,7 +972,10 @@ def record_agent(agent: str, namespace: dict) -> Path:
     try:
         if agent == 'pi':  # never the launcher: record.py refuses its legacy pi probes (T11S1B-102)
             entry = PiEntry()
-            installed, identity = entry.version, entry.identity
+            installed = entry.version
+            identity = (lambda: SNAPSHOT.identity('pi') | entry.identity()) if SNAPSHOT is not None else entry.identity
+        elif SNAPSHOT is not None:
+            installed, identity = (lambda: snapshot_version(agent)), (lambda: SNAPSHOT.identity(agent))
         else:
             installed, identity = record.INSTALLED_VERSION[agent], lambda: record.binaries(agent)
         version = installed()
@@ -665,6 +985,11 @@ def record_agent(agent: str, namespace: dict) -> Path:
         AGENTS[agent](rec)
         if installed() != version or identity() != before:
             rec.fail('provenance', 'the installed binary changed during the recording')
+        if SNAPSHOT is not None:
+            try:
+                SNAPSHOT.check()
+            except SnapshotRefused as exc:
+                rec.fail('provenance', str(exc))
         rec.publish({'cli_version': version, 'recording_started_at': started, 'recorded_at': record.now(),
                      'recorder': 'tests/fixtures/protocol/record_faults.py', 'namespace': namespace,
                      'provider': 'FakeProvider of record_faults.py on 127.0.0.1', **before})
@@ -678,12 +1003,19 @@ def record_agent(agent: str, namespace: dict) -> Path:
         raise record.RecordingFailed(f'{agent} {version}: {detail}; published fixtures unchanged; staging kept at {where}') from exc
 
 
-def inside(agents: list[str]) -> int:
+def inside(agents: list[str], snapshot: Path | None = None) -> int:
+    global SNAPSHOT
     names, connects = interfaces(), route_out()
     problems = sealed_problems(names, connects)
     if problems:
         print('refusing to run any CLI: ' + '; '.join(problems), file=sys.stderr)
         return 70
+    if snapshot is not None:
+        try:
+            SNAPSHOT = Snapshot(snapshot)
+        except SnapshotRefused as exc:
+            print(f'refusing to run any CLI: {exc}', file=sys.stderr)
+            return 69
     try:
         record.require_scopes()
     except RuntimeError as exc:
@@ -691,7 +1023,12 @@ def inside(agents: list[str]) -> int:
         return 69
     namespace = {'how': 'sudo -n unshare -n; ip link set lo up; setpriv back to the calling user', 'interfaces': names,
                  'route_out': 'ENETUNREACH', 'probed': [f'{h}:{p}' for h, p, _ in PROBES]}
-    if 'pi' in agents:
+    if SNAPSHOT is not None:
+        namespace['how'] = ("sudo -n unshare -n --mount --propagation private; ip link set lo up; the agent snapshot <C'> "
+                            'bind-mounted read-only; setpriv back to the calling user')
+        namespace['agent_snapshot'] = {k: SNAPSHOT.verified[k] for k in ('path', 'snapshot_id', 'closure_sha256', 'snapshot_json_sha256')}
+        namespace['path'] = "<C'>/bin:<C'>/node/bin:" + SNAPSHOT_TAIL
+    elif 'pi' in agents:
         namespace['how'] = ('sudo -n unshare -n --mount --propagation private; ip link set lo up; ~/.pi bind-mounted read-only; '
                             'setpriv back to the calling user')
     previous = record.install_termination_handlers()
@@ -723,18 +1060,32 @@ def inside(agents: list[str]) -> int:
     return 1 if failures else 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--agents', default='claude,codex,pi')
+    ap.add_argument('--agent-snapshot', type=Path, default=None,
+                    help="record the copies in this registered agent snapshot C' (default: $HOH_AGENT_SNAPSHOT, if set)")
     ap.add_argument('--inside', action='store_true', help=argparse.SUPPRESS)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     agents = args.agents.split(',')
     unknown = set(agents) - set(AGENTS)
     if unknown:
         ap.error('unknown agents: ' + ', '.join(sorted(unknown)))
+    chosen = args.agent_snapshot or (Path(os.environ['HOH_AGENT_SNAPSHOT']) if os.environ.get('HOH_AGENT_SNAPSHOT') else None)
     if args.inside:
-        return inside(agents)
+        return inside(agents, chosen)
     env = dict(os.environ)
+    if chosen is not None:  # only the registered copies: no user launcher, nothing under ~/.pi (ADR-045 S2-b)
+        try:
+            snapshot = Snapshot(chosen)
+        except SnapshotRefused as exc:
+            print(f'refusing to record: {exc}', file=sys.stderr)
+            return 69
+        env['PATH'] = snapshot.env_path
+        env.pop('HOH_FAULTS_PI_NODE', None)
+        cmd = outer_command(['--agents', args.agents, '--agent-snapshot', str(snapshot.path)], env, os.getuid(), os.getgid(),
+                            sys.executable, snapshot.path)
+        return record.subprocess.run(cmd).returncode
     node = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'pi-node/current/bin'
     if (node / 'node').exists():
         env['HOH_FAULTS_PI_NODE'] = str(node)  # pi's own node, which its launcher finds under the HOME the runs replace

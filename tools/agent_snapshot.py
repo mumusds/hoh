@@ -9,6 +9,12 @@ delete  removes one registered snapshot by its exact path under the use lock: ls
         change, top-down write restore through directory fds, bottom-up unlink through dir_fd, snapshot.json last.
         SIGINT/SIGTERM/SIGHUP stop delete between steps with exact counts.
 root    prints the snapshot root.
+observe runs every --version/--help probe of the copies (`observe <C'> [--out FILE]`) in the E-probe environment and
+        samples /proc/<pid>/exe, cmdline and the executable mappings of the probe process and every descendant from
+        before its exec until it exits, each path classified by decision 1's class table (K1 K0 K3 K4a K2 K4b, first
+        hit), with the E1/E2 offline identity of the copy (S2-b, S2D-F-100).
+probe   runs one registered copy (`probe <C'> <agent> [--out FILE] -- <args>`) in the E-probe environment, verify OK
+        before and after, and records its stdout byte-exact with its provenance (S2-b: the real `exec resume --help`).
 
 Below a pinned root (the snapshot root, .staging, a snapshot or staging directory) every component is opened with
 openat(O_DIRECTORY|O_NOFOLLOW) and every change goes through those fds; an entry's identity is (st_dev, st_ino,
@@ -18,7 +24,7 @@ it at that moment (DC-S2B-FD; the same-user residual is ADR-045 decision 2).
 Exit codes: 0 done / OK; 1 failed / MODIFIED / refused; 3 BLOCKED / NOT_REGISTERED; 2 usage.
 """
 from __future__ import annotations
-import argparse,contextlib,errno,fcntl,hashlib,json,os,platform,re,secrets,shutil,signal,stat,subprocess,sys
+import argparse,contextlib,errno,fcntl,hashlib,json,os,platform,re,secrets,shutil,signal,stat,subprocess,sys,time
 from dataclasses import dataclass,field
 from datetime import datetime,timezone
 from pathlib import Path
@@ -1356,6 +1362,290 @@ def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now:
         finally:pins.close()
     finally:restore_handlers(previous)
 
+# ---------------------------------------------------------------- probe of a registered copy (S2-b items 10, 12)
+
+def _verified(c: Path) -> tuple[dict,dict]:
+    res,reg=verify_registration(c)
+    if res['result']!='OK' or reg is None:raise Blocked(f'agent snapshot {c}: verify {res["result"]}: {res["detail"]}')
+    return res,reg
+
+def _unchanged(res: dict) -> None:
+    again=verify(Path(res['path']))
+    if again['result']!='OK' or any(again[k]!=res[k] for k in ('snapshot_id','closure_sha256','snapshot_json_sha256')):
+        raise MakeFailed(f'agent snapshot {res["path"]} changed while it was probed: verify {again["result"]}: {again["detail"]}')
+
+def probe_environment(environ: Mapping[str,str]) -> dict:
+    """The E-probe environment of a probe by names only: what is set, isolated into the empty directory and removed."""
+    _,removed=eprobe_env(environ,Path('.'),Path('.'))
+    return {'set':dict(ENV_SET),'isolated':list(ISOLATED),'isolated_to':"a fresh empty directory under <root>/.staging, removed after",
+            'removed':removed,'path':"<C'>/bin:<C'>/node/bin"+(f':{environ["PATH"]}' if environ.get('PATH') else '')}
+
+def probe_copy(c: Path, agent: str, args: list[str], environ: Mapping[str,str], task: str='agent-snapshot-probe') -> tuple[dict,bytes]:
+    """One registered copy run as `<C'>/<launcher_relpath> <args>` in the E-probe environment; its record and stdout."""
+    if not TASK.match(task):raise ValueError(f'task identifier {task!r} is not a plain name ({TASK.pattern})')
+    res,reg=_verified(Path(c));c=Path(res['path']);a=reg['agents'][agent]
+    previous=install_termination_handlers()
+    try:
+        pins=_prepare_root(c.parent,task)
+        try:r=run_probe(c,pins,environ,[a['launcher_relpath'],*args],task)
+        finally:pins.close()
+    finally:restore_handlers(previous)
+    _unchanged(res)
+    raw=r.pop('_stdout')
+    return ({'snapshot':{k:res[k] for k in ('path','snapshot_id','closure_sha256','snapshot_json_sha256')},'agent':agent,
+             'version_line':a['version_line'],'semver':a['semver'],
+             **{k:a[k] for k in ('launcher_relpath','launcher_sha256','implementation_relpath','implementation_sha256')},
+             'argv':[f"<C'>/{a['launcher_relpath']}",*args],'exit_code':r['exit_code'],'stdout_sha256':hashlib.sha256(raw).hexdigest(),
+             'stderr':r['stderr'],'environment':probe_environment(environ),'recorded_at':utcnow(),
+             'maker':{'tool':TOOL,'tool_sha256':tool_sha256()}},raw)
+
+def write_probe_fixture(out: Path, record: dict, raw: bytes) -> None:
+    """The probe's stdout as `out` (byte-exact) and `provenance.json` beside it; neither may exist yet."""
+    out.parent.mkdir(parents=True,exist_ok=True)
+    prov=out.parent/'provenance.json'
+    for path in (out,prov):
+        if os.path.lexists(path):raise FileExistsError(errno.EEXIST,'a recorded fixture is never overwritten',str(path))
+    with open(out,'xb') as f:f.write(raw)
+    data={'source':'recorded','recorded':True,'file':out.name,'sha256':hashlib.sha256(raw).hexdigest(),
+          'stands_for':[record['agent'],*record['argv'][1:]],'recorder':f'{TOOL} probe (E-probe environment, ADR-045 decision 2)',**record}
+    with open(prov,'x',encoding='utf-8') as f:f.write(json.dumps(data,ensure_ascii=False,indent=2)+'\n')
+
+# ---------------------------------------------------------------- offline exe/maps observation (decision 1, S2-b)
+
+SYSTEM_ROOTS=('/usr','/bin','/sbin','/lib','/lib32','/lib64','/libx32','/etc/alternatives')
+CLASS_VERDICT={'K1':None,'K0':'exe_unclassified','K3':'agent_snapshot_escape','K4a':None,'K2':None,'K4b':'exe_unclassified'}
+OBSERVE_TIMEOUT=60
+DELETED=' (deleted)'
+
+def _within(path: str, root: str) -> bool:
+    root=root.rstrip('/') or '/'
+    return path==root or path.startswith(root+'/')
+
+@dataclass
+class Classes:
+    """Decision 1's class table, applied top-down, first hit (S2D-R-357/402/456): K1 the snapshot, K0 what the check
+    made (E-probe directories, $XDG_CACHE_HOME/hoh-live, evidence), K3 the user's agent installations, K4a the user's
+    agent configuration, K2 the system, K4b anything else. user_home is the account's home from the password database,
+    never the probe's HOME."""
+    snapshot: str
+    check_own: list[str]
+    user_home: str
+    xdg_config: str
+    xdg_cache: str
+    def __post_init__(self) -> None:
+        h=self.user_home.rstrip('/')
+        self.k3=[f'{h}/.local/share/claude',f'{h}/.nvm',f'{h}/.local/share/pi-node',f'{h}/.pi/agent/install',f'{h}/.pi/agent/bin',f'{h}/.local/bin']
+        self.k4a=[f'{h}/.pi/agent',f'{h}/.claude',f'{h}/.codex',self.xdg_config,self.xdg_cache]
+        self.k0=[*self.check_own,f'{self.xdg_cache.rstrip("/")}/hoh-live']
+    def of(self, path: str) -> str:
+        path=path[:-len(DELETED)] if path.endswith(DELETED) else path
+        for cls,roots in (('K1',[self.snapshot]),('K0',self.k0),('K3',self.k3),('K4a',self.k4a),('K2',list(SYSTEM_ROOTS))):
+            if any(_within(path,r) for r in roots):return cls
+        return 'K4b'
+
+def classes_for(c: Path, check_own: list[str], environ: Mapping[str,str], user_home: str|None=None) -> Classes:
+    import pwd
+    home=os.path.realpath(user_home or pwd.getpwuid(os.getuid()).pw_dir)
+    cfg=environ.get('XDG_CONFIG_HOME') or f'{home}/.config';cache=environ.get('XDG_CACHE_HOME') or f'{home}/.cache'
+    return Classes(str(c),[os.path.realpath(p) for p in check_own],home,os.path.realpath(cfg),os.path.realpath(cache))
+
+# ptrace(2) stops at each exec and exit of the probe and every descendant (PTRACE_O_TRACEEXEC/EXIT, followed through
+# fork, vfork and clone): /proc/<pid>/exe and cmdline are sampled at the exec stop, the executable mappings at the exit
+# stop (the address space is still there) and at every other stop, so no image or mapping escapes the sampling however
+# short-lived the process is. EXITKILL ends the tracees should this process die.
+PTRACE_TRACEME,PTRACE_CONT,PTRACE_SETOPTIONS,PTRACE_GETEVENTMSG=0,7,0x4200,0x4201
+PTRACE_OPTIONS=0x2|0x4|0x8|0x10|0x40|0x100000  # TRACEFORK TRACEVFORK TRACECLONE TRACEEXEC TRACEEXIT EXITKILL
+EVENT_FORK,EVENT_VFORK,EVENT_CLONE,EVENT_EXEC,EVENT_EXIT=1,2,3,4,6
+WALL=0x40000000
+_LIBC=None
+
+def _libc():
+    global _LIBC
+    if _LIBC is None:
+        import ctypes
+        _LIBC=ctypes.CDLL(None,use_errno=True)
+        _LIBC.ptrace.argtypes=[ctypes.c_long,ctypes.c_long,ctypes.c_void_p,ctypes.c_void_p];_LIBC.ptrace.restype=ctypes.c_long
+    return _LIBC
+
+def _ptrace(req: int, pid: int, data: int=0) -> int:
+    import ctypes
+    out=ctypes.c_ulong(0)
+    if req==PTRACE_GETEVENTMSG:data=ctypes.addressof(out)  # the message is stored at *data
+    if _libc().ptrace(req,pid,None,ctypes.c_void_p(data))==-1:
+        e=ctypes.get_errno();raise OSError(e,os.strerror(e))
+    return out.value
+
+def _traceme() -> None:
+    """In the forked child before exec: be traced by the parent (the exec then stops with SIGTRAP)."""
+    if _libc().ptrace(PTRACE_TRACEME,0,None,None)==-1:os._exit(126)
+
+def _proc_sample(pid: int) -> dict|None:
+    try:
+        exe=os.readlink(f'/proc/{pid}/exe')
+        with open(f'/proc/{pid}/cmdline','rb') as f:argv=[a.decode('utf-8','replace') for a in f.read().split(b'\0')[:-1]]
+        with open(f'/proc/{pid}/status','rb') as f:
+            st={k:v.strip() for k,_,v in (l.decode('utf-8','replace').partition(':') for l in f)}
+        maps=set()
+        with open(f'/proc/{pid}/maps',encoding='utf-8',errors='surrogateescape') as f:
+            for line in f:
+                parts=line.split(None,5)
+                if len(parts)==6 and 'x' in parts[1] and parts[5].startswith('/'):maps.add(parts[5].rstrip('\n'))
+    except (OSError,ValueError,IndexError):return None
+    return {'exe':exe,'argv':argv,'tgid':int(st.get('Tgid',pid)),'ppid':int(st.get('PPid',0)),'maps':maps}
+
+class _Hashes:
+    def __init__(self):self.seen={}
+    def of(self, path: str) -> str|None:
+        if path.endswith(DELETED) or path.startswith('/memfd:'):return None
+        if path not in self.seen:
+            try:self.seen[path]=file_sha256(Path(path))
+            except OSError:self.seen[path]=None
+        return self.seen[path]
+
+def _observe_once(c: Path, pins: Pins, environ, argv: list[str], task: str, classes_of: Callable[[str],Classes]) -> dict:
+    """One probe under observation, traced from its exec until it and every descendant have exited (see above)."""
+    home=None;procs={};stops=0;out={'stdout':b'','stderr':b''};p=None
+    try:
+        with _shielded():home=_mkdtemp_at(pins.staging_fd,f'{task}-')
+        path=pins.staging_path/home.name
+        if not _same_object(os.stat(path),home.ident):raise MakeFailed(f'E-probe directory {path} is not the directory made')
+        env,_=eprobe_env(environ,path,c);classes=classes_of(str(path))
+        root=None
+        def take(tid: int) -> None:
+            s=_proc_sample(tid)
+            if s is None:return
+            key=(s['tgid'],s['exe'],tuple(s['argv']))
+            rec=procs.setdefault(key,{'pid':s['tgid'],'ppid':s['ppid'],'root':s['tgid']==root,'stage':'probe','exe':s['exe'],
+                                      'argv':s['argv'],'first_stop':stops,'maps':set()})
+            rec['maps']|=s['maps']
+        p=subprocess.Popen([str(c/argv[0]),*argv[1:]],cwd=path,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE,start_new_session=True,preexec_fn=_traceme)
+        tracees:set[int]=set();readers=[]
+        try:
+            import threading
+            readers=[threading.Thread(target=lambda k,f:out.__setitem__(k,f.read()),args=(k,f),daemon=True)
+                     for k,f in (('stdout',p.stdout),('stderr',p.stderr))]
+            for t in readers:t.start()
+            root=p.pid
+            _,status=os.waitpid(root,WALL)  # stopped at its exec (SIGTRAP), the copy's image in place
+            if not os.WIFSTOPPED(status):raise MakeFailed(f'{" ".join(argv)}: no exec stop ({status})')
+            _ptrace(PTRACE_SETOPTIONS,root,PTRACE_OPTIONS);take(root);_ptrace(PTRACE_CONT,root,0)
+            tracees.add(root);started={root};deadline=time.monotonic()+OBSERVE_TIMEOUT;root_gone=None
+            while tracees:
+                if time.monotonic()>deadline or (root_gone and time.monotonic()>root_gone):
+                    raise MakeFailed(f'{" ".join(argv)}: {"did not exit within "+str(OBSERVE_TIMEOUT)+" s" if not root_gone else "descendants outlived the probe by 5 s"}')
+                got=False
+                for tid in list(tracees):
+                    try:w,status=os.waitpid(tid,os.WNOHANG|WALL)
+                    except ChildProcessError:tracees.discard(tid);continue
+                    if w==0:continue
+                    got=True
+                    if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+                        tracees.discard(tid)
+                        if tid==root:
+                            p.returncode=os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
+                            root_gone=time.monotonic()+5
+                        continue
+                    if not os.WIFSTOPPED(status):continue
+                    stops+=1;sig=os.WSTOPSIG(status);event=(status>>16)&0xff;inject=0
+                    if sig==signal.SIGTRAP and event:
+                        take(tid)
+                        if event in (EVENT_FORK,EVENT_VFORK,EVENT_CLONE):tracees.add(_ptrace(PTRACE_GETEVENTMSG,tid))
+                    elif sig==signal.SIGSTOP and tid not in started:started.add(tid)  # an auto-attached tracee's first stop
+                    elif sig!=signal.SIGTRAP:inject=sig
+                    started.add(tid)
+                    try:_ptrace(PTRACE_CONT,tid,inject)
+                    except OSError:pass  # gone (killed) between the stop and the restart
+                if not got:time.sleep(0.0005)
+            for t in readers:t.join(5)
+        except BaseException:
+            # Every tracee is a descendant of the probe this process started: killed by its tid (one that left the
+            # probe's session too), then the group; a stopped tracee would otherwise wait for a restart that never comes.
+            for tid in tracees|{p.pid}:  # a tracee is never reaped by anyone else, so its tid is still its own
+                try:os.kill(tid,signal.SIGKILL)
+                except OSError:pass
+            try:os.killpg(p.pid,signal.SIGKILL)
+            except OSError:pass
+            if p.returncode is None:
+                try:p.wait(5)
+                except (subprocess.TimeoutExpired,ChildProcessError):pass
+            raise
+        finally:
+            for t in readers:t.join(5)
+            if not any(t.is_alive() for t in readers):  # closing a pipe a reader still blocks on would block here
+                for f in (p.stdout,p.stderr):f.close()
+    finally:
+        if home is not None:
+            problem=None
+            try:
+                with _shielded():problem=_remove_owned_dir(pins.staging_fd,home)
+            finally:os.close(home.fd)
+            if problem:raise MakeFailed(f'E-probe directory not removed: {problem}')
+    return {'exit_code':p.returncode,'samples':stops,'eprobe_dir':str(path),'classes':classes,'procs':list(procs.values()),
+            'stdout':out['stdout'],'stderr':out['stderr']}
+
+def _judge(c: Path, reg: dict, agent: str, args: list[str], run: dict, hashes: _Hashes) -> dict:
+    a=reg['agents'][agent];classes=run['classes']
+    impl=str(c/a['implementation_relpath']);node=str(c/reg['node']['relpath']);launcher=os.path.realpath(c/a['launcher_relpath'])
+    processes=[];mappings=[];failures=[];derived=[]
+    for r in run['procs']:
+        if r['stage']=='wrapper':
+            processes.append({k:r[k] for k in ('pid','ppid','root','stage','exe','argv')}|{'exe_class':classes.of(r['exe'])});continue
+        cls=classes.of(r['exe'])
+        processes.append({k:r[k] for k in ('pid','ppid','root','stage','exe','argv')}|{'exe_class':cls,'exe_sha256':hashes.of(r['exe'])})
+        for m in sorted(r['maps']|{r['exe']}):
+            mc=classes.of(m);entry={'pid':r['pid'],'path':m,'class':mc,'sha256':hashes.of(m),'deleted':m.endswith(DELETED)}
+            if entry not in mappings:mappings.append(entry)
+            if CLASS_VERDICT[mc]:failures.append({'reason':CLASS_VERDICT[mc],'pid':r['pid'],'path':m,'class':mc})
+            if mc=='K4a':derived.append({'pid':r['pid'],'path':m,'argv0':(r['argv'] or [''])[0]})
+    probe=[r for r in run['procs'] if r['stage']=='probe']
+    roots=[r for r in probe if r['root']]
+    if a['launcher_relpath']==a['implementation_relpath']:
+        ok=any(r['exe']==impl for r in roots);identity={'rule':'E1','ok':ok,'want_exe':impl}
+    else:
+        e2=any(r['exe']==node and len(r['argv'])>1 and os.path.realpath(r['argv'][1])==launcher for r in roots)
+        identity={'rule':'E2-offline','ok':e2,'want_exe':node,'want_argv1_realpath':launcher}
+        if agent=='codex':
+            on='same_pid' if any(r['exe']==impl for r in roots) else 'child' if any(r['exe']==impl for r in probe if not r['root']) else None
+            identity|={'elf':impl,'elf_on':on}
+    if not identity['ok']:failures.append({'reason':'implementation_outside_snapshot','detail':identity})
+    if agent=='codex' and identity.get('elf_on') is None:status='BLOCKED'  # retried once by the caller
+    else:status='FAIL' if failures else 'PASS'
+    return {'agent':agent,'argv':[f"<C'>/{a['launcher_relpath']}",*args],'exit_code':run['exit_code'],'samples':run['samples'],
+            'eprobe_dir':run['eprobe_dir'],'processes':processes,'mappings':mappings,'identity':identity,'failures':failures,
+            'user_config_derived':derived,'status':status,'stdout_sha256':hashlib.sha256(run['stdout']).hexdigest()}
+
+def observe_snapshot(c: Path, environ: Mapping[str,str], task: str='agent-snapshot-observe', user_home: str|None=None,
+                     probes: dict[str,list[list[str]]]|None=None) -> dict:
+    """Every probe of every agent (version and help) observed; Codex without an ELF sample is observed once more and
+    then BLOCKED (decision 1: a premise not shown, not an escape)."""
+    if not TASK.match(task):raise ValueError(f'task identifier {task!r} is not a plain name ({TASK.pattern})')
+    res,reg=_verified(Path(c));c=Path(res['path'])
+    probes=probes or {agent:[['--version'],*HELP[agent].values()] for agent in AGENTS}
+    hashes=_Hashes();results=[]
+    previous=install_termination_handlers()
+    try:
+        pins=_prepare_root(c.parent,task)
+        try:
+            for agent,arglists in probes.items():
+                for args in arglists:
+                    for attempt in (1,2):
+                        run=_observe_once(c,pins,environ,[reg['agents'][agent]['launcher_relpath'],*args],task,
+                                          lambda eprobe:classes_for(c,[eprobe],environ,user_home))
+                        r=_judge(c,reg,agent,args,run,hashes)|{'attempt':attempt}
+                        if r['status']!='BLOCKED':break
+                    results.append(r)
+        finally:pins.close()
+    finally:restore_handlers(previous)
+    _unchanged(res)
+    status='FAIL' if any(r['status']=='FAIL' for r in results) else 'BLOCKED' if any(r['status']=='BLOCKED' for r in results) else 'PASS'
+    tmp=[m for r in results if r['agent']=='claude' for m in r['mappings']
+         if m['class']=='K0' or (m['class']!='K1' and (_within(m['path'],'/tmp') or m['path'].startswith('/memfd:')))]
+    return {'snapshot':{k:res[k] for k in ('path','snapshot_id','closure_sha256','snapshot_json_sha256')},
+            'versions':{agent:reg['agents'][agent]['version_line'] for agent in AGENTS}|{'node':reg['node']['version_line']},
+            'environment':probe_environment(environ),'status':status,'probes':results,
+            'claude_tmpdir_objects':tmp,'recorded_at':utcnow(),'maker':{'tool':TOOL,'tool_sha256':tool_sha256()}}
+
 # ---------------------------------------------------------------- CLI
 
 def main(argv=None) -> int:
@@ -1366,12 +1656,32 @@ def main(argv=None) -> int:
     v=sub.add_parser('verify');v.add_argument('path',type=Path)
     d=sub.add_parser('delete');d.add_argument('--path',type=Path,required=True);d.add_argument('--root',type=Path)
     sub.add_parser('root')
+    ob=sub.add_parser('observe');ob.add_argument('path',type=Path);ob.add_argument('--out',type=Path)
+    ob.add_argument('--task',default='agent-snapshot-observe',type=lambda v:v if TASK.match(v) else p.error(f'--task must match {TASK.pattern}'))
+    pr=sub.add_parser('probe');pr.add_argument('path',type=Path);pr.add_argument('agent',choices=AGENTS)
+    pr.add_argument('--out',type=Path);pr.add_argument('args',nargs='*',help="the copy's arguments, after --")
+    pr.add_argument('--task',default='agent-snapshot-probe',type=lambda v:v if TASK.match(v) else p.error(f'--task must match {TASK.pattern}'))
     a=p.parse_args(argv)
     out=lambda data:print(json.dumps(data,ensure_ascii=False,indent=2))
     try:
         if a.cmd=='root':print(snapshot_root(os.environ));return 0
         if a.cmd=='verify':
             r=verify(a.path);out(r);return {'OK':0,'MODIFIED':1}.get(r['result'],3)
+        if a.cmd=='observe':
+            r=observe_snapshot(a.path,os.environ,task=a.task)
+            if a.out is not None:
+                with open(a.out,'x',encoding='utf-8') as f:f.write(json.dumps(r,ensure_ascii=False,indent=2)+'\n')
+            out({k:r[k] for k in ('snapshot','status','claude_tmpdir_objects')}|
+                {'probes':[{k:x[k] for k in ('agent','argv','status','identity','failures','attempt')} for x in r['probes']]})
+            return {'PASS':0,'FAIL':1}.get(r['status'],3)
+        if a.cmd=='probe':
+            args=a.args
+            if a.out is not None:
+                for path in (a.out,a.out.parent/'provenance.json'):
+                    if os.path.lexists(path):out({'status':'FAILED','reason':f'{path} exists: a recorded fixture is never overwritten'});return 1
+            rec,raw=probe_copy(a.path,a.agent,args,os.environ,task=a.task)
+            if a.out is not None:write_probe_fixture(a.out,rec,raw)
+            out(rec|{'stdout':raw.decode('utf-8','replace')});return 0 if rec['exit_code']==0 else 1
         root=a.root or snapshot_root(os.environ)
         if a.cmd=='make':out(make(root,os.environ,task=a.task));return 0
         r=delete(a.path,root);out(r);return 0 if r['status']=='DELETED' else 1

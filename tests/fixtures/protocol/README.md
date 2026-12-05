@@ -161,6 +161,27 @@ keeps the directory out of `compat-manifest.json` and of the live recorder's cas
 | pi 1.6.0 | `rpc-fault-usage-limit` | 429 with a rejected 5-hour `anthropic-ratelimit-unified-*` (the claude case's answer): pi retries it as a rate limit (2/4/8 s) and ends the same way; no reset on the stream |
 | pi 1.6.0 | `rpc-fault-billing-no-retry` | 400 `invalid_request_error` "credit balance is too low … Billing": one request, no `auto_retry_*` (pi's retry rule excludes billing), `agent_end`, then `agent_settled` |
 
+**On the agent snapshot (ADR-045 S2-b, 2026-12-05).** `record_faults.py --agent-snapshot <C'>` (or `HOH_AGENT_SNAPSHOT`)
+records only the copies in a registered snapshot C': `tools/agent_snapshot.py verify` must say OK before anything starts
+(again inside the namespace and after each agent), every agent is the copy `snapshot.json` registers (claude and codex
+run as `<C'>/bin/<agent>`, pi as `<C'>/node/bin/node <C'>/<implementation_relpath>` through the helper), PATH is
+`<C'>/bin:<C'>/node/bin:/usr/bin:/bin`, both update switches are set, nothing under `~/.pi` is read or bound (the
+namespace bind-mounts `<C'>` itself read-only instead) and `provenance.json` carries the snapshot identity (id, closure,
+`snapshot.json` sha256, relpaths and hashes, equal before and after). The recorder's own temporary directories follow
+`TMPDIR`. The sets `claude/2.1.333`, `codex/0.174.0` and `pi/1.8.0` were recorded this way on
+`snap-20261205-ac36c23c147a`, every existing case plus the shapes ADR-045 decision 6's rule table had no recording of:
+
+| Agent | Case | What the stream shows |
+|---|---|---|
+| claude 2.1.333 | the four cases above | the same shapes as 2.1.325 (`rate_limit` / `server_error` assistant errors with `api_error_status`, failed results); `retry_delay_ms` of the 3 s case is jittered above 3000 |
+| claude 2.1.333 | `fault-401-authentication` | 401 `authentication_error`: claude retries a 401 itself (`system/api_retry` `error: "authentication_failed"`, `error_status: 401`; 10 times with backoff by default, `CLAUDE_CODE_MAX_RETRIES=2` here), then assistant `error: "authentication_failed"`, `api_error_status: 401` and a failed result with 401 |
+| claude 2.1.333 | `fault-403-permission` | 403 `permission_error`: one request, assistant `authentication_failed` with `api_error_status: 403`, failed result with 403 |
+| claude 2.1.333 | `fault-unauthenticated` | no key, token or login: no request; assistant `authentication_failed` (`Not logged in`) without a status, result `api_error_status: null` |
+| pi 1.8.0 | the four cases above | the same as 1.6.0, with a system message (`message_start`/`message_end` role `system`) before the user message and an `entry_appended` after each `auto_retry_start`, so the line numbers differ |
+| pi 1.8.0 | `rpc-fault-401-authentication`, `rpc-fault-403-permission`, `rpc-fault-402-payment` | one request, not retried, an assistant `errorMessage` `401 {…authentication_error…}` / `403 {…permission_error…}` / `402 {…billing_error…}`, `agent_end` `willRetry: false`, one `agent_settled` |
+| pi 1.8.0 | `rpc-fault-no-api-key` | empty agent dir, no key variables, no `--provider`: `get_state` succeeds, `prompt` `success: false` "No API key found…", no request |
+| codex 0.174.0 | see below | |
+
 The pi 1.5.0 set was re-recorded whole on 2026-11-24 (PI16-B1; the 2026-11-16 set had only the 429 case) after the
 VM's managed pi moved to 1.6.0: `record_faults.py --agents pi` ran with `PATH` starting at a private copy of the managed
 launcher whose `install/current-version` is 1.5.0 and whose release directory was installed by `npm ci --prefix` from
@@ -168,3 +189,18 @@ the managed 1.5.0 release's own `package.json` and `package-lock.json` (private 
 not changed). `provenance.json` names that private, since removed, location; its `entry_sha256` and
 `package_tree_sha256` equal the 2026-11-16 recording's, so the same launcher and package produced both. The 429 case
 has the same frame types as before.
+
+## Probes of the agent snapshot (`_snapshot-probes/`, ADR-045 S2-b)
+
+Help texts recorded from a registered agent snapshot's copies, offline, by
+
+    python3 tools/agent_snapshot.py probe <C'> <agent> --out _snapshot-probes/<agent>/<version>/<file> -- <args>
+
+which verifies the snapshot (OK before and after), runs `<C'>/<launcher_relpath> <args>` in the E-probe environment
+(both update switches on, `PI_*`/`NODE_*`/`LD_*`/`CODEX_MANAGED_*`/`HOH_*` and parent-session variables removed, HOME, the
+XDG directories, CODEX_HOME, CLAUDE_CONFIG_DIR, PI_CODING_AGENT_DIR and TMPDIR one fresh empty directory under
+`<root>/.staging`, removed afterwards) and writes the stdout byte-exact with `provenance.json` (snapshot id, closure,
+`snapshot.json` sha256, argv relative to C', exit code, the environment by names only). It never overwrites a file.
+`codex/0.174.0/exec-resume-help.txt` is codex's real `exec resume --help`: the compat suite's fakes answer that
+command with it (it replaced the hand-written `tests/fixtures/synthetic/codex/exec-resume-help.synthetic.txt`, S1-d Q2).
+The leading `_` keeps the directory out of `compat-manifest.json` and of the live recorder's cases.
