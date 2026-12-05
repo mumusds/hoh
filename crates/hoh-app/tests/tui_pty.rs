@@ -4492,7 +4492,11 @@ fn m4a_050_pty_wrapped_message_keeps_command_error_visible() -> R {
                 "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
             ))?
             .parse()?;
-        let (rows, cols) = (24u16, 120u16);
+        // 26×120 restores the 21-row body this page arithmetic uses. At 120 columns the S4
+        // statusline is two rows (mandatory facts, then budget: the mandatory line is about 110
+        // cells and budget does not fit beside it). Chrome is that pair plus the top bar, the
+        // editor and the event line: 26 − 5 = 21. No team band below 30 rows (docs/03).
+        let (rows, cols) = (26u16, 120u16);
         let mut pty = Pty::new(rows, cols)?;
         let mut child = world.hoh_pty(&pty, &["attach", &run])?;
         pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
@@ -7622,6 +7626,133 @@ fn s5_flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The event hint is the bottom row of a Workspace frame (`事件 N · #seq`). Its count changes
+/// between PageUp screens, so a row identical on every screen does not include it.
+#[cfg(debug_assertions)]
+fn workspace_event_line(line: &str) -> bool {
+    let line = line.trim();
+    line.contains("Enter 发送") || (line.contains("事件 ") && line.contains(" · #"))
+}
+
+/// One factual statusline row (docs/03): mandatory facts, or git / candidate / elapsed / budget.
+/// `candidate ` is the status token; a decision row says `candidate.accepted` and uses ` · `.
+#[cfg(debug_assertions)]
+fn workspace_status_line(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() {
+        return false;
+    }
+    if line.contains("blocked=")
+        || line.contains("未批准规格")
+        || line.contains("阻塞/issue")
+        || line.contains("n/m=未知")
+        || line.contains("reopened=")
+    {
+        return true;
+    }
+    const OPTIONAL: &[&str] = &[
+        "git ",
+        "candidate ",
+        "elapsed ",
+        "budget ",
+        "agent ",
+        "model ",
+        "context ",
+        "activity ",
+    ];
+    if OPTIONAL
+        .iter()
+        .any(|tok| line.starts_with(tok) || line.contains(&format!(" │ {tok}")))
+    {
+        return true;
+    }
+    // A wrapped watermark on its own row (` H138` or `… │ H138`).
+    let tail = line.rsplit('│').next().unwrap_or(line).trim();
+    tail.len() > 1 && tail.starts_with('H') && tail[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// How many rows at the bottom of one screen are Workspace chrome rather than body.
+/// Order from the bottom is the event hint, the editor, then up to two statusline rows.
+/// Cap 4. The S4 statusline's text changes with H and elapsed, so identity across screens
+/// misses it; the body is the terminal minus that chrome (docs/03).
+#[cfg(debug_assertions)]
+fn workspace_bottom_chrome(rows: &[String]) -> usize {
+    let Some(last) = rows.last() else {
+        return 0;
+    };
+    if !workspace_event_line(last) {
+        return 0;
+    }
+    let mut n = 1usize;
+    if rows.len() >= 2 {
+        // The editor is the row directly above the event hint.
+        n = 2;
+    }
+    while n < 4 && n < rows.len() && workspace_status_line(&rows[rows.len() - 1 - n]) {
+        n += 1;
+    }
+    n
+}
+
+/// Body rows pinned above the statusline and identical on every PageUp screen: a question
+/// block or the unsettled exchange. They sit between two scroll pages, so a wrapped decision
+/// row would be joined with that pin in the middle. The statusline under them changes with
+/// elapsed, which is why a suffix of the whole screen does not see the pin.
+#[cfg(debug_assertions)]
+fn workspace_pinned_tail(screens: &[Vec<String>]) -> usize {
+    if screens.len() < 2 {
+        return 0;
+    }
+    let row_above = |rows: &[String], n: usize| -> Option<usize> {
+        let chrome = workspace_bottom_chrome(rows);
+        rows.len().checked_sub(chrome + n + 1)
+    };
+    let mut n = 0usize;
+    while n < 16 {
+        let Some(sample_at) = row_above(&screens[0], n) else {
+            break;
+        };
+        let sample = screens[0][sample_at].as_str();
+        if !screens
+            .iter()
+            .all(|rows| row_above(rows, n).is_some_and(|index| rows[index] == sample))
+        {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Top bar plus the team band, when this screen shows them. The band is `role · agent · epoch`,
+/// the overflow row, or the collapsed summary. Cap 4 (one top row and three band rows).
+#[cfg(debug_assertions)]
+fn workspace_top_chrome(rows: &[String]) -> usize {
+    let Some(first) = rows.first() else {
+        return 0;
+    };
+    if !first.contains("布局") {
+        return 0;
+    }
+    let mut n = 1usize;
+    for line in rows.iter().skip(1) {
+        if n >= 4 {
+            break;
+        }
+        let line = line.trim();
+        if line.contains(" · epoch ")
+            || line.starts_with("另 ")
+            || line.contains("已收起")
+            || line.starts_with("团队 ")
+        {
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    n
+}
+
 /// AC-010-01 clauses on a real host with a scripted Commander whose decisions go through the real
 /// output path (CR-051 decision 4): record_assumption (basis, effects unknown with its note),
 /// transition_run without a reason (basis unknown, effect Run from→to), create_tasks with a basis
@@ -8719,8 +8850,13 @@ fn t010_workspace_from_real_producers() -> R {
             );
         }
         // PageUp moves the body by whole pages, so a wrapped block across a page boundary is on
-        // no single screen: the body as one document, each screen without the rows every screen
-        // shares (top bar and band above, input and status below), oldest screen first.
+        // no single screen: the body as one document, each screen without its chrome, oldest
+        // first. Rows identical on every screen are chrome when the text is stable. The S4
+        // statusline is not: H and elapsed change, so the event hint under it changes too and
+        // the shared suffix is empty. Strip that chrome by role (docs/03: the body is the
+        // terminal minus the statusline's rows). A question or exchange pinned above it is
+        // identical on every screen once the chrome is set aside; drop that too, or it lands
+        // between the two halves of a wrapped decision. Keep the larger of the two counts.
         let shared = |row: &dyn Fn(&Vec<String>, usize) -> Option<String>| {
             (0..)
                 .take_while(|&i| {
@@ -8737,13 +8873,17 @@ fn t010_workspace_from_real_producers() -> R {
         } else {
             (0, 0)
         };
+        let pinned = workspace_pinned_tail(&screens);
         let document = s5_flat(
             &screens
                 .iter()
                 .rev()
                 .flat_map(|p| {
-                    let end = p.len().saturating_sub(below).max(above.min(p.len()));
-                    p[above.min(p.len())..end].to_vec()
+                    let len = p.len();
+                    let drop_head = above.max(workspace_top_chrome(p)).min(len);
+                    let drop_tail = below.max(workspace_bottom_chrome(p).saturating_add(pinned));
+                    let end = len.saturating_sub(drop_tail).max(drop_head);
+                    p[drop_head..end].to_vec()
                 })
                 .collect::<Vec<_>>()
                 .join(" "),

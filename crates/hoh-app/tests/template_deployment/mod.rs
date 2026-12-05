@@ -635,19 +635,17 @@ pub fn offline_instantiation() -> R {
     };
     let index = hoh_core::specindex::generate_index(&[source])?;
     std::fs::write(world.fakes().join("draft-index.json"), index.bytes())?;
-    let agent = world.fakes().join("agent.py");
     // The drafter is spliced into the shared fake agent at two anchors; each must occur exactly once, or the CTO turn
     // would silently do nothing and the draft below would only time out (a changed anchor once cost a 90 s hang).
-    let script = std::fs::read_to_string(&agent)?;
+    let script = world.fake_agent_text()?;
     for anchor in ["elif role == 'developer':", "def turn(prompt):"] {
         assert_eq!(
-            script.matches(anchor).count(),
+            script.occurrences(anchor),
             1,
             "the fake agent must contain the splice anchor {anchor:?} exactly once"
         );
     }
-    let script = world::splice_fake(
-        &script,
+    let script = script.splice(
         "elif role == 'developer':",
         "elif role == 'cto':\n        final = template_drafter(ident)\n    elif role == 'developer':",
         "turn",
@@ -665,15 +663,11 @@ def template_drafter(ident):
     return '规格已提交'
 
 "#;
-    std::fs::write(
-        &agent,
-        world::splice_fake(
-            &script,
-            "def turn(prompt):",
-            &format!("{draft}\ndef turn(prompt):"),
-            "turn",
-        )?,
-    )?;
+    world.write_fake_agent(&script.splice(
+        "def turn(prompt):",
+        &format!("{draft}\ndef turn(prompt):"),
+        "turn",
+    )?)?;
     world.register()?;
     let unpacked = world.root().join("unpacked");
     std::fs::create_dir(&unpacked)?;

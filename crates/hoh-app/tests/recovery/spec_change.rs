@@ -794,34 +794,29 @@ fn live(restart: bool) -> R {
     world.commit_project(&world::fixture_spec())?;
     // Only this world's fake: every turn records its exact process identity for cleanup. Verifiers keep running
     // after their report on SIGTERM so that the product must escalate and prove their entire cgroup empty.
-    let agent = world.fakes().join("agent.py");
-    let mut text = std::fs::read_to_string(&agent)?;
-    text = world::splice_fake(
-        &text,
+    let mut text = world.fake_agent_text()?;
+    text = text.splice(
         "    cfg = settings()\n    text = texts(prompt)",
         "    with open(os.path.join(WORLD, 'owned-processes'), 'a') as f:\n        f.write('proc %d %s\\n' % (os.getpid(), open('/proc/self/stat').read().rsplit(')', 1)[1].split()[19]))\n    cfg = settings()\n    text = texts(prompt)",
         "turn",
     )?;
     // Late PASS lands in verifier(), after `v` is assigned and before the checks, so role, ident and v are in scope.
-    text = world::splice_fake(
-        &text,
+    text = text.splice(
         "    v = verifier_cfg(cfg, role, advance=True)",
         "    v = verifier_cfg(cfg, role, advance=True)\n    import signal\n    def late(signum, frame):\n        block = {'role': role, 'status': 'PASS', 'scope': ['AC-901-01'], 'findings': []}\n        task_result(ident, 'COMPLETED', 'late fake report', 'report')\n        append('late-pass.jsonl', {'role': role, 'attempt_id': ident['attempt_id'], 'report': block})\n        result = next(f for f in frames('claude', '2.1.318', 'success', 'stdout.jsonl') if f.get('type') == 'result')\n        result['result'] = '```hoh-report\\n' + json.dumps(block) + '\\n```'\n        result['session_id'] = S6_SESSION\n        emit(result)\n    signal.signal(signal.SIGTERM, late)\n    signal.signal(signal.SIGINT, signal.SIG_IGN)",
         "verifier",
     )?;
-    text = world::splice_fake(
-        &text,
+    text = text.splice(
         "    scope = v.get('scope')",
         "    append('verifier-held.jsonl', {'role': role, 'attempt_id': ident['attempt_id']})\n    while not os.path.exists(os.path.join(WORLD, 'release-verifiers')):\n        time.sleep(0.01)\n    scope = v.get('scope')",
         "verifier",
     )?;
-    text = world::splice_fake(
-        &text,
+    text = text.splice(
         "    def out(frame):",
         "    globals()['S6_SESSION'] = session\n\n    def out(frame):",
         "claude",
     )?;
-    std::fs::write(&agent, text)?;
+    world.write_fake_agent(&text)?;
     let plan_path = world.project().join("tests/check-plan.json");
     let mut plan: Value = serde_json::from_slice(&std::fs::read(&plan_path)?)?;
     // The check writes its marker under a temporary name and renames it: the parent parses check-started.json as
