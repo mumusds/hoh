@@ -10603,6 +10603,12 @@ impl S4Frames {
     fn freeze(&mut self, pty: &Pty) {
         self.bytes = pty.output();
     }
+
+    fn caught_span(&self, h1: i64, h1_run_seq: i64) -> R<Vec<(usize, String)>> {
+        let frames = s4_show_frames(&self.bytes, &self.sizes)?;
+        let (caught_h, caught_seq) = self.caught_at.unwrap_or((h1, h1_run_seq));
+        s4_caught_span(&frames, caught_h, caught_seq)
+    }
 }
 
 fn s4_size_at(sizes: &[(usize, u16, u16)], offset: usize) -> (u16, u16) {
@@ -11702,14 +11708,12 @@ fn s4_judge_single_h(
     let mut judged = 0usize;
     let mut any_span = false;
     for stream in streams {
-        let frames = s4_show_frames(&stream.bytes, &stream.sizes)?;
         // A session frozen while `run.last` is still replaying has no caught-up frame. Those
         // leading frames stay outside the window. pty1 and pty3 wait until the pair is on screen,
         // so the combined span still starts at H1 and runs through the pending H2/H3 frames.
         // Applied seq is monotonic inside one session. Each deliberate H2/H3 reattach has its own
         // held (H, run seq) boundary; no frame from the preceding H1 -> H3 session is discarded.
-        let (caught_h, caught_seq) = stream.caught_at.unwrap_or((h1, at_h1.run_seq));
-        let span = s4_caught_span(&frames, caught_h, caught_seq)?;
+        let span = stream.caught_span(h1, at_h1.run_seq)?;
         if span.is_empty() {
             continue;
         }
@@ -11803,6 +11807,96 @@ fn s4_judge_single_h(
     Ok(())
 }
 
+/// F6-100: require the client that stayed attached to refresh, before a reattach can hide a
+/// frozen snapshot. Derive both the last refresh-triggering event and the settled facts from DB
+/// rows, never from getRun or the client's event predicate. Timeline-only bookkeeping (including
+/// supervisor.horizon and input.applied) is not a request for another snapshot (AC-014-03).
+fn s4_wait_live_snapshot(hold: &S4Hold<'_>, pty: &Pty, label: &str) -> R {
+    hold.check()?;
+    let events = s4_load_events(hold.world)?;
+    let refresh = events
+        .iter()
+        .rev()
+        .find(|event| {
+            event.run_id == hold.run
+                && event.seq <= hold.max_seq
+                && ([
+                    "question.",
+                    "run.",
+                    "team.",
+                    "candidate.",
+                    "issue.",
+                    "spec.",
+                    "budget.",
+                ]
+                .iter()
+                .any(|prefix| event.kind.starts_with(prefix))
+                    || matches!(
+                        event.kind.as_str(),
+                        "attempt.created"
+                            | "attempt.moved"
+                            | "attempt.ended"
+                            | "attempt.provider_reset"
+                            | "public.tool_started"
+                            | "public.tool_completed"
+                            | "public.activity"
+                            | "public.usage"
+                            | "schedule.round"
+                            | "task.moved"
+                            | "task.retry_scheduled"
+                    )
+                    || (event.kind == "public.message" && event.payload["attempt_id"].is_string()))
+        })
+        .ok_or("held run has no refresh-triggering event")?;
+    let total: i64 = hold.world.query(&format!(
+        "SELECT count(*) FROM requirements r JOIN runs u ON u.spec_id = r.spec_id WHERE u.run_id = '{}'", hold.run
+    ))?.parse()?;
+    let facts = s4_facts_at(&events, hold.max_seq, &hold.run, total);
+    let phase = s4_phase_oracle(hold.world, &events, &hold.run)?.at(hold.max_seq)?;
+    let screen = hold.screen_until(pty, 32, 180, WAIT, |screen| {
+        s4_statusline_h(screen).is_some_and(|h| h >= refresh.seq && h <= hold.max_seq)
+            && status_seq(screen) == Some(hold.run_seq)
+    }).map_err(|error| format!(
+        "live {label} did not converge to settled H{} facts with H >= last refresh #{} {} (run_id={}): {error}",
+        hold.max_seq, refresh.seq, refresh.kind, hold.run
+    ))?;
+    // Once the required refresh is displayed, wrong facts fail the same frame judge immediately;
+    // they are not a wait predicate that could hide a bad frame until a later good one.
+    s4_judge_frame(0, &screen, &facts, &phase)?;
+    let shown = s4_shown(&screen)?;
+    assert_eq!(
+        shown.candidates.first(),
+        Some(&facts.candidate),
+        "live {label}: {screen}"
+    );
+    assert_eq!(
+        shown.iterations.first(),
+        Some(&facts.iterations),
+        "live {label}: {screen}"
+    );
+    assert!(
+        !shown.rebuilding,
+        "live {label} has not displayed its phase/task: {screen}"
+    );
+    eprintln!(
+        "S4 live {label}: H{:?} >= last refresh #{} {}; settled H{}; Timeline #{}; candidate {} accepted {}/{} blocked {} open {} reopened {} iterations {} phase {}",
+        s4_statusline_h(&screen),
+        refresh.seq,
+        refresh.kind,
+        hold.max_seq,
+        hold.run_seq,
+        facts.candidate,
+        facts.accepted,
+        facts.total,
+        facts.blocked,
+        facts.open,
+        facts.reopened,
+        facts.iterations,
+        phase.line
+    );
+    Ok(())
+}
+
 fn s4_wait_h_at_least(hold: &S4Hold<'_>, pty: &Pty, rows: u16, cols: u16, min_h: i64) -> R<i64> {
     let screen = hold.screen_until(pty, rows, cols, Duration::from_secs(60), |s| {
         s4_statusline_h(s).is_some_and(|h| h >= min_h)
@@ -11872,6 +11966,12 @@ impl<'a> S4Hold<'a> {
             run_seq: row["run_seq"].as_i64().ok_or("hold run seq missing")?,
             attempts: serde_json::Value::Array(attempts),
         })
+    }
+
+    // The scenario deliberately advances another run before capturing the final global H1.
+    // Only that setup window uses this run-scoped check; every held screen uses check().
+    fn check_run(&self) -> R {
+        self.check()
     }
 
     fn check(&self) -> R {
@@ -11944,11 +12044,51 @@ fn s4_screen_until_checked(
     }
 }
 
+/// F6-101: an explicit reattach boundary is an obligation, including empty/truncated captures.
+#[test]
+fn test_014_03_reattach_requires_capture_span() -> R {
+    let mut missed = Vec::new();
+    for bytes in [Vec::new(), SHOW_CURSOR.to_vec()] {
+        let mut stream = S4Frames::begin(32, 180);
+        stream.bytes = bytes;
+        stream.caught_at = Some((77, 55));
+        match stream.caught_span(20, 10) {
+            Ok(span) => missed.push(format!(
+                "{} captured bytes silently yielded {} frames",
+                stream.bytes.len(),
+                span.len()
+            )),
+            Err(error) => {
+                let error = error.to_string();
+                assert!(
+                    error.contains("reattach capture span empty")
+                        && error.contains("H77")
+                        && error.contains("#55"),
+                    "{error}"
+                );
+            }
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "explicit caught_at was skipped: {missed:?}"
+    );
+    // Original sessions frozen before catching up may still have no span.
+    assert!(S4Frames::begin(32, 180).caught_span(20, 10)?.is_empty());
+    Ok(())
+}
+
+/// F6-102: another run's real StartRun must invalidate a hold on the global snapshot H.
+#[test]
+fn test_014_03_hold_names_global_event() -> R {
+    s4_statusline_scenario(S4HoldProbe::OtherRun)
+}
+
 /// A real producer deliberately released before the H1 interactions must be named immediately,
 /// even when a screen predicate could still match an old frame. No fake source splice or DB write.
 #[test]
 fn test_014_03_hold_names_early_developer_release() -> R {
-    s4_statusline_scenario(true)
+    s4_statusline_scenario(S4HoldProbe::Developer)
 }
 
 /// AC-014-03 end-to-end (real producers + PTY): three statusline levels (`minimal`, `standard`,
@@ -11963,10 +12103,16 @@ fn test_014_03_hold_names_early_developer_release() -> R {
 /// max seq at that frame, never labelled as H. No wait-for-text sample is that proof.
 #[test]
 fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusal() -> R {
-    s4_statusline_scenario(false)
+    s4_statusline_scenario(S4HoldProbe::None)
 }
 
-fn s4_statusline_scenario(break_h1: bool) -> R {
+enum S4HoldProbe {
+    None,
+    Developer,
+    OtherRun,
+}
+
+fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
     use serde_json::json;
     let world = world::World::named("m4t06-01403")?;
     let spec = world::fixture_spec();
@@ -12078,7 +12224,42 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             "reviewer turns before H1 must be 2 so the third call holds: {rev_n:?}"
         );
         let h1_hold = S4Hold::capture(&world, &run)?;
-        if break_h1 {
+        if matches!(probe, S4HoldProbe::OtherRun) {
+            let other = s4_start_run(&runtime, &host, "s4-01403-break-global", "PLAN")?;
+            let first = world.query(&format!(
+                "SELECT seq || ' ' || kind || ' run_id=' || coalesce(run_id, '<global>') \
+                 FROM events WHERE seq > {} ORDER BY seq LIMIT 1",
+                h1_hold.max_seq
+            ))?;
+            assert!(first.contains(&format!("run_id={other}")), "{first}");
+            assert_eq!(
+                world.query(&format!(
+                    "SELECT max(seq) FROM events WHERE run_id = '{run}'"
+                ))?,
+                h1_hold.run_seq.to_string()
+            );
+            let expected = format!("hold broken by #{first}");
+            let empty = Pty::new(32, 180)?;
+            let checked_predicate = std::cell::Cell::new(false);
+            match h1_hold.screen_until(&empty, 32, 180, WAIT, |_| {
+                checked_predicate.set(true);
+                true
+            }) {
+                Ok(_) => {
+                    return Err(format!("{expected}: global advancement went undetected").into());
+                }
+                Err(error) => {
+                    assert!(error.to_string().starts_with(&expected), "{error}");
+                    assert!(
+                        !checked_predicate.get(),
+                        "global H must be checked before the screen"
+                    );
+                    eprintln!("detected {error}");
+                    return Ok(());
+                }
+            }
+        }
+        if matches!(probe, S4HoldProbe::Developer) {
             std::fs::write(world.fakes().join("release-h2-d2.gate"), "early\n")?;
             let first = s4_wait_query(
                 h1_hold.world,
@@ -12120,7 +12301,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
         // run's Timeline last_applied_seq (proving independent H vs Timeline seq without touching `run`).
         let other_run = s4_start_run(&runtime, &host, "s4-01403-other", "PLAN")?;
         for attempt in 0..5 {
-            h1_hold.check()?;
+            h1_hold.check_run()?;
             let (st, snap) = runtime.block_on(world::exchange(
                 &host,
                 "GET",
@@ -12152,7 +12333,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             &host,
             &other_run,
             WAIT,
-            &|| h1_hold.check(),
+            &|| h1_hold.check_run(),
             |s| s["state"].as_str() == Some("CANCELLED"),
         )?;
         let other_deadline = std::time::Instant::now() + WAIT;
@@ -12161,7 +12342,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
              WHERE t.run_id = '{other_run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
         ))? != "0"
         {
-            h1_hold.check()?;
+            h1_hold.check_run()?;
             assert!(
                 std::time::Instant::now() < other_deadline,
                 "other_run attempt not settled"
@@ -12176,7 +12357,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
         let (h1_str, run_seq1_str) = seq_pair.split_once(',').ok_or("seq_pair")?;
         let h1_db: i64 = h1_str.parse()?;
         let h1_run_seq: i64 = run_seq1_str.parse()?;
-        h1_hold.check()?;
+        h1_hold.check_run()?;
         let h1_hold = S4Hold::capture(&world, &run)?;
         assert_eq!(h1_hold.max_seq, h1_db);
         assert_eq!(h1_hold.run_seq, h1_run_seq);
@@ -12567,7 +12748,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
 
         // Observe the full H1 -> H2 transition over SSE before taking an explicit settled
         // snapshot. The final supervisor.horizon does not itself trigger a getRun refresh.
-        h2_hold.screen_until(&pty3, 32, 180, WAIT, |s| status_seq(s) == Some(h2_run_seq))?;
+        s4_wait_live_snapshot(&h2_hold, &pty3, "pty3 H2")?;
         cap3.freeze(&pty3);
         cap3.seq_at = watch3.finish(&world)?;
         signal(&child3, Signal::TERM)?;
@@ -12635,7 +12816,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
         assert_eq!(h3_hold.run_seq, h3_run_seq);
 
         // Prove the original attached client consumed SendInput through SSE before reattaching.
-        h3_hold.screen_until(&pty4, 32, 180, WAIT, |s| status_seq(s) == Some(h3_run_seq))?;
+        s4_wait_live_snapshot(&h3_hold, &pty4, "pty4 H3")?;
 
         // supervisor.horizon advances Timeline but does not request getRun. Keep all frames
         // through the input's turn, then explicitly read the settled H3 with a real reattach.
