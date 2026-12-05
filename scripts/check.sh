@@ -6,6 +6,10 @@ cd "$ROOT"
 export PYTHONDONTWRITEBYTECODE=1
 case "${1:---bundle}" in
  --bundle)
+  # The suite starts real systemd units (guardians, work and recorder scopes): like every cargo entry point it waits for
+  # an exclusive M4 measurement under the shared D4 lock (C5-FIX3 (e); a recorded no-op where no lock is registered, CI).
+  # shellcheck source=scripts/product/m4shared.sh
+  source "$ROOT/scripts/product/m4shared.sh"
   python3 tools/validate_bundle.py
   python3 tools/baseline.py verify
   # The self-test never writes into a check it runs inside: none of tools/agent_task.py CHECK_VARIABLES reaches its
@@ -15,6 +19,9 @@ case "${1:---bundle}" in
   ;;
  --reports)
   # Regenerates reports/ from this machine. Commit them only together with the code they describe.
+  # tools/test_bundle.py runs the same suite as --bundle: under the shared D4 lock too (C5-FIX3 (e)).
+  # shellcheck source=scripts/product/m4shared.sh
+  source "$ROOT/scripts/product/m4shared.sh"
   python3 tools/validate_bundle.py --output reports/bundle-validation.json >/dev/null
   python3 tools/test_bundle.py --output reports/tests-bundle.json
   python3 tools/preflight.py --output reports/environment-preflight.json >/dev/null || true
