@@ -1,6 +1,9 @@
 //! M4-T07 S1: the direct PTY keyboard clauses of AC-015-02. No TEST-015-02 name:
 //! the mouse and four-path matrix belong to S3. Product client/host, scripted Team, not live agents.
 
+mod sgr;
+mod tmux;
+
 use super::pty::{self, Hoh, Pty, R};
 use super::world::{self, Team, World};
 use hoh_app::host::Host;
@@ -42,9 +45,13 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> R<Self> {
+        Self::with_ui("[ui]\nmouse = false\n")
+    }
+
+    fn with_ui(ui: &str) -> R<Self> {
         let dir = tempfile::Builder::new().prefix("m4t07-s1-").tempdir()?;
         let world = World::in_directory(dir, "p")?;
-        world.configure(&world::TEAM, "[ui]\nmouse = false\n")?;
+        world.configure(&world::TEAM, ui)?;
         world.commit_project(&world::fixture_spec())?;
         let team = Team::holding(
             |turn| {

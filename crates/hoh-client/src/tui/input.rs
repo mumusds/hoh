@@ -10,11 +10,15 @@ use crate::input_model::{
     paste::{Outcome, Paste, Step},
 };
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::time::{Duration, Instant};
 
 const ESC: u8 = 0x1b;
 const PASTE_START: &[u8] = b"\x1b[200~";
 #[cfg(test)]
 const PASTE_END: &[u8] = crate::input_model::paste::END_MARKER;
+
+/// The longest an unfinished escape sequence may last from when the decoder first saw it (CR-028 section 4).
+pub const SEQUENCE_LIMIT: Duration = Duration::from_millis(500);
 
 /// Bytes read from the terminal, not yet decoded.
 #[derive(Debug, Default)]
@@ -60,6 +64,14 @@ impl Decoder {
     pub fn take_paste_error(&mut self) -> Option<InputTooLarge> {
         self.paste_error.take()
     }
+
+    /// When the unfinished escape sequence at the front expires (stub, S3 red).
+    pub fn deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    #[cfg(test)]
+    fn age(&mut self, _by: Duration) {}
 
     pub fn pending(&self) -> Pending {
         if self.paste.is_some() {
@@ -523,9 +535,9 @@ mod tests {
 
     #[test]
     fn sequences_the_workspace_does_not_use_are_skipped() {
-        // Mouse (SGR), focus in, an unknown `~` key, a cursor position report.
+        // Focus in, an unknown `~` key, a cursor position report. An SGR mouse report is an event since M4-T07 S3.
         assert_eq!(
-            all(b"\x1b[<0;10;5M\x1b[I\x1b[99~\x1b[12;40Rx", false),
+            all(b"\x1b[I\x1b[99~\x1b[12;40Rx", false),
             [k(KeyCode::Char('x'), N)]
         );
     }
@@ -618,8 +630,14 @@ mod tests {
             all(b"\x1b[M\x1b\x1b\x1bx", false),
             [k(KeyCode::Char('x'), N)]
         );
-        // Parameters make it another sequence: SGR mouse and the like end at `M` as before.
-        assert_eq!(all(b"\x1b[<0;1;1Mx", false), [k(KeyCode::Char('x'), N)]);
+        // Parameters make it another sequence: an SGR report ends at `M` as before and is a mouse event (S3).
+        assert_eq!(
+            all(b"\x1b[<0;1;1Mx", false),
+            [
+                mouse(MouseEventKind::Down(MouseButton::Left), 0, 0, N),
+                k(KeyCode::Char('x'), N)
+            ]
+        );
     }
 
     /// kitty sends some combinations as `CSI codepoint ; modifiers u` even in its legacy mode (Ctrl+Shift+R is
@@ -916,5 +934,214 @@ mod tests {
         let events = all(burst.as_bytes(), false);
         assert_eq!(events.len(), 5001);
         assert_eq!(events[5000], k(KeyCode::Enter, N));
+    }
+
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifiers) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        })
+    }
+
+    fn chars(text: &str) -> Vec<Event> {
+        text.chars().map(char_key).collect()
+    }
+
+    /// CR-028 section 4: SGR 1006 `ESC [ < b ; x ; y M|m` is parsed by this decoder; the 1-based coordinates may
+    /// exceed 223 (X10's limit), and button, drag, wheel and modifier bits are read as crossterm reads them.
+    #[test]
+    fn s3_sgr_reports_decode_to_mouse_events_with_large_coordinates() {
+        use MouseButton::{Left, Middle, Right};
+        let (shift, alt, ctrl) = (
+            KeyModifiers::SHIFT,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL,
+        );
+        let cases: [(&[u8], Event); 12] = [
+            (
+                b"\x1b[<0;300;10M",
+                mouse(MouseEventKind::Down(Left), 299, 9, N),
+            ),
+            (
+                b"\x1b[<0;300;10m",
+                mouse(MouseEventKind::Up(Left), 299, 9, N),
+            ),
+            (
+                b"\x1b[<1;224;300M",
+                mouse(MouseEventKind::Down(Middle), 223, 299, N),
+            ),
+            (b"\x1b[<2;1;1M", mouse(MouseEventKind::Down(Right), 0, 0, N)),
+            (
+                b"\x1b[<32;300;2M",
+                mouse(MouseEventKind::Drag(Left), 299, 1, N),
+            ),
+            (b"\x1b[<35;7;8M", mouse(MouseEventKind::Moved, 6, 7, N)),
+            (b"\x1b[<64;5;6M", mouse(MouseEventKind::ScrollUp, 4, 5, N)),
+            (b"\x1b[<65;5;6M", mouse(MouseEventKind::ScrollDown, 4, 5, N)),
+            (b"\x1b[<66;5;6M", mouse(MouseEventKind::ScrollLeft, 4, 5, N)),
+            (
+                b"\x1b[<67;5;6M",
+                mouse(MouseEventKind::ScrollRight, 4, 5, N),
+            ),
+            (
+                b"\x1b[<28;1;1M",
+                mouse(MouseEventKind::Down(Left), 0, 0, shift | alt | ctrl),
+            ),
+            (
+                b"\x1b[<0;65536;1M",
+                mouse(MouseEventKind::Down(Left), 65535, 0, N),
+            ),
+        ];
+        for (bytes, want) in cases {
+            assert_eq!(all(bytes, false), [want], "{bytes:?}");
+        }
+    }
+
+    /// The byte after a complete report is the next key: Enter and a UTF-8 character are not swallowed, also when
+    /// the report arrives in pieces.
+    #[test]
+    fn s3_a_key_right_after_an_sgr_report_is_not_swallowed() {
+        let down = mouse(MouseEventKind::Down(MouseButton::Left), 299, 9, N);
+        assert_eq!(
+            all(b"\x1b[<0;300;10M\r", false),
+            [down.clone(), k(KeyCode::Enter, N)]
+        );
+        assert_eq!(
+            all("\x1b[<0;300;10M中".as_bytes(), false),
+            [down.clone(), k(KeyCode::Char('中'), N)]
+        );
+        let mut d = Decoder::default();
+        d.feed(b"\x1b[<0;30");
+        assert_eq!(d.next(false), None);
+        d.feed(b"0;10M\r");
+        assert_eq!(d.next(false), Some(down));
+        assert_eq!(d.next(false), Some(k(KeyCode::Enter, N)));
+        assert_eq!(d.next(false), None);
+    }
+
+    /// An Enter or a UTF-8 start byte cannot be part of an SGR report: it ends the truncated report at once and is
+    /// decoded as itself; the key after it is decoded too.
+    #[test]
+    fn s3_a_truncated_sgr_ends_at_enter_or_a_utf8_start_byte_which_is_decoded() {
+        for (bytes, want) in [
+            (
+                &b"\x1b[<0;300;\rx"[..],
+                vec![k(KeyCode::Enter, N), k(KeyCode::Char('x'), N)],
+            ),
+            (
+                b"\x1b[<0;300\r\r",
+                vec![k(KeyCode::Enter, N), k(KeyCode::Enter, N)],
+            ),
+            ("\x1b[<0;300;中x".as_bytes(), chars("中x")),
+            ("\x1b[<中".as_bytes(), chars("中")),
+        ] {
+            assert_eq!(all(bytes, false), want, "{bytes:?}");
+        }
+        // Split: the truncated part waits, the terminating byte arrives later and is still a key.
+        let mut d = Decoder::default();
+        d.feed(b"\x1b[<0;300;");
+        assert_eq!(d.next(false), None);
+        d.feed("中".as_bytes());
+        assert_eq!(d.next(false), Some(k(KeyCode::Char('中'), N)));
+    }
+
+    /// Reports that are not three decimal fields with coordinates of at least 1, or that end in another final
+    /// byte, are dropped whole; what follows is decoded.
+    #[test]
+    fn s3_malformed_sgr_reports_are_dropped_whole() {
+        for bytes in [
+            &b"\x1b[<0;1Mx"[..],
+            b"\x1b[<0;1;1;1Mx",
+            b"\x1b[<0;0;5Mx",
+            b"\x1b[<0;5;0mx",
+            b"\x1b[<;1;1Mx",
+            b"\x1b[<0;1;1Zx",
+            b"\x1b[<0:1;1;1Mx",
+            b"\x1b[<0;65537;1Mx",
+            b"\x1b[<99999999999999999999;1;1Mx",
+            b"\x1b[<128;1;1Mx",
+        ] {
+            assert_eq!(all(bytes, false), [k(KeyCode::Char('x'), N)], "{bytes:?}");
+        }
+    }
+
+    /// CR-028 section 4: an unfinished sequence holds at most 64 bytes. At 64 bytes without a final byte it is
+    /// dropped, and the bytes after it are decoded as keys: no unbounded swallowing.
+    #[test]
+    fn s3_an_unterminated_sequence_is_dropped_at_64_bytes() {
+        let exact = format!("\x1b[<{};1;1M", "0".repeat(56));
+        assert_eq!(exact.len(), 64);
+        assert_eq!(
+            all(exact.as_bytes(), false),
+            [mouse(MouseEventKind::Down(MouseButton::Left), 0, 0, N)]
+        );
+        let over = format!("\x1b[<{};1;1Mx", "0".repeat(57));
+        assert_eq!(all(over.as_bytes(), false), chars("Mx"));
+        let mut d = Decoder::default();
+        d.feed(format!("\x1b[<{}", "1".repeat(200)).as_bytes());
+        let mut events = Vec::new();
+        while let Some(event) = d.next(false) {
+            events.push(event);
+        }
+        assert_eq!(events, chars(&"1".repeat(200 - 61)));
+        d.feed(b"\r");
+        assert_eq!(d.next(false), Some(k(KeyCode::Enter, N)));
+        // Fed byte by byte, the decoder never holds more than 64 bytes of one sequence.
+        let mut d = Decoder::default();
+        let mut held = 0;
+        let mut typed = 0;
+        for b in format!("\x1b[<{}", ";".repeat(300)).bytes() {
+            d.feed(&[b]);
+            while let Some(event) = d.next(false) {
+                assert_eq!(event, k(KeyCode::Char(';'), N));
+                typed += 1;
+            }
+            held = held.max(d.buf.len());
+        }
+        assert!(held <= 64, "{held}");
+        assert!(typed > 0);
+    }
+
+    /// CR-028 section 4: an unfinished sequence lasts at most 500 ms from when it began. A trickle of parameter
+    /// bytes does not keep it open: bytes arriving after its deadline are decoded on their own.
+    #[test]
+    fn s3_a_stale_unfinished_sequence_does_not_absorb_later_bytes() {
+        let mut d = Decoder::default();
+        d.feed(b"\x1b[<0;3");
+        assert_eq!(d.next(false), None);
+        let deadline = d.deadline().expect("an unfinished sequence has a deadline");
+        assert!(deadline <= std::time::Instant::now() + SEQUENCE_LIMIT);
+        assert_eq!(d.pending(), Pending::Sequence);
+        d.age(SEQUENCE_LIMIT);
+        d.feed(b"00;5Mx");
+        let mut events = Vec::new();
+        while let Some(event) = d.next(false) {
+            events.push(event);
+        }
+        assert_eq!(events, chars("00;5Mx"));
+        assert_eq!(d.deadline(), None);
+        // Within the limit the same pieces are one report.
+        let mut d = Decoder::default();
+        d.feed(b"\x1b[<0;3");
+        assert_eq!(d.next(false), None);
+        d.feed(b"00;5Mx");
+        assert_eq!(
+            [d.next(false), d.next(false)],
+            [
+                Some(mouse(MouseEventKind::Down(MouseButton::Left), 299, 4, N)),
+                Some(k(KeyCode::Char('x'), N))
+            ]
+        );
+        // A new sequence gets its own deadline: the clock restarts when the front changes.
+        let mut d = Decoder::default();
+        d.feed(b"\x1b[<0;1;1M\x1b[<0;2");
+        assert!(d.next(false).is_some());
+        assert_eq!(d.next(false), None);
+        let second = d.deadline().expect("second sequence");
+        assert!(second >= deadline);
     }
 }
