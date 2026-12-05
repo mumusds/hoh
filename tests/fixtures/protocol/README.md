@@ -180,7 +180,12 @@ namespace bind-mounts `<C'>` itself read-only instead) and `provenance.json` car
 | pi 1.8.0 | the four cases above | the same as 1.6.0, with a system message (`message_start`/`message_end` role `system`) before the user message and an `entry_appended` after each `auto_retry_start`, so the line numbers differ |
 | pi 1.8.0 | `rpc-fault-401-authentication`, `rpc-fault-403-permission`, `rpc-fault-402-payment` | one request, not retried, an assistant `errorMessage` `401 {…authentication_error…}` / `403 {…permission_error…}` / `402 {…billing_error…}`, `agent_end` `willRetry: false`, one `agent_settled` |
 | pi 1.8.0 | `rpc-fault-no-api-key` | empty agent dir, no key variables, no `--provider`: `get_state` succeeds, `prompt` `success: false` "No API key found…", no request |
-| codex 0.174.0 | see below | |
+| codex 0.174.0 | the four cases above | the same shapes as 0.166.0 (`responseTooManyFailedAttempts{429}`, `serverOverloaded` after 30 requests, `usageLimitExceeded`, exec's text-only `turn.failed`) at the same line numbers |
+| codex 0.174.0 | `app-server-fault-401-invalid-key` | a configured provider refusing the key (401): five `error` `willRetry: true` `responseStreamDisconnected{httpStatusCode: 401}`, then `httpConnectionFailed{httpStatusCode: 401}` (not `unauthorized`) |
+| codex 0.174.0 | `app-server-fault-500-retry-after` | 500 `server_error`: five retries `{httpStatusCode: null}`, 30 requests, then `internalServerError` |
+| codex 0.174.0 | `app-server-fault-502-retry-after` | 502 without an error code: five retries `{httpStatusCode: 502}`, 30 requests, then `httpConnectionFailed{httpStatusCode: 502}`; no recorded 5xx gives `responseTooManyFailedAttempts{5xx}` |
+| codex 0.174.0 | `app-server-fault-unauthenticated` | empty `CODEX_HOME` (no login, config file or key), the built-in provider at the fake provider by `-c openai_base_url=...` (0.174.0 does not read `OPENAI_BASE_URL`): the WebSocket upgrade and, after the fallback, HTTP requests all answered 401 and retried, then `httpConnectionFailed{httpStatusCode: 401}` |
+| codex 0.174.0 | `exec-fault-unauthenticated` | the same through `exec --json`: `Reconnecting... N/5 (unexpected status 401 Unauthorized …)` frames, the WebSocket fallback item, then the terminal `error` and `turn.failed` starting with `unexpected status 401 Unauthorized`, exit code 1 |
 
 The pi 1.5.0 set was re-recorded whole on 2026-11-24 (PI16-B1; the 2026-11-16 set had only the 429 case) after the
 VM's managed pi moved to 1.6.0: `record_faults.py --agents pi` ran with `PATH` starting at a private copy of the managed
