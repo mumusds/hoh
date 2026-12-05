@@ -217,6 +217,7 @@ class Make(Base):
                 st=(Path(d)/n).lstat()
                 if not stat.S_ISLNK(st.st_mode):self.assertEqual(st.st_mode&0o222,0,Path(d)/n)
         with self.assertRaises(PermissionError):(c/'bin/new').write_text('x')
+        self.assertEqual(stat.S_IMODE(c.stat().st_mode),0o555)  # readable like every other directory of C'
         self.assertEqual(snap.verify(c)['result'],'OK')
         self.assertEqual(self.staging_children(),[])
         self.assertTrue((self.root/'.locks').is_dir())
@@ -345,6 +346,21 @@ class Make(Base):
             with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
         self.assertIn('user installation changed',str(c.exception));self.assertEqual(self.staging_children(),[])
         self.assertEqual([n for n in os.listdir(self.root) if n.startswith('snap-')],[])
+    def test_t11s2b_a_task_name_that_is_not_a_plain_name_is_refused(self):
+        s=StandIn(self.base/'install')
+        for task in ('../escape','a/b','','.hidden'):
+            with self.subTest(task):
+                with self.assertRaises(ValueError):snap.make(self.root,s.environ,task=task)
+        self.assertFalse(os.path.lexists(self.root));self.assertEqual(sorted(os.listdir(self.base)),['install'])
+    def test_t11s2b_a_signal_while_a_probe_home_is_removed_still_removes_it(self):
+        s=StandIn(self.base/'install');real=snap._remove_owned_dir;n={'i':0}
+        def interrupted(parent,name):
+            n['i']+=1
+            if n['i']==1:os.kill(os.getpid(),signal.SIGTERM)
+            return real(parent,name)
+        with patch.object(snap,'_remove_owned_dir',side_effect=interrupted):
+            with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(self.staging_children(),[])
     def test_t11s2b_user_installation_is_unchanged_and_observed(self):
         s=StandIn(self.base/'install');before=tree_state(s.base/'home');nvm=tree_state(s.base/'nvm')
         r=snap.make(self.root,s.environ,task='t11s2b')
@@ -524,6 +540,14 @@ class Preflight(Base):
         p,env,calls=self.run_preflight('--agent-snapshot',str(c))
         self.assertEqual((p.returncode,env,calls),(3,None,[]))
         self.assertIn('MODIFIED',p.stdout+p.stderr)
+    def test_t11s2b_preflight_refuses_a_registration_it_cannot_read(self):
+        s,r=self.made();c=Path(r['path']);p=c/'snapshot.json'
+        reg=json.loads(p.read_text());del reg['probes']
+        mode=stat.S_IMODE(c.stat().st_mode);os.chmod(c,0o755);os.unlink(p);write(p,json.dumps(reg),0o444);os.chmod(c,mode)
+        self.assertEqual(snap.verify(c)['result'],'OK')
+        p,env,calls=self.run_preflight('--agent-snapshot',str(c))
+        self.assertEqual((p.returncode,env,calls),(3,None,[]),p.stderr)
+        self.assertIn('probes',p.stdout+p.stderr)
     def test_t11s2b_preflight_refuses_live_with_a_snapshot(self):
         s,r=self.made()
         p,env,calls=self.run_preflight('--agent-snapshot',r['path'],'--live')
