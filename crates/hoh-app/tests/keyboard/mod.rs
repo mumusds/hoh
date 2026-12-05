@@ -3,6 +3,7 @@
 
 mod sgr;
 mod tmux;
+pub(crate) mod transport;
 
 use super::pty::{self, Hoh, Pty, R};
 use super::world::{self, Team, World};
@@ -49,7 +50,9 @@ impl Fixture {
     }
 
     fn with_ui(ui: &str) -> R<Self> {
-        let dir = tempfile::Builder::new().prefix("m4t07-s1-").tempdir()?;
+        transport::enforce_if_matrix();
+        // Parent is TMPDIR when the shell sets it (docs/24: do not hardcode a home path).
+        let dir = tempfile::Builder::new().prefix("m4t07-s3b-").tempdir()?;
         let world = World::in_directory(dir, "p")?;
         world.configure(&world::TEAM, ui)?;
         world.commit_project(&world::fixture_spec())?;
@@ -160,11 +163,13 @@ impl Fixture {
     }
 
     fn sent(&self, text: &str, count: usize) -> R {
-        self.world.wait(
-            "SELECT count(*) FROM commands WHERE kind='SendInput'",
-            &count.to_string(),
-            WAIT,
-        )?;
+        self.world
+            .wait(
+                "SELECT count(*) FROM commands WHERE kind='SendInput'",
+                &count.to_string(),
+                WAIT,
+            )
+            .map_err(|e| format!("sent count: {e}"))?;
         let bodies = self.world.rows(
             "SELECT json_extract(payload_json,'$.text') AS text FROM input_queue ORDER BY rowid",
         )?;
@@ -194,29 +199,34 @@ impl Client {
         let bound = world.root().join(format!("{label}.commands.jsonl"));
         let keys = world.root().join(format!("{label}.keys.jsonl"));
         let trace = world.root().join(format!("{label}.posts.log"));
-        let child = world.spawn_pty_with(
+        let launched = transport::launch(
+            world,
             &pty,
-            std::ffi::OsStr::new(world::HOH),
-            &["attach", run],
-            true,
-            &[
-                ("HOH_DEBUG_TUI_DRAFT", draft.as_os_str()),
-                ("HOH_DEBUG_TUI_COMMAND_LOG", bound.as_os_str()),
-                ("HOH_DEBUG_TUI_KEYS", keys.as_os_str()),
-                ("HOH_DEBUG_TUI_COMMANDS", trace.as_os_str()),
-            ],
+            run,
+            transport::LaunchPaths {
+                label,
+                draft: &draft,
+                bound: &bound,
+                keys: &keys,
+                trace: &trace,
+            },
         )?;
-        let start = hoh_agents::identity::start_id(child.0.id())?.ok_or("TUI start time")?;
+        let child_start =
+            hoh_agents::identity::start_id(launched.child.0.id())?.ok_or("outer start time")?;
         let mut client = Client {
-            child,
+            child: launched.child,
+            child_start,
+            app_pid: launched.app_pid,
             pty,
             baseline,
             draft,
             bound,
             keys,
             trace,
-            start,
+            start: launched.start,
             label: label.to_owned(),
+            status_file: launched.status_file,
+            supervision: launched.supervision,
         };
         client.pty.wait_for(&format!("run {run}"), 0, WAIT)?;
         client.fence()?;
@@ -226,6 +236,8 @@ impl Client {
 
 pub(super) struct Client {
     child: Hoh,
+    child_start: String,
+    app_pid: u32,
     pty: Pty,
     baseline: String,
     draft: PathBuf,
@@ -234,6 +246,8 @@ pub(super) struct Client {
     trace: PathBuf,
     start: String,
     label: String,
+    status_file: Option<PathBuf>,
+    supervision: Option<transport::Supervision>,
 }
 
 impl Drop for Client {
@@ -256,34 +270,102 @@ impl Drop for Client {
                 let _ = std::fs::write(at.join("commands.jsonl"), bytes);
             }
         }
+        self.stop_owned();
+        // Drop the wrapper supervision after the application and the outer child.
+        drop(self.supervision.take());
     }
 }
 
 impl Client {
     fn same_process(&self) -> R {
         assert_eq!(
-            hoh_agents::identity::start_id(self.child.0.id())?.as_deref(),
-            Some(self.start.as_str())
+            hoh_agents::identity::start_id(self.app_pid)?.as_deref(),
+            Some(self.start.as_str()),
+            "application pid {} changed",
+            self.app_pid
         );
         Ok(())
     }
 
-    pub(super) fn send(&mut self, bytes: &[u8]) -> R {
-        self.same_process()?;
+    /// TERM the application when its start time still matches, then the outer child we spawned.
+    fn stop_owned(&mut self) {
+        let _ = hoh_agents::identity::signal_if_same(
+            self.app_pid,
+            &self.start,
+            rustix::process::Signal::TERM,
+        );
+        let pid = self.child.0.id();
+        let same = hoh_agents::identity::start_id(pid)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(self.child_start.as_str());
+        if !same {
+            return;
+        }
+        let end = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.child.0.try_wait() {
+                Ok(Some(_)) => return,
+                Err(_) => return,
+                Ok(None) if Instant::now() >= end => {
+                    let _ = hoh_agents::identity::signal_if_same(
+                        pid,
+                        &self.child_start,
+                        rustix::process::Signal::KILL,
+                    );
+                    let _ = self.child.0.wait();
+                    return;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    /// Write `bytes` to the outer terminal and wait until the application PTY has them, then has read them.
+    /// The application is stopped first: tmux restarts its own direct child, so the pid is the one the pane recorded.
+    fn deliver(&mut self, bytes: &[u8]) -> R {
+        self.same_process()
+            .map_err(|e| format!("deliver identity: {e}"))?;
+        pty::in_input_wait(self.app_pid, WAIT).map_err(|e| format!("deliver before stop: {e}"))?;
+        let stopped = Stopped::new(self).map_err(|e| format!("deliver stop: {e}"))?;
         self.pty
-            .send_and_wait_until_read(&self.child, bytes, WAIT)?;
+            .send(bytes)
+            .map_err(|e| format!("deliver write: {e}"))?;
+        let (queued, _) = transport::wait_app_queue_settled(self.app_pid, WAIT)
+            .map_err(|e| format!("deliver settled: {e}"))?;
+        if queued == 0 {
+            return Err("nothing queued on the application PTY".into());
+        }
+        drop(stopped);
+        transport::wait_app_queue_empty(self.app_pid, WAIT)
+            .map_err(|e| format!("deliver drained: {e}").into())
+    }
+
+    pub(super) fn send(&mut self, bytes: &[u8]) -> R {
+        self.deliver(bytes)?;
         self.fence()
     }
 
     /// A new resize frame after the input queue drains is the observation barrier. Unlike a
     /// quiet screen or an empty queue sampled before a write, it cannot be the previous frame.
+    /// SIGWINCH goes to the application itself (signal-hook), not through the wrapper.
     fn fence(&mut self) -> R {
-        pty::in_poll(&self.child, WAIT)?;
+        pty::in_input_wait(self.app_pid, WAIT).map_err(|e| format!("fence before: {e}"))?;
         let before = std::fs::metadata(&self.draft)
             .and_then(|m| m.modified())
             .ok();
-        self.same_process()?;
-        pty::signal(&self.child, rustix::process::Signal::WINCH)?;
+        self.same_process()
+            .map_err(|e| format!("fence identity: {e}"))?;
+        if !hoh_agents::identity::signal_if_same(
+            self.app_pid,
+            &self.start,
+            rustix::process::Signal::WINCH,
+        )
+        .map_err(|e| format!("fence WINCH: {e}"))?
+        {
+            return Err("WINCH was not delivered to the application".into());
+        }
         let end = Instant::now() + WAIT;
         loop {
             let after = std::fs::metadata(&self.draft)
@@ -297,7 +379,7 @@ impl Client {
             }
             std::thread::yield_now();
         }
-        pty::in_poll(&self.child, WAIT)?;
+        pty::in_input_wait(self.app_pid, WAIT).map_err(|e| format!("fence after: {e}"))?;
         Ok(())
     }
 
@@ -389,17 +471,50 @@ impl Client {
     }
 
     pub(super) fn close(&mut self) -> R {
-        self.same_process()?;
-        pty::signal(&self.child, rustix::process::Signal::TERM)?;
-        assert_eq!(pty::exit_within(&mut self.child, WAIT)?.code(), Some(143));
-        self.pty.drained(WAIT)?;
-        assert_eq!(self.pty.stty()?, self.baseline);
+        self.same_process()
+            .map_err(|e| format!("close: application identity: {e}"))?;
+        if !hoh_agents::identity::signal_if_same(
+            self.app_pid,
+            &self.start,
+            rustix::process::Signal::TERM,
+        )
+        .map_err(|e| format!("close: TERM: {e}"))?
+        {
+            return Err("TERM was not delivered to the application".into());
+        }
+        self.finish_exit(143)
+    }
+
+    /// The outer child has exited. Direct: its status is hoh's. Wrapped: the pane's status file is hoh's.
+    fn finish_exit(&mut self, code: i32) -> R {
+        let wrapper =
+            pty::exit_within(&mut self.child, WAIT).map_err(|e| format!("wrapper exit: {e}"))?;
+        if let Some(path) = &self.status_file {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let got = text.trim().parse::<i32>().unwrap_or(-1);
+            assert_eq!(
+                got,
+                code,
+                "application status {text:?}, wrapper exited {:?}",
+                wrapper.code()
+            );
+        } else {
+            assert_eq!(wrapper.code(), Some(code));
+        }
+        self.pty
+            .drained(WAIT)
+            .map_err(|e| format!("outer terminal drain: {e}"))?;
+        let restored = self
+            .pty
+            .stty()
+            .map_err(|e| format!("outer stty after exit: {e}"))?;
+        assert_eq!(restored, self.baseline);
         Ok(())
     }
 }
 
-#[test]
-fn s1_keyboard_multiline_and_paste() -> R {
+pub(crate) fn s1_keyboard_multiline_and_paste() -> R {
+    transport::began("multiline");
     let f = Fixture::new()?;
     let mut c = f.open("multiline")?;
     c.send("甲\n乙\n丙".as_bytes())?;
@@ -420,8 +535,14 @@ fn s1_keyboard_multiline_and_paste() -> R {
     c.close()
 }
 
-#[test]
-fn s1_keyboard_shift_enter_no_action() -> R {
+pub(crate) fn s1_keyboard_shift_enter_no_action() -> R {
+    transport::began("shift-enter");
+    // tmux delivers Shift+Enter as CR (Q3). The identifiable-no-action clause does not apply;
+    // recording that is the requirement, and sending the sequence would submit the draft.
+    if !transport::shift_enter_identifiable() {
+        transport::record_na(transport::SHIFT_CLAUSE);
+        return Ok(());
+    }
     let f = Fixture::new()?;
     let mut c = f.open("shift-enter")?;
     c.send("甲".as_bytes())?;
@@ -445,7 +566,7 @@ impl Stopped {
     fn new(c: &Client) -> R<Self> {
         c.same_process()?;
         let held = Self {
-            pid: c.child.0.id(),
+            pid: c.app_pid,
             start: c.start.clone(),
         };
         assert!(hoh_agents::identity::signal_if_same(
@@ -497,34 +618,51 @@ impl Client {
             return self.wait_decoded(before, "Enter", 4);
         }
         if millis < 30 {
+            self.same_process()?;
+            pty::in_input_wait(self.app_pid, WAIT)?;
             let stopped = Stopped::new(self)?;
             self.pty.send(b"\x1b")?;
-            self.pty.wait_for_queued(1, WAIT)?;
-            let first = Instant::now();
-            until(first + Duration::from_millis(millis));
+            let (first_n, first_at) = transport::wait_app_queue_settled(self.app_pid, WAIT)?;
+            assert!(first_n >= 1, "ESC did not arrive on the application PTY");
+            let requested = Duration::from_millis(millis);
+            until(first_at + requested);
             self.pty.send(b"\r")?;
-            self.pty.wait_for_queued(2, WAIT)?;
+            let (second_n, second_at) = transport::wait_app_queue_settled(self.app_pid, WAIT)?;
+            assert!(
+                second_n > first_n,
+                "Enter did not arrive while the application was stopped ({first_n} then {second_n})"
+            );
+            let gap = second_at.saturating_duration_since(first_at);
+            assert!(
+                gap >= requested,
+                "arrival gap {gap:?} is shorter than the requested {requested:?}"
+            );
+            // A slow wrapper may make the gap longer than 30 ms. Both bytes are already queued,
+            // so the decoder still sees them together; the gap alone is not a failure.
             eprintln!(
-                "S1 {} fast two writes requested={millis}ms elapsed={:?}, STOP queued=2",
-                self.label,
-                first.elapsed()
+                "S3b {} fast requested={millis}ms arrival_gap={gap:?} queued={second_n}",
+                self.label
             );
             drop(stopped);
-            self.pty.wait_for_queued(0, WAIT)?;
+            transport::wait_app_queue_empty(self.app_pid, WAIT)?;
             self.wait_decoded(before, "Enter", 4)?;
             self.fence()
         } else {
-            self.same_process()?;
-            self.pty
-                .send_and_wait_until_read(&self.child, b"\x1b", WAIT)?;
+            self.deliver(b"\x1b")?;
             let read = Instant::now();
-            until(read + Duration::from_millis(millis));
+            let requested = Duration::from_millis(millis);
+            until(read + requested);
+            assert!(
+                read.elapsed() >= requested,
+                "slow gap {:?} < {requested:?}",
+                read.elapsed()
+            );
             // Observe the real standalone Esc, independently of the guard or frame. A busy
             // scheduler cannot silently turn this slow case into an Alt+Enter case.
             self.wait_decoded(before, "Esc", 0)?;
             self.fence()?;
             eprintln!(
-                "S1 {} slow requested={millis}ms elapsed since ESC read={:?}",
+                "S3b {} slow requested={millis}ms elapsed since ESC read={:?}",
                 self.label,
                 read.elapsed()
             );
@@ -549,16 +687,14 @@ impl Client {
     fn escaped(&mut self) -> R {
         // Legacy Esc: prove it was decoded separately, then observe a fresh frame.
         let before = self.decoded()?.len();
-        self.same_process()?;
-        self.pty
-            .send_and_wait_until_read(&self.child, b"\x1b", WAIT)?;
+        self.deliver(b"\x1b")?;
         self.wait_decoded(before, "Esc", 0)?;
         self.fence()
     }
 }
 
-#[test]
-fn s1_keyboard_escape_timing_all_scopes() -> R {
+pub(crate) fn s1_keyboard_escape_timing_all_scopes() -> R {
+    transport::began("escape-timing");
     let f = Fixture::new()?;
     for scope in ["editor", "list", "palette"] {
         for millis in [50, 100, 500, 0, 10, 20] {
@@ -590,8 +726,8 @@ fn s1_keyboard_escape_timing_all_scopes() -> R {
     Ok(())
 }
 
-#[test]
-fn s1_keyboard_escape_closes_one_layer_and_list_enter_only_opens() -> R {
+pub(crate) fn s1_keyboard_escape_closes_one_layer_and_list_enter_only_opens() -> R {
+    transport::began("layers");
     let f = Fixture::new()?;
     let mut c = f.open("nested-layers")?;
     c.send("甲?".as_bytes())?;
@@ -618,8 +754,8 @@ fn s1_keyboard_escape_closes_one_layer_and_list_enter_only_opens() -> R {
     c.close()
 }
 
-#[test]
-fn s1_keyboard_history_confirmation() -> R {
+pub(crate) fn s1_keyboard_history_confirmation() -> R {
+    transport::began("history");
     let f = Fixture::new()?;
     std::fs::write(
         f.world.project().join(".hoh/input-history.jsonl"),
@@ -641,8 +777,8 @@ fn s1_keyboard_history_confirmation() -> R {
     c.close()
 }
 
-#[test]
-fn s1_keyboard_noops_and_history_preview_stay_disarmed() -> R {
+pub(crate) fn s1_keyboard_noops_and_history_preview_stay_disarmed() -> R {
+    transport::began("noops");
     let f = Fixture::new()?;
     std::fs::write(
         f.world.project().join(".hoh/input-history.jsonl"),
@@ -654,7 +790,7 @@ fn s1_keyboard_noops_and_history_preview_stay_disarmed() -> R {
             b"\x1b[D\x1b[C\x1b[F\x1b[3~\r".as_slice(),
             "甲",
         ),
-        ("shift-disarmed", b"\x1b[13;2u\r", "甲"),
+        ("shift-disarmed", b"\x1b[13;2u\r", "甲"), // one write; tmux turns it into CR CR
         ("empty-paste", b"\x1b[200~\x1b[201~\r", "甲"),
         ("same-up-history", b"\x1b[A\r", "甲"),
         ("same-search-history", "\u{12}甲\r\r".as_bytes(), "甲"),
@@ -664,6 +800,10 @@ fn s1_keyboard_noops_and_history_preview_stay_disarmed() -> R {
             "旧稿乙",
         ),
     ] {
+        if label == "shift-disarmed" && !transport::shift_enter_identifiable() {
+            transport::record_na(transport::SHIFT_CLAUSE);
+            continue;
+        }
         let mut c = f.open(label)?;
         c.send("甲".as_bytes())?;
         c.escaped()?;
@@ -691,8 +831,8 @@ fn s1_keyboard_noops_and_history_preview_stay_disarmed() -> R {
     Ok(())
 }
 
-#[test]
-fn s1_keyboard_confirmed_edits_rearm() -> R {
+pub(crate) fn s1_keyboard_confirmed_edits_rearm() -> R {
+    transport::began("rearm");
     for (label, keys, expected) in [
         ("insert", "乙\r".as_bytes(), "甲乙"),
         ("delete", b"\x1b[H\x1b[3~\r", "乙"),
@@ -721,8 +861,8 @@ fn s1_keyboard_confirmed_edits_rearm() -> R {
     Ok(())
 }
 
-#[test]
-fn fix1_palette_ctrl_p_cancel_then_enter_sends_nothing() -> R {
+pub(crate) fn fix1_palette_ctrl_p_cancel_then_enter_sends_nothing() -> R {
+    transport::began("palette-cancel");
     let f = Fixture::new()?;
     let mut c = f.open("fix1-palette-cancel")?;
     c.send("甲".as_bytes())?;
@@ -737,8 +877,8 @@ fn fix1_palette_ctrl_p_cancel_then_enter_sends_nothing() -> R {
     c.close()
 }
 
-#[test]
-fn fix1_detach_ctrl_c_cancel_then_enter_sends_nothing() -> R {
+pub(crate) fn fix1_detach_ctrl_c_cancel_then_enter_sends_nothing() -> R {
+    transport::began("detach-cancel");
     let f = Fixture::new()?;
     std::fs::write(
         f.world.project().join(".hoh/input-history.jsonl"),
@@ -763,8 +903,8 @@ fn fix1_detach_ctrl_c_cancel_then_enter_sends_nothing() -> R {
     c.close()
 }
 
-#[test]
-fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
+pub(crate) fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
+    transport::began("ctrl-c");
     for (choice, kind) in [(0, None), (1, Some("PauseRun")), (2, Some("CancelRun"))] {
         let f = Fixture::new()?;
         let mut c = f.open(&format!("ctrl-c-{choice}"))?;
@@ -792,8 +932,7 @@ fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
         }
         c.no_bound_commands()?;
         // Detach exits; no frame barrier can follow it.
-        c.same_process()?;
-        c.pty.send_and_wait_until_read(&c.child, b"\r", WAIT)?;
+        c.deliver(b"\r")?;
         let end = Instant::now() + WAIT;
         loop {
             if c.child.0.try_wait()?.is_some() || !c.command_log()?.is_empty() {
@@ -843,17 +982,15 @@ fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
             c.close()?;
         } else {
             c.no_bound_commands()?;
-            assert_eq!(pty::exit_within(&mut c.child, WAIT)?.code(), Some(0));
-            c.pty.drained(WAIT)?;
-            assert_eq!(c.pty.stty()?, c.baseline);
+            c.finish_exit(0)?;
             f.untouched()?;
         }
     }
     Ok(())
 }
 
-#[test]
-fn s1_keyboard_list_enter_with_armed_draft() -> R {
+pub(crate) fn s1_keyboard_list_enter_with_armed_draft() -> R {
+    transport::began("armed-list");
     let f = Fixture::new()?;
     let mut c = f.open("armed-list")?;
     c.send("甲?".as_bytes())?;
@@ -866,8 +1003,8 @@ fn s1_keyboard_list_enter_with_armed_draft() -> R {
     c.close()
 }
 
-#[test]
-fn s1_keyboard_rejected_paste_does_not_arm() -> R {
+pub(crate) fn s1_keyboard_rejected_paste_does_not_arm() -> R {
+    transport::began("rejected-paste");
     let f = Fixture::new()?;
     let mut c = f.open("rejected-paste")?;
     c.send("甲".as_bytes())?;
@@ -889,8 +1026,8 @@ fn s1_keyboard_rejected_paste_does_not_arm() -> R {
     c.close()
 }
 
-#[test]
-fn s1_keyboard_rejected_history_does_not_accept_an_earlier_preview() -> R {
+pub(crate) fn s1_keyboard_rejected_history_does_not_accept_an_earlier_preview() -> R {
+    transport::began("rejected-history");
     let f = Fixture::new()?;
     let oversized = format!(
         "旧拒{}",
@@ -933,8 +1070,8 @@ fn s1_keyboard_rejected_history_does_not_accept_an_earlier_preview() -> R {
     Ok(())
 }
 
-#[test]
-fn s1_keyboard_bounded_paste_discards_tail_then_resumes_keys() -> R {
+pub(crate) fn s1_keyboard_bounded_paste_discards_tail_then_resumes_keys() -> R {
+    transport::began("bounded-paste");
     let f = Fixture::new()?;
     let mut c = f.open("bounded-paste")?;
     c.send("甲".as_bytes())?;
@@ -953,10 +1090,12 @@ fn s1_keyboard_bounded_paste_discards_tail_then_resumes_keys() -> R {
         !held.is_empty(),
         "observe the real decoder retaining an unfinished paste"
     );
+    let Some(peak) = held.iter().copied().max() else {
+        return Err("paste hold was empty".into());
+    };
     assert!(
-        *held.iter().max().unwrap() <= hoh_client::input_model::paste::HELD_LIMIT as u64,
-        "unfinished paste exceeded the S0 retained-byte bound: {}",
-        held.iter().max().unwrap()
+        peak <= hoh_client::input_model::paste::HELD_LIMIT as u64,
+        "unfinished paste exceeded the S0 retained-byte bound: {peak}"
     );
     assert_eq!(c.draft()?, "甲", "refused paste is dropped whole");
     c.send(b"\r")?;
@@ -966,4 +1105,26 @@ fn s1_keyboard_bounded_paste_discards_tail_then_resumes_keys() -> R {
     c.bound_count(1)?;
     f.sent("甲乙", 1)?;
     c.close()
+}
+
+/// The whole direct-PTY set, in the order the matrix requires. The active path's delivery table
+/// must already be installed. Not a `test_015_02_*` name.
+#[allow(dead_code)] // the matrix binary calls this; the direct binary calls each function itself
+pub(crate) fn run_keyboard_set() -> R {
+    s1_keyboard_multiline_and_paste()?;
+    s1_keyboard_shift_enter_no_action()?;
+    s1_keyboard_escape_timing_all_scopes()?;
+    s1_keyboard_escape_closes_one_layer_and_list_enter_only_opens()?;
+    s1_keyboard_history_confirmation()?;
+    s1_keyboard_noops_and_history_preview_stay_disarmed()?;
+    s1_keyboard_confirmed_edits_rearm()?;
+    fix1_palette_ctrl_p_cancel_then_enter_sends_nothing()?;
+    fix1_detach_ctrl_c_cancel_then_enter_sends_nothing()?;
+    s1_keyboard_ctrl_c_clear_and_choices()?;
+    s1_keyboard_list_enter_with_armed_draft()?;
+    s1_keyboard_rejected_paste_does_not_arm()?;
+    s1_keyboard_rejected_history_does_not_accept_an_earlier_preview()?;
+    s1_keyboard_bounded_paste_discards_tail_then_resumes_keys()?;
+    transport::assert_cases()?;
+    transport::assert_shift_enter_policy(transport::active_kind())
 }

@@ -292,7 +292,10 @@ impl Pty {
     /// The slave side, for a child's stdin, stdout or stderr.
     pub fn stdio(&self) -> R<Stdio> {
         let slave = self.slave.as_ref().ok_or("the PTY is closed")?;
-        Ok(Stdio::from(slave.try_clone()?))
+        let cloned = slave
+            .try_clone()
+            .map_err(|e| format!("pty slave dup: {e}"))?;
+        Ok(Stdio::from(cloned))
     }
 
     /// Clone the slave side in raw mode for in-process simulated TUI tests of PTY helpers.
@@ -311,7 +314,8 @@ impl Pty {
         let out = Command::new("stty")
             .arg("-g")
             .stdin(self.stdio()?)
-            .output()?;
+            .output()
+            .map_err(|e| format!("stty -g spawn: {e}"))?;
         if !out.status.success() {
             return Err(format!("stty -g: {}", String::from_utf8_lossy(&out.stderr)).into());
         }
@@ -728,23 +732,79 @@ pub fn in_write(Hoh(child): &Hoh, timeout: Duration) -> R {
 /// frame's text was seen, reaching poll shows every write(2) of that draw (including cursor placement) has returned
 /// and the event loop is idle waiting for input.
 pub fn in_poll(Hoh(child): &Hoh, timeout: Duration) -> R {
+    in_input_wait(child.id(), timeout)
+}
+
+/// Bytes queued on process `pid`'s stdin (the application PTY slave), via `/proc/<pid>/fd/0`.
+///
+/// A zombie still occupies `/proc/<pid>`, and opening `fd/0` returns EACCES (code 13) until the
+/// parent reaps it. That reader is gone, so the queue is empty. A live process that denies the
+/// open stays an error (an SSH or tmux pane we cannot see must not look like a drained queue).
+pub fn queued_pid(pid: u32) -> R<u64> {
+    let file = match std::fs::File::open(format!("/proc/{pid}/fd/0")) {
+        Ok(file) => file,
+        Err(err) if stdin_queue_gone(pid, &err)? => return Ok(0),
+        // A live EACCES must stay an `io::Error` so the drain loop can retry until the
+        // process is actually a zombie. Anything else is named: `/dev/tty` is ENXIO here.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Err(err.into()),
+        Err(err) => return Err(format!("open /proc/{pid}/fd/0: {err}").into()),
+    };
+    match rustix::io::ioctl_fionread(&file) {
+        Ok(n) => Ok(n),
+        Err(err) => {
+            let io = std::io::Error::from(err);
+            if stdin_queue_gone(pid, &io)? {
+                Ok(0)
+            } else if io.kind() == std::io::ErrorKind::PermissionDenied {
+                Err(io.into())
+            } else {
+                Err(format!("FIONREAD /proc/{pid}/fd/0: {io}").into())
+            }
+        }
+    }
+}
+
+/// `true` when `err` is the EACCES a zombie (or an already-reaped pid) produces on `fd/0`.
+fn stdin_queue_gone(pid: u32, err: &std::io::Error) -> R<bool> {
+    if err.kind() != std::io::ErrorKind::PermissionDenied {
+        return Ok(false);
+    }
+    Ok(matches!(proc_state(pid)?, Some('Z') | Some('X') | None))
+}
+
+/// Wait until `pid` is idle in poll. A child exposes `/proc/<pid>/syscall`; a wrapped pane (tmux's
+/// server is reparented to init, so yama refuses syscall) is judged by `wchan` containing `poll`.
+pub fn in_input_wait(pid: u32, timeout: Duration) -> R {
     #[cfg(target_arch = "x86_64")]
     const POLL: &[&str] = &["7", "271"];
     #[cfg(target_arch = "aarch64")]
     const POLL: &[&str] = &["73"];
-    let path = format!("/proc/{}/syscall", child.id());
     let end = Instant::now() + timeout;
     while Instant::now() < end {
-        if std::fs::read_to_string(&path)?
-            .split(' ')
-            .next()
-            .is_some_and(|n| POLL.contains(&n))
-        {
+        let waiting = match std::fs::read_to_string(format!("/proc/{pid}/syscall")) {
+            Ok(text) => text.split(' ').next().is_some_and(|n| POLL.contains(&n)),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::fs::read_to_string(format!("/proc/{pid}/wchan"))?.contains("poll")
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if waiting {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    Err(format!("hoh was not seen in poll(2)/ppoll(2) within {timeout:?}").into())
+    Err(format!("pid {pid} was not seen waiting for input within {timeout:?}").into())
+}
+
+/// `/proc/<pid>/stat` state letter after the command name.
+pub fn proc_state(pid: u32) -> R<Option<char>> {
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(hoh_agents::identity::after_command_name(&stat)
+        .and_then(|rest| rest.trim_start().chars().next()))
 }
 
 /// Send `signal` to the process `child`.

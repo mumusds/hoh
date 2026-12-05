@@ -519,10 +519,35 @@ class CargoTestsScript(unittest.TestCase):
 # A stand-in cargo whose test binary has host children writing to the inherited stderr while libtest writes its result
 # lines to stdout in pieces (`test X ... `, `ok`, newline: libtest's pretty formatter flushes each), as in M3QA-018: a
 # diagnostic before an unfinished line and one inside it. `HOH_FAKE_BUILD_ERROR` makes it a failed build instead.
+def matrix_platform():
+    """Same id scripts/product/tui-pty.sh prints from os-release and uname."""
+    vals={}
+    for line in Path('/etc/os-release').read_text().splitlines():
+        if line.startswith('ID='):
+            vals['ID']=line.split('=',1)[1].strip().strip('"')
+        elif line.startswith('VERSION_ID='):
+            vals['VERSION_ID']=line.split('=',1)[1].strip().strip('"')
+    arch=subprocess.check_output(['uname','-m'],text=True).strip()
+    return f"{vals['ID']}-{vals['VERSION_ID']}-{arch}"
+
 INTERLEAVING_CARGO=r"""#!/usr/bin/env bash
 if [[ -n "${HOH_FAKE_BUILD_ERROR:-}" ]]; then
   printf '   Compiling hoh-app v0.0.0\nerror[E0425]: cannot find value `qa018` in this scope\n' >&2
   printf 'error: could not compile `hoh-app` (test "a") due to 1 previous error\n' >&2; exit 101
+fi
+# tui-pty.sh's second cargo is the four-path matrix. Same stream split as the first stand-in.
+if [[ " $* " == *" --test tui_matrix "* ]]; then
+  printf '     Running tests/tui_matrix.rs (target/debug/deps/tui_matrix-0)\n' >&2
+  printf '\nrunning 4 tests\n'
+  printf 'hoh host: origin lookup returned none: tcp_match missing' >&2
+  printf 'test test_015_02_direct ... '; printf 'ok'; printf '\n'
+  printf 'test test_015_02_ssh ... '; printf 'ok'; printf '\n'
+  printf 'test test_015_02_tmux ... '; printf 'ok'; printf '\n'
+  printf 'test test_015_02_ssh_tmux ... '; printf 'ok'; printf '\n'
+  printf '\n' >&2
+  printf 'hoh host: verification reconciled host_epoch=3' >&2; printf '\n' >&2
+  printf '\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+  exit 0
 fi
 printf '     Running tests/a.rs (target/debug/deps/a-0)\n' >&2
 printf '\nrunning 2 tests\n'
@@ -543,6 +568,14 @@ class TestLogStreams(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='hoh-qa018-') as d:
             d=Path(d);product=d/'repo/scripts/product';product.mkdir(parents=True)
             for name in (script,'test_results.py'):shutil.copy(ROOT/'scripts/product'/name,product/name)
+            if script=='tui-pty.sh':
+                shutil.copy(ROOT/'scripts/product'/'tui_matrix_gate.py',product/'tui_matrix_gate.py')
+                plat=matrix_platform()
+                man=d/'repo'/'tests'/'fixtures'/'tui-matrix'
+                man.mkdir(parents=True)
+                row={'sent':'0d','received':'0d'}
+                (man/f'{plat}.json').write_text(json.dumps({'platform':plat,'paths':{
+                    name:{'delivery':[row]} for name in ('direct','ssh','tmux','ssh-tmux')}}))
             calls=install_m4_stand_in(product)
             bin_=d/'bin';bin_.mkdir();cargo=bin_/'cargo';cargo.write_text(INTERLEAVING_CARGO);cargo.chmod(0o755)
             # recovery.sh's second run: a stand-in systemd-run that runs the command after `--` as it is.
@@ -560,8 +593,14 @@ class TestLogStreams(unittest.TestCase):
             with self.subTest(script=script):
                 r,results=self.run_script(script,*self.args(script))
                 self.assertEqual(r.returncode,78 if script=='cargo-tests.sh' else 0,r.stderr)
-                runs=2 if script=='recovery.sh' else 1
-                self.assertEqual(results,[('TEST-001-01','PASS'),('TEST-002-01','PASS')]*runs)
+                if script=='recovery.sh':
+                    expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]*2
+                elif script=='tui-pty.sh':
+                    # The matrix cargo appends one TEST-015-02 row per path. The stderr split is unchanged.
+                    expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]+[('TEST-015-02','PASS')]*4
+                else:
+                    expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]
+                self.assertEqual(results,expect)
                 # Both streams stay in the check's evidence: stdout.log and stderr.log under run_check.
                 self.assertIn('test test_001_01_first ... ok\n',r.stdout)
                 self.assertIn('hoh host: verification reconciled host_epoch=3\n',r.stderr)

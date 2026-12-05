@@ -1,0 +1,93 @@
+//! Direct-PTY names for the keyboard set. Bodies live in `keyboard` so the matrix runs the same
+//! functions on every path. An empty delivery table is identity, which is the direct path.
+
+use super::keyboard::{self, transport};
+use super::pty::R;
+
+fn direct() {
+    transport::clear_active();
+}
+
+#[test]
+fn s1_keyboard_multiline_and_paste() -> R {
+    direct();
+    keyboard::s1_keyboard_multiline_and_paste()
+}
+
+#[test]
+fn s1_keyboard_shift_enter_no_action() -> R {
+    direct();
+    keyboard::s1_keyboard_shift_enter_no_action()
+}
+
+#[test]
+fn s1_keyboard_escape_timing_all_scopes() -> R {
+    direct();
+    keyboard::s1_keyboard_escape_timing_all_scopes()
+}
+
+#[test]
+fn s1_keyboard_escape_closes_one_layer_and_list_enter_only_opens() -> R {
+    direct();
+    keyboard::s1_keyboard_escape_closes_one_layer_and_list_enter_only_opens()
+}
+
+#[test]
+fn s1_keyboard_history_confirmation() -> R {
+    direct();
+    keyboard::s1_keyboard_history_confirmation()
+}
+
+#[test]
+fn s1_keyboard_noops_and_history_preview_stay_disarmed() -> R {
+    direct();
+    keyboard::s1_keyboard_noops_and_history_preview_stay_disarmed()
+}
+
+#[test]
+fn s1_keyboard_confirmed_edits_rearm() -> R {
+    direct();
+    keyboard::s1_keyboard_confirmed_edits_rearm()
+}
+
+#[test]
+fn fix1_palette_ctrl_p_cancel_then_enter_sends_nothing() -> R {
+    direct();
+    keyboard::fix1_palette_ctrl_p_cancel_then_enter_sends_nothing()
+}
+
+#[test]
+fn fix1_detach_ctrl_c_cancel_then_enter_sends_nothing() -> R {
+    direct();
+    keyboard::fix1_detach_ctrl_c_cancel_then_enter_sends_nothing()
+}
+
+#[test]
+fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
+    direct();
+    keyboard::s1_keyboard_ctrl_c_clear_and_choices()
+}
+
+#[test]
+fn s1_keyboard_list_enter_with_armed_draft() -> R {
+    direct();
+    keyboard::s1_keyboard_list_enter_with_armed_draft()
+}
+
+#[test]
+fn s1_keyboard_rejected_paste_does_not_arm() -> R {
+    direct();
+    keyboard::s1_keyboard_rejected_paste_does_not_arm()
+}
+
+#[test]
+fn s1_keyboard_rejected_history_does_not_accept_an_earlier_preview() -> R {
+    direct();
+    keyboard::s1_keyboard_rejected_history_does_not_accept_an_earlier_preview()
+}
+
+#[test]
+fn s1_keyboard_bounded_paste_discards_tail_then_resumes_keys() -> R {
+    direct();
+    keyboard::s1_keyboard_bounded_paste_discards_tail_then_resumes_keys()
+}

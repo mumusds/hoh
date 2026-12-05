@@ -1,0 +1,1438 @@
+//! Four-path delivery for AC-015-02 (M4-T07 S3b). Bytes are written to the outer terminal and observed
+//! on the application PTY: STOP the application (pid and start time from a file the pane writes),
+//! FIONREAD on `/proc/<pid>/fd/0`, then CONT. tmux SIGCONTs its own direct child, so a foreground
+//! foreman owns the pane and `hoh` is that foreman's child. The child's stdin is the pane PTY slave.
+//! A shell background job redirected from `/dev/tty` would leave fd 0 as the `/dev/tty` node, and this
+//! test process (no controlling terminal) gets ENXIO when it opens that path.
+//!
+//! Each test binary uses a subset of this module (the direct suite does not measure every path).
+#![allow(dead_code)]
+
+use super::super::pty::{self, Hoh, Pty, R};
+use super::super::world::{self, World};
+use super::WAIT;
+use hoh_terminal_width::TMUX_CONFIG;
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const SHIFT_ENTER: &[u8] = b"\x1b[13;2u";
+pub(crate) const SHIFT_CLAUSE: &str = "AC-015-02 identifiable Shift+Enter";
+
+const CASES: &[&str] = &[
+    "multiline",
+    "shift-enter",
+    "escape-timing",
+    "layers",
+    "history",
+    "noops",
+    "rearm",
+    "palette-cancel",
+    "detach-cancel",
+    "ctrl-c",
+    "armed-list",
+    "rejected-paste",
+    "rejected-history",
+    "bounded-paste",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Direct,
+    Tmux { mouse: bool },
+    Ssh,
+    SshTmux { mouse: bool },
+}
+
+impl Kind {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Kind::Direct => "direct",
+            Kind::Tmux { .. } => "tmux",
+            Kind::Ssh => "ssh",
+            Kind::SshTmux { .. } => "ssh-tmux",
+        }
+    }
+
+    fn mouse(self) -> bool {
+        matches!(
+            self,
+            Kind::Tmux { mouse: true } | Kind::SshTmux { mouse: true }
+        )
+    }
+
+    fn ssh(self) -> bool {
+        matches!(self, Kind::Ssh | Kind::SshTmux { .. })
+    }
+
+    fn tmux(self) -> bool {
+        matches!(self, Kind::Tmux { .. } | Kind::SshTmux { .. })
+    }
+
+    fn term(self) -> &'static str {
+        if self.tmux() {
+            "tmux-256color"
+        } else {
+            "xterm-256color"
+        }
+    }
+}
+
+struct Table {
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+thread_local! {
+    static ACTIVE: std::cell::Cell<Kind> = const { std::cell::Cell::new(Kind::Direct) };
+    static TABLE: RefCell<Table> = const { RefCell::new(Table { rows: Vec::new() }) };
+    static RAN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static NA: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn activate(kind: Kind) {
+    ACTIVE.with(|k| k.set(kind));
+}
+
+pub(crate) fn active_kind() -> Kind {
+    ACTIVE.with(|k| k.get())
+}
+
+pub(crate) fn clear_active() {
+    ACTIVE.with(|k| k.set(Kind::Direct));
+    TABLE.with(|t| t.borrow_mut().rows.clear());
+    RAN.with(|r| r.borrow_mut().clear());
+    NA.with(|n| n.borrow_mut().clear());
+}
+
+/// Drop clears the thread-local path so a later test on the same thread starts from direct/identity.
+pub(crate) struct PathScope;
+
+impl PathScope {
+    pub(crate) fn enter() -> Self {
+        Self
+    }
+}
+
+impl Drop for PathScope {
+    fn drop(&mut self) {
+        clear_active();
+    }
+}
+
+pub(crate) fn clear_ran() {
+    RAN.with(|r| r.borrow_mut().clear());
+    NA.with(|n| n.borrow_mut().clear());
+}
+
+pub(crate) fn began(name: &str) {
+    RAN.with(|r| r.borrow_mut().push(name.to_owned()));
+}
+
+pub(crate) fn record_na(clause: &'static str) {
+    NA.with(|n| {
+        if !n.borrow().contains(&clause) {
+            n.borrow_mut().push(clause);
+        }
+    });
+}
+
+pub(crate) fn expected(sent: &[u8]) -> Vec<u8> {
+    TABLE.with(|t| {
+        t.borrow()
+            .rows
+            .iter()
+            .find(|(s, _)| s == sent)
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| sent.to_vec())
+    })
+}
+
+pub(crate) fn shift_enter_identifiable() -> bool {
+    expected(SHIFT_ENTER) == SHIFT_ENTER
+}
+
+/// Cases that were not recorded. Empty when `ran` is the full required set, in order.
+pub(crate) fn missing_cases(ran: &[impl AsRef<str>]) -> Vec<&'static str> {
+    let got: Vec<&str> = ran.iter().map(|s| s.as_ref()).collect();
+    CASES.iter().copied().filter(|c| !got.contains(c)).collect()
+}
+
+pub(crate) fn assert_cases() -> R {
+    let got = RAN.with(|r| r.borrow().clone());
+    let missing = missing_cases(&got);
+    if !missing.is_empty() || got.len() != CASES.len() {
+        return Err(format!("keyboard cases ran {got:?}; missing {missing:?}").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn assert_shift_enter_policy(kind: Kind) -> R {
+    let got = expected(SHIFT_ENTER);
+    let recorded = NA.with(|n| n.borrow().contains(&SHIFT_CLAUSE));
+    if kind.tmux() {
+        if got.as_slice() != b"\r" {
+            return Err(format!("tmux Shift+Enter arrived as {}, not CR", hex(&got)).into());
+        }
+        if !recorded {
+            return Err(
+                "tmux path did not record identifiable Shift+Enter as not applicable".into(),
+            );
+        }
+    } else if got.as_slice() != SHIFT_ENTER {
+        return Err(format!("{} Shift+Enter was rewritten to {}", kind.id(), hex(&got)).into());
+    } else if recorded {
+        return Err("non-tmux path recorded Shift+Enter as not applicable".into());
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) struct Launched {
+    pub child: Hoh,
+    pub app_pid: u32,
+    pub start: String,
+    pub status_file: Option<PathBuf>,
+    pub supervision: Option<Supervision>,
+}
+
+pub(crate) struct Supervision {
+    temp: OwnedTemp,
+    sshd: Option<std::process::Child>,
+    sshd_start: Option<String>,
+    tmux_socket: Option<PathBuf>,
+    tmux_server: Option<(u32, String)>,
+}
+
+struct OwnedTemp {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl OwnedTemp {
+    fn new() -> R<Self> {
+        // Parent is mktemp's default (TMPDIR). A literal home path fails the machine-path scan.
+        let made = Command::new("mktemp")
+            .args(["-d", "m4t07-s3b-XXXXXXXX"])
+            .output()?;
+        if !made.status.success() {
+            return Err(format!("mktemp: {}", String::from_utf8_lossy(&made.stderr)).into());
+        }
+        let path = PathBuf::from(String::from_utf8(made.stdout)?);
+        let path = PathBuf::from(path.to_string_lossy().trim_end());
+        let meta = fs::symlink_metadata(&path)?;
+        let owned = Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        let start = hoh_agents::identity::start_id(std::process::id())?.unwrap_or_default();
+        fs::write(
+            owned.path.join("owner.json"),
+            serde_json::to_vec(&json!({
+                "pid": std::process::id(),
+                "start": start,
+                "task": "M4-T07-s3b",
+            }))?,
+        )?;
+        Ok(owned)
+    }
+}
+
+impl Drop for OwnedTemp {
+    fn drop(&mut self) {
+        let Ok(meta) = fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if meta.dev() == self.dev && meta.ino() == self.ino {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+impl Drop for Supervision {
+    fn drop(&mut self) {
+        preserve_temp(&self.temp.path);
+        if let Some(sock) = &self.tmux_socket {
+            if let Ok(bin) = tmux_bin() {
+                let _ = Command::new(bin)
+                    .args(["-S"])
+                    .arg(sock)
+                    .arg("kill-server")
+                    .output();
+            }
+            if let Some((pid, start)) = &self.tmux_server {
+                let end = Instant::now() + Duration::from_secs(2);
+                while hoh_agents::identity::start_id(*pid)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(start.as_str())
+                    && Instant::now() < end
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if hoh_agents::identity::start_id(*pid)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(start.as_str())
+                {
+                    let _ = hoh_agents::identity::signal_if_same(
+                        *pid,
+                        start,
+                        rustix::process::Signal::KILL,
+                    );
+                }
+            }
+        }
+        if let Some(child) = self.sshd.as_mut() {
+            let pid = child.id();
+            if self.sshd_start.as_deref().is_some_and(|start| {
+                hoh_agents::identity::start_id(pid)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(start)
+            }) {
+                let start = self.sshd_start.clone().unwrap_or_default();
+                let _ = hoh_agents::identity::signal_if_same(
+                    pid,
+                    &start,
+                    rustix::process::Signal::TERM,
+                );
+                let end = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if child.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                    if Instant::now() >= end {
+                        if hoh_agents::identity::start_id(pid)
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some(start.as_str())
+                        {
+                            let _ = hoh_agents::identity::signal_if_same(
+                                pid,
+                                &start,
+                                rustix::process::Signal::KILL,
+                            );
+                        }
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+}
+
+fn preserve_temp(dir: &Path) {
+    let Some(root) = std::env::var_os("HOH_S3B_EVIDENCE") else {
+        return;
+    };
+    let dest = PathBuf::from(root).join(format!(
+        "temp-{}-{}",
+        std::process::id(),
+        dir.file_name().and_then(|s| s.to_str()).unwrap_or("dir")
+    ));
+    let _ = fs::create_dir_all(&dest);
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let _ = fs::copy(entry.path(), dest.join(name));
+        }
+    }
+}
+
+fn tmux_bin() -> R<PathBuf> {
+    ["/usr/bin/tmux", "/bin/tmux"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        .ok_or_else(|| "tmux is not installed (/usr/bin/tmux, /bin/tmux)".into())
+}
+
+fn setsid_bin() -> R<PathBuf> {
+    ["/usr/bin/setsid", "/bin/setsid"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        .ok_or_else(|| "setsid is not installed".into())
+}
+
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+pub(crate) fn tmux_config(mouse: bool) -> String {
+    if mouse {
+        TMUX_CONFIG.replace("set -g mouse off\n", "set -g mouse on\n")
+    } else {
+        TMUX_CONFIG.to_owned()
+    }
+}
+
+fn digest_file(path: &Path) -> R<String> {
+    Ok(world::sha256_hex(&fs::read(path)?))
+}
+
+fn command_version(program: &Path, args: &[&str]) -> R<String> {
+    let out = Command::new(program).args(args).output()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if text.is_empty() {
+        text = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    }
+    Ok(text.lines().next().unwrap_or("").to_owned())
+}
+
+pub(crate) fn platform_id() -> R<String> {
+    let text = fs::read_to_string("/etc/os-release")?;
+    let mut id = None;
+    let mut version = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("ID=") {
+            id = Some(v.trim().trim_matches('"').to_owned());
+        } else if let Some(v) = line.strip_prefix("VERSION_ID=") {
+            version = Some(v.trim().trim_matches('"').to_owned());
+        }
+    }
+    let arch = String::from_utf8(Command::new("uname").arg("-m").output()?.stdout)?;
+    Ok(format!(
+        "{}-{}-{}",
+        id.ok_or("os-release ID")?,
+        version.ok_or("os-release VERSION_ID")?,
+        arch.trim()
+    ))
+}
+
+pub(crate) fn infra_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("HOH_TEST_INFRA") {
+        return PathBuf::from(path);
+    }
+    let beside = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.hoh-dev/test-infra.json");
+    if beside.is_file() {
+        return beside;
+    }
+    PathBuf::from(".hoh-dev/test-infra.json")
+}
+
+pub(crate) fn manifest_path(platform: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/tui-matrix")
+        .join(format!("{platform}.json"))
+}
+
+/// Why the formal matrix must not run. `None` only when the check id, platform and four paths agree.
+pub(crate) fn gate_problem(
+    check_id: Option<&str>,
+    manifest: &Value,
+    platform: &str,
+) -> Option<String> {
+    if check_id != Some("tui-pty") {
+        return Some(format!("HOH_CHECK_ID must be tui-pty, got {check_id:?}"));
+    }
+    if manifest.get("platform").and_then(|v| v.as_str()) != Some(platform) {
+        return Some(format!(
+            "platform manifest is {:?}, this machine is {platform}",
+            manifest.get("platform")
+        ));
+    }
+    let Some(paths) = manifest.get("paths").and_then(|v| v.as_object()) else {
+        return Some("platform manifest has no paths object".into());
+    };
+    for id in hoh_terminal_width::PATHS {
+        let Some(entry) = paths.get(id) else {
+            return Some(format!("platform manifest has no path {id}"));
+        };
+        match entry.get("delivery").and_then(|v| v.as_array()) {
+            Some(rows) if !rows.is_empty() => {}
+            _ => return Some(format!("path {id} has no delivery table")),
+        }
+    }
+    None
+}
+
+pub(crate) fn enforce() {
+    let check_id = std::env::var("HOH_CHECK_ID").ok();
+    let platform = platform_id().unwrap_or_else(|e| panic!("platform id: {e}"));
+    let path = manifest_path(&platform);
+    let bytes = fs::read(&path).unwrap_or_else(|e| {
+        panic!(
+            "platform manifest {} is required for tui_matrix ({e})",
+            path.display()
+        )
+    });
+    let manifest: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("platform manifest is not JSON: {e}"));
+    if let Some(problem) = gate_problem(check_id.as_deref(), &manifest, &platform) {
+        panic!("{problem}");
+    }
+}
+
+pub(crate) fn enforce_if_matrix() {
+    let name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    if name.starts_with("tui_matrix") {
+        enforce();
+    }
+}
+
+fn wait_app(pidfile: &Path, want: &str) -> R<(u32, String)> {
+    let end = Instant::now() + WAIT;
+    let mut last = String::from("pid file missing");
+    while Instant::now() < end {
+        if let Ok(text) = fs::read_to_string(pidfile) {
+            let mut lines = text.lines();
+            if let (Some(pid_s), Some(start)) = (lines.next(), lines.next())
+                && let Ok(pid) = pid_s.parse::<u32>()
+            {
+                let same = hoh_agents::identity::start_id(pid)?.as_deref() == Some(start);
+                if same {
+                    match fs::read_link(format!("/proc/{pid}/exe")) {
+                        Ok(exe) => {
+                            let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            let ok = if want == "hoh" {
+                                name == "hoh" || name.starts_with("hoh ")
+                            } else {
+                                name.starts_with("python")
+                            };
+                            if ok {
+                                if want == "hoh" {
+                                    let link = fs::read_link(format!("/proc/{pid}/fd/0"))
+                                        .map_err(|e| format!("application stdin: {e}"))?;
+                                    let text = link.to_string_lossy();
+                                    if !text.starts_with("/dev/pts/") {
+                                        return Err(format!(
+                                                "application stdin is {text}; FIONREAD needs the pane PTY slave"
+                                            )
+                                            .into());
+                                    }
+                                }
+                                return Ok((pid, start.to_owned()));
+                            }
+                            last = format!("exe is {name}");
+                        }
+                        Err(e) => last = e.to_string(),
+                    }
+                } else {
+                    last = format!("start time of {pid} changed");
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!("{}: {last}", pidfile.display()).into())
+}
+
+fn spawn_raw(
+    pty: &Pty,
+    program: &Path,
+    args: &[String],
+    env: &[(&str, &std::ffi::OsStr)],
+) -> R<Hoh> {
+    let mut command = Command::new(setsid_bin()?);
+    command.arg("--ctty").arg(program).args(args);
+    command
+        .env_clear()
+        .envs(env.iter().copied())
+        .stdin(pty.stdio()?)
+        .stdout(pty.stdio()?)
+        .stderr(pty.stdio()?);
+    let child = Hoh(command.spawn()?);
+    let pid = child.0.id();
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stat = fs::read(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let fields = hoh_agents::identity::after_command_name(&stat)
+            .map(|s| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+            .unwrap_or_default();
+        // After the command name: 0 state, 1 ppid, 2 pgrp, 3 session, 4 tty_nr (identity::start_id).
+        let session = fields.get(3).and_then(|s| s.parse::<u32>().ok());
+        let tty = fields
+            .get(4)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        if session == Some(pid) && tty != 0 {
+            break;
+        }
+        if Instant::now() > end {
+            return Err(format!("{program:?} did not take the terminal").into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(child)
+}
+
+/// stat fields after the command name: state, ppid, pgrp, session, tty_nr are indices 0..5.
+fn pane_script(body: &str) -> String {
+    format!("#!/bin/sh\n{body}\n")
+}
+
+fn hoh_body(
+    status: &Path,
+    pidfile: &Path,
+    project: &Path,
+    hoh: &str,
+    run: &str,
+    foreman: &Path,
+    env: &[(String, String)],
+) -> String {
+    let exports = env
+        .iter()
+        .map(|(k, v)| format!("export {k}={}", sh_quote(v)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Foreground `exec` keeps the pane PTY as stdin. The foreman forks `hoh`, so STOP hits the
+    // application and not tmux's direct child. See the module comment for the `/dev/tty` ENXIO.
+    format!(
+        "{exports}\ncd {}\nexport HOH_BIN={}\nexport HOH_RUN={}\nexport HOH_PIDFILE={}\nexport HOH_STATUS={}\nexec /usr/bin/python3 {}\n",
+        sh_quote(&project.display().to_string()),
+        sh_quote(hoh),
+        sh_quote(run),
+        sh_quote(&pidfile.display().to_string()),
+        sh_quote(&status.display().to_string()),
+        sh_quote(&foreman.display().to_string()),
+    )
+}
+
+/// Inherits the pane PTY, forks `hoh` with that slave as stdin, records pid and start time, then
+/// the shell-style wait status (128+signal). `fields[19]` is `starttime`, matching `identity::start_id`.
+const FOREMAN_PY: &str = r#"import os, pathlib
+child = os.fork()
+if child == 0:
+    try:
+        os.execv(os.environ["HOH_BIN"], [os.environ["HOH_BIN"], "attach", os.environ["HOH_RUN"]])
+    except OSError:
+        os._exit(127)
+stat = pathlib.Path(f"/proc/{child}/stat").read_bytes()
+i = stat.rfind(b")")
+fields = stat[i + 1:].split()
+pathlib.Path(os.environ["HOH_PIDFILE"]).write_text(f"{child}\n{fields[19].decode()}\n")
+_pid, st = os.waitpid(child, 0)
+if os.WIFSIGNALED(st):
+    code = 128 + os.WTERMSIG(st)
+else:
+    code = os.WEXITSTATUS(st)
+pathlib.Path(os.environ["HOH_STATUS"]).write_text(str(code))
+"#;
+
+const DIRECT_PY: &str = "import os,pathlib\npid=os.getpid()\nstat=pathlib.Path(f'/proc/{pid}/stat').read_bytes()\ni=stat.rfind(b')')\nfields=stat[i+1:].split()\npathlib.Path(os.environ['HOH_PIDFILE']).write_text(f'{pid}\\n{fields[19].decode()}\\n')\nos.execv(os.environ['HOH_BIN'],[os.environ['HOH_BIN'],'attach',os.environ['HOH_RUN']])\n";
+
+const REC_PY: &str = "import os,pathlib,select,tty\ntty.setraw(0)\npid=os.getpid()\nstat=pathlib.Path(f'/proc/{pid}/stat').read_bytes()\ni=stat.rfind(b')')\nfields=stat[i+1:].split()\npathlib.Path(os.environ['HOH_PIDFILE']).write_text(f'{pid}\\n{fields[19].decode()}\\n')\nlog=open(os.environ['HOH_LOG'],'ab',buffering=0)\npoll=select.poll()\npoll.register(0, select.POLLIN)\nwhile True:\n    poll.poll()\n    data=os.read(0,65536)\n    if not data:\n        break\n    log.write(data)\n";
+
+fn world_env_pairs(world: &World) -> Vec<(String, String)> {
+    world
+        .env()
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_string_lossy().into_owned()))
+        .chain([("LC_ALL".into(), "C.UTF-8".into())])
+        .collect()
+}
+
+fn debug_env(draft: &Path, bound: &Path, keys: &Path, trace: &Path) -> Vec<(String, String)> {
+    vec![
+        ("HOH_DEBUG_TUI_DRAFT".into(), draft.display().to_string()),
+        (
+            "HOH_DEBUG_TUI_COMMAND_LOG".into(),
+            bound.display().to_string(),
+        ),
+        ("HOH_DEBUG_TUI_KEYS".into(), keys.display().to_string()),
+        ("HOH_DEBUG_TUI_COMMANDS".into(), trace.display().to_string()),
+    ]
+}
+
+pub(super) struct LaunchPaths<'a> {
+    pub label: &'a str,
+    pub draft: &'a Path,
+    pub bound: &'a Path,
+    pub keys: &'a Path,
+    pub trace: &'a Path,
+}
+
+pub(super) fn launch(world: &World, pty: &Pty, run: &str, paths: LaunchPaths<'_>) -> R<Launched> {
+    let kind = ACTIVE.with(|k| k.get());
+    if matches!(kind, Kind::Direct) {
+        return launch_direct(world, pty, run, paths);
+    }
+    launch_wrapped(kind, world, pty, run, paths)
+}
+
+fn launch_direct(world: &World, pty: &Pty, run: &str, paths: LaunchPaths<'_>) -> R<Launched> {
+    let pidfile = world.root().join(format!("{}.pid", paths.label));
+    let mut more: Vec<(String, std::ffi::OsString)> = vec![
+        ("HOH_PIDFILE".into(), pidfile.as_os_str().to_owned()),
+        ("HOH_BIN".into(), std::ffi::OsString::from(world::HOH)),
+        ("HOH_RUN".into(), std::ffi::OsString::from(run)),
+        ("LC_ALL".into(), std::ffi::OsString::from("C.UTF-8")),
+    ];
+    for (k, v) in debug_env(paths.draft, paths.bound, paths.keys, paths.trace) {
+        more.push((k, std::ffi::OsString::from(v)));
+    }
+    let refs: Vec<(&str, &std::ffi::OsStr)> = more
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_os_str()))
+        .collect();
+    let mut child = world.spawn_pty_with(
+        pty,
+        std::ffi::OsStr::new("/usr/bin/python3"),
+        &["-c", DIRECT_PY],
+        true,
+        &refs,
+    )?;
+    match wait_app(&pidfile, "hoh") {
+        Ok((app_pid, start)) => Ok(Launched {
+            child,
+            app_pid,
+            start,
+            status_file: None,
+            supervision: None,
+        }),
+        Err(e) => {
+            kill_owned(&mut child);
+            Err(e)
+        }
+    }
+}
+
+fn launch_wrapped(
+    kind: Kind,
+    world: &World,
+    pty: &Pty,
+    run: &str,
+    paths: LaunchPaths<'_>,
+) -> R<Launched> {
+    let mut sup = Supervision {
+        temp: OwnedTemp::new()?,
+        sshd: None,
+        sshd_start: None,
+        tmux_socket: None,
+        tmux_server: None,
+    };
+    let dir = sup.temp.path.clone();
+    let pidfile = dir.join("app.pid");
+    let status = dir.join("app.status");
+    let mut env = world_env_pairs(world);
+    let LaunchPaths {
+        draft,
+        bound,
+        keys,
+        trace,
+        ..
+    } = paths;
+    env.extend(debug_env(draft, bound, keys, trace));
+    if !kind.tmux() {
+        env.push(("TERM".into(), "xterm-256color".into()));
+    }
+    let script = dir.join("pane.sh");
+    let foreman = dir.join("foreman.py");
+    fs::write(&foreman, FOREMAN_PY)?;
+    fs::write(
+        &script,
+        pane_script(&hoh_body(
+            &status,
+            &pidfile,
+            &world.project(),
+            world::HOH,
+            run,
+            &foreman,
+            &env,
+        )),
+    )?;
+    let mut child = spawn_kind(kind, pty, world, &mut sup, &script)?;
+    match wait_app(&pidfile, "hoh") {
+        Ok((app_pid, start)) => Ok(Launched {
+            child,
+            app_pid,
+            start,
+            status_file: Some(status),
+            supervision: Some(sup),
+        }),
+        Err(e) => {
+            let _ = sup_note(&dir, e.as_ref());
+            kill_owned(&mut child);
+            Err(e)
+        }
+    }
+}
+
+fn kill_owned(child: &mut Hoh) {
+    let _ = child.0.kill();
+    let _ = child.0.wait();
+}
+
+fn sup_note(dir: &Path, err: &(dyn std::error::Error + 'static)) -> R {
+    let _ = fs::write(dir.join("launch.err"), format!("{err}"));
+    Ok(())
+}
+
+fn spawn_kind(
+    kind: Kind,
+    pty: &Pty,
+    world: &World,
+    sup: &mut Supervision,
+    script: &Path,
+) -> R<Hoh> {
+    let command = format!("/bin/sh {}", sh_quote(&script.display().to_string()));
+    let inner = if kind.tmux() {
+        let conf = sup.temp.path.join("tmux.conf");
+        fs::write(&conf, tmux_config(kind.mouse()))?;
+        let sock = sup.temp.path.join("tmux.sock");
+        sup.tmux_socket = Some(sock.clone());
+        let tmux = tmux_bin()?;
+        let line = format!(
+            "{} -S {} -f {} new-session -s s3b -x {} -y {} -c {} {}",
+            sh_quote(&tmux.display().to_string()),
+            sh_quote(&sock.display().to_string()),
+            sh_quote(&conf.display().to_string()),
+            super::COLS,
+            super::ROWS,
+            sh_quote(&world.project().display().to_string()),
+            command
+        );
+        (line, sock)
+    } else {
+        (command, PathBuf::new())
+    };
+    let child = if kind.ssh() {
+        start_sshd(sup)?;
+        let port = fs::read_to_string(sup.temp.path.join("port"))?;
+        let mut args = ssh_args(&sup.temp.path, port.trim());
+        args.push("127.0.0.1".into());
+        args.push(format!(
+            "exec env TERM=xterm-256color LC_ALL=C.UTF-8 /bin/sh -c {}",
+            sh_quote(&inner.0)
+        ));
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        world.spawn_pty_with(
+            pty,
+            std::ffi::OsStr::new("/usr/bin/ssh"),
+            &refs,
+            true,
+            &[("LC_ALL", std::ffi::OsStr::new("C.UTF-8"))],
+        )?
+    } else {
+        let tmux = tmux_bin()?;
+        let conf = sup.temp.path.join("tmux.conf");
+        let sock = inner.1;
+        world.spawn_pty_with(
+            pty,
+            tmux.as_os_str(),
+            &[
+                "-S",
+                sock.to_str().ok_or("socket")?,
+                "-f",
+                conf.to_str().ok_or("conf")?,
+                "new-session",
+                "-s",
+                "s3b",
+                "-x",
+                &super::COLS.to_string(),
+                "-y",
+                &super::ROWS.to_string(),
+                "-c",
+                world.project().to_str().ok_or("project")?,
+                &format!("/bin/sh {}", sh_quote(&script.display().to_string())),
+            ],
+            true,
+            &[("LC_ALL", std::ffi::OsStr::new("C.UTF-8"))],
+        )?
+    };
+    if kind.tmux() {
+        remember_server(sup)?;
+    }
+    Ok(child)
+}
+
+fn remember_server(sup: &mut Supervision) -> R {
+    let sock = sup.tmux_socket.clone().ok_or("tmux socket")?;
+    let bin = tmux_bin()?;
+    let end = Instant::now() + WAIT;
+    let mut last = String::new();
+    while Instant::now() < end {
+        let out = Command::new(&bin)
+            .arg("-S")
+            .arg(&sock)
+            .args([
+                "display-message",
+                "-p",
+                "-t",
+                "s3b:0.0",
+                "#{pid} #{pane_pid}",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()?;
+        last = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let mut parts = last.split_whitespace();
+        let server = parts.next().and_then(|s| s.parse::<u32>().ok());
+        let pane = parts.next().and_then(|s| s.parse::<u32>().ok());
+        if out.status.success()
+            && let (Some(pid), Some(_pane)) = (server, pane)
+        {
+            let start = hoh_agents::identity::start_id(pid)?.ok_or("server start")?;
+            sup.tmux_server = Some((pid, start));
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!("tmux server pid not ready ({last})").into())
+}
+
+fn ssh_args(dir: &Path, port: &str) -> Vec<String> {
+    vec![
+        "-F".into(),
+        "/dev/null".into(),
+        "-tt".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ObscureKeystrokeTiming=no".into(),
+        "-o".into(),
+        "IdentityAgent=none".into(),
+        "-o".into(),
+        "IdentitiesOnly=yes".into(),
+        "-o".into(),
+        "GlobalKnownHostsFile=/dev/null".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=yes".into(),
+        "-o".into(),
+        "LogLevel=ERROR".into(),
+        "-o".into(),
+        format!("UserKnownHostsFile={}", dir.join("known_hosts").display()),
+        "-i".into(),
+        dir.join("user").display().to_string(),
+        "-p".into(),
+        port.into(),
+    ]
+}
+
+fn start_sshd(sup: &mut Supervision) -> R<u16> {
+    let dir = sup.temp.path.clone();
+    for name in ["host", "user"] {
+        let status = Command::new("/usr/bin/ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(dir.join(name))
+            .status()?;
+        if !status.success() {
+            return Err("ssh-keygen failed".into());
+        }
+    }
+    let infra_path = infra_path();
+    let infra: Value = serde_json::from_slice(&fs::read(&infra_path)?)?;
+    let sshd = infra["test_sshd"]["sshd"]["path"]
+        .as_str()
+        .ok_or("test sshd path")?;
+    let want = infra["test_sshd"]["sshd"]["sha256"]
+        .as_str()
+        .ok_or("test sshd digest")?;
+    if digest_file(Path::new(sshd))? != want {
+        return Err("test sshd digest differs from test-infra.json".into());
+    }
+    let mut session = None;
+    let mut auth = None;
+    for (key, slot) in [("sshd_session", &mut session), ("sshd_auth", &mut auth)] {
+        if let Some(path) = infra["test_sshd"][key]["path"].as_str() {
+            let digest = infra["test_sshd"][key]["sha256"].as_str().unwrap_or("");
+            if digest_file(Path::new(path))? != digest {
+                return Err(format!("test {key} digest differs").into());
+            }
+            *slot = Some(path.to_owned());
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    let cfg = hoh_terminal_width::sshd_config(
+        port,
+        &dir.join("host").display().to_string(),
+        &dir.join("sshd.pid").display().to_string(),
+        &dir.join("user.pub").display().to_string(),
+        session.as_deref(),
+        auth.as_deref(),
+    );
+    fs::write(dir.join("sshd.conf"), &cfg)?;
+    fs::write(dir.join("port"), port.to_string())?;
+    let child = Command::new(sshd)
+        .args(["-D", "-e", "-f"])
+        .arg(dir.join("sshd.conf"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(dir.join("sshd.log"))?)
+        .spawn()?;
+    let sshd_pid = child.id();
+    sup.sshd_start = hoh_agents::identity::start_id(sshd_pid)?;
+    sup.sshd = Some(child);
+    let end = Instant::now() + WAIT;
+    while Instant::now() < end {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            let public = fs::read_to_string(dir.join("host.pub"))?;
+            fs::write(
+                dir.join("known_hosts"),
+                format!("[127.0.0.1]:{port} {public}"),
+            )?;
+            return Ok(port);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let log = fs::read_to_string(dir.join("sshd.log")).unwrap_or_default();
+    Err(format!("test sshd did not listen: {log}").into())
+}
+
+fn probes() -> Vec<Vec<u8>> {
+    let mut rows = vec![
+        b"\r".to_vec(),
+        b"\n".to_vec(),
+        b"\x1b".to_vec(),
+        b"\x1b\r".to_vec(),
+        SHIFT_ENTER.to_vec(),
+        b"\x1b[13;2u\r".to_vec(),
+        b"\x1b[B".to_vec(),
+        b"\x10".to_vec(),
+        b"\x03".to_vec(),
+        b"\x12".to_vec(),
+        b"\x07".to_vec(),
+        b"\x7f".to_vec(),
+        b"\x1b[200~".to_vec(),
+        b"\x1b[201~".to_vec(),
+        b"\x1b[A".to_vec(),
+        b"\x1b[D".to_vec(),
+        b"\x1b[C".to_vec(),
+        b"\x1b[F".to_vec(),
+        b"\x1b[H".to_vec(),
+        b"\x1b[3~".to_vec(),
+    ];
+    rows.insert(6, "甲".as_bytes().to_vec());
+    rows
+}
+
+/// Measure one path's delivery table with a recorder, not hoh. The caller compares or stores it.
+pub(crate) fn measure(kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut sup = Supervision {
+        temp: OwnedTemp::new()?,
+        sshd: None,
+        sshd_start: None,
+        tmux_socket: None,
+        tmux_server: None,
+    };
+    let dir = sup.temp.path.clone();
+    let pidfile = dir.join("app.pid");
+    let log = dir.join("recv.bin");
+    fs::write(dir.join("rec.py"), REC_PY)?;
+    let script = dir.join("pane.sh");
+    let body = format!(
+        "export HOH_PIDFILE={}\nexport HOH_LOG={}\nexport LC_ALL=C.UTF-8\n/usr/bin/python3 {}\necho done\n",
+        sh_quote(&pidfile.display().to_string()),
+        sh_quote(&log.display().to_string()),
+        sh_quote(&dir.join("rec.py").display().to_string()),
+    );
+    fs::write(&script, pane_script(&body))?;
+    let mut pty = Pty::new(super::ROWS, super::COLS)?;
+    let mut child = spawn_measure(kind, &pty, &mut sup, &script)?;
+    let (app, start) = wait_app(&pidfile, "python")?;
+    pty::in_input_wait(app, WAIT)?;
+    // Startup bytes a wrapper wrote are already in the log once the recorder is blocked in poll.
+    let mut got_len = fs::read(&log).map(|bytes| bytes.len()).unwrap_or(0);
+    let mut rows = Vec::new();
+    for sent in probes() {
+        pty::in_input_wait(app, WAIT)?;
+        if hoh_agents::identity::start_id(app)?.as_deref() != Some(start.as_str()) {
+            return Err("recorder pid changed before STOP".into());
+        }
+        if !hoh_agents::identity::signal_if_same(app, &start, rustix::process::Signal::STOP)? {
+            return Err("STOP was not delivered to the recorder".into());
+        }
+        wait_state(app, 'T', Duration::from_secs(2))?;
+        pty.send(sent.as_slice())?;
+        // A wrapper may keep the bytes (tmux holds a bracketed-paste start until the end
+        // marker). A queue that stays empty is that measurement, not a missed write.
+        let queued = match wait_app_queue_settled(app, Duration::from_secs(3)) {
+            Ok((queued, _)) => queued,
+            Err(err) => match pty::queued_pid(app) {
+                Ok(0) => 0,
+                Ok(n) => {
+                    return Err(format!(
+                        "probe {} did not settle with {n} bytes queued: {err}",
+                        hex(&sent)
+                    )
+                    .into());
+                }
+                Err(qerr) => {
+                    return Err(format!("probe {}: {err}; queue: {qerr}", hex(&sent)).into());
+                }
+            },
+        };
+        let _ = hoh_agents::identity::signal_if_same(app, &start, rustix::process::Signal::CONT);
+        let received = wait_log(&log, got_len, queued, Duration::from_secs(3))?;
+        got_len += received.len();
+        rows.push((sent, received));
+    }
+    let _ = hoh_agents::identity::signal_if_same(app, &start, rustix::process::Signal::TERM);
+    finish_child(&mut child);
+    drop(sup);
+    Ok(rows)
+}
+
+fn finish_child(child: &mut Hoh) {
+    let pid = child.0.id();
+    let Some(start) = hoh_agents::identity::start_id(pid).ok().flatten() else {
+        let _ = child.0.wait();
+        return;
+    };
+    let _ = hoh_agents::identity::signal_if_same(pid, &start, rustix::process::Signal::TERM);
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end {
+        if child.0.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if hoh_agents::identity::start_id(pid)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(start.as_str())
+    {
+        let _ = hoh_agents::identity::signal_if_same(pid, &start, rustix::process::Signal::KILL);
+    }
+    let _ = child.0.wait();
+}
+
+fn wait_state(pid: u32, want: char, timeout: Duration) -> R {
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        if pty::proc_state(pid)? == Some(want) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Err(format!("pid {pid} did not reach state {want}").into())
+}
+
+/// `(bytes queued, instant that count last changed)`. The count must stay non-zero for 30 ms: a
+/// wrapper can still be translating the write, and an empty queue right after the write proves nothing.
+pub(super) fn wait_app_queue_settled(pid: u32, timeout: Duration) -> R<(usize, Instant)> {
+    let end = Instant::now() + timeout;
+    let mut last = None;
+    let mut since = Instant::now();
+    while Instant::now() < end {
+        let queued = pty::queued_pid(pid)?;
+        if Some(queued) == last {
+            if queued > 0 && since.elapsed() >= Duration::from_millis(30) {
+                return Ok((usize::try_from(queued)?, since));
+            }
+        } else {
+            last = Some(queued);
+            since = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Err(format!("application PTY queue did not settle (last {last:?})").into())
+}
+
+fn permission_denied(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+pub(super) fn wait_app_queue_empty(pid: u32, timeout: Duration) -> R {
+    let end = Instant::now() + timeout;
+    let mut last = String::from("unread");
+    while Instant::now() < end {
+        match pty::queued_pid(pid) {
+            Ok(0) => return Ok(()),
+            Ok(n) => last = format!("{n} bytes"),
+            // Exit denies fd/0 a moment before the state letter becomes Z. A live denial
+            // (state still running) keeps failing until the deadline instead of passing.
+            Err(err) if permission_denied(err.as_ref()) => last = err.to_string(),
+            Err(err) => return Err(err),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Err(format!("application PTY still holds input ({last})").into())
+}
+
+fn wait_log(path: &Path, before: usize, extra: usize, timeout: Duration) -> R<Vec<u8>> {
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        let data = fs::read(path).unwrap_or_default();
+        if data.len() >= before + extra {
+            if data.len() > before + extra {
+                return Err(format!(
+                    "recorder read {} extra bytes: {}",
+                    data.len() - before - extra,
+                    hex(&data[before..])
+                )
+                .into());
+            }
+            return Ok(data[before..].to_vec());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let data = fs::read(path).unwrap_or_default();
+    Err(format!(
+        "recorder log grew by {}, wanted {extra}: {}",
+        data.len().saturating_sub(before),
+        hex(&data[before.min(data.len())..])
+    )
+    .into())
+}
+
+fn spawn_measure(kind: Kind, pty: &Pty, sup: &mut Supervision, script: &Path) -> R<Hoh> {
+    // A World is not required: the recorder only reads the PTY. HOME is the temp dir.
+    let home = sup.temp.path.clone();
+    let run = if kind.tmux() {
+        let conf = home.join("tmux.conf");
+        fs::write(&conf, tmux_config(kind.mouse()))?;
+        let sock = home.join("tmux.sock");
+        sup.tmux_socket = Some(sock.clone());
+        let tmux = tmux_bin()?;
+        let pane = format!("/bin/sh {}", sh_quote(&script.display().to_string()));
+        format!(
+            "{} -S {} -f {} new-session -s s3b -x {} -y {} {pane}",
+            sh_quote(&tmux.display().to_string()),
+            sh_quote(&sock.display().to_string()),
+            sh_quote(&conf.display().to_string()),
+            super::COLS,
+            super::ROWS,
+        )
+    } else {
+        format!("/bin/sh {}", sh_quote(&script.display().to_string()))
+    };
+    let child = if kind.ssh() {
+        start_sshd(sup)?;
+        let port = fs::read_to_string(home.join("port"))?;
+        let mut args = ssh_args(&home, port.trim());
+        args.push("127.0.0.1".into());
+        args.push(format!(
+            "exec env TERM=xterm-256color LC_ALL=C.UTF-8 HOME={} /bin/sh -c {}",
+            sh_quote(&home.display().to_string()),
+            sh_quote(&run)
+        ));
+        spawn_raw(
+            pty,
+            Path::new("/usr/bin/ssh"),
+            &args,
+            &[
+                ("HOME", home.as_os_str()),
+                ("PATH", std::ffi::OsStr::new("/usr/bin:/bin")),
+                ("TERM", std::ffi::OsStr::new("xterm-256color")),
+                ("LC_ALL", std::ffi::OsStr::new("C.UTF-8")),
+            ],
+        )?
+    } else if kind.tmux() {
+        let tmux = tmux_bin()?;
+        let conf = home.join("tmux.conf");
+        let sock = home.join("tmux.sock");
+        let pane = format!("/bin/sh {}", sh_quote(&script.display().to_string()));
+        spawn_raw(
+            pty,
+            &tmux,
+            &[
+                "-S".into(),
+                sock.display().to_string(),
+                "-f".into(),
+                conf.display().to_string(),
+                "new-session".into(),
+                "-s".into(),
+                "s3b".into(),
+                "-x".into(),
+                super::COLS.to_string(),
+                "-y".into(),
+                super::ROWS.to_string(),
+                pane,
+            ],
+            &[
+                ("HOME", home.as_os_str()),
+                ("PATH", std::ffi::OsStr::new("/usr/bin:/bin")),
+                ("TERM", std::ffi::OsStr::new("xterm-256color")),
+                ("LC_ALL", std::ffi::OsStr::new("C.UTF-8")),
+            ],
+        )?
+    } else {
+        spawn_raw(
+            pty,
+            Path::new("/usr/bin/python3"),
+            &["-c".into(), REC_PY.into()],
+            &[
+                ("HOME", home.as_os_str()),
+                ("PATH", std::ffi::OsStr::new("/usr/bin:/bin")),
+                ("TERM", std::ffi::OsStr::new("xterm-256color")),
+                ("LC_ALL", std::ffi::OsStr::new("C.UTF-8")),
+                ("HOH_PIDFILE", pidfile_of(sup).as_os_str()),
+                ("HOH_LOG", home.join("recv.bin").as_os_str()),
+            ],
+        )?
+    };
+    if kind.tmux() {
+        remember_server(sup)?;
+    }
+    Ok(child)
+}
+
+fn pidfile_of(sup: &Supervision) -> PathBuf {
+    sup.temp.path.join("app.pid")
+}
+
+pub(crate) fn install(kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+    let rows = measure(kind)?;
+    TABLE.with(|t| t.borrow_mut().rows = rows.clone());
+    ACTIVE.with(|k| k.set(kind));
+    let platform = platform_id()?;
+    let path = manifest_path(&platform);
+    if std::env::var_os("HOH_S3B_WRITE_MANIFEST").is_some() {
+        write_manifest(&path, &platform, kind, &rows)?;
+    } else if path.is_file() {
+        check_manifest(&path, kind, &rows)?;
+    }
+    Ok(rows)
+}
+
+fn delivery_key(kind: Kind) -> &'static str {
+    if kind.mouse() {
+        "mouse_on_delivery"
+    } else {
+        "delivery"
+    }
+}
+
+fn rows_json(rows: &[(Vec<u8>, Vec<u8>)]) -> Value {
+    Value::Array(
+        rows.iter()
+            .map(|(s, r)| json!({"sent": hex(s), "received": hex(r)}))
+            .collect(),
+    )
+}
+
+fn write_manifest(path: &Path, platform: &str, kind: Kind, rows: &[(Vec<u8>, Vec<u8>)]) -> R {
+    let mut doc: Value = if path.is_file() {
+        serde_json::from_slice(&fs::read(path)?)?
+    } else {
+        json!({"platform": platform, "paths": {}})
+    };
+    doc["platform"] = json!(platform);
+    let fresh = path_meta(kind)?;
+    let mut entry = doc["paths"][kind.id()].clone();
+    if !entry.is_object() {
+        entry = json!({});
+    }
+    if let Some(obj) = fresh.as_object() {
+        for (key, value) in obj {
+            entry[key] = value.clone();
+        }
+    }
+    entry[delivery_key(kind)] = rows_json(rows);
+    doc["paths"][kind.id()] = entry;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::File::create(path)?;
+    file.write_all(serde_json::to_string_pretty(&doc)?.as_bytes())?;
+    file.write_all(b"\n")?;
+    Ok(())
+}
+
+/// Version and digests only. The unpack directory is machine-local and must not enter the manifest.
+fn sshd_identity(infra: &Value) -> Value {
+    let src = &infra["test_sshd"];
+    json!({
+        "installed_as_system_package": src["installed_as_system_package"],
+        "package": src["package"],
+        "sshd": {"sha256": src["sshd"]["sha256"]},
+        "sshd_auth": {"sha256": src["sshd_auth"]["sha256"]},
+        "sshd_session": {"sha256": src["sshd_session"]["sha256"]},
+        "version": src["version"],
+    })
+}
+
+fn path_meta(kind: Kind) -> R<Value> {
+    let mut meta = json!({
+        "term": kind.term(),
+        "locale": "C.UTF-8",
+    });
+    if kind.tmux() {
+        let cfg = tmux_config(kind.mouse());
+        let digest = world::sha256_hex(cfg.as_bytes());
+        if kind.mouse() {
+            meta["mouse_on_tmux_config_sha256"] = json!(digest);
+        } else {
+            meta["tmux_config_sha256"] = json!(digest);
+        }
+        let bin = tmux_bin()?;
+        meta["terminal"] = json!({
+            "program": bin.display().to_string(),
+            "version": command_version(&bin, &["-V"])?,
+            "sha256": digest_file(&bin)?,
+        });
+    }
+    if kind.ssh() {
+        let ssh = PathBuf::from("/usr/bin/ssh");
+        meta["wrapper"] = json!({
+            "program": ssh.display().to_string(),
+            "version": command_version(&ssh, &["-V"])?,
+            "sha256": digest_file(&ssh)?,
+        });
+        let infra_path = infra_path();
+        let infra: Value = serde_json::from_slice(&fs::read(infra_path)?)?;
+        meta["sshd"] = sshd_identity(&infra);
+    }
+    if matches!(kind, Kind::Direct) {
+        meta["terminal"] = json!({
+            "program": "pty",
+            "version": "vt100 0.18.1",
+            "sha256": Value::Null,
+        });
+    }
+    Ok(meta)
+}
+
+fn check_manifest(path: &Path, kind: Kind, rows: &[(Vec<u8>, Vec<u8>)]) -> R {
+    let doc: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let key = delivery_key(kind);
+    let Some(want) = doc["paths"][kind.id()][key].as_array() else {
+        return Err(format!("{} has no {key} in {}", kind.id(), path.display()).into());
+    };
+    let measured: Vec<(String, String)> = rows.iter().map(|(s, r)| (hex(s), hex(r))).collect();
+    let borrowed: Vec<(&str, &str)> = measured
+        .iter()
+        .map(|(s, r)| (s.as_str(), r.as_str()))
+        .collect();
+    if let Some(problem) = table_diff(&Value::Array(want.clone()), &borrowed) {
+        return Err(format!("{} {key}: {problem}", kind.id()).into());
+    }
+    Ok(())
+}
+
+/// A delivery table that does not match `committed` is a failure. Used without a live PTY.
+pub(crate) fn table_diff(committed: &Value, measured_hex: &[(&str, &str)]) -> Option<String> {
+    let Some(rows) = committed.as_array() else {
+        return Some("delivery table is not a list".into());
+    };
+    if rows.len() != measured_hex.len() {
+        return Some(format!(
+            "delivery table has {} rows, measured {}",
+            rows.len(),
+            measured_hex.len()
+        ));
+    }
+    for (row, (sent, received)) in rows.iter().zip(measured_hex) {
+        if row.get("sent").and_then(|v| v.as_str()) != Some(*sent)
+            || row.get("received").and_then(|v| v.as_str()) != Some(*received)
+        {
+            return Some(format!("delivery row {row} != {sent} -> {received}"));
+        }
+    }
+    None
+}

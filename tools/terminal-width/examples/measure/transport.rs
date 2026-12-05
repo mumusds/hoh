@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const TMUX_CONFIG: &str = "set -g status off\nset -g default-terminal tmux-256color\nset -g history-limit 0\nset -g escape-time 0\nset -g allow-passthrough on\nset -g set-titles off\nset -g automatic-rename off\nset -g focus-events off\nset -g mouse off\nset -g remain-on-exit off\nset -g exit-empty on\nset -g default-shell /bin/sh\nset -g update-environment ''\n";
+pub use hoh_terminal_width::TMUX_CONFIG;
 const DEADLINE: Duration = Duration::from_secs(30);
 
 fn poll(file: &impl std::os::fd::AsFd, timeout: Duration) -> Result<bool> {
@@ -428,15 +428,11 @@ impl Transport {
             {
                 return Err("test sshd digest differs from infrastructure registration".into());
             }
-            let mut sshd_config = format!(
-                "ListenAddress 127.0.0.1\nPort {port}\nHostKey {}\nPidFile {}\nAuthorizedKeysFile {}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nPermitUserRC no\nPermitUserEnvironment no\nPrintMotd no\nPrintLastLog no\nUseDNS no\nLogLevel ERROR\n",
-                temp.path.join("host").display(),
-                temp.path.join("sshd.pid").display(),
-                temp.path.join("user.pub").display()
-            );
-            for (key, directive) in [
-                ("sshd_session", "SshdSessionPath"),
-                ("sshd_auth", "SshdAuthPath"),
+            let mut session_path = None;
+            let mut auth_path = None;
+            for (key, slot) in [
+                ("sshd_session", &mut session_path),
+                ("sshd_auth", &mut auth_path),
             ] {
                 if let Some(path) = infra[key]["path"].as_str() {
                     if isolation::digest(Path::new(path))?
@@ -446,9 +442,17 @@ impl Transport {
                     {
                         return Err("test sshd helper digest differs".into());
                     }
-                    sshd_config.push_str(&format!("{directive} {path}\n"));
+                    *slot = Some(path);
                 }
             }
+            let sshd_config = hoh_terminal_width::sshd_config(
+                port,
+                &temp.path.join("host").display().to_string(),
+                &temp.path.join("sshd.pid").display().to_string(),
+                &temp.path.join("user.pub").display().to_string(),
+                session_path,
+                auth_path,
+            );
             let cfg = temp.path.join("sshd.conf");
             fs::write(&cfg, sshd_config)?;
             let child = Command::new(sshd_path)

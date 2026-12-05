@@ -374,15 +374,23 @@ open(log, 'a').write(f'iso {op} -> 0\\n')
 '''
 STEP2_EXCLUSIVE='''import os, signal, sys, time
 log = os.environ['S2_LOG']
-open(log, 'a').write('exclusive\\n')
 hit = []
 for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(s, lambda n, f: hit.append(n))
+# Log only after the handler is installed. A kill that arrives in the gap used to
+# terminate this process with the default action under a quiet machine, and to be
+# caught (then exited 1) when the runner was busy. Bash runs its INT trap, and
+# keeps 130, only when the foreground command actually dies by that signal.
+open(log, 'a').write('exclusive\\n')
 end = time.time() + 20
 while time.time() < end and not hit:
     time.sleep(0.05)
 time.sleep(0.5)  # its cleanup
-open(log, 'a').write(f'exclusive cancelled by {hit[:1]}\\n'); sys.exit(1)
+open(log, 'a').write(f'exclusive cancelled by {hit[:1]}\\n')
+if hit:
+    signal.signal(hit[0], signal.SIG_DFL)
+    os.kill(os.getpid(), hit[0])
+sys.exit(1)
 '''
 
 class Step2Script(unittest.TestCase):

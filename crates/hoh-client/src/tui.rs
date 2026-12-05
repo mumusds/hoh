@@ -1670,6 +1670,9 @@ fn event_loop(
     let mut held = std::collections::VecDeque::<(String, Request)>::new();
     // Keys already in the read that put a submission in flight, applied once it is accepted.
     let mut deferred = std::collections::VecDeque::<HeldInput>::new();
+    // Time since the last return from poll. Credited to an open sequence before the next wait
+    // so paint and sync work do not eat the 500 ms budget (T07S3-200).
+    let mut outside = std::time::Instant::now();
     loop {
         let sig = signal.load(Ordering::SeqCst);
         if sig != 0 {
@@ -1720,8 +1723,10 @@ fn event_loop(
         }
         // Paint before waiting, so a frame that only changed from SSE is on screen.
         paint(&mut terminal, app, &mut dirty)?;
+        decoder.outside_poll(outside.elapsed());
         let idle = match wait(&stdin, input_wait(&decoder))? {
             Wait::Input => {
+                outside = std::time::Instant::now();
                 // A signal that came while the loop drew (a held terminal blocks the write) ends it before it reads
                 // what was typed after the signal (M1T08R-19).
                 if signal.load(Ordering::SeqCst) != 0 {
@@ -1739,8 +1744,14 @@ fn event_loop(
                 decoder.feed(&buf[..n]);
                 false
             }
-            Wait::Idle => true,
-            Wait::Interrupted => continue,
+            Wait::Idle => {
+                outside = std::time::Instant::now();
+                true
+            }
+            Wait::Interrupted => {
+                outside = std::time::Instant::now();
+                continue;
+            }
         };
         match handle(
             app,

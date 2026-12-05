@@ -543,6 +543,7 @@ dependencies = [
  "hoh-agents",
  "hoh-client",
  "hoh-core",
+ "hoh-terminal-width",
  "httparse",
  "hyper",
  "hyper-util",

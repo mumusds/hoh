@@ -1,0 +1,594 @@
+{
+  "paths": {
+    "direct": {
+      "delivery": [
+        {
+          "received": "0d",
+          "sent": "0d"
+        },
+        {
+          "received": "0a",
+          "sent": "0a"
+        },
+        {
+          "received": "1b",
+          "sent": "1b"
+        },
+        {
+          "received": "1b0d",
+          "sent": "1b0d"
+        },
+        {
+          "received": "1b5b31333b3275",
+          "sent": "1b5b31333b3275"
+        },
+        {
+          "received": "1b5b31333b32750d",
+          "sent": "1b5b31333b32750d"
+        },
+        {
+          "received": "e794b2",
+          "sent": "e794b2"
+        },
+        {
+          "received": "1b5b42",
+          "sent": "1b5b42"
+        },
+        {
+          "received": "10",
+          "sent": "10"
+        },
+        {
+          "received": "03",
+          "sent": "03"
+        },
+        {
+          "received": "12",
+          "sent": "12"
+        },
+        {
+          "received": "07",
+          "sent": "07"
+        },
+        {
+          "received": "7f",
+          "sent": "7f"
+        },
+        {
+          "received": "1b5b3230307e",
+          "sent": "1b5b3230307e"
+        },
+        {
+          "received": "1b5b3230317e",
+          "sent": "1b5b3230317e"
+        },
+        {
+          "received": "1b5b41",
+          "sent": "1b5b41"
+        },
+        {
+          "received": "1b5b44",
+          "sent": "1b5b44"
+        },
+        {
+          "received": "1b5b43",
+          "sent": "1b5b43"
+        },
+        {
+          "received": "1b5b46",
+          "sent": "1b5b46"
+        },
+        {
+          "received": "1b5b48",
+          "sent": "1b5b48"
+        },
+        {
+          "received": "1b5b337e",
+          "sent": "1b5b337e"
+        }
+      ],
+      "locale": "C.UTF-8",
+      "term": "xterm-256color",
+      "terminal": {
+        "program": "pty",
+        "sha256": null,
+        "version": "vt100 0.18.1"
+      }
+    },
+    "ssh": {
+      "delivery": [
+        {
+          "received": "0d",
+          "sent": "0d"
+        },
+        {
+          "received": "0a",
+          "sent": "0a"
+        },
+        {
+          "received": "1b",
+          "sent": "1b"
+        },
+        {
+          "received": "1b0d",
+          "sent": "1b0d"
+        },
+        {
+          "received": "1b5b31333b3275",
+          "sent": "1b5b31333b3275"
+        },
+        {
+          "received": "1b5b31333b32750d",
+          "sent": "1b5b31333b32750d"
+        },
+        {
+          "received": "e794b2",
+          "sent": "e794b2"
+        },
+        {
+          "received": "1b5b42",
+          "sent": "1b5b42"
+        },
+        {
+          "received": "10",
+          "sent": "10"
+        },
+        {
+          "received": "03",
+          "sent": "03"
+        },
+        {
+          "received": "12",
+          "sent": "12"
+        },
+        {
+          "received": "07",
+          "sent": "07"
+        },
+        {
+          "received": "7f",
+          "sent": "7f"
+        },
+        {
+          "received": "1b5b3230307e",
+          "sent": "1b5b3230307e"
+        },
+        {
+          "received": "1b5b3230317e",
+          "sent": "1b5b3230317e"
+        },
+        {
+          "received": "1b5b41",
+          "sent": "1b5b41"
+        },
+        {
+          "received": "1b5b44",
+          "sent": "1b5b44"
+        },
+        {
+          "received": "1b5b43",
+          "sent": "1b5b43"
+        },
+        {
+          "received": "1b5b46",
+          "sent": "1b5b46"
+        },
+        {
+          "received": "1b5b48",
+          "sent": "1b5b48"
+        },
+        {
+          "received": "1b5b337e",
+          "sent": "1b5b337e"
+        }
+      ],
+      "locale": "C.UTF-8",
+      "sshd": {
+        "installed_as_system_package": false,
+        "package": "openssh-server",
+        "sshd": {
+          "sha256": "e029de38facea6ff85a63db0d84c6e53f49185f34838093e9ddf4aaef4e509cb"
+        },
+        "sshd_auth": {
+          "sha256": "d61881f0978c5c426438de3d437c91475bd8e5c1e8d54d326b577665852b2a5f"
+        },
+        "sshd_session": {
+          "sha256": "9599ebe4a3095d95b9c9d777ddce65f4cbef7adb8215d548c2d837294e70079d"
+        },
+        "version": "1:10.2p1-2ubuntu3.8"
+      },
+      "term": "xterm-256color",
+      "wrapper": {
+        "program": "/usr/bin/ssh",
+        "sha256": "af809334cc71603f0e27a53e2234e15bd3c36503b3af7d367d103d2db2ffc15f",
+        "version": "OpenSSH_10.2p1 Ubuntu-2ubuntu3.8, OpenSSL 3.5.5 27 Jan 2026"
+      }
+    },
+    "ssh-tmux": {
+      "delivery": [
+        {
+          "received": "0d",
+          "sent": "0d"
+        },
+        {
+          "received": "0a",
+          "sent": "0a"
+        },
+        {
+          "received": "1b",
+          "sent": "1b"
+        },
+        {
+          "received": "1b0d",
+          "sent": "1b0d"
+        },
+        {
+          "received": "0d",
+          "sent": "1b5b31333b3275"
+        },
+        {
+          "received": "0d0d",
+          "sent": "1b5b31333b32750d"
+        },
+        {
+          "received": "e794b2",
+          "sent": "e794b2"
+        },
+        {
+          "received": "1b5b42",
+          "sent": "1b5b42"
+        },
+        {
+          "received": "10",
+          "sent": "10"
+        },
+        {
+          "received": "03",
+          "sent": "03"
+        },
+        {
+          "received": "12",
+          "sent": "12"
+        },
+        {
+          "received": "07",
+          "sent": "07"
+        },
+        {
+          "received": "7f",
+          "sent": "7f"
+        },
+        {
+          "received": "",
+          "sent": "1b5b3230307e"
+        },
+        {
+          "received": "",
+          "sent": "1b5b3230317e"
+        },
+        {
+          "received": "1b5b41",
+          "sent": "1b5b41"
+        },
+        {
+          "received": "1b5b44",
+          "sent": "1b5b44"
+        },
+        {
+          "received": "1b5b43",
+          "sent": "1b5b43"
+        },
+        {
+          "received": "1b5b347e",
+          "sent": "1b5b46"
+        },
+        {
+          "received": "1b5b317e",
+          "sent": "1b5b48"
+        },
+        {
+          "received": "1b5b337e",
+          "sent": "1b5b337e"
+        }
+      ],
+      "locale": "C.UTF-8",
+      "mouse_on_delivery": [
+        {
+          "received": "0d",
+          "sent": "0d"
+        },
+        {
+          "received": "0a",
+          "sent": "0a"
+        },
+        {
+          "received": "1b",
+          "sent": "1b"
+        },
+        {
+          "received": "1b0d",
+          "sent": "1b0d"
+        },
+        {
+          "received": "0d",
+          "sent": "1b5b31333b3275"
+        },
+        {
+          "received": "0d0d",
+          "sent": "1b5b31333b32750d"
+        },
+        {
+          "received": "e794b2",
+          "sent": "e794b2"
+        },
+        {
+          "received": "1b5b42",
+          "sent": "1b5b42"
+        },
+        {
+          "received": "10",
+          "sent": "10"
+        },
+        {
+          "received": "03",
+          "sent": "03"
+        },
+        {
+          "received": "12",
+          "sent": "12"
+        },
+        {
+          "received": "07",
+          "sent": "07"
+        },
+        {
+          "received": "7f",
+          "sent": "7f"
+        },
+        {
+          "received": "",
+          "sent": "1b5b3230307e"
+        },
+        {
+          "received": "",
+          "sent": "1b5b3230317e"
+        },
+        {
+          "received": "1b5b41",
+          "sent": "1b5b41"
+        },
+        {
+          "received": "1b5b44",
+          "sent": "1b5b44"
+        },
+        {
+          "received": "1b5b43",
+          "sent": "1b5b43"
+        },
+        {
+          "received": "1b5b347e",
+          "sent": "1b5b46"
+        },
+        {
+          "received": "1b5b317e",
+          "sent": "1b5b48"
+        },
+        {
+          "received": "1b5b337e",
+          "sent": "1b5b337e"
+        }
+      ],
+      "mouse_on_tmux_config_sha256": "f86bbd07571ae03142399f1ee8c537ea1794ce03934c28aedc2576a4f66c8d75",
+      "sshd": {
+        "installed_as_system_package": false,
+        "package": "openssh-server",
+        "sshd": {
+          "sha256": "e029de38facea6ff85a63db0d84c6e53f49185f34838093e9ddf4aaef4e509cb"
+        },
+        "sshd_auth": {
+          "sha256": "d61881f0978c5c426438de3d437c91475bd8e5c1e8d54d326b577665852b2a5f"
+        },
+        "sshd_session": {
+          "sha256": "9599ebe4a3095d95b9c9d777ddce65f4cbef7adb8215d548c2d837294e70079d"
+        },
+        "version": "1:10.2p1-2ubuntu3.8"
+      },
+      "term": "tmux-256color",
+      "terminal": {
+        "program": "/usr/bin/tmux",
+        "sha256": "79c1ab4e006c1e6829659443978d2db7303f5e3ab441c59b6abaf082557c658a",
+        "version": "tmux 3.6"
+      },
+      "tmux_config_sha256": "8bcdb498e02937666305037cfd23c01af5db7ec9d714c876d6994168f66fa5e5",
+      "wrapper": {
+        "program": "/usr/bin/ssh",
+        "sha256": "af809334cc71603f0e27a53e2234e15bd3c36503b3af7d367d103d2db2ffc15f",
+        "version": "OpenSSH_10.2p1 Ubuntu-2ubuntu3.8, OpenSSL 3.5.5 27 Jan 2026"
+      }
+    },
+    "tmux": {
+      "delivery": [
+        {
+          "received": "0d",
+          "sent": "0d"
+        },
+        {
+          "received": "0a",
+          "sent": "0a"
+        },
+        {
+          "received": "1b",
+          "sent": "1b"
+        },
+        {
+          "received": "1b0d",
+          "sent": "1b0d"
+        },
+        {
+          "received": "0d",
+          "sent": "1b5b31333b3275"
+        },
+        {
+          "received": "0d0d",
+          "sent": "1b5b31333b32750d"
+        },
+        {
+          "received": "e794b2",
+          "sent": "e794b2"
+        },
+        {
+          "received": "1b5b42",
+          "sent": "1b5b42"
+        },
+        {
+          "received": "10",
+          "sent": "10"
+        },
+        {
+          "received": "03",
+          "sent": "03"
+        },
+        {
+          "received": "12",
+          "sent": "12"
+        },
+        {
+          "received": "07",
+          "sent": "07"
+        },
+        {
+          "received": "7f",
+          "sent": "7f"
+        },
+        {
+          "received": "",
+          "sent": "1b5b3230307e"
+        },
+        {
+          "received": "",
+          "sent": "1b5b3230317e"
+        },
+        {
+          "received": "1b5b41",
+          "sent": "1b5b41"
+        },
+        {
+          "received": "1b5b44",
+          "sent": "1b5b44"
+        },
+        {
+          "received": "1b5b43",
+          "sent": "1b5b43"
+        },
+        {
+          "received": "1b5b347e",
+          "sent": "1b5b46"
+        },
+        {
+          "received": "1b5b317e",
+          "sent": "1b5b48"
+        },
+        {
+          "received": "1b5b337e",
+          "sent": "1b5b337e"
+        }
+      ],
+      "locale": "C.UTF-8",
+      "mouse_on_delivery": [
+        {
+          "received": "0d",
+          "sent": "0d"
+        },
+        {
+          "received": "0a",
+          "sent": "0a"
+        },
+        {
+          "received": "1b",
+          "sent": "1b"
+        },
+        {
+          "received": "1b0d",
+          "sent": "1b0d"
+        },
+        {
+          "received": "0d",
+          "sent": "1b5b31333b3275"
+        },
+        {
+          "received": "0d0d",
+          "sent": "1b5b31333b32750d"
+        },
+        {
+          "received": "e794b2",
+          "sent": "e794b2"
+        },
+        {
+          "received": "1b5b42",
+          "sent": "1b5b42"
+        },
+        {
+          "received": "10",
+          "sent": "10"
+        },
+        {
+          "received": "03",
+          "sent": "03"
+        },
+        {
+          "received": "12",
+          "sent": "12"
+        },
+        {
+          "received": "07",
+          "sent": "07"
+        },
+        {
+          "received": "7f",
+          "sent": "7f"
+        },
+        {
+          "received": "",
+          "sent": "1b5b3230307e"
+        },
+        {
+          "received": "",
+          "sent": "1b5b3230317e"
+        },
+        {
+          "received": "1b5b41",
+          "sent": "1b5b41"
+        },
+        {
+          "received": "1b5b44",
+          "sent": "1b5b44"
+        },
+        {
+          "received": "1b5b43",
+          "sent": "1b5b43"
+        },
+        {
+          "received": "1b5b347e",
+          "sent": "1b5b46"
+        },
+        {
+          "received": "1b5b317e",
+          "sent": "1b5b48"
+        },
+        {
+          "received": "1b5b337e",
+          "sent": "1b5b337e"
+        }
+      ],
+      "mouse_on_tmux_config_sha256": "f86bbd07571ae03142399f1ee8c537ea1794ce03934c28aedc2576a4f66c8d75",
+      "term": "tmux-256color",
+      "terminal": {
+        "program": "/usr/bin/tmux",
+        "sha256": "79c1ab4e006c1e6829659443978d2db7303f5e3ab441c59b6abaf082557c658a",
+        "version": "tmux 3.6"
+      },
+      "tmux_config_sha256": "8bcdb498e02937666305037cfd23c01af5db7ec9d714c876d6994168f66fa5e5"
+    }
+  },
+  "platform": "ubuntu-26.04-x86_64"
+}
