@@ -13,7 +13,7 @@ use rustix::termios::{Action, Winsize, tcflow, tcsetwinsize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,9 @@ pub struct Pty {
     /// `None` once dropped: the reader then ends with EIO when the program's copies are closed too.
     slave: Option<OwnedFd>,
     output: Arc<Mutex<Vec<u8>>>,
+    /// Byte length of `output`, updated under the same lock as each append. A sampler can read it
+    /// while a test holds `&mut Pty` (the output mutex is not shared that way).
+    len: Arc<AtomicUsize>,
     /// Asks the reader to close its copy of the master.
     stop: Arc<AtomicBool>,
     /// How many of the reader's polls found nothing to read (see [`Pty::drained`]).
@@ -65,6 +68,7 @@ impl Drop for ReaderPause {
 /// without holding any lock during the sleep so callers polling `Pty::output` observe the split frame.
 fn deliver_chunk(
     sink: &Mutex<Vec<u8>>,
+    len: &AtomicUsize,
     pauser: &Mutex<Option<PauseRule>>,
     stopped: &AtomicBool,
     mut chunk: &[u8],
@@ -85,6 +89,7 @@ fn deliver_chunk(
         let Some((after, pause, next_from, hits)) = active else {
             if let Ok(mut out) = sink.lock() {
                 out.extend_from_slice(chunk);
+                len.store(out.len(), Ordering::Relaxed);
             }
             break;
         };
@@ -100,9 +105,11 @@ fn deliver_chunk(
                 let end_in_window = pos + after.len();
                 let take = end_in_window.saturating_sub(tail_len).min(chunk.len());
                 out.extend_from_slice(&chunk[..take]);
+                len.store(out.len(), Ordering::Relaxed);
                 Some((take, out.len()))
             } else {
                 out.extend_from_slice(chunk);
+                len.store(out.len(), Ordering::Relaxed);
                 None
             }
         } else {
@@ -179,6 +186,8 @@ impl Pty {
         let mut reader = master.try_clone()?;
         let output = Arc::new(Mutex::new(Vec::new()));
         let sink = output.clone();
+        let len = Arc::new(AtomicUsize::new(0));
+        let measured = len.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let quiet = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -206,7 +215,7 @@ impl Pty {
                 }
                 match reader.read(&mut buf) {
                     Ok(n @ 1..) => {
-                        deliver_chunk(&sink, &pauser, &stopped, &buf[..n]);
+                        deliver_chunk(&sink, &measured, &pauser, &stopped, &buf[..n]);
                     }
                     _ => break,
                 }
@@ -216,6 +225,7 @@ impl Pty {
             master: Some(master),
             slave: Some(slave),
             output,
+            len,
             stop,
             quiet,
             pause,
@@ -386,6 +396,11 @@ impl Pty {
         master.write_all(bytes)?;
         master.flush()?;
         Ok(())
+    }
+
+    /// Shared counter of [`Pty::output`]'s length. Safe to read from another thread.
+    pub fn len_probe(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.len)
     }
 
     /// Everything the program wrote so far.
