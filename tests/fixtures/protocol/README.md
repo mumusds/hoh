@@ -61,6 +61,19 @@ child) is killed through `cgroup.kill` at once, and the case is still saved (`st
 pi 1.6.1 recording predates these checks (2026-12-02 fix round: explicit propagation, `--no-new-privs`, the extra
 report fields and the scope check); it was not re-recorded, and its validators pass unchanged.
 
+**On the agent snapshot (ADR-045, S2-b3).** `record.py --cases <case>,... --agent-snapshot <C'>` (or
+`HOH_AGENT_SNAPSHOT=<C'>`) records the selected cases with the copies in a registered agent snapshot, resolved by the
+same `Snapshot` class `record_faults.py` uses (it now lives in `record.py`): `tools/agent_snapshot.py verify` must say OK
+before anything starts (else exit 69, nothing started) and again before publishing (a change fails the recording);
+claude and codex run as `<C'>/bin/<agent>`, pi as `<C'>/node/bin/node <C'>/<implementation_relpath>` through the same
+helper and namespace, never `pi_entry()` or a user launcher; every child gets `PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin`;
+the version line must be the registered one and the version directory is the registered semver. Only the executables
+change: claude and codex use the operator's login as above, pi's settings defaults and read-only `auth.json` bind come
+from the user's agent dir at Pi's default location `$HOME/.pi/agent` (the directory S1-b derived from the managed
+launcher), with `~/.pi` read-only. `provenance.json` carries the snapshot identity (`agent_snapshot`: path, id, closure,
+`snapshot.json` sha256; relpaths and hashes of the launcher, implementation and node, equal before and after).
+Without `--cases` the option is refused (the legacy cases start the names on PATH).
+
 The legacy pi cases (`record.py --agents pi` without `--cases`) still start pi through the user's launcher, so they
 refuse to run (`LegacyPiRefused`, nothing started) until they are ported to the package entry; their recordings stay
 as they are. Record pi with `--cases rpc-read-file-success` instead.
@@ -96,6 +109,10 @@ compare raw bytes; the repository is private.
 | codex 0.171.0 | `app-server-read-file-success` | live, logged in (`--cases`, under the test slot) | `item/started` and `item/completed` of a `commandExecution` whose `commandActions` has a `type: "read"` for the file, `exitCode: 0` and the content in `aggregatedOutput`; a commentary then a `final_answer` agentMessage equal to the content, both with `moderation: null`; `configWarning`/`warning` notifications caused by the operator's config |
 | codex 0.171.0 | `exec-read-file-success` | live, logged in (`--cases`, under the test slot) | two `item.completed` items of `type: "error"` (the same config deprecation warning) before `turn.started`, then `command_execution` start and completion (`exit_code: 0`), a final `agent_message` equal to the content, `turn.completed` with usage, exit code 0 |
 | codex 0.171.0 | `app-server-schema/` | offline | 331 files (0.166.0: 321); tree hash in the manifest |
+| codex 0.174.0 | `app-server-read-file-success` | live on the agent snapshot, logged in (`--cases --agent-snapshot`, under the test slot) | the 0.171.0 shapes (a `commandExecution` with a `read` action, `exitCode: 0`, a commentary and a `final_answer` agentMessage with `moderation: null`, `configWarning`/`warning`); new: `durationMs` on `mcpServer/startupStatus/updated`, `daybreakProgramPropagationEnrolled` on the thread |
+| codex 0.174.0 | `exec-read-file-success` | live on the agent snapshot, logged in (`--cases --agent-snapshot`, under the test slot) | the same frame kinds, order and key paths as 0.171.0 (two config-warning error items before `turn.started`) |
+| codex 0.174.0 | `app-server-schema/` | offline | 332 files (0.171.0: 331, adds `v2/StartupGatewayOAuthChangedNotification.json`); tree hash in the manifest |
+| pi 1.8.0 | `rpc-read-file-success` | live on the agent snapshot, API key, entry under the snapshot's node (`--cases --agent-snapshot`) | the 1.6.1 shapes (system, user, assistant and toolResult messages, `tool_execution_start/end`), plus assistant `thinking` content blocks and `thinking_*` message events, which 1.6.1's turn at the same thinking level `max` did not have |
 
 Claude Code updates itself on the development VM: 2.1.318 replaced 2.1.317 on 2026-11-04 and was recorded
 with the same four cases (same frame types after SIGINT and in `success`, identical `--help`); the 2.1.317
@@ -113,7 +130,8 @@ provenance, known-frames and recordings (each by path and sha256), the replay fi
 public-stream fixture, its reviewed key table (`families/<id>/reviewed-keys.json`) and, for the App Server, the reviewed
 closed schema subgraph (`families/<id>/schema-snapshot.json`, written from the 0.166.0 export by an independent reader).
 Recordings stay where they are; a newer version joins a family's source table only when its fields share the reviewed
-mapping (2.1.333, exec 0.171.0 and 1.6.1 did; App Server 0.171.0 did not: unreviewed `agentMessage.moderation`).
+mapping (2.1.333, exec 0.171.0 and 1.6.1 did, and in S2-b3 exec 0.174.0 and 1.8.0; App Server 0.171.0 and 0.174.0 did
+not: unreviewed `agentMessage.moderation`).
 The table and everything it names for classification and review are part of the compat suite's digest
 (`crates/hoh-agents/tests/compat_definition.rs` checks the coverage and every recorded hash). Edit them only with a
 review of the mapping; never edit the recordings. A reviewed key table covers every frame key of its family's

@@ -1756,5 +1756,680 @@
     "path": "tests/fixtures/protocol/codex/0.171.0/known-frames.json",
     "sha256": "235b55ed4de7a39a2c52388d6ed721f0106642c7ff86aef17faecf1998aefccb",
     "source": "versioned compat frame catalog (not a live recording)"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-read-file-success/stdout.jsonl",
+    "sha256": "0dc8eedf36ee53ec842a70311eeab097db5e447ac9e48372a356edbe66e37995",
+    "source": "recorded",
+    "family_candidate": "codex-app-server-v1: not joined in M4-T11 S2-b3 (agent snapshot snap-20261205-ac36c23c147a); the export selects the family but its reviewed subgraph differs (unreviewed agentMessage.moderation/display and others), so schema_closed stays NOT_RUN until S2-b'"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/exec-read-file-success/stdout.jsonl",
+    "sha256": "c774a2784e38ab94bda1574419821509b9ae494089e967fa38403dc7a96d3c18",
+    "source": "recorded",
+    "family_candidate": "codex-exec-v1: joined its source table in M4-T11 S2-b3 (tests/fixtures/protocol/families.json); a reviewed mapping, not a verdict of any implementation"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/ClientNotification.json",
+    "sha256": "706cf248d75027c84a3c63348d0ed507182e8eba40069dd17541793de029145a",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/FuzzyFileSearchSessionCompletedNotification.json",
+    "sha256": "d3af2e301142ac0cb2462d95b052162ff4f25d83f9c1b21e319d5ce9c860d401",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/FuzzyFileSearchSessionUpdatedNotification.json",
+    "sha256": "b8626521028e0c68611c57d458f27dbc9bf8be542e804865ae0d14acd78cf2e6",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/JSONRPCNotification.json",
+    "sha256": "c2b43f26880db331393fe09f34bdd76dfeb4dc30d8418d1c26e18db166d6c8c8",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/ServerNotification.json",
+    "sha256": "dd20650a4616e0cf5f2609d57c2649bf0c57b2b2f492941763cd16a64275f67d",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/AccountLoginCompletedNotification.json",
+    "sha256": "d81e8821fd5a4a9ad118dfc3506ea156d32dcb18da388b336501bbc6a5ccb4a6",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/AccountRateLimitsUpdatedNotification.json",
+    "sha256": "fb62719b2edf989399a744e06e38b1828bf81bd10afaf6910d91c39b2e48d952",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/AccountUpdatedNotification.json",
+    "sha256": "8fd6e7673e3066a3a4d23966ca2d8bf18c6f4b488e8efd30e967ff000ff1416c",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/AgentMessageDeltaNotification.json",
+    "sha256": "996e6c0ea65e57bed5a00f410b94381fe5ebf804333e5d00c2b6e6d47e5c55f6",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/AppListUpdatedNotification.json",
+    "sha256": "2c67a3bc676309afdd0d6952ad454c2a040a3d4c09d38c8f63ca7fb632034cce",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/AuthRecoveryNotification.json",
+    "sha256": "c19238d43cf8bf610ea346afefc390b9ffa4f01e98ec6b42af0addf29d6cb7d5",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/CommandExecOutputDeltaNotification.json",
+    "sha256": "28e74454b211ab677a256129e623fc5a2a29ce5394da1c69d3bc5136f7e37c57",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/CommandExecutionOutputDeltaNotification.json",
+    "sha256": "841fa94098ddb63a71acf1bf5f9e3fac1b0491f4ed3fa8ef86f9a6ca1260b539",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ConfigWarningNotification.json",
+    "sha256": "533e713405b582cce4d772d0b4ebbc75e840f0fe71cedbb17c2c83da285a21d4",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ContextCompactedNotification.json",
+    "sha256": "c9f9a58ef680e09d568cff5f24b45895841e1cf138b650bae64dcf6c85f177af",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/DeprecationNoticeNotification.json",
+    "sha256": "29fdb44fc0a09bfdc5c4924ff34e33679acc9201730fa4fe9be7ed1978af0b72",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/EnvironmentConnectionNotification.json",
+    "sha256": "007e9a6ccae0003a56476bb7cdc9a097141e964c168e7ae43d213a763c93fb56",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ErrorNotification.json",
+    "sha256": "a6534b0a6ca87f5eed1f5da4ab20a0139066712dd38ccaaa4c1309c5d4600bca",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ExternalAgentConfigImportCompletedNotification.json",
+    "sha256": "c54702d40c3a40bcb3e3e835d99860473831725acbd3576fc26d2d4fa3a7617a",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ExternalAgentConfigImportProgressNotification.json",
+    "sha256": "dae7bfc12026811ba24cc6f32dc01ae9ffaee7d9340d7768f9afce94575c23d2",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/FileChangeOutputDeltaNotification.json",
+    "sha256": "04c3df83d46725ffc048577e7a5aa25de9a6c8ea9eff713bbae2b408672481c5",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/FileChangePatchUpdatedNotification.json",
+    "sha256": "cfb69d18658610a0510f213e09c6847f70517410ed91cf99cc4713c15a795213",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/FsChangedNotification.json",
+    "sha256": "197693fcb852a85fedfbcf1cd00c9a3cc74dddfa09bdf6b11fdafebbcd12ea2d",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/GatewayOAuthChangedNotification.json",
+    "sha256": "972281bf4daf7dbed29fde4a3c9545e3bff751d551b3cdecb4ab9e4110e553ae",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/GuardianWarningNotification.json",
+    "sha256": "5325551d2efb47d578665e3deb846f6369e05f98fbc5bfbffc5d9fe0cb0bd167",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/HookCompletedNotification.json",
+    "sha256": "7051ae75b558032ca6c13a4aae91ee0734ef8384890575af9821f87206989179",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/HookStartedNotification.json",
+    "sha256": "79f69e20fcad493d17118a2c1d700ce606ae97341fed46a3155d048d24eb4146",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ItemCompletedNotification.json",
+    "sha256": "d64dda5d5a555bff60decbb047161f541d1291939ed8c98667e5f0f1c525f04b",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ItemGuardianApprovalReviewCompletedNotification.json",
+    "sha256": "a9f56c22fa2bdac445e4099bb0b16d92a4166f119127c871c24716977fcacdae",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ItemGuardianApprovalReviewStartedNotification.json",
+    "sha256": "eb6283bd8ab1f7d23439cb9f140ea6bf13d6ebb47f59aeb73f46f9948d5c9657",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ItemStartedNotification.json",
+    "sha256": "b7881c2e2d14b3ad841cf0876fc54e4da9dcd03b405bcfc6d569c40c36af7c35",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/McpServerEventStreamNotification.json",
+    "sha256": "44b04b6cc079ec0b99b4d29af1a69d99037505c19a2a07cff955aa298d7c181b",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/McpServerOauthLoginCompletedNotification.json",
+    "sha256": "6bddb335e7a9a6bb1bde6a32532a903a8968aaf7854afc37857c641b723302cc",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/McpServerStatusUpdatedNotification.json",
+    "sha256": "bf18670eb37eb22397543e60e34ad6af498bb7bc835da46ab210d4cb5fdc571a",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/McpToolCallProgressNotification.json",
+    "sha256": "64a32b8282226876e749bc107a81db89d20d5ce5cb86ee6a043b960763214b1d",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ModelReroutedNotification.json",
+    "sha256": "37cd3c1b3a3560b85b01d4061a07d830fc9ed93b80e4663f975f9197cdb501ef",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ModelSafetyBufferingUpdatedNotification.json",
+    "sha256": "4cf853e3a2f968fdfde75206fd497d3d530b26769026bee343c3ef09ce438cfd",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ModelVerificationNotification.json",
+    "sha256": "4f27a99d0c8664c29abb4d65384ab16853bbc29b61de5e749111cefdc6994655",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/PlanDeltaNotification.json",
+    "sha256": "a5cf42ccfc6cf905ede0fa9041e9c951ea7870aba4e3a7c7f68d85f01416d3af",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ProcessExitedNotification.json",
+    "sha256": "d8c8050fc7715dda340157c787807f3bde40e233eac1149a95ef463b5042e800",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ProcessOutputDeltaNotification.json",
+    "sha256": "c31714aa83297b83fd69dee98db877be7d4a3f98551dbeb517750efba0ecd79d",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ProjectChangedNotification.json",
+    "sha256": "b32151fcb7ef78fc5c969db44255756e5e6e1754398a5b6b09244dcff0c1eab9",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/RawResponseCompletedNotification.json",
+    "sha256": "aba140e87952c900f96e0308a8849d3e313d985de1f1aa2b77f193884a76357c",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/RawResponseItemCompletedNotification.json",
+    "sha256": "5fb77937813629325c3f7d7aefd3e3f602c37aab901378f981df742c276de56b",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ReasoningSummaryPartAddedNotification.json",
+    "sha256": "c8dfcb82d773d0f5d297ae1a47749e2b719013e82030a3af5d4550f9feb8eed6",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ReasoningSummaryTextDeltaNotification.json",
+    "sha256": "895bdca00b4674634c25a5c4d1f82e55e65767d81ddcac4bb7b00aa3d438e62f",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ReasoningTextDeltaNotification.json",
+    "sha256": "16cdc13080a7523b44f00fb6fdb660c56a7c4c8cda96b2f9b87b7e72264170fb",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/RemoteControlStatusChangedNotification.json",
+    "sha256": "56aa1d58294238557cd8b16199909c2c157a7542b9259ef2deddf40fe4c02c91",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ServerRequestResolvedNotification.json",
+    "sha256": "4f03d586a5af04edd912cad08cc97eceb658e7e06744565e6d41a93e04a55966",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/SkillsChangedNotification.json",
+    "sha256": "84f7f1d327c5c774899992f32c98e9e95ee3e010a410d233ec0c33221e4ccbfb",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/StartupGatewayOAuthChangedNotification.json",
+    "sha256": "fefbd1835ebf7e3b26b2b462e6e8674a4ebb9134f409e3f1311a9faf8f4ad78e",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/StrictReviewRequiredNotification.json",
+    "sha256": "16b50621c0982d84bd83b6e85586c1038ff309337e4253219895be7c118df470",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/TerminalInteractionNotification.json",
+    "sha256": "5383b3d9681d3c071c9845fd4f043afd60fbe1bcc3650939356cb03848a7d627",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadArchivedNotification.json",
+    "sha256": "54ca94956719ade8682c766f31419ee9953dee8f4587b5b30efd0927de6ca26e",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadAttachmentUpdatedNotification.json",
+    "sha256": "4470f2a0322b9a179e6970f02c5a862dc05ef4c052d948d4baa21934668c1408",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadClosedNotification.json",
+    "sha256": "d504cceb70e3397ad684924b08d3bff328a927be02ef4e3d482a18e27bab73de",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadDeletedNotification.json",
+    "sha256": "6f8d6fa96700ec6fff4b8c2bddf6768539b7ec7ba5dc05483aba53f5183386f9",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadGoalClearedNotification.json",
+    "sha256": "ad6c2cf53970e45cae55d36dbddd84ecc7b34837846616493efa7b132a35a051",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadGoalUpdatedNotification.json",
+    "sha256": "52010479c7efcc6dc749e2d9bf1e27c134453d92a1f0b367193d8125eec1fedc",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadNameUpdatedNotification.json",
+    "sha256": "06d5e6b0e1eaf03eb88891af58eff14368a76e300a40a9bed71bacce2093b960",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadPredictionUpdatedNotification.json",
+    "sha256": "bf2f8f8f99eb47222a7b578246bea1a509b9814795669c48c22d7fffe40815c8",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadProjectUpdatedNotification.json",
+    "sha256": "ad31b029957a9259f26352ce879219cbe25f0314ae883d02ab811a0c6427a1e5",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadQueueChangedNotification.json",
+    "sha256": "0a960da43fb14f69dae2550ac4f8517760464eedbf95a9977718548739fdcf21",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadReadStateChangedNotification.json",
+    "sha256": "e3387ae0890ac14ed45ba1046f706b51a57b97caef645b080d6946b257a17c4b",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRealtimeClosedNotification.json",
+    "sha256": "5290a73f8d4652b59d2f82d89c7bd289003fe2981fb0c628a61e801fa2123364",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRealtimeErrorNotification.json",
+    "sha256": "aeba7e4b477b4825b41990a4da69b0f3cb3a00f44cf9e2e42e275b944b7cb040",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRealtimeItemAddedNotification.json",
+    "sha256": "48aabfcbfd2361b5830a93257bc9eb31a6933f6e390694e188bfb287acbad9b4",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRealtimeItemCompletedNotification.json",
+    "sha256": "47d4da6784953f93659880cb865cb0626df720114d5fba440efda7290b0e859f",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRealtimeItemStartedNotification.json",
+    "sha256": "e4a43562d8513f06c9c930aff13c7ac6b3bde911cd04d01d44207ba63fc133a5",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRealtimeItemTranscriptDeltaNotification.json",
+    "sha256": "42f2456726367b90a2626a32f3f88495de87032243beecd9bfbad28734f4b62d",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRealtimeOutputAudioDeltaNotification.json",
+    "sha256": "4f73a5c606fda4984da4fc14e4cd98f62c8f9aa75b2db17cff76562c2d176ec0",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRealtimeSdpNotification.json",
+    "sha256": "1e276f48d346e6cace65551f84ef9b0bc8daba2a3ce93499f3a902551de239fc",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRealtimeStartedNotification.json",
+    "sha256": "483d324381a8ced04c8ab158c825bca2b64c06a4e85b350a086730050fe8f188",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRealtimeTranscriptDeltaNotification.json",
+    "sha256": "1a6add677534de891026eb56aac815b2585fbd4a6d6475f679a722c52b778703",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRealtimeTranscriptDoneNotification.json",
+    "sha256": "0000453425e300fd19ac2bc5fba4ebf3fbce48ac9a9b62ceb8bc5db8b6c77fff",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadRevertedNotification.json",
+    "sha256": "570995a91a4436d403bafbf9a4c34ead666b137ecd5406803e14826a6d84cf22",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadSearchPartialNotification.json",
+    "sha256": "7aebbd40765ebc851fe36885114fa7d9ffd8b2d81707442b4ff8f5a5a7b234a8",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadSectionChangedNotification.json",
+    "sha256": "a0afa08af1a5311ef5bf59170d3c3fd2f931010f615bc12109778843a7f43c6b",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadSettingsUpdatedNotification.json",
+    "sha256": "c988c0c1a41e9c31fa6f97520f92027f7674f576c3bc25eb287b087efeceb1f7",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadStartedNotification.json",
+    "sha256": "e56eeeb811492b5141e359f85ec4171661a7e73a331554cdf5e8e6a016c03ca5",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadStatusChangedNotification.json",
+    "sha256": "26f3c60c1b73f7fa2d31c74429cdc36f8746c76c33e3d314b3fb61d3661f05f6",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadTokenUsageUpdatedNotification.json",
+    "sha256": "aba4f6c7e4a19b2b842c08ee793b57000c07dafd57b922ad0d8e7c76609108c2",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/ThreadUnarchivedNotification.json",
+    "sha256": "fc00949cdc588b84800a26403647eda0e22d6f28663dc032a90db9c20dfa822d",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/TurnCompletedNotification.json",
+    "sha256": "a6af9794f1dd015d4a0c82d87e3e7a1c414d4f6fe62315936cd14e8d9961b049",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/TurnDiffUpdatedNotification.json",
+    "sha256": "59a02535094b591b926cdc11a8e5f5babf73b442323a02cace1661c62f0c2918",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/TurnModerationMetadataNotification.json",
+    "sha256": "90fe9ade83c46fd42af9d023737a9990595dac71e059158744950f538e802876",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/TurnPlanUpdatedNotification.json",
+    "sha256": "2522f743be0a1e9666dec5ad4f18d8ecba3c4f16e66d510b1491d4117d1dd0ba",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/TurnStartedNotification.json",
+    "sha256": "a751c4304cb19265bf3327f8e0dbe6b1bdd6597403da5227f8f657b8864cdbfa",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/WarningNotification.json",
+    "sha256": "f83c400591b923400ca0beaaaab1341c712d5ac0dee4ce6868a8e590f46490f9",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/WindowsSandboxSetupCompletedNotification.json",
+    "sha256": "dc5383ae8fc2a46badbc2dab3ccd0447fed97729c2d5a177e28c4a7e2a60c329",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/v2/WindowsWorldWritableWarningNotification.json",
+    "sha256": "bfa34d4890c8121a04412b8d53314a13adf98289fdd948857fd97b808dcbe79e",
+    "source": "native schema"
+  },
+  {
+    "agent": "codex",
+    "version": "0.174.0",
+    "path": "tests/fixtures/protocol/codex/0.174.0/known-frames.json",
+    "sha256": "49304650c551dd463e6d3ced983b72bc2e8e58bf6ac40fb77f3c979d1239c848",
+    "source": "versioned compat frame catalog (not a live recording)"
+  },
+  {
+    "agent": "pi",
+    "version": "1.8.0",
+    "path": "tests/fixtures/protocol/pi/1.8.0/rpc-read-file-success/stdout.jsonl",
+    "sha256": "119569de46ae1aebfcd8eb810bc285826e4238759b7a1b14a1e97df43cb3d70c",
+    "source": "recorded",
+    "family_candidate": "pi-rpc-v1: joined its source table in M4-T11 S2-b3 (tests/fixtures/protocol/families.json); a reviewed mapping, not a verdict of any implementation"
+  },
+  {
+    "agent": "pi",
+    "version": "1.8.0",
+    "path": "tests/fixtures/protocol/pi/1.8.0/known-frames.json",
+    "sha256": "68cea852bb7b850f8652b58dace7aad2be745dbe02ba264a01bb5a3c45e90330",
+    "source": "versioned compat frame catalog (not a live recording)"
   }
 ]

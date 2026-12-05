@@ -338,3 +338,72 @@ runner → host 公开排水 → writer → 项目数据库，另以子进程运
 运行、binding 被直接更新到下一个 epoch 之后，下一部分仍带 Attempt 自己的 epoch，`current=false`（原有的 `delivery_public`
 测试世界没有 role binding，只覆盖了 Attempt 已结束的情形）。lead 已接受这一读法（选项 A：runner 侧证明前提，writer 层测试证明守卫），见 lead 决定记录 `.hoh-dev/m4t11/s1d-lead-decisions.md` 中 2026-12-04 的 S1-g 一条（Rulings: G7 option A accepted）。
 Failed/Undecided 的选人按原策略处理，由 staffing 的单元测试证明，本切片未新增；它们的用户诊断按决定 5 修正：doctor 原先对所有未知协议都写“host 在没有写租约时自动运行兼容套件；运行中的写任务结束后即登记该版本”，现在只对 Pending 这样写，FAIL 或判不了的实现改为“同一实现不再自动运行兼容套件：换用其他版本，或升级 HoH 后由 host 在没有写租约时重新验证”（hoh-client doctor 的单元测试`only_a_pending_implementation_is_told_the_suite_runs_in_the_maintenance_window`；经 `hoh doctor` 子进程的 `test_027_04_doctor_tells_only_a_pending_codex_that_the_suite_runs_in_the_maintenance_window` 以产品登记的 codex 条目各改一处（**synthetic**）构造 Pending、Failed、Undecided，断言各自独有的句子；升级测试的 Pending 断言也改用 Pending 独有的句子）。live 归 S2。
+
+## S2-b3：智能体快照 C' 上的录制与协议族准入（ADR-045；自测，非验收）
+
+M4-T11 S2-b3 补齐 C' = `snap-20261205-ac36c23c147a`（claude 2.1.333、codex 0.174.0、pi 1.8.0、node v26.13.0；
+`tools/agent_snapshot.py verify` 录制前后均为 OK）所固定版本的协议录制与协议族准入。方法与 S1-b、S1-c 相同，只换可执行文件。
+
+**录制器的快照输入。** `record.py --cases … --agent-snapshot <C'>`（或 `HOH_AGENT_SNAPSHOT`）与 `record_faults.py --agent-snapshot`
+用同一个 `Snapshot` 类（从 `record_faults.py` 移入 `record.py`，`record_faults.py` 引用同名对象，不分叉）：先 verify，非 OK 时
+退出 69、不启动任何进程；claude、codex 为 `<C'>/bin/<agent>`，pi 为 `<C'>/node/bin/node <C'>/<implementation_relpath>`，经
+S1-b 的同一 helper 与私有挂载命名空间运行，不调用 `pi_entry()`、不经任何用户 launcher；每个子进程的
+`PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin`；`--version` 须等于登记的版本行，版本目录取登记的 semver；发布前再 verify 一次，
+快照变化则录制失败。认证处理不变：claude、codex 使用操作者的登录（HOME 不变），pi 的 settings 默认值与只读绑定的
+`auth.json` 来自 Pi 默认位置的用户 agent dir `$HOME/.pi/agent`（即 S1-b 由托管 launcher 位置推出的同一目录，
+`dist/config.js` 的 `getHomeAgentDir`），`~/.pi` 只读。`provenance.json` 合入快照身份（`agent_snapshot`：路径、id、
+闭包、`snapshot.json` 的 sha256；launcher、实现与 node 的 relpath 和 hash，前后相等）。只有 `--cases` 可用快照输入。
+
+**录制（live，产品回归输入，不是 live 验收）。** 一次 `record.py --agents codex,pi --cases app-server-read-file-success,exec-read-file-success,rpc-read-file-success
+--agent-snapshot <C'>`（独占测试槽内，`PATH=/usr/bin:/bin` 启动，记录器把子进程的 PATH 换成 C' 的），三个回合都在第 1 次有效，
+无重试（预算 3 回合、至多 2 次重试）；新目录 `codex/0.174.0`、`pi/1.8.0`，旧目录不变。`provenance.json` 的
+`identity_before`/`identity_after` 与 help 前后 hash 相同，`agent_snapshot` 为 `snap-20261205-ac36c23c147a`、闭包
+`ac36c23c147a396f…`、`snapshot.json` `a1cab32f99c5c6e9…`。
+
+| 录制（`tests/fixtures/protocol/…/stdout.jsonl`） | SHA-256 |
+| --- | --- |
+| `codex/0.174.0/app-server-read-file-success` | `0dc8eedf36ee53ec842a70311eeab097db5e447ac9e48372a356edbe66e37995` |
+| `codex/0.174.0/exec-read-file-success` | `c774a2784e38ab94bda1574419821509b9ae494089e967fa38403dc7a96d3c18` |
+| `pi/1.8.0/rpc-read-file-success` | `119569de46ae1aebfcd8eb810bc285826e4238759b7a1b14a1e97df43cb3d70c` |
+
+| transport / 版本 | 认证 | session / 实际模型 / 用量 |
+| --- | --- | --- |
+| Codex App Server 0.174.0 | `codex login status` 退出 0（`Logged in using ChatGPT`） | thread `01a247c1-8e6e-7ad0-b320-7b4412c92635`；thread/start 报 `gpt-6-astra`（provider `openai`）；末次 `thread/tokenUsage/updated` total input 33940（cached 28800）、output 92，`modelContextWindow` 258400；`error` 通知 0 |
+| Codex exec 0.174.0 | 同上 | thread `01a247c1-bf3f-7402-8fdb-492000128c60`；exec JSON 不报模型；`turn.completed` usage input 36006（cached 17792）、output 88；顶层 `error` 帧 0 |
+| Pi RPC 1.8.0 | `pi auth check --provider zai-coding-cn --json --no-refresh` 退出 0，`ready`/`api_key` | session `01a247c1-f5fe-7465-8ac9-5d619719e97a`；`zai-coding-cn` / `glm-5.4`，thinking `max`；两条 assistant 消息 input 1308/793、output 92/90（reasoning 62/61）、cost 0.00226928/0.00170588（`totalFromProvider` false），`auto_retry_*` 0；6 个 Pi 子进程的报告都是 uid 1000、无有效能力、`no_new_privs` 1、`auth.json` 与 `~/.pi` 只读，运行中的入口（`<C'>/node/bin/node`）在本 case 的 scope 内，环境不含 `PI_MANAGED_INSTALL_ROOT` |
+
+**Claude 2.1.333 未重录。** C' 副本 `<C'>/bin/claude` 实测 sha256 `d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b`
+（414,204,472 字节），与 S1-b 录制 `claude/2.1.333` 时的 `entry_sha256`（`identity_before`/`after` 相同）及 `snapshot.json`
+登记值相同，即同一可执行文件；S1-b 的录制就是这个二进制的录制（比较记录在自测目录 `s2b3/claude-binary-comparison.json`）。
+
+**录制器缺陷（已修）。** 本次录制后重建的 `compat-manifest.json` 把 S1-c 新增的 `families/` 当成一个名为 `families` 的
+agent 列出四个“版本”；`write_manifest` 现只列出 claude、codex、pi 三个目录（红测在先），清单从磁盘重建后只新增
+`codex/0.174.0`、`pi/1.8.0` 两项。
+
+**准入（S1-c 的方法：逐成员判定，不按版本字符串）。**
+
+| 族 / 版本 | 判定 | 依据 |
+| --- | --- | --- |
+| `codex-exec-v1` / 0.174.0 | 加入（`joined`） | `exec-read-file-success` 的帧种类、顺序与键路径和 0.171.0 完全相同（`thread.started`、`turn.started` 前两条配置弃用 `error` 项、agent_message、command_execution 开始/完成、`turn.completed` 与 usage），没有需要判定的新成员；`codex-rs/exec/src/exec_events.rs` 在 rust-v0.174.0 与 rust-v0.171.0 字节相同（`dafa872d…c5e0`，与 S1-c 钉住的相同），`event_processor_with_jsonl_output.rs` 只多一个 import 和一个被忽略的 `&[PathUri]` 参数（`cf0e909f…` → `8a79d940…`）；exec 登记表 8 种类型、来源标签与 0.171.0 相同；`exec --help` 选项不变（`codex --help` 多出云端启动选项 `--cloud`、`--env`） |
+| `pi-rpc-v1` / 1.8.0 | 加入（`joined`） | `rpc-read-file-success` 的每个成员都已在受审表中：assistant 的 `thinking` 内容块（`thinking`、`thinkingSignature`）与 `thinking_*` 消息事件按“不投影”登记，assistant `message_end` 的 `durationMs`、`rawStopReason`、`thinkingLevel` 与 usage 的 `reasoning` 为 reviewed_ignored，system 消息的顶层成员与 1.6.1 相同；类型来源：pi-agent-core `dist/types.d.ts` 字节相同（`dbdda5a3…`），`docs/rpc.md`、`docs/json.md`、`docs/rpc-extension-ui.md` 与 1.6.1 字节相同（npm 包比对），`dist/core/agent-session.d.ts`（`9aac1437…` → `20a47452…`）只增加树导航与私有提示辅助函数，pi-ai `dist/types.d.ts`（`e1cdc7dd…` → `c4563613…`）增加图像 API 名称与请求选项（不是流成员）和可选的 `Usage.imageOutput`；known-frames 与 1.6.1 相同（26 键，来源标签相同）；`--help` 只多 `--agent-dir`（配置目录的启动选项，HoH 通过 `PI_CODING_AGENT_DIR` 设置） |
+| `pi-rpc-v1` 新成员 `Usage.imageOutput` | reviewed_ignored | 类型来源注明是图像输出 token、`output` 的子集（与 `reasoning` 同类）；公开用量只映射 input/output/totalTokens/cost；登记在 assistant `message_end` 的 `usage`，本录制中未出现；测试钉住带该成员的 usage 无发现 |
+| `codex-app-server-v1` / 0.174.0 | **不加入**，`schema_closed=NOT_RUN`，App Server 公开组 NOT_RUN（S2-b' 处理） | 见下 |
+
+族表（`families.json`）为两个版本各加一条 `joined` 参考版本（provenance、known-frames、录制的路径与 sha256、上表依据）并登记
+其 known-frames；`codex-exec-v1` 与 `pi-rpc-v1` 的 `reviewed-keys.json` 只更新来源说明，pi 表多一个 reviewed_ignored 成员
+`imageOutput`；映射修订保持 2（投影不变）。两个新 known-frames 进入 `compat/definition.rs`，套件摘要随文件变化
+（`SUITE_SET_SHA256` 由嵌入文件计算，无手写摘要）。新测试：两份录制逐帧通过受审表，每个投影帧加一个未受审成员都成为
+`Unreviewed` 发现（反例仍为红）；族表测试断言两个新 `joined` 版本，App Server 仍只有 0.166.0。
+
+**Codex App Server 0.174.0：`schema_closed` NOT_RUN（自测记录，`compat::suite` 用录制的 help 与 schema 导出跑整套）。**
+导出命中 `codex-app-server-v1` 的选择谓词，但封闭子图与受审快照不同：未受审定义 `AgentMessageDisplay`、`AgentMessageModeration`、
+`AnswerAnnotation`、`AnswerReplacement`、`BlockReason`、`HelplineSubject`、`PromptWellbeingResult`、`TrustedContacts`；变化
+`CodexErrorInfo`（关键字变化）、`ItemCompletedNotification`（新成员 `contentTokenCount`）、`UserInput`（关键字变化）、
+`item/agentMessage`（新成员 `moderation`）、`item/mcpToolCall`（新成员 `environmentId`）；无缺失。App Server 公开组只有
+`schema_closed` 为 NOT_RUN，核心用例自行决定 suite 状态，同一实现的 exec 公开组 PASS。相对 0.171.0 的导出：新增定义
+`PromptWellbeingResult`（`AgentMessageModeration` 新成员 `promptWellbeingResults` 引用）与 `ThreadRealtimeSessionInputReason`，
+`CodexErrorInfo` 的枚举新增 `apiKeySpendLimitExceeded`、`projectSpendLimitExceeded`、`organizationSpendLimitExceeded`；
+schema 导出 332 个文件（0.171.0 为 331，多 `v2/StartupGatewayOAuthChangedNotification.json`），树 hash
+`7a0f63ac60db83c7ebf1f8c5a6c6cff118a2cef2746a247ca2658fa54d1d405f`；ServerNotification 方法 87 个、服务端请求 10 个，与 0.171.0 相同。
+本次正常回合两条 agentMessage 的 `moderation` 都是 `null`（`phase` 为 `commentary`、`final_answer`）；录制相对 0.171.0 多出
+`mcpServer/startupStatus/updated` 的 `durationMs` 与 thread 的 `daybreakProgramPropagationEnrolled`。这些成员的映射由 S2-b' 决定。
