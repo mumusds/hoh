@@ -1,0 +1,210 @@
+//! M4-T07 S3a: the raw SGR group of AC-015-02, written straight into the application PTY (the direct path, where
+//! the client's terminal is that PTY; no wrapper can intercept the bytes). `ui.mouse = true`, so the client really
+//! enabled 1000/1002/1006 first. No TEST-015-02 name: the other three paths and the tmux mouse variant are S3b.
+
+use super::{Client, Fixture, WAIT};
+use crate::pty::{self, R};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+fn fixture() -> R<Fixture> {
+    Fixture::with_ui("[ui]\nmouse = true\n")
+}
+
+impl Client {
+    /// The decoder's mouse events, from the same debug key log as its keys.
+    fn mice(&self) -> R<Vec<Value>> {
+        Ok(self
+            .decoded()?
+            .into_iter()
+            .filter(|v| v.get("mouse").is_some())
+            .collect())
+    }
+
+    /// The decoded keys and mouse events after entry `from`, without the paste-retention lines.
+    fn events_since(&self, from: usize) -> R<Vec<Value>> {
+        Ok(self.decoded()?[from..]
+            .iter()
+            .filter(|v| v.get("paste_held").is_none())
+            .cloned()
+            .collect())
+    }
+
+    /// The client switched mouse reporting on (ui.mouse = true) before any report is injected.
+    fn mouse_enabled(&self) -> R {
+        let out = self.pty.output();
+        for mode in [&b"\x1b[?1000h"[..], b"\x1b[?1002h", b"\x1b[?1006h"] {
+            assert!(
+                pty::find(&out, mode, 0).is_some(),
+                "{}: mode {mode:?} never enabled",
+                self.label
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Fixture {
+    /// Only the `sent` SendInputs were added; the Run is still RUNNING with the same live Attempt (no Pause/Cancel).
+    pub(super) fn untouched_but_sent(&self, sent: usize) -> R {
+        let rows = self.command_rows()?;
+        assert_eq!(&rows[..self.commands.len()], &self.commands[..]);
+        assert_eq!(rows.len(), self.commands.len() + sent, "{rows:?}");
+        assert!(
+            rows[self.commands.len()..]
+                .iter()
+                .all(|v| v["kind"] == "SendInput"),
+            "{rows:?}"
+        );
+        assert_eq!(
+            self.world.query(&format!(
+                "SELECT state FROM runs WHERE run_id={}",
+                super::quote(&self.run)
+            ))?,
+            "RUNNING"
+        );
+        assert_eq!(self.attempt_rows()?, self.attempt);
+        Ok(())
+    }
+}
+
+fn down(column: u64, row: u64) -> Value {
+    json!({"mouse":"Down(Left)","column":column,"row":row,"modifiers":0})
+}
+
+fn enter() -> Value {
+    json!({"code":"Enter","modifiers":0})
+}
+
+fn ch(c: char) -> Value {
+    json!({"code":format!("Char({c:?})"),"modifiers":0})
+}
+
+/// A complete SGR report at column 300, written in the same write(2) as the next key: the key is not swallowed.
+#[test]
+fn s3_sgr_coordinate_300_then_the_next_key_is_not_swallowed() -> R {
+    let f = fixture()?;
+    let mut c = f.open("sgr-enter")?;
+    c.mouse_enabled()?;
+    c.send("甲".as_bytes())?;
+    let at = c.decoded()?.len();
+    c.send(b"\x1b[<0;300;10M\r")?;
+    assert_eq!(c.events_since(at)?, [down(299, 9), enter()]);
+    c.bound_count(1)?;
+    f.sent("甲", 1)?;
+    c.wait_draft("")?;
+    f.untouched_but_sent(1)?;
+    c.close()?;
+
+    let mut c = f.open("sgr-chinese")?;
+    c.mouse_enabled()?;
+    let at = c.decoded()?.len();
+    c.send("\x1b[<0;300;10M中".as_bytes())?;
+    c.send("\x1b[<0;300;10m文".as_bytes())?;
+    c.send("\x1b[<64;300;10M\x1b[<65;300;10M字".as_bytes())?;
+    assert_eq!(
+        c.events_since(at)?,
+        [
+            down(299, 9),
+            ch('中'),
+            json!({"mouse":"Up(Left)","column":299,"row":9,"modifiers":0}),
+            ch('文'),
+            json!({"mouse":"ScrollUp","column":299,"row":9,"modifiers":0}),
+            json!({"mouse":"ScrollDown","column":299,"row":9,"modifiers":0}),
+            ch('字'),
+        ]
+    );
+    assert_eq!(c.draft()?, "中文字");
+    c.no_bound_commands()?;
+    c.send(b"\x1b[<32;300;10M\r")?;
+    c.bound_count(1)?;
+    f.sent("中文字", 2)?;
+    f.untouched_but_sent(2)?;
+    c.close()
+}
+
+/// A truncated SGR report ends at an Enter or a UTF-8 start byte, which is decoded as itself, in one write or in
+/// two; an X10 report is skipped whole, its three raw bytes (here CR, `!`, a UTF-8 lead) never becoming keys.
+#[test]
+fn s3_truncated_sgr_hands_the_key_back_and_x10_is_skipped_whole() -> R {
+    let f = fixture()?;
+    let mut c = f.open("sgr-truncated")?;
+    c.mouse_enabled()?;
+    c.send("甲".as_bytes())?;
+    let at = c.decoded()?.len();
+    c.send("\x1b[<0;300;中".as_bytes())?;
+    c.send(b"\x1b[<0;300;")?;
+    c.send("文".as_bytes())?;
+    assert_eq!(c.events_since(at)?, [ch('中'), ch('文')]);
+    assert_eq!(c.draft()?, "甲中文");
+    c.no_bound_commands()?;
+    c.send(b"\x1b[<0;300\r")?;
+    assert_eq!(c.events_since(at)?, [ch('中'), ch('文'), enter()]);
+    c.bound_count(1)?;
+    f.sent("甲中文", 1)?;
+    c.wait_draft("")?;
+    c.close()?;
+
+    let mut c = f.open("x10")?;
+    c.mouse_enabled()?;
+    c.send("乙".as_bytes())?;
+    let at = c.decoded()?.len();
+    c.send(b"\x1b[M\r!\xe4x")?;
+    c.send(b"\x1b[M !!y")?;
+    assert_eq!(c.events_since(at)?, [ch('x'), ch('y')]);
+    assert!(c.mice()?.is_empty(), "an X10 report is no event");
+    assert_eq!(c.draft()?, "乙xy");
+    c.no_bound_commands()?;
+    c.send(b"\r")?;
+    c.bound_count(1)?;
+    f.sent("乙xy", 2)?;
+    f.untouched_but_sent(2)?;
+    c.close()
+}
+
+/// Malformed input is bounded: 64 bytes of an unterminated report are dropped and what follows is decoded as keys
+/// (no unbounded swallowing); a report trickled in 300 ms pieces is dropped at its 500 ms deadline, so its last
+/// piece is typed text, not part of a mouse event.
+#[test]
+fn s3_malformed_sgr_is_bounded_in_bytes_and_time() -> R {
+    let f = fixture()?;
+    let mut c = f.open("sgr-64")?;
+    c.mouse_enabled()?;
+    c.send(format!("\x1b[<{}", "1".repeat(200)).as_bytes())?;
+    assert_eq!(c.draft()?, "1".repeat(200 - 61));
+    assert!(c.mice()?.is_empty());
+    c.send(b"\r")?;
+    c.bound_count(1)?;
+    f.sent(&"1".repeat(139), 1)?;
+    c.wait_draft("")?;
+    c.close()?;
+
+    let mut c = f.open("sgr-deadline")?;
+    c.mouse_enabled()?;
+    // The first piece is proven read and its frame drawn before the clock of this test starts.
+    c.send(b"\x1b[<0;3")?;
+    let read = Instant::now();
+    super::until(read + Duration::from_millis(300));
+    c.pty.send(b"00")?;
+    super::until(read + Duration::from_millis(600));
+    c.pty.send(b";5Mx")?;
+    let end = Instant::now() + WAIT;
+    while !c.draft()?.ends_with(";5Mx") {
+        assert!(
+            Instant::now() < end,
+            "the trickled report was not dropped at its deadline: draft {:?}, mouse {:?}",
+            c.draft()?,
+            c.mice()?
+        );
+        std::thread::yield_now();
+    }
+    c.fence()?;
+    eprintln!(
+        "S3 sgr-deadline pieces at 0/300/600 ms, last write {:?} after the first was read",
+        read.elapsed()
+    );
+    assert!(c.mice()?.is_empty(), "no event from a dropped report");
+    c.no_bound_commands()?;
+    f.untouched_but_sent(1)?;
+    c.close()
+}

@@ -14,6 +14,8 @@ mod editor;
 mod fold;
 mod history;
 mod input;
+#[cfg(test)]
+mod mouse_tests;
 mod settings;
 mod terminal;
 #[cfg(test)]
@@ -26,7 +28,7 @@ use crate::signals::State;
 use app::{App, Exit, Fact, InputsPageRequest, Outcome, Request};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use serde_json::{Value, json};
 use std::io::Stdin;
@@ -42,8 +44,9 @@ const TICK: Duration = Duration::from_millis(100);
 const ESC_WAIT: Duration = Duration::from_millis(30);
 
 /// How long the loop waits for the rest of a begun sequence (`ESC [`, a paste marker, a character in pieces), which
-/// a slow link may split: then what came is settled (M1T08R-20). A signal still ends the wait at once.
-const SEQUENCE_WAIT: Duration = Duration::from_millis(500);
+/// a slow link may split: then what came is settled (M1T08R-20). A signal still ends the wait at once. An unfinished
+/// CSI also has a deadline of this length from when it began ([`input::Decoder::deadline`], CR-028 section 4).
+const SEQUENCE_WAIT: Duration = input::SEQUENCE_LIMIT;
 
 /// What ended the loop.
 #[derive(Debug, PartialEq, Eq)]
@@ -1332,6 +1335,23 @@ fn debug_decoded_key(key: &KeyEvent) {
     let _ = key;
 }
 
+/// The real decoder's mouse event, before App dispatch, in the same debug key log (M4-T07 S3).
+fn debug_decoded_mouse(mouse: &MouseEvent) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_KEYS") {
+        let line = json!({
+            "mouse": format!("{:?}", mouse.kind),
+            "column": mouse.column,
+            "row": mouse.row,
+            "modifiers": mouse.modifiers.bits(),
+        })
+        .to_string();
+        crate::debug_hold::append_line(Path::new(&path), &line);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = mouse;
+}
+
 /// Debug builds only: `HOH_DEBUG_TUI_COMMAND_LOG=<path>` also gets `{"bound": id}` when the draw
 /// thread binds a command id before queueing it, so the PTY test can compare it with the id of
 /// the first POST (M4T02S4-109). The line is published whole, with the worker's command line.
@@ -1706,7 +1726,12 @@ fn event_loop(
         let limit = match decoder.pending() {
             input::Pending::Nothing => TICK,
             input::Pending::Esc => ESC_WAIT,
-            input::Pending::Sequence => SEQUENCE_WAIT,
+            // An unfinished CSI is settled at its deadline, however its bytes trickle in (CR-028 section 4).
+            input::Pending::Sequence => decoder.deadline().map_or(SEQUENCE_WAIT, |deadline| {
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(SEQUENCE_WAIT)
+            }),
         };
         let idle = match wait(&stdin, limit)? {
             Wait::Input => {
@@ -1983,6 +2008,7 @@ fn handle(
                 *dirty = true;
             }
             Event::Mouse(mouse) => {
+                debug_decoded_mouse(&mouse);
                 app.mouse(mouse);
                 *dirty = true;
             }

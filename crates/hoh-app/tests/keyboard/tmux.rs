@@ -1,0 +1,328 @@
+//! M4-T07 S3a: the tmux variant of AC-015-02 that captures the mouse, as a facility probe. A private tmux 3.6 server
+//! (own socket and configuration in this test's directory, never the user's) runs `hoh attach` in its only pane
+//! with `mouse on`; keys and a click are typed into the tmux client's terminal, never into the pane directly. A click
+//! tmux keeps is exempt; the keyboard and the exit pairing are not: a later key still arrives undamaged, Enter still
+//! sends exactly once, and the application's own output (tapped with `pipe-pane -O`, before tmux translates it) turns
+//! each mouse mode it enabled off exactly once. Only one keyboard case runs here: the whole keyboard set on every path
+//! is S3b's matrix, so this test carries no TEST id.
+
+use super::{COLS, Fixture, ROWS, WAIT};
+use crate::pty::{self, Pty, R};
+use crate::world;
+use serde_json::Value;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+/// `tools/terminal-width/examples/measure/transport.rs`'s `TMUX_CONFIG` (the width measurer's tmux path), checked
+/// below against that file; this variant changes only `mouse` and keeps the dead pane to read its exit status.
+const MEASURER_CONFIG: &str = "set -g status off\nset -g default-terminal tmux-256color\nset -g history-limit 0\nset -g escape-time 0\nset -g allow-passthrough on\nset -g set-titles off\nset -g automatic-rename off\nset -g focus-events off\nset -g mouse off\nset -g remain-on-exit off\nset -g exit-empty on\nset -g default-shell /bin/sh\nset -g update-environment ''\n";
+
+fn config() -> String {
+    let changed = MEASURER_CONFIG
+        .replace("set -g mouse off\n", "set -g mouse on\n")
+        .replace("set -g remain-on-exit off\n", "set -g remain-on-exit on\n");
+    assert_ne!(changed, MEASURER_CONFIG);
+    changed
+}
+
+#[test]
+fn s3_tmux_config_is_the_width_measurers_with_mouse_on() -> R {
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/terminal-width/examples/measure/transport.rs"),
+    )?;
+    let literal = format!(
+        "pub const TMUX_CONFIG: &str = \"{}\";",
+        MEASURER_CONFIG.replace('\n', "\\n")
+    );
+    assert!(
+        source.contains(&literal),
+        "the measurer's tmux configuration changed: update MEASURER_CONFIG"
+    );
+    let config = config();
+    assert!(config.contains("set -g mouse on\n") && !config.contains("set -g mouse off"));
+    Ok(())
+}
+
+fn sh_quote(path: &OsStr) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+/// The private server, its client in the test's own terminal and the `hoh` in its pane; each process is stopped on
+/// every path by its recorded pid and start time (the client is this test's child).
+struct Tmux {
+    socket: PathBuf,
+    outer: Pty,
+    client: Option<pty::Hoh>,
+    server: Option<(u32, String)>,
+    hoh: Option<(u32, String)>,
+}
+
+impl Tmux {
+    fn ctl(&self, args: &[&str]) -> R<String> {
+        let out = Command::new("tmux")
+            .arg("-S")
+            .arg(&self.socket)
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C.UTF-8")
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("tmux {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
+        }
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    }
+
+    fn alive(entry: &Option<(u32, String)>) -> R<bool> {
+        Ok(match entry {
+            Some((pid, start)) => {
+                hoh_agents::identity::start_id(*pid)?.as_deref() == Some(start.as_str())
+            }
+            None => false,
+        })
+    }
+}
+
+impl Drop for Tmux {
+    fn drop(&mut self) {
+        let _ = self.ctl(&["kill-server"]);
+        let end = Instant::now() + WAIT;
+        for entry in [&self.hoh, &self.server] {
+            while Self::alive(entry).unwrap_or(false) && Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if let Some((pid, start)) = entry
+                && Self::alive(entry).unwrap_or(false)
+            {
+                let _ = hoh_agents::identity::signal_if_same(
+                    *pid,
+                    start,
+                    rustix::process::Signal::KILL,
+                );
+            }
+        }
+        if let Some(mut client) = self.client.take()
+            && pty::exit_within(&mut client, WAIT).is_err()
+        {
+            let _ = client.0.kill();
+            let _ = client.0.wait();
+        }
+    }
+}
+
+fn read_json_lines(path: &Path) -> R<Vec<Value>> {
+    Ok(match std::fs::read_to_string(path) {
+        Ok(text) => text
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    })
+}
+
+fn draft(path: &Path) -> R<Option<String>> {
+    Ok(match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v["draft"].as_str().map(str::to_owned)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    })
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> R<bool>) -> R {
+    let end = Instant::now() + WAIT;
+    while !done()? {
+        if Instant::now() >= end {
+            return Err(format!("tmux variant: {what} timed out").into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+fn count(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+#[test]
+fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
+    let f = Fixture::with_ui("[ui]\nmouse = true\n")?;
+    let dir = f.world.root().join("tmux-mouse");
+    std::fs::create_dir(&dir)?;
+    let conf = dir.join("tmux.conf");
+    std::fs::write(&conf, config())?;
+    let (go, tap) = (dir.join("go"), dir.join("tap.bin"));
+    let (draft_file, bound, keys) = (
+        dir.join("draft.json"),
+        dir.join("commands.jsonl"),
+        dir.join("keys.jsonl"),
+    );
+    // The pane waits for `go` so the tap is in place before hoh writes its first byte; then it becomes hoh.
+    let pane = format!(
+        "while [ ! -e {go} ]; do sleep 0.01; done; exec env HOH_DEBUG_TUI_DRAFT={d} HOH_DEBUG_TUI_COMMAND_LOG={b} HOH_DEBUG_TUI_KEYS={k} {hoh} attach {run}",
+        go = sh_quote(go.as_os_str()),
+        d = sh_quote(draft_file.as_os_str()),
+        b = sh_quote(bound.as_os_str()),
+        k = sh_quote(keys.as_os_str()),
+        hoh = sh_quote(OsStr::new(world::HOH)),
+        run = sh_quote(OsStr::new(&f.run)),
+    );
+    let outer = Pty::new(ROWS, COLS)?;
+    let mut tmux = Tmux {
+        socket: dir.join("s"),
+        outer,
+        client: None,
+        server: None,
+        hoh: None,
+    };
+    let (cols, rows) = (COLS.to_string(), ROWS.to_string());
+    let project = f.world.project();
+    let socket = tmux.socket.clone();
+    tmux.client = Some(f.world.spawn_pty_with(
+        &tmux.outer,
+        OsStr::new("tmux"),
+        &[
+            "-S",
+            socket.to_str().ok_or("socket path")?,
+            "-f",
+            conf.to_str().ok_or("conf path")?,
+            "new-session",
+            "-s",
+            "s3",
+            "-x",
+            &cols,
+            "-y",
+            &rows,
+            "-c",
+            project.to_str().ok_or("project path")?,
+            &pane,
+        ],
+        true,
+        &[("LC_ALL", OsStr::new("C.UTF-8"))],
+    )?);
+    let mut ids = String::new();
+    wait_until("server start", || {
+        Ok(
+            match tmux.ctl(&[
+                "display-message",
+                "-p",
+                "-t",
+                "s3:0.0",
+                "#{pid} #{pane_pid}",
+            ]) {
+                Ok(out) => {
+                    ids = out;
+                    true
+                }
+                Err(_) => false,
+            },
+        )
+    })?;
+    let mut fields = ids.split(' ').map(str::parse::<u32>);
+    let server: u32 = fields.next().ok_or("server pid")??;
+    let pane_pid: u32 = fields.next().ok_or("pane pid")??;
+    tmux.server = Some((
+        server,
+        hoh_agents::identity::start_id(server)?.ok_or("server start")?,
+    ));
+    let pane_start = hoh_agents::identity::start_id(pane_pid)?.ok_or("pane start")?;
+    tmux.hoh = Some((pane_pid, pane_start.clone()));
+    tmux.ctl(&[
+        "pipe-pane",
+        "-O",
+        "-t",
+        "s3:0.0",
+        &format!("cat >> {}", sh_quote(tap.as_os_str())),
+    ])?;
+    std::fs::write(&go, b"")?;
+    // The pane process becomes hoh by exec: the same pid and start time, now the hoh executable.
+    wait_until("hoh in the pane", || {
+        Ok(std::fs::read_link(format!("/proc/{pane_pid}/exe"))
+            .is_ok_and(|exe| exe == Path::new(world::HOH)))
+    })?;
+    assert_eq!(
+        hoh_agents::identity::start_id(pane_pid)?.as_deref(),
+        Some(pane_start.as_str())
+    );
+    tmux.outer.wait_for(&format!("run {}", f.run), 0, WAIT)?;
+    wait_until("first frame", || Ok(draft(&draft_file)?.is_some()))?;
+
+    // Keys typed into tmux's client terminal reach the application.
+    tmux.outer.send("甲".as_bytes())?;
+    wait_until("甲", || Ok(draft(&draft_file)?.as_deref() == Some("甲")))?;
+    // A click on the pane: tmux (mouse on) owns it; whether it forwards it is not asserted (exempt). The next key
+    // must still arrive whole, and nothing of the click may become text.
+    tmux.outer.send(b"\x1b[<0;10;5M\x1b[<0;10;5m")?;
+    tmux.outer.send("乙".as_bytes())?;
+    wait_until("乙", || Ok(draft(&draft_file)?.as_deref() == Some("甲乙")))?;
+    let clicks: Vec<Value> = read_json_lines(&keys)?
+        .into_iter()
+        .filter(|v| v.get("mouse").is_some())
+        .collect();
+    eprintln!("S3 tmux mouse-on: click events that reached hoh (exempt either way): {clicks:?}");
+    assert!(
+        read_json_lines(&bound)?.is_empty(),
+        "the click sent nothing"
+    );
+    tmux.outer.send(b"\r")?;
+    wait_until("one bound SendInput", || {
+        Ok(read_json_lines(&bound)?
+            .iter()
+            .filter(|v| v.get("bound").is_some())
+            .count()
+            == 1)
+    })?;
+    f.sent("甲乙", 1)?;
+
+    // Exit: SIGTERM to the verified hoh; the pane stays dead with its status (remain-on-exit on).
+    assert!(hoh_agents::identity::signal_if_same(
+        pane_pid,
+        &pane_start,
+        rustix::process::Signal::TERM
+    )?);
+    wait_until("dead pane", || {
+        Ok(tmux.ctl(&["display-message", "-p", "-t", "s3:0.0", "#{pane_dead}"])? == "1")
+    })?;
+    assert_eq!(
+        tmux.ctl(&[
+            "display-message",
+            "-p",
+            "-t",
+            "s3:0.0",
+            "#{pane_dead_status}"
+        ])?,
+        "143"
+    );
+    wait_until("tap closed after the alternate screen left", || {
+        Ok(std::fs::read(&tap).is_ok_and(|t| count(&t, b"\x1b[?1049l") == 1))
+    })?;
+    let tapped = std::fs::read(&tap)?;
+    std::fs::write(dir.join("tap.copy.bin"), &tapped)?;
+    if let Some(root) = std::env::var_os("HOH_S1_EVIDENCE") {
+        let at = PathBuf::from(root).join("tmux-mouse");
+        std::fs::create_dir_all(&at)?;
+        std::fs::write(at.join("app-tap.bin"), &tapped)?;
+        std::fs::write(at.join("outer.bin"), tmux.outer.output())?;
+    }
+    // The application's own bytes, before tmux translated them: each mode enabled once and turned off once after.
+    for mode in ["1000", "1002", "1006", "2004", "1049"] {
+        let on = format!("\x1b[?{mode}h");
+        let off = format!("\x1b[?{mode}l");
+        assert_eq!(count(&tapped, on.as_bytes()), 1, "{mode} enabled once");
+        let at = pty::find(&tapped, on.as_bytes(), 0).ok_or("enable")?;
+        assert_eq!(
+            count(&tapped[at..], off.as_bytes()),
+            1,
+            "{mode} turned off exactly once after it was enabled"
+        );
+    }
+    assert_eq!(count(&tapped, b"\x1b[?1003h"), 0, "1003 is never enabled");
+    f.untouched_but_sent(1)?;
+    drop(tmux);
+    Ok(())
+}
