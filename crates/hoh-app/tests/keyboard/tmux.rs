@@ -154,6 +154,28 @@ fn wait_until(what: &str, mut done: impl FnMut() -> R<bool>) -> R {
     Ok(())
 }
 
+/// A running child of `parent` whose executable is `exe` (scanned in /proc: its stat's parent pid and its exe link).
+fn child_running(parent: u32, exe: &Path) -> R<Option<u32>> {
+    for entry in std::fs::read_dir("/proc")? {
+        let Ok(pid) = entry?.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let ppid = stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.split(' ').nth(1))
+            .and_then(|p| p.parse::<u32>().ok());
+        if ppid == Some(parent)
+            && std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|e| e == exe)
+        {
+            return Ok(Some(pid));
+        }
+    }
+    Ok(None)
+}
+
 fn count(hay: &[u8], needle: &[u8]) -> usize {
     hay.windows(needle.len()).filter(|w| *w == needle).count()
 }
@@ -165,16 +187,20 @@ fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
     std::fs::create_dir(&dir)?;
     let conf = dir.join("tmux.conf");
     std::fs::write(&conf, config())?;
-    let (go, tap) = (dir.join("go"), dir.join("tap.bin"));
+    let (go, tap, status) = (dir.join("go"), dir.join("tap.bin"), dir.join("hoh-exit"));
     let (draft_file, bound, keys) = (
         dir.join("draft.json"),
         dir.join("commands.jsonl"),
         dir.join("keys.jsonl"),
     );
-    // The pane waits for `go` so the tap is in place before hoh writes its first byte; then it becomes hoh.
+    // The pane waits for `go` so the tap is in place before hoh writes its first byte; then it runs hoh as its child
+    // and writes hoh's exit status to a file itself. The exit code is read there, not from tmux's dead-pane formats,
+    // whose bookkeeping differs between tmux versions (PR #189's runners, tmux 3.4: pane_dead=1 with no status, then
+    // no recorded status at all; DC-T07S3-TMUXEXIT).
     let pane = format!(
-        "while [ ! -e {go} ]; do sleep 0.01; done; exec env HOH_DEBUG_TUI_DRAFT={d} HOH_DEBUG_TUI_COMMAND_LOG={b} HOH_DEBUG_TUI_KEYS={k} {hoh} attach {run}",
+        "while [ ! -e {go} ]; do sleep 0.01; done; env HOH_DEBUG_TUI_DRAFT={d} HOH_DEBUG_TUI_COMMAND_LOG={b} HOH_DEBUG_TUI_KEYS={k} {hoh} attach {run}; printf %s \"$?\" > {st}",
         go = sh_quote(go.as_os_str()),
+        st = sh_quote(status.as_os_str()),
         d = sh_quote(draft_file.as_os_str()),
         b = sh_quote(bound.as_os_str()),
         k = sh_quote(keys.as_os_str()),
@@ -247,8 +273,6 @@ fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
         server,
         hoh_agents::identity::start_id(server)?.ok_or("server start")?,
     ));
-    let pane_start = hoh_agents::identity::start_id(pane_pid)?.ok_or("pane start")?;
-    tmux.hoh = Some((pane_pid, pane_start.clone()));
     tmux.ctl(&[
         "pipe-pane",
         "-O",
@@ -257,15 +281,14 @@ fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
         &format!("cat >> {}", sh_quote(tap.as_os_str())),
     ])?;
     std::fs::write(&go, b"")?;
-    // The pane process becomes hoh by exec: the same pid and start time, now the hoh executable.
+    // hoh is the pane shell's child: found by its parent pid and its executable, then recorded with its start time.
+    let mut hoh_pid = 0u32;
     wait_until("hoh in the pane", || {
-        Ok(std::fs::read_link(format!("/proc/{pane_pid}/exe"))
-            .is_ok_and(|exe| exe == Path::new(world::HOH)))
+        hoh_pid = child_running(pane_pid, Path::new(world::HOH))?.unwrap_or(0);
+        Ok(hoh_pid != 0)
     })?;
-    assert_eq!(
-        hoh_agents::identity::start_id(pane_pid)?.as_deref(),
-        Some(pane_start.as_str())
-    );
+    let hoh_start = hoh_agents::identity::start_id(hoh_pid)?.ok_or("hoh start")?;
+    tmux.hoh = Some((hoh_pid, hoh_start.clone()));
     tmux.outer.wait_for(&format!("run {}", f.run), 0, WAIT)?;
     wait_until("first frame", || Ok(draft(&draft_file)?.is_some()))?;
 
@@ -296,30 +319,18 @@ fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
     })?;
     f.sent("甲乙", 1)?;
 
-    // Exit: SIGTERM to the verified hoh; the pane stays dead with its status (remain-on-exit on).
+    // Exit: SIGTERM to the verified hoh; the pane shell writes its exit status.
     assert!(hoh_agents::identity::signal_if_same(
-        pane_pid,
-        &pane_start,
+        hoh_pid,
+        &hoh_start,
         rustix::process::Signal::TERM
     )?);
-    // tmux marks a pane dead when its pty reaches EOF, which can come before the server reaps the child and records
-    // its exit status (tmux 3.4 on the CI runners showed pane_dead=1 with an empty pane_dead_status): wait for the
-    // status (or a signal) to be recorded, then require the exit code 143 and no signal.
-    let mut dead = String::new();
-    wait_until("dead pane with its recorded exit", || {
-        dead = tmux.ctl(&[
-            "display-message",
-            "-p",
-            "-t",
-            "s3:0.0",
-            "#{pane_dead}:#{pane_dead_status}:#{pane_dead_signal}",
-        ])?;
-        Ok(dead.starts_with("1:") && dead != "1::")
+    let mut code = String::new();
+    wait_until("hoh's exit status from the pane shell", || {
+        code = std::fs::read_to_string(&status).unwrap_or_default();
+        Ok(!code.is_empty())
     })?;
-    assert_eq!(
-        dead, "1:143:",
-        "pane_dead:pane_dead_status:pane_dead_signal"
-    );
+    assert_eq!(code, "143", "hoh's exit status after SIGTERM");
     wait_until("tap closed after the alternate screen left", || {
         Ok(std::fs::read(&tap).is_ok_and(|t| count(&t, b"\x1b[?1049l") == 1))
     })?;
