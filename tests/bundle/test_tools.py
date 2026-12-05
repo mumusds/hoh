@@ -156,6 +156,8 @@ class NativeBridge(unittest.TestCase):
         # TB-03, TB-06: scripts/check.sh --bundle, run in a copy whose python3 records how it was started, starts the
         # unittest run without any of run_check's variables.
         (self.root/'scripts').mkdir();shutil.copy(ROOT/'scripts/check.sh',self.root/'scripts/check.sh')
+        # check.sh --bundle sources the shared D4 lock guard (C5-FIX3 (e)); its m4measure call is the recorder too.
+        (self.root/'scripts/product').mkdir();shutil.copy(ROOT/'scripts/product/m4shared.sh',self.root/'scripts/product/m4shared.sh')
         calls=self.root/'calls.jsonl';recorder=self.bin/'recorder.py'
         recorder.write_text('import json,os,sys\nopen(os.environ["CALLS"],"a").write(json.dumps({"argv":sys.argv[1:],"env":sorted(os.environ)})+"\\n")\n')
         # A shell shim, not a shebang with the interpreter's path: that path may hold spaces (TB-08).
@@ -836,6 +838,16 @@ class M4SharedEntryPoints(unittest.TestCase):
         for name,args in self.SCRIPTS.items():
             with self.subTest(script=name):
                 r,got,body,path=self.run_script(name,args,held=1)
+                self.assertEqual(got,['shared --held',' '.join(['shared','--','bash',str(path.resolve()),*args])],r.stderr)
+                self.assertEqual((r.returncode,body),(0,[]),r.stderr)
+    def test_c5fix3_e_the_bundle_self_test_reruns_itself_under_the_shared_lock(self):
+        # C5-FIX3 (e): C5 step 2 attempt 4 counted 5 samples of real guardians, work and recorder scopes that concurrent
+        # bundle runs (pre-pr's bundle step, check.sh --bundle) started in app.slice during the exclusive measurement:
+        # neither took the D4 lock. The bundle self-test, and --reports which runs the same suite, now wait for an
+        # exclusive measurement like every cargo entry point (a recorded no-op on CI, which registers no lock).
+        for args in (('--bundle',),('--reports',)):
+            with self.subTest(args=args):
+                r,got,body,path=self.run_script('../check.sh',args,held=1)
                 self.assertEqual(got,['shared --held',' '.join(['shared','--','bash',str(path.resolve()),*args])],r.stderr)
                 self.assertEqual((r.returncode,body),(0,[]),r.stderr)
     def test_once_held_the_body_runs_without_a_second_request(self):
