@@ -405,6 +405,25 @@
       }
      ],
      "evidence": "M4-T11 S1-c: agent_message, command_execution, error item, turn.completed and its usage have 0.166.0's keys; codex-rs/exec/src/exec_events.rs is byte-identical at rust-v0.166.0 and rust-v0.171.0 (sha256 dafa872d7e86a099e56e28a329dcb9c03db90ed768c3b88cca8c91d46dc1d0e5, research R section 4.2); exec --help adds only launch options (--remote, --remote-auth-token-env, --trust); the exec registry has the same eight types"
+    },
+    {
+     "version": "0.174.0",
+     "role": "joined",
+     "provenance": {
+      "path": "tests/fixtures/protocol/codex/0.174.0/provenance.json",
+      "sha256": "c02e519732ea9535590447b0c7a9927bf9375c42a06d250f258858f2e67e5895"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/codex/0.174.0/known-frames.json",
+      "sha256": "49304650c551dd463e6d3ced983b72bc2e8e58bf6ac40fb77f3c979d1239c848"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/codex/0.174.0/exec-read-file-success/stdout.jsonl",
+       "sha256": "c774a2784e38ab94bda1574419821509b9ae494089e967fa38403dc7a96d3c18"
+      }
+     ],
+     "evidence": "M4-T11 S2-b3 (agent snapshot snap-20261205-ac36c23c147a, live, first attempt): every frame of exec-read-file-success has 0.171.0's frame kinds and key paths (thread.started, two config-warning error items before turn.started, agent_message, command_execution start and completion, turn.completed and its usage; same order), so no new member to decide; codex-rs/exec/src/exec_events.rs is byte-identical at rust-v0.171.0 and rust-v0.174.0 (sha256 dafa872d7e86a099e56e28a329dcb9c03db90ed768c3b88cca8c91d46dc1d0e5) and event_processor_with_jsonl_output.rs differs only by an import and an ignored &[PathUri] parameter (sha256 cf0e909f26194bb9515ba0e1f5c92202176b367e1dd154af59f4fcc7b9e8ccb4 -> 8a79d940775cafb01c28f325f474bddb494661425bec1fd46d2fe157214e2f82); the exec registry has the same eight types with the same sources as 0.171.0's; exec --help options equal 0.171.0's (codex --help adds the cloud launch options --cloud and --env)"
     }
    ],
    "known_frames": [
@@ -418,6 +437,14 @@
     },
     {
      "path": "tests/fixtures/protocol/codex/0.171.0/known-frames.json",
+     "sections": [
+      [
+       "exec"
+      ]
+     ]
+    },
+    {
+     "path": "tests/fixtures/protocol/codex/0.174.0/known-frames.json",
      "sections": [
       [
        "exec"
@@ -489,7 +516,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-exec-v1/reviewed-keys.json",
-    "sha256": "e10c2fa6cb73142a429997618d7a57fe3ea1d1661389ab4015fb86dfe20d1c94"
+    "sha256": "0d07c3d06b88c7d3bdce1dfba6d2ab4b49ac1c05f124e3d7a7dc380262d689c6"
    },
    "selection": {
     "kind": "active"
@@ -588,6 +615,25 @@
       }
      ],
      "evidence": "M4-T11 S1-c: message_start/update/end, agent_* keys equal 1.6.0's; the first recorded tool frames' durationMs and result.structuredContent are reviewed_ignored from pi-agent-core dist/types.d.ts (AgentEvent, AgentToolResult), byte-identical in 1.6.0 and 1.6.1 (sha256 dbdda5a3f7d873b07c9aa0502ab165672d898c9114767a95c28e987daab0075d); known-frames equal 1.6.0's (26 keys); built-in --help options equal"
+    },
+    {
+     "version": "1.8.0",
+     "role": "joined",
+     "provenance": {
+      "path": "tests/fixtures/protocol/pi/1.8.0/provenance.json",
+      "sha256": "1b04c65e36af0619020f9bfac3300ec666754cfa81086699df32021d1954ff97"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/pi/1.8.0/known-frames.json",
+      "sha256": "68cea852bb7b850f8652b58dace7aad2be745dbe02ba264a01bb5a3c45e90330"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/pi/1.8.0/rpc-read-file-success/stdout.jsonl",
+       "sha256": "119569de46ae1aebfcd8eb810bc285826e4238759b7a1b14a1e97df43cb3d70c"
+      }
+     ],
+     "evidence": "M4-T11 S2-b3 (agent snapshot snap-20261205-ac36c23c147a, live, first attempt): every frame of rpc-read-file-success has members 1.6.1's or 1.6.0's recordings already have or the table already reviews: the assistant thinking content block (thinking, thinkingSignature) and thinking_* message events are reviewed as never projected, the assistant message_end's durationMs, rawStopReason, thinkingLevel and usage reasoning are reviewed_ignored, the system message has 1.6.1's top-level members (its reviewed_ignored sections and toolsAdded hold fewer entries); so no new member to decide. pi-agent-core dist/types.d.ts is byte-identical (sha256 dbdda5a3f7d873b07c9aa0502ab165672d898c9114767a95c28e987daab0075d), docs/rpc.md, docs/json.md and docs/rpc-extension-ui.md are byte-identical to 1.6.1's (npm tarballs); dist/core/agent-session.d.ts (9aac1437... -> 20a47452...) adds only tree navigation and private prompt helpers, pi-ai dist/types.d.ts (e1cdc7dd... -> c45636137...) adds image API names and request options (not stream members) and an optional Usage.imageOutput (image output tokens, a subset of output like reasoning: reviewed_ignored in the assistant message_end's usage; not in this recording); known-frames equal 1.6.1's (26 keys, same sources); --help adds only --agent-dir (a launch option for the config directory, which HoH sets through PI_CODING_AGENT_DIR)"
     }
    ],
    "known_frames": [
@@ -609,6 +655,14 @@
     },
     {
      "path": "tests/fixtures/protocol/pi/1.6.1/known-frames.json",
+     "sections": [
+      [
+       "frames"
+      ]
+     ]
+    },
+    {
+     "path": "tests/fixtures/protocol/pi/1.8.0/known-frames.json",
      "sections": [
       [
        "frames"
@@ -680,7 +734,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json",
-    "sha256": "75bd772c8476fbca91d372826e79c9304c2ebbb9e86b71c3656209c846adad44"
+    "sha256": "9e07c629ac311d6738d48948afdd2da364e4451337b13fb86c65c900cf29d031"
    },
    "selection": {
     "kind": "active"
