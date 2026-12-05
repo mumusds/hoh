@@ -7,22 +7,28 @@ make    copies the complete installation closures of claude, codex and pi plus N
 verify  recomputes the closure manifest of a snapshot: OK, MODIFIED or NOT_REGISTERED.
 delete  removes one registered snapshot by its exact path under the use lock: lstat first, verify before any mode
         change, top-down write restore through directory fds, bottom-up unlink through dir_fd, snapshot.json last.
+        Every fchmod first fstat's its entry: an inode the pre-scan did not see, or a file with another link, stops
+        everything before its mode changes. SIGINT/SIGTERM/SIGHUP stop delete between steps with exact counts.
 root    prints the snapshot root.
 
 Exit codes: 0 done / OK; 1 failed / MODIFIED / refused; 3 BLOCKED / NOT_REGISTERED; 2 usage.
 """
 from __future__ import annotations
-import argparse,errno,fcntl,hashlib,json,os,platform,re,shutil,signal,stat,subprocess,sys,tempfile
+import argparse,contextlib,errno,fcntl,hashlib,json,os,platform,re,shutil,signal,stat,subprocess,sys,tempfile
 from dataclasses import dataclass,field
 from datetime import datetime,timezone
 from pathlib import Path
 from typing import Callable,Iterable,Mapping
-from common import ROOT,Terminated,flag_supported,install_termination_handlers,restore_handlers,terminate_group,utcnow
+from common import (ROOT,Terminated,flag_supported,install_interrupt_handlers,install_termination_handlers,restore_handlers,
+                    terminate_group,utcnow)
 from agent_task import PARENT_SESSION_VARS,REQUIRED
 
 TOOL='tools/agent_snapshot.py'
 SNAPSHOT_JSON='snapshot.json'
 NAME=re.compile(r'^snap-(\d{8})-([0-9a-f]{12})$')
+# One manifest line per entry kind (Entry.line); fields are separated by one space, escaped names carry none.
+_TOKEN=r'[^\x00-\x20\x7f]+'
+MANIFEST_LINE=re.compile(rf'dir {_TOKEN} [0-7]{{4}}|file {_TOKEN} [0-7]{{4}} [0-9]+ [0-9a-f]{{64}}|symlink {_TOKEN} {_TOKEN}|special {_TOKEN} [0-7]{{4}}')
 # The task identifier names make's staging and E-probe directories directly under <root>/.staging (docs/24 §2.6).
 TASK=re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
 # A root under these is refused by make (decision 2: /tmp is a quota-limited tmpfs).
@@ -53,6 +59,8 @@ class Blocked(Exception):
     """A precondition does not hold (no CLI, unsupported layout, unproven neutralisation): exit 3."""
 class MakeFailed(Exception):
     """make could not produce a registered snapshot: exit 1."""
+class Unsafe(OSError):
+    """An entry is not the inode the pre-scan saw, or a file has another link: nothing touches it."""
 
 # ---------------------------------------------------------------- root rule (decision 2, 位置)
 
@@ -123,6 +131,9 @@ class Entry:
 class Scan:
     entries: list[Entry]=field(default_factory=list)
     problems: list[str]=field(default_factory=list)
+    idents: dict[str,tuple[int,int]]=field(default_factory=dict)  # relpath -> (st_dev, st_ino), snapshot.json included
+    shared: list[str]=field(default_factory=list)  # regular files with st_nlink != 1, snapshot.json included
+    registration: os.stat_result|None=None  # lstat of <root>/snapshot.json, which is never a closure entry
     @property
     def lines(self) -> list[str]:
         return [e.line for e in sorted(self.entries,key=lambda e:e.rel)]
@@ -155,13 +166,26 @@ def copied_sha256(path: Path) -> str:
 def _join(rel: str, name: str) -> str:
     return name if rel=='.' else f'{rel}/{name}'
 
+def _ident(st: os.stat_result|None) -> tuple[int,int]|None:
+    return None if st is None else (st.st_dev,st.st_ino)
+
+def registration_problems(st: os.stat_result) -> list[str]:
+    """snapshot.json itself (decision 2, 登记): no write bit and its only link."""
+    out=[]
+    if st.st_mode&0o222:out.append(f'snapshot.json is writable ({stat.S_IMODE(st.st_mode):04o})')
+    if st.st_nlink!=1:out.append(f'snapshot.json has {st.st_nlink} links')
+    return out
+
 def _scan_fd(fd: int, root_real: str, rel: str, scan: Scan) -> None:
     for name in sorted(os.listdir(fd)):
-        if rel=='.' and name==SNAPSHOT_JSON:continue
         r=_join(rel,name)
+        if rel=='.' and name==SNAPSHOT_JSON:
+            st=os.stat(name,dir_fd=fd,follow_symlinks=False);scan.registration=st;scan.idents[r]=_ident(st)
+            if stat.S_ISREG(st.st_mode) and st.st_nlink!=1:scan.shared.append(r)
+            continue
         if _bad_name(name):
             scan.entries.append(Entry(repr(r),'special',0));scan.problems.append(f'{r!r}: unsupported name');continue
-        st=os.stat(name,dir_fd=fd,follow_symlinks=False);mode=stat.S_IMODE(st.st_mode)
+        st=os.stat(name,dir_fd=fd,follow_symlinks=False);mode=stat.S_IMODE(st.st_mode);scan.idents[r]=_ident(st)
         if stat.S_ISLNK(st.st_mode):
             target=os.readlink(name,dir_fd=fd);scan.entries.append(Entry(r,'symlink',mode,target=target))
             if os.path.isabs(target):scan.problems.append(f'{r}: absolute symlink target {target}');continue
@@ -183,13 +207,13 @@ def _scan_fd(fd: int, root_real: str, rel: str, scan: Scan) -> None:
                 scan.entries.append(Entry(r,'file',stat.S_IMODE(fst.st_mode),fst.st_size,_hash_fd(ffd)))
             finally:os.close(ffd)
             if mode&0o222:scan.problems.append(f'{r}: writable file {mode:04o}')
-            if fst.st_nlink!=1:scan.problems.append(f'{r}: {fst.st_nlink} hard links')
+            if fst.st_nlink!=1:scan.problems.append(f'{r}: {fst.st_nlink} hard links');scan.shared.append(r)
         else:
             scan.entries.append(Entry(r,'special',mode));scan.problems.append(f'{r}: special file')
 
 def _scan_dir_fd(fd: int, root_real: str) -> Scan:
-    scan=Scan();mode=stat.S_IMODE(os.fstat(fd).st_mode)
-    scan.entries.append(Entry('.','dir',mode))
+    scan=Scan();st=os.fstat(fd);mode=stat.S_IMODE(st.st_mode)
+    scan.entries.append(Entry('.','dir',mode));scan.idents['.']=_ident(st)
     if mode&0o222:scan.problems.append(f'.: writable directory {mode:04o}')
     _scan_fd(fd,root_real,'.',scan);return scan
 
@@ -199,19 +223,32 @@ def scan_tree(path: Path) -> Scan:
     try:return _scan_dir_fd(fd,os.path.realpath(path))
     finally:os.close(fd)
 
-def finalize_modes(fd: int) -> None:
-    """Remove every write bit, top-down through directory fds; symlinks keep theirs (Linux has no lchmod)."""
-    os.fchmod(fd,stat.S_IMODE(os.fstat(fd).st_mode)&~0o222)
+def _fchmod_checked(fd: int, rel: str, idents: Mapping[str,tuple[int,int]], change: Callable[[int],int], *, file: bool=False,
+                    counts: 'Counts|None'=None) -> None:
+    """fchmod the entry open on fd only when it is the inode the pre-scan saw and, for a file, a regular file with no
+    other link: no inode shared with anything outside the tree is ever touched."""
+    st=os.fstat(fd)
+    if idents.get(rel)!=_ident(st):raise Unsafe(f'{rel} changed after the pre-scan')
+    if file and not stat.S_ISREG(st.st_mode):raise Unsafe(f'{rel} is not a regular file')
+    if file and st.st_nlink!=1:raise Unsafe(f'{rel}: {st.st_nlink} hard links')
+    os.fchmod(fd,change(stat.S_IMODE(st.st_mode)))
+    if counts is not None:counts.restored+=1
+
+def finalize_modes(fd: int, registered: set[str], idents: Mapping[str,tuple[int,int]], rel: str='.') -> None:
+    """Remove every write bit of make's own registered entries, top-down through directory fds; symlinks keep theirs
+    (Linux has no lchmod). An unregistered entry stops make before its mode changes."""
+    _fchmod_checked(fd,rel,idents,lambda m:m&~0o222)
     for name in sorted(os.listdir(fd)):
+        r=_join(rel,name)
+        if r not in registered:raise MakeFailed(f'unregistered entry {r} in the staging copy')
         st=os.stat(name,dir_fd=fd,follow_symlinks=False)
         if stat.S_ISDIR(st.st_mode):
             sub=os.open(name,OPEN_DIR,dir_fd=fd)
-            try:finalize_modes(sub)
+            try:finalize_modes(sub,registered,idents,r)
             finally:os.close(sub)
         elif stat.S_ISREG(st.st_mode):
             ffd=os.open(name,OPEN_FILE,dir_fd=fd)
-            try:
-                if stat.S_ISREG(os.fstat(ffd).st_mode):os.fchmod(ffd,stat.S_IMODE(os.fstat(ffd).st_mode)&~0o222)
+            try:_fchmod_checked(ffd,r,idents,lambda m:m&~0o222,file=True)
             finally:os.close(ffd)
 
 # ---------------------------------------------------------------- removal protocol (decision 2, 删除 ④-⑥)
@@ -219,66 +256,81 @@ def finalize_modes(fd: int) -> None:
 @dataclass
 class Counts:
     deleted: int=0
+    restored: int=0  # entries whose write bit was restored
 
-def _restore(fd: int, rel: str, registered: set[str]) -> None:
-    os.fchmod(fd,stat.S_IMODE(os.fstat(fd).st_mode)|stat.S_IWUSR|stat.S_IXUSR)
+def _never() -> None:
+    return None
+
+def _restore(fd: int, rel: str, registered: set[str], idents: Mapping[str,tuple[int,int]], counts: Counts,
+             check: Callable[[],None]) -> None:
+    check();_fchmod_checked(fd,rel,idents,lambda m:m|stat.S_IWUSR|stat.S_IXUSR,counts=counts)
     for name in sorted(os.listdir(fd)):
         r=_join(rel,name)
         if r not in registered:continue  # the bottom-up pass stops there
         st=os.stat(name,dir_fd=fd,follow_symlinks=False)
         if stat.S_ISDIR(st.st_mode):
             sub=os.open(name,OPEN_DIR,dir_fd=fd)
-            try:_restore(sub,r,registered)
+            try:_restore(sub,r,registered,idents,counts,check)
             finally:os.close(sub)
         elif stat.S_ISREG(st.st_mode):
             ffd=os.open(name,OPEN_FILE,dir_fd=fd)
-            try:
-                if stat.S_ISREG(os.fstat(ffd).st_mode):os.fchmod(ffd,stat.S_IMODE(os.fstat(ffd).st_mode)|stat.S_IWUSR)
+            try:check();_fchmod_checked(ffd,r,idents,lambda m:m|stat.S_IWUSR,file=True,counts=counts)
             finally:os.close(ffd)
 
-def _unlink_tree(fd: int, rel: str, registered: set[str]|None, counts: Counts) -> str|None:
+def _unlink_tree(fd: int, rel: str, registered: set[str]|None, counts: Counts, idents: Mapping[str,tuple[int,int]]|None=None,
+                 check: Callable[[],None]=_never) -> str|None:
+    """Bottom-up removal through dir_fd. With a registered set (and the pre-scan's identities) it stops at the first
+    entry that is unregistered or not the inode the pre-scan saw; snapshot.json at the top is left to the caller."""
     for name in sorted(os.listdir(fd)):
         if rel=='.' and name==SNAPSHOT_JSON and registered is not None:continue
         r=_join(rel,name)
         if registered is not None and r not in registered:return f'unregistered entry {r}'
         st=os.stat(name,dir_fd=fd,follow_symlinks=False)
+        if idents is not None and idents.get(r)!=_ident(st):return f'{r} changed after the pre-scan'
         if stat.S_ISDIR(st.st_mode):
             sub=os.open(name,OPEN_DIR,dir_fd=fd)
             try:
-                if registered is None:os.fchmod(sub,stat.S_IMODE(os.fstat(sub).st_mode)|stat.S_IRWXU)
-                problem=_unlink_tree(sub,r,registered,counts)
+                sst=os.fstat(sub)
+                if _ident(sst)!=_ident(st):return f'{r} changed while it was removed'
+                if registered is None:os.fchmod(sub,stat.S_IMODE(sst.st_mode)|stat.S_IRWXU)
+                problem=_unlink_tree(sub,r,registered,counts,idents,check)
             finally:os.close(sub)
             if problem:return problem
-            os.rmdir(name,dir_fd=fd)
-        else:os.unlink(name,dir_fd=fd)
+            check();os.rmdir(name,dir_fd=fd)
+        else:check();os.unlink(name,dir_fd=fd)
         counts.deleted+=1
     return None
 
-def _remove_registered(parent_fd: int, name: str, registered: set[str], prescan: Callable[[int],str|None],
-                       on_prescanned: Callable[[],None]|None=None) -> tuple[int,str|None,bool]:
+def _remove_registered(parent_fd: int, name: str, registered: set[str], prescan: Callable[[int],tuple[str|None,Scan|None]],
+                       on_prescanned: Callable[[],None]|None=None, check: Callable[[],None]=_never) -> tuple[Counts,str|None]:
     """Pre-scan (nothing changes when it objects), restore write bits top-down, unlink bottom-up with snapshot.json
-    and the directory itself last. Returns (deleted, problem, changed)."""
+    and the directory itself last. check() runs before every change and may raise Terminated. Returns (counts,
+    problem); nothing changed when counts are zero."""
     counts=Counts()
     cfd=os.open(name,OPEN_DIR,dir_fd=parent_fd)
     try:
-        problem=prescan(cfd)
-        if problem:return 0,problem,False
+        problem,scan=prescan(cfd)
+        if problem:return counts,problem
         if on_prescanned:on_prescanned()
         try:
-            _restore(cfd,'.',registered)
-            problem=_unlink_tree(cfd,'.',registered,counts)
-            if problem:return counts.deleted,problem,True
+            _restore(cfd,'.',registered,scan.idents,counts,check)
+            problem=_unlink_tree(cfd,'.',registered,counts,scan.idents,check)
+            if problem:return counts,problem
             if SNAPSHOT_JSON in registered:
-                try:os.unlink(SNAPSHOT_JSON,dir_fd=cfd);counts.deleted+=1
-                except FileNotFoundError:pass
+                if _ident(os.stat(SNAPSHOT_JSON,dir_fd=cfd,follow_symlinks=False))!=scan.idents.get(SNAPSHOT_JSON):
+                    return counts,f'{SNAPSHOT_JSON} changed after the pre-scan'
+                check();os.unlink(SNAPSHOT_JSON,dir_fd=cfd);counts.deleted+=1
             leftover=sorted(os.listdir(cfd))
-            if leftover:return counts.deleted,f'unregistered entry {leftover[0]}',True
-        except OSError as e:return counts.deleted,f'{type(e).__name__}: {e}',True
+            if leftover:return counts,f'unregistered entry {leftover[0]}'
+            check()
+        except Unsafe as e:return counts,str(e)
+        except Terminated as e:return counts,f'interrupted by {e}'
+        except OSError as e:return counts,f'{type(e).__name__}: {e}'
     finally:os.close(cfd)
     try:os.rmdir(name,dir_fd=parent_fd)
-    except OSError as e:return counts.deleted,f'{type(e).__name__}: {e}',True
+    except OSError as e:return counts,f'{type(e).__name__}: {e}'
     counts.deleted+=1
-    return counts.deleted,None,True
+    return counts,None
 
 def _remove_owned_dir(parent: Path, name: str) -> str|None:
     """An E-probe home: everything under it is this process's own (the probe's writes); removed by exact path."""
@@ -288,7 +340,9 @@ def _remove_owned_dir(parent: Path, name: str) -> str|None:
         if not stat.S_ISDIR(st.st_mode):return f'{parent/name} is not a directory'
         sub=os.open(name,OPEN_DIR,dir_fd=pfd)
         try:
-            os.fchmod(sub,stat.S_IMODE(os.fstat(sub).st_mode)|stat.S_IRWXU)
+            sst=os.fstat(sub)
+            if _ident(sst)!=_ident(st):return f'{parent/name} changed while it was removed'
+            os.fchmod(sub,stat.S_IMODE(sst.st_mode)|stat.S_IRWXU)
             problem=_unlink_tree(sub,'.',None,Counts())
         finally:os.close(sub)
         if problem:return problem
@@ -316,6 +370,8 @@ def _read_registration(cfd: int) -> tuple[dict|None,bytes|None,os.stat_result|No
         and isinstance(reg.get('closure_sha256'),str) and isinstance(reg.get('snapshot_id'),str)
         and isinstance(reg.get('made_at'),str) and isinstance(reg.get('agents'),dict) and isinstance(reg.get('maker'),dict))
     if not ok:return None,data,st,'snapshot.json is not a snapshot registration'
+    bad=next((i for i,l in enumerate(reg['manifest']) if not MANIFEST_LINE.fullmatch(l)),None)
+    if bad is not None:return None,data,st,f'snapshot.json: manifest line {bad+1} is malformed: {reg["manifest"][bad][:80]!r}'
     try:datetime.fromisoformat(reg['made_at'])
     except ValueError:return None,data,st,'snapshot.json: made_at is not an ISO time'
     return reg,data,st,''
@@ -328,6 +384,26 @@ def _differences(found: list[str], registered: list[str]) -> list[str]:
     out=[f'missing {k}' for k in sorted(r.keys()-f.keys())]+[f'extra {k}' for k in sorted(f.keys()-r.keys())]
     out+=[f'changed {k}' for k in sorted(f.keys()&r.keys()) if f[k]!=r[k]]
     if not out and found!=registered:out.append('manifest order differs')
+    return out
+
+def _manifest_files(manifest: list[str]) -> dict[str,str]:
+    return {line_rel(l):l.split(' ')[4] for l in manifest if l.startswith('file ')}
+
+def _manifest_target(manifest: list[str], rel: str) -> str|None:
+    """The file a manifest path names, following registered relative symlinks inside the snapshot."""
+    links={line_rel(l):_unesc(l.split(' ')[2]) for l in manifest if l.startswith('symlink ')}
+    for _ in range(40):
+        if rel not in links:return rel
+        rel=os.path.normpath(os.path.join(os.path.dirname(rel),links[rel]))
+    return None
+
+def _identity_problems(agent: str, a: dict, manifest: list[str]) -> list[str]:
+    """launcher_sha256 and implementation_sha256 against the registered manifest's file lines."""
+    files=_manifest_files(manifest);out=[]
+    launcher=files.get(_manifest_target(manifest,f'bin/{agent}') or '')
+    if launcher is None or a.get('launcher_sha256')!=launcher:out.append(f'{agent}: launcher_sha256 is not the sha256 of bin/{agent}')
+    impl=a.get('implementation_relpath');want=files.get(impl) if isinstance(impl,str) else None
+    if want is None or a.get('implementation_sha256')!=want:out.append(f'{agent}: implementation_sha256 is not the sha256 of {impl}')
     return out
 
 def verify_registration(path: Path) -> tuple[dict,dict|None]:
@@ -345,9 +421,7 @@ def verify_registration(path: Path) -> tuple[dict,dict|None]:
         reg,data,sst,why=_read_registration(cfd)
         if reg is None:res['detail']=why;return res,None
         res.update(snapshot_id=reg['snapshot_id'],closure_sha256=reg['closure_sha256'],snapshot_json_sha256=hashlib.sha256(data).hexdigest())
-        problems=[]
-        if sst.st_mode&0o222:problems.append(f'snapshot.json is writable ({stat.S_IMODE(sst.st_mode):04o})')
-        if sst.st_nlink!=1:problems.append(f'snapshot.json has {sst.st_nlink} links')
+        problems=registration_problems(sst)
         name=os.path.basename(raw);want=_id_for(reg['made_at'],reg['closure_sha256'])
         if not (reg['snapshot_id']==name==want):problems.append(f'snapshot_id {reg["snapshot_id"]}, directory {name}, expected {want}')
         if closure_of(reg['manifest'])!=reg['closure_sha256']:problems.append('the registered manifest does not hash to closure_sha256')
@@ -355,7 +429,12 @@ def verify_registration(path: Path) -> tuple[dict,dict|None]:
         if sorted(reg['agents'])!=sorted(AGENTS):problems.append(f'the registration names {sorted(reg["agents"])}, not {list(AGENTS)}')
         for agent,a in reg['agents'].items():
             if not isinstance(a,dict) or a.get('launcher_relpath')!=f'bin/{agent}' or f'bin/{agent}' not in rels:
-                problems.append(f'{agent}: bin/{agent} is not its registered launcher entry')
+                problems.append(f'{agent}: bin/{agent} is not its registered launcher entry');continue
+            problems+=_identity_problems(agent,a,reg['manifest'])
+        node=reg.get('node')
+        if not isinstance(node,dict) or node.get('relpath')!='node/bin/node' or node.get('sha256') is None or \
+                node.get('sha256')!=_manifest_files(reg['manifest']).get('node/bin/node'):
+            problems.append('node: sha256 is not the sha256 of node/bin/node')
         try:
             scan=_scan_dir_fd(cfd,res['path'])
             problems+=scan.problems+_differences(scan.lines,reg['manifest'])
@@ -371,18 +450,24 @@ def verify(path: Path) -> dict:
 # ---------------------------------------------------------------- delete (decision 2, 删除)
 
 def delete(path: Path, root: Path, on_prescanned: Callable[[Path],None]|None=None) -> dict:
-    """Remove one registered snapshot (decision 2, 删除 ①-⑧); status DELETED, REFUSED (nothing changed) or PARTIAL."""
-    try:return _delete(path,root,on_prescanned)
-    except OSError as e:
-        return {'status':'REFUSED','reason':f'{type(e).__name__}: {e}','path':str(path),'snapshot_id':None,'maker_tool_sha256':None,
-                'current_tool_sha256':tool_sha256(),'at':utcnow(),'deleted':0,'remaining':0}
+    """Remove one registered snapshot (decision 2, 删除 ①-⑧); status DELETED, REFUSED (nothing changed) or PARTIAL.
+    SIGINT/SIGTERM/SIGHUP are recorded and stop it before its next change, with exact counts."""
+    signals=install_interrupt_handlers()
+    try:
+        try:return _delete(path,root,on_prescanned,signals.poll)
+        except OSError as e:
+            return {'status':'REFUSED','reason':f'{type(e).__name__}: {e}','path':str(path),'snapshot_id':None,'maker_tool_sha256':None,
+                    'current_tool_sha256':tool_sha256(),'at':utcnow(),'deleted':0,'restored':0,'remaining':0}
+    finally:restore_handlers(signals)
 
-def _delete(path: Path, root: Path, on_prescanned: Callable[[Path],None]|None) -> dict:
+def _delete(path: Path, root: Path, on_prescanned: Callable[[Path],None]|None, check: Callable[[],None]) -> dict:
     rec={'status':'REFUSED','reason':'','path':str(path),'snapshot_id':None,'maker_tool_sha256':None,
-         'current_tool_sha256':tool_sha256(),'at':utcnow(),'deleted':0,'remaining':0}
+         'current_tool_sha256':tool_sha256(),'at':utcnow(),'deleted':0,'restored':0,'remaining':0}
     def refuse(reason):
         rec['reason']=reason;return rec
     raw=str(path).rstrip('/') or '/'
+    try:check()
+    except Terminated as e:return refuse(f'interrupted by {e}')
     try:st=os.lstat(raw)
     except OSError as e:return refuse(f'{raw}: {e.strerror or e}')
     if stat.S_ISLNK(st.st_mode):return refuse(f'{raw} is a symlink')
@@ -397,9 +482,8 @@ def _delete(path: Path, root: Path, on_prescanned: Callable[[Path],None]|None) -
         try:cfd=os.open(name,OPEN_DIR,dir_fd=rfd)
         except OSError as e:return refuse(f'{raw}: {e.strerror or e}')
         try:
-            cst=os.fstat(cfd)
-            if (cst.st_dev,cst.st_ino)!=(st.st_dev,st.st_ino):return refuse(f'{raw} changed while it was checked')
-            reg,_,_,why=_read_registration(cfd)
+            if _ident(os.fstat(cfd))!=_ident(st):return refuse(f'{raw} changed while it was checked')
+            reg,data,sst,why=_read_registration(cfd)
         finally:os.close(cfd)
         if reg is None:return refuse(f'not registered by {TOOL}: {why}')
         rec['snapshot_id']=reg['snapshot_id'];rec['maker_tool_sha256']=reg['maker'].get('tool_sha256')
@@ -407,25 +491,31 @@ def _delete(path: Path, root: Path, on_prescanned: Callable[[Path],None]|None) -
         if reg['snapshot_id']!=name:return refuse(f'snapshot_id {reg["snapshot_id"]} is not the directory name')
         if name[-12:]!=reg['closure_sha256'][:12]:return refuse('the name does not carry closure_sha256')
         if closure_of(reg['manifest'])!=reg['closure_sha256']:return refuse('the registered manifest does not hash to closure_sha256')
+        registered={line_rel(l) for l in reg['manifest']}|{SNAPSHOT_JSON};rec['remaining']=len(registered)
         try:os.mkdir('.locks',0o755,dir_fd=rfd)
         except FileExistsError:pass
         dfd=os.open('.locks',OPEN_DIR,dir_fd=rfd)
-        try:lfd=os.open(name+'.lock',os.O_CREAT|os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,0o644,dir_fd=dfd)
+        try:lfd=os.open(name+'.lock',os.O_CREAT|os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,0o644,dir_fd=dfd)
         finally:os.close(dfd)
+        if not stat.S_ISREG(os.fstat(lfd).st_mode):return refuse(f'.locks/{name}.lock is not a regular file')
         try:fcntl.flock(lfd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return refuse(f'in use: .locks/{name}.lock is held')
-        registered={line_rel(l) for l in reg['manifest']}|{SNAPSHOT_JSON}
+        try:check()
+        except Terminated as e:return refuse(f'interrupted by {e}')
         def prescan(cfd):
+            # Under the lock: the same directory and the same snapshot.json as read above, then the whole tree.
+            if _ident(os.fstat(cfd))!=_ident(st):return f'{raw} changed while it was checked',None
+            again,data2,sst2,why2=_read_registration(cfd)
+            if again is None:return f'pre-scan: {why2}',None
+            if data2!=data or _ident(sst2)!=_ident(sst):return f'pre-scan: {SNAPSHOT_JSON} changed after it was read',None
             try:scan=_scan_dir_fd(cfd,rec['path'])
-            except OSError as e:return f'pre-scan: {e}'
-            diff=_differences(scan.lines,reg['manifest'])
-            return ('pre-scan: '+'; '.join(diff[:20])) if diff else None
-        deleted,problem,changed=_remove_registered(rfd,name,registered,prescan,
-                                                    (lambda:on_prescanned(Path(raw))) if on_prescanned else None)
-        rec['deleted']=deleted;rec['remaining']=len(registered)-deleted
-        if problem:
-            rec['status']='PARTIAL' if changed else 'REFUSED';rec['reason']=problem
-            if not changed:rec['remaining']=0
+            except OSError as e:return f'pre-scan: {e}',None
+            if _ident(scan.registration)!=_ident(sst):return f'pre-scan: {SNAPSHOT_JSON} changed after it was read',None
+            problems=registration_problems(sst2)+scan.problems+_differences(scan.lines,reg['manifest'])
+            return (('pre-scan: '+'; '.join(problems[:20])) if problems else None),scan
+        counts,problem=_remove_registered(rfd,name,registered,prescan,(lambda:on_prescanned(Path(raw))) if on_prescanned else None,check)
+        rec.update(deleted=counts.deleted,restored=counts.restored,remaining=len(registered)-counts.deleted)
+        if problem:rec['status']='PARTIAL' if counts.deleted or counts.restored else 'REFUSED';rec['reason']=problem
         else:rec['status']='DELETED'
         return rec
     finally:
@@ -547,7 +637,8 @@ def observe(environ) -> dict:
 # ---------------------------------------------------------------- copying
 
 class Staging:
-    """The registered set of entries make has created under its exact staging path."""
+    """The registered set of entries make has created under its exact staging path: an entry is registered only
+    after the call that created it (mkdir, symlink, O_CREAT|O_EXCL) succeeded."""
     def __init__(self, path: Path):
         self.path=path;self.registered={'.'}
     def mkdirs(self, rel: str, mode: int=0o755) -> None:
@@ -555,18 +646,17 @@ class Staging:
         for i in range(1,len(parts)+1):
             r='/'.join(parts[:i])
             if r in self.registered:continue
-            self.registered.add(r);os.mkdir(self.path/r,mode|0o700)
+            os.mkdir(self.path/r,mode|0o700);self.registered.add(r)
     def symlink(self, rel: str, target: str) -> None:
         if os.path.isabs(target):raise MakeFailed(f'{rel}: absolute symlink target {target}')
-        self.registered.add(rel);os.symlink(target,self.path/rel)
+        os.symlink(target,self.path/rel);self.registered.add(rel)
     def copy_file(self, src: Path, rel: str) -> None:
         sfd=os.open(src,OPEN_FILE)
         try:
             st=os.fstat(sfd)
             if not stat.S_ISREG(st.st_mode):raise MakeFailed(f'{src} is not a regular file')
-            self.registered.add(rel)
             dfd=os.open(self.path/rel,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
-            h=hashlib.sha256()
+            self.registered.add(rel);h=hashlib.sha256()
             try:
                 while chunk:=os.read(sfd,CHUNK):
                     h.update(chunk);view=memoryview(chunk)
@@ -604,6 +694,11 @@ def eprobe_env(environ: Mapping[str,str], home: Path, c: Path) -> tuple[dict[str
     env['PATH']=f'{c}/bin:{c}/node/bin'+(f':{environ["PATH"]}' if environ.get('PATH') else '')
     return env,sorted(removed)
 
+def _terminate_shielded(p: subprocess.Popen) -> None:
+    """terminate_group with SIGTERM/SIGHUP/SIGINT blocked: a second signal cannot cut its wait short and skip the
+    SIGKILL of the probe's group; it is delivered once the group is gone."""
+    with _shielded():terminate_group(p)
+
 def run_probe(c: Path, staging_parent: Path, environ, argv: list[str], task: str) -> dict:
     """argv[0] is a path relative to the copy C'; the process runs in its own empty E-probe directory."""
     home=Path(tempfile.mkdtemp(prefix=f'{task}-',dir=staging_parent))
@@ -613,13 +708,11 @@ def run_probe(c: Path, staging_parent: Path, environ, argv: list[str], task: str
                               stderr=subprocess.PIPE,start_new_session=True) as p:
             try:out,err=p.communicate(timeout=PROBE_TIMEOUT)
             except subprocess.TimeoutExpired:
-                terminate_group(p);raise MakeFailed(f'{" ".join(argv)} did not exit within {PROBE_TIMEOUT} s')
+                _terminate_shielded(p);raise MakeFailed(f'{" ".join(argv)} did not exit within {PROBE_TIMEOUT} s')
             except BaseException:
-                terminate_group(p);raise
+                _terminate_shielded(p);raise
     finally:
-        mask=_block_signals()  # a signal here is delivered after the directory is gone
-        try:problem=_remove_owned_dir(staging_parent,home.name)
-        finally:signal.pthread_sigmask(signal.SIG_SETMASK,mask)
+        with _shielded():problem=_remove_owned_dir(staging_parent,home.name)  # a signal here is raised after the directory is gone
         if problem:raise MakeFailed(f'E-probe directory not removed: {problem}')
     return {'argv':list(argv),'exit_code':p.returncode,'exit_text':out.decode('utf-8','replace'),
             'stderr':err.decode('utf-8','replace'),'_stdout':out}
@@ -710,17 +803,22 @@ def _probe_agent(c: Path, staging_parent: Path, environ, agent: str, task: str) 
 def _make_in(staging: Staging, staging_parent: Path, root: Path, environ, sources: dict[str,Source], before: dict,
              task: str, made_at: str) -> dict:
     c=staging.path
-    os.chmod(c,0o755)  # C' itself ends 0555 like every directory in it (mkdtemp makes 0700)
-    for s in sources.values():
-        for src,rel in s.copy:staging.copy(src,rel)
-    staging.mkdirs('bin')
-    for s in sources.values():
-        if s.link_target is not None:staging.symlink(s.launcher_relpath,s.link_target)
     cfd=os.open(c,OPEN_DIR)
     try:
-        finalize_modes(cfd)
+        os.fchmod(cfd,0o755)  # C' itself ends 0555 like every directory in it (mkdtemp makes 0700)
+        for s in sources.values():
+            for src,rel in s.copy:staging.copy(src,rel)
+        staging.mkdirs('bin')
+        for s in sources.values():
+            if s.link_target is not None:staging.symlink(s.launcher_relpath,s.link_target)
+        # The pre-scan before any mode change: only make's own entries, each its only link, get their write bits removed.
+        pre=_scan_dir_fd(cfd,os.path.realpath(c))
+        stray=_unregistered(pre,staging.registered)
+        if stray:raise MakeFailed(f'unregistered entries in the staging copy: {", ".join(stray[:10])}')
+        if pre.shared:raise MakeFailed(f'hard-linked entries in the staging copy: {", ".join(pre.shared[:10])}')
+        finalize_modes(cfd,staging.registered,pre.idents)
         scan=_scan_dir_fd(cfd,os.path.realpath(c))
-        stray=sorted(scan.rels-staging.registered)
+        stray=_unregistered(scan,staging.registered)
         if stray:raise MakeFailed(f'unregistered entries in the staging copy: {", ".join(stray[:10])}')
         if scan.problems:raise MakeFailed('the copy is not a valid snapshot: '+'; '.join(scan.problems[:10]))
         # Neutralisation preconditions are proven on the copies before any copy runs (decision 1, claude ④, pi ②).
@@ -758,16 +856,17 @@ def _make_in(staging: Staging, staging_parent: Path, root: Path, environ, source
              'user_install_observed':{'before':before,'after':after}}
         root_mode=stat.S_IMODE(os.fstat(cfd).st_mode)
         os.fchmod(cfd,root_mode|stat.S_IWUSR)  # snapshot.json, then rename (a moved directory updates its '..')
-        staging.registered.add(SNAPSHOT_JSON)
         data=(json.dumps(reg,ensure_ascii=False,indent=1)+'\n').encode('utf-8')
         sfd=os.open(SNAPSHOT_JSON,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o444,dir_fd=cfd)
+        staging.registered.add(SNAPSHOT_JSON)
         try:
             view=memoryview(data)
             while view:view=view[os.write(sfd,view):]
             os.fsync(sfd)
         finally:os.close(sfd)
-        os.rename(c,target);staging.path=None
-        os.fchmod(cfd,root_mode);os.fsync(cfd)
+        with _shielded():  # the final path never holds a snapshot whose root is still writable
+            os.rename(c,target);staging.path=None
+            os.fchmod(cfd,root_mode);os.fsync(cfd)
         for d in (root,staging_parent):
             dfd=os.open(d,OPEN_DIR)
             try:os.fsync(dfd)
@@ -778,9 +877,14 @@ def _make_in(staging: Staging, staging_parent: Path, root: Path, environ, source
     return {'status':'OK','snapshot_id':snapshot_id,'path':str(Path(os.path.realpath(target))),'closure_sha256':closure,
             'snapshot_json_sha256':v['snapshot_json_sha256']}
 
+def _unregistered(scan: Scan, registered: set[str]) -> list[str]:
+    """Entries in a staging scan that make did not create, snapshot.json included."""
+    return sorted(scan.rels-registered|({SNAPSHOT_JSON} if scan.registration is not None and SNAPSHOT_JSON not in registered else set()))
+
 def cleanup_staging(staging_parent: Path, staging: Staging) -> str|None:
     """Remove make's own staging directory by its exact registered path with the delete protocol: a pre-scan against
-    the in-process registered set first; an unregistered entry stops everything before any change."""
+    the in-process registered set first; an unregistered entry (snapshot.json included) or a file with another link
+    stops everything before any change."""
     name=staging.path.name
     if staging.path.parent!=staging_parent:return f'{staging.path} is not a direct child of {staging_parent}'
     pfd=os.open(staging_parent,OPEN_DIR)
@@ -790,16 +894,30 @@ def cleanup_staging(staging_parent: Path, staging: Staging) -> str|None:
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):return f'{staging.path} is not a directory'
         def prescan(cfd):
             try:scan=_scan_dir_fd(cfd,str(staging.path))
-            except OSError as e:return f'pre-scan: {e}'
-            stray=sorted(scan.rels-staging.registered)
-            return f'unregistered entries left in {staging.path}: {", ".join(stray[:10])}' if stray else None
-        _,problem,_=_remove_registered(pfd,name,staging.registered,prescan)
-        return problem
+            except OSError as e:return f'pre-scan: {e}',None
+            stray=_unregistered(scan,staging.registered)
+            if stray:return f'unregistered entries left in {staging.path}: {", ".join(stray[:10])}',None
+            if scan.shared:return f'hard-linked entries left in {staging.path}: {", ".join(scan.shared[:10])}',None
+            return None,scan
+        return _remove_registered(pfd,name,staging.registered,prescan)[1]
     except OSError as e:return f'{staging.path}: {e}'
     finally:os.close(pfd)
 
-def _block_signals():
-    return signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM,signal.SIGHUP,signal.SIGINT})
+SHIELDED=(signal.SIGTERM,signal.SIGHUP,signal.SIGINT)
+
+@contextlib.contextmanager
+def _shielded():
+    """Defer SIGTERM/SIGHUP/SIGINT until the block is done: their handlers are swapped for a recorder, then restored,
+    and each recorded signal is raised again for them. Handler-level, so it holds whichever thread the kernel delivers
+    to (a signal mask covers the calling thread only); an ignored or non-Python disposition is left alone."""
+    got=[];previous={}
+    for s in SHIELDED:
+        h=signal.getsignal(s)
+        if h is not None and h!=signal.SIG_IGN:previous[s]=signal.signal(s,lambda signum,frame:got.append(signum))
+    try:yield
+    finally:
+        for s,h in previous.items():signal.signal(s,h)
+        for s in got:signal.raise_signal(s)
 
 def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now: str|None=None) -> dict:
     """One call makes the whole snapshot of the three agents and Node; failure or a signal removes the staging
@@ -813,13 +931,14 @@ def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now:
     try:
         staging_parent,_=_prepare_root(root)
         sources=resolve_all(environ);before=observe(environ)
-        staging=Staging(Path(tempfile.mkdtemp(prefix=f'{task}-{os.getpid()}-',dir=staging_parent)))
-        try:return _make_in(staging,staging_parent,root,environ,sources,before,task,made_at)
+        staging=None
+        try:
+            with _shielded():  # a signal right after mkdtemp is raised inside the cleanup scope below
+                staging=Staging(Path(tempfile.mkdtemp(prefix=f'{task}-{os.getpid()}-',dir=staging_parent)))
+            return _make_in(staging,staging_parent,root,environ,sources,before,task,made_at)
         except BaseException as e:
-            if staging.path is None:raise
-            mask=_block_signals()
-            try:problem=cleanup_staging(staging_parent,staging)
-            finally:signal.pthread_sigmask(signal.SIG_SETMASK,mask)
+            if staging is None or staging.path is None:raise
+            with _shielded():problem=cleanup_staging(staging_parent,staging)
             if problem:raise MakeFailed(f'{type(e).__name__}: {e}; staging cleanup stopped: {problem}') from e
             raise
     finally:restore_handlers(previous)
