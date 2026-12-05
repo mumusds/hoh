@@ -1,6 +1,7 @@
 """Provider-fault fixtures (M2T07R-256, REQ-042): the fake provider, the sealed-namespace entry, the case validators and
 the committed recordings under tests/fixtures/protocol/_provider-faults."""
-import copy,errno,importlib.util,json,os,shutil,sys,tempfile,unittest,urllib.error,urllib.request
+import copy,errno,importlib.util,json,os,re,shutil,sys,tempfile,unittest,urllib.error,urllib.request
+from typing import Callable,NamedTuple
 from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT
@@ -387,7 +388,6 @@ ADR=ROOT/'docs/adr/ADR-045.md'
 PROTOCOL=ROOT/'tests/fixtures/protocol'
 PROBES=PROTOCOL/'_snapshot-probes'
 TAGS=('auth','quota','service')
-CITE=__import__('re').compile(r'_provider-faults/(?P<agent>claude|codex|pi)/(?P<version>[0-9][^/`]*)/(?P<case>[a-z0-9-]+)/stdout\.jsonl:(?P<line>\d+)(?![–\d])')
 
 def rule_rows(text:str|None=None)->list[tuple[str,str,str,str]]:
     """Decision 6's raw-frame rule table: (family, rule cell, tag cell, citation cell) per row."""
@@ -451,15 +451,237 @@ def tag_of(family:str,fs:list[dict],i:int)->str|None:
         return 'service' if 500<=code<600 else 'auth' if code in (401,403) else 'quota' if code==402 else None
     raise AssertionError(family)
 
-def citation_failures(text:str)->list[str]:
-    """Decision 6's rule table against the recordings, one line per citation that does not hold (empty: all hold)."""
+_PATH=r'(?P<pf>_provider-faults/)?(?P<agent>claude|codex|pi)/(?P<version>\d+\.\d+\.\d+)'
+_LINES=r'\d+(?:–\d+)?(?:、\d+(?:–\d+)?)*'
+_HYPHENED=r'[a-z0-9]+(?:-[a-z0-9]+)+'
+FULL=re.compile(rf'{_PATH}/(?P<case>[a-z0-9-]+)/stdout\.jsonl:(?P<lines>{_LINES})')  # <path>/stdout.jsonl:2, :2–3, :15、18、20
+CASE_DIR=re.compile(rf'{_PATH}/(?P<case>[a-z0-9-]+)')  # a recording named without a line; later :lines refer to it
+VERSION_DIR=re.compile(rf'{_PATH}/')  # `<dir>/` 同名…: the row's cases in that directory
+LINES=re.compile(rf':{_LINES}(?:、:{_LINES})*')  # :3, :2–3, :14、22、30, :3–6、:8–12 of the file cited last
+CASE_LINES=re.compile(rf'(?P<case>{_HYPHENED}):(?P<lines>{_LINES})')  # sigint-cancel:3
+CASE_NAME=re.compile(_HYPHENED)  # a case of the snapshot version named without a line
+SOURCE=re.compile(r'[\w/]+\.rs:\d+(?:–\d+)?')  # product source, not a recording
+CITATION_LIKE=re.compile(r'stdout\.jsonl|_provider-faults|^:\d|^(?:claude|codex|pi)/\d')
+
+class Cite(NamedTuple):
+    token:int  # which citation of the row (ROW_SHAPES gives its frame shape)
+    case:Path  # recording directory relative to tests/fixtures/protocol
+    lines:list[int]
+
+def line_numbers(spec:str)->list[int]:
     out=[]
-    for family,rule,tag,cell in rule_rows(text):
-        want=tag if tag in TAGS else None
-        for m in CITE.finditer(cell):
-            fs=faults.record.frames((FAULTS/m['agent']/m['version']/m['case']/'stdout.jsonl').read_bytes());n=int(m['line'])
-            if n>len(fs):out.append(f'{family}: {m.group(0)} has no line {n}')
-            elif tag_of(family,fs,n-1)!=want:out.append(f'{family}: {m.group(0)} is tagged {tag_of(family,fs,n-1)}, not {want}')
+    for part in spec.replace(':','').split('、'):
+        a,_,b=part.partition('–');a,b=int(a),int(b or a)
+        if b<a:raise ValueError(spec)
+        out+=range(a,b+1)
+    return out
+
+def parse_citations(cell:str,agent:str,snapshot_version:str)->tuple[list[Cite],list[Path],list[str]]:
+    """Every recording citation of one citation cell, in the forms the table uses: full paths in and outside
+    _provider-faults with a line, a range or an a、b、c list; `:lines` of the file cited last; `:a`/`:b` paired with the
+    last full paths in order; `<dir>/` … 同名 … `:lines` (the row's cases in that directory, one line each or one for
+    all); （x、y 同号） (the same lines in the sibling recordings x and y); `case:line` (the row's recording of that case,
+    else the snapshot version's). Returns the citations, the recordings named without a line, and what it could not read."""
+    parts=re.split(r'`([^`]*)`',cell);cites:list[Cite]=[];refs:list[Path]=[];errors:list[str]=[]
+    full:list[Path]=[];current:Path|None=None;dirs:list[Path]=[];since_dir='';token=0;i=1
+    def is_lines(k:int)->bool:return k<len(parts) and LINES.fullmatch(parts[k]) is not None
+    while i<len(parts):
+        text,span=parts[i-1],parts[i]
+        if dirs:since_dir+=text
+        same=re.search(r'（([^（）`]*)同号）',text)
+        if same and current is not None:
+            siblings=[d.name for d in (PROTOCOL/current.parent).iterdir() if d.is_dir()] if (PROTOCOL/current.parent).is_dir() else []
+            for word in (w.strip() for w in same.group(1).split('、')):
+                named=[s for s in siblings if s.endswith(f'-{word}') or f'-{word}-' in s]
+                if len(named)!=1:errors.append(f'同号 {word!r} names {named} beside {current}');continue
+                cites+=[Cite(c.token,current.parent/named[0],c.lines) for c in list(cites) if c.case==current]
+        if (m:=FULL.fullmatch(span)):
+            case=Path(m['pf'] or '')/m['agent']/m['version']/m['case'];cites.append(Cite(token,case,line_numbers(m['lines'])))
+            token+=1;full.append(case);current=case
+        elif is_lines(i):
+            group=[i]
+            while is_lines(group[-1]+2) and parts[group[-1]+1] in ('/','、'):group.append(group[-1]+2)
+            seps={parts[k+1] for k in group[:-1]}
+            if dirs:
+                if '同名' not in since_dir:errors.append(f'{span!r} after {[str(d) for d in dirs]} without 同名')
+                names=list(dict.fromkeys(c.name for c in full));specs=[parts[k] for k in group]
+                if len(specs)==1:specs=specs*len(names)
+                if len(specs)!=len(names):errors.append(f'同名 lines {specs} for the cases {names}')
+                for d in dirs:
+                    for n,(name,spec) in enumerate(zip(names,specs)):cites.append(Cite(token+(n if len(group)>1 else 0),d/name,line_numbers(spec)))
+                token+=len(group);dirs=[];since_dir=''
+            elif seps=={'/'}:
+                if len(full)<len(group):errors.append(f'paired {[parts[k] for k in group]} with {len(full)} cited files')
+                for k,case in zip(group,full[-len(group):]):cites.append(Cite(token,case,line_numbers(parts[k])));token+=1
+            else:
+                group=[i]
+                if current is None:errors.append(f'{span!r} before any cited file')
+                else:cites.append(Cite(token,current,line_numbers(span)));token+=1
+            i=group[-1]+2;continue
+        elif (m:=VERSION_DIR.fullmatch(span)):
+            d=Path(m['pf'] or '')/m['agent']/m['version'];refs.append(d);dirs.append(d);since_dir=''
+        elif (m:=CASE_DIR.fullmatch(span)):
+            case=Path(m['pf'] or '')/m['agent']/m['version']/m['case'];refs.append(case);current=case
+        elif (m:=CASE_LINES.fullmatch(span)):
+            named=[c for c in full if c.name==m['case']]
+            case=named[-1] if named else Path('_provider-faults')/agent/snapshot_version/m['case']
+            cites.append(Cite(token,case,line_numbers(m['lines'])));token+=1
+        elif SOURCE.fullmatch(span):pass
+        elif CASE_NAME.fullmatch(span):refs.append(Path('_provider-faults')/agent/snapshot_version/span)
+        elif CITATION_LIKE.search(span):errors.append(f'cannot read the citation {span!r}')
+        i+=2
+    if dirs:errors.append(f'{[str(d) for d in dirs]} cited without lines')
+    return cites,refs,errors
+
+def physical_lines(path:Path)->list[dict]:
+    """stdout.jsonl by physical line, as the table numbers them; a line that is not a JSON object reads as {}."""
+    raw=path.read_bytes();out=[]
+    for line in (raw[:-1] if raw.endswith(b'\n') else raw).split(b'\n'):
+        try:f=json.loads(line)
+        except ValueError:f=None
+        out.append(f if isinstance(f,dict) else {})
+    return out
+
+def _codes(arg:str)->set[int]:
+    return set(range(500,600)) if arg=='5xx' else {int(c) for c in arg.split(',')}
+
+def _info(info,arg:str)->bool:
+    key,_,codes=arg.partition('=')
+    if not codes:return info==key
+    return isinstance(info,dict) and list(info)==[key] and (info[key] or {}).get('httpStatusCode') in _codes(codes)
+
+def _last(fs:list[dict],i:int,pred)->dict:
+    return next((g for g in reversed(fs[:i]) if pred(g)),{})
+
+def _pi_last_assistant(fs:list[dict],i:int)->dict:
+    return (_last(fs,i,lambda g:g.get('type') in ('message_end','turn_end') and (g.get('message') or {}).get('role')=='assistant').get('message') or {})
+
+def _pi_code(message:dict)->int|None:
+    m=re.match(r'^(\d{3}) \{',str(message.get('errorMessage') or ''))
+    return int(m.group(1)) if m and message.get('stopReason')=='error' else None
+
+def _final_error(f:dict)->bool:
+    return f.get('method')=='error' and (f.get('params') or {}).get('willRetry') is False
+
+# The frame shapes the table's rows and their notes name; each takes (frames, index, argument).
+SHAPES:dict[str,Callable[[list[dict],int,str],bool]]={
+    # Claude
+    'assistant':lambda fs,i,a:fs[i].get('type')=='assistant' and fs[i].get('error')==a,
+    'result':lambda fs,i,a:fs[i].get('type')=='result' and fs[i].get('is_error') is True and fs[i].get('terminal_reason')=='api_error' and fs[i].get('api_error_status') in _codes(a),
+    'result_without_status':lambda fs,i,a:fs[i].get('type')=='result' and fs[i].get('is_error') is True and fs[i].get('terminal_reason')=='api_error' and fs[i].get('api_error_status') is None,
+    'api_retry':lambda fs,i,a:fs[i].get('type')=='system' and fs[i].get('subtype')=='api_retry' and fs[i].get('error_status')==int(a)
+        and fs[i].get('error') is not None and fs[i].get('error')==next((g.get('error') for g in fs[i+1:] if g.get('type')=='assistant'),None),
+    'sigint_result':lambda fs,i,a:fs[i].get('type')=='result' and fs[i].get('subtype')=='error_during_execution' and fs[i].get('is_error') is True
+        and fs[i].get('terminal_reason')=='aborted_tools' and fs[i].get('api_error_status') is None,
+    'rate_limit_event':lambda fs,i,a:fs[i].get('type')=='rate_limit_event' and (fs[i].get('rate_limit_info') or {}).get('status')==a,
+    # Codex app-server
+    'error':lambda fs,i,a:_final_error(fs[i]) and _info((fs[i]['params'].get('error') or {}).get('codexErrorInfo'),a),
+    'turn_completed_same':lambda fs,i,a:fs[i].get('method')=='turn/completed' and ((fs[i].get('params') or {}).get('turn') or {}).get('status')=='failed'
+        and bool(_last(fs,i,_final_error)) and fs[i]['params']['turn'].get('error')==_last(fs,i,_final_error)['params'].get('error'),
+    'rate_limits_exhausted':lambda fs,i,a:fs[i].get('method')=='account/rateLimits/updated'
+        and ((((fs[i].get('params') or {}).get('rateLimits') or {}).get('primary') or {}).get('usedPercent') or 0)>=100,
+    'reconnect':lambda fs,i,a:fs[i].get('method')=='error' and (fs[i].get('params') or {}).get('willRetry') is True
+        and str((fs[i]['params'].get('error') or {}).get('message','')).startswith('Reconnecting... ')
+        and (fs[i]['params'].get('error') or {}).get('codexErrorInfo')=={'responseStreamDisconnected':{'httpStatusCode':None if a=='null' else int(a)}},
+    # Codex exec
+    'exec_error':lambda fs,i,a:fs[i].get('type')=='error' and str(fs[i].get('message','')).startswith(a),
+    'turn_failed_same':lambda fs,i,a:fs[i].get('type')=='turn.failed' and bool((fs[i].get('error') or {}).get('message'))
+        and (fs[i].get('error') or {}).get('message')==_last(fs,i,lambda g:g.get('type')=='error').get('message'),
+    'exec_reconnect':lambda fs,i,a:fs[i].get('type')=='error' and re.match(rf'Reconnecting\.\.\. \d+/\d+ \(unexpected status {a} ',str(fs[i].get('message',''))) is not None,
+    'item_error':lambda fs,i,a:fs[i].get('type')=='item.completed' and (fs[i].get('item') or {}).get('type')=='error' and str((fs[i].get('item') or {}).get('message','')).startswith(a),
+    # Pi
+    'no_api_key':lambda fs,i,a:fs[i].get('type')=='response' and fs[i].get('command')=='prompt' and fs[i].get('success') is False and str(fs[i].get('error','')).startswith('No API key found'),
+    'agent_end_final':lambda fs,i,a:fs[i].get('type')=='agent_end' and fs[i].get('willRetry') is False and _pi_code(_pi_last_assistant(fs,i)) in _codes(a),
+    'error_text':lambda fs,i,a:fs[i].get('type') in ('message_end','turn_end') and (fs[i].get('message') or {}).get('role')=='assistant' and _pi_code(fs[i]['message']) in _codes(a),
+    'system_message':lambda fs,i,a:fs[i].get('type') in ('message_start','message_end') and (fs[i].get('message') or {}).get('role')=='system',
+    'entry_appended':lambda fs,i,a:fs[i].get('type')=='entry_appended',
+    'agent_end_retry':lambda fs,i,a:fs[i].get('type')=='agent_end' and fs[i].get('willRetry') is True,
+    'auto_retry_start':lambda fs,i,a:fs[i].get('type')=='auto_retry_start',
+    'auto_retry_end':lambda fs,i,a:fs[i].get('type')=='auto_retry_end',
+    'aborted':lambda fs,i,a:(fs[i].get('type') in ('message_end','turn_end') and (fs[i].get('message') or {}).get('role')=='assistant'
+        and fs[i]['message'].get('stopReason')=='aborted' and fs[i]['message'].get('errorMessage')=='Request was aborted')
+        or (fs[i].get('type')=='agent_end' and fs[i].get('willRetry') is False and _pi_last_assistant(fs,i).get('stopReason')=='aborted'),
+    'set_model_refused':lambda fs,i,a:fs[i].get('type')=='response' and fs[i].get('command')=='set_model' and fs[i].get('success') is False and str(fs[i].get('error','')).startswith('Model not found'),
+}
+# A shape without an argument that the row's rule names by a literal.
+RULE_LITERAL={'no_api_key':'No API key found'}
+
+_U='unexpected status 401 Unauthorized'
+_LIMIT='You’ve hit your usage limit'
+# Per row of decision 6's table, in order: (family, tag cell, the shape of each citation token as 'shape[:argument][/tag]').
+# A token's frame must have the shape and exactly that tag under tag_of (none when no /tag); a tagged token of a positive
+# row is the row's own rule, so its tag is the row's and its argument appears in the rule cell.
+ROW_SHAPES:list[tuple[str,str,list[str]]]=[
+    ('Claude','quota',['assistant:rate_limit/quota']*2+['api_retry:429']+['assistant:rate_limit/quota']*4),
+    ('Claude','service',['assistant:server_error/service']*2),
+    ('Claude','auth',['assistant:authentication_failed/auth','result_without_status','assistant:authentication_failed/auth','api_retry:401',
+                      'assistant:authentication_failed/auth','assistant:authentication_failed/auth']),
+    ('Claude','quota',['result:429/quota']*3),
+    ('Claude','service',['result:5xx/service']),
+    ('Claude','auth',['result:401,403/auth']*2),
+    ('Claude','—（负例）',['sigint_result','rate_limit_event:allowed','rate_limit_event:rejected']),
+    ('Claude','—（只记录）',['api_retry:401']*2+['api_retry:429']*2),
+    ('Codex app-server','quota',['error:usageLimitExceeded/quota','rate_limits_exhausted','turn_completed_same','error:usageLimitExceeded/quota']),
+    ('Codex app-server','service',['error:serverOverloaded/service','turn_completed_same','error:serverOverloaded/service']),
+    ('Codex app-server','quota',['error:responseTooManyFailedAttempts=429/quota','turn_completed_same','error:responseTooManyFailedAttempts=429/quota']),
+    ('Codex app-server','service',[]),
+    ('Codex app-server','service',['error:internalServerError/service','turn_completed_same']),
+    ('Codex app-server','service',['error:httpConnectionFailed=5xx/service','turn_completed_same']),
+    ('Codex app-server','auth',[]),
+    ('Codex app-server','auth',['error:httpConnectionFailed=401,403/auth']*2+['turn_completed_same']*2),
+    ('Codex app-server','（未钉住）',[]),
+    ('Codex app-server','—（只记录）',['reconnect:429']*2+['reconnect:null']*2+['reconnect:401']*5),
+    ('Codex exec','quota',[f'exec_error:{_LIMIT}/quota','turn_failed_same',f'exec_error:{_LIMIT}/quota']),
+    ('Codex exec','auth',[f'exec_error:{_U}/auth','turn_failed_same',f'exec_error:{_U}/auth']),
+    ('Codex exec','—（只记录）',['exec_reconnect:401']*3+[f'exec_error:{_U}/auth','exec_reconnect:401']),
+    ('Codex exec','—（负例）',['item_error:Model metadata for','item_error:Falling back from WebSockets to HTTPS transport']),
+    ('Pi','auth',['no_api_key/auth']*3),
+    ('Pi','quota',['agent_end_final:429/quota']+['error_text:429']*4+['agent_end_final:429/quota','error_text:429','system_message','entry_appended','agent_end_final:429/quota']),
+    ('Pi','quota',['agent_end_final:400/quota','error_text:400','agent_end_final:400/quota']),
+    ('Pi','service',['agent_end_final:5xx/service','error_text:503','agent_end_final:5xx/service']),
+    ('Pi','auth',['agent_end_final:401,403/auth','error_text:401','agent_end_final:401,403/auth','error_text:403']),
+    ('Pi','quota',['agent_end_final:402/quota','error_text:402']),
+    ('Pi','—（负例）',['aborted']*2),
+    ('Pi','—（负例）',['set_model_refused']),
+    ('Pi','—（只记录）',['agent_end_retry']*3+['auto_retry_start','auto_retry_end','agent_end_final:429/quota']),
+]
+
+def shape_of(spec:str)->tuple[str,str,str|None]:
+    """'shape[:argument][/tag]' -> (shape, argument, tag)."""
+    body,_,tag=spec.rpartition('/')
+    if tag not in TAGS:body,tag=spec,None
+    name,_,arg=body.partition(':')
+    return name,arg,tag
+
+def citation_failures(text:str)->list[str]:
+    """Decision 6's rule table against the recordings, one line per citation that does not hold (empty: all hold):
+    every citation form parsed, every cited recording and line present, each cited frame of the shape its row names
+    with exactly its tag (none for negatives, record-only frames and context lines)."""
+    rows=rule_rows(text);versions=snapshot_versions();out=[]
+    if [(f,t) for f,_,t,_ in rows]!=[(f,t) for f,t,_ in ROW_SHAPES]:
+        return [f'the table rows {[(f,t) for f,_,t,_ in rows]} are not the {len(ROW_SHAPES)} rows ROW_SHAPES describes']
+    for n,((family,rule,tag,cell),(_,_,shapes)) in enumerate(zip(rows,ROW_SHAPES),1):
+        where=f'row {n} ({family}, {tag})'
+        cites,refs,errors=parse_citations(cell,agent_of(family),versions[agent_of(family)])
+        out+=[f'{where}: {e}' for e in errors]
+        out+=[f'{where}: {r} does not exist' for r in refs if not (PROTOCOL/r).is_dir()]
+        tokens=1+max((c.token for c in cites),default=-1)
+        if tokens!=len(shapes):out.append(f'{where}: {tokens} citations, {len(shapes)} shapes');continue
+        for spec in shapes:
+            name,arg,want=shape_of(spec)
+            if name not in SHAPES:out.append(f'{where}: unknown shape {spec!r}')
+            elif tag in TAGS and want is not None and want!=tag:out.append(f'{where}: {spec!r} is tagged {want}, the row {tag}')
+            elif tag in TAGS and want==tag and (arg or RULE_LITERAL.get(name,'')).partition('=')[0].split(',')[0] not in rule:
+                out.append(f'{where}: the rule {rule!r} does not name {spec!r}')
+        for c in cites:
+            name,arg,want=shape_of(shapes[c.token]);path=PROTOCOL/c.case/'stdout.jsonl'
+            if not path.is_file():out.append(f'{where}: {c.case}/stdout.jsonl does not exist');continue
+            fs=physical_lines(path)
+            for line in c.lines:
+                cited=f'{where}: {c.case}/stdout.jsonl:{line}'
+                if not 1<=line<=len(fs) or not fs[line-1]:out.append(f'{cited} is not a frame (the file has {len(fs)} lines)');continue
+                if name in SHAPES and not SHAPES[name](fs,line-1,arg):out.append(f'{cited} is not {shapes[c.token]!r}: {json.dumps(fs[line-1])[:200]}')
+                if (got:=tag_of(family,fs,line-1))!=want:out.append(f'{cited} is tagged {got}, not {want}')
     return out
 
 def mutate(text:str,old:str,new:str)->str:
@@ -499,15 +721,58 @@ def committed_bindings()->dict[str,dict]:
     for p in sorted(PROBES.glob('*/*/provenance.json')):out[f'probe:{p.parts[-3]}/{p.parts[-2]}']=json.loads(p.read_text())
     return out
 
+BLOCK_KEYS=('closure_sha256','path','snapshot_id','snapshot_json_sha256')
+AGENT_FIELDS=('launcher_relpath','launcher_sha256','implementation_relpath','implementation_sha256')
+
+def agent_key(key:str)->str:
+    return key.removeprefix('probe:').split('/')[0]
+
 def binding_failures(provs:dict[str,dict],registration:tuple[dict,str]|None=None)->list[str]:
-    """The provenances' agent_snapshot bindings, one line per inconsistency (empty: they bind one snapshot)."""
-    out=[]
-    ids={p['agent_snapshot']['snapshot_id'] for k,p in provs.items() if not k.startswith('probe:')}
-    if len(ids)!=1:out.append(f'recordings name {sorted(ids)}')
+    """The provenances' agent_snapshot bindings, one line per inconsistency (empty: they bind one snapshot): one block
+    (path, id, closure, snapshot.json hash) in every provenance and in each recording's namespace, the id's suffix the
+    closure's prefix, one node over the recordings, Claude's launcher its implementation, Pi's entry and executed entry
+    the launcher and implementation under the block's path, each agent's relpaths, hashes and version the same wherever
+    they appear and, given the registration (snapshot.json and its sha256), equal to it."""
+    out=[];blocks={}
     for k,p in provs.items():
-        if k.startswith('probe:'):
-            m=snapshot_tool.NAME.match(p['snapshot']['snapshot_id'])
-            if not m or m.group(2)!=p['snapshot']['closure_sha256'][:12]:out.append(f'{k}: id {p["snapshot"]["snapshot_id"]} is not its closure')
+        block=p.get('snapshot') if k.startswith('probe:') else p.get('agent_snapshot')
+        if not isinstance(block,dict) or tuple(sorted(block))!=BLOCK_KEYS:out.append(f'{k}: snapshot block {block}');continue
+        blocks[k]=block
+        if not k.startswith('probe:') and (p.get('namespace') or {}).get('agent_snapshot')!=block:
+            out.append(f'{k}: the namespace binds {(p.get("namespace") or {}).get("agent_snapshot")}, the provenance {block}')
+    if len({json.dumps(b,sort_keys=True) for b in blocks.values()})>1:out.append(f'the provenances bind different snapshots: {blocks}')
+    for k,b in blocks.items():
+        m=snapshot_tool.NAME.match(str(b['snapshot_id']))
+        if not m or m.group(2)!=str(b['closure_sha256'])[:12]:out.append(f'{k}: the id {b["snapshot_id"]} does not end in the closure prefix {str(b["closure_sha256"])[:12]}')
+    recordings={k:p for k,p in provs.items() if not k.startswith('probe:')}
+    if len(nodes:={(p.get('node_relpath'),p.get('node_sha256')) for p in recordings.values()})!=1:out.append(f'the recordings run the nodes {sorted(map(str,nodes))}')
+    seen:dict[str,tuple[str,dict]]={}
+    for k,p in provs.items():
+        fields={f:p.get(f) for f in AGENT_FIELDS}|{'semver':p.get('semver',p.get('cli_version'))}
+        first=seen.setdefault(agent_key(k),(k,fields))
+        if first[1]!=fields:out.append(f'{k} records {agent_key(k)} as {fields}, {first[0]} as {first[1]}')
+        if agent_key(k)=='claude' and (p.get('launcher_relpath'),p.get('launcher_sha256'))!=(p.get('implementation_relpath'),p.get('implementation_sha256')):
+            out.append(f'{k}: the launcher {p.get("launcher_relpath")} {p.get("launcher_sha256")} is not the implementation {p.get("implementation_relpath")} {p.get("implementation_sha256")}')
+        if 'entry_sha256' in p and k in blocks:
+            root=blocks[k]['path']
+            if (p.get('entry_path'),p.get('entry_sha256'))!=(f'{root}/{p.get("launcher_relpath")}',p.get('launcher_sha256')):out.append(f'{k}: the entry is not the launcher')
+            if (p.get('executed_entry_path'),p.get('executed_entry_sha256'))!=(f'{root}/{p.get("implementation_relpath")}',p.get('implementation_sha256')):out.append(f'{k}: the executed entry is not the implementation')
+            if p.get('node_path')!=f'{root}/{p.get("node_relpath")}' or not str(p.get('executed_entry_path')).startswith(f'{p.get("package_path")}/'):out.append(f'{k}: the node or package path is not under the snapshot')
+    if registration is not None:
+        reg,digest=registration;block=next(iter(blocks.values()),{})
+        if digest!=block.get('snapshot_json_sha256'):out.append(f'snapshot.json hashes to {digest}, the provenances bind {block.get("snapshot_json_sha256")}')
+        if (reg.get('snapshot_id'),reg.get('closure_sha256'))!=(block.get('snapshot_id'),block.get('closure_sha256')):
+            out.append(f'snapshot.json registers {reg.get("snapshot_id")} {reg.get("closure_sha256")}, the provenances bind {block.get("snapshot_id")} {block.get("closure_sha256")}')
+        node=reg.get('node') or {}
+        for k,p in provs.items():
+            want=(reg.get('agents') or {}).get(agent_key(k))
+            if want is None:out.append(f'{k}: {agent_key(k)} is not registered');continue
+            for f in AGENT_FIELDS+('semver',):
+                got=p.get(f,p.get('cli_version')) if f=='semver' else p.get(f)
+                if got!=want.get(f):out.append(f'{k}: {f} {got}, registered {want.get(f)}')
+            if 'version_line' in p and p['version_line']!=want.get('version_line'):out.append(f'{k}: version_line {p["version_line"]!r}, registered {want.get("version_line")!r}')
+            if k in recordings and (p.get('node_relpath'),p.get('node_sha256'))!=(node.get('relpath'),node.get('sha256')):
+                out.append(f'{k}: node {p.get("node_relpath")} {p.get("node_sha256")}, registered {node.get("relpath")} {node.get("sha256")}')
     return out
 
 def flip(h:str)->str:
@@ -527,8 +792,9 @@ def registration_stand_in(provs:dict[str,dict])->tuple[dict,str]:
     registration for the mutants that only a registration can tell (the C' is not on every host)."""
     block=provs['claude/2.1.333']['agent_snapshot'];agents={}
     for k,p in provs.items():
-        agent=k.removeprefix('probe:').split('/')[0]
-        agents.setdefault(agent,{f:p[f] for f in ('launcher_relpath','launcher_sha256','implementation_relpath','implementation_sha256')}|{'semver':p.get('semver',p.get('cli_version'))})
+        agent=agent_key(k)
+        entry=agents.setdefault(agent,{f:p[f] for f in AGENT_FIELDS}|{'semver':p.get('semver',p.get('cli_version'))})
+        if 'version_line' in p:entry['version_line']=p['version_line']
     node=provs['claude/2.1.333']
     return {'snapshot_id':block['snapshot_id'],'closure_sha256':block['closure_sha256'],'agents':agents,
             'node':{'relpath':node['node_relpath'],'sha256':node['node_sha256']}},block['snapshot_json_sha256']
@@ -574,14 +840,14 @@ class RuleTable(unittest.TestCase):
     def test_s2b2_13_each_cited_line_has_its_row_s_shape_and_tag(self):
         self.assertEqual(citation_failures(ADR.read_text()),[])
     def test_s2b2_fix2_200_every_unpinned_citation_mutant_turns_the_table_check_red(self):
-        text=ADR.read_text()
+        text=ADR.read_text();before=set(citation_failures(text))
         for name,old,new in CITATION_MUTANTS:
-            with self.subTest(mutant=name):self.assertNotEqual(citation_failures(mutate(text,old,new)),[],name)
+            with self.subTest(mutant=name):self.assertTrue(set(citation_failures(mutate(text,old,new)))-before,name)
     def test_s2b2_13_positive_rows_cite_the_snapshot_versions(self):
         versions=snapshot_versions();cases=set()
         for family,rule,tag,cell in rule_rows():
-            agent=agent_of(family)
-            snap=[m for m in CITE.finditer(cell) if m['version']==versions[agent]];cases|={(agent,m['case']) for m in snap}
+            agent=agent_of(family);cites,_,_=parse_citations(cell,agent,versions[agent])
+            snap=[c for c in cites if c.case.parts[:3]==('_provider-faults',agent,versions[agent])];cases|={(agent,c.case.name) for c in snap}
             if tag in TAGS:
                 with self.subTest(row=family,cell=cell[:80]):self.assertTrue(snap or '无录制' in cell,cell)
         recorded={(a,d.name) for a,v in versions.items() for d in (FAULTS/a/v).iterdir() if d.is_dir()}
@@ -604,9 +870,11 @@ class SnapshotBinding(unittest.TestCase):
         provs=committed_bindings();reg=registration_on_this_host(provs) or registration_stand_in(provs)
         self.assertEqual(binding_failures(provs,registration_stand_in(provs)),[])
         for name,edits in BINDING_MUTANTS:
-            with self.subTest(mutant=name):self.assertNotEqual(binding_failures(changed(provs,*edits)),[],name)
+            with self.subTest(mutant=name):self.assertTrue(set(binding_failures(changed(provs,*edits)))-set(binding_failures(provs)),name)
         for name,edits in REGISTRATION_MUTANTS:
-            with self.subTest(mutant=name):self.assertNotEqual(binding_failures(changed(provs,*edits),reg),[],name)
+            with self.subTest(mutant=name):
+                self.assertEqual(binding_failures(changed(provs,*edits)),[],f'{name} is meant to need the registration')
+                self.assertTrue(set(binding_failures(changed(provs,*edits),reg))-set(binding_failures(provs,reg)),name)
 
 class AdoptionWording(unittest.TestCase):
     """S2B2-R-207: ADR-045 records the lead's adoption of the three Codex 0.174.0 rows (2026-12-05 19:55 UTC), the
