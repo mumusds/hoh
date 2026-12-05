@@ -996,6 +996,137 @@ pub fn probe() -> ProbeCommand {
     }
 }
 
+/// Why a [`splice_fake`] call was refused. The message names the anchor and the `def`.
+#[derive(Debug)]
+pub struct SpliceFakeError {
+    message: String,
+}
+
+impl std::fmt::Display for SpliceFakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SpliceFakeError {}
+
+/// One Python `def` in a fake-agent script. `start` is the header line (inclusive) and `end` is
+/// the first line that is no longer in the block.
+struct PyDef {
+    name: String,
+    start: usize,
+    end: usize,
+    indent: usize,
+}
+
+/// `def` blocks of `script`, header included, nested defs inside their parent.
+/// A triple-quoted string does not open or close a block.
+fn python_defs(script: &str) -> Vec<PyDef> {
+    let mut defs: Vec<PyDef> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut offset = 0usize;
+    let mut triple: Option<&'static str> = None;
+    for line in script.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let content = line.trim_end_matches(['\n', '\r']);
+        if let Some(quote) = triple {
+            if content.matches(quote).count() % 2 == 1 {
+                triple = None;
+            }
+            continue;
+        }
+        let trimmed = content.trim_start();
+        let indent = content.len() - trimmed.len();
+        let quotes = if trimmed.matches("\"\"\"").count() % 2 == 1 {
+            Some("\"\"\"")
+        } else if trimmed.matches("'''").count() % 2 == 1 {
+            Some("'''")
+        } else {
+            None
+        };
+        let significant = !trimmed.is_empty() && !trimmed.starts_with('#');
+        if significant {
+            while stack
+                .last()
+                .is_some_and(|&(def_indent, _)| indent <= def_indent)
+            {
+                let Some((_, index)) = stack.pop() else {
+                    break;
+                };
+                defs[index].end = line_start;
+            }
+        }
+        if let Some(name) = python_def_name(trimmed) {
+            defs.push(PyDef {
+                name,
+                start: line_start,
+                end: script.len(),
+                indent,
+            });
+            stack.push((indent, defs.len() - 1));
+        }
+        triple = quotes;
+    }
+    defs
+}
+
+/// The function name when `trimmed` is a `def` header, header included in the block.
+fn python_def_name(trimmed: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix("def ")?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    rest[name.len()..].starts_with('(').then_some(name)
+}
+
+/// Replace `anchor` with `replacement` only when `anchor` occurs once and that occurrence lies
+/// inside the Python `def within_def` block (the header counts). Otherwise the error names the
+/// anchor and the def: a splice into the wrong block is how a handler lost `ident`
+/// (DC-FAKE-SPLICE).
+pub fn splice_fake(
+    script: &str,
+    anchor: &str,
+    replacement: &str,
+    within_def: &str,
+) -> Result<String, SpliceFakeError> {
+    let count = script.matches(anchor).count();
+    if count != 1 {
+        return Err(SpliceFakeError {
+            message: format!(
+                "anchor {anchor:?} occurs {count} times, expected once inside def {within_def}"
+            ),
+        });
+    }
+    let Some(at) = script.find(anchor) else {
+        return Err(SpliceFakeError {
+            message: format!(
+                "anchor {anchor:?} occurs {count} times, expected once inside def {within_def}"
+            ),
+        });
+    };
+    let defs = python_defs(script);
+    let containing: Vec<&PyDef> = defs
+        .iter()
+        .filter(|def| def.start <= at && at < def.end)
+        .collect();
+    if !containing.iter().any(|def| def.name == within_def) {
+        let found = containing
+            .iter()
+            .max_by_key(|def| (def.indent, def.start))
+            .map(|def| def.name.as_str())
+            .unwrap_or("<module>");
+        return Err(SpliceFakeError {
+            message: format!("anchor in {found}, expected {within_def} (anchor {anchor:?})"),
+        });
+    }
+    Ok(script.replacen(anchor, replacement, 1))
+}
+
 /// A test's world: see the module's head. Its directory is under /tmp, short, as a host's socket path needs.
 #[derive(Debug)]
 pub struct World {
@@ -2983,4 +3114,583 @@ fn drop_read_only(value: &mut Value) -> usize {
         _ => {}
     }
     dropped
+}
+
+#[cfg(test)]
+mod splice_fake_tests {
+    use super::{AGENT_PY, splice_fake};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    /// Test sources that may call `.replace(` on the shared fake agent's text.
+    /// `world/mod.rs` is [`super::splice_fake`], the only legal splice.
+    const FAKE_AGENT_REPLACE_ALLOW: &[&str] = &["world/mod.rs"];
+
+    #[test]
+    fn splice_fake_absent_anchor_names_the_anchor_and_the_def() {
+        let err = splice_fake(
+            "def verifier():\n    return 1\n",
+            "missing-anchor",
+            "X",
+            "verifier",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("missing-anchor"), "{err}");
+        assert!(err.contains("verifier"), "{err}");
+    }
+
+    #[test]
+    fn splice_fake_repeated_anchor_names_the_anchor_and_the_def() {
+        let script = "def verifier():\n    v = 1\n    v = 1\n";
+        let err = splice_fake(script, "    v = 1", "    v = 2", "verifier")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("v = 1"), "{err}");
+        assert!(err.contains("verifier"), "{err}");
+        assert!(err.contains('2'), "{err}");
+    }
+
+    #[test]
+    fn splice_fake_anchor_in_another_def_names_the_anchor_and_both_defs() {
+        let script = "def verifier_cfg():\n    v = 1\n\ndef verifier():\n    return 0\n";
+        let err = splice_fake(script, "    v = 1", "    v = 2", "verifier")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("anchor in verifier_cfg, expected verifier"),
+            "{err}"
+        );
+        assert!(err.contains("v = 1"), "{err}");
+    }
+
+    #[test]
+    fn splice_fake_replaces_one_anchor_inside_the_named_def() {
+        let script = "def other():\n    keep = 1\n\ndef verifier():\n    v = ready\n    return v\n";
+        let out = splice_fake(
+            script,
+            "    v = ready",
+            "    v = ready\n    mark = 1",
+            "verifier",
+        )
+        .expect("inside verifier");
+        assert!(out.contains("    mark = 1\n    return v\n"), "{out}");
+        assert!(out.contains("    keep = 1\n"), "{out}");
+        assert_eq!(out.matches("mark = 1").count(), 1);
+    }
+
+    #[test]
+    fn splice_fake_header_counts_as_inside_its_def() {
+        let script = "def turn(prompt):\n    return 1\n";
+        let out = splice_fake(
+            script,
+            "def turn(prompt):",
+            "def draft():\n    pass\n\ndef turn(prompt):",
+            "turn",
+        )
+        .expect("header is inside turn");
+        assert!(out.starts_with("def draft():\n"), "{out}");
+        assert!(out.contains("def turn(prompt):\n    return 1\n"), "{out}");
+    }
+
+    #[test]
+    fn splice_fake_shared_agent_v_anchor_is_in_verifier_cfg() {
+        let err = splice_fake(
+            AGENT_PY,
+            "    v = cfg.get('verifiers', {}).get(role, {})",
+            "X",
+            "verifier",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("anchor in verifier_cfg, expected verifier"),
+            "{err}"
+        );
+        assert!(
+            err.contains("v = cfg.get('verifiers', {}).get(role, {})"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn splice_fake_shared_agent_splice_anchors_are_inside_their_defs() {
+        let anchors = [
+            ("    cfg = settings()\n    text = texts(prompt)", "turn"),
+            ("    v = verifier_cfg(cfg, role, advance=True)", "verifier"),
+            ("    scope = v.get('scope')", "verifier"),
+            ("    def out(frame):", "claude"),
+            ("elif role == 'developer':", "turn"),
+            ("def turn(prompt):", "turn"),
+        ];
+        for (anchor, defn) in anchors {
+            let out = splice_fake(AGENT_PY, anchor, anchor, defn)
+                .unwrap_or_else(|err| panic!("{defn} / {anchor:?}: {err}"));
+            assert_eq!(out, AGENT_PY, "{defn}");
+        }
+    }
+
+    #[test]
+    fn fake_agent_replace_guard_allows_only_named_files() {
+        assert_eq!(FAKE_AGENT_REPLACE_ALLOW, ["world/mod.rs"]);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        for allowed in FAKE_AGENT_REPLACE_ALLOW {
+            assert!(
+                root.join(allowed).is_file(),
+                "allowed file {allowed} is missing"
+            );
+        }
+        let mut bad = Vec::new();
+        let mut files = Vec::new();
+        collect_rs(&root, &mut files);
+        for path in files {
+            let rel = path
+                .strip_prefix(&root)
+                .expect("under tests")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if FAKE_AGENT_REPLACE_ALLOW.contains(&rel.as_str()) {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{rel}: {err}"));
+            for hit in direct_fake_agent_replaces(&src) {
+                bad.push(format!("{rel}: {hit}"));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "direct .replace( on the fake agent's text outside {FAKE_AGENT_REPLACE_ALLOW:?}:\n{}",
+            bad.join("\n")
+        );
+
+        let chained = "fn live() {\n    let agent = world.fakes().join(\"agent.py\");\n    let text = std::fs::read_to_string(&agent)?.replace(\"def turn(prompt):\", \"x\");\n}\n";
+        assert!(
+            !direct_fake_agent_replaces(chained).is_empty(),
+            "guard missed a replace chained on the read"
+        );
+        let later = "fn live() {\n    let agent = world.fakes().join(\"agent.py\");\n    let script = std::fs::read_to_string(&agent)?;\n    let script = script.replace(\"def turn(prompt):\", \"x\");\n}\n";
+        let later_hits = direct_fake_agent_replaces(later);
+        assert!(
+            !later_hits.is_empty(),
+            "guard missed a later replace: {later_hits:?}"
+        );
+        let other = "fn change() {\n    let source = project.join(\"docs/spec/fixture.md\");\n    let text = std::fs::read_to_string(&source)?.replace(\"a\", \"b\");\n    let socket = socket.replace(\"NETLINK\", \"ROUTE\");\n}\n";
+        let other_hits = direct_fake_agent_replaces(other);
+        assert!(other_hits.is_empty(), "{other_hits:?}");
+    }
+
+    fn collect_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let entries =
+            std::fs::read_dir(dir).unwrap_or_else(|err| panic!("{}: {err}", dir.display()));
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// `.replace(` calls whose receiver is the shared fake agent's text.
+    fn direct_fake_agent_replaces(src: &str) -> Vec<String> {
+        let mask = code_mask(src);
+        let mut path_vars = BTreeSet::new();
+        let mut text_vars = BTreeSet::new();
+        let mut hits = Vec::new();
+        for (start, end) in statements(src, &mask) {
+            let stmt = &src[start..end];
+            let stmt_mask = &mask[start..end];
+            let (cleared, body_at) = fn_body_start(stmt, stmt_mask);
+            if cleared {
+                path_vars.clear();
+                text_vars.clear();
+            }
+            let body = &stmt[body_at..];
+            let body_mask = &stmt_mask[body_at..];
+            for rel in replace_calls(body, body_mask) {
+                if receiver_is_agent_text(body, body_mask, rel, &path_vars, &text_vars) {
+                    let snippet: String = body[rel..].chars().take(24).collect();
+                    hits.push(format!(".replace( on the fake agent's text at `{snippet}`"));
+                }
+            }
+            if let Some((name, init_at)) = let_binding(body, body_mask) {
+                let init = &body[init_at..];
+                let init_mask = &body_mask[init_at..];
+                let agent_text = expr_is_agent_text(init, init_mask, &path_vars, &text_vars);
+                path_vars.remove(&name);
+                text_vars.remove(&name);
+                if agent_text {
+                    text_vars.insert(name);
+                } else if init.contains("\"agent.py\"") {
+                    path_vars.insert(name);
+                }
+            }
+        }
+        hits
+    }
+
+    fn statements(src: &str, mask: &[bool]) -> Vec<(usize, usize)> {
+        let bytes = src.as_bytes();
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        for (i, byte) in bytes.iter().enumerate() {
+            if !mask[i] {
+                continue;
+            }
+            match byte {
+                b'(' => paren += 1,
+                b')' => paren -= 1,
+                b'[' => bracket += 1,
+                b']' => bracket -= 1,
+                b';' if paren == 0 && bracket == 0 => {
+                    out.push((start, i));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if start < src.len() {
+            out.push((start, src.len()));
+        }
+        out
+    }
+
+    /// `(cleared, index of the body to analyse)`. A function item resets taint; only its body counts.
+    fn fn_body_start(stmt: &str, mask: &[bool]) -> (bool, usize) {
+        let bytes = stmt.as_bytes();
+        let mut last = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if !mask[i] {
+                i += 1;
+                continue;
+            }
+            if is_fn_keyword(stmt, mask, i)
+                && let Some(brace) = bytes[i..].iter().position(|b| *b == b'{')
+            {
+                last = Some(i + brace + 1);
+            }
+            i += 1;
+        }
+        match last {
+            Some(at) => (true, at),
+            None => (false, 0),
+        }
+    }
+
+    fn is_fn_keyword(stmt: &str, mask: &[bool], i: usize) -> bool {
+        let bytes = stmt.as_bytes();
+        if !bytes[i..].starts_with(b"fn") || !mask[i] || !mask[i + 1] {
+            return false;
+        }
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+        let after = i + 2;
+        before_ok
+            && after < bytes.len()
+            && bytes[after].is_ascii_whitespace()
+            && mask.get(after).copied().unwrap_or(false)
+    }
+
+    fn replace_calls(text: &str, mask: &[bool]) -> Vec<usize> {
+        let needle = ".replace(";
+        text.match_indices(needle)
+            .filter(|(at, _)| {
+                text.is_char_boundary(*at)
+                    && text.is_char_boundary(at + needle.len())
+                    && mask[*at..*at + needle.len()].iter().all(|bit| *bit)
+            })
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    fn receiver_is_agent_text(
+        text: &str,
+        mask: &[bool],
+        replace_at: usize,
+        path_vars: &BTreeSet<String>,
+        text_vars: &BTreeSet<String>,
+    ) -> bool {
+        let head = text[..replace_at].trim_end();
+        let head_end = head.len();
+        expr_is_agent_text(&text[..head_end], &mask[..head_end], path_vars, text_vars)
+    }
+
+    fn expr_is_agent_text(
+        text: &str,
+        mask: &[bool],
+        path_vars: &BTreeSet<String>,
+        text_vars: &BTreeSet<String>,
+    ) -> bool {
+        let mut end = text.len();
+        while end > 0 && text[..end].ends_with('?') && mask[end - 1] {
+            end -= 1;
+            while end > 0 && text.as_bytes()[end - 1].is_ascii_whitespace() && mask[end - 1] {
+                end -= 1;
+            }
+        }
+        if end == 0 {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        if bytes[end - 1] == b')' && mask[end - 1] {
+            let Some(open) = matching_open(text, mask, end - 1) else {
+                return false;
+            };
+            let mut callee = open;
+            while callee > 0 && bytes[callee - 1].is_ascii_whitespace() && mask[callee - 1] {
+                callee -= 1;
+            }
+            let name = trailing_ident(text, mask, callee);
+            if name.as_deref() == Some("read_to_string") {
+                return args_are_agent_path(
+                    &text[open + 1..end - 1],
+                    &mask[open + 1..end - 1],
+                    path_vars,
+                );
+            }
+            return expr_is_agent_text(&text[..callee], &mask[..callee], path_vars, text_vars);
+        }
+        if let Some(ident) = trailing_ident(text, mask, end) {
+            return text_vars.contains(&ident);
+        }
+        false
+    }
+
+    fn args_are_agent_path(args: &str, mask: &[bool], path_vars: &BTreeSet<String>) -> bool {
+        if args.contains("\"agent.py\"") {
+            return true;
+        }
+        path_vars.iter().any(|name| ident_present(args, mask, name))
+    }
+
+    fn ident_present(text: &str, mask: &[bool], name: &str) -> bool {
+        let bytes = text.as_bytes();
+        let needle = name.as_bytes();
+        bytes.windows(needle.len()).enumerate().any(|(at, window)| {
+            window == needle
+                && text.is_char_boundary(at)
+                && text.is_char_boundary(at + needle.len())
+                && mask[at..at + needle.len()].iter().all(|bit| *bit)
+                && (at == 0 || !is_ident_byte(bytes[at - 1]))
+                && (at + needle.len() == bytes.len() || !is_ident_byte(bytes[at + needle.len()]))
+        })
+    }
+
+    fn trailing_ident(text: &str, mask: &[bool], end: usize) -> Option<String> {
+        if end == 0 {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        let mut start = end;
+        while start > 0 && mask[start - 1] && is_ident_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        if start == end {
+            return None;
+        }
+        let ident = &text[start..end];
+        if ident.chars().next()?.is_ascii_digit() {
+            return None;
+        }
+        Some(ident.to_owned())
+    }
+
+    fn matching_open(text: &str, mask: &[bool], close: usize) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let mut depth = 0i32;
+        let mut i = close;
+        loop {
+            if mask[i] {
+                match bytes[i] {
+                    b')' => depth += 1,
+                    b'(' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if i == 0 {
+                return None;
+            }
+            i -= 1;
+        }
+    }
+
+    fn let_binding(text: &str, mask: &[bool]) -> Option<(String, usize)> {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        let mut found = None;
+        while i < bytes.len() {
+            if mask[i] && is_keyword(text, mask, i, "let") {
+                let mut j = i + 3;
+                j = skip_ws(text, mask, j);
+                if text[j..].starts_with("mut") && is_keyword(text, mask, j, "mut") {
+                    j = skip_ws(text, mask, j + 3);
+                }
+                let name_end = ident_end(text, mask, j);
+                if name_end > j {
+                    let mut k = skip_ws(text, mask, name_end);
+                    if bytes.get(k) == Some(&b'=') && mask[k] {
+                        k = skip_ws(text, mask, k + 1);
+                        found = Some((text[j..name_end].to_owned(), k));
+                    }
+                }
+            }
+            i += 1;
+        }
+        found
+    }
+
+    fn is_keyword(text: &str, mask: &[bool], i: usize, word: &str) -> bool {
+        let bytes = text.as_bytes();
+        let needle = word.as_bytes();
+        if i + needle.len() > bytes.len() || &bytes[i..i + needle.len()] != needle {
+            return false;
+        }
+        if !mask[i..i + needle.len()].iter().all(|bit| *bit) {
+            return false;
+        }
+        let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+        let after = i + needle.len();
+        let after_ok = after >= bytes.len() || !is_ident_byte(bytes[after]);
+        before_ok && after_ok
+    }
+
+    fn ident_end(text: &str, mask: &[bool], start: usize) -> usize {
+        let bytes = text.as_bytes();
+        let mut i = start;
+        while i < bytes.len() && mask[i] && is_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        i
+    }
+
+    fn skip_ws(text: &str, mask: &[bool], mut i: usize) -> usize {
+        let bytes = text.as_bytes();
+        while i < bytes.len() && mask[i] && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    fn is_ident_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    fn code_mask(src: &str) -> Vec<bool> {
+        let bytes = src.as_bytes();
+        let mut mask = vec![false; bytes.len()];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i = skip_block_comment(bytes, i);
+                continue;
+            }
+            if let Some(end) = string_end(bytes, i) {
+                i = end;
+                continue;
+            }
+            mask[i] = true;
+            i += 1;
+        }
+        mask
+    }
+
+    fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+        let mut i = start + 2;
+        let mut depth = 1i32;
+        while i < bytes.len() && depth > 0 {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                depth += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    /// End index (exclusive) when `start` begins a string or character literal.
+    fn string_end(bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes[start] == b'\'' {
+            return char_end(bytes, start);
+        }
+        if prev_ident(bytes, start) {
+            return None;
+        }
+        let mut i = start;
+        if bytes[i] == b'b' {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'r') && matches!(bytes.get(i + 1), Some(b'"') | Some(b'#')) {
+            let hashes = bytes[i + 1..].iter().take_while(|b| **b == b'#').count();
+            let quote = i + 1 + hashes;
+            if bytes.get(quote) != Some(&b'"') {
+                return None;
+            }
+            let mut j = quote + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'"' && bytes[j + 1..].iter().take(hashes).all(|b| *b == b'#') {
+                    return Some(j + 1 + hashes);
+                }
+                j += 1;
+            }
+            return Some(bytes.len());
+        }
+        if bytes.get(i) == Some(&b'"') {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    return Some(j + 1);
+                }
+                j += 1;
+            }
+            return Some(bytes.len());
+        }
+        None
+    }
+
+    fn char_end(bytes: &[u8], start: usize) -> Option<usize> {
+        // A character literal is one quoted scalar, or an ident followed by `'` (lifetime).
+        if prev_ident(bytes, start) {
+            return None;
+        }
+        let mut j = start + 1;
+        if bytes.get(j) == Some(&b'\\') {
+            j += 2;
+        } else {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'\'') {
+            Some(j + 1)
+        } else {
+            None
+        }
+    }
+
+    fn prev_ident(bytes: &[u8], i: usize) -> bool {
+        i > 0 && is_ident_byte(bytes[i - 1])
+    }
 }
