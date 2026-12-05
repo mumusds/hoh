@@ -37,6 +37,8 @@ TUI 的 `/plan`、`/build`、`/auto` 切换模式，Shift+Tab 按 `[ui] mode_cyc
 
 不存在hoh plan/hoh mode plan/hoh run子命令。Shell帮助保持短。TUI 输入 `/` 打开命令选择器，列出 `/plan`、`/build`、`/auto`、`/team`、`/model`、`/status`、`/resume`、`/help`；继续输入可模糊筛选，↑↓ 选择、Enter 执行、Esc 返回。未知命令显示“未知命令（unknown command）”，不提交任何命令。`/status` 显示当前 Run 状态，`/help` 显示键位与命令说明。
 
+TUI 的 `[ui] mouse` 默认开启：滚轮滚动对话正文（与 PageUp/PageDown 同一动作，设置页里滚动设置），不改草稿、不关闭弹层、不改变提交武装、不发送任何命令；单击与双击目前不触发动作，所有动作都可用键盘完成。开启时终端自身的文本选择被接管：终端支持时可按住 Shift 拖选；在开启了 mouse 的 tmux 中，点击和滚轮由 tmux 拦截，需要终端选择时设 `[ui] mouse = false`。键盘输入不受鼠标设置影响。
+
 ## 观察团队
 
 Workspace看统一进展与Commander决策；Team按需分屏；选中Agent进入Focus；Timeline按项目/轮次/角色筛选。点击任务、diff、测试或证据查看来源。长日志默认折叠，不挤占对话。

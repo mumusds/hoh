@@ -12,7 +12,7 @@ use super::editor::{Editor, cells as grapheme_cells};
 use super::history::History;
 use crate::input_model::guard::{self, Edit, Guard};
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -3855,7 +3855,7 @@ impl App {
     }
 
     /// One mouse event, routed through the same stack. Mouse reporting is on by default
-    /// (AC-015-04). This handler still does not move a selection or change the editor.
+    /// (AC-015-04); the wheel scrolls ([`Self::mouse_top`]). It never changes the editor.
     pub fn mouse(&mut self, event: MouseEvent) {
         self.dispatch(Input::Mouse(event));
     }
@@ -3911,9 +3911,29 @@ impl App {
         self.preview_history();
     }
 
+    /// The wheel runs the scroll PageUp/PageDown run (REQ-012: keyboard and mouse invoke one action; CR-028
+    /// section 4): the body's under the editor and the layers that hand those keys to it (Team, Focus, the slash
+    /// menu, a question, a reject note), and the settings page's own. Anywhere else it does nothing; it closes no
+    /// layer and changes no choice. Clicks are not hit-tested yet (M4-T07 S3a); no mouse event edits, arms, disarms
+    /// or asks the host anything.
     fn mouse_top(&mut self, event: MouseEvent) {
-        let _layer = self.stack.last().copied();
-        let _received = (event.kind, event.column, event.row, event.modifiers);
+        let older = match event.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return,
+        };
+        match self.stack.last().copied() {
+            None
+            | Some(
+                Layer::Team | Layer::Focus | Layer::Slash | Layer::Question | Layer::RejectNote,
+            ) => self.scroll_body(older),
+            Some(Layer::Settings) => {
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.scroll(if older { -20 } else { 20 });
+                }
+            }
+            Some(_) => {}
+        }
     }
 
     fn submit(&mut self) {
