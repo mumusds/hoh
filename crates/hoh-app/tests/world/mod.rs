@@ -986,6 +986,10 @@ def pi():
 sys.exit({'claude': claude, 'codex-app-server': codex_app_server, 'codex-exec': codex_exec, 'pi': pi}[AGENT]())
 "##;
 
+/// File name of the deployed shared fake agent. Private to this module (DC-FAKE-SPLICE-2):
+/// the literal appears in no other test source, so no other test can open the file by path.
+const FAKE_AGENT_FILE: &str = "agent.py";
+
 /// The product binary's WAL self-test probe.
 pub fn probe() -> ProbeCommand {
     ProbeCommand {
@@ -1088,7 +1092,8 @@ fn python_def_name(trimmed: &str) -> Option<String> {
 /// inside the Python `def within_def` block (the header counts). A match whose start is inside
 /// the def and whose end is not is refused: that splice deleted the following def
 /// (DC-FAKE-SPLICE, T06S4-301). Otherwise the error names the anchor and the def.
-pub fn splice_fake(
+/// Private: tests splice through [`FakeAgentText`], not through a `String` they read themselves.
+fn splice_fake(
     script: &str,
     anchor: &str,
     replacement: &str,
@@ -1136,6 +1141,49 @@ pub fn splice_fake(
     }
     Ok(script.replacen(anchor, replacement, 1))
 }
+
+/// Opaque script of the deployed shared fake agent (DC-FAKE-SPLICE-2). The field is private to
+/// this module, so neither [`super`] nor the splice tests can read or replace it. The only
+/// mutation is [`FakeAgentText::splice`]; the only way the bytes leave is
+/// [`FakeAgentText::write_over`], which [`super::World::write_fake_agent`] calls.
+mod sealed_fake {
+    use super::{R, SpliceFakeError, World, splice_fake};
+
+    pub struct FakeAgentText {
+        text: String,
+    }
+
+    impl FakeAgentText {
+        pub(super) fn from_script(text: String) -> Self {
+            Self { text }
+        }
+
+        /// Checked splice: `anchor` once, the whole match inside `within_def`.
+        pub fn splice(
+            self,
+            anchor: &str,
+            replacement: &str,
+            within_def: &str,
+        ) -> Result<Self, SpliceFakeError> {
+            Ok(Self {
+                text: splice_fake(&self.text, anchor, replacement, within_def)?,
+            })
+        }
+
+        /// How many times `anchor` occurs. This does not expose the script.
+        pub fn occurrences(&self, anchor: &str) -> usize {
+            self.text.matches(anchor).count()
+        }
+
+        /// Write the script over the deployed fake. Not visible outside [`super`].
+        pub(super) fn write_over(&self, world: &World) -> R {
+            std::fs::write(world.fake_agent_path(), &self.text)?;
+            Ok(())
+        }
+    }
+}
+
+pub use sealed_fake::FakeAgentText;
 
 /// A test's world: see the module's head. Its directory is under /tmp, short, as a host's socket path needs.
 #[derive(Debug)]
@@ -1188,7 +1236,7 @@ impl World {
             }
         }
         std::os::unix::fs::symlink(HOH, world.tools().join("hoh"))?;
-        std::fs::write(world.fakes().join("agent.py"), AGENT_PY)?;
+        std::fs::write(world.fake_agent_path(), AGENT_PY)?;
         world.write_fakes()?;
         world.commander(&Commander::default())?;
         world.developer(&Developer::default())?;
@@ -1239,6 +1287,23 @@ impl World {
     /// The fakes' turn script, settings and logs.
     pub fn fakes(&self) -> PathBuf {
         self.root().join("w")
+    }
+
+    /// Path of the deployed shared fake agent. The file name stays in this module.
+    fn fake_agent_path(&self) -> PathBuf {
+        self.fakes().join(FAKE_AGENT_FILE)
+    }
+
+    /// Read the deployed shared fake agent. The only way to obtain its text.
+    pub fn fake_agent_text(&self) -> R<FakeAgentText> {
+        Ok(FakeAgentText::from_script(std::fs::read_to_string(
+            self.fake_agent_path(),
+        )?))
+    }
+
+    /// Write `text` over the deployed shared fake agent. The only output of [`FakeAgentText`].
+    pub fn write_fake_agent(&self, text: &FakeAgentText) -> R {
+        text.write_over(self)
     }
 
     /// The state directory of an in-process host's Commander sessions (a host the client starts has its own under
@@ -1296,7 +1361,7 @@ impl World {
     /// `w/sandbox-calls`; its `exec resume --help` is its answers' `help-exec-resume.txt`, a failure without one.
     fn write_fake(&self, agent: &str) -> R {
         let (py, w) = (
-            self.fakes().join("agent.py").display().to_string(),
+            self.fake_agent_path().display().to_string(),
             self.fakes().display().to_string(),
         );
         let run = |name: &str| format!("exec python3 '{py}' '{w}' {name} '{PROTOCOL}' \"$@\"");
@@ -3128,13 +3193,8 @@ fn drop_read_only(value: &mut Value) -> usize {
 
 #[cfg(test)]
 mod splice_fake_tests {
-    use super::{AGENT_PY, splice_fake};
-    use std::collections::BTreeSet;
+    use super::{AGENT_PY, FAKE_AGENT_FILE, splice_fake};
     use std::path::Path;
-
-    /// Test sources that may call `.replace(` on the shared fake agent's text.
-    /// `world/mod.rs` is [`super::splice_fake`], the only legal splice.
-    const FAKE_AGENT_REPLACE_ALLOW: &[&str] = &["world/mod.rs"];
 
     #[test]
     fn splice_fake_absent_anchor_names_the_anchor_and_the_def() {
@@ -3264,80 +3324,79 @@ mod splice_fake_tests {
         }
     }
 
+    /// DC-FAKE-SPLICE-2. Naming the deployed fake's file is enough to open it. The literal
+    /// occurs in no test source outside `world/mod.rs`, so no other test can.
+    fn source_names_fake_agent_file(src: &str) -> bool {
+        src.contains(FAKE_AGENT_FILE)
+    }
+
     #[test]
-    fn fake_agent_replace_guard_allows_only_named_files() {
-        assert_eq!(FAKE_AGENT_REPLACE_ALLOW, ["world/mod.rs"]);
+    fn fake_agent_file_name_appears_in_no_test_source_outside_world() {
+        assert_eq!(FAKE_AGENT_FILE, "agent.py");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-        for allowed in FAKE_AGENT_REPLACE_ALLOW {
-            assert!(
-                root.join(allowed).is_file(),
-                "allowed file {allowed} is missing"
-            );
-        }
-        let mut bad = Vec::new();
         let mut files = Vec::new();
         collect_rs(&root, &mut files);
+        let mut bad = Vec::new();
         for path in files {
             let rel = path
                 .strip_prefix(&root)
                 .expect("under tests")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if FAKE_AGENT_REPLACE_ALLOW.contains(&rel.as_str()) {
+            if rel == "world/mod.rs" {
                 continue;
             }
             let src = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{rel}: {err}"));
-            for hit in direct_fake_agent_replaces(&src) {
-                bad.push(format!("{rel}: {hit}"));
+            if source_names_fake_agent_file(&src) {
+                bad.push(rel);
             }
         }
         assert!(
             bad.is_empty(),
-            "direct .replace( on the fake agent's text outside {FAKE_AGENT_REPLACE_ALLOW:?}:\n{}",
+            "fake agent file name {FAKE_AGENT_FILE:?} outside world/mod.rs:\n{}",
             bad.join("\n")
         );
 
-        let chained = "fn live() {\n    let agent = world.fakes().join(\"agent.py\");\n    let text = std::fs::read_to_string(&agent)?.replace(\"def turn(prompt):\", \"x\");\n}\n";
+        let legal = "fn live() {\n    let mut text = world.fake_agent_text()?;\n    text = text.splice(\"def turn(prompt):\", \"x\", \"turn\")?;\n    world.write_fake_agent(&text)?;\n}\n";
         assert!(
-            !direct_fake_agent_replaces(chained).is_empty(),
-            "guard missed a replace chained on the read"
-        );
-        let later = "fn live() {\n    let agent = world.fakes().join(\"agent.py\");\n    let script = std::fs::read_to_string(&agent)?;\n    let script = script.replace(\"def turn(prompt):\", \"x\");\n}\n";
-        let later_hits = direct_fake_agent_replaces(later);
-        assert!(
-            !later_hits.is_empty(),
-            "guard missed a later replace: {later_hits:?}"
+            !source_names_fake_agent_file(legal),
+            "the opaque API must not name the file"
         );
         let other = "fn change() {\n    let source = project.join(\"docs/spec/fixture.md\");\n    let text = std::fs::read_to_string(&source)?.replace(\"a\", \"b\");\n    let socket = socket.replace(\"NETLINK\", \"ROUTE\");\n}\n";
-        let other_hits = direct_fake_agent_replaces(other);
-        assert!(other_hits.is_empty(), "{other_hits:?}");
+        assert!(
+            !source_names_fake_agent_file(other),
+            "a replace of another file is outside this guard"
+        );
     }
 
-    /// T06S4-300: a typed `let script: String = read_to_string(&agent)?` is the real
-    /// template_deployment shape. A `.replace(` on a value whose initializer the guard cannot
-    /// classify (the read is wrapped, so it is not a direct call) is refused too. A typed read of
-    /// some other file stays allowed.
+    /// T06S4-400. The reviewer's block expression and a direct read by path both name the
+    /// file, so this guard rejects them. The old text scanner returned no hits for the block.
     #[test]
-    fn fake_agent_replace_guard_sees_typed_lets_and_refuses_unclassified_sources() {
+    fn fake_agent_block_expression_bypass_is_rejected() {
+        let bypass = "fn live() {\n    let agent = world.fakes().join(\"agent.py\");\n    let script: String = {\n        let loaded = std::fs::read_to_string(&agent)?;\n        loaded\n    };\n    let script = script.replace(\"elif role == 'developer':\", \"x\");\n}\n";
+        assert!(
+            source_names_fake_agent_file(bypass),
+            "block-expression bypass must fail the guard"
+        );
+        let direct = "fn live() {\n    let text = std::fs::read_to_string(world.fakes().join(\"agent.py\"))?;\n    let text = text.replace(\"def turn(prompt):\", \"x\");\n}\n";
+        assert!(
+            source_names_fake_agent_file(direct),
+            "direct read of the fake by path must fail the guard"
+        );
         let typed = "fn live() {\n    let agent = world.fakes().join(\"agent.py\");\n    let script: String = std::fs::read_to_string(&agent)?;\n    let script = script.replace(\"elif role == 'developer':\", \"x\");\n}\n";
-        let typed_hits = direct_fake_agent_replaces(typed);
         assert!(
-            !typed_hits.is_empty(),
-            "guard missed a typed let of the fake agent's text: {typed_hits:?}"
+            source_names_fake_agent_file(typed),
+            "typed let must fail the guard"
         );
-
+        let chained = "fn live() {\n    let agent = world.fakes().join(\"agent.py\");\n    let text = std::fs::read_to_string(&agent)?.replace(\"def turn(prompt):\", \"x\");\n}\n";
+        assert!(
+            source_names_fake_agent_file(chained),
+            "a replace chained on the read must fail the guard"
+        );
         let hidden = "fn live() {\n    let agent = world.fakes().join(\"agent.py\");\n    let script = { std::fs::read_to_string(&agent)? };\n    let script = script.replace(\"def turn(prompt):\", \"x\");\n}\n";
-        let hidden_hits = direct_fake_agent_replaces(hidden);
         assert!(
-            !hidden_hits.is_empty(),
-            "guard accepted a replace whose source it could not classify: {hidden_hits:?}"
-        );
-
-        let typed_other = "fn change() {\n    let source = project.join(\"docs/spec/fixture.md\");\n    let text: String = std::fs::read_to_string(&source)?;\n    let text = text.replace(\"a\", \"b\");\n    let socket = socket.replace(\"NETLINK\", \"ROUTE\");\n}\n";
-        let other_hits = direct_fake_agent_replaces(typed_other);
-        assert!(
-            other_hits.is_empty(),
-            "typed read of a non-agent file must stay allowed: {other_hits:?}"
+            source_names_fake_agent_file(hidden),
+            "a wrapped read must fail the guard"
         );
     }
 
@@ -3352,539 +3411,5 @@ mod splice_fake_tests {
                 out.push(path);
             }
         }
-    }
-
-    /// `.replace(` calls whose receiver is the shared fake agent's text.
-    fn direct_fake_agent_replaces(src: &str) -> Vec<String> {
-        let mask = code_mask(src);
-        let mut path_vars = BTreeSet::new();
-        let mut text_vars = BTreeSet::new();
-        let mut hits = Vec::new();
-        for (start, end) in statements(src, &mask) {
-            let stmt = &src[start..end];
-            let stmt_mask = &mask[start..end];
-            let (cleared, body_at) = fn_body_start(stmt, stmt_mask);
-            if cleared {
-                path_vars.clear();
-                text_vars.clear();
-            }
-            let body = &stmt[body_at..];
-            let body_mask = &stmt_mask[body_at..];
-            for rel in replace_calls(body, body_mask) {
-                if receiver_is_agent_text(body, body_mask, rel, &path_vars, &text_vars) {
-                    let snippet: String = body[rel..].chars().take(24).collect();
-                    hits.push(format!(".replace( on the fake agent's text at `{snippet}`"));
-                }
-            }
-            match let_binding(body, body_mask) {
-                Some(LetBind::Init { name, init_at }) => {
-                    let init = &body[init_at..];
-                    let init_mask = &body_mask[init_at..];
-                    let agent_text = expr_is_agent_text(init, init_mask, &path_vars, &text_vars);
-                    path_vars.remove(&name);
-                    text_vars.remove(&name);
-                    if agent_text {
-                        text_vars.insert(name);
-                    } else if init.contains("\"agent.py\"") {
-                        path_vars.insert(name);
-                    } else if masked_contains(init, init_mask, "read_to_string")
-                        && !source_is_classified(init, init_mask, &path_vars)
-                    {
-                        // A file read whose path the guard cannot judge. Refuse a later replace.
-                        text_vars.insert(name);
-                    }
-                }
-                Some(LetBind::Unparsed { name }) => {
-                    path_vars.remove(&name);
-                    text_vars.remove(&name);
-                    text_vars.insert(name);
-                }
-                None => {}
-            }
-        }
-        hits
-    }
-
-    fn statements(src: &str, mask: &[bool]) -> Vec<(usize, usize)> {
-        let bytes = src.as_bytes();
-        let mut out = Vec::new();
-        let mut start = 0usize;
-        let mut paren = 0i32;
-        let mut bracket = 0i32;
-        for (i, byte) in bytes.iter().enumerate() {
-            if !mask[i] {
-                continue;
-            }
-            match byte {
-                b'(' => paren += 1,
-                b')' => paren -= 1,
-                b'[' => bracket += 1,
-                b']' => bracket -= 1,
-                b';' if paren == 0 && bracket == 0 => {
-                    out.push((start, i));
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        if start < src.len() {
-            out.push((start, src.len()));
-        }
-        out
-    }
-
-    /// `(cleared, index of the body to analyse)`. A function item resets taint; only its body counts.
-    fn fn_body_start(stmt: &str, mask: &[bool]) -> (bool, usize) {
-        let bytes = stmt.as_bytes();
-        let mut last = None;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if !mask[i] {
-                i += 1;
-                continue;
-            }
-            if is_fn_keyword(stmt, mask, i)
-                && let Some(brace) = bytes[i..].iter().position(|b| *b == b'{')
-            {
-                last = Some(i + brace + 1);
-            }
-            i += 1;
-        }
-        match last {
-            Some(at) => (true, at),
-            None => (false, 0),
-        }
-    }
-
-    fn is_fn_keyword(stmt: &str, mask: &[bool], i: usize) -> bool {
-        let bytes = stmt.as_bytes();
-        if !bytes[i..].starts_with(b"fn") || !mask[i] || !mask[i + 1] {
-            return false;
-        }
-        let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
-        let after = i + 2;
-        before_ok
-            && after < bytes.len()
-            && bytes[after].is_ascii_whitespace()
-            && mask.get(after).copied().unwrap_or(false)
-    }
-
-    fn replace_calls(text: &str, mask: &[bool]) -> Vec<usize> {
-        let needle = ".replace(";
-        text.match_indices(needle)
-            .filter(|(at, _)| {
-                text.is_char_boundary(*at)
-                    && text.is_char_boundary(at + needle.len())
-                    && mask[*at..*at + needle.len()].iter().all(|bit| *bit)
-            })
-            .map(|(at, _)| at)
-            .collect()
-    }
-
-    fn receiver_is_agent_text(
-        text: &str,
-        mask: &[bool],
-        replace_at: usize,
-        path_vars: &BTreeSet<String>,
-        text_vars: &BTreeSet<String>,
-    ) -> bool {
-        let head = text[..replace_at].trim_end();
-        let head_end = head.len();
-        expr_is_agent_text(&text[..head_end], &mask[..head_end], path_vars, text_vars)
-    }
-
-    fn expr_is_agent_text(
-        text: &str,
-        mask: &[bool],
-        path_vars: &BTreeSet<String>,
-        text_vars: &BTreeSet<String>,
-    ) -> bool {
-        let end = strip_try(text, mask);
-        if end == 0 {
-            return false;
-        }
-        known_agent_text(&text[..end], &mask[..end], path_vars, text_vars)
-            || hides_agent_read(&text[..end], &mask[..end], path_vars)
-    }
-
-    /// A direct `read_to_string` of the agent path, or a value already known to be that text.
-    /// False means "not that shape", not "proven to be some other value".
-    fn known_agent_text(
-        text: &str,
-        mask: &[bool],
-        path_vars: &BTreeSet<String>,
-        text_vars: &BTreeSet<String>,
-    ) -> bool {
-        let end = text.len();
-        if end == 0 {
-            return false;
-        }
-        let bytes = text.as_bytes();
-        if bytes[end - 1] == b')' && mask[end - 1] {
-            let Some(open) = matching_open(text, mask, end - 1) else {
-                return false;
-            };
-            let mut callee = open;
-            while callee > 0 && bytes[callee - 1].is_ascii_whitespace() && mask[callee - 1] {
-                callee -= 1;
-            }
-            let name = trailing_ident(text, mask, callee);
-            if name.as_deref() == Some("read_to_string") {
-                return args_are_agent_path(
-                    &text[open + 1..end - 1],
-                    &mask[open + 1..end - 1],
-                    path_vars,
-                );
-            }
-            return expr_is_agent_text(&text[..callee], &mask[..callee], path_vars, text_vars);
-        }
-        if let Some(ident) = trailing_ident(text, mask, end) {
-            return text_vars.contains(&ident);
-        }
-        false
-    }
-
-    /// `read_to_string` of the agent path wrapped in a form the direct-call check does not parse
-    /// (`{ read_to_string(&agent)? }`, an argument of another call). The source cannot be
-    /// classified as something else, so a `.replace(` on it is refused (T06S4-300).
-    fn hides_agent_read(text: &str, mask: &[bool], path_vars: &BTreeSet<String>) -> bool {
-        if !masked_contains(text, mask, "read_to_string") {
-            return false;
-        }
-        text.contains("\"agent.py\"")
-            || path_vars.iter().any(|name| ident_present(text, mask, name))
-    }
-
-    /// True when `text` is a shape we can judge: a direct `read_to_string`, a named value, or a
-    /// call whose callee is not hiding an agent read. Other shapes stay unclassified.
-    fn source_is_classified(text: &str, mask: &[bool], path_vars: &BTreeSet<String>) -> bool {
-        let end = strip_try(text, mask);
-        if end == 0 {
-            return true;
-        }
-        let slice = &text[..end];
-        let slice_mask = &mask[..end];
-        if hides_agent_read(slice, slice_mask, path_vars) {
-            return false;
-        }
-        let bytes = slice.as_bytes();
-        if bytes[end - 1] == b')' && slice_mask[end - 1] {
-            let Some(open) = matching_open(slice, slice_mask, end - 1) else {
-                return false;
-            };
-            let mut callee = open;
-            while callee > 0 && bytes[callee - 1].is_ascii_whitespace() && slice_mask[callee - 1] {
-                callee -= 1;
-            }
-            let name = trailing_ident(slice, slice_mask, callee);
-            if name.as_deref() == Some("read_to_string") {
-                return true;
-            }
-            let args = &slice[open + 1..end - 1];
-            let args_mask = &slice_mask[open + 1..end - 1];
-            return !hides_agent_read(args, args_mask, path_vars)
-                && source_is_classified(&slice[..callee], &slice_mask[..callee], path_vars);
-        }
-        trailing_ident(slice, slice_mask, end).is_some()
-    }
-
-    fn strip_try(text: &str, mask: &[bool]) -> usize {
-        let mut end = text.len();
-        while end > 0 && text[..end].ends_with('?') && mask[end - 1] {
-            end -= 1;
-            while end > 0 && text.as_bytes()[end - 1].is_ascii_whitespace() && mask[end - 1] {
-                end -= 1;
-            }
-        }
-        end
-    }
-
-    fn masked_contains(text: &str, mask: &[bool], needle: &str) -> bool {
-        let bytes = text.as_bytes();
-        let needle = needle.as_bytes();
-        if needle.is_empty() || bytes.len() < needle.len() {
-            return false;
-        }
-        bytes.windows(needle.len()).enumerate().any(|(at, window)| {
-            window == needle
-                && text.is_char_boundary(at)
-                && text.is_char_boundary(at + needle.len())
-                && mask[at..at + needle.len()].iter().all(|bit| *bit)
-        })
-    }
-
-    fn args_are_agent_path(args: &str, mask: &[bool], path_vars: &BTreeSet<String>) -> bool {
-        if args.contains("\"agent.py\"") {
-            return true;
-        }
-        path_vars.iter().any(|name| ident_present(args, mask, name))
-    }
-
-    fn ident_present(text: &str, mask: &[bool], name: &str) -> bool {
-        let bytes = text.as_bytes();
-        let needle = name.as_bytes();
-        bytes.windows(needle.len()).enumerate().any(|(at, window)| {
-            window == needle
-                && text.is_char_boundary(at)
-                && text.is_char_boundary(at + needle.len())
-                && mask[at..at + needle.len()].iter().all(|bit| *bit)
-                && (at == 0 || !is_ident_byte(bytes[at - 1]))
-                && (at + needle.len() == bytes.len() || !is_ident_byte(bytes[at + needle.len()]))
-        })
-    }
-
-    fn trailing_ident(text: &str, mask: &[bool], end: usize) -> Option<String> {
-        if end == 0 {
-            return None;
-        }
-        let bytes = text.as_bytes();
-        let mut start = end;
-        while start > 0 && mask[start - 1] && is_ident_byte(bytes[start - 1]) {
-            start -= 1;
-        }
-        if start == end {
-            return None;
-        }
-        let ident = &text[start..end];
-        if ident.chars().next()?.is_ascii_digit() {
-            return None;
-        }
-        Some(ident.to_owned())
-    }
-
-    fn matching_open(text: &str, mask: &[bool], close: usize) -> Option<usize> {
-        let bytes = text.as_bytes();
-        let mut depth = 0i32;
-        let mut i = close;
-        loop {
-            if mask[i] {
-                match bytes[i] {
-                    b')' => depth += 1,
-                    b'(' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(i);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if i == 0 {
-                return None;
-            }
-            i -= 1;
-        }
-    }
-
-    /// A `let` in one statement. `Unparsed` is a name whose initializer the guard cannot read;
-    /// a later `.replace(` on that name is refused.
-    enum LetBind {
-        Init { name: String, init_at: usize },
-        Unparsed { name: String },
-    }
-
-    fn let_binding(text: &str, mask: &[bool]) -> Option<LetBind> {
-        let bytes = text.as_bytes();
-        let mut i = 0usize;
-        let mut found = None;
-        while i < bytes.len() {
-            if mask[i] && is_keyword(text, mask, i, "let") {
-                let mut j = i + 3;
-                j = skip_ws(text, mask, j);
-                if text[j..].starts_with("mut") && is_keyword(text, mask, j, "mut") {
-                    j = skip_ws(text, mask, j + 3);
-                }
-                let name_end = ident_end(text, mask, j);
-                if name_end > j {
-                    let name = text[j..name_end].to_owned();
-                    let mut k = skip_ws(text, mask, name_end);
-                    // `let script: String = ...` (T06S4-300). The type runs to `=` at bracket depth 0.
-                    if bytes.get(k) == Some(&b':') && mask[k] {
-                        k = skip_type_to_eq(text, mask, k + 1);
-                    }
-                    if bytes.get(k) == Some(&b'=') && mask[k] {
-                        k = skip_ws(text, mask, k + 1);
-                        found = Some(LetBind::Init { name, init_at: k });
-                    } else {
-                        found = Some(LetBind::Unparsed { name });
-                    }
-                }
-            }
-            i += 1;
-        }
-        found
-    }
-
-    fn is_keyword(text: &str, mask: &[bool], i: usize, word: &str) -> bool {
-        let bytes = text.as_bytes();
-        let needle = word.as_bytes();
-        if i + needle.len() > bytes.len() || &bytes[i..i + needle.len()] != needle {
-            return false;
-        }
-        if !mask[i..i + needle.len()].iter().all(|bit| *bit) {
-            return false;
-        }
-        let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
-        let after = i + needle.len();
-        let after_ok = after >= bytes.len() || !is_ident_byte(bytes[after]);
-        before_ok && after_ok
-    }
-
-    fn ident_end(text: &str, mask: &[bool], start: usize) -> usize {
-        let bytes = text.as_bytes();
-        let mut i = start;
-        while i < bytes.len() && mask[i] && is_ident_byte(bytes[i]) {
-            i += 1;
-        }
-        i
-    }
-
-    /// Index of `=` or `;` that ends a type, or `text.len()` when the binding has no initializer.
-    fn skip_type_to_eq(text: &str, mask: &[bool], mut i: usize) -> usize {
-        let bytes = text.as_bytes();
-        let mut angle = 0i32;
-        let mut paren = 0i32;
-        let mut bracket = 0i32;
-        while i < bytes.len() {
-            if !mask[i] {
-                i += 1;
-                continue;
-            }
-            match bytes[i] {
-                b'<' => angle += 1,
-                b'>' if angle > 0 => angle -= 1,
-                b'(' => paren += 1,
-                b')' if paren > 0 => paren -= 1,
-                b'[' => bracket += 1,
-                b']' if bracket > 0 => bracket -= 1,
-                b'=' | b';' if angle == 0 && paren == 0 && bracket == 0 => return i,
-                _ => {}
-            }
-            i += 1;
-        }
-        i
-    }
-
-    fn skip_ws(text: &str, mask: &[bool], mut i: usize) -> usize {
-        let bytes = text.as_bytes();
-        while i < bytes.len() && mask[i] && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        i
-    }
-
-    fn is_ident_byte(byte: u8) -> bool {
-        byte.is_ascii_alphanumeric() || byte == b'_'
-    }
-
-    fn code_mask(src: &str) -> Vec<bool> {
-        let bytes = src.as_bytes();
-        let mut mask = vec![false; bytes.len()];
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                i = skip_block_comment(bytes, i);
-                continue;
-            }
-            if let Some(end) = string_end(bytes, i) {
-                i = end;
-                continue;
-            }
-            mask[i] = true;
-            i += 1;
-        }
-        mask
-    }
-
-    fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
-        let mut i = start + 2;
-        let mut depth = 1i32;
-        while i < bytes.len() && depth > 0 {
-            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                depth += 1;
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                depth -= 1;
-                i += 2;
-                continue;
-            }
-            i += 1;
-        }
-        i
-    }
-
-    /// End index (exclusive) when `start` begins a string or character literal.
-    fn string_end(bytes: &[u8], start: usize) -> Option<usize> {
-        if bytes[start] == b'\'' {
-            return char_end(bytes, start);
-        }
-        if prev_ident(bytes, start) {
-            return None;
-        }
-        let mut i = start;
-        if bytes[i] == b'b' {
-            i += 1;
-        }
-        if bytes.get(i) == Some(&b'r') && matches!(bytes.get(i + 1), Some(b'"') | Some(b'#')) {
-            let hashes = bytes[i + 1..].iter().take_while(|b| **b == b'#').count();
-            let quote = i + 1 + hashes;
-            if bytes.get(quote) != Some(&b'"') {
-                return None;
-            }
-            let mut j = quote + 1;
-            while j < bytes.len() {
-                if bytes[j] == b'"' && bytes[j + 1..].iter().take(hashes).all(|b| *b == b'#') {
-                    return Some(j + 1 + hashes);
-                }
-                j += 1;
-            }
-            return Some(bytes.len());
-        }
-        if bytes.get(i) == Some(&b'"') {
-            let mut j = i + 1;
-            while j < bytes.len() {
-                if bytes[j] == b'\\' {
-                    j = (j + 2).min(bytes.len());
-                    continue;
-                }
-                if bytes[j] == b'"' {
-                    return Some(j + 1);
-                }
-                j += 1;
-            }
-            return Some(bytes.len());
-        }
-        None
-    }
-
-    fn char_end(bytes: &[u8], start: usize) -> Option<usize> {
-        // A character literal is one quoted scalar, or an ident followed by `'` (lifetime).
-        if prev_ident(bytes, start) {
-            return None;
-        }
-        let mut j = start + 1;
-        if bytes.get(j) == Some(&b'\\') {
-            j += 2;
-        } else {
-            j += 1;
-        }
-        if bytes.get(j) == Some(&b'\'') {
-            Some(j + 1)
-        } else {
-            None
-        }
-    }
-
-    fn prev_ident(bytes: &[u8], i: usize) -> bool {
-        i > 0 && is_ident_byte(bytes[i - 1])
     }
 }
