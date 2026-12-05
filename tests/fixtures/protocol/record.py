@@ -31,6 +31,7 @@ REPO = HERE.parents[2]
 sys.path.insert(0, str(REPO / 'tools'))
 from agent_task import PARENT_SESSION_VARS  # noqa: E402  (single source of the stripped variable list)
 from common import Terminated, install_termination_handlers, restore_handlers  # noqa: E402
+import agent_snapshot  # noqa: E402  (the registered agent snapshot C', ADR-045 decision 2)
 
 ENV = {k: v for k, v in os.environ.items() if k not in PARENT_SESSION_VARS}
 TOKEN = 'HOH_SAMPLE_OK'
@@ -1208,8 +1209,8 @@ def codex_handshake(rec: Recording, case: str, env: dict, note: str) -> None:
 class AppServer:
     """Minimal JSON-RPC driver for `codex app-server` that keeps every byte sent and received."""
 
-    def __init__(self, cwd: Path):
-        self.p = Proc(['codex', 'app-server'], cwd)
+    def __init__(self, cwd: Path, argv: list[str] | None = None, env: dict | None = None):
+        self.p = Proc(argv or ['codex', 'app-server'], cwd, env)
         self.next_id = 0
 
     def send(self, method: str, params: dict | None = None, notify: bool = False) -> int | None:
@@ -1495,8 +1496,86 @@ def claude_case_env(base: dict[str, str]) -> dict[str, str]:
     return dict(base) | {'DISABLE_AUTOUPDATER': '1', 'DISABLE_UPDATES': '1'}
 
 
+# --- the agent snapshot C' (docs/adr/ADR-045.md decision 2): one resolution for both recorders ----------------------
+
+SNAPSHOT_TAIL = '/usr/bin:/bin'
+SWITCHES = {'DISABLE_AUTOUPDATER': '1', 'DISABLE_UPDATES': '1'}  # the E-probe update switches (decision 2)
+
+
+class SnapshotRefused(RuntimeError):
+    """The agent snapshot does not verify OK (NOT_REGISTERED or MODIFIED), or changed during the run."""
+
+
+class Snapshot:
+    """A registered agent snapshot: verified OK on construction, every agent resolved from its snapshot.json."""
+
+    def __init__(self, path: Path | str):
+        res, reg = agent_snapshot.verify_registration(Path(path))
+        if res['result'] != 'OK' or reg is None:
+            raise SnapshotRefused(f'agent snapshot {path}: verify {res["result"]}: {res["detail"]}')
+        self.verified, self.reg, self.path = res, reg, Path(res['path'])
+
+    @property
+    def env_path(self) -> str:
+        return f'{self.path}/bin:{self.path}/node/bin:{SNAPSHOT_TAIL}'
+
+    def launcher(self, agent: str) -> Path:
+        return self.path / self.reg['agents'][agent]['launcher_relpath']
+
+    def implementation(self, agent: str) -> Path:
+        return self.path / self.reg['agents'][agent]['implementation_relpath']
+
+    def node(self) -> Path:
+        return self.path / self.reg['node']['relpath']
+
+    def version(self, agent: str) -> str:
+        return self.reg['agents'][agent]['semver']
+
+    def version_line(self, agent: str) -> str:
+        return self.reg['agents'][agent]['version_line']
+
+    def identity(self, agent: str) -> dict:
+        """The snapshot's identity and the agent's registered copies, hashed now (before == after is required)."""
+        a = self.reg['agents'][agent]
+        return {'agent_snapshot': {k: self.verified[k] for k in ('path', 'snapshot_id', 'closure_sha256', 'snapshot_json_sha256')},
+                'launcher_relpath': a['launcher_relpath'], 'launcher_sha256': file_sha256(self.launcher(agent)),
+                'implementation_relpath': a['implementation_relpath'],
+                'implementation_sha256': file_sha256(self.implementation(agent)),
+                'node_relpath': self.reg['node']['relpath'], 'node_sha256': file_sha256(self.node())}
+
+    def check(self) -> None:
+        """verify again: still OK and still the same registration."""
+        res = agent_snapshot.verify(self.path)
+        if res['result'] != 'OK' or any(res[k] != self.verified[k] for k in ('snapshot_id', 'closure_sha256', 'snapshot_json_sha256')):
+            raise SnapshotRefused(f'agent snapshot {self.path} changed: verify {res["result"]} {res["closure_sha256"]}: {res["detail"]}')
+
+
+SNAPSHOT: Snapshot | None = None  # set by use_snapshot() when --cases records a snapshot's copies (S2-b3)
+
+
+def use_snapshot(snapshot: Snapshot) -> None:
+    """Record `snapshot`'s copies: every child of this run gets its PATH (<C'>/bin:<C'>/node/bin:/usr/bin:/bin), so no
+    probe, case or helper can find a launcher of the user's installation; the rest of ENV (HOME and the logins S1-b's
+    cases use) is unchanged."""
+    global SNAPSHOT
+    SNAPSHOT = snapshot
+    ENV['PATH'] = snapshot.env_path
+
+
+def pi_user_agent_dir(env: dict[str, str]) -> Path:
+    """The user's Pi agent dir where Pi itself looks by default, $HOME/.pi/agent (pi-coding-agent dist/config.js
+    getHomeAgentDir): the directory S1-b found from the managed launcher's location, found here without any launcher.
+    Only its settings.json defaults are read and its auth.json is bound read-only, as in S1-b."""
+    home = env.get('HOME')
+    if not home:
+        raise RuntimeError('HOME is not set: the user\'s Pi agent dir cannot be found')
+    return Path(home) / '.pi' / 'agent'
+
+
 class Launch:
-    """How the --cases path starts one agent's children; legacy record() keeps its own probes."""
+    """How the --cases path starts one agent's children; legacy record() keeps its own probes. With an agent snapshot
+    (SNAPSHOT) argv[0] is the registered copy in C' and the version and identity are the snapshot's; nothing else of
+    how the agent is started changes."""
     agent = ''
     helps: tuple = ()
 
@@ -1504,18 +1583,37 @@ class Launch:
         self.env = dict(ENV)
         self.problems: list[str] = []
 
+    def command(self) -> str:
+        """argv[0]: the registered copy in the agent snapshot, else the name on PATH (S1-b)."""
+        return str(SNAPSHOT.launcher(self.agent)) if SNAPSHOT is not None else self.agent
+
     def argv(self, args: list[str]) -> list[str]:
-        return [self.agent, *args]
+        return [self.command(), *args]
 
     def run(self, args: list[str], stdin: bytes = b'', cwd: Path | None = None, timeout: float = 60) -> tuple[bytes, bytes, int | None, str]:
         return run(self.argv(args), stdin, cwd or Path(tempfile.gettempdir()), timeout=timeout, env=self.env, descendant_grace=1)
 
-    def line(self, args: list[str]) -> str:
-        out = self.run(args)[0].decode('utf-8', 'replace').strip().splitlines()
-        return out[0] if out else 'unknown'
-
     def identity(self) -> dict:
+        if SNAPSHOT is not None:  # the snapshot binding and the copies' hashes; entry_* is what ran (claude's literals)
+            launcher = SNAPSHOT.launcher(self.agent)
+            return SNAPSHOT.identity(self.agent) | {'entry_path': str(launcher), 'entry_sha256': file_sha256(launcher)}
         return binaries(self.agent)  # file hashes only for claude and codex
+
+    def version(self) -> str:
+        """The installed version; with an agent snapshot, the copy's --version must print the registered version line
+        (exit 0) and the version is the registered semver."""
+        out, err, rc, how = self.run(['--version'])
+        lines = out.decode('utf-8', 'replace').strip().splitlines()
+        line = lines[0].strip() if lines else 'unknown'
+        if SNAPSHOT is None:
+            return self.parse_version(line)
+        if rc != 0 or line != SNAPSHOT.version_line(self.agent):
+            raise RecordingFailed(f'{self.command()} --version exited {rc} ({how}) printing {line!r}; the snapshot registers '
+                                  f'{SNAPSHOT.version_line(self.agent)!r}')
+        return SNAPSHOT.version(self.agent)
+
+    def parse_version(self, line: str) -> str:
+        return line
 
     def help_hashes(self, into: Path | None) -> dict[str, str]:
         """Each help output's SHA-256; written into `into` (the staging directory) the first time."""
@@ -1534,8 +1632,13 @@ class Launch:
     def provenance(self) -> dict:
         return {}
 
+    def entry_text(self, on_path: str) -> str:
+        return (f"<C'>/{SNAPSHOT.reg['agents'][self.agent]['launcher_relpath']}: the agent snapshot's registered copy "
+                f"{SNAPSHOT.verified['snapshot_id']} with PATH=<C'>/bin:<C'>/node/bin:{SNAPSHOT_TAIL}; the user's login "
+                'and HOME as in S1-b') if SNAPSHOT is not None else on_path
+
     def shown(self, args: list[str]) -> list[str]:
-        return [self.agent, *args]
+        return self.argv(args)
 
 
 class ClaudeLaunch(Launch):
@@ -1546,11 +1649,11 @@ class ClaudeLaunch(Launch):
         super().__init__()
         self.env = claude_case_env(ENV)
 
-    def version(self) -> str:
-        return self.line(['--version']).split()[0]
+    def parse_version(self, line: str) -> str:
+        return line.split()[0]
 
     def provenance(self) -> dict:
-        return {'entry': 'claude on PATH', 'env_set': {'DISABLE_AUTOUPDATER': '1', 'DISABLE_UPDATES': '1'},
+        return {'entry': self.entry_text('claude on PATH'), 'env_set': {'DISABLE_AUTOUPDATER': '1', 'DISABLE_UPDATES': '1'},
                 'updater': 'disabled for every claude child of this recording (version, help, case)'}
 
 
@@ -1558,8 +1661,8 @@ class CodexLaunch(Launch):
     agent = 'codex'
     helps = (('help.txt', ['--help']), ('help-exec.txt', ['exec', '--help']), ('help-app-server.txt', ['app-server', '--help']))
 
-    def version(self) -> str:
-        return self.line(['--version']).split()[-1]
+    def parse_version(self, line: str) -> str:
+        return line.split()[-1]
 
     def prepare(self, rec: 'Recording') -> bool:
         out, err, rc, _ = self.run(['app-server', 'generate-json-schema', '--out', str(rec.dir / 'app-server-schema')], cwd=rec.dir, timeout=120)
@@ -1574,7 +1677,7 @@ class CodexLaunch(Launch):
         return rc == 0
 
     def provenance(self) -> dict:
-        return {'entry': 'codex on PATH (npm codex.js execve of the vendored native binary)', 'env_set': {}}
+        return {'entry': self.entry_text('codex on PATH') + ' (npm codex.js execve of the vendored native binary)', 'env_set': {}}
 
 
 # Pi in a private mount namespace (docs/adr/ADR-043.md CR049-104, .hoh-dev/self-tests/m4t11/s1b-launch-plan.md): the
@@ -1776,17 +1879,24 @@ class PiLaunch(Launch):
     def __init__(self) -> None:
         super().__init__()
         self.checked: list[dict] = []
-        link = shutil.which('pi', path=ENV.get('PATH'))
-        node = shutil.which('node', path=ENV.get('PATH'))  # what the launcher's `#!/usr/bin/env node` would find
-        if not link or not node:
-            raise RuntimeError('pi or node is not on PATH')
-        self.launcher, entry, self.release, self.package = pi_entry(Path(link))
-        agent = self.launcher.parent.parent
+        if SNAPSHOT is not None:  # the registered copies; never pi_entry(), which reads ~/.pi/agent/install
+            self.launcher, entry, self.release = SNAPSHOT.launcher('pi'), SNAPSHOT.implementation('pi'), SNAPSHOT.version('pi')
+            self.package, node = entry.parents[2], str(SNAPSHOT.node())
+            agent = pi_user_agent_dir(ENV)
+        else:
+            link = shutil.which('pi', path=ENV.get('PATH'))
+            node = shutil.which('node', path=ENV.get('PATH'))  # what the launcher's `#!/usr/bin/env node` would find
+            if not link or not node:
+                raise RuntimeError('pi or node is not on PATH')
+            self.launcher, entry, self.release, self.package = pi_entry(Path(link))
+            node = str(Path(node).resolve())
+            agent = self.launcher.parent.parent
+        self.agent_dir = agent
         settings = json.loads((agent / 'settings.json').read_text())  # only the three defaults below are used
         self.model = {k: settings.get(k) for k in ('defaultProvider', 'defaultModel', 'defaultThinkingLevel')}
         if not all(isinstance(v, str) and v for v in self.model.values()):
             raise RuntimeError(f'pi settings name no default provider, model and thinking level: {sorted(self.model)}')
-        self.iso = PiIsolation(tempdir('hoh-pi-task-').resolve(), entry, str(Path(node).resolve()), agent / 'auth.json', agent.parent, ENV)
+        self.iso = PiIsolation(tempdir('hoh-pi-task-').resolve(), entry, node, agent / 'auth.json', agent.parent, ENV)
 
     def argv(self, args: list[str]) -> list[str]:
         return self.iso.argv(args)
@@ -1806,12 +1916,13 @@ class PiLaunch(Launch):
         """The entry's own --version, which must be the release the launcher would run."""
         lines = self.run(['--version'])[0].decode('utf-8', 'replace').strip().splitlines()
         version = lines[0].strip() if lines else ''
-        if version != self.release:
+        if version != self.release or (SNAPSHOT is not None and version != SNAPSHOT.version_line('pi')):
             raise PiProbeError(f'pi --version printed {version!r}, but the resolved release is {self.release!r}')
         return version
 
     def identity(self) -> dict:
-        return pi_identity(self.launcher, self.package, self.iso.entry, self.iso.node, self.release)
+        ident = pi_identity(self.launcher, self.package, self.iso.entry, self.iso.node, self.release)
+        return SNAPSHOT.identity('pi') | ident if SNAPSHOT is not None else ident
 
     def shown(self, args: list[str]) -> list[str]:
         return ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', *args]
@@ -1843,9 +1954,12 @@ class PiLaunch(Launch):
         return ready
 
     def provenance(self) -> dict:
-        return self.iso.provenance() | {'model_flags': self.flags(), 'model_source': f'{self.launcher.parent.parent}/settings.json '
-                                        'defaultProvider/defaultModel/defaultThinkingLevel, read at record time',
-                                        'case_flags': PI_READ_ONLY_FLAGS}
+        snapshot = {'entry': f"<C'>/{SNAPSHOT.reg['node']['relpath']} <C'>/{SNAPSHOT.reg['agents']['pi']['implementation_relpath']}: "
+                             f"the agent snapshot's registered copies {SNAPSHOT.verified['snapshot_id']}, never a launcher; the "
+                             "user's agent dir as in S1-b"} if SNAPSHOT is not None else {}
+        return self.iso.provenance() | snapshot | {'model_flags': self.flags(), 'model_source': f'{self.agent_dir}/settings.json '
+                                                   'defaultProvider/defaultModel/defaultThinkingLevel, read at record time',
+                                                   'case_flags': PI_READ_ONLY_FLAGS}
 
 
 PI_READ_ONLY_FLAGS = ['--tools', 'read,grep,find,ls', '--no-mcp', '--no-extensions']  # the product's read-only profile (pi.rs)
@@ -1896,7 +2010,7 @@ def claude_read_file(rec: 'Recording', launch: Launch) -> dict:
     cwd = workdir()
     name, content = read_file_task(cwd)
     prompt = read_file_prompt('claude', name)
-    argv = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions']
+    argv = launch.argv(['-p', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions'])
     out, err, rc, how = run(argv, prompt.encode(), cwd, timeout=300, env=launch.env)
     observed = claude_observed(frames(out))
     rec.save('read-file-success', argv, prompt.encode(), out, err, rc, 'one turn: read a file of task-unique content with the Read tool and reply with it',
@@ -1910,14 +2024,14 @@ def codex_app_read_file(rec: 'Recording', launch: Launch) -> dict:
     cwd = workdir()
     name, content = read_file_task(cwd)
     prompt = read_file_prompt('codex', name)
-    s = AppServer(cwd)
+    s = AppServer(cwd, launch.argv(['app-server']), launch.env)
     s.start()
     thread = s.thread({'approvalPolicy': 'never', 'sandbox': 'danger-full-access'})
     s.send('turn/start', {'threadId': thread, 'input': text(prompt)})
     s.wait(turn_done(thread), timeout=300)
     how = s.p.stop(grace=20)
     observed = codex_app_observed(s.p.frames(), sent_messages(s.p.sent))
-    rec.save('app-server-read-file-success', ['codex', 'app-server'], s.p.sent, s.p.out, s.p.err, s.p.returncode,
+    rec.save('app-server-read-file-success', launch.shown(['app-server']), s.p.sent, s.p.out, s.p.err, s.p.returncode,
              'thread/start, then one turn/start: read a file of task-unique content and reply with it, until turn/completed',
              read_file_extra(name, content, prompt, observed), stop=how)
     return observed
@@ -1927,8 +2041,8 @@ def codex_exec_read_file(rec: 'Recording', launch: Launch) -> dict:
     cwd = workdir()
     name, content = read_file_task(cwd)
     prompt = read_file_prompt('codex', name)
-    argv = ['codex', 'exec', '--json', '--dangerously-bypass-approvals-and-sandbox', '-']
-    out, err, rc, how = run(argv, prompt.encode(), cwd, timeout=300)
+    argv = launch.argv(['exec', '--json', '--dangerously-bypass-approvals-and-sandbox', '-'])
+    out, err, rc, how = run(argv, prompt.encode(), cwd, timeout=300, env=launch.env)
     observed = codex_exec_observed(frames(out))
     rec.save('exec-read-file-success', argv, prompt.encode(), out, err, rc, 'one exec turn: read a file of task-unique content and reply with it',
              read_file_extra(name, content, prompt, observed), stop=how)
@@ -2124,6 +2238,11 @@ def record_cases(agent: str, cases: list[str], root: Path = HERE) -> Path:
             rec.fail('provenance', 'the help output changed during the recording')
         for p in launch.problems:
             rec.fail('isolation', p)
+        if SNAPSHOT is not None:
+            try:
+                SNAPSHOT.check()  # verify again: still OK, the same snapshot id, closure and snapshot.json
+            except SnapshotRefused as exc:
+                rec.fail('provenance', str(exc))
         if not rec.problems:
             write_known_frames(rec, agent, before, version)
         name = HELP[agent][0]
@@ -2154,11 +2273,13 @@ def record_cases(agent: str, cases: list[str], root: Path = HERE) -> Path:
                 shutil.rmtree(TEMP_DIRS.pop(), ignore_errors=True)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--agents', default='claude,codex,pi')
     ap.add_argument('--cases', help='only these cases, into new version directories: ' + ', '.join(case for _, case in CASES))
-    args = ap.parse_args()
+    ap.add_argument('--agent-snapshot', type=Path, default=None,
+                    help="with --cases: record the copies in this registered agent snapshot C' (default: $HOH_AGENT_SNAPSHOT, if set)")
+    args = ap.parse_args(argv)
     selected = args.agents.split(',')
     unknown = set(selected) - set(AGENTS)
     if unknown:
@@ -2169,6 +2290,15 @@ def main() -> int:
             picked = selection(selected, args.cases.split(','))
         except ValueError as exc:
             ap.error(str(exc))
+    chosen = args.agent_snapshot or (Path(os.environ['HOH_AGENT_SNAPSHOT']) if os.environ.get('HOH_AGENT_SNAPSHOT') else None)
+    if chosen is not None:  # only the registered copies (ADR-045 S2-b3), verified before anything starts
+        if picked is None:
+            ap.error('an agent snapshot is recorded with --cases only: the legacy cases start the names on PATH')
+        try:
+            use_snapshot(Snapshot(chosen))
+        except SnapshotRefused as exc:
+            print(f'refusing to record: {exc}', file=sys.stderr)
+            return 69
     try:
         require_scopes()
     except RuntimeError as exc:
