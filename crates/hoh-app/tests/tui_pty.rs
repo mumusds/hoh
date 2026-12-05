@@ -4448,8 +4448,9 @@ fn test_007_01_pty_team_slash_enter_submits_setmode() -> R {
     outcome
 }
 
-/// M4A-050. At 120×24 a long wrapped message must not push a later short command error off the
-/// body. PageUp reaches the head of that message; PageDown returns to the error.
+/// M4A-050. At 26×120 (120×24 before T06 S4: its statusline takes two rows at 120 columns, so 26
+/// rows keep the 21-row body) a long wrapped message must not push a later short command error
+/// off the body. PageUp reaches the head of that message; PageDown returns to the error.
 #[test]
 fn m4a_050_pty_wrapped_message_keeps_command_error_visible() -> R {
     use serde_json::json;
