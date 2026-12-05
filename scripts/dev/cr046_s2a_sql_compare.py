@@ -98,12 +98,14 @@ def matching(ts, start):
     raise AssertionError('unclosed Rust delimiter')
 
 
-def functions(src):
+def functions(src, names=None):
     ts, out = tokens(src), {}
     for i, t in enumerate(ts):
         if t.text != 'fn':
             continue
         name = ts[i + 1].text
+        if names is not None and name not in names:
+            continue
         at = i + 2
         while ts[at].text not in ('{', ';'):
             at += 1
@@ -144,29 +146,64 @@ class Statement:
     expr: str
     preparation: str
     via: str
+    loops: tuple[str, ...] = ()
 
 
-def statements(src, name, fns):
-    """Resolve only S2a's SQL-taking calls, in source order (including helper arguments)."""
+def loop_contexts(ts):
+    """Lexical loop intervals (while conditions repeat; for iterator expressions do not).
+
+    These slices use ordinary for/while/loop bodies. Keep the binding as well as the
+    depth and ordinal, so moving a prepare to a sibling loop cannot compare equal either.
+    Delimited expressions in a header are skipped; unexpected forms fail closed.
+    """
+    loops = []
+    for i, token in enumerate(ts):
+        if token.text not in ('for', 'while', 'loop'):
+            continue
+        at = i + 1
+        while at < len(ts) and ts[at].text != '{':
+            assert ts[at].text not in (';', '}'), 'unmodelled loop header'
+            at = matching(ts, at) + 1 if ts[at].text in ('(', '[') else at + 1
+        assert at < len(ts), 'loop without body'
+        # SQL/helper arguments in iterator expressions change spelling during conversion.
+        # Identify a loop by its ordinal, kind and binding, not that expression's text.
+        binding = ''
+        start = i
+        if token.text == 'for':
+            split = next(j for j in range(i + 1, at) if ts[j].text == 'in')
+            binding = ':' + compact(ts[i + 1:split])
+            start = at
+        loops.append((start, matching(ts, at), f'{token.text}#{len(loops)}{binding}'))
+    return loops
+
+
+def statements(src, name, fns, helpers=('ids', 'evidence_where')):
+    """Resolve the slice's SQL-taking calls, in source order (including helper arguments)."""
     _, ts = fns[name]
     found = []
+    loops = loop_contexts(ts)
     for i, t in enumerate(ts):
-        if t.text in ('conn', 'tx') and i + 3 < len(ts) and ts[i + 1].text == '.' and ts[i + 3].text == '(':
+        context = tuple(header for start, end, header in loops if start < i < end)
+        if t.text in ('conn', 'tx', 'db') and i + 3 < len(ts) and ts[i + 1].text == '.' and ts[i + 3].text == '(':
             method = ts[i + 2].text
+            if method == 'project_root':
+                assert not arguments(ts, i + 3)
+                continue
             if method not in ('prepare', 'prepare_cached', 'query_row', 'statement', 'registered'):
                 raise AssertionError(f'{name}: unmodelled connection method {method}')
             arg = arguments(ts, i + 3)[0]
             prep = {'query_row': 'prepare', 'statement': 'prepare', 'registered': 'prepare_cached'}.get(method, method)
-            found.append(Statement(compact(arg), prep, method))
-        elif t.text in ('ids', 'evidence_where') and i + 1 < len(ts) and ts[i + 1].text == '(':
+            found.append(Statement(compact(arg), prep, method, context))
+        elif t.text in helpers and i + 1 < len(ts) and ts[i + 1].text == '(':
             args = arguments(ts, i + 1)
             # After the split evidence_where takes a prepared statement, not a connection.
-            if compact(args[0]) not in ('conn', 'tx'):
+            if compact(args[0]) not in ('conn', 'tx', 'db'):
                 assert t.text == 'evidence_where' and compact(args[0]) == '&mutstatement', (name, args)
                 continue
-            helpers = statements(src, t.text, fns)
-            assert len(helpers) == 1 and helpers[0].expr == 'sql', f'{t.text}: helper shape changed'
-            found.append(Statement(compact(args[1]), helpers[0].preparation, t.text + '/' + helpers[0].via))
+            nested = statements(src, t.text, fns, helpers)
+            assert len(nested) == 1 and nested[0].expr == 'sql', f'{t.text}: helper shape changed'
+            found.append(Statement(compact(args[1]), nested[0].preparation, t.text + '/' + nested[0].via,
+                                   context + nested[0].loops))
     return found
 
 
@@ -252,6 +289,7 @@ def compare(old, new):
                 assert re.search(r'(?:conn|tx):&dynReads[,)]', compact(fns[1][name][0])), f'{module}::{name}: not &dyn Reads'
             for index, (a, b) in enumerate(zip(before, after)):
                 assert a.preparation == b.preparation, f'{module}::{name}: preparation {a} != {b}'
+                assert a.loops == b.loops, f'{module}::{name}: prepare loop nesting {a.loops} != {b.loops}'
                 if a.expr == 'sql':
                     assert module == 'results' and name == 'ids' and b.expr == 'sql'
                     assert 'sql:ReadSql' in compact(fns[1][name][0])
@@ -275,7 +313,7 @@ def compare(old, new):
         for name, a, b, keys in prepared:
             left, right = [v[k] for v, k in zip(values, keys)]
             assert left == right, f'{name}: SQL differs: {left!r} != {right!r}'
-            print(f'PASS {name}: bytes={len(left)} sha256={hashlib.sha256(left).hexdigest()} preparation={a.preparation} old={a.via} new={b.via}/{b.expr if b.expr.startswith("ReadSql::") else "literal"}')
+            print(f'PASS {name}: bytes={len(left)} sha256={hashlib.sha256(left).hexdigest()} preparation={a.preparation} loops={a.loops} old={a.via} new={b.via}/{b.expr if b.expr.startswith("ReadSql::") else "literal"}')
         new_variants = set(values[1]) - set(values[0])
         new_variants = {k for k in new_variants if k.startswith('variant:')}
         used = {ks[1] for _, _, _, ks in prepared if ks[1].startswith('variant:')}
