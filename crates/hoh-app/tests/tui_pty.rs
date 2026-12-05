@@ -8579,6 +8579,53 @@ fn t010_workspace_from_real_producers() -> R {
     outcome
 }
 
+/// The passable join's three commander turns have settled and the run is still RUNNING.
+///
+/// FLAKE-17: `iteration.completed`, `milestone_ready` and `release_request` are events. The run
+/// revision moves when the stall detector later asks `runtime:stalled` and blocks the run
+/// (`blockers::follow`, `Change::Run`). [`await_011_02_supervision_settled`] waits through that
+/// question, so the run is BLOCKED before `wake t3` and the commander never plans t3 (create_tasks
+/// is illegal on a blocked run, and the fixture only plans t3 while RUNNING). This wait returns in
+/// the gap after those three turns and before that question. The caller reads the revision once
+/// and POSTs it; it does not retry a 409.
+fn await_011_02_join_turns_settled(world: &world::World, run: &str) -> R {
+    let ready = format!(
+        "SELECT CASE WHEN \
+         (SELECT state FROM runs WHERE run_id = '{run}') = 'RUNNING' \
+         AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'iteration.completed') >= 1 \
+         AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'milestone_ready') >= 1 \
+         AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'release_request') >= 1 \
+         AND (SELECT count(DISTINCT fingerprint) FROM supervisor_triggers st \
+              WHERE st.run_id = '{run}' AND st.state = 'HANDLED' \
+              AND (st.fingerprint LIKE 'iteration.completed/%' \
+                   OR st.fingerprint LIKE 'milestone_ready/%' \
+                   OR st.fingerprint LIKE 'release_request/%') \
+              AND EXISTS (SELECT 1 FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
+                          WHERE t.task_id LIKE st.trigger_id || '/turn/%' AND a.state = 'SETTLED')) = 3 \
+         THEN '1' ELSE '0' END"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let state = world.query(&format!("SELECT state FROM runs WHERE run_id = '{run}'"))?;
+        if state == "BLOCKED" {
+            return Err("run blocked before wake t3; the stall question landed first".into());
+        }
+        if world.query(&ready)? == "1" {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            let pending = world.query(&format!(
+                "SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING'"
+            ))?;
+            return Err(format!(
+                "join supervision turns not settled within 60s: run={state} pending_triggers={pending}"
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// FLAKE-17: the passable join writes `iteration.completed`, `milestone_ready` and `release_request` in one
 /// observation. Each is a normal commander wake, and each allocates its own task and attempt once the previous
 /// turn has settled. Focus navigation is comparable only after those three turns are settled and nothing is pending.
@@ -8658,9 +8705,9 @@ fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
         ("reviewer", "pi"),
         ("researcher", "pi"),
     ];
-    // FLAKE-17 hold keeps the verifiers in their reader slots until A3 has settled. The default two
-    // reader slots would stay full, so writer:false t3 could never start. Eight leaves room for both
-    // verification rounds and t3. The ungated run does not set this.
+    // FLAKE-17 hold parks the verifiers in reader slots until they are released before `wake t3`.
+    // Eight slots keep that hold from filling the default two and starving writer:false t3 if a
+    // verifier is still in flight when t3 is dispatched. The ungated run does not set this.
     let flake17_hold = std::env::var_os("HOH_FLAKE17_HOLD").is_some();
     let mut security_toml =
         "[team.security_reviewer]\nagent = \"codex\"\nprompt = \".hoh/prompts/security.md\"\n"
@@ -8724,7 +8771,7 @@ fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
         }),
     )?;
     // FLAKE-17: hold the verifiers, so the passable join stays unwritten, and hold the commander turns
-    // those three fingerprints allocate. Both gates are released before the quiescence wait.
+    // those three fingerprints allocate. Both gates are released before `wake t3` reads the revision.
     if flake17_hold {
         world.setting(&["verifiers", "qa", "hold_gate"], json!("flake17-verify"))?;
         world.setting(
@@ -8782,6 +8829,7 @@ fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
         assert!(!s1.is_empty(), "A1 must have session S1");
 
         // Submit ConfigureTeam moving developer to codex while A1 is in flight -> pending checkpoint.
+        // This command's expected_revision is the team revision, not the run revision.
         let (_, snap) = runtime.block_on(world::exchange(
             &host,
             "GET",
@@ -8931,6 +8979,8 @@ fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
         );
 
         // 3. Trigger real refused dispatch of READY T2 -> ROLE_BINDING_PENDING from decide.rs.
+        // A1 is still held, so the passable join's three supervision turns do not exist yet. Waiting
+        // for them here would time out on A1. The revision is read once and not retried on 409.
         let (_, snap) = runtime.block_on(world::exchange(
             &host,
             "GET",
@@ -9068,6 +9118,15 @@ fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
         );
 
         // 7. Trigger T3 so A3 reuses session S2 (same role=developer, epoch=2, session_id=S2).
+        // FLAKE-17: release a held run so the passable join's three commander turns can finish,
+        // then read the revision. Waiting for every supervisor trigger to go quiet blocks the run
+        // before this POST, and a blocked run cannot create t3. The POST sends the revision read
+        // here and does not retry a 409.
+        if flake17_hold {
+            std::fs::write(world.fakes().join("flake17-verify"), "go\n")?;
+            std::fs::write(world.fakes().join("flake17-commander"), "go\n")?;
+        }
+        await_011_02_join_turns_settled(&world, &run)?;
         let (_, snap) = runtime.block_on(world::exchange(
             &host,
             "GET",
@@ -9110,8 +9169,8 @@ fn test_011_02_team_pending_historical_focus_and_reused_session() -> R {
         ))?;
         assert_eq!(s2_a3, s2, "A3 must reuse session S2");
 
-        // The host's supervision of the passable join is not a client write. Release a held run, then
-        // wait until those commander turns have settled, and only then snapshot.
+        // A3's completion can allocate another commander turn. The join's turns already settled before
+        // `wake t3`; release again (idempotent) and wait until this later turn has settled, then snapshot.
         if flake17_hold {
             std::fs::write(world.fakes().join("flake17-verify"), "go\n")?;
             std::fs::write(world.fakes().join("flake17-commander"), "go\n")?;
