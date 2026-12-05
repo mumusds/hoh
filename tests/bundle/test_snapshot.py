@@ -547,17 +547,142 @@ class Make(Base):
         with patch.object(snap,'cleanup_staging',side_effect=interrupted):
             with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
         self.assertEqual(self.staging_children(),[])
+    def signal_after_mkdir(self, staging: bool):
+        """os.mkdir that sends this process SIGTERM right after it makes the first staging directory (staging=True) or
+        the first E-probe directory (staging=False) under .staging: the seam both make's own directory creation and
+        tempfile.mkdtemp go through."""
+        real=os.mkdir;done=[];own=f't11s2b-{os.getpid()}-'
+        def mkdir(path,*a,**k):
+            real(path,*a,**k);name=os.path.basename(os.fspath(path))
+            if not done and name.startswith('t11s2b-') and name.startswith(own)==staging:
+                done.append(name);os.kill(os.getpid(),signal.SIGTERM)
+        return patch.object(snap.os,'mkdir',side_effect=mkdir),done
     def test_t11s2b_fix1_a_signal_right_after_the_staging_directory_is_made_still_removes_it(self):
-        # S2B-R-104: the window between mkdtemp and the cleanup scope.
+        # S2B-R-104: the window between making the staging directory and the cleanup scope.
         live_thread(self)
-        s=StandIn(self.base/'install');real=tempfile.mkdtemp;n={'i':0}
-        def mkdtemp(*a,**k):
-            d=real(*a,**k);n['i']+=1
-            if n['i']==1:os.kill(os.getpid(),signal.SIGTERM)
-            return d
-        with patch.object(snap.tempfile,'mkdtemp',side_effect=mkdtemp):
+        s=StandIn(self.base/'install');p,done=self.signal_after_mkdir(staging=True)
+        with p:
             with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
-        self.assertEqual(self.staging_children(),[])
+        self.assertEqual(len(done),1);self.assertEqual(self.staging_children(),[])
+    # ---- fix round 2 (DC-S2B-FD): every change goes through the pinned directory fds and is checked against the
+    # identity (st_dev, st_ino, st_ctime_ns, type) make recorded when it created or last changed the entry.
+    def test_t11s2b_fix2_a_parent_swapped_for_an_outside_symlink_is_never_written_through(self):
+        # S2B-R-353: bin/ is swapped for a symlink to an outside directory right before bin/claude is copied.
+        s=StandIn(self.base/'install');outside=self.base/'outside';outside.mkdir();real=snap.Staging.copy_file;done=[]
+        def copy_file(staging,src,rel):
+            if rel=='bin/claude' and not done:
+                done.append(1);p=staging.path/'bin';os.rmdir(p);os.symlink(str(outside),p)
+            return real(staging,src,rel)
+        with patch.object(snap.Staging,'copy_file',copy_file):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(os.listdir(outside),[]);self.assertEqual(stat.S_IMODE(outside.stat().st_mode),0o755)
+        self.assertIn('staging cleanup stopped: bin changed after make created it',str(c.exception))
+        [left]=self.staging_children();self.assertTrue((self.root/'.staging'/left/'bin').is_symlink())
+        self.assertEqual([n for n in os.listdir(self.root) if n.startswith('snap-')],[])
+    def test_t11s2b_fix2_a_copy_hard_linked_while_it_is_written_is_never_chmodded(self):
+        # S2B-R-352: an outside hard link to bin/claude made after its first write, before the copy's fchmod.
+        s=StandIn(self.base/'install');alias=self.base/'outside-alias';real=os.write;done=[]
+        staging=str(self.root/'.staging')+'/'
+        def write_then_link(fd,data):
+            n=real(fd,data)
+            if not done:
+                p=os.readlink(f'/proc/self/fd/{fd}')
+                if p.startswith(staging) and p.endswith('/bin/claude'):done.append(p);os.link(p,alias)
+            return n
+        with patch.object(snap.os,'write',side_effect=write_then_link):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(len(done),1);self.assertEqual(outside_mode(alias),(0o600,2))
+        self.assertIn('bin/claude: 2 hard links',str(c.exception));self.assertIn('staging cleanup stopped',str(c.exception))
+    def test_t11s2b_fix2_a_copy_replaced_after_it_was_made_is_never_chmodded_or_deleted(self):
+        # S2B-R-351: cleanup's pre-scan compares the entry with the identity make recorded, not with its name.
+        s=StandIn(self.base/'install');foreign=write(self.base/'foreign','foreign',0o444);real=snap.Staging.copy_file;at=[]
+        def copy_then_replace(staging,src,rel):
+            real(staging,src,rel)
+            if rel=='bin/claude':
+                at.append(staging.path/rel);os.replace(foreign,staging.path/rel);raise snap.MakeFailed('injected after the replacement')
+        with patch.object(snap.Staging,'copy_file',copy_then_replace):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertIn('staging cleanup stopped: bin/claude changed after make created it',str(c.exception))
+        [p]=at;self.assertEqual((stat.S_IMODE(p.stat().st_mode),p.read_text(),p.stat().st_nlink),(0o444,'foreign',1))
+    def test_t11s2b_fix2_a_staging_directory_swapped_before_use_is_never_filled_or_chmodded(self):
+        # S2B-R-351: the staging directory is pinned by the fd make opened on the directory it created.
+        s=StandIn(self.base/'install');foreign=self.base/'foreign';foreign.mkdir(mode=0o700);real=snap._make_in;seen={}
+        def swapped(staging,*a,**k):
+            seen['path']=staging.path;os.rename(staging.path,self.base/'moved');os.rename(foreign,staging.path)
+            os.chmod(staging.path,0o500);return real(staging,*a,**k)
+        with patch.object(snap,'_make_in',swapped):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        p=seen['path'];self.assertEqual((stat.S_IMODE(p.stat().st_mode),os.listdir(p)),(0o500,[]))
+        self.assertIn('is not the directory make created',str(c.exception))
+        self.assertEqual([n for n in os.listdir(self.root) if n.startswith('snap-')],[])
+    def test_t11s2b_fix2_an_entry_changed_in_place_after_the_prescan_is_never_chmodded_by_make(self):
+        # S2B-R-350/300 (inode reuse): the same (st_dev, st_ino) with a new st_ctime is not the entry make recorded; an
+        # in-place change is the deterministic stand-in for a reused inode number on any filesystem.
+        s=StandIn(self.base/'install');at={}
+        def touch(d):
+            p=d/'node/bin/node';at['p']=p;at['mode']=stat.S_IMODE(p.stat().st_mode);os.chmod(p,at['mode'])
+        with self.planted_in_finalize(touch):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertIn('node/bin/node changed after the pre-scan',str(c.exception))
+        self.assertTrue(at['mode']&0o200);self.assertEqual(stat.S_IMODE(at['p'].stat().st_mode),at['mode'])
+    def test_t11s2b_fix2_an_entry_planted_between_the_directory_check_and_o_excl_is_never_registered(self):
+        # DC-S2B-FD (5): the window between the last check of bin/ and the O_CREAT|O_EXCL of bin/claude.
+        for i,kind in enumerate(self.FOREIGN):
+            with self.subTest(kind):
+                self.root=self.base/f'snaps-{i}';s=StandIn(self.base/f'install-{i}');plant,untouched=self.foreign(kind,i)
+                real=os.open;at=[]
+                def opened(path,flags,*a,**k):
+                    if not at and flags&os.O_EXCL and os.path.basename(os.fspath(path))=='claude':
+                        d=k.get('dir_fd');p=Path(f'/proc/self/fd/{d}').resolve()/'claude' if d is not None else Path(path)
+                        at.append(p);plant(p)
+                    return real(path,flags,*a,**k)
+                with patch.object(snap.os,'open',side_effect=opened):
+                    with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+                self.assertIn('staging cleanup stopped: unregistered entries left',str(c.exception));self.assertIn('bin/claude',str(c.exception))
+                self.assertEqual(len(at),1);untouched(at[0])
+    def test_t11s2b_fix2_a_signal_right_after_a_probe_home_is_made_still_removes_it(self):
+        # S2B-R-302: the E-probe directory is made inside the shielded cleanup scope.
+        live_thread(self)
+        s=StandIn(self.base/'install');p,done=self.signal_after_mkdir(staging=False)
+        with p:
+            with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(len(done),1);self.assertEqual(self.staging_children(),[])
+    def test_t11s2b_fix2_a_signal_while_cleanup_stops_keeps_the_cleanup_reason(self):
+        # S2B-R-303: the deferred SIGTERM is raised with the reason the staging cleanup stopped.
+        live_thread(self)
+        s=StandIn(self.base/'install',version_exit=1);real=snap.cleanup_staging
+        def interrupted(*a):
+            os.kill(os.getpid(),signal.SIGTERM);return real(*a)
+        with self.planted_in_finalize(lambda d:write(d/'stray','x',0o444)),patch.object(snap,'cleanup_staging',side_effect=interrupted):
+            with self.assertRaises(snap.Terminated) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertIn('SIGTERM',str(c.exception));self.assertIn('staging cleanup stopped: unregistered entries left',str(c.exception))
+        [left]=self.staging_children();self.assertTrue((self.root/'.staging'/left/'stray').is_file())
+    def test_t11s2b_fix2_a_signal_while_the_shield_is_installed_restores_every_handler(self):
+        # S2B-R-303: a signal delivered between two handler swaps still restores the swapped ones.
+        def mine(signum,frame):raise snap.Terminated(signal.Signals(signum).name)
+        previous={s:signal.signal(s,mine) for s in snap.SHIELDED}
+        self.addCleanup(lambda:[signal.signal(s,h) for s,h in previous.items()])
+        real=signal.getsignal
+        def getsignal(s):
+            if s==signal.SIGHUP:raise snap.Terminated('SIGHUP')  # as if it arrived before SIGHUP's swap
+            return real(s)
+        with patch.object(snap.signal,'getsignal',side_effect=getsignal):
+            with self.assertRaises(snap.Terminated):
+                with snap._shielded():pass
+        self.assertEqual({s:real(s) for s in snap.SHIELDED},{s:mine for s in snap.SHIELDED})
+    def test_t11s2b_fix2_a_probe_home_is_removed_through_the_pinned_staging_directory(self):
+        # DC-S2B-FD (1): .staging swapped, after make pinned it, for another directory holding the probe home's name.
+        s=StandIn(self.base/'install');foreign=self.base/'foreign-staging';real=snap._remove_owned_dir;done=[]
+        def swapped(parent,home):
+            if not done:
+                name=home if isinstance(home,str) else home.name;done.append(name)
+                write(foreign/name/'keep','foreign',0o644)
+                os.rename(self.root/'.staging',self.root/'.staging-moved');os.rename(foreign,self.root/'.staging')
+            return real(parent,home)
+        with patch.object(snap,'_remove_owned_dir',side_effect=swapped):
+            with self.assertRaises(Exception) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual((self.root/'.staging'/done[0]/'keep').read_text(),'foreign')
+        self.assertIsInstance(c.exception,snap.MakeFailed);self.assertEqual(os.listdir(self.root/'.staging-moved'),[])
 
 class Verify(Base):
     def setUp(self):
@@ -632,6 +757,19 @@ class Verify(Base):
                 self.assertIn('manifest',json.loads(v.stdout)['detail'])
                 d=run('delete','--path',self.c,'--root',self.root);self.assertEqual(d.returncode,1,d.stderr);self.assertNotIn('Traceback',d.stderr)
                 self.assertEqual(json.loads(d.stdout)['status'],'REFUSED');self.assertEqual(tree_state(self.c),before)
+    def test_t11s2b_fix2_verify_rechecks_snapshot_json_after_the_scan(self):
+        # S2B-R-354: snapshot.json linked outside the root or replaced while the tree is scanned.
+        changes={'hard link outside the root':(lambda c:os.link(c/'snapshot.json',self.base/f'sj-{c.name}'),'snapshot.json has 2 links'),
+                 'replaced':(lambda c:(os.chmod(c,0o755),os.unlink(c/'snapshot.json'),write(c/'snapshot.json','{}',0o444),os.chmod(c,0o555)),
+                             'snapshot.json changed while it was verified')}
+        for i,(name,(change,why)) in enumerate(changes.items()):
+            with self.subTest(name):
+                c=Path(snap.make(self.root,self.s.environ,task='t11s2b',now='2026-06-%02d'%(i+1))['path']);real=snap._scan_dir_fd;done=[]
+                def scan(fd,*a,**k):
+                    if not done:done.append(1);change(c)
+                    return real(fd,*a,**k)
+                with patch.object(snap,'_scan_dir_fd',side_effect=scan):v=snap.verify(c)
+                self.assertEqual(v['result'],'MODIFIED',v);self.assertIn(why,v['detail'])
     def test_t11s2b_cli_exit_codes(self):
         run=lambda *a:subprocess.run([PY,str(ROOT/'tools/agent_snapshot.py'),*a],capture_output=True,text=True)
         ok=run('verify',str(self.c));self.assertEqual(ok.returncode,0,ok.stderr);self.assertEqual(json.loads(ok.stdout)['result'],'OK')
@@ -690,10 +828,18 @@ class Delete(Base):
             c=Path(snap.make(self.root,self.s.environ,task='t11s2b',now='2026-03-01')['path'])
         r=snap.delete(c,self.root)
         self.assertEqual((r['status'],r['maker_tool_sha256']),('DELETED','a'*64));self.assertNotEqual(r['current_tool_sha256'],'a'*64)
+    def restored_then(self, fn):
+        """_unlink_tree that runs fn(<snapshot path>) once, on its top-level call: after delete restored the write bits,
+        before its first unlink (DC-S2B-FD (5): the hook between the last check and the next change)."""
+        real=snap._unlink_tree;done=[]
+        def hooked(fd,*a,**k):
+            if not done:done.append(1);fn(self.c)
+            return real(fd,*a,**k)
+        return patch.object(snap,'_unlink_tree',side_effect=hooked)
     def test_t11s2b_a_new_entry_during_deletion_stops_with_counts_and_keeps_snapshot_json(self):
         def stray(path):
             d=path/'pi';os.chmod(d,0o755);write(d/'stray','x',0o444)
-        r=snap.delete(self.c,self.root,on_prescanned=stray)
+        with self.restored_then(stray):r=snap.delete(self.c,self.root)
         self.assertEqual(r['status'],'PARTIAL',r);self.assertEqual(r['reason'],'unregistered entry pi/stray')
         self.assertTrue((self.c/'snapshot.json').exists());self.assertGreater(r['remaining'],0);self.assertGreater(r['deleted'],0)
         self.assertEqual(stat.S_IMODE((self.c/'pi/stray').stat().st_mode),0o444)  # S2B-R-102 (M4): never chmodded
@@ -732,9 +878,7 @@ class Delete(Base):
         n=self.c/'node/bin/node';self.assertEqual((stat.S_IMODE(n.stat().st_mode),n.read_text()),(0o555,'other'))
     def test_t11s2b_fix1_snapshot_json_outlives_an_unregistered_entry_that_sorts_after_it(self):
         # S2B-R-102 (M6): snapshot.json is skipped in the bottom-up pass, not just reached last by sort order.
-        def stray(p):
-            os.chmod(p,0o755);write(p/'z-stray','x',0o444);os.chmod(p,0o555)
-        r=snap.delete(self.c,self.root,on_prescanned=stray)
+        with self.restored_then(lambda p:write(p/'z-stray','x',0o444)):r=snap.delete(self.c,self.root)
         self.assertEqual((r['status'],r['reason']),('PARTIAL','unregistered entry z-stray'),r)
         self.assertTrue((self.c/'snapshot.json').is_file());self.assertEqual(stat.S_IMODE((self.c/'z-stray').stat().st_mode),0o444)
     def test_t11s2b_fix1_a_trailing_slash_never_follows_a_snapshot_named_link(self):
@@ -800,6 +944,42 @@ class Delete(Base):
         self.assertEqual((r['status'],r['deleted'],r['remaining']),('PARTIAL',7,total-7),r)
         self.assertIn('SIGTERM',r['reason']);self.assertTrue((self.c/'snapshot.json').is_file())
         self.assertIs(signal.getsignal(signal.SIGTERM),self.handlers)
+    # ---- fix round 2 (DC-S2B-FD)
+    def test_t11s2b_fix2_a_stray_made_after_the_prescan_stops_before_its_directory_changes(self):
+        # A directory's identity carries st_ctime: a new entry in it stops delete before that directory's fchmod.
+        def stray(path):
+            d=path/'pi';os.chmod(d,0o755);write(d/'stray','x',0o444);os.chmod(d,0o555)
+        r=snap.delete(self.c,self.root,on_prescanned=stray)
+        self.assertEqual((r['status'],r['reason'],r['deleted']),('PARTIAL','unregistered entry pi/stray',0),r)
+        self.assertEqual(stat.S_IMODE((self.c/'pi').stat().st_mode),0o555)  # pi itself never chmodded
+        self.assertEqual(stat.S_IMODE((self.c/'pi/stray').stat().st_mode),0o444);self.assertTrue((self.c/'snapshot.json').is_file())
+    def test_t11s2b_fix2_an_entry_changed_in_place_after_the_prescan_is_never_chmodded_or_deleted(self):
+        # S2B-R-350/300: same (st_dev, st_ino), new st_ctime (what a reused inode number looks like) -> not the entry.
+        n=self.c/'node/bin/node'
+        r=snap.delete(self.c,self.root,on_prescanned=lambda p:os.chmod(p/'node/bin/node',0o555))
+        self.assertEqual((r['reason'],r['deleted']),('node/bin/node changed after the pre-scan',0),r)
+        self.assertEqual(stat.S_IMODE(n.stat().st_mode),0o555);self.assertTrue((self.c/'snapshot.json').is_file())
+    def test_t11s2b_fix2_an_entry_changed_in_place_after_its_restore_is_never_unlinked(self):
+        # S2B-R-350/300: the unlink compares the entry, opened O_NOFOLLOW through its directory fd, with its identity
+        # after delete's own write restore.
+        n=self.c/'node/bin/node'
+        with self.restored_then(lambda p:os.chmod(p/'node/bin/node',0o755)):r=snap.delete(self.c,self.root)
+        self.assertEqual((r['status'],r['reason']),('PARTIAL','node/bin/node changed after the pre-scan'),r)
+        self.assertTrue(n.is_file());self.assertTrue((self.c/'snapshot.json').is_file())
+    def test_t11s2b_fix2_a_registered_symlink_replaced_after_the_restore_is_never_unlinked(self):
+        # S2B-R-301 (M16): symlinks are never restored, so the unlink's identity check is their only guard.
+        def replace(p):
+            l=p/'bin/pi';t=os.readlink(l);os.symlink(t,p/'bin/pi.new');os.replace(p/'bin/pi.new',l)
+        with self.restored_then(replace):r=snap.delete(self.c,self.root)
+        self.assertEqual((r['status'],r['reason']),('PARTIAL','bin/pi changed after the pre-scan'),r)
+        self.assertTrue((self.c/'bin/pi').is_symlink());self.assertTrue((self.c/'snapshot.json').is_file())
+    def test_t11s2b_fix2_a_registered_symlink_changed_in_place_after_the_restore_is_never_unlinked(self):
+        # S2B-R-301 (M16): the same symlink inode with a new st_ctime; its directory is unchanged, so only the unlink's
+        # own identity check sees it.
+        n=self.c/'bin/pi'
+        with self.restored_then(lambda p:os.utime(p/'bin/pi',ns=(1,1),follow_symlinks=False)):r=snap.delete(self.c,self.root)
+        self.assertEqual((r['status'],r['reason']),('PARTIAL','bin/pi changed after the pre-scan'),r)
+        self.assertTrue(n.is_symlink());self.assertTrue((self.c/'snapshot.json').is_file())
     def test_t11s2b_cli_delete(self):
         p=subprocess.run([PY,str(ROOT/'tools/agent_snapshot.py'),'delete','--path',str(self.c),'--root',str(self.root)],capture_output=True,text=True)
         self.assertEqual(p.returncode,0,p.stderr);self.assertEqual(json.loads(p.stdout)['status'],'DELETED')
