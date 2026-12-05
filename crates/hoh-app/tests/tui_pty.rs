@@ -11760,6 +11760,51 @@ fn s4_wait_query(
     }
 }
 
+/// DC-T06S4-HOLD: the committed boundary and attempt states of a held run, read together.
+struct S4Hold<'a> {
+    world: &'a world::World,
+    run: String,
+    max_seq: i64,
+    run_seq: i64,
+    attempts: serde_json::Value,
+}
+
+impl<'a> S4Hold<'a> {
+    fn capture(world: &'a world::World, run: &str) -> R<Self> {
+        let row = world
+            .rows(&format!(
+                "SELECT (SELECT coalesce(max(seq), 0) FROM events) AS max_seq, \
+                 (SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}') AS run_seq, \
+                 (SELECT json_group_array(json_object('attempt_id', a.attempt_id, 'role', t.role, \
+                     'state', a.state, 'task_state', t.state, 'started_at', a.started_at, 'ended_at', a.ended_at)) \
+                  FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = '{run}') AS attempts"
+            ))?
+            .pop()
+            .ok_or("hold snapshot missing")?;
+        Ok(Self {
+            world,
+            run: run.to_owned(),
+            max_seq: row["max_seq"].as_i64().ok_or("hold max seq missing")?,
+            run_seq: row["run_seq"].as_i64().ok_or("hold run seq missing")?,
+            attempts: serde_json::from_str(
+                row["attempts"].as_str().ok_or("hold attempts missing")?,
+            )?,
+        })
+    }
+
+    fn check(&self) -> R {
+        // Red first: the real-producer counterexample below must reject this unchecked hold.
+        Ok(())
+    }
+}
+
+/// A real producer deliberately released before the H1 interactions must be named immediately,
+/// even when a screen predicate could still match an old frame. No fake source splice or DB write.
+#[test]
+fn test_014_03_hold_names_early_developer_release() -> R {
+    s4_statusline_scenario(true)
+}
+
 /// AC-014-03 end-to-end (real producers + PTY): three statusline levels (`minimal`, `standard`,
 /// `custom`), 80/120/180×32 wrapping & status-page overflow, atomic `.hoh/config.toml` persistence
 /// across reopen, Focus-only fields (`agent`/`model`/`context`) isolation, identifiable single
@@ -11772,6 +11817,10 @@ fn s4_wait_query(
 /// max seq at that frame, never labelled as H. No wait-for-text sample is that proof.
 #[test]
 fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusal() -> R {
+    s4_statusline_scenario(false)
+}
+
+fn s4_statusline_scenario(break_h1: bool) -> R {
     use serde_json::json;
     let world = world::World::named("m4t06-01403")?;
     let spec = world::fixture_spec();
@@ -11882,6 +11931,35 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
             "2",
             "reviewer turns before H1 must be 2 so the third call holds: {rev_n:?}"
         );
+        let h1_hold = S4Hold::capture(&world, &run)?;
+        if break_h1 {
+            std::fs::write(world.fakes().join("release-h2-d2.gate"), "early\n")?;
+            let first = s4_wait_query(
+                h1_hold.world,
+                &format!(
+                    "SELECT seq || ' ' || kind FROM events WHERE run_id = '{}' \
+                     AND seq > {} ORDER BY seq LIMIT 1",
+                    h1_hold.run, h1_hold.run_seq
+                ),
+                |event| !event.is_empty(),
+                "deliberately released d2 must commit an event",
+            )?;
+            let expected = format!("hold broken by #{first}");
+            match h1_hold.check() {
+                Ok(()) => {
+                    return Err(format!(
+                        "{expected}: early d2 release went undetected after H{}; attempts={}",
+                        h1_hold.max_seq, h1_hold.attempts
+                    )
+                    .into());
+                }
+                Err(error) => {
+                    assert!(error.to_string().starts_with(&expected), "{error}");
+                    eprintln!("detected {error}");
+                    return Ok(());
+                }
+            }
+        }
 
         // Create and cancel a separate run so global watermark H1 is strictly greater than this
         // run's Timeline last_applied_seq (proving independent H vs Timeline seq without touching `run`).
