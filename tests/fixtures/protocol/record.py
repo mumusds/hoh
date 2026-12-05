@@ -6,6 +6,14 @@ Usage: python3 tests/fixtures/protocol/record.py [--agents claude,codex,pi] [--c
 With --cases only the named cases run (M4-T11 S1-b): the read-file-success case of each transport, recorded into a new
 version directory that must not exist yet; the legacy cases run only together, without --cases.
 
+    python3 tests/fixtures/protocol/record.py --cases <case>,... --agent-snapshot <C'>   (or HOH_AGENT_SNAPSHOT=<C'>)
+
+records those cases with the copies in a registered agent snapshot C' (docs/adr/ADR-045.md decision 2, S2-b3), resolved
+as record_faults.py resolves them (the same Snapshot class): `agent_snapshot.py verify` OK before anything starts and
+again before publishing, claude and codex are `<C'>/bin/<agent>`, pi is `<C'>/node/bin/node` running the registered
+entry, every child gets PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin, and provenance.json binds the snapshot id, closure and
+snapshot.json hash. The logins and Pi's isolation are S1-b's unchanged.
+
 Every case runs in a fresh temporary Git repository OUTSIDE this checkout (no project CLAUDE.md or
 AGENTS.md leaks in) with the parent agent session variables removed. The operator's user-level agent
 configuration (plugins, hooks, auth) still applies and is recorded as-is; it cannot be isolated
@@ -1451,10 +1459,13 @@ def write_manifest(root: Path = HERE) -> None:
     except ValueError:  # truncated by an interrupted write before writes became atomic (M0R4-03)
         print(f'warning: {path} is not valid JSON; rebuilding it from provenance.json files only', file=sys.stderr)
         previous = {}
-    for agent_dir in (p for p in root.iterdir() if p.is_dir() and not p.name.startswith(('_', '.'))):
+    # Only the agents' directories: `_provider-faults/`, `_snapshot-probes/` and the family table's `families/` are not
+    # a CLI version's recordings (S2-b3).
+    agent_dirs = sorted(p for p in root.iterdir() if p.is_dir() and p.name in AGENTS)
+    for agent_dir in agent_dirs:
         recover(agent_dir)  # an interrupted publish must not hide its version (M0R4-02)
     agents: dict[str, dict] = {}
-    for agent_dir in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(('_', '.'))):
+    for agent_dir in agent_dirs:
         name = agent_dir.name
         for version_dir in sorted(p for p in agent_dir.iterdir() if p.is_dir() and not p.name.startswith('.')):
             cases = {}
