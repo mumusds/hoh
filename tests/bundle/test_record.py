@@ -531,7 +531,7 @@ class SnapshotInput(unittest.TestCase):
         """Stands in for record.run: the copies' version lines, help, schema export and login status."""
         lines=lines or {'claude':b'2.1.333 (Claude Code)\n','codex':b'codex-cli 0.171.0\n'}
         def run(argv,stdin,cwd,timeout=300,env=None,descendant_grace=5):
-            if seen is not None:seen.append((list(argv),dict(env or {})))
+            if seen is not None:seen.append((list(argv),dict(env or record.ENV)))  # Proc's own default: ENV
             args=argv[1:]
             if args==['--version']:return lines[Path(argv[0]).name],b'',0,record.Stopped('exited')
             if args[:2]==['app-server','generate-json-schema']:
@@ -580,7 +580,8 @@ class SnapshotInput(unittest.TestCase):
                 self.assertEqual(launch.argv(['--help'])[0],str(self.c/reg['agents'][agent]['launcher_relpath']))
                 launch.version();launch.help_hashes(None)
                 self.assertTrue(all(argv[0]==str(self.c/f'bin/{agent}') for argv,_ in seen[n:]),seen[n:])
-            record.claude_read_file(rec,record.ClaudeLaunch())
+            crec=record.Recording('claude','2.1.333',self.base/'protocol',self.base/'failed');self.addCleanup(shutil.rmtree,crec.dir,True)
+            record.claude_read_file(crec,record.ClaudeLaunch())
             self.assertEqual(seen[-1][0][:2],[str(self.c/'bin/claude'),'-p'])
             self.assertEqual((seen[-1][1]['DISABLE_AUTOUPDATER'],seen[-1][1]['DISABLE_UPDATES']),('1','1'))
             codex=record.CodexLaunch()

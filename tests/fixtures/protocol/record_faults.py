@@ -46,7 +46,6 @@ _spec = importlib.util.spec_from_file_location('record', HERE / 'record.py')
 record = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(record)
 expect, typed = record.expect, record.typed
-import agent_snapshot  # noqa: E402  (tools/ is on sys.path through record.py)
 
 # --- the fake provider ---------------------------------------------------------------------------------------------
 
@@ -569,57 +568,9 @@ record.VALIDATORS.update(VALIDATORS)  # record.Recording.save judges each case b
 
 # --- the agent snapshot C' (ADR-045 decision 2) ---------------------------------------------------------------------
 
-SNAPSHOT_TAIL = '/usr/bin:/bin'
-SWITCHES = {'DISABLE_AUTOUPDATER': '1', 'DISABLE_UPDATES': '1'}  # the E-probe update switches (decision 2)
-
-
-class SnapshotRefused(RuntimeError):
-    """The agent snapshot does not verify OK (NOT_REGISTERED or MODIFIED), or changed during the run."""
-
-
-class Snapshot:
-    """A registered agent snapshot: verified OK on construction, every agent resolved from its snapshot.json."""
-
-    def __init__(self, path: Path | str):
-        res, reg = agent_snapshot.verify_registration(Path(path))
-        if res['result'] != 'OK' or reg is None:
-            raise SnapshotRefused(f'agent snapshot {path}: verify {res["result"]}: {res["detail"]}')
-        self.verified, self.reg, self.path = res, reg, Path(res['path'])
-
-    @property
-    def env_path(self) -> str:
-        return f'{self.path}/bin:{self.path}/node/bin:{SNAPSHOT_TAIL}'
-
-    def launcher(self, agent: str) -> Path:
-        return self.path / self.reg['agents'][agent]['launcher_relpath']
-
-    def implementation(self, agent: str) -> Path:
-        return self.path / self.reg['agents'][agent]['implementation_relpath']
-
-    def node(self) -> Path:
-        return self.path / self.reg['node']['relpath']
-
-    def version(self, agent: str) -> str:
-        return self.reg['agents'][agent]['semver']
-
-    def version_line(self, agent: str) -> str:
-        return self.reg['agents'][agent]['version_line']
-
-    def identity(self, agent: str) -> dict:
-        """The snapshot's identity and the agent's registered copies, hashed now (before == after is required)."""
-        a = self.reg['agents'][agent]
-        return {'agent_snapshot': {k: self.verified[k] for k in ('path', 'snapshot_id', 'closure_sha256', 'snapshot_json_sha256')},
-                'launcher_relpath': a['launcher_relpath'], 'launcher_sha256': record.file_sha256(self.launcher(agent)),
-                'implementation_relpath': a['implementation_relpath'],
-                'implementation_sha256': record.file_sha256(self.implementation(agent)),
-                'node_relpath': self.reg['node']['relpath'], 'node_sha256': record.file_sha256(self.node())}
-
-    def check(self) -> None:
-        """verify again: still OK and still the same registration."""
-        res = agent_snapshot.verify(self.path)
-        if res['result'] != 'OK' or any(res[k] != self.verified[k] for k in ('snapshot_id', 'closure_sha256', 'snapshot_json_sha256')):
-            raise SnapshotRefused(f'agent snapshot {self.path} changed: verify {res["result"]} {res["closure_sha256"]}: {res["detail"]}')
-
+# One resolution for both recorders: record.py's (S2-b3 records its live --cases on the same snapshot input).
+SNAPSHOT_TAIL, SWITCHES = record.SNAPSHOT_TAIL, record.SWITCHES
+SnapshotRefused, Snapshot = record.SnapshotRefused, record.Snapshot
 
 SNAPSHOT: Snapshot | None = None  # set by inside() when the run records a snapshot's copies
 
