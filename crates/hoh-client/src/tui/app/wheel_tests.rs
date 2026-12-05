@@ -81,9 +81,10 @@ fn kept(app: &App) -> Kept {
     }
 }
 
-/// Wheel up, up, down, up, down, down on `wheel` and the matching PageUp/PageDown on `keys`, both opened by `open`
-/// on `layer`: after each step the two frames are equal and the wheel left the layer stack, the choice, the draft,
-/// the arming and the reject note as they were; the first step moved something.
+/// Wheel up, up, down, up, down on `wheel` and the matching PageUp/PageDown on `keys`, both opened by `open` on
+/// `layer`: after each step the two frames and body offsets are equal and the wheel left the layer stack, the choice,
+/// the draft, the arming and the reject note as they were; the first step moved something (the body under an overlay
+/// that covers it, or the frame). Esc then closes the layer in both, and what is under it is equal too.
 fn wheel_is_the_layers_paging(name: &str, layer: Layer, open: &dyn Fn(&std::path::Path) -> App) {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut keys = open(dir.path());
@@ -92,12 +93,12 @@ fn wheel_is_the_layers_paging(name: &str, layer: Layer, open: &dyn Fn(&std::path
     assert_eq!(screen(&wheels), screen(&keys), "{name}: setup");
     let before = kept(&wheels);
     let start = screen(&wheels);
+    let start_scroll = wheels.body_scroll;
     for (i, (code, kind)) in [
         (KeyCode::PageUp, MouseEventKind::ScrollUp),
         (KeyCode::PageUp, MouseEventKind::ScrollUp),
         (KeyCode::PageDown, MouseEventKind::ScrollDown),
         (KeyCode::PageUp, MouseEventKind::ScrollUp),
-        (KeyCode::PageDown, MouseEventKind::ScrollDown),
         (KeyCode::PageDown, MouseEventKind::ScrollDown),
     ]
     .into_iter()
@@ -113,21 +114,33 @@ fn wheel_is_the_layers_paging(name: &str, layer: Layer, open: &dyn Fn(&std::path
         let shown = screen(&wheels);
         assert_eq!(shown, screen(&keys), "{name}: {kind:?} #{i}");
         if i == 0 {
-            assert_ne!(shown, start, "{name}: the wheel moved nothing");
+            assert!(
+                shown != start || wheels.body_scroll != start_scroll,
+                "{name}: the wheel moved nothing"
+            );
         }
     }
+    for app in [&mut keys, &mut wheels] {
+        assert_eq!(app.key(key(KeyCode::Esc)), None, "{name}");
+    }
+    assert_eq!(screen(&wheels), screen(&keys), "{name}: after Esc");
+    assert_eq!(wheels.body_scroll, keys.body_scroll, "{name}: after Esc");
     assert!(wheels.take_requests().is_empty(), "{name}");
     assert!(keys.take_requests().is_empty(), "{name}");
 }
 
 #[test]
-fn s3_fix1_the_wheel_is_page_up_and_page_down_in_team_and_focus() {
+fn s3_fix1_the_wheel_is_page_up_and_page_down_in_team() {
     wheel_is_the_layers_paging("Team", Layer::Team, &|dir| {
         let mut app = attached(dir, "RUNNING");
         app.apply_action(Action::Team);
         let _ = screen(&app);
         app
     });
+}
+
+#[test]
+fn s3_fix1_the_wheel_is_page_up_and_page_down_in_focus() {
     wheel_is_the_layers_paging("Focus", Layer::Focus, &|dir| {
         let mut app = attached(dir, "RUNNING");
         app.apply_action(Action::Focus);

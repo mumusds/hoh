@@ -264,7 +264,7 @@ fn s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_after_its_deadl
 
 /// T07S3-101: while the window is being resized (SIGWINCH every 100 ms for 1.5 s) an unfinished `ESC [` or `ESC O`
 /// is still settled at its deadline, 500 ms after it was read (ESC and one byte: Alt with that key, ADR-014
-/// decision 1): the signals end the loop's waits but never restart them. A key typed after the stream is decoded as
+/// decision 1), while the signals go on: they end the loop's waits but never restart them. A key typed after the stream is decoded as
 /// itself, not swallowed as the sequence's final byte.
 #[test]
 fn s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open() -> R {
@@ -287,10 +287,19 @@ fn s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open() -> R {
             winches += 1;
         }
         let typed = read.elapsed();
+        // Settled at its deadline while the signals went on, not only once the next key came: a wait restarted by
+        // each signal would still hold the sequence here, and the key would merely settle it late.
+        let during = c.events_since(at)?;
         c.send(b"a")?;
         eprintln!(
-            "S3 fix1 {label}: {winches} SIGWINCH, 'a' typed {typed:?} after {start:?} was read; events {:?}",
+            "S3 fix1 {label}: {winches} SIGWINCH, 'a' typed {typed:?} after {start:?} was read; events before it \
+             {during:?}, after {:?}",
             c.events_since(at)?
+        );
+        assert_eq!(
+            during,
+            std::slice::from_ref(&settled),
+            "{label}: not settled at its deadline"
         );
         assert_eq!(c.events_since(at)?, [settled, ch('a')], "{label}");
         assert_eq!(c.draft()?, "a", "{label}");
