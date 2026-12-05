@@ -9,6 +9,8 @@
 
 use super::blockers::{self, Claims};
 use super::need::{self, RunReason, SourceReason, TaskReason, VerifierReason, WorkReason};
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::writer::{self, Change, Commit, Ctx, Intent, NewEvent, StateCas};
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
@@ -229,7 +231,7 @@ impl Question {
 
 /// Run `run_id`'s open questions in the order they appeared (decision 6), read on `conn` (a writer's transaction or a
 /// reader's).
-pub fn open(conn: &Connection, run_id: &str) -> Result<Vec<Question>, PersistError> {
+pub(super) fn open(conn: &dyn Reads, run_id: &str) -> Result<Vec<Question>, PersistError> {
     let mut out = Vec::new();
     // The run's claims: the Commander's requests and the Runtime's run-level questions.
     let claims = Claims::load(conn, "", run_id)?;
@@ -246,12 +248,7 @@ pub fn open(conn: &Connection, run_id: &str) -> Result<Vec<Question>, PersistErr
     }
     // Every task BLOCKED (NEED_DECISION), by its anchor.
     let blocked: Vec<String> = {
-        let mut statement = conn
-            .prepare(
-                "SELECT task_id FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED' \
-                 AND blocked_reason = 'NEED_DECISION' ORDER BY created_seq, task_id",
-            )
-            .map_err(sqlite_error)?;
+        let mut statement = conn.statement(ReadSql::QuestionBlockedTasks)?;
         statement
             .query_map(params![run_id], |r| r.get(0))
             .map_err(sqlite_error)?
@@ -335,17 +332,14 @@ pub(super) fn check_invariants(tx: &Connection) -> Result<(), PersistError> {
 
 /// The Commander's question of PROPOSED request `decision_id`, held by claim `source`.
 fn commander(
-    conn: &Connection,
+    db: &dyn Reads,
     run_id: &str,
     source: &str,
     decision_id: &str,
 ) -> Result<Option<Question>, PersistError> {
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT payload_json, state FROM decisions WHERE decision_id = ?1 AND run_id = ?2",
-            params![decision_id, run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+    let row: Option<(String, String)> = db
+        .statement(ReadSql::QuestionDecision)?
+        .query_row(params![decision_id, run_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(sqlite_error)?;
     let Some((payload, state)) = row else {
@@ -356,7 +350,7 @@ fn commander(
     }
     let payload: Value = serde_json::from_str(&payload)
         .map_err(|e| PersistError::IntegrityViolation(format!("decision {decision_id}: {e}")))?;
-    let seq = asked_seq(conn, run_id, decision_id)?;
+    let seq = asked_seq(db, run_id, decision_id)?;
     Ok(Some(Question {
         question_id: decision_id.to_owned(),
         seq,
@@ -391,38 +385,33 @@ fn commander(
 }
 
 /// The seq of the `question.asked` of question `question_id`, else of its claim (a request asked before M2-T13).
-fn asked_seq(conn: &Connection, run_id: &str, question_id: &str) -> Result<i64, PersistError> {
+fn asked_seq(conn: &dyn Reads, run_id: &str, question_id: &str) -> Result<i64, PersistError> {
     let seq: Option<i64> = conn
-        .query_row(
-            "SELECT min(seq) FROM events WHERE run_id = ?1 AND kind = ?2 \
-             AND json_extract(payload_json, '$.question_id') = ?3",
-            params![run_id, need::QUESTION_ASKED, question_id],
-            |r| r.get(0),
-        )
+        .statement(ReadSql::QuestionAskedSeq)?
+        .query_row(params![run_id, need::QUESTION_ASKED, question_id], |r| {
+            r.get(0)
+        })
         .map_err(sqlite_error)?;
     if let Some(seq) = seq {
         return Ok(seq);
     }
-    conn.query_row(
-        "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?1 AND kind = 'run.blocker_claimed' \
-         AND json_extract(payload_json, '$.source') = ?2",
-        params![run_id, format!("commander:{question_id}")],
-        |r| r.get(0),
-    )
-    .map_err(sqlite_error)
+    conn.statement(ReadSql::QuestionClaimSeq)?
+        .query_row(params![run_id, format!("commander:{question_id}")], |r| {
+            r.get(0)
+        })
+        .map_err(sqlite_error)
 }
 
 /// The Runtime's run-level question of `reason`, held by claim `source`: its latest `question.asked`.
 fn runtime(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     source: &str,
     reason: RunReason,
 ) -> Result<Option<Question>, PersistError> {
     let row: Option<(i64, String, String)> = conn
+        .statement(ReadSql::RuntimeQuestion)?
         .query_row(
-            "SELECT seq, event_id, payload_json FROM events WHERE run_id = ?1 AND kind = ?2 \
-             AND json_extract(payload_json, '$.reason') = ?3 ORDER BY seq DESC LIMIT 1",
             params![run_id, need::QUESTION_ASKED, reason.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -467,7 +456,7 @@ fn owned(choices: &[(&str, &str)]) -> Vec<(String, String)> {
 /// Task `task`'s question, by its anchor (decision 6): with a repair refusal standing, its latest refusal; else its
 /// latest `need_decision` (a re-block while refused is never one).
 fn task_question(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     task: &str,
     refused: &std::collections::BTreeSet<String>,
@@ -478,23 +467,11 @@ fn task_question(
     // text (DC-CR046e amendments).
     let latest = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
     let row: Option<(i64, String, String)> = if refusal {
-        conn.query_row(
-            "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' \
-             AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') IN \
-             ('local_repairs_exhausted', 'protocol_repairs_exhausted', 'reverify_exhausted') \
-             AND seq > coalesce((SELECT max(c.seq) FROM events c WHERE c.kind = 'repair.refusal_cleared' \
-             AND c.run_id = ?1 AND json_extract(c.payload_json, '$.task_id') = ?2), 0) ORDER BY seq DESC LIMIT 1",
-            params![run_id, task],
-            latest,
-        )
+        conn.statement(ReadSql::TaskRefusalQuestion)?
+            .query_row(params![run_id, task], latest)
     } else {
-        conn.query_row(
-            "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' \
-             AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') <> 'repair_refused' \
-             ORDER BY seq DESC LIMIT 1",
-            params![run_id, task],
-            latest,
-        )
+        conn.statement(ReadSql::TaskQuestion)?
+            .query_row(params![run_id, task], latest)
     }
     .optional()
     .map_err(sqlite_error)?;
@@ -524,11 +501,8 @@ fn task_question(
             .and_then(|all| super::closing::current(all, task))
     {
         let state: Option<String> = conn
-            .query_row(
-                "SELECT state FROM candidates WHERE candidate_id = ?1",
-                params![round.candidate],
-                |r| r.get(0),
-            )
+            .statement(ReadSql::QuestionCandidateState)?
+            .query_row(params![round.candidate], |r| r.get(0))
             .optional()
             .map_err(sqlite_error)?;
         verifying = state.as_deref() == Some("VERIFYING");

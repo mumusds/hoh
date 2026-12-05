@@ -2,6 +2,8 @@
 //! its own transaction beside the new binding, a handoff.prepared event and one runtime session.start notice to the
 //! new holder carrying its checkpoint package (b2, b4).
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::{PersistError, sqlite_error};
 use crate::handoff::{self, RoleChange};
 use crate::protocol::HandoffState;
@@ -32,20 +34,20 @@ pub(super) fn spec(conn: &Connection, run_id: &str) -> Result<Option<(String, u6
 /// Whether run `run_id`'s `role` at `role_epoch` still waits for its first input: its session.start notice is there
 /// and not delivered (decision 4). Such a holder is dispatched nothing, so no task reaches it before its package.
 pub(super) fn first_input_pending(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     role: &str,
     role_epoch: i64,
 ) -> Result<bool, PersistError> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM outbox WHERE message_id = ?1 AND state <> 'ACKED')",
-        params![crate::ids::child_id(
-            run_id,
-            &format!("session-start/{role}/{role_epoch}")
-        )],
-        |r| r.get(0),
-    )
-    .map_err(sqlite_error)
+    conn.statement(ReadSql::PendingFirstInput)?
+        .query_row(
+            params![crate::ids::child_id(
+                run_id,
+                &format!("session-start/{role}/{role_epoch}")
+            )],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_error)
 }
 
 /// Whether run `run_id`'s `role` at `role_epoch`, in its session `session_id`, owes its first input (decision 4,

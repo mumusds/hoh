@@ -5,7 +5,7 @@
 //! ready, every read is bounded whatever the Run's history (M4T06S3-105; listed in CR-046
 //! `CONDITIONAL_READS`/`OUTSIDE_INVENTORY`, not in the named 20):
 //!
-//! - [`BINDING_WINDOW`], once per binding: the binding's own latest [`WINDOW`] rows (its Run, role
+//! - [`ReadSql::ActivityBindingWindow`], once per binding: the binding's own latest [`WINDOW`] rows (its Run, role
 //!   and epoch) in the serving generation at seq <= H, by index `ui_events_binding_seq` (CR-052,
 //!   M4T06S3-200), with their events. The UI reducer gives every event of an attempt its role and
 //!   epoch (ui.rs `index_base`), so the window holds the binding's tool, message, activity and
@@ -13,44 +13,30 @@
 //!   Runs and older epochs of the role are never read. A fact older than the binding's latest
 //!   [`WINDOW`] rows does not classify, and a Run-level wait older than a full window's oldest
 //!   row is never applied to it (ADR-041, M4-T06 S3 fix2).
-//! - [`IN_FLIGHT`], once: the Run's PREPARED, STARTING and RUNNING attempts, through its LEASED and
+//! - [`ReadSql::ActivityInFlight`], once: the Run's PREPARED, STARTING and RUNNING attempts, through its LEASED and
 //!   RUNNING tasks (retry.rs:432) by `tasks_run_state` and `attempts_task`.
-//! - [`LATEST_ROUND_WAITED`] and [`LATEST_RUN_WAITING`], once each: the roles of the tasks the
+//! - [`ReadSql::ActivityLatestSessionModel`], once per binding: the newest attempt of its session,
+//!   bounded by LIMIT 1 on `attempts_session`; only the matching epoch supplies a model.
+//! - [`ReadSql::ActivityLatestRoundWaited`] and [`ReadSql::ActivityLatestRunWaiting`], once each: the roles of the tasks the
 //!   Run's latest `schedule.round` waited (rounds.rs:380-420) and its latest `run.waiting` lists
 //!   (retry.rs:822-829), each the newest event of its kind by `events_run_kind`, LIMIT 1.
 //!
 //! Classification is [`crate::verification::activity_view::project_with`].
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::{PersistError, sqlite_error};
 use crate::verification::activity_view::{
     ActivityView, AttemptInput, BindingInput, FactInput, RoleMark, Wait, project_with,
 };
-use rusqlite::{Connection, params};
+use rusqlite::params;
 
-/// How many of a binding's latest indexed rows its window reads (the LIMIT of [`BINDING_WINDOW`]).
+/// How many of a binding's latest indexed rows its window reads (the LIMIT of [`ReadSql::ActivityBindingWindow`]).
 const WINDOW: usize = 256;
-
-/// The binding's latest [`WINDOW`] indexed rows of generation `?1` at seq <= `?3` (`?2` the role,
-/// `?4` the Run, `?5` the epoch), oldest first, by `ui_events_binding_seq` (CR-052): bounded
-/// whatever the history of the Run, of other Runs and of older epochs (M4T06S3-105, -200).
-const BINDING_WINDOW: &str = "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq FROM ui_event_index INDEXED BY ui_events_binding_seq WHERE generation = ?1 AND run_id = ?4 AND role = ?2 AND role_epoch = ?5 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq";
-
-/// The Run's in-flight attempts (role, epoch, state, pid, resolved_model).
-const IN_FLIGHT: &str = "SELECT t.role, a.role_epoch, a.state, a.pid, a.resolved_model FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')";
-
-/// The newest attempt's epoch and resolved model for a binding's session, bounded by LIMIT 1 on
-/// `attempts_session` (M4T06S3-105).
-const LATEST_SESSION_MODEL: &str = "SELECT a.role_epoch, a.resolved_model FROM (SELECT rowid FROM attempts WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1) w JOIN attempts a ON a.rowid = w.rowid";
-
-/// The roles of the tasks the Run's latest `schedule.round` at seq <= `?2` waited, with its seq and time.
-const LATEST_ROUND_WAITED: &str = "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'schedule.round' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waited') JOIN tasks t ON t.task_id = json_each.value";
-
-/// The roles of the tasks the Run's latest `run.waiting` at seq <= `?2` lists, with its seq and time.
-const LATEST_RUN_WAITING: &str = "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'run.waiting' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waiting') JOIN tasks t ON t.task_id = json_each.value";
 
 /// Activity projection of `run_id` at `watermark`. `index` is the status `projection.ui` just read.
 pub(super) fn load(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     watermark: i64,
     index: &super::ui_projection::UiServingIndexStatus,
@@ -89,10 +75,16 @@ pub(super) fn load(
         facts.extend(window);
     }
     let attempts = in_flight(conn, run_id)?;
-    let mut marks = latest_marks(conn, LATEST_ROUND_WAITED, run_id, watermark, Wait::Queue)?;
+    let mut marks = latest_marks(
+        conn,
+        ReadSql::ActivityLatestRoundWaited,
+        run_id,
+        watermark,
+        Wait::Queue,
+    )?;
     marks.extend(latest_marks(
         conn,
-        LATEST_RUN_WAITING,
+        ReadSql::ActivityLatestRunWaiting,
         run_id,
         watermark,
         Wait::Service,
@@ -108,13 +100,13 @@ pub(super) fn load(
 }
 
 fn binding_window(
-    conn: &Connection,
+    conn: &dyn Reads,
     generation: i64,
     run_id: &str,
     watermark: i64,
     binding: &BindingInput,
 ) -> Result<Vec<FactInput>, PersistError> {
-    let mut statement = conn.prepare(BINDING_WINDOW).map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::ActivityBindingWindow)?;
     let rows = statement
         .query_map(
             params![
@@ -152,8 +144,8 @@ fn binding_window(
     Ok(facts)
 }
 
-fn in_flight(conn: &Connection, run_id: &str) -> Result<Vec<AttemptInput>, PersistError> {
-    let mut statement = conn.prepare(IN_FLIGHT).map_err(sqlite_error)?;
+fn in_flight(conn: &dyn Reads, run_id: &str) -> Result<Vec<AttemptInput>, PersistError> {
+    let mut statement = conn.statement(ReadSql::ActivityInFlight)?;
     let rows = statement
         .query_map(params![run_id], |row| {
             Ok(AttemptInput {
@@ -169,11 +161,11 @@ fn in_flight(conn: &Connection, run_id: &str) -> Result<Vec<AttemptInput>, Persi
 }
 
 fn latest_session_model(
-    conn: &Connection,
+    conn: &dyn Reads,
     session_id: &str,
     role_epoch: i64,
 ) -> Result<Option<String>, PersistError> {
-    let mut statement = conn.prepare(LATEST_SESSION_MODEL).map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::ActivityLatestSessionModel)?;
     let mut rows = statement
         .query_map(params![session_id], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
@@ -189,13 +181,13 @@ fn latest_session_model(
 }
 
 fn latest_marks(
-    conn: &Connection,
-    sql: &str,
+    conn: &dyn Reads,
+    sql: ReadSql,
     run_id: &str,
     watermark: i64,
     wait: Wait,
 ) -> Result<Vec<RoleMark>, PersistError> {
-    let mut statement = conn.prepare(sql).map_err(sqlite_error)?;
+    let mut statement = conn.statement(sql)?;
     let rows = statement
         .query_map(params![run_id, watermark], |row| {
             Ok(RoleMark {

@@ -922,27 +922,23 @@ pub(super) fn snapshot(
 
 /// The run `run_id` and the highest event seq, inside the caller's read transaction.
 pub(super) fn snapshot_rows(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
 ) -> Result<Option<(RunRow, i64)>, PersistError> {
     {
         let run = conn
-            .query_row(
-                "SELECT run_id, project_id, state, mode, revision, resume_state, blocked_reason FROM runs \
-                 WHERE run_id = ?1",
-                params![run_id],
-                |r| {
-                    Ok(RunRow {
-                        run_id: r.get(0)?,
-                        project_id: r.get(1)?,
-                        state: r.get(2)?,
-                        mode: r.get(3)?,
-                        revision: r.get(4)?,
-                        resume_state: r.get(5)?,
-                        blocked_reason: r.get(6)?,
-                    })
-                },
-            )
+            .statement(ReadSql::RunSnapshot)?
+            .query_row(params![run_id], |r| {
+                Ok(RunRow {
+                    run_id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    state: r.get(2)?,
+                    mode: r.get(3)?,
+                    revision: r.get(4)?,
+                    resume_state: r.get(5)?,
+                    blocked_reason: r.get(6)?,
+                })
+            })
             .optional()
             .map_err(sqlite_error)?;
         Ok::<_, PersistError>(match run {
@@ -1003,16 +999,10 @@ pub struct DegradedTracking {
 
 /// Run `run_id`'s attempts tracked by the /proc scan, in the order their tracking was recorded.
 fn degraded_tracking(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
 ) -> Result<Vec<DegradedTracking>, PersistError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT json_extract(payload_json, '$.attempt_id'), coalesce(json_extract(payload_json, '$.reason'), '') \
-             FROM events WHERE run_id = ?1 AND kind = 'attempt.tracking' \
-             AND json_extract(payload_json, '$.tracking') = 'proc' ORDER BY seq",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::DegradedTracking)?;
     let rows = statement
         .query_map(params![run_id], |r| {
             Ok(DegradedTracking {
@@ -1025,13 +1015,8 @@ fn degraded_tracking(
 }
 /// The attempts of run `run_id` that are prepared, start or run (DC-FLAKE35, DCF35-INT-1): getRun's `proof_held` keeps
 /// the host's held proofs of these only.
-fn run_live_attempts(conn: &Connection, run_id: &str) -> Result<Vec<String>, PersistError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT a.attempt_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1 \
-             AND a.state IN ('PREPARED', 'STARTING', 'RUNNING') ORDER BY a.attempt_id",
-        )
-        .map_err(sqlite_error)?;
+fn run_live_attempts(conn: &dyn Reads, run_id: &str) -> Result<Vec<String>, PersistError> {
+    let mut statement = conn.statement(ReadSql::RunLiveAttempts)?;
     let rows = statement
         .query_map(params![run_id], |r| r.get(0))
         .map_err(sqlite_error)?;

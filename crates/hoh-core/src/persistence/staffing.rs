@@ -6,6 +6,7 @@
 //! "staffing/<role>/<epoch>"), n)` with n the series' count plus one (M2T15D-202); the latest by seq is the epoch's
 //! staffing state.
 
+use super::read_handle::Reads;
 use super::team::TeamConfig;
 use super::writer::{self, Commit, Ctx, Intent, NewEvent, NewOutbox};
 use super::{PersistError, sqlite_error};
@@ -296,7 +297,7 @@ fn stem(run_id: &str, role: &str, role_epoch: i64) -> String {
 /// The change run `run_id`'s `role` holds pending at `role_epoch` (decision 5): the epoch's latest staffing event, when
 /// it is a `team.binding_change_pending`, with the model it names.
 pub(super) fn pending_change(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     role: &str,
     role_epoch: i64,

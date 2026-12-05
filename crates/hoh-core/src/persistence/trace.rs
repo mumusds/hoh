@@ -2,27 +2,18 @@
 //! transaction and projected by the pure `crate::trace`. The spec file is the current candidate's frozen spec object
 //! (`.hoh/objects`, beside the store), else the run's revision rebuilt from the rows its approval wrote.
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::{PersistError, sqlite_error};
 use crate::trace::{CandidateRow, EvidenceRow, Input, ResultRow, SpecSource, TaskRow};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use std::path::PathBuf;
-
-/// The project root of the store at `conn`: the parent of its `.hoh/` (the host always opens `<project>/.hoh/…`).
-/// ADR-044 D3: computed once, by the read handle's `Reads::project_root`.
-pub(super) fn project_root(conn: &Connection) -> Option<PathBuf> {
-    super::read_handle::Reads::project_root(conn)
-}
 
 /// Run `run_id`'s trace export inside the caller's read transaction; none when there is no such run.
-pub(super) fn export(conn: &Connection, run_id: &str) -> Result<Option<Value>, PersistError> {
+pub(super) fn export(conn: &dyn Reads, run_id: &str) -> Result<Option<Value>, PersistError> {
     let run: Option<(Option<String>, Option<i64>, Option<String>)> = conn
-        .query_row(
-            "SELECT r.spec_id, s.revision, s.sha256 FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id \
-             WHERE r.run_id = ?1",
-            params![run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        .statement(ReadSql::TraceRun)?
+        .query_row(params![run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
         .map_err(sqlite_error)?;
     let Some((spec_id, spec_revision, digest)) = run else {
@@ -31,18 +22,13 @@ pub(super) fn export(conn: &Connection, run_id: &str) -> Result<Option<Value>, P
     // The run's latest candidate (its last candidate.frozen, as the acceptance projection orders them) is current
     // when it binds the current revision's digest.
     let latest: Option<(String, String)> = conn
-        .query_row(
-            "SELECT c.candidate_id, c.spec_sha256, coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id \
-               AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) \
-               AS frozen FROM candidates c WHERE c.run_id = ?1 ORDER BY frozen DESC, c.rowid DESC LIMIT 1",
-            params![run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .statement(ReadSql::TraceLatestCandidate)?
+        .query_row(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(sqlite_error)?;
     let current = latest.filter(|(_, sha)| digest.as_deref() == Some(sha.as_str()));
     let object = current.as_ref().and_then(|(_, sha)| {
-        let bytes = crate::objects::get(&project_root(conn)?, sha).ok()?;
+        let bytes = crate::objects::get(&conn.project_root()?, sha).ok()?;
         serde_json::from_slice::<Value>(&bytes).ok()
     });
     // A revision whose approved rows cannot be rebuilt (an AC body that is not its indexed JSON) is shown as such in
@@ -71,63 +57,40 @@ pub(super) fn export(conn: &Connection, run_id: &str) -> Result<Option<Value>, P
         spec_error,
         candidate_id: current.map(|(id, _)| id),
         tasks: tasks(conn, run_id)?,
-        candidates: rows(
-            conn,
-            "SELECT candidate_id, state FROM candidates WHERE run_id = ?1 ORDER BY rowid",
-            run_id,
-            |r| {
-                Ok(CandidateRow {
-                    candidate_id: r.get(0)?,
-                    state: r.get(1)?,
-                })
-            },
-        )?,
-        evidence: rows(
-            conn,
-            "SELECT e.evidence_id, e.candidate_id, e.check_id, e.outcome FROM evidence e \
-             LEFT JOIN candidates c ON c.candidate_id = e.candidate_id \
-             LEFT JOIN attempts p ON p.attempt_id = e.attempt_id LEFT JOIN tasks t ON t.task_id = p.task_id \
-             WHERE c.run_id = ?1 OR (c.candidate_id IS NULL AND t.run_id = ?1) ORDER BY e.rowid",
-            run_id,
-            |r| {
-                Ok(EvidenceRow {
-                    evidence_id: r.get(0)?,
-                    candidate_id: r.get(1)?,
-                    check_id: r.get(2)?,
-                    outcome: r.get(3)?,
-                })
-            },
-        )?,
-        results: rows(
-            conn,
-            "SELECT a.ac_id, s.revision, a.candidate_id, a.evidence_id, a.status FROM acceptance_results a \
-             JOIN specs s ON s.spec_id = a.spec_id LEFT JOIN candidates c ON c.candidate_id = a.candidate_id \
-             LEFT JOIN evidence e ON e.evidence_id = a.evidence_id LEFT JOIN attempts p ON p.attempt_id = e.attempt_id \
-             LEFT JOIN tasks t ON t.task_id = p.task_id \
-             WHERE c.run_id = ?1 OR (c.candidate_id IS NULL AND t.run_id = ?1) ORDER BY a.rowid",
-            run_id,
-            |r| {
-                Ok(ResultRow {
-                    ac_id: r.get(0)?,
-                    spec_revision: r.get(1)?,
-                    candidate_id: r.get(2)?,
-                    evidence_id: r.get(3)?,
-                    status: r.get(4)?,
-                })
-            },
-        )?,
+        candidates: rows(conn, ReadSql::TraceCandidates, run_id, |r| {
+            Ok(CandidateRow {
+                candidate_id: r.get(0)?,
+                state: r.get(1)?,
+            })
+        })?,
+        evidence: rows(conn, ReadSql::TraceEvidence, run_id, |r| {
+            Ok(EvidenceRow {
+                evidence_id: r.get(0)?,
+                candidate_id: r.get(1)?,
+                check_id: r.get(2)?,
+                outcome: r.get(3)?,
+            })
+        })?,
+        results: rows(conn, ReadSql::TraceResults, run_id, |r| {
+            Ok(ResultRow {
+                ac_id: r.get(0)?,
+                spec_revision: r.get(1)?,
+                candidate_id: r.get(2)?,
+                evidence_id: r.get(3)?,
+                status: r.get(4)?,
+            })
+        })?,
     })))
 }
 
 /// Every row `sql` (one parameter, the run) yields, mapped by `map`.
 fn rows<T>(
-    conn: &Connection,
-    sql: &str,
+    conn: &dyn Reads,
+    sql: ReadSql,
     run_id: &str,
     map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>, PersistError> {
-    conn.prepare(sql)
-        .map_err(sqlite_error)?
+    conn.statement(sql)?
         .query_map(params![run_id], map)
         .map_err(sqlite_error)?
         .collect::<Result<Vec<_>, _>>()
@@ -135,21 +98,14 @@ fn rows<T>(
 }
 
 /// Run `run_id`'s tasks in their creation order, each with the requirements it references (sorted).
-fn tasks(conn: &Connection, run_id: &str) -> Result<Vec<TaskRow>, PersistError> {
-    rows(
-        conn,
-        "SELECT t.task_id, (SELECT json_group_array(requirement_id) FROM (SELECT DISTINCT requirement_id \
-           FROM task_requirements q WHERE q.task_id = t.task_id ORDER BY requirement_id)) \
-         FROM tasks t WHERE t.run_id = ?1 ORDER BY t.created_seq, t.task_id",
-        run_id,
-        |r| {
-            let ids: String = r.get(1)?;
-            Ok(TaskRow {
-                task_id: r.get(0)?,
-                requirement_ids: serde_json::from_str(&ids).unwrap_or_default(),
-            })
-        },
-    )
+fn tasks(conn: &dyn Reads, run_id: &str) -> Result<Vec<TaskRow>, PersistError> {
+    rows(conn, ReadSql::TraceTasks, run_id, |r| {
+        let ids: String = r.get(1)?;
+        Ok(TaskRow {
+            task_id: r.get(0)?,
+            requirement_ids: serde_json::from_str(&ids).unwrap_or_default(),
+        })
+    })
 }
 
 /// One item of `GET /v1/runs/{run_id}/tasks` (openapi `listTasks`; REQ-032 behaviour 4): a task with its state, its

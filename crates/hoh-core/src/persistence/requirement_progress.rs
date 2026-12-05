@@ -2,19 +2,21 @@
 //! transaction. Counts come from [`crate::verification::requirement_progress::aggregate`], the same function the
 //! unit tests call. This module only loads the committed facts that function reads.
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::{AcShown, AcceptanceView, PersistError, sqlite_error};
 use crate::verification::acceptance::Label;
 use crate::verification::requirement_progress::{
     AcFact, CandidateInput, FactSource, IssueInput, ProgressInput, RequirementInput,
     RequirementProgress, aggregate,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Requirement progress of run `run_id` at the caller's snapshot. `acceptance` is the view just read in this
 /// transaction. Issue counts are the state function's (`issues::judged`), not the stored column alone.
 pub(super) fn load(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     project_id: &str,
     acceptance: &AcceptanceView,
@@ -93,7 +95,7 @@ fn effective_labels(acs: &[AcShown]) -> BTreeMap<String, Label> {
         .collect()
 }
 
-fn judged_issues(conn: &Connection, run_id: &str) -> Result<Vec<IssueInput>, PersistError> {
+fn judged_issues(conn: &dyn Reads, run_id: &str) -> Result<Vec<IssueInput>, PersistError> {
     Ok(super::issues::judged(conn, run_id)?
         .into_iter()
         .map(|(row, judged)| IssueInput {
@@ -104,12 +106,8 @@ fn judged_issues(conn: &Connection, run_id: &str) -> Result<Vec<IssueInput>, Per
         .collect())
 }
 
-fn task_requirement_ids(conn: &Connection, run_id: &str) -> Result<BTreeSet<String>, PersistError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT DISTINCT q.requirement_id FROM task_requirements q JOIN tasks t ON t.task_id = q.task_id WHERE t.run_id = ?1",
-        )
-        .map_err(sqlite_error)?;
+fn task_requirement_ids(conn: &dyn Reads, run_id: &str) -> Result<BTreeSet<String>, PersistError> {
+    let mut statement = conn.statement(ReadSql::ProgressTaskRequirements)?;
     let rows = statement
         .query_map(params![run_id], |row| row.get(0))
         .map_err(sqlite_error)?;
@@ -119,26 +117,19 @@ fn task_requirement_ids(conn: &Connection, run_id: &str) -> Result<BTreeSet<Stri
 /// Requirement ids of the previous approved revision of `project_id`, if this revision is not the first.
 /// `None` is not an empty set: a first approval adds and removes nothing.
 fn previous_requirement_ids(
-    conn: &Connection,
+    conn: &dyn Reads,
     project_id: &str,
     revision: i64,
 ) -> Result<Option<BTreeSet<String>>, PersistError> {
     let previous: Option<String> = conn
-        .query_row(
-            "SELECT spec_id FROM specs WHERE project_id = ?1 AND revision < ?2 ORDER BY revision DESC LIMIT 1",
-            params![project_id, revision],
-            |row| row.get(0),
-        )
+        .statement(ReadSql::PreviousSpec)?
+        .query_row(params![project_id, revision], |row| row.get(0))
         .optional()
         .map_err(sqlite_error)?;
     let Some(spec_id) = previous else {
         return Ok(None);
     };
-    let mut statement = conn
-        .prepare(
-            "SELECT requirement_id FROM requirements WHERE spec_id = ?1 ORDER BY requirement_id",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::ResultRequirements)?;
     let rows = statement
         .query_map(params![spec_id], |row| row.get::<_, String>(0))
         .map_err(sqlite_error)?;

@@ -4,6 +4,8 @@
 //! needs it; an accepted change is APPLIED at once and is the project's current team. A run binds every role of the
 //! current revision when it starts, at role epoch 1; the checkpoint carries later revisions into it.
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::{PersistError, sqlite_error};
 use crate::config::{Budget, Config, Role};
 use crate::protocol::{SchedulerSettings, SchedulerWeights};
@@ -339,16 +341,13 @@ pub(super) fn file_source(
 
 /// The configuration of revision `revision`, if it is recorded.
 pub(super) fn at_revision(
-    conn: &Connection,
+    conn: &dyn Reads,
     project_id: &str,
     revision: i64,
 ) -> Result<Option<TeamConfig>, PersistError> {
     let json: Option<String> = conn
-        .query_row(
-            "SELECT config_json FROM team_revisions WHERE project_id = ?1 AND revision = ?2",
-            params![project_id, revision],
-            |r| r.get(0),
-        )
+        .statement(ReadSql::TeamAtRevision)?
+        .query_row(params![project_id, revision], |r| r.get(0))
         .optional()
         .map_err(sqlite_error)?;
     json.map(|json| parsed(project_id, revision, &json))
@@ -372,13 +371,8 @@ struct Bound {
     session_id: Option<String>,
 }
 
-fn bound(conn: &Connection, run_id: &str, role: Option<&str>) -> Result<Vec<Bound>, PersistError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT role, agent, model, role_epoch, config_revision, session_id \
-             FROM role_bindings WHERE run_id = ?1 AND (?2 IS NULL OR role = ?2)",
-        )
-        .map_err(sqlite_error)?;
+fn bound(conn: &dyn Reads, run_id: &str, role: Option<&str>) -> Result<Vec<Bound>, PersistError> {
+    let mut statement = conn.statement(ReadSql::TeamBindings)?;
     statement
         .query_map(params![run_id, role], |r| {
             Ok(Bound {
@@ -404,7 +398,7 @@ enum Before {
     Unrecorded,
 }
 
-fn before(conn: &Connection, project_id: &str, binding: &Bound) -> Result<Before, PersistError> {
+fn before(conn: &dyn Reads, project_id: &str, binding: &Bound) -> Result<Before, PersistError> {
     Ok(
         match at_revision(conn, project_id, binding.config_revision)? {
             Some(config) => match config.team.get(&binding.role) {
@@ -421,7 +415,7 @@ fn before(conn: &Connection, project_id: &str, binding: &Bound) -> Result<Before
 /// independence, and whether it is there at all); the binding's availability (BLOCKED_AUTH, AGENT_UNAVAILABLE) is
 /// never read as configuration (M2T07R-01, -51).
 fn changes(
-    conn: &Connection,
+    conn: &dyn Reads,
     project_id: &str,
     binding: &Bound,
     wanted: &TeamConfig,
@@ -454,26 +448,23 @@ const PENDING_AGAIN: &str = "team.binding_pending";
 /// How many verdicts the checkpoints wrote on run `run_id`'s change of `role` at `revision`, and whether the last one
 /// refuses it.
 fn verdicts(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     role: &str,
     revision: i64,
 ) -> Result<(i64, Option<(String, String)>), PersistError> {
     // Whole statement texts, so getRun's static guard compares them by text (DC-CR046e amendment).
     let written: i64 = conn
+        .statement(ReadSql::TeamVerdictCount)?
         .query_row(
-            "SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) \
-             AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3",
             params![run_id, role, revision, REFUSED, PENDING_AGAIN],
             |r| r.get(0),
         )
         .map_err(sqlite_error)?;
     // The last verdict, when it is a refusal: its reason and detail (a new one is written when they change).
     let last: Option<(String, Option<String>, Option<String>)> = conn
+        .statement(ReadSql::TeamLastVerdict)?
         .query_row(
-            "SELECT kind, json_extract(payload_json, '$.reason'), json_extract(payload_json, '$.detail') \
-             FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 \
-             AND json_extract(payload_json, '$.config_revision') = ?3 ORDER BY seq DESC LIMIT 1",
             params![run_id, role, revision, REFUSED, PENDING_AGAIN],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -488,16 +479,13 @@ fn verdicts(
 /// The run's project and its binding of `role`, or none when the run has no project or no such binding.
 /// A pin mismatch on a run with no project stays false (M3G-100).
 fn lag_scope(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     role: &str,
 ) -> Result<Option<(String, Bound)>, PersistError> {
     let project_id: Option<String> = conn
-        .query_row(
-            "SELECT project_id FROM runs WHERE run_id = ?1",
-            params![run_id],
-            |r| r.get(0),
-        )
+        .statement(ReadSql::ResourceLagProject)?
+        .query_row(params![run_id], |r| r.get(0))
         .optional()
         .map_err(sqlite_error)?;
     let Some(project_id) = project_id else {
@@ -511,7 +499,7 @@ fn lag_scope(
 /// Whether `role`'s pin differs from the host bundle (CR-026 C14). Runs predating pins keep their compatibility
 /// path until the first idle checkpoint.
 pub(super) fn resource_lag(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     role: &str,
     resource_version: &str,
@@ -1312,18 +1300,14 @@ fn shown_order(role: &str) -> (usize, String) {
 /// The team of run `run_id` of project `project_id` (read only: with no revision written yet, revision 0 is the
 /// built-in defaults).
 pub(super) fn view(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     project_id: &str,
     resource_version: &str,
 ) -> Result<TeamView, PersistError> {
     let latest: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT revision, config_json FROM team_revisions WHERE project_id = ?1 AND state = 'APPLIED' \
-             ORDER BY revision DESC LIMIT 1",
-            params![project_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .statement(ReadSql::TeamLatest)?
+        .query_row(params![project_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(sqlite_error)?;
     let (team_revision, config) = match latest {
@@ -1337,12 +1321,7 @@ pub(super) fn view(
         ),
         None => (0, TeamConfig::builtin()),
     };
-    let mut statement = conn
-        .prepare(
-            "SELECT role, agent, model, role_epoch, config_revision, session_id, state, blocked_reason, missing_json \
-             FROM role_bindings WHERE run_id = ?1",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::TeamViewBindings)?;
     let mut members = statement
         .query_map(params![run_id], |r| {
             Ok(TeamMember {

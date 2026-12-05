@@ -4,6 +4,8 @@
 //! the Commander (CR-029, through `verification::identity`); every reason is collected, and the outcome is one
 //! `spec_review.reported` event, CURRENT or REJECTED. No `independent_reports` row, no round, no candidate.
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::runner::ArtifactRow;
 use super::writer::{self, Commit, Intent, NewEvent};
 use super::{PersistError, ReportState, sqlite_error};
@@ -765,27 +767,12 @@ fn session_reasons(
 /// run and role, the role's current binding, every Attempt of the role's Tasks in that run and the role's sessions
 /// of the run's `session.native` records. Their identities are taken by [`identities_of`].
 pub(super) fn authors(
-    tx: &rusqlite::Connection,
+    tx: &dyn Reads,
     run_id: &str,
     project_id: &str,
     spec_sha256: &str,
 ) -> Result<BTreeSet<String>, PersistError> {
-    let mut statement = tx
-        .prepare(
-            "WITH roles(run_id, role) AS (\
-               SELECT ?1, 'commander' \
-               UNION SELECT t.run_id, t.role FROM tasks t WHERE t.task_id IN (\
-                 SELECT json_extract(payload_json, '$.task_id') FROM events WHERE project_id = ?2 \
-                   AND kind IN ('spec.draft_completed','spec.drafting') AND json_extract(payload_json, '$.spec_sha256') = ?3)) \
-             SELECT b.session_id FROM role_bindings b JOIN roles r ON r.run_id = b.run_id AND r.role = b.role \
-               WHERE b.session_id IS NOT NULL \
-             UNION SELECT a.session_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
-               JOIN roles r ON r.run_id = t.run_id AND r.role = t.role WHERE a.session_id IS NOT NULL \
-             UNION SELECT s.session_id FROM events e JOIN sessions s \
-               ON s.session_id = json_extract(e.payload_json, '$.session_id') \
-               JOIN roles r ON r.run_id = e.run_id AND r.role = s.role WHERE e.kind = 'session.native'",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = tx.statement(ReadSql::SpecAuthors)?;
     let rows = statement
         .query_map(params![run_id, project_id, spec_sha256], |r| r.get(0))
         .map_err(sqlite_error)?;
@@ -795,19 +782,11 @@ pub(super) fn authors(
 /// The identities of `sessions`: each HoH id, and each (agent, native id) its row and its `session.native` records
 /// hold.
 pub(super) fn identities_of(
-    tx: &rusqlite::Connection,
+    tx: &dyn Reads,
     sessions: &BTreeSet<String>,
 ) -> Result<Identities, PersistError> {
     let mut ids = Identities::default();
-    let mut statement = tx
-        .prepare(
-            "SELECT s.agent, s.native_id FROM sessions s WHERE s.session_id = ?1 AND s.native_id IS NOT NULL \
-             UNION SELECT s.agent, json_extract(e.payload_json, '$.native_id') FROM events e JOIN sessions s \
-               ON s.session_id = json_extract(e.payload_json, '$.session_id') \
-               WHERE s.session_id = ?1 AND e.kind = 'session.native' \
-                 AND json_extract(e.payload_json, '$.native_id') IS NOT NULL",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = tx.statement(ReadSql::SpecIdentities)?;
     for session in sessions {
         ids.add_hoh(session);
         let natives = statement

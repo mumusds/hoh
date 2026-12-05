@@ -3,6 +3,8 @@
 //! the plan's tasks that are not ready BLOCKED(READINESS_NOT_MET), releases them once ready, and moves a SPECIFYING run
 //! whose readiness passes to READY with `readiness.passed`. A step that changes nothing writes nothing.
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::writer::{self, Change, Commit, Ctx, Intent, NewEvent, StateCas};
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
@@ -60,16 +62,12 @@ pub(super) fn open_questions_event(
 
 /// The open questions of approved revision `spec_id`.
 pub(super) fn spec_questions(
-    conn: &Connection,
+    conn: &dyn Reads,
     spec_id: &str,
 ) -> Result<Vec<SpecQuestion>, PersistError> {
     let payload: Option<String> = conn
-        .query_row(
-            "SELECT payload_json FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.spec_id') = ?2 \
-             ORDER BY seq DESC LIMIT 1",
-            params![OPEN_QUESTIONS, spec_id],
-            |r| r.get(0),
-        )
+        .statement(ReadSql::SpecQuestions)?
+        .query_row(params![OPEN_QUESTIONS, spec_id], |r| r.get(0))
         .optional()
         .map_err(sqlite_error)?;
     let Some(payload) = payload else {
@@ -97,15 +95,12 @@ pub(super) fn spec_questions(
 
 /// The open questions of run `run_id`'s current revision (none without one).
 pub(super) fn run_questions(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
 ) -> Result<Vec<SpecQuestion>, PersistError> {
     let spec: Option<String> = conn
-        .query_row(
-            "SELECT spec_id FROM runs WHERE run_id = ?1",
-            params![run_id],
-            |r| r.get(0),
-        )
+        .statement(ReadSql::RunSpecId)?
+        .query_row(params![run_id], |r| r.get(0))
         .optional()
         .map_err(sqlite_error)?
         .flatten();
@@ -117,30 +112,18 @@ pub(super) fn run_questions(
 
 /// Approved revision `spec_id` as readiness reads it: its requirements, their class and criteria (a criterion's
 /// `then` is its indexed body's, or the body itself for a row that is not indexed JSON), and its open questions.
-pub(super) fn revision(conn: &Connection, spec_id: &str) -> Result<Revision, PersistError> {
+pub(super) fn revision(conn: &dyn Reads, spec_id: &str) -> Result<Revision, PersistError> {
     let (number, sha256): (i64, String) = conn
-        .query_row(
-            "SELECT revision, sha256 FROM specs WHERE spec_id = ?1",
-            params![spec_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .statement(ReadSql::ReadinessRevision)?
+        .query_row(params![spec_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(sqlite_error)?;
-    let mut statement = conn
-        .prepare(
-            "SELECT requirement_id, release_class FROM requirements WHERE spec_id = ?1 ORDER BY requirement_id",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::RevisionRequirements)?;
     let rows: Vec<(String, String)> = statement
         .query_map(params![spec_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(sqlite_error)?
         .collect::<Result<_, _>>()
         .map_err(sqlite_error)?;
-    let mut criteria = conn
-        .prepare(
-            "SELECT ac_id, body, check_id FROM acceptance_criteria WHERE spec_id = ?1 AND requirement_id = ?2 \
-             ORDER BY ac_id",
-        )
-        .map_err(sqlite_error)?;
+    let mut criteria = conn.statement(ReadSql::RevisionCriteria)?;
     let mut requirements = Vec::with_capacity(rows.len());
     for (id, class) in rows {
         let found: Vec<(String, String, String)> = criteria
@@ -188,19 +171,13 @@ pub(super) fn revision(conn: &Connection, spec_id: &str) -> Result<Revision, Per
 /// The tasks of run `run_id`'s plan (every task a `plan.imported` of it listed): their requirements under `spec_id`
 /// and their dependencies. Runtime tasks (verification, specification review) are not the plan's.
 pub(super) fn plan(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     spec_id: &str,
 ) -> Result<Vec<PlanTask>, PersistError> {
     let ids = plan_ids(conn, run_id)?;
-    let mut requirements = conn
-        .prepare(
-            "SELECT requirement_id FROM task_requirements WHERE task_id = ?1 AND spec_id = ?2 ORDER BY requirement_id",
-        )
-        .map_err(sqlite_error)?;
-    let mut dependencies = conn
-        .prepare("SELECT depends_on FROM task_dependencies WHERE task_id = ?1 ORDER BY depends_on")
-        .map_err(sqlite_error)?;
+    let mut requirements = conn.statement(ReadSql::PlanRequirements)?;
+    let mut dependencies = conn.statement(ReadSql::PlanDependencies)?;
     let mut tasks = Vec::with_capacity(ids.len());
     for task_id in ids {
         let requirement_ids = requirements
@@ -223,15 +200,8 @@ pub(super) fn plan(
 }
 
 /// The ids of run `run_id`'s planned tasks that exist.
-fn plan_ids(conn: &Connection, run_id: &str) -> Result<BTreeSet<String>, PersistError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT DISTINCT json_extract(j.value, '$.task_id') FROM events e, \
-             json_each(json_extract(e.payload_json, '$.tasks')) j \
-             WHERE e.run_id = ?1 AND e.kind = 'plan.imported' \
-             AND json_extract(j.value, '$.task_id') IN (SELECT task_id FROM tasks WHERE run_id = ?1)",
-        )
-        .map_err(sqlite_error)?;
+fn plan_ids(conn: &dyn Reads, run_id: &str) -> Result<BTreeSet<String>, PersistError> {
+    let mut statement = conn.statement(ReadSql::PlanTaskIds)?;
     let rows = statement
         .query_map(params![run_id], |r| r.get(0))
         .map_err(sqlite_error)?;
@@ -242,15 +212,12 @@ fn plan_ids(conn: &Connection, run_id: &str) -> Result<BTreeSet<String>, Persist
 /// report (REJECTED), else none; with the reviewer's identities (its HoH session and stored native ones; the native
 /// record's were judged at intake) and those of the revision's drafters and the Commander of the run that opened it
 /// (CR-029, docs/adr/ADR-035.md decision 6).
-pub(super) fn review(conn: &Connection, spec_id: &str) -> Result<ReviewView, PersistError> {
+pub(super) fn review(conn: &dyn Reads, spec_id: &str) -> Result<ReviewView, PersistError> {
     let reported: Option<(String, String)> = conn
-        .query_row(
-            "SELECT project_id, payload_json FROM events WHERE kind = ?1 \
-             AND json_extract(payload_json, '$.spec_id') = ?2 \
-             ORDER BY json_extract(payload_json, '$.state') = 'CURRENT' DESC, seq DESC LIMIT 1",
-            params![super::spec_review::REPORTED, spec_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .statement(ReadSql::SpecReviewOpened)?
+        .query_row(params![super::spec_review::REPORTED, spec_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()
         .map_err(sqlite_error)?;
     let Some((project_id, payload)) = reported else {
@@ -260,11 +227,8 @@ pub(super) fn review(conn: &Connection, spec_id: &str) -> Result<ReviewView, Per
         PersistError::IntegrityViolation(format!("a review report of {spec_id}: {e}"))
     })?;
     let sha256: String = conn
-        .query_row(
-            "SELECT sha256 FROM specs WHERE spec_id = ?1",
-            params![p["spec_id"].as_str()],
-            |r| r.get(0),
-        )
+        .statement(ReadSql::ReviewSpecDigest)?
+        .query_row(params![p["spec_id"].as_str()], |r| r.get(0))
         .map_err(sqlite_error)?;
     let state = if p["state"] == "CURRENT" {
         ReviewState::Current
@@ -306,9 +270,8 @@ pub(super) fn review(conn: &Connection, spec_id: &str) -> Result<ReviewView, Per
         None => Default::default(),
     };
     let opened_run: Option<String> = conn
+        .statement(ReadSql::SpecReviewRun)?
         .query_row(
-            "SELECT json_extract(payload_json, '$.run_id') FROM events WHERE kind = ?1 \
-             AND json_extract(payload_json, '$.review_id') = ?2 ORDER BY seq LIMIT 1",
             params![super::spec_review::OPENED, p["review_id"].as_str()],
             |r| r.get(0),
         )
@@ -337,15 +300,12 @@ pub(super) fn review(conn: &Connection, spec_id: &str) -> Result<ReviewView, Per
 
 /// Run `run_id`'s readiness now (`None` when it has no specification), as a transition_run to READY reads it.
 pub(super) fn run_readiness(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
 ) -> Result<Option<Readiness>, PersistError> {
     let spec: Option<String> = conn
-        .query_row(
-            "SELECT spec_id FROM runs WHERE run_id = ?1",
-            params![run_id],
-            |r| r.get(0),
-        )
+        .statement(ReadSql::RunSpecId)?
+        .query_row(params![run_id], |r| r.get(0))
         .map_err(sqlite_error)?;
     let Some(spec) = spec else {
         return Ok(None);

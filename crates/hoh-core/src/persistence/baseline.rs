@@ -2,6 +2,8 @@
 //! read-only discovery writes while the run is in DISCOVERING, and the runs still waiting for it. Never a task, never a
 //! revision of the run.
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::writer::{self, Commit, Ctx, Intent, NewEvent};
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
@@ -421,44 +423,32 @@ const OWNS_NOT: [&str; 7] = [
 
 /// The baseline processes of project `project_id` (or of run `run_id` only) not known to have ended, oldest first.
 pub(super) fn unsettled(
-    conn: &Connection,
+    conn: &dyn Reads,
     project_id: Option<&str>,
     run_id: Option<&str>,
 ) -> Result<Vec<BaselineProcess>, PersistError> {
-    conn.prepare(
-        "SELECT e.run_id, e.event_id, json_extract(e.payload_json, '$.pid'), \
-           json_extract(e.payload_json, '$.boot_id'), json_extract(e.payload_json, '$.process_start_id'), \
-           json_extract(e.payload_json, '$.log') FROM events e \
-         WHERE e.kind = ?1 AND (?2 IS NULL OR e.project_id = ?2) AND (?3 IS NULL OR e.run_id = ?3) \
-           AND NOT EXISTS (SELECT 1 FROM events x WHERE x.kind = ?4 AND x.run_id = e.run_id \
-             AND json_extract(x.payload_json, '$.process') = e.event_id) ORDER BY e.seq",
-    )
-    .map_err(sqlite_error)?
-    .query_map(params![PROCESS_KIND, project_id, run_id, ENDED_KIND], |r| {
-        Ok(BaselineProcess {
-            run_id: r.get(0)?,
-            process_id: r.get(1)?,
-            pid: r.get(2)?,
-            boot_id: r.get(3)?,
-            process_start_id: r.get(4)?,
-            log: r.get(5)?,
+    conn.statement(ReadSql::BaselineUnsettled)?
+        .query_map(params![PROCESS_KIND, project_id, run_id, ENDED_KIND], |r| {
+            Ok(BaselineProcess {
+                run_id: r.get(0)?,
+                process_id: r.get(1)?,
+                pid: r.get(2)?,
+                boot_id: r.get(3)?,
+                process_start_id: r.get(4)?,
+                log: r.get(5)?,
+            })
         })
-    })
-    .map_err(sqlite_error)?
-    .collect::<Result<_, _>>()
-    .map_err(sqlite_error)
+        .map_err(sqlite_error)?
+        .collect::<Result<_, _>>()
+        .map_err(sqlite_error)
 }
 
 /// Whether run `run_id`'s baseline tests question was asked or answered.
-fn tests_asked(conn: &Connection, run_id: &str) -> Result<bool, PersistError> {
+fn tests_asked(conn: &dyn Reads, run_id: &str) -> Result<bool, PersistError> {
     let question = child_id(run_id, "baseline_tests/question");
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND (event_id = ?2 OR (kind = 'question.answered' \
-           AND json_extract(payload_json, '$.question_id') = ?2)))",
-        params![run_id, question],
-        |r| r.get(0),
-    )
-    .map_err(sqlite_error)
+    conn.statement(ReadSql::BaselineTestsAsked)?
+        .query_row(params![run_id, question], |r| r.get(0))
+        .map_err(sqlite_error)
 }
 
 /// The regression judgement of run `run_id`'s latest candidate against its baseline (REQ-028 failure mode 4;
@@ -466,13 +456,10 @@ fn tests_asked(conn: &Connection, run_id: &str) -> Result<bool, PersistError> {
 /// `test-results.jsonl` records as FAIL, of those the ones not in the baseline's failed set, and whether that set is
 /// complete; only a complete one tells the ones HoH introduced (else `introduced` is null, DC-T07 (5)). Null without a
 /// candidate.
-pub(super) fn regression(conn: &Connection, run_id: &str) -> Result<Value, PersistError> {
+pub(super) fn regression(conn: &dyn Reads, run_id: &str) -> Result<Value, PersistError> {
     let tested: Option<String> = conn
-        .query_row(
-            "SELECT payload_json FROM events WHERE event_id = ?1",
-            params![tests_event_id(run_id)],
-            |r| r.get(0),
-        )
+        .statement(ReadSql::BaselineTestEvent)?
+        .query_row(params![tests_event_id(run_id)], |r| r.get(0))
         .optional()
         .map_err(sqlite_error)?;
     let tested: Option<Value> = tested.and_then(|t| serde_json::from_str::<Value>(&t).ok());
@@ -503,29 +490,20 @@ pub(super) fn regression(conn: &Connection, run_id: &str) -> Result<Value, Persi
             None => !tests_asked(conn, run_id)?,
         };
     let latest: Option<String> = conn
-        .query_row(
-            "SELECT c.candidate_id FROM candidates c WHERE c.run_id = ?1 ORDER BY coalesce((SELECT max(e.seq) \
-               FROM events e WHERE e.run_id = c.run_id AND e.kind = 'candidate.frozen' \
-               AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) DESC, c.rowid DESC LIMIT 1",
-            params![run_id],
-            |r| r.get(0),
-        )
+        .statement(ReadSql::BaselineCandidate)?
+        .query_row(params![run_id], |r| r.get(0))
         .optional()
         .map_err(sqlite_error)?;
     let Some(candidate) = latest else {
         return Ok(Value::Null);
     };
     let records: Vec<String> = conn
-        .prepare(
-            "SELECT a.path FROM evidence e JOIN artifacts a ON a.artifact_id = e.artifact_id \
-             WHERE e.candidate_id = ?1 ORDER BY e.rowid",
-        )
-        .map_err(sqlite_error)?
+        .statement(ReadSql::BaselineEvidence)?
         .query_map(params![candidate], |r| r.get(0))
         .map_err(sqlite_error)?
         .collect::<Result<_, _>>()
         .map_err(sqlite_error)?;
-    let root = super::trace::project_root(conn);
+    let root = conn.project_root();
     let mut failed = std::collections::BTreeSet::new();
     for record in records {
         let Some(root) = &root else { break };

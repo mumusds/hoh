@@ -1,4 +1,6 @@
 //! Resource pin publication shares the StartRun/checkpoint transaction. No schema changes (ADR-034).
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::{
     PersistError, sqlite_error,
     writer::{self, Intent, NewEvent},
@@ -7,14 +9,16 @@ use crate::resource_bundle::Pin;
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) fn latest(
-    conn: &Connection,
+    conn: &dyn Reads,
     run: &str,
     role: &str,
     version: Option<&str>,
 ) -> Result<Option<Pin>, PersistError> {
-    let text: Option<String> = conn.query_row(
-        "SELECT payload_json FROM events WHERE run_id = ?1 AND kind = 'resource.pinned' AND json_extract(payload_json, '$.role') = ?2 AND (?3 IS NULL OR json_extract(payload_json, '$.resource_bundle_version') = ?3) ORDER BY seq DESC LIMIT 1",
-        params![run, role, version], |r| r.get(0)).optional().map_err(sqlite_error)?;
+    let text: Option<String> = conn
+        .statement(ReadSql::ResourceLatest)?
+        .query_row(params![run, role, version], |r| r.get(0))
+        .optional()
+        .map_err(sqlite_error)?;
     text.map(|s| {
         serde_json::from_str(&s).map_err(|e| PersistError::IntegrityViolation(e.to_string()))
     })
