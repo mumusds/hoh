@@ -9814,6 +9814,73 @@ fn s4_read_status_page(pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
     Ok(seen.join("\n"))
 }
 
+/// Team and focus-picker rows. A selected row is `> role · … epoch …`.
+fn s4_menu_rows(screen: &str) -> Vec<(bool, String)> {
+    let mut rows = Vec::new();
+    for line in screen.lines() {
+        let body = line.trim();
+        let body = body.trim_start_matches(['│', '┃', '|']);
+        let body = body.trim_end_matches(['│', '┃', '|']);
+        let body = body.trim();
+        let selected = body.starts_with('>');
+        let body = if selected {
+            body[1..].trim_start()
+        } else {
+            body
+        };
+        let Some((role, rest)) = body.split_once(" · ") else {
+            continue;
+        };
+        let role = role.trim();
+        if role.is_empty() || role.contains(' ') || !rest.contains("epoch") {
+            continue;
+        }
+        rows.push((selected, role.to_owned()));
+    }
+    rows
+}
+
+/// Move the menu selection to `role`, waiting after each key for the next selected row
+/// (T06S4-303). A fixed sleep snapshots the previous row and walks past the target.
+fn s4_move_to_role(
+    pty: &mut Pty,
+    rows: u16,
+    cols: u16,
+    role: &str,
+    mut screen: String,
+) -> R<String> {
+    for _ in 0..24 {
+        let menu = s4_menu_rows(&screen);
+        let cur = menu.iter().position(|(selected, _)| *selected);
+        let target = menu.iter().position(|(_, name)| name == role);
+        let (Some(cur), Some(target_at)) = (cur, target) else {
+            return Err(format!(
+                "could not see {role} among {:?}:\n{screen}",
+                menu.iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>()
+            )
+            .into());
+        };
+        if cur == target_at {
+            return Ok(screen);
+        }
+        let next = if cur > target_at { cur - 1 } else { cur + 1 };
+        let expect = menu[next].1.clone();
+        pty.send(if cur > target_at {
+            b"\x1b[A"
+        } else {
+            b"\x1b[B"
+        })?;
+        screen = pty::screen_until(pty, rows, cols, Duration::from_secs(5), |shown| {
+            s4_menu_rows(shown)
+                .iter()
+                .any(|(selected, name)| *selected && name == &expect)
+        })?;
+    }
+    Err(format!("selection did not reach {role}:\n{screen}").into())
+}
+
 /// Open Ctrl+P -> Team (index 1), move selection to `role`, press Enter to Focus on `role`
 /// (handling the shared-agent disambiguation picker when the agent owns multiple roles).
 fn s4_focus_role(pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
@@ -9822,20 +9889,10 @@ fn s4_focus_role(pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
     pty.send(&[0x10])?;
     pty.send(b"\x1b[B")?;
     pty.send(b"\r")?;
-    pty::screen_until(pty, rows, cols, WAIT, |s| s.contains("团队"))?;
-    for _ in 0..10 {
-        pty.send(b"\x1b[A")?;
-    }
-    std::thread::sleep(Duration::from_millis(80));
-    let mut screen = pty::snapshot(&pty.output(), rows, cols)?;
-    for _ in 0..16 {
-        if screen.contains(&want) {
-            break;
-        }
-        pty.send(b"\x1b[B")?;
-        std::thread::sleep(Duration::from_millis(80));
-        screen = pty::snapshot(&pty.output(), rows, cols)?;
-    }
+    let opened = pty::screen_until(pty, rows, cols, WAIT, |s| {
+        s.contains("团队") && s4_menu_rows(s).iter().any(|(selected, _)| *selected)
+    })?;
+    let screen = s4_move_to_role(pty, rows, cols, role, opened)?;
     assert!(
         screen.contains(&want),
         "could not select {want} in:\n{screen}"
@@ -9847,18 +9904,13 @@ fn s4_focus_role(pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
     if after.contains(&focused_head) {
         return Ok(after);
     }
-    let mut picker = after;
-    for _ in 0..16 {
-        if picker.contains(&want) {
-            break;
-        }
-        pty.send(b"\x1b[B")?;
-        std::thread::sleep(Duration::from_millis(80));
-        picker = pty::snapshot(&pty.output(), rows, cols)?;
-    }
+    let picker = pty::screen_until(pty, rows, cols, Duration::from_secs(15), |s| {
+        s.contains("选择聚焦") && s4_menu_rows(s).iter().any(|(selected, _)| *selected)
+    })?;
+    let picked = s4_move_to_role(pty, rows, cols, role, picker)?;
     assert!(
-        picker.contains(&want),
-        "could not pick {want} in focus picker:\n{picker}"
+        picked.contains(&want),
+        "could not pick {want} in focus picker:\n{picked}"
     );
     pty.send(b"\r")?;
     pty::screen_until(pty, rows, cols, Duration::from_secs(15), |s| {

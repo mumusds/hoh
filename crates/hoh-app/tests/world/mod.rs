@@ -1084,10 +1084,10 @@ fn python_def_name(trimmed: &str) -> Option<String> {
     rest[name.len()..].starts_with('(').then_some(name)
 }
 
-/// Replace `anchor` with `replacement` only when `anchor` occurs once and that occurrence lies
-/// inside the Python `def within_def` block (the header counts). Otherwise the error names the
-/// anchor and the def: a splice into the wrong block is how a handler lost `ident`
-/// (DC-FAKE-SPLICE).
+/// Replace `anchor` with `replacement` only when `anchor` occurs once and the whole match lies
+/// inside the Python `def within_def` block (the header counts). A match whose start is inside
+/// the def and whose end is not is refused: that splice deleted the following def
+/// (DC-FAKE-SPLICE, T06S4-301). Otherwise the error names the anchor and the def.
 pub fn splice_fake(
     script: &str,
     anchor: &str,
@@ -1109,20 +1109,30 @@ pub fn splice_fake(
             ),
         });
     };
+    let end = at + anchor.len();
     let defs = python_defs(script);
     let containing: Vec<&PyDef> = defs
         .iter()
-        .filter(|def| def.start <= at && at < def.end)
+        .filter(|def| def.start <= at && end <= def.end)
         .collect();
     if !containing.iter().any(|def| def.name == within_def) {
+        let start_holders: Vec<&PyDef> = defs
+            .iter()
+            .filter(|def| def.start <= at && at < def.end)
+            .collect();
+        let crossed = start_holders.iter().any(|def| def.name == within_def);
         let found = containing
             .iter()
+            .chain(start_holders.iter())
             .max_by_key(|def| (def.indent, def.start))
             .map(|def| def.name.as_str())
             .unwrap_or("<module>");
-        return Err(SpliceFakeError {
-            message: format!("anchor in {found}, expected {within_def} (anchor {anchor:?})"),
-        });
+        let message = if crossed {
+            format!("anchor crosses out of {within_def} (anchor {anchor:?})")
+        } else {
+            format!("anchor in {found}, expected {within_def} (anchor {anchor:?})")
+        };
+        return Err(SpliceFakeError { message });
     }
     Ok(script.replacen(anchor, replacement, 1))
 }
@@ -3163,6 +3173,30 @@ mod splice_fake_tests {
         assert!(err.contains("v = 1"), "{err}");
     }
 
+    /// T06S4-301: the whole anchor must sit inside the named def. A start inside `verifier`
+    /// that runs through the following `other` def used to be accepted, and the replacement
+    /// deleted `other`.
+    #[test]
+    fn splice_fake_refuses_an_anchor_that_crosses_out_of_the_named_def() {
+        let script = "def verifier():\n    v = 1\n\ndef other():\n    keep = 2\n";
+        let anchor = "    v = 1\n\ndef other():\n    keep = 2";
+        let err = splice_fake(script, anchor, "    changed = 3", "verifier")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("verifier"),
+            "cross-def anchor must name the def: {err}"
+        );
+        assert!(
+            err.contains("v = 1"),
+            "cross-def anchor must name the anchor: {err}"
+        );
+        assert!(
+            err.contains("other"),
+            "cross-def anchor must show that it leaves verifier: {err}"
+        );
+    }
+
     #[test]
     fn splice_fake_replaces_one_anchor_inside_the_named_def() {
         let script = "def other():\n    keep = 1\n\ndef verifier():\n    v = ready\n    return v\n";
@@ -3278,6 +3312,34 @@ mod splice_fake_tests {
         assert!(other_hits.is_empty(), "{other_hits:?}");
     }
 
+    /// T06S4-300: a typed `let script: String = read_to_string(&agent)?` is the real
+    /// template_deployment shape. A `.replace(` on a value whose initializer the guard cannot
+    /// classify (the read is wrapped, so it is not a direct call) is refused too. A typed read of
+    /// some other file stays allowed.
+    #[test]
+    fn fake_agent_replace_guard_sees_typed_lets_and_refuses_unclassified_sources() {
+        let typed = "fn live() {\n    let agent = world.fakes().join(\"agent.py\");\n    let script: String = std::fs::read_to_string(&agent)?;\n    let script = script.replace(\"elif role == 'developer':\", \"x\");\n}\n";
+        let typed_hits = direct_fake_agent_replaces(typed);
+        assert!(
+            !typed_hits.is_empty(),
+            "guard missed a typed let of the fake agent's text: {typed_hits:?}"
+        );
+
+        let hidden = "fn live() {\n    let agent = world.fakes().join(\"agent.py\");\n    let script = { std::fs::read_to_string(&agent)? };\n    let script = script.replace(\"def turn(prompt):\", \"x\");\n}\n";
+        let hidden_hits = direct_fake_agent_replaces(hidden);
+        assert!(
+            !hidden_hits.is_empty(),
+            "guard accepted a replace whose source it could not classify: {hidden_hits:?}"
+        );
+
+        let typed_other = "fn change() {\n    let source = project.join(\"docs/spec/fixture.md\");\n    let text: String = std::fs::read_to_string(&source)?;\n    let text = text.replace(\"a\", \"b\");\n    let socket = socket.replace(\"NETLINK\", \"ROUTE\");\n}\n";
+        let other_hits = direct_fake_agent_replaces(typed_other);
+        assert!(
+            other_hits.is_empty(),
+            "typed read of a non-agent file must stay allowed: {other_hits:?}"
+        );
+    }
+
     fn collect_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
         let entries =
             std::fs::read_dir(dir).unwrap_or_else(|err| panic!("{}: {err}", dir.display()));
@@ -3313,17 +3375,30 @@ mod splice_fake_tests {
                     hits.push(format!(".replace( on the fake agent's text at `{snippet}`"));
                 }
             }
-            if let Some((name, init_at)) = let_binding(body, body_mask) {
-                let init = &body[init_at..];
-                let init_mask = &body_mask[init_at..];
-                let agent_text = expr_is_agent_text(init, init_mask, &path_vars, &text_vars);
-                path_vars.remove(&name);
-                text_vars.remove(&name);
-                if agent_text {
-                    text_vars.insert(name);
-                } else if init.contains("\"agent.py\"") {
-                    path_vars.insert(name);
+            match let_binding(body, body_mask) {
+                Some(LetBind::Init { name, init_at }) => {
+                    let init = &body[init_at..];
+                    let init_mask = &body_mask[init_at..];
+                    let agent_text = expr_is_agent_text(init, init_mask, &path_vars, &text_vars);
+                    path_vars.remove(&name);
+                    text_vars.remove(&name);
+                    if agent_text {
+                        text_vars.insert(name);
+                    } else if init.contains("\"agent.py\"") {
+                        path_vars.insert(name);
+                    } else if masked_contains(init, init_mask, "read_to_string")
+                        && !source_is_classified(init, init_mask, &path_vars)
+                    {
+                        // A file read whose path the guard cannot judge. Refuse a later replace.
+                        text_vars.insert(name);
+                    }
                 }
+                Some(LetBind::Unparsed { name }) => {
+                    path_vars.remove(&name);
+                    text_vars.remove(&name);
+                    text_vars.insert(name);
+                }
+                None => {}
             }
         }
         hits
@@ -3423,13 +3498,23 @@ mod splice_fake_tests {
         path_vars: &BTreeSet<String>,
         text_vars: &BTreeSet<String>,
     ) -> bool {
-        let mut end = text.len();
-        while end > 0 && text[..end].ends_with('?') && mask[end - 1] {
-            end -= 1;
-            while end > 0 && text.as_bytes()[end - 1].is_ascii_whitespace() && mask[end - 1] {
-                end -= 1;
-            }
+        let end = strip_try(text, mask);
+        if end == 0 {
+            return false;
         }
+        known_agent_text(&text[..end], &mask[..end], path_vars, text_vars)
+            || hides_agent_read(&text[..end], &mask[..end], path_vars)
+    }
+
+    /// A direct `read_to_string` of the agent path, or a value already known to be that text.
+    /// False means "not that shape", not "proven to be some other value".
+    fn known_agent_text(
+        text: &str,
+        mask: &[bool],
+        path_vars: &BTreeSet<String>,
+        text_vars: &BTreeSet<String>,
+    ) -> bool {
+        let end = text.len();
         if end == 0 {
             return false;
         }
@@ -3456,6 +3541,75 @@ mod splice_fake_tests {
             return text_vars.contains(&ident);
         }
         false
+    }
+
+    /// `read_to_string` of the agent path wrapped in a form the direct-call check does not parse
+    /// (`{ read_to_string(&agent)? }`, an argument of another call). The source cannot be
+    /// classified as something else, so a `.replace(` on it is refused (T06S4-300).
+    fn hides_agent_read(text: &str, mask: &[bool], path_vars: &BTreeSet<String>) -> bool {
+        if !masked_contains(text, mask, "read_to_string") {
+            return false;
+        }
+        text.contains("\"agent.py\"")
+            || path_vars.iter().any(|name| ident_present(text, mask, name))
+    }
+
+    /// True when `text` is a shape we can judge: a direct `read_to_string`, a named value, or a
+    /// call whose callee is not hiding an agent read. Other shapes stay unclassified.
+    fn source_is_classified(text: &str, mask: &[bool], path_vars: &BTreeSet<String>) -> bool {
+        let end = strip_try(text, mask);
+        if end == 0 {
+            return true;
+        }
+        let slice = &text[..end];
+        let slice_mask = &mask[..end];
+        if hides_agent_read(slice, slice_mask, path_vars) {
+            return false;
+        }
+        let bytes = slice.as_bytes();
+        if bytes[end - 1] == b')' && slice_mask[end - 1] {
+            let Some(open) = matching_open(slice, slice_mask, end - 1) else {
+                return false;
+            };
+            let mut callee = open;
+            while callee > 0 && bytes[callee - 1].is_ascii_whitespace() && slice_mask[callee - 1] {
+                callee -= 1;
+            }
+            let name = trailing_ident(slice, slice_mask, callee);
+            if name.as_deref() == Some("read_to_string") {
+                return true;
+            }
+            let args = &slice[open + 1..end - 1];
+            let args_mask = &slice_mask[open + 1..end - 1];
+            return !hides_agent_read(args, args_mask, path_vars)
+                && source_is_classified(&slice[..callee], &slice_mask[..callee], path_vars);
+        }
+        trailing_ident(slice, slice_mask, end).is_some()
+    }
+
+    fn strip_try(text: &str, mask: &[bool]) -> usize {
+        let mut end = text.len();
+        while end > 0 && text[..end].ends_with('?') && mask[end - 1] {
+            end -= 1;
+            while end > 0 && text.as_bytes()[end - 1].is_ascii_whitespace() && mask[end - 1] {
+                end -= 1;
+            }
+        }
+        end
+    }
+
+    fn masked_contains(text: &str, mask: &[bool], needle: &str) -> bool {
+        let bytes = text.as_bytes();
+        let needle = needle.as_bytes();
+        if needle.is_empty() || bytes.len() < needle.len() {
+            return false;
+        }
+        bytes.windows(needle.len()).enumerate().any(|(at, window)| {
+            window == needle
+                && text.is_char_boundary(at)
+                && text.is_char_boundary(at + needle.len())
+                && mask[at..at + needle.len()].iter().all(|bit| *bit)
+        })
     }
 
     fn args_are_agent_path(args: &str, mask: &[bool], path_vars: &BTreeSet<String>) -> bool {
@@ -3521,7 +3675,14 @@ mod splice_fake_tests {
         }
     }
 
-    fn let_binding(text: &str, mask: &[bool]) -> Option<(String, usize)> {
+    /// A `let` in one statement. `Unparsed` is a name whose initializer the guard cannot read;
+    /// a later `.replace(` on that name is refused.
+    enum LetBind {
+        Init { name: String, init_at: usize },
+        Unparsed { name: String },
+    }
+
+    fn let_binding(text: &str, mask: &[bool]) -> Option<LetBind> {
         let bytes = text.as_bytes();
         let mut i = 0usize;
         let mut found = None;
@@ -3534,10 +3695,17 @@ mod splice_fake_tests {
                 }
                 let name_end = ident_end(text, mask, j);
                 if name_end > j {
+                    let name = text[j..name_end].to_owned();
                     let mut k = skip_ws(text, mask, name_end);
+                    // `let script: String = ...` (T06S4-300). The type runs to `=` at bracket depth 0.
+                    if bytes.get(k) == Some(&b':') && mask[k] {
+                        k = skip_type_to_eq(text, mask, k + 1);
+                    }
                     if bytes.get(k) == Some(&b'=') && mask[k] {
                         k = skip_ws(text, mask, k + 1);
-                        found = Some((text[j..name_end].to_owned(), k));
+                        found = Some(LetBind::Init { name, init_at: k });
+                    } else {
+                        found = Some(LetBind::Unparsed { name });
                     }
                 }
             }
@@ -3565,6 +3733,32 @@ mod splice_fake_tests {
         let bytes = text.as_bytes();
         let mut i = start;
         while i < bytes.len() && mask[i] && is_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        i
+    }
+
+    /// Index of `=` or `;` that ends a type, or `text.len()` when the binding has no initializer.
+    fn skip_type_to_eq(text: &str, mask: &[bool], mut i: usize) -> usize {
+        let bytes = text.as_bytes();
+        let mut angle = 0i32;
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        while i < bytes.len() {
+            if !mask[i] {
+                i += 1;
+                continue;
+            }
+            match bytes[i] {
+                b'<' => angle += 1,
+                b'>' if angle > 0 => angle -= 1,
+                b'(' => paren += 1,
+                b')' if paren > 0 => paren -= 1,
+                b'[' => bracket += 1,
+                b']' if bracket > 0 => bracket -= 1,
+                b'=' | b';' if angle == 0 && paren == 0 && bracket == 0 => return i,
+                _ => {}
+            }
             i += 1;
         }
         i
