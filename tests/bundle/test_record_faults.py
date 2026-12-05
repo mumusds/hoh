@@ -384,16 +384,30 @@ class SnapshotInput(unittest.TestCase):
         with self.assertRaises(faults.SnapshotRefused):s.check()
 
 ADR=ROOT/'docs/adr/ADR-045.md'
+PROTOCOL=ROOT/'tests/fixtures/protocol'
+PROBES=PROTOCOL/'_snapshot-probes'
+TAGS=('auth','quota','service')
 CITE=__import__('re').compile(r'_provider-faults/(?P<agent>claude|codex|pi)/(?P<version>[0-9][^/`]*)/(?P<case>[a-z0-9-]+)/stdout\.jsonl:(?P<line>\d+)(?![–\d])')
 
-def rule_rows()->list[tuple[str,str,str]]:
-    """Decision 6's raw-frame rule table: (family, tag cell, citation cell) per row."""
-    text=ADR.read_text();start=text.index('**原始帧规则表');end=text.index('**取消与产品自停之后的帧')
+def rule_rows(text:str|None=None)->list[tuple[str,str,str,str]]:
+    """Decision 6's raw-frame rule table: (family, rule cell, tag cell, citation cell) per row."""
+    text=ADR.read_text() if text is None else text
+    start=text.index('**原始帧规则表');end=text.index('**取消与产品自停之后的帧')
     rows=[]
     for line in text[start:end].splitlines():
         cells=[c.strip() for c in line.split('|')[1:-1]]
-        if len(cells)==4 and cells[0].split()[0] in ('Claude','Codex','Pi'):rows.append((cells[0],cells[2],cells[3]))
+        if len(cells)==4 and cells[0].split()[0] in ('Claude','Codex','Pi'):rows.append((cells[0],cells[1],cells[2],cells[3]))
     return rows
+
+def agent_of(family:str)->str:
+    return {'Claude':'claude','Pi':'pi'}.get(family.split()[0],'codex')
+
+def snapshot_versions()->dict[str,str]:
+    """agent -> the version directory under _provider-faults recorded on the agent snapshot."""
+    out={}
+    for prov in FAULTS.glob('*/*/provenance.json'):
+        if 'agent_snapshot' in json.loads(prov.read_text()):out[prov.parts[-3]]=prov.parts[-2]
+    return out
 
 def tag_of(family:str,fs:list[dict],i:int)->str|None:
     """The table's rules as a test-side reader (ADR-045 decision 6, DC-S2-EVIDENCE (1)): the tag of frame i, or None.
@@ -437,37 +451,178 @@ def tag_of(family:str,fs:list[dict],i:int)->str|None:
         return 'service' if 500<=code<600 else 'auth' if code in (401,403) else 'quota' if code==402 else None
     raise AssertionError(family)
 
+def citation_failures(text:str)->list[str]:
+    """Decision 6's rule table against the recordings, one line per citation that does not hold (empty: all hold)."""
+    out=[]
+    for family,rule,tag,cell in rule_rows(text):
+        want=tag if tag in TAGS else None
+        for m in CITE.finditer(cell):
+            fs=faults.record.frames((FAULTS/m['agent']/m['version']/m['case']/'stdout.jsonl').read_bytes());n=int(m['line'])
+            if n>len(fs):out.append(f'{family}: {m.group(0)} has no line {n}')
+            elif tag_of(family,fs,n-1)!=want:out.append(f'{family}: {m.group(0)} is tagged {tag_of(family,fs,n-1)}, not {want}')
+    return out
+
+def mutate(text:str,old:str,new:str)->str:
+    """The ADR with one citation changed (the old text occurs exactly once)."""
+    assert text.count(old)==1,(old,text.count(old))
+    return text.replace(old,new)
+
+# S2B2-R-200: each mutant changes one citation the bundle did not pin before fix 2 (a range, a 同名 / 同号 reference, a
+# paired line, a short case:line form, an a、b、c list, a comparison outside _provider-faults, a negative or record-only
+# row's line); the table check must report it.
+CITATION_MUTANTS=[
+    ('M4 range in a record-only row','（`:2–3`，401）','（`:3–4`，401）'),
+    ('M4 同名 comparison line','同名三例 `:2`、`:4`、`:3`','同名三例 `:2`、`:3`、`:3`'),
+    ('M4 a、b、c list','（`:14、22、30`）','（`:14、22、31`）'),
+    ('M4 comparison outside _provider-faults','`claude/2.1.318/unauthenticated/stdout.jsonl:2`','`claude/2.1.318/unauthenticated/stdout.jsonl:3`'),
+    ('M4 paired lines','`:18`/`:22` 的 `turn/completed` 同','`:18`/`:21` 的 `turn/completed` 同'),
+    ('M4 abbreviated context line','`:11` 的 `account/rateLimits/updated`','`:12` 的 `account/rateLimits/updated`'),
+    ('M4 path without stdout.jsonl and its ranges','`codex/0.166.0/exec-unauthenticated` 的 `:3–6、:8–12`','`codex/0.166.0/exec-unauthenticated` 的 `:3–7、:8–12`'),
+    ('M4 同号 reference','（503、usage-limit 同号）','（503、billing-no-retry 同号）'),
+    ('M4 second line of a positive row','错误文本 `:34–35`，前几轮','错误文本 `:33–35`，前几轮'),
+    ('M4b negative row on another frame','`pi/1.6.0/rpc-invalid-model/stdout.jsonl:5`','`pi/1.6.0/rpc-invalid-model/stdout.jsonl:6`'),
+    ('M4b Claude negative on another frame','`claude/2.1.318/sigint-cancel/stdout.jsonl:8`','`claude/2.1.318/sigint-cancel/stdout.jsonl:7`'),
+    ('M4b negative in _provider-faults on another frame','`_provider-faults/codex/0.174.0/exec-fault-usage-limit/stdout.jsonl:2`','`_provider-faults/codex/0.174.0/exec-fault-usage-limit/stdout.jsonl:3`'),
+    ('M4b short case:line form','`sigint-cancel:3`','`sigint-cancel:4`'),
+    ('M4b negative list','`pi/1.6.0/rpc-abort/stdout.jsonl:15、18、20`','`pi/1.6.0/rpc-abort/stdout.jsonl:15、18、19`'),
+    ('M4b record-only line','`:37` 的 `auto_retry_end`','`:38` 的 `auto_retry_end`'),
+    ('a citation the parser cannot read','`pi/1.6.0/rpc-invalid-model/stdout.jsonl:5`','`pi/1.6.0/rpc-invalid-model/stdout.json:5`'),
+]
+
+def committed_bindings()->dict[str,dict]:
+    """Every provenance in the repository that names the agent snapshot: the fault re-recordings by <agent>/<version>,
+    the snapshot probe fixtures by probe:<agent>/<version>."""
+    out={}
+    for p in sorted(FAULTS.glob('*/*/provenance.json')):
+        prov=json.loads(p.read_text())
+        if 'agent_snapshot' in prov:out[f'{p.parts[-3]}/{p.parts[-2]}']=prov
+    for p in sorted(PROBES.glob('*/*/provenance.json')):out[f'probe:{p.parts[-3]}/{p.parts[-2]}']=json.loads(p.read_text())
+    return out
+
+def binding_failures(provs:dict[str,dict],registration:tuple[dict,str]|None=None)->list[str]:
+    """The provenances' agent_snapshot bindings, one line per inconsistency (empty: they bind one snapshot)."""
+    out=[]
+    ids={p['agent_snapshot']['snapshot_id'] for k,p in provs.items() if not k.startswith('probe:')}
+    if len(ids)!=1:out.append(f'recordings name {sorted(ids)}')
+    for k,p in provs.items():
+        if k.startswith('probe:'):
+            m=snapshot_tool.NAME.match(p['snapshot']['snapshot_id'])
+            if not m or m.group(2)!=p['snapshot']['closure_sha256'][:12]:out.append(f'{k}: id {p["snapshot"]["snapshot_id"]} is not its closure')
+    return out
+
+def flip(h:str)->str:
+    return h[:-1]+('0' if h[-1]!='0' else '1')
+
+def changed(provs:dict[str,dict],*edits:tuple[str,tuple[str,...],object])->dict[str,dict]:
+    """A deep copy with each (provenance, key path, new value) applied; a callable value maps the old one."""
+    out=copy.deepcopy(provs)
+    for key,path,value in edits:
+        d=out[key]
+        for k in path[:-1]:d=d[k]
+        d[path[-1]]=value(d[path[-1]]) if callable(value) else value
+    return out
+
+def registration_stand_in(provs:dict[str,dict])->tuple[dict,str]:
+    """What snapshot.json registers for the committed provenances (its sha256 the bound one): a host-independent
+    registration for the mutants that only a registration can tell (the C' is not on every host)."""
+    block=provs['claude/2.1.333']['agent_snapshot'];agents={}
+    for k,p in provs.items():
+        agent=k.removeprefix('probe:').split('/')[0]
+        agents.setdefault(agent,{f:p[f] for f in ('launcher_relpath','launcher_sha256','implementation_relpath','implementation_sha256')}|{'semver':p.get('semver',p.get('cli_version'))})
+    node=provs['claude/2.1.333']
+    return {'snapshot_id':block['snapshot_id'],'closure_sha256':block['closure_sha256'],'agents':agents,
+            'node':{'relpath':node['node_relpath'],'sha256':node['node_sha256']}},block['snapshot_json_sha256']
+
+def registration_on_this_host(provs:dict[str,dict])->tuple[dict,str]|None:
+    """The registered snapshot.json the provenances name, when this host has it (read only)."""
+    import hashlib
+    p=Path(provs['claude/2.1.333']['agent_snapshot']['path'])/'snapshot.json'
+    if not p.is_file():return None
+    raw=p.read_bytes();return json.loads(raw),hashlib.sha256(raw).hexdigest()
+
+# S2B2-R-201: M3c/M3d/M3e and their neighbours; each changes one binding the bundle did not compare before fix 2.
+BINDING_MUTANTS=[
+    ('M3c closure of one recording',[('codex/0.174.0',('agent_snapshot','closure_sha256'),flip)]),
+    ('M3c closure of the namespace block',[('claude/2.1.333',('namespace','agent_snapshot','closure_sha256'),flip)]),
+    ('M3c snapshot.json hash of one recording',[('pi/1.8.0',('agent_snapshot','snapshot_json_sha256'),flip)]),
+    ('M3d snapshot.json hash of the probe fixture',[('probe:codex/0.174.0',('snapshot','snapshot_json_sha256'),flip)]),
+    ('M3d closure of the probe fixture',[('probe:codex/0.174.0',('snapshot','closure_sha256'),flip)]),
+    ('M3d probe id and closure prefix moved together',[('probe:codex/0.174.0',('snapshot','snapshot_id'),'snap-20261205-000000000000'),
+                                                     ('probe:codex/0.174.0',('snapshot','closure_sha256'),lambda h:'000000000000'+h[12:])]),
+    ('M3e claude implementation hash',[('claude/2.1.333',('implementation_sha256',),flip)]),
+    ('M3e codex launcher hash of the recording',[('codex/0.174.0',('launcher_sha256',),flip)]),
+    ('M3e codex implementation hash of the probe fixture',[('probe:codex/0.174.0',('implementation_sha256',),flip)]),
+    ('M3e pi implementation hash',[('pi/1.8.0',('implementation_sha256',),flip)]),
+    ('M3e pi launcher hash',[('pi/1.8.0',('launcher_sha256',),flip)]),
+    ('node hash of one recording',[('pi/1.8.0',('node_sha256',),flip)]),
+]
+# Changed consistently in every provenance: only the registration (snapshot.json) can tell.
+REGISTRATION_MUTANTS=[
+    ('M3e codex implementation hash everywhere',[('codex/0.174.0',('implementation_sha256',),flip),('probe:codex/0.174.0',('implementation_sha256',),flip)]),
+    ('M3e claude launcher and implementation hash together',[('claude/2.1.333',('launcher_sha256',),flip),('claude/2.1.333',('implementation_sha256',),flip)]),
+    ('node hash everywhere',[(k,('node_sha256',),flip) for k in ('claude/2.1.333','codex/0.174.0','pi/1.8.0')]),
+]
+
 class RuleTable(unittest.TestCase):
     """ADR-045 S2-b2 item 13: decision 6's rule table cites the re-recordings on the snapshot versions row by row; each
     cited line exists and has the row's shape and tag (a negative or record-only row's lines carry none), every positive
     row cites a recording of the snapshot version or says it has none, and every snapshot recording is cited."""
-    def snapshot_versions(self)->dict[str,str]:
-        out={}
-        for prov in FAULTS.glob('*/*/provenance.json'):
-            if 'agent_snapshot' in json.loads(prov.read_text()):out[prov.parts[-3]]=prov.parts[-2]
-        return out
     def test_s2b2_13_every_snapshot_agent_has_a_recording(self):
-        self.assertEqual(sorted(self.snapshot_versions()),['claude','codex','pi'])
-        ids={json.loads((FAULTS/a/v/'provenance.json').read_text())['agent_snapshot']['snapshot_id'] for a,v in self.snapshot_versions().items()}
+        self.assertEqual(sorted(snapshot_versions()),['claude','codex','pi'])
+        ids={json.loads((FAULTS/a/v/'provenance.json').read_text())['agent_snapshot']['snapshot_id'] for a,v in snapshot_versions().items()}
         self.assertEqual(len(ids),1,ids)
     def test_s2b2_13_each_cited_line_has_its_row_s_shape_and_tag(self):
-        cited=0
-        for family,tag,cell in rule_rows():
-            want=tag if tag in ('auth','quota','service') else None
-            for m in CITE.finditer(cell):
-                with self.subTest(row=family,cite=m.group(0)):
-                    fs=faults.record.frames((FAULTS/m['agent']/m['version']/m['case']/'stdout.jsonl').read_bytes())
-                    n=int(m['line']);self.assertLessEqual(n,len(fs))
-                    self.assertEqual(tag_of(family,fs,n-1),want,fs[n-1]);cited+=1
-        self.assertGreater(cited,20)
+        self.assertEqual(citation_failures(ADR.read_text()),[])
+    def test_s2b2_fix2_200_every_unpinned_citation_mutant_turns_the_table_check_red(self):
+        text=ADR.read_text()
+        for name,old,new in CITATION_MUTANTS:
+            with self.subTest(mutant=name):self.assertNotEqual(citation_failures(mutate(text,old,new)),[],name)
     def test_s2b2_13_positive_rows_cite_the_snapshot_versions(self):
-        versions=self.snapshot_versions();cases=set()
-        for family,tag,cell in rule_rows():
-            agent={'Claude':'claude','Pi':'pi'}.get(family.split()[0],'codex')
+        versions=snapshot_versions();cases=set()
+        for family,rule,tag,cell in rule_rows():
+            agent=agent_of(family)
             snap=[m for m in CITE.finditer(cell) if m['version']==versions[agent]];cases|={(agent,m['case']) for m in snap}
-            if tag in ('auth','quota','service'):
+            if tag in TAGS:
                 with self.subTest(row=family,cell=cell[:80]):self.assertTrue(snap or '无录制' in cell,cell)
         recorded={(a,d.name) for a,v in versions.items() for d in (FAULTS/a/v).iterdir() if d.is_dir()}
         self.assertEqual(recorded-cases,set())
+
+class SnapshotBinding(unittest.TestCase):
+    """S2B2-R-201: the fault re-recordings and the snapshot probe fixture bind one agent snapshot -- one agent_snapshot
+    block (path, id, closure, snapshot.json hash) and one node, the id's suffix the closure's prefix, Claude's launcher
+    its implementation, each agent's hashes the same wherever they appear and, where this host has the registration,
+    equal to snapshot.json's."""
+    def test_s2b2_fix2_201_the_committed_provenances_bind_one_snapshot(self):
+        provs=committed_bindings()
+        self.assertEqual(sorted(provs),['claude/2.1.333','codex/0.174.0','pi/1.8.0','probe:codex/0.174.0'])
+        self.assertEqual(binding_failures(provs),[])
+    def test_s2b2_fix2_201_the_registration_on_this_host_matches_when_present(self):
+        provs=committed_bindings();reg=registration_on_this_host(provs)
+        if reg is None:self.skipTest('the registered agent snapshot is not on this host')
+        self.assertEqual(binding_failures(provs,reg),[])
+    def test_s2b2_fix2_201_every_binding_mutant_turns_the_check_red(self):
+        provs=committed_bindings();reg=registration_on_this_host(provs) or registration_stand_in(provs)
+        self.assertEqual(binding_failures(provs,registration_stand_in(provs)),[])
+        for name,edits in BINDING_MUTANTS:
+            with self.subTest(mutant=name):self.assertNotEqual(binding_failures(changed(provs,*edits)),[],name)
+        for name,edits in REGISTRATION_MUTANTS:
+            with self.subTest(mutant=name):self.assertNotEqual(binding_failures(changed(provs,*edits),reg),[],name)
+
+class AdoptionWording(unittest.TestCase):
+    """S2B2-R-207: ADR-045 records the lead's adoption of the three Codex 0.174.0 rows (2026-12-05 19:55 UTC), the
+    status line names S2-b1 merged and S2-b2 under review, and the revision record lists S2-b2's table changes."""
+    def test_s2b2_fix2_207_the_adopted_rows_status_line_and_revision_record(self):
+        text=ADR.read_text()
+        added=[cell for family,rule,tag,cell in rule_rows(text) if 'S2-b2 依录制新增' in cell]
+        self.assertEqual(len(added),3,added)
+        for cell in added:
+            with self.subTest(cell=cell[:60]):
+                self.assertNotIn('待 lead 确认',cell);self.assertIn('lead 2026-12-05 19:55 UTC 采纳',cell)
+        status=text.splitlines()[2]
+        self.assertTrue(status.startswith('状态：'),status)
+        self.assertIn('S2-b1 已合并',status);self.assertIn('S2-b2 审查中',status);self.assertNotIn('S2-b、',status)
+        record=text[text.index('## 修订记录'):]
+        self.assertIn('### S2-b2 实施（规则表改指与新增行）',record)
+        self.assertNotIn('待 lead 确认',text[text.index('## 移交与待确认项'):text.index('## 修订记录')])
 
 if __name__=='__main__':unittest.main()
