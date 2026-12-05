@@ -116,10 +116,58 @@ fn test_027_01_the_family_table_names_four_reviewed_families_and_their_required_
     assert!(versions("claude-stream-json-v1").contains(&("2.1.333".into(), "joined".into())));
     assert!(versions("codex-exec-v1").contains(&("0.171.0".into(), "joined".into())));
     assert!(versions("pi-rpc-v1").contains(&("1.6.1".into(), "joined".into())));
+    // M4-T11 S2-b3: the agent snapshot's versions; its App Server 0.174.0 waits for S2-b' (moderation/display).
+    assert!(versions("codex-exec-v1").contains(&("0.174.0".into(), "joined".into())));
+    assert!(versions("pi-rpc-v1").contains(&("1.8.0".into(), "joined".into())));
     assert_eq!(
         versions("codex-app-server-v1"),
         [("0.166.0".to_owned(), "recorded-reference".to_owned())]
     );
+}
+
+#[test]
+fn test_027_01_s2b3_the_snapshot_s_recordings_pass_and_an_unreviewed_member_in_them_is_a_finding() {
+    // M4-T11 S2-b3: every frame of the joined snapshot recordings is reviewed key by key, and the same frames with one
+    // member no table reviews are findings: the admission is a decision per member, not a version string.
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    for (id, path) in [
+        (
+            "codex-exec-v1",
+            "tests/fixtures/protocol/codex/0.174.0/exec-read-file-success/stdout.jsonl",
+        ),
+        (
+            "pi-rpc-v1",
+            "tests/fixtures/protocol/pi/1.8.0/rpc-read-file-success/stdout.jsonl",
+        ),
+    ] {
+        let family = built().family(id).expect(id);
+        assert!(
+            family
+                .reference_versions
+                .iter()
+                .flat_map(|r| &r.recordings)
+                .any(|r| r.path == path),
+            "{id} declares {path}"
+        );
+        let keys = keys_of(id);
+        let text = std::fs::read_to_string(format!("{root}/{path}")).expect(path);
+        let mut checked = 0;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let frame: Value = serde_json::from_str(line).expect("a JSON frame");
+            assert_eq!(keys.check(&frame), [], "{id} {line}");
+            if keys.frame_spec_of(&frame).is_some() {
+                let mut mutant = frame.clone();
+                mutant["hoh_unreviewed_s2b3"] = json!(1);
+                assert!(
+                    keys.check(&mutant).iter().any(|f| matches!(f,
+                        keys::Finding::Unreviewed { key, .. } if key == "hoh_unreviewed_s2b3")),
+                    "{id} {line}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "{id}: no projected frame in {path}");
+    }
 }
 
 #[test]

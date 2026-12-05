@@ -631,6 +631,23 @@ mod tests {
     }
 
     #[test]
+    fn test_027_01_s2b3_schema_closed_is_not_run_on_the_snapshot_s_0_174_0() {
+        // M4-T11 S2-b3: the agent snapshot's codex 0.174.0 selects the family, but its subgraph still has the members
+        // the reviewed snapshot lacks (S2-b' decides moderation/display): undecided, never PASS.
+        let (hits, got) = closed(&export("0.174.0"));
+        assert_eq!(hits, ["codex-app-server-v1"]);
+        let (truth, why) = got.expect("compared");
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        for named in [
+            "moderation",
+            "def/AgentMessageModeration",
+            "def/AgentMessageDisplay",
+        ] {
+            assert!(why.contains(named), "{named} in {why}");
+        }
+    }
+
+    #[test]
     fn test_027_01_an_unreviewed_optional_member_keeps_old_frames_valid_but_schema_closed_not_run()
     {
         let mut file = export("0.166.0");
