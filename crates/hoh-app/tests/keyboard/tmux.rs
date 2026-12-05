@@ -299,18 +299,23 @@ fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
         &pane_start,
         rustix::process::Signal::TERM
     )?);
-    wait_until("dead pane", || {
-        Ok(tmux.ctl(&["display-message", "-p", "-t", "s3:0.0", "#{pane_dead}"])? == "1")
-    })?;
-    assert_eq!(
-        tmux.ctl(&[
+    // tmux marks a pane dead when its pty reaches EOF, which can come before the server reaps the child and records
+    // its exit status (tmux 3.4 on the CI runners showed pane_dead=1 with an empty pane_dead_status): wait for the
+    // status (or a signal) to be recorded, then require the exit code 143 and no signal.
+    let mut dead = String::new();
+    wait_until("dead pane with its recorded exit", || {
+        dead = tmux.ctl(&[
             "display-message",
             "-p",
             "-t",
             "s3:0.0",
-            "#{pane_dead_status}"
-        ])?,
-        "143"
+            "#{pane_dead}:#{pane_dead_status}:#{pane_dead_signal}",
+        ])?;
+        Ok(dead.starts_with("1:") && dead != "1::")
+    })?;
+    assert_eq!(
+        dead, "1:143:",
+        "pane_dead:pane_dead_status:pane_dead_signal"
     );
     wait_until("tap closed after the alternate screen left", || {
         Ok(std::fs::read(&tap).is_ok_and(|t| count(&t, b"\x1b[?1049l") == 1))
