@@ -82,8 +82,9 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements-dev.txt
-      # TEST-006-02 traces hoh doctor's opens with strace (REQ-006: credential files are never opened).
-      - run: sudo apt-get update -q && sudo apt-get install -y -q strace
+      # TEST-006-02 traces hoh doctor's opens with strace (REQ-006: credential files are never opened). tui_pty's tmux
+      # mouse-on probe (M4-T07 S3a) starts a private tmux server; the runner image is not relied on to carry tmux.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q strace tmux
       # The cgroup tracking tests (CR-011, ADR-021 decision 8d v5) run in a delegated scope of the user's systemd
       # manager (systemd-run --user): lingering starts one for the runner user.
       - name: user systemd manager

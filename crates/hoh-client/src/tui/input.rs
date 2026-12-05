@@ -9,10 +9,15 @@ use crate::input_model::{
     multiline::InputTooLarge,
     paste::{Outcome, Paste, Step},
 };
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use std::time::{Duration, Instant};
 
 const ESC: u8 = 0x1b;
+/// The most bytes one unfinished escape sequence may hold (CR-028 section 4): at that length without a final byte
+/// it is dropped and what follows is decoded as keys.
+const MAX_SEQUENCE: usize = 64;
 const PASTE_START: &[u8] = b"\x1b[200~";
 #[cfg(test)]
 const PASTE_END: &[u8] = crate::input_model::paste::END_MARKER;
@@ -27,6 +32,8 @@ pub struct Decoder {
     /// Body and split end-marker state are bounded by S0's accumulator, not retained in buf.
     paste: Option<Paste>,
     paste_error: Option<InputTooLarge>,
+    /// When the decoder first saw the unfinished CSI at the front of `buf`; reset whenever the front is consumed.
+    since: Option<Instant>,
 }
 
 /// What the bytes not yet decoded wait for, which says how long the loop waits for more (M1T08R-20).
@@ -51,7 +58,21 @@ enum Front {
 
 impl Decoder {
     pub fn feed(&mut self, bytes: &[u8]) {
+        // Bytes that come after the deadline of a still unfinished sequence never join it: it is dropped first, as
+        // an idle wait would have dropped it (CR-028 section 4, at most 500 ms).
+        if self.deadline().is_some_and(|d| Instant::now() >= d)
+            && matches!(front(&self.buf), Front::Unfinished)
+        {
+            self.buf.clear();
+            self.since = None;
+        }
         self.buf.extend_from_slice(bytes);
+    }
+
+    /// Drop `n` bytes from the front: whatever follows is a new front with its own deadline.
+    fn take(&mut self, n: usize) {
+        self.buf.drain(..n);
+        self.since = None;
     }
 
     /// Logical retained paste bytes, observed only by debug PTY diagnostics (not an RSS measurement).
@@ -65,13 +86,19 @@ impl Decoder {
         self.paste_error.take()
     }
 
-    /// When the unfinished escape sequence at the front expires (stub, S3 red).
+    /// When the unfinished CSI at the front (three bytes or more, no paste) expires: `SEQUENCE_LIMIT` after the
+    /// decoder first saw it. The loop waits no longer than this for its rest.
     pub fn deadline(&self) -> Option<Instant> {
-        None
+        if self.paste.is_some() {
+            return None;
+        }
+        self.since.map(|since| since + SEQUENCE_LIMIT)
     }
 
     #[cfg(test)]
-    fn age(&mut self, _by: Duration) {}
+    fn age(&mut self, by: Duration) {
+        self.since = self.since.and_then(|since| since.checked_sub(by));
+    }
 
     pub fn pending(&self) -> Pending {
         if self.paste.is_some() {
@@ -96,19 +123,24 @@ impl Decoder {
                 return self.paste();
             }
             if self.buf.starts_with(PASTE_START) {
-                self.buf.drain(..PASTE_START.len());
+                self.take(PASTE_START.len());
                 self.paste = Some(Paste::default());
                 return self.paste();
             }
             match front(&self.buf) {
                 Front::Event(event, used) => {
-                    self.buf.drain(..used);
+                    self.take(used);
                     return Some(event);
                 }
                 Front::Skip(used) => {
-                    self.buf.drain(..used);
+                    self.take(used);
                 }
-                Front::Unfinished if !idle || self.buf.first() != Some(&ESC) => return None,
+                Front::Unfinished if !idle || self.buf.first() != Some(&ESC) => {
+                    if self.buf.len() >= 3 && self.buf.starts_with(b"\x1b[") {
+                        self.since.get_or_insert_with(Instant::now);
+                    }
+                    return None;
+                }
                 // Alt and a character in pieces waits for its rest as the character alone does (M1T08R-24).
                 Front::Unfinished if self.buf.get(1).is_some_and(|&b| b >= 0x80) => return None,
                 Front::Unfinished => {
@@ -118,6 +150,7 @@ impl Decoder {
                         _ => None,
                     };
                     self.buf.clear();
+                    self.since = None;
                     if event.is_some() {
                         return event;
                     }
@@ -136,7 +169,7 @@ impl Decoder {
                 None
             }
             Step::Done { used, outcome } => {
-                self.buf.drain(..used);
+                self.take(used);
                 self.paste = None;
                 match outcome {
                     Outcome::Text(text) => Some(Event::Paste(text)),
@@ -284,17 +317,78 @@ fn csi(buf: &[u8]) -> Front {
     }
     let mut i = 2;
     while let Some(&b) = buf.get(i) {
+        if i == MAX_SEQUENCE {
+            return Front::Skip(i);
+        }
         match b {
             0x20..=0x3f => i += 1,
             0x40..=0x7e => {
-                return csi_key(&buf[2..i], b)
-                    .map_or(Front::Skip(i + 1), |e| Front::Event(e, i + 1));
+                let event = match buf[2..i].split_first() {
+                    Some((b'<', params)) if matches!(b, b'M' | b'm') => sgr_mouse(params, b),
+                    _ => csi_key(&buf[2..i], b),
+                };
+                return event.map_or(Front::Skip(i + 1), |e| Front::Event(e, i + 1));
             }
             // A byte no CSI can hold: what came before it is dropped, the byte itself is decoded next.
             _ => return Front::Skip(i),
         }
     }
     Front::Unfinished
+}
+
+/// An SGR 1006 mouse report `ESC [ < b ; x ; y M|m` (CR-028 section 4): three decimal fields, 1-based coordinates
+/// that may exceed 223, the button, drag, wheel and modifier bits of `b` as crossterm's `parse_cb` reads them, and
+/// `m` releasing a pressed button. Anything else is no event; the whole report is then dropped.
+fn sgr_mouse(params: &[u8], fin: u8) -> Option<Event> {
+    let mut fields = params.split(|&b| b == b';').map(|field| {
+        if field.is_empty() || !field.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(field).ok()?.parse::<u32>().ok()
+    });
+    let cb = u8::try_from(fields.next()??).ok()?;
+    let column = u16::try_from(fields.next()??.checked_sub(1)?).ok()?;
+    let row = u16::try_from(fields.next()??.checked_sub(1)?).ok()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let button = (cb & 0b0000_0011) | ((cb & 0b1100_0000) >> 4);
+    let drag = cb & 0b0010_0000 != 0;
+    let kind = match (button, drag) {
+        (0, false) => MouseEventKind::Down(MouseButton::Left),
+        (1, false) => MouseEventKind::Down(MouseButton::Middle),
+        (2, false) => MouseEventKind::Down(MouseButton::Right),
+        (0, true) => MouseEventKind::Drag(MouseButton::Left),
+        (1, true) => MouseEventKind::Drag(MouseButton::Middle),
+        (2, true) => MouseEventKind::Drag(MouseButton::Right),
+        (3, false) => MouseEventKind::Up(MouseButton::Left),
+        (3..=5, true) => MouseEventKind::Moved,
+        (4, false) => MouseEventKind::ScrollUp,
+        (5, false) => MouseEventKind::ScrollDown,
+        (6, false) => MouseEventKind::ScrollLeft,
+        (7, false) => MouseEventKind::ScrollRight,
+        _ => return None,
+    };
+    let kind = match kind {
+        MouseEventKind::Down(button) if fin == b'm' => MouseEventKind::Up(button),
+        other => other,
+    };
+    let mut modifiers = KeyModifiers::NONE;
+    if cb & 0b0000_0100 != 0 {
+        modifiers |= KeyModifiers::SHIFT;
+    }
+    if cb & 0b0000_1000 != 0 {
+        modifiers |= KeyModifiers::ALT;
+    }
+    if cb & 0b0001_0000 != 0 {
+        modifiers |= KeyModifiers::CONTROL;
+    }
+    Some(Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers,
+    }))
 }
 
 /// The key a complete CSI names, with the modifiers and event type of its second parameter (`1;5C` is Ctrl+Right,
@@ -935,8 +1029,6 @@ mod tests {
         assert_eq!(events.len(), 5001);
         assert_eq!(events[5000], k(KeyCode::Enter, N));
     }
-
-    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifiers) -> Event {
         Event::Mouse(MouseEvent {
