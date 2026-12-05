@@ -1,7 +1,7 @@
 """scripts/dev/measure_isolation.py: the measurement CPU isolation as an operator step (the lead's DC-C5-ISO, ADR-042
 decision 4b item 7). Every run goes through stand-ins of sudo and systemctl and a cgroup tree under a temporary
 directory (--tools, --cgroup-root, --intent): no test reaches the machine's sudo, systemctl or cgroups."""
-import json,os,signal,subprocess,sys,tempfile,time,unittest
+import json,os,re,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from helpers import ROOT
 
@@ -12,8 +12,9 @@ SYSTEMCTL='''#!/usr/bin/env python3
 """systemctl stand-in: AllowedCPUs per unit in STATE/<unit>; STATE/gone-<unit> makes a unit not loaded; STATE/fail-<unit>
 makes its sets fail: 'always' every one without effect, 'restore' those back to '' without effect, 'after' a restricting
 one after it took effect; STATE/hang-<unit> makes a restricting set of it wait (its content the seconds, else 60);
-STATE/showfail-<unit> makes a show of it fail. Each set-property logs whether the intent file held the unit at that
-moment, and every value written to a unit goes to APPLIED in order."""
+STATE/showfail-<unit> makes a show of it fail; STATE/spaced makes show print a CPU list as systemd does, space-separated
+('0 4-11'). Each set-property logs whether the intent file held the unit at that moment, and every value written to a unit
+goes to APPLIED in order."""
 import json, os, sys, time
 STATE, LOG, INTENT, APPLIED = {state!r}, {log!r}, {intent!r}, {applied!r}
 a = sys.argv[1:]
@@ -28,7 +29,10 @@ if a[:1] == ['show']:
         print('LoadState=not-found\\nAllowedCPUs=')
     else:
         p = os.path.join(STATE, unit)
-        print('LoadState=loaded\\nAllowedCPUs=' + (open(p).read() if os.path.exists(p) else ''))
+        value = open(p).read() if os.path.exists(p) else ''
+        if os.path.exists(os.path.join(STATE, 'spaced')):
+            value = value.replace(',', ' ')
+        print('LoadState=loaded\\nAllowedCPUs=' + value)
     sys.exit(0)
 if a[:2] == ['set-property', '--runtime']:
     unit, value = a[2], a[3].split('=', 1)[1]
@@ -71,8 +75,9 @@ exec "$@"
 '''
 DRIVER='''"""The tool run in a process where only a process group's leader (the sudo stand-in) takes a signal: the command it
 runs stands for root's systemctl, which this user cannot signal (kill(2) EPERM), so it outlives the leader. GROUP_S
-from the environment bounds the tool's wait for a group to end."""
-import os, sys
+from the environment bounds the tool's wait for a group to end. With RENAME_WAIT, a write of the intent that records
+process groups pauses that many seconds before its rename, after creating the file RENAME_MARK."""
+import os, sys, time
 sys.path.insert(0, {dev!r})
 import measure_isolation as mi
 real = os.killpg
@@ -83,6 +88,14 @@ def killpg(pgid, sig):
 os.killpg = killpg
 if os.environ.get('GROUP_S'):
     mi.GROUP_S = float(os.environ['GROUP_S'])
+if os.environ.get('RENAME_WAIT'):
+    real_replace = os.replace
+    def replace(src, dst, *args, **kwargs):
+        if 'unreaped_groups' in open(src).read():
+            open(os.environ['RENAME_MARK'], 'w').close()
+            time.sleep(float(os.environ['RENAME_WAIT']))
+        return real_replace(src, dst, *args, **kwargs)
+    os.replace = replace
 sys.exit(mi.main(sys.argv[1:]))
 '''
 
@@ -269,6 +282,144 @@ class MeasureIsolation(unittest.TestCase):
                 self.assertNotIn('Traceback',r.stderr);self.assertIn(str(self.intent),r.stderr)
                 self.assertIn('by hand',r.stderr)
         self.assertEqual(self.sets(),[]);self.assertTrue(self.intent.exists(),'the unreadable intent is kept')
+
+    def test_c5fix_500_a_second_signal_while_the_unreaped_group_is_written_leaves_it_in_the_intent(self):
+        # C5FIX-500: from the moment a set-property's group is judged not reaped until the intent recording it is renamed
+        # into place and its directory synced, SIGTERM, SIGINT and SIGHUP do not end the tool. A second SIGTERM inside that
+        # write (a pause before the rename) still leaves the group on disk: the next restore waits for it instead of
+        # removing the intent before the late restriction lands.
+        mark=self.dir/'in-write'
+        (self.state/'fork').write_text('');(self.state/'hang-session-3.scope').write_text('8')
+        p=self.tool('apply',wait=False,driver=True,env=dict(os.environ,GROUP_S='0.4',RENAME_WAIT='1.5',RENAME_MARK=str(mark)))
+        self.addCleanup(lambda:p.poll() is None and (p.kill(),p.wait()))
+        end=time.monotonic()+30
+        while not any(x.startswith('hang ') for x in self.sets()):
+            self.assertLess(time.monotonic(),end,'the set never started');time.sleep(0.05)
+        p.send_signal(signal.SIGTERM)
+        while not mark.exists():
+            self.assertLess(time.monotonic(),end,'the groups were never written');time.sleep(0.02)
+        p.send_signal(signal.SIGTERM);_,err=p.communicate(timeout=60)
+        intent=json.loads(self.intent.read_text())
+        self.assertTrue(intent.get('unreaped_groups'),f'a later restore would not wait for the group: {intent} {err}')
+        r=self.tool('restore',driver=True,env=dict(os.environ,GROUP_S='0.4'))
+        self.assertEqual(r.returncode,1,r.stderr);self.assertTrue(self.intent.exists(),'restore waits for the group')
+        applied=lambda:self.applied.read_text().splitlines() if self.applied.exists() else []  # noqa: E731
+        while "session-3.scope '4-11'" not in applied():
+            self.assertLess(time.monotonic(),end+10,'the late set never landed');time.sleep(0.05)
+        time.sleep(0.3)
+        r=self.tool('restore');self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.cpus(),{u:'' for u in UNITS});self.assertFalse(self.intent.exists())
+    def test_c5fix_501_a_recorded_pgid_held_only_by_processes_started_after_the_record_is_not_waited_for(self):
+        # C5FIX-501: a recorded group is known by more than its pgid. Once that pgid belongs only to processes started
+        # after the record (an unrelated group that reused the number in this boot), restore decides by the units'
+        # readback alone and never signals that group.
+        rc,err=self.interrupt_while_root_command_hangs(2,group_s=0.5)
+        intent=json.loads(self.intent.read_text());self.assertTrue(intent.get('unreaped_groups'),err)
+        other=subprocess.Popen(['sleep','60'],start_new_session=True)  # leads its own group: pgid == pid
+        self.addCleanup(lambda:(other.kill(),other.wait()))
+        intent['unreaped_groups']=[dict(g,pgid=other.pid) if isinstance(g,dict) else other.pid
+                                   for g in intent['unreaped_groups'][:1]]
+        self.intent.write_text(json.dumps(intent))
+        r=self.tool('restore',driver=True,env=dict(os.environ,GROUP_S='1'))
+        self.assertEqual(r.returncode,0,r.stderr);self.assertFalse(self.intent.exists(),r.stderr)
+        self.assertEqual(self.cpus(),{u:'' for u in UNITS});self.assertIn('reused',r.stderr)
+        self.assertIsNone(other.poll(),'the unrelated group was signalled')
+    def test_c5fix_550_allowedcpus_in_the_systemd_form_is_read_and_compared_as_a_cpu_set(self):
+        # C5FIX-550: systemctl show prints a non-contiguous AllowedCPUs space-separated ('0 4-11'). It is read as the CPU
+        # set it names: a non-contiguous leftover is a leftover (3, with the set-back hint), and a non-contiguous set
+        # applied (--cpus 0,1,6,7) or restored reads back as itself.
+        (self.state/'spaced').write_text('');(self.state/'system.slice').write_text('0,4-11')
+        s=self.tool('status');self.assertEqual(s.returncode,3,s.stderr);self.assertIn('set each back by hand',s.stderr)
+        r=self.tool('apply');self.assertEqual(r.returncode,1,r.stderr);self.assertIn('leaves out measured CPUs',r.stderr)
+        self.assertEqual(self.sets(),[]);self.assertFalse(self.intent.exists())
+        (self.state/'system.slice').write_text('0-3,6')  # non-contiguous but every measured CPU kept: no leftover
+        r=self.tool('--cpus','0,1,6,7','apply');self.assertEqual(r.returncode,1,r.stderr)
+        self.assertIn('leaves out measured CPUs',r.stderr,'0-3 6 leaves out CPU 7')
+        r=self.tool('apply');self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(self.intent.read_text())['units'][0],{'unit':'system.slice','before':'0-3,6'},
+                         'the prior set in the kernel list form')
+        r=self.tool('restore');self.assertEqual(r.returncode,0,r.stderr);self.assertFalse(self.intent.exists())
+        self.assertEqual(self.cpus(),{'system.slice':'0-3,6','session-3.scope':'','session-c1.scope':''})
+        (self.state/'system.slice').write_text('')
+        r=self.tool('--cpus','0,1,6,7','apply');self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(set(self.cpus().values()),{'2-5,8-11'})
+        r=self.tool('--cpus','0,1,6,7','restore');self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.cpus(),{u:'' for u in UNITS});self.assertFalse(self.intent.exists())
+    def test_c5fix_552_an_intent_whose_unreaped_groups_are_not_records_is_a_clear_refusal(self):
+        # C5FIX-552: unreaped_groups is a list of group records and unreaped_boot_id a string; anything else makes the
+        # intent unreadable: every subcommand refuses with the way to recover by hand, no traceback, nothing set.
+        boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        record={'pgid':4321,'recorded_at':'2026-12-04T00:00:00.000+00:00','recorded_ticks':100,
+                'members':[{'pid':4322,'start_ticks':90}]}
+        self.intent.parent.mkdir(parents=True)
+        for name,groups,group_boot in (('a string',"x",boot),('a pgid only',[4321],boot),
+                                       ('a pgid that is not a number',[dict(record,pgid='x')],boot),
+                                       ('members without start times',[dict(record,members=[{'pid':4322}])],boot),
+                                       ('a boot id that is not a string',[record],5)):
+            self.intent.write_text(json.dumps({'units':[{'unit':'system.slice','before':''}],'unreaped_groups':groups,
+                                               'unreaped_boot_id':group_boot}))
+            for op in ('status','apply','restore'):
+                with self.subTest(intent=name,op=op):
+                    r=self.tool(op);self.assertEqual(r.returncode,1,r.stderr)
+                    self.assertNotIn('Traceback',r.stderr);self.assertIn('by hand',r.stderr)
+                    self.assertTrue(self.intent.exists(),'the unreadable intent is kept')
+        self.assertEqual(self.sets(),[])
+
+STEP2_ISO='''import os, sys, time
+log = os.environ['S2_LOG']; op = sys.argv[1]
+open(log, 'a').write(f'iso {op}\\n')
+if op == 'restore':
+    time.sleep(float(os.environ.get('S2_RESTORE_SLEEP', '0')))
+open(log, 'a').write(f'iso {op} -> 0\\n')
+'''
+STEP2_EXCLUSIVE='''import os, signal, sys, time
+log = os.environ['S2_LOG']
+open(log, 'a').write('exclusive\\n')
+hit = []
+for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(s, lambda n, f: hit.append(n))
+end = time.time() + 20
+while time.time() < end and not hit:
+    time.sleep(0.05)
+time.sleep(0.5)  # its cleanup
+open(log, 'a').write(f'exclusive cancelled by {hit[:1]}\\n'); sys.exit(1)
+'''
+
+class Step2Script(unittest.TestCase):
+    """ADR-042 decision 7 step 2's bash script (decision 4b item 16), taken from the ADR as written and run with stand-ins of
+    measure_isolation.py and m4measure exclusive in a temporary working directory; signals go to the script's process
+    group, as a terminal's Ctrl-C does."""
+    def script(self):
+        text=(ROOT/'docs/adr/ADR-042.md').read_text()
+        blocks=[b.split('\n```',1)[0] for b in text.split('```bash\n')[1:]]
+        found=[b for b in blocks if 'trap undo EXIT' in b]
+        self.assertEqual(len(found),1,'one step-2 script in ADR-042')
+        return found[0]
+    def test_c5fix_551_a_second_ctrl_c_during_the_restore_still_runs_restore_and_status(self):
+        # C5FIX-551: undo ignores INT, TERM and HUP from its start, and restore and status inherit that: a second Ctrl-C
+        # while restore runs ends neither, and the script still exits with the interruption's code.
+        base=ROOT/'target'/'m4tmp';base.mkdir(parents=True,exist_ok=True)
+        cwd=Path(tempfile.mkdtemp(prefix='measure-iso-step2-',dir=base))
+        self.addCleanup(lambda:subprocess.run(['rm','-rf','--',str(cwd)],check=False))
+        for rel,body in (('.hoh-dev/env.sh',''),('scripts/dev/measure_isolation.py',STEP2_ISO),
+                         ('scripts/product/m4measure/__main__.py',STEP2_EXCLUSIVE)):
+            (cwd/rel).parent.mkdir(parents=True,exist_ok=True);(cwd/rel).write_text(body)
+        script,n=re.subn(r'mktemp -d -p \S+ ',f'mktemp -d -p {cwd} ',self.script());self.assertEqual(n,1)
+        (cwd/'step2.sh').write_text(script)
+        log=cwd/'calls.log';log.write_text('')
+        env=dict(os.environ,S2_LOG=str(log),S2_RESTORE_SLEEP='2',PYTHONDONTWRITEBYTECODE='1')
+        p=subprocess.Popen(['bash','step2.sh'],cwd=cwd,env=env,start_new_session=True,stderr=subprocess.PIPE,text=True)
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        def until(line):
+            end=time.monotonic()+30
+            while line not in log.read_text().splitlines():
+                self.assertLess(time.monotonic(),end,f'never logged {line!r}: {log.read_text()}');time.sleep(0.02)
+        until('exclusive');os.killpg(p.pid,signal.SIGINT)
+        until('iso restore');time.sleep(0.3);os.killpg(p.pid,signal.SIGINT)
+        _,err=p.communicate(timeout=60)
+        calls=log.read_text().splitlines()
+        self.assertEqual(calls[-4:],['iso restore','iso restore -> 0','iso status','iso status -> 0'],err)
+        self.assertEqual(p.returncode,130,err)
 
 if __name__=='__main__':
     unittest.main()
