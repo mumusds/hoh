@@ -10,9 +10,10 @@ delete  removes one registered snapshot by its exact path under the use lock: ls
         SIGINT/SIGTERM/SIGHUP stop delete between steps with exact counts.
 root    prints the snapshot root.
 observe runs every --version/--help probe of the copies (`observe <C'> [--out FILE]`) in the E-probe environment and
-        samples /proc/<pid>/exe, cmdline and the executable mappings of the probe process and every descendant from
-        before its exec until it exits, each path classified by decision 1's class table (K1 K0 K3 K4a K2 K4b, first
-        hit), with the E1/E2 offline identity of the copy (S2-b, S2D-F-100).
+        samples /proc/<pid>/exe, cmdline and the executable mappings of the probe process and every descendant at
+        each exec and exit (ptrace stops, from the copy's own exec until the last tracee exits), each path classified
+        by decision 1's class table (K1 K0 K3 K4a K2 K4b, first hit), with the E1/E2 offline identity of the copy
+        (S2-b, S2D-F-100).
 probe   runs one registered copy (`probe <C'> <agent> [--out FILE] -- <args>`) in the E-probe environment, verify OK
         before and after, and records its stdout byte-exact with its provenance (S2-b: the real `exec resume --help`).
 
@@ -1450,8 +1451,8 @@ def classes_for(c: Path, check_own: list[str], environ: Mapping[str,str], user_h
     return Classes(str(c),[os.path.realpath(p) for p in check_own],home,os.path.realpath(cfg),os.path.realpath(cache))
 
 # ptrace(2) stops at each exec and exit of the probe and every descendant (PTRACE_O_TRACEEXEC/EXIT, followed through
-# fork, vfork and clone): /proc/<pid>/exe and cmdline are sampled at the exec stop, the executable mappings at the exit
-# stop (the address space is still there) and at every other stop, so no image or mapping escapes the sampling however
+# fork, vfork and clone): /proc/<pid>/exe, cmdline and the executable mappings are sampled at every exec, exit, fork and
+# clone stop (at the exit stop the address space is still there), so no image or mapping escapes the sampling however
 # short-lived the process is. EXITKILL ends the tracees should this process die.
 PTRACE_TRACEME,PTRACE_CONT,PTRACE_SETOPTIONS,PTRACE_GETEVENTMSG=0,7,0x4200,0x4201
 PTRACE_OPTIONS=0x2|0x4|0x8|0x10|0x40|0x100000  # TRACEFORK TRACEVFORK TRACECLONE TRACEEXEC TRACEEXIT EXITKILL
