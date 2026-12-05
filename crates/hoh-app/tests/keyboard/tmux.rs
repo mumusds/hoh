@@ -225,9 +225,12 @@ fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
                 "s3:0.0",
                 "#{pid} #{pane_pid}",
             ]) {
+                // The session can answer before its pane's process exists (#{pane_pid} still empty on a slow
+                // runner, PR #189's CI): wait until both pids are there.
                 Ok(out) => {
+                    let ready = out.split(' ').filter(|f| f.parse::<u32>().is_ok()).count() == 2;
                     ids = out;
-                    true
+                    ready
                 }
                 Err(_) => false,
             },
