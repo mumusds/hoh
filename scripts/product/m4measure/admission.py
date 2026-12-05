@@ -26,7 +26,11 @@ them. Every task read runnable on a measured CPU is an observation and stays in 
 attributed to its cgroup only when every read after equals the one before (`identity` `held`); otherwise it is
 unregistered load whatever its cgroup (`identity` `lost`, with `lost` `gone` when the process ended before its closing
 reads, as the baseline counted a task whose cgroup it could no longer read, or `changed`). A process gone before its
-first reads had no state read: it was never seen runnable.
+first reads had no state read: it was never seen runnable. A process reaped before its closing reads (C5-FIX3) closes
+its bracket on the kernel's exit record instead: a pidfd opened right after the state reads and bound by the start time
+read after it (Linux keeps the cgroup a process was in when it was reaped, PIDFD_GET_INFO with PIDFD_INFO_EXIT) names
+the cgroup the state read was attributed to, and the unit identities on that path read again are unchanged: `held`,
+`closing` `exit`. Without a bound pidfd or an exit record (an older kernel) the task stays `lost` `gone`.
 
 `evaluate` is pure: the same function judges real windows and injected synthetic ones (test_064_01_noise). Three
 classes make the measurement MEASUREMENT_NOISE: an unregistered runnable workload, an observation gap > 2 s, and lock
@@ -36,13 +40,19 @@ coverage that cannot be verified. HoH's own load is never noise: a product overr
 MEASUREMENT_NOISE, but an existing FAIL row is kept as FAIL; exit 78 for a skip, 1 whenever any row FAILS.
 """
 from __future__ import annotations
-import json, os, re, time
+import fcntl, json, os, re, struct, time
 from pathlib import Path
 import lifecycle
 from proc import ancestors, cgroup_of, start_time, stat_fields
 
 PF_KTHREAD = 0x00200000
 MAX_GAP = 2.0
+# <linux/pidfd.h>: struct pidfd_info up to exit_code and coredump_mask (PIDFD_INFO_SIZE_VER1), the mask bits, and
+# PIDFD_GET_INFO = _IOWR(PIDFS_IOCTL_MAGIC 0xFF, 11, struct pidfd_info).
+PIDFD_INFO_SIZE = 72
+PIDFD_INFO_CGROUPID = 1 << 2
+PIDFD_INFO_EXIT = 1 << 3
+PIDFD_GET_INFO = (3 << 30) | (PIDFD_INFO_SIZE << 16) | (0xFF << 8) | 11
 EXIT_SKIPPED = 78
 CLASSES = ('unregistered_workload', 'observation_gap', 'lock_coverage_unverifiable')
 
@@ -193,6 +203,7 @@ def sample(cpus: set[int], runner: tuple[int, str] | None, lock_coverage: bool) 
     first state read of a process in it, and that before-reading serves every later process of the window there."""
     window = {'mono': time.monotonic(), 'wall': time.time(), 'lock_coverage': lock_coverage, 'tasks': []}
     before: dict[str, dict] = {}
+    leaves: dict[str, tuple | None] = {}
     for pid_name in os.listdir('/proc'):
         if not pid_name.isdigit():
             continue
@@ -204,6 +215,7 @@ def sample(cpus: set[int], runner: tuple[int, str] | None, lock_coverage: bool) 
                 raise ProcessLookupError(pid)
             tids = os.listdir(f'/proc/{pid}/task')
             if cgroup not in before:
+                leaves[cgroup] = leaf_ident(cgroup)
                 before[cgroup] = idents(cgroup)
         except (OSError, ValueError, IndexError):
             continue  # gone before its first reads: no state of it was read, it was never seen runnable
@@ -216,17 +228,82 @@ def sample(cpus: set[int], runner: tuple[int, str] | None, lock_coverage: bool) 
             if f[0] == 'R' and int(f[36]) in cpus:
                 seen.append((int(tid_name), f))
         if seen:
-            observe(window, pid, start, cgroup, before[cgroup], seen, runner)
+            observe(window, pid, start, cgroup, before[cgroup], seen, runner, leaves[cgroup])
     return window
 
 
-def observe(window: dict, pid: int, start: str, cgroup: str, units: dict, seen: list, runner: tuple[int, str] | None) -> None:
-    """The tasks `seen` runnable (tid, stat fields) of `pid`, whose start time, cgroup and unit identities were read
-    before their states: each one is an observation in `window` (fail closed, C5FIX-355). Its ancestry is read, then the
-    closing reads of the bracket, the cgroup, the unit identities and the start time: `identity` is `held` only when each
-    equals its reading before the states, else `lost` with `lost` the reason, `gone` (the process ended before its
-    closing reads) or `changed`, which classify counts as unregistered load. A unit identity that could not be read, on
-    either side, is `changed`: two failed reads are no identity held (C5FIX-401)."""
+def leaf_ident(cg: str) -> tuple | None:
+    """(device, inode) of the cgroup `cg` itself, or None when it is gone or could not be read: no exit record of a
+    process can then be matched to it (C5-FIX3, fail closed)."""
+    try:
+        return lifecycle.cgroup_id(cg)
+    except OSError:
+        return None
+
+
+def bound(pid: int, start: str) -> bool:
+    """Whether the process at `pid` still has the start time `start` (C5-FIX3): read right after a pidfd of `pid` was
+    opened, it binds that pidfd to the process the earlier reads saw. A reaped pid opens no pidfd, or one of another
+    process, whose start time differs."""
+    try:
+        return start_time(pid) == start
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def exit_cgroup(pidfd: int) -> int | None:
+    """The id of the cgroup (its cgroupfs inode) the kernel recorded when the process behind `pidfd` was reaped
+    (PIDFD_GET_INFO with PIDFD_INFO_EXIT, Linux 6.15 and later), or None: the process is not reaped yet, the kernel
+    keeps no exit record (older kernels refuse the request), or the record has no cgroup."""
+    buf = bytearray(PIDFD_INFO_SIZE)
+    struct.pack_into('=Q', buf, 0, PIDFD_INFO_EXIT | PIDFD_INFO_CGROUPID)
+    try:
+        fcntl.ioctl(pidfd, PIDFD_GET_INFO, buf)
+    except OSError:
+        return None
+    mask, cgroupid = struct.unpack_from('=QQ', buf, 0)
+    if mask & PIDFD_INFO_EXIT and mask & PIDFD_INFO_CGROUPID:
+        return cgroupid
+    return None
+
+
+def reaped(pidfd: int | None, cgroup: str, units: dict, leaf) -> tuple[str | None, str | None]:
+    """(lost, closing) of a process whose closing reads failed (C5-FIX3): its bracket closes on the kernel's exit record
+    when a bound pidfd has one naming the cgroup `cgroup` read before the states (inode `leaf`), and the unit identities
+    on that path, read again now, equal `units` with none unknown: (None, 'exit'). An exit record naming another cgroup,
+    or changed or unknown unit identities, is `changed`; no bound pidfd or no exit record is `gone` (fail closed)."""
+    exited = exit_cgroup(pidfd) if pidfd is not None else None
+    if exited is None or leaf is None:
+        return 'gone', None
+    if exited != leaf[1]:
+        return 'changed', None
+    units_again = idents(cgroup)
+    if units_again != units or None in units.values() or None in units_again.values():
+        return 'changed', None
+    return None, 'exit'
+
+
+def bracket(pid: int, start: str, cgroup: str, units: dict, runner: tuple[int, str] | None, leaf) -> tuple:
+    """(descendant, child, lost, closing) of the process `pid` after its state reads (C5-FIX3): a pidfd of it is opened
+    and bound by its start time (`bound`), then `closing_reads` run with it (or without one, when it could not be opened
+    or bound) and the pidfd is closed."""
+    try:
+        pidfd = os.pidfd_open(pid)
+    except OSError:
+        return closing_reads(pid, start, cgroup, units, runner, leaf, None)
+    try:
+        return closing_reads(pid, start, cgroup, units, runner, leaf, pidfd if bound(pid, start) else None)
+    finally:
+        os.close(pidfd)
+
+
+def closing_reads(pid: int, start: str, cgroup: str, units: dict, runner: tuple[int, str] | None, leaf,
+                  pidfd: int | None) -> tuple:
+    """(descendant, child, lost, closing): the ancestry of `pid`, then the closing reads of its bracket, the cgroup, the
+    unit identities and the start time. `lost` is None only when each equals its reading before the states, else
+    `gone` (the process ended before its closing reads) or `changed`; a unit identity that could not be read, on either
+    side, is `changed` (C5FIX-401). A process reaped before its closing reads closes the bracket on the exit record of
+    the bound `pidfd` (`reaped`): `closing` `exit`."""
     descendant = child = False
     if runner:
         try:
@@ -235,7 +312,7 @@ def observe(window: dict, pid: int, start: str, cgroup: str, units: dict, seen: 
             descendant = me or tuple(runner) in up
         except (OSError, IndexError):
             descendant = child = False
-    lost = None
+    lost = closing = None
     try:
         again = cgroup_of(pid)
         if not again:
@@ -245,7 +322,17 @@ def observe(window: dict, pid: int, start: str, cgroup: str, units: dict, seen: 
                 or None in units.values() or None in units_again.values():
             lost = 'changed'
     except (OSError, ValueError, IndexError):
-        lost = 'gone'
+        lost, closing = reaped(pidfd, cgroup, units, leaf)
+    return descendant, child, lost, closing
+
+
+def observe(window: dict, pid: int, start: str, cgroup: str, units: dict, seen: list, runner: tuple[int, str] | None,
+            leaf=None) -> None:
+    """The tasks `seen` runnable (tid, stat fields) of `pid`, whose start time, cgroup (its identity `leaf`) and unit
+    identities were read before their states: each one is an observation in `window` (fail closed, C5FIX-355), with
+    `identity` `held` when its bracket held (`bracket`), else `lost` with the reason, which classify counts as
+    unregistered load."""
+    descendant, child, lost, closing = bracket(pid, start, cgroup, units, runner, leaf)
     for tid, f in seen:
         try:
             comm = Path(f'/proc/{pid}/task/{tid}/comm').read_text().strip()
@@ -257,6 +344,8 @@ def observe(window: dict, pid: int, start: str, cgroup: str, units: dict, seen: 
                 'runner_child': child and not kthread, 'identity': 'lost' if lost else 'held'}
         if lost:
             task['lost'] = lost
+        if closing:
+            task['closing'] = closing
         window['tasks'].append(task)
 
 

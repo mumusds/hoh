@@ -51,8 +51,6 @@ def compare(reference: dict, hard: dict, *, feasibility=False):
         return out
     expected = reference.get('hard_match', {})
     missing = [k for k in HARD_KEYS if expected.get(k) is None]
-    if reference.get('old_schema_producer') != pin_values():
-        missing.append('old_schema_producer (must equal fixture/pin.py)')
     if missing:
         return dict(out, reason='REFERENCE_INCOMPLETE', missing=missing, exit=1)
     mismatches = [{'key': k, 'expected': expected[k], 'actual': hard.get(k)} for k in PREFLIGHT_KEYS if hard.get(k) != expected[k]]
@@ -61,8 +59,13 @@ def compare(reference: dict, hard: dict, *, feasibility=False):
 
 
 def fixture_missing(reference):
-    """CR-042: C5 also needs a real fixture identity and a positive verifier limit, capped at 600 seconds."""
+    """CR-042: C5 also needs a real fixture identity and a positive verifier limit, capped at 600 seconds. The admission
+    (formal and feasibility alike) requires every reference field a phase reads (C5-FIX3, C5-REF-OSP): fixture_verify
+    step 4 reads old_schema_producer, which must equal fixture/pin.py, so a reference without it fails here, before any
+    phase, never at step 4 after release_build."""
     missing = []
+    if reference.get('old_schema_producer') != pin_values():
+        missing.append('old_schema_producer (must equal fixture/pin.py)')
     if not isinstance(reference.get('fixture'), str) or not re.fullmatch('[0-9a-f]{64}', reference['fixture']):
         missing.append('fixture')
     root = reference.get('fixture_root')

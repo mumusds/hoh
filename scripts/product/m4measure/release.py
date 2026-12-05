@@ -134,7 +134,8 @@ def run(phase, environment, evidence, say, setup_only=False):
         return 0 if result['status'] == 'PASS' else 1
     if phase == 'backfill':
         import backfill
-        return backfill.release_phase(evidence, phases.load_limits(environment)['backfill'], say)
+        # A feasibility run has no frozen backfill limit (C5-FIX3): the budget is the one its phase scope got.
+        return backfill.release_phase(evidence, phases.current_limits(environment)['backfill'], say)
     if phase == 'measure':  # R2
         import measure
         return measure.run(evidence, say, setup_only)
