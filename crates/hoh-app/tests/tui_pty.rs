@@ -10310,11 +10310,1273 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
     outcome
 }
 
+/// One PTY byte stream and the terminal size in force at each offset (resize takes effect for
+/// bytes written after `note_resize`). `seq_at` is `(byte_len, run max seq)` sampled while the
+/// PTY was live, in time order, so a frame can be bounded by the run's committed max at its time.
+struct S4Frames {
+    sizes: Vec<(usize, u16, u16)>,
+    bytes: Vec<u8>,
+    seq_at: Vec<(usize, i64)>,
+}
+
+impl S4Frames {
+    fn begin(rows: u16, cols: u16) -> Self {
+        Self {
+            sizes: vec![(0, rows, cols)],
+            bytes: Vec::new(),
+            seq_at: Vec::new(),
+        }
+    }
+
+    fn note_resize(&mut self, pty: &Pty, rows: u16, cols: u16) -> R {
+        let at = pty.output().len();
+        pty.resize(rows, cols)?;
+        self.sizes.push((at, rows, cols));
+        Ok(())
+    }
+
+    /// Copy the bytes delivered so far. Call before the process is signalled so teardown is not
+    /// part of the H1→H3 frame walk.
+    fn freeze(&mut self, pty: &Pty) {
+        self.bytes = pty.output();
+    }
+}
+
+fn s4_size_at(sizes: &[(usize, u16, u16)], offset: usize) -> (u16, u16) {
+    let mut cur = sizes[0];
+    for span in sizes {
+        if span.0 <= offset {
+            cur = *span;
+        } else {
+            break;
+        }
+    }
+    (cur.1, cur.2)
+}
+
+/// Every screen the PTY delivered, one per cursor-show that ends a ratatui frame.
+/// The usize is the byte offset just past that cursor-show.
+fn s4_show_frames(bytes: &[u8], sizes: &[(usize, u16, u16)]) -> R<Vec<(usize, String)>> {
+    let mut frames = Vec::new();
+    let mut from = 0usize;
+    while let Some(at) = find(bytes, SHOW_CURSOR, from) {
+        let end = at + SHOW_CURSOR.len();
+        let (rows, cols) = s4_size_at(sizes, end.saturating_sub(1));
+        frames.push((end, pty::snapshot(&bytes[..end], rows, cols)?));
+        from = end;
+    }
+    Ok(frames)
+}
+
+/// `(byte_len, run max seq)` samples taken while one PTY session is live. The ceiling for a frame
+/// whose cursor-show ends at `frame_end` is the first sample whose buffer already contained that
+/// frame: the seq was read after the length, so it is at least the run's committed max once those
+/// bytes existed, and it is not the max at the end of the whole test.
+fn s4_seq_ceiling(samples: &[(usize, i64)], frame_end: usize) -> Option<i64> {
+    samples
+        .iter()
+        .find(|(len, _)| *len >= frame_end)
+        .map(|(_, seq)| *seq)
+}
+
+/// Live samples of this run's `max(seq)` paired with the PTY byte length. One warm sqlite
+/// connection (the test's usual python reader, kept open) so the poll does not spawn a process
+/// per sample. The child is killed on drop only when its pid and start ticks still match.
+struct S4SeqWatch {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    probe: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    samples: std::sync::Arc<std::sync::Mutex<Vec<(usize, i64)>>>,
+    thread_err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    child: Option<std::process::Child>,
+    pid: u32,
+    start_ticks: u64,
+    join: Option<std::thread::JoinHandle<()>>,
+    run: String,
+}
+
+fn s4_proc_start_ticks(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = text.rsplit_once(')')?.1;
+    // Field 22 (starttime) is the 20th token after the comm field.
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+impl S4SeqWatch {
+    fn start(
+        db: &std::path::Path,
+        run: &str,
+        probe: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> R<Self> {
+        const SCRIPT: &str = r#"
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=5)
+conn.isolation_level = None
+run = sys.argv[2]
+out = sys.stdout
+for line in sys.stdin:
+    if line.strip() == "q":
+        break
+    row = conn.execute(
+        "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?",
+        (run,),
+    ).fetchone()
+    out.write(str(row[0]) + "\n")
+    out.flush()
+"#;
+        let mut child = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(SCRIPT)
+            .arg(db)
+            .arg(run)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let pid = child.id();
+        let start_ticks = s4_proc_start_ticks(pid).ok_or("seq sampler start ticks")?;
+        let mut stdin = child.stdin.take().ok_or("seq sampler stdin")?;
+        let stdout = child.stdout.take().ok_or("seq sampler stdout")?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let samples = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let thread_err = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stop_t = std::sync::Arc::clone(&stop);
+        let samples_t = std::sync::Arc::clone(&samples);
+        let err_t = std::sync::Arc::clone(&thread_err);
+        let probe_t = std::sync::Arc::clone(&probe);
+        let join = std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            let mut lines = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            while !stop_t.load(std::sync::atomic::Ordering::SeqCst) {
+                let len = probe_t.load(std::sync::atomic::Ordering::Relaxed);
+                if writeln!(stdin).is_err() || stdin.flush().is_err() {
+                    if let Ok(mut slot) = err_t.lock() {
+                        *slot = Some("seq sampler stdin closed".to_owned());
+                    }
+                    break;
+                }
+                line.clear();
+                match lines.read_line(&mut line) {
+                    Ok(0) => {
+                        if let Ok(mut slot) = err_t.lock() {
+                            *slot = Some("seq sampler stdout closed".to_owned());
+                        }
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        if let Ok(mut slot) = err_t.lock() {
+                            *slot = Some(format!("seq sampler read: {e}"));
+                        }
+                        break;
+                    }
+                }
+                match line.trim().parse::<i64>() {
+                    Ok(seq) => {
+                        if let Ok(mut guard) = samples_t.lock() {
+                            guard.push((len, seq));
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(mut slot) = err_t.lock() {
+                            *slot = Some(format!("seq sampler bad row {line:?}"));
+                        }
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let _ = writeln!(stdin, "q");
+            let _ = stdin.flush();
+        });
+        Ok(Self {
+            stop,
+            probe,
+            samples,
+            thread_err,
+            child: Some(child),
+            pid,
+            start_ticks,
+            join: Some(join),
+            run: run.to_owned(),
+        })
+    }
+
+    /// Stop the poller and return its samples plus one last `(current len, max seq)` so every
+    /// frozen frame has a ceiling. The last point is this session's end, not a later session's.
+    fn finish(mut self, world: &world::World) -> R<Vec<(usize, i64)>> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        let err = self.thread_err.lock().ok().and_then(|guard| guard.clone());
+        let mut samples = self
+            .samples
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        if samples.is_empty() {
+            return Err(err
+                .unwrap_or_else(|| "seq sampler recorded nothing".to_owned())
+                .into());
+        }
+        let len = self.probe.load(std::sync::atomic::Ordering::Relaxed);
+        let seq: i64 = world
+            .query(&format!(
+                "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{}'",
+                self.run
+            ))?
+            .parse()?;
+        samples.push((len, seq));
+        Ok(samples)
+    }
+}
+
+impl Drop for S4SeqWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        if let Some(mut child) = self.child.take() {
+            if s4_proc_start_ticks(self.pid) == Some(self.start_ticks) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Facts of one committed watermark, folded from event rows with `seq <= H` (never from getRun).
+struct S4HFacts {
+    candidate: String,
+    accepted: i64,
+    total: i64,
+    blocked: i64,
+    open: i64,
+    reopened: i64,
+    iterations: i64,
+    run_seq: i64,
+}
+
+struct S4Event {
+    seq: i64,
+    run_id: String,
+    kind: String,
+    payload: serde_json::Value,
+}
+
+fn s4_load_events(world: &world::World) -> R<Vec<S4Event>> {
+    let rows = world.rows(
+        "SELECT seq AS seq, coalesce(run_id, '') AS run_id, kind AS kind, \
+         payload_json AS payload_json FROM events ORDER BY seq",
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let payload = row["payload_json"]
+            .as_str()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or(serde_json::Value::Null);
+        out.push(S4Event {
+            seq: row["seq"].as_i64().ok_or("event seq")?,
+            run_id: row["run_id"].as_str().unwrap_or("").to_owned(),
+            kind: row["kind"].as_str().unwrap_or("").to_owned(),
+            payload,
+        });
+    }
+    Ok(out)
+}
+
+fn s4_payload_str<'a>(payload: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    payload[key].as_str().filter(|s| !s.is_empty())
+}
+
+/// Independent facts at `h` for `run`: latest `candidate.frozen` at `seq <= h`, acceptance only
+/// after that candidate's `candidate.accepted`, issue states from `issue.opened` /
+/// `issue.resolved` / `issue.reopened`, blocked tasks from `task.blocked` / the clearing kinds,
+/// iterations from `iteration.completed`, and the timeline seq from the run's own max seq.
+fn s4_facts_at(events: &[S4Event], h: i64, run: &str, total: i64) -> S4HFacts {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut candidate = "无".to_owned();
+    let mut candidate_accepted = false;
+    let mut issues: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut blocked: BTreeSet<String> = BTreeSet::new();
+    let mut iterations = 0i64;
+    let mut run_seq = 0i64;
+    for ev in events.iter().filter(|ev| ev.seq <= h) {
+        if ev.run_id == run {
+            run_seq = ev.seq;
+        } else {
+            continue;
+        }
+        match ev.kind.as_str() {
+            "candidate.frozen" => {
+                if let Some(id) = s4_payload_str(&ev.payload, "candidate_id") {
+                    candidate = id.to_owned();
+                    candidate_accepted = false;
+                }
+            }
+            "candidate.accepted" => {
+                if s4_payload_str(&ev.payload, "candidate_id") == Some(candidate.as_str()) {
+                    candidate_accepted = true;
+                }
+            }
+            "candidate.stale" => {
+                if s4_payload_str(&ev.payload, "candidate_id") == Some(candidate.as_str()) {
+                    candidate_accepted = false;
+                }
+            }
+            "issue.opened" => {
+                if let Some(id) = s4_payload_str(&ev.payload, "issue_id") {
+                    issues.insert(id.to_owned(), "OPEN");
+                }
+            }
+            "issue.resolved" | "issue.consumed_by_rework" => {
+                if let Some(id) = s4_payload_str(&ev.payload, "issue_id") {
+                    issues.insert(id.to_owned(), "RESOLVED");
+                }
+            }
+            "issue.reopened" => {
+                if let Some(id) = s4_payload_str(&ev.payload, "issue_id") {
+                    issues.insert(id.to_owned(), "REOPENED");
+                }
+            }
+            "task.blocked" => {
+                if let Some(id) = s4_payload_str(&ev.payload, "task_id") {
+                    blocked.insert(id.to_owned());
+                }
+            }
+            "task.unblocked" | "task.cancelled" | "task.accepted" | "task.implemented"
+            | "task.superseded" | "task.replaced" => {
+                if let Some(id) = s4_payload_str(&ev.payload, "task_id") {
+                    blocked.remove(id);
+                }
+            }
+            "iteration.completed" => iterations += 1,
+            _ => {}
+        }
+    }
+    let open = issues.values().filter(|s| **s == "OPEN").count() as i64;
+    let reopened = issues.values().filter(|s| **s == "REOPENED").count() as i64;
+    S4HFacts {
+        accepted: if candidate_accepted { total } else { 0 },
+        total,
+        candidate,
+        blocked: blocked.len() as i64,
+        open,
+        reopened,
+        iterations,
+        run_seq,
+    }
+}
+
+struct S4Shown {
+    h: Option<i64>,
+    accepted: Option<(i64, i64)>,
+    blocked: Option<i64>,
+    open: Option<i64>,
+    reopened: Option<i64>,
+    candidates: Vec<String>,
+    iterations: Vec<i64>,
+    /// Status-line `phase/task` tokens (`无` when the line shows no task).
+    phase_tasks: Vec<(String, String)>,
+    /// Status page `phase ` / `task ` lines, when that page is up.
+    page_phase: Option<String>,
+    page_task: Option<String>,
+    /// The status line says the ui index is rebuilding, so it is not showing a task phase.
+    rebuilding: bool,
+    timeline: Option<i64>,
+    snapshot_h: Option<i64>,
+    last_applied: Option<i64>,
+}
+
+fn s4_known_phase(name: &str) -> bool {
+    matches!(
+        name,
+        "implement"
+            | "repair"
+            | "verify"
+            | "review"
+            | "plan"
+            | "specify"
+            | "readiness"
+            | "CREATED"
+            | "DISCOVERING"
+            | "SPECIFYING"
+            | "READY"
+            | "RUNNING"
+            | "VERIFYING"
+            | "PAUSE_REQUESTED"
+            | "PAUSED"
+            | "WAITING_EXTERNAL"
+            | "BLOCKED"
+            | "CANCEL_REQUESTED"
+            | "CANCELLED"
+            | "INCOMPLETE"
+            | "FAILED"
+            | "COMPLETED"
+            | "unknown"
+    )
+}
+
+/// `phase/task-id` from one status-line segment. The task id itself contains slashes.
+fn s4_phase_token(tok: &str) -> Option<(String, String)> {
+    if tok.contains(' ') || tok.contains('│') || tok.contains("accepted") {
+        return None;
+    }
+    let (phase, task) = tok.split_once('/')?;
+    if !s4_known_phase(phase) || task.is_empty() {
+        return None;
+    }
+    Some((phase.to_owned(), task.to_owned()))
+}
+
+fn s4_parse_nm(text: &str) -> Option<(i64, i64)> {
+    let (left, _) = text.split_once(" accepted")?;
+    let (n, m) = left.split_once('/')?;
+    if n.bytes().all(|b| b.is_ascii_digit()) && m.bytes().all(|b| b.is_ascii_digit()) {
+        Some((n.parse().ok()?, m.parse().ok()?))
+    } else {
+        None
+    }
+}
+
+fn s4_parse_i64_prefix(text: &str) -> Option<i64> {
+    let digits: String = text
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn s4_note_same(slot: &mut Option<i64>, value: i64) -> bool {
+    match slot {
+        Some(prev) if *prev != value => false,
+        Some(_) => true,
+        None => {
+            *slot = Some(value);
+            true
+        }
+    }
+}
+
+fn s4_note_text(slot: &mut Option<String>, value: &str) -> bool {
+    match slot {
+        Some(prev) if prev != value => false,
+        Some(_) => true,
+        None => {
+            *slot = Some(value.to_owned());
+            true
+        }
+    }
+}
+
+/// Parse the single-H facts a frame actually displays. `Err` when two displayed values of one
+/// fact disagree (they match no single H).
+fn s4_shown(screen: &str) -> R<S4Shown> {
+    let mut shown = S4Shown {
+        h: s4_statusline_h(screen),
+        accepted: None,
+        blocked: None,
+        open: None,
+        reopened: None,
+        candidates: Vec::new(),
+        iterations: Vec::new(),
+        phase_tasks: Vec::new(),
+        page_phase: None,
+        page_task: None,
+        rebuilding: false,
+        timeline: status_seq(screen),
+        snapshot_h: None,
+        last_applied: None,
+    };
+    let mut conflict = false;
+    let mut seq_conflict = false;
+    for line in screen.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("snapshot_h ") {
+            let (h_txt, last_txt) = rest
+                .split_once(" · last_applied_seq ")
+                .ok_or_else(|| format!("snapshot line {trimmed:?}"))?;
+            let h: i64 = h_txt.trim().parse()?;
+            if !s4_note_same(&mut shown.snapshot_h, h) {
+                conflict = true;
+            }
+            if last_txt.trim() != "无" {
+                let last: i64 = last_txt.trim().parse()?;
+                if !s4_note_same(&mut shown.last_applied, last) {
+                    seq_conflict = true;
+                }
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("phase ") {
+            let phase = rest.trim();
+            if !phase.is_empty()
+                && !phase.contains(' ')
+                && !s4_note_text(&mut shown.page_phase, phase)
+            {
+                conflict = true;
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("task ") {
+            let task = rest.trim();
+            if !task.is_empty() && !task.contains(' ') && !s4_note_text(&mut shown.page_task, task)
+            {
+                conflict = true;
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("requirements ")
+            && let Some((n, m)) = s4_parse_nm(rest)
+            && shown.accepted.is_some()
+            && shown.accepted != Some((n, m))
+        {
+            conflict = true;
+        } else if let Some(rest) = trimmed.strip_prefix("requirements ")
+            && let Some(pair) = s4_parse_nm(rest)
+        {
+            shown.accepted = Some(pair);
+        }
+        if let Some(rest) = trimmed.strip_prefix("blocked ")
+            && !trimmed.contains('=')
+            && let Some(n) = s4_parse_i64_prefix(rest)
+            && !s4_note_same(&mut shown.blocked, n)
+        {
+            conflict = true;
+        }
+        if let Some(rest) = trimmed.strip_prefix("open ")
+            && let Some(n) = s4_parse_i64_prefix(rest)
+            && !s4_note_same(&mut shown.open, n)
+        {
+            conflict = true;
+        }
+        if let Some(rest) = trimmed.strip_prefix("reopened ")
+            && let Some(n) = s4_parse_i64_prefix(rest)
+            && !s4_note_same(&mut shown.reopened, n)
+        {
+            conflict = true;
+        }
+        if trimmed.starts_with("预算 上限 iterations used=")
+            && let Some(n) = s4_parse_i64_prefix(
+                trimmed
+                    .split_once("used=")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(""),
+            )
+        {
+            shown.iterations.push(n);
+        }
+        for seg in line.split('│') {
+            let tok = seg.trim();
+            if tok == "重建中" {
+                shown.rebuilding = true;
+            }
+            if let Some(pair) = s4_phase_token(tok)
+                && !shown.phase_tasks.contains(&pair)
+            {
+                shown.phase_tasks.push(pair);
+            }
+            if let Some((n, m)) = s4_parse_nm(tok) {
+                if shown.accepted.is_some() && shown.accepted != Some((n, m)) {
+                    conflict = true;
+                } else {
+                    shown.accepted = Some((n, m));
+                }
+            }
+            if let Some(rest) = tok.strip_prefix("blocked=") {
+                let Some((b_txt, rest)) = rest.split_once(" open=") else {
+                    continue;
+                };
+                let Some((o_txt, r_txt)) = rest.split_once(" reopened=") else {
+                    continue;
+                };
+                let (b, o, r): (i64, i64, i64) = (b_txt.parse()?, o_txt.parse()?, r_txt.parse()?);
+                if !s4_note_same(&mut shown.blocked, b)
+                    || !s4_note_same(&mut shown.open, o)
+                    || !s4_note_same(&mut shown.reopened, r)
+                {
+                    conflict = true;
+                }
+            }
+            if let Some(id) = tok.strip_prefix("candidate ") {
+                let id = id.split_whitespace().next().unwrap_or("");
+                if !id.is_empty() {
+                    shown.candidates.push(id.to_owned());
+                }
+            }
+            if let Some(rest) = tok.strip_prefix("budget ") {
+                let rest = rest.strip_prefix("风险 ").unwrap_or(rest);
+                if let Some(n_txt) = rest.strip_prefix("iterations ")
+                    && let Some(n) = s4_parse_i64_prefix(n_txt)
+                {
+                    shown.iterations.push(n);
+                }
+            }
+        }
+    }
+    if seq_conflict {
+        return Err(format!(
+            "frame last_applied_seq values disagree (independent of H):\n{screen}"
+        )
+        .into());
+    }
+    if conflict {
+        return Err(format!("frame facts match no single H:\n{screen}").into());
+    }
+    if shown.phase_tasks.len() > 1 {
+        return Err(format!(
+            "frame phase/task tokens match no single H: {:?}\n{screen}",
+            shown.phase_tasks
+        )
+        .into());
+    }
+    if shown.iterations.iter().any(|n| *n != shown.iterations[0]) {
+        return Err(format!(
+            "frame budget iterations match no single H: {:?}\n{screen}",
+            shown.iterations
+        )
+        .into());
+    }
+    if shown.candidates.iter().any(|id| id != &shown.candidates[0]) {
+        return Err(format!(
+            "frame candidate ids match no single H: {:?}\n{screen}",
+            shown.candidates
+        )
+        .into());
+    }
+    Ok(shown)
+}
+
+fn s4_frame_has_progress(shown: &S4Shown) -> bool {
+    shown.h.is_some()
+        || shown.accepted.is_some()
+        || shown.blocked.is_some()
+        || !shown.candidates.is_empty()
+        || !shown.iterations.is_empty()
+        || shown.snapshot_h.is_some()
+}
+
+/// Frames from the first one that shows the committed H1 pair (displayed H and this run's `#seq`
+/// at that caught-up moment) through the last progress frame. `attach` paints the getRun snapshot
+/// while `run.last` is still 0, before the SSE backlog moves the timeline; those leading frames
+/// are outside the window. Later frames may show a `#seq` ahead of the snapshot H: that seq is
+/// judged on its own, not as a fact of H.
+fn s4_caught_span(frames: &[(usize, String)], h1: i64, h1_run_seq: i64) -> R<Vec<(usize, String)>> {
+    let mut first = None;
+    for (i, (_, frame)) in frames.iter().enumerate() {
+        let shown = s4_shown(frame)?;
+        if shown.h == Some(h1) && shown.timeline == Some(h1_run_seq) {
+            first = Some(i);
+            break;
+        }
+    }
+    let Some(first) = first else {
+        return Ok(Vec::new());
+    };
+    let mut last = first;
+    for (i, (_, frame)) in frames.iter().enumerate().skip(first + 1) {
+        if s4_frame_has_progress(&s4_shown(frame)?) {
+            last = i;
+        }
+    }
+    Ok(frames[first..=last].to_vec())
+}
+
+/// Phase and task the status line and status page must show for one H, from the ui index and
+/// task rows at `seq <= H` (the same facts `ui_task` reads), not from getRun. The run state in
+/// the fallback is the state committed at that H, not `runs.state` at judgement time.
+struct S4PhaseExpect {
+    line: String,
+    page_phase: String,
+    page_task: String,
+    run_state: String,
+    /// Last winner rows and the state event at this H, so a mismatch names the row the oracle used.
+    trace: String,
+}
+
+struct S4TaskMeta {
+    role: String,
+    writer: bool,
+    kind: String,
+}
+
+struct S4PhaseOracle {
+    /// `(seq, state)` of each committed run-state event, in seq order.
+    states: Vec<(i64, String)>,
+    winners: Vec<(i64, String)>,
+    tasks: std::collections::BTreeMap<String, S4TaskMeta>,
+    reworks: Vec<(i64, String)>,
+    reviews: Vec<(i64, String)>,
+}
+
+/// The run state a state-event commits, or `None` when the event does not move the run.
+/// `transition_run` with no destination is an error: skipping it would leave an earlier state
+/// in place and still match `runs.state` after a later move.
+fn s4_state_move(kind: &str, payload: &serde_json::Value) -> R<Option<String>> {
+    let text =
+        |value: &serde_json::Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let moved = match kind {
+        "run.created" => Some("CREATED".to_owned()),
+        "run.transitioned" => text(&payload["to"]),
+        "decision.applied" if payload["kind"].as_str() == Some("transition_run") => {
+            let to = text(&payload["run"]["to"]).or_else(|| text(&payload["payload"]["to_state"]));
+            let Some(to) = to else {
+                return Err("decision.applied transition_run has no run.to".into());
+            };
+            Some(to)
+        }
+        "run.blocked" => Some("BLOCKED".to_owned()),
+        "run.resumed" => text(&payload["to"]),
+        "run.paused" => Some("PAUSED".to_owned()),
+        "run.pause_requested" => Some("PAUSE_REQUESTED".to_owned()),
+        "run.cancel_requested" => Some("CANCEL_REQUESTED".to_owned()),
+        "run.cancelled" => Some("CANCELLED".to_owned()),
+        "run.waiting" => Some("WAITING_EXTERNAL".to_owned()),
+        "run.incomplete" => Some("INCOMPLETE".to_owned()),
+        "run.result" => text(&payload["state"]),
+        _ => None,
+    };
+    Ok(moved)
+}
+
+fn s4_review_valid(payload: &serde_json::Value) -> bool {
+    payload["review_id"].as_str().is_some()
+        && payload["spec_revision"].as_i64().is_some()
+        && payload["spec_sha256"].as_str().is_some()
+        && payload["git_commit"].as_str().is_some()
+        && s4_payload_str(payload, "task_id").is_some()
+}
+
+fn s4_phase_oracle(world: &world::World, events: &[S4Event], run: &str) -> R<S4PhaseOracle> {
+    let generation = world.query(
+        "SELECT coalesce(generation, '') FROM ui_index_generations \
+         WHERE active=1 AND index_ready=1 AND access_version=5",
+    )?;
+    if generation.is_empty() {
+        return Err("no ready ui index generation".into());
+    }
+    let generation: i64 = generation.parse()?;
+    let winner_rows = world.rows(&format!(
+        "SELECT seq AS seq, coalesce(task_id, '') AS task_id FROM ui_run_winner_facts \
+         WHERE generation = {generation} AND run_id = '{run}' ORDER BY seq"
+    ))?;
+    let mut winners = Vec::with_capacity(winner_rows.len());
+    for row in winner_rows {
+        winners.push((
+            row["seq"].as_i64().ok_or("winner seq")?,
+            row["task_id"].as_str().unwrap_or("").to_owned(),
+        ));
+    }
+    let task_rows = world.rows(&format!(
+        "SELECT task_id AS task_id, role AS role, writer AS writer, kind AS kind \
+         FROM tasks WHERE run_id = '{run}'"
+    ))?;
+    let mut tasks = std::collections::BTreeMap::new();
+    for row in task_rows {
+        let id = row["task_id"].as_str().unwrap_or("").to_owned();
+        if id.is_empty() {
+            continue;
+        }
+        tasks.insert(
+            id,
+            S4TaskMeta {
+                role: row["role"].as_str().unwrap_or("").to_owned(),
+                writer: row["writer"].as_i64() == Some(1),
+                kind: row["kind"].as_str().unwrap_or("").to_owned(),
+            },
+        );
+    }
+    let db_state = world.query(&format!("SELECT state FROM runs WHERE run_id = '{run}'"))?;
+    if db_state.is_empty() {
+        return Err("run state missing".into());
+    }
+    let mut reworks = Vec::new();
+    let mut reviews = Vec::new();
+    let mut states = Vec::new();
+    for ev in events.iter().filter(|ev| ev.run_id == run) {
+        match ev.kind.as_str() {
+            "task.rework" => {
+                if let Some(id) = s4_payload_str(&ev.payload, "task_id") {
+                    reworks.push((ev.seq, id.to_owned()));
+                }
+            }
+            "spec_review.opened" if s4_review_valid(&ev.payload) => {
+                if let Some(id) = s4_payload_str(&ev.payload, "task_id") {
+                    reviews.push((ev.seq, id.to_owned()));
+                }
+            }
+            _ => {}
+        }
+        if let Some(state) = s4_state_move(&ev.kind, &ev.payload)? {
+            states.push((ev.seq, state));
+        }
+    }
+    let folded = states
+        .last()
+        .map(|(_, state)| state.as_str())
+        .unwrap_or("CREATED");
+    if folded != db_state {
+        return Err(
+            format!("run state folded from events is {folded}, runs.state is {db_state}").into(),
+        );
+    }
+    Ok(S4PhaseOracle {
+        states,
+        winners,
+        tasks,
+        reworks,
+        reviews,
+    })
+}
+
+impl S4PhaseOracle {
+    fn at(&self, h: i64) -> R<S4PhaseExpect> {
+        let mut task_id = String::new();
+        for (seq, id) in &self.winners {
+            if *seq <= h {
+                task_id = id.clone();
+            } else {
+                break;
+            }
+        }
+        let (run_state, state_at) = self.state_at(h);
+        let trace = self.trace_at(h, &task_id, &state_at);
+        if task_id.is_empty() {
+            return Ok(S4PhaseExpect {
+                line: format!("{run_state}/无"),
+                page_phase: run_state.clone(),
+                page_task: "unknown".to_owned(),
+                run_state,
+                trace,
+            });
+        }
+        let meta = self
+            .tasks
+            .get(&task_id)
+            .ok_or_else(|| format!("winner {task_id} has no task row"))?;
+        let phase = if self
+            .reviews
+            .iter()
+            .any(|(seq, id)| *seq <= h && id == &task_id)
+        {
+            "readiness".to_owned()
+        } else {
+            let rework = self
+                .reworks
+                .iter()
+                .any(|(seq, id)| *seq <= h && id == &task_id);
+            hoh_core::skills::phase(
+                &meta.role,
+                &meta.kind,
+                meta.writer,
+                meta.role == "commander",
+                rework,
+            )
+            .unwrap_or(run_state.as_str())
+            .to_owned()
+        };
+        Ok(S4PhaseExpect {
+            line: format!("{phase}/{task_id}"),
+            page_phase: phase,
+            page_task: task_id,
+            run_state,
+            trace,
+        })
+    }
+
+    /// Run state committed at `h`: the last state event with `seq <= h`. A run is born CREATED.
+    fn state_at(&self, h: i64) -> (String, i64) {
+        let mut state = "CREATED".to_owned();
+        let mut at = 0i64;
+        for (seq, name) in &self.states {
+            if *seq <= h {
+                state = name.clone();
+                at = *seq;
+            } else {
+                break;
+            }
+        }
+        (state, at)
+    }
+
+    fn trace_at(&self, h: i64, task_id: &str, state_at: &i64) -> String {
+        let near: Vec<String> = self
+            .winners
+            .iter()
+            .filter(|(seq, _)| *seq <= h)
+            .rev()
+            .take(4)
+            .map(|(seq, id)| format!("{seq}:{}", if id.is_empty() { "NULL" } else { id }))
+            .collect();
+        let (run_state, _) = self.state_at(h);
+        format!(
+            "run_state={run_state}@{state_at} winner={} rows={} tail={}",
+            if task_id.is_empty() { "NULL" } else { task_id },
+            self.winners.len(),
+            near.join(",")
+        )
+    }
+}
+
+/// Status-page overflow and menu layers can replace the timeline row. Workspace frames have none
+/// of these markers, so a missing `#seq` there still fails.
+fn s4_layer_covers_timeline(screen: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "snapshot_h ",
+        "历史 ACCEPTED",
+        "预算 上限",
+        "费用 ",
+        "缺项 ",
+        "活动 ",
+        "statusline ",
+        "命令面板",
+        "选择聚焦",
+        "未聚焦",
+        "状态行未显示项",
+    ];
+    MARKERS.iter().any(|marker| screen.contains(marker))
+}
+
+fn s4_judge_frame(index: usize, screen: &str, facts: &S4HFacts, phase: &S4PhaseExpect) -> R {
+    let shown = s4_shown(screen)?;
+    let Some(h) = shown.h else {
+        return Err(format!("frame {index} has no readable H:\n{screen}").into());
+    };
+    let fail = |fact: &str, displayed: String| {
+        format!(
+            "frame {index} H{h} fact {fact}: displayed {displayed} != committed rows at seq<={h} \
+             (candidate {} accepted {}/{} blocked {} open {} reopened {} iterations {})\n{screen}",
+            facts.candidate,
+            facts.accepted,
+            facts.total,
+            facts.blocked,
+            facts.open,
+            facts.reopened,
+            facts.iterations
+        )
+    };
+    let Some((n, m)) = shown.accepted else {
+        return Err(fail("acceptance", "missing".to_owned()).into());
+    };
+    if n != facts.accepted || m != facts.total {
+        return Err(fail("acceptance", format!("{n}/{m}")).into());
+    }
+    let (Some(blocked), Some(open), Some(reopened)) = (shown.blocked, shown.open, shown.reopened)
+    else {
+        return Err(fail("blocked/open/reopened", "missing".to_owned()).into());
+    };
+    if blocked != facts.blocked || open != facts.open || reopened != facts.reopened {
+        return Err(fail(
+            "blocked/open/reopened",
+            format!("blocked={blocked} open={open} reopened={reopened}"),
+        )
+        .into());
+    }
+    if let Some(id) = shown.candidates.first()
+        && id != &facts.candidate
+    {
+        return Err(fail("candidate", id.clone()).into());
+    }
+    if let Some(used) = shown.iterations.first()
+        && *used != facts.iterations
+    {
+        return Err(fail("budget iterations", used.to_string()).into());
+    }
+    if shown.rebuilding {
+        if !shown.phase_tasks.is_empty() {
+            return Err(fail("phase/task", format!("重建中 and {:?}", shown.phase_tasks)).into());
+        }
+        if let Some(page_phase) = &shown.page_phase
+            && page_phase != &phase.run_state
+        {
+            return Err(fail("phase/task", format!("phase {page_phase}")).into());
+        }
+        if let Some(page_task) = &shown.page_task
+            && page_task != "unknown"
+        {
+            return Err(fail("phase/task", format!("task {page_task}")).into());
+        }
+    } else {
+        let Some((got_phase, got_task)) = shown.phase_tasks.first() else {
+            return Err(fail("phase/task", "missing".to_owned()).into());
+        };
+        let got = format!("{got_phase}/{got_task}");
+        if got != phase.line {
+            return Err(fail(
+                "phase/task",
+                format!("{got} expected {} ({})", phase.line, phase.trace),
+            )
+            .into());
+        }
+        if let Some(page_phase) = &shown.page_phase
+            && page_phase != &phase.page_phase
+        {
+            return Err(fail("phase/task", format!("phase {page_phase}")).into());
+        }
+        if let Some(page_task) = &shown.page_task
+            && page_task != &phase.page_task
+        {
+            return Err(fail("phase/task", format!("task {page_task}")).into());
+        }
+    }
+    if let Some(snapshot_h) = shown.snapshot_h
+        && snapshot_h != h
+    {
+        return Err(fail("snapshot_h", snapshot_h.to_string()).into());
+    }
+    Ok(())
+}
+
+/// Timeline `#seq` and the status page's `last_applied_seq` are not facts of H. Each must be
+/// monotonic non-decreasing inside one PTY session, never above the run's committed max seq once
+/// this frame's bytes existed, and never drawn with the H label.
+fn s4_judge_applied_seq(
+    index: usize,
+    kind: &str,
+    value: i64,
+    ceiling: i64,
+    track: &mut Option<i64>,
+    screen: &str,
+) -> R {
+    if let Some(prev) = *track
+        && value < prev
+    {
+        return Err(format!(
+            "frame {index} {kind} #{value} decreased from #{prev} (independent of H)\n{screen}"
+        )
+        .into());
+    }
+    if value > ceiling {
+        return Err(format!(
+            "frame {index} {kind} #{value} is above the run's committed max seq {ceiling} at this frame\n{screen}"
+        )
+        .into());
+    }
+    *track = Some(value);
+    Ok(())
+}
+
+fn s4_seq_labelled_as_h(screen: &str) -> Option<&'static str> {
+    for line in screen.lines() {
+        if let Some(rest) = line.split("事件 ").nth(1)
+            && let Some(after) = rest.split(" · ").nth(1)
+        {
+            let tok = after.trim_start();
+            if tok.starts_with('H') && tok.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+                return Some("timeline seq");
+            }
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("snapshot_h ")
+            && let Some((_, after)) = rest.split_once(" · ")
+        {
+            let after = after.trim_start();
+            if after.starts_with('H') && after.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+                return Some("last_applied_seq");
+            }
+        }
+    }
+    None
+}
+
+/// Judge every progress frame from the first H1 frame through the last H3 frame.
+fn s4_judge_single_h(
+    world: &world::World,
+    run: &str,
+    streams: &[S4Frames],
+    h1: i64,
+    h3: i64,
+    h1_facts: &S4HFacts,
+) -> R {
+    let events = s4_load_events(world)?;
+    let total: i64 = world
+        .query(&format!(
+            "SELECT count(*) FROM requirements r JOIN runs u ON u.spec_id = r.spec_id \
+             WHERE u.run_id = '{run}'"
+        ))?
+        .parse()?;
+    let at_h1 = s4_facts_at(&events, h1, run, total);
+    if at_h1.candidate != h1_facts.candidate
+        || at_h1.accepted != h1_facts.accepted
+        || at_h1.total != h1_facts.total
+        || at_h1.blocked != h1_facts.blocked
+        || at_h1.open != h1_facts.open
+        || at_h1.reopened != h1_facts.reopened
+        || at_h1.iterations != h1_facts.iterations
+        || at_h1.run_seq != h1_facts.run_seq
+    {
+        return Err(format!(
+            "H1 oracle diverges from committed H1 facts: candidate {} vs {} accepted {}/{} vs {}/{} \
+             blocked {} vs {} open {} vs {} reopened {} vs {} iterations {} vs {} timeline #{} vs #{}",
+            at_h1.candidate,
+            h1_facts.candidate,
+            at_h1.accepted,
+            at_h1.total,
+            h1_facts.accepted,
+            h1_facts.total,
+            at_h1.blocked,
+            h1_facts.blocked,
+            at_h1.open,
+            h1_facts.open,
+            at_h1.reopened,
+            h1_facts.reopened,
+            at_h1.iterations,
+            h1_facts.iterations,
+            at_h1.run_seq,
+            h1_facts.run_seq
+        )
+        .into());
+    }
+    let phase_oracle = s4_phase_oracle(world, &events, run)?;
+    let mut saw_h1 = false;
+    let mut saw_h3 = false;
+    let mut saw_pending_candidate = false;
+    let mut saw_pending_reopen = false;
+    let mut judged = 0usize;
+    let mut any_span = false;
+    for stream in streams {
+        let frames = s4_show_frames(&stream.bytes, &stream.sizes)?;
+        // A session frozen while `run.last` is still replaying has no caught-up frame. Those
+        // leading frames stay outside the window. pty1 and pty3 wait until the pair is on screen,
+        // so the combined span still starts at H1 and runs through the pending H2/H3 frames.
+        // Applied seq is monotonic inside one session: a later attach starts again at H1's seq.
+        let span = s4_caught_span(&frames, h1, at_h1.run_seq)?;
+        if span.is_empty() {
+            continue;
+        }
+        any_span = true;
+        let mut timeline_track = None;
+        let mut last_track = None;
+        for (end, screen) in &span {
+            let shown = s4_shown(screen)?;
+            let Some(h) = shown.h else {
+                return Err(format!("frame {judged} has no readable H:\n{screen}").into());
+            };
+            if !saw_h1 {
+                if h != h1 {
+                    return Err(
+                        format!("first progress frame H{h} is not H1={h1}:\n{screen}").into(),
+                    );
+                }
+                saw_h1 = true;
+            }
+            let facts = s4_facts_at(&events, h, run, total);
+            let phase = phase_oracle.at(h)?;
+            s4_judge_frame(judged, screen, &facts, &phase)?;
+            if let Some(kind) = s4_seq_labelled_as_h(screen) {
+                return Err(format!("frame {judged} {kind} is labelled as H\n{screen}").into());
+            }
+            let ceiling = s4_seq_ceiling(&stream.seq_at, *end).ok_or_else(|| {
+                format!("frame {judged} has no committed-seq sample at byte {end}")
+            })?;
+            if let Some(timeline) = shown.timeline {
+                s4_judge_applied_seq(
+                    judged,
+                    "timeline seq",
+                    timeline,
+                    ceiling,
+                    &mut timeline_track,
+                    screen,
+                )?;
+            } else if shown.snapshot_h.is_none() && !s4_layer_covers_timeline(screen) {
+                return Err(format!(
+                    "frame {judged} timeline seq missing on a workspace frame\n{screen}"
+                )
+                .into());
+            }
+            if let Some(last) = shown.last_applied {
+                s4_judge_applied_seq(
+                    judged,
+                    "last_applied_seq",
+                    last,
+                    ceiling,
+                    &mut last_track,
+                    screen,
+                )?;
+            }
+            if h == h3 || shown.snapshot_h == Some(h3) {
+                saw_h3 = true;
+            }
+            if facts.candidate != h1_facts.candidate && facts.accepted == 0 && facts.reopened == 0 {
+                saw_pending_candidate = true;
+            }
+            if facts.candidate != h1_facts.candidate && facts.accepted == 0 && facts.reopened > 0 {
+                saw_pending_reopen = true;
+            }
+            judged += 1;
+        }
+    }
+    if !any_span {
+        return Err(format!(
+            "no PTY session showed the caught-up H1 frame (H{h1} and timeline #{})",
+            at_h1.run_seq
+        )
+        .into());
+    }
+    if !saw_h3 {
+        return Err(format!("no frame displayed H3={h3}").into());
+    }
+    if !saw_pending_candidate {
+        return Err(
+            "no frame was rendered while the candidate update was pending \
+             (new candidate, accepted 0, reopened 0)"
+                .into(),
+        );
+    }
+    if !saw_pending_reopen {
+        return Err("no frame was rendered while the Issue reopen was pending \
+             (new candidate, accepted 0, reopened > 0)"
+            .into());
+    }
+    if judged < 2 {
+        return Err(format!("expected every frame from H1 to H3, judged {judged}").into());
+    }
+    Ok(())
+}
+
+fn s4_wait_h_at_least(pty: &Pty, rows: u16, cols: u16, min_h: i64) -> R<i64> {
+    let screen = pty::screen_until(pty, rows, cols, Duration::from_secs(60), |s| {
+        s4_statusline_h(s).is_some_and(|h| h >= min_h)
+    })?;
+    s4_statusline_h(&screen)
+        .ok_or_else(|| format!("H disappeared at min {min_h}:\n{screen}").into())
+}
+
+/// Poll `sql` until `pred` holds. The displayed facts are not the predicate: a stale render must
+/// fail the frame judge, not this wait.
+fn s4_wait_query(
+    world: &world::World,
+    sql: &str,
+    pred: impl Fn(&str) -> bool,
+    what: &str,
+) -> R<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let got = world.query(sql)?;
+        if pred(&got) {
+            return Ok(got);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("{what}: still {got:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// AC-014-03 end-to-end (real producers + PTY): three statusline levels (`minimal`, `standard`,
 /// `custom`), 80/120/180×32 wrapping & status-page overflow, atomic `.hoh/config.toml` persistence
 /// across reopen, Focus-only fields (`agent`/`model`/`context`) isolation, identifiable single
-/// `getRun` H1/H2 frames under real concurrent candidate update + Issue reopen with independent
+/// `getRun` H1/H2/H3 frames under real concurrent candidate update + Issue reopen with independent
 /// Timeline `last_applied_seq`, and invalid `statusline_fields` refusal keeping old config.
+/// DC-T06S4-SINGLEH (corrected): every PTY frame from the caught-up H1 frame through H3 is judged.
+/// Status line and progress (candidate, n/m, blocked/open/reopened, budget iterations, phase/task,
+/// snapshot_h) come from that frame's own H. Timeline `#seq` and the status page's
+/// `last_applied_seq` are separate: monotonic inside the session, never above the run's committed
+/// max seq at that frame, never labelled as H. No wait-for-text sample is that proof.
 #[test]
 fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusal() -> R {
     use serde_json::json;
@@ -10344,9 +11606,16 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
             }
         }),
     )?;
+    // Turns 1–2 run during H1. Turn 3 holds so d2's acceptance stays pending after the reviewer
+    // reopens the issue (DC-T06S4-SINGLEH). An empty turn keeps checks/scope/report.
     world.setting(
         &["verifiers", "qa"],
-        json!({"checks": ["check-ac-901-01"], "report": "PASS", "scope": ["AC-901-01"]}),
+        json!({
+            "checks": ["check-ac-901-01"],
+            "report": "PASS",
+            "scope": ["AC-901-01"],
+            "turns": [{}, {}, {"hold_gate": "release-h2-qa.gate"}]
+        }),
     )?;
     // Turn 1 (d1 C1): FAIL + high finding -> triggers repair.
     // Turn 2 (d1 C2): PASS + RESOLVE -> H1 has C2 ACCEPTED, open=0, reopened=0.
@@ -10372,6 +11641,7 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
                 },
                 {
                     "report": "PASS",
+                    "hold_gate": "release-h2-reviewer.gate",
                     "findings": [
                         {"id": "$ISSUE:reopen-01403-finding", "severity": "low", "summary": "reopened-01403-finding"}
                     ]
@@ -10403,6 +11673,22 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
                 && d2_running == "1"
         })?;
         s4_await_quiescent(&world, &run, Some(&d2_task), 1, false)?;
+        // The third QA and reviewer calls are the ones that hold. If H1 already consumed them, the
+        // pending windows below would never open.
+        let qa_n =
+            std::fs::read_to_string(world.fakes().join("verifier-qa.count")).unwrap_or_default();
+        let rev_n = std::fs::read_to_string(world.fakes().join("verifier-reviewer.count"))
+            .unwrap_or_default();
+        assert_eq!(
+            qa_n.trim(),
+            "2",
+            "QA turns before H1 must be 2 so the third call holds: {qa_n:?}"
+        );
+        assert_eq!(
+            rev_n.trim(),
+            "2",
+            "reviewer turns before H1 must be 2 so the third call holds: {rev_n:?}"
+        );
 
         // Create and cancel a separate run so global watermark H1 is strictly greater than this
         // run's Timeline last_applied_seq (proving independent H vs Timeline seq without touching `run`).
@@ -10488,8 +11774,11 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
             .to_owned();
 
         // 180×32 default standard at H1: verify whole frame (exact H1, Timeline seq, mandatory +
-        // git + candidate + elapsed + budget in strict order).
+        // git + candidate + elapsed + budget in strict order). Bytes are kept from the first
+        // frame so DC-T06S4-SINGLEH can judge every one through H3.
+        let mut cap = S4Frames::begin(32, 180);
         let mut pty = Pty::new(32, 180)?;
+        let watch1 = S4SeqWatch::start(&world.db(), &run, pty.len_probe())?;
         let mut child = world.hoh_pty(&pty, &["attach", &run])?;
         let wide = pty::screen_until(&pty, 32, 180, Duration::from_secs(20), |s| {
             s4_statusline_h(s) == Some(h1_db)
@@ -10533,7 +11822,7 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         })?;
 
         // 120×32 and 80×32 narrow wrapping: mandatory fields preserved, overflow listed on Status page.
-        pty.resize(32, 120)?;
+        cap.note_resize(&pty, 32, 120)?;
         let mid = pty::screen_until(&pty, 32, 120, WAIT, |s| {
             s.contains("1/1 accepted")
                 && s.contains("blocked=0 open=0 reopened=0")
@@ -10541,7 +11830,7 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         })?;
         assert!(mid.contains("blocked=0 open=0 reopened=0"), "{mid}");
         assert_eq!(s4_statusline_h(&mid), Some(h1_db), "{mid}");
-        pty.resize(32, 80)?;
+        cap.note_resize(&pty, 32, 80)?;
         let narrow = pty::screen_until(&pty, 32, 80, WAIT, |s| {
             s.contains("1/1 accepted") && s.contains("blocked=0 open=0 reopened=0")
         })?;
@@ -10556,7 +11845,7 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         pty::screen_until(&pty, 32, 80, WAIT, |s| {
             s.contains("blocked=0 open=0 reopened=0")
         })?;
-        pty.resize(32, 180)?;
+        cap.note_resize(&pty, 32, 180)?;
         pty::screen_until(&pty, 32, 180, WAIT, |s| {
             s.contains(&format!("git {branch}"))
         })?;
@@ -10576,11 +11865,15 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         assert!(cfg_text.contains("# keep-comment-01403"), "{cfg_text}");
         assert!(cfg_text.contains("statusline = \"minimal\""), "{cfg_text}");
 
-        // Reopen attach: minimal persists.
+        // Reopen attach: minimal persists. Freeze before TERM so teardown is outside the H span.
+        cap.freeze(&pty);
+        cap.seq_at = watch1.finish(&world)?;
         signal(&child, Signal::TERM)?;
         assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
         pty.drained(WAIT)?;
+        let mut cap2 = S4Frames::begin(32, 180);
         let mut pty2 = Pty::new(32, 180)?;
+        let watch2 = S4SeqWatch::start(&world.db(), &run, pty2.len_probe())?;
         let mut child2 = world.hoh_pty(&pty2, &["attach", &run])?;
         let reopened_min = pty::screen_until(&pty2, 32, 180, Duration::from_secs(20), |s| {
             s.contains("1/1 accepted") && s4_statusline_h(s) == Some(h1_db)
@@ -10637,10 +11930,14 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         );
 
         // Reopen attach: custom [budget, candidate] persists.
+        cap2.freeze(&pty2);
+        cap2.seq_at = watch2.finish(&world)?;
         signal(&child2, Signal::TERM)?;
         assert_eq!(exit_within(&mut child2, WAIT)?.code(), Some(143));
         pty2.drained(WAIT)?;
+        let mut cap3 = S4Frames::begin(32, 180);
         let mut pty3 = Pty::new(32, 180)?;
+        let watch3 = S4SeqWatch::start(&world.db(), &run, pty3.len_probe())?;
         let mut child3 = world.hoh_pty(&pty3, &["attach", &run])?;
         let reopened_custom = pty::screen_until(&pty3, 32, 180, Duration::from_secs(20), |s| {
             s.contains("budget ") && s.contains(&format!("candidate {cand_h1}"))
@@ -10688,9 +11985,82 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         assert_eq!(s4_statusline_h(&frame_h1), Some(h1_db), "{frame_h1}");
         assert_eq!(status_seq(&frame_h1), Some(h1_run_seq), "{frame_h1}");
 
-        // Release d2 -> real producer commits new candidate C3 AND Reviewer turn 3 reopens the
-        // resolved issue -> advance H1 to identifiable H2.
+        // DC-T06S4-SINGLEH: release one producer at a time so frames render while each change is
+        // still pending. Sync on the committed seq, not on the displayed facts (a stale candidate
+        // must fail the frame judge, not time out here).
         std::fs::write(world.fakes().join("release-h2-d2.gate"), "go\n")?;
+        let frozen = s4_wait_query(
+            &world,
+            &format!(
+                "SELECT coalesce(json_extract(payload_json, '$.candidate_id'), '') || ',' || \
+                 coalesce(seq, 0) FROM events WHERE run_id = '{run}' AND kind = 'candidate.frozen' \
+                 ORDER BY seq DESC LIMIT 1"
+            ),
+            |row| {
+                row.split_once(',')
+                    .is_some_and(|(id, _)| !id.is_empty() && id != cand_h1)
+            },
+            "new candidate.frozen while QA and reviewer are held",
+        )?;
+        let (cand_pending, freeze_seq_txt) = frozen.split_once(',').ok_or("frozen row")?;
+        let cand_pending = cand_pending.to_owned();
+        assert!(
+            cand_pending.starts_with("CAND-")
+                && cand_pending
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "refusing to interpolate candidate id {cand_pending:?}"
+        );
+        let freeze_seq: i64 = freeze_seq_txt.parse()?;
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'candidate.accepted' \
+                 AND json_extract(payload_json, '$.candidate_id') = '{cand_pending}'"
+            ))?,
+            "0",
+            "candidate {cand_pending} accepted before the pending-candidate window"
+        );
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'issue.reopened' \
+                 AND seq >= {freeze_seq}"
+            ))?,
+            "0",
+            "issue reopened before the reviewer gate was released"
+        );
+        let _ = s4_wait_h_at_least(&pty3, 32, 180, freeze_seq)?;
+
+        std::fs::write(world.fakes().join("release-h2-reviewer.gate"), "go\n")?;
+        let reopen_row = s4_wait_query(
+            &world,
+            &format!(
+                "SELECT coalesce(min(seq), 0) FROM events WHERE run_id = '{run}' \
+                 AND kind = 'issue.reopened' AND seq >= {freeze_seq}"
+            ),
+            |seq| seq.parse::<i64>().ok().is_some_and(|n| n >= freeze_seq),
+            "issue.reopened while QA is still held",
+        )?;
+        let reopen_seq: i64 = reopen_row.parse()?;
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'candidate.accepted' \
+                 AND json_extract(payload_json, '$.candidate_id') = '{cand_pending}'"
+            ))?,
+            "0",
+            "QA gate did not hold: {cand_pending} was accepted before the reopen window"
+        );
+        let _ = s4_wait_h_at_least(&pty3, 32, 180, reopen_seq)?;
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'candidate.accepted' \
+                 AND json_extract(payload_json, '$.candidate_id') = '{cand_pending}'"
+            ))?,
+            "0",
+            "QA gate did not hold across the reopen frame"
+        );
+
+        // Release QA. Acceptance, the reopen and the new candidate then meet on one H2.
+        std::fs::write(world.fakes().join("release-h2-qa.gate"), "go\n")?;
         let _snap2 = s4_wait_run(&runtime, &host, &run, Duration::from_secs(90), |s| {
             let p = &s["projection"]["progress"];
             p["candidate_id"].as_str().is_some_and(|cid| cid != cand_h1)
@@ -10798,12 +12168,37 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
             "Status page at H3 must show exact snapshot_h {h3_db} · last_applied_seq {h3_run_seq}:\n{page_h3}\n{advanced}"
         );
 
+        // Every delivered frame from the first H1 frame through this H3 frame. Status and progress
+        // against that frame's own H; timeline `#seq` and last_applied_seq on their own ceiling.
+        // Copy the bytes before TERM.
+        cap3.freeze(&pty3);
+        cap3.seq_at = watch3.finish(&world)?;
+        s4_judge_single_h(
+            &world,
+            &run,
+            &[cap, cap2, cap3],
+            h1_db,
+            h3_db,
+            &S4HFacts {
+                candidate: cand_h1.clone(),
+                accepted: 1,
+                total: 1,
+                blocked: 0,
+                open: 0,
+                reopened: 0,
+                iterations: iter_h1,
+                run_seq: h1_run_seq,
+            },
+        )?;
+
         signal(&child3, Signal::TERM)?;
         assert_eq!(exit_within(&mut child3, WAIT)?.code(), Some(143));
         pty3.drained(WAIT)?;
         Ok(())
     })();
     let _ = std::fs::write(world.fakes().join("release-h2-d2.gate"), "go\n");
+    let _ = std::fs::write(world.fakes().join("release-h2-reviewer.gate"), "go\n");
+    let _ = std::fs::write(world.fakes().join("release-h2-qa.gate"), "go\n");
     runtime.block_on(host.shutdown());
     outcome
 }
