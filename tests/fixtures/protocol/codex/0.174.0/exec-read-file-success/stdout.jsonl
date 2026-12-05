@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"01a247c1-bf3f-7402-8fdb-492000128c60"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled."}}
+{"type":"item.completed","item":{"id":"item_1","type":"error","message":"`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled."}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"I’ll read the file with a shell command.\n"}}
+{"type":"item.started","item":{"id":"item_3","type":"command_execution","command":"/bin/bash -lc 'cat -- hoh-read-03e89332.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"/bin/bash -lc 'cat -- hoh-read-03e89332.txt'","aggregated_output":"HOH-S1B-7237576c9eb44818fa7a481abeca7d4d\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_4","type":"agent_message","text":"HOH-S1B-7237576c9eb44818fa7a481abeca7d4d"}}
+{"type":"turn.completed","usage":{"input_tokens":36006,"cached_input_tokens":17792,"cache_write_input_tokens":0,"output_tokens":88,"reasoning_output_tokens":0}}

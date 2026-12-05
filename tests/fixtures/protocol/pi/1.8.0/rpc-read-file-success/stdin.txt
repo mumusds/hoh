@@ -1,0 +1,2 @@
+{"id": "s1", "type": "get_state"}
+{"id": "p1", "type": "prompt", "message": "Use the read tool to read the file hoh-read-db664b10.txt in the current directory, then reply with its exact content and nothing else. Do not modify any file."}
