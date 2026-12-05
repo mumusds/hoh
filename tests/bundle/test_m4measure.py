@@ -966,7 +966,8 @@ class Exclusive(unittest.TestCase):
         self.assertFalse(marker.exists());self.assertNotIn('guardian',rec);self.assertFalse((self.out/'guardian').exists())
     def test_the_allow_set_is_declared_item_by_item(self):
         # M4T03A-004: formal takes it from the frozen environment only; the CLI seam is component-only and recorded so.
-        env=self.dir/'environment.json';marker=self.dir/'started'
+        # A complete reference otherwise, old_schema_producer included (C5-FIX3: the admission checks it first).
+        env=self.dir/'environment.json';marker=self.dir/'started';osp=__import__('reference').pin_values()
         limits={'debug_integration':1,'release_build':1,'fixture_verify':1,'backfill':1,'measure':1}
         r=self.wrap('touch',str(marker),extra=['--formal','--environment',str(env),'--declared-cgroup','/system.slice/a.service'])
         self.assertEqual(r.returncode,64,r.stderr);self.assertFalse(marker.exists())
@@ -978,13 +979,14 @@ class Exclusive(unittest.TestCase):
                 r=self.wrap('touch',str(marker),extra=['--declared-cgroup',broad])
                 self.assertEqual(r.returncode,64,r.stderr);self.assertFalse(marker.exists())
                 env.write_text(json.dumps({'m4_reference':{'phase_limits':limits,'declared_cgroups':[broad],
-                                                         'fixture':'a'*64,'fixture_root':str(self.dir/'fixture')}}))
+                                                         'fixture':'a'*64,'fixture_root':str(self.dir/'fixture'),
+                                                         'old_schema_producer':osp}}))
                 r=self.wrap('touch',str(marker),extra=['--formal','--environment',str(env)])
                 self.assertEqual(r.returncode,1,r.stderr);self.assertIn('declared_cgroups',r.stderr)
                 self.assertFalse(marker.exists());self.assertNotIn('guardian',self.record())
                 import shutil;shutil.rmtree(self.out)
         env.write_text(json.dumps({'m4_reference':{'phase_limits':limits,'fixture':'a'*64,
-                                                 'fixture_root':str(self.dir/'fixture')}}))
+                                                 'fixture_root':str(self.dir/'fixture'),'old_schema_producer':osp}}))
         r=self.wrap('touch',str(marker),extra=['--formal','--environment',str(env)])
         self.assertEqual(r.returncode,1,r.stderr);self.assertIn('declared_cgroups missing',r.stderr);self.assertFalse(marker.exists())
         import shutil;shutil.rmtree(self.out)
@@ -2863,11 +2865,12 @@ class C5FixRound2(unittest.TestCase):
         self.assertEqual({t['identity'] for t in mine},{'held'},mine)
     def test_c5fix_355_the_identity_bracket_is_read_around_the_state_read(self):
         # C5FIX-355: start time, cgroup and unit identities before the state read, and again after it; a process whose
-        # first reads fail had no state read at all (it was never seen runnable).
+        # first reads fail had no state read at all (it was never seen runnable). C5-FIX3: right after the state reads
+        # the start time is read once more, binding the pidfd whose exit record may close the bracket.
         pid=self.busy();_,log=self.sample_race(pid,'sleeping')
         first,last=log.index('state'),len(log)-1-log[::-1].index('state')
         own=[x for x in log if x!='idents']  # the unit identities are read per cgroup: possibly first for another pid
-        self.assertEqual(own,['start','cgroup']+['state']*own.count('state')+['cgroup','start'],log)
+        self.assertEqual(own,['start','cgroup']+['state']*own.count('state')+['start','cgroup','start'],log)
         self.assertIn('idents',log[:first],'the unit identities are read before the state')
         self.assertIn('idents',log[last+1:],'and again after it')
         from unittest.mock import patch
@@ -3149,6 +3152,156 @@ class C5FixRound3(unittest.TestCase):
         g.persist_pending()
         persisted=json.loads((g.state/'manifest.json').read_text())['manifest']['scopes']
         self.assertEqual([s['name'] for s in persisted],['run-p42-i1.scope'])
+
+class C5Fix3(unittest.TestCase):
+    """C5-FIX3 (lead's DC-C5-NESTED, C5 step 2 attempt 4): the feasibility admission requires every reference field a
+    phase reads (C5-REF-OSP), and feasibility reads no frozen limit but fixture_verify's; a task whose process was reaped
+    right after it was read runnable is attributed by the kernel's exit record of its cgroup, or stays lost."""
+    def c5_reference(self,**changes):
+        import reference
+        ref={'fixture':'a'*64,'fixture_root':'/fixture','phase_limits':{'fixture_verify':600},
+             'old_schema_producer':reference.pin_values()}
+        ref.update(changes)
+        return {k:v for k,v in ref.items() if v is not None}
+    def test_c5fix3_d_a_reference_without_a_valid_old_schema_producer_is_incomplete_at_admission(self):
+        # C5-REF-OSP: attempt 4's reference had no old_schema_producer; fixture_verify read it at step 4 (a KeyError,
+        # FIXTURE_PROVENANCE after release_build) instead of the admission refusing it before any phase.
+        import reference
+        self.assertEqual(reference.fixture_missing(self.c5_reference()),[])
+        for bad in (None,'',{},dict(reference.pin_values(),commit='0'*40),[reference.pin_values()]):
+            with self.subTest(old_schema_producer=bad):
+                missing=reference.fixture_missing(self.c5_reference(old_schema_producer=bad) if bad is not None
+                                                  else {k:v for k,v in self.c5_reference().items() if k!='old_schema_producer'})
+                self.assertEqual([m.split()[0] for m in missing],['old_schema_producer'],missing)
+                hard={k:1 for k in reference.HARD_KEYS}
+                for feasibility in (False,True):
+                    result=reference.compare(dict(self.c5_reference(),hard_match=hard,**({'old_schema_producer':bad} if bad is not None else {}))
+                                             if bad is not None else
+                                             {k:v for k,v in dict(self.c5_reference(),hard_match=hard).items() if k!='old_schema_producer'},
+                                             hard,feasibility=feasibility)
+                    self.assertEqual((result.get('reason'),result['exit']),('REFERENCE_INCOMPLETE',1),result)
+    def test_c5fix3_d_the_feasibility_wrapper_refuses_a_reference_without_old_schema_producer_before_the_workload(self):
+        d=tmpdir(self);ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls)
+        ref={k:v for k,v in self.c5_reference().items() if k!='old_schema_producer'}
+        env=d/'environment.json';env.write_text(json.dumps({'m4_reference':ref}));marker=d/'started'
+        p=subprocess.run(CLI+['exclusive','--fixture-locks',str(d/'locks'),'--environment',str(env),'--out',str(d/'out'),
+                              '--feasibility','--','touch',str(marker)],capture_output=True,text=True,timeout=60)
+        self.assertEqual(p.returncode,1,p.stderr);self.assertIn('REFERENCE_INCOMPLETE',p.stderr)
+        self.assertIn('old_schema_producer',p.stderr);self.assertFalse(marker.exists())
+        self.assertTrue(free(ls.slot) and free(ls.measure))
+    def release_backfill(self,environment,feasibility,work_left=1000.0):
+        """release.run('backfill') with the inherited context and the backfill itself stood in: the budget it gets."""
+        from unittest.mock import patch
+        import release, backfill
+        got=[];said=[]
+        def phase(evidence,limit_s,say):
+            got.append(limit_s);return 0
+        env={'HOH_M4_WORK_MONO':str(time.monotonic()+work_left),'HOH_M4_FEASIBILITY':'1' if feasibility else '0'}
+        with patch.dict(os.environ,env),patch.object(release.locks,'verify_inherited',return_value={'exec_id':'c5f3d','gate':False}), \
+             patch.object(release,'root',return_value=tmpdir(self)),patch.object(backfill,'release_phase',side_effect=phase):
+            rc=release.entry('backfill',environment,tmpdir(self),said.append)
+        return rc,got,said
+    def test_c5fix3_d_the_feasibility_backfill_reads_no_frozen_limit_of_its_own(self):
+        # The same class as C5-REF-OSP: under feasibility (ADR-042 decision 7: no frozen limit but fixture_verify's) the
+        # backfill phase read phase_limits.backfill through load_limits, which needs all five: RELEASE_FAILED at once on
+        # the C5 reference. It now gets the budget its phase scope got: the cap, within the work time left.
+        d=tmpdir(self);env=d/'environment.json';env.write_text(json.dumps({'m4_reference':self.c5_reference()}))
+        rc,got,said=self.release_backfill(env,True)
+        self.assertEqual(rc,0,said);self.assertEqual(len(got),1,said)
+        self.assertLessEqual(got[0],phases.CAPPED['backfill']);self.assertGreater(got[0],phases.CAPPED['backfill']-60)
+        rc,got,said=self.release_backfill(env,True,work_left=120.0)
+        self.assertEqual(rc,0,said);self.assertLessEqual(got[0],120.0);self.assertGreater(got[0],60.0)
+        # A formal measurement keeps its frozen limit, and needs all five.
+        rc,got,said=self.release_backfill(env,False)
+        self.assertEqual((rc,got),(1,[]),said);self.assertIn('phase_limits',' '.join(said))
+        formal=dict(self.c5_reference(),phase_limits={p:100 for p in phases.PHASES})
+        env.write_text(json.dumps({'m4_reference':formal}))
+        rc,got,said=self.release_backfill(env,False)
+        self.assertEqual((rc,got),(0,[100]),said)
+    def exit_records(self):
+        """Whether this kernel keeps a reaped process's cgroup for its pidfd (PIDFD_INFO_EXIT, Linux 6.15+), probed here
+        independently of admission: <linux/pidfd.h> PIDFD_GET_INFO = _IOWR(0xFF, 11, struct pidfd_info of 72 bytes),
+        mask bits PIDFD_INFO_CGROUPID 1<<2 and PIDFD_INFO_EXIT 1<<3."""
+        import struct
+        child=subprocess.Popen(['true']);fd=os.pidfd_open(child.pid)
+        try:
+            cg=proc.cgroup_of(child.pid);ino=lifecycle.cgroup_id(cg)[1] if cg else None;child.wait()
+            buf=bytearray(72);struct.pack_into('=Q',buf,0,(1<<3)|(1<<2))
+            try:fcntl.ioctl(fd,(3<<30)|(72<<16)|(0xFF<<8)|11,buf)
+            except OSError:return False
+            mask,cgroupid=struct.unpack_from('=QQ',buf,0)
+            return bool(mask&(1<<3)) and bool(mask&(1<<2)) and ino is not None and cgroupid==ino
+        finally:os.close(fd)
+    def test_c5fix3_c_a_task_reaped_right_after_its_state_read_is_attributed_by_its_exit_record(self):
+        # Attempt 4's sample '?' (pid 279037, 5 ms old, in the outer run's own debug_integration phase scope, read R on
+        # CPU 1, runner_descendant true, then gone before the closing cgroup read; its comm read failed too): a process
+        # of a registered cgroup reaped between its state read and its closing reads was unregistered load. Here a busy
+        # child of this test is read R and reaped during its ancestry read; the kernel's exit record of its cgroup
+        # closes the bracket where it keeps one, else the task stays lost=gone (fail closed, as the rule says).
+        from unittest.mock import patch
+        cpus=set(range(os.cpu_count() or 1));me=(os.getpid(),proc.start_time(os.getpid()))
+        real_up=admission.ancestors
+        for _ in range(50):
+            child=subprocess.Popen([sys.executable,'-c','while True: pass'])
+            self.addCleanup(lambda c=child:c.poll() is None and (c.kill(),c.wait()))
+            wait_for(lambda:proc.stat_fields(child.pid)[0]=='R',10,'the busy child runs')
+            cg=proc.cgroup_of(child.pid);reaped=[]
+            def up(p=None,child=child):
+                out=real_up(p)
+                if p==child.pid and not reaped:child.kill();child.wait();reaped.append(p)
+                return out
+            with patch.object(admission,'ancestors',side_effect=up):
+                w=admission.sample(cpus,me,True)
+            if reaped:break
+            child.kill();child.wait()
+        else:
+            self.fail('the busy child was never read runnable')
+        [t]=[t for t in w['tasks'] if t['pid']==reaped[0]]
+        self.assertTrue(t['runner_descendant'],t);self.assertEqual(t['comm'],'?',t)
+        tree=dict(TREE,tree_cgroups=[cg],runner=None)
+        mine=dict(w,tasks=[t])  # the other runnable tasks of this shared machine are not this test's
+        v=admission.evaluate([mine,window(w['mono']+1)],w['mono']-0.5,w['mono']+1.5,tree)
+        if self.exit_records():
+            self.assertEqual((t['identity'],t.get('closing'),t.get('lost')),('held','exit',None),t)
+            self.assertEqual(v['status'],'OK',v)
+        else:  # no exit record on this kernel: the rule as before
+            self.assertEqual((t['identity'],t.get('lost')),('lost','gone'),t)
+            self.assertEqual(v['status'],'NOISE',v)
+    def reaped_observe(self,exit_cgroup,bound=True,units_after=None):
+        """admission.observe of this process with its closing cgroup read failing (as for a reaped process), the kernel's
+        exit record answering `exit_cgroup(leaf)` and the pidfd bound or not."""
+        from unittest.mock import patch
+        pid=os.getpid();start=proc.start_time(pid);cg=proc.cgroup_of(pid)
+        units,leaf=admission.idents(cg),lifecycle.cgroup_id(cg)
+        w=window(1.0);real_bound=admission.bound
+        with patch.object(admission,'cgroup_of',return_value=''), \
+             patch.object(admission,'bound',side_effect=lambda p,s:real_bound(p,s) if bound else False), \
+             patch.object(admission,'exit_cgroup',side_effect=lambda fd:exit_cgroup(leaf)), \
+             patch.object(admission,'idents',side_effect=lambda c:units_after if units_after is not None else units):
+            admission.observe(w,pid,start,cg,units,[(pid,proc.stat_fields(pid,pid))],None,leaf)
+        return w['tasks'][0]
+    def test_c5fix3_c_the_exit_record_closes_the_bracket_only_for_its_own_cgroup_and_a_bound_pidfd(self):
+        t=self.reaped_observe(lambda leaf:leaf[1])
+        self.assertEqual((t['identity'],t.get('closing'),t.get('lost')),('held','exit',None),t)
+        t=self.reaped_observe(lambda leaf:leaf[1]+1)  # reaped in another cgroup: it moved after its first reads
+        self.assertEqual((t['identity'],t.get('lost'),t.get('closing')),('lost','changed',None),t)
+        t=self.reaped_observe(lambda leaf:None)  # no exit record (an older kernel, or not reaped)
+        self.assertEqual((t['identity'],t.get('lost')),('lost','gone'),t)
+        t=self.reaped_observe(lambda leaf:leaf[1],bound=False)  # no pidfd bound by its start time
+        self.assertEqual((t['identity'],t.get('lost')),('lost','gone'),t)
+        t=self.reaped_observe(lambda leaf:leaf[1],units_after={})  # a unit cgroup on its path is gone or replaced
+        self.assertEqual((t['identity'],t.get('lost')),('lost','changed'),t)
+    def test_c5fix3_c_a_pidfd_binds_only_the_process_of_that_start_time(self):
+        from unittest.mock import patch
+        child=subprocess.Popen(['sleep','30']);self.addCleanup(lambda:child.poll() is None and (child.kill(),child.wait()))
+        start=proc.start_time(child.pid);cg=proc.cgroup_of(child.pid);units,leaf=admission.idents(cg),lifecycle.cgroup_id(cg)
+        self.assertTrue(admission.bound(child.pid,start))
+        self.assertFalse(admission.bound(child.pid,str(int(start)+1)),'another start time is another process')
+        child.kill();child.wait()
+        self.assertFalse(admission.bound(child.pid,start),'a reaped pid binds nothing')
+        # Reaped before its pidfd was opened: no pidfd, no exit record, lost=gone whatever the kernel keeps.
+        with patch.object(admission,'exit_cgroup',side_effect=AssertionError('no pidfd to ask')):
+            self.assertEqual(admission.bracket(child.pid,start,cg,units,None,leaf),(False,False,'gone',None))
 
 class GroupProof(unittest.TestCase):
     def test_failed_unit_stop_is_not_a_cleanup_proof(self):

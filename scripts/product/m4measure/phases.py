@@ -62,6 +62,29 @@ def load_limits(environment: Path) -> dict:
     return validate(reference(environment).get('phase_limits'))
 
 
+def feasibility_limits(environment: Path) -> dict:
+    """The limits of a C5 feasibility run (ADR-042 decision 7): no frozen limit but fixture_verify's. Every phase may use
+    the work time left (start + 3000 s, HOH_M4_WORK_MONO), fixture_verify and backfill at most their 600 s cap, and
+    fixture_verify at most its frozen limit."""
+    work = Deadline(float(os.environ['HOH_M4_WORK_MONO']))
+    if work.expired():
+        raise LimitsError('no remaining work time')
+    left = work.remaining()
+    limits = {p: min(left, CAPPED.get(p, left)) for p in PHASES}
+    frozen = reference(environment).get('phase_limits')
+    fixture_limit = frozen.get('fixture_verify') if isinstance(frozen, dict) else None
+    if type(fixture_limit) is not int or not 0 < fixture_limit <= CAPPED['fixture_verify']:
+        raise LimitsError('REFERENCE_INCOMPLETE: phase_limits.fixture_verify')
+    limits['fixture_verify'] = min(left, fixture_limit)
+    return limits
+
+
+def current_limits(environment: Path) -> dict:
+    """The limits a phase command runs under: a feasibility run's (HOH_M4_FEASIBILITY=1, which reads no frozen limit
+    but fixture_verify's: C5-FIX3), else the five frozen ones."""
+    return feasibility_limits(environment) if os.environ.get('HOH_M4_FEASIBILITY') == '1' else load_limits(environment)
+
+
 def load_declared(environment: Path) -> list[str]:
     """m4_reference.declared_cgroups of the frozen environment: the formal allow-set's necessary services, each named
     (an empty list declares none; a missing key is a FAIL, not an empty set)."""
@@ -130,16 +153,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         ctx = locks.verify_inherited(os.environ)
         rec['context'] = {'exec_id': ctx['exec_id'], 'gate': ctx['gate']}
         if os.environ.get('HOH_M4_FEASIBILITY') == '1':
-            work = Deadline(float(os.environ['HOH_M4_WORK_MONO']))
-            if work.expired():
-                raise LimitsError('no remaining work time')
-            left = work.remaining()
-            limits = {p: min(left, CAPPED.get(p, left)) for p in PHASES}
-            frozen = reference(environment).get('phase_limits')
-            fixture_limit = frozen.get('fixture_verify') if isinstance(frozen, dict) else None
-            if type(fixture_limit) is not int or not 0 < fixture_limit <= CAPPED['fixture_verify']:
-                raise LimitsError('REFERENCE_INCOMPLETE: phase_limits.fixture_verify')
-            limits['fixture_verify'] = min(left, fixture_limit)
+            limits = feasibility_limits(environment)
             rec['formal'] = False
             rec['feasibility'] = True
         else:
