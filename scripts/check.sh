@@ -2,6 +2,8 @@
 set -Eeuo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 [[ ! -f "$ROOT/.hoh-dev/env.sh" ]] || source "$ROOT/.hoh-dev/env.sh"
+# Before m4shared.sh, whose `m4measure shared` imports the package: no .pyc in the checkout (C5FIX3-R-352).
+export PYTHONDONTWRITEBYTECODE=1
 case "${1:---bundle}" in
  --bundle|--reports|--product)
   # The bundle suite (--bundle, and --reports which runs it) starts real systemd units (guardians, work and recorder
@@ -12,7 +14,6 @@ case "${1:---bundle}" in
   source "$ROOT/scripts/product/m4shared.sh";;
 esac
 cd "$ROOT"
-export PYTHONDONTWRITEBYTECODE=1
 case "${1:---bundle}" in
  --bundle)
   python3 tools/validate_bundle.py
