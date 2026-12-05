@@ -35,7 +35,7 @@ from helpers import ROOT
 
 WORKFLOW = ROOT / '.github/workflows/bundle-ci.yml'
 # Pinned digest of WORKFLOW (test_workflow_is_pinned_by_digest): any edit updates it in the same commit.
-WORKFLOW_SHA256 = '1b6e953e09962f543a28bccc932a7daa835c79e88e3626dcbbad2227762dc678'
+WORKFLOW_SHA256 = '279b0877cdbab44f345236192e4ca2e9fdfbb9d66a61caf0a4ebf10810fa9ce2'
 OLD_VERIFIER = ROOT / 'scripts/dev/verify_ci_jobs.py'
 RERUN_DOCS_URL = 'https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs'
 EXPECTED_SHARDS = frozenset({'product-static', 'product-app', 'product-client', 'product-core-agents'})
@@ -1267,6 +1267,8 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
         ('tmux install (tui_pty tmux mouse-on probe, M4-T07 S3a)', 'apt-get install -y -q strace tmux'),
         ('user systemd manager (linger)', 'loginctl enable-linger'),
         ('M4 measurement facility (TEST-064-04)', 'bash scripts/dev/test-infra.sh --m4-only'),
+        ('unpacked test sshd (AC-015-02)', 'scripts/dev/extract-test-sshd.sh'),
+        ('UTF-8 locale for the TUI smoke', 'LC_ALL=C.UTF-8'),
     ):
         if marker not in app_runs:
             raise ContractViolation(f'`product-app` is missing prerequisite {prereq_name!r} ({marker!r})')

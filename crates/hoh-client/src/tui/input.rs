@@ -105,6 +105,14 @@ impl Decoder {
         self.since = self.since.and_then(|since| since.checked_sub(by));
     }
 
+    /// Time the loop spent outside poll (paint, sync work) does not consume the 500 ms budget
+    /// (T07S3-200). The deadline stays `since + SEQUENCE_LIMIT`; this only moves `since` forward.
+    pub fn outside_poll(&mut self, busy: Duration) {
+        if let Some(since) = self.since.as_mut() {
+            *since = since.checked_add(busy).unwrap_or(*since);
+        }
+    }
+
     pub fn pending(&self) -> Pending {
         if self.paste.is_some() {
             return Pending::Sequence;
@@ -255,6 +263,9 @@ fn front(buf: &[u8]) -> Front {
             None => Front::Unfinished,
             Some(&b) => match ss3(b) {
                 Some(code) => Front::Event(key(code, KeyModifiers::NONE), 3),
+                // A third byte that cannot end an SS3 sequence (ECMA-48 finals are 0x40–0x7E)
+                // is handed back. An unknown final in that range is still consumed (T07S3-204).
+                None if !(0x40..=0x7e).contains(&b) => Front::Skip(2),
                 None => Front::Skip(3),
             },
         },
@@ -1373,5 +1384,58 @@ mod tests {
             assert_eq!(got, want, "{start:?}");
             assert_eq!(at_deadline, Vec::from_iter(settled), "{start:?}");
         }
+    }
+
+    /// T07S3-200: time spent outside poll does not expire a sequence that is still inside its idle budget.
+    /// `outside_poll(500ms)` then `age(500ms)` leaves the deadline where it was, so the rest still joins.
+    #[test]
+    fn s3b_200_time_outside_poll_does_not_expire_the_sequence() {
+        let mut d = Decoder::default();
+        d.feed(b"\x1b[<0;3");
+        assert_eq!(d.next(false), None);
+        let deadline = d.deadline().unwrap();
+        d.outside_poll(SEQUENCE_LIMIT);
+        d.age(SEQUENCE_LIMIT);
+        assert_eq!(d.deadline(), Some(deadline));
+        d.feed(b"00;5Mx");
+        let events: Vec<_> = std::iter::from_fn(|| d.next(false)).collect();
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Mouse(_))),
+            "{events:?}"
+        );
+    }
+
+    /// T07S3-201: a lone ESC is waited for 30 ms, not the 500 ms sequence budget.
+    #[test]
+    fn s3b_201_a_lone_esc_waits_30ms() {
+        let mut d = Decoder::default();
+        d.feed(b"\x1b");
+        assert_eq!(d.pending(), Pending::Esc);
+        assert_eq!(super::super::input_wait(&d), Duration::from_millis(30));
+    }
+
+    /// T07S3-202: ESC after a truncated report is handed back. ESC then `x` is Alt+x.
+    #[test]
+    fn s3b_202_esc_after_a_truncated_report_is_not_swallowed() {
+        assert_eq!(
+            all(b"\x1b[<0;300;\x1bx", false),
+            [k(KeyCode::Char('x'), KeyModifiers::ALT)]
+        );
+        let mut d = Decoder::default();
+        d.feed(b"\x1b[<0;300;\x1b");
+        assert_eq!(d.next(false), None);
+        assert_eq!(d.next(true), Some(k(KeyCode::Esc, N)));
+    }
+
+    /// T07S3-204: an SS3 third byte outside 0x40–0x7E is not swallowed.
+    #[test]
+    fn s3b_204_ss3_hands_back_enter_and_a_utf8_lead() {
+        assert_eq!(
+            all(b"\x1bO\rx", false),
+            [k(KeyCode::Enter, N), k(KeyCode::Char('x'), N)]
+        );
+        assert_eq!(all("\x1bO中".as_bytes(), false), chars("中"));
+        // An unknown final in the ECMA-48 range is still consumed with the sequence.
+        assert_eq!(all(b"\x1bOxy", false), [k(KeyCode::Char('y'), N)]);
     }
 }

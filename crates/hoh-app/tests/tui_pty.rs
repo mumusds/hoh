@@ -19,10 +19,12 @@
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
+mod direct_names;
 mod keyboard;
 mod lifecycle;
 mod prerequisites;
 mod pty;
+mod s3b_checks;
 mod s4;
 mod s5;
 mod world;

@@ -37,7 +37,7 @@ TUI 的 `/plan`、`/build`、`/auto` 切换模式，Shift+Tab 按 `[ui] mode_cyc
 
 不存在hoh plan/hoh mode plan/hoh run子命令。Shell帮助保持短。TUI 输入 `/` 打开命令选择器，列出 `/plan`、`/build`、`/auto`、`/team`、`/model`、`/status`、`/resume`、`/help`；继续输入可模糊筛选，↑↓ 选择、Enter 执行、Esc 返回。未知命令显示“未知命令（unknown command）”，不提交任何命令。`/status` 显示当前 Run 状态，`/help` 显示键位与命令说明。
 
-TUI 的 `[ui] mouse` 默认开启：滚轮滚动对话正文（与 PageUp/PageDown 同一动作，设置页里滚动设置），不改草稿、不关闭弹层、不改变提交武装、不发送任何命令；单击与双击目前不触发动作，所有动作都可用键盘完成。开启时终端自身的文本选择被接管：终端支持时可按住 Shift 拖选。在开启了 mouse 的 tmux 中，tmux 会把点击和滚轮转发给 hoh；需要终端自身的选择时，按住 Shift 拖选，或关闭 tmux 的 mouse。此时设 `[ui] mouse = false` 得到的是 tmux 自己的选择，不是终端的。键盘输入不受鼠标设置影响。鼠标报告在传输中被截断时，其后的 Enter、Esc 和中文等非 ASCII 字符照常输入；紧随其后的 ASCII 可见字符（字母、数字、空格、标点）会被当作这段残缺报告的一部分，与它一起丢弃。一段残缺报告最多 64 字节，最多保留 500 ms，之后的输入不会再被吞掉。
+TUI 的 `[ui] mouse` 默认开启：滚轮滚动对话正文（与 PageUp/PageDown 同一动作，设置页里滚动设置），不改草稿、不关闭弹层、不改变提交武装、不发送任何命令；单击与双击目前不触发动作，所有动作都可用键盘完成。开启时终端自身的文本选择被接管：终端支持时可按住 Shift 拖选。在开启了 mouse 的 tmux 中，tmux 会把点击和滚轮转发给 hoh；需要终端自身的选择时，按住 Shift 拖选，或关闭 tmux 的 mouse。此时设 `[ui] mouse = false` 得到的是 tmux 自己的选择，不是终端的。键盘输入不受鼠标设置影响。在 tmux 里 Shift+Enter 和 Enter 无法区分（窗格收到的是回车），会提交当前草稿；不要为此修改用户的 tmux 配置。没有增强键协议的直连终端上，可辨认的 Shift+Enter 仍然无动作。鼠标报告在传输中被截断时，其后的 Enter、Esc 和中文等非 ASCII 字符照常输入；紧随其后的 ASCII 可见字符（字母、数字、空格、标点）会被当作这段残缺报告的一部分，与它一起丢弃。一段残缺报告最多 64 字节，最多保留 500 ms，之后的输入不会再被吞掉。
 
 ## 观察团队
 

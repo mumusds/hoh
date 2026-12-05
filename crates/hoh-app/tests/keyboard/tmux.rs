@@ -29,17 +29,19 @@ fn config() -> String {
 
 #[test]
 fn s3_tmux_config_is_the_width_measurers_with_mouse_on() -> R {
+    super::transport::enforce_if_matrix();
     let source = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/terminal-width/examples/measure/transport.rs"),
     )?;
-    let literal = format!(
-        "pub const TMUX_CONFIG: &str = \"{}\";",
-        MEASURER_CONFIG.replace('\n', "\\n")
+    assert_eq!(
+        MEASURER_CONFIG,
+        hoh_terminal_width::TMUX_CONFIG,
+        "the shared tmux configuration changed: update MEASURER_CONFIG"
     );
     assert!(
-        source.contains(&literal),
-        "the measurer's tmux configuration changed: update MEASURER_CONFIG"
+        source.contains("pub use hoh_terminal_width::TMUX_CONFIG;"),
+        "the measurer must use the shared TMUX_CONFIG, not a private copy"
     );
     let config = config();
     assert!(config.contains("set -g mouse on\n") && !config.contains("set -g mouse off"));

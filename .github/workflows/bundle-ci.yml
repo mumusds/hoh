@@ -101,17 +101,49 @@ jobs:
           bash scripts/dev/test-infra.sh --m4-only
           mount="$(python3 -c 'import json; print(json.load(open(".hoh-dev/test-infra.json"))["m4"]["enospc"]["mount"])')"
           echo "HOH_ENOSPC_MOUNT=$mount" >> "$GITHUB_ENV"
+      # AC-015-02's SSH paths use the unpacked sshd (not the system one). Merge test_sshd into the
+      # json --m4-only already wrote, and keep its m4 key. Helpers are null on OpenSSH 9.6.
+      - name: unpacked test sshd (AC-015-02)
+        run: |
+          dest="$(bash scripts/dev/extract-test-sshd.sh "$PWD/.hoh-dev/tools")"
+          python3 - "$PWD/.hoh-dev/test-infra.json" "$dest" <<'PY'
+          import hashlib, json, pathlib, sys
+          out, dest = sys.argv[1:]
+          p = pathlib.Path(out)
+          data = json.loads(p.read_text()) if p.exists() else {"schema_version": "1.1"}
+          ssh = pathlib.Path(dest)
+          bins = {
+              "sshd": "usr/sbin/sshd",
+              "sshd_session": "usr/lib/openssh/sshd-session",
+              "sshd_auth": "usr/lib/openssh/sshd-auth",
+          }
+          def entry(rel):
+              f = ssh / rel
+              if not f.is_file():
+                  return None
+              return {"path": str(f), "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
+          test_sshd = {
+              "package": "openssh-server",
+              "version": ssh.name,
+              "installed_as_system_package": False,
+              "dir": str(ssh),
+          }
+          for key, rel in bins.items():
+              test_sshd[key] = entry(rel)
+          if test_sshd["sshd"] is None:
+              raise SystemExit("test sshd missing under " + str(ssh))
+          data["test_sshd"] = test_sshd
+          p.write_text(json.dumps(data, indent=2) + "\n")
+          PY
       # Keep HOH_TEST_ALLOW_MISSING_PREREQUISITES unset: this job provides linger and the user manager.
       # Using `--workspace --exclude ...` ensures any new workspace crate added later is tested automatically here.
+      # LC_ALL is its own line: the cargo invocation itself must stay a top-level `cargo test`.
+      # The formal tui_matrix target needs --features tui-acceptance and is not this smoke.
       - name: workspace tests (hoh-app and any future member)
         timeout-minutes: 80
-        run: >
-          cargo test --workspace
-          --exclude hoh-core
-          --exclude hoh-agents
-          --exclude hoh-client
-          --exclude hoh-terminal-width
-          --locked
+        run: |
+          export LC_ALL=C.UTF-8
+          cargo test --workspace --exclude hoh-core --exclude hoh-agents --exclude hoh-client --exclude hoh-terminal-width --locked
       # docs/09 fault matrix item 7 on file systems of the tests' own (a small tmpfs, an ext4 image that turns
       # read-only), mounted with sudo -n: the tests marked ignore for that. GitHub's ubuntu runners have passwordless
       # sudo; where it does not work the step fails, never skips.
