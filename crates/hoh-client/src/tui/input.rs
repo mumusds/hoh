@@ -32,8 +32,12 @@ pub struct Decoder {
     /// Body and split end-marker state are bounded by S0's accumulator, not retained in buf.
     paste: Option<Paste>,
     paste_error: Option<InputTooLarge>,
-    /// When the decoder first saw the unfinished CSI at the front of `buf`; reset whenever the front is consumed.
+    /// When the decoder first saw the unfinished escape sequence at the front of `buf`, from its first two bytes
+    /// (`ESC [` or `ESC O`) on; kept while the same sequence grows, reset whenever the front is consumed. A signal or
+    /// any other wake-up of the loop never restarts it (T07S3-101).
     since: Option<Instant>,
+    /// What the sequence at the front became when bytes were fed after its deadline: given before those bytes.
+    settled: Option<Event>,
 }
 
 /// What the bytes not yet decoded wait for, which says how long the loop waits for more (M1T08R-20).
@@ -58,13 +62,13 @@ enum Front {
 
 impl Decoder {
     pub fn feed(&mut self, bytes: &[u8]) {
-        // Bytes that come after the deadline of a still unfinished sequence never join it: it is dropped first, as
-        // an idle wait would have dropped it (CR-028 section 4, at most 500 ms).
+        // Bytes that come after the deadline of a still unfinished sequence never join it: it is settled first, as
+        // the idle wait that ends at that deadline settles it (CR-028 section 4, at most 500 ms): `ESC [` or `ESC O`
+        // alone is Alt with that key, anything longer is dropped.
         if self.deadline().is_some_and(|d| Instant::now() >= d)
             && matches!(front(&self.buf), Front::Unfinished)
         {
-            self.buf.clear();
-            self.since = None;
+            self.settled = self.next(true);
         }
         self.buf.extend_from_slice(bytes);
     }
@@ -86,8 +90,9 @@ impl Decoder {
         self.paste_error.take()
     }
 
-    /// When the unfinished CSI at the front (three bytes or more, no paste) expires: `SEQUENCE_LIMIT` after the
-    /// decoder first saw it. The loop waits no longer than this for its rest.
+    /// When the unfinished escape sequence at the front (`ESC [` or `ESC O` and what follows, including a paste start
+    /// marker not yet complete; no paste) expires: `SEQUENCE_LIMIT` after the decoder first saw its first two bytes.
+    /// The loop waits no longer than this for its rest.
     pub fn deadline(&self) -> Option<Instant> {
         if self.paste.is_some() {
             return None;
@@ -118,6 +123,9 @@ impl Decoder {
         if self.paste_error.is_some() {
             return None;
         }
+        if let Some(event) = self.settled.take() {
+            return Some(event);
+        }
         loop {
             if self.paste.is_some() {
                 return self.paste();
@@ -136,7 +144,7 @@ impl Decoder {
                     self.take(used);
                 }
                 Front::Unfinished if !idle || self.buf.first() != Some(&ESC) => {
-                    if self.buf.len() >= 3 && self.buf.starts_with(b"\x1b[") {
+                    if self.buf.starts_with(b"\x1b[") || self.buf.starts_with(b"\x1bO") {
                         self.since.get_or_insert_with(Instant::now);
                     }
                     return None;

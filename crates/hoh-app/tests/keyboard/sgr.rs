@@ -209,6 +209,13 @@ fn s3_malformed_sgr_is_bounded_in_bytes_and_time() -> R {
     c.close()
 }
 
+/// The decoded keys of typed text: an upper-case letter carries SHIFT, as crossterm reports it.
+fn typed(text: &str) -> Vec<Value> {
+    text.chars()
+        .map(|c| json!({"code":format!("Char({c:?})"),"modifiers":u8::from(c.is_uppercase())}))
+        .collect()
+}
+
 fn decoded_alt(c: char, modifiers: u64) -> Value {
     json!({"code":format!("Char({c:?})"),"modifiers":modifiers})
 }
@@ -248,10 +255,7 @@ fn s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_after_its_deadl
         c.events_since(at)?
     );
     assert!(c.mice()?.is_empty(), "an event formed after the deadline");
-    assert_eq!(
-        c.events_since(at)?,
-        "00;5Mx".chars().map(ch).collect::<Vec<_>>()
-    );
+    assert_eq!(c.events_since(at)?, typed("00;5Mx"));
     assert_eq!(c.draft()?, "00;5Mx");
     c.no_bound_commands()?;
     f.untouched()?;

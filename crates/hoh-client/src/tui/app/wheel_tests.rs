@@ -188,9 +188,12 @@ fn s3_fix1_the_wheel_is_page_up_and_page_down_over_a_question_and_keeps_its_choi
     assert_ne!(wheels.body_scroll, 0, "the wheel moved nothing");
     // The kept choice is the one Enter answers.
     assert_eq!(wheels.key(key(KeyCode::Enter)), None);
-    assert!(
-        wheels.reject_note.is_some(),
-        "the kept choice was not reject"
+    assert_eq!(
+        wheels.take_requests(),
+        [Request::Answer {
+            question_id: "Q".to_owned(),
+            choice: "reject".to_owned()
+        }]
     );
 }
 
