@@ -39,7 +39,8 @@ only its ancestry could tell an escaped descendant of the runner from the guardi
 
 `evaluate` is pure: the same function judges real windows and injected synthetic ones (test_064_01_noise). Four
 classes make the measurement MEASUREMENT_NOISE: an unregistered runnable workload, an observation gap > 2 s, lock
-coverage that cannot be verified, and a declared user manager whose binding changed between admission and cleanup.
+coverage that cannot be verified, and a declared user manager whose binding changed between admission and the final
+verdict (verdict --final ends the window; a later change is recorded, never recomputed: ADR-042 item 22).
 HoH's own load is never noise: a product overrun stays FAIL.
 
 `merge` applies a verdict to test-result rows: affected rows become SKIPPED with detail reason MEASUREMENT_BUSY or
@@ -176,8 +177,9 @@ def bind_declared(declared, answer=None, process=None) -> dict:
 
 
 def rebind(bindings: dict, answer=None, process=None) -> list[str]:
-    """Why the declared user managers' bindings no longer hold, read again in the same bracket (at cleanup): a field of
-    `BOUND` that changed since admission, or a read that failed (fail closed); [] when each holds or none is bound."""
+    """Why the declared user managers' bindings no longer hold, read again in the same bracket (at verdict --final, and at
+    cleanup only to record): a field of `BOUND` that changed since admission, or a read that failed (fail closed); [] when
+    each holds or none is bound."""
     out = []
     for cg, was in (bindings or {}).items():
         try:
@@ -510,7 +512,8 @@ def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap:
                 if t.get('lost'):
                     lost[t['lost']] = lost.get(t['lost'], 0) + 1
                 by_cgroup[t.get('cgroup') or ''] = by_cgroup.get(t.get('cgroup') or '', 0) + 1
-    # A declared user manager whose binding changed between admission and cleanup voids the run (lead 2026-12-05).
+    # A declared user manager whose binding changed between admission and the final verdict voids the run (lead
+    # 2026-12-05; ADR-042 item 22: the window ends at verdict --final, a later change is only recorded).
     found['declared_identity_changed'] = [{'why': why} for why in tree.get('declared_changes') or []]
     classes = [c for c in CLASSES if found[c]]
     unproven = [{'cgroup': cg, 'dev': dev, 'ino': ino, 'why': proof['why']}
