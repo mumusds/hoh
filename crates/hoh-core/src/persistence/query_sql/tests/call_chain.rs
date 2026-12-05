@@ -2651,3 +2651,46 @@ fn cr053_s2a_prepared_evidence_reader_has_no_text_argument() -> R {
     );
     Ok(())
 }
+
+/// CR-053 §3.1 S2b: both remaining SQL-taking helpers accept only named ReadSql paths.
+#[test]
+fn cr053_s2b_trace_rows_and_latest_marks_typed_arguments_fail_closed() -> R {
+    let mut wrong = Vec::new();
+    for (module, helper) in [("trace", "rows"), ("activity_projection", "latest_marks")] {
+        for (argument, accepted) in [
+            ("ReadSql::H", true),
+            ("super::query_sql::read_sql::ReadSql::H", true),
+            ("\"SELECT coalesce(max(seq), 0) FROM events\"", false),
+            ("sql", false),
+            ("ReadSql::ALL[0]", false),
+            ("ReadSql::ALL", false),
+            ("ReadSql::Missing", false),
+            ("RouteSql::Watermark", false),
+        ] {
+            let source = format!(
+                "fn {helper}(conn: &dyn Reads, sql: ReadSql, key: &str) {{}}\nfn caller(conn: &dyn Reads, key: &str) {{ {helper}(conn, {argument}, key); }}"
+            );
+            let tree = tree(&BTreeMap::from([(
+                PathBuf::from(format!("{module}.rs")),
+                source,
+            )]))?;
+            let result = tree.reach(&tree.fns["caller"][0], "caller");
+            let passes = result.wrong.is_empty();
+            println!(
+                "S2b {module}::{helper} {argument}: accepted={passes} wrong={:?}",
+                result.wrong
+            );
+            if passes != accepted {
+                wrong.push(format!("{module}::{helper} {argument}"));
+            }
+            if passes && accepted {
+                assert_eq!(
+                    result.texts,
+                    [("ReadSql::H".to_owned(), ReadSql::H.sql().to_owned())]
+                );
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong helper verdicts: {wrong:?}");
+    Ok(())
+}

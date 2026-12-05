@@ -127,7 +127,7 @@ fn reads(
     let text = |s: &str| V::Text(s.to_owned());
     vec![
         (
-            "BINDING_WINDOW",
+            "ActivityBindingWindow",
             BINDING_WINDOW,
             vec![
                 V::Integer(generation),
@@ -137,19 +137,14 @@ fn reads(
                 V::Integer(1),
             ],
         ),
-        ("IN_FLIGHT", IN_FLIGHT, vec![text(RUN)]),
+        ("ActivityInFlight", IN_FLIGHT, vec![text(RUN)]),
         (
-            "LATEST_SESSION_MODEL",
-            LATEST_SESSION_MODEL,
-            vec![text("sd-105")],
-        ),
-        (
-            "LATEST_ROUND_WAITED",
+            "ActivityLatestRoundWaited",
             LATEST_ROUND_WAITED,
             vec![text(RUN), V::Integer(h)],
         ),
         (
-            "LATEST_RUN_WAITING",
+            "ActivityLatestRunWaiting",
             LATEST_RUN_WAITING,
             vec![text(RUN), V::Integer(h)],
         ),
@@ -188,19 +183,68 @@ fn measured(
     Ok(out)
 }
 
-/// Every SQL text constant of this module's production source is measured above.
+/// CR-053 §3.10: every named read is measured, and raw SQL cannot silently escape the set comparison.
+fn measurement_problems(
+    production: &str,
+    measured: &std::collections::BTreeSet<&str>,
+) -> Vec<String> {
+    let used: std::collections::BTreeSet<&str> = production
+        .split("ReadSql::")
+        .skip(1)
+        .map(|rest| {
+            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or_default()
+        })
+        .collect();
+    let mut wrong = Vec::new();
+    if used != *measured {
+        wrong.push(format!(
+            "read names differ: used={used:?}, measured={measured:?}"
+        ));
+    }
+    if production.contains("\"SELECT ") || production.contains("\"WITH ") {
+        wrong.push("literal SQL in activity projection".to_owned());
+    }
+    wrong
+}
+
+#[test]
+fn cr053_s2b_measurement_guard_refuses_missing_extra_swapped_and_literal_reads() {
+    let measured = std::collections::BTreeSet::from(["A", "B"]);
+    let clean =
+        "conn.statement(ReadSql::A); conn.statement(ReadSql::B); conn.statement(ReadSql::A);";
+    assert!(measurement_problems(clean, &measured).is_empty());
+    for (case, source) in [
+        ("missing", "conn.statement(ReadSql::A);".to_owned()),
+        ("extra", format!("{clean} conn.statement(ReadSql::C);")),
+        (
+            "same count, different names",
+            clean.replace("ReadSql::B", "ReadSql::C"),
+        ),
+        (
+            "SELECT literal",
+            format!("{clean} conn.prepare(\"SELECT 1\");"),
+        ),
+        (
+            "WITH literal",
+            format!("{clean} conn.prepare(\"WITH x AS (SELECT 1) SELECT * FROM x\");"),
+        ),
+    ] {
+        let wrong = measurement_problems(&source, &measured);
+        println!("S2b activity measurement {case}: {wrong:?}");
+        assert!(!wrong.is_empty(), "accepted {case}");
+    }
+}
+
+/// The production module and the independent measurement list name exactly the same variants.
 #[test]
 fn every_read_of_the_module_is_measured() {
     let source = include_str!("../activity_projection.rs");
     let production = source.split("#[cfg(test)]").next().unwrap_or_default();
-    let consts = production.matches("\"SELECT ").count() + production.matches("\"WITH ").count();
-    let measured: std::collections::BTreeSet<&str> =
-        reads(1, 1).into_iter().map(|(name, _, _)| name).collect();
-    assert_eq!(
-        consts,
-        measured.len(),
-        "a read of the module is not measured"
-    );
+    let measured = reads(1, 1).into_iter().map(|(name, _, _)| name).collect();
+    let wrong = measurement_problems(production, &measured);
+    assert!(wrong.is_empty(), "{wrong:?}");
     // The window's LIMIT is the size the coverage rule compares with (M4T06S3-200).
     assert!(BINDING_WINDOW.contains(&format!("LIMIT {WINDOW})")));
 }
@@ -256,12 +300,12 @@ fn index_is_unique(conn: &Connection, index: &str, constraints: &str) -> bool {
 /// history). (read, index, why).
 const BOUNDED_BY_STATE: &[(&str, &str, &str)] = &[
     (
-        "IN_FLIGHT",
+        "ActivityInFlight",
         "tasks_run_state",
         "the Run's LEASED and RUNNING tasks: the tasks in flight, not the Run's history",
     ),
     (
-        "IN_FLIGHT",
+        "ActivityInFlight",
         "attempts_task",
         "an in-flight task's PREPARED, STARTING and RUNNING attempts",
     ),
@@ -488,7 +532,7 @@ fn m4t06s3_203_the_plan_check_refuses_an_unbounded_search_and_an_unnamed_virtual
         "SEARCH t USING INDEX tasks_run_state (run_id=? AND state=?)",
     )];
     assert_eq!(plan_problems("R", "SELECT 1", &by_state, &unique).len(), 1);
-    assert!(plan_problems("IN_FLIGHT", IN_FLIGHT, &by_state, &unique).is_empty());
+    assert!(plan_problems("ActivityInFlight", IN_FLIGHT, &by_state, &unique).is_empty());
 }
 
 // M4T06S3-102, 106, 107: the CTO's ruling on the service-wait and queue producers, through
@@ -1135,7 +1179,7 @@ fn m4t06s3_304_the_plan_check_refuses_a_sort_or_automatic_index_under_a_limit() 
         row(39, 0, "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"),
         row(49, 0, "USE TEMP B-TREE FOR ORDER BY"),
     ];
-    let admitted = plan_problems("BINDING_WINDOW", BINDING_WINDOW, &window, &unique);
+    let admitted = plan_problems("ActivityBindingWindow", BINDING_WINDOW, &window, &unique);
     if !admitted.is_empty() {
         wrong.push(format!("the window's own plan is refused: {admitted:?}"));
     }
@@ -1152,7 +1196,7 @@ fn m4t06s3_304_the_plan_check_refuses_a_sort_or_automatic_index_under_a_limit() 
         row(39, 0, "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"),
         row(49, 0, "USE TEMP B-TREE FOR ORDER BY"),
     ];
-    let found = plan_problems("BINDING_WINDOW", mw1_sql, &mw1, &unique);
+    let found = plan_problems("ActivityBindingWindow", mw1_sql, &mw1, &unique);
     if found.len() != 1 || !found[0].contains("TEMP B-TREE") {
         wrong.push(format!(
             "MW1: the sort under the LIMIT co-routine is not the one problem: {found:?}"
