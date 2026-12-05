@@ -1228,12 +1228,142 @@ mod tests {
                 Some(k(KeyCode::Char('x'), N))
             ]
         );
-        // A new sequence gets its own deadline: the clock restarts when the front changes.
+    }
+
+    /// T07S3-103: one decoder ages a first sequence, completes it, then begins a second one: the second gets its own
+    /// 500 ms, counted from when it began, not what is left of the first's.
+    #[test]
+    fn s3_fix1_a_second_sequence_gets_its_own_deadline() {
         let mut d = Decoder::default();
-        d.feed(b"\x1b[<0;1;1M\x1b[<0;2");
-        assert!(d.next(false).is_some());
+        d.feed(b"\x1b[<0;1;1");
         assert_eq!(d.next(false), None);
-        let second = d.deadline().expect("second sequence");
-        assert!(second >= deadline);
+        d.age(Duration::from_millis(400));
+        let first = d.deadline().expect("the first sequence has a deadline");
+        let begun = Instant::now();
+        assert!(
+            first <= begun + Duration::from_millis(100),
+            "the first was aged"
+        );
+        d.feed(b"M\x1b[<0;2");
+        assert_eq!(
+            d.next(false),
+            Some(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0, N))
+        );
+        assert_eq!(d.next(false), None);
+        let second = d.deadline().expect("the second sequence has a deadline");
+        assert!(
+            second >= begun + SEQUENCE_LIMIT,
+            "the second sequence inherited the first's clock: {:?} short of 500 ms",
+            (begun + SEQUENCE_LIMIT).saturating_duration_since(second)
+        );
+        assert!(super::super::input_wait(&d) > Duration::from_millis(400));
+        // Its own deadline holds: aged past it, the rest is typed, not joined.
+        d.age(SEQUENCE_LIMIT);
+        d.feed(b";2Mx");
+        assert_eq!(
+            std::iter::from_fn(|| d.next(false)).collect::<Vec<_>>(),
+            chars(";2Mx")
+        );
+    }
+
+    /// T07S3-101: the clock of an unfinished escape sequence starts when the front becomes `ESC [` (or `ESC O`), two
+    /// bytes, not at a third byte. A report split right after `ESC [` forms no event once 500 ms have passed since
+    /// then; what comes after is decoded as keys.
+    #[test]
+    fn s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_after_its_deadline() {
+        let mut d = Decoder::default();
+        d.feed(b"\x1b[");
+        assert_eq!(d.next(false), None);
+        let deadline = d.deadline().expect("ESC [ alone starts the clock");
+        assert!(deadline <= Instant::now() + SEQUENCE_LIMIT);
+        // More of the same sequence within the limit keeps its first clock.
+        d.feed(b"<0;3");
+        assert_eq!(d.next(false), None);
+        assert_eq!(d.deadline(), Some(deadline));
+        d.age(SEQUENCE_LIMIT);
+        d.feed(b"00;5Mx");
+        let events: Vec<Event> = std::iter::from_fn(|| d.next(false)).collect();
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Mouse(_))),
+            "{events:?}"
+        );
+        assert_eq!(events, chars("00;5Mx"));
+        // Split after `ESC [` itself: past the deadline the bytes are keys, and `ESC [` is settled as an idle wait
+        // at its deadline settles it (ESC and one byte: Alt with that key; ADR-014 decision 1).
+        let mut d = Decoder::default();
+        d.feed(b"\x1b[");
+        assert_eq!(d.next(false), None);
+        d.age(SEQUENCE_LIMIT);
+        d.feed(b"<0;300;5Mx");
+        let mut want = vec![k(KeyCode::Char('['), KeyModifiers::ALT)];
+        want.extend(chars("<0;300;5Mx"));
+        assert_eq!(
+            std::iter::from_fn(|| d.next(false)).collect::<Vec<_>>(),
+            want
+        );
+        assert_eq!(d.deadline(), None);
+        assert_eq!(d.pending(), Pending::Nothing);
+    }
+
+    /// T07S3-101: wake-ups that bring no byte (a signal stream: every SIGWINCH of a window being resized ends the
+    /// loop's poll) neither restart nor extend the clock of `ESC [` or `ESC O`; the loop's wait shrinks to the
+    /// deadline, and a key typed after it is decoded, not swallowed as the sequence's final byte.
+    #[test]
+    fn s3_fix1_wake_ups_never_restart_the_clock_and_a_later_key_is_not_swallowed() {
+        for (start, settled) in [
+            (
+                &b"\x1b["[..],
+                Some(k(KeyCode::Char('['), KeyModifiers::ALT)),
+            ),
+            (
+                b"\x1bO",
+                Some(k(
+                    KeyCode::Char('O'),
+                    KeyModifiers::ALT | KeyModifiers::SHIFT,
+                )),
+            ),
+            // Three bytes or more are dropped whole.
+            (b"\x1b[<0;3", None),
+        ] {
+            let mut d = Decoder::default();
+            d.feed(start);
+            assert_eq!(d.next(false), None);
+            let deadline = d.deadline().expect("an unfinished sequence has a deadline");
+            for _ in 0..10 {
+                d.age(Duration::from_millis(40));
+                // The loop wakes (a signal), finds nothing to read, and asks how long to wait now.
+                assert_eq!(d.pending(), Pending::Sequence);
+                assert_eq!(d.next(false), None, "{start:?}");
+                let left = super::super::input_wait(&d);
+                assert!(
+                    left <= SEQUENCE_LIMIT - Duration::from_millis(40),
+                    "{start:?}: the wait restarted at {left:?}"
+                );
+            }
+            assert_eq!(
+                d.deadline(),
+                Some(deadline - Duration::from_millis(400)),
+                "{start:?}: only the test's aging moved the clock"
+            );
+            d.age(Duration::from_millis(100));
+            assert_eq!(super::super::input_wait(&d), Duration::ZERO, "{start:?}");
+            // Idle at the deadline (poll timed out): settled as before.
+            let mut idle = Decoder {
+                buf: d.buf.clone(),
+                since: d.since,
+                ..Decoder::default()
+            };
+            let at_deadline: Vec<Event> = std::iter::from_fn(|| idle.next(true)).collect();
+            idle.feed(b"a");
+            let after: Vec<Event> = std::iter::from_fn(|| idle.next(false)).collect();
+            assert_eq!(after, [k(KeyCode::Char('a'), N)], "{start:?}");
+            // A key read after the deadline (the wait ended by a signal, then poll(0) found it): the same keys.
+            d.feed(b"a");
+            let got: Vec<Event> = std::iter::from_fn(|| d.next(false)).collect();
+            let mut want = at_deadline.clone();
+            want.push(k(KeyCode::Char('a'), N));
+            assert_eq!(got, want, "{start:?}");
+            assert_eq!(at_deadline, Vec::from_iter(settled), "{start:?}");
+        }
     }
 }

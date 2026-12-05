@@ -1723,17 +1723,7 @@ fn event_loop(
         }
         // Paint before waiting, so a frame that only changed from SSE is on screen.
         paint(&mut terminal, app, &mut dirty)?;
-        let limit = match decoder.pending() {
-            input::Pending::Nothing => TICK,
-            input::Pending::Esc => ESC_WAIT,
-            // An unfinished CSI is settled at its deadline, however its bytes trickle in (CR-028 section 4).
-            input::Pending::Sequence => decoder.deadline().map_or(SEQUENCE_WAIT, |deadline| {
-                deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .min(SEQUENCE_WAIT)
-            }),
-        };
-        let idle = match wait(&stdin, limit)? {
+        let idle = match wait(&stdin, input_wait(&decoder))? {
             Wait::Input => {
                 // A signal that came while the loop drew (a held terminal blocks the write) ends it before it reads
                 // what was typed after the signal (M1T08R-19).
@@ -2014,6 +2004,20 @@ fn handle(
             }
             _ => {}
         }
+    }
+}
+
+/// How long the loop waits for input while `decoder` holds what it holds. An unfinished escape sequence is settled
+/// at its deadline, however its bytes trickle in (CR-028 section 4).
+fn input_wait(decoder: &input::Decoder) -> Duration {
+    match decoder.pending() {
+        input::Pending::Nothing => TICK,
+        input::Pending::Esc => ESC_WAIT,
+        input::Pending::Sequence => decoder.deadline().map_or(SEQUENCE_WAIT, |deadline| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(SEQUENCE_WAIT)
+        }),
     }
 }
 
