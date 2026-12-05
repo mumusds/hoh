@@ -23,6 +23,8 @@ from agent_task import PARENT_SESSION_VARS,REQUIRED
 TOOL='tools/agent_snapshot.py'
 SNAPSHOT_JSON='snapshot.json'
 NAME=re.compile(r'^snap-(\d{8})-([0-9a-f]{12})$')
+# The task identifier names make's staging and E-probe directories directly under <root>/.staging (docs/24 §2.6).
+TASK=re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
 # A root under these is refused by make (decision 2: /tmp is a quota-limited tmpfs).
 TMP_ROOTS=(Path('/tmp'),)
 AGENTS=('claude','codex','pi')
@@ -615,7 +617,9 @@ def run_probe(c: Path, staging_parent: Path, environ, argv: list[str], task: str
             except BaseException:
                 terminate_group(p);raise
     finally:
-        problem=_remove_owned_dir(staging_parent,home.name)
+        mask=_block_signals()  # a signal here is delivered after the directory is gone
+        try:problem=_remove_owned_dir(staging_parent,home.name)
+        finally:signal.pthread_sigmask(signal.SIG_SETMASK,mask)
         if problem:raise MakeFailed(f'E-probe directory not removed: {problem}')
     return {'argv':list(argv),'exit_code':p.returncode,'exit_text':out.decode('utf-8','replace'),
             'stderr':err.decode('utf-8','replace'),'_stdout':out}
@@ -706,6 +710,7 @@ def _probe_agent(c: Path, staging_parent: Path, environ, agent: str, task: str) 
 def _make_in(staging: Staging, staging_parent: Path, root: Path, environ, sources: dict[str,Source], before: dict,
              task: str, made_at: str) -> dict:
     c=staging.path
+    os.chmod(c,0o755)  # C' itself ends 0555 like every directory in it (mkdtemp makes 0700)
     for s in sources.values():
         for src,rel in s.copy:staging.copy(src,rel)
     staging.mkdirs('bin')
@@ -799,6 +804,7 @@ def _block_signals():
 def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now: str|None=None) -> dict:
     """One call makes the whole snapshot of the three agents and Node; failure or a signal removes the staging
     directory by its registered exact path."""
+    if not TASK.match(task):raise ValueError(f'task identifier {task!r} is not a plain name ({TASK.pattern})')
     root=Path(root);problems=root_problems(root)
     if problems:raise Blocked('; '.join(problems))
     made_at=(datetime.fromisoformat(now) if now else datetime.now(timezone.utc))
@@ -823,7 +829,8 @@ def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now:
 def main(argv=None) -> int:
     p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
     sub=p.add_subparsers(dest='cmd',required=True)
-    m=sub.add_parser('make');m.add_argument('--root',type=Path);m.add_argument('--task',default='agent-snapshot')
+    m=sub.add_parser('make');m.add_argument('--root',type=Path)
+    m.add_argument('--task',default='agent-snapshot',type=lambda v:v if TASK.match(v) else p.error(f'--task must match {TASK.pattern}'))
     v=sub.add_parser('verify');v.add_argument('path',type=Path)
     d=sub.add_parser('delete');d.add_argument('--path',type=Path,required=True);d.add_argument('--root',type=Path)
     sub.add_parser('root')

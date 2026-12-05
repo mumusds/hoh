@@ -74,7 +74,10 @@ def main(argv=None):
             print(json.dumps({'agent_snapshot':verified},ensure_ascii=False,indent=2))
             print(f"preflight: agent snapshot {a.agent_snapshot} is {verified['result']}: no environment written",file=sys.stderr)
             return 3
-        snapshot=from_snapshot(verified,reg)
+        try:snapshot=from_snapshot(verified,reg)
+        except (KeyError,TypeError,IndexError) as e:
+            print(f'preflight: the registration of {a.agent_snapshot} lacks {e!r} (probes/agents/node): no environment written',file=sys.stderr)
+            return 3
     result=report(snapshot)
     if a.live and result['ready_for_native_smoke']:
         import tempfile
