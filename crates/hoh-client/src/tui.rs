@@ -44,8 +44,8 @@ const TICK: Duration = Duration::from_millis(100);
 const ESC_WAIT: Duration = Duration::from_millis(30);
 
 /// How long the loop waits for the rest of a begun sequence (`ESC [`, a paste marker, a character in pieces), which
-/// a slow link may split: then what came is settled (M1T08R-20). A signal still ends the wait at once. An unfinished
-/// CSI also has a deadline of this length from when it began ([`input::Decoder::deadline`], CR-028 section 4).
+/// a slow link may split: then what came is settled (M1T08R-20). A signal ends a wait at once; an unfinished `ESC [` or
+/// `ESC O` sequence ends at a deadline this long after it began, never restarted ([`input::Decoder::deadline`]).
 const SEQUENCE_WAIT: Duration = input::SEQUENCE_LIMIT;
 
 /// What ended the loop.
