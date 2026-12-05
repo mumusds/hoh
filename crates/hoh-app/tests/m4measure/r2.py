@@ -14,7 +14,7 @@ import time
 
 PKG = Path(__file__).resolve().parents[4] / 'scripts/product/m4measure'
 sys.path.insert(0, str(PKG))
-import locks, owned, private  # noqa: E402
+import locks, owned, private, reference  # noqa: E402
 from proc import alive_as, start_time  # noqa: E402
 
 
@@ -114,14 +114,19 @@ def setup_inner(root):
     say({'forwarded_host_starts': [f for f in forwarded if f['host_start']], 'affinity_reads': reads})
 
 
+def release_reference(root):
+    """The m4_reference of the release-form cases: release.run refuses any phase whose reference lacks a field a phase
+    reads (CR-042, C5-FIX3 C5-REF-OSP: reference.fixture_missing); these cases verify no fixture."""
+    return {'fixture': '0' * 64, 'fixture_root': str(root / 'no-fixture'), 'phase_limits': {'fixture_verify': 600},
+            'old_schema_producer': reference.pin_values()}
+
+
 def setup_release_paths(root):
     """m4_setup_release_paths: under the measurement wrapper on a fixture lock pair (never the machine locks)."""
     lockdir = root / 'locks'
     locks.fixture_init(locks.LockSet.fixture(lockdir))
     environment = root / 'environment.json'
-    # release.run refuses any phase without a fixture identity (CR-042); this test verifies no fixture.
-    environment.write_text(json.dumps({'m4_reference': {'fixture': '0' * 64, 'fixture_root': str(root / 'no-fixture'),
-                                                        'phase_limits': {'fixture_verify': 600}}}))
+    environment.write_text(json.dumps({'m4_reference': release_reference(root)}))
     out = root / 'wrapper'
     p = m4('exclusive', '--fixture-locks', str(lockdir), '--out', str(out), '--wait-cap', '5', '--',
            sys.executable, str(Path(__file__).resolve()), 'setup-inner', str(root), timeout=3300)
@@ -188,8 +193,7 @@ def measure_release_paths(root):
     lockdir = root / 'locks'
     locks.fixture_init(locks.LockSet.fixture(lockdir))
     environment = root / 'environment.json'
-    environment.write_text(json.dumps({'m4_reference': {'fixture': '0' * 64, 'fixture_root': str(root / 'no-fixture'),
-                                                        'phase_limits': {'fixture_verify': 600}}}))
+    environment.write_text(json.dumps({'m4_reference': release_reference(root)}))
     out = root / 'wrapper'
     p = m4('exclusive', '--fixture-locks', str(lockdir), '--out', str(out), '--wait-cap', '5', '--',
            sys.executable, str(Path(__file__).resolve()), 'measure-inner', str(root), timeout=3500)

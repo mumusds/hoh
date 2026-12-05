@@ -820,7 +820,9 @@ class M4SharedEntryPoints(unittest.TestCase):
     # M4T03A-405: also static.sh, release-exe.sh, traceability.sh (its cargo product steps) and check.sh --product.
     SCRIPTS={'cargo-tests.sh':('unit',),'tui-pty.sh':(),'deployment.sh':(),'recovery.sh':(),'adapter-live.sh':(),
              'static.sh':(),'release-exe.sh':(),'traceability.sh':('v1',),'../check.sh':('--product',)}
-    def run_script(self,name,args,held):
+    def run_script(self,name,args,held,cwd_sub=None):
+        """The copied entry point run as `bash <path>`: absolute from the temporary directory, or (`cwd_sub`) by its
+        path relative to that subdirectory of the copied repository."""
         with tempfile.TemporaryDirectory(prefix='hoh-m4shared-') as d:
             d=Path(d);product=d/'repo/scripts/product';product.mkdir(parents=True)
             shutil.copy(ROOT/'scripts/product'/name,product/name);calls=install_m4_stand_in(product)
@@ -830,7 +832,10 @@ class M4SharedEntryPoints(unittest.TestCase):
             env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','M4_CALLS':str(calls),'M4_HELD':str(held),
                  'HOH_EVIDENCE_DIR':str(d/'evidence')}
             env.pop('HOH_M4_LOCKS',None)
-            r=subprocess.run(['bash',str(product/name),*args],capture_output=True,text=True,env=env,timeout=60,cwd=d)
+            cwd=d if cwd_sub is None else d/'repo'/cwd_sub
+            cwd.mkdir(parents=True,exist_ok=True)
+            script=str(product/name) if cwd_sub is None else os.path.relpath(product/name,cwd)
+            r=subprocess.run(['bash',script,*args],capture_output=True,text=True,env=env,timeout=60,cwd=cwd)
             got=calls.read_text().splitlines() if calls.exists() else []
             body=Path(str(calls)+'.body').read_text().splitlines() if Path(str(calls)+'.body').exists() else []
             return r,got,body,product/name
@@ -848,6 +853,15 @@ class M4SharedEntryPoints(unittest.TestCase):
         for args in (('--bundle',),('--reports',)):
             with self.subTest(args=args):
                 r,got,body,path=self.run_script('../check.sh',args,held=1)
+                self.assertEqual(got,['shared --held',' '.join(['shared','--','bash',str(path.resolve()),*args])],r.stderr)
+                self.assertEqual((r.returncode,body),(0,[]),r.stderr)
+    def test_c5fix3_r203_check_sh_run_by_a_relative_path_from_a_subdirectory_reruns_itself(self):
+        # C5FIX3-R-203: check.sh sourced m4shared.sh after its cd to the repository root, so the relative path the
+        # script was started with (bash ../scripts/check.sh from tests/) named nothing there: exit 127 on a host with a
+        # registered lock.
+        for args in (('--bundle',),('--reports',),('--product',)):
+            with self.subTest(args=args):
+                r,got,body,path=self.run_script('../check.sh',args,held=1,cwd_sub='tests')
                 self.assertEqual(got,['shared --held',' '.join(['shared','--','bash',str(path.resolve()),*args])],r.stderr)
                 self.assertEqual((r.returncode,body),(0,[]),r.stderr)
     def test_once_held_the_body_runs_without_a_second_request(self):
