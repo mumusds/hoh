@@ -1,7 +1,8 @@
 """ADR-045 S2-b: tools/agent_snapshot.py (make / verify / delete, root rule, snapshot.json) and preflight
 --agent-snapshot, with stand-in installation trees. Synthetic: no real agent installation is read or run."""
-import fcntl,hashlib,json,os,re,signal,stat,subprocess,sys,tempfile,unittest
+import fcntl,hashlib,json,os,re,signal,stat,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
+from typing import Callable
 from unittest.mock import patch
 from helpers import ROOT
 import agent_snapshot as snap
@@ -103,6 +104,23 @@ def tree_state(path: Path) -> dict:
                       hashlib.sha256(p.read_bytes()).hexdigest() if stat.S_ISREG(st.st_mode) else None)
     return out
 
+class Interrupted(Exception):
+    """Raised by the test's own SIGINT/SIGTERM handlers: a tool without handlers fails the test, not the runner."""
+
+def raising_handlers(test: unittest.TestCase) -> None:
+    def handler(signum,frame):raise Interrupted(signal.Signals(signum).name)
+    previous={s:signal.signal(s,handler) for s in (signal.SIGINT,signal.SIGTERM)}
+    test.addCleanup(lambda:[signal.signal(s,h) for s,h in previous.items()])
+    test.handlers=handler
+
+def alive(pid: int) -> bool:
+    """A process that exists and is not a zombie."""
+    try:return Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[0]!='Z'
+    except (OSError,IndexError):return False
+
+def outside_mode(path: Path) -> tuple[int,int]:
+    st=path.stat();return stat.S_IMODE(st.st_mode),st.st_nlink
+
 def make_writable(path: Path) -> None:
     """Test cleanup of a read-only tree the tool left on purpose."""
     if not path.exists():return
@@ -144,6 +162,18 @@ class RootRule(unittest.TestCase):
         self.assertTrue(snap.root_problems(Path('/tmp/hoh-agent-snapshots')))
         self.assertTrue(snap.root_problems(Path('relative')))
         self.assertEqual(snap.root_problems(ROOT.parent/'hoh-agent-snapshots-test-only'),[])
+    def test_t11s2b_fix1_every_checkout_is_refused_from_any_checkout_of_the_repository(self):
+        # S2B-R-102 (M5): the main checkout and every sibling worktree, seen from each of them.
+        with tempfile.TemporaryDirectory(prefix='hoh-snap-root-') as d,patch.object(snap,'TMP_ROOTS',()):
+            dev=Path(d).resolve();main=dev/'hoh';wts=[dev/'hoh-wt/a',dev/'hoh-wt/b']
+            self.git('init','-q',str(main));self.git('-C',str(main),'-c','user.email=t@invalid.example','-c','user.name=t','commit','-q','--allow-empty','-m','x')
+            for wt in wts:self.git('-C',str(main),'worktree','add','-q',str(wt))
+            for checkout in [main,*wts]:
+                for inside in [main,*wts]:
+                    with self.subTest(checkout=str(checkout.relative_to(dev)),inside=str(inside.relative_to(dev))):
+                        self.assertIn(f'the snapshot root {inside/"snaps"} is inside the checkout {inside}',
+                                      snap.root_problems(inside/'snaps',checkout))
+                self.assertEqual(snap.root_problems(dev/'hoh-agent-snapshots',checkout),[])
 
 class RootRefusal(unittest.TestCase):
     def test_t11s2b_make_refuses_a_tmp_root_before_creating_anything(self):
@@ -249,6 +279,19 @@ class Make(Base):
         self.assertEqual(reg['closure_sha256'],snap.closure_of(reg['manifest']))
         files={f['path'] for f in a['pi']['files']};self.assertIn('pi/releases/1.6.1/node_modules/native-mod/build/Release/addon.node',files)
         self.assertIn({'path':'bin/pi','target':'../pi/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'},a['pi']['symlinks'])
+        # S2B-R-201: the six identity hashes, computed here from the copies (through bin/<agent>) and from the sources.
+        c=Path(r['path']);h=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest()
+        cli=s.pi_release/'@earendil-works/pi-coding-agent/dist/bundle/cli.js'
+        sources={'claude':(s.claude_bin,s.claude_bin),'codex':(s.codex_pkg/'bin/codex.js',s.platform/'vendor/x86_64-unknown-linux-musl/bin/codex'),
+                 'pi':(cli,cli)}
+        for agent,(launcher,impl) in sources.items():
+            with self.subTest(agent):
+                copy=Path(os.path.realpath(c/'bin'/agent));self.assertTrue(copy.is_relative_to(c),copy)
+                self.assertEqual(a[agent]['launcher_sha256'],h(copy));self.assertEqual(a[agent]['launcher_sha256'],h(launcher))
+                self.assertEqual(a[agent]['implementation_sha256'],h(c/a[agent]['implementation_relpath']))
+                self.assertEqual(a[agent]['implementation_sha256'],h(impl))
+        self.assertNotEqual(a['codex']['launcher_sha256'],a['codex']['implementation_sha256'])
+        self.assertEqual(reg['node']['sha256'],h(c/'node/bin/node'));self.assertEqual(reg['node']['sha256'],h(s.nvm_bin/'node'))
     def test_t11s2b_probes_run_the_copies_in_e_probe_never_a_user_launcher(self):
         s,r=self.made();calls=s.calls();self.assertTrue(calls)
         staging=str(self.root/'.staging')+'/'
@@ -329,8 +372,8 @@ class Make(Base):
     def test_t11s2b_failed_cleanup_never_deletes_an_unregistered_staging_entry(self):
         s=StandIn(self.base/'install',version_exit=1)
         real=snap.finalize_modes
-        def stray(fd):
-            write(Path(f'/proc/self/fd/{fd}').resolve()/'stray','not registered');real(fd)
+        def stray(fd,*a):
+            write(Path(f'/proc/self/fd/{fd}').resolve()/'stray','not registered');real(fd,*a)
         with patch.object(snap,'finalize_modes',side_effect=stray):
             with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
         msg=str(c.exception);self.assertIn('stray',msg)
@@ -369,6 +412,132 @@ class Make(Base):
         self.assertEqual({a:obs[a]['version'] for a in ('claude','codex','pi')},{'claude':'2.1.333','codex':'0.171.0','pi':'1.6.1'})
         self.assertEqual(obs['claude']['version_from'],str(s.claude_bin));self.assertEqual(obs['pi']['version_from'],str(s.pi_agent/'install/current-version'))
         self.assertIn('staging',obs['pi']['install_entries']);self.assertIn('2.1.332',obs['claude']['versions'])
+    # ---- fix round 1
+    def planted_in_finalize(self, plant):
+        """finalize_modes that first runs plant(<staging copy>) once, on its top-level call."""
+        real=snap.finalize_modes;done=[]
+        def planted(fd,*a):
+            if not done:done.append(1);plant(Path(f'/proc/self/fd/{fd}').resolve())
+            return real(fd,*a)
+        return patch.object(snap,'finalize_modes',side_effect=planted)
+    def staging_entries(self) -> list[str]:
+        left=self.staging_children();self.assertEqual(len(left),1,left)
+        return sorted(os.listdir(self.root/'.staging'/left[0]))
+    FOREIGN=('hard link to an outside file','plain file')
+    def foreign(self, kind: str, i: int) -> tuple[Callable[[Path],None],Callable[[Path],None]]:
+        """(plant at path, assert that what was planted is untouched): a file make never created, either sharing its
+        inode with a file outside the root or a plain file of its own (S2B-R-101 isolates registration from links)."""
+        outside=write(self.base/f'outside-{i}','foreign',0o444)
+        if kind=='plain file':
+            def plant(at):write(at,'foreign',0o444)
+            def untouched(at):self.assertEqual((stat.S_IMODE(at.stat().st_mode),at.read_text()),(0o444,'foreign'))
+        else:
+            def plant(at):os.link(outside,at)
+            def untouched(at):
+                self.assertTrue(os.path.samefile(at,outside));self.assertEqual((outside_mode(outside),outside.read_text()),((0o444,2),'foreign'))
+        return plant,untouched
+    def test_t11s2b_fix1_a_copy_target_make_did_not_create_is_never_registered_chmodded_or_deleted(self):
+        # S2B-R-101 (CASE-03C): bin/claude already exists in staging when make copies it.
+        for i,kind in enumerate(self.FOREIGN):
+            with self.subTest(kind):
+                self.root=self.base/f'snaps-{i}';s=StandIn(self.base/f'install-{i}');plant,untouched=self.foreign(kind,i)
+                real=snap.Staging.copy_file
+                def copy_file(staging,src,rel):
+                    if rel=='bin/claude':plant(staging.path/rel)
+                    return real(staging,src,rel)
+                with patch.object(snap.Staging,'copy_file',copy_file):
+                    with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+                self.assertIn('staging cleanup stopped: unregistered entries left',str(c.exception));self.assertIn('bin/claude',str(c.exception))
+                self.assertEqual(self.staging_entries(),['bin'])
+                untouched(self.root/'.staging'/self.staging_children()[0]/'bin/claude')
+    def test_t11s2b_fix1_a_snapshot_json_make_did_not_write_is_never_chmodded_or_deleted(self):
+        # S2B-R-101 (CASE-03A): snapshot.json appears in staging before make's O_CREAT|O_EXCL.
+        for i,kind in enumerate(self.FOREIGN):
+            with self.subTest(kind):
+                self.root=self.base/f'snaps-{i}';s=StandIn(self.base/f'install-{i}');plant,untouched=self.foreign(kind,i)
+                real=snap.observe;n={'i':0}
+                def observe(environ):
+                    n['i']+=1;o=real(environ)
+                    if n['i']==2:
+                        [name]=self.staging_children();c=self.root/'.staging'/name
+                        os.chmod(c,0o755);plant(c/'snapshot.json');os.chmod(c,0o555)
+                    return o
+                with patch.object(snap,'observe',side_effect=observe):
+                    with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+                self.assertIn('staging cleanup stopped: unregistered entries left',str(c.exception));self.assertIn('snapshot.json',str(c.exception))
+                self.assertEqual(self.staging_entries(),['bin','codex','node','pi','snapshot.json'])
+                untouched(self.root/'.staging'/self.staging_children()[0]/'snapshot.json')
+                self.assertEqual([n for n in os.listdir(self.root) if n.startswith('snap-')],[])
+    def test_t11s2b_fix1_an_unregistered_snapshot_json_in_staging_stops_cleanup_before_any_change(self):
+        # S2B-R-101 (CASE-03B): an early failure with a snapshot.json make never wrote.
+        for i,kind in enumerate(self.FOREIGN):
+            with self.subTest(kind):
+                self.root=self.base/f'snaps-{i}';s=StandIn(self.base/f'install-{i}',version_exit=1);plant,untouched=self.foreign(kind,i)
+                with self.planted_in_finalize(lambda d:plant(d/'snapshot.json')):
+                    with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+                self.assertIn('staging cleanup stopped: unregistered entries left',str(c.exception));self.assertIn('snapshot.json',str(c.exception))
+                self.assertEqual(self.staging_entries(),['bin','codex','node','pi','snapshot.json'])
+                untouched(self.root/'.staging'/self.staging_children()[0]/'snapshot.json')
+    def test_t11s2b_fix1_finalizing_modes_never_touches_an_inode_outside_the_registered_copies(self):
+        # S2B-R-200/100 applied to make: every fchmod checks the entry first.
+        plants={'unregistered hard link':(lambda d,o:os.link(o,d/'node/bin/foreign'),
+                                          ['unregistered entry node/bin/foreign in the staging copy','unregistered entries left']),
+                'registered file replaced by a hard link':(lambda d,o:(os.unlink(d/'node/bin/node'),os.link(o,d/'node/bin/node')),
+                                                           ['node/bin/node changed after the pre-scan','hard-linked entries left'])}
+        for i,(name,(plant,why)) in enumerate(plants.items()):
+            with self.subTest(name):
+                s=StandIn(self.base/f'install-{i}');outside=write(self.base/f'outside-{i}','foreign',0o644)
+                with self.planted_in_finalize(lambda d:plant(d,outside)):
+                    with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+                self.assertEqual(outside_mode(outside),(0o644,2))
+                for w in why:self.assertIn(w,str(c.exception))
+    def kill_grandchild(self, pidfile: Path) -> None:
+        """Test cleanup of the grandchild this test's stand-in started (pid file plus its argv marker)."""
+        try:pid=int(pidfile.read_text())
+        except (OSError,ValueError):return
+        try:mine=b't11s2b-fix1-grandchild' in Path(f'/proc/{pid}/cmdline').read_bytes()
+        except OSError:return
+        if mine and alive(pid):os.kill(pid,signal.SIGKILL)
+    def test_t11s2b_fix1_a_second_signal_while_a_probe_group_is_terminated_still_kills_it(self):
+        # S2B-R-103 (CASE-15): the probe ignores SIGTERM and has a child; make gets SIGTERM twice.
+        s=StandIn(self.base/'install');pidfile=self.base/'grandchild.pid'
+        code=('a=sys.argv[1:]\nimport signal,subprocess,time\n'
+              'if a==["--version"]:\n'
+              ' signal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+              ' g=subprocess.Popen([sys.executable,"-c","import time;time.sleep(30)  # t11s2b-fix1-grandchild"])\n'
+              f' open({str(pidfile)!r},"w").write(str(g.pid))\n'
+              ' os.kill(os.getppid(),signal.SIGTERM);time.sleep(0.5);os.kill(os.getppid(),signal.SIGTERM);time.sleep(15)\n')
+        s.claude_bin.write_text(s.claude_bin.read_text().replace('a=sys.argv[1:]\n',code,1))
+        self.addCleanup(self.kill_grandchild,pidfile)
+        start=time.monotonic()
+        with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
+        elapsed=time.monotonic()-start;pid=int(pidfile.read_text())
+        deadline=time.monotonic()+3
+        while alive(pid) and time.monotonic()<deadline:time.sleep(0.05)
+        self.assertFalse(alive(pid),'the probe group survived make');self.assertLess(elapsed,10)
+        self.assertEqual(self.staging_children(),[])
+    def test_t11s2b_fix1_a_signal_at_the_rename_leaves_a_complete_read_only_snapshot(self):
+        # S2B-R-104 (CASE-07): rename and the final root fchmod are one shielded step.
+        s=StandIn(self.base/'install');real=os.rename
+        def rename(*a,**k):
+            real(*a,**k);os.kill(os.getpid(),signal.SIGTERM)
+        with patch.object(snap.os,'rename',side_effect=rename):
+            with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
+        [name]=[n for n in os.listdir(self.root) if n.startswith('snap-')];c=self.root/name
+        self.assertEqual(stat.S_IMODE(c.stat().st_mode),0o555)
+        v=snap.verify(c);self.assertEqual(v['result'],'OK',v)
+        self.assertEqual(self.staging_children(),[])
+        self.assertEqual(snap.delete(c,self.root)['status'],'DELETED')
+    def test_t11s2b_fix1_a_signal_right_after_the_staging_directory_is_made_still_removes_it(self):
+        # S2B-R-104: the window between mkdtemp and the cleanup scope.
+        s=StandIn(self.base/'install');real=tempfile.mkdtemp;n={'i':0}
+        def mkdtemp(*a,**k):
+            d=real(*a,**k);n['i']+=1
+            if n['i']==1:os.kill(os.getpid(),signal.SIGTERM)
+            return d
+        with patch.object(snap.tempfile,'mkdtemp',side_effect=mkdtemp):
+            with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(self.staging_children(),[])
 
 class Verify(Base):
     def setUp(self):
@@ -399,25 +568,50 @@ class Verify(Base):
                 c=Path(snap.make(self.root,self.s.environ,task='t11s2b',now='2026-01-0%d'%(1+list(cases).index(name)))['path'])
                 p=c/'snapshot.json';os.chmod(c,0o755);fn(p);os.chmod(c,0o555)
                 self.assertEqual(snap.verify(c)['result'],'NOT_REGISTERED',name)
+    def reregistered(self, change) -> Callable:
+        """An edit that rewrites snapshot.json from the made registration with change(reg) applied."""
+        def fn(p):
+            reg=json.loads(Path(str(self.c)+'.json-orig').read_text());change(reg);os.unlink(p);write(p,json.dumps(reg),0o444)
+        return fn
     def test_t11s2b_modified(self):
+        # Each case trips one rule; detail names it (S2B-R-202: the snapshot.json link lives outside the root).
+        zero=lambda *keys:lambda reg:reg['agents'][keys[0]].__setitem__(keys[1],'0'*64) if len(keys)==2 else reg['node'].__setitem__('sha256','0'*64)
         cases={
-            'entry point missing':('bin/claude',lambda p:os.unlink(p)),
-            'link retargeted':('bin/codex',lambda p:(os.unlink(p),os.symlink('../node/bin/node',p))),
-            'bytes changed':('node/bin/node',lambda p:(os.chmod(p,0o755),p.write_text('#!/bin/sh\n'),os.chmod(p,0o555))),
-            'write bit restored':('node/bin/node',lambda p:os.chmod(p,0o755)),
-            'extra entry':('bin/extra',lambda p:write(p,'x',0o444)),
-            'snapshot.json writable':('snapshot.json',lambda p:os.chmod(p,0o644)),
-            'snapshot.json hard link':('snapshot.json',lambda p:os.link(p,p.parent/'node/bin/../../sj-twin')),
-            'agent missing from the registration':('snapshot.json',lambda p:(os.unlink(p),write(p,json.dumps(drop_agent(json.loads(Path(str(self.c)+'.json-orig').read_text()))),0o444))),
-            'snapshot.json id':('snapshot.json',lambda p:(os.unlink(p),write(p,json.dumps({**json.loads(Path(str(self.c)+'.json-orig').read_text()),'snapshot_id':'snap-20260101-'+self.r['closure_sha256'][:12]}),0o444))),
+            'entry point missing':('bin/claude',lambda p:os.unlink(p),'missing bin/claude'),
+            'link retargeted':('bin/codex',lambda p:(os.unlink(p),os.symlink('../node/bin/node',p)),'changed bin/codex'),
+            'bytes changed':('node/bin/node',lambda p:(os.chmod(p,0o755),p.write_text('#!/bin/sh\n'),os.chmod(p,0o555)),'changed node/bin/node'),
+            'write bit restored':('node/bin/node',lambda p:os.chmod(p,0o755),'node/bin/node: writable file 0755'),
+            'extra entry':('bin/extra',lambda p:write(p,'x',0o444),'extra bin/extra'),
+            'snapshot.json writable':('snapshot.json',lambda p:os.chmod(p,0o644),'=snapshot.json is writable (0644)'),
+            'snapshot.json hard link outside the root':('snapshot.json',lambda p:os.link(p,self.base/f'sj-outside-{self.c.name}'),'=snapshot.json has 2 links'),
+            'agent missing from the registration':('snapshot.json',self.reregistered(lambda reg:reg['agents'].pop('pi')),"the registration names ['claude', 'codex']"),
+            'snapshot.json id':('snapshot.json',self.reregistered(lambda reg:reg.__setitem__('snapshot_id','snap-20260101-'+reg['closure_sha256'][:12])),'snapshot_id snap-20260101-'),
+            'launcher sha256 differs':('snapshot.json',self.reregistered(zero('codex','launcher_sha256')),'=codex: launcher_sha256 is not the sha256 of bin/codex'),
+            'implementation sha256 differs':('snapshot.json',self.reregistered(zero('pi','implementation_sha256')),'=pi: implementation_sha256 is not the sha256 of '),
+            'node sha256 differs':('snapshot.json',self.reregistered(zero('node')),'=node: sha256 is not the sha256 of node/bin/node'),
         }
-        Path(str(self.c)+'.json-orig').write_text((self.c/'snapshot.json').read_text())
-        for i,(name,(rel,fn)) in enumerate(cases.items()):
+        for i,(name,(rel,fn,want)) in enumerate(cases.items()):
             with self.subTest(name):
                 c=Path(snap.make(self.root,self.s.environ,task='t11s2b',now='2026-02-%02d'%(i+1))['path'])
                 self.c=c;Path(str(c)+'.json-orig').write_text((c/'snapshot.json').read_text())
                 self.edit(rel,fn)
                 v=snap.verify(c);self.assertEqual(v['result'],'MODIFIED',(name,v))
+                if want.startswith('='):self.assertTrue(v['detail'].startswith(want[1:]) and ';' not in v['detail'],(name,v['detail']))
+                else:self.assertIn(want,v['detail'],name)
+    def test_t11s2b_fix1_a_corrupt_manifest_line_is_not_registered_never_a_traceback(self):
+        # S2B-R-106/203: verify NOT_REGISTERED (exit 3), delete REFUSED (exit 1), JSON on stdout, nothing changed.
+        run=lambda *a:subprocess.run([PY,str(ROOT/'tools/agent_snapshot.py'),*map(str,a)],capture_output=True,text=True,timeout=60)
+        for i,bad in enumerate(('garbage','file','dir x','file a 0444 1 nothex','symlink a b c','dir a 0444 extra')):
+            with self.subTest(bad):
+                self.c=Path(snap.make(self.root,self.s.environ,task='t11s2b',now='2026-05-%02d'%(i+1))['path'])
+                Path(str(self.c)+'.json-orig').write_text((self.c/'snapshot.json').read_text())
+                self.edit('snapshot.json',self.reregistered(lambda reg:reg['manifest'].append(bad)))
+                before=tree_state(self.c)
+                v=run('verify',self.c);self.assertEqual(v.returncode,3,v.stderr);self.assertNotIn('Traceback',v.stderr)
+                self.assertEqual(json.loads(v.stdout)['result'],'NOT_REGISTERED')
+                self.assertIn('manifest',json.loads(v.stdout)['detail'])
+                d=run('delete','--path',self.c,'--root',self.root);self.assertEqual(d.returncode,1,d.stderr);self.assertNotIn('Traceback',d.stderr)
+                self.assertEqual(json.loads(d.stdout)['status'],'REFUSED');self.assertEqual(tree_state(self.c),before)
     def test_t11s2b_cli_exit_codes(self):
         run=lambda *a:subprocess.run([PY,str(ROOT/'tools/agent_snapshot.py'),*a],capture_output=True,text=True)
         ok=run('verify',str(self.c));self.assertEqual(ok.returncode,0,ok.stderr);self.assertEqual(json.loads(ok.stdout)['result'],'OK')
@@ -480,13 +674,110 @@ class Delete(Base):
         def stray(path):
             d=path/'pi';os.chmod(d,0o755);write(d/'stray','x',0o444)
         r=snap.delete(self.c,self.root,on_prescanned=stray)
-        self.assertEqual(r['status'],'PARTIAL',r);self.assertIn('pi/stray',r['reason'])
-        self.assertTrue((self.c/'snapshot.json').exists());self.assertGreater(r['remaining'],0)
+        self.assertEqual(r['status'],'PARTIAL',r);self.assertEqual(r['reason'],'unregistered entry pi/stray')
+        self.assertTrue((self.c/'snapshot.json').exists());self.assertGreater(r['remaining'],0);self.assertGreater(r['deleted'],0)
+        self.assertEqual(stat.S_IMODE((self.c/'pi/stray').stat().st_mode),0o444)  # S2B-R-102 (M4): never chmodded
         self.assertEqual(r['deleted']+r['remaining'],len(json.loads((self.c/'snapshot.json').read_text())['manifest'])+1)
         self.assertNotEqual(snap.verify(self.c)['result'],'OK')
     def test_t11s2b_a_locks_symlink_is_refused_not_a_crash(self):
         os.rmdir(self.root/'.locks');os.symlink(str(self.base),self.root/'.locks')
         self.assertIn('.locks',self.refused(self.c)['reason'])
+    # ---- fix round 1
+    def test_t11s2b_fix1_an_outside_hard_link_stops_delete_before_any_mode_change(self):
+        # S2B-R-200/100 (CASE-01/02): a closure file or snapshot.json shares its inode with a file outside the root.
+        for rel,mode,why in (('node/bin/node',0o555,'node/bin/node: 2 hard links'),('snapshot.json',0o444,'snapshot.json has 2 links')):
+            with self.subTest(rel):
+                alias=self.base/('outside-'+rel.replace('/','-'));os.link(self.c/rel,alias)
+                r=self.refused(self.c);self.assertIn(why,r['reason'])
+                self.assertEqual((r['deleted'],outside_mode(alias)),(0,(mode,2)))
+                os.unlink(alias)
+        self.assertEqual(snap.delete(self.c,self.root)['status'],'DELETED')
+    def test_t11s2b_fix1_a_writable_snapshot_json_stops_delete(self):
+        # S2B-R-100 (CASE-16): verify says MODIFIED, so delete refuses.
+        os.chmod(self.c/'snapshot.json',0o644)
+        self.assertIn('snapshot.json is writable (0644)',self.refused(self.c)['reason'])
+    def test_t11s2b_fix1_no_fchmod_reaches_an_inode_linked_after_the_prescan(self):
+        # S2B-R-200/100: a hard link made between the pre-scan and the write restore.
+        alias=self.base/'late-alias'
+        r=snap.delete(self.c,self.root,on_prescanned=lambda p:os.link(p/'node/bin/node',alias))
+        self.assertIn(r['status'],('PARTIAL','REFUSED'),r);self.assertEqual(r['reason'],'node/bin/node: 2 hard links')
+        self.assertEqual(outside_mode(alias),(0o555,2));self.assertTrue((self.c/'snapshot.json').is_file())
+        self.assertEqual(r['deleted'],0)
+    def test_t11s2b_fix1_no_fchmod_reaches_an_entry_replaced_after_the_prescan(self):
+        # S2B-R-200/100: identity change between the pre-scan and the write restore.
+        def replace(p):
+            d=p/'node/bin';os.chmod(d,0o755);os.unlink(d/'node');write(d/'node','other',0o555);os.chmod(d,0o555)
+        r=snap.delete(self.c,self.root,on_prescanned=replace)
+        self.assertIn(r['status'],('PARTIAL','REFUSED'),r);self.assertEqual(r['reason'],'node/bin/node changed after the pre-scan')
+        n=self.c/'node/bin/node';self.assertEqual((stat.S_IMODE(n.stat().st_mode),n.read_text()),(0o555,'other'))
+    def test_t11s2b_fix1_snapshot_json_outlives_an_unregistered_entry_that_sorts_after_it(self):
+        # S2B-R-102 (M6): snapshot.json is skipped in the bottom-up pass, not just reached last by sort order.
+        def stray(p):
+            os.chmod(p,0o755);write(p/'z-stray','x',0o444);os.chmod(p,0o555)
+        r=snap.delete(self.c,self.root,on_prescanned=stray)
+        self.assertEqual((r['status'],r['reason']),('PARTIAL','unregistered entry z-stray'),r)
+        self.assertTrue((self.c/'snapshot.json').is_file());self.assertEqual(stat.S_IMODE((self.c/'z-stray').stat().st_mode),0o444)
+    def test_t11s2b_fix1_a_trailing_slash_never_follows_a_snapshot_named_link(self):
+        # S2B-R-102 (M1): the raw string with its trailing slash, naming a link inside the root.
+        os.chmod(self.root,0o755);alias=self.root/('snap-20260101-'+'a'*12);os.symlink(str(self.c),alias)
+        self.assertIn(f'{alias} is a symlink',self.refused(str(alias)+'/')['reason'])
+    def test_t11s2b_fix1_a_lock_path_that_is_not_a_regular_file_is_refused_without_blocking(self):
+        # S2B-R-107 (CASE-11): a FIFO at .locks/<id>.lock.
+        os.mkfifo(self.root/'.locks'/(self.c.name+'.lock'));before=tree_state(self.c)
+        p=subprocess.run([PY,str(ROOT/'tools/agent_snapshot.py'),'delete','--path',str(self.c),'--root',str(self.root)],
+                         capture_output=True,text=True,timeout=20)
+        self.assertEqual(p.returncode,1,p.stderr);r=json.loads(p.stdout)
+        self.assertEqual(r['status'],'REFUSED');self.assertIn('not a regular file',r['reason']);self.assertEqual(tree_state(self.c),before)
+    def locked_then(self, fn):
+        """fcntl.flock that runs fn right after delete takes its exclusive use lock."""
+        real=fcntl.flock
+        def flock(fd,op):
+            real(fd,op)
+            if op&fcntl.LOCK_EX:fn()
+        return patch.object(snap.fcntl,'flock',side_effect=flock)
+    def test_t11s2b_fix1_snapshot_json_is_rechecked_under_the_lock(self):
+        # S2B-R-108: snapshot.json removed between the ownership read and the lock.
+        def drop():
+            os.chmod(self.c,0o755);os.unlink(self.c/'snapshot.json');os.chmod(self.c,0o555)
+        before=tree_state(self.c);before.pop('snapshot.json');before.pop('.')  # the directory's st_size changes
+        with self.locked_then(drop):r=snap.delete(self.c,self.root)
+        self.assertEqual((r['status'],r['deleted']),('REFUSED',0),r);self.assertIn('snapshot.json',r['reason'])
+        after=tree_state(self.c);self.assertEqual(stat.S_IMODE(after.pop('.')[0]),0o555);self.assertEqual(after,before)
+    def test_t11s2b_fix1_the_directory_identity_is_rechecked_under_the_lock(self):
+        # S2B-R-108: an identical registered tree swapped in under the same name after the ownership read.
+        c=Path(snap.make(self.root,self.s.environ,task='t11s2b',now='2026-04-01')['path'])
+        twin=Path(snap.make(self.base/'snaps2',self.s.environ,task='t11s2b',now='2026-04-01')['path'])
+        self.assertEqual(twin.name,c.name)
+        os.chmod(twin,0o755);os.unlink(twin/'snapshot.json');write(twin/'snapshot.json',(c/'snapshot.json').read_text(),0o444);os.chmod(twin,0o555)
+        aside=self.root/'aside';original=tree_state(c);swapped=tree_state(twin)
+        self.assertEqual(original,swapped)
+        def swap():
+            os.rename(c,aside);os.chmod(twin,0o755);os.rename(twin,c);os.chmod(c,0o555)
+        with self.locked_then(swap):r=snap.delete(c,self.root)
+        self.assertEqual((r['status'],r['deleted'],r['reason']),('REFUSED',0,f'{c} changed while it was checked'),r)
+        self.assertEqual((tree_state(c),tree_state(aside)),(swapped,original))
+    def total(self) -> int:
+        return len(json.loads((self.c/'snapshot.json').read_text())['manifest'])+1
+    def test_t11s2b_fix1_sigint_before_any_change_refuses_with_counts(self):
+        # S2B-R-105: SIGINT after the pre-scan, before the first mode change.
+        raising_handlers(self);total=self.total();before=tree_state(self.c)
+        r=snap.delete(self.c,self.root,on_prescanned=lambda p:os.kill(os.getpid(),signal.SIGINT))
+        self.assertEqual((r['status'],r['deleted'],r['remaining']),('REFUSED',0,total),r)
+        self.assertIn('SIGINT',r['reason']);self.assertEqual(tree_state(self.c),before);self.assertEqual(snap.verify(self.c)['result'],'OK')
+        self.assertIs(signal.getsignal(signal.SIGINT),self.handlers)
+    def test_t11s2b_fix1_sigterm_during_unlinking_stops_with_exact_counts(self):
+        # S2B-R-105 (CASE-06): SIGTERM after the 7th unlink/rmdir.
+        raising_handlers(self);total=self.total();n={'i':0}
+        def counted(real):
+            def f(*a,**k):
+                real(*a,**k);n['i']+=1
+                if n['i']==7:os.kill(os.getpid(),signal.SIGTERM)
+            return f
+        with patch.object(snap.os,'unlink',side_effect=counted(os.unlink)),patch.object(snap.os,'rmdir',side_effect=counted(os.rmdir)):
+            r=snap.delete(self.c,self.root)
+        self.assertEqual((r['status'],r['deleted'],r['remaining']),('PARTIAL',7,total-7),r)
+        self.assertIn('SIGTERM',r['reason']);self.assertTrue((self.c/'snapshot.json').is_file())
+        self.assertIs(signal.getsignal(signal.SIGTERM),self.handlers)
     def test_t11s2b_cli_delete(self):
         p=subprocess.run([PY,str(ROOT/'tools/agent_snapshot.py'),'delete','--path',str(self.c),'--root',str(self.root)],capture_output=True,text=True)
         self.assertEqual(p.returncode,0,p.stderr);self.assertEqual(json.loads(p.stdout)['status'],'DELETED')
