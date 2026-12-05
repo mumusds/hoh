@@ -849,7 +849,10 @@ class Make(Base):
         # new directory; it takes it as its own only when it is empty, this user's and in the mode its mkdir asked for
         # (umask applied). What was found there is left as it is.
         changes={'a file planted in it':(lambda p:write(p/'planted','x',0o444),lambda p:(p/'planted').read_text()=='x'),
-                 'its mode changed':(lambda p:os.chmod(p,0o777),lambda p:stat.S_IMODE(p.stat().st_mode)==0o777)}
+                 'its mode changed':(lambda p:os.chmod(p,0o777),lambda p:stat.S_IMODE(p.stat().st_mode)==0o777),
+                 # S2B-R-502 (c) (agy R4-CASE-11): the full mode is compared, the sticky bit included.
+                 'the sticky bit set':(lambda p:os.chmod(p,stat.S_IMODE(p.stat().st_mode)|stat.S_ISVTX),
+                                       lambda p:bool(p.stat().st_mode&stat.S_ISVTX))}
         own=f't11s2b-{os.getpid()}-'
         which={'bin':lambda name,parent:name=='bin' and parent.parent.name=='.staging',
                'staging':lambda name,parent:name.startswith(own),
@@ -896,6 +899,101 @@ class Make(Base):
                     with self.assertRaises(snap.Blocked) as c:snap.make(self.root,s.environ,task='t11s2b')
                 self.assertIn('cannot tell a recreated inode apart',str(c.exception))
                 self.assertEqual(self.staging_children(),[]);self.assertEqual(self.snapshots(),[])
+    # ---- fix round 4
+    def test_t11s2b_fix4_a_ctime_probe_file_hard_linked_between_two_changes_is_never_changed_again(self):
+        # S2B-R-500 (agy R4-CASE-08): an outside hard link to the probe file right after its first fchmod (0400); the
+        # next fchmod would raise the shared inode back to 0600. Like copy_file, every fchmod goes to an fd checked
+        # first: the same inode, unchanged since make's last change, its only link. The link lands before make's
+        # record of its own change, so the probe file's name is still the recorded entry and is removed by identity.
+        s=StandIn(self.base/'install');alias=self.base/'ctime-alias';real=os.fchmod;done=[]
+        staging=str(self.root/'.staging')+'/'
+        def link_after_first(fd,mode):
+            real(fd,mode)
+            if not done:
+                p=os.readlink(f'/proc/self/fd/{fd}')
+                if p.startswith(staging) and '-ctime-' in os.path.basename(p):done.append((p,mode));os.link(p,alias)
+        with patch.object(snap.os,'fchmod',side_effect=link_after_first):
+            try:out=snap.make(self.root,s.environ,task='t11s2b')
+            except snap.Unsafe as e:out=e
+        [(p,mode)]=done;self.assertEqual((mode,outside_mode(alias)),(0o400,(0o400,1)),out)
+        self.assertIsInstance(out,snap.Unsafe);self.assertIn(f'{os.path.basename(p)}: 2 hard links',str(out))
+        self.assertEqual(self.staging_children(),[]);self.assertEqual(self.snapshots(),[])
+    def test_t11s2b_fix4_a_root_whose_ctime_misses_changes_in_place_is_refused_without_inode_reuse(self):
+        # S2B-R-501 (agy M39, R4-CASE-09): st_ctime on a 10 s tick on a filesystem that never reuses an inode number,
+        # emulated on the probe's fstat: in_place_equal > 0 with recreated_equal == 0 refuses the root by itself.
+        s=StandIn(self.base/'install');real_fstat=os.fstat;real_create=snap._create_probe_file;real_probe=snap.ctime_probe
+        created=[0]
+        class Fresh:
+            def __init__(self,st):self.st=st;self.made=created[0]
+            def __getattr__(self,k):
+                v=getattr(self.st,k)
+                if stat.S_ISREG(self.st.st_mode) and k=='st_ctime_ns':return v//10**10*10**10
+                if stat.S_ISREG(self.st.st_mode) and k=='st_ino':return v+self.made*2**40  # a new number per file made
+                return v
+        def create(*a):
+            created[0]+=1;return real_create(*a)
+        def probe(*a):
+            with patch.object(snap.os,'fstat',side_effect=lambda fd:Fresh(real_fstat(fd))),\
+                    patch.object(snap,'_create_probe_file',side_effect=create):
+                return real_probe(*a)
+        d=self.base/'probe';d.mkdir();fd=os.open(d,os.O_RDONLY|os.O_DIRECTORY)
+        try:p=probe(fd,'t11s2b-ctime-')
+        finally:os.close(fd)
+        self.assertEqual(os.listdir(d),[]);self.assertEqual((p['recreated_equal'],p['inode_reused']),(0,0),p)
+        self.assertGreater(p['in_place_equal'],0,p)
+        with patch.object(snap,'ctime_probe',side_effect=probe):
+            with self.assertRaises(snap.Blocked) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertIn('cannot tell a recreated inode apart',str(c.exception))
+        self.assertEqual(self.staging_children(),[]);self.assertEqual(self.snapshots(),[])
+    def test_t11s2b_fix4_a_new_symlink_retargeted_before_its_first_open_is_refused(self):
+        # S2B-R-550 (Claude MC13, case C1), window (ii), symlink half: between symlinkat and the first O_PATH open the
+        # in-package link .bin/pi is replaced by a same-user link to another file of the tree. make takes a new symlink
+        # as its own only when its target is exactly the one it wrote; the link found there is left as it is.
+        s=StandIn(self.base/'install');real=os.symlink;at=[];swapped='../native-mod/build/Release/addon.node'
+        def symlink(target,name,*a,**k):
+            real(target,name,*a,**k)
+            if not at and name=='pi' and target.startswith('../@earendil-works'):
+                p=Path(os.readlink(f'/proc/self/fd/{k["dir_fd"]}'))/name;os.unlink(p);real(swapped,p);at.append(p)
+        with patch.object(snap.os,'symlink',side_effect=symlink):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(len(at),1);self.assertIn('node_modules/.bin/pi is not the symlink make created',str(c.exception))
+        self.assertEqual(os.readlink(at[0]),swapped);self.assertEqual(self.snapshots(),[])
+    def test_t11s2b_fix4_make_checks_its_new_directories_with_the_umask_it_runs_under(self):
+        # S2B-R-502 (a) (agy M40, R4-CASE-07): under umask 077 a mkdir asking for 0755 makes 0700, which is make's own;
+        # a 0755 directory found there instead is not. The stand-in tree is laid out before the umask changes.
+        s=StandIn(self.base/'install');s2=StandIn(self.base/'install-2')
+        previous=os.umask(0o077);self.addCleanup(os.umask,previous)
+        r=snap.make(self.root,s.environ,task='t11s2b');self.assertEqual(snap.verify(Path(r['path']))['result'],'OK')
+        self.root=self.base/'snaps-2';real=os.mkdir;at=[]
+        def mkdir(path,*a,**k):
+            real(path,*a,**k);d=k.get('dir_fd');n=os.path.basename(os.fspath(path))
+            parent=Path(f'/proc/self/fd/{d}').resolve() if d is not None else Path(path).parent
+            if not at and n=='bin' and parent.parent.name=='.staging':at.append(parent/n);os.chmod(parent/n,0o755)
+        with patch.object(snap.os,'mkdir',side_effect=mkdir):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s2.environ,task='t11s2b')
+        self.assertEqual(len(at),1);self.assertIn('bin is not the directory make created: mode 0755, its mkdir asked for 0700',str(c.exception))
+        self.assertEqual(self.snapshots(),[])
+    def test_t11s2b_fix4_make_in_a_setgid_root_takes_the_inherited_setgid_bit(self):
+        # S2B-R-502 (c): the full mode is compared, but a directory made in a set-group-ID directory inherits that bit
+        # on Linux; it is make's own only where its parent carries the bit.
+        self.root.mkdir();os.chmod(self.root,0o2755)
+        s,r=self.made();self.assertTrue((self.root/'.staging').stat().st_mode&stat.S_ISGID)
+        self.assertEqual(snap.verify(Path(r['path']))['result'],'OK');self.assertEqual(self.staging_children(),[])
+    def test_t11s2b_fix4_snapshot_json_hard_linked_after_its_last_write_is_refused_before_fsync(self):
+        # S2B-R-502 (b) (agy M31, R4-CASE-04): the outside hard link is made right after the write that completes
+        # snapshot.json: make checks the fd once more before fsync and places nothing.
+        s=StandIn(self.base/'install');alias=self.base/'sj-alias';real=os.write;done=[]
+        staging=str(self.root/'.staging')+'/'
+        def link_after_last(fd,data):
+            n=real(fd,data)
+            if not done:
+                p=os.readlink(f'/proc/self/fd/{fd}')
+                if p.startswith(staging) and p.endswith('/snapshot.json') and n==len(data):done.append(n);os.link(p,alias)
+            return n
+        with patch.object(snap.os,'write',side_effect=link_after_last):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(len(done),1);self.assertIn('snapshot.json: 2 hard links',str(c.exception))
+        self.assertEqual(outside_mode(alias),(0o444,2));self.assertEqual(self.snapshots(),[])
 
 class Verify(Base):
     def setUp(self):
@@ -1024,6 +1122,26 @@ class Verify(Base):
                 with self.scanned_then(c,('after',change)):v=snap.verify(c)
                 self.assertEqual(v['result'],'MODIFIED',v);self.assertIn(f'{rel} changed while it was verified',v['detail'])
                 self.assertEqual(snap.verify(c)['result'],after)
+    # ---- fix round 4
+    def test_t11s2b_fix4_the_snapshot_directory_changed_after_the_scan_read_it_is_modified(self):
+        # S2B-R-551 (Claude MC19, case C2): C' itself made writable after the scan read it: the post-scan identity check
+        # covers '.', so this verify says MODIFIED, not only the next one.
+        with self.scanned_then(self.c,('after',lambda c:os.chmod(c,0o755))):v=snap.verify(self.c)
+        self.assertEqual(v['result'],'MODIFIED',v);self.assertIn('. changed while it was verified',v['detail'])
+        v=snap.verify(self.c);self.assertEqual(v['result'],'MODIFIED');self.assertIn('.: writable directory 0755',v['detail'])
+    def test_t11s2b_fix4_an_implementation_in_a_sibling_prefixed_directory_is_outside_the_subtree(self):
+        # S2B-R-552 (Claude MC20): a wholly forged tree and registration that name codex's implementation codexx/impl,
+        # registered with its right hash: codex's subtree is codex/ and bin/codex, not every path starting "codex".
+        c=self.c;reg=json.loads((c/'snapshot.json').read_text());codex=reg['agents']['codex']
+        os.chmod(c,0o755);os.unlink(c/'snapshot.json')
+        write(c/'codexx/impl',(c/codex['implementation_relpath']).read_text(),0o555);os.chmod(c/'codexx',0o555);os.chmod(c,0o555)
+        self.assertEqual(snap.file_sha256(c/'codexx/impl'),codex['implementation_sha256'])
+        codex['implementation_relpath']='codexx/impl';reg['manifest']=snap.scan_tree(c).lines
+        reg['closure_sha256']=snap.closure_of(reg['manifest']);reg['snapshot_id']=snap._id_for(reg['made_at'],reg['closure_sha256'])
+        os.chmod(c,0o755);write(c/'snapshot.json',json.dumps(reg),0o444);os.chmod(c,0o555)
+        forged=c.parent/reg['snapshot_id'];os.rename(c,forged)
+        v=snap.verify(forged)
+        self.assertEqual((v['result'],v['detail']),('MODIFIED','codex: implementation_relpath codexx/impl is not in its subtree (bin/codex, codex)'),v)
     def test_t11s2b_cli_exit_codes(self):
         run=lambda *a:subprocess.run([PY,str(ROOT/'tools/agent_snapshot.py'),*a],capture_output=True,text=True)
         ok=run('verify',str(self.c));self.assertEqual(ok.returncode,0,ok.stderr);self.assertEqual(json.loads(ok.stdout)['result'],'OK')
