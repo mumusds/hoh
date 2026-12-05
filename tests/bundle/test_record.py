@@ -1320,6 +1320,12 @@ class StagedPublication(unittest.TestCase):
         where=rec.abandon();self.assertTrue(str(where).startswith(str(self.failed)),where)
         self.assertTrue((where/'rpc-invalid-model/meta.json').is_file());self.assertTrue((where/'provenance.json').is_file())
         self.assertTrue((self.published/'old-only.txt').exists())
+    def test_s2b3_manifest_lists_only_the_agents_directories(self):
+        # S2-b3: the family table's directory (families/<id>/reviewed-keys.json, S1-c) is no agent: a recording run
+        # rebuilt the manifest with families/<id> as versions of an agent "families".
+        (self.root/'families/pi-rpc-v1').mkdir(parents=True);(self.root/'families/pi-rpc-v1/reviewed-keys.json').write_text('{}')
+        (self.root/'families.json').write_text('{}');record.write_manifest(self.root)
+        self.assertEqual(sorted(json.loads((self.root/'compat-manifest.json').read_text())['agents']),['pi'])
     def test_manifest_ignores_staging_directories(self):
         (self.root/'pi/.recording-1.5.0-x/rpc-prompt').mkdir(parents=True);record.write_manifest(self.root)
         self.assertEqual(list(json.loads((self.root/'compat-manifest.json').read_text())['agents']['pi']),['1.5.0'])
