@@ -2,7 +2,7 @@
 
 Every lock here is a fixture pair under a temporary directory (the component seam); no test takes the machine's
 development test slot or the D4 measurement lock. Synthetic fixtures, never measurement evidence."""
-import atexit,fcntl,json,os,shlex,shutil,signal,subprocess,sys,tempfile,threading,time,unittest
+import atexit,fcntl,json,os,re,shlex,shutil,signal,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from helpers import ROOT
 
@@ -686,7 +686,7 @@ class Exclusive(unittest.TestCase):
         ours=lifecycle.cgroup_of(ident[0])
         stranger=subprocess.Popen(['systemd-run','--user','--scope','--quiet','--collect','--','sleep','600'])
         self.addCleanup(lambda:(stranger.kill(),stranger.wait()))
-        wait_for(lambda:'/run-p' in lifecycle.cgroup_of(stranger.pid),10,'the stranger is in its scope')
+        wait_for(lambda:transient_scope(lifecycle.cgroup_of(stranger.pid)),10,'the stranger is in its scope')
         theirs=lifecycle.cgroup_of(stranger.pid)
         def sights():
             path=self.out/'guardian/guardian.jsonl'
@@ -845,7 +845,7 @@ class Exclusive(unittest.TestCase):
         self.addCleanup(restore_log)
         go.write_text('')
         def registered():
-            return any(s.get('role')=='descendant' and '/run-p' in (s.get('cgroup') or '') for s in (manifest() or {}).get('scopes',[]))
+            return any(s.get('role')=='descendant' and transient_scope(s.get('cgroup')) for s in (manifest() or {}).get('scopes',[]))
         def let_one_line_through(fifo=None):
             # The log blocked opening the FIFO goes on once a reader opens it; read until that writer closed again.
             fd=os.open(fifo or log,os.O_RDONLY|os.O_NONBLOCK);got=b'';end=time.monotonic()+5
@@ -867,7 +867,7 @@ class Exclusive(unittest.TestCase):
                 break  # blocked at a log with the registration already durable: C5FIX-201's window
             line=let_one_line_through();through.append(line)  # another event's log, or the defect
             rows=[json.loads(x) for x in line.splitlines() if x.strip()]
-            self.assertFalse(any(r.get('event')=='scope_first_sight' and '/run-p' in r.get('cgroup','') and r.get('registered')
+            self.assertFalse(any(r.get('event')=='scope_first_sight' and transient_scope(r.get('cgroup','')) and r.get('registered')
                                  for r in rows),'the first sight was logged before its registration was durable')
         self.assertTrue(alive(guardian['pid'],guardian['start']))
         os.kill(guardian['pid'],signal.SIGKILL)
@@ -1173,6 +1173,13 @@ def alive(pid,start):
     try:
         f=proc.stat_fields(pid);return f[19]==start and f[0]!='Z'
     except (OSError,IndexError):return False
+
+def transient_scope(cgroup):
+    """Whether a cgroup path ends in a transient scope systemd-run made for a command without --unit: systemd 256+ names
+    it run-p<pid>-i<invocation>.scope, 255 run-r<hex>.scope, older run-u<n>.scope (CI runners lag this machine)."""
+    leaf=(cgroup or '').rsplit('/',1)[-1]
+    return re.fullmatch(r'run-[0-9a-z-]+\.scope',leaf) is not None
+
 
 def wait_for(cond,limit,what):
     end=time.monotonic()+limit
@@ -2492,7 +2499,8 @@ class ScopeWatch(unittest.TestCase):
         while path is None:
             self.assertLess(time.monotonic(),end,'the new scope was not announced')
             select.select([w.fileno()],[],[],0.1);w.drain()
-            path=next((c for c,_ in w.pending if f'/run-p{p.pid}-' in c),None)
+            own=lifecycle.cgroup_of(p.pid)  # the scope systemd-run made for this command, whatever its name
+            path=next((c for c,_ in w.pending if transient_scope(own) and c.endswith('/'+own.rsplit('/',1)[-1])),None)
         end=time.monotonic()+5
         while (seen:=scopes.look(path,os.getpid()))['state']!='observed':
             self.assertLess(time.monotonic(),end,seen);time.sleep(0.01)

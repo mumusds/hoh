@@ -980,7 +980,8 @@ fn m4_cleanup_ends_the_host_scope_a_descendant_started() -> R {
         .and_then(|rows| rows.iter().find(|r| r["name"] == leaf.as_str()).cloned())
         .unwrap_or(Value::Null);
     let checks = json!({
-        "host_in_a_transient_scope": leaf.starts_with("run-p") && leaf.ends_with(".scope"),
+        // systemd-run names the scope by version (run-p<pid>-i<n>, run-r<hex>, run-u<n>): CI runners lag this machine.
+        "host_in_a_transient_scope": leaf.starts_with("run-") && leaf.ends_with(".scope"),
         "host_alive_before_cleanup": host_alive_before,
         "registered_at_first_sight": row.as_ref().is_some_and(|r| r["ino"].is_u64() && r["dev"].is_u64())
             && sight["proof"]["proven"] == true,
