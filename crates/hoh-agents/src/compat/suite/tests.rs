@@ -95,8 +95,8 @@ impl Bin {
         )
     }
 
-    /// [`Bin::codex`] answering `exec resume --help` with `resume_help` (none is recorded: the synthetic
-    /// [`synthetic_resume_help`], or an edit of it), so exec's supplemental request conformance can hold.
+    /// [`Bin::codex`] answering `exec resume --help` with `resume_help` (the recorded [`recorded_resume_help`], or an
+    /// edit of it), so exec's supplemental request conformance can hold.
     fn codex_with_exec_resume(&self, export: &Path, resume_help: &Path) -> R {
         let f = protocol().join("codex/0.166.0");
         self.script(
@@ -116,7 +116,7 @@ impl Bin {
     }
 
     /// The recorded codex 0.166.0 whose `--help` lists no app-server, so exec is its transport. Its `exec resume
-    /// --help` (none is recorded) is the synthetic [`synthetic_resume_help`].
+    /// --help` is the recorded [`recorded_resume_help`] (0.166.0 has none recorded).
     fn codex_exec(&self) -> R {
         let f = protocol().join("codex/0.166.0");
         self.script(
@@ -128,7 +128,7 @@ impl Bin {
                  resume) [ \"$3\" = --help ] && cat '{resume}';;\n  *) exit 2;;\n esac;;\n \
                  *) echo \"unknown command $1\" >&2; exit 2;;\nesac\n",
                 f = f.display(),
-                resume = synthetic_resume_help().display()
+                resume = recorded_resume_help().display()
             ),
         )
     }
@@ -169,11 +169,11 @@ impl Bin {
     }
 }
 
-/// The `codex exec resume --help` the fakes answer with (T11S1D-106): no codex `exec resume --help` is recorded yet
-/// (M4-T11 S2 records the real one), so it is a minimal help written by hand, marked synthetic in its file name and in
-/// the provenance beside it, never a recorded help taken for it.
-fn synthetic_resume_help() -> PathBuf {
-    protocol().join("../synthetic/codex/exec-resume-help.synthetic.txt")
+/// The `codex exec resume --help` the fakes answer with: recorded from the agent snapshot's codex 0.174.0 copy in the
+/// E-probe environment (ADR-045 S2-b, `tools/agent_snapshot.py probe`; provenance beside it), in the role the synthetic
+/// minimal help had (T11S1D-106, S1-d Q2).
+fn recorded_resume_help() -> PathBuf {
+    protocol().join("_snapshot-probes/codex/0.174.0/exec-resume-help.txt")
 }
 
 /// `file` of an export, edited as JSON.
@@ -1024,7 +1024,7 @@ fn test_011_05_an_app_server_suite_records_the_supplemental_exec_group() -> R {
         )
     };
     let bin = Bin::new()?;
-    bin.codex_with_exec_resume(&bin.export(|_| {})?, &synthetic_resume_help())?;
+    bin.codex_with_exec_resume(&bin.export(|_| {})?, &recorded_resume_help())?;
     let (looked, ran) = bin.suite(Agent::Codex)?;
     let result = ran?;
     assert_eq!(looked.transport, Transport::AppServer);
@@ -1175,24 +1175,44 @@ fn test_011_05_the_supplemental_request_conformance_is_decided_per_class() {
 }
 
 #[test]
-fn test_011_05_the_fakes_exec_resume_help_is_synthetic_and_judged() -> R {
-    // T11S1D-106: the help the fakes answer `codex exec resume --help` with is synthetic: its file name and its
-    // provenance say so (not recorded, the command it stands for, its sha256), and it is none of the recorded codex
-    // helps. It declares only what HoH's builder passes to a resumed exec turn, and the resumed launches are judged by
-    // it, not by `exec --help`: without `--model` there, the resumed variants with a model FAIL exec's supplemental
-    // request conformance (the recorded `exec --help` still declares it).
-    let path = synthetic_resume_help();
+fn test_011_05_the_fakes_exec_resume_help_is_recorded_and_judged() -> R {
+    // T11S1D-106, ADR-045 S2-b: the help the fakes answer `codex exec resume --help` with is the one recorded from the
+    // agent snapshot's codex copy: its provenance says so (recorded, the command it stands for, its sha256, the
+    // snapshot and the argv relative to it), and it is none of the other recorded codex helps. The resumed launches
+    // are judged by it, not by `exec --help`: without its `--model` the resumed variants with a model FAIL exec's
+    // supplemental request conformance (the recorded `exec --help` still declares it).
+    let path = recorded_resume_help();
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    assert!(name.ends_with(".synthetic.txt"), "{name}");
+    assert_eq!(name, "exec-resume-help.txt");
     let provenance: Value = serde_json::from_str(&std::fs::read_to_string(
-        path.with_file_name("provenance.synthetic.json"),
+        path.with_file_name("provenance.json"),
     )?)?;
-    assert_eq!(provenance["source"], "synthetic", "{provenance}");
-    assert_eq!(provenance["recorded"], false, "{provenance}");
+    assert_eq!(provenance["source"], "recorded", "{provenance}");
+    assert_eq!(provenance["recorded"], true, "{provenance}");
     assert_eq!(provenance["file"], name, "{provenance}");
+    assert_eq!(
+        provenance["argv"],
+        serde_json::json!(["<C'>/bin/codex", "exec", "resume", "--help"]),
+        "{provenance}"
+    );
+    assert_eq!(provenance["exit_code"], 0, "{provenance}");
+    assert_eq!(
+        provenance["version_line"], "codex-cli 0.174.0",
+        "{provenance}"
+    );
+    let id = provenance["snapshot"]["snapshot_id"]
+        .as_str()
+        .unwrap_or_default();
+    let closure = provenance["snapshot"]["closure_sha256"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        id.starts_with("snap-") && closure.len() == 64 && id.ends_with(&closure[..12]),
+        "{provenance}"
+    );
     assert_eq!(
         provenance["stands_for"],
         serde_json::json!(["codex", "exec", "resume", "--help"]),
@@ -1204,7 +1224,7 @@ fn test_011_05_the_fakes_exec_resume_help_is_synthetic_and_judged() -> R {
         "{provenance}"
     );
     let help = std::fs::read_to_string(&path)?;
-    assert!(help.starts_with("SYNTHETIC:"), "{help}");
+    assert!(help.contains("\nUsage: codex exec resume "), "{help}");
     for version in ["0.166.0", "0.171.0"] {
         for file in ["help.txt", "help-exec.txt", "help-app-server.txt"] {
             if let Ok(recorded) =

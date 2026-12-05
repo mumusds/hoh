@@ -5,6 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT
 from test_record import FakeChildren,good_report,pi_install
+from test_snapshot import StandIn,make_writable
+import agent_snapshot as snapshot_tool
 
 spec=importlib.util.spec_from_file_location('record_faults',ROOT/'tests/fixtures/protocol/record_faults.py')
 faults=importlib.util.module_from_spec(spec);spec.loader.exec_module(faults)
@@ -13,6 +15,10 @@ FAULTS=ROOT/'tests/fixtures/protocol/_provider-faults'
 def load(agent:str,case:str,version:str='*'):
     d=next(FAULTS.glob(f'{agent}/{version}/{case}'))
     return faults.record.frames((d/'stdout.jsonl').read_bytes()),json.loads((d/'meta.json').read_text()),faults.record.sent_messages((d/'stdin.txt').read_bytes())
+
+def versions(agent:str,case:str)->list[str]:
+    """Every version directory that recorded the case (the older sets and the agent snapshot's)."""
+    return sorted(d.parent.name for d in FAULTS.glob(f'{agent}/*/{case}') if d.is_dir())
 
 def check(agent,case,fs,meta,sent=()):
     return faults.VALIDATORS[(agent,case)](fs,meta.get('exit_code'),meta,list(sent),{})
@@ -45,32 +51,77 @@ class Recordings(unittest.TestCase):
         self.assertFalse([a for a in manifest['agents'] if a.startswith('_')])
 
 class Validators(unittest.TestCase):
+    # Each negative runs on every version that recorded the case (S2-b2: the agent snapshot's sets too).
+    def each(self,agent,case):
+        vs=versions(agent,case);self.assertTrue(vs,f'{agent}/{case}')
+        for v in vs:yield load(agent,case,v)
     def test_a_usage_limit_needs_its_reset_on_the_event_and_the_error(self):
-        fs,meta,sent=load('claude','fault-usage-limit')
-        bare=[{k:v for k,v in f.items() if k!='api_error_params'} for f in fs]
-        self.assertTrue(any('api_error_params' in p for p in check('claude','fault-usage-limit',bare,meta,sent)))
-        allowed=[f|{'rate_limit_info':f['rate_limit_info']|{'status':'allowed'}} if f.get('type')=='rate_limit_event' else f for f in fs]
-        self.assertTrue(any('rate_limit_event' in p for p in check('claude','fault-usage-limit',allowed,meta,sent)))
+        for fs,meta,sent in self.each('claude','fault-usage-limit'):
+            bare=[{k:v for k,v in f.items() if k!='api_error_params'} for f in fs]
+            self.assertTrue(any('api_error_params' in p for p in check('claude','fault-usage-limit',bare,meta,sent)))
+            allowed=[f|{'rate_limit_info':f['rate_limit_info']|{'status':'allowed'}} if f.get('type')=='rate_limit_event' else f for f in fs]
+            self.assertTrue(any('rate_limit_event' in p for p in check('claude','fault-usage-limit',allowed,meta,sent)))
     def test_a_long_retry_after_must_not_be_retried_by_claude(self):
-        fs,meta,sent=load('claude','fault-429-retry-after-long')
-        retry={'type':'system','subtype':'api_retry','attempt':1,'max_retries':10,'retry_delay_ms':120000,'error_status':429,'error':'rate_limit'}
-        self.assertTrue(any('retried' in p for p in check('claude','fault-429-retry-after-long',[fs[0],retry,*fs[1:]],meta,sent)))
+        for fs,meta,sent in self.each('claude','fault-429-retry-after-long'):
+            retry={'type':'system','subtype':'api_retry','attempt':1,'max_retries':10,'retry_delay_ms':120000,'error_status':429,'error':'rate_limit'}
+            self.assertTrue(any('retried' in p for p in check('claude','fault-429-retry-after-long',[fs[0],retry,*fs[1:]],meta,sent)))
     def test_a_short_retry_after_is_waited_by_claude_itself(self):
-        fs,meta,sent=load('claude','fault-429-retry-after-short')
-        quick=[f|{'retry_delay_ms':500} if f.get('subtype')=='api_retry' else f for f in fs]
-        self.assertTrue(any('Retry-After' in p for p in check('claude','fault-429-retry-after-short',quick,meta,sent)))
+        for fs,meta,sent in self.each('claude','fault-429-retry-after-short'):
+            quick=[f|{'retry_delay_ms':500} if f.get('subtype')=='api_retry' else f for f in fs]
+            self.assertTrue(any('Retry-After' in p for p in check('claude','fault-429-retry-after-short',quick,meta,sent)))
     def test_a_codex_usage_limit_needs_the_exhausted_window(self):
-        fs,meta,sent=load('codex','app-server-fault-usage-limit')
-        none=[f for f in fs if f.get('method')!='account/rateLimits/updated']
-        self.assertTrue(any('account/rateLimits/updated' in p for p in check('codex','app-server-fault-usage-limit',none,meta,sent)))
+        for fs,meta,sent in self.each('codex','app-server-fault-usage-limit'):
+            none=[f for f in fs if f.get('method')!='account/rateLimits/updated']
+            self.assertTrue(any('account/rateLimits/updated' in p for p in check('codex','app-server-fault-usage-limit',none,meta,sent)))
     def test_exec_carries_nothing_structured(self):
-        fs,meta,sent=load('codex','exec-fault-usage-limit')
-        typed=[f|{'error':f['error']|{'resets_at':1}} if f.get('type')=='turn.failed' else f for f in fs]
-        self.assertTrue(any('structured' in p for p in check('codex','exec-fault-usage-limit',typed,meta,sent)))
+        for fs,meta,sent in self.each('codex','exec-fault-usage-limit'):
+            typed=[f|{'error':f['error']|{'resets_at':1}} if f.get('type')=='turn.failed' else f for f in fs]
+            self.assertTrue(any('structured' in p for p in check('codex','exec-fault-usage-limit',typed,meta,sent)))
     def test_pi_waits_its_own_backoff_not_the_retry_after(self):
-        fs,meta,sent=load('pi','rpc-fault-429-retry-after')
-        server=[f|{'delayMs':3000} if f.get('type')=='auto_retry_start' else f for f in fs]
-        self.assertTrue(any('delayMs' in p for p in check('pi','rpc-fault-429-retry-after',server,meta,sent)))
+        for fs,meta,sent in self.each('pi','rpc-fault-429-retry-after'):
+            server=[f|{'delayMs':3000} if f.get('type')=='auto_retry_start' else f for f in fs]
+            self.assertTrue(any('delayMs' in p for p in check('pi','rpc-fault-429-retry-after',server,meta,sent)))
+    def test_s2b2_13_claude_auth_refusals_keep_their_status_and_retries(self):
+        for fs,meta,sent in self.each('claude','fault-401-authentication'):
+            self.assertEqual(check('claude','fault-401-authentication',fs,meta,sent),[])
+            unretried=[f for f in fs if f.get('subtype')!='api_retry']
+            self.assertTrue(any('api_retry' in p for p in check('claude','fault-401-authentication',unretried,meta,sent)))
+            bare=[{k:v for k,v in f.items() if k!='api_error_status'} if f.get('type')=='result' else f for f in fs]
+            self.assertTrue(any('result api_error_status' in p for p in check('claude','fault-401-authentication',bare,meta,sent)))
+        for fs,meta,sent in self.each('claude','fault-403-permission'):
+            other=[f|{'error':'unknown'} if f.get('type')=='assistant' else f for f in fs]
+            self.assertTrue(any('assistant error' in p for p in check('claude','fault-403-permission',other,meta,sent)))
+        for fs,meta,sent in self.each('claude','fault-unauthenticated'):
+            asked=copy.deepcopy(meta);asked['provider']['requests']=[{'at':0,'status':401,'headers':{}}]
+            self.assertTrue(any('request without credentials' in p for p in check('claude','fault-unauthenticated',fs,asked,sent)))
+    def test_s2b2_13_pi_auth_and_payment_refusals_are_not_retried(self):
+        retry={'type':'auto_retry_start','attempt':1,'maxAttempts':3,'delayMs':2000,'errorMessage':'401'}
+        for case in ('rpc-fault-401-authentication','rpc-fault-403-permission','rpc-fault-402-payment'):
+            for fs,meta,sent in self.each('pi',case):
+                self.assertEqual(check('pi',case,fs,meta,sent),[])
+                self.assertTrue(any('retried' in p for p in check('pi',case,[*fs[:-1],retry,fs[-1]],meta,sent)))
+        for fs,meta,sent in self.each('pi','rpc-fault-no-api-key'):
+            ended=[*fs,{'type':'agent_end','willRetry':False}]
+            self.assertTrue(any('agent_end' in p for p in check('pi','rpc-fault-no-api-key',ended,meta,sent)))
+            taken=[f|{'success':True} if f.get('id')=='p1' else f for f in fs]
+            self.assertTrue(any('prompt response' in p for p in check('pi','rpc-fault-no-api-key',taken,meta,sent)))
+    def test_s2b2_13_codex_shapes_are_pinned_as_recorded(self):
+        def final_info(fs,info):
+            return [f|{'params':f['params']|{'error':f['params']['error']|{'codexErrorInfo':info}}} if f.get('method')=='error'
+                    and f.get('params',{}).get('willRetry') is False else f for f in fs]
+        for case in ('app-server-fault-401-invalid-key','app-server-fault-unauthenticated'):
+            for fs,meta,sent in self.each('codex',case):
+                self.assertEqual(check('codex',case,fs,meta,sent),[])
+                self.assertTrue(check('codex',case,final_info(fs,'unauthorized'),meta,sent))
+        for fs,meta,sent in self.each('codex','app-server-fault-unauthenticated'):
+            posts=copy.deepcopy(meta);posts['provider']['requests']=[r for r in posts['provider']['requests'] if r['method']=='POST']
+            self.assertTrue(any('WebSocket' in p for p in check('codex','app-server-fault-unauthenticated',fs,posts,sent)))
+        for fs,meta,sent in self.each('codex','app-server-fault-500-retry-after'):
+            six=copy.deepcopy(meta);six['provider']['requests']=six['provider']['requests'][:6]
+            self.assertTrue(any('30' in p for p in check('codex','app-server-fault-500-retry-after',fs,six,sent)))
+        for fs,meta,sent in self.each('codex','exec-fault-unauthenticated'):
+            only_retries=[f for f in fs if not (f.get('type')=='error' and not str(f.get('message','')).startswith('Reconnecting...'))]
+            self.assertTrue(any('terminal error' in p for p in check('codex','exec-fault-unauthenticated',only_retries,meta,sent)))
     def test_pi_in_turn_errors_need_their_settled_end(self):
         # PI16-01, PI16-B1: each recorded in-turn error of every pi version whose agent_settled HoH trusts (1.5.0 and
         # 1.6.0) ends with one agent_settled, not aborted, as its last frame.
@@ -195,7 +246,8 @@ class PiEntry(unittest.TestCase):
     def test_t11s1b_102_a_pi_case_runs_the_package_entry_under_the_helper(self):
         runs=[]
         with patch.object(faults,'case',lambda rec,name,scenario,run,notes,env_overrides:runs.append((name,run,env_overrides))):faults.pi(None)
-        self.assertEqual([n for n,_,_ in runs],['rpc-fault-429-retry-after','rpc-fault-503-retry-after','rpc-fault-usage-limit','rpc-fault-billing-no-retry'])
+        self.assertEqual([n for n,_,_ in runs],['rpc-fault-429-retry-after','rpc-fault-503-retry-after','rpc-fault-usage-limit','rpc-fault-billing-no-retry',
+                                                'rpc-fault-401-authentication','rpc-fault-403-permission','rpc-fault-402-payment','rpc-fault-no-api-key'])
         seen={}
         class Done:
             sent=b'{}\n';out=b'';err=b'';returncode=0
@@ -229,5 +281,189 @@ class PiEntry(unittest.TestCase):
         with patch.object(faults.record,'run',FakeChildren()),patch.object(faults,'ROOT',root),patch.object(faults.record,'REPO',self.d),\
              patch.dict(faults.AGENTS,{'pi':body}),self.assertRaises(faults.record.RecordingFailed) as cm:faults.record_agent('pi',{})
         self.assertIn('case: stand-in',str(cm.exception));self.assertNotIn('LegacyPiRefused',str(cm.exception))
+
+class SnapshotInput(unittest.TestCase):
+    """ADR-045 S2-b2 item 13: with `--agent-snapshot <C'>` (or HOH_AGENT_SNAPSHOT) the recorder runs only the copies in
+    a registered snapshot: `verify` OK first (else refused, nothing started), every agent resolved from snapshot.json's
+    relpaths with PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin, never a user launcher and never ~/.pi (pi_home and
+    pi_entry read ~/.pi/agent/install), and the namespace's read-only bind pointed at <C'>. The C' here is a stand-in
+    made by tools/agent_snapshot.py from test_snapshot's stand-in installation; nothing runs sudo or a real agent."""
+    def setUp(self):
+        t=tempfile.TemporaryDirectory(prefix='hoh-faults-snap-test-');self.base=Path(t.name).resolve()
+        self.addCleanup(lambda:(make_writable(self.base),t.cleanup()))
+        with patch.object(snapshot_tool,'TMP_ROOTS',()):
+            made=snapshot_tool.make(self.base/'snaps',StandIn(self.base/'install').environ,task='t11s2b2')
+        self.c=Path(made['path']);self.path=f'{self.c}/bin:{self.c}/node/bin:/usr/bin:/bin'
+        self.sudo=[]
+        for p in (patch.object(faults.record.subprocess,'run',side_effect=lambda cmd,*a,**k:self.sudo.append(cmd) or
+                               faults.record.subprocess.CompletedProcess(cmd,0)),
+                  patch.object(faults,'pi_home',side_effect=AssertionError('pi_home reads ~/.pi')),
+                  patch.object(faults.record,'pi_entry',side_effect=AssertionError('pi_entry reads ~/.pi/agent/install'))):
+            p.start();self.addCleanup(p.stop)
+        self.addCleanup(lambda:[shutil.rmtree(faults.record.TEMP_DIRS.pop(),ignore_errors=True) for _ in list(faults.record.TEMP_DIRS)])
+    def modify(self):
+        make_writable(self.c);(self.c/'bin/claude').chmod(0o755)
+        with open(self.c/'bin/claude','a') as f:f.write('# changed\n')
+    def test_s2b2_13_a_snapshot_that_does_not_verify_is_refused_before_anything_runs(self):
+        with patch.dict(os.environ,{},clear=False):
+            os.environ.pop('HOH_AGENT_SNAPSHOT',None)
+            self.assertEqual(faults.main(['--agents','claude','--agent-snapshot',str(self.base/'snaps/snap-20990101-000000000000')]),69)
+            with patch.dict(os.environ,{'HOH_AGENT_SNAPSHOT':str(self.base/'missing')}):
+                self.assertEqual(faults.main(['--agents','codex']),69)
+            self.modify()
+            self.assertEqual(snapshot_tool.verify(self.c)['result'],'MODIFIED')
+            self.assertEqual(faults.main(['--agents','pi','--agent-snapshot',str(self.c)]),69)
+            with self.assertRaises(faults.SnapshotRefused):faults.Snapshot(self.c)
+        self.assertEqual(self.sudo,[])
+    def test_s2b2_13_the_namespace_binds_the_snapshot_read_only_and_gets_only_its_path(self):
+        env={'PATH':'/elsewhere/bin:/usr/bin','HOH_FAULTS_PI_NODE':'/elsewhere/pi-node/bin','TMPDIR':str(self.base),'HOME':'/home/x'}
+        with patch.dict(os.environ,env):
+            self.assertEqual(faults.main(['--agent-snapshot',str(self.c)]),0)
+            with patch.dict(os.environ,{'HOH_AGENT_SNAPSHOT':str(self.c)}):self.assertEqual(faults.main(['--agents','codex']),0)
+        for cmd,agents in zip(self.sudo,('claude,codex,pi','codex')):
+            with self.subTest(agents=agents):
+                self.assertEqual(cmd[:8],['sudo','-n','unshare','-n','--mount','--propagation','private','--'])
+                i=cmd.index('-c');self.assertEqual(cmd[i+2:i+5],['sh',str(self.c),'env'])
+                self.assertEqual(cmd[-5:],['--inside','--agents',agents,'--agent-snapshot',str(self.c)])
+                passed=[a for a in cmd if '=' in a and not a.startswith('-')]
+                self.assertIn(f'PATH={self.path}',passed);self.assertIn(f'TMPDIR={self.base}',passed)
+                for name in ('HOH_FAULTS_PI_NODE','HOH_AGENT_SNAPSHOT','HOME'):
+                    self.assertFalse([a for a in passed if a.startswith(name+'=')],name)
+    def test_s2b2_13_each_agent_is_the_registered_copy(self):
+        s=faults.Snapshot(self.c);reg=json.loads((self.c/'snapshot.json').read_text())
+        self.assertEqual(s.path,self.c);self.assertEqual(s.env_path,self.path)
+        for agent in ('claude','codex','pi'):
+            self.assertEqual(s.launcher(agent),self.c/reg['agents'][agent]['launcher_relpath'])
+            self.assertEqual(s.implementation(agent),self.c/reg['agents'][agent]['implementation_relpath'])
+            self.assertEqual(s.version(agent),reg['agents'][agent]['semver'])
+        with patch.object(faults,'SNAPSHOT',s):
+            entry=faults.PiEntry()
+            self.assertEqual((entry.entry,entry.node,entry.home,entry.release,entry.path),
+                             (s.implementation('pi'),str(self.c/'node/bin/node'),self.c,'1.6.1',self.path))
+            runs=[]
+            with patch.object(faults,'case',lambda rec,name,scenario,run,notes,env_overrides:runs.append((name,run))):
+                faults.claude(None);faults.codex(None)
+            seen=[]
+            def run(argv,stdin,cwd,timeout=300,env=None,descendant_grace=5):
+                seen.append((argv,env));return b'',b'',1,faults.record.Stopped('exited')
+            class Proc:
+                def __init__(self,argv,cwd,env=None):seen.append((argv,env));raise RuntimeError('stop here')
+            with patch.object(faults.record,'run',run),patch.object(faults.record,'Proc',Proc),patch.object(faults.record,'workdir',lambda:self.base):
+                for name,fn in runs:
+                    with self.subTest(case=name):
+                        try:fn('http://127.0.0.1:9')
+                        except RuntimeError:pass
+                        argv,env=seen[-1];agent='claude' if name.startswith('fault-') else 'codex'
+                        self.assertIn(str(self.c/f'bin/{agent}'),argv);self.assertNotIn(agent,argv)
+                        self.assertEqual(env['PATH'],self.path)
+                        self.assertEqual((env['DISABLE_AUTOUPDATER'],env['DISABLE_UPDATES']),('1','1'))
+                        self.assertNotEqual(env['HOME'],os.environ.get('HOME'))
+    def test_s2b2_13_version_and_identity_are_the_snapshot_s(self):
+        s=faults.Snapshot(self.c);reg=json.loads((self.c/'snapshot.json').read_text())
+        lines={'claude':b'2.1.333 (Claude Code)\n','codex':b'codex-cli 0.171.0\n'}
+        calls=[]
+        def run(argv,stdin,cwd,timeout=300,env=None,descendant_grace=5):
+            calls.append(argv);agent=Path(argv[-2]).name;return lines[agent],b'',0,faults.record.Stopped('exited')
+        with patch.object(faults,'SNAPSHOT',s),patch.object(faults.record,'run',run):
+            self.assertEqual(faults.snapshot_version('claude'),'2.1.333');self.assertEqual(faults.snapshot_version('codex'),'0.171.0')
+            self.assertEqual([a[-2:] for a in calls],[[str(self.c/'bin/claude'),'--version'],[str(self.c/'bin/codex'),'--version']])
+            lines['claude']=b'2.1.334 (Claude Code)\n'
+            with self.assertRaises(faults.record.RecordingFailed):faults.snapshot_version('claude')
+        ident=s.identity('codex')
+        self.assertEqual(ident['agent_snapshot'],{k:s.verified[k] for k in ('path','snapshot_id','closure_sha256','snapshot_json_sha256')})
+        self.assertEqual(ident['agent_snapshot']['snapshot_id'],self.c.name)
+        for k in ('launcher_relpath','launcher_sha256','implementation_relpath','implementation_sha256'):
+            self.assertEqual(ident[k],reg['agents']['codex'][k],k)
+        self.assertEqual(ident['node_sha256'],reg['node']['sha256'])
+        s.check()
+        self.modify()
+        with self.assertRaises(faults.SnapshotRefused):s.check()
+
+ADR=ROOT/'docs/adr/ADR-045.md'
+CITE=__import__('re').compile(r'_provider-faults/(?P<agent>claude|codex|pi)/(?P<version>[0-9][^/`]*)/(?P<case>[a-z0-9-]+)/stdout\.jsonl:(?P<line>\d+)(?![–\d])')
+
+def rule_rows()->list[tuple[str,str,str]]:
+    """Decision 6's raw-frame rule table: (family, tag cell, citation cell) per row."""
+    text=ADR.read_text();start=text.index('**原始帧规则表');end=text.index('**取消与产品自停之后的帧')
+    rows=[]
+    for line in text[start:end].splitlines():
+        cells=[c.strip() for c in line.split('|')[1:-1]]
+        if len(cells)==4 and cells[0].split()[0] in ('Claude','Codex','Pi'):rows.append((cells[0],cells[2],cells[3]))
+    return rows
+
+def tag_of(family:str,fs:list[dict],i:int)->str|None:
+    """The table's rules as a test-side reader (ADR-045 decision 6, DC-S2-EVIDENCE (1)): the tag of frame i, or None.
+    Independent of the product; S2-c implements the same table as the driver's code."""
+    import re
+    f=fs[i]
+    if family=='Claude':
+        if f.get('type')=='assistant':return {'rate_limit':'quota','server_error':'service','authentication_failed':'auth'}.get(f.get('error'))
+        if f.get('type')=='result':
+            st=f.get('api_error_status')
+            return 'quota' if st==429 else 'service' if isinstance(st,int) and 500<=st<600 else 'auth' if st in (401,403) else None
+        return None
+    if family=='Codex app-server':
+        if f.get('method')!='error' or f.get('params',{}).get('willRetry') is not False:return None
+        info=f['params'].get('error',{}).get('codexErrorInfo')
+        if info=='usageLimitExceeded':return 'quota'
+        if info in ('serverOverloaded','internalServerError'):return 'service'
+        if info=='unauthorized':return 'auth'
+        if isinstance(info,dict):
+            for key in ('responseTooManyFailedAttempts','httpConnectionFailed'):
+                st=(info.get(key) or {}).get('httpStatusCode')
+                if key=='responseTooManyFailedAttempts' and st==429:return 'quota'
+                if key=='responseTooManyFailedAttempts' and isinstance(st,int) and 500<=st<600:return 'service'
+                if key=='httpConnectionFailed' and st in (401,403):return 'auth'
+                if key=='httpConnectionFailed' and isinstance(st,int) and 500<=st<600:return 'service'
+        return None
+    if family=='Codex exec':
+        if f.get('type')!='error':return None
+        m=str(f.get('message',''))
+        return 'quota' if m.startswith('You’ve hit your usage limit') else 'auth' if m.startswith('unexpected status 401 Unauthorized') else None
+    if family=='Pi':
+        if f.get('type')=='response' and f.get('command')=='prompt' and f.get('success') is False and str(f.get('error','')).startswith('No API key found'):return 'auth'
+        if f.get('type')!='agent_end' or f.get('willRetry') is not False:return None
+        prior=[g['message'] for g in fs[:i] if g.get('type') in ('message_end','turn_end') and (g.get('message') or {}).get('role')=='assistant']
+        if not prior or prior[-1].get('stopReason')!='error':return None
+        m=re.match(r'^(\d{3}) (\{.*\})$',str(prior[-1].get('errorMessage','')),re.S)
+        if not m:return None
+        code,err=int(m.group(1)),json.loads(m.group(2)).get('error',{})
+        if code==429 and err.get('type')=='rate_limit_error':return 'quota'
+        if code==400 and err.get('type')=='invalid_request_error' and 'credit balance is too low' in err.get('message',''):return 'quota'
+        return 'service' if 500<=code<600 else 'auth' if code in (401,403) else 'quota' if code==402 else None
+    raise AssertionError(family)
+
+class RuleTable(unittest.TestCase):
+    """ADR-045 S2-b2 item 13: decision 6's rule table cites the re-recordings on the snapshot versions row by row; each
+    cited line exists and has the row's shape and tag (a negative or record-only row's lines carry none), every positive
+    row cites a recording of the snapshot version or says it has none, and every snapshot recording is cited."""
+    def snapshot_versions(self)->dict[str,str]:
+        out={}
+        for prov in FAULTS.glob('*/*/provenance.json'):
+            if 'agent_snapshot' in json.loads(prov.read_text()):out[prov.parts[-3]]=prov.parts[-2]
+        return out
+    def test_s2b2_13_every_snapshot_agent_has_a_recording(self):
+        self.assertEqual(sorted(self.snapshot_versions()),['claude','codex','pi'])
+        ids={json.loads((FAULTS/a/v/'provenance.json').read_text())['agent_snapshot']['snapshot_id'] for a,v in self.snapshot_versions().items()}
+        self.assertEqual(len(ids),1,ids)
+    def test_s2b2_13_each_cited_line_has_its_row_s_shape_and_tag(self):
+        cited=0
+        for family,tag,cell in rule_rows():
+            want=tag if tag in ('auth','quota','service') else None
+            for m in CITE.finditer(cell):
+                with self.subTest(row=family,cite=m.group(0)):
+                    fs=faults.record.frames((FAULTS/m['agent']/m['version']/m['case']/'stdout.jsonl').read_bytes())
+                    n=int(m['line']);self.assertLessEqual(n,len(fs))
+                    self.assertEqual(tag_of(family,fs,n-1),want,fs[n-1]);cited+=1
+        self.assertGreater(cited,20)
+    def test_s2b2_13_positive_rows_cite_the_snapshot_versions(self):
+        versions=self.snapshot_versions();cases=set()
+        for family,tag,cell in rule_rows():
+            agent={'Claude':'claude','Pi':'pi'}.get(family.split()[0],'codex')
+            snap=[m for m in CITE.finditer(cell) if m['version']==versions[agent]];cases|={(agent,m['case']) for m in snap}
+            if tag in ('auth','quota','service'):
+                with self.subTest(row=family,cell=cell[:80]):self.assertTrue(snap or '无录制' in cell,cell)
+        recorded={(a,d.name) for a,v in versions.items() for d in (FAULTS/a/v).iterdir() if d.is_dir()}
+        self.assertEqual(recorded-cases,set())
 
 if __name__=='__main__':unittest.main()
