@@ -1,0 +1,36 @@
+{
+  "agent": "codex",
+  "cli_version": "0.174.0",
+  "case": "exec-read-file-success",
+  "argv": [
+    "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/bin/codex",
+    "exec",
+    "--json",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "-"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 0,
+  "recorded_at": "2026-12-05T19:50:21.307021+00:00",
+  "mode": "live",
+  "notes": "one exec turn: read a file of task-unique content and reply with it",
+  "file_name": "hoh-read-03e89332.txt",
+  "file_content": "HOH-S1B-7237576c9eb44818fa7a481abeca7d4d",
+  "prompt": "Use a shell command to read the file hoh-read-03e89332.txt in the current directory, then reply with its exact content and nothing else. Do not modify any file.",
+  "observed": {
+    "thread_id": "01a247c1-bf3f-7402-8fdb-492000128c60",
+    "model": null,
+    "model_note": "exec --json reports no model",
+    "usage": {
+      "input_tokens": 36006,
+      "cached_input_tokens": 17792,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 88,
+      "reasoning_output_tokens": 0
+    },
+    "native_retries": 0
+  },
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}

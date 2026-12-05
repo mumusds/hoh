@@ -1,0 +1,19 @@
+{
+  "checked_at": "2026-12-05T19:50:23.315797+00:00",
+  "command": [
+    "pi",
+    "auth",
+    "check",
+    "--provider",
+    "zai-coding-cn",
+    "--json",
+    "--no-refresh"
+  ],
+  "exit_code": 0,
+  "result": {
+    "status": "ready",
+    "provider": "zai-coding-cn",
+    "authType": "api_key"
+  },
+  "state": "AUTHENTICATED (api_key, read-only check)"
+}

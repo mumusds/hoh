@@ -1,0 +1,393 @@
+{
+  "cli_version": "1.8.0",
+  "auth": "AUTHENTICATED (api_key, read-only check)",
+  "recording_started_at": "2026-12-05T19:50:22.918689+00:00",
+  "recorded_at": "2026-12-05T19:50:32.744810+00:00",
+  "help_argv": [
+    "<node>",
+    "<pi-coding-agent>/dist/bundle/cli.js",
+    "--help"
+  ],
+  "help_sha256": "a65d16908686f828362c079524559d84f99e3240a6846461aac1eaa16dc7e88a",
+  "agent_snapshot": {
+    "path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a",
+    "snapshot_id": "snap-20261205-ac36c23c147a",
+    "closure_sha256": "ac36c23c147a396f0493dd85f3f2b84d14019ca5a594177b8efb1d65b76f5fb2",
+    "snapshot_json_sha256": "a1cab32f99c5c6e98fe05c23500ca4e5f4605f95cf3f977509574e9b6c188f10"
+  },
+  "launcher_relpath": "bin/pi",
+  "launcher_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+  "implementation_relpath": "pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+  "implementation_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+  "node_relpath": "node/bin/node",
+  "node_sha256": "0adde40d1b7dfa57c8bc83cbc319758c3ec6ebba21363bb2fa752ea6b267ad1b",
+  "entry_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/bin/pi",
+  "entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+  "package_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent",
+  "package_tree_sha256": "c5f46f34eedc598e4b435dbaa9cf0dd8410c00a57dcefaf60bbd2c378f5ea368",
+  "executed_entry_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+  "executed_entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+  "node_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+  "release": "1.8.0",
+  "recorded_cases": [
+    "rpc-read-file-success"
+  ],
+  "selection": "--cases rpc-read-file-success",
+  "identity_before": {
+    "agent_snapshot": {
+      "path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a",
+      "snapshot_id": "snap-20261205-ac36c23c147a",
+      "closure_sha256": "ac36c23c147a396f0493dd85f3f2b84d14019ca5a594177b8efb1d65b76f5fb2",
+      "snapshot_json_sha256": "a1cab32f99c5c6e98fe05c23500ca4e5f4605f95cf3f977509574e9b6c188f10"
+    },
+    "launcher_relpath": "bin/pi",
+    "launcher_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+    "implementation_relpath": "pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+    "implementation_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+    "node_relpath": "node/bin/node",
+    "node_sha256": "0adde40d1b7dfa57c8bc83cbc319758c3ec6ebba21363bb2fa752ea6b267ad1b",
+    "entry_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/bin/pi",
+    "entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+    "package_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent",
+    "package_tree_sha256": "c5f46f34eedc598e4b435dbaa9cf0dd8410c00a57dcefaf60bbd2c378f5ea368",
+    "executed_entry_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+    "executed_entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+    "node_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+    "release": "1.8.0"
+  },
+  "identity_after": {
+    "agent_snapshot": {
+      "path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a",
+      "snapshot_id": "snap-20261205-ac36c23c147a",
+      "closure_sha256": "ac36c23c147a396f0493dd85f3f2b84d14019ca5a594177b8efb1d65b76f5fb2",
+      "snapshot_json_sha256": "a1cab32f99c5c6e98fe05c23500ca4e5f4605f95cf3f977509574e9b6c188f10"
+    },
+    "launcher_relpath": "bin/pi",
+    "launcher_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+    "implementation_relpath": "pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+    "implementation_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+    "node_relpath": "node/bin/node",
+    "node_sha256": "0adde40d1b7dfa57c8bc83cbc319758c3ec6ebba21363bb2fa752ea6b267ad1b",
+    "entry_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/bin/pi",
+    "entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+    "package_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent",
+    "package_tree_sha256": "c5f46f34eedc598e4b435dbaa9cf0dd8410c00a57dcefaf60bbd2c378f5ea368",
+    "executed_entry_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+    "executed_entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+    "node_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+    "release": "1.8.0"
+  },
+  "help_files": {
+    "help.txt": {
+      "sha256_before": "a65d16908686f828362c079524559d84f99e3240a6846461aac1eaa16dc7e88a",
+      "sha256_after": "a65d16908686f828362c079524559d84f99e3240a6846461aac1eaa16dc7e88a"
+    }
+  },
+  "launch": {
+    "executed": [
+      "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+      "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+    ],
+    "launcher_run": false,
+    "env_removed": [],
+    "env_set": {
+      "PI_CODING_AGENT_DIR": "<task>/pi-agent",
+      "TMPDIR": "<task>/tmp",
+      "PI_SKIP_VERSION_CHECK": "1",
+      "PI_OFFLINE": "1",
+      "PI_TELEMETRY": "0"
+    },
+    "agent_dir": {
+      "auth.json": "read-only bind mount of /home/ai/.pi/agent/auth.json; not copied, never read by the recorder"
+    },
+    "namespace": "sudo -n unshare --mount --propagation private; auth.json and /home/ai/.pi bind-mounted read-only; setpriv back to the caller with no_new_privs; every child reports its ids, effective capabilities, no_new_privs, mounts and environment names",
+    "children": [
+      {
+        "uid": 1000,
+        "resuid": [
+          1000,
+          1000,
+          1000
+        ],
+        "resgid": [
+          1000,
+          1000,
+          1000
+        ],
+        "cap_eff": "0000000000000000",
+        "no_new_privs": 1,
+        "argv": [
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+          "--version"
+        ],
+        "mounts": {
+          "/home/ai/dev/s2b3-tmp-TJQryg/rec-1-7L9o/hoh-pi-task-9lchfafw/pi-agent/auth.json": "ro,relatime",
+          "/home/ai/.pi": "ro,relatime"
+        },
+        "PI_MANAGED_INSTALL_ROOT_in_env": false
+      },
+      {
+        "uid": 1000,
+        "resuid": [
+          1000,
+          1000,
+          1000
+        ],
+        "resgid": [
+          1000,
+          1000,
+          1000
+        ],
+        "cap_eff": "0000000000000000",
+        "no_new_privs": 1,
+        "argv": [
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+          "--help"
+        ],
+        "mounts": {
+          "/home/ai/dev/s2b3-tmp-TJQryg/rec-1-7L9o/hoh-pi-task-9lchfafw/pi-agent/auth.json": "ro,relatime",
+          "/home/ai/.pi": "ro,relatime"
+        },
+        "PI_MANAGED_INSTALL_ROOT_in_env": false
+      },
+      {
+        "uid": 1000,
+        "resuid": [
+          1000,
+          1000,
+          1000
+        ],
+        "resgid": [
+          1000,
+          1000,
+          1000
+        ],
+        "cap_eff": "0000000000000000",
+        "no_new_privs": 1,
+        "argv": [
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+          "auth",
+          "check",
+          "--provider",
+          "zai-coding-cn",
+          "--json",
+          "--no-refresh"
+        ],
+        "mounts": {
+          "/home/ai/dev/s2b3-tmp-TJQryg/rec-1-7L9o/hoh-pi-task-9lchfafw/pi-agent/auth.json": "ro,relatime",
+          "/home/ai/.pi": "ro,relatime"
+        },
+        "PI_MANAGED_INSTALL_ROOT_in_env": false
+      },
+      {
+        "uid": 1000,
+        "resuid": [
+          1000,
+          1000,
+          1000
+        ],
+        "resgid": [
+          1000,
+          1000,
+          1000
+        ],
+        "cap_eff": "0000000000000000",
+        "no_new_privs": 1,
+        "argv": [
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+          "--mode",
+          "rpc",
+          "--session-dir",
+          "/home/ai/dev/s2b3-tmp-TJQryg/rec-1-7L9o/hoh-protocol-8shrq8d2/pi-sessions",
+          "--tools",
+          "read,grep,find,ls",
+          "--no-mcp",
+          "--no-extensions",
+          "--provider",
+          "zai-coding-cn",
+          "--model",
+          "glm-5.4",
+          "--thinking",
+          "max"
+        ],
+        "mounts": {
+          "/home/ai/dev/s2b3-tmp-TJQryg/rec-1-7L9o/hoh-pi-task-9lchfafw/pi-agent/auth.json": "ro,relatime",
+          "/home/ai/.pi": "ro,relatime"
+        },
+        "PI_MANAGED_INSTALL_ROOT_in_env": false
+      },
+      {
+        "uid": 1000,
+        "resuid": [
+          1000,
+          1000,
+          1000
+        ],
+        "resgid": [
+          1000,
+          1000,
+          1000
+        ],
+        "cap_eff": "0000000000000000",
+        "no_new_privs": 1,
+        "argv": [
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+          "--help"
+        ],
+        "mounts": {
+          "/home/ai/dev/s2b3-tmp-TJQryg/rec-1-7L9o/hoh-pi-task-9lchfafw/pi-agent/auth.json": "ro,relatime",
+          "/home/ai/.pi": "ro,relatime"
+        },
+        "PI_MANAGED_INSTALL_ROOT_in_env": false
+      },
+      {
+        "uid": 1000,
+        "resuid": [
+          1000,
+          1000,
+          1000
+        ],
+        "resgid": [
+          1000,
+          1000,
+          1000
+        ],
+        "cap_eff": "0000000000000000",
+        "no_new_privs": 1,
+        "argv": [
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+          "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+          "--version"
+        ],
+        "mounts": {
+          "/home/ai/dev/s2b3-tmp-TJQryg/rec-1-7L9o/hoh-pi-task-9lchfafw/pi-agent/auth.json": "ro,relatime",
+          "/home/ai/.pi": "ro,relatime"
+        },
+        "PI_MANAGED_INSTALL_ROOT_in_env": false
+      }
+    ],
+    "entry": "<C'>/node/bin/node <C'>/pi/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js: the agent snapshot's registered copies snap-20261205-ac36c23c147a, never a launcher; the user's agent dir as in S1-b",
+    "model_flags": [
+      "--provider",
+      "zai-coding-cn",
+      "--model",
+      "glm-5.4",
+      "--thinking",
+      "max"
+    ],
+    "model_source": "/home/ai/.pi/agent/settings.json defaultProvider/defaultModel/defaultThinkingLevel, read at record time",
+    "case_flags": [
+      "--tools",
+      "read,grep,find,ls",
+      "--no-mcp",
+      "--no-extensions"
+    ]
+  },
+  "observed": {
+    "rpc-read-file-success": {
+      "session_id": "01a247c1-f5fe-7465-8ac9-5d619719e97a",
+      "requested_model": "glm-5.4",
+      "thinking_level": "max",
+      "resolved_provider": "zai-coding-cn",
+      "resolved_model": "glm-5.4",
+      "response_id": "20261206035028ed97131e63c949e2",
+      "usage": [
+        {
+          "input": 1308,
+          "output": 92,
+          "cacheRead": 128,
+          "cacheWrite": 0,
+          "reasoning": 62,
+          "totalTokens": 1528,
+          "cost": {
+            "input": 0.0018311999999999998,
+            "output": 0.00040480000000000003,
+            "cacheRead": 3.328e-05,
+            "cacheWrite": 0,
+            "total": 0.00226928,
+            "totalFromProvider": false
+          }
+        },
+        {
+          "input": 793,
+          "output": 90,
+          "cacheRead": 768,
+          "cacheWrite": 0,
+          "reasoning": 61,
+          "totalTokens": 1651,
+          "cost": {
+            "input": 0.0011102,
+            "output": 0.00039600000000000003,
+            "cacheRead": 0.00019967999999999999,
+            "cacheWrite": 0,
+            "total": 0.0017058800000000001,
+            "totalFromProvider": false
+          }
+        }
+      ],
+      "native_retries": 0,
+      "final_entry_environ": {
+        "pid": 799427,
+        "exe": "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/node/bin/node",
+        "env_names": [
+          "BASH_DEFAULT_TIMEOUT_MS",
+          "CLAUDE_CODE_CHILD_NOTES_DIR",
+          "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN",
+          "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+          "CLAUDE_CODE_HIDE_CWD",
+          "COREPACK_ENABLE_AUTO_PIN",
+          "DBUS_SESSION_BUS_ADDRESS",
+          "DISABLE_ERROR_REPORTING",
+          "DISABLE_FEEDBACK_COMMAND",
+          "DISABLE_GROWTHBOOK",
+          "DISABLE_TELEMETRY",
+          "DO_NOT_TRACK",
+          "ENABLE_CLAUDEAI_MCP_SERVERS",
+          "GIT_EDITOR",
+          "HOH_ENOSPC_MOUNT",
+          "HOH_PROJECT_ROOT",
+          "HOME",
+          "HTTPS_PROXY",
+          "HTTP_PROXY",
+          "LANG",
+          "LESSCLOSE",
+          "LESSOPEN",
+          "LOGNAME",
+          "LS_COLORS",
+          "MAIL",
+          "NODE_USE_ENV_PROXY",
+          "NO_PROXY",
+          "NoDefaultCurrentDirectoryInExePath",
+          "OLDPWD",
+          "PATH",
+          "PI_CODING_AGENT_DIR",
+          "PI_OFFLINE",
+          "PI_SKIP_VERSION_CHECK",
+          "PI_TELEMETRY",
+          "PWD",
+          "PYTHONDONTWRITEBYTECODE",
+          "SHELL",
+          "SHLVL",
+          "TERM",
+          "TMPDIR",
+          "USER",
+          "XDG_RUNTIME_DIR",
+          "XDG_SESSION_CLASS",
+          "XDG_SESSION_ID",
+          "XDG_SESSION_TYPE",
+          "_",
+          "http_proxy",
+          "https_proxy",
+          "no_proxy"
+        ],
+        "PI_MANAGED_INSTALL_ROOT_in_env": false,
+        "in_case_cgroup": true
+      }
+    }
+  }
+}

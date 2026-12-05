@@ -1,0 +1,1 @@
+Use a shell command to read the file hoh-read-03e89332.txt in the current directory, then reply with its exact content and nothing else. Do not modify any file.

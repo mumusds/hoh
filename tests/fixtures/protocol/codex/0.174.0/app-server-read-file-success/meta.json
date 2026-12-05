@@ -1,0 +1,46 @@
+{
+  "agent": "codex",
+  "cli_version": "0.174.0",
+  "case": "app-server-read-file-success",
+  "argv": [
+    "/home/ai/dev/hoh-agent-snapshots/snap-20261205-ac36c23c147a/bin/codex",
+    "app-server"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 0,
+  "recorded_at": "2026-12-05T19:50:09.329858+00:00",
+  "mode": "live",
+  "notes": "thread/start, then one turn/start: read a file of task-unique content and reply with it, until turn/completed",
+  "file_name": "hoh-read-da02573c.txt",
+  "file_content": "HOH-S1B-7a33c8baddb0b0ff5b6d7c6f610328e2",
+  "prompt": "Use a shell command to read the file hoh-read-da02573c.txt in the current directory, then reply with its exact content and nothing else. Do not modify any file.",
+  "observed": {
+    "thread_id": "01a247c1-8e6e-7ad0-b320-7b4412c92635",
+    "turn_id": "01a247c1-8e92-7c62-a24c-49ee5f604442",
+    "model": "gpt-6-astra",
+    "model_provider": "openai",
+    "usage": {
+      "total": {
+        "totalTokens": 34032,
+        "inputTokens": 33940,
+        "cachedInputTokens": 28800,
+        "cacheWriteInputTokens": 0,
+        "outputTokens": 92,
+        "reasoningOutputTokens": 0
+      },
+      "last": {
+        "totalTokens": 17060,
+        "inputTokens": 17026,
+        "cachedInputTokens": 16768,
+        "cacheWriteInputTokens": 0,
+        "outputTokens": 34,
+        "reasoningOutputTokens": 0
+      },
+      "modelContextWindow": 258400
+    },
+    "native_retries": 0
+  },
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}
