@@ -1,6 +1,8 @@
 //! Counting the members of a series of event ids (docs/adr/ADR-030.md decision 5, M2T15D-202, -352; ADR-025
 //! decision 5's rule: a range on the unique index, no scan of payloads).
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::{PersistError, sqlite_error};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -29,7 +31,7 @@ pub(super) fn count(tx: &Connection, stem: &str) -> Result<u64, PersistError> {
 /// The latest member of the series `stem` by seq (the members [`count`] counts): its kind and payload; none while the
 /// series has none. A staffing series' latest is its epoch's staffing state (docs/adr/ADR-030.md decision 5).
 pub(super) fn latest(
-    conn: &Connection,
+    conn: &dyn Reads,
     stem: &str,
 ) -> Result<Option<(String, serde_json::Value)>, PersistError> {
     let from = format!("{stem}/");
@@ -38,12 +40,8 @@ pub(super) fn latest(
         PersistError::IntegrityViolation(format!("series stem {stem:?} is too long"))
     })?;
     let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT kind, payload_json FROM events WHERE event_id >= ?1 AND event_id < ?2 \
-             AND length(event_id) > ?3 AND substr(event_id, ?3 + 1) NOT GLOB '*[^0-9]*' ORDER BY seq DESC LIMIT 1",
-            params![from, below, skip],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .statement(ReadSql::SeriesLatest)?
+        .query_row(params![from, below, skip], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(sqlite_error)?;
     row.map(|(kind, payload)| {

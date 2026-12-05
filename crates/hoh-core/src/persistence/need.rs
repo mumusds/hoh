@@ -18,6 +18,7 @@
 
 use super::PersistError;
 use super::blockers::{self, Claims};
+use super::read_handle::Reads;
 use super::writer::{Commit, Ctx, Intent, NewEvent};
 use crate::protocol::BlockedReason;
 use rusqlite::Connection;
@@ -361,7 +362,7 @@ pub(super) struct TaskNeed<'a> {
 
 /// Whether task `task_id` of run `run_id` is a round's verifier task.
 pub(super) fn is_verifier(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     task_id: &str,
 ) -> Result<bool, PersistError> {

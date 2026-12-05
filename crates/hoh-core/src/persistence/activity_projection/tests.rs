@@ -1,7 +1,7 @@
 //! M4T06S3-105: no read of the activity projection grows with the Run's history.
 use super::*;
 use crate::persistence::{Options, Store, selftest};
-use rusqlite::StatementStatus;
+use rusqlite::{Connection, StatementStatus};
 use serde_json::{Value, json};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -128,7 +128,7 @@ fn reads(
     vec![
         (
             "ActivityBindingWindow",
-            BINDING_WINDOW,
+            ReadSql::ActivityBindingWindow.sql(),
             vec![
                 V::Integer(generation),
                 text(ROLE),
@@ -137,15 +137,19 @@ fn reads(
                 V::Integer(1),
             ],
         ),
-        ("ActivityInFlight", IN_FLIGHT, vec![text(RUN)]),
+        (
+            "ActivityInFlight",
+            ReadSql::ActivityInFlight.sql(),
+            vec![text(RUN)],
+        ),
         (
             "ActivityLatestRoundWaited",
-            LATEST_ROUND_WAITED,
+            ReadSql::ActivityLatestRoundWaited.sql(),
             vec![text(RUN), V::Integer(h)],
         ),
         (
             "ActivityLatestRunWaiting",
-            LATEST_RUN_WAITING,
+            ReadSql::ActivityLatestRunWaiting.sql(),
             vec![text(RUN), V::Integer(h)],
         ),
     ]
@@ -246,7 +250,11 @@ fn every_read_of_the_module_is_measured() {
     let wrong = measurement_problems(production, &measured);
     assert!(wrong.is_empty(), "{wrong:?}");
     // The window's LIMIT is the size the coverage rule compares with (M4T06S3-200).
-    assert!(BINDING_WINDOW.contains(&format!("LIMIT {WINDOW})")));
+    assert!(
+        ReadSql::ActivityBindingWindow
+            .sql()
+            .contains(&format!("LIMIT {WINDOW})"))
+    );
 }
 
 /// M4T06S3-105: the Run's history grows 8x (settled attempts, tool pairs, messages, usage,
@@ -532,7 +540,15 @@ fn m4t06s3_203_the_plan_check_refuses_an_unbounded_search_and_an_unnamed_virtual
         "SEARCH t USING INDEX tasks_run_state (run_id=? AND state=?)",
     )];
     assert_eq!(plan_problems("R", "SELECT 1", &by_state, &unique).len(), 1);
-    assert!(plan_problems("ActivityInFlight", IN_FLIGHT, &by_state, &unique).is_empty());
+    assert!(
+        plan_problems(
+            "ActivityInFlight",
+            ReadSql::ActivityInFlight.sql(),
+            &by_state,
+            &unique
+        )
+        .is_empty()
+    );
 }
 
 // M4T06S3-102, 106, 107: the CTO's ruling on the service-wait and queue producers, through
@@ -1084,12 +1100,12 @@ fn m4t06s3_200_the_binding_window_walks_only_its_binding() -> R {
             V::Text("R1".to_owned()),
             V::Integer(2),
         ];
-        let plan = plan_of(&world.conn, BINDING_WINDOW, &values)?;
+        let plan = plan_of(&world.conn, ReadSql::ActivityBindingWindow.sql(), &values)?;
         assert!(
             plan.iter().any(|(_, _, l)| l.contains("INDEX ui_events_binding_seq (generation=? AND run_id=? AND role=? AND role_epoch=? AND seq<?)")),
             "N={n}: the window does not search the binding index: {plan:?}"
         );
-        let mut statement = world.conn.prepare(BINDING_WINDOW)?;
+        let mut statement = world.conn.prepare(ReadSql::ActivityBindingWindow.sql())?;
         let mut rows = statement.query(rusqlite::params_from_iter(values.iter()))?;
         let mut read = 0;
         while rows.next()?.is_some() {
@@ -1179,7 +1195,12 @@ fn m4t06s3_304_the_plan_check_refuses_a_sort_or_automatic_index_under_a_limit() 
         row(39, 0, "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"),
         row(49, 0, "USE TEMP B-TREE FOR ORDER BY"),
     ];
-    let admitted = plan_problems("ActivityBindingWindow", BINDING_WINDOW, &window, &unique);
+    let admitted = plan_problems(
+        "ActivityBindingWindow",
+        ReadSql::ActivityBindingWindow.sql(),
+        &window,
+        &unique,
+    );
     if !admitted.is_empty() {
         wrong.push(format!("the window's own plan is refused: {admitted:?}"));
     }

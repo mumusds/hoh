@@ -171,7 +171,7 @@ def other_read(mid: str, var: str, ty: str, sql: str, params: str, mapper: str, 
 OTHER_READS = [
     (1, 'team.rs', '    let (team_revision, config) = match latest {\n',
      other_read('X01', 'latest', 'Option<(i64, String)>', TEAM_SQL, 'params![project_id]',
-                '|r| Ok((r.get(0)?, r.get(1)?))', route=False)),
+                '|r| Ok((r.get(0)?, r.get(1)?))')),
     (2, 'snapshot.rs', '            for a in &mut acs {\n',
      '            let links = match super::ui_projection::reviewer_raw_other_at("X02")? {\n'
      '                Some(other) => evidence_links(&other, acs.iter().flat_map(|a| &a.rows))?,\n'
@@ -234,8 +234,8 @@ OTHER_READS = [
 ]
 
 
-# ADR-044 S1/S2a: the handles at the named inventory sites (the rest of each file is not implied).
-READ_HANDLES = {'ui_projection.rs': 'db', 'ui_task.rs': 'db', 'snapshot.rs': 'conn'}
+# ADR-044 S1/S2a/S2b: the handles at the named inventory sites (the rest of each file is not implied).
+READ_HANDLES = {'ui_projection.rs': 'db', 'ui_task.rs': 'db', 'snapshot.rs': 'conn', 'team.rs': 'conn'}
 
 
 def g1_forms(x: 'Export') -> list[dict]:
@@ -367,7 +367,7 @@ def inject(x: Export, export_marker: str) -> list[dict]:
     for i, (key, file, anchor, stmt) in enumerate(inventory(x.root)[1:], 1):
         mid = f'S{i:02d}'
         if file in READ_HANDLES:
-            continue  # ADR-044 S1/S2a: killed by G1 (see g1)
+            continue  # ADR-044 S1/S2a/S2b: killed by G1 (see g1)
         x.before(file, json.loads(anchor), f'    super::ui_projection::reviewer_split(conn, "{mid}")?;\n')
         mutants.append({'id': mid, 'what': f'COMMIT; BEGIN before inventory read {i}: {key}/{stmt}'})
     # O4-status, task-inner: killed by G1 (see g1).

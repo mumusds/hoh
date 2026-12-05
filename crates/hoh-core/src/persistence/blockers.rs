@@ -4,6 +4,8 @@
 //! transaction; each source releases only its own claims. The sources: `pace` (what blocks the tasks of a run none of
 //! whose tasks can move on), `budget` (a cost limit it cannot enforce), `supervisor` and `commander:<decision_id>`.
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::writer::{self, Change, Commit, Ctx, Intent, NewEvent, StateCas};
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
@@ -60,16 +62,13 @@ impl Claims {
     /// The run's open claims. A row with a set and no claim event (a run M2-T19 blocked) is taken over: its reasons
     /// become the budget's (BUDGET_UNENFORCEABLE) and the pace's (the others) claims, recorded as `migrated`.
     pub(super) fn load(
-        tx: &rusqlite::Connection,
+        tx: &dyn Reads,
         project_id: &str,
         run_id: &str,
     ) -> Result<Claims, PersistError> {
         let stored: String = tx
-            .query_row(
-                "SELECT blocked_reasons_json FROM runs WHERE run_id = ?1",
-                params![run_id],
-                |r| r.get(0),
-            )
+            .statement(ReadSql::ClaimsRunState)?
+            .query_row(params![run_id], |r| r.get(0))
             .map_err(sqlite_error)?;
         // The row's set as it is, a reason that never blocks a run included, so a row holding one differs from the
         // claims' set and is written back without it (M3A-150).
@@ -85,11 +84,8 @@ impl Claims {
         let mut latest: Option<(i64, String)> = None;
         for kind in [CLAIMED, RELEASED] {
             let row: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT seq, payload_json FROM events WHERE run_id = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT 1",
-                    params![run_id, kind],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+                .statement(ReadSql::ClaimsSnapshot)?
+                .query_row(params![run_id, kind], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()
                 .map_err(sqlite_error)?;
             if row.as_ref().map(|r| r.0) > latest.as_ref().map(|l| l.0) {
@@ -139,11 +135,7 @@ impl Claims {
             }
         }
         // Claim events written before their snapshot: replayed.
-        let mut statement = tx
-            .prepare(
-                "SELECT kind, payload_json FROM events WHERE run_id = ?1 AND kind IN (?2, ?3) ORDER BY seq",
-            )
-            .map_err(sqlite_error)?;
+        let mut statement = tx.statement(ReadSql::ClaimsEvents)?;
         let rows: Vec<(String, String)> = statement
             .query_map(params![run_id, CLAIMED, RELEASED], |r| {
                 Ok((r.get(0)?, r.get(1)?))

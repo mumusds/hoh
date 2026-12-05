@@ -31,6 +31,68 @@ pub(in crate::persistence) enum ReadSql {
     ReportStatus,
     RunPriceKnown,
     RunCost,
+    QuestionBlockedTasks,
+    QuestionDecision,
+    QuestionAskedSeq,
+    QuestionClaimSeq,
+    RuntimeQuestion,
+    TaskRefusalQuestion,
+    TaskQuestion,
+    QuestionCandidateState,
+    ClaimsRunState,
+    ClaimsSnapshot,
+    ClaimsEvents,
+    PendingFirstInput,
+    TeamAtRevision,
+    TeamBindings,
+    TeamVerdictCount,
+    TeamLastVerdict,
+    ResourceLagProject,
+    TeamLatest,
+    TeamViewBindings,
+    SeriesLatest,
+    ResourceLatest,
+    SpecAuthors,
+    SpecIdentities,
+    SpecQuestions,
+    RunSpecId,
+    ReadinessRevision,
+    RevisionRequirements,
+    RevisionCriteria,
+    PlanRequirements,
+    PlanDependencies,
+    PlanTaskIds,
+    SpecReviewOpened,
+    ReviewSpecDigest,
+    SpecReviewRun,
+    IndexedRequirements,
+    IndexedCriteria,
+    TraceRun,
+    TraceLatestCandidate,
+    TraceCandidates,
+    TraceEvidence,
+    TraceResults,
+    TraceTasks,
+    BaselineUnsettled,
+    BaselineTestsAsked,
+    BaselineTestEvent,
+    BaselineCandidate,
+    BaselineEvidence,
+    RunSnapshot,
+    DegradedTracking,
+    RunLiveAttempts,
+    ActivityLatestRoundWaited,
+    ActivityLatestRunWaiting,
+    ActivityBindingWindow,
+    ActivityInFlight,
+    ActivityLatestSessionModel,
+    IssueCandidateOrder,
+    IssueVetoes,
+    IssueObservations,
+    IssueAcceptanceRows,
+    RunIssues,
+    ProgressTaskRequirements,
+    PreviousSpec,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +112,7 @@ pub(in crate::persistence) enum RouteSql {
 }
 
 impl ReadSql {
-    pub(in crate::persistence) const ALL: [ReadSql; 26] = [
+    pub(in crate::persistence) const ALL: [ReadSql; 88] = [
         ReadSql::H,
         ReadSql::SnapshotRunSpec,
         ReadSql::SnapshotScope,
@@ -77,6 +139,68 @@ impl ReadSql {
         ReadSql::ReportStatus,
         ReadSql::RunPriceKnown,
         ReadSql::RunCost,
+        ReadSql::QuestionBlockedTasks,
+        ReadSql::QuestionDecision,
+        ReadSql::QuestionAskedSeq,
+        ReadSql::QuestionClaimSeq,
+        ReadSql::RuntimeQuestion,
+        ReadSql::TaskRefusalQuestion,
+        ReadSql::TaskQuestion,
+        ReadSql::QuestionCandidateState,
+        ReadSql::ClaimsRunState,
+        ReadSql::ClaimsSnapshot,
+        ReadSql::ClaimsEvents,
+        ReadSql::PendingFirstInput,
+        ReadSql::TeamAtRevision,
+        ReadSql::TeamBindings,
+        ReadSql::TeamVerdictCount,
+        ReadSql::TeamLastVerdict,
+        ReadSql::ResourceLagProject,
+        ReadSql::TeamLatest,
+        ReadSql::TeamViewBindings,
+        ReadSql::SeriesLatest,
+        ReadSql::ResourceLatest,
+        ReadSql::SpecAuthors,
+        ReadSql::SpecIdentities,
+        ReadSql::SpecQuestions,
+        ReadSql::RunSpecId,
+        ReadSql::ReadinessRevision,
+        ReadSql::RevisionRequirements,
+        ReadSql::RevisionCriteria,
+        ReadSql::PlanRequirements,
+        ReadSql::PlanDependencies,
+        ReadSql::PlanTaskIds,
+        ReadSql::SpecReviewOpened,
+        ReadSql::ReviewSpecDigest,
+        ReadSql::SpecReviewRun,
+        ReadSql::IndexedRequirements,
+        ReadSql::IndexedCriteria,
+        ReadSql::TraceRun,
+        ReadSql::TraceLatestCandidate,
+        ReadSql::TraceCandidates,
+        ReadSql::TraceEvidence,
+        ReadSql::TraceResults,
+        ReadSql::TraceTasks,
+        ReadSql::BaselineUnsettled,
+        ReadSql::BaselineTestsAsked,
+        ReadSql::BaselineTestEvent,
+        ReadSql::BaselineCandidate,
+        ReadSql::BaselineEvidence,
+        ReadSql::RunSnapshot,
+        ReadSql::DegradedTracking,
+        ReadSql::RunLiveAttempts,
+        ReadSql::ActivityLatestRoundWaited,
+        ReadSql::ActivityLatestRunWaiting,
+        ReadSql::ActivityBindingWindow,
+        ReadSql::ActivityInFlight,
+        ReadSql::ActivityLatestSessionModel,
+        ReadSql::IssueCandidateOrder,
+        ReadSql::IssueVetoes,
+        ReadSql::IssueObservations,
+        ReadSql::IssueAcceptanceRows,
+        ReadSql::RunIssues,
+        ReadSql::ProgressTaskRequirements,
+        ReadSql::PreviousSpec,
     ];
 
     pub(in crate::persistence) const fn sql(self) -> &'static str {
@@ -193,6 +317,258 @@ impl ReadSql {
             ReadSql::RunCost => {
                 "SELECT count(*) FILTER (WHERE a.cost_usd IS NULL), COALESCE(sum(a.cost_usd), 0) FROM attempts a \
              JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1"
+            }
+            ReadSql::QuestionBlockedTasks => {
+                "SELECT task_id FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED' \
+                 AND blocked_reason = 'NEED_DECISION' ORDER BY created_seq, task_id"
+            }
+            ReadSql::QuestionDecision => {
+                "SELECT payload_json, state FROM decisions WHERE decision_id = ?1 AND run_id = ?2"
+            }
+            ReadSql::QuestionAskedSeq => {
+                "SELECT min(seq) FROM events WHERE run_id = ?1 AND kind = ?2 \
+             AND json_extract(payload_json, '$.question_id') = ?3"
+            }
+            ReadSql::QuestionClaimSeq => {
+                "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?1 AND kind = 'run.blocker_claimed' \
+         AND json_extract(payload_json, '$.source') = ?2"
+            }
+            ReadSql::RuntimeQuestion => {
+                "SELECT seq, event_id, payload_json FROM events WHERE run_id = ?1 AND kind = ?2 \
+             AND json_extract(payload_json, '$.reason') = ?3 ORDER BY seq DESC LIMIT 1"
+            }
+            ReadSql::TaskRefusalQuestion => {
+                "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' \
+             AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') IN \
+             ('local_repairs_exhausted', 'protocol_repairs_exhausted', 'reverify_exhausted') \
+             AND seq > coalesce((SELECT max(c.seq) FROM events c WHERE c.kind = 'repair.refusal_cleared' \
+             AND c.run_id = ?1 AND json_extract(c.payload_json, '$.task_id') = ?2), 0) ORDER BY seq DESC LIMIT 1"
+            }
+            ReadSql::TaskQuestion => {
+                "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' \
+             AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') <> 'repair_refused' \
+             ORDER BY seq DESC LIMIT 1"
+            }
+            ReadSql::QuestionCandidateState => {
+                "SELECT state FROM candidates WHERE candidate_id = ?1"
+            }
+            ReadSql::ClaimsRunState => "SELECT blocked_reasons_json FROM runs WHERE run_id = ?1",
+            ReadSql::ClaimsSnapshot => {
+                "SELECT seq, payload_json FROM events WHERE run_id = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT 1"
+            }
+            ReadSql::ClaimsEvents => {
+                "SELECT kind, payload_json FROM events WHERE run_id = ?1 AND kind IN (?2, ?3) ORDER BY seq"
+            }
+            ReadSql::PendingFirstInput => {
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE message_id = ?1 AND state <> 'ACKED')"
+            }
+            ReadSql::TeamAtRevision => {
+                "SELECT config_json FROM team_revisions WHERE project_id = ?1 AND revision = ?2"
+            }
+            ReadSql::TeamBindings => {
+                "SELECT role, agent, model, role_epoch, config_revision, session_id \
+             FROM role_bindings WHERE run_id = ?1 AND (?2 IS NULL OR role = ?2)"
+            }
+            ReadSql::TeamVerdictCount => {
+                "SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) \
+             AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3"
+            }
+            ReadSql::TeamLastVerdict => {
+                "SELECT kind, json_extract(payload_json, '$.reason'), json_extract(payload_json, '$.detail') \
+             FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 \
+             AND json_extract(payload_json, '$.config_revision') = ?3 ORDER BY seq DESC LIMIT 1"
+            }
+            ReadSql::ResourceLagProject => "SELECT project_id FROM runs WHERE run_id = ?1",
+            ReadSql::TeamLatest => {
+                "SELECT revision, config_json FROM team_revisions WHERE project_id = ?1 AND state = 'APPLIED' \
+             ORDER BY revision DESC LIMIT 1"
+            }
+            ReadSql::TeamViewBindings => {
+                "SELECT role, agent, model, role_epoch, config_revision, session_id, state, blocked_reason, missing_json \
+             FROM role_bindings WHERE run_id = ?1"
+            }
+            ReadSql::SeriesLatest => {
+                "SELECT kind, payload_json FROM events WHERE event_id >= ?1 AND event_id < ?2 \
+             AND length(event_id) > ?3 AND substr(event_id, ?3 + 1) NOT GLOB '*[^0-9]*' ORDER BY seq DESC LIMIT 1"
+            }
+            ReadSql::ResourceLatest => {
+                "SELECT payload_json FROM events WHERE run_id = ?1 AND kind = 'resource.pinned' AND json_extract(payload_json, '$.role') = ?2 AND (?3 IS NULL OR json_extract(payload_json, '$.resource_bundle_version') = ?3) ORDER BY seq DESC LIMIT 1"
+            }
+            ReadSql::SpecAuthors => {
+                "WITH roles(run_id, role) AS (\
+               SELECT ?1, 'commander' \
+               UNION SELECT t.run_id, t.role FROM tasks t WHERE t.task_id IN (\
+                 SELECT json_extract(payload_json, '$.task_id') FROM events WHERE project_id = ?2 \
+                   AND kind IN ('spec.draft_completed','spec.drafting') AND json_extract(payload_json, '$.spec_sha256') = ?3)) \
+             SELECT b.session_id FROM role_bindings b JOIN roles r ON r.run_id = b.run_id AND r.role = b.role \
+               WHERE b.session_id IS NOT NULL \
+             UNION SELECT a.session_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+               JOIN roles r ON r.run_id = t.run_id AND r.role = t.role WHERE a.session_id IS NOT NULL \
+             UNION SELECT s.session_id FROM events e JOIN sessions s \
+               ON s.session_id = json_extract(e.payload_json, '$.session_id') \
+               JOIN roles r ON r.run_id = e.run_id AND r.role = s.role WHERE e.kind = 'session.native'"
+            }
+            ReadSql::SpecIdentities => {
+                "SELECT s.agent, s.native_id FROM sessions s WHERE s.session_id = ?1 AND s.native_id IS NOT NULL \
+             UNION SELECT s.agent, json_extract(e.payload_json, '$.native_id') FROM events e JOIN sessions s \
+               ON s.session_id = json_extract(e.payload_json, '$.session_id') \
+               WHERE s.session_id = ?1 AND e.kind = 'session.native' \
+                 AND json_extract(e.payload_json, '$.native_id') IS NOT NULL"
+            }
+            ReadSql::SpecQuestions => {
+                "SELECT payload_json FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.spec_id') = ?2 \
+             ORDER BY seq DESC LIMIT 1"
+            }
+            ReadSql::RunSpecId => "SELECT spec_id FROM runs WHERE run_id = ?1",
+            ReadSql::ReadinessRevision => "SELECT revision, sha256 FROM specs WHERE spec_id = ?1",
+            ReadSql::RevisionRequirements => {
+                "SELECT requirement_id, release_class FROM requirements WHERE spec_id = ?1 ORDER BY requirement_id"
+            }
+            ReadSql::RevisionCriteria => {
+                "SELECT ac_id, body, check_id FROM acceptance_criteria WHERE spec_id = ?1 AND requirement_id = ?2 \
+             ORDER BY ac_id"
+            }
+            ReadSql::PlanRequirements => {
+                "SELECT requirement_id FROM task_requirements WHERE task_id = ?1 AND spec_id = ?2 ORDER BY requirement_id"
+            }
+            ReadSql::PlanDependencies => {
+                "SELECT depends_on FROM task_dependencies WHERE task_id = ?1 ORDER BY depends_on"
+            }
+            ReadSql::PlanTaskIds => {
+                "SELECT DISTINCT json_extract(j.value, '$.task_id') FROM events e, \
+             json_each(json_extract(e.payload_json, '$.tasks')) j \
+             WHERE e.run_id = ?1 AND e.kind = 'plan.imported' \
+             AND json_extract(j.value, '$.task_id') IN (SELECT task_id FROM tasks WHERE run_id = ?1)"
+            }
+            ReadSql::SpecReviewOpened => {
+                "SELECT project_id, payload_json FROM events WHERE kind = ?1 \
+             AND json_extract(payload_json, '$.spec_id') = ?2 \
+             ORDER BY json_extract(payload_json, '$.state') = 'CURRENT' DESC, seq DESC LIMIT 1"
+            }
+            ReadSql::ReviewSpecDigest => "SELECT sha256 FROM specs WHERE spec_id = ?1",
+            ReadSql::SpecReviewRun => {
+                "SELECT json_extract(payload_json, '$.run_id') FROM events WHERE kind = ?1 \
+             AND json_extract(payload_json, '$.review_id') = ?2 ORDER BY seq LIMIT 1"
+            }
+            ReadSql::IndexedRequirements => {
+                "SELECT requirement_id,title,release_class FROM requirements WHERE spec_id=?1 ORDER BY requirement_id"
+            }
+            ReadSql::IndexedCriteria => {
+                "SELECT ac_id,body,check_id FROM acceptance_criteria WHERE spec_id=?1 AND requirement_id=?2 ORDER BY ac_id"
+            }
+            ReadSql::TraceRun => {
+                "SELECT r.spec_id, s.revision, s.sha256 FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id \
+             WHERE r.run_id = ?1"
+            }
+            ReadSql::TraceLatestCandidate => {
+                "SELECT c.candidate_id, c.spec_sha256, coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id \
+               AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) \
+               AS frozen FROM candidates c WHERE c.run_id = ?1 ORDER BY frozen DESC, c.rowid DESC LIMIT 1"
+            }
+            ReadSql::TraceCandidates => {
+                "SELECT candidate_id, state FROM candidates WHERE run_id = ?1 ORDER BY rowid"
+            }
+            ReadSql::TraceEvidence => {
+                "SELECT e.evidence_id, e.candidate_id, e.check_id, e.outcome FROM evidence e \
+             LEFT JOIN candidates c ON c.candidate_id = e.candidate_id \
+             LEFT JOIN attempts p ON p.attempt_id = e.attempt_id LEFT JOIN tasks t ON t.task_id = p.task_id \
+             WHERE c.run_id = ?1 OR (c.candidate_id IS NULL AND t.run_id = ?1) ORDER BY e.rowid"
+            }
+            ReadSql::TraceResults => {
+                "SELECT a.ac_id, s.revision, a.candidate_id, a.evidence_id, a.status FROM acceptance_results a \
+             JOIN specs s ON s.spec_id = a.spec_id LEFT JOIN candidates c ON c.candidate_id = a.candidate_id \
+             LEFT JOIN evidence e ON e.evidence_id = a.evidence_id LEFT JOIN attempts p ON p.attempt_id = e.attempt_id \
+             LEFT JOIN tasks t ON t.task_id = p.task_id \
+             WHERE c.run_id = ?1 OR (c.candidate_id IS NULL AND t.run_id = ?1) ORDER BY a.rowid"
+            }
+            ReadSql::TraceTasks => {
+                "SELECT t.task_id, (SELECT json_group_array(requirement_id) FROM (SELECT DISTINCT requirement_id \
+           FROM task_requirements q WHERE q.task_id = t.task_id ORDER BY requirement_id)) \
+         FROM tasks t WHERE t.run_id = ?1 ORDER BY t.created_seq, t.task_id"
+            }
+            ReadSql::BaselineUnsettled => {
+                "SELECT e.run_id, e.event_id, json_extract(e.payload_json, '$.pid'), \
+           json_extract(e.payload_json, '$.boot_id'), json_extract(e.payload_json, '$.process_start_id'), \
+           json_extract(e.payload_json, '$.log') FROM events e \
+         WHERE e.kind = ?1 AND (?2 IS NULL OR e.project_id = ?2) AND (?3 IS NULL OR e.run_id = ?3) \
+           AND NOT EXISTS (SELECT 1 FROM events x WHERE x.kind = ?4 AND x.run_id = e.run_id \
+             AND json_extract(x.payload_json, '$.process') = e.event_id) ORDER BY e.seq"
+            }
+            ReadSql::BaselineTestsAsked => {
+                "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND (event_id = ?2 OR (kind = 'question.answered' \
+           AND json_extract(payload_json, '$.question_id') = ?2)))"
+            }
+            ReadSql::BaselineTestEvent => "SELECT payload_json FROM events WHERE event_id = ?1",
+            ReadSql::BaselineCandidate => {
+                "SELECT c.candidate_id FROM candidates c WHERE c.run_id = ?1 ORDER BY coalesce((SELECT max(e.seq) \
+               FROM events e WHERE e.run_id = c.run_id AND e.kind = 'candidate.frozen' \
+               AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) DESC, c.rowid DESC LIMIT 1"
+            }
+            ReadSql::BaselineEvidence => {
+                "SELECT a.path FROM evidence e JOIN artifacts a ON a.artifact_id = e.artifact_id \
+             WHERE e.candidate_id = ?1 ORDER BY e.rowid"
+            }
+            ReadSql::RunSnapshot => {
+                "SELECT run_id, project_id, state, mode, revision, resume_state, blocked_reason FROM runs \
+                 WHERE run_id = ?1"
+            }
+            ReadSql::DegradedTracking => {
+                "SELECT json_extract(payload_json, '$.attempt_id'), coalesce(json_extract(payload_json, '$.reason'), '') \
+             FROM events WHERE run_id = ?1 AND kind = 'attempt.tracking' \
+             AND json_extract(payload_json, '$.tracking') = 'proc' ORDER BY seq"
+            }
+            ReadSql::RunLiveAttempts => {
+                "SELECT a.attempt_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1 \
+             AND a.state IN ('PREPARED', 'STARTING', 'RUNNING') ORDER BY a.attempt_id"
+            }
+            ReadSql::ActivityLatestRoundWaited => {
+                "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'schedule.round' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waited') JOIN tasks t ON t.task_id = json_each.value"
+            }
+            ReadSql::ActivityLatestRunWaiting => {
+                "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'run.waiting' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waiting') JOIN tasks t ON t.task_id = json_each.value"
+            }
+            ReadSql::ActivityBindingWindow => {
+                "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq FROM ui_event_index INDEXED BY ui_events_binding_seq WHERE generation = ?1 AND run_id = ?4 AND role = ?2 AND role_epoch = ?5 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq"
+            }
+            ReadSql::ActivityLatestSessionModel => {
+                "SELECT a.role_epoch, a.resolved_model FROM (SELECT rowid FROM attempts WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1) w JOIN attempts a ON a.rowid = w.rowid"
+            }
+            ReadSql::ActivityInFlight => {
+                "SELECT t.role, a.role_epoch, a.state, a.pid, a.resolved_model FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
+            }
+            ReadSql::IssueCandidateOrder => {
+                "SELECT json_extract(payload_json, '$.candidate_id'), min(seq) FROM events \
+             WHERE run_id = ?1 AND kind = 'candidate.frozen' GROUP BY 1"
+            }
+            ReadSql::IssueVetoes => {
+                "SELECT DISTINCT ev.candidate_id FROM evidence ev JOIN candidates c ON c.candidate_id = ev.candidate_id \
+             WHERE c.run_id = ?1 AND ev.outcome = 'INVALID'"
+            }
+            ReadSql::IssueObservations => {
+                "SELECT event_id, kind, payload_json FROM events WHERE run_id = ?1 AND (kind = ?2 OR (kind = 'issue.opened' \
+             AND json_extract(payload_json, '$.source') = 'change_request')) ORDER BY seq"
+            }
+            ReadSql::IssueAcceptanceRows => {
+                "SELECT ar.ac_id, ar.candidate_id, ar.status, ar.reason, \
+                 coalesce(s.sha256 = c.spec_sha256, 0), \
+                 coalesce((SELECT r.release_class FROM acceptance_criteria a JOIN requirements r \
+                   ON r.requirement_id = a.requirement_id AND r.spec_id = a.spec_id \
+                   WHERE a.ac_id = ar.ac_id AND a.spec_id = ar.spec_id), '') = 'degradable', \
+                 (SELECT payload_json FROM events WHERE event_id = ar.evidence_id || '/evidence') \
+                 FROM acceptance_results ar JOIN candidates c ON c.candidate_id = ar.candidate_id \
+                 LEFT JOIN specs s ON s.spec_id = ar.spec_id WHERE c.run_id = ?1 ORDER BY ar.rowid"
+            }
+            ReadSql::RunIssues => {
+                "SELECT i.issue_id, coalesce(i.candidate_id, ''), i.fingerprint, i.state, \
+             (SELECT e.payload_json FROM events e WHERE e.run_id = i.run_id AND e.kind = 'issue.opened' \
+               AND json_extract(e.payload_json, '$.issue_id') = i.issue_id ORDER BY e.seq LIMIT 1) \
+             FROM issues i WHERE i.run_id = ?1 ORDER BY i.issue_id"
+            }
+            ReadSql::ProgressTaskRequirements => {
+                "SELECT DISTINCT q.requirement_id FROM task_requirements q JOIN tasks t ON t.task_id = q.task_id WHERE t.run_id = ?1"
+            }
+            ReadSql::PreviousSpec => {
+                "SELECT spec_id FROM specs WHERE project_id = ?1 AND revision < ?2 ORDER BY revision DESC LIMIT 1"
             }
         }
     }

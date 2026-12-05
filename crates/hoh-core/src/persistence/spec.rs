@@ -4,6 +4,9 @@
 mod tasks;
 pub(super) use tasks::replace_after_import;
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
+
 use super::commands::SubmitCommand;
 use super::writer::{self, Change, Commit, Ctx, Entity, NewEvent, StateCas};
 use super::{PersistError, sqlite_error};
@@ -11,7 +14,7 @@ use crate::ids::child_id;
 use crate::lifecycle::Lifecycle as _;
 use crate::protocol::{ApproveSpec, ProposeSpecChange, RunState, SpecDecision};
 use crate::specindex::{self, Index, IndexError, Source};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
 /// A workspace snapshot read by the host, including the existing bytes and their Git tracking identity.
@@ -578,16 +581,34 @@ pub(super) fn failed(
 }
 
 /// Reconstruct only the approved semantic index from its derived rows; source-byte digests are not impact edges.
-pub(super) fn indexed(tx: &Connection, spec: &str) -> Result<Value, PersistError> {
-    let rows = tx.prepare("SELECT requirement_id,title,release_class FROM requirements WHERE spec_id=?1 ORDER BY requirement_id").map_err(sqlite_error)?
-        .query_map(params![spec],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
-        .map_err(sqlite_error)?.collect::<Result<Vec<_>,_>>().map_err(sqlite_error)?;
+pub(super) fn indexed(tx: &dyn Reads, spec: &str) -> Result<Value, PersistError> {
+    let rows = tx
+        .statement(ReadSql::IndexedRequirements)?
+        .query_map(params![spec], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
     let mut requirements = Vec::new();
     let mut scenarios = Vec::new();
     for (id, title, class) in rows {
-        let criteria=tx.prepare("SELECT ac_id,body,check_id FROM acceptance_criteria WHERE spec_id=?1 AND requirement_id=?2 ORDER BY ac_id").map_err(sqlite_error)?
-            .query_map(params![spec,id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
-            .map_err(sqlite_error)?.collect::<Result<Vec<_>,_>>().map_err(sqlite_error)?;
+        let criteria = tx
+            .statement(ReadSql::IndexedCriteria)?
+            .query_map(params![spec, id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error)?;
         let mut acceptance = Vec::new();
         for (ac, body, check) in criteria {
             let body: Value = serde_json::from_str(&body).map_err(|e| {

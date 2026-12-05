@@ -3,6 +3,8 @@
 //! confirm fixed and what they confirmed; and `settle_all`, which materialises whether each Issue of a run is resolved
 //! (the state function of `verification::issues`) in every transaction that writes a fact, a row, a veto or an Issue.
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
 use crate::verification::acceptance;
@@ -645,36 +647,21 @@ pub(super) struct Row {
 /// Run `run_id`'s Issues and its world: the freeze order, the vetoes, the observation facts (a change request's
 /// `issue.opened` read as present, M2T18D-701, -800) and, when `rows` or an acceptance Issue needs them, the acceptance
 /// rows of its candidates.
-fn world(conn: &Connection, run_id: &str, rows: bool) -> Result<World, PersistError> {
+fn world(conn: &dyn Reads, run_id: &str, rows: bool) -> Result<World, PersistError> {
     let mut world = World::default();
-    let mut statement = conn
-        .prepare(
-            "SELECT json_extract(payload_json, '$.candidate_id'), min(seq) FROM events \
-             WHERE run_id = ?1 AND kind = 'candidate.frozen' GROUP BY 1",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::IssueCandidateOrder)?;
     world.order = statement
         .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(sqlite_error)?
         .collect::<Result<_, _>>()
         .map_err(sqlite_error)?;
-    let mut statement = conn
-        .prepare(
-            "SELECT DISTINCT ev.candidate_id FROM evidence ev JOIN candidates c ON c.candidate_id = ev.candidate_id \
-             WHERE c.run_id = ?1 AND ev.outcome = 'INVALID'",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::IssueVetoes)?;
     world.vetoed = statement
         .query_map(params![run_id], |r| r.get(0))
         .map_err(sqlite_error)?
         .collect::<Result<_, _>>()
         .map_err(sqlite_error)?;
-    let mut statement = conn
-        .prepare(
-            "SELECT event_id, kind, payload_json FROM events WHERE run_id = ?1 AND (kind = ?2 OR (kind = 'issue.opened' \
-             AND json_extract(payload_json, '$.source') = 'change_request')) ORDER BY seq",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::IssueObservations)?;
     let events: Vec<(String, String, String)> = statement
         .query_map(params![run_id, OBSERVATION], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -708,18 +695,7 @@ fn world(conn: &Connection, run_id: &str, rows: bool) -> Result<World, PersistEr
         });
     }
     if rows {
-        let mut statement = conn
-            .prepare(
-                "SELECT ar.ac_id, ar.candidate_id, ar.status, ar.reason, \
-                 coalesce(s.sha256 = c.spec_sha256, 0), \
-                 coalesce((SELECT r.release_class FROM acceptance_criteria a JOIN requirements r \
-                   ON r.requirement_id = a.requirement_id AND r.spec_id = a.spec_id \
-                   WHERE a.ac_id = ar.ac_id AND a.spec_id = ar.spec_id), '') = 'degradable', \
-                 (SELECT payload_json FROM events WHERE event_id = ar.evidence_id || '/evidence') \
-                 FROM acceptance_results ar JOIN candidates c ON c.candidate_id = ar.candidate_id \
-                 LEFT JOIN specs s ON s.spec_id = ar.spec_id WHERE c.run_id = ?1 ORDER BY ar.rowid",
-            )
-            .map_err(sqlite_error)?;
+        let mut statement = conn.statement(ReadSql::IssueAcceptanceRows)?;
         world.rows = statement
             .query_map(params![run_id], |r| {
                 let (ac, status, reason): (String, String, String) =
@@ -747,15 +723,8 @@ fn world(conn: &Connection, run_id: &str, rows: bool) -> Result<World, PersistEr
 
 /// Run `run_id`'s Issues as the state function reads them: an acceptance failure's (its `issue.opened` says so) by its
 /// AC and test, any other by its fingerprint; with its state now.
-fn issues(conn: &Connection, run_id: &str) -> Result<Vec<Row>, PersistError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT i.issue_id, coalesce(i.candidate_id, ''), i.fingerprint, i.state, \
-             (SELECT e.payload_json FROM events e WHERE e.run_id = i.run_id AND e.kind = 'issue.opened' \
-               AND json_extract(e.payload_json, '$.issue_id') = i.issue_id ORDER BY e.seq LIMIT 1) \
-             FROM issues i WHERE i.run_id = ?1 ORDER BY i.issue_id",
-        )
-        .map_err(sqlite_error)?;
+fn issues(conn: &dyn Reads, run_id: &str) -> Result<Vec<Row>, PersistError> {
+    let mut statement = conn.statement(ReadSql::RunIssues)?;
     let found: Vec<(String, String, String, String, Option<String>)> = statement
         .query_map(params![run_id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
@@ -790,7 +759,7 @@ fn issues(conn: &Connection, run_id: &str) -> Result<Vec<Row>, PersistError> {
 
 /// Whether each Issue of run `run_id` is resolved, evaluated now (decision 10's deciding readers): its state as read
 /// and the judgement.
-pub(super) fn judged(conn: &Connection, run_id: &str) -> Result<Vec<(Row, Judged)>, PersistError> {
+pub(super) fn judged(conn: &dyn Reads, run_id: &str) -> Result<Vec<(Row, Judged)>, PersistError> {
     let issues = issues(conn, run_id)?;
     let rows = issues
         .iter()

@@ -565,13 +565,13 @@ const SQL_HELPERS: &[Helper] = &[
         Arg::StmtId,
         &["id", "params"],
     ),
-    Helper("trace", "rows", None, 1, Arg::Text, &["sql"]),
+    Helper("trace", "rows", None, 1, Arg::ReadSql, &["sql"]),
     Helper(
         "activity_projection",
         "latest_marks",
         None,
         1,
-        Arg::Text,
+        Arg::ReadSql,
         &["sql"],
     ),
     Helper("results", "ids", None, 1, Arg::ReadSql, &["sql"]),
@@ -2188,9 +2188,9 @@ const PROBE_FN: &str = "\n/// Guard mutant: a read on getRun's path.\npub(super)
 const CLOSING_TAIL: &str = "\n#[cfg(test)]\npub(super) mod tests;\n";
 const QUESTIONS_USE: &str = "use super::blockers::{self, Claims};\n";
 const TASK_QUESTION: &str = "    let refusal = refused.contains(task);\n";
-const COMMANDER: &str = "    let seq = asked_seq(conn, run_id, decision_id)?;\n";
-const MS4_FROM: &str = "            \"SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) \\\n             AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3\",\n";
-const MS4_TO: &str = "            &(\"SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) \\\n             AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3\"\n                .to_owned()\n                + \" AND seq > 0\"),\n";
+const COMMANDER: &str = "    let seq = asked_seq(db, run_id, decision_id)?;\n";
+const MS4_FROM: &str = "        .statement(ReadSql::TeamVerdictCount)?\n        .query_row(\n";
+const MS4_TO: &str = "        .query_row(\n            &(\"SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) \\\n             AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3\"\n                .to_owned()\n                + \" AND seq > 0\"),\n";
 
 /// DC-CR046e amendment 2 (M4-T06 S3 fix3, M4T06S3-300): the text guard fails CLOSED. Every
 /// mutant below adds a statement that is in no list to a function of getRun's path, in a form the
@@ -2214,7 +2214,7 @@ fn cr046e_amendment2_the_text_guard_fails_closed_on_every_bypass_form() -> R {
             vec![(
                 "questions.rs",
                 COMMANDER,
-                "    let _details = super::consult::task_details(conn, decision_id).ok();\n    let seq = asked_seq(conn, run_id, decision_id)?;\n",
+                "    let _details = super::consult::task_details(db, decision_id).ok();\n    let seq = asked_seq(db, run_id, decision_id)?;\n",
             )],
         ),
         (
@@ -2272,7 +2272,7 @@ fn cr046e_amendment2_the_text_guard_fails_closed_on_every_bypass_form() -> R {
                 (
                     "questions.rs",
                     COMMANDER,
-                    "    let _probe = super::consult::probe_cr046e(conn, run_id)?;\n    let seq = asked_seq(conn, run_id, decision_id)?;\n",
+                    "    let _probe = super::consult::probe_cr046e(db, run_id)?;\n    let seq = asked_seq(db, run_id, decision_id)?;\n",
                 ),
             ],
         ),
