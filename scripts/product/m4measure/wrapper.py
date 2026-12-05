@@ -165,6 +165,9 @@ def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, 
             + [x['path'] for x in described.get('cgroups', [])]
             + persisted.get('retired_tree_cgroups', []),
             'declared_cgroups': hello.get('declared_cgroups', []), 'guardian_cgroup': guardian_cgroup,
+            'declared_bindings': hello.get('declared_bindings') or {},
+            # read again at this cleanup: a declared user manager changed since admission voids the run (lead 2026-12-05)
+            'declared_changes': admission.rebind(hello.get('declared_bindings') or {}),
             'runner_cgroup': cgroup_of(os.getpid()), 'runner': hello.get('runner')}
     # C5FIX-402: a first sight registered by the guardian joins the tree only when the persisted manifest this wrapper's
     # cleanup worked from holds that registration (its cgroup object): one the guardian died before persisting is
@@ -228,9 +231,9 @@ def exclusive(a, argv: list[str], say) -> int:
         say('--barrier, --work-s, --cleanup-s, --proof-s and --scope-max-s are fixture seams; the machine locks keep the '
             'production limits')
         return 64
-    if a.declared_cgroup and (a.formal or ls.gate):
-        say('--declared-cgroup is a component seam: a formal measurement takes its allow-set from the frozen '
-            'environment (m4_reference.declared_cgroups) and the machine locks take no other')
+    if a.declared_cgroup and (a.formal or getattr(a, 'feasibility', False) or ls.gate):
+        say('--declared-cgroup is a component seam: a formal or feasibility measurement takes its allow-set from the '
+            'frozen environment (m4_reference.declared_cgroups) and the machine locks take no other')
         return 64
     try:
         cap = locks.wait_cap(ls, a.wait_cap)
@@ -346,6 +349,23 @@ def exclusive(a, argv: list[str], say) -> int:
             say(f'FAIL: {exc}')
             rec['released'] = held.close()  # nothing started: no workload, no guardian
             return finish(1, result='FAIL', reason='PHASE_LIMITS', detail=str(exc))
+    elif getattr(a, 'feasibility', False) and 'declared_cgroups' in phases.reference(Path(a.environment)):
+        # Feasibility honours the frozen allow-set when the environment names one, on the machine locks too (lead
+        # decision 2026-12-05: the user manager's init.scope); without the key it declares none, as before.
+        try:
+            declared = phases.load_declared(Path(a.environment))
+            rec['declared_cgroups'] = {'source': 'frozen environment m4_reference.declared_cgroups', 'cgroups': declared}
+        except phases.LimitsError as exc:
+            say(f'FAIL: {exc}')
+            rec['released'] = held.close()  # nothing started: no workload, no guardian
+            return finish(1, result='FAIL', reason='DECLARED_CGROUPS', detail=str(exc))
+    # A declared user manager's init.scope is bound to its main process before the guardian (lead decision 2026-12-05).
+    try:
+        rec['declared_bindings'] = admission.bind_declared(declared)
+    except admission.DeclaredError as exc:
+        say(f'FAIL: DECLARED_BINDING: {exc}')
+        rec['released'] = held.close()  # nothing started: no workload, no guardian
+        return finish(1, result='FAIL', reason='DECLARED_BINDING', detail=str(exc))
     reserve = PROOF_S  # C5/component bound only; formal runs require the measured value.
     if a.formal or getattr(a, 'feasibility', False):
         try:
@@ -397,7 +417,8 @@ def measured(a, argv, say, rec, ls, held, exec_id, out, t_start, reserve, declar
         hello = {'op': 'hello', 'exec_id': exec_id, 'runner': {'pid': os.getpid(), 'start': rec['wrapper']['start']},
                  'locks': {r['lock']: {'path': r['path'], 'dev': r['dev'], 'ino': r['ino']} for r in held.records},
                  'deadlines': deadlines, 'fixture': not ls.gate, 'barrier': a.barrier, 'cpus': a.cpus,
-                 'declared_cgroups': declared, 'real_env': {k: real_env[k] for k in ('XDG_RUNTIME_DIR', 'PATH', 'HOME') if k in real_env}}
+                 'declared_cgroups': declared, 'declared_bindings': rec.get('declared_bindings') or {},
+                 'real_env': {k: real_env[k] for k in ('XDG_RUNTIME_DIR', 'PATH', 'HOME') if k in real_env}}
         reply = client.request(sock, hello, fds=[held.slot_fd, held.measure_fd])
         if not reply.get('ok'):
             raise client.GuardianError(reply.get('error'))
@@ -443,17 +464,26 @@ class Run:
             self.stop.update(signal=sig, at=time.monotonic())
         lifecycle.send(self.child_fd, signal.SIGTERM)
 
-    def run(self, argv: list[str], finish) -> int:
-        rec, g = self.rec, self.guardian
+    def workload_env(self) -> dict:
+        """The measured workload's environment: this wrapper's, with its measurement context."""
+        g = self.guardian
         env = dict(os.environ, HOH_M4_EXEC_ID=self.exec_id, HOH_M4_GUARDIAN=str(self.sock), HOH_M4_OUT=str(self.out),
                    HOH_M4_LOCKS=locks.export_context(self.ls, self.held, self.exec_id,
                                                      guardian={'pid': g['pid'], 'start': g['start']}))
         env[MARK] = ' '.join(os.environ.get(MARK, '').split() + [self.exec_id])  # decision 4b
         env['HOH_M4_ENVIRONMENT'] = str(Path(self.a.environment).resolve())
         env['HOH_M4_WORK_MONO'] = str(self.deadlines['work_mono'])
-        env['HOH_M4_STARTED_MONO'] = str(rec['started']['mono'])
+        env['HOH_M4_STARTED_MONO'] = str(self.rec['started']['mono'])
+        # Only a feasibility wrapper's workload runs under the feasibility limits: a nested one without --feasibility
+        # does not inherit the outer run's mark (C5FIX3-R-204).
+        env.pop('HOH_M4_FEASIBILITY', None)
         if getattr(self.a, 'feasibility', False):
             env['HOH_M4_FEASIBILITY'] = '1'
+        return env
+
+    def run(self, argv: list[str], finish) -> int:
+        rec = self.rec
+        env = self.workload_env()
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, self.cancel)
         # The workload's own transient scope, registered with its cgroup before the workload runs (DC-M4T03B): every

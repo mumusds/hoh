@@ -2,9 +2,10 @@
 
 The guardian samples, once a second from admission to cleanup, every runnable task (state R) whose last CPU is one of
 the measured CPUs (0-3) with its kernel identity and cgroup. A task is allowed when it is a kernel thread, part of this
-measurement's tree, or in a cgroup the frozen environment declares as a necessary service. The tree is judged by cgroup
-first (M4T03A-502): a task in a registered tree cgroup (the work scope, each phase scope, the outer scope, a registered
-cgroup) is the measurement's; a descendant of the runner counts only there or as the runner itself or one of its direct
+measurement's tree, or in a cgroup the frozen environment declares as a necessary service; a declared user manager's own
+init.scope admits only that manager's main process, bound at admission and read again at cleanup (`bind_manager`).
+The tree is judged by cgroup first (M4T03A-502): a task in a registered tree cgroup (the work scope, each phase scope,
+the outer scope, a registered cgroup) is the measurement's; a descendant of the runner counts only there or as the runner itself or one of its direct
 children in the runner's own cgroup (its systemd-run and systemctl helpers); the guardian's cgroup holds the guardian
 and its helpers, none of which descends from the runner. A transient scope of the real user manager that a descendant
 of the runner started (the product's delegated host scope, a test's private manager) is part of the tree when its first
@@ -30,31 +31,38 @@ first reads had no state read: it was never seen runnable. A process reaped befo
 its bracket on the kernel's exit record instead: a pidfd opened right after the state reads and bound by the start time
 read after it (Linux keeps the cgroup a process was in when it was reaped, PIDFD_GET_INFO with PIDFD_INFO_EXIT) names
 the cgroup the state read was attributed to, and the unit identities on that path read again are unchanged: `held`,
-`closing` `exit`. Without a bound pidfd or an exit record (an older kernel) the task stays `lost` `gone`.
+`closing` `exit`. Without a bound pidfd or an exit record (an older kernel) the task stays `lost` `gone`. The ancestry
+is read for the bound process only (its parent and start time from one stat read): one that could not be read is
+unknown, never 'not a descendant', and outside the tree cgroups a task of unknown ancestry is unregistered load, since
+only its ancestry could tell an escaped descendant of the runner from the guardian's helpers or a declared service
+(C5FIX3-R-100).
 
-`evaluate` is pure: the same function judges real windows and injected synthetic ones (test_064_01_noise). Three
-classes make the measurement MEASUREMENT_NOISE: an unregistered runnable workload, an observation gap > 2 s, and lock
-coverage that cannot be verified. HoH's own load is never noise: a product overrun stays FAIL.
+`evaluate` is pure: the same function judges real windows and injected synthetic ones (test_064_01_noise). Four
+classes make the measurement MEASUREMENT_NOISE: an unregistered runnable workload, an observation gap > 2 s, lock
+coverage that cannot be verified, and a declared user manager whose binding changed between admission and cleanup.
+HoH's own load is never noise: a product overrun stays FAIL.
 
 `merge` applies a verdict to test-result rows: affected rows become SKIPPED with detail reason MEASUREMENT_BUSY or
 MEASUREMENT_NOISE, but an existing FAIL row is kept as FAIL; exit 78 for a skip, 1 whenever any row FAILS.
 """
 from __future__ import annotations
-import fcntl, json, os, re, struct, time
+import fcntl, json, os, re, struct, subprocess, time
 from pathlib import Path
-import lifecycle
-from proc import ancestors, cgroup_of, start_time, stat_fields
+import lifecycle, owned
+from deadline import Deadline
+from proc import cgroup_of, lineage, start_time, stat_fields
 
 PF_KTHREAD = 0x00200000
 MAX_GAP = 2.0
-# <linux/pidfd.h>: struct pidfd_info up to exit_code and coredump_mask (PIDFD_INFO_SIZE_VER1), the mask bits, and
-# PIDFD_GET_INFO = _IOWR(PIDFS_IOCTL_MAGIC 0xFF, 11, struct pidfd_info).
-PIDFD_INFO_SIZE = 72
+# <linux/pidfd.h>: the first published struct pidfd_info, mask and cgroupid up to exit_code (PIDFD_INFO_SIZE_VER0, which
+# every kernel with PIDFD_GET_INFO takes; VER1 adds the coredump fields), the mask bits, and PIDFD_GET_INFO =
+# _IOWR(PIDFS_IOCTL_MAGIC 0xFF, 11, struct pidfd_info) of that size (C5FIX3-R-103).
+PIDFD_INFO_SIZE = 64
 PIDFD_INFO_CGROUPID = 1 << 2
 PIDFD_INFO_EXIT = 1 << 3
 PIDFD_GET_INFO = (3 << 30) | (PIDFD_INFO_SIZE << 16) | (0xFF << 8) | 11
 EXIT_SKIPPED = 78
-CLASSES = ('unregistered_workload', 'observation_gap', 'lock_coverage_unverifiable')
+CLASSES = ('unregistered_workload', 'observation_gap', 'lock_coverage_unverifiable', 'declared_identity_changed')
 
 
 class DeclaredError(ValueError):
@@ -85,6 +93,102 @@ def validate_declared(entries) -> list[str]:
     return out
 
 
+# The user manager's own cgroup (systemd's DelegateSubgroup of user@UID.service), declarable for its main process only.
+USER_MANAGER = re.compile(r'^(?:/[^/]+)*/user@(\d+)\.service/init\.scope$')
+# One answer about the user manager (both systemctl calls): a bracket asks twice, so it stays well inside a guardian
+# request's 30 s reply (client.REPLY_S) when it runs at the final verdict.
+MANAGER_S = 5.0
+BOUND = ('unit', 'pid', 'start', 'invocation_id', 'version', 'comm', 'cmdline')
+
+
+def manager_of(cg: str) -> str | None:
+    """user@UID.service when the cgroup `cg` is that user manager's own init.scope, else None."""
+    m = USER_MANAGER.match(norm(cg)) if cg else None
+    return f'user@{m.group(1)}.service' if m else None
+
+
+def manager_answer(unit: str) -> dict:
+    """What the managers say of the user manager `unit`: its MainPID, InvocationID and ControlGroup through the system
+    manager, and the running user manager's Version through its own bus (this user's: `bind_manager` checks the uid).
+    A manager that does not answer within MANAGER_S raises DeclaredError."""
+    out, bound = {}, Deadline.after(MANAGER_S)
+    for argv in (['systemctl', 'show', unit, '-p', 'MainPID,InvocationID,ControlGroup'],
+                 ['systemctl', '--user', 'show', '-p', 'Version']):
+        try:
+            r = owned.run(argv, capture_output=True, text=True, timeout=bound.remaining(floor=0.01))
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DeclaredError(f'{" ".join(argv)}: {exc}') from None
+        if r.returncode != 0:
+            raise DeclaredError(f'{" ".join(argv)} exited {r.returncode}: {r.stderr.strip()[-300:]}')
+        out.update(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
+    return out
+
+
+def manager_process(pid: int) -> dict:
+    """The user manager process's own reads: its start time, cgroup, comm and cmdline, all readable by its user. Its exe
+    is not: the manager holds CAP_WAKE_ALARM, which this user's processes lack, so the ptrace read check refuses them
+    /proc/<pid>/exe (EACCES). A read that fails raises DeclaredError."""
+    try:
+        return {'start': start_time(pid), 'cgroup': cgroup_of(pid),
+                'comm': Path(f'/proc/{pid}/comm').read_text().strip(),
+                'cmdline': Path(f'/proc/{pid}/cmdline').read_bytes().decode('utf-8', 'replace').split('\0')}
+    except (OSError, ValueError, IndexError) as exc:
+        raise DeclaredError(f'the user manager process {pid} cannot be read: {exc}') from None
+
+
+def bind_manager(cg: str, answer=None, process=None) -> dict:
+    """The identity a declared user manager's init.scope is admitted for (lead decision 2026-12-05, C5-FIX3): read in a
+    bracket, the managers' answer (`manager_answer`), the main process's reads (`manager_process`), the managers'
+    answer again, which must equal the first. This user's manager only, a MainPID inside that init.scope, an
+    InvocationID and a Version: else (or when any read fails) DeclaredError, fail closed."""
+    answer, process = answer or manager_answer, process or manager_process
+    unit = manager_of(cg)
+    if unit is None:
+        raise DeclaredError(f'declared cgroup {cg!r} is not a user manager\'s init.scope')
+    if unit != f'user@{os.getuid()}.service':
+        raise DeclaredError(f'{unit} is not the manager of this user (uid {os.getuid()}): its Version cannot be read here')
+    before = answer(unit)
+    try:
+        pid = int(before.get('MainPID') or 0)
+    except ValueError:
+        pid = 0
+    if pid <= 0 or not before.get('InvocationID') or not before.get('Version'):
+        raise DeclaredError(f'{unit}: no MainPID, InvocationID or Version: {before}')
+    if norm(before.get('ControlGroup') or '') + '/init.scope' != norm(cg):
+        raise DeclaredError(f'{unit}: its ControlGroup {before.get("ControlGroup")!r} does not hold {cg}')
+    seen = process(pid)
+    after = answer(unit)
+    keys = ('MainPID', 'InvocationID', 'ControlGroup', 'Version')
+    if [after.get(k) for k in keys] != [before.get(k) for k in keys]:
+        raise DeclaredError(f'{unit} changed while it was read: {before} then {after}')
+    if norm(seen.get('cgroup') or '') != norm(cg):
+        raise DeclaredError(f'{unit}: its MainPID {pid} is in {seen.get("cgroup")!r}, not in {cg}')
+    return {'cgroup': norm(cg), 'unit': unit, 'pid': pid, 'start': seen['start'], 'invocation_id': before['InvocationID'],
+            'version': before['Version'], 'comm': seen['comm'], 'cmdline': seen['cmdline']}
+
+
+def bind_declared(declared, answer=None, process=None) -> dict:
+    """{cgroup: binding} of every declared user manager init.scope (`bind_manager`), at admission; {} when none is
+    declared (no manager is asked)."""
+    return {norm(cg): bind_manager(cg, answer, process) for cg in declared or [] if manager_of(cg)}
+
+
+def rebind(bindings: dict, answer=None, process=None) -> list[str]:
+    """Why the declared user managers' bindings no longer hold, read again in the same bracket (at cleanup): a field of
+    `BOUND` that changed since admission, or a read that failed (fail closed); [] when each holds or none is bound."""
+    out = []
+    for cg, was in (bindings or {}).items():
+        try:
+            now = bind_manager(cg, answer, process)
+        except DeclaredError as exc:
+            out.append(f'{cg}: {exc}')
+            continue
+        changed = [k for k in BOUND if now.get(k) != was.get(k)]
+        if changed:
+            out.append(f'{cg}: {", ".join(changed)} changed since admission')
+    return out
+
+
 def norm(path: str) -> str:
     """One spelling of a cgroup path (lifecycle.cgroup_path); the empty path (not read) stays empty."""
     return lifecycle.cgroup_path(path) if path else ''
@@ -104,13 +208,23 @@ def classify(task: dict, tree: dict) -> str:
     cg = task.get('cgroup') or ''
     if within(cg, tree.get('tree_cgroups', [])):
         return 'measurement'
+    if task.get('runner_descendant') is None:  # C5FIX3-R-100: an ancestry not read may be an escaped descendant's
+        return 'unregistered'
     if task.get('runner_descendant'):
         runner_cg = tree.get('runner_cgroup')
         return 'measurement' if task.get('runner_child') is True and runner_cg and cg == runner_cg else 'unregistered'
     if within(cg, [tree.get('guardian_cgroup')]):
         return 'measurement'
-    if within(cg, tree.get('declared_cgroups', [])):
-        return 'declared'
+    for path in tree.get('declared_cgroups', []):
+        if within(cg, [path]):
+            if manager_of(path) is None:
+                return 'declared'
+            # A user manager's init.scope admits its bound main process only (lead decision 2026-12-05): (sd-pam) and
+            # any other process there stay load, and so does every one when the scope was not bound.
+            b = (tree.get('declared_bindings') or {}).get(norm(path))
+            mine = b is not None and norm(cg) == norm(path) and task.get('pid') == b.get('pid') \
+                and task.get('process_start') == b.get('start')
+            return 'declared' if mine else 'unregistered'
     return 'unregistered'
 
 
@@ -299,27 +413,30 @@ def bracket(pid: int, start: str, cgroup: str, units: dict, runner: tuple[int, s
 
 def closing_reads(pid: int, start: str, cgroup: str, units: dict, runner: tuple[int, str] | None, leaf,
                   pidfd: int | None) -> tuple:
-    """(descendant, child, lost, closing): the ancestry of `pid`, then the closing reads of its bracket, the cgroup, the
-    unit identities and the start time. `lost` is None only when each equals its reading before the states, else
-    `gone` (the process ended before its closing reads) or `changed`; a unit identity that could not be read, on either
-    side, is `changed` (C5FIX-401). A process reaped before its closing reads closes the bracket on the exit record of
-    the bound `pidfd` (`reaped`): `closing` `exit`."""
+    """(descendant, child, lost, closing): the ancestry of the process (`pid`, `start`), then the closing reads of its
+    bracket, the cgroup, the unit identities and the start time. The ancestry is read for that process only (`lineage`);
+    one that could not be read is unknown (None), never 'not a descendant' (C5FIX3-R-100). `lost` is None only when each
+    closing read equals its reading before the states, else `gone` (the process ended before its closing reads) or
+    `changed`; a unit identity that could not be read, on either side, is `changed` (C5FIX-401), and a change the cgroup
+    or unit reads saw is decided before the start time is read again, so a reap right after them never discards it
+    (C5FIX3-R-101). A process reaped before its closing reads closes the bracket on the exit record of the bound `pidfd`
+    (`reaped`): `closing` `exit`."""
     descendant = child = False
     if runner:
-        try:
-            up, me = ancestors(pid), (pid, start) == tuple(runner)
-            child = me or up[:1] == [tuple(runner)]
-            descendant = me or tuple(runner) in up
-        except (OSError, IndexError):
-            descendant = child = False
+        if (pid, start) == tuple(runner):
+            descendant = child = True
+        else:
+            up = lineage(pid, start)
+            descendant, child = (None, None) if up is None else (tuple(runner) in up, up[:1] == [tuple(runner)])
     lost = closing = None
     try:
         again = cgroup_of(pid)
         if not again:
             raise ProcessLookupError(pid)
         units_again = idents(again)
-        if start_time(pid) != start or again != cgroup or units_again != units \
-                or None in units.values() or None in units_again.values():
+        if again != cgroup or units_again != units or None in units.values() or None in units_again.values():
+            return descendant, child, 'changed', None
+        if start_time(pid) != start:
             lost = 'changed'
     except (OSError, ValueError, IndexError):
         lost, closing = reaped(pidfd, cgroup, units, leaf)
@@ -340,12 +457,14 @@ def observe(window: dict, pid: int, start: str, cgroup: str, units: dict, seen: 
             comm = '?'
         kthread = bool(int(f[6]) & PF_KTHREAD)
         task = {'pid': pid, 'tid': tid, 'start': f[19], 'comm': comm, 'cpu': int(f[36]), 'cgroup': cgroup,
-                'idents': units, 'kthread': kthread, 'runner_descendant': descendant and not kthread,
-                'runner_child': child and not kthread, 'identity': 'lost' if lost else 'held'}
+                'idents': units, 'kthread': kthread, 'runner_descendant': False if kthread else descendant,
+                'runner_child': False if kthread else child, 'identity': 'lost' if lost else 'held'}
         if lost:
             task['lost'] = lost
         if closing:
             task['closing'] = closing
+        if manager_of(cgroup):  # its bound main process is matched by the process's start (a thread's differs)
+            task['process_start'] = start
         window['tasks'].append(task)
 
 
@@ -380,6 +499,8 @@ def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap:
                 if t.get('lost'):
                     lost[t['lost']] = lost.get(t['lost'], 0) + 1
                 by_cgroup[t.get('cgroup') or ''] = by_cgroup.get(t.get('cgroup') or '', 0) + 1
+    # A declared user manager whose binding changed between admission and cleanup voids the run (lead 2026-12-05).
+    found['declared_identity_changed'] = [{'why': why} for why in tree.get('declared_changes') or []]
     classes = [c for c in CLASSES if found[c]]
     unproven = [{'cgroup': cg, 'dev': dev, 'ino': ino, 'why': proof['why']}
                 for (cg, dev, ino), proof in decided.items() if not proof['proven']]

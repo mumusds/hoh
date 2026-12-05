@@ -50,6 +50,7 @@ class Guardian:
         self.proof: dict | None = None
         self.next_sample = 0.0
         self.final_verdict = None
+        self.declared_changes: list[str] = []  # the declared user managers' changes since admission (rebind)
         self.window_end = None
         self.retired_tree_cgroups = []
         self.teardown_ack = None
@@ -143,6 +144,7 @@ class Guardian:
                 if self.teardown_proof is None:
                     return {'ok': False, 'error': 'teardown_not_finished'}
                 self.window_end = time.monotonic()
+                self.declared_changes = self.rebind()
                 self.final_verdict = self.verdict(self.window_end)
                 self.write_verdict()
             return {'ok': True, 'verdict': self.verdict(time.monotonic()), 'timeouts': self.timeouts,
@@ -353,8 +355,18 @@ class Guardian:
                    if s.get('cgroup') and s.get('role') != 'descendant']
         cgroups += [c['path'] for c in self.manifest.cgroups] + self.retired_tree_cgroups
         return {'tree_cgroups': cgroups, 'declared_cgroups': self.hello.get('declared_cgroups', []),
+                'declared_bindings': self.hello.get('declared_bindings') or {},
+                'declared_changes': self.declared_changes,
                 'guardian_cgroup': cgroup_of(os.getpid()), 'runner_cgroup': self.runner_cgroup,
                 'runner': self.hello.get('runner')}
+
+    def rebind(self) -> list[str]:
+        """The declared user managers' bindings read again (admission.rebind; lead decision 2026-12-05): why they no
+        longer hold, a failure to read them included (fail closed)."""
+        try:
+            return admission.rebind(self.hello.get('declared_bindings') or {})
+        except Exception as exc:  # noqa: BLE001 -- unread is unproven: it voids the run
+            return [f'the declared user managers could not be read again: {type(exc).__name__}: {exc}']
 
     def first_sights(self, rescan: bool = False, final: bool = False) -> None:
         """Look once at each new transient unit cgroup of the real manager (decisions 4a and 4b): register it when its
@@ -535,6 +547,14 @@ class Guardian:
             self.teardown_proof.update(ok=False, reason=reason)
             self.record(lambda: write_json(self.state / 'teardown.json', self.teardown_proof))
         self.last_look()
+        # The declared user managers' bindings, read again at cleanup: a change voids the run, a final verdict made at
+        # the window's end included (lead decision 2026-12-05).
+        changes = self.rebind()
+        if changes and changes != self.declared_changes:
+            self.declared_changes = changes
+            if self.final_verdict is not None:
+                self.final_verdict = None
+                self.final_verdict = self.verdict(self.window_end if self.window_end is not None else time.monotonic())
         self.final_verdict = self.verdict(time.monotonic())
         self.write_verdict()
         barrier = self.hello.get('barrier')

@@ -43,6 +43,27 @@ def ancestors(pid: int | None = None) -> list[tuple[int, str]]:
     return out
 
 
+def lineage(pid: int, start: str) -> list[tuple[int, str]] | None:
+    """(pid, start_time) of every ancestor of the process (`pid`, `start`), nearest first, or None when they could not
+    be read for that process (C5FIX3-R-100): its parent and its start time come from one read of its stat, so a pid
+    reaped and reused since is never read for it, and a read that fails, there or up the chain, leaves the ancestry
+    unknown, never shorter (a chain without the runner reads 'not a descendant')."""
+    try:
+        f = stat_fields(pid)
+        if f[19] != start:
+            return None
+        out, cur = [], int(f[1])
+        while cur > 0:
+            if len(out) > 4096:  # no consistent chain is this deep: pids reused during the walk
+                return None
+            g = stat_fields(cur)
+            out.append((cur, g[19]))
+            cur = int(g[1])
+        return out
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def cgroup_of(pid: int) -> str:
     try:
         for line in Path(f'/proc/{pid}/cgroup').read_text().splitlines():

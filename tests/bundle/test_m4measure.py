@@ -2835,7 +2835,7 @@ class C5FixRound2(unittest.TestCase):
         tasks read S). Returns the patches for admission and the read log of `pid`."""
         state={'R':False};log=[]
         real_stat,real_start,real_cg,real_up,real_idents=(admission.stat_fields,admission.start_time,admission.cgroup_of,
-                                                         admission.ancestors,admission.idents)
+                                                         admission.lineage,admission.idents)
         def stat(p,t=None):
             if p==pid and state['R'] and after=='gone':raise FileNotFoundError(f'/proc/{p}/task/{t}/stat')
             f=real_stat(p,t)
@@ -2854,13 +2854,13 @@ class C5FixRound2(unittest.TestCase):
                 log.append('cgroup')
                 if state['R'] and after=='gone':return ''
             return real_cg(p)
-        def up(p=None):
-            if p==pid and state['R'] and after=='gone':raise FileNotFoundError(f'/proc/{p}/stat')
-            return real_up(p)
+        def up(p,s):
+            if p==pid and state['R'] and after=='gone':return None  # its stat unreadable: no ancestry
+            return real_up(p,s)
         def idents(cg):
             if cg==real_cg(pid):log.append('idents')
             return real_idents(cg)
-        return {'stat_fields':stat,'start_time':start,'cgroup_of':cgroup,'ancestors':up,'idents':idents},log,state
+        return {'stat_fields':stat,'start_time':start,'cgroup_of':cgroup,'lineage':up,'idents':idents},log,state
     def sample_race(self,pid,after,tries=50):
         from unittest.mock import patch
         import contextlib
@@ -3269,17 +3269,17 @@ class C5Fix3(unittest.TestCase):
         # closes the bracket where it keeps one, else the task stays lost=gone (fail closed, as the rule says).
         from unittest.mock import patch
         cpus=set(range(os.cpu_count() or 1));me=(os.getpid(),proc.start_time(os.getpid()))
-        real_up=admission.ancestors
+        real_up=admission.lineage
         for _ in range(50):
             child=subprocess.Popen([sys.executable,'-c','while True: pass'])
             self.addCleanup(lambda c=child:c.poll() is None and (c.kill(),c.wait()))
             wait_for(lambda:proc.stat_fields(child.pid)[0]=='R',10,'the busy child runs')
             cg=proc.cgroup_of(child.pid);reaped=[]
-            def up(p=None,child=child):
-                out=real_up(p)
+            def up(p,s,child=child):
+                out=real_up(p,s)
                 if p==child.pid and not reaped:child.kill();child.wait();reaped.append(p)
                 return out
-            with patch.object(admission,'ancestors',side_effect=up):
+            with patch.object(admission,'lineage',side_effect=up):
                 w=admission.sample(cpus,me,True)
             if reaped:break
             child.kill();child.wait()
@@ -3331,6 +3331,338 @@ class C5Fix3(unittest.TestCase):
         # Reaped before its pidfd was opened: no pidfd, no exit record, lost=gone whatever the kernel keeps.
         with patch.object(admission,'exit_cgroup',side_effect=AssertionError('no pidfd to ask')):
             self.assertEqual(admission.bracket(child.pid,start,cg,units,None,leaf),(False,False,'gone',None))
+
+class C5Fix3Fix1(unittest.TestCase):
+    """C5-FIX3 fix round 1 (C5FIX3-R-100..103): an ancestry that could not be read for the bound process is unknown,
+    never 'not a descendant', so an exit-record bracket never lets an escaped runner descendant through the guardian's or
+    a declared cgroup; an observed cgroup or unit change is decided before the start time is read again; exit_cgroup and
+    reaped are checked directly against the kernel's answers."""
+    def reaped_after_binding(self,tree_of):
+        """sample() of this process's busy child (a descendant of the runner, this process) that is reaped right after
+        its pidfd was bound, before any ancestry read: the task and the verdict of a tree built by `tree_of(cgroup)`."""
+        from unittest.mock import patch
+        cpus=set(range(os.cpu_count() or 1));me=(os.getpid(),proc.start_time(os.getpid()))
+        real_bound=admission.bound
+        for _ in range(50):
+            child=subprocess.Popen([sys.executable,'-c','while True: pass'])
+            self.addCleanup(lambda c=child:c.poll() is None and (c.kill(),c.wait()))
+            wait_for(lambda:proc.stat_fields(child.pid)[0]=='R',10,'the busy child runs')
+            cg=proc.cgroup_of(child.pid);reaped=[]
+            def bound(p,s,child=child):
+                ok=real_bound(p,s)
+                if p==child.pid and not reaped:child.kill();child.wait();reaped.append(p)
+                return ok
+            with patch.object(admission,'bound',side_effect=bound):
+                w=admission.sample(cpus,me,True)
+            if reaped:break
+            child.kill();child.wait()
+        else:
+            self.fail('the busy child was never read runnable')
+        [t]=[t for t in w['tasks'] if t['pid']==reaped[0]]
+        mine=dict(w,tasks=[t])  # the other runnable tasks of this shared machine are not this test's
+        return t,admission.evaluate([mine,window(w['mono']+1)],w['mono']-0.5,w['mono']+1.5,tree_of(cg))
+    def test_c5fix3_r100_an_escaped_descendant_reaped_before_its_ancestry_read_stays_load(self):
+        # C5FIX3-R-100 (the reviewer's case): a descendant of the runner that moved into the guardian's cgroup (same user,
+        # writable: M4T03A-502) or a declared cgroup, reaped between the pidfd binding and the ancestry read. The failed
+        # ancestry read became runner_descendant=False and the exit record closed the bracket: classify let it through
+        # as the guardian's or a declared service (OK), where the baseline counted it (lost=gone, NOISE).
+        for name,tree_of in (('guardian',lambda cg:dict(TREE,tree_cgroups=[],guardian_cgroup=cg,runner=None)),
+                             ('declared',lambda cg:dict(TREE,tree_cgroups=[],declared_cgroups=[cg],runner=None))):
+            with self.subTest(cgroup=name):
+                t,v=self.reaped_after_binding(tree_of)
+                self.assertIsNone(t['runner_descendant'],f'an ancestry never read is unknown, not False: {t}')
+                self.assertEqual(v['status'],'NOISE',(t,v))
+        # In a tree cgroup the cgroup attributes the task, whatever its ancestry: the exit record closes it there.
+        t,v=self.reaped_after_binding(lambda cg:dict(TREE,tree_cgroups=[cg],runner=None))
+        self.assertEqual(v['status'],'OK' if t['identity']=='held' else 'NOISE',(t,v))
+    def test_c5fix3_r100_an_unknown_ancestry_is_load_outside_the_tree_cgroups(self):
+        for task in (dict(GUARDIAN,runner_descendant=None),dict(JOURNAL,runner_descendant=None),
+                     dict(CHILD,runner_descendant=None,runner_child=None),dict(STRANGER,runner_descendant=None)):
+            with self.subTest(task=task['comm']):
+                self.assertEqual(admission.classify(task,TREE),'unregistered')
+        self.assertEqual(admission.classify(dict(OURS,runner_descendant=None),TREE),'measurement')
+    def test_c5fix3_r100_the_ancestry_is_read_only_for_the_bound_process(self):
+        # One read of the process's own stat gives its parent and its start time: a pid reaped and reused since is never
+        # read for it, and a chain cut by a failed read is unknown, never shorter.
+        from unittest.mock import patch
+        me,start=os.getpid(),proc.start_time(os.getpid())
+        self.assertEqual(proc.lineage(me,start),proc.ancestors(me))
+        self.assertIsNone(proc.lineage(me,str(int(start)+1)),'another start time is another process')
+        child=subprocess.Popen(['true']);cstart=proc.start_time(child.pid);child.wait()
+        self.assertIsNone(proc.lineage(child.pid,cstart),'a reaped pid has no ancestry')
+        real,parent=proc.stat_fields,os.getppid()
+        def cut(p,t=None):
+            if p==parent:raise FileNotFoundError(f'/proc/{p}/stat')
+            return real(p,t)
+        with patch.object(proc,'stat_fields',side_effect=cut):
+            self.assertIsNone(proc.lineage(me,start),'a chain cut by a failed read is unknown')
+        runner=(parent,proc.start_time(parent))
+        with patch.object(admission,'lineage',return_value=None):
+            self.assertEqual(admission.closing_reads(me,start,proc.cgroup_of(me),admission.idents(proc.cgroup_of(me)),
+                                                     runner,None,None)[:2],(None,None))
+    def mismatch_then_reaped(self,again,units_again):
+        """closing_reads of this process whose closing cgroup read gives `again` and unit identities `units_again`, then
+        whose start time read fails (reaped right then), with an exit record naming the cgroup read before."""
+        from unittest.mock import patch
+        pid=os.getpid();start=proc.start_time(pid);cg=proc.cgroup_of(pid)
+        units,leaf=admission.idents(cg),lifecycle.cgroup_id(cg)
+        def start_time(p):raise FileNotFoundError(f'/proc/{p}/stat')
+        first=[units_again]  # the closing read's answer; a read again later (reaped) answers as before the states
+        with patch.object(admission,'cgroup_of',return_value=again), \
+             patch.object(admission,'idents',side_effect=lambda c:first.pop() if first else units), \
+             patch.object(admission,'start_time',side_effect=start_time), \
+             patch.object(admission,'exit_cgroup',return_value=leaf[1]):
+            return admission.closing_reads(pid,start,cg,units,None,leaf,-1)[2:]
+    def test_c5fix3_r101_an_observed_change_is_decided_before_the_start_time_read(self):
+        # C5FIX3-R-101: the closing reads saw the process in another cgroup (a migration) or a unit identity that could
+        # not be read (C5FIX-401), then the start time read failed: the change was discarded and the exit record of the
+        # cgroup read before closed the bracket.
+        cg=proc.cgroup_of(os.getpid());units=admission.idents(cg)
+        self.assertEqual(self.mismatch_then_reaped(cg,units),(None,'exit'),'control: no change seen, reaped: exit record')
+        other=cg.rsplit('/',1)[0]+'/elsewhere.scope'
+        self.assertEqual(self.mismatch_then_reaped(other,admission.idents(other)),('changed',None))
+        self.assertEqual(self.mismatch_then_reaped(cg,{p:None for p in units} or {cg:None}),('changed',None))
+        self.assertEqual(self.mismatch_then_reaped(cg,{}),('changed',None))
+    def info(self,mask,cgroupid=77,raises=None):
+        """exit_cgroup with the kernel's PIDFD_GET_INFO answer stood in: `mask` and `cgroupid` written into the
+        caller's struct, or OSError(`raises`); returns (result, the ioctl calls)."""
+        import struct
+        from unittest.mock import patch
+        calls=[]
+        def ioctl(fd,request,buf):
+            calls.append((fd,request,len(buf),struct.unpack_from('=Q',buf,0)[0]))
+            if raises is not None:raise OSError(raises,os.strerror(raises))
+            struct.pack_into('=QQ',buf,0,mask,cgroupid)
+            return 0
+        with patch.object(admission.fcntl,'ioctl',side_effect=ioctl):
+            return admission.exit_cgroup(5),calls
+    def test_c5fix3_r102_exit_cgroup_answers_only_an_exit_record_with_its_cgroup(self):
+        # C5FIX3-R-102 (mutant M2: the PIDFD_INFO_EXIT bit not checked): a live or zombie process answers its cgroup id
+        # without PIDFD_INFO_EXIT; only a reaped one has an exit record.
+        import errno
+        cg,ex=admission.PIDFD_INFO_CGROUPID,admission.PIDFD_INFO_EXIT
+        got,calls=self.info(cg|ex)
+        self.assertEqual(got,77)
+        # C5FIX3-R-103: the request is _IOWR(0xFF, 11) of the first published struct size (PIDFD_INFO_SIZE_VER0, 64:
+        # mask, cgroupid ... exit_code), which every kernel with PIDFD_GET_INFO takes; it asks for EXIT and CGROUPID.
+        self.assertEqual(calls,[(5,(3<<30)|(64<<16)|(0xFF<<8)|11,64,ex|cg)])
+        for mask in (cg|1,cg,ex,1|2,0):
+            with self.subTest(mask=hex(mask)):
+                self.assertIsNone(self.info(mask)[0])
+        for code in (errno.ENOTTY,errno.ESRCH,errno.EREMOTE,errno.EINVAL,errno.EFAULT):
+            with self.subTest(errno=errno.errorcode[code]):
+                self.assertIsNone(self.info(cg|ex,raises=code)[0])
+    def test_c5fix3_r102_exit_cgroup_of_a_live_a_zombie_and_a_reaped_process(self):
+        child=subprocess.Popen(['sleep','30']);self.addCleanup(lambda:child.poll() is None and (child.kill(),child.wait()))
+        fd=os.pidfd_open(child.pid);self.addCleanup(os.close,fd)
+        ino=lifecycle.cgroup_id(proc.cgroup_of(child.pid))[1]
+        self.assertIsNone(admission.exit_cgroup(fd),'a live process has no exit record')
+        child.kill()
+        wait_for(lambda:proc.stat_fields(child.pid)[0]=='Z',10,'the child is a zombie')
+        self.assertIsNone(admission.exit_cgroup(fd),'a zombie is not reaped: no exit record yet')
+        child.wait()
+        self.assertIn(admission.exit_cgroup(fd),(None,ino),'reaped: its cgroup at the reap where the kernel keeps it')
+    def test_c5fix3_r102_reaped_fails_closed_without_a_leaf_or_with_unknown_unit_identities(self):
+        # Mutant M3 (the None-in-units check dropped from reaped): unit identities unknown before and after compare
+        # equal, yet an unknown identity is never one equal to another unknown one (C5FIX-401).
+        from unittest.mock import patch
+        cg=proc.cgroup_of(os.getpid());units,leaf=admission.idents(cg),lifecycle.cgroup_id(cg)
+        unknown={p:None for p in units} or {cg:None}
+        def run(units_before,units_after,leaf=leaf,exited=leaf[1]):
+            with patch.object(admission,'exit_cgroup',return_value=exited), \
+                 patch.object(admission,'idents',return_value=units_after):
+                return admission.reaped(3,cg,units_before,leaf)
+        self.assertEqual(run(units,units),(None,'exit'),'control')
+        self.assertEqual(run(units,units,leaf=None),('gone',None),'no identity of its cgroup read before: no match')
+        self.assertEqual(run(unknown,unknown),('changed',None))
+        self.assertEqual(run(units,unknown),('changed',None))
+        self.assertEqual(run(unknown,units),('changed',None))
+        self.assertEqual(run(units,units,exited=None),('gone',None))
+        self.assertEqual(admission.reaped(None,cg,units,leaf),('gone',None),'no bound pidfd')
+    def test_c5fix3_r200_the_release_form_component_cases_write_a_complete_reference(self):
+        # C5FIX3-R-200: R2's ignored release-form cases (m4_setup_release_paths, m4_measure_release_paths: ADR-042
+        # decision 1's evidence) wrote an m4_reference without old_schema_producer, which release release_build now
+        # refuses (REFERENCE_INCOMPLETE) before its build; neither pre-pr nor CI runs them, so nothing saw it.
+        import importlib.util, reference
+        spec=importlib.util.spec_from_file_location('m4_r2_case',ROOT/'crates/hoh-app/tests/m4measure/r2.py')
+        r2=importlib.util.module_from_spec(spec);spec.loader.exec_module(r2)
+        self.assertEqual(reference.fixture_missing(r2.release_reference(tmpdir(self))),[])
+    def test_c5fix3_r204_a_wrapper_that_is_not_feasibility_drops_an_inherited_feasibility_mark(self):
+        # C5FIX3-R-204: a nested wrapper without --feasibility (a test inside a feasibility run) kept the outer run's
+        # HOH_M4_FEASIBILITY=1, so its phases took the feasibility limits instead of their own.
+        from unittest.mock import patch
+        import wrapper
+        run=object.__new__(wrapper.Run)
+        run.a=type('Args',(),{'environment':'/e/environment.json','feasibility':False})()
+        run.rec,run.guardian,run.exec_id={'started':{'mono':1.0}},{'pid':1,'start':'1'},'x1'
+        run.sock,run.out,run.ls,run.held,run.deadlines=Path('/s'),Path('/o'),None,None,{'work_mono':2.0}
+        with patch.object(wrapper.locks,'export_context',return_value='ctx'), \
+             patch.dict(os.environ,{'HOH_M4_FEASIBILITY':'1'}):
+            self.assertNotIn('HOH_M4_FEASIBILITY',run.workload_env())
+            run.a.feasibility=True
+            self.assertEqual(run.workload_env()['HOH_M4_FEASIBILITY'],'1')
+
+class C5Fix3UserManager(unittest.TestCase):
+    """Lead decision 2026-12-05 (C5-FIX3, option (ii)): m4_reference.declared_cgroups may name the user manager's own
+    init.scope (user@UID.service/init.scope, CR-028 section 5.1's measurement/system-necessary service, declared item
+    by item). It is admitted only for user@UID.service's MainPID, bound at admission by (MainPID, start time,
+    InvocationID, the manager's Version, comm, cmdline), read in a bracket (the managers, /proc, the managers again):
+    any other process in init.scope stays load, and a change of the binding at cleanup voids the run. The exe is not
+    part of it: the manager holds CAP_WAKE_ALARM, so /proc/<pid>/exe is refused to its own user (ptrace read check).
+    Tests through seams only: no manager is asked here."""
+    UID=os.getuid()
+    UNIT=f'user@{UID}.service'
+    MANAGER=f'/user.slice/user-{UID}.slice/user@{UID}.service'
+    SCOPE=MANAGER+'/init.scope'
+    def answers(self,*changes,now=None):
+        """A manager_answer stand-in: the first answer (the admission's, with `now` applied: the managers' state at a
+        later reading), then each of `changes` applied to it in turn (the last repeats); records the units asked."""
+        base={'MainPID':'981','InvocationID':'inv-a','ControlGroup':self.MANAGER,'Version':'259.9-0ubuntu0.1',**(now or {})}
+        seq=[base]+[dict(base,**c) for c in changes];asked=[]
+        def answer(unit):
+            asked.append(unit);return dict(seq[min(len(asked)-1,len(seq)-1)])
+        return answer,asked
+    def process(self,**changes):
+        seen={'start':'523','cgroup':self.SCOPE,'comm':'systemd','cmdline':['/usr/lib/systemd/systemd','--user','']}
+        seen.update(changes)
+        return lambda pid:dict(seen) if pid==981 else (_ for _ in ()).throw(admission.DeclaredError(f'no {pid}'))
+    def bound(self):
+        answer,_=self.answers()
+        return admission.bind_manager(self.SCOPE,answer=answer,process=self.process())
+    def test_c5fix3_um_the_declared_init_scope_is_bound_to_the_managers_main_process_at_admission(self):
+        answer,asked=self.answers()
+        b=admission.bind_manager(self.SCOPE,answer=answer,process=self.process())
+        self.assertEqual(b,{'cgroup':self.SCOPE,'unit':self.UNIT,'pid':981,'start':'523','invocation_id':'inv-a',
+                            'version':'259.9-0ubuntu0.1','comm':'systemd',
+                            'cmdline':['/usr/lib/systemd/systemd','--user','']})
+        self.assertEqual(asked,[self.UNIT,self.UNIT],'the managers are asked before and after the process reads')
+        self.assertEqual(admission.bind_declared(['/system.slice/systemd-journald.service',self.SCOPE],
+                                                 answer=answer,process=self.process()),{self.SCOPE:b})
+        self.assertEqual(admission.bind_declared(['/system.slice/systemd-journald.service']),{},
+                         'nothing to bind: no manager is asked')
+        def unreadable(pid):raise admission.DeclaredError(f'the user manager process {pid} cannot be read')
+        refused={'no MainPID':(self.answers(now={'MainPID':'0'})[0],self.process()),
+                 'MainPID changed while read':(self.answers({'MainPID':'982'})[0],self.process()),
+                 'InvocationID changed while read':(self.answers({'InvocationID':'inv-b'})[0],self.process()),
+                 'Version changed while read':(self.answers({'Version':'260'})[0],self.process()),
+                 'no InvocationID':(self.answers(now={'InvocationID':''})[0],self.process()),
+                 'no Version':(self.answers(now={'Version':''})[0],self.process()),
+                 'another ControlGroup':(self.answers(now={'ControlGroup':'/user.slice/x.service'})[0],self.process()),
+                 'MainPID outside init.scope':(self.answers()[0],self.process(cgroup=self.MANAGER+'/app.slice/a.service')),
+                 'process unreadable':(self.answers()[0],unreadable)}
+        for why,(answer,process) in refused.items():
+            with self.subTest(why=why):
+                with self.assertRaises(admission.DeclaredError):
+                    admission.bind_manager(self.SCOPE,answer=answer,process=process)
+        other=f'/user.slice/user-{self.UID+1}.slice/user@{self.UID+1}.service/init.scope'
+        answer,asked=self.answers()
+        with self.assertRaises(admission.DeclaredError):admission.bind_manager(other,answer=answer,process=self.process())
+        self.assertEqual(asked,[],'another user\'s manager: its Version is not readable here, nothing asked')
+        with self.assertRaises(admission.DeclaredError):
+            admission.bind_manager(self.MANAGER+'/app.slice/a.service',answer=answer,process=self.process())
+    def test_c5fix3_um_only_the_bound_main_process_in_init_scope_is_declared(self):
+        b=self.bound();tree=dict(TREE,declared_cgroups=[self.SCOPE,*TREE['declared_cgroups']],
+                                 declared_bindings={self.SCOPE:b})
+        main={'pid':981,'tid':981,'start':'523','process_start':'523','comm':'systemd','cgroup':self.SCOPE,
+              'kthread':False,'runner_descendant':False,'runner_child':False,'identity':'held'}
+        self.assertEqual(admission.classify(main,tree),'declared')
+        self.assertEqual(admission.classify(dict(main,tid=990,start='600'),tree),'declared','a thread of the manager')
+        for why,task in (('(sd-pam), another process in init.scope',dict(main,pid=982,tid=982,comm='(sd-pam)')),
+                         ('the pid with another start time',dict(main,process_start='524')),
+                         ('no process start read',{k:v for k,v in main.items() if k!='process_start'}),
+                         ('the main pid with its bracket lost',dict(main,identity='lost',lost='changed'))):
+            with self.subTest(why=why):
+                self.assertEqual(admission.classify(task,tree),'unregistered')
+        self.assertEqual(admission.classify(main,dict(tree,declared_bindings={})),'unregistered',
+                         'a declared manager scope without its binding admits nobody')
+        self.assertEqual(admission.classify(JOURNAL,tree),'declared','another declared service as before')
+        # The sampler reads the process start of a task in a user manager's init.scope (a thread's own start differs).
+        from unittest.mock import patch
+        pid=os.getpid();start=proc.start_time(pid);w=window(1.0)
+        with patch.object(admission,'cgroup_of',return_value=self.SCOPE),patch.object(admission,'idents',return_value={}):
+            admission.observe(w,pid,start,self.SCOPE,{},[(pid,proc.stat_fields(pid,pid))],None,None)
+        self.assertEqual(w['tasks'][0]['process_start'],start,w)
+    def test_c5fix3_um_a_change_of_the_binding_at_cleanup_voids_the_run(self):
+        b=self.bound()
+        answer,_=self.answers()
+        self.assertEqual(admission.rebind({self.SCOPE:b},answer=answer,process=self.process()),[])
+        for why,answer,process in (('MainPID',self.answers(now={'MainPID':'1981'})[0],
+                                    lambda pid:dict(self.process()(981),start='9000')),
+                                   ('InvocationID',self.answers(now={'InvocationID':'inv-b'})[0],self.process()),
+                                   ('Version',self.answers(now={'Version':'260'})[0],self.process()),
+                                   ('changed while read',self.answers({'InvocationID':'inv-b'})[0],self.process()),
+                                   ('start',self.answers()[0],self.process(start='524')),
+                                   ('comm',self.answers()[0],self.process(comm='systemd-x')),
+                                   ('cmdline',self.answers()[0],self.process(cmdline=['/x'])),
+                                   ('unreadable',(lambda unit:(_ for _ in ()).throw(admission.DeclaredError('bus gone'))),
+                                    self.process())):
+            with self.subTest(changed=why):
+                changes=admission.rebind({self.SCOPE:b},answer=answer,process=process)
+                self.assertTrue(changes,why)
+                v=admission.evaluate([window(1.0),window(2.0)],0.5,2.5,dict(TREE,declared_changes=changes))
+                self.assertEqual((v['status'],v['classes']),('NOISE',['declared_identity_changed']),v)
+        self.assertEqual(admission.rebind({}),[],'nothing bound: no manager is asked')
+    def test_c5fix3_um_the_guardian_reads_the_binding_again_at_cleanup(self):
+        import guardian
+        from unittest.mock import patch
+        b=self.bound()
+        for changed,status in ((None,'OK'),({'InvocationID':'inv-b'},'NOISE'),({'MainPID':'0'},'NOISE')):
+            with self.subTest(changed=changed):
+                d=tmpdir(self);g=guardian.Guardian(d,d/'g.sock')
+                g.hello={'deadlines':{'proof_s':0.2,'cleanup_mono':time.monotonic()+60},'declared_cgroups':[self.SCOPE],
+                         'declared_bindings':{self.SCOPE:b},'runner':{'pid':1,'start':'1'}}
+                class M:
+                    scopes=[];cgroups=[];units=[]
+                    def cleanup(self,deadline):return {'ok':True,'problems':[],'steps':{}}
+                    def describe(self):return {}
+                g.manifest=M();g.sample_start=time.monotonic()
+                answer,asked=self.answers(now=changed)
+                with patch.object(admission,'manager_answer',side_effect=answer), \
+                     patch.object(admission,'manager_process',side_effect=self.process()):
+                    g.start_cleanup('normal')
+                self.assertEqual(asked[:1],[self.UNIT])
+                self.assertEqual(g.final_verdict['status'],status,g.final_verdict)
+                if changed:self.assertEqual(g.final_verdict['classes'],['declared_identity_changed'])
+    def test_c5fix3_um_the_wrappers_own_cleanup_judges_with_the_binding(self):
+        import wrapper
+        from unittest.mock import patch
+        b=self.bound();state=tmpdir(self)/'guardian';state.mkdir()
+        hello={'op':'hello','cpus':[0],'declared_cgroups':[self.SCOPE],'declared_bindings':{self.SCOPE:b}}
+        main={'pid':981,'tid':981,'start':'523','process_start':'523','comm':'systemd','cgroup':self.SCOPE,
+              'kthread':False,'runner_descendant':False,'runner_child':False,'identity':'held'}
+        for task,changed,status in ((main,None,'OK'),(dict(main,pid=982,comm='(sd-pam)'),None,'NOISE'),
+                                    (main,{'Version':'260'},'NOISE')):
+            with self.subTest(task=task['comm'],changed=changed):
+                (state/'manifest.json').write_text(json.dumps({'hello':hello,'manifest':{}}))
+                (state/'guardian.jsonl').write_text(json.dumps({'event':'hello','mono':0.5})+'\n')
+                (state/'noise-samples.jsonl').write_text(json.dumps(window(1.0,[task]))+'\n'+json.dumps(window(2.0))+'\n')
+                answer,_=self.answers(now=changed)
+                with patch.object(admission,'manager_answer',side_effect=answer), \
+                     patch.object(admission,'manager_process',side_effect=self.process()):
+                    v,_=wrapper.fallback_verdict(state,'/g',{'scopes':[],'cgroups':[]},2.5)
+                self.assertEqual(v['status'],status,v)
+    def test_c5fix3_um_the_feasibility_admission_takes_its_allow_set_from_the_environment_and_binds_it(self):
+        # The feasibility path read no declared cgroup on the machine locks (the CLI seam is refused there): it now takes
+        # m4_reference.declared_cgroups when the environment names them, validated and bound before the guardian.
+        import reference
+        d=tmpdir(self);ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls)
+        ref={'fixture':'a'*64,'fixture_root':'/fixture','phase_limits':{'fixture_verify':600},
+             'old_schema_producer':reference.pin_values()}
+        other=f'/user.slice/user-{self.UID+1}.slice/user@{self.UID+1}.service/init.scope'
+        for n,(declared,want) in enumerate(((['/user.slice/user-1.slice'],'declared_cgroups'),([other],'DECLARED_BINDING'))):
+            with self.subTest(declared=declared):
+                env=d/f'environment-{n}.json';env.write_text(json.dumps({'m4_reference':dict(ref,declared_cgroups=declared)}))
+                marker=d/f'started-{n}'
+                p=subprocess.run(CLI+['exclusive','--fixture-locks',str(d/'locks'),'--environment',str(env),'--out',
+                                      str(d/f'out-{n}'),'--feasibility','--','touch',str(marker)],
+                                 capture_output=True,text=True,timeout=60)
+                self.assertEqual(p.returncode,1,p.stderr);self.assertIn(want,p.stderr);self.assertFalse(marker.exists())
+                rec=json.loads((d/f'out-{n}/wrapper.json').read_text());self.assertNotIn('guardian',rec)
+                self.assertTrue(free(ls.slot) and free(ls.measure))
+        p=subprocess.run(CLI+['exclusive','--fixture-locks',str(d/'locks'),'--environment',str(env),'--out',str(d/'out-x'),
+                              '--feasibility','--declared-cgroup','/system.slice/a.service','--','touch',str(d/'x')],
+                         capture_output=True,text=True,timeout=60)
+        self.assertEqual(p.returncode,64,p.stderr);self.assertFalse((d/'x').exists())
 
 class GroupProof(unittest.TestCase):
     def test_failed_unit_stop_is_not_a_cleanup_proof(self):
