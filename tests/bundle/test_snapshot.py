@@ -1,6 +1,6 @@
 """ADR-045 S2-b: tools/agent_snapshot.py (make / verify / delete, root rule, snapshot.json) and preflight
 --agent-snapshot, with stand-in installation trees. Synthetic: no real agent installation is read or run."""
-import fcntl,hashlib,json,os,re,signal,stat,subprocess,sys,tempfile,time,unittest
+import fcntl,hashlib,json,os,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
@@ -112,6 +112,12 @@ def raising_handlers(test: unittest.TestCase) -> None:
     previous={s:signal.signal(s,handler) for s in (signal.SIGINT,signal.SIGTERM)}
     test.addCleanup(lambda:[signal.signal(s,h) for s,h in previous.items()])
     test.handlers=handler
+
+def live_thread(test: unittest.TestCase) -> None:
+    """A second thread in this process, as a bundle run has: the kernel may deliver a process-directed signal to it,
+    so a signal mask of the calling thread shields nothing (found by the fix-round-1 bundle run)."""
+    stop=threading.Event();th=threading.Thread(target=stop.wait,args=(120,),daemon=True);th.start()
+    test.addCleanup(lambda:(stop.set(),th.join(5)))
 
 def alive(pid: int) -> bool:
     """A process that exists and is not a zombie."""
@@ -361,6 +367,7 @@ class Make(Base):
         with self.assertRaises(snap.Blocked):snap.make(self.root,s.environ,task='t11s2b')
         self.assertEqual(self.staging_children(),[])
     def test_t11s2b_a_signal_during_make_cleans_staging(self):
+        live_thread(self)
         s=StandIn(self.base/'install')
         # The node stand-in signals this process while make waits for it.
         node=s.nvm_bin/'node';text=node.read_text().replace('a=sys.argv[1:]\n','a=sys.argv[1:]\nimport signal;os.kill(os.getppid(),signal.SIGTERM)\nimport time;time.sleep(5)\n',1)
@@ -396,6 +403,7 @@ class Make(Base):
                 with self.assertRaises(ValueError):snap.make(self.root,s.environ,task=task)
         self.assertFalse(os.path.lexists(self.root));self.assertEqual(sorted(os.listdir(self.base)),['install'])
     def test_t11s2b_a_signal_while_a_probe_home_is_removed_still_removes_it(self):
+        live_thread(self)
         s=StandIn(self.base/'install');real=snap._remove_owned_dir;n={'i':0}
         def interrupted(parent,name):
             n['i']+=1
@@ -500,6 +508,7 @@ class Make(Base):
         if mine and alive(pid):os.kill(pid,signal.SIGKILL)
     def test_t11s2b_fix1_a_second_signal_while_a_probe_group_is_terminated_still_kills_it(self):
         # S2B-R-103 (CASE-15): the probe ignores SIGTERM and has a child; make gets SIGTERM twice.
+        live_thread(self)
         s=StandIn(self.base/'install');pidfile=self.base/'grandchild.pid'
         code=('a=sys.argv[1:]\nimport signal,subprocess,time\n'
               'if a==["--version"]:\n'
@@ -518,6 +527,7 @@ class Make(Base):
         self.assertEqual(self.staging_children(),[])
     def test_t11s2b_fix1_a_signal_at_the_rename_leaves_a_complete_read_only_snapshot(self):
         # S2B-R-104 (CASE-07): rename and the final root fchmod are one shielded step.
+        live_thread(self)
         s=StandIn(self.base/'install');real=os.rename
         def rename(*a,**k):
             real(*a,**k);os.kill(os.getpid(),signal.SIGTERM)
@@ -528,8 +538,18 @@ class Make(Base):
         v=snap.verify(c);self.assertEqual(v['result'],'OK',v)
         self.assertEqual(self.staging_children(),[])
         self.assertEqual(snap.delete(c,self.root)['status'],'DELETED')
+    def test_t11s2b_fix1_a_signal_during_staging_cleanup_still_removes_the_staging_directory(self):
+        # S2B-R-103/104: the cleanup after a failed probe runs with SIGTERM deferred, then raises it.
+        live_thread(self)
+        s=StandIn(self.base/'install',version_exit=1);real=snap.cleanup_staging
+        def interrupted(*a):
+            os.kill(os.getpid(),signal.SIGTERM);return real(*a)
+        with patch.object(snap,'cleanup_staging',side_effect=interrupted):
+            with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(self.staging_children(),[])
     def test_t11s2b_fix1_a_signal_right_after_the_staging_directory_is_made_still_removes_it(self):
         # S2B-R-104: the window between mkdtemp and the cleanup scope.
+        live_thread(self)
         s=StandIn(self.base/'install');real=tempfile.mkdtemp;n={'i':0}
         def mkdtemp(*a,**k):
             d=real(*a,**k);n['i']+=1
@@ -760,6 +780,7 @@ class Delete(Base):
         return len(json.loads((self.c/'snapshot.json').read_text())['manifest'])+1
     def test_t11s2b_fix1_sigint_before_any_change_refuses_with_counts(self):
         # S2B-R-105: SIGINT after the pre-scan, before the first mode change.
+        live_thread(self)
         raising_handlers(self);total=self.total();before=tree_state(self.c)
         r=snap.delete(self.c,self.root,on_prescanned=lambda p:os.kill(os.getpid(),signal.SIGINT))
         self.assertEqual((r['status'],r['deleted'],r['remaining']),('REFUSED',0,total),r)
@@ -767,6 +788,7 @@ class Delete(Base):
         self.assertIs(signal.getsignal(signal.SIGINT),self.handlers)
     def test_t11s2b_fix1_sigterm_during_unlinking_stops_with_exact_counts(self):
         # S2B-R-105 (CASE-06): SIGTERM after the 7th unlink/rmdir.
+        live_thread(self)
         raising_handlers(self);total=self.total();n={'i':0}
         def counted(real):
             def f(*a,**k):
