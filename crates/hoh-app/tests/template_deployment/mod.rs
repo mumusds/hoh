@@ -646,7 +646,12 @@ pub fn offline_instantiation() -> R {
             "the fake agent must contain the splice anchor {anchor:?} exactly once"
         );
     }
-    let script = script.replace("elif role == 'developer':", "elif role == 'cto':\n        final = template_drafter(ident)\n    elif role == 'developer':");
+    let script = world::splice_fake(
+        &script,
+        "elif role == 'developer':",
+        "elif role == 'cto':\n        final = template_drafter(ident)\n    elif role == 'developer':",
+        "turn",
+    )?;
     let draft = r#"
 def template_drafter(ident):
     import pathlib
@@ -662,7 +667,12 @@ def template_drafter(ident):
 "#;
     std::fs::write(
         &agent,
-        script.replace("def turn(prompt):", &format!("{draft}\ndef turn(prompt):")),
+        world::splice_fake(
+            &script,
+            "def turn(prompt):",
+            &format!("{draft}\ndef turn(prompt):"),
+            "turn",
+        )?,
     )?;
     world.register()?;
     let unpacked = world.root().join("unpacked");
