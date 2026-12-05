@@ -9846,11 +9846,23 @@ fn s4_wait_run(
     host: &hoh_app::host::Host,
     run: &str,
     limit: Duration,
+    ready: impl FnMut(&serde_json::Value) -> bool,
+) -> R<serde_json::Value> {
+    s4_wait_run_checked(runtime, host, run, limit, &|| Ok(()), ready)
+}
+
+fn s4_wait_run_checked(
+    runtime: &tokio::runtime::Runtime,
+    host: &hoh_app::host::Host,
+    run: &str,
+    limit: Duration,
+    check: &impl Fn() -> R,
     mut ready: impl FnMut(&serde_json::Value) -> bool,
 ) -> R<serde_json::Value> {
     let end = std::time::Instant::now() + limit;
     let mut last = serde_json::Value::Null;
     while std::time::Instant::now() < end {
+        check()?;
         let (status, snap) = runtime.block_on(world::exchange(
             host,
             "GET",
@@ -9859,6 +9871,7 @@ fn s4_wait_run(
         ))?;
         if status == 200 {
             if ready(&snap) {
+                check()?;
                 return Ok(snap);
             }
             last = snap;
@@ -9922,14 +9935,25 @@ fn s4_write_spec_revision(world: &world::World, spec: &[world::Requirement]) -> 
 
 /// Open Ctrl+P -> Status page (index 4), scroll through every line, collect all unique lines, then Esc.
 fn s4_read_status_page(pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
+    s4_read_status_page_checked(pty, rows, cols, &|| Ok(()))
+}
+
+fn s4_read_status_page_checked(
+    pty: &mut Pty,
+    rows: u16,
+    cols: u16,
+    check: &impl Fn() -> R,
+) -> R<String> {
+    check()?;
     pty.send(&[0x10])?;
     for _ in 0..4 {
         pty.send(b"\x1b[B")?;
     }
     pty.send(b"\r")?;
-    let mut screen = pty::screen_until(pty, rows, cols, Duration::from_secs(15), |s| {
-        s.contains("mode ")
-    })?;
+    let mut screen =
+        s4_screen_until_checked(pty, rows, cols, Duration::from_secs(15), check, |s| {
+            s.contains("mode ")
+        })?;
     let mut seen: Vec<String> = Vec::new();
     let mut add = |text: &str| {
         for line in text.lines() {
@@ -9941,9 +9965,11 @@ fn s4_read_status_page(pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
     };
     add(&screen);
     for _ in 0..45 {
+        check()?;
         let prev = screen.clone();
         pty.send(b"\x1b[B")?;
         std::thread::sleep(Duration::from_millis(80));
+        check()?;
         screen = pty::snapshot(&pty.output(), rows, cols)?;
         add(&screen);
         if screen == prev {
@@ -9952,6 +9978,7 @@ fn s4_read_status_page(pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
     }
     pty.send(b"\x1b")?;
     std::thread::sleep(Duration::from_millis(120));
+    check()?;
     Ok(seen.join("\n"))
 }
 
@@ -9989,8 +10016,10 @@ fn s4_move_to_role(
     cols: u16,
     role: &str,
     mut screen: String,
+    check: &impl Fn() -> R,
 ) -> R<String> {
     for _ in 0..24 {
+        check()?;
         let menu = s4_menu_rows(&screen);
         let cur = menu.iter().position(|(selected, _)| *selected);
         let target = menu.iter().position(|(_, name)| name == role);
@@ -10013,11 +10042,12 @@ fn s4_move_to_role(
         } else {
             b"\x1b[B"
         })?;
-        screen = pty::screen_until(pty, rows, cols, Duration::from_secs(5), |shown| {
-            s4_menu_rows(shown)
-                .iter()
-                .any(|(selected, name)| *selected && name == &expect)
-        })?;
+        screen =
+            s4_screen_until_checked(pty, rows, cols, Duration::from_secs(5), check, |shown| {
+                s4_menu_rows(shown)
+                    .iter()
+                    .any(|(selected, name)| *selected && name == &expect)
+            })?;
     }
     Err(format!("selection did not reach {role}:\n{screen}").into())
 }
@@ -10025,36 +10055,47 @@ fn s4_move_to_role(
 /// Open Ctrl+P -> Team (index 1), move selection to `role`, press Enter to Focus on `role`
 /// (handling the shared-agent disambiguation picker when the agent owns multiple roles).
 fn s4_focus_role(pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
+    s4_focus_role_checked(pty, rows, cols, role, &|| Ok(()))
+}
+
+fn s4_focus_role_checked(
+    pty: &mut Pty,
+    rows: u16,
+    cols: u16,
+    role: &str,
+    check: &impl Fn() -> R,
+) -> R<String> {
+    check()?;
     let want = format!("> {role}");
     let focused_head = format!("聚焦 {role}");
     pty.send(&[0x10])?;
     pty.send(b"\x1b[B")?;
     pty.send(b"\r")?;
-    let opened = pty::screen_until(pty, rows, cols, WAIT, |s| {
+    let opened = s4_screen_until_checked(pty, rows, cols, WAIT, check, |s| {
         s.contains("团队") && s4_menu_rows(s).iter().any(|(selected, _)| *selected)
     })?;
-    let screen = s4_move_to_role(pty, rows, cols, role, opened)?;
+    let screen = s4_move_to_role(pty, rows, cols, role, opened, check)?;
     assert!(
         screen.contains(&want),
         "could not select {want} in:\n{screen}"
     );
     pty.send(b"\r")?;
-    let after = pty::screen_until(pty, rows, cols, Duration::from_secs(15), |s| {
+    let after = s4_screen_until_checked(pty, rows, cols, Duration::from_secs(15), check, |s| {
         s.contains(&focused_head) || s.contains("选择聚焦")
     })?;
     if after.contains(&focused_head) {
         return Ok(after);
     }
-    let picker = pty::screen_until(pty, rows, cols, Duration::from_secs(15), |s| {
+    let picker = s4_screen_until_checked(pty, rows, cols, Duration::from_secs(15), check, |s| {
         s.contains("选择聚焦") && s4_menu_rows(s).iter().any(|(selected, _)| *selected)
     })?;
-    let picked = s4_move_to_role(pty, rows, cols, role, picker)?;
+    let picked = s4_move_to_role(pty, rows, cols, role, picker, check)?;
     assert!(
         picked.contains(&want),
         "could not pick {want} in focus picker:\n{picked}"
     );
     pty.send(b"\r")?;
-    pty::screen_until(pty, rows, cols, Duration::from_secs(15), |s| {
+    s4_screen_until_checked(pty, rows, cols, Duration::from_secs(15), check, |s| {
         s.contains(&focused_head)
     })
 }
@@ -10086,6 +10127,22 @@ fn s4_await_quiescent(
     min_iterations: i64,
     expect_end_triggers: bool,
 ) -> R {
+    s4_await_quiescent_tasks(
+        world,
+        run,
+        &held_task.into_iter().collect::<Vec<_>>(),
+        min_iterations,
+        expect_end_triggers,
+    )
+}
+
+fn s4_await_quiescent_tasks(
+    world: &world::World,
+    run: &str,
+    held_tasks: &[&str],
+    min_iterations: i64,
+    expect_end_triggers: bool,
+) -> R {
     let end_clause = if expect_end_triggers {
         format!(
             "AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'milestone_ready') >= 1 \
@@ -10101,19 +10158,29 @@ fn s4_await_quiescent(
     } else {
         String::new()
     };
-    let inflight_clause = match held_task {
-        Some(tid) => format!(
+    let inflight_clause = if !held_tasks.is_empty() {
+        let tids = held_tasks
+            .iter()
+            .map(|tid| format!("'{tid}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let count = held_tasks.len();
+        format!(
             "AND (SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
-                  WHERE t.run_id = '{run}' AND t.task_id != '{tid}' \
+                  WHERE t.run_id = '{run}' AND t.task_id NOT IN ({tids}) \
                     AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = 0 \
              AND (SELECT count(*) FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
-                  WHERE t.run_id = '{run}' AND t.task_id = '{tid}' \
-                    AND t.state = 'RUNNING' AND a.state = 'RUNNING') = 1 "
-        ),
-        None => format!(
+                  WHERE t.run_id = '{run}' AND t.task_id IN ({tids}) \
+                    AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = {count} \
+             AND (SELECT count(DISTINCT t.task_id) FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
+                  WHERE t.run_id = '{run}' AND t.task_id IN ({tids}) \
+                    AND t.state = 'RUNNING' AND a.state = 'RUNNING') = {count} "
+        )
+    } else {
+        format!(
             "AND (SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
                   WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = 0 "
-        ),
+        )
     };
     let quiet = format!(
         "SELECT CASE WHEN \
@@ -10510,6 +10577,8 @@ struct S4Frames {
     sizes: Vec<(usize, u16, u16)>,
     bytes: Vec<u8>,
     seq_at: Vec<(usize, i64)>,
+    /// A later deliberate reattach begins at its own held watermark; the original sessions use H1.
+    caught_at: Option<(i64, i64)>,
 }
 
 impl S4Frames {
@@ -10518,6 +10587,7 @@ impl S4Frames {
             sizes: vec![(0, rows, cols)],
             bytes: Vec::new(),
             seq_at: Vec::new(),
+            caught_at: None,
         }
     }
 
@@ -11636,8 +11706,10 @@ fn s4_judge_single_h(
         // A session frozen while `run.last` is still replaying has no caught-up frame. Those
         // leading frames stay outside the window. pty1 and pty3 wait until the pair is on screen,
         // so the combined span still starts at H1 and runs through the pending H2/H3 frames.
-        // Applied seq is monotonic inside one session: a later attach starts again at H1's seq.
-        let span = s4_caught_span(&frames, h1, at_h1.run_seq)?;
+        // Applied seq is monotonic inside one session. Each deliberate H2/H3 reattach has its own
+        // held (H, run seq) boundary; no frame from the preceding H1 -> H3 session is discarded.
+        let (caught_h, caught_seq) = stream.caught_at.unwrap_or((h1, at_h1.run_seq));
+        let span = s4_caught_span(&frames, caught_h, caught_seq)?;
         if span.is_empty() {
             continue;
         }
@@ -11731,8 +11803,8 @@ fn s4_judge_single_h(
     Ok(())
 }
 
-fn s4_wait_h_at_least(pty: &Pty, rows: u16, cols: u16, min_h: i64) -> R<i64> {
-    let screen = pty::screen_until(pty, rows, cols, Duration::from_secs(60), |s| {
+fn s4_wait_h_at_least(hold: &S4Hold<'_>, pty: &Pty, rows: u16, cols: u16, min_h: i64) -> R<i64> {
+    let screen = hold.screen_until(pty, rows, cols, Duration::from_secs(60), |s| {
         s4_statusline_h(s).is_some_and(|h| h >= min_h)
     })?;
     s4_statusline_h(&screen)
@@ -11771,6 +11843,15 @@ struct S4Hold<'a> {
 
 impl<'a> S4Hold<'a> {
     fn capture(world: &'a world::World, run: &str) -> R<Self> {
+        let held = Self::read(world, run)?;
+        eprintln!(
+            "S4 hold: run={} max_seq={} run_seq={} attempts={}",
+            held.run, held.max_seq, held.run_seq, held.attempts
+        );
+        Ok(held)
+    }
+
+    fn read(world: &'a world::World, run: &str) -> R<Self> {
         let row = world
             .rows(&format!(
                 "SELECT (SELECT coalesce(max(seq), 0) FROM events) AS max_seq, \
@@ -11781,20 +11862,85 @@ impl<'a> S4Hold<'a> {
             ))?
             .pop()
             .ok_or("hold snapshot missing")?;
+        let mut attempts: Vec<serde_json::Value> =
+            serde_json::from_str(row["attempts"].as_str().ok_or("hold attempts missing")?)?;
+        attempts.sort_by(|a, b| a["attempt_id"].as_str().cmp(&b["attempt_id"].as_str()));
         Ok(Self {
             world,
             run: run.to_owned(),
             max_seq: row["max_seq"].as_i64().ok_or("hold max seq missing")?,
             run_seq: row["run_seq"].as_i64().ok_or("hold run seq missing")?,
-            attempts: serde_json::from_str(
-                row["attempts"].as_str().ok_or("hold attempts missing")?,
-            )?,
+            attempts: serde_json::Value::Array(attempts),
         })
     }
 
     fn check(&self) -> R {
-        // Red first: the real-producer counterexample below must reject this unchecked hold.
+        let now = Self::read(self.world, &self.run)?;
+        if now.run_seq != self.run_seq {
+            let first = self.world.query(&format!(
+                "SELECT seq || ' ' || kind FROM events WHERE run_id = '{}' \
+                 AND seq > {} ORDER BY seq LIMIT 1",
+                self.run, self.run_seq
+            ))?;
+            return Err(format!(
+                "hold broken by #{first}: run={} held max_seq={} run_seq={}; held attempts={}; current attempts={}",
+                self.run, self.max_seq, self.run_seq, self.attempts, now.attempts
+            )
+            .into());
+        }
+        if now.attempts != self.attempts {
+            return Err(format!(
+                "hold broken without a run event: run={} held attempts={}; current attempts={}",
+                self.run, self.attempts, now.attempts
+            )
+            .into());
+        }
         Ok(())
+    }
+
+    fn screen_until(
+        &self,
+        pty: &Pty,
+        rows: u16,
+        cols: u16,
+        timeout: Duration,
+        want: impl Fn(&str) -> bool,
+    ) -> R<String> {
+        s4_screen_until_checked(pty, rows, cols, timeout, &|| self.check(), want)
+    }
+
+    fn status_page(&self, pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
+        s4_read_status_page_checked(pty, rows, cols, &|| self.check())
+    }
+
+    fn focus_role(&self, pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
+        s4_focus_role_checked(pty, rows, cols, role, &|| self.check())
+    }
+}
+
+/// Check the held run before every poll and before accepting even a matching, possibly old frame.
+fn s4_screen_until_checked(
+    pty: &Pty,
+    rows: u16,
+    cols: u16,
+    timeout: Duration,
+    check: &impl Fn() -> R,
+    want: impl Fn(&str) -> bool,
+) -> R<String> {
+    let end = std::time::Instant::now() + timeout;
+    loop {
+        check()?;
+        let screen = pty::snapshot(&pty.output(), rows, cols)?;
+        if want(&screen) {
+            check()?;
+            return Ok(screen);
+        }
+        if std::time::Instant::now() > end {
+            return Err(
+                format!("the screen was not as wanted within {timeout:?}:\n{screen}").into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -11945,8 +12091,13 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
                 "deliberately released d2 must commit an event",
             )?;
             let expected = format!("hold broken by #{first}");
-            match h1_hold.check() {
-                Ok(()) => {
+            let empty = Pty::new(32, 180)?;
+            let checked_predicate = std::cell::Cell::new(false);
+            match h1_hold.screen_until(&empty, 32, 180, WAIT, |_| {
+                checked_predicate.set(true);
+                true
+            }) {
+                Ok(_) => {
                     return Err(format!(
                         "{expected}: early d2 release went undetected after H{}; attempts={}",
                         h1_hold.max_seq, h1_hold.attempts
@@ -11955,6 +12106,10 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
                 }
                 Err(error) => {
                     assert!(error.to_string().starts_with(&expected), "{error}");
+                    assert!(
+                        !checked_predicate.get(),
+                        "the hold must be checked before the screen"
+                    );
                     eprintln!("detected {error}");
                     return Ok(());
                 }
@@ -11965,6 +12120,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
         // run's Timeline last_applied_seq (proving independent H vs Timeline seq without touching `run`).
         let other_run = s4_start_run(&runtime, &host, "s4-01403-other", "PLAN")?;
         for attempt in 0..5 {
+            h1_hold.check()?;
             let (st, snap) = runtime.block_on(world::exchange(
                 &host,
                 "GET",
@@ -11991,15 +12147,21 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             }
             assert_eq!(cst, 409, "CancelRun other_run: {creply}");
         }
-        s4_wait_run(&runtime, &host, &other_run, WAIT, |s| {
-            s["state"].as_str() == Some("CANCELLED")
-        })?;
+        s4_wait_run_checked(
+            &runtime,
+            &host,
+            &other_run,
+            WAIT,
+            &|| h1_hold.check(),
+            |s| s["state"].as_str() == Some("CANCELLED"),
+        )?;
         let other_deadline = std::time::Instant::now() + WAIT;
         while world.query(&format!(
             "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
              WHERE t.run_id = '{other_run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
         ))? != "0"
         {
+            h1_hold.check()?;
             assert!(
                 std::time::Instant::now() < other_deadline,
                 "other_run attempt not settled"
@@ -12014,6 +12176,10 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
         let (h1_str, run_seq1_str) = seq_pair.split_once(',').ok_or("seq_pair")?;
         let h1_db: i64 = h1_str.parse()?;
         let h1_run_seq: i64 = run_seq1_str.parse()?;
+        h1_hold.check()?;
+        let h1_hold = S4Hold::capture(&world, &run)?;
+        assert_eq!(h1_hold.max_seq, h1_db);
+        assert_eq!(h1_hold.run_seq, h1_run_seq);
         assert!(
             h1_db > h1_run_seq,
             "global watermark H1={h1_db} must exceed run Timeline seq={h1_run_seq}"
@@ -12051,7 +12217,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
         let mut pty = Pty::new(32, 180)?;
         let watch1 = S4SeqWatch::start(&world.db(), &run, pty.len_probe())?;
         let mut child = world.hoh_pty(&pty, &["attach", &run])?;
-        let wide = pty::screen_until(&pty, 32, 180, Duration::from_secs(20), |s| {
+        let wide = h1_hold.screen_until(&pty, 32, 180, Duration::from_secs(20), |s| {
             s4_statusline_h(s) == Some(h1_db)
                 && status_seq(s) == Some(h1_run_seq)
                 && s.contains("1/1 accepted")
@@ -12081,20 +12247,20 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             p_git < p_cand && p_cand < p_elapsed && p_elapsed < p_budget,
             "standard statusline fields must be in order git < candidate < elapsed < budget:\n{wide}"
         );
-        let page_h1 = s4_read_status_page(&mut pty, 32, 180)?;
+        let page_h1 = h1_hold.status_page(&mut pty, 32, 180)?;
         assert!(
             page_h1.contains(&format!(
                 "snapshot_h {h1_db} · last_applied_seq {h1_run_seq}"
             )),
             "Status page at H1 must show exact snapshot_h {h1_db} separately from Timeline last_applied_seq {h1_run_seq}:\n{page_h1}"
         );
-        pty::screen_until(&pty, 32, 180, WAIT, |s| {
+        h1_hold.screen_until(&pty, 32, 180, WAIT, |s| {
             s.contains("blocked=0 open=0 reopened=0")
         })?;
 
         // 120×32 and 80×32 narrow wrapping: mandatory fields preserved, overflow listed on Status page.
         cap.note_resize(&pty, 32, 120)?;
-        let mid = pty::screen_until(&pty, 32, 120, WAIT, |s| {
+        let mid = h1_hold.screen_until(&pty, 32, 120, WAIT, |s| {
             s.contains("1/1 accepted")
                 && s.contains("blocked=0 open=0 reopened=0")
                 && s4_statusline_h(s) == Some(h1_db)
@@ -12102,28 +12268,28 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
         assert!(mid.contains("blocked=0 open=0 reopened=0"), "{mid}");
         assert_eq!(s4_statusline_h(&mid), Some(h1_db), "{mid}");
         cap.note_resize(&pty, 32, 80)?;
-        let narrow = pty::screen_until(&pty, 32, 80, WAIT, |s| {
+        let narrow = h1_hold.screen_until(&pty, 32, 80, WAIT, |s| {
             s.contains("1/1 accepted") && s.contains("blocked=0 open=0 reopened=0")
         })?;
         assert!(narrow.contains("BUILD"), "{narrow}");
         assert_eq!(s4_statusline_h(&narrow), Some(h1_db), "{narrow}");
-        let status_narrow = s4_read_status_page(&mut pty, 32, 80)?;
+        let status_narrow = h1_hold.status_page(&mut pty, 32, 80)?;
         assert!(
             status_narrow.contains(&format!("git {branch}"))
                 && status_narrow.contains(&format!("candidate {cand_h1}")),
             "Status page must hold all overflow fields:\n{status_narrow}"
         );
-        pty::screen_until(&pty, 32, 80, WAIT, |s| {
+        h1_hold.screen_until(&pty, 32, 80, WAIT, |s| {
             s.contains("blocked=0 open=0 reopened=0")
         })?;
         cap.note_resize(&pty, 32, 180)?;
-        pty::screen_until(&pty, 32, 180, WAIT, |s| {
+        h1_hold.screen_until(&pty, 32, 180, WAIT, |s| {
             s.contains(&format!("git {branch}"))
         })?;
 
         // Switch to minimal via /statusline minimal -> persists to .hoh/config.toml atomically.
         pty.send(b"/statusline minimal\r")?;
-        let minimal_screen = pty::screen_until(&pty, 32, 180, WAIT, |s| {
+        let minimal_screen = h1_hold.screen_until(&pty, 32, 180, WAIT, |s| {
             s.contains("1/1 accepted") && !s.contains(&format!("git {branch}"))
         })?;
         assert!(
@@ -12146,7 +12312,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
         let mut pty2 = Pty::new(32, 180)?;
         let watch2 = S4SeqWatch::start(&world.db(), &run, pty2.len_probe())?;
         let mut child2 = world.hoh_pty(&pty2, &["attach", &run])?;
-        let reopened_min = pty::screen_until(&pty2, 32, 180, Duration::from_secs(20), |s| {
+        let reopened_min = h1_hold.screen_until(&pty2, 32, 180, Duration::from_secs(20), |s| {
             s.contains("1/1 accepted") && s4_statusline_h(s) == Some(h1_db)
         })?;
         assert!(
@@ -12157,7 +12323,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
 
         // Switch to custom [budget, candidate] -> persists across reopen.
         pty2.send(b"/statusline custom budget candidate\r")?;
-        let custom_screen = pty::screen_until(&pty2, 32, 180, WAIT, |s| {
+        let custom_screen = h1_hold.screen_until(&pty2, 32, 180, WAIT, |s| {
             s.contains("budget ") && s.contains(&format!("candidate {cand_h1}"))
         })?;
         assert!(
@@ -12190,7 +12356,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             "/statusline custom git candidate elapsed budget agent model context activity git\r",
         ] {
             pty2.send(bad.as_bytes())?;
-            pty::screen_until(&pty2, 32, 180, WAIT, |s| {
+            h1_hold.screen_until(&pty2, 32, 180, WAIT, |s| {
                 s.contains("statusline") && s.contains("拒绝")
             })?;
         }
@@ -12210,9 +12376,10 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
         let mut pty3 = Pty::new(32, 180)?;
         let watch3 = S4SeqWatch::start(&world.db(), &run, pty3.len_probe())?;
         let mut child3 = world.hoh_pty(&pty3, &["attach", &run])?;
-        let reopened_custom = pty::screen_until(&pty3, 32, 180, Duration::from_secs(20), |s| {
-            s.contains("budget ") && s.contains(&format!("candidate {cand_h1}"))
-        })?;
+        let reopened_custom =
+            h1_hold.screen_until(&pty3, 32, 180, Duration::from_secs(20), |s| {
+                s.contains("budget ") && s.contains(&format!("candidate {cand_h1}"))
+            })?;
         assert!(
             !reopened_custom.contains(&format!("git {branch}")),
             "{reopened_custom}"
@@ -12220,7 +12387,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
 
         // Focus-only fields (agent/model/context): absent in Workspace, shown in Focus.
         pty3.send(b"/statusline custom agent model context\r")?;
-        let ws_focus_fields = pty::screen_until(&pty3, 32, 180, WAIT, |s| {
+        let ws_focus_fields = h1_hold.screen_until(&pty3, 32, 180, WAIT, |s| {
             s.contains("1/1 accepted") && !s.contains(&format!("candidate {cand_h1}"))
         })?;
         assert!(
@@ -12229,7 +12396,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
                 && !ws_focus_fields.contains("context 30%"),
             "Focus-only fields must not appear without Focus:\n{ws_focus_fields}"
         );
-        let dev_focus = s4_focus_role(&mut pty3, 32, 180, "developer")?;
+        let dev_focus = h1_hold.focus_role(&mut pty3, 32, 180, "developer")?;
         assert!(
             dev_focus.contains("agent developer/claude")
                 && dev_focus.contains("model claude-s4-01403")
@@ -12240,13 +12407,13 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
         // Leave Focus back to Workspace and restore custom [budget, candidate] so H1 -> H2 frame
         // displays H, candidate, budget, n/m, and open/reopened together on the statusline.
         pty3.send(&[0x10])?;
-        pty::screen_until(&pty3, 32, 180, WAIT, |s| s.contains("工作区"))?;
+        h1_hold.screen_until(&pty3, 32, 180, WAIT, |s| s.contains("工作区"))?;
         pty3.send(b"\r")?;
-        pty::screen_until(&pty3, 32, 180, WAIT, |s| {
+        h1_hold.screen_until(&pty3, 32, 180, WAIT, |s| {
             s.contains("布局 主区") && !s.contains("聚焦 developer")
         })?;
         pty3.send(b"/statusline custom budget candidate\r")?;
-        let frame_h1 = pty::screen_until(&pty3, 32, 180, WAIT, |s| {
+        let frame_h1 = h1_hold.screen_until(&pty3, 32, 180, WAIT, |s| {
             s4_statusline_h(s) == Some(h1_db)
                 && status_seq(s) == Some(h1_run_seq)
                 && s.contains(&format!("candidate {cand_h1}"))
@@ -12299,7 +12466,12 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             "0",
             "issue reopened before the reviewer gate was released"
         );
-        let _ = s4_wait_h_at_least(&pty3, 32, 180, freeze_seq)?;
+        let held_qa = format!("{cand_pending}/round/1/task/qa");
+        let held_reviewer = format!("{cand_pending}/round/1/task/reviewer");
+        s4_await_quiescent_tasks(&world, &run, &[&held_qa, &held_reviewer], 1, false)?;
+        let candidate_hold = S4Hold::capture(&world, &run)?;
+        let _ = s4_wait_h_at_least(&candidate_hold, &pty3, 32, 180, freeze_seq)?;
+        candidate_hold.check()?;
 
         std::fs::write(world.fakes().join("release-h2-reviewer.gate"), "go\n")?;
         let reopen_row = s4_wait_query(
@@ -12320,7 +12492,10 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             "0",
             "QA gate did not hold: {cand_pending} was accepted before the reopen window"
         );
-        let _ = s4_wait_h_at_least(&pty3, 32, 180, reopen_seq)?;
+        s4_await_quiescent(&world, &run, Some(&held_qa), 1, false)?;
+        let reopen_hold = S4Hold::capture(&world, &run)?;
+        let _ = s4_wait_h_at_least(&reopen_hold, &pty3, 32, 180, reopen_seq)?;
+        reopen_hold.check()?;
         assert_eq!(
             world.query(&format!(
                 "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'candidate.accepted' \
@@ -12339,7 +12514,16 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
                 && p["issues_open"].as_i64() == Some(1)
                 && p["issues_reopened"].as_i64() == Some(1)
         })?;
+        // Zero in-flight attempts in RUNNING is momentary: ADR-031 C can still start STALLED
+        // supervision. Settle that producer, as test_014_04 does, before recording the held H2.
+        s4_wait_query(
+            &world,
+            &format!("SELECT state FROM runs WHERE run_id = '{run}'"),
+            |state| state == "BLOCKED",
+            "stall supervision must settle before H2",
+        )?;
         s4_await_quiescent(&world, &run, None, 2, true)?;
+        let h2_hold = S4Hold::capture(&world, &run)?;
 
         // Independent DB oracle for H2 (never read from getRun).
         let h2_db: i64 = world
@@ -12350,6 +12534,9 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
                 "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
             ))?
             .parse()?;
+        h2_hold.check()?;
+        assert_eq!(h2_hold.max_seq, h2_db);
+        assert_eq!(h2_hold.run_seq, h2_run_seq);
         assert!(h2_db > h1_db, "H2={h2_db} must advance past H1={h1_db}");
         assert!(
             h2_run_seq > h1_run_seq,
@@ -12378,9 +12565,23 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             "1"
         );
 
+        // Observe the full H1 -> H2 transition over SSE before taking an explicit settled
+        // snapshot. The final supervisor.horizon does not itself trigger a getRun refresh.
+        h2_hold.screen_until(&pty3, 32, 180, WAIT, |s| status_seq(s) == Some(h2_run_seq))?;
+        cap3.freeze(&pty3);
+        cap3.seq_at = watch3.finish(&world)?;
+        signal(&child3, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child3, WAIT)?.code(), Some(143));
+        pty3.drained(WAIT)?;
+        let mut cap4 = S4Frames::begin(32, 180);
+        cap4.caught_at = Some((h2_db, h2_run_seq));
+        let mut pty4 = Pty::new(32, 180)?;
+        let watch4 = S4SeqWatch::start(&world.db(), &run, pty4.len_probe())?;
+        let mut child4 = world.hoh_pty(&pty4, &["attach", &run])?;
+
         // Verify WHOLE frame at H2: exact H2, updated candidate, reopened issue, updated budget,
         // and independent Timeline last_applied_seq.
-        let frame_h2 = pty::screen_until(&pty3, 32, 180, Duration::from_secs(20), |s| {
+        let frame_h2 = h2_hold.screen_until(&pty4, 32, 180, Duration::from_secs(20), |s| {
             s4_statusline_h(s) == Some(h2_db)
                 && status_seq(s) == Some(h2_run_seq)
                 && s.contains(&format!("candidate {cand_h2}"))
@@ -12392,7 +12593,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             !frame_h2.contains(&cand_h1),
             "H2 frame must not mix old H1 candidate {cand_h1} with H2:\n{frame_h2}"
         );
-        let page_h2 = s4_read_status_page(&mut pty3, 32, 180)?;
+        let page_h2 = h2_hold.status_page(&mut pty4, 32, 180)?;
         assert!(
             page_h2.contains(&format!(
                 "snapshot_h {h2_db} · last_applied_seq {h2_run_seq}"
@@ -12405,7 +12606,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
                 && page_h2.contains("reopened 1"),
             "Status page at H2 missing updated candidate/issue facts:\n{page_h2}"
         );
-        pty::screen_until(&pty3, 32, 180, WAIT, |s| {
+        h2_hold.screen_until(&pty4, 32, 180, WAIT, |s| {
             s.contains("blocked=0 open=1 reopened=1")
         })?;
 
@@ -12419,6 +12620,7 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             json!({"text": "sse-advance-01403", "target_role": null, "input_kind": "ASK"}),
         )?;
         s4_await_quiescent(&world, &run, None, 2, true)?;
+        let h3_hold = S4Hold::capture(&world, &run)?;
         let h3_db: i64 = world
             .query("SELECT coalesce(max(seq), 0) FROM events")?
             .parse()?;
@@ -12428,10 +12630,31 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             ))?
             .parse()?;
         assert!(h3_run_seq > h2_run_seq, "SendInput must advance run seq");
-        let advanced = pty::screen_until(&pty3, 32, 180, WAIT, |s| {
+        h3_hold.check()?;
+        assert_eq!(h3_hold.max_seq, h3_db);
+        assert_eq!(h3_hold.run_seq, h3_run_seq);
+
+        // Prove the original attached client consumed SendInput through SSE before reattaching.
+        h3_hold.screen_until(&pty4, 32, 180, WAIT, |s| status_seq(s) == Some(h3_run_seq))?;
+
+        // supervisor.horizon advances Timeline but does not request getRun. Keep all frames
+        // through the input's turn, then explicitly read the settled H3 with a real reattach.
+        // This retains the exact H3 assertions without conflating H with last_applied_seq.
+        cap4.freeze(&pty4);
+        cap4.seq_at = watch4.finish(&world)?;
+        signal(&child4, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child4, WAIT)?.code(), Some(143));
+        pty4.drained(WAIT)?;
+        let mut cap5 = S4Frames::begin(32, 180);
+        cap5.caught_at = Some((h3_db, h3_run_seq));
+        let mut pty5 = Pty::new(32, 180)?;
+        let watch5 = S4SeqWatch::start(&world.db(), &run, pty5.len_probe())?;
+        let mut child5 = world.hoh_pty(&pty5, &["attach", &run])?;
+
+        let advanced = h3_hold.screen_until(&pty5, 32, 180, WAIT, |s| {
             status_seq(s) == Some(h3_run_seq) && s4_statusline_h(s) == Some(h3_db)
         })?;
-        let page_h3 = s4_read_status_page(&mut pty3, 32, 180)?;
+        let page_h3 = h3_hold.status_page(&mut pty5, 32, 180)?;
         assert!(
             page_h3.contains(&format!(
                 "snapshot_h {h3_db} · last_applied_seq {h3_run_seq}"
@@ -12442,12 +12665,12 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
         // Every delivered frame from the first H1 frame through this H3 frame. Status and progress
         // against that frame's own H; timeline `#seq` and last_applied_seq on their own ceiling.
         // Copy the bytes before TERM.
-        cap3.freeze(&pty3);
-        cap3.seq_at = watch3.finish(&world)?;
+        cap5.freeze(&pty5);
+        cap5.seq_at = watch5.finish(&world)?;
         s4_judge_single_h(
             &world,
             &run,
-            &[cap, cap2, cap3],
+            &[cap, cap2, cap3, cap4, cap5],
             h1_db,
             h3_db,
             &S4HFacts {
@@ -12462,9 +12685,9 @@ fn s4_statusline_scenario(break_h1: bool) -> R {
             },
         )?;
 
-        signal(&child3, Signal::TERM)?;
-        assert_eq!(exit_within(&mut child3, WAIT)?.code(), Some(143));
-        pty3.drained(WAIT)?;
+        signal(&child5, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child5, WAIT)?.code(), Some(143));
+        pty5.drained(WAIT)?;
         Ok(())
     })();
     let _ = std::fs::write(world.fakes().join("release-h2-d2.gate"), "go\n");
