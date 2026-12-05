@@ -248,10 +248,16 @@ def registration_problems(st: os.stat_result) -> list[str]:
 class _Escapes(Exception):
     pass
 
-def _resolve(root_fd: int, cur: list[str], path: str, hops: list[int]) -> list[str]:
-    """Resolve path from the directory cur below the pinned root, one component at a time through directory fds;
-    _Escapes when it leaves the root, OSError when it dangles or loops."""
-    for c in [c for c in path.split('/') if c not in ('','.')]:
+def _resolve(root_fd: int, cur: list[str], path: str, hops: list[int]) -> tuple[list[str],bool]:
+    """Resolve path from the directory cur below the pinned root as the kernel does when the link is used, one
+    component at a time through directory fds: '..' is the physical parent (cur holds no symlink), and at the root it
+    leaves the root (_Escapes: the kernel does not clamp there, S2B-R-451); any component after a non-directory, '.'
+    and a trailing '/' included, is ENOTDIR (S2B-R-454). Returns the components and whether they name a directory;
+    OSError when it dangles or loops."""
+    is_dir=True
+    for c in path.split('/'):
+        if not is_dir:raise OSError(errno.ENOTDIR,f'{c!r} follows a non-directory')
+        if c in ('','.'):continue
         if c=='..':
             if not cur:raise _Escapes
             cur=cur[:-1];continue
@@ -263,10 +269,10 @@ def _resolve(root_fd: int, cur: list[str], path: str, hops: list[int]) -> list[s
                 if hops[0]>40:raise OSError(errno.ELOOP,'too many levels of symbolic links')
                 target=os.readlink(c,dir_fd=dfd)
                 if os.path.isabs(target):raise _Escapes
-                cur=_resolve(root_fd,cur,target,hops)
-            else:cur=[*cur,c]
+                cur,is_dir=_resolve(root_fd,cur,target,hops)
+            else:cur=[*cur,c];is_dir=stat.S_ISDIR(st.st_mode)
         finally:os.close(dfd)
-    return cur
+    return cur,is_dir
 
 def _link_problem(root_fd: int, rel: str, target: str) -> str|None:
     if os.path.isabs(target):return f'{rel}: absolute symlink target {target}'
@@ -330,6 +336,23 @@ def scan_tree(path: Path) -> Scan:
     fd=os.open(str(path).rstrip('/') or '/',OPEN_DIR)
     try:return _scan_dir_fd(fd)
     finally:os.close(fd)
+
+def _idents_below(fd: int, rel: str, out: dict[str,Ident|None]) -> None:
+    """The identity of every entry below the directory open on fd, from lstat through directory fds."""
+    for name in os.listdir(fd):
+        r=_join(rel,name);st=os.stat(name,dir_fd=fd,follow_symlinks=False);out[r]=_ident(st)
+        if stat.S_ISDIR(st.st_mode):
+            sub=os.open(name,OPEN_DIR,dir_fd=fd)
+            try:
+                if _same_object(os.fstat(sub),out[r]):_idents_below(sub,r,out)
+                else:out[r]=None
+            finally:os.close(sub)
+
+def _changed_since(fd: int, scan: Scan) -> list[str]:
+    """Entries below fd whose identity differs from the one the scan recorded, gone or added since: compared once
+    after the scan, so a result holds at one instant (S2B-R-453)."""
+    now:dict[str,Ident|None]={'.':_ident(os.fstat(fd))};_idents_below(fd,'.',now)
+    return sorted(r for r in scan.idents.keys()|now.keys() if scan.idents.get(r)!=now.get(r))
 
 def _changed(scan: Scan, idents: Mapping[str,Ident]) -> list[str]:
     """Entries of a scan that are not the identity recorded for them: other inodes first, then changed ones (a
@@ -481,15 +504,34 @@ class Made:
     fd: int
     ident: Ident
 
+def _umask() -> int:
+    """The process umask from /proc/self/status (Linux 4.7+), read without changing it."""
+    with open('/proc/self/status',encoding='ascii') as f:
+        for line in f:
+            if line.startswith('Umask:'):return int(line.split()[1],8)
+    raise OSError(errno.ENOTSUP,'no Umask line in /proc/self/status')
+
+def _check_new_dir(fd: int, rel: str, requested: int) -> os.stat_result:
+    """The directory make just made with mkdirat, now open on fd, taken as make's own only when it is a directory of
+    this user, in the mode the mkdir asked for with the umask applied, and empty: this narrows window (ii) (Linux returns
+    no fd from mkdirat), where a same-user empty directory in that mode swapped in is the residual (DC-S2B-FD (4))."""
+    st=os.fstat(fd);want=requested&~_umask()&0o777
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid():raise Unsafe(f'{rel} is not the directory make created: not a directory of this user')
+    if stat.S_IMODE(st.st_mode)&0o777!=want:
+        raise Unsafe(f'{rel} is not the directory make created: mode {stat.S_IMODE(st.st_mode)&0o777:04o}, its mkdir asked for {want:04o}')
+    if os.listdir(fd):raise Unsafe(f'{rel} is not the directory make created: not empty')
+    return st
+
 def _mkdtemp_at(dir_fd: int, prefix: str) -> Made:
     """mkdtemp through the pinned directory fd: a fresh private directory, pinned by an fd opened O_NOFOLLOW."""
     for _ in range(100):
         name=prefix+''.join(secrets.choice('abcdefghijklmnopqrstuvwxyz0123456789_') for _ in range(8))
         try:os.mkdir(name,0o700,dir_fd=dir_fd)
         except FileExistsError:continue
-        fd=os.open(name,OPEN_DIR,dir_fd=dir_fd);st=os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or os.listdir(fd):
-            os.close(fd);raise MakeFailed(f'{name}: the directory just made is not an empty directory of this user')
+        fd=os.open(name,OPEN_DIR,dir_fd=dir_fd)
+        try:st=_check_new_dir(fd,name,0o700)
+        except BaseException:
+            os.close(fd);raise
         return Made(name,fd,_ident(st))
     raise FileExistsError(errno.EEXIST,f'no unused name {prefix}XXXXXXXX')
 
@@ -554,12 +596,19 @@ def _manifest_target(manifest: list[str], rel: str) -> str|None:
         rel=os.path.normpath(os.path.join(os.path.dirname(rel),links[rel]))
     return None
 
+def _in_subtree(agent: str, rel: str) -> bool:
+    return any(rel==p or rel.startswith(p+'/') for p in SUBTREES[agent])
+
 def _identity_problems(agent: str, a: dict, manifest: list[str]) -> list[str]:
-    """launcher_sha256 and implementation_sha256 against the registered manifest's file lines."""
+    """launcher_sha256 and implementation_sha256 against the registered manifest's file lines; the implementation is a
+    file of the agent's own subtree (S2B-R-455)."""
     files=_manifest_files(manifest);out=[]
     launcher=files.get(_manifest_target(manifest,f'bin/{agent}') or '')
     if launcher is None or a.get('launcher_sha256')!=launcher:out.append(f'{agent}: launcher_sha256 is not the sha256 of bin/{agent}')
-    impl=a.get('implementation_relpath');want=files.get(impl) if isinstance(impl,str) else None
+    impl=a.get('implementation_relpath')
+    if isinstance(impl,str) and not _in_subtree(agent,impl):
+        return out+[f'{agent}: implementation_relpath {impl} is not in its subtree ({", ".join(SUBTREES[agent])})']
+    want=files.get(impl) if isinstance(impl,str) else None
     if want is None or a.get('implementation_sha256')!=want:out.append(f'{agent}: implementation_sha256 is not the sha256 of {impl}')
     return out
 
@@ -607,6 +656,7 @@ def _verify_open(cfd: int, name: str, real: str, res: dict|None=None) -> tuple[d
         if again is None or data2!=data or _ident(sst2)!=_ident(sst) or _ident(scan.registration)!=_ident(sst):
             problems.append(f'{SNAPSHOT_JSON} changed while it was verified')
         if sst2 is not None:problems+=[p for p in registration_problems(sst2) if p not in problems]
+        problems+=[f'{r} changed while it was verified' for r in _changed_since(cfd,scan) if r!=SNAPSHOT_JSON]
     except OSError as e:problems.append(f'unreadable: {e}')
     res['result']='MODIFIED' if problems else 'OK'
     res['detail']='; '.join(problems[:20])+(f'; and {len(problems)-20} more' if len(problems)>20 else '')
@@ -808,11 +858,13 @@ def observe(environ) -> dict:
 
 @dataclass
 class Pins:
-    """The snapshot root and its .staging, each pinned by an fd opened once: make changes nothing below them by path."""
+    """The snapshot root and its .staging, each pinned by an fd opened once: make changes nothing below them by path;
+    ctime_probe is what make measured on the root's filesystem."""
     root_path: Path
     root_fd: int
     staging_path: Path
     staging_fd: int
+    ctime_probe: dict=field(default_factory=dict)
     def close(self) -> None:
         for fd in (self.staging_fd,self.root_fd):os.close(fd)
 
@@ -862,10 +914,7 @@ class Staging:
                 try:os.mkdir(parts[i-1],mode|0o700,dir_fd=pfd)
                 finally:self._record(pfd,parent)
                 sub=os.open(parts[i-1],OPEN_DIR,dir_fd=pfd)
-                try:
-                    st=os.fstat(sub)
-                    if st.st_uid!=os.geteuid() or os.listdir(sub):raise Unsafe(f'{r} is not the directory make created')
-                    self.idents[r]=_ident(st)
+                try:self.idents[r]=_ident(_check_new_dir(sub,r,mode|0o700))
                 finally:os.close(sub)
             finally:os.close(pfd)
     def symlink(self, rel: str, target: str) -> None:
@@ -925,7 +974,9 @@ class Staging:
         if Path(src).is_dir() and not Path(src).is_symlink():self.copy_tree(src,rel)
         else:self.copy_file(src,rel)
     def create_registration(self, data: bytes) -> None:
-        """snapshot.json, O_CREAT|O_EXCL through the pinned fd, recorded from the fd make created."""
+        """snapshot.json, O_CREAT|O_EXCL through the pinned fd, recorded from the fd make created; like copy_file, every
+        write and the fsync go to that fd after checking it is the same inode, unchanged since make's last write, and
+        its only link (S2B-R-401)."""
         _check(os.fstat(self.fd),self.idents['.'],'.',self.SINCE)
         try:sfd=os.open(SNAPSHOT_JSON,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o444,dir_fd=self.fd)
         finally:self._record(self.fd,'.')
@@ -933,7 +984,11 @@ class Staging:
             self.idents[SNAPSHOT_JSON]=_ident(os.fstat(sfd))
             try:
                 view=memoryview(data)
-                while view:view=view[os.write(sfd,view):]
+                while view:
+                    _check(os.fstat(sfd),self.idents[SNAPSHOT_JSON],SNAPSHOT_JSON,self.SINCE,file=True)
+                    try:view=view[os.write(sfd,view):]
+                    finally:self.idents[SNAPSHOT_JSON]=_ident(os.fstat(sfd))
+                _check(os.fstat(sfd),self.idents[SNAPSHOT_JSON],SNAPSHOT_JSON,self.SINCE,file=True)
                 os.fsync(sfd)
             finally:self.idents[SNAPSHOT_JSON]=_ident(os.fstat(sfd))
         finally:os.close(sfd)
@@ -992,8 +1047,12 @@ def run_probe(c: Path, pins: Pins, environ, argv: list[str], task: str) -> dict:
                 _terminate_shielded(p);raise
     finally:
         if home is not None:
+            problem=None
             try:
                 with _shielded():problem=_remove_owned_dir(pins.staging_fd,home)  # a signal here is raised after the directory is gone
+            except (Terminated,KeyboardInterrupt) as t:  # the deferred signal carries why the directory stayed (S2B-R-402)
+                if problem:raise type(t)(f'{str(t) or type(t).__name__}; E-probe directory not removed: {problem}') from t
+                raise
             finally:os.close(home.fd)
             if problem:raise MakeFailed(f'E-probe directory not removed: {problem}')
     return {'argv':list(argv),'exit_code':p.returncode,'exit_text':out.decode('utf-8','replace'),
@@ -1043,8 +1102,43 @@ def pi_guard(root_fd: int, package_rel: str) -> list[dict]:
 
 # ---------------------------------------------------------------- make (decision 2, 制作)
 
-def _prepare_root(root: Path) -> Pins:
-    """Pin the snapshot root (checked again by the path of the fd it opened) and its .staging; .locks is made too."""
+CTIME_TRIALS=50
+
+def _create_probe_file(dir_fd: int, name: str) -> tuple[int,os.stat_result]:
+    fd=os.open(name,os.O_RDONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=dir_fd)
+    return fd,os.fstat(fd)
+
+def ctime_probe(dir_fd: int, prefix: str) -> dict:
+    """Whether st_ctime_ns tells changes apart on the filesystem of the pinned directory dir_fd (DC-S2B-FD (4), residual
+    (iv)): one file of make's own is changed in place CTIME_TRIALS times (fchmod, each followed by fstat, as make records
+    its own changes), then deleted and recreated under its name CTIME_TRIALS times. Counted: a change that leaves
+    st_ctime_ns as it was (in_place_equal) and a recreated file whose identity equals the deleted one's
+    (recreated_equal); granularity_ns is the smallest step st_ctime_ns took, None when it never moved. The file is made
+    O_CREAT|O_EXCL and removed through dir_fd by its identity."""
+    probe={'trials':CTIME_TRIALS,'in_place_equal':0,'recreated_equal':0,'inode_reused':0,'granularity_ns':None}
+    name=prefix+''.join(secrets.choice('abcdefghijklmnopqrstuvwxyz0123456789_') for _ in range(8))
+    fd,st=_create_probe_file(dir_fd,name);steps=[];leftover=None
+    try:
+        for i in range(CTIME_TRIALS):
+            os.fchmod(fd,0o400 if i%2==0 else 0o600);st2=os.fstat(fd)
+            probe['in_place_equal']+=st2.st_ctime_ns==st.st_ctime_ns;steps.append(st2.st_ctime_ns-st.st_ctime_ns);st=st2
+        for _ in range(CTIME_TRIALS):
+            os.close(fd);fd=-1
+            problem=_remove_entry(dir_fd,name,name,_ident(st),_never,'make created it')
+            if problem:raise MakeFailed(f'ctime probe file not removed: {problem}')
+            fd,st2=_create_probe_file(dir_fd,name)
+            probe['recreated_equal']+=_ident(st)==_ident(st2)
+            probe['inode_reused']+=st.st_ino==st2.st_ino;steps.append(st2.st_ctime_ns-st.st_ctime_ns);st=st2
+    finally:
+        if fd>=0:
+            os.close(fd);leftover=_remove_entry(dir_fd,name,name,_ident(st),_never,'make created it')
+    if leftover:raise MakeFailed(f'ctime probe file not removed: {leftover}')
+    probe['granularity_ns']=min((d for d in steps if d>0),default=None)
+    return probe
+
+def _prepare_root(root: Path, task: str) -> Pins:
+    """Pin the snapshot root (checked again by the path of the fd it opened) and its .staging; .locks is made too.
+    A root whose filesystem cannot tell a recreated inode apart by st_ctime is refused (residual (iv))."""
     root.mkdir(parents=True,exist_ok=True)
     rfd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC);fds=[]
     try:
@@ -1056,15 +1150,17 @@ def _prepare_root(root: Path) -> Pins:
             try:fds.append(os.open(sub,OPEN_DIR,dir_fd=rfd))
             except OSError as e:raise MakeFailed(f'{root/sub} is not a directory: {e.strerror or e}') from e
         os.close(fds.pop())
-        return Pins(root,rfd,root/'.staging',fds[0])
+        with _shielded():probe=ctime_probe(fds[0],f'{task}-{os.getpid()}-ctime-')
+        if probe['in_place_equal'] or probe['recreated_equal']:
+            raise Blocked(f'the filesystem of the snapshot root {root} cannot tell a recreated inode apart by st_ctime '
+                          f'(ADR-045 decision 2, residual (iv)): {json.dumps(probe,sort_keys=True)}')
+        return Pins(root,rfd,root/'.staging',fds[0],probe)
     except BaseException:
         for fd in (*fds,rfd):os.close(fd)
         raise
 
 def _agent_record(src: Source, entries: dict[str,Entry], lines: list[str]) -> dict:
-    prefixes=SUBTREES[src.agent]
-    member=lambda rel:any(rel==p or rel.startswith(p+'/') for p in prefixes)
-    mine=[e for e in sorted(entries.values(),key=lambda e:e.rel) if member(e.rel)]
+    mine=[e for e in sorted(entries.values(),key=lambda e:e.rel) if _in_subtree(src.agent,e.rel)]
     launcher_file=src.launcher_relpath if src.link_target is None else os.path.normpath(os.path.join('bin',src.link_target))
     return {'agent':src.agent,'source_launcher':str(src.launcher),'source_paths':[str(p) for p,_ in src.copy],
             'launcher_relpath':src.launcher_relpath,'launcher_sha256':entries[launcher_file].sha256,
@@ -1154,7 +1250,7 @@ def _make_in(staging: Staging, pins: Pins, environ, sources: dict[str,Source], b
          'closure_sha256':closure,'manifest':lines,
          'env_removed':removed,
          'env_set':{**ENV_SET,**{k:'<E-probe empty directory>' for k in ISOLATED},'PATH':"<C'>/bin:<C'>/node/bin:<inherited PATH>"},
-         'probes':probes,'pi_guard':guard,'claude_switch_literals':literals,
+         'probes':probes,'pi_guard':guard,'claude_switch_literals':literals,'root_filesystem':{'ctime_probe':pins.ctime_probe},
          'user_install_observed':{'before':before,'after':after}}
     root_mode=stat.S_IMODE(os.fstat(cfd).st_mode)
     staging.chmod_root(root_mode|stat.S_IWUSR)  # snapshot.json, then rename (a moved directory updates its '..')
@@ -1164,7 +1260,14 @@ def _make_in(staging: Staging, pins: Pins, environ, sources: dict[str,Source], b
         staging.chmod_root(root_mode);os.fsync(cfd)
     for fd in (pins.root_fd,pins.staging_fd):os.fsync(fd)
     real=os.path.join(os.path.realpath(pins.root_path),snapshot_id)
-    v,_=_verify_open(cfd,snapshot_id,real)
+    # S2B-R-400: the name now in the root, opened through the pinned root fd, is the directory make holds; another one
+    # moved there by a swap after place's check is reported and left as it is.
+    try:pfd=os.open(snapshot_id,OPEN_DIR,dir_fd=pins.root_fd)
+    except OSError as e:raise MakeFailed(f'{target} is not the directory make created: {e.strerror or e}') from e
+    try:
+        if _ident(os.fstat(pfd))!=_ident(os.fstat(cfd)):raise MakeFailed(f'{target} is not the directory make created: it is left as it is')
+        v,_=_verify_open(pfd,snapshot_id,real)
+    finally:os.close(pfd)
     if v['result']!='OK':raise MakeFailed(f'made {target} but verify says {v["result"]}: {v["detail"]}')
     return {'status':'OK','snapshot_id':snapshot_id,'path':real,'closure_sha256':closure,
             'snapshot_json_sha256':v['snapshot_json_sha256']}
@@ -1225,7 +1328,7 @@ def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now:
     made_at=(made_at if made_at.tzinfo else made_at.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
     previous=install_termination_handlers()
     try:
-        pins=_prepare_root(root)
+        pins=_prepare_root(root,task)
         try:
             sources=resolve_all(environ);before=observe(environ)
             staging=None
@@ -1238,8 +1341,8 @@ def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now:
                 problem=None
                 try:
                     with _shielded():problem=cleanup_staging(pins,staging)
-                except Terminated as t:  # a deferred signal keeps the reason the cleanup stopped (S2B-R-303)
-                    if problem:raise Terminated(f'{t}; staging cleanup stopped: {problem}') from e
+                except (Terminated,KeyboardInterrupt) as t:  # a deferred signal keeps the reason the cleanup stopped (S2B-R-303, -402)
+                    if problem:raise type(t)(f'{str(t) or type(t).__name__}; staging cleanup stopped: {problem}') from e
                     raise
                 if problem:raise MakeFailed(f'{type(e).__name__}: {e}; staging cleanup stopped: {problem}') from e
                 raise
