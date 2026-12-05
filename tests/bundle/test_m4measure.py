@@ -553,6 +553,9 @@ class Exclusive(unittest.TestCase):
         rec=self.record()
         self.assertEqual(r.returncode,self.expected_exit(rec),r.stderr)
         self.assertEqual((rec['proof_ok'],rec['cleanup']['by']),(True,'guardian'),rec)
+        # C5FIX3-R-351: the guardian's cleanup re-read reaches wrapper.json; no final verdict here, so it judged.
+        self.assertEqual({k:rec['cleanup']['declared_rebind'][k] for k in ('changes','verdict')},
+                         {'changes':[],'verdict':'judged'},rec['cleanup'])
         self.assertEqual(on_return,(True,True,True),'on the wrapper\'s return: (release record, slot free, measure free)')
         released=json.loads(released_path.read_text())['released']['mono']
         cleanup=json.loads((self.out/'guardian/cleanup.json').read_text());self.assertTrue(cleanup['ok'],cleanup)
@@ -929,6 +932,8 @@ class Exclusive(unittest.TestCase):
         barrier.write_text('');_,err=p.communicate(timeout=60)
         rec=self.record()
         self.assertEqual(rec['cleanup']['by'],'wrapper',rec);self.assertEqual(rec['cleanup']['verdict']['status'],'NOISE',rec['cleanup'])
+        # C5FIX3-R-300/351: the recorded verdict is frozen; the wrapper's re-read is recorded beside it.
+        self.assertEqual(rec['cleanup']['declared_rebind'],{'changes':[],'verdict':'frozen'},rec['cleanup'])
         self.assertEqual((p.returncode,rec['result'],rec['reason']),(78,'SKIPPED','MEASUREMENT_NOISE'),err)
     def test_a_cleanup_proof_that_keeps_failing_keeps_both_locks_until_it_holds(self):
         # M4T03A-201 / DC-M4T03A (1), M4T03A-203: a registered cgroup whose cgroup.kill this user may not write (the test
@@ -1409,7 +1414,7 @@ class FallbackVerdict(unittest.TestCase):
         (self.state/'noise-samples.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in windows))
     def test_the_guardians_recorded_verdict_wins(self):
         self.write([window(1.0)]);(self.state/'noise-verdict.json').write_text(json.dumps({'status':'NOISE','classes':['observation_gap']}))
-        v,src=self.w.fallback_verdict(self.state,'/g',{},1.5)
+        v,src,_=self.w.fallback_verdict(self.state,'/g',{},1.5)
         self.assertEqual((v['status'],v['classes'],src),('NOISE',['observation_gap'],'guardian noise-verdict.json'))
     def test_dry_run_survives_guardian_death_without_a_final_verdict(self):
         # M4T03F2-L02: quiet samples alone cannot promote a diagnostic phase after guardian death.
@@ -1417,28 +1422,28 @@ class FallbackVerdict(unittest.TestCase):
         manifest=self.state/'manifest.json';record=json.loads(manifest.read_text())
         record['phases']={'measure':{'phase':'measure','dry_run':True,'status':'PASS'}}
         manifest.write_text(json.dumps(record))
-        verdict,source=self.w.fallback_verdict(self.state,'/g',{},2.5)
+        verdict,source,_=self.w.fallback_verdict(self.state,'/g',{},2.5)
         self.assertEqual(source,'wrapper: noise-samples.jsonl')
         self.assertEqual(verdict['status'],'NON_MEASUREMENT')
         self.assertEqual(verdict['reason'],'DRY_RUN_LIMITS')
         self.assertEqual(verdict['dry_run_phases'],['measure'])
     def test_without_it_the_samples_are_judged_with_the_hellos_allow_set(self):
         self.write([window(1.0,[JOURNAL,dict(OURS,cgroup='/g/x')]),window(2.0)])
-        v,src=self.w.fallback_verdict(self.state,'/g',{'scopes':[],'cgroups':[]},2.5)
+        v,src,_=self.w.fallback_verdict(self.state,'/g',{'scopes':[],'cgroups':[]},2.5)
         self.assertEqual((v['status'],src),('OK','wrapper: noise-samples.jsonl'),v)
         self.write([window(1.0,[STRANGER]),window(2.0)])
-        v,_=self.w.fallback_verdict(self.state,'/g',{'scopes':[],'cgroups':[]},2.5)
+        v,_,_=self.w.fallback_verdict(self.state,'/g',{'scopes':[],'cgroups':[]},2.5)
         self.assertEqual(v['classes'],['unregistered_workload'])
         self.write([window(1.0)])  # the guardian died after its last sample: the rest was not observed
-        v,_=self.w.fallback_verdict(self.state,'/g',{},5.0);self.assertEqual(v['classes'],['observation_gap'])
+        v,_,_=self.w.fallback_verdict(self.state,'/g',{},5.0);self.assertEqual(v['classes'],['observation_gap'])
     def test_no_samples_or_no_hello_is_lock_coverage_unverifiable(self):
         for windows,hello in (([],True),([window(1.0)],False)):
             with self.subTest(hello=hello):
                 self.write(windows,hello)
-                v,_=self.w.fallback_verdict(self.state,'/g',{},1.5)
+                v,_,_=self.w.fallback_verdict(self.state,'/g',{},1.5)
                 self.assertEqual((v['status'],v['reason'],v['classes']),('NOISE','MEASUREMENT_NOISE',['lock_coverage_unverifiable']))
         for f in self.state.iterdir():f.unlink()
-        v,_=self.w.fallback_verdict(self.state,'/g',{},1.5);self.assertEqual(v['classes'],['lock_coverage_unverifiable'])
+        v,_,_=self.w.fallback_verdict(self.state,'/g',{},1.5);self.assertEqual(v['classes'],['lock_coverage_unverifiable'])
 
 class OwnCleanup(unittest.TestCase):
     """M4T03A-204: in the wrapper's own cleanup a pass that raises (EMFILE reopening pidfds, say) is a failed pass:
@@ -3121,10 +3126,10 @@ class C5FixRound3(unittest.TestCase):
                 lines=[{'event':'hello','mono':0.5}]+([dict(sight,event='scope_first_sight')] if carried=='log' else [])
                 (state/'guardian.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in lines))
                 (state/'noise-samples.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in (w1,window(2.0))))
-                v,_=wrapper.fallback_verdict(state,'/g',{'scopes':[],'cgroups':[]},2.5)
+                v,_,_=wrapper.fallback_verdict(state,'/g',{'scopes':[],'cgroups':[]},2.5)
                 self.assertEqual((v['status'],v['scopes']['adopted']),('NOISE',0),v)
                 held={'name':'run-p40-i1.scope','cgroup':cg,'dev':50,'ino':7,'role':'descendant'}
-                v,_=wrapper.fallback_verdict(state,'/g',{'scopes':[held],'cgroups':[]},2.5)
+                v,_,_=wrapper.fallback_verdict(state,'/g',{'scopes':[held],'cgroups':[]},2.5)
                 self.assertEqual((v['status'],v['scopes']['adopted']),('OK',1),v)
     def test_c5fix_402_no_noise_verdict_file_adopts_a_registration_not_yet_persisted(self):
         # C5FIX-402: the wrapper's fallback takes the guardian's noise-verdict.json first; it is written only while every
@@ -3639,7 +3644,7 @@ class C5Fix3UserManager(unittest.TestCase):
                 answer,_=self.answers(now=changed)
                 with patch.object(admission,'manager_answer',side_effect=answer), \
                      patch.object(admission,'manager_process',side_effect=self.process()):
-                    v,_=wrapper.fallback_verdict(state,'/g',{'scopes':[],'cgroups':[]},2.5)
+                    v,_,_=wrapper.fallback_verdict(state,'/g',{'scopes':[],'cgroups':[]},2.5)
                 self.assertEqual(v['status'],status,v)
     def test_c5fix3_um_the_feasibility_admission_takes_its_allow_set_from_the_environment_and_binds_it(self):
         # The feasibility path read no declared cgroup on the machine locks (the CLI seam is refused there): it now takes
@@ -3663,6 +3668,151 @@ class C5Fix3UserManager(unittest.TestCase):
                               '--feasibility','--declared-cgroup','/system.slice/a.service','--','touch',str(d/'x')],
                          capture_output=True,text=True,timeout=60)
         self.assertEqual(p.returncode,64,p.stderr);self.assertFalse((d/'x').exists())
+    # Fix round 2 (lead decision 2026-12-05 13:30, C5FIX3-R-300/301/302, R-350..353): the measured window ends at
+    # verdict --final. The binding is read at admission and at verdict --final; the final verdict is frozen once
+    # written, so a later change is recorded (the cleanup record, wrapper.json) and never recomputes it.
+    def final_guardian(self,b):
+        """A guardian with its teardown proven, one quiet window sampled and the binding `b` in its hello."""
+        import guardian
+        d=tmpdir(self);g=guardian.Guardian(d,d/'g.sock');now=time.monotonic()
+        g.hello={'exec_id':'fix2','deadlines':{'work_mono':now+30,'proof_s':0.2,'cleanup_mono':now+60},
+                 'declared_cgroups':[self.SCOPE],'declared_bindings':{self.SCOPE:b},'runner':{'pid':1,'start':'1'}}
+        class M:
+            scopes=[];cgroups=[];units=[]
+            def cleanup(self,deadline):return {'ok':True,'problems':[],'steps':{}}
+            def describe(self):return {}
+        g.manifest=M();g.sample_start=now-1.0;g.windows=[window(now-0.5)];g.teardown_proof={'ok':True}
+        return g,d
+    def test_c5fix3_r350_verdict_final_reads_the_binding_again_and_a_change_voids_the_run(self):
+        # R-350 / A-301 (mutants N16, M10): the reply of verdict --final is the sealed admission subrecord.
+        from unittest.mock import patch
+        b=self.bound()
+        for changed,want in ((None,('OK',[])),({'InvocationID':'inv-b','MainPID':'1981'},('NOISE',['declared_identity_changed'])),
+                             ({'Version':'260'},('NOISE',['declared_identity_changed']))):
+            with self.subTest(changed=changed):
+                g,d=self.final_guardian(b);answer,asked=self.answers(now=changed)
+                with patch.object(admission,'manager_answer',side_effect=answer), \
+                     patch.object(admission,'manager_process',side_effect=self.process()):
+                    reply=g.handle({'op':'verdict','final':True},[])
+                self.assertTrue(reply['ok'],reply);self.assertEqual(asked[:1],[self.UNIT],'read again at verdict --final')
+                self.assertEqual((reply['verdict']['status'],reply['verdict']['classes']),want,reply)
+                self.assertEqual(json.loads((d/'noise-verdict.json').read_text()),reply['verdict'])
+    def test_c5fix3_r351_a_change_after_the_final_verdict_is_recorded_and_never_recomputes_it(self):
+        # R-351 / A-300 (M9 in its new meaning: a cleanup that recomputes the frozen verdict is caught).
+        from unittest.mock import patch
+        b=self.bound();g,d=self.final_guardian(b);same,_=self.answers()
+        with patch.object(admission,'manager_answer',side_effect=same), \
+             patch.object(admission,'manager_process',side_effect=self.process()):
+            final=g.handle({'op':'verdict','final':True},[])['verdict']
+        self.assertEqual(final['status'],'OK',final)
+        restarted,asked=self.answers(now={'InvocationID':'inv-b','MainPID':'1981'})
+        with patch.object(admission,'manager_answer',side_effect=restarted), \
+             patch.object(admission,'manager_process',side_effect=self.process()):
+            g.start_cleanup('normal')
+        self.assertEqual(asked[:1],[self.UNIT],'the cleanup reads the binding again')
+        self.assertEqual(g.final_verdict,final,'the final verdict is frozen: the cleanup reply carries it unchanged')
+        self.assertEqual(json.loads((d/'noise-verdict.json').read_text()),final)
+        rebind=g.proof['declared_rebind']
+        self.assertEqual(rebind['verdict'],'frozen',rebind);self.assertTrue(rebind['changes'],rebind)
+        self.assertEqual(json.loads((d/'cleanup.json').read_text())['declared_rebind'],rebind)
+        # Without a final verdict the cleanup's read is the window's end: it judges (as before).
+        g,d=self.final_guardian(b);restarted,_=self.answers(now={'InvocationID':'inv-b'})
+        with patch.object(admission,'manager_answer',side_effect=restarted), \
+             patch.object(admission,'manager_process',side_effect=self.process()):
+            g.start_cleanup('guardian_sigterm')
+        self.assertEqual((g.final_verdict['status'],g.final_verdict['classes']),('NOISE',['declared_identity_changed']))
+        self.assertEqual(g.proof['declared_rebind']['verdict'],'judged',g.proof['declared_rebind'])
+    def test_c5fix3_r300_the_wrappers_fallback_keeps_a_final_verdict_and_records_a_later_change(self):
+        # A-300 (now the documented behaviour), A-302 (the fallback's re-read guarded): an existing noise-verdict.json is
+        # the frozen final verdict; the binding is read again for the record only. Without one it judges with the read.
+        import wrapper
+        from unittest.mock import patch
+        b=self.bound();state=tmpdir(self)/'guardian';state.mkdir()
+        hello={'op':'hello','cpus':[0],'declared_cgroups':[self.SCOPE],'declared_bindings':{self.SCOPE:b}}
+        (state/'manifest.json').write_text(json.dumps({'hello':hello,'manifest':{}}))
+        (state/'guardian.jsonl').write_text(json.dumps({'event':'hello','mono':0.5})+'\n')
+        (state/'noise-samples.jsonl').write_text(json.dumps(window(1.0))+'\n'+json.dumps(window(2.0))+'\n')
+        def broken(unit):raise RuntimeError('bus closed')  # not a DeclaredError: the guard still holds
+        frozen={'status':'OK','reason':None,'classes':[],'windows':2}
+        for answer,why in ((self.answers(now={'InvocationID':'inv-b'})[0],'invocation_id changed'),(broken,'RuntimeError')):
+            with self.subTest(why=why):
+                (state/'noise-verdict.json').write_text(json.dumps(frozen))
+                with patch.object(admission,'manager_answer',side_effect=answer), \
+                     patch.object(admission,'manager_process',side_effect=self.process()):
+                    v,src,rebind=wrapper.fallback_verdict(state,'/g',{'scopes':[],'cgroups':[]},2.5)
+                self.assertEqual((v,src),(frozen,'guardian noise-verdict.json'))
+                self.assertEqual(rebind['verdict'],'frozen',rebind);self.assertTrue(rebind['changes'],rebind)
+                self.assertIn(why,' '.join(rebind['changes']))
+                (state/'noise-verdict.json').unlink()
+                with patch.object(admission,'manager_answer',side_effect=answer), \
+                     patch.object(admission,'manager_process',side_effect=self.process()):
+                    v,src,rebind=wrapper.fallback_verdict(state,'/g',{'scopes':[],'cgroups':[]},2.5)
+                self.assertEqual((v['status'],v['classes'],src),('NOISE',['declared_identity_changed'],
+                                                                 'wrapper: noise-samples.jsonl'),v)
+                self.assertEqual(rebind['verdict'],'judged',rebind);self.assertTrue(rebind['changes'],rebind)
+    def test_c5fix3_r302_the_manager_is_asked_with_the_users_runtime_dir(self):
+        # A-302: `systemctl --user` finds the user manager's bus through XDG_RUNTIME_DIR; without it (a minimal
+        # environment) the question failed. manager_answer defaults it like wrapper.real_manager_env.
+        from unittest.mock import patch
+        seen=[]
+        def run(argv,**kw):
+            seen.append((argv,(kw.get('env') or os.environ).get('XDG_RUNTIME_DIR')))
+            return subprocess.CompletedProcess(argv,0,'MainPID=981\nVersion=259\n','')
+        env={k:v for k,v in os.environ.items() if k not in ('XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS')}
+        with patch.dict(os.environ,env,clear=True),patch.object(admission.owned,'run',side_effect=run):
+            admission.manager_answer(self.UNIT)
+        self.assertEqual([x[1] for x in seen],[f'/run/user/{self.UID}']*2,seen)
+        with patch.dict(os.environ,{'XDG_RUNTIME_DIR':'/run/user/elsewhere'}),patch.object(admission.owned,'run',side_effect=run):
+            seen.clear();admission.manager_answer(self.UNIT)
+        self.assertEqual([x[1] for x in seen],['/run/user/elsewhere']*2,'a set XDG_RUNTIME_DIR is kept')
+    def test_c5fix3_r302_the_feasibility_admission_reads_the_reference_inside_its_error_handling(self):
+        # A-302: the feasibility path read the reference a second time outside the LimitsError handling: a reference
+        # that becomes unreadable between the reads ended the wrapper with a traceback, both locks held until its exit.
+        import argparse,reference,wrapper
+        from unittest.mock import patch
+        d=tmpdir(self);ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls);marker=d/'started'
+        ref={'fixture':'a'*64,'fixture_root':'/fixture','phase_limits':{'fixture_verify':600},
+             'old_schema_producer':reference.pin_values(),'declared_cgroups':[self.SCOPE]}
+        env=d/'environment.json';env.write_text(json.dumps({'m4_reference':ref}))
+        reads=[]
+        def once(path):
+            reads.append(path)
+            if len(reads)>1:raise phases.LimitsError(f'frozen environment {path}: gone')
+            return dict(ref)
+        a=argparse.Namespace(exec_id=None,out=str(d/'out'),fixture_locks=str(d/'locks'),barrier=None,work_s=None,
+                             cleanup_s=None,scope_max_s=None,proof_s=None,declared_cgroup=None,formal=False,
+                             feasibility=True,wait_cap=2.0,environment=str(env),cpus=[0])
+        said=[]
+        with patch.object(phases,'reference',side_effect=once):
+            code=wrapper.exclusive(a,['touch',str(marker)],said.append)
+        self.assertEqual(code,1,said);self.assertFalse(marker.exists())
+        rec=json.loads((d/'out/wrapper.json').read_text())
+        self.assertEqual(rec['result'],'FAIL',rec);self.assertNotIn('guardian',rec)
+        self.assertTrue(free(ls.slot) and free(ls.measure))
+    def test_c5fix3_r353_a_manager_threads_sample_carries_its_process_start(self):
+        # R-353 (N12): a thread of a process in a user manager's init.scope is matched by the process's start time,
+        # which the sampler records as process_start; the thread's own start stays in `start`.
+        from unittest.mock import patch
+        pid=os.getpid();start=proc.start_time(pid);time.sleep(0.05)  # a later tick than the process's start
+        ready,done=threading.Event(),threading.Event();tid=[]
+        t=threading.Thread(target=lambda:(tid.append(threading.get_native_id()),ready.set(),done.wait(10)))
+        t.start();self.addCleanup(t.join);self.addCleanup(done.set);ready.wait(10)
+        f=proc.stat_fields(pid,tid[0]);self.assertNotEqual(f[19],start,'the thread started on a later tick')
+        w=window(1.0)
+        with patch.object(admission,'cgroup_of',return_value=self.SCOPE),patch.object(admission,'idents',return_value={}):
+            admission.observe(w,pid,start,self.SCOPE,{},[(tid[0],f)],None,None)
+        task=w['tasks'][0]
+        self.assertEqual((task['tid'],task['start'],task['process_start']),(tid[0],f[19],start),task)
+    def test_c5fix3_r353_an_uppercase_fixture_digest_is_refused_at_admission(self):
+        # R-353 (N15): the fixture identity is 64 lowercase hex digits (ADR-042 item 18, decision 7); an uppercase
+        # one would pass the admission and fail only at fixture_verify, after release_build.
+        import reference
+        valid={'old_schema_producer':reference.pin_values(),'fixture':'a'*64,'fixture_root':'/fixture',
+               'phase_limits':{'fixture_verify':600}}
+        self.assertEqual(reference.fixture_missing(valid),[])
+        for bad in ('A'*64,'aB'*32,'a'*63,'g'*64):
+            with self.subTest(fixture=bad):
+                self.assertEqual(reference.fixture_missing(dict(valid,fixture=bad)),['fixture'])
 
 class GroupProof(unittest.TestCase):
     def test_failed_unit_stop_is_not_a_cleanup_proof(self):

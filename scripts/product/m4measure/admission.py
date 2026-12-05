@@ -112,10 +112,12 @@ def manager_answer(unit: str) -> dict:
     manager, and the running user manager's Version through its own bus (this user's: `bind_manager` checks the uid).
     A manager that does not answer within MANAGER_S raises DeclaredError."""
     out, bound = {}, Deadline.after(MANAGER_S)
+    env = dict(os.environ)  # `systemctl --user` finds this user's manager through it (as wrapper.real_manager_env)
+    env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     for argv in (['systemctl', 'show', unit, '-p', 'MainPID,InvocationID,ControlGroup'],
                  ['systemctl', '--user', 'show', '-p', 'Version']):
         try:
-            r = owned.run(argv, capture_output=True, text=True, timeout=bound.remaining(floor=0.01))
+            r = owned.run(argv, capture_output=True, text=True, timeout=bound.remaining(floor=0.01), env=env)
         except (OSError, subprocess.SubprocessError) as exc:
             raise DeclaredError(f'{" ".join(argv)}: {exc}') from None
         if r.returncode != 0:
@@ -187,6 +189,15 @@ def rebind(bindings: dict, answer=None, process=None) -> list[str]:
         if changed:
             out.append(f'{cg}: {", ".join(changed)} changed since admission')
     return out
+
+
+def reread(bindings: dict, answer=None, process=None) -> list[str]:
+    """`rebind` where any failure, not only a DeclaredError, is a reason too (fail closed): the guardian's reads at
+    verdict --final and at cleanup, and the wrapper's in its own cleanup (C5FIX3-R-302)."""
+    try:
+        return rebind(bindings, answer, process)
+    except Exception as exc:  # noqa: BLE001 -- unread is unproven
+        return [f'the declared user managers could not be read again: {type(exc).__name__}: {exc}']
 
 
 def norm(path: str) -> str:

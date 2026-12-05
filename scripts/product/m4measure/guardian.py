@@ -50,7 +50,8 @@ class Guardian:
         self.proof: dict | None = None
         self.next_sample = 0.0
         self.final_verdict = None
-        self.declared_changes: list[str] = []  # the declared user managers' changes since admission (rebind)
+        self.declared_changes: list[str] = []  # the declared user managers' changes by verdict --final (rebind)
+        self.cleanup_rebind: dict | None = None  # the cleanup's re-read: recorded, judged only without a final verdict
         self.window_end = None
         self.retired_tree_cgroups = []
         self.teardown_ack = None
@@ -361,12 +362,9 @@ class Guardian:
                 'runner': self.hello.get('runner')}
 
     def rebind(self) -> list[str]:
-        """The declared user managers' bindings read again (admission.rebind; lead decision 2026-12-05): why they no
+        """The declared user managers' bindings read again (admission.reread; lead decision 2026-12-05): why they no
         longer hold, a failure to read them included (fail closed)."""
-        try:
-            return admission.rebind(self.hello.get('declared_bindings') or {})
-        except Exception as exc:  # noqa: BLE001 -- unread is unproven: it voids the run
-            return [f'the declared user managers could not be read again: {type(exc).__name__}: {exc}']
+        return admission.reread(self.hello.get('declared_bindings') or {})
 
     def first_sights(self, rescan: bool = False, final: bool = False) -> None:
         """Look once at each new transient unit cgroup of the real manager (decisions 4a and 4b): register it when its
@@ -547,14 +545,14 @@ class Guardian:
             self.teardown_proof.update(ok=False, reason=reason)
             self.record(lambda: write_json(self.state / 'teardown.json', self.teardown_proof))
         self.last_look()
-        # The declared user managers' bindings, read again at cleanup: a change voids the run, a final verdict made at
-        # the window's end included (lead decision 2026-12-05).
+        # The declared user managers' bindings, read again at cleanup (lead decision 2026-12-05 13:30): the measured
+        # window ends at verdict --final, whose verdict is frozen once written, so after it a change is recorded only
+        # (cleanup.json, the reply, wrapper.json); without a final verdict this read is the window's end and judges.
         changes = self.rebind()
-        if changes and changes != self.declared_changes:
+        self.cleanup_rebind = {'changes': changes, 'verdict': 'frozen' if self.final_verdict is not None else 'judged'}
+        self.log('declared_rebind', **self.cleanup_rebind)
+        if self.final_verdict is None:
             self.declared_changes = changes
-            if self.final_verdict is not None:
-                self.final_verdict = None
-                self.final_verdict = self.verdict(self.window_end if self.window_end is not None else time.monotonic())
         self.final_verdict = self.verdict(time.monotonic())
         self.write_verdict()
         barrier = self.hello.get('barrier')
@@ -595,7 +593,8 @@ class Guardian:
                 self.record(lambda: self.log('cleanup_overdue', **{'pass': passes, 'problems': result['problems']}))
             time.sleep(0.5)
         result.update(trigger=self.trigger, finished=now(), passes_failed=failed is not None,
-                      proof_s=round(time.monotonic() - self.trigger['mono'], 3), manifest=self.manifest.describe())
+                      proof_s=round(time.monotonic() - self.trigger['mono'], 3), manifest=self.manifest.describe(),
+                      declared_rebind=self.cleanup_rebind)
         self.proof = result
         self.record(lambda: write_json(self.state / 'cleanup.json', result))  # the proof itself is the reply's
         self.log('cleanup_done', ok=result['ok'], problems=result['problems'], proof_s=result['proof_s'])

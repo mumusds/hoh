@@ -137,28 +137,44 @@ def unverifiable(why: str) -> dict:
             'counts': {c: int(c == 'lock_coverage_unverifiable') for c in admission.CLASSES}}
 
 
-def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, end: float) -> tuple[dict, str]:
-    """The noise verdict when this wrapper cleaned up itself (M4T03A-200): the one the guardian recorded when its
-    cleanup began (written only while its manifest held every registration, C5FIX-402); else its samples judged here
-    with the hello's allow-set and the registered tree, a first-sight registration only as far as the persisted manifest
-    `described` (this wrapper's cleanup) holds it; without a hello or without samples the lock coverage is unverifiable,
-    which is NOISE (fail closed)."""
+def declared_reread(state: Path) -> list[str]:
+    """The declared user managers' bindings of the persisted hello read again (admission.reread), at this wrapper's own
+    cleanup; a hello that cannot be read is a reason too (fail closed)."""
     try:
-        return json.loads((state / 'noise-verdict.json').read_text()), 'guardian noise-verdict.json'
+        hello = json.loads((state / 'manifest.json').read_text()).get('hello') or {}
+        bindings = hello.get('declared_bindings') or {}
+    except (OSError, ValueError, AttributeError) as exc:
+        return [f'the persisted hello cannot be read: {exc}']
+    return admission.reread(bindings)
+
+
+def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, end: float) -> tuple[dict, str, dict]:
+    """The noise verdict when this wrapper cleaned up itself (M4T03A-200), with its re-read of the declared user
+    managers' bindings (`declared_rebind`): the verdict the guardian recorded at verdict --final or when its cleanup
+    began (written only while its manifest held every registration, C5FIX-402) is final and frozen (lead decision
+    2026-12-05 13:30): the re-read is only recorded beside it. Else its samples judged here with the hello's allow-set,
+    the registered tree and the re-read, a first-sight registration only as far as the persisted manifest `described`
+    (this wrapper's cleanup) holds it; without a hello or without samples the lock coverage is unverifiable, which is
+    NOISE (fail closed)."""
+    changes = declared_reread(state)
+    try:
+        frozen = json.loads((state / 'noise-verdict.json').read_text())
+        return frozen, 'guardian noise-verdict.json', {'changes': changes, 'verdict': 'frozen'}
     except (OSError, ValueError):
         pass
+    judged = {'changes': changes, 'verdict': 'judged'}
     try:
         persisted = json.loads((state / 'manifest.json').read_text())
         hello = persisted.get('hello')
         events = [json.loads(line) for line in (state / 'guardian.jsonl').read_text().splitlines() if line.strip()]
         windows = [json.loads(line) for line in (state / 'noise-samples.jsonl').read_text().splitlines() if line.strip()]
     except (OSError, ValueError) as exc:
-        return unverifiable(f'guardian records unreadable: {exc}'), 'wrapper: no samples'
+        return unverifiable(f'guardian records unreadable: {exc}'), 'wrapper: no samples', judged
     start = next((e['mono'] for e in events if e.get('event') == 'hello'), None)
     if not hello or start is None:
-        return unverifiable('no hello recorded'), 'wrapper: no hello'
+        return unverifiable('no hello recorded'), 'wrapper: no hello', judged
     if not windows:
-        return unverifiable('no noise sample recorded'), 'wrapper: no samples'
+        return unverifiable('no noise sample recorded'), 'wrapper: no samples', judged
     # As the guardian's tree: a scope registered at its first sight joins through that sight in the samples (C5F-2).
     tree = {'tree_cgroups': [x['cgroup'] for x in described.get('scopes', []) + described.get('units', [])
                              if x.get('cgroup') and x.get('role') != 'descendant']
@@ -166,8 +182,9 @@ def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, 
             + persisted.get('retired_tree_cgroups', []),
             'declared_cgroups': hello.get('declared_cgroups', []), 'guardian_cgroup': guardian_cgroup,
             'declared_bindings': hello.get('declared_bindings') or {},
-            # read again at this cleanup: a declared user manager changed since admission voids the run (lead 2026-12-05)
-            'declared_changes': admission.rebind(hello.get('declared_bindings') or {}),
+            # read again at this cleanup, the window's end without a final verdict: a declared user manager changed
+            # since admission voids the run (lead decision 2026-12-05)
+            'declared_changes': changes,
             'runner_cgroup': cgroup_of(os.getpid()), 'runner': hello.get('runner')}
     # C5FIX-402: a first sight registered by the guardian joins the tree only when the persisted manifest this wrapper's
     # cleanup worked from holds that registration (its cgroup object): one the guardian died before persisting is
@@ -185,7 +202,8 @@ def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, 
     # A first sight the guardian logged after its last window still decides (C5FIX-205).
     sights = [durable(e) for e in events if e.get('event') == 'scope_first_sight']
     verdict = admission.evaluate(windows, start, end, tree, sights=sights)
-    return admission.exclude_dry_runs(verdict, persisted.get('phases', {}).values()), 'wrapper: noise-samples.jsonl'
+    return (admission.exclude_dry_runs(verdict, persisted.get('phases', {}).values()), 'wrapper: noise-samples.jsonl',
+            judged)
 
 
 def inherited_lock_fds(ls) -> list[dict]:
@@ -349,7 +367,7 @@ def exclusive(a, argv: list[str], say) -> int:
             say(f'FAIL: {exc}')
             rec['released'] = held.close()  # nothing started: no workload, no guardian
             return finish(1, result='FAIL', reason='PHASE_LIMITS', detail=str(exc))
-    elif getattr(a, 'feasibility', False) and 'declared_cgroups' in phases.reference(Path(a.environment)):
+    elif getattr(a, 'feasibility', False) and 'declared_cgroups' in fixture_ref:  # read above (C5FIX3-R-302)
         # Feasibility honours the frozen allow-set when the environment names one, on the machine locks too (lead
         # decision 2026-12-05: the user manager's init.scope); without the key it declares none, as before.
         try:
@@ -539,13 +557,18 @@ class Run:
         done = self.guardian_cleanup(reason) if trigger != 'guardian_died' else None
         if done is None:
             proof = self.own_cleanup(reason)
-            verdict, source = fallback_verdict(self.state, (self.guardian or {}).get('cgroup'), proof.get('manifest') or {},
-                                               proof['trigger']['mono'])
+            verdict, source, reread = fallback_verdict(self.state, (self.guardian or {}).get('cgroup'),
+                                                       proof.get('manifest') or {}, proof['trigger']['mono'])
             rec['cleanup'] = {'by': 'wrapper', 'ok': proof['ok'], 'verdict': verdict, 'verdict_source': source,
-                              'timeouts': None}
+                              'timeouts': None, 'declared_rebind': reread}
         else:
             proof = done.get('proof') or {}
-            rec['cleanup'] = {'by': 'guardian', **{k: done.get(k) for k in ('ok', 'error', 'timeouts', 'verdict')}}
+            rec['cleanup'] = {'by': 'guardian', **{k: done.get(k) for k in ('ok', 'error', 'timeouts', 'verdict')},
+                              'declared_rebind': proof.get('declared_rebind')}
+        reread = rec['cleanup']['declared_rebind'] or {}
+        if reread.get('verdict') == 'frozen' and reread.get('changes'):  # recorded, never judged (lead 2026-12-05 13:30)
+            self.say(f'a declared user manager changed after the final verdict (recorded in wrapper.json, the verdict '
+                     f'stands): {reread["changes"]}')
         while not proof.get('ok'):  # neither path returns an unproven cleanup; should one, the locks still stay
             proof = self.own_cleanup(reason)
             rec['cleanup'].update(by='wrapper', ok=proof['ok'])

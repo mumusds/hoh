@@ -820,18 +820,21 @@ class M4SharedEntryPoints(unittest.TestCase):
     # M4T03A-405: also static.sh, release-exe.sh, traceability.sh (its cargo product steps) and check.sh --product.
     SCRIPTS={'cargo-tests.sh':('unit',),'tui-pty.sh':(),'deployment.sh':(),'recovery.sh':(),'adapter-live.sh':(),
              'static.sh':(),'release-exe.sh':(),'traceability.sh':('v1',),'../check.sh':('--product',)}
-    def run_script(self,name,args,held,cwd_sub=None):
+    def run_script(self,name,args,held,cwd_sub=None,stand_in=None,unset=()):
         """The copied entry point run as `bash <path>`: absolute from the temporary directory, or (`cwd_sub`) by its
-        path relative to that subdirectory of the copied repository."""
+        path relative to that subdirectory of the copied repository; `stand_in` replaces the m4measure stand-in and
+        `unset` names variables the caller's environment lacks."""
         with tempfile.TemporaryDirectory(prefix='hoh-m4shared-') as d:
             d=Path(d);product=d/'repo/scripts/product';product.mkdir(parents=True)
             shutil.copy(ROOT/'scripts/product'/name,product/name);calls=install_m4_stand_in(product)
+            if stand_in is not None:(product/'m4measure/__main__.py').write_text(stand_in)
             bin_=d/'bin';bin_.mkdir()
             for tool in ('cargo','systemd-run','flock'):  # nothing of the script's body may run in this test
                 t=bin_/tool;t.write_text('#!/bin/sh\necho "$0 $*" >> "$M4_CALLS.body"\nexit 99\n');t.chmod(0o755)
             env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','M4_CALLS':str(calls),'M4_HELD':str(held),
                  'HOH_EVIDENCE_DIR':str(d/'evidence')}
             env.pop('HOH_M4_LOCKS',None)
+            for k in unset:env.pop(k,None)
             cwd=d if cwd_sub is None else d/'repo'/cwd_sub
             cwd.mkdir(parents=True,exist_ok=True)
             script=str(product/name) if cwd_sub is None else os.path.relpath(product/name,cwd)
@@ -863,6 +866,19 @@ class M4SharedEntryPoints(unittest.TestCase):
             with self.subTest(args=args):
                 r,got,body,path=self.run_script('../check.sh',args,held=1,cwd_sub='tests')
                 self.assertEqual(got,['shared --held',' '.join(['shared','--','bash',str(path.resolve()),*args])],r.stderr)
+                self.assertEqual((r.returncode,body),(0,[]),r.stderr)
+    def test_c5fix3_r352_check_sh_stops_bytecode_before_it_asks_for_the_shared_lock(self):
+        # C5FIX3-R-352: check.sh sourced m4shared.sh, whose `m4measure shared` imports the package, before it exported
+        # PYTHONDONTWRITEBYTECODE: a caller without it got .pyc files under scripts/product/m4measure/__pycache__.
+        seen=('import os,sys\nwith open(os.environ["M4_CALLS"],"a") as f:\n'
+              '    f.write(" ".join(sys.argv[1:])+" PYTHONDONTWRITEBYTECODE="+os.environ.get("PYTHONDONTWRITEBYTECODE","<unset>")+"\\n")\n'
+              'sys.exit(int(os.environ.get("M4_HELD","0")) if "--held" in sys.argv else 0)\n')
+        for args in (('--bundle',),('--reports',),('--product',)):
+            with self.subTest(args=args):
+                r,got,body,path=self.run_script('../check.sh',args,held=1,stand_in=seen,unset=('PYTHONDONTWRITEBYTECODE',))
+                self.assertEqual(got,['shared --held PYTHONDONTWRITEBYTECODE=1',
+                                      ' '.join(['shared','--','bash',str(path.resolve()),*args])+' PYTHONDONTWRITEBYTECODE=1'],
+                                 r.stderr)
                 self.assertEqual((r.returncode,body),(0,[]),r.stderr)
     def test_once_held_the_body_runs_without_a_second_request(self):
         r,got,body,_=self.run_script('cargo-tests.sh',('unit',),held=0)
