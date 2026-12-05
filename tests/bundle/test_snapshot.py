@@ -236,6 +236,53 @@ class Manifest(Base):
                 make_writable(self.base/'t');import shutil;shutil.rmtree(self.base/'t',ignore_errors=True)
                 t=self.tree();change(t)
                 self.assertTrue(self.lines(t)[1],name)
+    # ---- fix round 3
+    @staticmethod
+    def kernel_verdict(link: Path, tree: Path) -> str:
+        """What the kernel makes of the link at run time: 'ok' when it ends inside tree, 'escapes' when it ends outside,
+        'dangling' when the open fails (ENOENT, ENOTDIR, ELOOP)."""
+        try:fd=os.open(link,os.O_PATH|os.O_CLOEXEC)
+        except OSError:return 'dangling'
+        try:at=os.readlink(f'/proc/self/fd/{fd}')
+        finally:os.close(fd)
+        return 'ok' if at==str(tree) or at.startswith(str(tree)+'/') else 'escapes'
+    @staticmethod
+    def tool_verdict(rel: str, problems: list[str]) -> str:
+        mine=[p for p in problems if p.startswith(f'{rel}: ')]
+        if not mine:return 'ok'
+        if len(mine)!=1:return '; '.join(mine)
+        return 'escapes' if 'escapes the snapshot' in mine[0] else 'dangling' if 'dangling symlink' in mine[0] else mine[0]
+    def test_t11s2b_fix3_link_verdicts_follow_the_kernels_runtime_resolution(self):
+        # S2B-R-451 (MB4) and S2B-R-454: every escaping target exists outside the tree, so the kernel resolves it there
+        # instead of failing; a '..' at the tree's top leaves it (the kernel does not clamp there), '..' is taken
+        # physically after a symlink, and a component after a non-directory is ENOTDIR.
+        outer=self.base/'outer';t=outer/'t'
+        (t/'d/sub').mkdir(parents=True);write(t/'d/f','f');write(t/'x','x');write(t/'bin/claude','c')
+        write(outer/'x','outside');write(outer/'bin/claude','outside')
+        cases={'up-x':('../x','escapes'),                 # clamped at t it would be t/x, which exists (MB4)
+               'd/up2-x':('../../x','escapes'),
+               'd/sub/deep':('../../../bin/claude','escapes'),
+               'lup':('..','escapes'),
+               'up-link':('lup/x','escapes'),
+               'd/in':('../x','ok'),
+               'd/sub/in':('../f','ok'),
+               'via':('d/sub/../f','ok'),
+               'lsub':('d/sub','ok'),
+               'phys':('lsub/../f','ok'),                 # physical: lsub is d/sub, so '..' is d and d/f exists
+               'file-dotdot':('x/../x','dangling'),       # ENOTDIR (S2B-R-454)
+               'file-slash':('x/','dangling'),
+               'file-dot':('d/f/.','dangling'),
+               'nowhere':('nope','dangling'),
+               'loop':('loop','dangling')}
+        for rel,(target,_) in cases.items():link(t/rel,target)
+        link(t/'reenter','../t/x')  # leaves the tree and comes back by its current name
+        problems=snap.scan_tree(t).problems
+        for rel,(target,want) in cases.items():
+            with self.subTest(rel=rel,target=target):
+                self.assertEqual(self.kernel_verdict(t/rel,t),want)
+                self.assertEqual(self.tool_verdict(rel,problems),want,problems)
+        # Stricter than the kernel on purpose: C' is renamed from .staging into the root, so its name is not stable.
+        self.assertEqual((self.kernel_verdict(t/'reenter',t),self.tool_verdict('reenter',problems)),('ok','escapes'))
 
 class Make(Base):
     def test_t11s2b_make_lays_out_the_three_agents_and_node_read_only(self):
@@ -705,6 +752,150 @@ class Make(Base):
             with self.assertRaises(Exception) as c:snap.make(self.root,s.environ,task='t11s2b')
         self.assertEqual((self.root/'.staging'/done[0]/'keep').read_text(),'foreign')
         self.assertIsInstance(c.exception,snap.MakeFailed);self.assertEqual(os.listdir(self.root/'.staging-moved'),[])
+    # ---- fix round 3
+    def foreign_dir(self) -> tuple[Path,Callable[[Path],None]]:
+        """A same-user directory make never created, holding evil.txt, and the assertion that it is untouched where it
+        ends up."""
+        d=self.base/'foreign-dir';d.mkdir();os.chmod(d,0o750);write(d/'evil.txt','foreign',0o644);before=tree_state(d)
+        return d,lambda at:self.assertEqual(tree_state(at),before)
+    def snapshots(self) -> list[str]:
+        return [n for n in os.listdir(self.root) if n.startswith('snap-')]
+    def test_t11s2b_fix3_a_staging_directory_swapped_before_placement_is_never_placed(self):
+        # S2B-R-400 (agy M27): .staging/<name> swapped for a foreign directory after snapshot.json is written, before
+        # place: nothing is moved into the root and the foreign directory is not changed.
+        s=StandIn(self.base/'install');foreign,untouched=self.foreign_dir();real=snap.Staging.place;at=[]
+        def place(staging,snapshot_id):
+            at.append(staging.path);os.rename(staging.path,self.base/'moved');os.rename(foreign,staging.path)
+            return real(staging,snapshot_id)
+        with patch.object(snap.Staging,'place',place):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertIn('is not the directory make created',str(c.exception));self.assertEqual(self.snapshots(),[])
+        [p]=at;untouched(p)
+    def test_t11s2b_fix3_a_directory_renamed_into_place_is_checked_before_make_says_ok(self):
+        # S2B-R-400: the swap lands between place's check and its rename (window (iii)'s neighbour): make opens the
+        # placed name through the pinned root fd and fails instead of reporting OK; what it moved is left as it is.
+        s=StandIn(self.base/'install');foreign,untouched=self.foreign_dir();real=os.rename;at=[]
+        def rename(src,dst,*a,**k):
+            if not at and k.get('src_dir_fd') is not None:
+                p=Path(f'/proc/self/fd/{k["src_dir_fd"]}').resolve()/src;at.append(p)
+                real(p,self.base/'moved');real(foreign,p)
+            return real(src,dst,*a,**k)
+        with patch.object(snap.os,'rename',side_effect=rename):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(len(at),1);self.assertIn('is not the directory make created',str(c.exception))
+        [final]=self.snapshots();untouched(self.root/final);self.assertNotEqual(snap.verify(self.root/final)['result'],'OK')
+    def test_t11s2b_fix3_snapshot_json_hard_linked_between_two_writes_gets_no_more_bytes(self):
+        # S2B-R-401 (agy R3-CASE-08): a short first write, then an outside hard link before the next write.
+        s=StandIn(self.base/'install');alias=self.base/'sj-alias';real=os.write;done=[]
+        staging=str(self.root/'.staging')+'/'
+        def short_then_link(fd,data):
+            if not done:
+                p=os.readlink(f'/proc/self/fd/{fd}')
+                if p.startswith(staging) and p.endswith('/snapshot.json'):
+                    n=real(fd,bytes(data[:64]));done.append(n);os.link(p,alias);return n
+            return real(fd,data)
+        with patch.object(snap.os,'write',side_effect=short_then_link):
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(done,[64]);self.assertIn('snapshot.json: 2 hard links',str(c.exception))
+        self.assertEqual((outside_mode(alias),alias.stat().st_size),((0o444,2),64));self.assertEqual(self.snapshots(),[])
+    def test_t11s2b_fix3_a_signal_while_a_probe_home_is_not_removed_keeps_the_reason(self):
+        # S2B-R-402 (a): the deferred signal is raised with the reason the E-probe directory was not removed; SIGINT's
+        # KeyboardInterrupt as well as SIGTERM's Terminated.
+        live_thread(self)
+        previous=signal.signal(signal.SIGINT,signal.default_int_handler);self.addCleanup(signal.signal,signal.SIGINT,previous)
+        for i,(sig,exc) in enumerate(((signal.SIGTERM,snap.Terminated),(signal.SIGINT,KeyboardInterrupt))):
+            with self.subTest(signal.Signals(sig).name):
+                self.root=self.base/f'snaps-{i}';s=StandIn(self.base/f'install-{i}');real=snap._remove_owned_dir;moved=[]
+                def moved_away(parent,home):
+                    if not moved:
+                        moved.append(self.base/f'moved-home-{i}');os.rename(self.root/'.staging'/home.name,moved[0])
+                        os.kill(os.getpid(),sig)
+                    return real(parent,home)
+                with patch.object(snap,'_remove_owned_dir',side_effect=moved_away):
+                    with self.assertRaises(exc) as c:snap.make(self.root,s.environ,task='t11s2b')
+                self.assertIn('E-probe directory not removed',str(c.exception));self.assertIn('is gone',str(c.exception))
+                self.assertEqual(self.staging_children(),[]);self.assertTrue(moved[0].is_dir())
+    def test_t11s2b_fix3_sigint_while_cleanup_stops_keeps_the_cleanup_reason(self):
+        # S2B-R-402 (a): KeyboardInterrupt, like Terminated (S2B-R-303), carries the reason the staging cleanup stopped.
+        live_thread(self)
+        previous=signal.signal(signal.SIGINT,signal.default_int_handler);self.addCleanup(signal.signal,signal.SIGINT,previous)
+        s=StandIn(self.base/'install',version_exit=1);real=snap.cleanup_staging
+        def interrupted(*a):
+            os.kill(os.getpid(),signal.SIGINT);return real(*a)
+        with self.planted_in_finalize(lambda d:write(d/'stray','x',0o444)),patch.object(snap,'cleanup_staging',side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertIn('staging cleanup stopped: unregistered entries left',str(c.exception))
+        [left]=self.staging_children();self.assertTrue((self.root/'.staging'/left/'stray').is_file())
+    def test_t11s2b_fix3_a_root_switched_to_a_symlink_after_the_check_is_refused_through_its_fd(self):
+        # S2B-R-402 (b) (agy M26): the root passes the check by path, then becomes a symlink into a refused place;
+        # _prepare_root checks the directory its fd opened and refuses before anything is made there.
+        forbidden=self.base/'forbidden';target=forbidden/'snaps';target.mkdir(parents=True);root=self.base/'switched'
+        empty=self.base/'empty-bin';empty.mkdir();real=snap.root_problems;n={'i':0}
+        def switching(r,*a):
+            out=real(r,*a);n['i']+=1
+            if n['i']==1:os.symlink(str(target),root)
+            return out
+        with patch.object(snap,'TMP_ROOTS',(forbidden,)),patch.object(snap,'root_problems',side_effect=switching):
+            with self.assertRaises(snap.Blocked) as c:snap.make(root,{'PATH':str(empty)},task='t11s2b')
+        self.assertIn(f'is under {forbidden}',str(c.exception));self.assertEqual(os.listdir(target),[])
+    def test_t11s2b_fix3_a_link_that_escapes_onto_an_existing_name_is_refused(self):
+        # S2B-R-451 (MB4): six '..' leave C' at run time; clamped at C' they would name C'/bin/claude, which exists.
+        s=StandIn(self.base/'install',bad_link='../../../../../../bin/claude')
+        with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertIn('native-mod/bad: symlink ../../../../../../bin/claude escapes the snapshot',str(c.exception))
+        self.assertEqual(self.staging_children(),[]);self.assertEqual(self.snapshots(),[])
+    def test_t11s2b_fix3_a_new_directory_not_empty_or_not_in_its_created_mode_is_refused(self):
+        # DC-S2B-FD (4) amendment, window (ii) (S2B-R-452): between mkdirat and the first open make holds no fd on the
+        # new directory; it takes it as its own only when it is empty, this user's and in the mode its mkdir asked for
+        # (umask applied). What was found there is left as it is.
+        changes={'a file planted in it':(lambda p:write(p/'planted','x',0o444),lambda p:(p/'planted').read_text()=='x'),
+                 'its mode changed':(lambda p:os.chmod(p,0o777),lambda p:stat.S_IMODE(p.stat().st_mode)==0o777)}
+        own=f't11s2b-{os.getpid()}-'
+        which={'bin':lambda name,parent:name=='bin' and parent.parent.name=='.staging',
+               'staging':lambda name,parent:name.startswith(own),
+               'probe home':lambda name,parent:name.startswith('t11s2b-') and not name.startswith(own)}
+        for w,(kind,matches) in enumerate(which.items()):
+            for i,(name,(change,kept)) in enumerate(changes.items()):
+                with self.subTest(which=kind,change=name):
+                    self.root=self.base/f'snaps-{w}{i}';s=StandIn(self.base/f'install-{w}{i}');real=os.mkdir;at=[]
+                    def mkdir(path,*a,**k):
+                        real(path,*a,**k);d=k.get('dir_fd');n=os.path.basename(os.fspath(path))
+                        parent=Path(f'/proc/self/fd/{d}').resolve() if d is not None else Path(path).parent
+                        if not at and matches(n,parent):at.append(parent/n);change(parent/n)
+                    with patch.object(snap.os,'mkdir',side_effect=mkdir):
+                        with self.assertRaises((snap.MakeFailed,OSError)) as c:snap.make(self.root,s.environ,task='t11s2b')
+                    self.assertEqual(len(at),1);self.assertIn('is not the directory make created',str(c.exception))
+                    self.assertTrue(kept(at[0]),at[0]);self.assertEqual(self.snapshots(),[])
+    def test_t11s2b_fix3_the_root_filesystem_ctime_probe_is_recorded(self):
+        # DC-S2B-FD (4) amendment, (iv): make measures st_ctime on the root's filesystem and records what it measured.
+        s,r=self.made();p=json.loads((Path(r['path'])/'snapshot.json').read_text())['root_filesystem']['ctime_probe']
+        self.assertEqual((p['trials'],p['in_place_equal'],p['recreated_equal']),(snap.CTIME_TRIALS,0,0),p)
+        self.assertIsInstance(p['granularity_ns'],int);self.assertGreater(p['granularity_ns'],0)
+        self.assertEqual(self.staging_children(),[])
+    def test_t11s2b_fix3_a_root_whose_ctime_cannot_tell_a_recreated_inode_apart_is_refused(self):
+        # DC-S2B-FD (4) amendment, (iv), emulated on fstat: inode numbers are reused and timestamps have a 10 s tick,
+        # either for every change or only for new inodes (changes in place still move st_ctime).
+        s=StandIn(self.base/'install');real=os.fstat
+        def coarse(only_new):
+            class Coarse:
+                def __init__(self,st):self.st=st
+                def __getattr__(self,k):
+                    v=getattr(self.st,k)
+                    if k=='st_ctime_ns' and (not only_new or self.st.st_ctime_ns==self.st.st_mtime_ns):return v//10**10*10**10
+                    if k=='st_ino' and stat.S_ISREG(self.st.st_mode):return 1
+                    return v
+            return lambda fd:Coarse(real(fd))
+        for i,(name,only_new,in_place) in enumerate((('every change',False,True),('new inodes only',True,False))):
+            with self.subTest(name):
+                self.root=self.base/f'snaps-{i}';d=self.base/f'probe-{i}';d.mkdir();fd=os.open(d,os.O_RDONLY|os.O_DIRECTORY)
+                try:
+                    with patch.object(snap.os,'fstat',side_effect=coarse(only_new)):p=snap.ctime_probe(fd,'t11s2b-ctime-')
+                finally:os.close(fd)
+                self.assertEqual(os.listdir(d),[]);self.assertGreater(p['recreated_equal'],0,p);self.assertEqual(p['in_place_equal']>0,in_place,p)
+                with patch.object(snap.os,'fstat',side_effect=coarse(only_new)):
+                    with self.assertRaises(snap.Blocked) as c:snap.make(self.root,s.environ,task='t11s2b')
+                self.assertIn('cannot tell a recreated inode apart',str(c.exception))
+                self.assertEqual(self.staging_children(),[]);self.assertEqual(self.snapshots(),[])
 
 class Verify(Base):
     def setUp(self):
@@ -756,6 +947,10 @@ class Verify(Base):
             'launcher sha256 differs':('snapshot.json',self.reregistered(zero('codex','launcher_sha256')),'=codex: launcher_sha256 is not the sha256 of bin/codex'),
             'implementation sha256 differs':('snapshot.json',self.reregistered(zero('pi','implementation_sha256')),'=pi: implementation_sha256 is not the sha256 of '),
             'node sha256 differs':('snapshot.json',self.reregistered(zero('node')),'=node: sha256 is not the sha256 of node/bin/node'),
+            # S2B-R-455: codex's implementation named as claude's binary, with that binary's hash.
+            'implementation outside the agent subtree':('snapshot.json',self.reregistered(lambda reg:reg['agents']['codex'].update(
+                implementation_relpath='bin/claude',implementation_sha256=reg['agents']['claude']['implementation_sha256'])),
+                '=codex: implementation_relpath bin/claude is not in its subtree (bin/codex, codex)'),
         }
         for i,(name,(rel,fn,want)) in enumerate(cases.items()):
             with self.subTest(name):
@@ -792,6 +987,43 @@ class Verify(Base):
                     return real(fd,*a,**k)
                 with patch.object(snap,'_scan_dir_fd',side_effect=scan):v=snap.verify(c)
                 self.assertEqual(v['result'],'MODIFIED',v);self.assertIn(why,v['detail'])
+    # ---- fix round 3
+    def scanned_then(self, c: Path, fn):
+        """_scan_dir_fd that runs fn(c) once: before the scan (when='before') or right after it returns."""
+        real=snap._scan_dir_fd;done=[]
+        def scan(fd,*a,**k):
+            if not done and fn[0]=='before':done.append(1);fn[1](c)
+            out=real(fd,*a,**k)
+            if not done and fn[0]=='after':done.append(1);fn[1](c)
+            return out
+        return patch.object(snap,'_scan_dir_fd',side_effect=scan)
+    def test_t11s2b_fix3_verify_rechecks_snapshot_json_against_a_valid_replacement_and_a_ctime_change(self):
+        # S2B-R-450 (MB2): a well-formed but different registration swapped in during the scan, and a link made and
+        # removed again (only st_ctime changes); the next verify sees the replacement at rest, and the ctime change not.
+        def valid_other(c):
+            reg=json.loads((c/'snapshot.json').read_text());reg['agents']['pi']['launcher_sha256']='0'*64
+            os.chmod(c,0o755);os.unlink(c/'snapshot.json');write(c/'snapshot.json',json.dumps(reg),0o444);os.chmod(c,0o555)
+        def link_unlink(c):
+            alias=self.base/f'sj-{c.name}';os.link(c/'snapshot.json',alias);os.unlink(alias)
+        for i,(name,change,after) in enumerate((('another valid registration',valid_other,'MODIFIED'),('linked and unlinked',link_unlink,'OK'))):
+            with self.subTest(name):
+                c=Path(snap.make(self.root,self.s.environ,task='t11s2b',now='2026-07-%02d'%(i+1))['path'])
+                with self.scanned_then(c,('before',change)):v=snap.verify(c)
+                self.assertEqual(v['result'],'MODIFIED',v);self.assertIn('snapshot.json changed while it was verified',v['detail'])
+                self.assertEqual(snap.verify(c)['result'],after)
+    def test_t11s2b_fix3_a_closure_entry_changed_after_the_scan_read_it_is_modified(self):
+        # S2B-R-453: OK holds at one instant: every scanned entry's identity is compared once more after the scan.
+        def rewrite(c):
+            p=c/'node/bin/node';os.chmod(p,0o755);p.write_text('#!/bin/sh\n');os.chmod(p,0o555)
+        def chmod_in_place(c):
+            os.chmod(c/'codex',0o555)
+        for i,(name,change,rel,after) in enumerate((('bytes rewritten',rewrite,'node/bin/node','MODIFIED'),
+                                                     ('directory changed in place',chmod_in_place,'codex','OK'))):
+            with self.subTest(name):
+                c=Path(snap.make(self.root,self.s.environ,task='t11s2b',now='2026-08-%02d'%(i+1))['path'])
+                with self.scanned_then(c,('after',change)):v=snap.verify(c)
+                self.assertEqual(v['result'],'MODIFIED',v);self.assertIn(f'{rel} changed while it was verified',v['detail'])
+                self.assertEqual(snap.verify(c)['result'],after)
     def test_t11s2b_cli_exit_codes(self):
         run=lambda *a:subprocess.run([PY,str(ROOT/'tools/agent_snapshot.py'),*a],capture_output=True,text=True)
         ok=run('verify',str(self.c));self.assertEqual(ok.returncode,0,ok.stderr);self.assertEqual(json.loads(ok.stdout)['result'],'OK')
