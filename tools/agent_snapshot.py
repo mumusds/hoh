@@ -11,11 +11,13 @@ delete  removes one registered snapshot by its exact path under the use lock: ls
 root    prints the snapshot root.
 observe runs every --version/--help probe of the copies (`observe <C'> [--out FILE]`) in the E-probe environment and
         samples /proc/<pid>/exe, cmdline and the executable mappings of the probe process and every descendant at
-        each exec and exit (ptrace stops, from the copy's own exec until the last tracee exits), each path classified
-        by decision 1's class table (K1 K0 K3 K4a K2 K4b, first hit), with the E1/E2 offline identity of the copy
-        (S2-b, S2D-F-100).
+        each exec and exit (ptrace stops, from the copy's own exec until the last tracee is reaped; a tracee no
+        fork/clone stop named is found through /proc), each path classified by decision 1's class table (K1 K0 K3
+        K4a K2 K4b, first hit), with the E1/E2 offline identity of the copy (S2-b, S2D-F-100). A probe FAILs on any
+        failure (a non-zero exit included); BLOCKED only for Codex with no failure and no vendored ELF seen.
 probe   runs one registered copy (`probe <C'> <agent> [--out FILE] -- <args>`) in the E-probe environment, verify OK
         before and after, and records its stdout byte-exact with its provenance (S2-b: the real `exec resume --help`).
+        observe and probe hold the use lock (LOCK_SH) from before the first verify until after the last one.
 
 Below a pinned root (the snapshot root, .staging, a snapshot or staging directory) every component is opened with
 openat(O_DIRECTORY|O_NOFOLLOW) and every change goes through those fds; an entry's identity is (st_dev, st_ino,
@@ -25,7 +27,7 @@ it at that moment (DC-S2B-FD; the same-user residual is ADR-045 decision 2).
 Exit codes: 0 done / OK; 1 failed / MODIFIED / refused; 3 BLOCKED / NOT_REGISTERED; 2 usage.
 """
 from __future__ import annotations
-import argparse,contextlib,errno,fcntl,hashlib,json,os,platform,re,secrets,shutil,signal,stat,subprocess,sys,time
+import argparse,contextlib,errno,fcntl,functools,hashlib,json,os,platform,re,secrets,shutil,signal,stat,subprocess,sys,threading,time
 from dataclasses import dataclass,field
 from datetime import datetime,timezone
 from pathlib import Path
@@ -1365,6 +1367,27 @@ def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now:
 
 # ---------------------------------------------------------------- probe of a registered copy (S2-b items 10, 12)
 
+@contextlib.contextmanager
+def _use_lock(c: Path):
+    """LOCK_SH on <root>/.locks/<snapshot_id>.lock, taken before the pre-verify and released after the post-verify of
+    a run on the copy (decision 2 ③; S2B2-R-104): delete's LOCK_EX|LOCK_NB is refused meanwhile, and a delete holding
+    it blocks the run. The lock is opened as delete opens it, O_CLOEXEC, so no probe inherits it; nothing is created
+    outside an existing .locks of the snapshot's parent."""
+    raw=str(c).rstrip('/') or '/';name=os.path.basename(raw)
+    if not NAME.match(name):raise Blocked(f'agent snapshot {c}: {name!r} is not a snap-<yyyymmdd>-<12 hex> name')
+    root=os.path.realpath(os.path.dirname(os.path.abspath(raw)))
+    try:dfd=os.open(os.path.join(root,'.locks'),OPEN_DIR)
+    except OSError as e:raise Blocked(f'agent snapshot {c}: {root}/.locks: {e.strerror or e} (not a snapshot root)') from e
+    try:lfd=os.open(name+'.lock',os.O_CREAT|os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,0o644,dir_fd=dfd)
+    except OSError as e:raise Blocked(f'agent snapshot {c}: .locks/{name}.lock: {e.strerror or e}') from e
+    finally:os.close(dfd)
+    try:
+        if not stat.S_ISREG(os.fstat(lfd).st_mode):raise Blocked(f'agent snapshot {c}: .locks/{name}.lock is not a regular file')
+        try:fcntl.flock(lfd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        except BlockingIOError:raise Blocked(f'agent snapshot {c}: .locks/{name}.lock is held exclusively (a delete is running)') from None
+        yield
+    finally:os.close(lfd)
+
 def _verified(c: Path) -> tuple[dict,dict]:
     res,reg=verify_registration(c)
     if res['result']!='OK' or reg is None:raise Blocked(f'agent snapshot {c}: verify {res["result"]}: {res["detail"]}')
@@ -1384,14 +1407,15 @@ def probe_environment(environ: Mapping[str,str]) -> dict:
 def probe_copy(c: Path, agent: str, args: list[str], environ: Mapping[str,str], task: str='agent-snapshot-probe') -> tuple[dict,bytes]:
     """One registered copy run as `<C'>/<launcher_relpath> <args>` in the E-probe environment; its record and stdout."""
     if not TASK.match(task):raise ValueError(f'task identifier {task!r} is not a plain name ({TASK.pattern})')
-    res,reg=_verified(Path(c));c=Path(res['path']);a=reg['agents'][agent]
-    previous=install_termination_handlers()
-    try:
-        pins=_prepare_root(c.parent,task)
-        try:r=run_probe(c,pins,environ,[a['launcher_relpath'],*args],task)
-        finally:pins.close()
-    finally:restore_handlers(previous)
-    _unchanged(res)
+    with _use_lock(Path(c)):
+        res,reg=_verified(Path(c));c=Path(res['path']);a=reg['agents'][agent]
+        previous=install_termination_handlers()
+        try:
+            pins=_prepare_root(c.parent,task)
+            try:r=run_probe(c,pins,environ,[a['launcher_relpath'],*args],task)
+            finally:pins.close()
+        finally:restore_handlers(previous)
+        _unchanged(res)
     raw=r.pop('_stdout')
     return ({'snapshot':{k:res[k] for k in ('path','snapshot_id','closure_sha256','snapshot_json_sha256')},'agent':agent,
              'version_line':a['version_line'],'semver':a['semver'],
@@ -1453,19 +1477,27 @@ def classes_for(c: Path, check_own: list[str], environ: Mapping[str,str], user_h
 # ptrace(2) stops at each exec and exit of the probe and every descendant (PTRACE_O_TRACEEXEC/EXIT, followed through
 # fork, vfork and clone): /proc/<pid>/exe, cmdline and the executable mappings are sampled at every exec, exit, fork and
 # clone stop (at the exit stop the address space is still there), so no image or mapping escapes the sampling however
-# short-lived the process is. EXITKILL ends the tracees should this process die.
+# short-lived the process is. EXITKILL ends the tracees should this process die, PR_SET_PDEATHSIG the probe before
+# its options are set.
 PTRACE_TRACEME,PTRACE_CONT,PTRACE_SETOPTIONS,PTRACE_GETEVENTMSG=0,7,0x4200,0x4201
 PTRACE_OPTIONS=0x2|0x4|0x8|0x10|0x40|0x100000  # TRACEFORK TRACEVFORK TRACECLONE TRACEEXEC TRACEEXIT EXITKILL
 EVENT_FORK,EVENT_VFORK,EVENT_CLONE,EVENT_EXEC,EVENT_EXIT=1,2,3,4,6
+EVENT_NAMES={EVENT_FORK:'fork',EVENT_VFORK:'vfork',EVENT_CLONE:'clone',EVENT_EXEC:'exec',EVENT_EXIT:'exit'}
+PR_SET_PDEATHSIG=1
 WALL=0x40000000
+OUTLIVE=5           # s a descendant may outlive the probe's root
+SCAN_EVERY=0.05     # s without a stop between two /proc scans for a tracee no event named
+REAP_TIMEOUT=10     # s for every tracee to be reaped after the SIGKILL
 _LIBC=None
 
 def _libc():
     global _LIBC
     if _LIBC is None:
         import ctypes
-        _LIBC=ctypes.CDLL(None,use_errno=True)
-        _LIBC.ptrace.argtypes=[ctypes.c_long,ctypes.c_long,ctypes.c_void_p,ctypes.c_void_p];_LIBC.ptrace.restype=ctypes.c_long
+        lib=ctypes.CDLL(None,use_errno=True)
+        lib.ptrace.argtypes=[ctypes.c_long,ctypes.c_long,ctypes.c_void_p,ctypes.c_void_p];lib.ptrace.restype=ctypes.c_long
+        lib.prctl.argtypes=[ctypes.c_int,ctypes.c_ulong,ctypes.c_ulong,ctypes.c_ulong,ctypes.c_ulong];lib.prctl.restype=ctypes.c_int
+        _LIBC=lib
     return _LIBC
 
 def _ptrace(req: int, pid: int, data: int=0) -> int:
@@ -1476,9 +1508,139 @@ def _ptrace(req: int, pid: int, data: int=0) -> int:
         e=ctypes.get_errno();raise OSError(e,os.strerror(e))
     return out.value
 
-def _traceme() -> None:
-    """In the forked child before exec: be traced by the parent (the exec then stops with SIGTRAP)."""
-    if _libc().ptrace(PTRACE_TRACEME,0,None,None)==-1:os._exit(126)
+def _traceme(parent: int) -> None:
+    """In the forked child before exec (libc loaded by the parent): SIGKILLed when the thread that started it ends
+    (a parent already gone ends it here), then traced by that thread (the exec then stops with SIGTRAP)."""
+    if _LIBC.prctl(PR_SET_PDEATHSIG,int(signal.SIGKILL),0,0,0)!=0 or os.getppid()!=parent:os._exit(126)
+    if _LIBC.ptrace(PTRACE_TRACEME,0,None,None)==-1:os._exit(126)
+
+def _status(path: str) -> dict[str,str]|None:
+    try:
+        with open(path,'rb') as f:return {k:v.strip() for k,_,v in (l.decode('utf-8','replace').partition(':') for l in f)}
+    except OSError:return None
+
+def _tracer_of(tid: int) -> int|None:
+    st=_status(f'/proc/{tid}/status')
+    try:return int(st['TracerPid']) if st else None
+    except (KeyError,ValueError):return None
+
+def _tracees_of(tracer: int) -> set[int]:
+    """Every task /proc names as traced by the thread `tracer`. A tracee stays the tracer's until the tracer has waited
+    for its exit, so none of these tids can be another process's meanwhile."""
+    found=set();want=str(tracer)
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():continue
+        try:tids=os.listdir(f'/proc/{pid}/task')
+        except OSError:continue
+        for tid in tids:
+            st=_status(f'/proc/{pid}/task/{tid}/status')
+            if st is not None and st.get('TracerPid')==want:found.add(int(tid))
+    return found
+
+def _task_state(tid: int) -> dict:
+    """What /proc shows of one task: the timeout diagnosis (S2B2-R-102)."""
+    st=_status(f'/proc/{tid}/status') or {}
+    def first(name: str) -> str|None:
+        try:return Path(f'/proc/{tid}/{name}').read_text().split()[0]
+        except (OSError,IndexError):return None
+    return {'tid':tid,'tgid':st.get('Tgid'),'name':st.get('Name'),'state':st.get('State'),'tracer':st.get('TracerPid'),
+            'wchan':first('wchan'),'syscall':first('syscall')}
+
+def _signame(sig: int) -> str:
+    try:return signal.Signals(sig).name
+    except ValueError:return f'signal {sig}'
+
+class _Trace:
+    """The tracees of one observed probe, from the root's exec stop until the last one is reaped (S2B2-R-101, -102).
+
+    `live` holds every task traced by this thread whose exit it has not waited for -- the root, each tid a fork/clone
+    stop named and /proc confirms, each tid /proc names: until that wait the tid is the tracee's own, so these are the
+    only tids ever signalled, and the root's process group only while the root is unreaped. A stop is continued with its
+    signal delivered, except a new tracee's first SIGSTOP (the auto-attach stop). A fork/clone stop can be lost: a
+    SIGKILL (another thread's exit_group) wakes its thread before the stop is waited for, or before the new tid is read
+    (the message read then is the exit stop's); the new task is then found in /proc (`found`)."""
+    def __init__(self, p: subprocess.Popen, take: Callable[[int],None]):
+        self.p=p;self.root=p.pid;self.take=take;self.tracer=threading.get_native_id()
+        self.live={self.root};self.started={self.root};self.found:set[int]=set();self.last:dict[int,str]={}
+        self.stops=0;self.scanned=0.0;self.root_reaped=False
+    def _gone(self, tid: int, status: int) -> None:
+        self.live.discard(tid);self.last[tid]=f'exited ({os.waitstatus_to_exitcode(status)})'
+        if tid==self.root:self.p.returncode=os.waitstatus_to_exitcode(status);self.root_reaped=True
+    def begin(self, argv: list[str]) -> None:
+        """The root's exec stop: options set (EXITKILL from here on), the copy's image sampled, then it runs."""
+        _,status=os.waitpid(self.root,WALL)
+        if not os.WIFSTOPPED(status):
+            self._gone(self.root,status);raise MakeFailed(f'{" ".join(argv)}: no exec stop ({status})')
+        _ptrace(PTRACE_SETOPTIONS,self.root,PTRACE_OPTIONS);self.take(self.root);self.last[self.root]='exec (traceme)'
+        _ptrace(PTRACE_CONT,self.root,0)
+    def poll(self, reaping: bool=False) -> bool:
+        """Wait (WNOHANG) once for each live tracee: an exit is recorded, a stop handled and continued (when reaping:
+        nothing sampled, nothing delivered). True when any tracee reported."""
+        got=False
+        for tid in sorted(self.live):
+            try:w,status=os.waitpid(tid,os.WNOHANG|WALL)
+            except ChildProcessError:  # not waitable: no longer this thread's tracee, never signalled again
+                self.live.discard(tid);self.last[tid]='not waitable (ECHILD)';self.root_reaped|=tid==self.root;continue
+            if w==0:continue
+            got=True
+            if os.WIFEXITED(status) or os.WIFSIGNALED(status):self._gone(tid,status);continue
+            if not os.WIFSTOPPED(status):continue
+            self.stops+=1;sig=os.WSTOPSIG(status);event=(status>>16)&0xff;inject=0
+            if sig==signal.SIGTRAP and event:
+                what=EVENT_NAMES.get(event,f'event {event}')
+                if not reaping:self.take(tid)
+                if event in (EVENT_FORK,EVENT_VFORK,EVENT_CLONE):
+                    try:new=_ptrace(PTRACE_GETEVENTMSG,tid)
+                    except OSError as e:new=None;what+=f' (new tid unread: {e.strerror})'
+                    if new is not None and new>0 and _tracer_of(new)==self.tracer:self.live.add(new);what+=f' -> {new}'
+                    elif new is not None:what+=f' (message {new} is not a tracee)'
+            elif sig==signal.SIGSTOP and tid not in self.started:
+                self.started.add(tid);what='attach SIGSTOP (withheld)'
+            else:
+                inject=0 if reaping else sig;what=f'{_signame(sig)} ({"withheld" if reaping else "delivered"})'
+            self.last[tid]=what
+            try:_ptrace(PTRACE_CONT,tid,inject)
+            except OSError:pass  # SIGKILLed between the stop and the restart: its exit is waited for next
+        return got
+    def scan(self) -> set[int]:
+        """Tracees /proc names that no fork/clone stop did; they join `live`."""
+        new=_tracees_of(self.tracer)-self.live;self.scanned=time.monotonic()
+        for tid in new:self.last.setdefault(tid,'named by /proc only')
+        self.live|=new;self.found|=new
+        return new
+    def diagnosis(self) -> str:
+        return json.dumps([_task_state(tid)|{'last_stop':self.last.get(tid),'named_by':'proc' if tid in self.found else 'event'}
+                           for tid in sorted(self.live)],sort_keys=True)
+    def run(self, argv: list[str]) -> None:
+        """Until every tracee has exited and /proc names no other; a timeout fails with each tracee's state."""
+        deadline=time.monotonic()+OBSERVE_TIMEOUT;outlive=None
+        while True:
+            got=self.poll();now=time.monotonic()
+            if outlive is None and self.root not in self.live:outlive=now+OUTLIVE
+            if (not self.live or (not got and now-self.scanned>=SCAN_EVERY)) and not self.scan() and not self.live:return
+            if now>deadline or (outlive is not None and now>outlive):
+                self.scan()
+                why=f'did not exit within {OBSERVE_TIMEOUT} s' if outlive is None else f'descendants outlived the probe by {OUTLIVE} s'
+                raise MakeFailed(f'{" ".join(argv)}: {why}; tracees: {self.diagnosis()}')
+            if not got:time.sleep(0.0005)
+    def finish(self) -> str|None:
+        """SIGKILL every live tracee (and the root's group while the root is unreaped), continue each stopped one --
+        a SIGKILLed tracee still stops at its exit event and waits there for this thread -- and wait for every exit,
+        before anything else (the reader threads, the E-probe directory) is touched. None once all are reaped, else
+        what was left after REAP_TIMEOUT s."""
+        deadline=time.monotonic()+REAP_TIMEOUT
+        while True:
+            self.scan()
+            for tid in sorted(self.live):
+                try:os.kill(tid,signal.SIGKILL)
+                except OSError:pass
+            if not self.root_reaped:
+                try:os.killpg(self.root,signal.SIGKILL)
+                except OSError:pass
+            self.poll(reaping=True)
+            if not self.live and not self.scan():return None
+            if time.monotonic()>deadline:return f'tracees left {REAP_TIMEOUT} s after SIGKILL: {self.diagnosis()}'
+            time.sleep(0.001)
 
 def _proc_sample(pid: int) -> dict|None:
     try:
@@ -1504,94 +1666,66 @@ class _Hashes:
         return self.seen[path]
 
 def _observe_once(c: Path, pins: Pins, environ, argv: list[str], task: str, classes_of: Callable[[str],Classes]) -> dict:
-    """One probe under observation, traced from its exec until it and every descendant have exited (see above)."""
-    home=None;procs={};stops=0;out={'stdout':b'','stderr':b''};p=None
+    """One probe under observation, traced from its exec until it and every descendant have been reaped (see _Trace).
+    Popen to PTRACE_SETOPTIONS runs signal-shielded; a timeout, a failure or a signal SIGKILLs and reaps every tracee,
+    shielded, before the readers are joined and the E-probe directory is removed (S2B2-R-101)."""
+    home=None;procs={};out={'stdout':b'','stderr':b''};p=None;trace=None;readers=[]
     try:
         with _shielded():home=_mkdtemp_at(pins.staging_fd,f'{task}-')
         path=pins.staging_path/home.name
         if not _same_object(os.stat(path),home.ident):raise MakeFailed(f'E-probe directory {path} is not the directory made')
-        env,_=eprobe_env(environ,path,c);classes=classes_of(str(path))
-        root=None
+        env,_=eprobe_env(environ,path,c);classes=classes_of(str(path));_libc()
         def take(tid: int) -> None:
             s=_proc_sample(tid)
             if s is None:return
             key=(s['tgid'],s['exe'],tuple(s['argv']))
-            rec=procs.setdefault(key,{'pid':s['tgid'],'ppid':s['ppid'],'root':s['tgid']==root,'stage':'probe','exe':s['exe'],
-                                      'argv':s['argv'],'first_stop':stops,'maps':set()})
+            rec=procs.setdefault(key,{'pid':s['tgid'],'ppid':s['ppid'],'root':s['tgid']==p.pid,'stage':'probe','exe':s['exe'],
+                                      'argv':s['argv'],'first_stop':trace.stops,'maps':set()})
             rec['maps']|=s['maps']
-        p=subprocess.Popen([str(c/argv[0]),*argv[1:]],cwd=path,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE,start_new_session=True,preexec_fn=_traceme)
-        tracees:set[int]=set();readers=[]
         try:
-            import threading
-            readers=[threading.Thread(target=lambda k,f:out.__setitem__(k,f.read()),args=(k,f),daemon=True)
-                     for k,f in (('stdout',p.stdout),('stderr',p.stderr))]
-            for t in readers:t.start()
-            root=p.pid
-            _,status=os.waitpid(root,WALL)  # stopped at its exec (SIGTRAP), the copy's image in place
-            if not os.WIFSTOPPED(status):raise MakeFailed(f'{" ".join(argv)}: no exec stop ({status})')
-            _ptrace(PTRACE_SETOPTIONS,root,PTRACE_OPTIONS);take(root);_ptrace(PTRACE_CONT,root,0)
-            tracees.add(root);started={root};deadline=time.monotonic()+OBSERVE_TIMEOUT;root_gone=None
-            while tracees:
-                if time.monotonic()>deadline or (root_gone and time.monotonic()>root_gone):
-                    raise MakeFailed(f'{" ".join(argv)}: {"did not exit within "+str(OBSERVE_TIMEOUT)+" s" if not root_gone else "descendants outlived the probe by 5 s"}')
-                got=False
-                for tid in list(tracees):
-                    try:w,status=os.waitpid(tid,os.WNOHANG|WALL)
-                    except ChildProcessError:tracees.discard(tid);continue
-                    if w==0:continue
-                    got=True
-                    if os.WIFEXITED(status) or os.WIFSIGNALED(status):
-                        tracees.discard(tid)
-                        if tid==root:
-                            p.returncode=os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
-                            root_gone=time.monotonic()+5
-                        continue
-                    if not os.WIFSTOPPED(status):continue
-                    stops+=1;sig=os.WSTOPSIG(status);event=(status>>16)&0xff;inject=0
-                    if sig==signal.SIGTRAP and event:
-                        take(tid)
-                        if event in (EVENT_FORK,EVENT_VFORK,EVENT_CLONE):tracees.add(_ptrace(PTRACE_GETEVENTMSG,tid))
-                    elif sig==signal.SIGSTOP and tid not in started:started.add(tid)  # an auto-attached tracee's first stop
-                    elif sig!=signal.SIGTRAP:inject=sig
-                    started.add(tid)
-                    try:_ptrace(PTRACE_CONT,tid,inject)
-                    except OSError:pass  # gone (killed) between the stop and the restart
-                if not got:time.sleep(0.0005)
-            for t in readers:t.join(5)
-        except BaseException:
-            # Every tracee is a descendant of the probe this process started: killed by its tid (one that left the
-            # probe's session too), then the group; a stopped tracee would otherwise wait for a restart that never comes.
-            for tid in tracees|{p.pid}:  # a tracee is never reaped by anyone else, so its tid is still its own
-                try:os.kill(tid,signal.SIGKILL)
-                except OSError:pass
-            try:os.killpg(p.pid,signal.SIGKILL)
-            except OSError:pass
-            if p.returncode is None:
-                try:p.wait(5)
-                except (subprocess.TimeoutExpired,ChildProcessError):pass
+            with _shielded():  # a signal from here on is raised once the root is traced with EXITKILL, or reaped
+                p=subprocess.Popen([str(c/argv[0]),*argv[1:]],cwd=path,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE,start_new_session=True,preexec_fn=functools.partial(_traceme,os.getpid()))
+                trace=_Trace(p,take)
+                readers=[threading.Thread(target=lambda k,f:out.__setitem__(k,f.read()),args=(k,f),daemon=True)
+                         for k,f in (('stdout',p.stdout),('stderr',p.stderr))]
+                for t in readers:t.start()
+                trace.begin(argv)
+            trace.run(argv)
+        except BaseException as e:
+            if p is None:raise
+            trace=trace or _Trace(p,take);problem=None
+            try:
+                with _shielded():problem=trace.finish()
+            except (Terminated,KeyboardInterrupt) as t:  # a deferred signal keeps why tracees are left
+                if problem:raise type(t)(f'{str(t) or type(t).__name__}; {problem}') from e
+                raise
+            if problem:raise MakeFailed(f'{type(e).__name__}: {e}; {problem}') from e
             raise
         finally:
             for t in readers:t.join(5)
-            if not any(t.is_alive() for t in readers):  # closing a pipe a reader still blocks on would block here
+            if p is not None and not any(t.is_alive() for t in readers):  # closing a pipe a reader still blocks on would block here
                 for f in (p.stdout,p.stderr):f.close()
+        if any(t.is_alive() for t in readers):
+            raise MakeFailed(f'{" ".join(argv)}: its stdout or stderr is still open 5 s after every tracee was reaped (held outside the trace)')
     finally:
         if home is not None:
             problem=None
             try:
                 with _shielded():problem=_remove_owned_dir(pins.staging_fd,home)
+            except (Terminated,KeyboardInterrupt) as t:  # the deferred signal carries why the directory stayed
+                if problem:raise type(t)(f'{str(t) or type(t).__name__}; E-probe directory not removed: {problem}') from t
+                raise
             finally:os.close(home.fd)
             if problem:raise MakeFailed(f'E-probe directory not removed: {problem}')
-    return {'exit_code':p.returncode,'samples':stops,'eprobe_dir':str(path),'classes':classes,'procs':list(procs.values()),
-            'stdout':out['stdout'],'stderr':out['stderr']}
+    return {'exit_code':p.returncode,'samples':trace.stops,'eprobe_dir':str(path),'classes':classes,'procs':list(procs.values()),
+            'tracees_found_in_proc':len(trace.found),'stdout':out['stdout'],'stderr':out['stderr']}
 
 def _judge(c: Path, reg: dict, agent: str, args: list[str], run: dict, hashes: _Hashes) -> dict:
     a=reg['agents'][agent];classes=run['classes']
     impl=str(c/a['implementation_relpath']);node=str(c/reg['node']['relpath']);launcher=os.path.realpath(c/a['launcher_relpath'])
     processes=[];mappings=[];failures=[];derived=[]
     for r in run['procs']:
-        if r['stage']=='wrapper':
-            processes.append({k:r[k] for k in ('pid','ppid','root','stage','exe','argv')}|{'exe_class':classes.of(r['exe'])});continue
         cls=classes.of(r['exe'])
         processes.append({k:r[k] for k in ('pid','ppid','root','stage','exe','argv')}|{'exe_class':cls,'exe_sha256':hashes.of(r['exe'])})
         for m in sorted(r['maps']|{r['exe']}):
@@ -1610,35 +1744,38 @@ def _judge(c: Path, reg: dict, agent: str, args: list[str], run: dict, hashes: _
             on='same_pid' if any(r['exe']==impl for r in roots) else 'child' if any(r['exe']==impl for r in probe if not r['root']) else None
             identity|={'elf':impl,'elf_on':on}
     if not identity['ok']:failures.append({'reason':'implementation_outside_snapshot','detail':identity})
-    if agent=='codex' and identity.get('elf_on') is None:status='BLOCKED'  # retried once by the caller
-    else:status='FAIL' if failures else 'PASS'
+    if run['exit_code']!=0:failures.append({'reason':'probe_nonzero_exit','exit_code':run['exit_code']})  # S2B2-R-103
+    # S2B2-R-100: a failure (an escape included) is FAIL; BLOCKED only when nothing failed and Codex never showed its ELF.
+    status='FAIL' if failures else 'BLOCKED' if agent=='codex' and identity.get('elf_on') is None else 'PASS'
     return {'agent':agent,'argv':[f"<C'>/{a['launcher_relpath']}",*args],'exit_code':run['exit_code'],'samples':run['samples'],
-            'eprobe_dir':run['eprobe_dir'],'processes':processes,'mappings':mappings,'identity':identity,'failures':failures,
-            'user_config_derived':derived,'status':status,'stdout_sha256':hashlib.sha256(run['stdout']).hexdigest()}
+            'tracees_found_in_proc':run['tracees_found_in_proc'],'eprobe_dir':run['eprobe_dir'],'processes':processes,
+            'mappings':mappings,'identity':identity,'failures':failures,'user_config_derived':derived,'status':status,
+            'stdout_sha256':hashlib.sha256(run['stdout']).hexdigest()}
 
 def observe_snapshot(c: Path, environ: Mapping[str,str], task: str='agent-snapshot-observe', user_home: str|None=None,
                      probes: dict[str,list[list[str]]]|None=None) -> dict:
     """Every probe of every agent (version and help) observed; Codex without an ELF sample is observed once more and
     then BLOCKED (decision 1: a premise not shown, not an escape)."""
     if not TASK.match(task):raise ValueError(f'task identifier {task!r} is not a plain name ({TASK.pattern})')
-    res,reg=_verified(Path(c));c=Path(res['path'])
-    probes=probes or {agent:[['--version'],*HELP[agent].values()] for agent in AGENTS}
-    hashes=_Hashes();results=[]
-    previous=install_termination_handlers()
-    try:
-        pins=_prepare_root(c.parent,task)
+    with _use_lock(Path(c)):
+        res,reg=_verified(Path(c));c=Path(res['path'])
+        probes=probes or {agent:[['--version'],*HELP[agent].values()] for agent in AGENTS}
+        hashes=_Hashes();results=[]
+        previous=install_termination_handlers()
         try:
-            for agent,arglists in probes.items():
-                for args in arglists:
-                    for attempt in (1,2):
-                        run=_observe_once(c,pins,environ,[reg['agents'][agent]['launcher_relpath'],*args],task,
-                                          lambda eprobe:classes_for(c,[eprobe],environ,user_home))
-                        r=_judge(c,reg,agent,args,run,hashes)|{'attempt':attempt}
-                        if r['status']!='BLOCKED':break
-                    results.append(r)
-        finally:pins.close()
-    finally:restore_handlers(previous)
-    _unchanged(res)
+            pins=_prepare_root(c.parent,task)
+            try:
+                for agent,arglists in probes.items():
+                    for args in arglists:
+                        for attempt in (1,2):
+                            run=_observe_once(c,pins,environ,[reg['agents'][agent]['launcher_relpath'],*args],task,
+                                              lambda eprobe:classes_for(c,[eprobe],environ,user_home))
+                            r=_judge(c,reg,agent,args,run,hashes)|{'attempt':attempt}
+                            if r['status']!='BLOCKED':break
+                        results.append(r)
+            finally:pins.close()
+        finally:restore_handlers(previous)
+        _unchanged(res)
     status='FAIL' if any(r['status']=='FAIL' for r in results) else 'BLOCKED' if any(r['status']=='BLOCKED' for r in results) else 'PASS'
     tmp=[m for r in results if r['agent']=='claude' for m in r['mappings']
          if m['class']=='K0' or (m['class']!='K1' and (_within(m['path'],'/tmp') or m['path'].startswith('/memfd:')))]
