@@ -7,13 +7,15 @@ decision 4b item 7; the lead's DC-C5-ISO). Never run by m4measure: the wrapper o
     measure_isolation.py restore    give every unit of the intent file its AllowedCPUs back
 
 `apply` refuses while an intent file exists (run `restore` first), without `sudo -n`, when a unit's AllowedCPUs cannot be
-read, or when one already leaves out a measured CPU (a restriction nobody recorded). Otherwise it writes the intent file
-first (the units, each one's prior AllowedCPUs, the measured and allowed CPUs, the time, boot, pid, argv and --note),
-fsynced with its directory, and only then runs `sudo -n systemctl set-property --runtime <unit> AllowedCPUs=<the other
-CPUs>` per unit, each read back. Any failure, a timeout or SIGTERM/SIGINT/SIGHUP during apply rolls back every unit of
-the intent (setting a unit to its prior value is idempotent, so one whose set took effect and then failed or timed out is
-put back too). `restore` sets every unit of the intent file back to its prior value and reads it back; a unit no longer
-loaded (a login session that ended) took its runtime property with it. The intent file is removed only after every unit
+read, or when one already leaves out a measured CPU (a restriction nobody recorded). AllowedCPUs is read as the CPU set
+it names, in either form systemctl prints (`0 4-11`, systemd's for a non-contiguous set, or `0,4-11`), and readbacks
+compare sets (C5FIX-550). Otherwise it writes the intent file first (the units, each one's prior AllowedCPUs in the
+kernel list form, the measured and allowed CPUs, the time, boot, pid, argv and --note), fsynced with its directory, and
+only then runs `sudo -n systemctl set-property --runtime <unit> AllowedCPUs=<the other CPUs>` per unit, each read back.
+Any failure, a timeout or SIGTERM/SIGINT/SIGHUP during apply rolls back every unit of the intent (setting a unit to its
+prior value is idempotent, so one whose set took effect and then failed or timed out is put back too). `restore` sets
+every unit of the intent file back to its prior value and reads it back; a unit no longer loaded (a login session that
+ended) took its runtime property with it. The intent file is removed only after every unit
 read back its prior value; until then it stays, and a new `apply` refuses. `--runtime` properties end with the boot, so
 an intent file of an earlier boot is only a stale record: `restore` removes it after the same readback.
 
@@ -21,22 +23,28 @@ Every sudo or systemctl call runs in a process group of its own (C5FIX-400). One
 group signalled (TERM, then KILL) and waited for until no process of it is left: sudo's command runs as root, which this
 user cannot signal, so a set-property can outlive the sudo that started it and still take effect. A group still not
 empty after GROUP_S may still restrict a unit later: the intent file then stays with that group (`unreaped_groups`, of
-the boot `unreaped_boot_id`), written before the rollback starts (a second signal may end the tool during it), the tool
-says so and exits 1, and a later `restore` first waits for those groups to be gone (this boot only).
+the boot `unreaped_boot_id`), the tool says so and exits 1, and a later `restore` first waits for those groups to be gone
+(this boot only). The group is written into the intent the moment it is judged not reaped, SIGTERM, SIGINT and SIGHUP
+blocked from that judgement until the rename and the directory fsync have returned (C5FIX-500): a signal then takes
+effect only once the group is on disk. Each group is recorded with its identity (C5FIX-501): its pgid, the time of the
+record (also in clock ticks since boot, the clock of /proc/<pid>/stat's start time) and the processes of the group that
+/proc showed then. A recorded pgid whose processes all started after the record names another group (the recorded one
+ended and the number was reused): `restore` neither waits for nor signals it and decides by the units' readback alone.
 
 Exit codes: 0 done (status: no intent and no unit restricted); 1 refused or failed (status: an intent file exists, or a
 unit's AllowedCPUs could not be read); 3 status found a unit whose AllowedCPUs leaves out a measured CPU without an intent
-file; 128+N interrupted by signal N (apply, rolled back). An intent file that cannot be read is a refusal (1) with the way
-to recover by hand. `--tools DIR` (DIR/sudo and DIR/systemctl stand-ins) and `--cgroup-root DIR` are test seams: tests
-never reach the machine's sudo, systemctl or cgroups.
+file; 128+N interrupted by signal N (apply, rolled back). An intent file that cannot be read (not JSON, no units with
+their prior AllowedCPUs, or `unreaped_groups` / `unreaped_boot_id` not a list of group records / a string: C5FIX-552) is
+a refusal (1) with the way to recover by hand. `--tools DIR` (DIR/sudo and DIR/systemctl stand-ins) and
+`--cgroup-root DIR` are test seams: tests never reach the machine's sudo, systemctl or cgroups.
 """
 from __future__ import annotations
-import argparse, datetime, json, os, signal, subprocess, sys, time
+import argparse, contextlib, datetime, json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts/product/m4measure'))
-import isolation, lifecycle  # noqa: E402
+import isolation, lifecycle, proc  # noqa: E402
 
 COMMAND_S = 15   # one sudo or systemctl call
 GROUP_S = 15.0   # a timed-out or interrupted call's process group: TERM, then KILL halfway, then given up
@@ -63,6 +71,71 @@ def boot_id() -> str:
     return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 
 
+def ticks_now() -> int:
+    """Now in clock ticks since boot: the clock (CLOCK_BOOTTIME) of the start time in /proc/<pid>/stat."""
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK') // 1_000_000_000
+
+
+def members(pgid: int) -> list[dict]:
+    """The processes of the group `pgid` that /proc shows, each with its start time (clock ticks since boot)."""
+    out = []
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        try:
+            fields = proc.stat_fields(int(name))
+            if int(fields[2]) == pgid:
+                out.append({'pid': int(name), 'start_ticks': int(fields[19])})
+        except (OSError, IndexError, ValueError):
+            continue  # gone meanwhile
+    return sorted(out, key=lambda m: m['pid'])
+
+
+def group_record(pgid: int) -> dict:
+    """A process group judged not reaped, with its identity: its processes as /proc shows them, then the time."""
+    found = members(pgid)
+    return {'pgid': pgid, 'recorded_at': wall(), 'recorded_ticks': ticks_now(), 'members': found}
+
+
+def group_reused(group: dict) -> bool:
+    """Whether the recorded group's pgid now names another group: /proc shows processes of that pgid, and every one
+    started after the record. A pgid is not reused while its group has a process, so the recorded group has ended
+    (C5FIX-501). A group /proc shows no process of (gone meanwhile, or hidden) is not taken as reused."""
+    now = members(group['pgid'])
+    return bool(now) and all(m['start_ticks'] > group['recorded_ticks'] for m in now)
+
+
+def is_count(value, low: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= low
+
+
+def valid_group(group) -> bool:
+    """A group record as `group_record` writes it."""
+    return (isinstance(group, dict) and is_count(group.get('pgid'), 1) and is_count(group.get('recorded_ticks'), 0)
+            and isinstance(group.get('recorded_at'), str) and isinstance(group.get('members'), list)
+            and all(isinstance(m, dict) and is_count(m.get('pid'), 1) and is_count(m.get('start_ticks'), 0)
+                    for m in group['members']))
+
+
+def cpuset(allowed: str) -> set[int]:
+    """The CPUs an AllowedCPUs value names, in either form systemctl prints: ranges separated by spaces (`0 4-11`,
+    systemd's form for a non-contiguous set) or by commas (`0,4-11`, the kernel's); '' (unset) is the empty set.
+    ValueError for anything else (C5FIX-550)."""
+    return isolation.cpus(','.join(allowed.split()))
+
+
+@contextlib.contextmanager
+def signals_blocked():
+    """SIGTERM, SIGINT and SIGHUP held pending (this tool has one thread) until the block ends, then delivered: a write
+    of the intent is never cut between its judgement and its rename and directory fsync (C5FIX-500). Nothing is
+    started inside the block: a child would inherit the mask."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
 def group_alive(pgid: int) -> bool:
     """Whether a process of the group `pgid` is left: kill(2) with signal 0 finds none (ESRCH), or finds only processes
     this user may not signal (EPERM: root's systemctl under sudo), which are still there."""
@@ -77,7 +150,7 @@ def group_alive(pgid: int) -> bool:
 
 def excludes_measured(allowed: str | None, measured) -> bool:
     """Whether a unit's AllowedCPUs leaves out a measured CPU ('' is unset: every CPU)."""
-    return bool(allowed) and not set(measured) <= isolation.cpus(allowed)
+    return bool(allowed) and not set(measured) <= cpuset(allowed)
 
 
 class Tool:
@@ -87,8 +160,9 @@ class Tool:
         self.sudo = f'{a.tools}/sudo' if a.tools else 'sudo'
         self.systemctl = f'{a.tools}/systemctl' if a.tools else 'systemctl'
         self.note = getattr(a, 'note', None)
-        self.unreaped: set[int] = set()   # process groups of this tool's calls not seen empty
-        self.signum: int | None = None    # a signal received while apply's sets run
+        self.unreaped: dict[int, dict] = {}  # process groups not seen empty, by pgid: their records (group_record)
+        self.record: dict | None = None      # the intent as it is on disk, once there is one
+        self.signum: int | None = None       # a signal received while apply's sets run
 
     def say(self, text: str) -> None:
         print(f'measure_isolation: {text}', file=sys.stderr, flush=True)
@@ -120,7 +194,7 @@ class Tool:
 
     def end_group(self, p: subprocess.Popen, argv: list[str]) -> bool:
         """Signal the process group of `p` (TERM, then KILL halfway through GROUP_S) and wait until no process of it is
-        left, the call's own child reaped. A group still not empty is kept in `unreaped`: its command may still act."""
+        left, the call's own child reaped. A group still not empty is held (`hold`): its command may still act."""
         pgid = p.pid  # start_new_session: the call's child leads its own group
         start = time.monotonic()
         try:
@@ -135,8 +209,10 @@ class Tool:
                     if time.monotonic() >= until:
                         break
                     time.sleep(0.05)
-            self.unreaped.add(pgid)
-            self.say(f'process group {pgid} of {" ".join(argv[-3:])} not reaped after {GROUP_S} s')
+            with signals_blocked():  # the judgement and its record on disk, uncut by a signal (C5FIX-500)
+                if p.poll() is not None and not group_alive(pgid):
+                    return True
+                self.hold(pgid, argv)
             return False
         finally:
             for f in (p.stdout, p.stderr):
@@ -145,17 +221,41 @@ class Tool:
                 except OSError:
                     pass
 
-    def settle(self, pgids) -> list[int]:
-        """Wait, up to GROUP_S in all, until each process group of `pgids` is empty; the ones still not are returned."""
+    def hold(self, pgid: int, argv: list[str]) -> None:
+        """A process group judged not reaped: kept in `unreaped` with its identity and, when there is an intent on
+        disk, written into it at once (the caller blocks the signals over both)."""
+        self.unreaped[pgid] = group_record(pgid)
+        self.say(f'process group {pgid} of {" ".join(argv[-3:])} not reaped after {GROUP_S} s')
+        if self.record is not None:
+            self.note_groups(self.record, self.unreaped.values())
+
+    def settle(self, groups) -> list[dict]:
+        """Wait, up to GROUP_S in all, until no process of each group of `groups` (records) is left; the ones still
+        not are returned and stay in `unreaped`. A group whose pgid now names only processes started after its record
+        is another group (`group_reused`): never waited for, never signalled (C5FIX-501)."""
+        given = {g['pgid']: g for g in groups}
+        left = self.drop_reused(given)
         end = time.monotonic() + GROUP_S
-        left = sorted(set(pgids))
         while left:
-            left = [g for g in left if group_alive(g)]
+            left = {k: g for k, g in left.items() if group_alive(k)}
             if not left or time.monotonic() >= end:
                 break
             time.sleep(0.05)
-        self.unreaped = set(left) | (self.unreaped - set(pgids))
-        return left
+        left = self.drop_reused(left)
+        for k in given:
+            self.unreaped.pop(k, None)
+        self.unreaped.update(left)
+        return sorted(left.values(), key=lambda g: g['pgid'])
+
+    def drop_reused(self, groups: dict) -> dict:
+        kept = {}
+        for k, g in groups.items():
+            if group_alive(k) and group_reused(g):
+                self.say(f'process group {k} recorded at {g["recorded_at"]} now holds only processes started after that '
+                         f'record: a reused pgid, another group, so it is not waited for (the units\' readback decides)')
+                continue
+            kept[k] = g
+        return kept
 
     def show(self, unit: str) -> dict:
         """The manager's LoadState and AllowedCPUs of `unit` (read-only, no sudo); `ok` only for an answer with both,
@@ -164,7 +264,7 @@ class Tool:
         props = dict(line.split('=', 1) for line in r['stdout'].splitlines() if '=' in line)
         got = {'exit': r['exit'], 'load': props.get('LoadState'), 'allowed': props.get('AllowedCPUs')}
         try:
-            parsed = got['allowed'] is not None and isolation.cpus(got['allowed']) is not None
+            parsed = got['allowed'] is not None and cpuset(got['allowed']) is not None
         except ValueError:
             parsed = False
         got['ok'] = r['exit'] == 0 and got['load'] is not None and parsed
@@ -193,27 +293,35 @@ class Tool:
         if not isinstance(units, list) or not all(isinstance(u, dict) and isinstance(u.get('unit'), str)
                                                   and isinstance(u.get('before'), str) for u in units):
             raise IntentUnreadable('not an intent record: no list of units with their prior AllowedCPUs')
+        groups = data.get('unreaped_groups', [])
+        if not isinstance(groups, list) or not all(valid_group(g) for g in groups):
+            raise IntentUnreadable('its unreaped_groups is not a list of process group records')
+        if not isinstance(data.get('unreaped_boot_id', ''), str):
+            raise IntentUnreadable('its unreaped_boot_id is not a boot id')
         return data
 
     def unreadable(self, why: str) -> int:
         self.say(f'refused: the intent file {self.intent} cannot be read ({why}), so the prior AllowedCPUs of the units '
                  f'it records are unknown; nothing changed. Recover by hand: read what is left of the file, set each unit '
-                 f'back (sudo systemctl set-property --runtime <unit> AllowedCPUs=<its prior value, empty when unset>), '
-                 f'check with `systemctl show -p AllowedCPUs <unit>`, then remove the file')
+                 f'back (sudo systemctl set-property --runtime <unit> AllowedCPUs=<its prior value, empty when unset>) '
+                 f'once no set-property of this tool is left (`pgrep -af set-property` lists none), check with '
+                 f'`systemctl show -p AllowedCPUs <unit>`, then remove the file')
         return 1
 
     def write_intent(self, data: dict) -> None:
         """Through a temporary file: its data fsynced, renamed, then the directory fsynced, so the record is on disk
-        before this returns (and so before any set-property)."""
-        self.intent.parent.mkdir(parents=True, exist_ok=True)
-        part = self.intent.with_name(f'.{self.intent.name}.{os.getpid()}.part')
-        with open(part, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2)
-            f.write('\n')
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(part, self.intent)
-        self.sync_dir()
+        before this returns (and so before any set-property); SIGTERM, SIGINT and SIGHUP wait until then."""
+        with signals_blocked():
+            self.intent.parent.mkdir(parents=True, exist_ok=True)
+            part = self.intent.with_name(f'.{self.intent.name}.{os.getpid()}.part')
+            with open(part, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=2)
+                f.write('\n')
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(part, self.intent)
+            self.sync_dir()
+            self.record = data
 
     def remove_intent(self) -> None:
         self.intent.unlink()
@@ -293,7 +401,7 @@ class Tool:
                          f'no intent records it: set it back by hand first (sudo systemctl set-property --runtime {unit} '
                          f'AllowedCPUs=)')
                 return 1
-            rows.append({'unit': unit, 'before': got['allowed']})
+            rows.append({'unit': unit, 'before': isolation.cpulist(cpuset(got['allowed']))})
         value = isolation.cpulist(allowed)
         record = {'schema': 1, 'tool': 'scripts/dev/measure_isolation.py', 'applied_at': wall(), 'boot_id': boot_id(),
                   'pid': os.getpid(), 'argv': sys.argv, 'note': self.note, 'measured': isolation.cpulist(self.measured),
@@ -307,15 +415,15 @@ class Tool:
                     got = self.set_cpus(row['unit'], value)
                     back = self.show(row['unit'])
                     done.append({'unit': row['unit'], 'set': got, 'after': back['allowed']})
-                    if got['exit'] != 0 or not back['ok'] or back['allowed'] != value:
+                    if got['exit'] != 0 or not back['ok'] or cpuset(back['allowed']) != allowed:
                         raise RuntimeError(f'{row["unit"]}: set-property exit {got["exit"]} ({got["stderr"]}), read back '
                                            f'{back["allowed"]!r}, not {value!r}')
                 self.check()
         except (Exception, Interrupted) as exc:  # noqa: BLE001 -- every failure rolls the whole intent back
             self.say(f'apply failed: {exc}; rolling back every unit of the intent')
             code = 128 + exc.signum if isinstance(exc, Interrupted) else 1
-            # Before the rollback, whose signals take their default action: a group not reaped is on disk for restore.
-            record = self.note_groups(record, self.unreaped)
+            # A group not reaped went to disk when it was judged so (hold); this retries a write that failed then.
+            record = self.note_groups(self.record, self.unreaped.values())
             back = self.restore_from(record)
             return code if back == 0 else 1
         print(json.dumps({'applied': done, 'intent_file': str(self.intent), 'allowed': value,
@@ -355,6 +463,7 @@ class Tool:
         if intent is None:
             self.say(f'no isolation intent at {self.intent}: nothing to restore')
             return 0
+        self.record = intent
         return self.restore_from(intent)
 
     def restore_from(self, intent: dict) -> int:
@@ -362,7 +471,7 @@ class Tool:
         readback holds and no process group of a set-property (this tool's, or one the intent recorded in this boot) is
         left, since such a group may still restrict a unit after the readback (C5FIX-400)."""
         recorded = (intent.get('unreaped_groups') or []) if intent.get('unreaped_boot_id') == boot_id() else []
-        left = self.settle(set(recorded) | self.unreaped)   # before the readbacks: a late set lands before them, or never
+        left = self.settle([*recorded, *self.unreaped.values()])  # before the readbacks: a late set lands before them
         probe = self.sudo_ok()
         if probe['exit'] != 0:
             self.say(f'restore failed: sudo -n is not available ({probe["exit"]}): {probe["stderr"]}; the intent '
@@ -374,17 +483,18 @@ class Tool:
             back = self.show(row['unit'])
             if back['ok'] and back['load'] == 'not-found':
                 continue  # the unit is gone, its runtime property with it
-            if got['exit'] != 0 or not back['ok'] or back['allowed'] != row['before']:
+            if got['exit'] != 0 or not back['ok'] or cpuset(back['allowed']) != cpuset(row['before']):
                 failed.append({'unit': row['unit'], 'before': row['before'], 'set': got, 'read_back': back})
-        left = sorted(set(left) | set(self.settle(self.unreaped)))
+        left = self.settle([*left, *self.unreaped.values()])
         if failed:
             self.say(f'restore failed for {", ".join(f["unit"] for f in failed)}: {failed}; the intent stays at '
                      f'{self.intent}: run restore again')
             return self.keep(intent, left)
         if left:
-            self.say(f'every unit read back its prior AllowedCPUs, but the process groups {left} of set-property calls are '
+            pgids = ",".join(str(g['pgid']) for g in left)
+            self.say(f'every unit read back its prior AllowedCPUs, but the process groups {pgids} of set-property calls are '
                      f'not reaped: one may still restrict a unit after this readback; the intent stays at {self.intent}: '
-                     f'once `ps -o pid,user,cmd -g {",".join(map(str, left))}` lists nothing, run restore again')
+                     f'once `ps -o pid,user,lstart,cmd -g {pgids}` lists nothing, run restore again')
             return self.keep(intent, left)
         self.remove_intent()
         self.say(f'restored: {", ".join(r["unit"] for r in intent["units"])}; intent removed')
@@ -396,9 +506,9 @@ class Tool:
         return 1
 
     def note_groups(self, intent: dict, groups) -> dict:
-        """`intent` with the process groups `groups` not reaped recorded on disk, with this boot (`unreaped_boot_id`; the
-        intent's own `boot_id` stays the one of its apply), so a later restore waits for them."""
-        groups = sorted(set(groups))
+        """`intent` with the process groups `groups` (records) not reaped recorded on disk, with this boot
+        (`unreaped_boot_id`; the intent's own `boot_id` stays the one of its apply), so a later restore waits for them."""
+        groups = sorted({g['pgid']: g for g in groups}.values(), key=lambda g: g['pgid'])
         if not groups or (intent.get('unreaped_groups') == groups and intent.get('unreaped_boot_id') == boot_id()):
             return intent
         noted = dict(intent, unreaped_groups=groups, unreaped_boot_id=boot_id())
