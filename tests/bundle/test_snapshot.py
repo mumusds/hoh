@@ -1,6 +1,6 @@
 """ADR-045 S2-b: tools/agent_snapshot.py (make / verify / delete, root rule, snapshot.json) and preflight
 --agent-snapshot, with stand-in installation trees. Synthetic: no real agent installation is read or run."""
-import fcntl,hashlib,json,os,platform,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
+import fcntl,functools,hashlib,json,os,platform,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
@@ -132,9 +132,23 @@ def make_writable(path: Path) -> None:
     if not path.exists():return
     for d,dirs,files in os.walk(path):os.chmod(d,0o755)
 
+@functools.cache
+def scratch_outside_tmp() -> Path|None:
+    """The caller's TMPDIR, else the directory that holds this checkout, the first one outside /tmp and outside every
+    checkout of the repository (as a snapshot root must be); None in a layout where neither is (S2B2-R-105)."""
+    for d in (os.environ.get('TMPDIR'),str(ROOT.parent)):
+        if not d or not os.path.isdir(d) or not os.access(d,os.W_OK):continue
+        d=Path(d).resolve()
+        if not d.is_relative_to(Path('/tmp').resolve()) and not snap.root_problems(d/'hoh-snap-test'):return d
+    return None
+
+def scratch_parent() -> Path:
+    """Where these tests make their temporary directories: outside /tmp where the layout allows."""
+    return scratch_outside_tmp() or Path(tempfile.gettempdir()).resolve()
+
 class Base(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory(prefix='hoh-snap-test-');self.addCleanup(self.cleanup)
+        self.tmp=tempfile.TemporaryDirectory(prefix='hoh-snap-test-',dir=scratch_parent());self.addCleanup(self.cleanup)
         self.base=Path(self.tmp.name).resolve();self.root=self.base/'snaps'
         p=patch.object(snap,'TMP_ROOTS',());p.start();self.addCleanup(p.stop)
     def cleanup(self):
@@ -152,7 +166,7 @@ class RootRule(unittest.TestCase):
     def test_t11s2b_relative_env_root_is_blocked(self):
         with self.assertRaises(snap.Blocked):snap.snapshot_root({'HOH_AGENT_SNAPSHOT_ROOT':'rel/snaps'},ROOT)
     def test_t11s2b_main_checkout_and_worktree_give_the_same_root(self):
-        with tempfile.TemporaryDirectory(prefix='hoh-snap-root-') as d:
+        with tempfile.TemporaryDirectory(prefix='hoh-snap-root-',dir=scratch_parent()) as d:
             dev=Path(d).resolve();main=dev/'hoh';wt=dev/'hoh-wt/x'
             self.git('init','-q',str(main));self.git('-C',str(main),'-c','user.email=t@invalid.example','-c','user.name=t','commit','-q','--allow-empty','-m','x')
             self.git('-C',str(main),'worktree','add','-q',str(wt))
@@ -170,7 +184,7 @@ class RootRule(unittest.TestCase):
         self.assertEqual(snap.root_problems(ROOT.parent/'hoh-agent-snapshots-test-only'),[])
     def test_t11s2b_fix1_every_checkout_is_refused_from_any_checkout_of_the_repository(self):
         # S2B-R-102 (M5): the main checkout and every sibling worktree, seen from each of them.
-        with tempfile.TemporaryDirectory(prefix='hoh-snap-root-') as d,patch.object(snap,'TMP_ROOTS',()):
+        with tempfile.TemporaryDirectory(prefix='hoh-snap-root-',dir=scratch_parent()) as d,patch.object(snap,'TMP_ROOTS',()):
             dev=Path(d).resolve();main=dev/'hoh';wts=[dev/'hoh-wt/a',dev/'hoh-wt/b']
             self.git('init','-q',str(main));self.git('-C',str(main),'-c','user.email=t@invalid.example','-c','user.name=t','commit','-q','--allow-empty','-m','x')
             for wt in wts:self.git('-C',str(main),'worktree','add','-q',str(wt))
@@ -1489,9 +1503,12 @@ class ElfStandIn(StandIn):
     """StandIn whose claude, node and codex native binary are copies of the Python interpreter ELF, so
     /proc/<pid>/exe names the copy as for the real ELFs; codex.js and pi's cli.js are Python scripts run by that node
     through `#!/usr/bin/env node`. codex_mode: 'execve' (replace the node process in place, as codex.js does on Node
-    >= 22), 'spawn' (a child, the older Node fallback) or 'none' (never run the native binary). pi_help_runs: on
+    >= 22), 'spawn' (a child, the older Node fallback), 'none' (never run the native binary), 'k3' or 'k4b' (exec,
+    instead of the vendored ELF, the user's claude version file or an ELF outside every class). pi_help_runs: on
     --help pi also runs a copy of the ELF it put in its TMPDIR ('tmpdir') or the user's claude version file
-    ('user-install')."""
+    ('user-install'). The file `mode` (written after make, so make's own probes stay plain) makes pi --help exit 42
+    ('exit42'), leave a setsid grandchild that writes its pid to <file> ('outlive:<file>'), write its
+    PR_GET_PDEATHSIG to <file> ('pdeathsig:<file>') or exit_group while a thread creates threads ('lost-clone')."""
     def __init__(self, base: Path, *, codex_mode='execve', pi_help_runs=None, **kw):
         super().__init__(base,**kw)
         def elf(dst: Path, extra: bytes=b''):
@@ -1501,6 +1518,9 @@ class ElfStandIn(StandIn):
         (self.home/'.local/bin/claude').unlink();link(self.home/'.local/bin/claude',f'../share/claude/versions/{version}')
         elf(self.claude_bin,b'\n'+b'DISABLE_'+b'AUTOUPDATER DISABLE_'+b'UPDATES\n');elf(self.nvm_bin/'node')
         self.native=self.platform/'vendor/x86_64-unknown-linux-musl/bin/codex';elf(self.native)
+        self.outside=base.parent/'outside-k4b/elf';self.outside.parent.mkdir(parents=True,exist_ok=True)
+        self.outside.write_bytes(Path(PYELF).read_bytes());self.outside.chmod(0o755)
+        self.mode=base/'mode';escape={'k3':str(self.claude_bin),'k4b':str(self.outside)}
         native_code='import sys;a=sys.argv[1:];print("codex-cli 0.171.0" if a==["--version"] else "Usage: codex "+" ".join(a))'
         write(self.codex_pkg/'bin/codex.js',
               'import os,subprocess,sys\n'
@@ -1509,6 +1529,7 @@ class ElfStandIn(StandIn):
               f'a=sys.argv[1:];mode={codex_mode!r};code={native_code!r}\n'
               'if mode=="execve":os.execv(native,[native,"-c",code,*a])\n'
               'if mode=="spawn":sys.exit(subprocess.call([native,"-c",code,*a]))\n'
+              f'if mode in ("k3","k4b"):x={escape!r}[mode];os.execv(x,[x,"-c",code,*a])\n'
               'print("codex-cli 0.171.0" if a==["--version"] else "Usage: codex")\n',0o755,'#!/usr/bin/env node')
         entry=self.pi_release/'@earendil-works/pi-coding-agent/dist/bundle/cli.js'
         write(entry,'# reads PI_MANAGED_INSTALL_ROOT through main.js\nimport os,shutil,subprocess,sys\na=sys.argv[1:]\n'
@@ -1517,6 +1538,26 @@ class ElfStandIn(StandIn):
               'if runs=="tmpdir":\n'
               f' x=os.path.join(os.environ["TMPDIR"],"helper");shutil.copy({PYELF!r},x);os.chmod(x,0o755);subprocess.call([x,"-c","import time;time.sleep(0.3)"])\n'
               f'if runs=="user-install":subprocess.call([{str(self.claude_bin)!r},"-c","import time;time.sleep(0.3)"])\n'
+              f'mode=open({str(self.mode)!r}).read() if os.path.exists({str(self.mode)!r}) else ""\n'
+              'if mode=="exit42":print("pi --mode --session-dir --no-extensions");sys.exit(42)\n'
+              'if mode.startswith("outlive:"):\n'
+              ' import time;pidfile=mode[len("outlive:"):]\n'
+              ' if os.fork()==0:\n'
+              '  os.setsid()\n'
+              '  with open(pidfile+".tmp","w") as f:f.write(str(os.getpid()))\n'
+              '  os.rename(pidfile+".tmp",pidfile);time.sleep(30);os._exit(0)\n'
+              ' while not os.path.exists(pidfile):time.sleep(0.01)\n'
+              'if mode.startswith("pdeathsig:"):\n'
+              ' import ctypes;v=ctypes.c_int(-1);ctypes.CDLL(None).prctl(2,ctypes.byref(v),0,0,0)\n'
+              ' open(mode[len("pdeathsig:"):],"w").write(str(v.value))\n'
+              'if mode=="lost-clone":\n'
+              ' import ctypes,threading,time\n'
+              ' libc=ctypes.CDLL(None);start=ctypes.cast(libc.pthread_exit,ctypes.c_void_p)\n'
+              ' def spawn():\n'
+              '  t=ctypes.c_ulong()\n'
+              '  while True:libc.pthread_create(ctypes.byref(t),None,start,None)\n'
+              ' print("pi --mode --session-dir --no-extensions",flush=True)\n'
+              ' threading.Thread(target=spawn,daemon=True).start();time.sleep(0.2);os._exit(0)\n'
               'print("pi --mode --session-dir --no-extensions")\n',0o755,'#!/usr/bin/env node')
 
 class Observe(Base):
@@ -1589,5 +1630,209 @@ class Observe(Base):
         make_writable(c);(c/'bin/claude').chmod(0o755)
         with open(c/'bin/claude','ab') as f:f.write(b'x')
         with self.assertRaises(snap.Blocked):snap.observe_snapshot(c,{**s.environ,'PATH':'/usr/bin:/bin'},task='t11s2b2',user_home=str(s.home))
+
+def lock_state(path: Path) -> str:
+    """'held' when another descriptor holds the use lock (shared or exclusive), else 'free'."""
+    fd=os.open(path,os.O_RDONLY|os.O_CREAT|os.O_CLOEXEC,0o644)
+    try:
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:return 'held'
+        return 'free'
+    finally:os.close(fd)
+
+class ObserveFix1(Base):
+    """S2-b2 fix round 1 (review A, S2B2-R-100..105): failures judged before the Codex premise, a non-zero exit is a
+    failure, every tracee drained and reaped before the call returns (signal-shielded, PR_SET_PDEATHSIG, a reaped root
+    never signalled), a tracee no fork/clone stop named (the real claude --version hang) found through /proc, the use
+    lock held from the pre-verify to the post-verify."""
+    observed=Observe.observed;probe=Observe.probe
+    def standin(self, **kw) -> tuple[ElfStandIn,Path,dict]:
+        s=ElfStandIn(self.base/'install',**kw)
+        r=snap.make(self.root,s.environ,task='t11s2b2');self.assertEqual(r['status'],'OK',r)
+        return s,Path(r['path']),{**s.environ,'PATH':'/usr/bin:/bin'}
+    def observe(self, s, c, env, probes):
+        return snap.observe_snapshot(c,env,task='t11s2b2',user_home=str(s.home),probes=probes)
+    def spawned(self) -> list[int]:
+        """Records each probe root's pid (the real Popen does the work; only the probe starts a new session, git does
+        not); a root still alive at the end is killed."""
+        pids=[];real=subprocess.Popen
+        def popen(*a,**k):
+            p=real(*a,**k)
+            if k.get('start_new_session'):pids.append(p.pid)
+            return p
+        def cleanup():
+            for pid in pids:
+                if alive(pid):
+                    os.kill(pid,signal.SIGKILL)
+                    try:os.waitpid(pid,0)
+                    except ChildProcessError:pass
+        self.addCleanup(cleanup)
+        p=patch.object(snap.subprocess,'Popen',side_effect=popen);p.start();self.addCleanup(p.stop)
+        return pids
+    def outlived(self, s, pidfile: Path):
+        s.mode.write_text(f'outlive:{pidfile}')
+        def cleanup():
+            if pidfile.exists() and alive(int(pidfile.read_text())):os.kill(int(pidfile.read_text()),signal.SIGKILL)
+        self.addCleanup(cleanup)
+
+    # S2B2-R-100: a Codex probe that executed an ELF outside the closure FAILs on its first try; BLOCKED is only for
+    # a probe with no failure that never showed the vendored ELF.
+    def test_s2b2_fix1_codex_executing_a_user_installation_elf_fails_k3_not_blocked(self):
+        s,c,o=self.observed(codex_mode='k3')
+        self.assertEqual(o['status'],'FAIL')
+        for args in (('--version',),('exec','--help'),('app-server','--help')):
+            x=self.probe(o,'codex',*args);self.assertEqual((x['status'],x['attempt'],x['identity']['elf_on']),('FAIL',1,None),args)
+            bad=[f for f in x['failures'] if f.get('class')=='K3']
+            self.assertEqual({(f['reason'],f['path']) for f in bad},{('agent_snapshot_escape',str(s.claude_bin))},x['failures'])
+    def test_s2b2_fix1_codex_executing_an_elf_outside_every_class_fails_k4b_not_blocked(self):
+        s,c,o=self.observed(codex_mode='k4b')
+        self.assertEqual(o['status'],'FAIL')
+        x=self.probe(o,'codex','--version');self.assertEqual((x['status'],x['attempt'],x['identity']['elf_on']),('FAIL',1,None))
+        bad=[f for f in x['failures'] if f.get('class')=='K4b']
+        self.assertEqual({(f['reason'],f['path']) for f in bad},{('exe_unclassified',str(s.outside))},x['failures'])
+
+    # S2B2-R-103: a probe exiting non-zero is a named failure.
+    def test_s2b2_fix1_a_probe_exiting_non_zero_fails_with_a_named_failure(self):
+        s,c,env=self.standin();s.mode.write_text('exit42')
+        o=self.observe(s,c,env,{'pi':[['--version'],['--help']]})
+        self.assertEqual(o['status'],'FAIL')
+        x=self.probe(o,'pi','--help');self.assertEqual((x['status'],x['exit_code']),('FAIL',42))
+        self.assertIn({'reason':'probe_nonzero_exit','exit_code':42},x['failures'])
+        self.assertEqual(self.probe(o,'pi','--version')['status'],'PASS')
+
+    # S2B2-R-101: process lifetime.
+    def test_s2b2_fix1_descendants_outliving_the_probe_are_reaped_and_the_reaped_root_never_signalled(self):
+        s,c,env=self.standin();gc=self.base/'gc.pid';self.outlived(s,gc);roots=self.spawned()
+        signalled=[];kill,killpg=os.kill,os.killpg
+        def rec_kill(pid,sig):signalled.append(('kill',pid,sig));return kill(pid,sig)
+        def rec_killpg(pgid,sig):signalled.append(('killpg',pgid,sig));return killpg(pgid,sig)
+        t=time.monotonic()
+        with patch.object(snap,'OUTLIVE',1,create=True),patch.object(snap.os,'kill',side_effect=rec_kill),\
+             patch.object(snap.os,'killpg',side_effect=rec_killpg):
+            with self.assertRaises(snap.MakeFailed) as cm:self.observe(s,c,env,{'pi':[['--help']]})
+        took=time.monotonic()-t
+        self.assertIn('descendants outlived the probe',str(cm.exception))
+        g=int(gc.read_text());self.assertFalse(alive(g),f'grandchild {g} left: {Path(f"/proc/{g}/status").read_text()[:200] if Path(f"/proc/{g}").exists() else ""}')
+        self.assertIn(('kill',g,signal.SIGKILL),signalled)
+        self.assertEqual([x for x in signalled if x[1]==roots[0]],[],'the root was reaped before the cleanup: never signalled')
+        self.assertLess(took,8,'no reader stall: every tracee was reaped before the readers were joined')
+        self.assertEqual(self.staging_children(),[])
+    def test_s2b2_fix1_a_signal_between_popen_and_the_trace_options_kills_and_reaps_the_probe(self):
+        live_thread(self);s,c,env=self.standin();roots=[];real=subprocess.Popen
+        def popen(*a,**k):
+            p=real(*a,**k)
+            if k.get('start_new_session'):roots.append(p.pid);os.kill(os.getpid(),signal.SIGTERM)  # the probe, not git
+            return p
+        def cleanup():
+            for pid in roots:
+                if alive(pid):
+                    os.kill(pid,signal.SIGKILL)
+                    try:os.waitpid(pid,0)
+                    except ChildProcessError:pass
+        self.addCleanup(cleanup)
+        with patch.object(snap.subprocess,'Popen',side_effect=popen):
+            with self.assertRaises(snap.Terminated):self.observe(s,c,env,{'pi':[['--version']]})
+        self.assertEqual(len(roots),1);self.assertFalse(alive(roots[0]),'the probe stopped at its exec is killed and reaped')
+        self.assertEqual(self.staging_children(),[])
+    def test_s2b2_fix1_a_second_signal_during_the_cleanup_still_reaps_every_tracee(self):
+        live_thread(self);s,c,env=self.standin();gc=self.base/'gc.pid';self.outlived(s,gc);kill=os.kill;sent=[]
+        def interrupting(pid,sig):
+            if not sent:sent.append(pid);kill(os.getpid(),signal.SIGTERM)
+            return kill(pid,sig)
+        with patch.object(snap,'OUTLIVE',1,create=True),patch.object(snap.os,'kill',side_effect=interrupting):
+            with self.assertRaises(snap.Terminated):self.observe(s,c,env,{'pi':[['--help']]})
+        self.assertTrue(sent);g=int(gc.read_text());self.assertFalse(alive(g),f'grandchild {g} left')
+        self.assertEqual(self.staging_children(),[])
+    def test_s2b2_fix1_the_probe_is_killed_should_the_tracer_die_before_exitkill(self):
+        s,c,env=self.standin();out=self.base/'pdeathsig';s.mode.write_text(f'pdeathsig:{out}')
+        o=self.observe(s,c,env,{'pi':[['--help']]})
+        self.assertEqual(o['status'],'PASS');self.assertEqual(out.read_text(),str(int(signal.SIGKILL)))
+    def test_s2b2_fix1_a_deferred_signal_keeps_why_the_e_probe_directory_stayed(self):
+        live_thread(self);s,c,env=self.standin();real=snap._remove_owned_dir;moved=[]
+        def moved_away(parent,home):
+            if not moved:
+                moved.append(self.base/'moved-home');os.rename(self.root/'.staging'/home.name,moved[0]);os.kill(os.getpid(),signal.SIGTERM)
+            return real(parent,home)
+        with patch.object(snap,'_remove_owned_dir',side_effect=moved_away):
+            with self.assertRaises(snap.Terminated) as cm:self.observe(s,c,env,{'pi':[['--version']]})
+        self.assertIn('E-probe directory not removed',str(cm.exception));self.assertIn('is gone',str(cm.exception))
+        self.assertTrue(moved[0].is_dir())
+
+    # S2B2-R-102: the real C' claude --version hang. A thread stopped at its clone event and woken by exit_group's
+    # SIGKILL before the tracer read the new tid (here: PTRACE_GETEVENTMSG held back until after the exit_group) leaves
+    # a tracee no event named, stopped at its exit event with the leader a zombie waiting for it. /proc finds it.
+    def test_s2b2_fix1_a_tracee_no_clone_stop_named_is_found_continued_and_reaped(self):
+        s,c,env=self.standin();s.mode.write_text('lost-clone');real=snap._ptrace
+        def late(req,pid,data=0):
+            if req==snap.PTRACE_GETEVENTMSG:time.sleep(1)
+            return real(req,pid,data)
+        with patch.object(snap,'OBSERVE_TIMEOUT',20),patch.object(snap,'_ptrace',side_effect=late):
+            o=self.observe(s,c,env,{'pi':[['--help']]})
+        x=self.probe(o,'pi','--help')
+        self.assertEqual((o['status'],x['status'],x['exit_code']),('PASS','PASS',0),x['failures'])
+        self.assertGreaterEqual(x['tracees_found_in_proc'],1)
+        self.assertEqual(self.staging_children(),[])
+    def test_s2b2_fix1_only_a_new_tracee_s_first_sigstop_is_withheld_and_event_tids_are_checked(self):
+        # The stop sequence of one auto-attached thread whose first reported stop is another signal: that signal is
+        # delivered, the SIGSTOP after it is the attach stop (withheld), a later SIGSTOP is delivered; a fork/clone
+        # message that does not name a task this thread traces (a stale exit code after a SIGKILL wake) is not taken
+        # as a tracee: it would be waited for and signalled.
+        stopped=lambda sig,event=0:(((event<<8)|sig)<<8)|0x7f
+        script={101:[stopped(signal.SIGUSR1),stopped(signal.SIGSTOP),stopped(signal.SIGSTOP),
+                     stopped(signal.SIGTRAP,snap.EVENT_CLONE),stopped(signal.SIGTRAP,snap.EVENT_CLONE)]}
+        conts=[];messages=[0,102]
+        def waitpid(pid,flags):
+            q=script.get(pid);return (pid,q.pop(0)) if q else (0,0)
+        def ptrace(req,pid,data=0):
+            if req==snap.PTRACE_CONT:conts.append((pid,data))
+            if req==snap.PTRACE_GETEVENTMSG:return messages.pop(0)
+            return 0
+        class P:pid=100;returncode=None
+        tracer=threading.get_native_id()
+        with patch.object(snap.os,'waitpid',side_effect=waitpid),patch.object(snap,'_ptrace',side_effect=ptrace),\
+             patch.object(snap,'_tracer_of',side_effect=lambda tid:tracer if tid in (101,102) else 1):
+            t=snap._Trace(P(),lambda tid:None);t.live.add(101)
+            for _ in range(5):t.poll()
+        self.assertEqual(conts,[(101,signal.SIGUSR1),(101,0),(101,signal.SIGSTOP),(101,0),(101,0)])
+        self.assertEqual(t.live,{100,101,102})
+
+    # S2B2-R-104: LOCK_SH on <root>/.locks/<id>.lock from before the pre-verify until after the post-verify.
+    def lock_watch(self, c):
+        lock=self.root/'.locks'/f'{c.name}.lock';seen=[];real=snap.verify_registration
+        def watched(path):
+            seen.append(lock_state(lock));r=real(path);seen.append(lock_state(lock));return r
+        return lock,seen,patch.object(snap,'verify_registration',side_effect=watched)
+    def test_s2b2_fix1_observe_holds_the_use_lock_from_the_pre_verify_to_the_post_verify(self):
+        s,c,env=self.standin();lock,seen,watch=self.lock_watch(c);real=snap._observe_once;deleted=[]
+        def during(*a,**k):
+            deleted.append(snap.delete(c,self.root));return real(*a,**k)
+        with watch,patch.object(snap,'_observe_once',side_effect=during):
+            o=self.observe(s,c,env,{'pi':[['--version']]})
+        self.assertEqual(o['status'],'PASS');self.assertEqual(seen,['held']*4)
+        self.assertEqual(deleted[0]['status'],'REFUSED');self.assertIn('in use',deleted[0]['reason'])
+        self.assertEqual(lock_state(lock),'free');self.assertEqual(snap.verify(c)['result'],'OK')
+    def test_s2b2_fix1_probe_holds_the_use_lock_from_the_pre_verify_to_the_post_verify(self):
+        s,c,env=self.standin();lock,seen,watch=self.lock_watch(c);real=snap.run_probe;deleted=[]
+        def during(*a,**k):
+            deleted.append(snap.delete(c,self.root));return real(*a,**k)
+        with watch,patch.object(snap,'run_probe',side_effect=during):
+            rec,raw=snap.probe_copy(c,'codex',['exec','--help'],env,task='t11s2b2')
+        self.assertEqual(rec['exit_code'],0);self.assertEqual(seen,['held']*4)
+        self.assertEqual(deleted[0]['status'],'REFUSED');self.assertIn('in use',deleted[0]['reason'])
+        self.assertEqual(lock_state(lock),'free')
+    def test_s2b2_fix1_observe_and_probe_are_blocked_while_a_delete_holds_the_lock(self):
+        s,c,env=self.standin();lock=self.root/'.locks'/f'{c.name}.lock'
+        fd=os.open(lock,os.O_RDONLY|os.O_CREAT|os.O_CLOEXEC,0o644);self.addCleanup(os.close,fd);fcntl.flock(fd,fcntl.LOCK_EX)
+        n=len(s.calls());spawned=self.spawned()
+        with self.assertRaises(snap.Blocked) as cm:self.observe(s,c,env,{'pi':[['--version']]})
+        self.assertIn('lock',str(cm.exception))
+        with self.assertRaises(snap.Blocked):snap.probe_copy(c,'codex',['exec','--help'],env,task='t11s2b2')
+        self.assertEqual((spawned,len(s.calls())),([],n))
+
+    # S2B2-R-105: these tests' temporary directories are outside /tmp.
+    def test_s2b2_fix1_the_bundle_temp_dirs_are_outside_tmp(self):
+        if scratch_outside_tmp() is None:self.skipTest('no writable scratch parent outside /tmp and the checkouts')
+        self.assertFalse(self.base.is_relative_to(Path('/tmp').resolve()),self.base)
+        self.assertEqual(self.base.parent,scratch_outside_tmp())
 
 if __name__=='__main__':unittest.main()

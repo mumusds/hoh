@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT
 from test_record import FakeChildren,good_report,pi_install
-from test_snapshot import StandIn,make_writable
+from test_snapshot import StandIn,make_writable,scratch_outside_tmp,scratch_parent
 import agent_snapshot as snapshot_tool
 
 spec=importlib.util.spec_from_file_location('record_faults',ROOT/'tests/fixtures/protocol/record_faults.py')
@@ -289,7 +289,7 @@ class SnapshotInput(unittest.TestCase):
     pi_entry read ~/.pi/agent/install), and the namespace's read-only bind pointed at <C'>. The C' here is a stand-in
     made by tools/agent_snapshot.py from test_snapshot's stand-in installation; nothing runs sudo or a real agent."""
     def setUp(self):
-        t=tempfile.TemporaryDirectory(prefix='hoh-faults-snap-test-');self.base=Path(t.name).resolve()
+        t=tempfile.TemporaryDirectory(prefix='hoh-faults-snap-test-',dir=scratch_parent());self.base=Path(t.name).resolve()
         self.addCleanup(lambda:(make_writable(self.base),t.cleanup()))
         with patch.object(snapshot_tool,'TMP_ROOTS',()):
             made=snapshot_tool.make(self.base/'snaps',StandIn(self.base/'install').environ,task='t11s2b2')
@@ -304,6 +304,10 @@ class SnapshotInput(unittest.TestCase):
     def modify(self):
         make_writable(self.c);(self.c/'bin/claude').chmod(0o755)
         with open(self.c/'bin/claude','a') as f:f.write('# changed\n')
+    def test_s2b2_fix1_the_temp_dir_is_outside_tmp(self):
+        # S2B2-R-105: an aborted run leaves nothing under /tmp.
+        if scratch_outside_tmp() is None:self.skipTest('no writable scratch parent outside /tmp and the checkouts')
+        self.assertFalse(self.base.is_relative_to(Path('/tmp').resolve()),self.base);self.assertEqual(self.base.parent,scratch_outside_tmp())
     def test_s2b2_13_a_snapshot_that_does_not_verify_is_refused_before_anything_runs(self):
         with patch.dict(os.environ,{},clear=False):
             os.environ.pop('HOH_AGENT_SNAPSHOT',None)
