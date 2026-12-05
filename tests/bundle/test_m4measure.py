@@ -756,6 +756,35 @@ class Exclusive(unittest.TestCase):
                                       capture_output=True,text=True,timeout=15).stdout.strip()
         self.assertNotEqual(state(marked),'active','the marked service outlived the cleanup')
         self.assertEqual(state(plain),'active','the cleanup touched a service it never registered')
+    def test_c5fix3_a_a_measurement_nested_in_the_measured_run_is_proven_by_the_outer_guardian(self):
+        # DC-C5-NESTED (a), regression: an m4measure the measured run starts (as crates/hoh-app/tests/m4measure.rs does:
+        # inherited measurement context removed, HOH_M4_ORIGIN kept) runs its guardian with the outer mark and its work
+        # scope as a descendant of the outer runner, so the outer guardian proves and registers both. Attempt 4's
+        # unproven hoh-m4-guardian-*/hoh-m4-work-* units were not of this kind: their member chains led to bundle runs
+        # outside the measured run (C5-FIX3 (e)).
+        outer=f'c5f3a{os.getpid()}';inner=f'{outer}in'
+        inner_locks=self.dir/'inner-locks';ls=locks.LockSet.fixture(inner_locks);locks.fixture_init(ls)
+        units=(f'hoh-m4-guardian-{inner}.service',f'hoh-m4-work-{inner}.scope')
+        for u in units+(f'hoh-m4-guardian-{outer}.service',f'hoh-m4-work-{outer}.scope'):
+            self.addCleanup(lambda u=u:subprocess.run(['systemctl','--user','stop',u],capture_output=True,timeout=20))
+        nested=['env','-u','HOH_M4_LOCKS','-u','HOH_M4_GUARDIAN','-u','HOH_M4_EXEC_ID','-u','HOH_M4_OUT',sys.executable,'-c',
+                "import os, sys; os.closerange(3, os.sysconf('SC_OPEN_MAX')); os.execvp(sys.argv[1], sys.argv[1:])",
+                sys.executable,str(PKG),'exclusive','--fixture-locks',str(inner_locks),'--wait-cap','2',
+                '--out',str(self.dir/'inner-out'),'--exec-id',inner,'--','sleep','3']
+        # The inner measurement sees the outer one's processes on its CPUs (its own NOISE, exit 78): not what is tested.
+        p=self.wrap('sh','-c','"$@" || true','sh',*nested,extra=['--exec-id',outer],timeout=180,
+                    env=dict(os.environ,HOH_M4_ORIGIN='outer-x'))
+        rows=[json.loads(x) for x in (self.out/'guardian/guardian.jsonl').read_text().splitlines()]
+        seen={r['scope']:r for r in rows if r.get('event')=='scope_first_sight'}
+        inner_rec=json.loads((self.dir/'inner-out/wrapper.json').read_text())
+        self.assertIn(f'--setenv=HOH_M4_ORIGIN=outer-x {outer}',inner_rec['guardian']['argv'],inner_rec['guardian']['argv'])
+        for u in units:
+            with self.subTest(unit=u):
+                self.assertIn(u,seen,sorted(seen))
+                self.assertTrue(seen[u]['proof']['proven'],seen[u]);self.assertTrue(seen[u]['registered'],seen[u])
+        verdict=self.record()['cleanup']['verdict']
+        self.assertFalse([cg for cg in verdict.get('unregistered_by_cgroup',{}) if inner in cg],verdict)
+        self.assertEqual(p.returncode,self.expected_exit(self.record()),p.stderr[-2000:])
     def test_dc_c5_iso_the_wrapper_records_the_cpus_it_observed_at_admission_and_at_the_end(self):
         # DC-C5-ISO: m4measure changes no unit's CPUs (the isolation is the operator's step, scripts/dev/
         # measure_isolation.py); with both locks held it reads the AllowedCPUs and effective CPUs of the units outside the
