@@ -5971,3 +5971,6 @@ mod input_store_tests;
 
 #[cfg(test)]
 mod keyboard_tests;
+
+#[cfg(test)]
+mod wheel_tests;

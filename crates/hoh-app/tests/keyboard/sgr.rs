@@ -208,3 +208,92 @@ fn s3_malformed_sgr_is_bounded_in_bytes_and_time() -> R {
     f.untouched_but_sent(1)?;
     c.close()
 }
+
+fn decoded_alt(c: char, modifiers: u64) -> Value {
+    json!({"code":format!("Char({c:?})"),"modifiers":modifiers})
+}
+
+/// T07S3-101: a report split right after `ESC [` forms no event once 500 ms have passed since the client read the
+/// `ESC [` (the clock starts at those two bytes, not at a third one): the middle piece, 250 ms in, joins it, and is
+/// dropped with it at the deadline; the last piece, 600 ms in, is typed text. With the clock started at the third
+/// byte, the last piece would land 350 ms into it and form Down(Left) at (299, 4).
+#[test]
+fn s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_after_its_deadline() -> R {
+    let f = fixture()?;
+    let mut c = f.open("sgr-split-esc-bracket")?;
+    c.mouse_enabled()?;
+    let at = c.decoded()?.len();
+    c.same_process()?;
+    c.pty.send_and_wait_until_read(&c.child, b"\x1b[", WAIT)?;
+    let read = Instant::now();
+    super::until(read + Duration::from_millis(250));
+    c.pty.send(b"<0;3")?;
+    let middle = read.elapsed();
+    super::until(read + Duration::from_millis(600));
+    c.pty.send(b"00;5Mx")?;
+    let last = read.elapsed();
+    let end = Instant::now() + WAIT;
+    while !c.draft()?.ends_with('x') {
+        assert!(
+            Instant::now() < end,
+            "draft {:?}, events {:?}",
+            c.draft()?,
+            c.events_since(at)?
+        );
+        std::thread::yield_now();
+    }
+    c.fence()?;
+    eprintln!(
+        "S3 fix1 split after ESC [: pieces written {middle:?} and {last:?} after ESC [ was read; events {:?}",
+        c.events_since(at)?
+    );
+    assert!(c.mice()?.is_empty(), "an event formed after the deadline");
+    assert_eq!(
+        c.events_since(at)?,
+        "00;5Mx".chars().map(ch).collect::<Vec<_>>()
+    );
+    assert_eq!(c.draft()?, "00;5Mx");
+    c.no_bound_commands()?;
+    f.untouched()?;
+    c.close()
+}
+
+/// T07S3-101: while the window is being resized (SIGWINCH every 100 ms for 1.5 s) an unfinished `ESC [` or `ESC O`
+/// is still settled at its deadline, 500 ms after it was read (ESC and one byte: Alt with that key, ADR-014
+/// decision 1): the signals end the loop's waits but never restart them. A key typed after the stream is decoded as
+/// itself, not swallowed as the sequence's final byte.
+#[test]
+fn s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open() -> R {
+    let f = fixture()?;
+    for (label, start, settled) in [
+        ("winch-csi", &b"\x1b["[..], decoded_alt('[', 4)),
+        ("winch-ss3", b"\x1bO", decoded_alt('O', 5)),
+    ] {
+        let mut c = f.open(label)?;
+        c.mouse_enabled()?;
+        let at = c.decoded()?.len();
+        c.same_process()?;
+        c.pty.send_and_wait_until_read(&c.child, start, WAIT)?;
+        let read = Instant::now();
+        let mut winches = 0;
+        while read.elapsed() < Duration::from_millis(1500) {
+            super::until(Instant::now() + Duration::from_millis(100));
+            c.same_process()?;
+            pty::signal(&c.child, rustix::process::Signal::WINCH)?;
+            winches += 1;
+        }
+        let typed = read.elapsed();
+        c.send(b"a")?;
+        eprintln!(
+            "S3 fix1 {label}: {winches} SIGWINCH, 'a' typed {typed:?} after {start:?} was read; events {:?}",
+            c.events_since(at)?
+        );
+        assert_eq!(c.events_since(at)?, [settled, ch('a')], "{label}");
+        assert_eq!(c.draft()?, "a", "{label}");
+        assert!(c.mice()?.is_empty(), "{label}");
+        c.no_bound_commands()?;
+        f.untouched()?;
+        c.close()?;
+    }
+    Ok(())
+}
