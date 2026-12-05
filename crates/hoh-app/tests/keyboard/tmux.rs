@@ -46,6 +46,15 @@ fn s3_tmux_config_is_the_width_measurers_with_mouse_on() -> R {
     Ok(())
 }
 
+/// tmux from the system: the world's isolated PATH holds only its listed tools, and the test's own PATH is not used.
+fn tmux_bin() -> R<PathBuf> {
+    Ok(["/usr/bin/tmux", "/bin/tmux"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        .ok_or("tmux is not installed (/usr/bin/tmux, /bin/tmux)")?)
+}
+
 fn sh_quote(path: &OsStr) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
@@ -62,7 +71,7 @@ struct Tmux {
 
 impl Tmux {
     fn ctl(&self, args: &[&str]) -> R<String> {
-        let out = Command::new("tmux")
+        let out = Command::new(tmux_bin()?)
             .arg("-S")
             .arg(&self.socket)
             .args(args)
@@ -183,9 +192,10 @@ fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
     let (cols, rows) = (COLS.to_string(), ROWS.to_string());
     let project = f.world.project();
     let socket = tmux.socket.clone();
+    let tmux_path = tmux_bin()?;
     tmux.client = Some(f.world.spawn_pty_with(
         &tmux.outer,
-        OsStr::new("tmux"),
+        tmux_path.as_os_str(),
         &[
             "-S",
             socket.to_str().ok_or("socket path")?,
@@ -206,7 +216,7 @@ fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
         &[("LC_ALL", OsStr::new("C.UTF-8"))],
     )?);
     let mut ids = String::new();
-    wait_until("server start", || {
+    let started = wait_until("server start", || {
         Ok(
             match tmux.ctl(&[
                 "display-message",
@@ -222,7 +232,11 @@ fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
                 Err(_) => false,
             },
         )
-    })?;
+    });
+    if let Err(e) = started {
+        let shown = pty::squash(&tmux.outer.output());
+        return Err(format!("{e}; the tmux client's terminal showed: {shown}").into());
+    }
     let mut fields = ids.split(' ').map(str::parse::<u32>);
     let server: u32 = fields.next().ok_or("server pid")??;
     let pane_pid: u32 = fields.next().ok_or("pane pid")??;
