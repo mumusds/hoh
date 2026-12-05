@@ -3,6 +3,8 @@ import copy,errno,importlib.util,json,os,shutil,signal,subprocess,sys,tempfile,t
 from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT
+from test_snapshot import StandIn,make_writable
+import agent_snapshot as snapshot_tool
 
 spec=importlib.util.spec_from_file_location('record',ROOT/'tests/fixtures/protocol/record.py')
 record=importlib.util.module_from_spec(spec);spec.loader.exec_module(record)
@@ -498,6 +500,144 @@ class LegacyPi(unittest.TestCase):
             with patch.object(record,'REPO',d),self.assertRaises(record.RecordingFailed) as cm:record.record('pi',d/'protocol')
         self.assertIn('--cases rpc-read-file-success',str(cm.exception));self.assertIn('nothing staged yet',str(cm.exception))
         self.assertFalse((d/'protocol/pi').exists())
+
+class SnapshotInput(unittest.TestCase):
+    """ADR-045 S2-b3: `record.py --cases ... --agent-snapshot <C'>` (or HOH_AGENT_SNAPSHOT) runs only the copies in a
+    registered agent snapshot, resolved exactly as record_faults.py resolves them (one Snapshot class): verify OK first,
+    else exit 69 with nothing started; claude and codex are <C'>/bin/<agent>, pi is <C'>/node/bin/node running the
+    registered entry; every child gets PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin and no argv or environment names the
+    user's installation (launchers, nvm, ~/.pi/agent/bin or install). S1-b's auth handling and Pi isolation stay as they
+    are. The C' is a stand-in made by tools/agent_snapshot.py from test_snapshot's stand-in installation; nothing real,
+    no sudo and no namespace runs."""
+    def setUp(self):
+        t=tempfile.TemporaryDirectory(prefix='hoh-record-snap-test-');self.base=Path(t.name).resolve()
+        self.addCleanup(lambda:(make_writable(self.base),t.cleanup()))
+        self.standin=StandIn(self.base/'install');home=self.standin.home
+        with patch.object(snapshot_tool,'TMP_ROOTS',()):
+            made=snapshot_tool.make(self.base/'snaps',self.standin.environ,task='t11s2b3')
+        self.c=Path(made['path']);self.path=f'{self.c}/bin:{self.c}/node/bin:/usr/bin:/bin'
+        (self.standin.pi_agent/'settings.json').write_text(json.dumps({'defaultProvider':'prov','defaultModel':'mod','defaultThinkingLevel':'low'}))
+        self.user_dirs=[str(home/'.local'),str(self.standin.nvm_bin.parent.parent),str(self.standin.pi_agent/'bin'),str(self.standin.pi_agent/'install')]
+        for p in (patch.dict(record.ENV,{'PATH':self.standin.environ['PATH'],'HOME':str(home)}),patch.object(record,'SNAPSHOT',None),
+                  patch.object(record,'pi_entry',side_effect=AssertionError('pi_entry reads ~/.pi/agent/install'))):
+            p.start();self.addCleanup(p.stop)
+        self.addCleanup(lambda:[shutil.rmtree(record.TEMP_DIRS.pop(),ignore_errors=True) for _ in list(record.TEMP_DIRS)])
+    def modify(self):
+        make_writable(self.c);(self.c/'bin/claude').chmod(0o755)
+        with open(self.c/'bin/claude','a') as f:f.write('# changed\n')
+    def use(self):
+        s=record.Snapshot(self.c);record.use_snapshot(s);return s
+    def fake_run(self,seen=None,lines=None):
+        """Stands in for record.run: the copies' version lines, help, schema export and login status."""
+        lines=lines or {'claude':b'2.1.333 (Claude Code)\n','codex':b'codex-cli 0.171.0\n'}
+        def run(argv,stdin,cwd,timeout=300,env=None,descendant_grace=5):
+            if seen is not None:seen.append((list(argv),dict(env or {})))
+            args=argv[1:]
+            if args==['--version']:return lines[Path(argv[0]).name],b'',0,record.Stopped('exited')
+            if args[:2]==['app-server','generate-json-schema']:
+                out=Path(args[args.index('--out')+1]);out.mkdir(parents=True)
+                for name in ('ServerNotification.json','ServerRequest.json'):(out/name).write_text('{"oneOf": []}\n')
+            if args==['login','status']:return b'Logged in\n',b'',0,record.Stopped('exited')
+            return b'usage\n',b'',0,record.Stopped('exited')
+        return run
+    def assert_only_the_copies(self,seen):
+        self.assertTrue(seen)
+        for argv,env in seen:
+            with self.subTest(argv=argv[:3]):
+                self.assertEqual(env.get('PATH'),self.path)
+                for d in self.user_dirs:
+                    self.assertFalse([a for a in argv if d in str(a)],d)
+                    self.assertFalse([k for k,v in env.items() if d in str(v)],d)
+    def main(self,*argv):
+        with patch.object(sys,'argv',['record.py',*argv]):return record.main()
+    def test_s2b3_a_snapshot_that_does_not_verify_is_refused_before_anything_runs(self):
+        started=AssertionError('something was started')
+        with patch.object(record,'require_scopes',side_effect=started),patch.object(record,'record_cases',side_effect=started),\
+             patch.object(record,'Proc',side_effect=started),patch.object(record,'run',side_effect=started),\
+             patch.object(record,'write_manifest',side_effect=started),patch.dict(os.environ,{},clear=False):
+            os.environ.pop('HOH_AGENT_SNAPSHOT',None)
+            self.assertEqual(self.main('--agents','codex','--cases','exec-read-file-success','--agent-snapshot',
+                                       str(self.base/'snaps/snap-20990101-000000000000')),69)
+            with patch.dict(os.environ,{'HOH_AGENT_SNAPSHOT':str(self.base/'missing')}):
+                self.assertEqual(self.main('--agents','codex','--cases','exec-read-file-success'),69)
+            self.modify();self.assertEqual(snapshot_tool.verify(self.c)['result'],'MODIFIED')
+            self.assertEqual(self.main('--agents','pi','--cases','rpc-read-file-success','--agent-snapshot',str(self.c)),69)
+            with self.assertRaises(record.SnapshotRefused):record.Snapshot(self.c)
+            # Only selected cases run on a snapshot: the legacy cases start the names on PATH.
+            with self.assertRaises(SystemExit):self.main('--agents','claude','--agent-snapshot',str(self.c))
+        self.assertIsNone(record.SNAPSHOT);self.assertEqual(record.ENV['PATH'],self.standin.environ['PATH'])
+    def test_s2b3_each_agent_runs_only_its_registered_copy_with_the_snapshot_path(self):
+        s=self.use();reg=json.loads((self.c/'snapshot.json').read_text())
+        self.assertEqual((record.SNAPSHOT,record.ENV['PATH']),(s,self.path))
+        seen=[]
+        class Stop(Exception):pass
+        class Proc:
+            def __init__(self,argv,cwd,env=None):seen.append((list(argv),dict(env or record.ENV)));raise Stop()
+        rec=record.Recording('codex','0.171.0',self.base/'protocol',self.base/'failed');self.addCleanup(shutil.rmtree,rec.dir,True)
+        with patch.object(record,'run',self.fake_run(seen)),patch.object(record,'Proc',Proc):
+            for cls,agent in ((record.ClaudeLaunch,'claude'),(record.CodexLaunch,'codex')):
+                launch=cls();n=len(seen)
+                self.assertEqual(launch.argv(['--help'])[0],str(self.c/reg['agents'][agent]['launcher_relpath']))
+                launch.version();launch.help_hashes(None)
+                self.assertTrue(all(argv[0]==str(self.c/f'bin/{agent}') for argv,_ in seen[n:]),seen[n:])
+            record.claude_read_file(rec,record.ClaudeLaunch())
+            self.assertEqual(seen[-1][0][:2],[str(self.c/'bin/claude'),'-p'])
+            self.assertEqual((seen[-1][1]['DISABLE_AUTOUPDATER'],seen[-1][1]['DISABLE_UPDATES']),('1','1'))
+            codex=record.CodexLaunch()
+            self.assertTrue(codex.prepare(rec))
+            record.codex_exec_read_file(rec,codex)
+            self.assertEqual(seen[-1][0][:2],[str(self.c/'bin/codex'),'exec'])
+            with self.assertRaises(Stop):record.codex_app_read_file(rec,codex)
+            self.assertEqual(seen[-1][0],[str(self.c/'bin/codex'),'app-server'])
+        self.assertEqual(json.loads((rec.dir/'exec-read-file-success/meta.json').read_text())['argv'][0],str(self.c/'bin/codex'))
+        self.assert_only_the_copies(seen)
+        # Pi: the registered entry under the snapshot's node, never resolved through the user's launcher; the user's
+        # agent dir (settings, the auth.json bound read-only) is Pi's own default, $HOME/.pi/agent, as in S1-b.
+        fake=FakeChildren()
+        with patch.object(record,'run',fake):
+            pi=record.PiLaunch();self.assertEqual(pi.version(),'1.6.1');pi.help_hashes(None)
+        self.assertEqual((pi.iso.entry,pi.iso.node),(s.implementation('pi'),str(self.c/'node/bin/node')))
+        self.assertEqual((pi.iso.auth_source,pi.iso.pi_home),(self.standin.pi_agent/'auth.json',self.standin.home/'.pi'))
+        self.assertEqual(pi.flags(),['--provider','prov','--model','mod','--thinking','low'])
+        argv=pi.argv(['--mode','rpc'])
+        self.assertEqual(argv[-4:],[str(self.c/'node/bin/node'),str(s.implementation('pi')),'--mode','rpc'])
+        self.assertEqual(pi.iso.env['PATH'],self.path)
+        self.assert_only_the_copies([(argv,pi.iso.env)])
+        self.assertEqual(fake.calls,[['--version'],['--help']])
+    def test_s2b3_version_and_identity_are_the_snapshot_s(self):
+        s=self.use();reg=json.loads((self.c/'snapshot.json').read_text())
+        lines={'claude':b'2.1.333 (Claude Code)\n','codex':b'codex-cli 0.171.0\n'}
+        with patch.object(record,'run',self.fake_run(lines=lines)):
+            self.assertEqual(record.ClaudeLaunch().version(),'2.1.333');self.assertEqual(record.CodexLaunch().version(),'0.171.0')
+            lines['claude']=b'2.1.334 (Claude Code)\n'
+            with self.assertRaises(record.RecordingFailed):record.ClaudeLaunch().version()
+        binding={k:s.verified[k] for k in ('path','snapshot_id','closure_sha256','snapshot_json_sha256')}
+        for agent in ('claude','codex'):
+            ident=record.LAUNCHES[agent]().identity()
+            self.assertEqual(ident['agent_snapshot'],binding)
+            for k in ('launcher_relpath','launcher_sha256','implementation_relpath','implementation_sha256'):
+                self.assertEqual(ident[k],reg['agents'][agent][k],(agent,k))
+            self.assertEqual(ident['node_sha256'],reg['node']['sha256'])
+        self.assertEqual(record.ClaudeLaunch().identity()['entry_path'],str(self.c/'bin/claude'))  # known-frames reads its literals
+        with patch.object(record,'run',FakeChildren()):pi=record.PiLaunch().identity()
+        self.assertEqual(pi['agent_snapshot'],binding);self.assertEqual(pi['implementation_sha256'],reg['agents']['pi']['implementation_sha256'])
+        self.assertEqual(Path(pi['package_path']),s.implementation('pi').parents[2])
+    def test_s2b3_a_recording_binds_the_snapshot_and_fails_when_it_changes(self):
+        s=self.use();root=self.base/'protocol';root.mkdir()
+        with patch.object(record,'run',self.fake_run()),patch.object(record,'REPO',self.base),\
+             patch.dict(record.CASES,{('codex','exec-read-file-success'):lambda rec,launch:{}}):
+            final=record.record_cases('codex',['exec-read-file-success'],root)
+        prov=json.loads((final/'provenance.json').read_text())
+        self.assertEqual(final,root/'codex/0.171.0')
+        self.assertEqual(prov['agent_snapshot'],{k:s.verified[k] for k in ('path','snapshot_id','closure_sha256','snapshot_json_sha256')})
+        self.assertEqual(prov['identity_before'],prov['identity_after']);self.assertEqual(prov['help_argv'],[str(self.c/'bin/codex'),'exec','--help'])
+        self.assertIn('snapshot',json.dumps(prov['launch']))
+        def changing(rec,launch):
+            self.modify();return {}
+        with patch.object(record,'run',self.fake_run()),patch.object(record,'REPO',self.base),\
+             patch.dict(record.CASES,{('codex','exec-read-file-success'):changing}),self.assertRaises(record.RecordingFailed) as cm:
+            record.record_cases('codex',['exec-read-file-success'],self.base/'protocol2')
+        self.assertIn('changed',str(cm.exception));self.assertFalse((self.base/'protocol2/codex/0.171.0').exists())
 
 class KnownFrames(unittest.TestCase):
     """The known-frames registry of a version recorded with --cases is derived from its own recordings and sources."""

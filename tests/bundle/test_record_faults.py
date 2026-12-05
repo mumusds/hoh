@@ -363,6 +363,10 @@ class SnapshotInput(unittest.TestCase):
                         self.assertEqual(env['PATH'],self.path)
                         self.assertEqual((env['DISABLE_AUTOUPDATER'],env['DISABLE_UPDATES']),('1','1'))
                         self.assertNotEqual(env['HOME'],os.environ.get('HOME'))
+    def test_s2b3_both_recorders_resolve_a_snapshot_with_one_class(self):
+        # S2-b3: record.py's live --cases take the same snapshot input; the resolution is shared, not forked.
+        self.assertIs(faults.Snapshot,faults.record.Snapshot);self.assertIs(faults.SnapshotRefused,faults.record.SnapshotRefused)
+        self.assertEqual((faults.SNAPSHOT_TAIL,faults.SWITCHES),(faults.record.SNAPSHOT_TAIL,faults.record.SWITCHES))
     def test_s2b2_13_version_and_identity_are_the_snapshot_s(self):
         s=faults.Snapshot(self.c);reg=json.loads((self.c/'snapshot.json').read_text())
         lines={'claude':b'2.1.333 (Claude Code)\n','codex':b'codex-cli 0.171.0\n'}
