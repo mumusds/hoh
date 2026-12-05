@@ -1074,10 +1074,11 @@ impl World {
             Variant::PiWithoutNoMcp => edit("help.txt", &without_line("--no-mcp"))?,
             Variant::CodexExecOnly => {
                 edit("help.txt", &without_line("  app-server "))?;
-                // Its `exec resume --help`: none is recorded (M4-T11 S2 records the real one), so the synthetic
-                // minimal help, marked so in its file name and provenance, never a recorded help (T11S1D-106).
+                // Its `exec resume --help`: the one recorded from the agent snapshot's codex 0.174.0 copy in the
+                // E-probe environment (ADR-045 S2-b; provenance beside it), in the role the synthetic minimal help
+                // had (T11S1D-106).
                 std::fs::copy(
-                    format!("{PROTOCOL}/../synthetic/codex/exec-resume-help.synthetic.txt"),
+                    format!("{PROTOCOL}/_snapshot-probes/codex/0.174.0/exec-resume-help.txt"),
                     copy.join("help-exec-resume.txt"),
                 )?;
             }

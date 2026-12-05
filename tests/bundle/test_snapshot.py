@@ -1,6 +1,6 @@
 """ADR-045 S2-b: tools/agent_snapshot.py (make / verify / delete, root rule, snapshot.json) and preflight
 --agent-snapshot, with stand-in installation trees. Synthetic: no real agent installation is read or run."""
-import fcntl,hashlib,json,os,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
+import fcntl,hashlib,json,os,platform,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
@@ -1422,5 +1422,172 @@ class Preflight(Base):
         s,r=self.made()
         p,env,calls=self.run_preflight('--agent-snapshot',r['path'],'--live')
         self.assertNotEqual(p.returncode,0);self.assertEqual((env,calls),(None,[]))
+
+class Probe(Base):
+    """ADR-045 S2-b2 item 12: `agent_snapshot.py probe <C'> <agent> [--out FILE] -- <args>` runs one registered copy in
+    the E-probe environment (verify OK before and after; nothing runs otherwise) and records its stdout byte-exact with
+    the provenance: snapshot id, closure, snapshot.json sha256, the argv relative to C', exit code and the environment's
+    names (set, isolated, removed; never a value it removed). Stand-in snapshot only."""
+    def test_s2b2_12_a_probe_runs_the_copy_in_e_probe_and_records_its_provenance(self):
+        s,r=self.made();c=Path(r['path']);before=len(s.calls())
+        env={**s.environ,'PATH':'/usr/bin:/bin'}
+        rec,raw=snap.probe_copy(c,'codex',['exec','--help'],env,task='t11s2b2')
+        self.assertEqual(raw,b'Usage: codex exec --json --dangerously-bypass-approvals-and-sandbox\n')
+        self.assertEqual(rec['argv'],["<C'>/bin/codex",'exec','--help']);self.assertEqual(rec['exit_code'],0)
+        self.assertEqual(rec['stdout_sha256'],hashlib.sha256(raw).hexdigest())
+        self.assertEqual({k:rec['snapshot'][k] for k in ('snapshot_id','closure_sha256','snapshot_json_sha256')},
+                         {k:r[k] for k in ('snapshot_id','closure_sha256','snapshot_json_sha256')})
+        reg=json.loads((c/'snapshot.json').read_text())
+        self.assertEqual((rec['version_line'],rec['implementation_sha256']),(reg['agents']['codex']['version_line'],reg['agents']['codex']['implementation_sha256']))
+        self.assertEqual(rec['environment']['set'],snap.ENV_SET);self.assertEqual(rec['environment']['isolated'],list(snap.ISOLATED))
+        self.assertIn('PI_MANAGED_INSTALL_ROOT',rec['environment']['removed']);self.assertNotIn(SENTINEL,json.dumps(rec))
+        self.assertEqual(rec['environment']['path'],"<C'>/bin:<C'>/node/bin:/usr/bin:/bin")
+        ran=s.calls()[before:]
+        self.assertEqual([x['name'] for x in ran],['node','codex.js','codex-native'])
+        native=ran[-1];self.assertTrue(native['argv0'].startswith(str(c)+'/'),native['argv0'])
+        home=Path(native['env']['HOME']);self.assertEqual(home.parent,self.root/'.staging')
+        self.assertTrue(all(native['env'][k]==str(home) for k in snap.ISOLATED))
+        self.assertEqual(self.staging_children(),[])
+    def test_s2b2_12_the_committed_exec_resume_help_is_the_snapshot_s_recording(self):
+        # The fixture the compat suite's fakes answer `codex exec resume --help` with (crates/hoh-agents/src/compat/suite/
+        # tests.rs recorded_resume_help, world/mod.rs CodexExecOnly, product_public_streams/mod.rs): recorded by
+        # `probe` from the registered snapshot's codex copy, its digest and provenance consistent, names only recorded.
+        d=ROOT/'tests/fixtures/protocol/_snapshot-probes/codex/0.174.0';help_=(d/'exec-resume-help.txt').read_bytes()
+        prov=json.loads((d/'provenance.json').read_text())
+        self.assertEqual((prov['source'],prov['recorded'],prov['file']),('recorded',True,'exec-resume-help.txt'))
+        self.assertEqual(prov['sha256'],hashlib.sha256(help_).hexdigest());self.assertEqual(prov['stdout_sha256'],prov['sha256'])
+        self.assertEqual(prov['argv'],["<C'>/bin/codex",'exec','resume','--help']);self.assertEqual(prov['exit_code'],0)
+        self.assertEqual(prov['stands_for'],['codex','exec','resume','--help'])
+        self.assertEqual((prov['version_line'],prov['semver']),('codex-cli 0.174.0','0.174.0'))
+        m=snap.NAME.match(prov['snapshot']['snapshot_id']);self.assertTrue(m,prov['snapshot'])
+        self.assertEqual(m.group(2),prov['snapshot']['closure_sha256'][:12])
+        self.assertEqual(prov['environment']['set'],snap.ENV_SET);self.assertTrue(all(isinstance(n,str) and '=' not in n for n in prov['environment']['removed']))
+        self.assertTrue(prov['environment']['path'].startswith("<C'>/bin:<C'>/node/bin"))
+        text=help_.decode()
+        self.assertIn('\nUsage: codex exec resume ',text)
+        for flag in ('--json','--dangerously-bypass-approvals-and-sandbox','--model'):self.assertTrue(snap.flag_supported(text,flag),flag)
+    def test_s2b2_12_the_cli_writes_the_fixture_and_refuses_an_unverified_snapshot(self):
+        s,r=self.made();c=Path(r['path']);out=self.base/'fixture/exec-help.txt'
+        env={**s.environ,'PATH':'/usr/bin:/bin'}
+        with patch.dict(os.environ,env,clear=True):
+            self.assertEqual(snap.main(['probe',str(c),'codex','--out',str(out),'--','exec','--help']),0)
+        prov=json.loads((out.parent/'provenance.json').read_text())
+        self.assertEqual(prov['file'],'exec-help.txt');self.assertEqual(prov['sha256'],hashlib.sha256(out.read_bytes()).hexdigest())
+        self.assertEqual(prov['stands_for'],['codex','exec','--help']);self.assertEqual(prov['source'],'recorded')
+        with patch.dict(os.environ,env,clear=True):  # an existing fixture is never overwritten
+            self.assertEqual(snap.main(['probe',str(c),'codex','--out',str(out),'--','exec','--help']),1)
+        make_writable(c);(c/'bin/claude').chmod(0o755)
+        with open(c/'bin/claude','a') as f:f.write('# changed\n')
+        n=len(s.calls())
+        with patch.dict(os.environ,env,clear=True):
+            self.assertEqual(snap.main(['probe',str(c),'codex','--out',str(self.base/'other.txt'),'--','exec','--help']),3)
+        self.assertEqual(len(s.calls()),n);self.assertFalse((self.base/'other.txt').exists())
+
+PYELF=os.path.realpath(sys.executable)  # an ELF interpreter: copies of it stand in for the native executables
+
+class ElfStandIn(StandIn):
+    """StandIn whose claude, node and codex native binary are copies of the Python interpreter ELF, so
+    /proc/<pid>/exe names the copy as for the real ELFs; codex.js and pi's cli.js are Python scripts run by that node
+    through `#!/usr/bin/env node`. codex_mode: 'execve' (replace the node process in place, as codex.js does on Node
+    >= 22), 'spawn' (a child, the older Node fallback) or 'none' (never run the native binary). pi_help_runs: on
+    --help pi also runs a copy of the ELF it put in its TMPDIR ('tmpdir') or the user's claude version file
+    ('user-install')."""
+    def __init__(self, base: Path, *, codex_mode='execve', pi_help_runs=None, **kw):
+        super().__init__(base,**kw)
+        def elf(dst: Path, extra: bytes=b''):
+            dst.unlink();dst.write_bytes(Path(PYELF).read_bytes()+extra);dst.chmod(0o755)
+        # make checks the copy's --version against the version file's name: the interpreter's version names it.
+        version=platform.python_version();self.claude_bin=self.claude_bin.parent/version;self.claude_bin.write_bytes(b'')
+        (self.home/'.local/bin/claude').unlink();link(self.home/'.local/bin/claude',f'../share/claude/versions/{version}')
+        elf(self.claude_bin,b'\n'+b'DISABLE_'+b'AUTOUPDATER DISABLE_'+b'UPDATES\n');elf(self.nvm_bin/'node')
+        self.native=self.platform/'vendor/x86_64-unknown-linux-musl/bin/codex';elf(self.native)
+        native_code='import sys;a=sys.argv[1:];print("codex-cli 0.171.0" if a==["--version"] else "Usage: codex "+" ".join(a))'
+        write(self.codex_pkg/'bin/codex.js',
+              'import os,subprocess,sys\n'
+              'pkg=os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[0])))\n'
+              'native=os.path.join(pkg,"node_modules","@openai","codex-linux-x64","vendor","x86_64-unknown-linux-musl","bin","codex")\n'
+              f'a=sys.argv[1:];mode={codex_mode!r};code={native_code!r}\n'
+              'if mode=="execve":os.execv(native,[native,"-c",code,*a])\n'
+              'if mode=="spawn":sys.exit(subprocess.call([native,"-c",code,*a]))\n'
+              'print("codex-cli 0.171.0" if a==["--version"] else "Usage: codex")\n',0o755,'#!/usr/bin/env node')
+        entry=self.pi_release/'@earendil-works/pi-coding-agent/dist/bundle/cli.js'
+        write(entry,'# reads PI_MANAGED_INSTALL_ROOT through main.js\nimport os,shutil,subprocess,sys\na=sys.argv[1:]\n'
+              'if a==["--version"]:print("1.6.1");sys.exit(0)\n'
+              f'runs={pi_help_runs!r}\n'
+              'if runs=="tmpdir":\n'
+              f' x=os.path.join(os.environ["TMPDIR"],"helper");shutil.copy({PYELF!r},x);os.chmod(x,0o755);subprocess.call([x,"-c","import time;time.sleep(0.3)"])\n'
+              f'if runs=="user-install":subprocess.call([{str(self.claude_bin)!r},"-c","import time;time.sleep(0.3)"])\n'
+              'print("pi --mode --session-dir --no-extensions")\n',0o755,'#!/usr/bin/env node')
+
+class Observe(Base):
+    """ADR-045 S2-b2 item 10: `agent_snapshot.py observe <C'>` runs every --version/--help probe of the copies in the
+    E-probe environment and samples exe, cmdline and executable mappings of the probe process and its descendants from
+    before the exec until the end; decision 1's class table (K1 K0 K3 K4a K2 K4b, first hit), E1 for Claude, the
+    offline E2 for the JS launchers (exe = C' node, realpath(argv[1]) = realpath(launcher)), Codex's ELF on the same
+    pid or a child (S2D-F-100), else BLOCKED after one more try. ELF stand-ins: copies of this Python interpreter."""
+    def observed(self, **kw):
+        s=ElfStandIn(self.base/'install',**kw)
+        r=snap.make(self.root,s.environ,task='t11s2b2');self.assertEqual(r['status'],'OK',r)
+        c=Path(r['path']);env={**s.environ,'PATH':'/usr/bin:/bin'}
+        return s,c,snap.observe_snapshot(c,env,task='t11s2b2',user_home=str(s.home))
+    def probe(self, o, agent, *args):
+        return next(p for p in o['probes'] if p['agent']==agent and p['argv'][1:]==list(args))
+    def test_s2b2_10_the_copies_pass_with_e1_e2_and_codex_replacing_node_in_place(self):
+        s,c,o=self.observed()
+        self.assertEqual(o['status'],'PASS',json.dumps([(p['agent'],p['argv'],p['failures']) for p in o['probes']],indent=1))
+        self.assertEqual(sorted({p['agent'] for p in o['probes']}),['claude','codex','pi']);self.assertEqual(len(o['probes']),7)
+        v=self.probe(o,'claude','--version')
+        self.assertEqual(v['identity'],{'rule':'E1','ok':True,'want_exe':str(c/'bin/claude')})
+        self.assertIn('K1',{m['class'] for m in v['mappings']});self.assertIn('K2',{m['class'] for m in v['mappings']})
+        k1=[m for m in v['mappings'] if m['path']==str(c/'bin/claude')]
+        self.assertEqual(k1[0]['sha256'],json.loads((c/'snapshot.json').read_text())['agents']['claude']['implementation_sha256'])
+        p=self.probe(o,'pi','--help')
+        self.assertEqual((p['identity']['rule'],p['identity']['ok'],p['identity']['want_exe']),('E2-offline',True,str(c/'node/bin/node')))
+        root=[x for x in p['processes'] if x['root'] and x['stage']=='probe']
+        self.assertTrue(any(x['exe']==str(c/'node/bin/node') and x['argv'][1:2]==[str(c/'bin/pi')] for x in root),root)
+        self.assertTrue(any(x['argv'][:2]==['/usr/bin/env','node'] and x['exe_class']=='K2' for x in root),root)  # the shebang's lookup
+        x=self.probe(o,'codex','exec','--help')
+        self.assertEqual((x['identity']['ok'],x['identity']['elf_on']),(True,'same_pid'))
+        impl=str(c/json.loads((c/'snapshot.json').read_text())['agents']['codex']['implementation_relpath'])
+        pids={q['pid'] for q in x['processes'] if q['root']}
+        self.assertEqual(len(pids),1);self.assertIn(impl,{q['exe'] for q in x['processes'] if q['root']})
+        self.assertTrue(all(q['eprobe_dir'].startswith(str(self.root/'.staging')+'/') for q in o['probes']))
+        self.assertEqual(self.staging_children(),[])
+        self.assertEqual(o['claude_tmpdir_objects'],[]);self.assertEqual(snap.verify(c)['result'],'OK')
+    def test_s2b2_10_codex_spawning_its_elf_as_a_child_is_accepted(self):
+        s,c,o=self.observed(codex_mode='spawn')
+        self.assertEqual(o['status'],'PASS',o['status'])
+        for args in (('--version',),('exec','--help'),('app-server','--help')):
+            x=self.probe(o,'codex',*args);self.assertEqual((x['identity']['elf_on'],x['attempt']),('child',1),args)
+    def test_s2b2_10_codex_without_its_elf_is_blocked_after_one_more_try(self):
+        s,c,o=self.observed(codex_mode='none')
+        self.assertEqual(o['status'],'BLOCKED')
+        x=self.probe(o,'codex','--version');self.assertEqual((x['status'],x['attempt'],x['identity']['elf_on']),('BLOCKED',2,None))
+        self.assertEqual(self.probe(o,'claude','--version')['status'],'PASS')
+    def test_s2b2_10_an_executable_from_the_probe_s_own_tmpdir_fails_k0(self):
+        s,c,o=self.observed(pi_help_runs='tmpdir')
+        self.assertEqual(o['status'],'FAIL');p=self.probe(o,'pi','--help')
+        bad=[f for f in p['failures'] if f.get('class')=='K0']
+        self.assertTrue(bad,p['failures']);self.assertEqual({f['reason'] for f in bad},{'exe_unclassified'})
+        self.assertTrue(all(f['path'].startswith(p['eprobe_dir']+'/') for f in bad),bad)
+        self.assertEqual(self.probe(o,'pi','--version')['status'],'PASS')
+    def test_s2b2_10_the_user_s_installation_fails_k3_wherever_it_runs(self):
+        s,c,o=self.observed(pi_help_runs='user-install')
+        p=self.probe(o,'pi','--help');bad=[f for f in p['failures'] if f.get('class')=='K3']
+        self.assertTrue(bad,p['failures']);self.assertEqual({f['reason'] for f in bad},{'agent_snapshot_escape'})
+        self.assertEqual({f['path'] for f in bad},{str(s.claude_bin.resolve())})
+    def test_s2b2_10_the_class_table_is_applied_top_down(self):
+        h='/srv/u';k=snap.Classes('/snaps/snap-1',['/snaps/.staging/t-1'],h,f'{h}/.config',f'{h}/.cache')
+        cases={'/snaps/snap-1/bin/claude':'K1','/snaps/.staging/t-1/x.node (deleted)':'K0',f'{h}/.cache/hoh-live/t/x':'K0',
+               f'{h}/.pi/agent/bin/pi':'K3',f'{h}/.pi/agent/install/releases/1/x.node':'K3',f'{h}/.local/bin/claude':'K3',
+               f'{h}/.nvm/versions/node/v26/bin/node':'K3',f'{h}/.pi/agent/extensions/a.so':'K4a',f'{h}/.claude/x':'K4a',
+               f'{h}/.cache/other/x.so':'K4a','/usr/lib/x86_64-linux-gnu/libc.so.6':'K2','/lib64/ld-linux-x86-64.so.2':'K2',
+               '/opt/x/y.so':'K4b','/tmp/x.node':'K4b','/memfd:x (deleted)':'K4b','/usr2/x':'K4b',f'{h}/.pi/agentx':'K4b'}
+        for path,cls in cases.items():self.assertEqual(k.of(path),cls,path)
+    def test_s2b2_10_an_unverified_snapshot_is_never_observed(self):
+        s=ElfStandIn(self.base/'install');r=snap.make(self.root,s.environ,task='t11s2b2');c=Path(r['path'])
+        make_writable(c);(c/'bin/claude').chmod(0o755)
+        with open(c/'bin/claude','ab') as f:f.write(b'x')
+        with self.assertRaises(snap.Blocked):snap.observe_snapshot(c,{**s.environ,'PATH':'/usr/bin:/bin'},task='t11s2b2',user_home=str(s.home))
 
 if __name__=='__main__':unittest.main()
