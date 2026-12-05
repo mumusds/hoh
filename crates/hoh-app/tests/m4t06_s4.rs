@@ -208,6 +208,40 @@ fn open_gate(world: &world::World, name: &str) -> R {
     Ok(())
 }
 
+/// Supervision has settled for `run`: state is BLOCKED or RUNNING, zero PENDING triggers, and
+/// zero attempts still PREPARED, STARTING or RUNNING (T06S4-302).
+fn await_supervision_before_menu(world: &world::World, run: &str) -> R {
+    let quiet = format!(
+        "SELECT CASE WHEN \
+         (SELECT state FROM runs WHERE run_id = '{run}') IN ('BLOCKED', 'RUNNING') \
+         AND (SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING') = 0 \
+         AND (SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+              WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = 0 \
+         THEN '1' ELSE '0' END"
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if world.query(&quiet)? == "1" {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            let state = world.query(&format!("SELECT state FROM runs WHERE run_id = '{run}'"))?;
+            let pending = world.query(&format!(
+                "SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING'"
+            ))?;
+            let inflight = world.query(&format!(
+                "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+                 WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
+            ))?;
+            return Err(format!(
+                "supervision not settled before the menu: state={state} pending_triggers={pending} inflight_attempts={inflight}"
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// AC-014-04 full host + PTY end-to-end proof through real adapters, normalizers, scheduler and PTY.
 #[test]
 fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() -> R {
@@ -514,6 +548,11 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             "known_partial"
         );
         assert_no_total(&s_verified["projection"]["activity"]["cost"]);
+
+        // T06S4-302: the stall question is posted after acceptance and covers the menu if the
+        // keys go out while Commander supervision is still in flight. Wait until the run is
+        // BLOCKED or RUNNING, with no PENDING trigger and no in-flight attempt, then use the menu.
+        await_supervision_before_menu(&world, &run)?;
 
         // QA Focus: missing context_limit + missing cost_usd -> explicit unknown with reason.
         let qa_done = focus_role(&mut pty, 32, 140, "qa")?;
