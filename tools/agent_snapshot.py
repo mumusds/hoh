@@ -511,14 +511,17 @@ def _umask() -> int:
             if line.startswith('Umask:'):return int(line.split()[1],8)
     raise OSError(errno.ENOTSUP,'no Umask line in /proc/self/status')
 
-def _check_new_dir(fd: int, rel: str, requested: int) -> os.stat_result:
-    """The directory make just made with mkdirat, now open on fd, taken as make's own only when it is a directory of
-    this user, in the mode the mkdir asked for with the umask applied, and empty: this narrows window (ii) (Linux returns
-    no fd from mkdirat), where a same-user empty directory in that mode swapped in is the residual (DC-S2B-FD (4))."""
-    st=os.fstat(fd);want=requested&~_umask()&0o777
+def _check_new_dir(fd: int, rel: str, requested: int, parent_fd: int) -> os.stat_result:
+    """The directory make just made with mkdirat in the directory open on parent_fd, now open on fd, taken as make's own
+    only when it is a directory of this user, in the mode the mkdir asked for with the umask applied, and empty: this
+    narrows window (ii) (Linux returns no fd from mkdirat), where a same-user empty directory in that mode swapped in is
+    the residual (DC-S2B-FD (4)). The whole mode is compared, the sticky bit included (S2B-R-502); only the set-group-ID
+    bit, which Linux gives a new directory whose parent carries it, may be there too."""
+    st=os.fstat(fd);want=requested&~_umask()&0o777;mode=stat.S_IMODE(st.st_mode)
+    inherited=stat.S_IMODE(os.fstat(parent_fd).st_mode)&stat.S_ISGID
     if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid():raise Unsafe(f'{rel} is not the directory make created: not a directory of this user')
-    if stat.S_IMODE(st.st_mode)&0o777!=want:
-        raise Unsafe(f'{rel} is not the directory make created: mode {stat.S_IMODE(st.st_mode)&0o777:04o}, its mkdir asked for {want:04o}')
+    if mode&~inherited!=want:
+        raise Unsafe(f'{rel} is not the directory make created: mode {mode:04o}, its mkdir asked for {want:04o}')
     if os.listdir(fd):raise Unsafe(f'{rel} is not the directory make created: not empty')
     return st
 
@@ -529,7 +532,7 @@ def _mkdtemp_at(dir_fd: int, prefix: str) -> Made:
         try:os.mkdir(name,0o700,dir_fd=dir_fd)
         except FileExistsError:continue
         fd=os.open(name,OPEN_DIR,dir_fd=dir_fd)
-        try:st=_check_new_dir(fd,name,0o700)
+        try:st=_check_new_dir(fd,name,0o700,dir_fd)
         except BaseException:
             os.close(fd);raise
         return Made(name,fd,_ident(st))
@@ -914,7 +917,7 @@ class Staging:
                 try:os.mkdir(parts[i-1],mode|0o700,dir_fd=pfd)
                 finally:self._record(pfd,parent)
                 sub=os.open(parts[i-1],OPEN_DIR,dir_fd=pfd)
-                try:self.idents[r]=_ident(_check_new_dir(sub,r,mode|0o700))
+                try:self.idents[r]=_ident(_check_new_dir(sub,r,mode|0o700,pfd))
                 finally:os.close(sub)
             finally:os.close(pfd)
     def symlink(self, rel: str, target: str) -> None:
@@ -1114,12 +1117,14 @@ def ctime_probe(dir_fd: int, prefix: str) -> dict:
     its own changes), then deleted and recreated under its name CTIME_TRIALS times. Counted: a change that leaves
     st_ctime_ns as it was (in_place_equal) and a recreated file whose identity equals the deleted one's
     (recreated_equal); granularity_ns is the smallest step st_ctime_ns took, None when it never moved. The file is made
-    O_CREAT|O_EXCL and removed through dir_fd by its identity."""
+    O_CREAT|O_EXCL and removed through dir_fd by its identity. Like copy_file, each fchmod goes to its fd only when that
+    is the same inode, unchanged since make's last change, and its only link (S2B-R-500)."""
     probe={'trials':CTIME_TRIALS,'in_place_equal':0,'recreated_equal':0,'inode_reused':0,'granularity_ns':None}
     name=prefix+''.join(secrets.choice('abcdefghijklmnopqrstuvwxyz0123456789_') for _ in range(8))
     fd,st=_create_probe_file(dir_fd,name);steps=[];leftover=None
     try:
         for i in range(CTIME_TRIALS):
+            _check(os.fstat(fd),_ident(st),name,'make created it',file=True)
             os.fchmod(fd,0o400 if i%2==0 else 0o600);st2=os.fstat(fd)
             probe['in_place_equal']+=st2.st_ctime_ns==st.st_ctime_ns;steps.append(st2.st_ctime_ns-st.st_ctime_ns);st=st2
         for _ in range(CTIME_TRIALS):
