@@ -85,6 +85,40 @@ fn pi_errors_are_classified_only_by_their_recorded_text() {
     }
 }
 
+/// S2C-01: exactly `agent_end` `willRetry:false` plus an errorMessage matching `^(401|403) \{` is BLOCKED_AUTH.
+/// Nothing else of the provider text is read. 402 stays quota (PERMANENT_EXTERNAL). `error_class` itself is unchanged.
+#[test]
+fn pi_agent_end_401_or_403_envelope_is_blocked_auth_and_402_stays_external() {
+    let auth = "401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\"}}";
+    let denied = "403 {\"type\":\"error\",\"error\":{\"type\":\"permission_error\"}}";
+    let quota_body = "401 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}";
+    assert_eq!(provider_failure_class(true, auth), "BLOCKED_AUTH");
+    assert_eq!(provider_failure_class(true, denied), "BLOCKED_AUTH");
+    // The body is not read: a 401 envelope is auth even when the JSON looks like a quota error.
+    assert_eq!(provider_failure_class(true, quota_body), "BLOCKED_AUTH");
+    assert_eq!(
+        provider_failure_class(
+            true,
+            "402 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\"}}"
+        ),
+        "PERMANENT_EXTERNAL"
+    );
+    assert_eq!(
+        provider_failure_class(true, "401 Unauthorized"),
+        "PERMANENT_EXTERNAL"
+    );
+    assert_eq!(
+        provider_failure_class(false, auth),
+        "PERMANENT_EXTERNAL",
+        "willRetry true, or no agent_end that gave up, stays on error_class"
+    );
+    assert_eq!(error_class(auth), "PERMANENT_EXTERNAL");
+    assert_eq!(
+        provider_failure_class(true, "No API key found for anthropic"),
+        "BLOCKED_AUTH"
+    );
+}
+
 #[test]
 fn only_a_settled_turn_settles_and_a_cancel_wins() {
     let failed = |why: &str| (AttemptState::Failed, Some(why.to_owned()));

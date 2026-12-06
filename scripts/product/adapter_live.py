@@ -354,9 +354,10 @@ def doctor_row(scenario: Path, verdict: dict, snapshot: dict, logins: dict, succ
 
 # ---------------------------------------------------------------- post
 
-def publicstreams_row(verdict: dict) -> tuple[str, str]:
+def publicstreams_row(verdict: dict, succeeded: set | None = None) -> tuple[str, str]:
     """TEST-014-05: its four fields' row (any FAIL, else all PASS, else BLOCKED), and a PASS with the three agents'
-    native sessions only."""
+    native sessions only. `succeeded` is accepted and ignored (contradiction rule (5) across scenarios, S2C-R-201, red)."""
+    del succeeded
     fields = verdict.get('fields') if isinstance(verdict.get('fields'), dict) else {}
     statuses = [(fields.get(k) or {}).get('status') for k in ('claude', 'codex', 'pi', 'cancel')]
     if verdict.get('status') in ('BLOCKED', 'NOT_RUN') and not fields:

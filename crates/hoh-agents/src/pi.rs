@@ -251,6 +251,13 @@ pub fn error_class(error: &str) -> &'static str {
     }
 }
 
+/// The class of a provider error after acceptance. Today this is [`error_class`] only: an `agent_end` that gave up
+/// (`willRetry: false`) whose last assistant `errorMessage` matches `^(401|403) \{` is still PERMANENT_EXTERNAL
+/// (S2C-01, red until the frame shape is classified BLOCKED_AUTH).
+pub fn provider_failure_class(_agent_end_gave_up: bool, error: &str) -> &'static str {
+    error_class(error)
+}
+
 /// A turn to run.
 #[derive(Debug, Clone)]
 pub struct Turn {
