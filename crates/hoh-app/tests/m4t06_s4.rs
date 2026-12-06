@@ -9,7 +9,10 @@
 #![forbid(unsafe_code)]
 
 mod pty;
+mod s4;
 mod world;
+
+use s4::{S4Hold, s4_await_quiescent};
 
 use pty::{Pty, R, exit_within, signal};
 use rustix::process::Signal;
@@ -128,38 +131,24 @@ fn open_gate(world: &world::World, name: &str) -> R {
     Ok(())
 }
 
-/// Supervision has settled for `run`: state is BLOCKED or RUNNING, zero PENDING triggers, and
-/// zero attempts still PREPARED, STARTING or RUNNING (T06S4-302).
+/// Drain acceptance, its three wakes and STALLED supervision all the way to the unanswered
+/// BLOCKED question. An idle RUNNING gap can still produce another wake (fix9 red #451).
 fn await_supervision_before_menu(world: &world::World, run: &str) -> R {
-    let quiet = format!(
-        "SELECT CASE WHEN \
-         (SELECT state FROM runs WHERE run_id = '{run}') IN ('BLOCKED', 'RUNNING') \
-         AND (SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING') = 0 \
-         AND (SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
-              WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = 0 \
-         THEN '1' ELSE '0' END"
-    );
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if world.query(&quiet)? == "1" {
-            return Ok(());
-        }
-        if Instant::now() > deadline {
-            let state = world.query(&format!("SELECT state FROM runs WHERE run_id = '{run}'"))?;
-            let pending = world.query(&format!(
-                "SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING'"
-            ))?;
-            let inflight = world.query(&format!(
-                "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
-                 WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
-            ))?;
-            return Err(format!(
-                "supervision not settled before the menu: state={state} pending_triggers={pending} inflight_attempts={inflight}"
-            )
-            .into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    s4_await_quiescent(world, run, None, 1, true)
+}
+
+/// The caller keeps this role's fake gate closed. Drain all other work and bookkeeping before
+/// recording the boundary; every following screen/menu poll checks that boundary.
+fn hold_role<'a>(world: &'a world::World, run: &str, role: &str) -> R<S4Hold<'a>> {
+    let tasks = world.rows(&format!(
+        "SELECT t.task_id FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
+         WHERE t.run_id = '{run}' AND t.role = '{role}' \
+           AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
+    ))?;
+    assert_eq!(tasks.len(), 1, "one gated {role} attempt: {tasks:?}");
+    let task = tasks[0]["task_id"].as_str().ok_or("held task id")?;
+    s4_await_quiescent(world, run, Some(task), 0, false)?;
+    S4Hold::capture(world, run)
 }
 
 /// AC-014-04 full host + PTY end-to-end proof through real adapters, normalizers, scheduler and PTY.
@@ -190,6 +179,7 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             "result_cost_usd": 1.25,
             "hold_gate": "dev-finish.gate",
             "stream_steps": [
+                {"done": "dev-at-gate"},
                 {
                     "gate": "dev-tool-start.gate",
                     "frames": [{
@@ -260,6 +250,7 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             "result_cost_usd": null,
             "hold_gate": "qa-finish.gate",
             "stream_steps": [
+                {"done": "qa-at-gate"},
                 {
                     "gate": "qa-compact.gate",
                     "frames": [{"type": "compaction_start", "reason": "threshold"}]
@@ -286,6 +277,8 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             "report": "PASS",
             "scope": ["AC-901-01"],
             "resolved_model": "claude-s4-rev",
+            "hold_gate": "reviewer-finish.gate",
+            "stream_steps": [{"done": "reviewer-at-gate"}],
             "result_usage": {"output_tokens": 5},
             "result_context_limit": 100,
             "result_cost_usd": null
@@ -305,19 +298,20 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             binding(s, "developer").is_some_and(|b| {
                 b["state"].as_str() == Some("unknown")
                     && b["reason"].as_str() == Some("process_alive")
-            })
+            }) && world.fakes().join("dev-at-gate").exists()
         })?;
         assert_eq!(
             binding(&s_alive, "developer").and_then(|b| b["last_activity_at"].as_str()),
             Some("unknown")
         );
 
+        let hold = hold_role(&world, &run, "developer")?;
         let mut pty = Pty::new(32, 140)?;
         let mut child = world.hoh_pty(&pty, &["attach", &run])?;
-        pty::screen_until(&pty, 32, 140, WAIT, |s| s.contains(&run))?;
+        hold.screen_until(&pty, 32, 140, WAIT, |s| s.contains(&run))?;
 
         // Observe Developer process_alive in Focus (never 空闲).
-        let dev_alive = pty::focus_role(&mut pty, 32, 140, "developer")?;
+        let dev_alive = hold.focus_role(&mut pty, 32, 140, "developer")?;
         assert!(
             dev_alive.contains("进程存活；活动未知") && dev_alive.contains("最近活动 未知"),
             "Developer Focus must show 进程存活；活动未知 and 最近活动 未知:\n{dev_alive}"
@@ -344,7 +338,8 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             Some(committed_t1.as_str()),
             "getRun last_activity_at must match committed public.tool_started created_at"
         );
-        let dev_tool = pty::screen_until(&pty, 32, 140, WAIT, |s| {
+        let hold = hold_role(&world, &run, "developer")?;
+        let dev_tool = hold.screen_until(&pty, 32, 140, WAIT, |s| {
             s.contains("工具运行") && s.contains(&format!("最近活动 {committed_t1}"))
         })?;
         assert!(
@@ -362,14 +357,17 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             })
         })?;
         assert_eq!(s_sum["projection"]["progress"]["requirements_accepted"], 0);
-        let dev_sum = pty::screen_until(&pty, 32, 140, WAIT, |s| {
+        let hold = hold_role(&world, &run, "developer")?;
+        let dev_sum = hold.screen_until(&pty, 32, 140, WAIT, |s| {
             s.contains("工具运行") && s.contains("分析：任务已完成")
         })?;
         assert!(dev_sum.contains("0/1 accepted"), "{dev_sum}");
 
         // Phase 4: Wait >1s so RFC3339 timestamp advances, then emit tool_result -> idle at
         // committed public.tool_completed time t2 != t1.
+        hold.check()?;
         std::thread::sleep(Duration::from_millis(1100));
+        hold.check()?;
         open_gate(&world, "dev-tool-end.gate")?;
         let s_idle = wait_run(&runtime, &host, &run, WAIT, |s| {
             binding(s, "developer").is_some_and(|b| b["state"].as_str() == Some("idle"))
@@ -391,7 +389,8 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             "getRun last_activity_at must match committed public.tool_completed created_at"
         );
         assert!(binding(&s_idle, "developer").is_some_and(|b| b["analysis"].is_null()));
-        let dev_idle = pty::screen_until(&pty, 32, 140, WAIT, |s| {
+        let hold = hold_role(&world, &run, "developer")?;
+        let dev_idle = hold.screen_until(&pty, 32, 140, WAIT, |s| {
             s.contains("活动 空闲") && s.contains(&format!("最近活动 {committed_t2}"))
         })?;
         assert!(
@@ -406,10 +405,6 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
                 && s["projection"]["activity"]["cost"]["status"].as_str() == Some("known_partial")
         })?;
         assert_no_total(&s_dev_done["projection"]["activity"]["cost"]);
-        let dev_usage = pty::screen_until(&pty, 32, 140, WAIT, |s| {
-            s.contains("25% (25/100)") && s.contains("$1.25")
-        })?;
-        assert!(dev_usage.contains("claude-s4-dev"), "{dev_usage}");
 
         // Phase 6: Verification round opens with reader_slots=1. Wait until one verifier runs and
         // the other is queued (`排队`). Handle whichever of qa/reviewer was leased first; if qa
@@ -422,38 +417,63 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             let rev_queued =
                 binding(s, "reviewer").is_some_and(|b| b["state"].as_str() == Some("queued"));
             let qa_queued = binding(s, "qa").is_some_and(|b| b["state"].as_str() == Some("queued"));
-            (qa_running && rev_queued) || qa_queued
+            let rev_running = binding(s, "reviewer").is_some_and(|b| {
+                b["state"].as_str() == Some("unknown")
+                    && b["reason"].as_str() == Some("process_alive")
+            });
+            (qa_running && rev_queued && world.fakes().join("qa-at-gate").exists())
+                || (rev_running && qa_queued && world.fakes().join("reviewer-at-gate").exists())
         })?;
+        let held_role = if binding(&s_verify, "reviewer")
+            .is_some_and(|b| b["state"].as_str() == Some("queued"))
+        {
+            "qa"
+        } else {
+            "reviewer"
+        };
+        let hold = hold_role(&world, &run, held_role)?;
+        // Developer usage is stable while the first verifier holds the sole reader slot.
+        let dev_usage = hold.screen_until(&pty, 32, 140, WAIT, |s| {
+            s.contains("25% (25/100)") && s.contains("$1.25")
+        })?;
+        assert!(dev_usage.contains("claude-s4-dev"), "{dev_usage}");
+
         if binding(&s_verify, "reviewer").is_some_and(|b| b["state"].as_str() == Some("queued")) {
-            let rev_q = pty::focus_role(&mut pty, 32, 140, "reviewer")?;
+            let rev_q = hold.focus_role(&mut pty, 32, 140, "reviewer")?;
             assert!(rev_q.contains("活动 排队"), "Reviewer queued:\n{rev_q}");
         } else {
-            let qa_q = pty::focus_role(&mut pty, 32, 140, "qa")?;
+            let qa_q = hold.focus_role(&mut pty, 32, 140, "qa")?;
             assert!(qa_q.contains("活动 排队"), "QA queued:\n{qa_q}");
         }
 
-        // Wait until QA is running (if Reviewer went first, it finishes immediately without gate).
+        // Only now release Reviewer: either queued identity was held throughout its Focus.
+        hold.check()?;
+        open_gate(&world, "reviewer-finish.gate")?;
+        // If Reviewer went first, QA starts after its controlled release.
         wait_run(&runtime, &host, &run, Duration::from_secs(45), |s| {
             binding(s, "qa").is_some_and(|b| {
                 b["state"].as_str() == Some("unknown")
                     && b["reason"].as_str() == Some("process_alive")
-            })
+            }) && world.fakes().join("qa-at-gate").exists()
         })?;
-        pty::focus_role(&mut pty, 32, 140, "qa")?;
+        let hold = hold_role(&world, &run, "qa")?;
+        hold.focus_role(&mut pty, 32, 140, "qa")?;
 
         // QA compaction_start -> 压缩.
         open_gate(&world, "qa-compact.gate")?;
         wait_run(&runtime, &host, &run, WAIT, |s| {
             binding(s, "qa").is_some_and(|b| b["state"].as_str() == Some("compacting"))
         })?;
-        pty::screen_until(&pty, 32, 140, WAIT, |s| s.contains("活动 压缩"))?;
+        let hold = hold_role(&world, &run, "qa")?;
+        hold.screen_until(&pty, 32, 140, WAIT, |s| s.contains("活动 压缩"))?;
 
         // QA auto_retry_start -> 等待服务.
         open_gate(&world, "qa-retry.gate")?;
         wait_run(&runtime, &host, &run, WAIT, |s| {
             binding(s, "qa").is_some_and(|b| b["state"].as_str() == Some("waiting_service"))
         })?;
-        pty::screen_until(&pty, 32, 140, WAIT, |s| s.contains("活动 等待服务"))?;
+        let hold = hold_role(&world, &run, "qa")?;
+        hold.screen_until(&pty, 32, 140, WAIT, |s| s.contains("活动 等待服务"))?;
 
         // Close QA retry + compaction and finish QA (and let Reviewer finish too).
         open_gate(&world, "qa-end-ops.gate")?;
@@ -469,13 +489,13 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
         );
         assert_no_total(&s_verified["projection"]["activity"]["cost"]);
 
-        // T06S4-302: the stall question is posted after acceptance and covers the menu if the
-        // keys go out while Commander supervision is still in flight. Wait until the run is
-        // BLOCKED or RUNNING, with no PENDING trigger and no in-flight attempt, then use the menu.
+        // The unanswered stall question holds the completed facts. RUNNING with no attempt
+        // was only a gap before the stall producer; drain it before any menu or rebind.
         await_supervision_before_menu(&world, &run)?;
+        let hold = S4Hold::capture(&world, &run)?;
 
         // QA Focus: missing context_limit + missing cost_usd -> explicit unknown with reason.
-        let qa_done = pty::focus_role(&mut pty, 32, 140, "qa")?;
+        let qa_done = hold.focus_role(&mut pty, 32, 140, "qa")?;
         assert!(
             qa_done.contains("未知（qa/pi，缺上下文上限）"),
             "QA missing limit reason:\n{qa_done}"
@@ -490,14 +510,14 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
         );
 
         // Reviewer Focus: missing input_tokens -> explicit unknown with reason.
-        let rev_done = pty::focus_role(&mut pty, 32, 140, "reviewer")?;
+        let rev_done = hold.focus_role(&mut pty, 32, 140, "reviewer")?;
         assert!(
             rev_done.contains("未知（reviewer/claude，缺已用量）"),
             "Reviewer missing used reason:\n{rev_done}"
         );
 
         // Status page: known_partial cost lists $1.25 and missing identities, never a total.
-        let status_all = pty::read_status_page(&mut pty, 32, 140)?;
+        let status_all = hold.status_page(&mut pty, 32, 140)?;
         assert!(status_all.contains("费用 已知部分"), "{status_all}");
         assert!(status_all.contains("$1.25"), "{status_all}");
         assert!(status_all.contains("缺项 未知（qa/pi，"), "{status_all}");
@@ -547,36 +567,19 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             binding(&s_rebound, "commander").and_then(|b| b["last_activity_at"].as_str()),
             Some("unknown")
         );
-        // Fix9 RED: force the late wake to overtake Focus instead of relying on PTY timing.
-        // Observe the committed epoch-2 turn's settlement, not an arbitrary delay.
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let settled = world.query(&format!(
+        // ConfigureTeam/handover writes are drained too, including other runs' checkpoints.
+        // The test never answers the stall question: epoch 2 has no wake left to execute.
+        await_supervision_before_menu(&world, &run)?;
+        assert_eq!(
+            world.query(&format!(
                 "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
-                 WHERE t.run_id = '{run}' AND t.role = 'commander' \
-                   AND a.role_epoch = 2 AND a.state = 'SETTLED'"
-            ))?;
-            if settled != "0" {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(format!(
-                    "epoch-2 commander did not settle before the red Focus: {:?}",
-                    world.rows(&format!(
-                        "SELECT seq, kind, payload_json FROM events WHERE run_id = '{run}' ORDER BY seq"
-                    ))?
-                )
-                .into());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        eprintln!(
-            "fix9 late-wake events: {:?}",
-            world.rows(&format!(
-                "SELECT seq, kind, payload_json FROM events WHERE run_id = '{run}' ORDER BY seq"
-            ))?
+             WHERE t.run_id = '{run}' AND t.role = 'commander' AND a.role_epoch = 2"
+            ))?,
+            "0",
+            "the monitoring epoch must have no commander turn"
         );
-        let cmd_focus = pty::focus_role(&mut pty, 32, 140, "commander")?;
+        let hold = S4Hold::capture(&world, &run)?;
+        let cmd_focus = hold.focus_role(&mut pty, 32, 140, "commander")?;
         assert!(
             cmd_focus.contains("事件监测中") && cmd_focus.contains("最近活动 未知"),
             "Commander Focus must show 事件监测中 and 最近活动 未知:\n{cmd_focus}"
@@ -595,7 +598,7 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             s_rebound["projection"]["activity"]["cost"]
         );
 
-        let dev2_focus = pty::focus_role(&mut pty, 32, 140, "developer")?;
+        let dev2_focus = hold.focus_role(&mut pty, 32, 140, "developer")?;
         assert!(
             dev2_focus.contains("epoch 2")
                 && !dev2_focus.contains("25% (25/100)")
@@ -618,6 +621,7 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
         "qa-retry.gate",
         "qa-end-ops.gate",
         "qa-finish.gate",
+        "reviewer-finish.gate",
     ] {
         let _ = open_gate(&world, gate);
     }

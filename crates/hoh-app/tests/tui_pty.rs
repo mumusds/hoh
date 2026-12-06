@@ -23,8 +23,11 @@ mod keyboard;
 mod lifecycle;
 mod prerequisites;
 mod pty;
+mod s4;
 mod s5;
 mod world;
+
+use s4::{S4Hold, s4_await_quiescent, s4_await_quiescent_tasks};
 
 use pty::{
     Hoh, Pty, R, exit_within, find, in_poll, in_write, signal, spawn_in, spawn_without_ctty_in,
@@ -3835,6 +3838,8 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
                 && running_work == "1"
         })?;
         s4_await_quiescent(&world, &run, Some(&expected_task), 2, false)?;
+        // The work gate stays closed through resize, menus, diagnosis and detach.
+        let hold = S4Hold::capture(&world, &run)?;
         // Independent producer oracle from SQLite: the sole RUNNING task is <run>-work in phase implement.
         let db_running_task = world.query(&format!(
             "SELECT task_id FROM tasks WHERE run_id = '{run}' AND state = 'RUNNING'"
@@ -3854,13 +3859,13 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
 
         let mut pty = Pty::new(24, 80)?;
         let mut child = world.hoh_pty(&pty, &["attach", &run])?;
-        pty::screen_until(&pty, 24, 80, Duration::from_secs(20), |screen| {
+        hold.screen_until(&pty, 24, 80, Duration::from_secs(20), |screen| {
             status_seq(screen).is_some_and(|seq| seq >= watermark)
         })?;
         pty.send("稿".as_bytes())?;
-        pty::screen_until(&pty, 24, 80, WAIT, |screen| screen.contains('稿'))?;
+        hold.screen_until(&pty, 24, 80, WAIT, |screen| screen.contains('稿'))?;
         pty.send(&[0x0e])?;
-        let anchored = pty::screen_until(&pty, 24, 80, WAIT, |screen| screen.contains("锚 "))?;
+        let anchored = hold.screen_until(&pty, 24, 80, WAIT, |screen| screen.contains("锚 "))?;
         assert!(
             !anchored.contains("event:m4t06-01104:"),
             "the directory name is not the anchor project:\n{anchored}"
@@ -3878,13 +3883,13 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
 
         // 40×8 compact screen: preserve draft, accept input, open status page and verify all 4 real fact groups.
         pty.resize(8, 40)?;
-        let compact = pty::screen_until(&pty, 8, 40, WAIT, |screen| {
+        let compact = hold.screen_until(&pty, 8, 40, WAIT, |screen| {
             screen.contains("窗口过小") && screen.contains("输入 / Ctrl+C退出")
         })?;
         assert!(!compact.contains("host 已连接"), "{compact}");
         pty.send(b"a")?;
-        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains('a'))?;
-        let status_text = pty::read_status_page(&mut pty, 8, 40)?;
+        hold.screen_until(&pty, 8, 40, WAIT, |screen| screen.contains('a'))?;
+        let status_text = hold.status_page(&mut pty, 8, 40)?;
         assert!(status_text.contains("mode BUILD"), "{status_text}");
         assert!(
             status_text.contains(&format!("phase {expected_phase}")),
@@ -3925,17 +3930,17 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
                 "forbidden placeholder {forbidden} in status page:\n{status_text}"
             );
         }
-        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("窗口过小"))?;
+        hold.screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("窗口过小"))?;
 
         // 1×1 tiny screen: ASCII "!", accept input, scroll full ASCII diagnosis and verify all 4 real groups.
         pty.resize(1, 1)?;
-        let bang = pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+        let bang = hold.screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
         assert!(bang.is_ascii(), "{bang}");
         pty.send(b"a")?;
-        pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+        hold.screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
         pty.send(&[0x10])?;
         let mut diagnosis = String::new();
-        let first = pty::screen_until(&pty, 1, 1, WAIT, |screen| screen != "!")?;
+        let first = hold.screen_until(&pty, 1, 1, WAIT, |screen| screen != "!")?;
         diagnosis.push(first.chars().next().unwrap_or(' '));
         while !diagnosis.contains("reopened=1") {
             if diagnosis.len() > 400 {
@@ -3945,6 +3950,7 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
             let previous = diagnosis.chars().last().unwrap_or(' ');
             let deadline = Instant::now() + Duration::from_millis(600);
             let shown = loop {
+                hold.check()?;
                 let shown = pty::snapshot(&pty.output(), 1, 1)?
                     .chars()
                     .next()
@@ -3954,6 +3960,7 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             };
+            hold.check()?;
             diagnosis.push(shown);
         }
         assert!(
@@ -3989,34 +3996,35 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
             assert!(!diagnosis.contains(forbidden), "{forbidden} in {diagnosis}");
         }
         pty.send(b"\x1b")?;
-        pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+        hold.screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
 
         // 120×32 restoration: draft `稿aa`, anchor, removed role `auditor`, Ctrl+C detach, zero writes.
         pty.resize(32, 120)?;
-        let restored = pty::screen_until(&pty, 32, 120, Duration::from_secs(20), |screen| {
+        let restored = hold.screen_until(&pty, 32, 120, Duration::from_secs(20), |screen| {
             screen.contains("稿aa") && screen.contains(&anchor)
         })?;
         assert!(!restored.contains("窗口过小"), "{restored}");
-        let focused = pty::focus_role(&mut pty, 32, 120, "auditor")?;
+        let focused = hold.focus_role(&mut pty, 32, 120, "auditor")?;
         assert!(focused.contains("已移除"), "{focused}");
         assert!(focused.contains(&anchor), "{focused}");
         assert!(focused.contains("稿aa"), "{focused}");
 
         pty.resize(8, 40)?;
-        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("窗口过小"))?;
+        hold.screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("窗口过小"))?;
         pty.send(&[0x03])?;
-        pty::screen_until(&pty, 8, 40, WAIT, |screen| !screen.contains("稿aa"))?;
+        hold.screen_until(&pty, 8, 40, WAIT, |screen| !screen.contains("稿aa"))?;
         pty.send(&[0x03])?;
-        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("脱离"))?;
+        hold.screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("脱离"))?;
         pty.send(b"\x1b")?;
-        pty::screen_until(&pty, 8, 40, WAIT, |screen| {
+        hold.screen_until(&pty, 8, 40, WAIT, |screen| {
             screen.contains("窗口过小") && !screen.contains("脱离")
         })?;
         pty.resize(1, 1)?;
-        pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+        hold.screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
         pty.send(&[0x03])?;
         pty.send(b"\r")?;
         assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(0));
+        hold.check()?;
         assert_eq!(
             world.query(&format!("SELECT revision FROM runs WHERE run_id = '{run}'"))?,
             revision,
@@ -9996,120 +10004,6 @@ fn s4_statusline_h(screen: &str) -> Option<i64> {
     })
 }
 
-/// Wait until Commander supervision has settled for `run` (FLAKE-17 / T06S4-105 pattern):
-/// at least `min_iterations` `iteration.completed` events committed, zero PENDING supervisor triggers,
-/// zero open commander tasks, zero in-flight attempts except an optional `held_task` parked on its
-/// gate, `supervisor_cursor.last_handled_seq >= max(seq)` for the run, and zero undisposed
-/// `supervisor.output` events. When `expect_end_triggers` is true (all work tasks accepted), also
-/// requires `iteration.completed`, `milestone_ready`, and `release_request` triggers to be HANDLED
-/// with SETTLED commander turns.
-fn s4_await_quiescent(
-    world: &world::World,
-    run: &str,
-    held_task: Option<&str>,
-    min_iterations: i64,
-    expect_end_triggers: bool,
-) -> R {
-    s4_await_quiescent_tasks(
-        world,
-        run,
-        &held_task.into_iter().collect::<Vec<_>>(),
-        min_iterations,
-        expect_end_triggers,
-    )
-}
-
-fn s4_await_quiescent_tasks(
-    world: &world::World,
-    run: &str,
-    held_tasks: &[&str],
-    min_iterations: i64,
-    expect_end_triggers: bool,
-) -> R {
-    let end_clause = if expect_end_triggers {
-        format!(
-            "AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'milestone_ready') >= 1 \
-             AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'release_request') >= 1 \
-             AND (SELECT count(DISTINCT fingerprint) FROM supervisor_triggers st \
-                  WHERE st.run_id = '{run}' AND st.state = 'HANDLED' \
-                  AND (st.fingerprint LIKE 'iteration.completed/%' \
-                       OR st.fingerprint LIKE 'milestone_ready/%' \
-                       OR st.fingerprint LIKE 'release_request/%') \
-                  AND EXISTS (SELECT 1 FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
-                              WHERE t.task_id LIKE st.trigger_id || '/turn/%' AND a.state = 'SETTLED')) >= 3 "
-        )
-    } else {
-        String::new()
-    };
-    let inflight_clause = if !held_tasks.is_empty() {
-        let tids = held_tasks
-            .iter()
-            .map(|tid| format!("'{tid}'"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let count = held_tasks.len();
-        format!(
-            "AND (SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
-                  WHERE t.run_id = '{run}' AND t.task_id NOT IN ({tids}) \
-                    AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = 0 \
-             AND (SELECT count(*) FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
-                  WHERE t.run_id = '{run}' AND t.task_id IN ({tids}) \
-                    AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = {count} \
-             AND (SELECT count(DISTINCT t.task_id) FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
-                  WHERE t.run_id = '{run}' AND t.task_id IN ({tids}) \
-                    AND t.state = 'RUNNING' AND a.state = 'RUNNING') = {count} "
-        )
-    } else {
-        format!(
-            "AND (SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
-                  WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = 0 "
-        )
-    };
-    let quiet = format!(
-        "SELECT CASE WHEN \
-         (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'iteration.completed') >= {min_iterations} \
-         {end_clause}\
-         AND (SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING') = 0 \
-         {inflight_clause}\
-         AND (SELECT count(*) FROM tasks WHERE run_id = '{run}' AND role = 'commander' \
-              AND state NOT IN ('IMPLEMENTED', 'CANCELLED', 'ACCEPTED')) = 0 \
-         AND CAST((SELECT coalesce(last_handled_seq, -1) FROM supervisor_cursor WHERE run_id = '{run}') AS INTEGER) \
-             >= CAST((SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}') AS INTEGER) \
-         AND (SELECT count(*) FROM events o WHERE o.run_id = '{run}' AND o.kind = 'supervisor.output' \
-              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = '{run}' \
-                  AND e.kind IN ('supervisor.output_disposed', 'decision.applied', 'decision.rejected') \
-                  AND json_extract(e.payload_json, '$.output_id') = json_extract(o.payload_json, '$.output_id'))) = 0 \
-         THEN '1' ELSE '0' END"
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        if world.query(&quiet)? == "1" {
-            return Ok(());
-        }
-        if std::time::Instant::now() > deadline {
-            let pending = world.query(&format!(
-                "SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING'"
-            ))?;
-            let inflight = world.query(&format!(
-                "SELECT group_concat(t.task_id || ':' || a.state, ',') FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
-                 WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
-            ))?;
-            let cursor = world.query(&format!(
-                "SELECT coalesce(last_handled_seq, -1) FROM supervisor_cursor WHERE run_id = '{run}'"
-            ))?;
-            let max_seq = world.query(&format!(
-                "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
-            ))?;
-            return Err(format!(
-                "s4 run {run} not quiescent within 60s: pending_triggers={pending} \
-                 inflight={inflight} cursor={cursor} max_seq={max_seq}"
-            )
-            .into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// AC-014-01 end-to-end (real producers + PTY): requirement-level `2/3 accepted` (vs 3/4 ACs and
 /// out-of-scope RQ3), 5 done + 2 blocked tasks separate from Run-level `blocked_reason`, OPEN=2 /
 /// REOPENED=1 / RESOLVED=1, Focus showing `resolved-Y` (never configured `requested-X`) and
@@ -10294,9 +10188,12 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
         );
         assert_eq!(snap1["projection"]["acceptance"]["total"].as_i64(), Some(4));
 
+        // C5 cannot advance until this test answers a blocked task's question.
+        s4_await_quiescent(&world, &run, None, 6, false)?;
+        let hold = S4Hold::capture(&world, &run)?;
         let mut pty = Pty::new(32, 120)?;
         let mut child = world.hoh_pty(&pty, &["attach", &run])?;
-        let screen1 = pty::screen_until(&pty, 32, 120, Duration::from_secs(20), |s| {
+        let screen1 = hold.screen_until(&pty, 32, 120, Duration::from_secs(20), |s| {
             s.contains("2/3 accepted") && s.contains("blocked=2 open=2 reopened=1")
         })?;
         assert!(
@@ -10308,7 +10205,7 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
             "Run-level blocked_reason must not be added to blocked task count:\n{screen1}"
         );
 
-        let status1 = pty::read_status_page(&mut pty, 32, 120)?;
+        let status1 = hold.status_page(&mut pty, 32, 120)?;
         assert!(status1.contains("requirements 2/3 accepted"), "{status1}");
         assert!(status1.contains("blocked 2"), "{status1}");
         assert!(status1.contains("open 2"), "{status1}");
@@ -10330,7 +10227,7 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
         assert_eq!(qa_team["model"], "requested-X");
 
         // Focus on qa (pi): must display resolved-Y (never requested-X) and explicit unknown for context & cost.
-        let qa_focus = pty::focus_role(&mut pty, 32, 120, "qa")?;
+        let qa_focus = hold.focus_role(&mut pty, 32, 120, "qa")?;
         assert!(
             qa_focus.contains("resolved-Y"),
             "Focus must show resolved_model resolved-Y:\n{qa_focus}"
@@ -10383,10 +10280,17 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
                 && p["requirements_accepted"].as_i64() == Some(0)
         })?;
         assert_eq!(snap2["projection"]["progress"]["requirements_total"], 3);
-        pty::screen_until(&pty, 32, 120, Duration::from_secs(20), |s| {
+        let c6 = snap2["projection"]["progress"]["candidate_id"]
+            .as_str()
+            .ok_or("c6")?;
+        let held_qa = format!("{c6}/round/1/task/qa");
+        let held_reviewer = format!("{c6}/round/1/task/reviewer");
+        s4_await_quiescent_tasks(&world, &run, &[&held_qa, &held_reviewer], 6, false)?;
+        let hold = S4Hold::capture(&world, &run)?;
+        hold.screen_until(&pty, 32, 120, Duration::from_secs(20), |s| {
             s.contains("0/3 accepted")
         })?;
-        let status2 = pty::read_status_page(&mut pty, 32, 120)?;
+        let status2 = hold.status_page(&mut pty, 32, 120)?;
         assert!(status2.contains("requirements 0/3 accepted"), "{status2}");
         assert!(
             status2.contains(&format!("历史 ACCEPTED {c5} (r1): 2/3 accepted")),
@@ -10426,11 +10330,15 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
         assert_eq!(snap3["projection"]["progress"]["scope_added"], 1);
         assert_eq!(snap3["projection"]["progress"]["scope_removed"], 1);
 
-        let screen3 = pty::screen_until(&pty, 32, 120, Duration::from_secs(20), |s| {
+        // Spec cancellation and its supervision finish before the r2 UI assertions.
+        // Resumption remains controlled by the unanswered question.
+        s4_await_quiescent(&world, &run, None, 6, false)?;
+        let hold = S4Hold::capture(&world, &run)?;
+        let screen3 = hold.screen_until(&pty, 32, 120, Duration::from_secs(20), |s| {
             s.contains("0/3 accepted") && s.contains("r2 +1/-1")
         })?;
         assert!(screen3.contains("r2 +1/-1"), "{screen3}");
-        let status3 = pty::read_status_page(&mut pty, 32, 120)?;
+        let status3 = hold.status_page(&mut pty, 32, 120)?;
         assert!(status3.contains("requirements 0/3 accepted"), "{status3}");
         assert!(
             status3.contains("spec revision 2 added 1 removed 1"),
@@ -11813,113 +11721,6 @@ fn s4_wait_query(
             return Err(format!("{what}: still {got:?}").into());
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// DC-T06S4-HOLD: the committed boundary and attempt states of a held run, read together.
-struct S4Hold<'a> {
-    world: &'a world::World,
-    run: String,
-    max_seq: i64,
-    run_seq: i64,
-    attempts: serde_json::Value,
-}
-
-impl<'a> S4Hold<'a> {
-    fn capture(world: &'a world::World, run: &str) -> R<Self> {
-        let held = Self::read(world, run)?;
-        eprintln!(
-            "S4 hold: run={} max_seq={} run_seq={} attempts={}",
-            held.run, held.max_seq, held.run_seq, held.attempts
-        );
-        Ok(held)
-    }
-
-    fn read(world: &'a world::World, run: &str) -> R<Self> {
-        let row = world
-            .rows(&format!(
-                "SELECT (SELECT coalesce(max(seq), 0) FROM events) AS max_seq, \
-                 (SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}') AS run_seq, \
-                 (SELECT json_group_array(json_object('attempt_id', a.attempt_id, 'role', t.role, \
-                     'state', a.state, 'task_state', t.state, 'started_at', a.started_at, 'ended_at', a.ended_at)) \
-                  FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = '{run}') AS attempts"
-            ))?
-            .pop()
-            .ok_or("hold snapshot missing")?;
-        let mut attempts: Vec<serde_json::Value> =
-            serde_json::from_str(row["attempts"].as_str().ok_or("hold attempts missing")?)?;
-        attempts.sort_by(|a, b| a["attempt_id"].as_str().cmp(&b["attempt_id"].as_str()));
-        Ok(Self {
-            world,
-            run: run.to_owned(),
-            max_seq: row["max_seq"].as_i64().ok_or("hold max seq missing")?,
-            run_seq: row["run_seq"].as_i64().ok_or("hold run seq missing")?,
-            attempts: serde_json::Value::Array(attempts),
-        })
-    }
-
-    // The scenario deliberately advances another run before capturing the final global H1.
-    // Only that setup window uses this run-scoped check; every held screen uses check().
-    fn check_run(&self) -> R {
-        self.check_run_at(&Self::read(self.world, &self.run)?)
-    }
-
-    fn check(&self) -> R {
-        let now = Self::read(self.world, &self.run)?;
-        if now.max_seq != self.max_seq {
-            let first = self.world.query(&format!(
-                "SELECT seq || ' ' || kind || ' run_id=' || coalesce(run_id, '<global>') \
-                 FROM events WHERE seq > {} ORDER BY seq LIMIT 1",
-                self.max_seq
-            ))?;
-            return Err(format!(
-                "hold broken by #{first}: held run={} max_seq={} -> {} run_seq={} -> {}; held attempts={}; current attempts={}",
-                self.run, self.max_seq, now.max_seq, self.run_seq, now.run_seq, self.attempts, now.attempts
-            ).into());
-        }
-        self.check_run_at(&now)
-    }
-
-    fn check_run_at(&self, now: &Self) -> R {
-        if now.run_seq != self.run_seq {
-            let first = self.world.query(&format!(
-                "SELECT seq || ' ' || kind FROM events WHERE run_id = '{}' \
-                 AND seq > {} ORDER BY seq LIMIT 1",
-                self.run, self.run_seq
-            ))?;
-            return Err(format!(
-                "hold broken by #{first}: run={} held max_seq={} run_seq={}; held attempts={}; current attempts={}",
-                self.run, self.max_seq, self.run_seq, self.attempts, now.attempts
-            )
-            .into());
-        }
-        if now.attempts != self.attempts {
-            return Err(format!(
-                "hold broken without a run event: run={} held attempts={}; current attempts={}",
-                self.run, self.attempts, now.attempts
-            )
-            .into());
-        }
-        Ok(())
-    }
-
-    fn screen_until(
-        &self,
-        pty: &Pty,
-        rows: u16,
-        cols: u16,
-        timeout: Duration,
-        want: impl Fn(&str) -> bool,
-    ) -> R<String> {
-        pty::screen_until_checked(pty, rows, cols, timeout, &|| self.check(), want)
-    }
-
-    fn status_page(&self, pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
-        pty::read_status_page_checked(pty, rows, cols, &|| self.check())
-    }
-
-    fn focus_role(&self, pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
-        pty::focus_role_checked(pty, rows, cols, role, &|| self.check())
     }
 }
 
