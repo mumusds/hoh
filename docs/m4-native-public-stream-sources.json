@@ -1763,7 +1763,7 @@
     "path": "tests/fixtures/protocol/codex/0.174.0/app-server-read-file-success/stdout.jsonl",
     "sha256": "0dc8eedf36ee53ec842a70311eeab097db5e447ac9e48372a356edbe66e37995",
     "source": "recorded",
-    "family_candidate": "codex-app-server-v1: not joined in M4-T11 S2-b3 (agent snapshot snap-20261205-ac36c23c147a); the export selects the family but its reviewed subgraph differs (unreviewed agentMessage.moderation/display and others), so schema_closed stays NOT_RUN until S2-b'"
+    "family_candidate": "codex-app-server-v2: the recorded reference of its family in M4-T11 S2-b' (CR-054, tests/fixtures/protocol/families.json); not joined to codex-app-server-v1 in M4-T11 S2-b3 (agent snapshot snap-20261205-ac36c23c147a): its agentMessage has moderation, which now selects codex-app-server-v2, whose reviewed subgraph equals this export's and whose reviewed keys cover every frame here"
   },
   {
     "agent": "codex",

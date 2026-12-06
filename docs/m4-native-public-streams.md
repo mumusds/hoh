@@ -27,6 +27,8 @@
 | Pi RPC 1.5.0、1.6.0，rpc-invalid-model / rpc-abort 录制 | response(success=false)、message_end | `/error`、`/message/errorMessage`，仅字符串，经去敏 | 公开错误或中断原因 |
 | 同上，compat 合成夹具 | compaction_start、compaction_end | `/type` | 活动；沿既有 agent_settled 结束判定 |
 | Claude stream-json 2.1.317、2.1.318 | wait 活动 | unsupported（已录制协议与 schema 无原生 wait 字段） | 明确 unsupported，不从进程存活或静默推断等待活动 |
+| Codex App Server 0.174.0（`codex-app-server-v2`，M4-T11 S2-b'，CR-054） | item/started、item/completed、item/agentMessage/delta，item.type=agentMessage | 0.166.0 的路径之外：`item/phase`（第一帧决定流式或扣留）、`item/moderation`（只在 `item/completed` 由严格读取器读取展示判定；`display.mode`/`version`、annotation/replacement/reason 的 `kind` 与类型校验）；`protectionType`、`trustedAccess`、`promptWellbeingResults` 只校验不读出 | final_answer 及缺失/null/枚举外相位扣留到 `item/completed`：show 整段、hide 替换通知（替换类别）、block 拦截通知（原因类别）、无法识别时无类别拦截通知加诊断；完成未到则仅缺口；commentary/partial_answer 照旧流式，完成时被限制则不完整加缺口 |
+| 同上 | 其余通知与工具、用量、错误 | 与 0.166.0 行相同；`contentTokenCount`、`environmentId` 不读取 | 与 `codex-app-server-v1` 相同 |
 | Codex App Server 0.166.0 | wait 活动 | unsupported（已锁定 ServerNotification schema 无原生 wait 通知） | 明确 unsupported，不从进程存活或静默推断等待活动 |
 | Codex exec 0.166.0 | wait 活动 | unsupported（exec JSONL 录制无原生 wait 帧） | 明确 unsupported，不从进程存活或静默推断等待活动 |
 | Pi RPC 1.5.0、1.6.0 | wait 活动 | unsupported（known-frames 与录制无独立 wait 活动帧；`auto_retry_*` 仅记重试活动） | 明确 unsupported，不从进程存活或静默推断等待活动 |
@@ -193,7 +195,7 @@ M4-T11 S1-c（ADR-043 决定 2、3）新增受审协议族表 `tests/fixtures/pr
 | 族 / transport | 参考版本 | S1-b 录制的处理 |
 | --- | --- | --- |
 | `claude-stream-json-v1` / stream-json | 2.1.317（历史）、2.1.318（录制参考）、2.1.333（加入） | 2.1.333 加入：公开投影读取的对象键集与 2.1.318 相同，只多 `result.written_at`（reviewed_ignored）；Read 的 `tool_result` 不带 `is_error`（`is_error` 为可选的 mapped：true→tool_error，false/缺失都不报错，也不声称成功）；分类表取 2.1.318 与 2.1.333 的并集（98 键） |
-| `codex-app-server-v1` / app-server | 0.166.0（录制参考） | 0.171.0 **未加入**：其 schema 命中本族选择谓词，但封闭子图与快照不同（`agentMessage.moderation` 及其 display 定义、`contentTokenCount`、`environmentId`、CodexErrorInfo、UserInput），`schema_closed=NOT_RUN`，公开组 NOT_RUN |
+| `codex-app-server-v1` / app-server | 0.166.0（录制参考） | 0.171.0 **未加入**：其 schema 命中本族选择谓词，但封闭子图与快照不同（`agentMessage.moderation` 及其 display 定义、`contentTokenCount`、`environmentId`、CodexErrorInfo、UserInput），`schema_closed=NOT_RUN`，公开组 NOT_RUN。S2-b' 起含 `moderation` 的 schema 改选 `codex-app-server-v2`，0.171.0 在该族下仍 NOT_RUN（见 S2-b'） |
 | `codex-exec-v1` / exec | 0.166.0（录制参考）、0.171.0（加入；S2-b3 修复轮 1 撤回，`withdrawn`） | 0.171.0 加入：键集相同，`exec_events.rs` 两 tag 字节相同；新 help 选项只影响启动。S2-b3 修复轮 1 撤回：exec 丢弃同一实现给出的最终回答展示决定（见本文 S2-b3 修复轮 1） |
 | `pi-rpc-v1` / rpc | 1.5.0（历史）、1.6.0（录制参考）、1.6.1（加入） | 1.6.1 加入：消息与 agent 帧键集相同；`durationMs`、`result.structuredContent` 按 pi-agent-core `types.d.ts`（两版字节相同）判为 reviewed_ignored |
 
@@ -201,7 +203,7 @@ M4-T11 S1-c（ADR-043 决定 2、3）新增受审协议族表 `tests/fixtures/pr
 流出的 delta，离线无法核实发送端语义，所以按决定 4 保持 NOT_RUN，通道 unsupported；这是规则本身，不是遗漏。
 `contentTokenCount`（schema 注明“completion telemetry”）、`environmentId`、`startedAtMs`/`completedAtMs`、Pi 的
 `durationMs`/`structuredContent`、Claude 的 `result.written_at` 均为 reviewed_ignored。0.171.0 App Server 的这些成员
-等 moderation 有可核实映射后，再随修订进快照。
+等 moderation 有可核实映射后，再随修订进快照。（S2-b' 按 CR-054 为 0.174.0 另建 `codex-app-server-v2` 决定了这些成员，见 S2-b'。）
 
 每个公开用例都用生产规范化器处理族的合成参考帧，再把输出与手写预期逐字段比较，预期不由被测代码生成。各 transport 的
 必需用例见 ADR-043 决定 2；`retry`、`compaction`、`delta`、`wait` 在未提供或未映射时，断言输出里没有对应活动，也不伪造。
@@ -258,7 +260,8 @@ fixture 在族表中声明的族、transport、参考版本与 sha256，再回�
   `private_or_unmapped_native_frame` 诊断，不再投影。登记为不投影的帧（如 Claude `keep_alive`、`stream_event`）以及映射
   没有产出任何部分的受审帧，经映射之后的兜底得到同一诊断（T11S1E-104）。
 - Codex `agentMessage.moderation`/`display`：没有受审映射，`item/started` 即被诊断，所在消息在任何增量之前就不发布、
-  不完整；0.171.0 仍因 `schema_closed=NOT_RUN` 不获公开授权（S1-c）。
+  不完整；0.171.0 仍因 `schema_closed=NOT_RUN` 不获公开授权（S1-c）。这是 `codex-app-server-v1` 的规则；S2-b' 起
+  `codex-app-server-v2`（0.174.0）按 CR-054 扣留最终回答，`item/started` 仍只得诊断（见 S2-b'）。
 - Pi `tool_execution_end.result.details` 登记为工具自定义的开放参数袋，只读取 `fullOutputError`（1.6.1
   `tools/bash.d.ts` 的 `BashToolDetails`）：出现时工具结束仍发布可见正文，但 `complete=false`，并在该工具块记
   `native_tool_output_unavailable` gap；不据此推断成功、失败或输出路径。`bashExecution` 消息没有受审变体，只得诊断。
@@ -387,7 +390,7 @@ agent 列出四个“版本”；`write_manifest` 现只列出 claude、codex、
 | `codex-exec-v1` / 0.174.0 | 加入（`joined`），修复轮 1 撤回（`withdrawn`，见下） | `exec-read-file-success` 的帧种类、顺序与键路径和 0.171.0 完全相同（`thread.started`、`turn.started` 前两条配置弃用 `error` 项、agent_message、command_execution 开始/完成、`turn.completed` 与 usage），没有需要判定的新成员；`codex-rs/exec/src/exec_events.rs` 在 rust-v0.174.0 与 rust-v0.171.0 字节相同（`dafa872d…c5e0`，与 S1-c 钉住的相同），`event_processor_with_jsonl_output.rs` 只多一个 import 和一个被忽略的 `&[PathUri]` 参数（`cf0e909f…` → `8a79d940…`）；exec 登记表 8 种类型、来源标签与 0.171.0 相同；`exec --help` 选项不变（`codex --help` 多出云端启动选项 `--cloud`、`--env`） |
 | `pi-rpc-v1` / 1.8.0 | 加入（`joined`） | `rpc-read-file-success` 的每个成员都已在受审表中：assistant 的 `thinking` 内容块（`thinking`、`thinkingSignature`）与 `thinking_*` 消息事件按“不投影”登记，assistant `message_end` 的 `durationMs`、`rawStopReason`、`thinkingLevel` 与 usage 的 `reasoning` 为 reviewed_ignored，system 消息的顶层成员与 1.6.1 相同；类型来源：pi-agent-core `dist/types.d.ts` 字节相同（`dbdda5a3…`），`docs/rpc.md`、`docs/json.md`、`docs/rpc-extension-ui.md` 与 1.6.1 字节相同（npm 包比对），`dist/core/agent-session.d.ts`（`9aac1437…` → `20a47452…`）只增加树导航与私有提示辅助函数，pi-ai `dist/types.d.ts`（`e1cdc7dd…` → `c4563613…`）增加图像 API 名称与请求选项（不是流成员）和可选的 `Usage.imageOutput`；known-frames 与 1.6.1 相同（26 键，来源标签相同）；`--help` 只多 `--agent-dir`（配置目录的启动选项，HoH 通过 `PI_CODING_AGENT_DIR` 设置） |
 | `pi-rpc-v1` 新成员 `Usage.imageOutput` | reviewed_ignored | 类型来源注明是图像输出 token、`output` 的子集（与 `reasoning` 同类）；公开用量只映射 input/output/totalTokens/cost；登记在 assistant `message_end` 的 `usage`，本录制中未出现；测试钉住带该成员的 usage 无发现 |
-| `codex-app-server-v1` / 0.174.0 | **不加入**，`schema_closed=NOT_RUN`，App Server 公开组 NOT_RUN（S2-b' 处理） | 见下 |
+| `codex-app-server-v1` / 0.174.0 | **不加入**，`schema_closed=NOT_RUN`，App Server 公开组 NOT_RUN（S2-b' 处理）；S2-b' 起由新族 `codex-app-server-v2` 接纳 | 见下与 S2-b' |
 
 族表（`families.json`）为两个版本各加一条 `joined` 参考版本（provenance、known-frames、录制的路径与 sha256、上表依据）并登记
 其 known-frames；`codex-exec-v1` 与 `pi-rpc-v1` 的 `reviewed-keys.json` 只更新来源说明，pi 表多一个 reviewed_ignored 成员
@@ -454,3 +457,90 @@ assistant `message_end` accept 探针，表若丢掉该成员，套件的 `revie
 `agent_snapshot` 块与 node，各 agent 的 relpath 与 hash 处处一致（本机有登记时与 `snapshot.json` 比较），`identity_before` 等于
 `identity_after` 与顶层身份，help hash 等于已提交 help 文件，codex 各 case 由快照 launcher 运行，Pi 的 6 个隔离报告按
 `pi_isolation_problems` 判定且顺序与探针一致。审查者的变异 M2、M4、M6 及其邻近变异都使检查变红。
+
+## S2-b'：Codex App Server 0.174.0 的最终回答扣留（CR-054，方案 A；自测，非验收）
+
+M4-T11 S2-b' 按 CR-054（owner 方案 A）接纳 C' 的 codex App Server 0.174.0。rust-v0.174.0 的展示判定
+（`AgentMessageModeration.display`）只出现在最终回答的 `item/completed` 上，增量与 `item/started` 不受其约束，
+`turn/moderationMetadata` 为实验接口（未启用 experimentalApi，不会收到）。因此最终回答在其 `item/completed` 之前一律扣留，
+完成时按该帧的判定整段发布或替换。以下为自测记录，不是验收。
+
+**新族而非修订（ADR-043 决定 3）。** 新增 `codex-app-server-v2`（映射修订 1，参考版本 0.174.0，角色 `recorded-reference`），
+不修订 `codex-app-server-v1`：一个族只有一份受审快照，若把 v1 的快照换成 0.174.0 的，0.166.0 的 `schema_closed` 即成
+NOT_RUN（违背“0.166.0 行为不变”）；且 agentMessage 的发布语义不同（v1 逐增量流式，v2 扣留后整段发布），属于“字段语义无法
+共享时另建族”。选择谓词互补：v1 要求 `ThreadItem` 的 `agentMessage` 变体都不在 `properties` 中列出 `moderation`
+（`thread_item_members_absent`），v2 要求某个变体列出它（`thread_item_members`），一份 schema 只满足其一；变体的其他内容
+（如未受审关键字）由选中族的封闭比较判定（不符即 `schema_closed=NOT_RUN`）；族表加载时校验：有
+`final_answer_hold` 的族必须声明该成员存在，同 transport 的其他族必须声明其不存在，任何 schema 都不会同时命中两族。
+内建 App Server 登记表（选择之前的分类）仍是两族登记表的交集，即 0.166.0 的登记表（0.174.0 只多两个键）。
+
+**扣留的实现（CR-054 第 3 节）。**
+
+- 状态只在规范化器内：`held` 按 item id 记一个定长枚举（`Streamed`、`Held(相位标签)`、`Done`），不存任何增量正文；
+  被扣留的增量只计入聚合诊断 `final_answer_held`（首次一条带说明，流结束时一条带计数），不进合并缓冲，也不进入队列。
+  没有新增缓冲，没有新增或放宽任何上限；队列、分段预算不变；不启用 experimentalApi。
+- 分类看消息的第一帧（3.1）：`commentary`、`partial_answer` 照旧流式；`final_answer`、缺失、null 与枚举外的相位都扣留；
+  第一帧就是增量（没有 `item/started`）的消息相位未知，同样扣留（标签 `unstarted`）。被扣留消息的第一帧产出其块的登记
+  缺口（见下文 3.6），因此该 `item/started` 不再得到 `private_or_unmapped_native_frame` 诊断；流式消息的 `item/started`
+  仍只得该诊断（与 v1 相同）。
+- 发布走既有路径（3.4）：完成帧之前的待合并文本先按原样冲出，然后在完成帧的接收位置产出一条消息部件（块
+  `message/<id>`，即登记时带缺口的同一块，`first_offset` 0，`complete=true`），与其他部件一样经同一队列、同一分段规则（超过 16 KiB 的正文外置为段）
+  写入。判定表：moderation 缺失或 null、`moderated=false` 且无 display、`show`（有无 annotation）→ 正文整段；`hide` → 只发布
+  “回答已被替换”通知，写明替换类别 `wellbeingPromptHelpline`（`name` 为类别，活动 `final_answer_replaced`）；`block` → “回答已
+  被拦截”通知，写明原因类别 `protection`/`cyber`，不含 `protectionType`、`trustedAccess`（活动 `final_answer_blocked`）；
+  `moderated=true` 而无 display、未知 mode/version/变体、成员或类型不符、不可解析 → 无类别的拦截通知加诊断
+  `final_answer_display_unrecognised`（写明族、修订、消息 id 与路径/类型原因，不写任何值）。通知永不为空。
+- 判定由严格读取器读取：受审表把 `moderation` 登记为决定成员（`decisions`），守卫不检查其内部，交给读取器按 0.174.0 schema
+  逐成员判定；这样未知判定得到 3.4 要求的拦截通知与诊断，而不是守卫的缺口。其余成员仍由守卫检查（如完成帧多出未受审键，
+  守卫拒绝，该块除登记缺口外只多守卫的一个缺口，结束时不再补）。
+- 完成永不到来（3.6）：被扣留消息的块在其第一帧（通常是 `item/started`，没有时为第一个增量）就登记：在该帧的接收位置写
+  一个缺口 `final_answer_withheld`（`native_item_id` 写明起始相位与块），无正文、不完整，与其他部件一样经队列落库。之后
+  若回合结束（`turn/completed`）或流结束（EOF、进程被杀，均走读取器的 `flush`）而完成帧未到，该块就停在这个状态：无正文，
+  永不完整；迟到的完成帧与增量都不再发布。**登记时机的选择：在第一帧登记，而不是在终止时补登。** 取消时宿主中止该
+  attempt 的 runner（`crates/hoh-app/src/host/control.rs` 的 `cancel` 对在途任务 `task.abort()`），读取器结束时的 `flush`
+  与其后的部件不会再落库（attempt 只得 `public/interrupted` 缺口，原因 `CANCELLED`）；只有在第一帧就落库的登记缺口能使被
+  取消的扣留块仍然存在且带缺口（M4-T11 S2-b' 产品测试先按终止时补登实现，取消变体因此为红，据此改为第一帧登记）。登记用
+  缺口而不是空消息：空消息部件会被读成“空回答”，CR 禁止以空块充当替换。判定到达时（show/hide/block/无法识别）在同一块上
+  追加完成的部件，块上的登记缺口表示该消息的增量未逐条发布。状态仍为每条消息一个定长枚举。
+- 已流式的消息在完成时被限制（3.7/第 6 节）：已发布的前缀保留，未发布的尾部与待合并文本丢弃，块永不完整，记缺口
+  `streamed_answer_display_restricted` 与同名聚合诊断（流结束时给出计数）。
+- 其余（3.8）：commentary、partial_answer、工具开始/结束、用量、错误与 v1 相同。
+- 超过 1 MiB 的 `item/completed` 帧（REQ-027 行为 7）在规范化之前由帧读取器拒绝：attempt `FAILED/PROTOCOL_FRAME_TOO_LARGE`，
+  被扣留的正文从未发布，该块只有登记时的扣留缺口。
+- exec 不变：同一实现的 exec 仍因 `display_decision_absent` FAIL 而 unsupported（S2-b3 修复轮 1）。
+
+**0.174.0 封闭子图的新成员（S1-c 方法，逐成员判定；分类写在 `codex-app-server-v2/schema-snapshot.json`）。**
+
+| 成员 | 判定 | 依据 |
+| --- | --- | --- |
+| `item/agentMessage.moderation` | mapped（决定成员，严格读取器读取） | 最终回答的展示判定，CR-054 3.4 |
+| `item/agentMessage.phase` | mapped（v1 为 reviewed_ignored） | 扣留分类，CR-054 3.1 |
+| `AgentMessageModeration.{display, moderated, promptWellbeingResults}` | mapped | 读取器读 display/moderated；`promptWellbeingResults` 只核类型（数组或 null），不公开 |
+| `AgentMessageDisplay` 三个变体的 `mode`、`version`、`annotation`、`trustedContacts`、`replacement`、`reason` | mapped | 读取器逐变体校验；只有类别名进入公开通知 |
+| `AnswerAnnotation.{kind, subject}`、`AnswerReplacement.kind`、`BlockReason` 两变体的 `kind` | mapped | 同上；类别名来自 `kind` |
+| `BlockReason.protectionType`、`BlockReason.trustedAccess` | mapped（只校验类型） | 绝不公开（CR-054 3.4） |
+| `HelplineSubject`、`TrustedContacts` | 枚举定义（无对象成员） | 读取器按枚举值校验 |
+| `item/agentMessage.{delivery, questions, memoryCitation}` | reviewed_ignored（同 v1，不变） | CR-054 第 10 节点名的“其他新成员”在 0.166.0 中已存在，v1 已登记为 reviewed_ignored；0.174.0 中定义不变，不投影 |
+| `PromptWellbeingResult.{inputItemId, labels, scores}` | reviewed_ignored | 提示词评估结果，不投影 |
+| `ItemCompletedNotification.contentTokenCount` | reviewed_ignored | schema 注明为完成遥测 |
+| `item/mcpToolCall.environmentId` | reviewed_ignored | 执行位置，不投影 |
+| `CodexErrorInfo` 新变体（anyOf 7→8，路径后移）与新枚举值 | reviewed_ignored（同 v1） | `codexErrorInfo` 整体不公开 |
+| `UserInput` 第 4 变体的 `url`/`fileId`（anyOf） | reviewed_ignored（同 v1 的 `url`） | 非 text 输入不投影 |
+| 登记表新键 `thread/search/partial`、`thread/section/changed` | 不投影（`unprojected`） | 不读取 |
+
+v2 的受审键表是 v1 的副本加上述变化；0.174.0 录制 `app-server-read-file-success` 的每一帧都在其内。快照由独立读取器从
+0.174.0 导出生成（同一读取器在 0.166.0 上逐节点复现 v1 的快照）。0.171.0 的 App Server 仍不接纳：它命中 v2 的选择谓词，但
+子图与 v2 快照不同（`AgentMessageModeration` 无 `promptWellbeingResults`、无 `PromptWellbeingResult`、`CodexErrorInfo` 为旧
+变体），`schema_closed=NOT_RUN`（CR-054 第 6 节：其源码未核实）。0.166.0 仍选 v1，行为不变。
+
+**准入与用例。** 族表新增 v2（`final_answer_hold` 规则、参考版本 0.174.0 的 provenance/known-frames/录制 hash 与上述依据、
+合成公开 fixture `codex-app-server-v2.json`、受审键与快照）；v1 只加选择条件。v2 的必需用例为 v1 的用例加
+`hold_show`、`hold_hide`、`hold_block`、`hold_restricted`、`hold_unfinished`、`hold_streamed_restricted`，预期逐字段手写；
+fixture 的帧均为合成（没有带非 null moderation 的录制）。按录制的 help 与 schema 导出跑整套：0.174.0 的 App Server 公开组
+PASS（`schema_closed` PASS），exec 公开组仍只有 `display_decision_absent` FAIL；嵌入文件变化使 `SUITE_SET_SHA256` 重新计算。
+
+| 族 / 版本 | 判定 | 依据 |
+| --- | --- | --- |
+| `codex-app-server-v2` / 0.174.0 | 加入（`recorded-reference`） | 上表逐成员判定；最终回答按 CR-054 扣留 |
+| `codex-app-server-v1` / 0.174.0 | 不适用（选择 v2） | `agentMessage` 有 `moderation` |
+| `codex-app-server-v2` / 0.171.0 | **不加入**，`schema_closed=NOT_RUN` | 见上 |
