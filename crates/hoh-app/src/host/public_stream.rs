@@ -10,6 +10,8 @@ pub(super) struct Drain {
     loss: hoh_agents::public_stream::Loss,
     executor: Arc<dyn Executor>,
     work: Work,
+    /// Where the held answers' registrations it could not store are kept for the attempt's end ([`Drain::drop`]).
+    shared: Option<Arc<Shared>>,
 }
 /// What the process-end gap says: why the public stream ended early, and what of it was lost (M4T09R-301). The store
 /// builds its event with the attempt's identity in the attempt's end transaction (DC-M4T09c).
@@ -32,6 +34,7 @@ const GAP_RETRY: [Duration; 2] = [Duration::from_millis(50), Duration::from_mill
 impl Drain {
     pub(super) fn start(shared: Arc<Shared>, executor: Arc<dyn Executor>, work: Work) -> Self {
         let mut loss = hoh_agents::public_stream::Loss::default();
+        let kept = shared.clone();
         let task = executor.take_public_stream(&work).map(|mut receiver| {
             loss = receiver.loss.clone();
             let attempt = work.attempt_id.clone();
@@ -125,6 +128,7 @@ impl Drain {
             loss,
             executor,
             work,
+            shared: Some(kept),
         }
     }
     /// The process-end gap, if the stream ended early or lost output that no gap of its own records.
@@ -153,9 +157,22 @@ impl Drain {
     }
 }
 impl Drop for Drain {
+    /// Aborts the drain (a cancel aborts the runner, [`Drain::finish`] one that outlasts its wait) and keeps the held
+    /// answers' registrations it had not stored for the attempt's end, which writes each with its gap in that end's
+    /// transaction (CR-054 section 3.6; M4-T11 S2-b' fix 1, review A probe c: a cancel while public storage is busy).
     fn drop(&mut self) {
         if let Some(task) = &self.task {
             task.abort();
+        }
+        let registrations = self.loss.unsettled_registrations();
+        if let Some(shared) = &self.shared
+            && !registrations.is_empty()
+        {
+            shared.store.keep_unwritten_public(
+                &self.work.attempt_id,
+                self.work.assignment.role_epoch,
+                registrations,
+            );
         }
         self.executor.release_public_stream(&self.work);
     }
@@ -320,6 +337,7 @@ mod tests {
             loss: hoh_agents::public_stream::Loss::default(),
             executor: Arc::new(Idle),
             work: work(None),
+            shared: None,
         };
         assert!(
             tokio::time::timeout(Duration::from_millis(20), drain.finish())

@@ -97,7 +97,8 @@ pub enum Selection {
     /// method of `methods` and none of `methods_absent`, its `ThreadItem` has a variant for each of
     /// `thread_item_types`, a variant of each type of `thread_item_members` lists each of its members, and no variant
     /// of each type of `thread_item_members_absent` lists any of its members (CR-054: agentMessage's `moderation` tells
-    /// codex-app-server-v2 from codex-app-server-v1; no schema satisfies both).
+    /// codex-app-server-v2 from codex-app-server-v1; no schema satisfies both). Members are read only from closed
+    /// object variants (DC-S2BP-CLOSED): a type with a variant that is no closed object satisfies neither.
     Schema {
         file: String,
         methods: Vec<String>,
@@ -308,7 +309,10 @@ impl Table {
             }
         }
         // CR-054: a hold's decision member selects: each family of the hold's transport names it present (the families
-        // with the hold) or absent (the others), so no schema selects a holding and a streaming family at once.
+        // with the hold) or absent (the others), so no schema selects a holding and a streaming family at once. The two
+        // predicates are complements only because the probe reads both through one reader of a variant's members,
+        // closed_object() (probe::closed's Index::members_of, DC-S2BP-CLOSED): a variant that is no closed object meets
+        // neither, so a schema whose member list cannot be read selects no family.
         for holding in table
             .families
             .iter()

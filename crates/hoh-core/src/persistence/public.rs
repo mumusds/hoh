@@ -2,7 +2,7 @@
 use super::{PersistError, sqlite_error, writer};
 use crate::{
     ids::child_id,
-    public_output::{PublicEndGap, PublicKind, PublicPart},
+    public_output::{PublicEndGap, PublicKind, PublicPart, WITHHELD},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
@@ -165,7 +165,22 @@ pub(super) fn native(
     ctx: &writer::Ctx<'_>,
 ) -> Result<Option<i64>, PersistError> {
     let tx = writer::begin(conn, ctx)?;
-    let Some(id) = identity(&tx, attempt)? else {
+    let (seq, written) = native_in(&tx, attempt, epoch, part, ctx)?;
+    if written {
+        writer::commit(tx, ctx)?;
+    }
+    Ok(Some(seq))
+}
+
+/// [`native`] in `tx`: the part's event seq, and whether it was written now (false: stored before).
+fn native_in(
+    tx: &Transaction<'_>,
+    attempt: &str,
+    epoch: i64,
+    part: &PublicPart,
+    ctx: &writer::Ctx<'_>,
+) -> Result<(i64, bool), PersistError> {
+    let Some(id) = identity(tx, attempt)? else {
         return Err(PersistError::IntegrityViolation(
             "public output has no attempt".into(),
         ));
@@ -177,7 +192,7 @@ pub(super) fn native(
     }
     let prior:Option<i64>=tx.query_row("SELECT created_seq FROM public_native_parts WHERE attempt_id=?1 AND native_stream=?2 AND native_item_id=?3 AND part=?4",params![attempt,part.native_stream,part.native_item_id,sql_number(part.part)?],|r|r.get(0)).optional().map_err(sqlite_error)?;
     if let Some(seq) = prior {
-        return Ok(Some(seq));
+        return Ok((seq, false));
     }
     let block = child_id(
         attempt,
@@ -192,10 +207,9 @@ pub(super) fn native(
         let reason = part.activity.as_deref().unwrap_or("native_gap");
         let mut fields = place(part);
         fields.insert("activity".into(), json!(part.activity));
-        let seq = writer::insert_event(&tx, &gap(&id, attempt, &key, &block, reason, fields))?;
+        let seq = writer::insert_event(tx, &gap(&id, attempt, &key, &block, reason, fields))?;
         tx.execute("INSERT INTO public_native_parts(attempt_id,native_stream,native_item_id,part,block_id,received_offset,created_seq) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![attempt,part.native_stream,part.native_item_id,sql_number(part.part)?,block,sql_number(part.received_offset)?,seq]).map_err(sqlite_error)?;
-        writer::commit(tx, ctx)?;
-        return Ok(Some(seq));
+        return Ok((seq, true));
     }
     let Identity {
         project,
@@ -232,8 +246,7 @@ pub(super) fn native(
                 ],
             )
             .map_err(sqlite_error)?;
-            writer::commit(tx, ctx)?;
-            return Ok(Some(seq));
+            return Ok((seq, true));
         }
         // Unverifiable echo: never impersonate a new accepted user submission; record its native source explicitly.
         let block = child_id(
@@ -268,7 +281,7 @@ pub(super) fn native(
             ),
         );
         let seq = writer::insert_event(
-            &tx,
+            tx,
             &writer::NewEvent {
                 intent: writer::Intent::Record,
                 project_id: project,
@@ -291,8 +304,7 @@ pub(super) fn native(
             ],
         )
         .map_err(sqlite_error)?;
-        writer::commit(tx, ctx)?;
-        return Ok(Some(seq));
+        return Ok((seq, true));
     }
     let mut payload = json!({"block_id":block,"attempt_id":attempt,"run_id":run,"task_id":task,"role":role,"role_epoch":epoch,"session_id":session,"config_revision":revision,"spec_id":spec,"native_stream":part.native_stream,"native_item_id":part.native_item_id,"received_offset":part.received_offset,"part":part.part,"stream":part.stream,"first_offset":part.first_offset,"speaker":part.speaker,"name":part.name,"activity":part.activity,"model":part.model,"usage":part.usage,"redacted":part.redacted,"complete":part.complete,"current":current,"sha256":digest(&part.text)});
     if let Some(frame_kind) = &part.frame_kind {
@@ -301,11 +313,11 @@ pub(super) fn native(
     if let Some(count) = part.count {
         payload["count"] = json!(count);
     }
-    let segments = body(&tx, &part.text, &mut payload, ctx, true)?;
+    let segments = body(tx, &part.text, &mut payload, ctx, true)?;
     let event_id = child_id(attempt, &key);
     // Record semantics preserve a stopped attempt's history without moving its Run or current activity.
     let seq = writer::insert_event(
-        &tx,
+        tx,
         &writer::NewEvent {
             intent: writer::Intent::Record,
             project_id: project,
@@ -316,7 +328,7 @@ pub(super) fn native(
         },
     )?;
     occurrences(
-        &tx,
+        tx,
         &segments,
         Some(attempt),
         None,
@@ -326,8 +338,7 @@ pub(super) fn native(
         seq,
     )?;
     tx.execute("INSERT INTO public_native_parts(attempt_id,native_stream,native_item_id,part,block_id,received_offset,created_seq) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![attempt,part.native_stream,part.native_item_id,sql_number(part.part)?,block,sql_number(part.received_offset)?,seq]).map_err(sqlite_error)?;
-    writer::commit(tx, ctx)?;
-    Ok(Some(seq))
+    Ok((seq, true))
 }
 
 /// The gap of a dropped public body (M4T09R-201): the identity [`native`] binds, the dropped part's place
@@ -526,6 +537,88 @@ pub(super) fn interrupted(
         tx,
         &gap(&id, attempt, key, &block, reason, serde_json::Map::new()),
     )?;
+    Ok(())
+}
+
+/// CR-054 section 3.6 at an attempt's end, in that end's transaction (M4-T11 S2-b' fix 1): first the held answers'
+/// registrations its aborted drain could not store ([`writer::Unwritten`], a cancel while public storage was busy),
+/// then one gap on each registered block that nothing complete and no gap came on: the held block's own gap, with its
+/// registration's identity (native item id naming the phase and the message, receive offset), history (`current`
+/// false). A block published whole (or as its notice) reads complete, with no gap; one never completed never does.
+/// Idempotent: the gap is a native part of its own (`<registration>/gap`).
+pub(super) fn withheld(
+    tx: &Transaction<'_>,
+    attempt: &str,
+    ctx: &writer::Ctx<'_>,
+) -> Result<(), PersistError> {
+    for (epoch, part) in ctx.unwritten.map(|u| u.of(attempt)).unwrap_or_default() {
+        match native_in(tx, attempt, epoch, &part, ctx) {
+            Ok(_) | Err(PersistError::IntegrityViolation(_)) => {}
+            Err(other) => return Err(other),
+        }
+    }
+    let registrations: Vec<(String, String, i64, Value)> = {
+        let mut statement = tx
+            .prepare(
+                "SELECT p.native_stream,p.block_id,p.created_seq,e.payload_json FROM public_native_parts p \
+                 JOIN events e ON e.seq=p.created_seq WHERE p.attempt_id=?1 AND substr(p.native_item_id,1,9)='withheld/' \
+                 AND json_extract(e.payload_json,'$.activity')=?2 AND json_extract(e.payload_json,'$.reason') IS NULL \
+                 ORDER BY p.created_seq",
+            )
+            .map_err(sqlite_error)?;
+        let rows = statement
+            .query_map(params![attempt, WITHHELD], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sqlite_error)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (stream, block, seq, payload) = row.map_err(sqlite_error)?;
+            let payload: Value = serde_json::from_str(&payload).map_err(|e| {
+                PersistError::IntegrityViolation(format!("public registration payload: {e}"))
+            })?;
+            out.push((stream, block, seq, payload));
+        }
+        out
+    };
+    if registrations.is_empty() {
+        return Ok(());
+    }
+    let mut id = identity(tx, attempt)?.ok_or_else(|| {
+        PersistError::IntegrityViolation("withheld public answer has no attempt".into())
+    })?;
+    id.current = false;
+    for (stream, block, _, registration) in registrations {
+        // A gap is the one part with a `reason` (the gap builder's); a complete part reads `complete` true.
+        let ended: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM public_native_parts p JOIN events e ON e.seq=p.created_seq \
+                 WHERE p.attempt_id=?1 AND p.block_id=?2 AND (json_extract(e.payload_json,'$.reason') IS NOT NULL \
+                 OR json_extract(e.payload_json,'$.complete')=1))",
+                params![attempt, block],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_error)?;
+        if ended {
+            continue;
+        }
+        let native = registration["native_item_id"].as_str().unwrap_or_default();
+        let item = format!("{native}/gap");
+        let mut fields = serde_json::Map::new();
+        for name in ["native_stream", "received_offset", "stream", "first_offset"] {
+            fields.insert(name.into(), registration[name].clone());
+        }
+        fields.insert("native_item_id".into(), json!(native));
+        fields.insert("activity".into(), json!(WITHHELD));
+        let key = format!("public/withheld/{stream}/{native}");
+        let seq = writer::insert_event(tx, &gap(&id, attempt, &key, &block, WITHHELD, fields))?;
+        tx.execute("INSERT INTO public_native_parts(attempt_id,native_stream,native_item_id,part,block_id,received_offset,created_seq) VALUES(?1,?2,?3,0,?4,?5,?6)",params![attempt,stream,item,block,registration["received_offset"].as_i64().unwrap_or(0),seq]).map_err(sqlite_error)?;
+    }
     Ok(())
 }
 

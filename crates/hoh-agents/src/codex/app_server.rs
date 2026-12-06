@@ -60,6 +60,17 @@ enum Phase {
     Done,
 }
 
+/// A completed agentMessage's contribution to the turn's final text (input.applied.answer, supervision decision lines,
+/// verifiers' reports): its text only when its display decision lets the text be published whole (CR-054 section 3.4:
+/// `moderation` absent or null, moderated false, show), otherwise the notice HoH publishes in its place, never a piece
+/// of the text (M4-T11 S2-b' fix 1, review A probe b).
+fn reply_of(item: &Value) -> Option<String> {
+    match crate::public_stream::hold::decision(item.get("moderation")).notice() {
+        None => item["text"].as_str().map(str::to_owned),
+        Some((notice, _, _)) => Some(notice),
+    }
+}
+
 /// Our side of the JSON-RPC connection: lines go to a writer task, so writing never holds up the loop.
 struct Conn {
     lines: Option<mpsc::UnboundedSender<Vec<u8>>>,
@@ -463,8 +474,9 @@ impl State<'_> {
                     payload,
                 )
                 .await?;
-                if method == "item/completed" && kind == "agentMessage" {
-                    self.reply = item["text"].as_str().map(str::to_owned);
+                if method == "item/completed" && kind == "agentMessage" && self.phase < Phase::Done
+                {
+                    self.reply = reply_of(item);
                 }
                 if method == "item/started" && !is_text_item(kind) {
                     self.tool_started = true;

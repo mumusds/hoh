@@ -182,11 +182,27 @@ impl<'a> Index<'a> {
         Ok(Index { methods, items })
     }
 
+    /// The members of every `ThreadItem` variant of type `t`, each read through [`closed_object`] (DC-S2BP-CLOSED, the
+    /// class of S2B3-R-350: every reader of a variant's members): `None` when `ThreadItem` has no such variant, `Err`
+    /// naming the first variant that is no closed object (a keyword beside its `properties` could add or allow a member
+    /// that `properties` does not list, so no member is read from it).
+    fn members_of(&self, t: &str) -> Option<Result<Vec<&'a Map<String, Value>>, String>> {
+        let variants = self.items.get(t)?;
+        Some(
+            variants
+                .iter()
+                .map(|v| closed_object(v).map_err(|why| format!("ThreadItem {t} {why}")))
+                .collect(),
+        )
+    }
+
     /// Whether the file satisfies a family's selection predicate ([`Selection::Schema`]): it lists every method of
-    /// `methods` and none of `absent`, `ThreadItem` has every variant of `types`, a variant of each type of `members`
-    /// lists each of its members in its `properties`, and no variant of each type of `members_absent` lists any of its
-    /// members there: the exact complement, so one schema meets either predicate, never both (whatever else a variant
-    /// holds is the closed comparison's, which stays undecided on it).
+    /// `methods` and none of `absent`, `ThreadItem` has every variant of `types`, every variant of each type of
+    /// `members` and of `members_absent` is a closed object ([`Index::members_of`], DC-S2BP-CLOSED), a variant of each
+    /// type of `members` lists each of its members in its `properties`, and no variant of each type of
+    /// `members_absent` lists any of its members there: on closed variants the exact complement, so one schema meets
+    /// either predicate, never both; a variant that is no closed object meets neither (no family; whatever else a
+    /// closed variant holds is the closed comparison's, which stays undecided on it).
     fn selects(
         &self,
         methods: &[String],
@@ -202,24 +218,20 @@ impl<'a> Index<'a> {
                 .iter()
                 .all(|m| !self.methods.contains_key(m.as_str()))
             && types.iter().all(|t| self.items.contains_key(t.as_str()))
-            && members.iter().all(|(t, names)| {
-                names.iter().all(|name| {
-                    self.items.get(t.as_str()).is_some_and(|variants| {
-                        variants
-                            .iter()
-                            .any(|v| v["properties"].get(name.as_str()).is_some())
-                    })
-                })
+            && members.iter().all(|(t, names)| match self.members_of(t) {
+                Some(Ok(variants)) => names
+                    .iter()
+                    .all(|name| variants.iter().any(|p| p.contains_key(name.as_str()))),
+                _ => false,
             })
-            && members_absent.iter().all(|(t, names)| {
-                self.items.get(t.as_str()).is_some_and(|variants| {
-                    variants.iter().all(|v| {
-                        names
-                            .iter()
-                            .all(|name| v["properties"].get(name.as_str()).is_none())
-                    })
+            && members_absent
+                .iter()
+                .all(|(t, names)| match self.members_of(t) {
+                    Some(Ok(variants)) => variants
+                        .iter()
+                        .all(|p| names.iter().all(|name| !p.contains_key(name.as_str()))),
+                    _ => false,
                 })
-            })
     }
 }
 
@@ -302,26 +314,26 @@ fn displays(
 }
 
 /// `display_decision_absent` from the indexed schema (M4-T11 S2-b3 fix 1): the members of the one `ThreadItem` variant
-/// `rule.thread_item_type`, read only from a closed object variant ([`closed_object`], S2B3-R-350: any keyword that
-/// could add or allow a member the rule does not read leaves it unknown). A decision member present: no (the transport
+/// `rule.thread_item_type`, read only from a closed object variant ([`Index::members_of`], S2B3-R-350, DC-S2BP-CLOSED:
+/// any keyword that could add or allow a member the rule does not read leaves it unknown). A decision member present: no (the transport
 /// drops a decision the implementation makes); otherwise a member outside the reviewed ones, or no single such
 /// variant: unknown; only reviewed members: yes. The members are compared by name only; what a reviewed member's
 /// definition holds is the App Server's `schema_closed`.
 fn display_decision(rule: &DisplayDecision, index: &Index) -> (Truth, String) {
     let item = &rule.thread_item_type;
-    let variant = match index.items.get(item.as_str()).map(Vec::as_slice) {
-        Some([variant]) => variant,
-        Some(several) => {
+    let variants = match index.members_of(item) {
+        Some(Ok(variants)) => variants,
+        Some(Err(why)) => return (Truth::Unknown, why),
+        None => return (Truth::Unknown, format!("ThreadItem has no {item} variant")),
+    };
+    let properties = match variants.as_slice() {
+        [properties] => *properties,
+        several => {
             return (
                 Truth::Unknown,
                 format!("ThreadItem has {} {item} variants", several.len()),
             );
         }
-        None => return (Truth::Unknown, format!("ThreadItem has no {item} variant")),
-    };
-    let properties = match closed_object(variant) {
-        Ok(properties) => properties,
-        Err(why) => return (Truth::Unknown, format!("ThreadItem {item} {why}")),
     };
     let members: BTreeSet<&str> = properties.keys().map(String::as_str).collect();
     let decisions: Vec<&str> = rule
@@ -718,16 +730,24 @@ pub(super) fn compare(family: &public::Family, file: &Value, work: &Work) -> (Tr
         if let Some(reviewed) = snapshot.nodes.get(name)
             && crate::compat::canonical(node) != crate::compat::canonical(reviewed)
         {
-            let props = |v: &Value| -> BTreeSet<String> {
-                v["properties"]
-                    .as_object()
-                    .map(|p| p.keys().cloned().collect())
-                    .unwrap_or_default()
+            // A node's members are read through closed_object() (DC-S2BP-CLOSED): one that is no closed object is named
+            // with what opens it, never described by its `properties` alone.
+            let (now, was) = match (closed_object(node), closed_object(reviewed)) {
+                (Ok(now), Ok(was)) => (now, was),
+                (Err(why), _) => {
+                    changed.push(format!("{name} ({why})"));
+                    continue;
+                }
+                (_, Err(why)) => {
+                    changed.push(format!("{name} (reviewed as one that {why})"));
+                    continue;
+                }
             };
-            let (now, was) = (props(node), props(reviewed));
-            let new: Vec<&String> = now.difference(&was).collect();
-            let gone: Vec<&String> = was.difference(&now).collect();
-            let other: Vec<&String> = now
+            let (now, was): (BTreeSet<&String>, BTreeSet<&String>) =
+                (now.keys().collect(), was.keys().collect());
+            let new: Vec<&&String> = now.difference(&was).collect();
+            let gone: Vec<&&String> = was.difference(&now).collect();
+            let other: Vec<&&String> = now
                 .intersection(&was)
                 .filter(|p| node["properties"][p.as_str()] != reviewed["properties"][p.as_str()])
                 .collect();

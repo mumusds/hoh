@@ -7,9 +7,14 @@ use serde_json::{Map, Value};
 
 /// A held final answer's diagnostic, aggregated: its first held delta at once, the count at the stream's end.
 pub const HELD: &str = "final_answer_held";
-/// The gap a held answer's block is registered with at its first frame, before any end (section 3.6): no body, never
-/// complete; all its block has when its completion never comes (the stream's end, a kill, a cancel, the turn's end).
-pub const WITHHELD: &str = "final_answer_withheld";
+/// A held answer's registration at its first frame, before any end (section 3.6; M4-T11 S2-b' fix 1): a diagnostic on
+/// its block with no body, never complete, never a gap, so a block later published whole reads complete; when its
+/// completion never comes (the stream's end, a kill, a cancel, the turn's end) the attempt's end writes the block's one
+/// gap (hoh-core `public::withheld`).
+pub const WITHHELD: &str = hoh_core::public_output::WITHHELD;
+/// A held answer's item id reused by an item of another type (M4-T11 S2-b' fix 1, review A probe e): that item publishes
+/// nothing on the held id's blocks (a gap instead), so the held text can never come out as its output.
+pub const ID_REUSED: &str = "final_answer_item_id_reused";
 /// The notice of a hidden answer (`hide`).
 pub const REPLACED: &str = "final_answer_replaced";
 /// The notice of a blocked answer (`block`, or a decision HoH does not recognise).
@@ -21,6 +26,9 @@ pub const STREAMED_RESTRICTED: &str = "streamed_answer_display_restricted";
 
 /// The first held delta's diagnostic text.
 pub const HELD_TEXT: &str = "最终回答在 item/completed 之前扣留：其增量不发布，完成时按 Codex 的展示判定整段发布或替换（CR-054）";
+/// The diagnostic text of a held item id reused by another item type.
+pub const ID_REUSED_TEXT: &str =
+    "最终回答的 item id 被另一类型的 item 复用：该 item 不发布，其 block 记缺口（CR-054）";
 /// The first restricted streamed message's diagnostic text.
 pub const STREAMED_RESTRICTED_TEXT: &str = "流式消息在 item/completed 时被 Codex 的展示判定限制：已发布部分保留，\
      不再完成，其余不公开（CR-054）";

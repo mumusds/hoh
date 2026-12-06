@@ -370,17 +370,19 @@ impl Normalizer {
             .collect()
     }
     /// CR-054 section 3.6, the held block's registration at its message's first frame (item/started, or a first delta):
-    /// one gap on its block at that frame's receive `offset`, naming the phase it started with, no body, never complete.
-    /// It is stored as the frame is, before any end: the host's cancel stops the attempt's reader and drain before the
-    /// stream's end could add anything (host/control.rs `cancel` aborts the runner), so only a block registered here has
-    /// its gap whatever ends the turn. A decided answer's part goes on the same block at its item/completed.
+    /// one diagnostic on its block at that frame's receive `offset`, its native id naming the phase it started with and
+    /// the message, no body, never complete, and no gap (M4-T11 S2-b' fix 1, review A (f): a block later published whole
+    /// reads complete). It is stored as the frame is, before any end; when the answer's completion never comes the
+    /// attempt's end writes the block's one gap from it (hoh-core `public::withheld`, in the end's transaction, also for
+    /// a registration an aborted drain could not store: `Store::keep_unwritten_public`). A decided answer's part goes on
+    /// the same block at its item/completed.
     fn register_held(&mut self, id: &str, phase: &str, offset: u64) -> PublicPart {
         let block = format!("message/{id}");
         let mut p = self.part_already_redacted(
-            format!("gap/{offset}/{}/{phase}/{block}", hold::WITHHELD),
+            format!("withheld/{offset}/{phase}/{block}"),
             block,
             offset,
-            PublicKind::Gap,
+            PublicKind::Diagnostic,
             String::new(),
             false,
         );
@@ -389,7 +391,7 @@ impl Normalizer {
     }
     /// CR-054 section 3.6: every held answer whose item/completed has not come by the turn's end (turn/completed) or the
     /// stream's end ([`Self::flush`]) is never published: nothing of it is accepted afterwards (a late item/completed,
-    /// a delta); its block keeps the gap it was registered with ([`Self::register_held`]).
+    /// a delta); its block has its registration ([`Self::register_held`]) and gets its gap at the attempt's end.
     fn withhold(&mut self) {
         for hold in self.held.values_mut() {
             if matches!(hold, hold::Hold::Held(_)) {
@@ -1154,7 +1156,26 @@ impl Normalizer {
             };
             let done = matches!(method, "item/completed" | "item.completed");
             let key = format!("{method}/{id}");
-            match item["type"].as_str().unwrap_or("") {
+            let kind = item["type"].as_str().unwrap_or("");
+            if app
+                && self.hold
+                && kind != "agentMessage"
+                && matches!(
+                    self.held.get(id),
+                    Some(hold::Hold::Held(_) | hold::Hold::Done)
+                )
+            {
+                // M4-T11 S2-b' fix 1 (review A probe e): an item of another type under a held answer's id publishes
+                // nothing (its output could be the held text): a diagnostic, and a gap on each block it would write.
+                *handled = true;
+                out.extend(self.record_unmapped(hold::ID_REUSED, f, offset, hold::ID_REUSED_TEXT));
+                let (streams, others) = self.blocks(f, offset);
+                for (block, _) in streams.into_iter().chain(others) {
+                    out.extend(self.taint_for(&block, offset, hold::ID_REUSED));
+                }
+                return out;
+            }
+            match kind {
                 "agentMessage" if app && self.hold && !done => {
                     // CR-054 section 3.1: the first frame decides whether the message streams or is held; item/started
                     // itself stays unpublished (its diagnostic, as codex-app-server-v1's).
@@ -1820,8 +1841,11 @@ pub struct Loss(Arc<std::sync::Mutex<LossState>>);
 #[derive(Debug, Default)]
 struct LossState {
     summary: LossSummary,
-    /// Parts handed to the queue and not yet settled by the drain, in queue order: (ticket, offset, bytes).
-    queued: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Parts handed to the queue and not yet settled by the drain, in queue order: (ticket, offset, bytes, the part when
+    /// it is a held answer's registration).
+    queued: std::collections::VecDeque<(u64, u64, u64, Option<PublicPart>)>,
+    /// Held answers' registrations lost before the drain had them (M4-T11 S2-b' fix 1).
+    lost_registrations: Vec<PublicPart>,
     next: u64,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1856,8 +1880,12 @@ impl Loss {
         let mut s = self.state();
         let id = s.next;
         s.next += 1;
-        s.queued
-            .push_back((id, part.received_offset, part.text.len() as u64));
+        s.queued.push_back((
+            id,
+            part.received_offset,
+            part.text.len() as u64,
+            part.is_withheld_registration().then(|| part.clone()),
+        ));
         Ticket {
             loss: self,
             id,
@@ -1880,11 +1908,17 @@ impl Loss {
             s.summary.dropped += 1;
         } else {
             s.summary.unrecorded += 1;
+            if part.is_withheld_registration() {
+                s.lost_registrations.push(part.clone());
+            }
         }
         s.summary.note(part.received_offset, part.text.len() as u64);
     }
     fn lost(&self, part: &PublicPart) {
         let mut s = self.state();
+        if part.is_withheld_registration() {
+            s.lost_registrations.push(part.clone());
+        }
         s.summary.unrecorded += 1;
         s.summary.note(part.received_offset, part.text.len() as u64);
     }
@@ -1897,11 +1931,22 @@ impl Loss {
     pub fn summary(&self) -> LossSummary {
         let s = self.state();
         let mut summary = s.summary.clone();
-        for (_, offset, bytes) in &s.queued {
+        for (_, offset, bytes, _) in &s.queued {
             summary.unrecorded += 1;
             summary.note(*offset, *bytes);
         }
         summary
+    }
+    /// The held answers' registrations (CR-054 section 3.6) not stored: lost before the drain had them, or still queued
+    /// (the drain is gone when this is read, M4-T11 S2-b' fix 1). The host keeps them for the attempt's end
+    /// (`Store::keep_unwritten_public`); one the writer stored after all is stored once.
+    pub fn unsettled_registrations(&self) -> Vec<PublicPart> {
+        let s = self.state();
+        s.lost_registrations
+            .iter()
+            .cloned()
+            .chain(s.queued.iter().filter_map(|(_, _, _, r)| r.clone()))
+            .collect()
     }
 }
 /// A part entering the queue: dropped before it is in the channel, it is counted lost.
@@ -1914,10 +1959,12 @@ impl Drop for Ticket<'_> {
     fn drop(&mut self) {
         if self.armed {
             let mut s = self.loss.state();
-            if let Some(at) = s.queued.iter().position(|(id, _, _)| *id == self.id) {
-                let (_, offset, bytes) = s.queued.remove(at).unwrap_or_default();
+            if let Some(at) = s.queued.iter().position(|(id, _, _, _)| *id == self.id)
+                && let Some((_, offset, bytes, registration)) = s.queued.remove(at)
+            {
                 s.summary.unrecorded += 1;
                 s.summary.note(offset, bytes);
+                s.lost_registrations.extend(registration);
             }
         }
     }
