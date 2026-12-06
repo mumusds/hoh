@@ -547,6 +547,35 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             binding(&s_rebound, "commander").and_then(|b| b["last_activity_at"].as_str()),
             Some("unknown")
         );
+        // Fix9 RED: force the late wake to overtake Focus instead of relying on PTY timing.
+        // Observe the committed epoch-2 turn's settlement, not an arbitrary delay.
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let settled = world.query(&format!(
+                "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+                 WHERE t.run_id = '{run}' AND t.role = 'commander' \
+                   AND a.role_epoch = 2 AND a.state = 'SETTLED'"
+            ))?;
+            if settled != "0" {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "epoch-2 commander did not settle before the red Focus: {:?}",
+                    world.rows(&format!(
+                        "SELECT seq, kind, payload_json FROM events WHERE run_id = '{run}' ORDER BY seq"
+                    ))?
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!(
+            "fix9 late-wake events: {:?}",
+            world.rows(&format!(
+                "SELECT seq, kind, payload_json FROM events WHERE run_id = '{run}' ORDER BY seq"
+            ))?
+        );
         let cmd_focus = pty::focus_role(&mut pty, 32, 140, "commander")?;
         assert!(
             cmd_focus.contains("事件监测中") && cmd_focus.contains("最近活动 未知"),
