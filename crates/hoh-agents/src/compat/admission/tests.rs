@@ -65,10 +65,12 @@ fn test_011_05_a_version_off_the_old_list_is_admitted_after_its_own_verification
             "codex-cli 0.171.0",
             "codex-app-server-v1",
         ),
+        // exec of the moderation-capable 0.171.0 and 0.174.0 is withdrawn (M4-T11 S2-b3 fix 1: their suites record
+        // display_decision_absent FAIL); the predicate admits a record whose every exec case PASSes, as 0.166.0's do.
         (
             Agent::Codex,
             Transport::Exec,
-            "codex-cli 0.171.0",
+            "codex-cli 0.166.0",
             "codex-exec-v1",
         ),
     ] {
@@ -204,8 +206,10 @@ fn probed_with_version(agent: Agent, transport: Transport, version: &str) -> Age
 #[test]
 fn test_011_05_exec_main_branch_needs_its_own_group() {
     // An exec entry (main branch): exec's own public group PASS admits exec; without it (an App Server group recorded
-    // instead, or one exec case short of PASS) exec is unsupported; and an exec entry never admits the App Server.
-    let codex = probed(Agent::Codex, Transport::Exec, "codex-cli 0.171.0");
+    // instead, or one exec case short of PASS) exec is unsupported; and an exec entry never admits the App Server. The
+    // record is the test's own (a suite records display_decision_absent PASS only from an App Server schema of the
+    // implementation, M4-T11 S2-b3 fix 1); 0.171.0's exec is withdrawn, so the version shown is 0.166.0.
+    let codex = probed(Agent::Codex, Transport::Exec, "codex-cli 0.166.0");
     let own = admission(
         Agent::Codex,
         &codex,
@@ -250,8 +254,9 @@ fn test_011_05_exec_main_branch_needs_its_own_group() {
 fn test_011_05_exec_supplementary_branch_needs_its_own_core_and_public_groups() {
     // An App Server entry, a turn on exec (supplementary branch): exec's own public group and the supplemental core
     // group (request conformance and six replays) all PASS admit exec; one supplemental case missing, FAIL or twice, or
-    // exec's group short of PASS, leaves exec unsupported, the App Server still admitted.
-    let codex = probed_codex_app_server();
+    // exec's group short of PASS, leaves exec unsupported, the App Server still admitted. Shown as 0.166.0, whose exec
+    // stays admitted (0.171.0's is withdrawn, M4-T11 S2-b3 fix 1).
+    let codex = probed(Agent::Codex, Transport::AppServer, "codex-cli 0.166.0");
     let full = || {
         let mut cases = with(core_cases(), group(Transport::AppServer, SuiteStatus::Pass));
         cases.extend(group(Transport::Exec, SuiteStatus::Pass));
@@ -559,5 +564,63 @@ fn test_011_05_a_supplemental_not_run_never_admits_exec() {
             granted(&admission, Transport::AppServer).is_some(),
             "{name}: the App Server keeps its own admission"
         );
+    }
+}
+
+#[test]
+fn test_011_05_s2b3_fix1_an_exec_record_short_of_the_display_case_is_unsupported_with_its_reason() {
+    // M4-T11 S2-b3 fix 1 (the lead's exec withdrawal): exec's group records display_decision_absent FAIL when the
+    // implementation makes a final-answer display decision exec drops (0.171.0 and 0.174.0: agentMessage.moderation),
+    // NOT_RUN when no App Server schema shows whether it makes one. Either way exec is unsupported on both branches, the
+    // diagnosis names the case and the reason, and an App Server entry keeps its own admission.
+    let display = "public_stream/exec/codex-exec-v1/display_decision_absent";
+    for (version, status, reason) in [
+        (
+            "codex-cli 0.171.0",
+            SuiteStatus::Fail,
+            "drops the final-answer display decision",
+        ),
+        (
+            "codex-cli 0.174.0",
+            SuiteStatus::Fail,
+            "drops the final-answer display decision",
+        ),
+        ("codex-cli 0.166.0", SuiteStatus::NotRun, "not proven"),
+    ] {
+        let exec = || set(group(Transport::Exec, SuiteStatus::Pass), display, status);
+        let mut cases = with(core_cases(), group(Transport::AppServer, SuiteStatus::Pass));
+        cases.extend(exec());
+        cases.extend(supplemental_group(SuiteStatus::Pass));
+        let supplementary = admission(
+            Agent::Codex,
+            &probed(Agent::Codex, Transport::AppServer, version),
+            cases,
+        );
+        assert!(
+            granted(&supplementary, Transport::AppServer).is_some(),
+            "{version}"
+        );
+        let main = admission(
+            Agent::Codex,
+            &probed(Agent::Codex, Transport::Exec, version),
+            with(core_cases(), exec()),
+        );
+        for admission in [supplementary, main] {
+            let unverified = refused(&admission, Transport::Exec);
+            let listed = match status {
+                SuiteStatus::Fail => &unverified.failed,
+                _ => &unverified.not_run,
+            };
+            assert_eq!(listed, &["display_decision_absent"], "{version}");
+            assert!(
+                unverified.why.contains(reason),
+                "{version}: {}",
+                unverified.why
+            );
+            let text = unverified.text();
+            for needle in [version, "exec", "display_decision_absent", reason] {
+                assert!(text.contains(needle), "{needle} missing from {text}");
+            }
+        }
     }
 }

@@ -1213,8 +1213,9 @@ fn test_011_05_for_mode_does_not_inherit_the_authorization() {
     // An App Server turn's channel, admitted on the App Server, converted for exec (as codex/exec.rs converts it): the
     // authorization is granted again from the same start-time admission for exec's own transport. With no exec group
     // of its own it is unsupported and publishes only the diagnostic; with exec's own groups it is admitted by them;
-    // converted for another agent's mode it is unsupported.
-    let codex = testing::probed(Agent::Codex, Transport::AppServer, "codex-cli 0.171.0");
+    // converted for another agent's mode it is unsupported. Shown as 0.166.0, whose exec stays admitted (0.171.0's is
+    // withdrawn, M4-T11 S2-b3 fix 1).
+    let codex = testing::probed(Agent::Codex, Transport::AppServer, "codex-cli 0.166.0");
     let mut app_only = testing::core_cases();
     app_only.extend(testing::group(Transport::AppServer, SuiteStatus::Pass));
     let (publisher, _rx) = channel(

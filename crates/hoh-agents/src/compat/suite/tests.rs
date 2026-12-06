@@ -210,7 +210,12 @@ fn public_cases(transport: Transport) -> Vec<String> {
         ),
         Transport::Exec => (
             "codex-exec-v1",
-            &["delta_absent", "wait_absent", "reviewed_keys"],
+            &[
+                "delta_absent",
+                "wait_absent",
+                "reviewed_keys",
+                "display_decision_absent",
+            ],
         ),
         Transport::Rpc => ("pi-rpc-v1", &["delta", "wait_absent", "reviewed_keys"]),
     };
@@ -854,20 +859,25 @@ fn test_027_01_public_groups_never_change_the_core_status_or_verdict() -> R {
         if transport == Transport::AppServer {
             groups.push(Transport::Exec);
         }
+        // exec as the entry's own transport has no App Server schema of its implementation: whether that makes a
+        // final-answer display decision exec would drop is unknown (M4-T11 S2-b3 fix 1), its group NOT_RUN.
+        let exec_main = transport == Transport::Exec;
         for group in groups {
             for case in public_cases(group) {
                 let c = result.case(&case).expect("the public case");
-                assert_eq!(
-                    c.status,
-                    SuiteStatus::Pass,
-                    "{agent:?} {case}: {:#?}",
-                    c.findings
-                );
+                let want = match exec_main && case.ends_with("/display_decision_absent") {
+                    true => SuiteStatus::NotRun,
+                    false => SuiteStatus::Pass,
+                };
+                assert_eq!(c.status, want, "{agent:?} {case}: {:#?}", c.findings);
             }
             let cases = result.entry.suite.cases.clone().unwrap_or_default();
             assert_eq!(
                 public::summarize(&cases, group).status,
-                SuiteStatus::Pass,
+                match exec_main {
+                    true => SuiteStatus::NotRun,
+                    false => SuiteStatus::Pass,
+                },
                 "{group:?}"
             );
         }
@@ -965,10 +975,15 @@ fn test_027_01_codex_0_171_0_selects_the_family_but_its_public_group_is_not_run(
     let summary = public::summarize(&cases, Transport::AppServer);
     assert_eq!(summary.status, SuiteStatus::NotRun);
     assert_eq!(summary.not_run, ["schema_closed"]);
-    // exec's group of the same implementation is its own and passes.
+    // exec's group of the same implementation is its own: it fails on the display decision exec drops (its schema's
+    // agentMessage.moderation; M4-T11 S2-b3 fix 1), every other exec case passes.
+    let exec = public::summarize(&cases, Transport::Exec);
     assert_eq!(
-        public::summarize(&cases, Transport::Exec).status,
-        SuiteStatus::Pass
+        (exec.status, exec.failed),
+        (
+            SuiteStatus::Fail,
+            vec!["display_decision_absent".to_owned()]
+        )
     );
     Ok(())
 }
@@ -1010,10 +1025,170 @@ fn test_027_01_s2b3_codex_0_174_0_selects_the_family_but_its_app_server_group_is
     let summary = public::summarize(&cases, Transport::AppServer);
     assert_eq!(summary.status, SuiteStatus::NotRun);
     assert_eq!(summary.not_run, ["schema_closed"]);
+    // Its exec group fails on the display decision exec drops (M4-T11 S2-b3 fix 1: exec withdrawn).
+    let exec = public::summarize(&cases, Transport::Exec);
     assert_eq!(
-        public::summarize(&cases, Transport::Exec).status,
-        SuiteStatus::Pass
+        (exec.status, exec.failed),
+        (
+            SuiteStatus::Fail,
+            vec!["display_decision_absent".to_owned()]
+        )
     );
+    Ok(())
+}
+
+/// A codex `version` as recorded (its helps and its App Server's schema export) answering `exec resume --help` with
+/// the recorded [`recorded_resume_help`], so exec's supplemental group can hold and only the display decision decides.
+fn codex_recorded_with_exec_resume(bin: &Bin, version: &str) -> R {
+    let f = protocol().join("codex").join(version);
+    bin.script(
+        "codex",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n --version) echo 'codex-cli {version}';;\n --help) cat '{f}/help.txt';;\n \
+             exec) case \"$2\" in\n  --help) cat '{f}/help-exec.txt';;\n  \
+             resume) [ \"$3\" = --help ] && cat '{resume}';;\n  *) exit 2;;\n esac;;\n \
+             app-server) case \"$2\" in\n  --help) cat '{f}/help-app-server.txt';;\n  \
+             generate-json-schema) [ \"$3\" = --out ] && mkdir -p \"$4\" && cp -R '{f}/app-server-schema/.' \"$4/\";;\n  \
+             *) exit 2;;\n esac;;\n *) echo \"unknown command $1\" >&2; exit 2;;\nesac\n",
+            f = f.display(),
+            resume = recorded_resume_help().display()
+        ),
+    )
+}
+
+#[test]
+fn test_011_05_s2b3_fix1_exec_of_a_moderation_capable_codex_is_unsupported_naming_the_dropped_decision()
+-> R {
+    // M4-T11 S2-b3 fix 1 (the lead's exec withdrawal): codex exec maps `AgentMessage { text, .. }` and drops the
+    // final-answer display decision (codex-rs/exec/src/event_processor_with_jsonl_output.rs at rust-v0.174.0), so it
+    // would publish the text of a hidden or blocked answer. The same implementation's App Server schema says whether it
+    // makes that decision: 0.171.0 and 0.174.0 (agentMessage.moderation) record display_decision_absent FAIL and their
+    // exec channel is unsupported for that reason while every other exec case and the supplemental group PASS; 0.166.0
+    // stays admitted. No version string decides: the schema export does.
+    for (version, admitted) in [("0.166.0", true), ("0.171.0", false), ("0.174.0", false)] {
+        let bin = Bin::new()?;
+        codex_recorded_with_exec_resume(&bin, version)?;
+        let (looked, ran) = bin.suite(Agent::Codex)?;
+        let result = ran?;
+        assert_eq!(looked.transport, Transport::AppServer, "{version}");
+        let name = public::case_name(Transport::Exec, "codex-exec-v1", "display_decision_absent");
+        let display = result.case(&name).ok_or(format!("{version}: no {name}"))?;
+        let cases = result.entry.suite.cases.clone().unwrap_or_default();
+        assert_eq!(
+            admission::supplemental(&cases).status,
+            SuiteStatus::Pass,
+            "{version}"
+        );
+        let summary = public::summarize(&cases, Transport::Exec);
+        let admission = admission::Admission::of(
+            Some(&manifest(Agent::Codex, &result.entry)),
+            Agent::Codex,
+            &looked,
+            &SUITE_SET_SHA256,
+            None,
+        );
+        assert_eq!(admission.verdict(), &Compat::Verified, "{version}");
+        let exec = admission.grant(Transport::Exec);
+        if admitted {
+            assert_eq!(
+                display.status,
+                SuiteStatus::Pass,
+                "{version}: {:#?}",
+                display.findings
+            );
+            assert_eq!(summary.status, SuiteStatus::Pass, "{version}");
+            assert_eq!(
+                exec.granted().map(|g| g.family_id.as_str()),
+                Some("codex-exec-v1"),
+                "{version}"
+            );
+            continue;
+        }
+        assert_eq!(
+            display.status,
+            SuiteStatus::Fail,
+            "{version}: {:#?}",
+            display.findings
+        );
+        let detail = &display.findings[0].detail;
+        for named in ["moderation", "exec", "AgentMessage { text, .. }"] {
+            assert!(detail.contains(named), "{version}: {named} in {detail}");
+        }
+        assert_eq!(
+            (summary.status, summary.failed.clone()),
+            (
+                SuiteStatus::Fail,
+                vec!["display_decision_absent".to_owned()]
+            ),
+            "{version}"
+        );
+        let unverified = exec
+            .unverified()
+            .ok_or(format!("{version}: exec was admitted"))?;
+        assert_eq!(unverified.failed, ["display_decision_absent"], "{version}");
+        assert!(
+            unverified
+                .why
+                .contains("drops the final-answer display decision"),
+            "{version}: {}",
+            unverified.why
+        );
+        let text = unverified.text();
+        let line = format!("codex-cli {version}");
+        for needle in [line.as_str(), "exec", "display_decision_absent"] {
+            assert!(text.contains(needle), "{needle} missing from {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_011_05_s2b3_fix1_exec_without_an_app_server_schema_has_no_proof_about_the_display_decision()
+-> R {
+    // exec as the entry's own transport (no App Server, so no schema of the implementation): nothing shows whether it
+    // makes a final-answer display decision exec would drop, so display_decision_absent is NOT_RUN and exec stays
+    // unsupported (ADR-043 decision 4: no full body under an unknown display constraint); the core status is untouched.
+    let bin = Bin::new()?;
+    bin.codex_exec()?;
+    let (looked, ran) = bin.suite(Agent::Codex)?;
+    let result = ran?;
+    assert_eq!(looked.transport, Transport::Exec);
+    assert_eq!(result.entry.suite.status, SuiteStatus::Pass);
+    let name = public::case_name(Transport::Exec, "codex-exec-v1", "display_decision_absent");
+    let display = result.case(&name).ok_or(format!("no {name}"))?;
+    assert_eq!(
+        display.status,
+        SuiteStatus::NotRun,
+        "{:#?}",
+        display.findings
+    );
+    assert!(
+        display.findings[0].detail.contains("App Server schema"),
+        "{:#?}",
+        display.findings
+    );
+    let cases = result.entry.suite.cases.clone().unwrap_or_default();
+    let summary = public::summarize(&cases, Transport::Exec);
+    assert_eq!(
+        (summary.status, summary.not_run),
+        (
+            SuiteStatus::NotRun,
+            vec!["display_decision_absent".to_owned()]
+        )
+    );
+    let admission = admission::Admission::of(
+        Some(&manifest(Agent::Codex, &result.entry)),
+        Agent::Codex,
+        &looked,
+        &SUITE_SET_SHA256,
+        None,
+    );
+    let unverified = admission
+        .grant(Transport::Exec)
+        .unverified()
+        .cloned()
+        .ok_or("exec was admitted")?;
+    assert!(unverified.why.contains("not proven"), "{}", unverified.why);
     Ok(())
 }
 

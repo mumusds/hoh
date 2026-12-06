@@ -1,9 +1,9 @@
 """Protocol fixture recorder (M0-T06): case validators, bounded process stop, staged publication, manifest provenance."""
-import copy,errno,importlib.util,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
+import copy,errno,fcntl,importlib.util,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT
-from test_snapshot import StandIn,make_writable
+from test_snapshot import StandIn,lock_state,make_writable,scratch_outside_tmp,scratch_parent
 import agent_snapshot as snapshot_tool
 
 spec=importlib.util.spec_from_file_location('record',ROOT/'tests/fixtures/protocol/record.py')
@@ -639,6 +639,79 @@ class SnapshotInput(unittest.TestCase):
              patch.dict(record.CASES,{('codex','exec-read-file-success'):changing}),self.assertRaises(record.RecordingFailed) as cm:
             record.record_cases('codex',['exec-read-file-success'],self.base/'protocol2')
         self.assertIn('changed',str(cm.exception));self.assertFalse((self.base/'protocol2/codex/0.171.0').exists())
+
+    # S2B2-FIX1-2 (S2-b3 fix round 1): the recorder holds the snapshot's use lock, LOCK_SH on <root>/.locks/<id>.lock --
+    # agent_snapshot's own (_use_lock, the realpath of the snapshot's parent) -- from before the pre-verify until after
+    # the last post-verify; a concurrent delete is refused meanwhile, and a snapshot a delete holds is refused at once.
+    def lock(self):
+        return self.c.parent/'.locks'/f'{self.c.name}.lock'
+    def test_s2b3_fix1_the_recorder_holds_the_use_lock_from_the_pre_verify_to_the_post_verify(self):
+        seen=[];real=snapshot_tool.verify_registration;deleted=[];checked=[]
+        def watched(path):
+            seen.append(lock_state(self.lock()));r=real(path);seen.append(lock_state(self.lock()));return r
+        def cases(agent,chosen,root):
+            deleted.append(snapshot_tool.delete(self.c,self.c.parent));record.SNAPSHOT.check();checked.append(agent);return root/agent
+        with patch.object(snapshot_tool,'verify_registration',side_effect=watched),patch.object(record,'require_scopes'),\
+             patch.object(record,'record_cases',side_effect=cases),patch.object(record,'write_manifest'):
+            self.assertEqual(self.main('--agents','codex,pi','--cases','exec-read-file-success,rpc-read-file-success',
+                                       '--agent-snapshot',str(self.c)),0)
+        self.assertEqual(checked,['codex','pi'])
+        self.assertGreaterEqual(len(seen),6);self.assertEqual(set(seen),{'held'},seen)  # the pre-verify and both post-verifies
+        self.assertEqual([(d['status'],'in use' in d['reason']) for d in deleted],[('REFUSED',True)]*2,deleted)
+        self.assertEqual(lock_state(self.lock()),'free');self.assertEqual(snapshot_tool.verify(self.c)['result'],'OK')
+    def test_s2b3_fix1_a_snapshot_a_delete_holds_is_refused_at_once(self):
+        fd=os.open(self.lock(),os.O_RDONLY|os.O_CREAT|os.O_CLOEXEC,0o644);self.addCleanup(os.close,fd)
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        started=AssertionError('something was started')
+        with patch.object(record,'require_scopes',side_effect=started),patch.object(record,'record_cases',side_effect=started),\
+             patch.object(record,'write_manifest',side_effect=started):
+            t0=time.monotonic()
+            self.assertEqual(self.main('--agents','codex','--cases','exec-read-file-success','--agent-snapshot',str(self.c)),69)
+            self.assertLess(time.monotonic()-t0,5)
+        with self.assertRaises(record.SnapshotRefused) as cm:record.Snapshot(self.c)
+        self.assertIn('lock',str(cm.exception))
+        self.assertIsNone(record.SNAPSHOT)
+    def test_s2b3_fix1_a_path_through_a_linked_directory_and_dotdot_locks_the_real_root(self):
+        # agent_snapshot's realpath root (S2B2-R-300): <other>/link/../snap-<id> with link -> <root>/sub locks <root>'s
+        # lock, never <other>/.locks; the verified snapshot is the root's child.
+        other=self.base/'other';(other/'.locks').mkdir(parents=True);(self.c.parent/'sub').mkdir()
+        os.symlink(self.c.parent/'sub',other/'link')
+        s=record.Snapshot(other/'link'/'..'/self.c.name);self.addCleanup(s.close)
+        self.assertEqual(s.path,self.c);self.assertEqual(lock_state(self.lock()),'held')
+        self.assertEqual(snapshot_tool.delete(self.c,self.c.parent)['status'],'REFUSED');self.assertEqual(os.listdir(other/'.locks'),[])
+        s.close();self.assertEqual(lock_state(self.lock()),'free')
+        with self.assertRaises(record.SnapshotRefused):s.check()  # a post-verify needs the lock still held
+    # S2B3-R-101: on a snapshot the C' is bound read-only in Pi's namespace too (as record_faults.py binds it), and each
+    # child reports it among its watched mounts; S1-b's auth.json and ~/.pi binds are unchanged.
+    def test_s2b3_fix1_101_pi_s_namespace_binds_the_snapshot_read_only(self):
+        self.use();pi=record.PiLaunch();iso=pi.iso
+        self.assertEqual(iso.watched,[str(iso.auth_target),str(iso.pi_home),str(self.c)])
+        argv=pi.argv(['--version']);i=argv.index('-c')
+        self.assertEqual(argv[i+2:i+10],['sh',str(iso.auth_source),str(iso.auth_target),str(iso.pi_home),str(os.getuid()),str(os.getgid()),
+                                         '1',str(self.c)])
+        self.assertEqual(argv[-3:],[str(self.c/'node/bin/node'),str(iso.entry),'--version'])
+        # The namespace script as sh runs it, with mount and setpriv stood in for (no namespace here): every path bound
+        # onto itself and remounted read-only, the auth file onto its mount point, then setpriv runs the helper as given.
+        fake=self.base/'fakebin';fake.mkdir();log=self.base/'namespace.log'
+        for name in ('mount','setpriv'):
+            (fake/name).write_text(f'#!/bin/sh\nprintf \'%s\\n\' "{name} $*" >> "{log}"\n');(fake/name).chmod(0o755)
+        subprocess.run(['sh','-c',argv[i+1],*argv[i+2:]],env={'PATH':f'{fake}:/usr/bin:/bin'},check=True)
+        lines=log.read_text().split('\n',6)
+        self.assertEqual(lines[:6],[f'mount --bind {iso.auth_source} {iso.auth_target}',f'mount -o remount,bind,ro {iso.auth_target}',
+                                    f'mount --bind {iso.pi_home} {iso.pi_home}',f'mount -o remount,bind,ro {iso.pi_home}',
+                                    f'mount --bind {self.c} {self.c}',f'mount -o remount,bind,ro {self.c}'])
+        inner=' '.join(argv[i+10:])
+        self.assertEqual(lines[6],f'setpriv --reuid={os.getuid()} --regid={os.getgid()} --init-groups --no-new-privs -- {inner}\n')
+        self.assertIn(str(self.c),iso.provenance()['namespace'])
+        # Without a snapshot (S1-b's recordings): no extra bind.
+        task=self.base/'plain-task';task.mkdir()
+        plain=record.PiIsolation(task,iso.entry,iso.node,iso.auth_source,iso.pi_home,{'PATH':'/usr/bin'})
+        self.assertEqual(plain.watched,[str(plain.auth_target),str(plain.pi_home)])
+        argv=plain.argv(['--version']);i=argv.index('-c');self.assertEqual(argv[i+7:i+9],[str(os.getgid()),'0'])
+    # S2B3-R-104: this class's temporary directory is outside /tmp too.
+    def test_s2b3_fix1_the_temp_dir_is_outside_tmp(self):
+        if scratch_outside_tmp() is None:self.skipTest('no writable scratch parent outside /tmp and the checkouts')
+        self.assertFalse(self.base.is_relative_to(Path('/tmp').resolve()),self.base);self.assertEqual(self.base.parent,scratch_outside_tmp())
 
 class KnownFrames(unittest.TestCase):
     """The known-frames registry of a version recorded with --cases is derived from its own recordings and sources."""
