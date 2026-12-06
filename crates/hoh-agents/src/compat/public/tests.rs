@@ -398,6 +398,7 @@ fn test_027_01_family_selection_with_zero_one_or_two_hits() {
         let facts = SchemaFacts {
             hits: hits.clone(),
             closed: BTreeMap::new(),
+            display: BTreeMap::new(),
         };
         let cases = group_in(
             Ok(&two),
@@ -451,11 +452,20 @@ fn test_027_01_every_public_case_matches_its_hand_written_expectation_field_by_f
         let fixture = fixture_of(family);
         assert!(fixture.synthetic, "{id}");
         assert_eq!(fixture.family, id);
-        // Every case decided by a fixture has one, and nothing else is in the file.
+        // Every case decided by a fixture has one, and nothing else is in the file (display_decision_absent, like
+        // schema_closed, is decided by the tested schema).
         let fixture_cases: Vec<&str> = cases
             .iter()
             .copied()
-            .filter(|c| !matches!(*c, "family_selection" | "schema_closed" | "reviewed_keys"))
+            .filter(|c| {
+                !matches!(
+                    *c,
+                    "family_selection"
+                        | "schema_closed"
+                        | "reviewed_keys"
+                        | DISPLAY_DECISION_ABSENT
+                )
+            })
             .collect();
         let mut listed: Vec<&str> = fixture.cases.keys().map(String::as_str).collect();
         listed.sort();
@@ -635,9 +645,34 @@ fn test_027_01_reviewed_keys_close_the_projected_objects_but_not_maps_or_bags() 
 #[test]
 fn test_027_01_the_group_summary_reads_only_the_recorded_cases() {
     let table = built();
+    // exec's display_decision_absent is decided by the same implementation's App Server schema (M4-T11 S2-b3 fix 1):
+    // with none it is NOT_RUN; here the facts of a schema without a display decision make the whole group PASS.
+    let exec_without = group(Transport::Exec, None, "impl", "suite");
+    let display = exec_without
+        .iter()
+        .find(|c| c.case.ends_with("/display_decision_absent"))
+        .expect("exec's display case");
+    assert_eq!(
+        display.status,
+        SuiteStatus::NotRun,
+        "{:?}",
+        display.findings
+    );
+    let facts = SchemaFacts {
+        display: BTreeMap::from([(
+            "codex-exec-v1".to_owned(),
+            (Truth::Yes, "only reviewed members".to_owned()),
+        )]),
+        ..SchemaFacts::default()
+    };
     for transport in [Transport::StreamJson, Transport::Exec, Transport::Rpc] {
         let (id, cases) = required(transport);
-        let group = group(transport, None, "impl", "suite");
+        let group = group(
+            transport,
+            (transport == Transport::Exec).then_some(&facts),
+            "impl",
+            "suite",
+        );
         assert_eq!(
             group.iter().map(|c| c.case.clone()).collect::<Vec<_>>(),
             cases

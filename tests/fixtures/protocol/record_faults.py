@@ -27,6 +27,7 @@ bind-mounted read-only in the namespace, and the version directory is the regist
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import http.server
 import importlib.util
@@ -961,12 +962,19 @@ def inside(agents: list[str], snapshot: Path | None = None) -> int:
     if problems:
         print('refusing to run any CLI: ' + '; '.join(problems), file=sys.stderr)
         return 70
+    held = None
     if snapshot is not None:
         try:
-            SNAPSHOT = Snapshot(snapshot)
+            SNAPSHOT = held = Snapshot(snapshot)
         except SnapshotRefused as exc:
             print(f'refusing to run any CLI: {exc}', file=sys.stderr)
             return 69
+    with held if held is not None else contextlib.nullcontext():  # its use lock until the last post-verify
+        return record_inside(agents, names)
+
+
+def record_inside(agents: list[str], names: list[str]) -> int:
+    """Inside the sealed namespace: record the selected agents' fault cases; the process's exit code."""
     try:
         record.require_scopes()
     except RuntimeError as exc:
@@ -1032,11 +1040,12 @@ def main(argv: list[str] | None = None) -> int:
         except SnapshotRefused as exc:
             print(f'refusing to record: {exc}', file=sys.stderr)
             return 69
-        env['PATH'] = snapshot.env_path
-        env.pop('HOH_FAULTS_PI_NODE', None)
-        cmd = outer_command(['--agents', args.agents, '--agent-snapshot', str(snapshot.path)], env, os.getuid(), os.getgid(),
-                            sys.executable, snapshot.path)
-        return record.subprocess.run(cmd).returncode
+        with snapshot:  # its use lock until the inner run, which verifies again after each agent, has ended
+            env['PATH'] = snapshot.env_path
+            env.pop('HOH_FAULTS_PI_NODE', None)
+            cmd = outer_command(['--agents', args.agents, '--agent-snapshot', str(snapshot.path)], env, os.getuid(), os.getgid(),
+                                sys.executable, snapshot.path)
+            return record.subprocess.run(cmd).returncode
     node = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'pi-node/current/bin'
     if (node / 'node').exists():
         env['HOH_FAULTS_PI_NODE'] = str(node)  # pi's own node, which its launcher finds under the HOME the runs replace

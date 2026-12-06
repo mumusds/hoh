@@ -13,7 +13,7 @@
 //! (NOT_RUN): a schema that still accepts the old frames proves nothing about a new member's meaning (T11S1C-100).
 
 use super::*;
-use crate::compat::public::{self, SchemaFacts, Selection, Table};
+use crate::compat::public::{self, DisplayDecision, SchemaFacts, Selection, Table};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
@@ -188,8 +188,19 @@ impl<'a> Index<'a> {
 /// `work`. The file is indexed once for every family: past the budget, or with a branch the index cannot tag, no family
 /// is selected (never fewer than the predicates would select, T11S1C-104).
 pub(super) fn facts(table: &Table, notifications: &Value, work: &Work) -> SchemaFacts {
-    let Ok(index) = Index::of(notifications, work) else {
-        return SchemaFacts::default();
+    let index = match Index::of(notifications, work) {
+        Ok(index) => index,
+        Err(why) => {
+            return SchemaFacts {
+                display: displays(table, |_| {
+                    (
+                        Truth::Unknown,
+                        format!("ServerNotification.json was not indexed: {why}"),
+                    )
+                }),
+                ..SchemaFacts::default()
+            };
+        }
     };
     let mut hits = Vec::new();
     for family in table.of(Transport::AppServer) {
@@ -212,7 +223,95 @@ pub(super) fn facts(table: &Table, notifications: &Value, work: &Work) -> Schema
         .filter_map(|id| table.family(id))
         .map(|family| (family.id.clone(), compare(family, notifications, work)))
         .collect();
-    SchemaFacts { hits, closed }
+    let display = displays(table, |rule| display_decision(rule, &index));
+    SchemaFacts {
+        hits,
+        closed,
+        display,
+    }
+}
+
+/// Each family with a display decision rule on `ServerNotification.json` (another transport's, of the same
+/// implementation: codex exec), with `judge`'s verdict of its `display_decision_absent`.
+fn displays(
+    table: &Table,
+    judge: impl Fn(&DisplayDecision) -> (Truth, String),
+) -> BTreeMap<String, (Truth, String)> {
+    table
+        .families
+        .iter()
+        .filter_map(|family| {
+            let rule = family.display_decision.as_ref()?;
+            let verdict = match rule.file == "ServerNotification.json" {
+                true => judge(rule),
+                false => (
+                    Truth::Unknown,
+                    format!("the probe reads no {} for a display decision", rule.file),
+                ),
+            };
+            Some((family.id.clone(), verdict))
+        })
+        .collect()
+}
+
+/// `display_decision_absent` from the indexed schema (M4-T11 S2-b3 fix 1): the members of the one `ThreadItem` variant
+/// `rule.thread_item_type`. A decision member present: no (the transport drops a decision the implementation makes);
+/// otherwise a member outside the reviewed ones, or no single such variant: unknown; only reviewed members: yes. The
+/// members are compared by name only; what a reviewed member's definition holds is the App Server's `schema_closed`.
+fn display_decision(rule: &DisplayDecision, index: &Index) -> (Truth, String) {
+    let item = &rule.thread_item_type;
+    let variant = match index.items.get(item.as_str()).map(Vec::as_slice) {
+        Some([variant]) => variant,
+        Some(several) => {
+            return (
+                Truth::Unknown,
+                format!("ThreadItem has {} {item} variants", several.len()),
+            );
+        }
+        None => return (Truth::Unknown, format!("ThreadItem has no {item} variant")),
+    };
+    let Some(properties) = variant["properties"].as_object() else {
+        return (
+            Truth::Unknown,
+            format!("ThreadItem {item} has no properties map"),
+        );
+    };
+    let members: BTreeSet<&str> = properties.keys().map(String::as_str).collect();
+    let decisions: Vec<&str> = rule
+        .decision_members
+        .iter()
+        .map(String::as_str)
+        .filter(|m| members.contains(m))
+        .collect();
+    if !decisions.is_empty() {
+        return (
+            Truth::No,
+            format!(
+                "ThreadItem {item} carries the final-answer display decision {decisions:?}, which codex exec drops ({}): \
+                 a hidden or blocked answer's text would be published",
+                rule.evidence
+            ),
+        );
+    }
+    let unreviewed: Vec<&str> = members
+        .iter()
+        .copied()
+        .filter(|m| !rule.reviewed_members.iter().any(|r| r == m))
+        .collect();
+    if !unreviewed.is_empty() {
+        return (
+            Truth::Unknown,
+            format!(
+                "ThreadItem {item} has members no review decided for a transport that drops them: {unreviewed:?}"
+            ),
+        );
+    }
+    (
+        Truth::Yes,
+        format!(
+            "ThreadItem {item} has only reviewed members {members:?}: no display decision to drop"
+        ),
+    )
 }
 
 /// A schema node normalised at schema-node level: [`ANNOTATIONS`] dropped from it and from every schema below it, every
@@ -628,6 +727,60 @@ mod tests {
         ] {
             assert!(why.contains(named), "{named} in {why}");
         }
+    }
+
+    /// codex-exec-v1's display_decision_absent from `file`, as the probe computes it.
+    fn display(file: &Value) -> (Truth, String) {
+        let work = Work::new(VALIDATION_BUDGET, None);
+        facts(table(), file, &work)
+            .display
+            .get("codex-exec-v1")
+            .cloned()
+            .expect("exec's display decision")
+    }
+
+    #[test]
+    fn test_011_05_s2b3_fix1_display_decision_absent_reads_the_agent_message_members() {
+        // M4-T11 S2-b3 fix 1: 0.166.0's agentMessage has only members whose loss exec's review accepted; 0.171.0's
+        // and 0.174.0's carry moderation, the display decision exec drops. Mutants of 0.166.0's export: an unreviewed
+        // member stays undecided, the decision member is no, no agentMessage variant or two of them and an unindexable
+        // file stay undecided. Only codex-exec-v1 has the rule.
+        let (truth, why) = display(&export("0.166.0"));
+        assert_eq!(truth, Truth::Yes, "{why}");
+        for version in ["0.171.0", "0.174.0"] {
+            let (truth, why) = display(&export(version));
+            assert_eq!(truth, Truth::No, "{version}: {why}");
+            assert!(
+                why.contains("moderation") && why.contains("AgentMessage { text, .. }"),
+                "{why}"
+            );
+        }
+        let mut extra = export("0.166.0");
+        agent_message(&mut extra)["properties"]["hohFuture"] = json!({"type": "string"});
+        let (truth, why) = display(&extra);
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        assert!(why.contains("hohFuture"), "{why}");
+        let mut moderated = export("0.166.0");
+        agent_message(&mut moderated)["properties"]["moderation"] = json!({"type": "null"});
+        assert_eq!(display(&moderated).0, Truth::No);
+        let mut none = export("0.166.0");
+        none["definitions"]["ThreadItem"]["oneOf"]
+            .as_array_mut()
+            .expect("variants")
+            .retain(|v| v["properties"]["type"]["enum"][0] != "agentMessage");
+        assert_eq!(display(&none).0, Truth::Unknown);
+        let mut two = export("0.166.0");
+        let copy = agent_message(&mut two).clone();
+        two["definitions"]["ThreadItem"]["oneOf"]
+            .as_array_mut()
+            .expect("variants")
+            .push(copy);
+        assert_eq!(display(&two).0, Truth::Unknown);
+        let (truth, why) = display(&json!([]));
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        let work = Work::new(VALIDATION_BUDGET, None);
+        let facts = facts(table(), &export("0.174.0"), &work);
+        assert_eq!(facts.display.keys().collect::<Vec<_>>(), ["codex-exec-v1"]);
     }
 
     #[test]

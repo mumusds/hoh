@@ -111,7 +111,7 @@ pub fn claude() -> &'static Registry {
     &CLAUDE
 }
 
-/// pi `--mode rpc` stdout records (`pi-rpc-v1`: 1.5.0, 1.6.0, 1.6.1).
+/// pi `--mode rpc` stdout records (`pi-rpc-v1`'s registries: 1.5.0, 1.6.0, 1.6.1, 1.8.0).
 pub fn pi() -> &'static Registry {
     &PI
 }
@@ -121,7 +121,8 @@ pub fn codex_app_server() -> &'static Registry {
     &CODEX_APP_SERVER
 }
 
-/// codex `exec --json` event types (`codex-exec-v1`: 0.166.0, 0.171.0).
+/// codex `exec --json` event types (`codex-exec-v1`'s registries: 0.166.0, 0.171.0, 0.174.0). They classify only: exec's
+/// public channel admits neither 0.171.0 nor 0.174.0, whose display decision exec drops (M4-T11 S2-b3 fix 1).
 pub fn codex_exec() -> &'static Registry {
     &CODEX_EXEC
 }

@@ -212,12 +212,17 @@ impl Admission {
         let family = match (&summary.status, &summary.family) {
             (SuiteStatus::Pass, Some(family)) => family.clone(),
             _ => {
-                let why = summary.why.clone().unwrap_or_else(|| {
-                    format!(
-                        "the public group of {} is not PASS",
-                        public::transport_name(transport)
-                    )
-                });
+                // A record that cannot be trusted says so first; then a display decision the transport drops.
+                let why = summary
+                    .why
+                    .clone()
+                    .or_else(|| public::display_why(&summary))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "the public group of {} is not PASS",
+                            public::transport_name(transport)
+                        )
+                    });
                 return self.unsupported(transport, Some(&summary), None, why);
             }
         };

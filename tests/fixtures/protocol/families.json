@@ -389,7 +389,7 @@
     },
     {
      "version": "0.171.0",
-     "role": "joined",
+     "role": "withdrawn",
      "provenance": {
       "path": "tests/fixtures/protocol/codex/0.171.0/provenance.json",
       "sha256": "26fa8707f21268544d24bcf341801aa7168aa9d0b21118f2e32c26a96cc8d275"
@@ -404,11 +404,11 @@
        "sha256": "78a5a81defdddbff67aa1e868504a0206e7a3ae49a994121b71b57c7568aacab"
       }
      ],
-     "evidence": "M4-T11 S1-c: agent_message, command_execution, error item, turn.completed and its usage have 0.166.0's keys; codex-rs/exec/src/exec_events.rs is byte-identical at rust-v0.166.0 and rust-v0.171.0 (sha256 dafa872d7e86a099e56e28a329dcb9c03db90ed768c3b88cca8c91d46dc1d0e5, research R section 4.2); exec --help adds only launch options (--remote, --remote-auth-token-env, --trust); the exec registry has the same eight types"
+     "evidence": "WITHDRAWN (M4-T11 S2-b3 fix 1, the lead's exec check of rust-v0.174.0): exec drops the final-answer display decision this version's App Server schema carries (agentMessage.moderation), so its exec records display_decision_absent FAIL and exec's public channel is unsupported; the frames below stay reviewed. Joined in M4-T11 S1-c: agent_message, command_execution, error item, turn.completed and its usage have 0.166.0's keys; codex-rs/exec/src/exec_events.rs is byte-identical at rust-v0.166.0 and rust-v0.171.0 (sha256 dafa872d7e86a099e56e28a329dcb9c03db90ed768c3b88cca8c91d46dc1d0e5, research R section 4.2); exec --help adds only launch options (--remote, --remote-auth-token-env, --trust); the exec registry has the same eight types"
     },
     {
      "version": "0.174.0",
-     "role": "joined",
+     "role": "withdrawn",
      "provenance": {
       "path": "tests/fixtures/protocol/codex/0.174.0/provenance.json",
       "sha256": "c02e519732ea9535590447b0c7a9927bf9375c42a06d250f258858f2e67e5895"
@@ -423,7 +423,7 @@
        "sha256": "c774a2784e38ab94bda1574419821509b9ae494089e967fa38403dc7a96d3c18"
       }
      ],
-     "evidence": "M4-T11 S2-b3 (agent snapshot snap-20261205-ac36c23c147a, live, first attempt): every frame of exec-read-file-success has 0.171.0's frame kinds and key paths (thread.started, two config-warning error items before turn.started, agent_message, command_execution start and completion, turn.completed and its usage; same order), so no new member to decide; codex-rs/exec/src/exec_events.rs is byte-identical at rust-v0.171.0 and rust-v0.174.0 (sha256 dafa872d7e86a099e56e28a329dcb9c03db90ed768c3b88cca8c91d46dc1d0e5) and event_processor_with_jsonl_output.rs differs only by an import and an ignored &[PathUri] parameter (sha256 cf0e909f26194bb9515ba0e1f5c92202176b367e1dd154af59f4fcc7b9e8ccb4 -> 8a79d940775cafb01c28f325f474bddb494661425bec1fd46d2fe157214e2f82); the exec registry has the same eight types with the same sources as 0.171.0's; exec --help options equal 0.171.0's (codex --help adds the cloud launch options --cloud and --env)"
+     "evidence": "WITHDRAWN (M4-T11 S2-b3 fix 1, the lead's exec check of rust-v0.174.0): exec drops the final-answer display decision this version's App Server schema carries (agentMessage.moderation, AgentMessageModeration.display), so its exec records display_decision_absent FAIL and exec's public channel is unsupported; the frames below stay reviewed. Recorded in M4-T11 S2-b3 (agent snapshot snap-20261205-ac36c23c147a, live, first attempt): every frame of exec-read-file-success has 0.171.0's frame kinds and key paths (thread.started, two config-warning error items before turn.started, agent_message, command_execution start and completion, turn.completed and its usage; same order), so no new member to decide; codex-rs/exec/src/exec_events.rs is byte-identical at rust-v0.171.0 and rust-v0.174.0 (sha256 dafa872d7e86a099e56e28a329dcb9c03db90ed768c3b88cca8c91d46dc1d0e5) and event_processor_with_jsonl_output.rs differs only by an import and an ignored &[PathUri] parameter (sha256 cf0e909f26194bb9515ba0e1f5c92202176b367e1dd154af59f4fcc7b9e8ccb4 -> 8a79d940775cafb01c28f325f474bddb494661425bec1fd46d2fe157214e2f82); the exec registry has the same eight types with the same sources as 0.171.0's; exec --help options equal 0.171.0's (codex --help adds the cloud launch options --cloud and --env)"
     }
    ],
    "known_frames": [
@@ -518,6 +518,23 @@
     "path": "tests/fixtures/protocol/families/codex-exec-v1/reviewed-keys.json",
     "sha256": "0d07c3d06b88c7d3bdce1dfba6d2ab4b49ac1c05f124e3d7a7dc380262d689c6"
    },
+   "display_decision": {
+    "file": "ServerNotification.json",
+    "thread_item_type": "agentMessage",
+    "reviewed_members": [
+     "delivery",
+     "id",
+     "memoryCitation",
+     "phase",
+     "questions",
+     "text",
+     "type"
+    ],
+    "decision_members": [
+     "moderation"
+    ],
+    "evidence": "codex-rs/exec/src/event_processor_with_jsonl_output.rs at rust-v0.174.0 (sha256 8a79d940775cafb01c28f325f474bddb494661425bec1fd46d2fe157214e2f82) maps ThreadItemPayload::AgentMessage { text, .. } to an exec item with the text only; reviewed_members are 0.166.0's agentMessage members, moderation (AgentMessageModeration with its display: show, hide with a replacement, block with a reason) is the decision"
+   },
    "selection": {
     "kind": "active"
    },
@@ -545,7 +562,8 @@
     "interrupted",
     "delta_absent",
     "wait_absent",
-    "reviewed_keys"
+    "reviewed_keys",
+    "display_decision_absent"
    ]
   },
   {
@@ -716,7 +734,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/pi-rpc-v1.json",
-    "sha256": "aa4b2d1119a7108478837c4fd81774b4e56ee71c96e82bddd78a879dc355f33c"
+    "sha256": "9a4be9ae25558d9e49d0012bc8f8be78bdb86345c68f52444f5d76a9e9c2bb2f"
    },
    "public_derived_from": [
     {

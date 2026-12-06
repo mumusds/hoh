@@ -360,7 +360,7 @@ class PiIsolation(unittest.TestCase):
     def test_helper_execs_the_entry_with_exactly_the_recorded_environment(self):
         entry=self.d/'entry.py';entry.write_text('import json,os,sys;print(json.dumps(dict(os.environ)));print(json.dumps(sys.argv[1:]))\n')
         iso=self.isolation(base={'PATH':'/usr/bin','LANG':'C.UTF-8','PI_MANAGED_INSTALL_ROOT':'/x'},node=sys.executable,entry=str(entry))  # LANG: no locale coercion by the stand-in
-        argv=iso.argv(['--mode','rpc']);inner=argv[argv.index('-c')+8:]  # what setpriv execs, without the namespace
+        argv=iso.argv(['--mode','rpc']);inner=argv[argv.index('-c')+9:]  # what setpriv execs, without the namespace (no extra bind)
         out=subprocess.run(inner,capture_output=True,text=True,check=True).stdout.splitlines()
         self.assertEqual(json.loads(out[0]),iso.env);self.assertEqual(json.loads(out[1]),['--mode','rpc'])
         report=iso.reports()[-1]
@@ -510,7 +510,7 @@ class SnapshotInput(unittest.TestCase):
     are. The C' is a stand-in made by tools/agent_snapshot.py from test_snapshot's stand-in installation; nothing real,
     no sudo and no namespace runs."""
     def setUp(self):
-        t=tempfile.TemporaryDirectory(prefix='hoh-record-snap-test-');self.base=Path(t.name).resolve()
+        t=tempfile.TemporaryDirectory(prefix='hoh-record-snap-test-',dir=scratch_parent());self.base=Path(t.name).resolve()
         self.addCleanup(lambda:(make_writable(self.base),t.cleanup()))
         self.standin=StandIn(self.base/'install');home=self.standin.home
         with patch.object(snapshot_tool,'TMP_ROOTS',()):

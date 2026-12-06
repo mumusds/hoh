@@ -31,6 +31,10 @@ pub const SENTINEL: &str = "_unselected";
 /// The case of a group that records the selected family.
 pub const FAMILY_SELECTION: &str = "family_selection";
 
+/// The case of a family with a [`DisplayDecision`] rule (codex exec, M4-T11 S2-b3 fix 1): the same implementation makes
+/// no final-answer display decision that the transport drops.
+pub const DISPLAY_DECISION_ABSENT: &str = "display_decision_absent";
+
 /// The prefix of every public case's name.
 pub const PREFIX: &str = "public_stream/";
 
@@ -47,7 +51,8 @@ pub struct FileRef {
 #[serde(deny_unknown_fields)]
 pub struct ReferenceVersion {
     pub version: String,
-    /// `recorded-reference`, `shared-history` or `joined`.
+    /// `recorded-reference`, `shared-history`, `joined`, or `withdrawn` (recorded and reviewed, but the family's
+    /// public channel does not admit it: codex exec 0.171.0 and 0.174.0, M4-T11 S2-b3 fix 1).
     pub role: String,
     pub provenance: Option<FileRef>,
     pub known_frames: Option<FileRef>,
@@ -93,6 +98,21 @@ pub enum Selection {
     },
 }
 
+/// A transport that drops what the same implementation's App Server protocol says about a final answer's display
+/// (codex exec: `ThreadItemPayload::AgentMessage { text, .. }`, M4-T11 S2-b3 fix 1; docs/adr/ADR-043.md decision 4: no
+/// full body under an unknown display constraint). Its family's `display_decision_absent` case reads the tested
+/// schema's `ThreadItem` variant `thread_item_type`: only `reviewed_members` (members whose loss was reviewed) PASS; a
+/// `decision_members` member (the display decision itself) FAILs; any other member, or no schema, is NOT_RUN.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayDecision {
+    pub file: String,
+    pub thread_item_type: String,
+    pub reviewed_members: Vec<String>,
+    pub decision_members: Vec<String>,
+    pub evidence: String,
+}
+
 /// One reviewed protocol family.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +133,9 @@ pub struct Family {
     pub reviewed_keys: FileRef,
     #[serde(default)]
     pub schema_snapshot: Option<FileRef>,
+    /// The display decision rule of a transport that drops it (with the `display_decision_absent` case).
+    #[serde(default)]
+    pub display_decision: Option<DisplayDecision>,
     pub selection: Selection,
     /// Per capability: `mapped`, `absent` (not provided) or `unmapped` (provided, not mapped by HoH).
     pub applicability: BTreeMap<String, String>,
@@ -204,6 +227,31 @@ impl Table {
                 || family.cases.iter().any(|c| c.is_empty() || c.contains('/'))
             {
                 return Err(format!("families.json: {id}: malformed case list"));
+            }
+            let display = family.cases.iter().any(|c| c == DISPLAY_DECISION_ABSENT);
+            match &family.display_decision {
+                None if display => {
+                    return Err(format!(
+                        "families.json: {id}: {DISPLAY_DECISION_ABSENT} without a display_decision rule"
+                    ));
+                }
+                Some(_) if !display => {
+                    return Err(format!(
+                        "families.json: {id}: a display_decision rule without {DISPLAY_DECISION_ABSENT}"
+                    ));
+                }
+                Some(rule)
+                    if rule.decision_members.is_empty()
+                        || rule
+                            .decision_members
+                            .iter()
+                            .any(|m| rule.reviewed_members.contains(m)) =>
+                {
+                    return Err(format!(
+                        "families.json: {id}: display_decision needs decision members apart from the reviewed ones"
+                    ));
+                }
+                _ => {}
             }
             let schema = matches!(family.selection, Selection::Schema { .. });
             if schema != has_schema(family.transport) || schema != family.schema_snapshot.is_some()
@@ -311,11 +359,13 @@ pub fn select(table: &Table, transport: Transport, schema_hits: Option<&[String]
 
 /// What the tested App Server schema said for the public groups (computed inside the probe's schema reading, within
 /// its budget): the families whose selection predicate it satisfies and, for each, the closed comparison of the
-/// reviewed subgraph with the family's snapshot (`schema_closed`).
+/// reviewed subgraph with the family's snapshot (`schema_closed`); and, for each family with a [`DisplayDecision`]
+/// rule (another transport's, of the same implementation), its `display_decision_absent`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SchemaFacts {
     pub hits: Vec<String>,
     pub closed: BTreeMap<String, (Truth, String)>,
+    pub display: BTreeMap<String, (Truth, String)>,
 }
 
 /// The detail of a selection: `{transport, hits, implementation_sha256, suite_set}`, hits sorted (`[]` for none).
@@ -418,6 +468,15 @@ pub fn group_in(
                     None => (
                         Truth::Unknown,
                         "the probe compared no schema for this family".to_owned(),
+                    ),
+                },
+                DISPLAY_DECISION_ABSENT => match facts.and_then(|f| f.display.get(&family.id)) {
+                    Some((truth, why)) => (*truth, why.clone()),
+                    None => (
+                        Truth::Unknown,
+                        "the probe read no App Server schema of this implementation: whether it makes a final-answer \
+                         display decision this transport drops is not known"
+                            .to_owned(),
                     ),
                 },
                 "reviewed_keys" => match (&keys, &fixture) {
@@ -768,6 +827,28 @@ pub fn summarize_in(
         SuiteStatus::NotRun
     };
     summary
+}
+
+/// Why a recorded group short of PASS is unsupported when its `display_decision_absent` is what failed or was not
+/// run (the diagnosis names the reason, M4-T11 S2-b3 fix 1); `None` otherwise.
+pub fn display_why(summary: &Summary) -> Option<String> {
+    let listed = |cases: &[String]| cases.iter().any(|c| c == DISPLAY_DECISION_ABSENT);
+    if listed(&summary.failed) {
+        Some(format!(
+            "{} drops the final-answer display decision (show, hide with a replacement, block) this implementation \
+             makes, so a hidden or blocked answer's text would be published (docs/adr/ADR-043.md decision 4; \
+             {DISPLAY_DECISION_ABSENT} FAIL)",
+            transport_name(summary.transport)
+        ))
+    } else if listed(&summary.not_run) || listed(&summary.missing) {
+        Some(format!(
+            "that this implementation makes no final-answer display decision {} would drop is not proven \
+             (docs/adr/ADR-043.md decision 4; {DISPLAY_DECISION_ABSENT} NOT_RUN or missing)",
+            transport_name(summary.transport)
+        ))
+    } else {
+        None
+    }
 }
 
 /// Whether `case` is a public case (any transport): never a core case of the verdict.

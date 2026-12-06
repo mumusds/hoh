@@ -842,6 +842,22 @@
      "content": [],
      "timestamp": 1
     }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "usage": {
+      "input": 1,
+      "output": 2,
+      "totalTokens": 3,
+      "imageOutput": 1,
+      "cost": {
+       "total": 0.0
+      }
+     }
+    }
    }
   ],
   "reject": [

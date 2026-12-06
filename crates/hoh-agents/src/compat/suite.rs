@@ -322,9 +322,11 @@ pub fn run(
         &SUITE_SET_SHA256,
     ));
     if entry.transport == Transport::AppServer {
+        // exec's group with the same implementation's App Server schema facts: its display_decision_absent reads them
+        // (exec drops the final-answer display decision, M4-T11 S2-b3 fix 1); exec selects no family by schema.
         cases.extend(public::group(
             Transport::Exec,
-            None,
+            conformance.public.as_ref(),
             &entry.implementation_sha256,
             &SUITE_SET_SHA256,
         ));
