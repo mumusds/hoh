@@ -6,7 +6,8 @@
 //! unreadable decision never put any part of the answer in public storage; a held answer whose completion never comes
 //! (the stream's end, the process killed, the run cancelled, the turn ending first) or whose completion frame is over
 //! the frame limit (REQ-027 behaviour 7) is never published: its block has only the withheld gap its item/started
-//! registered, stored before any end (section 3.6). Protocol fakes, never live agents: the turns
+//! registered, stored before any end (section 3.6); a streamed commentary whose own completion hides it keeps what it
+//! published and never completes (section 3.7). Protocol fakes, never live agents: the turns
 //! are synthetic, the recorded `codex/0.174.0/app-server-read-file-success` up to its final answer replayed as
 //! recorded, then the test's final answer (its text and its moderation; no recording with a non-null moderation
 //! exists); a fake's `hoh_hold`/`hoh_kill` pseudo-record is an instruction to the fake, not sent.
@@ -65,6 +66,8 @@ enum End {
     Huge,
     /// The fake waits for `release-<task>` (the test cancels the run meanwhile).
     Held,
+    /// As [`End::Completed`], the streamed commentary's own item/completed carrying a hide decision (section 3.7).
+    CommentaryHidden,
 }
 
 struct Variant {
@@ -113,6 +116,11 @@ fn variants() -> Vec<Variant> {
             moderation: Value::Null,
         },
         Variant {
+            task: "S2BP-STREAMHIDE",
+            end: End::CommentaryHidden,
+            moderation: Value::Null,
+        },
+        Variant {
             task: "S2BP-HUGE",
             end: End::Huge,
             moderation: Value::Null,
@@ -146,6 +154,18 @@ fn turn(d: &Path, task: &str, end: End, moderation: &Value) -> R<String> {
         .ok_or("no recorded answer")?
         .to_owned();
     let mut frames: Vec<Value> = recorded[..first].to_vec();
+    if end == End::CommentaryHidden {
+        let commentary = frames
+            .iter_mut()
+            .find(|f| {
+                f["method"] == "item/completed"
+                    && f["params"]["item"]["type"] == "agentMessage"
+                    && f["params"]["item"]["phase"] == "commentary"
+            })
+            .ok_or("no commentary item/completed")?;
+        commentary["params"]["item"]["moderation"] = json!({"moderated": true, "display": {"mode": "hide",
+            "version": 1, "replacement": {"kind": "wellbeingPromptHelpline"}}});
+    }
     let mut started = recorded[first].clone();
     started["params"]["item"]["text"] = json!("");
     frames.push(started);
@@ -170,7 +190,7 @@ fn turn(d: &Path, task: &str, end: End, moderation: &Value) -> R<String> {
             frames.push(completed);
             frames.extend(rest);
         }
-        End::Completed => {
+        End::Completed | End::CommentaryHidden => {
             frames.push(completed);
             frames.extend(rest);
         }
@@ -491,6 +511,36 @@ async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_
             registered_on(&rows, notices[0], &attempt)?;
             streamed_as_before(&rows, &attempt);
         }
+        // Section 3.7: the streamed commentary whose completion hides it keeps what it published, never completes, has
+        // the restriction's gap and diagnostic; the final answer of the same turn is still published whole.
+        let restricted = "S2BP-STREAMHIDE/attempt-1";
+        let rows = public_rows(&project, restricted)?;
+        let raw = serde_json::to_string(&rows)?;
+        let gaps = of(&rows, "public.gap", "streamed_answer_display_restricted");
+        assert_eq!(gaps.len(), 1, "{restricted}: {raw}");
+        let commentary = gaps[0]["payload"]["block_id"].clone();
+        assert!(
+            rows.iter().any(|r| r["kind"] == "public.message"
+                && r["payload"]["block_id"] == commentary
+                && r["payload"]["text"].as_str().is_some_and(|t| !t.is_empty())),
+            "{restricted}: what it published stays: {raw}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r["payload"]["block_id"] == commentary && r["payload"]["complete"] == true),
+            "{restricted}: never complete: {raw}"
+        );
+        assert!(
+            !of(&rows, "public.diagnostic", "streamed_answer_display_restricted").is_empty(),
+            "{restricted}: {raw}"
+        );
+        let whole: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r["kind"] == "public.message" && r["payload"]["complete"] == true
+                && r["payload"]["text"] == json!(chain_text("S2BP-STREAMHIDE")))
+            .collect();
+        assert_eq!(whole.len(), 1, "{restricted}: the answer whole: {raw}");
         // Section 3.6: the stream's end, the process killed, the turn ending first: no body, one gap, never complete.
         for task in ["S2BP-EOF", "S2BP-KILL", "S2BP-TURNEND"] {
             let attempt = format!("{task}/attempt-1");
