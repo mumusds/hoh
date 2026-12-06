@@ -376,6 +376,32 @@ impl OwnedTemp {
     }
 }
 
+/// `tmux -S <sock> kill-server`, at most 5 s (T07S3B-R-107); the caller then KILLs the server by its
+/// registered pid and start time. The tmux command itself is this test's child. Like every tmux
+/// command here it sees PATH only, nothing of the test's environment (T07S3B-R-301).
+pub(crate) fn kill_server(bin: &Path, sock: &Path) {
+    if let Ok(mut kill) = Command::new(bin)
+        .args(["-S"])
+        .arg(sock)
+        .arg("kill-server")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let end = Instant::now() + Duration::from_secs(5);
+        while kill.try_wait().ok().flatten().is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if kill.try_wait().ok().flatten().is_none() {
+            let _ = kill.kill();
+            let _ = kill.wait();
+        }
+    }
+}
+
 /// The path an `OwnedTemp` gets. A relative path resolves against each process's own cwd: the
 /// tmux pane (`-c project`) and the SSH remote (its login directory) would look elsewhere (T07S3B-R-100).
 pub(crate) fn owned_temp_path() -> R<PathBuf> {
@@ -398,26 +424,8 @@ impl Drop for Supervision {
     fn drop(&mut self) {
         preserve_temp(&self.temp.path);
         if let Some(sock) = &self.tmux_socket {
-            // At most 5 s for `kill-server` (T07S3B-R-107); then the server's registered pid and
-            // start time get KILL below. The tmux command itself is this test's child.
-            if let Ok(bin) = tmux_bin()
-                && let Ok(mut kill) = Command::new(bin)
-                    .args(["-S"])
-                    .arg(sock)
-                    .arg("kill-server")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            {
-                let end = Instant::now() + Duration::from_secs(5);
-                while kill.try_wait().ok().flatten().is_none() && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                if kill.try_wait().ok().flatten().is_none() {
-                    let _ = kill.kill();
-                    let _ = kill.wait();
-                }
+            if let Ok(bin) = tmux_bin() {
+                kill_server(&bin, sock);
             }
             if let Some((pid, start)) = &self.tmux_server {
                 let end = Instant::now() + Duration::from_secs(2);
@@ -786,8 +794,10 @@ fn hoh_body(project: &Path, foreman: &Path, foreman_env: &str, env: &[(String, S
 /// test is gone (an SSH hangup is how its death often arrives, and may end the application first)
 /// the foreman also TERMs the test sshd registered in `sshd.ident` (pid and start time) and removes
 /// the owned temp dir, both only when their identity (start time; device and inode) still matches.
-/// A zombie counts as gone.
-const FOREMAN_PY: &str = r#"import json, os, pathlib, shutil, signal, time
+/// A zombie counts as gone. When the test is gone or a signal came before the application was
+/// started (the `HOH_GO` wait of a tapped pane), it starts none: it says why, cleans up the same way
+/// and returns (T07S3B-R-300).
+pub(crate) const FOREMAN_PY: &str = r#"import json, os, pathlib, shutil, signal, time
 def start_of(pid):
     try:
         stat = pathlib.Path(f"/proc/{pid}/stat").read_bytes()
@@ -801,9 +811,32 @@ for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
     signal.signal(s, lambda n, f: stop.append(n))
 owner = int(os.environ["HOH_OWNER_PID"])
 owner_start = os.environ["HOH_OWNER_START"]
+def clean_up_after_the_test():
+    # A hangup (SSH, the tmux client's terminal) often comes because the test died: decide by the test,
+    # also when the hangup ended the application before the foreman saw anything (the SSH path).
+    if start_of(owner) == owner_start:
+        return
+    owned = os.environ["HOH_OWNED_DIR"]
+    try:
+        pid_s, sshd_start = pathlib.Path(owned, "sshd.ident").read_text().split()
+        if start_of(int(pid_s)) == sshd_start:
+            os.kill(int(pid_s), signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    try:
+        meta = os.lstat(owned)
+        if (meta.st_dev, meta.st_ino) == (int(os.environ["HOH_OWNED_DEV"]), int(os.environ["HOH_OWNED_INO"])):
+            shutil.rmtree(owned, ignore_errors=True)
+    except OSError:
+        pass
 go = os.environ.get("HOH_GO")
 while go and not os.path.exists(go) and not stop and start_of(owner) == owner_start:
     time.sleep(0.01)
+if stop or start_of(owner) != owner_start:
+    # The test is gone or a signal came before the application was started: start none.
+    pathlib.Path(os.environ["HOH_STATUS"] + ".ended").write_text(f"signal {stop[0]}" if stop else "owner gone")
+    clean_up_after_the_test()
+    raise SystemExit(0)
 argv = json.loads(os.environ["HOH_CHILD_ARGV"])
 child = os.fork()
 if child == 0:
@@ -841,22 +874,7 @@ code = 128 + os.WTERMSIG(st) if os.WIFSIGNALED(st) else os.WEXITSTATUS(st)
 pathlib.Path(os.environ["HOH_STATUS"]).write_text(str(code))
 if reason is not None:
     pathlib.Path(os.environ["HOH_STATUS"] + ".ended").write_text(reason)
-# A hangup (SSH, the tmux client's terminal) often comes because the test died: decide by the test,
-# also when the hangup ended the application before the foreman saw anything (the SSH path).
-if start_of(owner) != owner_start:
-    owned = os.environ["HOH_OWNED_DIR"]
-    try:
-        pid_s, sshd_start = pathlib.Path(owned, "sshd.ident").read_text().split()
-        if start_of(int(pid_s)) == sshd_start:
-            os.kill(int(pid_s), signal.SIGTERM)
-    except (OSError, ValueError):
-        pass
-    try:
-        meta = os.lstat(owned)
-        if (meta.st_dev, meta.st_ino) == (int(os.environ["HOH_OWNED_DEV"]), int(os.environ["HOH_OWNED_INO"])):
-            shutil.rmtree(owned, ignore_errors=True)
-    except OSError:
-        pass
+clean_up_after_the_test()
 "#;
 
 /// The foreman's environment: the child it forks, where it reports, and whose life it follows.

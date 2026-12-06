@@ -366,3 +366,160 @@ fn s3b_fix1_205_meta_drift_is_named() {
     entry.as_object_mut().expect("object").remove("term");
     assert!(transport::meta_drift(&entry, &fresh).is_some());
 }
+
+/// Our own child, killed and reaped if a check returns before it ended.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// Whether `pid` has a handler for `signal` (`SigCgt` in `/proc/<pid>/status`).
+fn catches(pid: u32, signal: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigCgt:").map(|v| v.trim().to_owned()))
+        })
+        .and_then(|hex| u64::from_str_radix(&hex, 16).ok())
+        .is_some_and(|mask| mask & (1 << (signal - 1)) != 0)
+}
+
+/// T07S3B-R-300: a foreman whose `HOH_GO` wait ended because the test is gone or a signal came
+/// starts no application: it says why, cleans up (only when the test is gone) and returns.
+#[test]
+fn s3b_fix3_300_the_foreman_starts_nothing_once_its_go_wait_ended() -> R {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::time::{Duration, Instant};
+    let me = std::process::id();
+    let start = hoh_agents::identity::start_id(me)?.ok_or("test start time")?;
+    for ending in ["owner gone", "signal"] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t07-s3bfix3-")
+            .tempdir()?;
+        let owned = dir.path().join("owned");
+        std::fs::create_dir(&owned)?;
+        let meta = std::fs::symlink_metadata(&owned)?;
+        let script = dir.path().join("foreman.py");
+        std::fs::write(&script, transport::FOREMAN_PY)?;
+        let marker = dir.path().join("started");
+        let pidfile = dir.path().join("app.pid");
+        let status = dir.path().join("app.status");
+        let argv = json!([
+            "/bin/sh",
+            "-c",
+            format!("echo started > '{}'; exec sleep 30", marker.display())
+        ]);
+        // Another start time than this process's: to the foreman its test is gone.
+        let owner_start = if ending == "owner gone" {
+            "0".to_owned()
+        } else {
+            start.clone()
+        };
+        let mut foreman = Reaped(
+            std::process::Command::new("/usr/bin/python3")
+                .arg(&script)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOH_OWNER_PID", me.to_string())
+                .env("HOH_OWNER_START", owner_start)
+                .env("HOH_GO", dir.path().join("go"))
+                .env("HOH_CHILD_ARGV", argv.to_string())
+                .env("HOH_PIDFILE", &pidfile)
+                .env("HOH_STATUS", &status)
+                .env("HOH_OWNED_DIR", &owned)
+                .env("HOH_OWNED_DEV", meta.dev().to_string())
+                .env("HOH_OWNED_INO", meta.ino().to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?,
+        );
+        let pid = foreman.0.id();
+        if ending == "signal" {
+            // TERM once the foreman catches it: its handlers are set before the wait.
+            let end = Instant::now() + Duration::from_secs(10);
+            while !catches(pid, 15) {
+                if Instant::now() > end {
+                    return Err("the foreman never caught TERM".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let fstart = hoh_agents::identity::start_id(pid)?.ok_or("foreman start time")?;
+            hoh_agents::identity::signal_if_same(pid, &fstart, rustix::process::Signal::TERM)?;
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        let code = loop {
+            if let Some(code) = foreman.0.try_wait()? {
+                break code;
+            }
+            if Instant::now() > end {
+                return Err(format!("{ending}: the foreman did not return").into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(code.success(), "{ending}: the foreman ended {code}");
+        assert!(
+            !pidfile.exists() && !marker.exists(),
+            "{ending}: the foreman started the application"
+        );
+        let why = std::fs::read_to_string(dir.path().join("app.status.ended"))?;
+        let want = if ending == "signal" {
+            "signal 15"
+        } else {
+            "owner gone"
+        };
+        assert_eq!(why, want, "{ending}");
+        assert_eq!(
+            owned.exists(),
+            ending == "signal",
+            "{ending}: the owned dir is removed when, and only when, the test is gone"
+        );
+    }
+    Ok(())
+}
+
+/// T07S3B-R-301: `kill-server` runs tmux with a cleared environment and PATH only, as
+/// `remember_server` and `pipe-pane` do: nothing of the test's environment reaches it.
+#[test]
+fn s3b_fix3_301_kill_server_sees_only_path() -> R {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::Builder::new()
+        .prefix("m4t07-s3bfix3-")
+        .tempdir()?;
+    let seen = dir.path().join("env.out");
+    let fake = dir.path().join("tmux");
+    std::fs::write(
+        &fake,
+        format!("#!/bin/sh\n/usr/bin/env > '{}'\n", seen.display()),
+    )?;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))?;
+    // A fork elsewhere in this test binary may hold the new script open for a moment (ETXTBSY).
+    for _ in 0..50 {
+        transport::kill_server(&fake, &dir.path().join("tmux.sock"));
+        if seen.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let env = std::fs::read_to_string(&seen)?;
+    // The shell sets PWD itself.
+    let names: Vec<&str> = env
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .filter(|name| *name != "PWD")
+        .collect();
+    assert_eq!(names, ["PATH"], "kill-server saw:\n{env}");
+    assert!(
+        env.lines().any(|line| line == "PATH=/usr/bin:/bin"),
+        "{env}"
+    );
+    Ok(())
+}
