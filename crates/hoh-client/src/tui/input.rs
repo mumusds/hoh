@@ -38,6 +38,8 @@ pub struct Decoder {
     since: Option<Instant>,
     /// What the sequence at the front became when bytes were fed after its deadline: given before those bytes.
     settled: Option<Event>,
+    /// Busy time already credited to the sequence at the front (`outside_poll`): at most `SEQUENCE_LIMIT`.
+    credited: Duration,
 }
 
 /// What the bytes not yet decoded wait for, which says how long the loop waits for more (M1T08R-20).
@@ -77,6 +79,7 @@ impl Decoder {
     fn take(&mut self, n: usize) {
         self.buf.drain(..n);
         self.since = None;
+        self.credited = Duration::ZERO;
     }
 
     /// Logical retained paste bytes, observed only by debug PTY diagnostics (not an RSS measurement).
@@ -105,11 +108,21 @@ impl Decoder {
         self.since = self.since.and_then(|since| since.checked_sub(by));
     }
 
-    /// Time the loop spent outside poll (paint, sync work) does not consume the 500 ms budget
-    /// (T07S3-200). The deadline stays `since + SEQUENCE_LIMIT`; this only moves `since` forward.
-    pub fn outside_poll(&mut self, busy: Duration, _queued: bool) {
-        if let Some(since) = self.since.as_mut() {
-            *since = since.checked_add(busy).unwrap_or(*since);
+    /// Time the loop spent outside poll (paint, sync work) before its next wait. The 500 ms bound is wall-clock
+    /// time from `ESC [` / `ESC O` (CR-028 section 4). Only when bytes are already `queued` at the end of that busy
+    /// period may they have come in time (T07S3-200): then the busy time is credited, moving `since` forward, and
+    /// at most `SEQUENCE_LIMIT` in all per sequence. With nothing queued no time is credited, so a stream of
+    /// wake-ups with slow draws never keeps a sequence open (T07S3B-R-209).
+    pub fn outside_poll(&mut self, busy: Duration, queued: bool) {
+        if !queued {
+            return;
+        }
+        let credit = busy.min(SEQUENCE_LIMIT.saturating_sub(self.credited));
+        if let Some(since) = self.since.as_mut()
+            && let Some(moved) = since.checked_add(credit)
+        {
+            *since = moved;
+            self.credited += credit;
         }
     }
 
@@ -167,6 +180,7 @@ impl Decoder {
                     };
                     self.buf.clear();
                     self.since = None;
+                    self.credited = Duration::ZERO;
                     if event.is_some() {
                         return event;
                     }
