@@ -782,10 +782,11 @@ fn hoh_body(project: &Path, foreman: &Path, foreman_env: &str, env: &[(String, S
 /// The foreman watches the test process (`HOH_OWNER_PID` with its start time) and takes TERM, HUP
 /// and INT (tmux `kill-server`, an SSH hangup). When the test is gone or a signal came, it CONTs the
 /// application (the test may have left it stopped), TERMs it, KILLs it after 3 s, and exits: the
-/// pane closes and tmux's `exit-empty` ends the server. When the test is gone (also when a hangup
-/// came first: an SSH hangup is how its death often arrives) it also TERMs the test sshd registered
-/// in `sshd.ident` (pid and start time) and removes the owned temp dir, both only when their
-/// identity (start time; device and inode) still matches. A zombie counts as gone.
+/// pane closes and tmux's `exit-empty` ends the server. Whenever the application has ended and the
+/// test is gone (an SSH hangup is how its death often arrives, and may end the application first)
+/// the foreman also TERMs the test sshd registered in `sshd.ident` (pid and start time) and removes
+/// the owned temp dir, both only when their identity (start time; device and inode) still matches.
+/// A zombie counts as gone.
 const FOREMAN_PY: &str = r#"import json, os, pathlib, shutil, signal, time
 def start_of(pid):
     try:
@@ -840,8 +841,9 @@ code = 128 + os.WTERMSIG(st) if os.WIFSIGNALED(st) else os.WEXITSTATUS(st)
 pathlib.Path(os.environ["HOH_STATUS"]).write_text(str(code))
 if reason is not None:
     pathlib.Path(os.environ["HOH_STATUS"] + ".ended").write_text(reason)
-# A hangup (SSH, the tmux client's terminal) often comes because the test died: decide by the test.
-if reason is not None and start_of(owner) != owner_start:
+# A hangup (SSH, the tmux client's terminal) often comes because the test died: decide by the test,
+# also when the hangup ended the application before the foreman saw anything (the SSH path).
+if start_of(owner) != owner_start:
     owned = os.environ["HOH_OWNED_DIR"]
     try:
         pid_s, sshd_start = pathlib.Path(owned, "sshd.ident").read_text().split()
