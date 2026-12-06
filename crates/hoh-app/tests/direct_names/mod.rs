@@ -91,3 +91,36 @@ fn s1_keyboard_bounded_paste_discards_tail_then_resumes_keys() -> R {
     direct();
     keyboard::s1_keyboard_bounded_paste_discards_tail_then_resumes_keys()
 }
+
+// The raw SGR clauses (S3a): direct application-PTY tests under their S3a names in this binary.
+
+#[test]
+fn s3_sgr_coordinate_300_then_the_next_key_is_not_swallowed() -> R {
+    direct();
+    keyboard::sgr::s3_sgr_coordinate_300_then_the_next_key_is_not_swallowed()
+}
+
+#[test]
+fn s3_truncated_sgr_hands_the_key_back_and_x10_is_skipped_whole() -> R {
+    direct();
+    keyboard::sgr::s3_truncated_sgr_hands_the_key_back_and_x10_is_skipped_whole()
+}
+
+#[test]
+fn s3_malformed_sgr_is_bounded_in_bytes_and_time() -> R {
+    direct();
+    keyboard::sgr::s3_malformed_sgr_is_bounded_in_bytes_and_time()
+}
+
+#[test]
+fn s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_after_its_deadline() -> R {
+    direct();
+    keyboard::sgr::s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_after_its_deadline(
+    )
+}
+
+#[test]
+fn s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open() -> R {
+    direct();
+    keyboard::sgr::s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open()
+}

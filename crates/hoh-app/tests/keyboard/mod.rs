@@ -1,8 +1,8 @@
 //! M4-T07 S1: the direct PTY keyboard clauses of AC-015-02. No TEST-015-02 name:
 //! the mouse and four-path matrix belong to S3. Product client/host, scripted Team, not live agents.
 
-mod sgr;
-mod tmux;
+pub(crate) mod sgr;
+pub(crate) mod tmux;
 pub(crate) mod transport;
 
 use super::pty::{self, Hoh, Pty, R};
@@ -193,6 +193,17 @@ impl Fixture {
 
 impl Client {
     pub(super) fn open(world: &World, run: &str, label: &str) -> R<Self> {
+        Self::open_tapped(world, run, label, None)
+    }
+
+    /// `tap`: on a tmux path, the pane's output (hoh's own bytes, before tmux translates them) is
+    /// appended there from before hoh starts (`pipe-pane -O`).
+    pub(super) fn open_tapped(
+        world: &World,
+        run: &str,
+        label: &str,
+        tap: Option<&std::path::Path>,
+    ) -> R<Self> {
         let pty = Pty::new(ROWS, COLS)?;
         let baseline = pty.stty()?;
         let draft = world.root().join(format!("{label}.draft.json"));
@@ -209,6 +220,7 @@ impl Client {
                 bound: &bound,
                 keys: &keys,
                 trace: &trace,
+                tap,
             },
         )?;
         let child_start =
@@ -532,7 +544,9 @@ pub(crate) fn s1_keyboard_multiline_and_paste() -> R {
     c.send(b"\r")?;
     c.bound_count(2)?;
     f.sent("one\ntwo\nthree\nfour", 2)?;
-    c.close()
+    c.close()?;
+    transport::finished("multiline");
+    Ok(())
 }
 
 pub(crate) fn s1_keyboard_shift_enter_no_action() -> R {
@@ -541,6 +555,7 @@ pub(crate) fn s1_keyboard_shift_enter_no_action() -> R {
     // recording that is the requirement, and sending the sequence would submit the draft.
     if !transport::shift_enter_identifiable() {
         transport::record_na(transport::SHIFT_CLAUSE);
+        transport::finished("shift-enter");
         return Ok(());
     }
     let f = Fixture::new()?;
@@ -553,7 +568,9 @@ pub(crate) fn s1_keyboard_shift_enter_no_action() -> R {
     c.send(b"\r")?;
     c.bound_count(1)?;
     f.sent("甲", 1)?;
-    c.close()
+    c.close()?;
+    transport::finished("shift-enter");
+    Ok(())
 }
 
 /// STOP owns the timing window, and Drop resumes even when a queue/assertion fails.
@@ -731,6 +748,7 @@ pub(crate) fn s1_keyboard_escape_timing_all_scopes() -> R {
             c.close()?;
         }
     }
+    transport::finished("escape-timing");
     Ok(())
 }
 
@@ -759,7 +777,9 @@ pub(crate) fn s1_keyboard_escape_closes_one_layer_and_list_enter_only_opens() ->
     );
     assert_eq!(c.draft()?, "甲?");
     f.untouched()?;
-    c.close()
+    c.close()?;
+    transport::finished("layers");
+    Ok(())
 }
 
 pub(crate) fn s1_keyboard_history_confirmation() -> R {
@@ -782,7 +802,9 @@ pub(crate) fn s1_keyboard_history_confirmation() -> R {
     c.send(b"\r")?;
     c.bound_count(1)?;
     f.sent("旧稿乙", 1)?;
-    c.close()
+    c.close()?;
+    transport::finished("history");
+    Ok(())
 }
 
 pub(crate) fn s1_keyboard_noops_and_history_preview_stay_disarmed() -> R {
@@ -836,6 +858,7 @@ pub(crate) fn s1_keyboard_noops_and_history_preview_stay_disarmed() -> R {
         f.untouched()?;
         c.close()?;
     }
+    transport::finished("noops");
     Ok(())
 }
 
@@ -866,6 +889,7 @@ pub(crate) fn s1_keyboard_confirmed_edits_rearm() -> R {
         f.sent(expected, 1)?;
         c.close()?;
     }
+    transport::finished("rearm");
     Ok(())
 }
 
@@ -882,7 +906,9 @@ pub(crate) fn fix1_palette_ctrl_p_cancel_then_enter_sends_nothing() -> R {
     assert_eq!(c.draft()?, "甲");
     c.no_bound_commands()?;
     f.untouched()?;
-    c.close()
+    c.close()?;
+    transport::finished("palette-cancel");
+    Ok(())
 }
 
 pub(crate) fn fix1_detach_ctrl_c_cancel_then_enter_sends_nothing() -> R {
@@ -908,7 +934,9 @@ pub(crate) fn fix1_detach_ctrl_c_cancel_then_enter_sends_nothing() -> R {
     c.send(b"\r")?;
     c.no_bound_commands()?;
     f.untouched()?;
-    c.close()
+    c.close()?;
+    transport::finished("detach-cancel");
+    Ok(())
 }
 
 pub(crate) fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
@@ -994,6 +1022,7 @@ pub(crate) fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
             f.untouched()?;
         }
     }
+    transport::finished("ctrl-c");
     Ok(())
 }
 
@@ -1008,7 +1037,9 @@ pub(crate) fn s1_keyboard_list_enter_with_armed_draft() -> R {
     assert_eq!(c.draft()?, "甲?");
     assert!(c.screen()?.contains("聚焦 commander"));
     f.untouched()?;
-    c.close()
+    c.close()?;
+    transport::finished("armed-list");
+    Ok(())
 }
 
 pub(crate) fn s1_keyboard_rejected_paste_does_not_arm() -> R {
@@ -1031,7 +1062,9 @@ pub(crate) fn s1_keyboard_rejected_paste_does_not_arm() -> R {
     c.send(b"\r")?;
     c.no_bound_commands()?;
     f.untouched()?;
-    c.close()
+    c.close()?;
+    transport::finished("rejected-paste");
+    Ok(())
 }
 
 pub(crate) fn s1_keyboard_rejected_history_does_not_accept_an_earlier_preview() -> R {
@@ -1075,6 +1108,7 @@ pub(crate) fn s1_keyboard_rejected_history_does_not_accept_an_earlier_preview() 
         f.untouched()?;
         c.close()?;
     }
+    transport::finished("rejected-history");
     Ok(())
 }
 
@@ -1112,11 +1146,13 @@ pub(crate) fn s1_keyboard_bounded_paste_discards_tail_then_resumes_keys() -> R {
     c.send("乙\r".as_bytes())?;
     c.bound_count(1)?;
     f.sent("甲乙", 1)?;
-    c.close()
+    c.close()?;
+    transport::finished("bounded-paste");
+    Ok(())
 }
 
-/// The whole direct-PTY set, in the order the matrix requires. The active path's delivery table
-/// must already be installed. Not a `test_015_02_*` name.
+/// The whole keyboard set, in the order the matrix requires. The active path's delivery table must
+/// already be installed. Each case records itself only when it reaches its end (T07S3B-R-206).
 #[allow(dead_code)] // the matrix binary calls this; the direct binary calls each function itself
 pub(crate) fn run_keyboard_set() -> R {
     s1_keyboard_multiline_and_paste()?;

@@ -28,6 +28,21 @@ use std::time::{Duration, Instant};
 
 const SHIFT_ENTER: &[u8] = b"\x1b[13;2u";
 pub(crate) const SHIFT_CLAUSE: &str = "AC-015-02 identifiable Shift+Enter";
+/// Why a path that rewrites Shift+Enter does not prove the clause (lead ruling Q3, docs/12).
+const SHIFT_REASON: &str = "the wrapper delivers Shift+Enter as CR (tmux 3.6 without extended keys): \
+     identifiable Shift+Enter is not applicable on this path (lead ruling Q3); Shift+Enter submits";
+
+/// The raw SGR clauses of AC-015-02, written into the application PTY: the direct path only
+/// (CR-028 section 4: a byte sent to a wrapper that intercepts it is not delivered).
+pub(crate) const SGR_CASES: &[&str] = &[
+    "sgr-coordinate-300",
+    "sgr-truncated-x10",
+    "sgr-bounded",
+    "sgr-split-after-csi",
+    "sgr-winch-stream",
+];
+/// The tmux mouse-capture clause: run on a tmux path's mouse-on variant.
+pub(crate) const MOUSE_CAPTURE: &str = "mouse-capture-exit-pairing";
 
 const CASES: &[&str] = &[
     "multiline",
@@ -134,8 +149,20 @@ pub(crate) fn clear_ran() {
     NA.with(|n| n.borrow_mut().clear());
 }
 
-pub(crate) fn began(name: &str) {
+/// A case reached its end: recorded after its last assertion, so an early return is not a run
+/// (T07S3B-R-206). `began` stays a no-op marker at the entry for the logs.
+pub(crate) fn began(_name: &str) {}
+
+pub(crate) fn finished(name: &str) {
     RAN.with(|r| r.borrow_mut().push(name.to_owned()));
+}
+
+pub(crate) fn ran() -> Vec<String> {
+    RAN.with(|r| r.borrow().clone())
+}
+
+pub(crate) fn not_applicable() -> Vec<&'static str> {
+    NA.with(|n| n.borrow().clone())
 }
 
 pub(crate) fn record_na(clause: &'static str) {
@@ -170,10 +197,92 @@ pub(crate) fn missing_cases(ran: &[impl AsRef<str>]) -> Vec<&'static str> {
 pub(crate) fn assert_cases() -> R {
     let got = RAN.with(|r| r.borrow().clone());
     let missing = missing_cases(&got);
-    if !missing.is_empty() || got.len() != CASES.len() {
-        return Err(format!("keyboard cases ran {got:?}; missing {missing:?}").into());
+    let keyboard = got.iter().filter(|c| CASES.contains(&c.as_str())).count();
+    if !missing.is_empty() || keyboard != CASES.len() {
+        return Err(format!("keyboard cases finished {got:?}; missing {missing:?}").into());
     }
     Ok(())
+}
+
+/// The cases a variant of `kind` must finish: the keyboard set, the raw SGR clauses on the direct
+/// path, the mouse-capture clause on a tmux path with tmux's mouse on.
+pub(crate) fn required_cases(kind: Kind) -> Vec<&'static str> {
+    let mut want: Vec<&'static str> = CASES.to_vec();
+    if matches!(kind, Kind::Direct) {
+        want.extend(SGR_CASES);
+    }
+    if kind.mouse() {
+        want.push(MOUSE_CAPTURE);
+    }
+    want
+}
+
+/// One finished variant, appended to `HOH_TUI_MATRIX_RECORD` (tui-pty.sh hands it to the gate):
+/// path, tmux mouse, the cases that reached their end, and what was not applicable, with why and the
+/// delivery row it rests on (T07S3B-R-204, R-206). Also printed to stderr.
+pub(crate) fn record_variant(kind: Kind) -> R {
+    let ran = ran();
+    let want = required_cases(kind);
+    let missing: Vec<&str> = want
+        .iter()
+        .copied()
+        .filter(|c| !ran.iter().any(|r| r == c))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{} (tmux mouse {}): cases not finished {missing:?}; finished {ran:?}",
+            kind.id(),
+            kind.mouse()
+        )
+        .into());
+    }
+    let record = json!({
+        "path": kind.id(),
+        "tmux_mouse": kind.mouse(),
+        "cases": ran,
+        "not_applicable": na_entries(kind, &not_applicable())?,
+    });
+    eprintln!("S3B_VARIANT {record}");
+    if let Some(path) = std::env::var_os("HOH_TUI_MATRIX_RECORD") {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)?;
+        file.write_all(format!("{record}\n").as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The not-applicable entries for clauses `na`, each with its reason and the measured delivery row.
+fn na_entries(kind: Kind, na: &[&str]) -> R<Value> {
+    let mut out = Vec::new();
+    for clause in na {
+        if *clause != SHIFT_CLAUSE {
+            return Err(format!("{}: unknown not-applicable clause {clause}", kind.id()).into());
+        }
+        out.push(json!({
+            "clause": clause,
+            "reason": SHIFT_REASON,
+            "delivery_row": {"sent": hex(SHIFT_ENTER), "received": hex(&expected(SHIFT_ENTER))},
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
+/// What a delivery table makes not applicable: Shift+Enter that does not arrive as itself.
+fn na_from_rows(rows: &[(Vec<u8>, Vec<u8>)]) -> R<Value> {
+    let shift = rows
+        .iter()
+        .find(|(sent, _)| sent.as_slice() == SHIFT_ENTER)
+        .ok_or("delivery table has no Shift+Enter row")?;
+    if shift.1.as_slice() == SHIFT_ENTER {
+        return Ok(json!([]));
+    }
+    Ok(json!([{
+        "clause": SHIFT_CLAUSE,
+        "reason": SHIFT_REASON,
+        "delivery_row": {"sent": hex(SHIFT_ENTER), "received": hex(&shift.1)},
+    }]))
 }
 
 pub(crate) fn assert_shift_enter_policy(kind: Kind) -> R {
@@ -378,6 +487,10 @@ fn preserve_temp(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
+            // The test sshd's private host and user keys stay out of shared evidence (T07S3B-R-106).
+            if name == "host" || name == "user" {
+                continue;
+            }
             let _ = fs::copy(entry.path(), dest.join(name));
         }
     }
@@ -512,6 +625,10 @@ pub(crate) fn gate_problem(
 }
 
 pub(crate) fn enforce() {
+    // The formal matrix compares the committed manifest; it never rewrites it (T07S3B-R-210).
+    if std::env::var_os("HOH_S3B_WRITE_MANIFEST").is_some() {
+        panic!("HOH_S3B_WRITE_MANIFEST is set: the formal matrix compares, it does not record");
+    }
     let check_id = std::env::var("HOH_CHECK_ID").ok();
     let platform = platform_id().unwrap_or_else(|e| panic!("platform id: {e}"));
     let path = manifest_path(&platform);
@@ -652,21 +769,26 @@ fn hoh_body(project: &Path, foreman: &Path, foreman_env: &str, env: &[(String, S
 /// The foreman watches the test process (`HOH_OWNER_PID` with its start time) and takes TERM, HUP
 /// and INT (tmux `kill-server`, an SSH hangup). When the test is gone or a signal came, it CONTs the
 /// application (the test may have left it stopped), TERMs it, KILLs it after 3 s, and exits: the
-/// pane closes and tmux's `exit-empty` ends the server. When the test is gone it also TERMs the
-/// test sshd registered in `sshd.ident` (pid and start time) and removes the owned temp dir, both
-/// only when their identity (start time; device and inode) still matches.
+/// pane closes and tmux's `exit-empty` ends the server. When the test is gone (also when a hangup
+/// came first: an SSH hangup is how its death often arrives) it also TERMs the test sshd registered
+/// in `sshd.ident` (pid and start time) and removes the owned temp dir, both only when their
+/// identity (start time; device and inode) still matches. A zombie counts as gone.
 const FOREMAN_PY: &str = r#"import json, os, pathlib, shutil, signal, time
 def start_of(pid):
     try:
         stat = pathlib.Path(f"/proc/{pid}/stat").read_bytes()
     except OSError:
         return None
-    return stat[stat.rfind(b")") + 1:].split()[19].decode()
+    fields = stat[stat.rfind(b")") + 1:].split()
+    # A zombie has ended: its parent has not reaped it yet.
+    return None if fields[0] in (b"Z", b"X") else fields[19].decode()
 stop = []
 for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
     signal.signal(s, lambda n, f: stop.append(n))
+owner = int(os.environ["HOH_OWNER_PID"])
+owner_start = os.environ["HOH_OWNER_START"]
 go = os.environ.get("HOH_GO")
-while go and not os.path.exists(go) and not stop:
+while go and not os.path.exists(go) and not stop and start_of(owner) == owner_start:
     time.sleep(0.01)
 argv = json.loads(os.environ["HOH_CHILD_ARGV"])
 child = os.fork()
@@ -676,8 +798,6 @@ if child == 0:
     except OSError:
         os._exit(127)
 pathlib.Path(os.environ["HOH_PIDFILE"]).write_text(f"{child}\n{start_of(child)}\n")
-owner = int(os.environ["HOH_OWNER_PID"])
-owner_start = os.environ["HOH_OWNER_START"]
 st = None
 reason = None
 while st is None:
@@ -707,7 +827,8 @@ code = 128 + os.WTERMSIG(st) if os.WIFSIGNALED(st) else os.WEXITSTATUS(st)
 pathlib.Path(os.environ["HOH_STATUS"]).write_text(str(code))
 if reason is not None:
     pathlib.Path(os.environ["HOH_STATUS"] + ".ended").write_text(reason)
-if reason == "owner gone":
+# A hangup (SSH, the tmux client's terminal) often comes because the test died: decide by the test.
+if reason is not None and start_of(owner) != owner_start:
     owned = os.environ["HOH_OWNED_DIR"]
     try:
         pid_s, sshd_start = pathlib.Path(owned, "sshd.ident").read_text().split()
@@ -778,6 +899,8 @@ pub(super) struct LaunchPaths<'a> {
     pub bound: &'a Path,
     pub keys: &'a Path,
     pub trace: &'a Path,
+    /// tmux paths only: tap the pane's output into this file from before hoh starts.
+    pub tap: Option<&'a Path>,
 }
 
 pub(super) fn launch(world: &World, pty: &Pty, run: &str, paths: LaunchPaths<'_>) -> R<Launched> {
@@ -848,8 +971,12 @@ fn launch_wrapped(
         bound,
         keys,
         trace,
+        tap,
         ..
     } = paths;
+    if tap.is_some() && !kind.tmux() {
+        return Err("a pane tap needs a tmux path".into());
+    }
     env.extend(debug_env(draft, bound, keys, trace));
     if !kind.tmux() {
         env.push(("TERM".into(), "xterm-256color".into()));
@@ -857,12 +984,36 @@ fn launch_wrapped(
     let script = dir.join("pane.sh");
     let foreman = dir.join("foreman.py");
     fs::write(&foreman, FOREMAN_PY)?;
-    let foreman_env = foreman_exports(&sup, &[world::HOH, "attach", run], &pidfile, &status)?;
+    let mut foreman_env = foreman_exports(&sup, &[world::HOH, "attach", run], &pidfile, &status)?;
+    // With a tap the foreman starts hoh only once the tap is in place.
+    let go = dir.join("go");
+    if tap.is_some() {
+        foreman_env.push_str(&format!(
+            "export HOH_GO={}\n",
+            sh_quote(&go.display().to_string())
+        ));
+    }
     fs::write(
         &script,
         pane_script(&hoh_body(&world.project(), &foreman, &foreman_env, &env)),
     )?;
     let mut child = spawn_kind(kind, pty, world, &mut sup, &script)?;
+    if let Some(tap) = tap {
+        let sock = sup.tmux_socket.clone().ok_or("tmux socket")?;
+        let out = Command::new(tmux_bin()?)
+            .arg("-S")
+            .arg(&sock)
+            .args(["pipe-pane", "-O", "-t", "s3b:0.0"])
+            .arg(format!("cat >> {}", sh_quote(&tap.display().to_string())))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()?;
+        if !out.status.success() {
+            kill_owned(&mut child);
+            return Err(format!("pipe-pane: {}", String::from_utf8_lossy(&out.stderr)).into());
+        }
+        fs::write(&go, b"")?;
+    }
     match wait_app(&pidfile, "hoh") {
         Ok((app_pid, start)) => Ok(Launched {
             child,
@@ -1198,8 +1349,9 @@ pub(crate) fn measure(kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
         };
         wait_state(app, 'T', Duration::from_secs(2))?;
         pty.send(sent.as_slice())?;
-        // A wrapper may keep the bytes (tmux holds a bracketed-paste start until the end
-        // marker). A queue that stays empty is that measurement, not a missed write.
+        // A wrapper may keep the bytes (tmux kept a lone bracketed-paste marker from a pane that
+        // had not enabled 2004; the recorder now enables it, as hoh does). A queue that stays empty
+        // is that measurement, not a missed write.
         let queued = match wait_app_queue_settled(app, Duration::from_secs(3)) {
             Ok((queued, _)) => queued,
             Err(err) => match pty::queued_pid(app) {
@@ -1482,6 +1634,14 @@ pub(crate) fn install(kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
     Ok(rows)
 }
 
+fn na_key(kind: Kind) -> &'static str {
+    if kind.mouse() {
+        "mouse_on_not_applicable"
+    } else {
+        "not_applicable"
+    }
+}
+
 fn delivery_key(kind: Kind) -> &'static str {
     if kind.mouse() {
         "mouse_on_delivery"
@@ -1516,6 +1676,7 @@ fn write_manifest(path: &Path, platform: &str, kind: Kind, rows: &[(Vec<u8>, Vec
         }
     }
     entry[delivery_key(kind)] = rows_json(rows);
+    entry[na_key(kind)] = na_from_rows(rows)?;
     doc["paths"][kind.id()] = entry;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1573,15 +1734,46 @@ fn path_meta(kind: Kind) -> R<Value> {
     if matches!(kind, Kind::Direct) {
         meta["terminal"] = json!({
             "program": "pty",
-            "version": "vt100 0.18.1",
+            "version": format!("vt100 {}", vt100_pin()?),
             "sha256": Value::Null,
         });
     }
     Ok(meta)
 }
 
+/// The vt100 version this test crate pins (`vt100 = "=x.y.z"` in its Cargo.toml), not a literal
+/// copy of it (T07S3B-R-214).
+fn vt100_pin() -> R<String> {
+    let toml = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))?;
+    toml.lines()
+        .find_map(|line| {
+            let rest = line.trim().strip_prefix("vt100")?.trim_start();
+            let pin = rest.strip_prefix('=')?.trim().trim_matches('"');
+            Some(pin.trim_start_matches('=').to_owned())
+        })
+        .ok_or_else(|| "hoh-app Cargo.toml pins no vt100 version".into())
+}
+
 fn check_manifest(path: &Path, kind: Kind, rows: &[(Vec<u8>, Vec<u8>)]) -> R {
     let doc: Value = serde_json::from_slice(&fs::read(path)?)?;
+    // The versions, digests, TERM, locale and tmux configuration this run uses are the manifest's
+    // (T07S3B-R-205): a drift fails instead of being accepted silently.
+    let entry = &doc["paths"][kind.id()];
+    let fresh = path_meta(kind)?;
+    if let Some(drift) = meta_drift(entry, &fresh) {
+        return Err(format!("{} in {}: {drift}", kind.id(), path.display()).into());
+    }
+    // What the table makes not applicable is recorded per path, with its reason and row (R-204).
+    let want_na = na_from_rows(rows)?;
+    if entry[na_key(kind)] != want_na {
+        return Err(format!(
+            "{} {}: manifest has {}, the measured table gives {want_na}",
+            kind.id(),
+            na_key(kind),
+            entry[na_key(kind)]
+        )
+        .into());
+    }
     let key = delivery_key(kind);
     let Some(want) = doc["paths"][kind.id()][key].as_array() else {
         return Err(format!("{} has no {key} in {}", kind.id(), path.display()).into());
@@ -1595,6 +1787,21 @@ fn check_manifest(path: &Path, kind: Kind, rows: &[(Vec<u8>, Vec<u8>)]) -> R {
         return Err(format!("{} {key}: {problem}", kind.id()).into());
     }
     Ok(())
+}
+
+/// The first field of `fresh` (this machine's path metadata) that the manifest `entry` records
+/// differently. `None` when every field matches.
+pub(crate) fn meta_drift(entry: &Value, fresh: &Value) -> Option<String> {
+    let fields = fresh.as_object()?;
+    for (key, value) in fields {
+        if entry.get(key) != Some(value) {
+            return Some(format!(
+                "{key} is {value} on this machine, the manifest records {}",
+                entry.get(key).unwrap_or(&Value::Null)
+            ));
+        }
+    }
+    None
 }
 
 /// A delivery table that does not match `committed` is a failure. Used without a live PTY.
