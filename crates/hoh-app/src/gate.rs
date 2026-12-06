@@ -567,6 +567,9 @@ fn agent_environment(command: &mut std::process::Command) {
         "HOH_CHECK_RECORD_ID",
         "HOH_LIVE_PROFILE",
         "HOH_LIVE_OUT",
+        // The agent snapshot's selection never reaches a native agent (docs/adr/ADR-045.md decision 2, S2D-F-101).
+        "HOH_AGENT_SNAPSHOT_ROOT",
+        "HOH_AGENT_SNAPSHOT",
     ] {
         command.env_remove(name);
     }

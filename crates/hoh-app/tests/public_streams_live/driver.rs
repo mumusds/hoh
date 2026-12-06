@@ -4,7 +4,7 @@
 //! its E-live environment puts the registered snapshot C' first on PATH and gives the login-status records in
 //! `$HOH_LIVE_OUT/login-status/`. No new `HOH_LIVE_*` variable is read (S2D-R-404). The verdict of each turn comes
 //! from [`super::verdict`] alone (DC-S2-VERDICT); every check below only produces its inputs.
-#![allow(dead_code, unused_imports, unused_mut, unused_variables)] // red: stubbed bodies
+
 #![allow(dead_code)]
 
 use super::faults::{self, Family};
@@ -116,7 +116,27 @@ pub fn cancel_trigger(
     run_state: &str,
     round_closed: bool,
 ) -> Option<String> {
-    let _ = (states, run_state, round_closed);
+    if round_closed {
+        return Some("the first verification round closed".to_owned());
+    }
+    if matches!(
+        run_state,
+        "BLOCKED" | "CANCELLED" | "FAILED" | "COMPLETED" | "INCOMPLETE"
+    ) {
+        return Some(format!("the run is {run_state}"));
+    }
+    if let Some((role, state)) = states
+        .iter()
+        .find(|(_, s)| matches!(s.as_str(), "FAILED" | "BLOCKED"))
+    {
+        return Some(format!("{role} {state}"));
+    }
+    if ROLES
+        .iter()
+        .all(|(role, _)| states.get(*role).is_some_and(|s| s == "SETTLED"))
+    {
+        return Some("the three turns SETTLED".to_owned());
+    }
     None
 }
 
@@ -129,8 +149,17 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn on_path(path: &std::ffi::OsStr) -> Option<Snapshot> {
-        let _ = (path,);
-        None
+        let mut dirs = std::env::split_paths(path);
+        let bin = dirs.next()?;
+        let root = std::fs::canonicalize(bin.parent()?).ok()?;
+        if bin.file_name()? != "bin"
+            || std::fs::canonicalize(dirs.next()?).ok()? != root.join("node/bin")
+        {
+            return None;
+        }
+        let registration =
+            serde_json::from_slice(&std::fs::read(root.join("snapshot.json")).ok()?).ok()?;
+        Some(Snapshot { root, registration })
     }
 
     pub fn agent(&self, agent: &str) -> &Value {
@@ -451,8 +480,21 @@ pub struct Followed {
 
 /// The first frames of `path` not yet read (complete lines only), with their byte offsets.
 fn tail(path: &Path, from: &mut u64) -> Vec<(u64, Value)> {
-    let _ = (path, from);
-    Vec::new()
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut at = usize::try_from(*from).unwrap_or(usize::MAX);
+    while at < bytes.len() {
+        let Some(n) = bytes[at..].iter().position(|b| *b == b'\n') else {
+            break;
+        };
+        let frame = serde_json::from_slice(&bytes[at..at + n]).unwrap_or(Value::Null);
+        out.push((at as u64, frame));
+        at += n + 1;
+    }
+    *from = at as u64;
+    out
 }
 
 /// The detach/reconnect observation (decision 6): SSE from 0 until one public part of `attempt`, H0 = the last seq
@@ -1547,14 +1589,52 @@ fn judge_check(
 /// Server before S2-b' admits its version) is the candidate's gap, a FAIL with the diagnostic named; a channel whose
 /// final answer is held until `item/completed` (S2-b') is supported like any other.
 pub fn channel_holds(parts: &[Part]) -> Result<(), String> {
-    let _ = (parts,);
-    Ok(())
+    let unsupported: Vec<u64> = parts
+        .iter()
+        .filter(|p| {
+            p.kind == "public.diagnostic"
+                && p.activity.as_deref() == Some("public_stream_unsupported")
+        })
+        .map(|p| p.seq)
+        .collect();
+    if unsupported.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "public_stream_unsupported: diagnostic(s) at seq {unsupported:?}"
+        ))
+    }
 }
 
 /// Decision 4: the snapshot agent's manifest entry is Verified with the snapshot's identity.
 fn compat_holds(manifest: &Value, snap: &Snapshot, agent: &str) -> Result<(), String> {
-    let _ = (manifest, snap, agent);
-    Ok(())
+    let entries: Vec<&Value> = manifest["entries"]
+        .as_array()
+        .or_else(|| manifest.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|e| e["agent"] == agent)
+        .collect();
+    let reg = snap.agent(agent);
+    let ok = entries.iter().any(|e| {
+        let inside = |key: &str, rel: &str| {
+            e[key].as_str().is_some_and(|p| {
+                Path::new(p) == snap.root.join(reg[rel].as_str().unwrap_or_default())
+            })
+        };
+        inside("launcher_path", "launcher_relpath")
+            && inside("implementation_path", "implementation_relpath")
+            && e["launcher_sha256"] == reg["launcher_sha256"]
+            && e["implementation_sha256"] == reg["implementation_sha256"]
+            && e["cli_version"] == reg["version_line"]
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "compat_pending: no Verified manifest entry of {agent} with the snapshot's identity"
+        ))
+    }
 }
 
 /// The whole test: preconditions, the K0 directory, the run, the cleanup by exact path, the verdict file.

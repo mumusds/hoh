@@ -1,10 +1,477 @@
 #!/usr/bin/env python3
 """adapter-live.sh's binding to the registered agent snapshot C' and its post-assertions (docs/adr/ADR-045.md decisions
-3, 5, 6 and 7): not implemented yet."""
-import sys
+3, 5, 6 "写出" and 7). Its steps, run from the repository root:
+
+    adapter_live.py bind --out <dir>
+        Before the first scenario (and before HOH_CANDIDATE_FILE is unset): the snapshot comes from the frozen
+        environment's `probes.agent_snapshot` block when HOH_CANDIDATE_FILE names a candidate (a formal run; a free
+        HOH_AGENT_SNAPSHOT is then ignored), else from HOH_AGENT_SNAPSHOT (a development self-test), else there is none.
+        `tools/agent_snapshot.py verify` first, then the entry points; the candidate's block and its
+        `probes.{claude,codex,pi}.path` against the verify result. Writes <dir>/agent-snapshot.json (the snapshot, the
+        binding, the user's PATH versions read from files only, the first verify) before PATH changes. Prints, one per
+        line: the snapshot path, its use lock, and the names of the inherited variables E-live removes. Exit 0 bound,
+        3 BLOCKED (no agent snapshot for this check), 1 FAIL (agent_snapshot_modified,
+        agent_snapshot_candidate_mismatch); the reason is in agent-snapshot.json.
+
+    adapter_live.py post --out <dir>
+        After the last scenario, still under the use lock: the second verify, the scenarios' verdicts, the
+        TEST-014-05 row's four fields, cli_version of every session against the snapshot, the doctor post-assertion
+        recomputed from its observations and evaluated by DC-S2-VERDICT's row (f); then test-results.jsonl written once,
+        atomically, after the bytes it already had, and live-sessions.json with the schema's keys only. Exit 0 all PASS,
+        1 any FAIL, 3 otherwise BLOCKED or NOT_RUN (TEST-021-07's NOT_RUN under v0.1 does not count).
+
+    adapter_live.py lock [--fd 9]
+        LOCK_SH on the inherited descriptor (adapter-live.sh opens the use lock on fd 9 first); the lock stays with the
+        caller's open file description until it closes fd 9.
+
+No agent is executed here, and no environment value is written (names only)."""
+from __future__ import annotations
+import argparse, fcntl, hashlib, json, os, subprocess, sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import live_faults  # noqa: E402
+
+AGENTS = ('claude', 'codex', 'pi')
+CASES = [('claude', 'TEST-025-04', 'crates/hoh-agents/tests/claude_live.rs::claude_live_turns_resume_and_cancel'),
+         ('codex', 'TEST-024-04', 'crates/hoh-agents/tests/codex_live.rs::codex_live_turn_and_cancel'),
+         ('steer', 'TEST-017-02', 'crates/hoh-app/tests/steer_live/mod.rs::test_017_02_steer_boundaries_live'),
+         ('pi', 'TEST-026-04', 'crates/hoh-agents/tests/pi_live.rs::pi_live_turns_resume_and_cancel'),
+         ('doctor', 'TEST-006-03', 'crates/hoh-app/tests/doctor_live.rs::doctor_live_versions_whitelist_and_verified_logins'),
+         ('qa', 'TEST-053-05', 'crates/hoh-app/tests/verification_live.rs::verification_live_candidate_to_qa'),
+         ('commander', 'TEST-021-07', 'crates/hoh-agents/tests/commander_live.rs::commander_live_read_only_turns'),
+         ('publicstreams', 'TEST-014-05',
+          'crates/hoh-app/tests/public_streams_live.rs::public_streams_live_three_agents_detach_cancel')]
+SESSION_KEYS = ('agent', 'cli_version', 'session_id', 'resolved_model', 'plugins')
+# E-live (decision 2): inherited names removed before any C' copy runs; PI_CODING_AGENT_DIR keeps the user's value.
+REMOVED_EXACT = ('NODE_PATH', 'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH')
+KEPT = ('PI_CODING_AGENT_DIR',)
+# The family's own end frame (decision 6 "写出"): claude result, codex turn/completed|turn/failed or
+# turn.completed|turn.failed, pi agent_end.
+def terminal_frame(family: str, frame) -> bool:
+    if not isinstance(frame, dict):
+        return False
+    if family == 'claude':
+        return frame.get('type') == 'result'
+    if family == 'codex-app-server':
+        return frame.get('method') in ('turn/completed', 'turn/failed')
+    if family == 'codex-exec':
+        return frame.get('type') in ('turn.completed', 'turn.failed')
+    return frame.get('type') == 'agent_end'
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+def read_json(path: Path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+def removed_names(env: dict) -> list[str]:
+    return sorted(n for n in env if (n.startswith('PI_') and n not in KEPT) or n.startswith('CODEX_MANAGED_')
+                  or n in REMOVED_EXACT)
+
+# ---------------------------------------------------------------- the user's PATH (decision 5: files only)
+
+def which(name: str, path: str) -> str | None:
+    for d in path.split(os.pathsep):
+        p = Path(d or '.') / name
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+def user_version(agent: str, path: str) -> dict:
+    """The user's launcher on `path` and its version, read from files only (never run: pi's launcher cleans up)."""
+    found = which(agent, path)
+    rec = {'command_v': found, 'resolved_target': None, 'version_from': None, 'version': None}
+    if found is None:
+        return rec
+    target = Path(os.path.realpath(found))
+    rec['resolved_target'] = str(target)
+    try:
+        if agent == 'claude' and target.parent.name == 'versions':
+            rec |= {'version_from': str(target), 'version': target.name}
+        elif agent == 'codex':
+            for d in target.parents:
+                pkg = d / 'package.json'
+                if pkg.is_file():
+                    data = read_json(pkg)
+                    if data.get('name') == '@openai/codex':
+                        rec |= {'version_from': str(pkg), 'version': data.get('version')}
+                        break
+        elif agent == 'pi':
+            for d in target.parents:
+                current = d / 'install' / 'current-version' if d.name != 'install' else d / 'current-version'
+                if current.is_file():
+                    rec |= {'version_from': str(current), 'version': current.read_text(encoding='utf-8').strip()}
+                    break
+    except (OSError, ValueError):
+        pass
+    return rec
+
+def user_path_text(user: dict) -> str:
+    return ','.join(f"{a}={(user.get(a) or {}).get('version') or 'unknown'}" for a in AGENTS)
+
+# ---------------------------------------------------------------- bind (decision 3)
+
+def verify(path: str) -> dict:
+    """tools/agent_snapshot.py verify's result (it runs no agent)."""
+    p = subprocess.run([sys.executable, 'tools/agent_snapshot.py', 'verify', path], capture_output=True, text=True)
+    try:
+        result = json.loads(p.stdout)
+    except ValueError:
+        result = {'result': 'NOT_REGISTERED', 'detail': f'verify printed no result (exit {p.returncode})'}
+    return result if isinstance(result, dict) else {'result': 'NOT_REGISTERED', 'detail': 'verify printed no object'}
+
+def chosen(env: dict) -> tuple[str | None, str, dict | None, str]:
+    """(snapshot path or None, binding, the candidate's agent_snapshot block and probes, why none)."""
+    candidate_file = env.get('HOH_CANDIDATE_FILE')
+    if candidate_file:
+        try:
+            candidate = read_json(Path(candidate_file))
+            environment = read_json(Path(candidate['environment']['path']))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            return None, 'candidate', None, f"the candidate's environment cannot be read ({type(e).__name__})"
+        probes = environment.get('probes') if isinstance(environment, dict) else None
+        block = probes.get('agent_snapshot') if isinstance(probes, dict) else None
+        if not isinstance(block, dict) or not isinstance(block.get('path'), str):
+            return None, 'candidate', None, "the candidate's environment has no agent_snapshot block (probes.agent_snapshot)"
+        return block['path'], 'candidate', probes, ''
+    if env.get('HOH_AGENT_SNAPSHOT'):
+        return env['HOH_AGENT_SNAPSHOT'], 'dev', None, ''
+    return None, 'dev', None, 'neither a candidate environment nor HOH_AGENT_SNAPSHOT names one'
+
+def mismatches(probes: dict, verified: dict) -> list[str]:
+    block = probes['agent_snapshot']
+    out = []
+    for key in ('snapshot_id', 'closure_sha256', 'snapshot_json_sha256'):
+        if block.get(key) != verified.get(key):
+            out.append(f'{key}: the candidate has {block.get(key)}, verify {verified.get(key)}')
+    if os.path.realpath(block.get('path') or '') != os.path.realpath(verified.get('path') or '/nonexistent'):
+        out.append('path: the candidate and verify name different directories')
+    for agent in AGENTS:
+        want = os.path.join(verified.get('path') or '', 'bin', agent)
+        if (probes.get(agent) or {}).get('path') != want:
+            out.append(f'probes.{agent}.path is not <snapshot>/bin/{agent}')
+    return out
+
+def running_as_root() -> bool:
+    """`id -u` is 0: the same look as adapter-live.sh's (a stand-in `id` decides it in the bundle tests)."""
+    try:
+        return subprocess.run(['id', '-u'], capture_output=True, text=True, timeout=10).stdout.strip() == '0'
+    except (OSError, subprocess.SubprocessError):
+        return os.geteuid() == 0
+
+def bind(out: Path, env: dict) -> int:
+    path, binding, probes, why = chosen(env)
+    record = {'binding': binding, 'snapshot': None, 'user_path': {a: user_version(a, env.get('PATH', '')) for a in AGENTS},
+              'env_removed': removed_names(env), 'verify': {'before': None, 'after': None}, 'result': None}
+    code = 0
+    if path is None:
+        record['result'] = {'status': 'BLOCKED', 'reason': f'no agent snapshot for this check: {why}'}
+        code = 3
+    else:
+        v = verify(path)
+        record['verify']['before'] = v
+        if v.get('result') == 'MODIFIED':
+            record['result'] = {'status': 'FAIL', 'reason': f"agent_snapshot_modified: {v.get('detail', '')}"}
+            code = 1
+        elif v.get('result') != 'OK':
+            record['result'] = {'status': 'BLOCKED',
+                                'reason': f"no agent snapshot for this check: verify says {v.get('result')}: {v.get('detail', '')}"}
+            code = 3
+        elif probes is not None and (bad := mismatches(probes, v)):
+            record['result'] = {'status': 'FAIL', 'reason': 'agent_snapshot_candidate_mismatch: ' + '; '.join(bad)}
+            code = 1
+        else:
+            reg = read_json(Path(v['path']) / 'snapshot.json')
+            record['snapshot'] = {'snapshot_id': v['snapshot_id'], 'closure_sha256': v['closure_sha256'], 'path': v['path'],
+                                  'snapshot_json_sha256': v['snapshot_json_sha256'],
+                                  'agents': {a: {'version': reg['agents'][a]['version_line'], 'semver': reg['agents'][a]['semver'],
+                                                 'launcher': str(Path(v['path']) / 'bin' / a),
+                                                 'implementation_sha256': reg['agents'][a]['implementation_sha256']}
+                                             for a in AGENTS}}
+            record['result'] = {'status': 'OK', 'reason': ''}
+            if running_as_root():
+                # A check-level precondition (decision 0 usage note (i)): no scenario runs; after verify and the binding,
+                # so a modified snapshot or a mismatched candidate still FAILs.
+                record['result'] = {'status': 'BLOCKED', 'reason': 'running as root'}
+                code = 3
+    write_json(out / 'agent-snapshot.json', record)
+    if code == 0:
+        snap = Path(record['snapshot']['path'])
+        print(snap)
+        print(snap.parent / '.locks' / f"{record['snapshot']['snapshot_id']}.lock")
+        print(' '.join(record['env_removed']))
+    else:
+        print(f"adapter-live: {record['result']['status']}: {record['result']['reason']}", file=sys.stderr)
+    return code
+
+def write_json(path: Path, data) -> None:
+    staged = path.parent / f'.{path.name}.tmp'
+    staged.write_text(json.dumps(data, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+    os.replace(staged, path)
+
+# ---------------------------------------------------------------- post: the doctor row (decision 7)
+
+def whitelisted(args: list) -> bool:
+    """doctor_live.rs's `whitelisted`: a default-mode child argv (without the program) doctor may run."""
+    a = [x for x in args if isinstance(x, str)]
+    if len(a) != len(args):
+        return False
+    fixed = (['--version'], ['--help'], ['login', 'status'], ['auth', 'status', '--json'], ['list', '--no-approve'])
+    if a in [list(f) for f in fixed]:
+        return True
+    if len(a) == 4 and a[:3] == ['app-server', 'generate-json-schema', '--out']:
+        return True
+    if len(a) == 6 and a[:3] == ['auth', 'check', '--provider'] and a[4:] == ['--json', '--no-refresh']:
+        return True
+    if len(a) == 11 and a[:4] == ['sandbox', '-P', ':read-only', '-C'] and a[5:8] == ['--', '/bin/sh', '-c'] \
+            and a[9] == 'hoh-sandbox-check':
+        return True
+    return len(a) >= 2 and a[-1] == '--help' and not any(x.startswith('-') for x in a[:-1])
+
+def logs_of(scenario: Path, agent: str) -> list[tuple[str, Path]]:
+    """(family, path) of the agent's live-turn raw logs doctor_live copied into the evidence."""
+    d = scenario / 'doctor-live' / agent
+    if not d.is_dir():
+        return []
+    return [(f, p) for p in sorted(d.iterdir()) if p.is_file() and (f := live_faults.family_of(agent, p.name))]
+
+def doctor_row(scenario: Path, verdict: dict, snapshot: dict, logins: dict, succeeded: set) -> tuple[str, str, dict]:
+    """TEST-006-03's status by DC-S2-VERDICT's table (decision 7 (e)): recomputed from the observations, plus (a)-(d)."""
+    obs = verdict.get('observations')
+    if not isinstance(obs, dict) or not isinstance(obs.get('default'), dict) or not isinstance(obs.get('live'), dict):
+        return verdict.get('status', 'FAIL') if verdict.get('status') in ('BLOCKED', 'NOT_RUN') and 'observations' not in verdict \
+            else 'FAIL', f"(a) no doctor observations to recompute: {verdict.get('detail', '')}", {}
+    native, default, live = obs.get('native_versions') or {}, obs['default'], obs['live']
+    nonauth, auth_fail, missing = [], {}, []
+    assert_record = {'agents': {}}
+    for agent in AGENTS:
+        item = (default.get('agents') or {}).get(agent) or {}
+        if native.get(agent) is None:
+            if item.get('installed') is not False:
+                nonauth.append(f'default: {agent} is not installed but doctor lists it')
+            continue
+        if item.get('version') != native.get(agent):
+            nonauth.append(f"default: {agent} version {item.get('version')!r}, --version says {native.get(agent)!r}")
+        if item.get('auth_check') not in ('not_verified', 'missing', 'unknown'):
+            nonauth.append(f"default: {agent} auth_check {item.get('auth_check')!r}")
+    for run in default.get('probes') or []:
+        argv = run.get('argv') if isinstance(run, dict) else None
+        if not isinstance(argv, list) or not whitelisted(argv[1:]):
+            nonauth.append(f'default: {argv} is not a probe command')
+    for agent in AGENTS:
+        if native.get(agent) is None:
+            continue
+        item = (live.get('agents') or {}).get(agent) or {}
+        record = item.get('live') or {}
+        check = item.get('auth_check')
+        if check == 'verified':
+            if record.get('mode') != 'live' or not record.get('native_session_id') or (record.get('stored') or {}).get('state') != 'SETTLED':
+                nonauth.append(f'live: {agent} verified without a live attempt record')
+        elif check == 'missing':
+            missing.append(agent)
+        else:
+            auth_fail[agent] = f'live: {agent} auth_check {check!r}'
+    if missing and obs.get('live_exit') != 3:
+        nonauth.append(f"live: an agent is missing but the exit code is {obs.get('live_exit')!r}")
+    # (a) identity, on both reports.
+    for mode, report in (('default', default), ('live', live)):
+        for agent in AGENTS:
+            item = (report.get('agents') or {}).get(agent) or {}
+            reg = snapshot['agents'][agent]
+            if item.get('path') != reg['launcher'] or item.get('binary_sha256') != reg['implementation_sha256'] \
+                    or item.get('version') != reg['version']:
+                nonauth.append(f'(a) {mode}: {agent} is not the snapshot\'s ({item.get("path")!r})')
+    # The frames of every agent's own live turn, (c) the verified sessions, (d) the default mode's missing.
+    frames = {}
+    for agent in AGENTS:
+        tagged, sessions_seen, ended, digests = [], '', False, []
+        for family, path in logs_of(scenario, agent):
+            data = path.read_bytes()
+            digests.append({'file': path.name, 'sha256': sha256_bytes(data), 'bytes': len(data)})
+            text = data.decode('utf-8', 'replace')
+            fs = live_faults.frames_of(text)
+            tagged += [(family, path.name, line, rid, tag) for line, rid, tag in live_faults.tagged(family, fs)]
+            ended = ended or any(terminal_frame(family, f) for f in fs)
+            sessions_seen += text
+        frames[agent] = tagged
+        item = (live.get('agents') or {}).get(agent) or {}
+        record = item.get('live') or {}
+        if item.get('auth_check') == 'verified':
+            sid = record.get('native_session_id') or ''
+            if not sid or sid not in sessions_seen or not ended:
+                nonauth.append(f'(c) live: {agent} verified session is not in its raw stdout with the family\'s end frame')
+        product = ((default.get('agents') or {}).get(agent) or {}).get('auth_check')
+        probe = (logins.get(agent) or {}).get('conclusion')
+        if product == 'missing' and probe == 'LOGGED_IN':
+            nonauth.append(f'(d) status_parse_mismatch: {agent}: doctor says missing, login-status/{agent}.json LOGGED_IN')
+        assert_record['agents'][agent] = {'logs': digests, 'frames': [list(t) for t in tagged], 'probe': probe,
+                                          'auth_check': item.get('auth_check'), 'failure_reason': record.get('failure_reason'),
+                                          'state': record.get('state')}
+    cite = lambda a: ', '.join(f'doctor-live/{a}/{t[1]}:{t[2]} {t[3]} ({t[4]})' for t in frames[a]) or 'no tagged frame'
+    reasons = []
+    # (a)
+    if nonauth:
+        return 'FAIL', '(a) ' + '; '.join(nonauth), assert_record
+    # (b)
+    for agent in auth_fail:
+        if any(t[4] == 'auth' for t in frames[agent]):
+            reasons.append(f'(b) auth_misclassified: {agent}: an auth frame ({cite(agent)}) but auth_check is not missing')
+    for agent in missing:
+        if agent in succeeded:
+            reasons.append(f'(b) missing_contradicted: {agent} has a successful live session in this check')
+        elif (logins.get(agent) or {}).get('conclusion') == 'LOGGED_IN' and not any(t[4] == 'auth' for t in frames[agent]):
+            reasons.append(f'(b) missing_contradicted: {agent}: login-status/{agent}.json LOGGED_IN and no auth frame')
+    if reasons:
+        return 'FAIL', '; '.join(reasons), assert_record
+    # (c)
+    for agent in list(auth_fail) + missing:
+        record = ((live.get('agents') or {}).get(agent) or {}).get('live') or {}
+        for family, name, line, rid, tag in frames[agent]:
+            if tag != 'auth' and not live_faults.allowed(family, (rid, tag), record.get('failure_reason'), record.get('state') or 'FAILED'):
+                extra = ' (missing_on_quota_frame)' if agent in missing else ''
+                reasons.append(f"(c) {agent}: {rid} at doctor-live/{agent}/{name}:{line} ended {record.get('state')} "
+                               f"{record.get('failure_reason')!r}, not in the allowed table{extra}")
+    if reasons:
+        return 'FAIL', '; '.join(reasons), assert_record
+    def supported(agent):
+        if agent in missing:
+            return (logins.get(agent) or {}).get('conclusion') == 'MISSING' or any(t[4] == 'auth' for t in frames[agent])
+        return bool(frames[agent])
+    if verdict.get('status') == 'PASS' and not auth_fail and all(supported(a) for a in missing):
+        return 'PASS', verdict.get('detail', ''), assert_record
+    if (auth_fail or missing) and all(supported(a) for a in list(auth_fail) + missing):
+        return 'BLOCKED', '(f) ' + '; '.join(f'{a}: {cite(a)}; login-status/{a}.json {(logins.get(a) or {}).get("conclusion")}'
+                                              for a in list(auth_fail) + missing), assert_record
+    why = []
+    for agent in missing:
+        if not supported(agent):
+            why.append(f'{agent}: missing_on_quota_frame' if frames[agent] else f'{agent}: missing_without_evidence')
+    for agent in auth_fail:
+        if not supported(agent):
+            why.append(f'{agent}: {auth_fail[agent]} without a tagged frame')
+    return 'FAIL', '(g) ' + ('; '.join(why) or f"unknown_case: doctor {verdict.get('status')}"), assert_record
+
+# ---------------------------------------------------------------- post
+
+def publicstreams_row(verdict: dict) -> tuple[str, str]:
+    """TEST-014-05: its four fields' row (any FAIL, else all PASS, else BLOCKED), and a PASS with the three agents'
+    native sessions only."""
+    fields = verdict.get('fields') if isinstance(verdict.get('fields'), dict) else {}
+    statuses = [(fields.get(k) or {}).get('status') for k in ('claude', 'codex', 'pi', 'cancel')]
+    if verdict.get('status') in ('BLOCKED', 'NOT_RUN') and not fields:
+        return verdict['status'], verdict.get('detail', '')
+    if any(s not in ('PASS', 'BLOCKED', 'FAIL') for s in statuses):
+        return 'FAIL', f"the verdict lacks its four fields: {verdict.get('detail', '')}"
+    row = 'FAIL' if 'FAIL' in statuses else 'PASS' if all(s == 'PASS' for s in statuses) else 'BLOCKED'
+    if row != verdict.get('status'):
+        return 'FAIL', f"the verdict says {verdict.get('status')} but its fields make {row}: {verdict.get('detail', '')}"
+    if row == 'PASS':
+        ran = {s.get('agent') for s in verdict.get('sessions', []) if isinstance(s, dict) and s.get('session_id')}
+        if not set(AGENTS) <= ran:
+            return 'FAIL', f"PASS without the live sessions of the three agents: {verdict.get('detail', '')}"
+    return row, verdict.get('detail', '')
+
+def post(out: Path, env: dict) -> int:
+    bound = read_json(out / 'agent-snapshot.json')
+    snapshot, check = bound.get('snapshot'), bound.get('result') or {'status': 'FAIL', 'reason': 'no binding result'}
+    if check['status'] == 'OK':
+        after = verify(snapshot['path'])
+        bound['verify']['after'] = after
+        keys = ('result', 'snapshot_id', 'closure_sha256', 'snapshot_json_sha256', 'path')
+        if any(after.get(k) != bound['verify']['before'].get(k) for k in keys):
+            check = {'status': 'FAIL', 'reason': f"agent_snapshot_changed: verify after the scenarios says {after.get('result')}: "
+                                                 f"{after.get('detail', '')}"}
+    v01 = env.get('HOH_LIVE_PROFILE') == 'v0.1'
+    team = {'developer': {'claude'}, 'qa': {'pi'}, 'reviewer': {'codex'}}
+    if v01:
+        team = {role: agents | {'claude'} for role, agents in team.items()}
+    logins = {}
+    for agent in AGENTS:
+        try:
+            logins[agent] = read_json(out / 'login-status' / f'{agent}.json')
+        except (OSError, ValueError):
+            logins[agent] = {}
+    verdicts = {}
+    for agent, _, _ in CASES:
+        try:
+            verdicts[agent] = read_json(out / agent / f'{agent}-live-verdict.json')
+        except (OSError, ValueError) as exc:
+            verdicts[agent] = {'status': 'FAIL', 'detail': f'no verdict ({type(exc).__name__}); see {agent}-live.log', 'sessions': []}
+    rows, sessions, counted = [], [], []
+    succeeded = {s.get('agent') for a, v in verdicts.items() if a != 'doctor' and v.get('status') == 'PASS'
+                 for s in v.get('sessions', []) if isinstance(s, dict) and s.get('session_id')}
+    snap_text = f"snapshot={snapshot['snapshot_id'] if snapshot else 'none'}; user_path={user_path_text(bound.get('user_path') or {})}"
+    doctor_assert = None
+    for agent, test_id, name in CASES:
+        v = verdicts[agent]
+        status, detail = v.get('status'), v.get('detail', '')
+        not_counted = agent == 'commander' and v01
+        if not_counted:
+            status, detail = 'NOT_RUN', 'v1 only'
+        elif check['status'] != 'OK':
+            status, detail = ('BLOCKED' if check['status'] == 'BLOCKED' else 'FAIL'), check['reason']
+        else:
+            if agent == 'qa' and status == 'PASS':
+                b = v['agents'] if isinstance(v.get('agents'), dict) else {}
+                ran = [s for s in v.get('sessions', []) if s.get('session_id')]
+                if (set(b) != set(team) or any(b[r] not in team[r] for r in team)
+                        or not set(b.values()) <= {s.get('agent') for s in ran} or len({s['session_id'] for s in ran}) < 2):
+                    status, detail = 'FAIL', f'PASS without the live sessions of its bindings {b}: {detail}'
+            if agent == 'publicstreams':
+                status, detail = publicstreams_row(v)
+            if agent == 'doctor':
+                status, detail, doctor_assert = doctor_row(out / 'doctor', v, snapshot, logins, succeeded)
+            for s in v.get('sessions', []):
+                if not isinstance(s, dict) or s.get('agent') not in AGENTS or not s.get('session_id'):
+                    continue
+                reg = snapshot['agents'][s['agent']]
+                if s.get('cli_version') not in (reg['version'], reg['semver']):
+                    status, detail = 'FAIL', f"cli_version_mismatch: {s['agent']} {s.get('cli_version')!r}: {detail}"
+            sessions += [{k: s[k] for k in SESSION_KEYS if k in s} for s in v.get('sessions', [])
+                         if isinstance(s, dict) and s.get('session_id')]
+        if status not in ('PASS', 'BLOCKED', 'NOT_RUN'):
+            status = 'FAIL'
+        if not not_counted:
+            counted.append(status)
+        rows.append({'schema_version': '1.0', 'test_id': test_id, 'name': name,
+                     'status': {'PASS': 'PASS', 'BLOCKED': 'SKIPPED', 'NOT_RUN': 'SKIPPED'}[status] if status != 'FAIL' else 'FAIL',
+                     'detail': f'verdict={status}: {snap_text}; {detail}'[:4096]})
+        print(f'adapter-live: {agent}: {status}: {detail}'[:600], file=sys.stderr)
+    if doctor_assert is not None:
+        write_json(out / 'doctor' / 'doctor-live-assert.json', doctor_assert)
+    write_json(out / 'agent-snapshot.json', bound)
+    # One write, after the bytes the file already had (S2D-R-306): a run killed before it leaves no new rows.
+    target = out / 'test-results.jsonl'
+    existing = target.read_bytes() if target.exists() else b''
+    staged = out / '.test-results.jsonl.tmp'
+    staged.write_bytes(existing + ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows).encode('utf-8'))
+    os.replace(staged, target)
+    candidate = env.get('HOH_CANDIDATE_ID')
+    if sessions and candidate:
+        write_json(out / 'live-sessions.json', {'schema_version': '1.0', 'check_id': env.get('HOH_CHECK_ID', 'adapter-live'),
+                                                'harness_candidate_id': candidate, 'sessions': sessions})
+    return 1 if 'FAIL' in counted else 3 if {'BLOCKED', 'NOT_RUN'} & set(counted) else 0
+
+def share_lock(fd: int) -> int:
+    """LOCK_SH on the open file description behind the caller's `fd` (adapter-live.sh's fd 9 on the snapshot's use
+    lock): a flock lock belongs to the description, so it stays held by the caller after this process exits, and
+    `tools/agent_snapshot.py delete` (LOCK_EX|LOCK_NB) is refused until the caller closes it. Here rather than in the
+    entry point, which never takes a lock by name (the test slot's rule, tests/bundle/test_tools.py)."""
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    return 0
 
 def main(argv=None) -> int:
-    return 1
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('step', choices=['bind', 'post', 'lock'])
+    p.add_argument('--out', type=Path)
+    p.add_argument('--fd', type=int, default=9, help='lock: the inherited descriptor to take LOCK_SH on')
+    a = p.parse_args(argv)
+    if a.step == 'lock':
+        return share_lock(a.fd)
+    if a.out is None:
+        p.error(f'{a.step} needs --out')
+    return bind(a.out, dict(os.environ)) if a.step == 'bind' else post(a.out, dict(os.environ))
 
 if __name__ == '__main__':
     sys.exit(main())

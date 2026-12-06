@@ -45,6 +45,14 @@
 
 `python3 tools/validate_bundle.py`：文档链接、契约、AC/场景/检查映射、profile 覆盖、任务 readiness、生成视图与资源。`python3 tools/baseline.py verify`：基线与 CR。`python3 -m unittest discover -s tests/bundle -v`：参考调度、SQLite、不变量、进程桥、检查计划执行与门禁负例。`bash scripts/check.sh --bundle` 汇总以上全部。该组不需要模型账户，不表示 HoH 已开发。
 
+**TEST-014-05 与 adapter-live 的非 live 部分**（ADR-045 决定 0、6、7，S2-c）：live 驱动 `crates/hoh-app/tests/public_streams_live.rs::public_streams_live_three_agents_detach_cancel` 是被忽略的测试，只由 adapter-live 在登记的快照 C' 上运行（命令见 docs/22）；它的判定表、故障规则表、判官、登录记录读取、进程观察、fixture 与取消触发是同一测试二进制里的普通测试，每次 `cargo test` 都运行。各部分的命令：
+
+```bash
+cargo test -p hoh-app --locked --test public_streams_live      # DC-S2-VERDICT 每行一个测试与 default、规则表对录制、判官与驱动的纯函数
+cargo test -p hoh-agents --locked --test claude_adapter --test codex_adapter --test pi_adapter s2c_   # 被引用的每个录制经产品适配器回放
+cd tests/bundle && python3 -m unittest test_live_adapter test_independent   # adapter-live.sh、adapter_live.py、live_login_status.py、independent.py 的替身测试
+```
+
 ## CI策略
 
 每次PR离线core/adapter fixture/UI/API；live测试在有认证的受控VM且主动开启，不在fork PR泄漏配置。CI未配置必须明确not_run。检查不能被AI删除、skip或改成echo PASS以绿灯。发布需要独立QA和review记录，而不是单一开发会话自签。

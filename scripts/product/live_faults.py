@@ -83,7 +83,6 @@ def _pi_status(text):
 
 def rule_of(family: str, frames: list, i: int):
     """(rule id, tag) of frame i of one attempt's raw log, or None."""
-    return None  # red
     if i >= len(frames) or not isinstance(frames[i], dict):
         return None
     f = frames[i]
@@ -154,7 +153,6 @@ def tagged(family: str, frames: list) -> list:
 def allowed(family: str, rule: tuple, failure: str | None, state: str = 'FAILED') -> bool:
     """The allowed-terminal table: whether the product's end (`state`, `failure`) is one the family's fault handling
     gives for `rule` (id, tag). CANCELLED is always allowed; SETTLED never."""
-    return False  # red
     if state == 'CANCELLED':
         return True
     if state != 'FAILED' or not isinstance(failure, str):

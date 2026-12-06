@@ -6,11 +6,24 @@
 #   TEST-006-03  doctor  crates/hoh-app/tests/doctor_live.rs::doctor_live_versions_whitelist_and_verified_logins
 #   TEST-053-05  qa      crates/hoh-app/tests/verification_live.rs::verification_live_candidate_to_qa
 #   TEST-021-07  commander  crates/hoh-agents/tests/commander_live.rs::commander_live_read_only_turns
+#   TEST-014-05  publicstreams  crates/hoh-app/tests/public_streams_live.rs::public_streams_live_three_agents_detach_cancel
 # Each is an ignored test whose name carries no TEST id (so the integration check never reports it as skipped); it
-# writes $HOH_LIVE_OUT/<agent>-live-verdict.json, which this script turns into test-results.jsonl lines and
-# live-sessions.json (contracts/live-session.schema.json). A verdict is PASS, BLOCKED (CLI missing, not logged in, or
-# claude run as root), NOT_RUN (pi not installed, AC-026-04) or FAIL; BLOCKED and NOT_RUN are reported SKIPPED, never
-# PASS. Exit 0 = all PASS, 1 = any FAIL, 3 = otherwise BLOCKED or NOT_RUN.
+# writes $HOH_LIVE_OUT/<agent>-live-verdict.json, which scripts/product/adapter_live.py turns into test-results.jsonl
+# lines and live-sessions.json (contracts/live-session.schema.json). A verdict is PASS, BLOCKED (CLI missing, not logged
+# in, or claude run as root), NOT_RUN (pi not installed, AC-026-04) or FAIL; BLOCKED and NOT_RUN are reported SKIPPED,
+# never PASS, and every row's detail starts `verdict=<status>: snapshot=<id>; user_path=<agent>=<version>,...`. Exit
+# 0 = all PASS, 1 = any FAIL, 3 = otherwise BLOCKED or NOT_RUN.
+# The check runs on the registered agent snapshot C' only (docs/adr/ADR-045.md decisions 2, 3 and 5): adapter_live.py
+# bind takes it from the frozen environment's probes.agent_snapshot block (HOH_CANDIDATE_FILE; a development self-test
+# without a candidate names it in HOH_AGENT_SNAPSHOT), verifies it and binds the candidate to it, before
+# HOH_CANDIDATE_FILE is unset. No snapshot: every live row BLOCKED, exit 3; a modified one or a candidate prepared on
+# another: every live row FAIL, exit 1. Bound, the script holds the snapshot's use lock (LOCK_SH on fd 9, never
+# inherited by a scenario) until its verify after the last scenario, records each agent's login status, and runs the
+# scenarios in E-live: PATH starts with <C'>/bin:<C'>/node/bin, the updaters switched off, the inherited PI_* (but
+# PI_CODING_AGENT_DIR), CODEX_MANAGED_*, NODE_PATH, NODE_OPTIONS and LD_* removed, TMPDIR a directory of its own.
+# adapter_live.py post then verifies the snapshot again (a change makes every live row FAIL), checks every session's
+# cli_version against the snapshot, recomputes the doctor row from its observations (decision 7) and writes
+# test-results.jsonl once, atomically, after the bytes it already had.
 # commander is the Commander's read-only profile on claude, codex and pi (CR-024, docs/adr/ADR-032.md decision 8): it
 # needs all three (its full-access controls run claude's YOLO profile, so not as root). It is v1 only: under
 # HOH_LIVE_PROFILE=v0.1 it is not run, recorded NOT_RUN ("v1 only"), and that NOT_RUN alone does not make the exit code
@@ -31,6 +44,34 @@ unset AI_AGENT CLAUDECODE CLAUDE_PID CLAUDE_EFFORT CLAUDE_CODE_SESSION_ID CLAUDE
   CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_ENTRYPOINT \
   CLAUDE_CODE_EXECPATH CODEX_SANDBOX CODEX_SANDBOX_NETWORK_DISABLED
 
+# The snapshot C' and its binding to the candidate (decision 3), before any scenario and before HOH_CANDIDATE_FILE is
+# unset; agent-snapshot.json is written before PATH changes (decision 5).
+bound=0 snapshot="" lock="" removed="" livetmp=""
+if binding="$(python3 scripts/product/adapter_live.py bind --out "$out")"; then
+  # The third line (the names E-live removes) is empty when there are none: `read` then meets EOF.
+  { read -r snapshot; read -r lock; read -r removed || removed=""; } <<< "$binding"
+  bound=1
+fi
+cleanup() {
+  if [[ -n "$livetmp" ]]; then rm -rf -- "$livetmp"; fi
+}
+trap cleanup EXIT
+if [[ "$bound" == 1 ]]; then
+  # The use lock from this verify to the one after the last scenario: fd 9, closed for every scenario (9>&-).
+  mkdir -p "$(dirname -- "$lock")"
+  exec 9>>"$lock"
+  python3 scripts/product/adapter_live.py lock --fd 9
+  # E-live (decision 2): the snapshot first on PATH, its updaters off, the inherited names that would redirect it removed
+  # (names only are recorded, in agent-snapshot.json), a TMPDIR of the check's own.
+  for name in $removed; do unset "$name"; done
+  export PATH="$snapshot/bin:$snapshot/node/bin:$PATH"
+  export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 PI_SKIP_VERSION_CHECK=1 PI_OFFLINE=1 PI_TELEMETRY=0
+  livetmp="$(mktemp -d -p "$out" .live-tmp.XXXXXX)"
+  export TMPDIR="$livetmp"
+  # Each agent's login status before the run, from the test side's own rules (decision 6).
+  python3 scripts/product/live_login_status.py --snapshot "$snapshot" --out "$out" 9>&- > "$out/login-status.log" 2>&1 || true
+fi
+
 # live <agent> <test binary> <test name> [package]
 live() {
   local agent="$1" binary="$2" name="$3" package="${4:-hoh-agents}" scenario verdict cli bin codex pi missing=""
@@ -38,12 +79,14 @@ live() {
   mkdir -p "$scenario"
   verdict="$scenario/$agent-live-verdict.json"
   rm -f "$verdict"
-  # doctor runs every installed CLI itself ("hoh" stands for the binary under test, always present); qa needs claude for
-  # its Developer, and pi and codex for its default QA and Reviewer unless HOH_LIVE_PROFILE=v0.1.
-  case "$agent" in steer) cli=codex;; doctor) cli=hoh;; qa|commander) cli=claude;; *) cli="$agent";; esac
+  [[ "$bound" == 1 ]] || return 0
+  # doctor runs every installed CLI itself ("hoh" stands for the binary under test, always present); qa and
+  # publicstreams need claude for their Developer, and pi and codex for their default QA and Reviewer (qa: unless
+  # HOH_LIVE_PROFILE=v0.1).
+  case "$agent" in steer) cli=codex;; doctor) cli=hoh;; qa|commander|publicstreams) cli=claude;; *) cli="$agent";; esac
   if [[ "$cli" == hoh ]]; then bin=hoh; else bin="$(command -v "$cli" || true)"; fi
   codex="$bin" pi="$bin"
-  if [[ "$agent" == commander ]]; then
+  if [[ "$agent" == commander || "$agent" == publicstreams ]]; then
     codex="$(command -v codex || true)" pi="$(command -v pi || true)"
     [[ -n "$pi" ]] || missing+="pi "
     [[ -n "$codex" ]] || missing+="codex "
@@ -61,11 +104,12 @@ live() {
     printf '{"status": "NOT_RUN", "detail": "pi is not installed", "sessions": []}\n' > "$verdict"
   elif [[ -z "$bin" ]]; then
     printf '{"status": "BLOCKED", "detail": "%s is not installed", "sessions": []}\n' "$cli" > "$verdict"
-  elif [[ ("$agent" == claude || "$agent" == qa || "$agent" == commander || "$agent" == steer) && "$(id -u)" == 0 ]]; then
+  elif [[ ("$agent" == claude || "$agent" == qa || "$agent" == commander || "$agent" == steer || "$agent" == publicstreams) \
+          && "$(id -u)" == 0 ]]; then
     # AC-025-04 runs as a non-root user: the adapter never bypasses permissions as root.
     printf '{"status": "BLOCKED", "detail": "running as root", "sessions": []}\n' > "$verdict"
-  elif [[ -n "$missing" && "$agent" == commander ]]; then
-    printf '{"status": "BLOCKED", "detail": "%s not installed (the Commander read-only check runs on claude, codex and pi)", "sessions": []}\n' \
+  elif [[ -n "$missing" && ("$agent" == commander || "$agent" == publicstreams) ]]; then
+    printf '{"status": "BLOCKED", "detail": "%s not installed (this check runs on claude, codex and pi)", "sessions": []}\n' \
       "${missing% }" > "$verdict"
   elif [[ -n "$missing" ]]; then
     printf '{"status": "BLOCKED", "detail": "%s not installed (the default QA and Reviewer; HOH_LIVE_PROFILE=v0.1 puts claude in their place)", "sessions": []}\n' \
@@ -76,9 +120,18 @@ live() {
     # profile here for the scenario's team selection; the product's agent gate strips it before native turns start.
     (
       unset HOH_EVIDENCE_DIR HOH_CHECK_ID HOH_CANDIDATE_ID HOH_SPEC_SHA256 HOH_CANDIDATE_FILE HOH_CHECK_RECORD_ID
-      HOH_LIVE_OUT="$scenario" HOH_LIVE_CLAUDE="$bin" HOH_LIVE_CODEX="$codex" HOH_LIVE_PI="$pi" cargo test -p "$package" --locked \
-        --test "$binary" -- --ignored --exact "$name" --nocapture
-    ) > "$out/$agent-live.log" 2>&1 || true
+      # The snapshot's selection never reaches a native agent (S2D-F-101; the gate strips both too).
+      unset HOH_AGENT_SNAPSHOT_ROOT HOH_AGENT_SNAPSHOT
+      if [[ "$agent" == publicstreams ]]; then
+        # TEST-014-05 reads no HOH_LIVE_* but its output directory (S2D-R-404); its login records beside it.
+        mkdir -p "$scenario/login-status"
+        for file in "$out"/login-status/*; do [[ -f "$file" ]] && cp -- "$file" "$scenario/login-status/"; done
+        HOH_LIVE_OUT="$scenario" cargo test -p "$package" --locked --test "$binary" -- --ignored --exact "$name" --nocapture
+      else
+        HOH_LIVE_OUT="$scenario" HOH_LIVE_CLAUDE="$bin" HOH_LIVE_CODEX="$codex" HOH_LIVE_PI="$pi" cargo test -p "$package" \
+          --locked --test "$binary" -- --ignored --exact "$name" --nocapture
+      fi
+    ) 9>&- > "$out/$agent-live.log" 2>&1 || true
   fi
 }
 live claude claude_live claude_live_turns_resume_and_cancel
@@ -89,54 +142,9 @@ live pi pi_live pi_live_turns_resume_and_cancel
 live doctor doctor_live doctor_live_versions_whitelist_and_verified_logins hoh-app
 live qa verification_live verification_live_candidate_to_qa hoh-app
 live commander commander_live commander_live_read_only_turns
+live publicstreams public_streams_live public_streams_live_three_agents_detach_cancel hoh-app
 
-python3 - "$out" <<'PY'
-import json, os, sys
-from pathlib import Path
-out = Path(sys.argv[1])
-cases = [('claude', 'TEST-025-04', 'crates/hoh-agents/tests/claude_live.rs::claude_live_turns_resume_and_cancel'),
-         ('codex', 'TEST-024-04', 'crates/hoh-agents/tests/codex_live.rs::codex_live_turn_and_cancel'),
-         ('steer', 'TEST-017-02', 'crates/hoh-app/tests/steer_live/mod.rs::test_017_02_steer_boundaries_live'),
-         ('pi', 'TEST-026-04', 'crates/hoh-agents/tests/pi_live.rs::pi_live_turns_resume_and_cancel'),
-         ('doctor', 'TEST-006-03', 'crates/hoh-app/tests/doctor_live.rs::doctor_live_versions_whitelist_and_verified_logins'),
-         ('qa', 'TEST-053-05', 'crates/hoh-app/tests/verification_live.rs::verification_live_candidate_to_qa'),
-         ('commander', 'TEST-021-07', 'crates/hoh-agents/tests/commander_live.rs::commander_live_read_only_turns')]
-# The team TEST-053-05 may pass with: the default bindings, or claude in place of QA and Reviewer under v0.1.
-team = {'developer': {'claude'}, 'qa': {'pi'}, 'reviewer': {'codex'}}
-if os.environ.get('HOH_LIVE_PROFILE') == 'v0.1':
-    team = {role: agents | {'claude'} for role, agents in team.items()}
-statuses, sessions = [], []
-with (out / 'test-results.jsonl').open('a', encoding='utf-8') as results:
-    for agent, test_id, name in cases:
-        try:
-            v = json.loads((out / agent / f'{agent}-live-verdict.json').read_text())
-        except (OSError, ValueError) as exc:
-            v = {'status': 'FAIL', 'detail': f'no verdict ({exc}); see {agent}-live.log', 'sessions': []}
-        status = v.get('status')
-        if agent == 'qa' and status == 'PASS':
-            # A PASS counts only with the native sessions of the agents it bound (rule 16 judges the whole check):
-            # the Developer's and the QA's two sessions at least, every bound agent among them.
-            bound = v['agents'] if isinstance(v.get('agents'), dict) else {}
-            ran = [s for s in v.get('sessions', []) if s.get('session_id')]
-            if (set(bound) != set(team) or any(bound[r] not in team[r] for r in team)
-                    or not set(bound.values()) <= {s.get('agent') for s in ran}
-                    or len({s['session_id'] for s in ran}) < 2):
-                status, v = 'FAIL', {**v, 'detail': f"PASS without the live sessions of its bindings {bound}: {v.get('detail', '')}"}
-        # TEST-021-07 is v1 only: its NOT_RUN under v0.1 is recorded but does not count toward the exit code.
-        if not (agent == 'commander' and status == 'NOT_RUN' and os.environ.get('HOH_LIVE_PROFILE') == 'v0.1'):
-            statuses.append(status)
-        results.write(json.dumps({'schema_version': '1.0', 'test_id': test_id, 'name': name,
-                                  'status': {'PASS': 'PASS', 'BLOCKED': 'SKIPPED', 'NOT_RUN': 'SKIPPED'}.get(status, 'FAIL'),
-                                  'detail': f"{status}: {v.get('detail', '')}"[:4096]}, ensure_ascii=False) + '\n')
-        sessions += [s for s in v.get('sessions', []) if s.get('session_id')]
-        print(f"adapter-live: {agent}: {status}: {v.get('detail', '')}", file=sys.stderr)
-candidate = os.environ.get('HOH_CANDIDATE_ID')
-if sessions and candidate:
-    # Whole or not at all (docs/adr/ADR-027.md M2T10D-752): a run killed mid-write leaves no half document.
-    staged = out / '.live-sessions.json.tmp'
-    staged.write_text(json.dumps({'schema_version': '1.0', 'check_id': os.environ.get('HOH_CHECK_ID', 'adapter-live'),
-                                  'harness_candidate_id': candidate, 'sessions': sessions}, indent=1))
-    os.replace(staged, out / 'live-sessions.json')
-sys.exit(1 if any(s not in ('PASS', 'BLOCKED', 'NOT_RUN') for s in statuses)
-         else 3 if {'BLOCKED', 'NOT_RUN'} & set(statuses) else 0)
-PY
+# The verify after the last scenario (still under the use lock), the bindings and post-assertions, one atomic write.
+rc=0
+python3 scripts/product/adapter_live.py post --out "$out" || rc=$?
+exit "$rc"

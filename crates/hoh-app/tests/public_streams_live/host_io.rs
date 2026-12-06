@@ -1,6 +1,6 @@
 //! The driver's means to the product's host and store (test code, as verification_live.rs's): HTTP over the host's
 //! TCP port, the store read with Python's sqlite3, and the run's commands.
-#![allow(dead_code, unused_imports, unused_mut, unused_variables)] // red: stubbed bodies
+
 #![allow(dead_code)]
 
 use hoh_app::host::Host;
@@ -105,8 +105,16 @@ pub fn exchange_blocking(
 
 /// A chunked body's bytes.
 fn dechunk(mut body: &str) -> R<String> {
-    let _ = (body,);
-    Ok(String::new())
+    let mut out = String::new();
+    loop {
+        let (size, rest) = body.split_once("\r\n").ok_or("chunk size")?;
+        let size = usize::from_str_radix(size.trim(), 16)?;
+        if size == 0 {
+            return Ok(out);
+        }
+        out.push_str(rest.get(..size).ok_or("chunk")?);
+        body = rest.get(size + 2..).ok_or("chunk end")?;
+    }
 }
 
 /// One HTTP exchange from async code.

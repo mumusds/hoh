@@ -104,6 +104,8 @@ RPC ctx.hasUI=true只表示部分协议UI能力。confirm/select/input/editor需
 
 **取消优先**（CR-003）：已请求取消的 attempt 一律以 CANCELLED 结束。claude 2.1.317 的样例显示 SIGINT 后仍会输出 `result(subtype=error_during_execution, is_error=true)` 且退出码 0，这个帧只作诊断保存。
 
+**故障帧规则表与允许终态表**（ADR-045 决定 6，S2-c）：live 驱动按 Agent 放弃重试的那一帧判 auth/quota/service（claude 的 `assistant.error` 与 `result.api_error_status`，codex App Server 的 `error{willRetry:false}` 与失败的 `turn/completed`，codex exec 不是 `Reconnecting...` 的 `error`，pi 的 `agent_end{willRetry:false}` 与 prompt 被拒），看到就先取消 Run、不重试。规则只来自 `tests/fixtures/protocol/_provider-faults/` 的录制，没有录制的形态（codex 的 `unauthorized`、`responseTooManyFailedAttempts{5xx}`、`rateLimitExceeded` 与限额值）不匹配任何规则。表是 `crates/hoh-app/tests/public_streams_live/faults.rs`，hoh-agents 的适配器测试用逐字节相同的副本 `crates/hoh-agents/tests/faults/mod.rs`，adapter-live 的后置断言用 Python 移植 `scripts/product/live_faults.py`；三处都按同一批被引用的行核对。每个被引用的录制经产品适配器回放（`s2c_` 测试），终态必须在该族的允许终态表里：codex App Server 的 429 对象形态 `responseTooManyFailedAttempts` 记 `Failed(turn failed)`，`internalServerError` 记 `Failed(internalServerError)`，`httpConnectionFailed{5xx}` 记 `Failed(turn failed)`，都只对各自那一行的帧允许。pi 的 `agent_end` 401/403（auth）在产品里是 `Failed(PERMANENT_EXTERNAL)`，不在 pi auth 行（`Failed(BLOCKED_AUTH)`）之内：回放测试把这一事实钉住，live 中出现时按表的 (b) 判 FAIL（`auth_misclassified`），等待 ADR 裁决。
+
 ## 交接和Fallback
 
 fallback只能满足相同角色契约；没有独立QA时可以继续实现但不能通过最终验收。native进程CLI的最终回答只作为claim；产物/测试证据由HoH独立验证。没有自定义工具时，TaskResult结构化输出作为协作桥，不假设所有底座都支持同一种MCP/Skill注入。

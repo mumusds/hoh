@@ -7,7 +7,7 @@
 //! snapshot block, root, v0.1, `MODIFIED`, a candidate mismatch, a change during the check) are decided before this
 //! function by adapter-live.sh (note (i)); row (f) is the doctor row, which adapter-live.sh evaluates over doctor_live's
 //! observations (decision 7 (e)), so no turn input reaches it here.
-#![allow(dead_code, unused_imports, unused_mut, unused_variables)] // red: stubbed bodies
+
 #![allow(dead_code)]
 
 use super::faults::{Family, Rule, Tag, Terminal, allowed};
@@ -217,25 +217,237 @@ fn fault_cancel(turn: &Turn) -> Option<&Fault> {
 
 /// The verdict of one turn. `upstream` gives the verdict of the turn a `NotStarted` one waited for (the cascade).
 pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
-    let _ = (turn, upstream);
-    Verdict {
-        status: Status::Pass,
-        row: Row::Pass,
-        reasons: Vec::new(),
+    let fault = fault_cancel(turn);
+    let auth_frames: Vec<&Fault> = turn
+        .frames
+        .iter()
+        .chain(turn.latch.iter())
+        .filter(|f| f.rule.tag == Tag::Auth)
+        .collect();
+    let conclusion = conclusion(turn);
+    let end = match &turn.outcome {
+        Outcome::Started {
+            terminal: Some(end),
+            ..
+        } => Some(end),
+        _ => None,
+    };
+    // Nothing to judge: PASS (the table decides only BLOCKED and FAIL).
+    if matches!(turn.outcome, Outcome::Started { .. })
+        && turn.assertions.iter().all(|a| a.seen == Seen::Holds)
+        && turn.frames.is_empty()
+        && turn.latch.is_none()
+        && fault.is_none()
+        && conclusion.is_none()
+        && turn.probe != Probe::Missing
+    {
+        return decided(Status::Pass, Row::Pass, Vec::new());
     }
+    // (a) a product-action or pre-F assertion that does not hold. Without a fault cancel there is no F: every fact is
+    // before it and is judged as it is (DC-S2-EVIDENCE (6)), except what a non-fault cancel left unobserved (note iii).
+    let failing: Vec<String> = turn
+        .assertions
+        .iter()
+        .filter(|a| match (&a.seen, a.class) {
+            (Seen::Holds, _) => false,
+            (_, Class::ProductAction | Class::PreFFact) => true,
+            (Seen::Fails(_), Class::NeedsAgentOutputAfterF) => turn.cancel.is_none(),
+            (Seen::NotObserved(_), Class::NeedsAgentOutputAfterF) => false,
+        })
+        .map(|a| match &a.seen {
+            Seen::Fails(why) => format!("{}: {why}", a.name),
+            Seen::NotObserved(why) => format!("{}: NOT_OBSERVED ({why})", a.name),
+            Seen::Holds => a.name.clone(),
+        })
+        .collect();
+    if !failing.is_empty() {
+        return decided(Status::Fail, Row::A, failing);
+    }
+    // (b) misclassified or contradicted auth conclusions; the contradiction rule (5) on every auth conclusion (iv).
+    let auth_evidence = !auth_frames.is_empty() || turn.probe == Probe::Missing;
+    if auth_evidence && let Some(Conclusion::Other(why)) = &conclusion {
+        let cited: Vec<String> = auth_frames.iter().map(|f| f.cite()).collect();
+        return decided(
+            Status::Fail,
+            Row::B,
+            vec![format!(
+                "auth_misclassified: {why} with {}",
+                if cited.is_empty() {
+                    "the probe's MISSING".to_owned()
+                } else {
+                    cited.join(", ")
+                }
+            )],
+        );
+    }
+    if conclusion == Some(Conclusion::Missing)
+        && turn.probe == Probe::LoggedIn
+        && auth_frames.is_empty()
+    {
+        return decided(
+            Status::Fail,
+            Row::B,
+            vec![
+                "missing_contradicted: missing with the probe LOGGED_IN and no auth frame"
+                    .to_owned(),
+            ],
+        );
+    }
+    let auth_conclusion = auth_evidence || conclusion == Some(Conclusion::Missing);
+    let own_success = matches!(
+        turn.outcome,
+        Outcome::Started {
+            terminal: Some(End::Settled),
+            ..
+        }
+    );
+    if auth_conclusion && (turn.same_agent_success || own_success) {
+        return decided(
+            Status::Fail,
+            Row::B,
+            vec![format!(
+                "missing_contradicted: an auth conclusion on {} with a successful live session of it in this check",
+                turn.family.agent()
+            )],
+        );
+    }
+    // (c) a quota/service frame with a terminal outside the family's allowed table.
+    for frame in turn.frames.iter().filter(|f| f.rule.tag != Tag::Auth) {
+        if let Some(end) = end
+            && !allowed(frame.family, frame.rule, end.terminal())
+        {
+            let mut why = format!("{} with failure_reason {end:?}", frame.cite());
+            if conclusion == Some(Conclusion::Missing) {
+                why.push_str(" (missing_on_quota_frame)");
+            }
+            return decided(Status::Fail, Row::C, vec![why]);
+        }
+    }
+    // (d) a login refusal before start, backed by the probe's MISSING or a cited auth frame's latch; and its cascade.
+    if let Outcome::RefusedBeforeStart {
+        login: true,
+        reason,
+    } = &turn.outcome
+        && !turn.raw_log
+    {
+        if turn.probe == Probe::Missing {
+            return decided(
+                Status::Blocked,
+                Row::D,
+                vec![format!(
+                    "{reason}: login-status/{}.json MISSING",
+                    turn.family.agent()
+                )],
+            );
+        }
+        if let Some(latch) = turn.latch.as_ref().filter(|f| f.rule.tag == Tag::Auth) {
+            return decided(
+                Status::Blocked,
+                Row::D,
+                vec![format!("{reason}: the latch of {}", latch.cite())],
+            );
+        }
+    }
+    if let Outcome::NotStarted { upstream: up, .. } = &turn.outcome
+        && let Some(v) = upstream
+        && v.row == Row::D
+    {
+        let mut reasons = vec![format!("not started: {up} BLOCKED (d)")];
+        reasons.extend(v.reasons.iter().cloned());
+        return decided(Status::Blocked, Row::D, reasons);
+    }
+    // (e) an assertion that needs the agent's output after a fault cancel, the frame's rule matched and the terminal
+    // allowed; a turn the same fault cancel kept from starting with it (note ii, item (6)).
+    if let Some(f) = fault {
+        let terminal_allowed = match &turn.outcome {
+            Outcome::Started { terminal, .. } => terminal
+                .as_ref()
+                .is_some_and(|end| allowed(turn.family, f.rule, end.terminal())),
+            Outcome::NotStarted { .. } => true,
+            Outcome::RefusedBeforeStart { .. } => false,
+        };
+        let needs: Vec<String> = turn
+            .assertions
+            .iter()
+            .filter(|a| a.class == Class::NeedsAgentOutputAfterF && a.seen != Seen::Holds)
+            .map(|a| a.name.clone())
+            .collect();
+        let not_started = matches!(turn.outcome, Outcome::NotStarted { .. });
+        if terminal_allowed && (!needs.is_empty() || not_started) {
+            let mut reasons = vec![format!("after {}", f.cite())];
+            reasons.extend(needs);
+            return decided(Status::Blocked, Row::E, reasons);
+        }
+    }
+    // (g) the default: fail closed, with the notation of notes (ii) and (iii).
+    let reason = match (&turn.outcome, &turn.cancel) {
+        (Outcome::NotStarted { upstream, cause }, _) => {
+            format!("turn_not_started (upstream={upstream}, cause={cause})")
+        }
+        (_, Some(Cancel::Other(why)))
+            if turn
+                .assertions
+                .iter()
+                .any(|a| matches!(a.seen, Seen::NotObserved(_))) =>
+        {
+            format!("turn_not_observed: cancelled by the driver ({why})")
+        }
+        _ => "unknown_case".to_owned(),
+    };
+    decided(Status::Fail, Row::G, vec![reason])
 }
 
 /// The verdicts of a check's turns, each `NotStarted` one after the turn it waited for (the cascade, S2D-F-200).
 pub fn verdicts(turns: &[Turn]) -> Vec<Verdict> {
-    let _ = (turns,);
-    Vec::new()
+    let mut out: Vec<Option<Verdict>> = vec![None; turns.len()];
+    // Up to as many passes as turns: an upstream is judged before what waited for it.
+    for _ in 0..=turns.len() {
+        for (i, turn) in turns.iter().enumerate() {
+            if out[i].is_some() {
+                continue;
+            }
+            let upstream = match &turn.outcome {
+                Outcome::NotStarted { upstream, .. } => {
+                    match turns.iter().position(|t| &t.name == upstream) {
+                        Some(j) if j != i => match &out[j] {
+                            Some(v) => Some(v.clone()),
+                            None => continue,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            out[i] = Some(verdict(turn, upstream.as_ref()));
+        }
+    }
+    out.into_iter()
+        .zip(turns)
+        .map(|(v, t)| {
+            v.unwrap_or_else(|| {
+                decided(
+                    Status::Fail,
+                    Row::G,
+                    vec![format!(
+                        "turn_not_started ({}: a cycle of upstreams)",
+                        t.name
+                    )],
+                )
+            })
+        })
+        .collect()
 }
 
 /// The row's status from its fields (ADR-043:167; decision 6 "四个字段混合时"): any FAIL is FAIL, all PASS is PASS,
 /// else BLOCKED.
 pub fn row(fields: &[Status]) -> Status {
-    let _ = (fields,);
-    Status::Pass
+    if fields.contains(&Status::Fail) || fields.is_empty() {
+        Status::Fail
+    } else if fields.iter().all(|s| *s == Status::Pass) {
+        Status::Pass
+    } else {
+        Status::Blocked
+    }
 }
 
 #[cfg(test)]

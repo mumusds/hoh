@@ -36,7 +36,6 @@ def _json_of(text: str):
 
 def conclude(agent: str, exit_code: int | None, stdout: str, stderr: str) -> tuple[str, str]:
     """(conclusion, rule) of one status command's outputs."""
-    return 'UNKNOWN', 'red'  # red
     if agent == 'codex':
         if 'Not logged in' in stdout + stderr:
             return 'MISSING', 'codex: stdout or stderr contains "Not logged in"'
