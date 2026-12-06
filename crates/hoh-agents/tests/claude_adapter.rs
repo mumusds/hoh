@@ -1579,3 +1579,82 @@ async fn test_027_05_claude_a_long_tool_result_is_skipped_and_an_assistant_recor
     assert_eq!(skipped[0]["head"], serde_json::json!(long[..4096]));
     Ok(())
 }
+
+/// ADR-045 decision 6's rule table and allowed-terminal table: a byte-identical copy of the live driver's
+/// crates/hoh-app/tests/public_streams_live/faults.rs (S2D-F-202).
+mod faults;
+
+/// The copy is the driver's file byte for byte: one rule table, one allowed-terminal table (S2D-F-202).
+#[test]
+fn s2c_rule_table_copy_is_the_drivers() -> Result<(), Box<dyn std::error::Error>> {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let copy = std::fs::read(crate_dir.join("tests/faults/mod.rs"))?;
+    let driver = std::fs::read(crate_dir.join("../hoh-app/tests/public_streams_live/faults.rs"))?;
+    assert!(
+        copy == driver,
+        "crates/hoh-agents/tests/faults/mod.rs is not a byte-identical copy of \
+         crates/hoh-app/tests/public_streams_live/faults.rs"
+    );
+    Ok(())
+}
+
+/// S2D-F-202 (DC-S2-VERDICT (V3)): every claude recording the rule table cites on the snapshot version (2.1.333),
+/// replayed through the product's adapter, ends in a terminal state the allowed-terminal table lists for its cited
+/// frame's rule, so a correct terminal the product gives before the driver's cancel is never a (c) FAIL in the live
+/// check. The recordings, not the table, are the facts: a row the replay leaves is a table change (decision 6).
+#[tokio::test]
+async fn s2c_cited_claude_fault_recordings_replay_to_an_allowed_terminal() -> R {
+    let world = World::new()?;
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/protocol/_provider-faults"
+    );
+    let mut cases: Vec<&faults::Cited> = faults::CITED
+        .iter()
+        .filter(|c| c.family == faults::Family::Claude)
+        .collect();
+    cases.dedup_by_key(|c| c.case);
+    assert_eq!(cases.len(), 7, "{cases:?}");
+    let mut seen = Vec::new();
+    for (n, c) in cases.into_iter().enumerate() {
+        let dir = format!("{base}/{}", c.case);
+        let stdout = std::fs::read(format!("{dir}/stdout.jsonl"))?;
+        let frames = faults::frames_of(&String::from_utf8_lossy(&stdout));
+        let (_, rule) =
+            faults::first_fault(c.family, &frames).ok_or(format!("{}: no fault frame", c.case))?;
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(format!("{dir}/meta.json"))?)?;
+        let exit = i32::try_from(meta["exit_code"].as_i64().ok_or("no exit code")?)?;
+        let name = format!("s2c-{n}");
+        let fake = world.fake(&name, &stdout, b"", exit)?;
+        let turn = world.turn(&fake, &format!("logs-{name}"))?;
+        let attempt = world.attempt(&format!("S2C{n}")).await?;
+        let held = claude::start(&attempt, &turn, &gate(&world, "p/A1")?)?;
+        held.open.send(()).map_err(|()| "gate closed")?;
+        let facts = tokio::time::timeout(Duration::from_secs(20), held.ended).await??;
+        let terminal = match facts.state {
+            AttemptState::Failed => {
+                faults::Terminal::Failed(facts.failure.as_deref().unwrap_or_default())
+            }
+            AttemptState::Cancelled => faults::Terminal::Cancelled,
+            _ => faults::Terminal::Settled,
+        };
+        assert!(
+            faults::allowed(c.family, rule, terminal),
+            "{}: {rule:?} ends {terminal:?}, outside the allowed-terminal table",
+            c.case
+        );
+        seen.push((c.case, facts.failure.clone()));
+    }
+    // What each row pins today: BLOCKED_AUTH for the auth recordings, is_error for quota and service.
+    for (case, failure) in seen {
+        let want =
+            if case.contains("401") || case.contains("403") || case.contains("unauthenticated") {
+                "BLOCKED_AUTH"
+            } else {
+                "is_error"
+            };
+        assert_eq!(failure.as_deref(), Some(want), "{case}");
+    }
+    Ok(())
+}

@@ -1916,3 +1916,75 @@ async fn test_027_05_pi_an_unknown_head_or_a_cut_short_line_still_fails() -> R {
     }
     Ok(())
 }
+
+/// ADR-045 decision 6's rule table and allowed-terminal table: a byte-identical copy of the live driver's
+/// crates/hoh-app/tests/public_streams_live/faults.rs (S2D-F-202).
+mod faults;
+
+/// The pi recordings whose replayed terminal state the allowed-terminal table does NOT list today: pi's 401/403
+/// provider refusals end PERMANENT_EXTERNAL (`error_class` reads no status out of provider text, pi.rs:236-252), while
+/// the table's pi auth row allows only BLOCKED_AUTH or Cancelled, and DC-S2-VERDICT row (b) makes an auth frame with
+/// a non-`missing` conclusion `auth_misclassified`. Changing the table to the replay would contradict row (b): a
+/// conflict between ADR-045 and the product reported to the lead, not reinterpreted here. Pinned so a product change
+/// turns this red.
+const PI_AUTH_OUTSIDE_TABLE: &[&str] = &[
+    "pi/1.8.0/rpc-fault-401-authentication",
+    "pi/1.8.0/rpc-fault-403-permission",
+];
+
+/// S2D-F-202 (DC-S2-VERDICT (V3)): every pi recording the rule table cites on the snapshot version (1.8.0), replayed
+/// through the product's adapter, ends in a terminal state the allowed-terminal table lists for its cited frame's rule,
+/// except the two auth refusals listed in [`PI_AUTH_OUTSIDE_TABLE`].
+#[tokio::test]
+async fn s2c_cited_pi_fault_recordings_replay_to_an_allowed_terminal() -> R {
+    let world = World::new()?;
+    let mut cases: Vec<&faults::Cited> = faults::CITED
+        .iter()
+        .filter(|c| c.family == faults::Family::Pi)
+        .collect();
+    cases.dedup_by_key(|c| c.case);
+    assert_eq!(cases.len(), 8, "{cases:?}");
+    for c in cases {
+        let (version, name) = c
+            .case
+            .strip_prefix("pi/")
+            .and_then(|rest| rest.split_once('/'))
+            .ok_or("case")?;
+        let recorded = Case::load_at(&format!("{FAULTS}/{version}"), name)?;
+        let (_, rule) = faults::first_fault(c.family, &recorded.frames)
+            .ok_or(format!("{}: no fault frame", c.case))?;
+        let id = format!("s2c-{name}");
+        let fake = world.fake(&id, &recorded)?;
+        let attempt = world.attempt_in("pi", &id, &id, version).await?;
+        let mut turn = world.turn(&fake, &format!("logs/{id}"))?;
+        // The recordings end on pi's own agent_settled: the replay ends there (the version rule is not under test).
+        turn.launch.settled_event = recorded.frames.iter().any(|f| f["type"] == "agent_settled");
+        turn.clock = Arc::new(FrozenClock::default());
+        let outcome = tokio::time::timeout(Duration::from_secs(30), run(&world, &attempt, &turn))
+            .await
+            .map_err(|_| format!("{id}: the turn did not end"))??;
+        let terminal = match outcome.state {
+            AttemptState::Failed => {
+                faults::Terminal::Failed(outcome.failure.as_deref().unwrap_or_default())
+            }
+            AttemptState::Cancelled => faults::Terminal::Cancelled,
+            _ => faults::Terminal::Settled,
+        };
+        let inside = faults::allowed(c.family, rule, terminal);
+        if PI_AUTH_OUTSIDE_TABLE.contains(&c.case) {
+            assert_eq!(
+                (inside, outcome.failure.as_deref()),
+                (false, Some("PERMANENT_EXTERNAL")),
+                "{}: the reported conflict changed; update ADR-045's pi auth row with the lead",
+                c.case
+            );
+        } else {
+            assert!(
+                inside,
+                "{}: {rule:?} ends {terminal:?}, outside the allowed-terminal table",
+                c.case
+            );
+        }
+    }
+    Ok(())
+}

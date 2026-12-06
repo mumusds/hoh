@@ -16,7 +16,8 @@ model=args[args.index('--model')+1] if '--model' in args else None
 key=name+(':'+model if model else '')
 behaviour=json.loads(os.environ['FAKE_PLAN']).get(key,'pass')
 role=next((l.split(':',1)[1].strip() for l in data.splitlines() if l.startswith('Role:')),'reviewer')
-with open(os.environ['FAKE_TRACE'],'a') as t:t.write(json.dumps({'agent':key,'behaviour':behaviour,'cwd':os.getcwd(),'prompt':data})+'\n')
+with open(os.environ['FAKE_TRACE'],'a') as t:t.write(json.dumps({'agent':key,'behaviour':behaviour,'cwd':os.getcwd(),'prompt':data,
+ 'exe':os.path.realpath(sys.argv[0]),'names':sorted(k for k in os.environ if k.startswith(('PI_','NODE_','DISABLE_','CODEX_MANAGED_')))})+'\n')
 sid=name+'-'+uuid.uuid4().hex[:12]
 findings=[{'id':'F-1','severity':'high','summary':'a fake high finding'}] if behaviour=='high' else []
 status={'fail':'FAIL'}.get(behaviour,'PASS')
@@ -79,10 +80,10 @@ class Independent(unittest.TestCase):
                      'GIT_CONFIG_GLOBAL':'/dev/null','GIT_CONFIG_NOSYSTEM':'1'}
     def agents(self,*names):
         for n in names:p=self.bin/n;p.write_text(FAKE);p.chmod(0o755)
-    def check(self,check,plan):
+    def check(self,check,plan,candidate='.hoh-dev/candidates/c.json',extra=None):
         out=self.root/f'.hoh-dev/evidence/{check}'
-        r=subprocess.run([sys.executable,'tools/run_check.py','--check-id',check,'--candidate-file','.hoh-dev/candidates/c.json','--out',str(out)],
-                         cwd=self.root,capture_output=True,text=True,env=self.env(plan),timeout=300)
+        r=subprocess.run([sys.executable,'tools/run_check.py','--check-id',check,'--candidate-file',candidate,'--out',str(out)],
+                         cwd=self.root,capture_output=True,text=True,env=self.env(plan)|(extra or {}),timeout=300)
         record=load_json(out/'execution.json');self.assertEqual(r.returncode,record['exit_code'],r.stderr)
         return record,out/'artifacts',(out/'stderr.log').read_text()
     def calls(self):return [json.loads(l) for l in self.trace.read_text().splitlines()] if self.trace.exists() else []
@@ -163,5 +164,46 @@ class Independent(unittest.TestCase):
     def test_an_unknown_failure_is_not_an_external_block(self):
         self.agents('pi','claude');record,_,_=self.check('independent-qa',{'pi':'crash','claude':'crash'})
         self.assertEqual(record['exit_code'],1)
+
+class IndependentOnSnapshot(Independent):
+    """S2D-F-205 (docs/adr/ADR-045.md decision 9): a candidate whose frozen environment carries the agent snapshot block
+    runs its sessions on that snapshot's PATH in E-live; a launcher outside it is never run and fails the check."""
+    def snapshot_candidate(self,agents):
+        snap=Path(self.temp.name)/'snaps'/'snap-20261206-0123456789ab';(snap/'bin').mkdir(parents=True);(snap/'node/bin').mkdir(parents=True)
+        for n in agents:p=snap/'bin'/n;p.write_text(FAKE);p.chmod(0o755)
+        (self.root/'.hoh-dev/environment-snap.json').write_text(json.dumps({'probes':{'agent_snapshot':{'path':str(snap),'snapshot_id':snap.name}}}))
+        out=subprocess.run([sys.executable,'tools/candidate.py','freeze','--spec','contracts/requirements.json','--environment',
+                            '.hoh-dev/environment-snap.json','--test-plan','plan.json','--out','.hoh-dev/candidates/s.json'],
+                           cwd=self.root,capture_output=True,text=True,env=self.env())
+        self.assertEqual(out.returncode,0,out.stderr);self.candidate=load_json(self.root/'.hoh-dev/candidates/s.json')
+        return snap
+    def test_sessions_run_on_the_snapshots_path_in_e_live(self):
+        self.agents('codex','claude');snap=self.snapshot_candidate(('codex','claude'))
+        extra={'NODE_OPTIONS':'--x','PI_MANAGED_INSTALL_ROOT':'/elsewhere','PI_CODING_AGENT_DIR':'/kept','CODEX_MANAGED_BY':'x'}
+        record,artifacts,err=self.check('independent-review',{'codex':'pass'},'.hoh-dev/candidates/s.json',extra)
+        self.assertEqual(record['exit_code'],0,err);self.assert_report(record,artifacts,'reviewer')
+        calls=self.calls();self.assertEqual([c['agent'] for c in calls],['codex'])
+        self.assertEqual(Path(calls[0]['exe']),(snap/'bin/codex').resolve(),'the snapshot copy ran, not the PATH one')
+        names=set(calls[0]['names'])
+        self.assertTrue({'DISABLE_AUTOUPDATER','DISABLE_UPDATES','PI_CODING_AGENT_DIR','PI_OFFLINE','PI_SKIP_VERSION_CHECK','PI_TELEMETRY'}<=names,names)
+        self.assertFalse({'NODE_OPTIONS','PI_MANAGED_INSTALL_ROOT','CODEX_MANAGED_BY'}&names,names)
+        attempts=load_json(artifacts/'independent-attempts.json')
+        self.assertEqual(attempts['snapshot'],str(snap))
+        self.assertEqual([(a['launcher'],a['launcher_outside_snapshot']) for a in attempts['attempts']],[(str(snap/'bin/codex'),False)])
+    def test_a_launcher_outside_the_snapshot_is_never_run(self):
+        self.agents('codex','claude');self.snapshot_candidate(('claude',))
+        record,artifacts,err=self.check('independent-review',{'codex':'pass'},'.hoh-dev/candidates/s.json')
+        self.assertEqual(record['exit_code'],1,err);self.assertIn('launcher_outside_snapshot',err)
+        self.assertEqual(self.calls(),[],'no session ran')
+        attempts=load_json(artifacts/'independent-attempts.json')['attempts']
+        self.assertEqual([(a['agent'],a['launcher'],a['launcher_outside_snapshot']) for a in attempts],[('codex',str(self.bin/'codex'),True)])
+    def test_a_candidate_without_the_block_keeps_the_users_path(self):
+        self.agents('codex');record,artifacts,err=self.check('independent-review',{'codex':'pass'})
+        self.assertEqual(record['exit_code'],0,err)
+        self.assertEqual(Path(self.calls()[0]['exe']),(self.bin/'codex').resolve())
+        self.assertIsNone(load_json(artifacts/'independent-attempts.json')['snapshot'])
+
+# Only the snapshot cases run in the subclass; the inherited ones already run in Independent.
+for _name in [n for n in vars(Independent) if n.startswith('test_')]:setattr(IndependentOnSnapshot,_name,None)
 
 if __name__=='__main__':unittest.main()
