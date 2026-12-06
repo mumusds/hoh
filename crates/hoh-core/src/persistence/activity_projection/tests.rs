@@ -143,6 +143,11 @@ fn reads(
             vec![text(RUN)],
         ),
         (
+            "ActivityLatestSessionModel",
+            ReadSql::ActivityLatestSessionModel.sql(),
+            vec![text("sd-105")],
+        ),
+        (
             "ActivityLatestRoundWaited",
             ReadSql::ActivityLatestRoundWaited.sql(),
             vec![text(RUN), V::Integer(h)],

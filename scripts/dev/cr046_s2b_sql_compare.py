@@ -30,7 +30,7 @@ SCOPE = {
     'trace': ('export', 'rows', 'tasks'),
     'baseline': ('unsettled', 'tests_asked', 'regression'),
     'commands': ('snapshot_rows', 'degraded_tracking', 'run_live_attempts'),
-    'activity_projection': ('load', 'binding_window', 'in_flight', 'latest_marks'),
+    'activity_projection': ('load', 'binding_window', 'in_flight', 'latest_session_model', 'latest_marks'),
     'issues': ('world', 'issues', 'judged'),
     'requirement_progress': ('load', 'judged_issues', 'task_requirement_ids', 'previous_requirement_ids'),
 }
