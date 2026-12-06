@@ -116,7 +116,8 @@ pub fn pi() -> &'static Registry {
     &PI
 }
 
-/// codex app-server server notification and server request methods (`codex-app-server-v1`: 0.166.0).
+/// codex app-server server notification and server request methods before any selection: the keys its families share
+/// (`codex-app-server-v1`'s 0.166.0 registry, which `codex-app-server-v2`'s 0.174.0 registry contains).
 pub fn codex_app_server() -> &'static Registry {
     &CODEX_APP_SERVER
 }

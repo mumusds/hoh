@@ -182,9 +182,19 @@ impl<'a> Index<'a> {
         Ok(Index { methods, items })
     }
 
-    /// Whether the file satisfies a family's selection predicate: it lists every method of `methods` and none of
-    /// `absent`, and `ThreadItem` has every variant of `types`.
-    fn selects(&self, methods: &[String], absent: &[String], types: &[String]) -> bool {
+    /// Whether the file satisfies a family's selection predicate ([`Selection::Schema`]): it lists every method of
+    /// `methods` and none of `absent`, `ThreadItem` has every variant of `types`, a variant of each type of `members`
+    /// lists each of its members in its `properties`, and no variant of each type of `members_absent` lists any of its
+    /// members there: the exact complement, so one schema meets either predicate, never both (whatever else a variant
+    /// holds is the closed comparison's, which stays undecided on it).
+    fn selects(
+        &self,
+        methods: &[String],
+        absent: &[String],
+        types: &[String],
+        members: &BTreeMap<String, Vec<String>>,
+        members_absent: &BTreeMap<String, Vec<String>>,
+    ) -> bool {
         methods
             .iter()
             .all(|m| self.methods.contains_key(m.as_str()))
@@ -192,6 +202,24 @@ impl<'a> Index<'a> {
                 .iter()
                 .all(|m| !self.methods.contains_key(m.as_str()))
             && types.iter().all(|t| self.items.contains_key(t.as_str()))
+            && members.iter().all(|(t, names)| {
+                names.iter().all(|name| {
+                    self.items.get(t.as_str()).is_some_and(|variants| {
+                        variants
+                            .iter()
+                            .any(|v| v["properties"].get(name.as_str()).is_some())
+                    })
+                })
+            })
+            && members_absent.iter().all(|(t, names)| {
+                self.items.get(t.as_str()).is_some_and(|variants| {
+                    variants.iter().all(|v| {
+                        names
+                            .iter()
+                            .all(|name| v["properties"].get(name.as_str()).is_none())
+                    })
+                })
+            })
     }
 }
 
@@ -220,9 +248,17 @@ pub(super) fn facts(table: &Table, notifications: &Value, work: &Work) -> Schema
             methods,
             methods_absent,
             thread_item_types,
+            thread_item_members,
+            thread_item_members_absent,
         } = &family.selection
             && file == "ServerNotification.json"
-            && index.selects(methods, methods_absent, thread_item_types)
+            && index.selects(
+                methods,
+                methods_absent,
+                thread_item_types,
+                thread_item_members,
+                thread_item_members_absent,
+            )
         {
             hits.push(family.id.clone());
         }

@@ -158,6 +158,26 @@ fn test_011_05_s2bp_a_final_answer_publishes_nothing_before_its_item_completed()
             before.extend(n.flush_text());
             assert!(leaks(&before).is_none(), "{label}: {before:?}");
             assert!(messages(&before, "message/ans").is_empty(), "{label}");
+            // Section 3.6: the block is registered at its first frame, before any end, with its one gap (no body, never
+            // complete): what a cancel leaves, whose stop ends the reader before the stream's end (host/control.rs).
+            let registered: Vec<(PublicKind, Option<&str>, u64, bool, &str)> =
+                on_block(&before, "message/ans")
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.kind,
+                            p.activity.as_deref(),
+                            p.received_offset,
+                            p.complete,
+                            p.text.as_str(),
+                        )
+                    })
+                    .collect();
+            assert_eq!(
+                registered,
+                [(PublicKind::Gap, Some("final_answer_withheld"), 1, false, "")],
+                "{label}: {before:?}"
+            );
             let done = n.feed(
                 &completed(item(
                     "ans",
@@ -497,10 +517,11 @@ fn test_011_05_s2bp_publication_at_item_completed_follows_the_display_decision()
 
 #[test]
 fn test_011_05_s2bp_a_held_answer_whose_completion_never_comes_is_never_published() {
-    // CR-054 section 3.6: cancel, EOF and a killed process end the reader's stream (each runs the normaliser's flush,
-    // process.rs read_stdout), a turn ends with turn/completed (whose summary items repeat the text): the held answer
-    // is never published; its block gets one gap at the end, with the phase it started with, no body, never complete; a
-    // late item/completed after the turn's end publishes nothing. A streamed message's committed prefix stays as before.
+    // CR-054 section 3.6: EOF and a killed process end the reader's stream (each runs the normaliser's flush, process.rs
+    // read_stdout), a turn ends with turn/completed (whose summary items repeat the text); a cancel stops the reader
+    // before (its block keeps what its first frame registered): the held answer is never published; its block has the
+    // one gap it was registered with at its first frame, with the phase it started with, no body, never complete; a late
+    // item/completed after the turn's end publishes nothing. A streamed message's committed prefix stays as before.
     for (label, phase, phase_label) in [
         ("final_answer", Some(json!("final_answer")), "final_answer"),
         ("phase missing", None, "phase_missing"),
@@ -576,6 +597,10 @@ fn test_011_05_s2bp_a_held_answer_whose_completion_never_comes_is_never_publishe
                 g.native_item_id.contains(phase_label) && g.native_item_id.contains("ans"),
                 "{label}: the gap names the started message and its phase: {g:?}"
             );
+            assert_eq!(
+                g.received_offset, 2,
+                "{label}: registered at item/started: {g:?}"
+            );
             assert!(
                 !parts
                     .iter()
@@ -601,12 +626,18 @@ fn test_011_05_s2bp_a_held_answer_whose_completion_never_comes_is_never_publishe
         .filter(|p| p.kind == PublicKind::Gap && p.block_key == "message/bare")
         .collect();
     assert_eq!(gaps.len(), 1, "{parts:?}");
+    assert_eq!(
+        (gaps[0].received_offset, gaps[0].native_item_id.as_str()),
+        (1, "gap/1/final_answer_withheld/unstarted/message/bare"),
+        "{parts:?}"
+    );
 }
 
 #[test]
 fn test_011_05_s2bp_a_rejected_completion_of_a_held_answer_gets_one_gap() {
     // A held answer's item/completed with a key outside the reviewed set is rejected by the guard (ADR-043 decision 4):
-    // nothing of it is published, its block gets the guard's one gap and no second one at the stream's end.
+    // nothing of it is published; its block has the gap it was registered with and the guard's, nothing more at the
+    // stream's end, never complete.
     let mut n = held(false);
     let mut parts = feed_all(
         &mut n,
@@ -627,8 +658,18 @@ fn test_011_05_s2bp_a_rejected_completion_of_a_held_answer_gets_one_gap() {
         .iter()
         .filter(|p| p.kind == PublicKind::Gap && p.block_key == "message/ans")
         .collect();
-    assert_eq!(gaps.len(), 1, "{parts:?}");
-    assert_eq!(gaps[0].activity.as_deref(), Some(UNREVIEWED));
+    let reasons: Vec<Option<&str>> = gaps.iter().map(|g| g.activity.as_deref()).collect();
+    assert_eq!(
+        reasons,
+        [Some("final_answer_withheld"), Some(UNREVIEWED)],
+        "{parts:?}"
+    );
+    assert!(
+        !parts
+            .iter()
+            .any(|p| p.block_key == "message/ans" && p.complete),
+        "{parts:?}"
+    );
 }
 
 #[test]
@@ -813,12 +854,13 @@ fn test_011_05_s2bp_no_other_frame_publishes_a_held_or_hidden_text() {
     parts.extend(n.flush());
     assert!(leaks(&parts).is_none(), "{parts:?}");
     assert_eq!(messages(&parts, "message/ans").len(), 1, "{parts:?}");
-    assert!(
-        !parts
-            .iter()
-            .any(|p| p.kind == PublicKind::Gap && p.block_key == "message/ans"),
-        "{parts:?}"
-    );
+    // The block's one gap is the one it was registered with at item/started; nothing after the decision adds one.
+    let gaps: Vec<u64> = parts
+        .iter()
+        .filter(|p| p.kind == PublicKind::Gap && p.block_key == "message/ans")
+        .map(|p| p.received_offset)
+        .collect();
+    assert_eq!(gaps, [1], "{parts:?}");
 }
 
 #[test]

@@ -152,6 +152,10 @@ pub const FILES: &[(&str, &[u8])] = &[
         include_bytes!("fixtures/public/codex-app-server-v1.json") as &[u8],
     ),
     (
+        "public/codex-app-server-v2.json",
+        include_bytes!("fixtures/public/codex-app-server-v2.json") as &[u8],
+    ),
+    (
         "public/codex-exec-v1.json",
         include_bytes!("fixtures/public/codex-exec-v1.json") as &[u8],
     ),

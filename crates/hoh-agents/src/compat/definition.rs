@@ -162,6 +162,14 @@ pub(crate) const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../public_stream.rs") as &[u8],
     ),
     (
+        "crates/hoh-agents/src/public_stream/hold.rs",
+        include_bytes!("../public_stream/hold.rs") as &[u8],
+    ),
+    (
+        "crates/hoh-agents/src/public_stream/hold_tests.rs",
+        include_bytes!("../public_stream/hold_tests.rs") as &[u8],
+    ),
+    (
         "crates/hoh-agents/src/public_stream/tests.rs",
         include_bytes!("../public_stream/tests.rs") as &[u8],
     ),
@@ -231,6 +239,18 @@ pub(crate) const FILES: &[(&str, &[u8])] = &[
         "tests/fixtures/protocol/families/codex-app-server-v1/schema-snapshot.json",
         include_bytes!(
             "../../../../tests/fixtures/protocol/families/codex-app-server-v1/schema-snapshot.json"
+        ) as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/families/codex-app-server-v2/reviewed-keys.json",
+        include_bytes!(
+            "../../../../tests/fixtures/protocol/families/codex-app-server-v2/reviewed-keys.json"
+        ) as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/families/codex-app-server-v2/schema-snapshot.json",
+        include_bytes!(
+            "../../../../tests/fixtures/protocol/families/codex-app-server-v2/schema-snapshot.json"
         ) as &[u8],
     ),
     (

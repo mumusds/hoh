@@ -38,6 +38,13 @@ pub const DISPLAY_DECISION_ABSENT: &str = "display_decision_absent";
 /// The prefix of every public case's name.
 pub const PREFIX: &str = "public_stream/";
 
+/// The ThreadItem type and member of the final-answer hold (CR-054): the App Server's agentMessage and its display
+/// decision, which the normaliser reads.
+pub const HOLD_ITEM: &str = "agentMessage";
+pub const HOLD_MEMBER: &str = "moderation";
+/// The prefix of the hold cases a family with a final-answer hold runs (`hold_show`, ...).
+pub const HOLD_CASE_PREFIX: &str = "hold_";
+
 /// A workspace file the table names, with the sha256 it records.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,14 +94,20 @@ pub enum Selection {
     /// A schema-less transport's family: selected while it is the transport's one active family.
     Active,
     /// A schema transport's family: selected by a structural predicate on the tested schema file: it lists every
-    /// method of `methods` and none of `methods_absent`, and its `ThreadItem` has a variant for each of
-    /// `thread_item_types`.
+    /// method of `methods` and none of `methods_absent`, its `ThreadItem` has a variant for each of
+    /// `thread_item_types`, a variant of each type of `thread_item_members` lists each of its members, and no variant
+    /// of each type of `thread_item_members_absent` lists any of its members (CR-054: agentMessage's `moderation` tells
+    /// codex-app-server-v2 from codex-app-server-v1; no schema satisfies both).
     Schema {
         file: String,
         methods: Vec<String>,
         #[serde(default)]
         methods_absent: Vec<String>,
         thread_item_types: Vec<String>,
+        #[serde(default)]
+        thread_item_members: BTreeMap<String, Vec<String>>,
+        #[serde(default)]
+        thread_item_members_absent: BTreeMap<String, Vec<String>>,
     },
 }
 
@@ -272,6 +285,60 @@ impl Table {
                 return Err(format!(
                     "families.json: {id}: selection, transport and snapshot disagree"
                 ));
+            }
+            let hold_cases = family.cases.iter().any(|c| c.starts_with(HOLD_CASE_PREFIX));
+            match &family.final_answer_hold {
+                Some(hold)
+                    if family.transport != Transport::AppServer
+                        || hold.thread_item_type != HOLD_ITEM
+                        || hold.decision_member != HOLD_MEMBER
+                        || !hold_cases =>
+                {
+                    return Err(format!(
+                        "families.json: {id}: a final_answer_hold is the App Server's {HOLD_ITEM}.{HOLD_MEMBER}, \
+                         with the hold cases"
+                    ));
+                }
+                None if hold_cases => {
+                    return Err(format!(
+                        "families.json: {id}: hold cases without a final_answer_hold"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        // CR-054: a hold's decision member selects: each family of the hold's transport names it present (the families
+        // with the hold) or absent (the others), so no schema selects a holding and a streaming family at once.
+        for holding in table
+            .families
+            .iter()
+            .filter(|f| f.final_answer_hold.is_some())
+        {
+            for family in table.of(holding.transport) {
+                let Selection::Schema {
+                    thread_item_members,
+                    thread_item_members_absent,
+                    ..
+                } = &family.selection
+                else {
+                    continue;
+                };
+                let names = |members: &BTreeMap<String, Vec<String>>| {
+                    members
+                        .get(HOLD_ITEM)
+                        .is_some_and(|m| m.iter().any(|m| m == HOLD_MEMBER))
+                };
+                let (present, absent) = (
+                    names(thread_item_members),
+                    names(thread_item_members_absent),
+                );
+                if present == absent || present != family.final_answer_hold.is_some() {
+                    return Err(format!(
+                        "families.json: {}: its selection must name {HOLD_ITEM}.{HOLD_MEMBER} present (with a \
+                         final_answer_hold) or absent (without)",
+                        family.id
+                    ));
+                }
             }
         }
         Ok(table)
@@ -621,8 +688,11 @@ impl From<ExpectedPart> for PublicPart {
 /// at its offset, then the stream's end (`flush`). Without readable reviewed keys there is no guarded core: why not.
 pub fn normalise(family: &Family, frames: &[(u64, Value)]) -> Result<Vec<PublicPart>, String> {
     let keys = family_keys(family)?;
-    let mut normaliser =
-        Normalizer::reference_guarded(mode_of(family.transport), std::sync::Arc::new(keys));
+    let mut normaliser = Normalizer::reference_guarded(
+        mode_of(family.transport),
+        std::sync::Arc::new(keys),
+        family.final_answer_hold.is_some(),
+    );
     let mut parts = Vec::new();
     for (offset, frame) in frames {
         parts.extend(normaliser.feed(frame, *offset));
