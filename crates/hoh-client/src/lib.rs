@@ -71,6 +71,26 @@ pub use client::manager_that_lingers;
 pub use client::HostInfo;
 pub use client::{StreamOpenError, parse_stream_open};
 
+// What `EventStream::next_frame` returns.
+pub use client::Frame;
+
+/// The product client's event stream (`client::Events`), opened and read frame by frame as the client does:
+/// TEST-014-05's detach/reconnect observes it from outside the crate (docs/adr/ADR-045.md decision 6).
+#[derive(Debug)]
+pub struct EventStream(client::Events);
+
+impl EventStream {
+    /// `client::Events::open`: `run_id`'s events after seq `after`.
+    pub fn open(host: &HostInfo, run_id: &str, after: i64) -> Result<EventStream, StreamOpenError> {
+        client::Events::open(host, run_id, after).map(EventStream)
+    }
+
+    /// `client::Events::next_frame`: the next event or `: upto H`, none within the read timeout.
+    pub fn next_frame(&mut self) -> std::io::Result<Option<Frame>> {
+        self.0.next_frame()
+    }
+}
+
 /// `text` as a line on stderr: through the client's one stderr writer once its signal state is registered, else (before
 /// it, or in a process that has none) straight to fd 2.
 pub fn say(text: &str) {

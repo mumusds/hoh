@@ -1348,6 +1348,7 @@ pub enum Frame {
 }
 
 /// An open event stream of the host (`/v1/events`), read event by event.
+#[derive(Debug)]
 pub struct Events {
     reader: BufReader<UnixStream>,
     pending: Vec<u8>,

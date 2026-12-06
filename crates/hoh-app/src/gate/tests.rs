@@ -180,6 +180,9 @@ fn agent_turns_cannot_write_to_an_inherited_checks_evidence() -> R {
         "HOH_CHECK_RECORD_ID",
         "HOH_LIVE_PROFILE",
         "HOH_LIVE_OUT",
+        // The snapshot's selection (docs/adr/ADR-045.md decision 2, S2D-F-101).
+        "HOH_AGENT_SNAPSHOT_ROOT",
+        "HOH_AGENT_SNAPSHOT",
     ];
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
@@ -190,7 +193,7 @@ fn agent_turns_cannot_write_to_an_inherited_checks_evidence() -> R {
 import json, os, subprocess, sys
 names = ('HOH_EVIDENCE_DIR', 'HOH_CHECK_ID', 'HOH_CANDIDATE_ID', 'HOH_SPEC_SHA256',
          'HOH_CANDIDATE_FILE', 'HOH_CHECK_RECORD_ID', 'HOH_LIVE_PROFILE', 'HOH_LIVE_OUT',
-         'HOH_ATTEMPT_ID', 'HOH_AGENT_TEST_CONFIG')
+         'HOH_AGENT_SNAPSHOT_ROOT', 'HOH_AGENT_SNAPSHOT', 'HOH_ATTEMPT_ID', 'HOH_AGENT_TEST_CONFIG')
 print(json.dumps({k: os.environ[k] for k in names if k in os.environ}), flush=True)
 subprocess.run(['sh', '-c', '''
 if [ -n "${HOH_EVIDENCE_DIR:-}" ]; then

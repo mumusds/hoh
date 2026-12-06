@@ -2,19 +2,24 @@
 docs/adr/ADR-032.md, CR-024) with fake agents and a stand-in for the ignored live tests: availability and root are judged
 by the script before any test runs, the qa verdict maps to TEST-053-05, and nothing but a live run's own verdict with the
 native sessions of its bindings is ever a PASS; TEST-021-07 is v1 only: not run and not counted under v0.1, counted
-under v1. No agent and no cargo is ever run: every program the script finds is this test's own."""
-import json,os,shlex,shutil,subprocess,sys,tempfile,unittest
+under v1. No agent and no cargo is ever run: every program the script finds is this test's own, the registered agent
+snapshot C' included (a directory of fake launchers with a stand-in `tools/agent_snapshot.py verify`; docs/adr/ADR-045.md
+decisions 2, 3, 5-7: the binding, the use lock, E-live, TEST-014-05's row and the doctor post-assertion)."""
+import hashlib,json,os,re,shlex,shutil,subprocess,sys,tempfile,unittest
 from pathlib import Path
 from helpers import ROOT,install_m4_stand_in,own_python
 
 QA_TEST='crates/hoh-app/tests/verification_live.rs::verification_live_candidate_to_qa'
+QA_BLOCKED={'qa':{'status':'BLOCKED','detail':'fake','sessions':[]}}  # for tests of the other rows' exit code
 QA_ARGV=['test','-p','hoh-app','--locked','--test','verification_live','--','--ignored','--exact',
          'verification_live_candidate_to_qa','--nocapture']
 # The stand-in for `cargo test`: records how it was called and writes the verdict FAKE_VERDICTS gives for the test it
 # was asked to run (none when it gives none), as the ignored test would into HOH_LIVE_OUT.
 FAKE_CARGO=r"""import json,os,subprocess,sys
 args=sys.argv[1:]
-with open(os.environ['CALLS'],'a') as f:f.write(json.dumps({'argv':args,'env':{k:v for k,v in os.environ.items() if k.startswith('HOH_LIVE')}})+'\n')
+facts={'fd9_open':os.path.exists('/proc/self/fd/9'),'path_head':os.environ.get('PATH','').split(':')[:2],
+       'tmpdir':os.environ.get('TMPDIR'),'names':sorted(k for k in os.environ if k.startswith(('HOH_AGENT_SNAPSHOT','PI_','NODE_','DISABLE_','CODEX_MANAGED_','LD_')))}
+with open(os.environ['CALLS'],'a') as f:f.write(json.dumps({'argv':args,'env':{k:v for k,v in os.environ.items() if k.startswith('HOH_LIVE')},'facts':facts})+'\n')
 if os.environ.get('FAKE_TRY_OUTER_EVIDENCE'):
     # A scenario's descendant inherits cargo's environment, as the in-process host and its agents do. Reproduce a
     # fixture check run directly by an agent, without the inner run-check assigning its own evidence directory.
@@ -29,12 +34,27 @@ if os.environ.get('HOH_EVIDENCE_DIR'):
 name=args[args.index('--exact')+1]
 agent={'claude_live_turns_resume_and_cancel':'claude','codex_live_turn_and_cancel':'codex','pi_live_turns_resume_and_cancel':'pi',
        'doctor_live_versions_whitelist_and_verified_logins':'doctor','verification_live_candidate_to_qa':'qa',
-       'commander_live_read_only_turns':'commander','steer_live::test_017_02_steer_boundaries_live':'steer'}[name]
+       'commander_live_read_only_turns':'commander','steer_live::test_017_02_steer_boundaries_live':'steer',
+       'public_streams_live_three_agents_detach_cancel':'publicstreams'}[name]
 open(os.path.join(os.environ['HOH_LIVE_OUT'],'shared-name.txt'),'w').write(agent)
+for rel,text in json.loads(os.environ.get('FAKE_FILES','{}')).get(agent,{}).items():
+    path=os.path.join(os.environ['HOH_LIVE_OUT'],rel);os.makedirs(os.path.dirname(path),exist_ok=True);open(path,'w').write(text)
 v=json.loads(os.environ.get('FAKE_VERDICTS','{}')).get(agent)
 if v is not None:open(os.path.join(os.environ['HOH_LIVE_OUT'],agent+'-live-verdict.json'),'w').write(json.dumps(v))
 """
 DEFAULT={'developer':'claude','qa':'pi','reviewer':'codex'}
+SNAPSHOT_ID='snap-20261206-0123456789ab'
+# The stand-in `tools/agent_snapshot.py verify`: FAKE_VERIFY lists the results of its calls in order (the last one
+# repeats; default OK), each for the directory it is given, with the snapshot's fixed identity.
+FAKE_SNAPSHOT_TOOL=r"""import json,os,sys
+assert sys.argv[1]=='verify',sys.argv
+calls=os.environ['VERIFY_CALLS'];n=sum(1 for _ in open(calls)) if os.path.exists(calls) else 0
+open(calls,'a').write(sys.argv[2]+'\n')
+results=json.loads(os.environ.get('FAKE_VERIFY','["OK"]'));result=results[min(n,len(results)-1)]
+print(json.dumps({'result':result,'path':os.path.realpath(sys.argv[2]),'snapshot_id':os.path.basename(sys.argv[2]),
+                  'closure_sha256':'c'*64,'snapshot_json_sha256':'d'*64 if n==0 or result=='OK' else 'e'*64,'detail':'fake '+result}))
+sys.exit({'OK':0,'MODIFIED':1}.get(result,3))
+"""
 
 def session(agent,sid):return {'agent':agent,'cli_version':'FAKE-1.0','session_id':sid,'resolved_model':'fake-model'}
 
@@ -44,32 +64,51 @@ def passed(agents=DEFAULT):
     return {'status':'PASS','detail':'fake','agents':agents,
             'sessions':[session(agents[r],f'native-{r}') for r in ('developer','qa','reviewer')]}
 
+def streams(claude='PASS',codex='PASS',pi='PASS',cancel='PASS',status=None,sessions=('claude','codex','pi')):
+    """A TEST-014-05 verdict as the driver writes one: its four fields and the row DC-S2-VERDICT gives them."""
+    fields={'claude':claude,'codex':codex,'pi':pi,'cancel':cancel}
+    row='FAIL' if 'FAIL' in fields.values() else 'PASS' if set(fields.values())=={'PASS'} else 'BLOCKED'
+    return {'status':status or row,'detail':'; '.join(f'{k}={v}' for k,v in fields.items()),
+            'sessions':[session(a,f'native-ps-{a}') for a in sessions],'fields':{k:{'status':v} for k,v in fields.items()}}
+
 class Harness(unittest.TestCase):
-    """The script in a directory of its own, with this test's fakes and stand-in cargo only."""
+    """The script in a directory of its own, with this test's fakes, stand-in cargo and stand-in snapshot only."""
     def setUp(self):
         t=tempfile.TemporaryDirectory(prefix='hoh-adapter-live-');self.addCleanup(t.cleanup);self.root=Path(t.name)
         (self.root/'scripts/product').mkdir(parents=True)
-        shutil.copy(ROOT/'scripts/product/adapter-live.sh',self.root/'scripts/product/adapter-live.sh')
+        for name in ('adapter-live.sh','adapter_live.py','live_faults.py','live_login_status.py'):
+            shutil.copy(ROOT/'scripts/product'/name,self.root/'scripts/product'/name)
         install_m4_stand_in(self.root/'scripts/product')  # the shared measurement lock's guard, held (M4T03A-210)
         self.bin=self.root/'bin';self.bin.mkdir();self.tools=self.root/'tools';self.tools.mkdir()
         # Only the tools the script uses, and none of the system's PATH: an agent installed there is never found.
-        for tool in ['dirname','basename','mkdir','rm','id','mktemp']:
+        for tool in ['dirname','basename','mkdir','rm','id','mktemp','flock','cp']:
             found=shutil.which(tool,path='/usr/bin:/bin');self.assertIsNotNone(found,tool);os.symlink(found,self.tools/tool)
+        (self.tools/'agent_snapshot.py').write_text(FAKE_SNAPSHOT_TOOL)
         (self.root/'cargo.py').write_text(FAKE_CARGO)
         self.script('cargo',f'exec {shlex.quote(sys.executable)} {shlex.quote(str(self.root/"cargo.py"))} "$@"')
         self.ev=self.root/'evidence';self.ev.mkdir();self.calls=self.root/'calls.jsonl'
-    def script(self,name,body):
-        p=self.bin/name;p.write_text(f'#!/bin/sh\n{body}\n');p.chmod(0o755);return p
-    def run_script(self,agents=('claude','codex','pi'),verdicts=None,root=False,env=None):
-        for name in ['claude','codex','pi','id']:(self.bin/name).unlink(missing_ok=True)
-        for agent in agents:self.script(agent,'exit 0')
+        self.snap=self.root/'snaps'/SNAPSHOT_ID;(self.snap/'bin').mkdir(parents=True);(self.snap/'node/bin').mkdir(parents=True)
+        (self.snap/'snapshot.json').write_text(json.dumps({'snapshot_id':SNAPSHOT_ID,'agents':{a:{
+            'version_line':'FAKE-1.0','semver':'1.0','launcher_relpath':f'bin/{a}','implementation_sha256':'i-'+a} for a in ('claude','codex','pi')}}))
+        self.verify_calls=self.root/'verify-calls.txt'
+    def script(self,name,body,where=None):
+        p=(where or self.bin)/name;p.write_text(f'#!/bin/sh\n{body}\n');p.chmod(0o755);return p
+    def agent(self,name):return str(self.snap/'bin'/name)
+    def run_script(self,agents=('claude','codex','pi'),verdicts=None,root=False,env=None,files=None,snapshot=True,status=None):
+        for name in ['claude','codex','pi']:(self.snap/'bin'/name).unlink(missing_ok=True)
+        (self.bin/'id').unlink(missing_ok=True)
+        # The snapshot's launchers answer the status commands as a logged-in CLI does.
+        answers={'codex':'echo "Logged in using ChatGPT"','claude':'echo \'{"loggedIn": true}\'','pi':'echo \'{"status": "ready"}\''}|(status or {})
+        for agent in agents:self.script(agent,answers[agent],self.snap/'bin')
         if root:self.script('id','[ "$1" = -u ] && { echo 0; exit 0; }; exit 1')
-        # The other live tests' verdicts are given too, so the qa path is the only one under test.
-        given={'claude':{'status':'BLOCKED','detail':'fake','sessions':[]},'codex':{'status':'BLOCKED','detail':'fake','sessions':[]},
-               'pi':{'status':'BLOCKED','detail':'fake','sessions':[]},'doctor':{'status':'BLOCKED','detail':'fake','sessions':[]},
-               'commander':{'status':'BLOCKED','detail':'fake','sessions':[]},'steer':{'status':'BLOCKED','detail':'fake','sessions':[]}}|(verdicts or {})
+        # The other live tests' verdicts are given too, so the path under test is the only one that matters.
+        given={a:{'status':'BLOCKED','detail':'fake','sessions':[]} for a in ('claude','codex','pi','commander','steer','publicstreams')}
+        given['doctor']={'status':'BLOCKED','detail':'fake','sessions':[]}
+        given|=(verdicts or {})
         base={'PATH':own_python(self.bin,str(self.tools)),'HOME':str(self.root),'HOH_EVIDENCE_DIR':str(self.ev),
-              'CALLS':str(self.calls),'FAKE_VERDICTS':json.dumps(given)}
+              'CALLS':str(self.calls),'FAKE_VERDICTS':json.dumps(given),'FAKE_FILES':json.dumps(files or {}),
+              'VERIFY_CALLS':str(self.verify_calls)}
+        if snapshot:base['HOH_AGENT_SNAPSHOT']=str(self.snap)
         p=subprocess.run([shutil.which('bash'),str(self.root/'scripts/product/adapter-live.sh')],capture_output=True,text=True,
                          env=base|(env or {}),timeout=60)
         results={}
@@ -77,6 +116,44 @@ class Harness(unittest.TestCase):
             row=json.loads(line);results[row['test_id']]=row
         calls=[json.loads(l) for l in self.calls.read_text().splitlines()] if self.calls.exists() else []
         return p,results,[c for c in calls if 'verification_live' in c['argv']]
+    def all_calls(self):return [json.loads(l) for l in self.calls.read_text().splitlines()] if self.calls.exists() else []
+    def candidate(self,block=True,**changes):
+        """A candidate whose frozen environment carries the snapshot block the stand-in verify agrees with (decision 3),
+        `changes` applied to the block."""
+        probes={a:{'path':self.agent(a)} for a in ('claude','codex','pi')}
+        if block:
+            probes['agent_snapshot']={'snapshot_id':SNAPSHOT_ID,'closure_sha256':'c'*64,'path':str(self.snap),
+                                      'snapshot_json_sha256':'d'*64,'scope':{'checks':['adapter-live']}}|changes
+        environment=self.root/'environment.json';environment.write_text(json.dumps({'probes':probes}))
+        candidate=self.root/'candidate.json';candidate.write_text(json.dumps({'environment':{'path':str(environment)}}))
+        return candidate
+    def doctor(self,changes=None,status='PASS',live_exit=0,logs=None):
+        """doctor_live's verdict with the observations it records (the snapshot's three agents, all verified unless
+        `changes` says otherwise), and the raw logs it copies into doctor-live/<agent>/ (FAKE_FILES)."""
+        names={'claude':'stdout.jsonl','codex':'app-server.stdout.jsonl','pi':'stdout.jsonl'}
+        ends={'claude':{'type':'result','subtype':'success','is_error':False},'codex':{'method':'turn/completed','params':{}},
+              'pi':{'type':'agent_end','willRetry':False}}
+        item=lambda a,check:{'installed':True,'path':self.agent(a),'version':'FAKE-1.0','binary_sha256':'i-'+a,'auth_check':check}
+        default={'agents':{a:item(a,'not_verified') for a in ('claude','codex','pi')},
+                 'probes':[{'argv':[self.agent(a),'--version']} for a in ('claude','codex','pi')]}
+        live={'agents':{a:item(a,'verified')|{'live':{'mode':'live','native_session_id':f'native-doc-{a}','state':'SETTLED',
+                                                          'failure_reason':None,'stored':{'state':'SETTLED'}}} for a in ('claude','codex','pi')}}
+        files={}
+        for a in ('claude','codex','pi'):
+            frames=(logs or {}).get(a,[{'session_id':f'native-doc-{a}'},ends[a]])
+            files[f'doctor-live/{a}/{names[a]}']=''.join(json.dumps(f)+'\n' for f in frames)
+        for (mode,agent),change in (changes or {}).items():
+            target=(default if mode=='default' else live)['agents'][agent]
+            for k,v in change.items():
+                if isinstance(v,dict) and isinstance(target.get(k),dict):target[k]=target[k]|v
+                else:target[k]=v
+        sessions=[session(a,f'native-doc-{a}') for a in ('claude','codex','pi') if live['agents'][a]['auth_check']=='verified']
+        verdict={'status':status,'detail':'fake doctor','sessions':sessions,
+                 'observations':{'native_versions':{a:'FAKE-1.0' for a in ('claude','codex','pi')},'default_exit':0,'live_exit':live_exit,
+                                 'default':default,'live':live}}
+        return verdict,{'doctor':files}
+    def fresh(self):
+        for f in (self.calls,self.ev/'test-results.jsonl',self.verify_calls):f.unlink(missing_ok=True)
 
 class AdapterLiveQa(Harness):
     def test_check_environment_lists_match_the_bridges_source_of_truth(self):
@@ -89,17 +166,19 @@ class AdapterLiveQa(Harness):
         rust=(ROOT/'crates/hoh-app/src/gate.rs').read_text().split('fn agent_environment(',1)[1].split('\n}',1)[0]
         self.assertEqual(set(re.findall(r'\bHOH_[A-Z0-9_]+\b',unset)),set(CHECK_VARIABLES))
         self.assertEqual(set(re.findall(r'"(HOH_[A-Z0-9_]+)"',rust)),
-                         set(CHECK_VARIABLES)|{'HOH_LIVE_PROFILE','HOH_LIVE_OUT'})
+                         set(CHECK_VARIABLES)|{'HOH_LIVE_PROFILE','HOH_LIVE_OUT','HOH_AGENT_SNAPSHOT_ROOT','HOH_AGENT_SNAPSHOT'})
+        # The snapshot's two names have a statement of their own (S2D-F-101): never on the check variables' line.
+        self.assertRegex(shell,r'(?m)^\s+unset HOH_AGENT_SNAPSHOT_ROOT HOH_AGENT_SNAPSHOT$')
 
     def test_each_scenario_has_its_own_evidence_directory(self):
-        # EVL-01: identical relative artifact names must survive all seven scenarios.
+        # EVL-01: identical relative artifact names must survive all eight scenarios.
         p,results,_=self.run_script(verdicts={'qa':passed()})
         self.assertEqual(p.returncode,3,p.stderr)
-        self.assertEqual(len(results),7)
+        self.assertEqual(len(results),8)
         calls=[json.loads(line) for line in self.calls.read_text().splitlines()]
         dirs=[Path(call['env']['HOH_LIVE_OUT']) for call in calls]
-        self.assertEqual(len(set(dirs)),7,'scenarios share an evidence directory')
-        for agent in ('claude','codex','pi','doctor','qa','commander','steer'):
+        self.assertEqual(len(set(dirs)),8,'scenarios share an evidence directory')
+        for agent in ('claude','codex','pi','doctor','qa','commander','steer','publicstreams'):
             directory=self.ev/agent
             self.assertIn(directory,dirs)
             self.assertEqual((directory/'shared-name.txt').read_text(),agent)
@@ -114,7 +193,7 @@ class AdapterLiveQa(Harness):
         results_file.write_text(sentinel)
         seen=self.root/'seen.jsonl'
         parent={'HOH_CHECK_ID':'adapter-live','HOH_CANDIDATE_ID':'CAND-'+'a'*64,'HOH_SPEC_SHA256':'b'*64,
-                'HOH_CANDIDATE_FILE':str(self.root/'candidate.json'),'HOH_CHECK_RECORD_ID':'outer-record',
+                'HOH_CANDIDATE_FILE':str(self.candidate()),'HOH_CHECK_RECORD_ID':'outer-record',
                 'FAKE_TRY_OUTER_EVIDENCE':str(seen)}
         for profile in ('v0.1','v1'):
             with self.subTest(profile=profile):
@@ -124,7 +203,7 @@ class AdapterLiveQa(Harness):
                 self.assertTrue(results_file.read_text().startswith(sentinel))
                 self.assertNotIn('TEST-090-02',results,'a nested fixture contaminated the outer evidence')
                 environments=[json.loads(line) for line in seen.read_text().splitlines()]
-                self.assertEqual(len(environments),6 if profile=='v0.1' else 7)
+                self.assertEqual(len(environments),7 if profile=='v0.1' else 8)
                 self.assertTrue(all(e=={} for e in environments),environments)
                 self.assertEqual(calls[0]['env']['HOH_LIVE_PROFILE'],profile,'the harness still selects its team')
                 live=json.loads((self.ev/'live-sessions.json').read_text())
@@ -133,7 +212,7 @@ class AdapterLiveQa(Harness):
 
     def assertBlocked(self,results,calls,why):
         row=results['TEST-053-05'];self.assertEqual((row['status'],row['name']),('SKIPPED',QA_TEST),row)
-        self.assertTrue(row['detail'].startswith('BLOCKED: '),row);self.assertIn(why,row['detail'])
+        self.assertTrue(row['detail'].startswith('verdict=BLOCKED: snapshot='+SNAPSHOT_ID+'; '),row);self.assertIn(why,row['detail'])
         self.assertEqual(calls,[],'the live test is never run')
     def test_qa_is_blocked_without_claude(self):
         p,results,calls=self.run_script(agents=('codex','pi'))
@@ -151,7 +230,7 @@ class AdapterLiveQa(Harness):
         self.calls.unlink(missing_ok=True)
         _,results,calls=self.run_script(agents=('claude',),env={'HOH_LIVE_PROFILE':'v0.1'},
                                         verdicts={'qa':{'status':'BLOCKED','detail':'not logged in','sessions':[]}})
-        self.assertEqual(len(calls),1,calls);self.assertEqual(calls[0]['env']['HOH_LIVE_CLAUDE'],str(self.bin/'claude'))
+        self.assertEqual(len(calls),1,calls);self.assertEqual(calls[0]['env']['HOH_LIVE_CLAUDE'],self.agent('claude'))
         self.assertEqual((calls[0]['env']['HOH_LIVE_PI'],calls[0]['env']['HOH_LIVE_CODEX']),('',''))
         self.assertEqual(results['TEST-053-05']['status'],'SKIPPED')
     def test_the_qa_verdict_is_test_053_05(self):
@@ -161,10 +240,10 @@ class AdapterLiveQa(Harness):
                 self.calls.unlink(missing_ok=True);(self.ev/'test-results.jsonl').unlink(missing_ok=True)
                 p,results,calls=self.run_script(verdicts={'qa':verdict},env={'HOH_CANDIDATE_ID':'CAND-'+'a'*64})
                 self.assertEqual(len(calls),1,calls);self.assertEqual(calls[0]['argv'],QA_ARGV)
-                self.assertEqual(calls[0]['env'],{'HOH_LIVE_OUT':str(self.ev/'qa'),'HOH_LIVE_CLAUDE':str(self.bin/'claude'),
-                                                  'HOH_LIVE_PI':str(self.bin/'pi'),'HOH_LIVE_CODEX':str(self.bin/'codex')})
+                self.assertEqual(calls[0]['env'],{'HOH_LIVE_OUT':str(self.ev/'qa'),'HOH_LIVE_CLAUDE':self.agent('claude'),
+                                                  'HOH_LIVE_PI':self.agent('pi'),'HOH_LIVE_CODEX':self.agent('codex')})
                 row=results['TEST-053-05'];self.assertEqual((row['status'],row['name']),(status,QA_TEST),row)
-                self.assertTrue(row['detail'].startswith(verdict['status']+': '),row)
+                self.assertTrue(row['detail'].startswith('verdict='+verdict['status']+': snapshot='+SNAPSHOT_ID+'; user_path='),row)
                 if status=='PASS':
                     live=json.loads((self.ev/'live-sessions.json').read_text())
                     self.assertEqual([s['session_id'] for s in live['sessions']],['native-developer','native-qa','native-reviewer'])
@@ -206,20 +285,22 @@ class AdapterLiveCommander(Harness):
     def everything_else_passes(self,v01):
         bound=dict(DEFAULT,qa='claude',reviewer='claude') if v01 else DEFAULT
         ok={'status':'PASS','detail':'fake','sessions':[session('claude','native-x')]}
-        return {'claude':ok,'codex':ok,'pi':ok,'doctor':ok,'steer':ok,'qa':passed(bound)}
+        doctor,self.files=self.doctor()
+        return {'claude':ok,'codex':ok,'pi':ok,'doctor':doctor,'steer':ok,'qa':passed(bound),'publicstreams':streams()}
     def test_test_021_07_is_not_run_under_v01_and_does_not_count(self):
         # Under v0.1 the commander test is never invoked, TEST-021-07 is SKIPPED with "v1 only", and with every other
         # item PASS the exit code is 0; another item's NOT_RUN still makes it 3.
         env={'HOH_LIVE_PROFILE':'v0.1'}
-        p,results,_=self.run_script(verdicts=self.everything_else_passes(True)|{'commander':{'status':'PASS','detail':'never read','sessions':[]}},env=env)
+        p,results,_=self.run_script(verdicts=self.everything_else_passes(True)|{'commander':{'status':'PASS','detail':'never read','sessions':[]}},
+                                    env=env,files=self.files)
         self.assertEqual(self.commander_calls(),[],'the commander test is never run under v0.1')
         row=results['TEST-021-07'];self.assertEqual((row['status'],row['name']),('SKIPPED',COMMANDER_TEST),row)
-        self.assertEqual(row['detail'],'NOT_RUN: v1 only',row)
-        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertTrue(row['detail'].startswith('verdict=NOT_RUN: snapshot=') and row['detail'].endswith('; v1 only'),row)
+        self.assertEqual(p.returncode,0,p.stderr+json.dumps(results))
         (self.ev/'test-results.jsonl').unlink();self.calls.unlink(missing_ok=True)
         p,results,_=self.run_script(verdicts=self.everything_else_passes(True)|{'pi':{'status':'NOT_RUN','detail':'pi is not installed','sessions':[]}},
-                                    env=env)
-        self.assertEqual(results['TEST-021-07']['detail'],'NOT_RUN: v1 only')
+                                    env=env,files=self.files)
+        self.assertTrue(results['TEST-021-07']['detail'].endswith('; v1 only'))
         self.assertEqual(p.returncode,3,'another NOT_RUN still counts')
     def test_test_021_07_runs_and_counts_under_v1(self):
         # Under v1 it is run with the three agents' paths; its FAIL makes the exit code 1, its PASS lets it be 0, and a
@@ -228,14 +309,14 @@ class AdapterLiveCommander(Harness):
                                     ({'status':'PASS','detail':'fake','sessions':[session('codex','native-c')]},'PASS',0)]:
             with self.subTest(status=status):
                 self.calls.unlink(missing_ok=True);(self.ev/'test-results.jsonl').unlink(missing_ok=True)
-                p,results,_=self.run_script(verdicts=self.everything_else_passes(False)|{'commander':verdict})
+                p,results,_=self.run_script(verdicts=self.everything_else_passes(False)|{'commander':verdict},files=self.files)
                 calls=self.commander_calls();self.assertEqual(len(calls),1,calls)
                 self.assertEqual(calls[0]['argv'],['test','-p','hoh-agents','--locked','--test','commander_live','--','--ignored',
                                                    '--exact','commander_live_read_only_turns','--nocapture'])
-                self.assertEqual(calls[0]['env'],{'HOH_LIVE_OUT':str(self.ev/'commander'),'HOH_LIVE_CLAUDE':str(self.bin/'claude'),
-                                                  'HOH_LIVE_PI':str(self.bin/'pi'),'HOH_LIVE_CODEX':str(self.bin/'codex')})
+                self.assertEqual(calls[0]['env'],{'HOH_LIVE_OUT':str(self.ev/'commander'),'HOH_LIVE_CLAUDE':self.agent('claude'),
+                                                  'HOH_LIVE_PI':self.agent('pi'),'HOH_LIVE_CODEX':self.agent('codex')})
                 row=results['TEST-021-07'];self.assertEqual((row['status'],row['name']),(status,COMMANDER_TEST),row)
-                self.assertEqual(p.returncode,code,p.stderr)
+                self.assertEqual(p.returncode,code,p.stderr+json.dumps(results))
         for agents,root,why in [(('claude','codex'),False,'pi not installed'),(('claude','pi'),False,'codex not installed'),
                                 (('codex','pi'),False,'claude is not installed'),(('claude','codex','pi'),True,'running as root')]:
             with self.subTest(why=why):
@@ -243,7 +324,7 @@ class AdapterLiveCommander(Harness):
                 p,results,_=self.run_script(agents=agents,root=root,verdicts=self.everything_else_passes(False))
                 self.assertEqual(self.commander_calls(),[])
                 row=results['TEST-021-07'];self.assertEqual(row['status'],'SKIPPED',row);self.assertIn(why,row['detail'])
-                self.assertTrue(row['detail'].startswith('BLOCKED: '),row)
+                self.assertTrue(row['detail'].startswith('verdict=BLOCKED: '),row)
 
 class AdapterLiveSteer(Harness):
     def steer_calls(self):
@@ -255,7 +336,7 @@ class AdapterLiveSteer(Harness):
         self.assertEqual((row['status'],row['name']),('PASS','crates/hoh-app/tests/steer_live/mod.rs::test_017_02_steer_boundaries_live'))
         calls=self.steer_calls();self.assertEqual(len(calls),1)
         self.assertEqual(calls[0]['argv'],['test','-p','hoh-app','--locked','--test','product','--','--ignored','--exact','steer_live::test_017_02_steer_boundaries_live','--nocapture'])
-        self.assertEqual(calls[0]['env']['HOH_LIVE_CODEX'],str(self.bin/'codex'))
+        self.assertEqual(calls[0]['env']['HOH_LIVE_CODEX'],self.agent('codex'))
         self.assertEqual(calls[0]['env']['HOH_LIVE_OUT'],str(self.ev/'steer'))
     def test_017_02_missing_codex_or_root_never_runs_the_steer_entry(self):
         for agents,root,why in [(('claude','pi'),False,'codex is not installed'),(('claude','codex','pi'),True,'running as root')]:
@@ -274,5 +355,316 @@ class AdapterLiveSteer(Harness):
                 p,results,_=self.run_script(verdicts={'steer':verdict})
                 self.assertEqual(p.returncode,1,p.stderr)
                 self.assertEqual(results['TEST-017-02']['status'],'FAIL')
+
+class AdapterLiveSnapshot(Harness):
+    """docs/adr/ADR-045.md decision 3's table and the binding, decision 2's E-live and use lock, decision 5's detail."""
+    def test_no_snapshot_blocks_every_live_row_and_runs_nothing(self):
+        p,results,_=self.run_script(snapshot=False,verdicts={'qa':passed()})
+        self.assertEqual(p.returncode,3,p.stderr);self.assertEqual(self.all_calls(),[],'no scenario runs')
+        self.assertEqual(len(results),8)
+        for row in results.values():
+            self.assertEqual(row['status'],'SKIPPED',row)
+            self.assertTrue(row['detail'].startswith('verdict=BLOCKED: snapshot=none; user_path='),row)
+            self.assertIn('no agent snapshot for this check',row['detail'])
+        self.assertFalse(self.verify_calls.exists(),'nothing to verify')
+    def test_verify_decides_blocked_or_fail_before_any_scenario(self):
+        for result,status,code,why in [('NOT_REGISTERED','SKIPPED',3,'no agent snapshot for this check'),
+                                      ('MODIFIED','FAIL',1,'agent_snapshot_modified')]:
+            with self.subTest(result=result):
+                self.fresh()
+                p,results,_=self.run_script(env={'FAKE_VERIFY':json.dumps([result])},verdicts={'qa':passed()})
+                self.assertEqual(p.returncode,code,p.stderr);self.assertEqual(self.all_calls(),[])
+                self.assertEqual({r['status'] for r in results.values()},{status})
+                self.assertTrue(all(why in r['detail'] for r in results.values()),results)
+    def test_root_blocks_every_live_row_before_any_scenario(self):
+        # A check-level precondition (decision 0 usage note (i)): as root no scenario runs, not even pi's or codex's.
+        p,results,_=self.run_script(root=True,verdicts={'qa':passed(),'pi':passed()})
+        self.assertEqual(p.returncode,3,p.stderr);self.assertEqual(self.all_calls(),[],'no scenario runs')
+        self.assertEqual(len(results),8)
+        for row in results.values():
+            self.assertEqual(row['status'],'SKIPPED',row)
+            self.assertTrue(row['detail'].startswith(f'verdict=BLOCKED: snapshot={SNAPSHOT_ID}; user_path='),row)
+            self.assertIn('running as root',row['detail'])
+        self.assertEqual(json.loads((self.ev/'agent-snapshot.json').read_text())['result']['status'],'BLOCKED')
+        self.fresh()
+        p,results,_=self.run_script(root=True,env={'FAKE_VERIFY':json.dumps(['MODIFIED'])})
+        self.assertEqual(p.returncode,1,'a modified snapshot fails before root is looked at');self.assertEqual(self.all_calls(),[])
+        self.assertEqual({r['status'] for r in results.values()},{'FAIL'})
+    def test_a_snapshot_changed_during_the_check_fails_every_row(self):
+        p,results,_=self.run_script(env={'FAKE_VERIFY':json.dumps(['OK','MODIFIED'])},verdicts={'qa':passed()})
+        self.assertEqual(p.returncode,1,p.stderr);self.assertEqual(len(self.all_calls()),8,'the scenarios ran')
+        self.assertEqual(self.verify_calls.read_text().splitlines(),[str(self.snap)]*2,'verify before and after')
+        self.assertEqual({r['status'] for r in results.values()},{'FAIL'})
+        self.assertTrue(all('agent_snapshot_changed' in r['detail'] for r in results.values()),results)
+    def test_the_candidate_names_the_snapshot_and_must_match_it(self):
+        elsewhere=str(self.root/'snaps/snap-20261206-ffffffffffff')
+        p,results,_=self.run_script(env={'HOH_CANDIDATE_FILE':str(self.candidate()),'HOH_AGENT_SNAPSHOT':elsewhere})
+        self.assertEqual(self.verify_calls.read_text().splitlines()[0],str(self.snap),'a formal run ignores HOH_AGENT_SNAPSHOT')
+        self.assertEqual(json.loads((self.ev/'agent-snapshot.json').read_text())['binding'],'candidate')
+        self.assertEqual(len(self.all_calls()),8)
+        for changes,status,code,why in [({'snapshot_id':'snap-20261206-ffffffffffff'},'FAIL',1,'agent_snapshot_candidate_mismatch'),
+                                        ({'closure_sha256':'0'*64},'FAIL',1,'agent_snapshot_candidate_mismatch'),
+                                        (None,'SKIPPED',3,'no agent_snapshot block')]:
+            with self.subTest(changes=changes):
+                self.fresh()
+                candidate=self.candidate(block=False) if changes is None else self.candidate(**changes)
+                p,results,_=self.run_script(env={'HOH_CANDIDATE_FILE':str(candidate)})
+                self.assertEqual(p.returncode,code,p.stderr);self.assertEqual(self.all_calls(),[])
+                self.assertEqual({r['status'] for r in results.values()},{status})
+                self.assertTrue(all(why in r['detail'] for r in results.values()),results)
+        # A probe path outside the snapshot is a mismatch too.
+        self.fresh();environment_probe=self.candidate()
+        data=json.loads((self.root/'environment.json').read_text());data['probes']['pi']['path']=str(self.bin/'pi')
+        (self.root/'environment.json').write_text(json.dumps(data))
+        p,results,_=self.run_script(env={'HOH_CANDIDATE_FILE':str(environment_probe)})
+        self.assertEqual(p.returncode,1,p.stderr);self.assertIn('probes.pi.path',results['TEST-014-05']['detail'])
+    def test_scenarios_run_in_e_live_without_the_lock_fd_or_the_snapshot_names(self):
+        lock=self.root/'snaps/.locks'/f'{SNAPSHOT_ID}.lock'
+        user=self.root/'home/.local/share/claude/versions/2.1.300';user.parent.mkdir(parents=True);user.write_text('#!/bin/sh\n');user.chmod(0o755)
+        os.symlink(user,self.bin/'claude')
+        env={'HOH_AGENT_SNAPSHOT_ROOT':str(self.root/'snaps'),'NODE_OPTIONS':'--x','PI_MANAGED_INSTALL_ROOT':'/elsewhere',
+             'PI_CODING_AGENT_DIR':str(self.root/'pi-agent'),'CODEX_MANAGED_BY':'x','LD_PRELOAD':'/x.so'}
+        p,results,_=self.run_script(env=env,verdicts=QA_BLOCKED)
+        self.assertEqual(p.returncode,3,p.stderr)
+        calls=self.all_calls();self.assertEqual(len(calls),8)
+        for call in calls:
+            facts=call['facts']
+            self.assertEqual(facts['path_head'],[str(self.snap/'bin'),str(self.snap/'node/bin')])
+            self.assertFalse(facts['fd9_open'],'the use lock fd reached a scenario')
+            self.assertEqual(set(facts['names'])&{'HOH_AGENT_SNAPSHOT','HOH_AGENT_SNAPSHOT_ROOT','NODE_OPTIONS','PI_MANAGED_INSTALL_ROOT',
+                                                  'CODEX_MANAGED_BY','LD_PRELOAD'},set(),facts['names'])
+            self.assertTrue({'DISABLE_AUTOUPDATER','DISABLE_UPDATES','PI_CODING_AGENT_DIR','PI_OFFLINE','PI_SKIP_VERSION_CHECK',
+                             'PI_TELEMETRY'}<=set(facts['names']),facts['names'])
+            self.assertTrue(Path(facts['tmpdir']).is_relative_to(self.ev),facts['tmpdir'])
+        self.assertFalse(Path(calls[0]['facts']['tmpdir']).exists(),'the check-owned TMPDIR is removed by its exact path')
+        self.assertTrue(lock.is_file(),'the use lock lives beside the snapshot root')
+        record=json.loads((self.ev/'agent-snapshot.json').read_text())
+        self.assertEqual(record['binding'],'dev')
+        self.assertEqual(record['env_removed'],['CODEX_MANAGED_BY','LD_PRELOAD','NODE_OPTIONS','PI_MANAGED_INSTALL_ROOT'])
+        self.assertNotIn('/elsewhere',json.dumps(record),'names only, never values')
+        self.assertEqual(record['user_path']['claude']['version'],'2.1.300')
+        self.assertEqual(record['snapshot']['agents']['pi']['launcher'],self.agent('pi'))
+        self.assertEqual(record['verify']['after']['result'],'OK')
+        for row in results.values():
+            self.assertIn(f'snapshot={SNAPSHOT_ID}; user_path=claude=2.1.300,codex=unknown,pi=unknown; ',row['detail'])
+    def test_the_lock_is_held_shared_while_the_scenarios_run(self):
+        lock=self.root/'snaps/.locks'/f'{SNAPSHOT_ID}.lock'
+        probe=self.root/'probe.py';probe.write_text('import fcntl,os,sys\nf=open(sys.argv[1])\ntry:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)\n'
+                                                    'except BlockingIOError:print("busy")\nelse:print("free")\n')
+        cargo=(self.root/'cargo.py').read_text()
+        (self.root/'cargo.py').write_text(cargo+f'open({str(self.root/"lock-seen.txt")!r},"a").write(__import__("subprocess").run([sys.executable,{str(probe)!r},{str(lock)!r}],capture_output=True,text=True).stdout)\n')
+        self.run_script()
+        self.assertEqual(set((self.root/'lock-seen.txt').read_text().split()),{'busy'},'delete could take the lock during a scenario')
+        self.assertEqual(subprocess.run([sys.executable,str(probe),str(lock)],capture_output=True,text=True).stdout.strip(),'free')
+    def test_a_session_whose_cli_version_is_not_the_snapshots_fails_its_row(self):
+        for version,status in [('FAKE-1.0','PASS'),('1.0','PASS'),('2.1.300','FAIL')]:
+            with self.subTest(version=version):
+                self.fresh()
+                ok={'status':'PASS','detail':'fake','sessions':[session('claude','native-c')|{'cli_version':version}]}
+                _,results,_=self.run_script(verdicts={'claude':ok})
+                self.assertEqual(results['TEST-025-04']['status'],status,results['TEST-025-04'])
+                if status=='FAIL':self.assertIn('cli_version_mismatch',results['TEST-025-04']['detail'])
+    def test_live_sessions_keep_only_the_schemas_keys(self):
+        ok={'status':'PASS','detail':'fake','sessions':[session('claude','native-c')|{'launcher':'/x','extra':1}]}
+        self.run_script(verdicts={'claude':ok},env={'HOH_CANDIDATE_ID':'CAND-'+'a'*64})
+        live=json.loads((self.ev/'live-sessions.json').read_text())
+        self.assertEqual([set(s) for s in live['sessions']],[{'agent','cli_version','session_id','resolved_model'}])
+
+PUBLIC_TEST='crates/hoh-app/tests/public_streams_live.rs::public_streams_live_three_agents_detach_cancel'
+PUBLIC_ARGV=['test','-p','hoh-app','--locked','--test','public_streams_live','--','--ignored','--exact',
+             'public_streams_live_three_agents_detach_cancel','--nocapture']
+
+class AdapterLivePublicStreams(Harness):
+    """TEST-014-05's row (decision 6 "写出" and "状态映射"): four fields, DC-S2-VERDICT's row, verdict= detail."""
+    def public_calls(self):return [c for c in self.all_calls() if 'public_streams_live' in c['argv']]
+    def test_the_scenario_runs_with_its_login_records_and_no_new_live_variable(self):
+        p,results,_=self.run_script(verdicts={'publicstreams':streams()}|QA_BLOCKED)
+        calls=self.public_calls();self.assertEqual(len(calls),1);self.assertEqual(calls[0]['argv'],PUBLIC_ARGV)
+        self.assertEqual(calls[0]['env'],{'HOH_LIVE_OUT':str(self.ev/'publicstreams')},'no HOH_LIVE_* but its output (S2D-R-404)')
+        for agent,conclusion in [('claude','LOGGED_IN'),('codex','LOGGED_IN'),('pi','UNKNOWN')]:
+            record=json.loads((self.ev/'publicstreams/login-status'/f'{agent}.json').read_text())
+            self.assertEqual(record['conclusion'],conclusion,record)
+            self.assertEqual((self.ev/'publicstreams/login-status'/f'{agent}.json').read_bytes(),
+                             (self.ev/'login-status'/f'{agent}.json').read_bytes())
+        row=results['TEST-014-05'];self.assertEqual((row['status'],row['name']),('PASS',PUBLIC_TEST),row)
+        self.assertTrue(row['detail'].startswith(f'verdict=PASS: snapshot={SNAPSHOT_ID}; user_path='),row)
+        self.assertIn('claude=PASS; codex=PASS; pi=PASS; cancel=PASS',row['detail'])
+        self.assertEqual(p.returncode,3,'the other scenarios are BLOCKED')
+    def test_mixed_fields_follow_the_rows_order(self):
+        # Decision 6 "状态映射": any FAIL field fails the row; else any BLOCKED field blocks it; PASS only with all four.
+        cases=[(streams(codex='FAIL',pi='BLOCKED'),'FAIL'),
+               (streams(pi='BLOCKED'),'SKIPPED'),
+               (streams(cancel='FAIL'),'FAIL'),
+               # S2-b' not merged: codex's App Server channel unsupported is the candidate's gap, FAIL (decision 6 item 5).
+               (streams(codex='FAIL')|{'detail':'claude=PASS; codex=FAIL (public_channel: public_stream_unsupported); pi=PASS; cancel=PASS'},'FAIL'),
+               # S2-b' merged: the same row passes once codex's turn does.
+               (streams(),'PASS'),
+               # A verdict whose status is not its fields' row, or without its fields, or a PASS without the sessions.
+               (streams(status='BLOCKED'),'FAIL'),
+               ({'status':'PASS','detail':'fake','sessions':[session(a,'n-'+a) for a in ('claude','codex','pi')]},'FAIL'),
+               (streams(sessions=('claude','codex')),'FAIL')]
+        for verdict,status in cases:
+            with self.subTest(detail=verdict['detail'],status=verdict['status']):
+                self.fresh()
+                p,results,_=self.run_script(verdicts={'publicstreams':verdict}|QA_BLOCKED)
+                self.assertEqual(results['TEST-014-05']['status'],status,results['TEST-014-05'])
+                self.assertEqual(p.returncode,1 if status=='FAIL' else 3,p.stderr)
+    def test_root_or_no_verdict_never_passes(self):
+        p,results,_=self.run_script(root=True,verdicts={'publicstreams':streams()})
+        self.assertEqual(self.public_calls(),[]);self.assertEqual(results['TEST-014-05']['status'],'SKIPPED')
+        self.assertIn('running as root',results['TEST-014-05']['detail'])
+        self.fresh();(self.ev/'publicstreams').mkdir(exist_ok=True)
+        (self.ev/'publicstreams/publicstreams-live-verdict.json').write_text(json.dumps(streams()))
+        p,results,_=self.run_script(verdicts={'publicstreams':None})  # the stand-in writes none
+        self.assertEqual(results['TEST-014-05']['status'],'FAIL','a stale verdict is removed before the run')
+
+def claude_frames(*kinds):
+    """claude raw frames: its session, then `auth`, `quota` or `end` frames."""
+    frames=[{'type':'system','subtype':'init','session_id':'native-doc-claude'}]
+    for k in kinds:
+        frames+={'auth':[{'type':'assistant','error':'authentication_failed'}],
+                 'quota':[{'type':'assistant','error':'rate_limit'},{'type':'result','subtype':'success','is_error':True,'api_error_status':429}],
+                 'end':[{'type':'result','subtype':'success','is_error':False}]}[k]
+    return frames
+
+class AdapterLiveDoctor(Harness):
+    """TEST-006-03's row recomputed from doctor_live's observations and judged by DC-S2-VERDICT (decision 7 (a)-(f))."""
+    def row(self,changes=None,status='PASS',live_exit=0,logs=None,claude_status=None,others=None):
+        self.fresh()
+        verdict,files=self.doctor(changes,status,live_exit,logs)
+        p,results,_=self.run_script(verdicts={'doctor':verdict}|(others or {}),files=files,
+                                    status={'claude':claude_status} if claude_status else None)
+        return results['TEST-006-03'],p
+    def missing(self,failure='BLOCKED_AUTH'):
+        return {('live','claude'):{'auth_check':'missing','live':{'state':'FAILED','failure_reason':failure,'native_session_id':None,
+                                                               'stored':{'state':'FAILED'}}}}
+    def test_a_pass_with_the_snapshots_identity_passes(self):
+        row,_=self.row();self.assertEqual(row['status'],'PASS',row)
+        assertion=json.loads((self.ev/'doctor/doctor-live-assert.json').read_text())
+        self.assertEqual(len(assertion['agents']['claude']['logs'][0]['sha256']),64)
+    def test_a_identity_or_a_recomputed_observation_fails(self):
+        for changes,why in [({('default','pi'):{'path':'/u/.local/bin/pi'}},'(a)'),
+                            ({('live','codex'):{'binary_sha256':'0'*64}},'(a)'),
+                            ({('default','claude'):{'version':'2.1.300'}},'version'),
+                            ({('default','claude'):{'auth_check':'verified'}},'auth_check')]:
+            with self.subTest(why=why,changes=str(changes)):
+                row,p=self.row(changes);self.assertEqual(row['status'],'FAIL',row);self.assertIn(why,row['detail'])
+        # A verified session that is not in its own raw stdout, or a log without the family's end frame.
+        row,_=self.row(logs={'claude':[{'session_id':'other'},{'type':'result'}]});self.assertIn('(c)',row['detail'])
+        row,_=self.row(logs={'pi':[{'session_id':'native-doc-pi'}]});self.assertIn('(c)',row['detail'])
+    def test_missing_is_judged_by_its_pairing(self):
+        cases=[
+            # Every agent missing with an auth frame (and no other failure): (f) BLOCKED.
+            (dict(changes={(m,a):v for a in ('claude','codex','pi') for (m,_),v in self.missing().items()},status='BLOCKED',live_exit=3,
+                  logs={'claude':claude_frames('auth'),'codex':[{'method':'error','params':{'willRetry':False,'error':{'codexErrorInfo':{'httpConnectionFailed':{'httpStatusCode':401}}}}}],
+                        'pi':[{'type':'response','command':'prompt','success':False,'error':'No API key found for anthropic'}]}),'SKIPPED','(f)'),
+            # missing against a LOGGED_IN record and no auth frame: missing_contradicted.
+            (dict(changes=self.missing(),status='PASS',live_exit=3,logs={'claude':claude_frames()}),'FAIL','missing_contradicted'),
+            # missing on a quota frame only (the record neither MISSING nor LOGGED_IN): the adapter took a quota for a login.
+            (dict(changes=self.missing(),status='PASS',live_exit=3,logs={'claude':claude_frames('quota')},claude_status='echo garbage'),
+             'FAIL','missing_on_quota_frame'),
+            # the same against a LOGGED_IN record: the record contradicts it first.
+            (dict(changes=self.missing(),status='PASS',live_exit=3,logs={'claude':claude_frames('quota')}),'FAIL','missing_contradicted'),
+            # missing with a MISSING record and the doctor's own PASS (the others verified): the row passes.
+            (dict(changes=self.missing(),status='PASS',live_exit=3,logs={'claude':claude_frames()},
+                  claude_status='echo \'{"loggedIn": false}\''),'PASS','fake doctor'),
+            # missing with the wrong exit code.
+            (dict(changes=self.missing(),status='PASS',live_exit=0,logs={'claude':claude_frames('auth')}),'FAIL','exit code'),
+        ]
+        for kwargs,status,why in cases:
+            with self.subTest(why=why):
+                row,_=self.row(**kwargs);self.assertEqual(row['status'],status,row);self.assertIn(why,row['detail'])
+    def test_a_missing_contradicted_by_a_successful_session_fails(self):
+        ok={'status':'PASS','detail':'fake','sessions':[session('claude','native-c')]}
+        row,_=self.row(self.missing(),'PASS',3,{'claude':claude_frames('auth')},others={'claude':ok})
+        self.assertEqual(row['status'],'FAIL',row);self.assertIn('missing_contradicted',row['detail'])
+    def test_an_unknown_auth_check_is_judged_by_its_frames(self):
+        unknown=lambda failure:{('live','claude'):{'auth_check':'unknown','live':{'state':'FAILED','failure_reason':failure,
+                                                                                    'native_session_id':None,'stored':{'state':'FAILED'}}}}
+        for failure,kinds,status,why in [('is_error',('auth',),'FAIL','auth_misclassified'),
+                                         ('is_error',('quota',),'SKIPPED','(f)'),
+                                         ('PROTOCOL_INCOMPLETE',('quota',),'FAIL','(c)'),
+                                         ('is_error',(),'FAIL','(g)')]:
+            with self.subTest(failure=failure,kinds=kinds):
+                row,_=self.row(unknown(failure),'FAIL',0,{'claude':claude_frames(*kinds)})
+                self.assertEqual(row['status'],status,row);self.assertIn(why,row['detail'])
+
+class LoginStatusRules(unittest.TestCase):
+    """scripts/product/live_login_status.py: the test side's rules (decision 6), on the recorded status outputs."""
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0,str(ROOT/'scripts/product'))
+        import live_login_status;cls.m=live_login_status
+    def test_the_recorded_outputs_are_logged_in(self):
+        fixtures=ROOT/'tests/fixtures/protocol'
+        for rel in ('codex/0.166.0/auth-status.json','codex/0.171.0/auth-status.json'):
+            r=json.loads((fixtures/rel).read_text())
+            self.assertEqual(self.m.conclude('codex',r['exit_code'],r['output']+'\n','')[0],'LOGGED_IN',rel)
+        r=json.loads((fixtures/'pi/1.6.1/auth-status.json').read_text())
+        self.assertEqual(self.m.conclude('pi',r['exit_code'],json.dumps(r['result']),'')[0],'LOGGED_IN')
+    def test_missing_unknown_and_claudes_synthetic_shape(self):
+        c=self.m.conclude
+        self.assertEqual(c('codex',1,'','Not logged in\n')[0],'MISSING')
+        self.assertEqual(c('codex',1,'Logged in using ChatGPT\n','')[0],'UNKNOWN','LOGGED_IN needs exit 0')
+        # Claude has no recorded auth-status.json (S2D-R-457): synthetic samples of its --json shape only.
+        self.assertEqual(c('claude',0,'{"loggedIn": true, "authMethod": "x"}','')[0],'LOGGED_IN')
+        self.assertEqual(c('claude',1,'warning\n{"loggedIn": false}','')[0],'MISSING')
+        self.assertEqual(c('claude',0,'garbage','')[0],'UNKNOWN')
+        self.assertEqual(c('pi',1,'{"status": "not_ready", "reason": "credentials_not_configured"}','')[0],'MISSING')
+        self.assertEqual(c('pi',0,'{"status": "not_ready", "reason": "other"}','')[0],'UNKNOWN')
+    def test_records_name_their_outputs_and_pi_without_a_provider_is_not_run(self):
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True);trace=d/'trace'
+            for agent,text in (('codex','Logged in using ChatGPT'),('claude','{"loggedIn": false}'),('pi','{"status": "ready"}')):
+                p=snap/'bin'/agent;p.write_text(f'#!/bin/sh\necho "$0 $*" >> {trace}\necho \'{text}\'\n');p.chmod(0o755)
+            env={'PATH':'/usr/bin:/bin','HOME':str(d/'home'),'SECRET_VALUE':'never-written'}
+            for agent,conclusion in (('codex','LOGGED_IN'),('claude','MISSING')):
+                rec=self.m.record(agent,snap,d/'out',env)
+                self.assertEqual(rec['conclusion'],conclusion)
+                written=json.loads((d/'out/login-status'/f'{agent}.json').read_text())
+                self.assertEqual(written['stdout_sha256'],hashlib.sha256((d/'out/login-status'/f'{agent}.stdout').read_bytes()).hexdigest())
+                self.assertNotIn('never-written',json.dumps(written))
+            rec=self.m.record('pi',snap,d/'out',env)
+            self.assertEqual((rec['ran'],rec['conclusion']),(False,'UNKNOWN'))
+            (d/'home/.pi/agent').mkdir(parents=True);(d/'home/.pi/agent/settings.json').write_text('{"defaultProvider": "anthropic"}')
+            rec=self.m.record('pi',snap,d/'out',env)
+            self.assertEqual((rec['ran'],rec['conclusion'],rec['argv'][2:]),(True,'LOGGED_IN',['check','--provider','anthropic','--json','--no-refresh']))
+            self.assertEqual(rec['argv'][:2],[str(snap/'bin/pi'),'auth'])
+
+class LiveFaultsTable(unittest.TestCase):
+    """scripts/product/live_faults.py and the driver's faults.rs give every cited recording the same label (decision 6)."""
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0,str(ROOT/'scripts/product'))
+        import live_faults;cls.m=live_faults
+        cls.rust=(ROOT/'crates/hoh-app/tests/public_streams_live/faults.rs').read_text()
+    FAMILY={'CL':'claude','CA':'codex-app-server','CE':'codex-exec','PI':'pi'}
+    def test_the_adapter_tests_copy_is_the_drivers_file(self):
+        # hoh-agents replays the cited recordings with a copy (no #[path]): it must be the driver's table byte for byte.
+        self.assertEqual((ROOT/'crates/hoh-agents/tests/faults/mod.rs').read_bytes(),self.rust.encode())
+    def test_every_cited_positive_line_has_its_rows_label(self):
+        # rustfmt may break a call over lines: whitespace-tolerant.
+        cited=re.findall(r'cited\(\s*(CL|CA|CE|PI),\s*"([^"]+)",\s*OUT,\s*(\d+),\s*Tag::(\w+),?\s*\)',self.rust)
+        self.assertGreaterEqual(len(cited),37)
+        for fam,case,line,tag in cited:
+            frames=self.m.frames_of((ROOT/'tests/fixtures/protocol/_provider-faults'/case/'stdout.jsonl').read_text())
+            got=self.m.rule_of(self.FAMILY[fam],frames,int(line)-1)
+            self.assertEqual(got and got[1],tag.lower(),f'{case}:{line}')
+    def test_every_cited_negative_line_matches_nothing(self):
+        negative=re.findall(r'\(\s*(CL|CA|CE|PI),\s*"([^"]+)",\s*&\[([\d,\s]+)\],?\s*\)',self.rust)
+        self.assertGreaterEqual(len(negative),10)
+        for fam,case,lines in negative:
+            frames=self.m.frames_of((ROOT/'tests/fixtures/protocol'/case/'stdout.jsonl').read_text())
+            for line in (int(n) for n in lines.split(',') if n.strip()):
+                self.assertIsNone(self.m.rule_of(self.FAMILY[fam],frames,line-1),f'{case}:{line}')
+    def test_unrecorded_codex_shapes_and_the_allowed_table(self):
+        error=lambda info:[{'method':'error','params':{'willRetry':False,'error':{'codexErrorInfo':info}}}]
+        for info in ('unauthorized','rateLimitExceeded',{'responseTooManyFailedAttempts':{'httpStatusCode':503}}):
+            self.assertIsNone(self.m.rule_of('codex-app-server',error(info),0),info)
+        too_many=(self.m.CODEX_TOO_MANY_429,'quota')
+        self.assertTrue(self.m.allowed('codex-app-server',too_many,'turn failed'))
+        self.assertFalse(self.m.allowed('codex-app-server',('codex.app.usageLimitExceeded','quota'),'turn failed'))
+        self.assertTrue(self.m.allowed('pi',('pi.agent_end.429','quota'),None,'CANCELLED'))
+        self.assertFalse(self.m.allowed('claude',('claude.result.429','quota'),None,'SETTLED'))
 
 if __name__=='__main__':unittest.main()

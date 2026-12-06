@@ -2797,3 +2797,139 @@ async fn test_027_06_app_file_changes_keep_bounded_content_and_settle() -> R {
 async fn test_027_06_exec_command_output_keeps_bounded_content_and_settles() -> R {
     large_codex_item("command_execution").await
 }
+
+/// ADR-045 decision 6's rule table and allowed-terminal table: a byte-identical copy of the live driver's
+/// crates/hoh-app/tests/public_streams_live/faults.rs (S2D-F-202).
+mod faults;
+
+/// S2D-F-202 (DC-S2-VERDICT (V3)): every codex recording the rule table cites on the snapshot version (0.174.0), App
+/// Server and exec, replayed through the product's adapter, ends in a terminal state the allowed-terminal table lists
+/// for its cited frame's rule. The 429 App Server recording ends `turn failed` exactly: its `codexErrorInfo` is the
+/// object `{"responseTooManyFailedAttempts":{"httpStatusCode":429}}`, which `failure_of` reads as no string (rules
+/// 501/551); 500 and 502 pin the two service rows S2-b2 added (decision 6, "允许终态表的钉住").
+#[tokio::test]
+async fn s2c_cited_codex_fault_recordings_replay_to_an_allowed_terminal() -> R {
+    let world = World::new()?;
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/protocol/_provider-faults"
+    );
+    let mut cases: Vec<&faults::Cited> = faults::CITED
+        .iter()
+        .filter(|c| c.family.agent() == "codex")
+        .collect();
+    cases.dedup_by_key(|c| c.case);
+    assert_eq!(cases.len(), 9, "{cases:?}");
+    let mut seen = BTreeMap::new();
+    for (n, c) in cases.into_iter().enumerate() {
+        let dir = format!("{base}/{}", c.case);
+        let frames = faults::frames_of(&read(format!("{dir}/stdout.jsonl"))?);
+        let (_, rule) =
+            faults::first_fault(c.family, &frames).ok_or(format!("{}: no fault frame", c.case))?;
+        let name = format!("s2c-{n}");
+        let (fake, app_server) = if c.family == faults::Family::CodexAppServer {
+            let recorded = Case::load_dir(&dir)?;
+            (world.fake(&name, Some(&recorded), "exec", false)?, true)
+        } else {
+            (
+                world.fake(
+                    &name,
+                    None,
+                    &format!("../../_provider-faults/{}", c.case),
+                    false,
+                )?,
+                false,
+            )
+        };
+        let mut turn = world.turn(&fake, &format!("logs-{name}"))?;
+        if !app_server {
+            turn.launch.app_server_help = None;
+        }
+        let attempt = world.attempt(&format!("S2C{n}")).await?;
+        let held = codex::start(&attempt, &turn, &gate(&world)?)?;
+        held.open.send(()).map_err(|()| "gate closed")?;
+        let facts = tokio::time::timeout(Duration::from_secs(60), held.ended).await??;
+        let terminal = match facts.state {
+            AttemptState::Failed => {
+                faults::Terminal::Failed(facts.failure.as_deref().unwrap_or_default())
+            }
+            AttemptState::Cancelled => faults::Terminal::Cancelled,
+            _ => faults::Terminal::Settled,
+        };
+        assert!(
+            faults::allowed(c.family, rule, terminal),
+            "{}: {rule:?} ends {terminal:?}, outside the allowed-terminal table",
+            c.case
+        );
+        seen.insert(c.case, facts.failure.clone());
+    }
+    let want = [
+        (
+            "codex/0.174.0/app-server-fault-usage-limit",
+            "usageLimitExceeded",
+        ),
+        (
+            "codex/0.174.0/app-server-fault-503-retry-after",
+            "TRANSIENT_EXTERNAL",
+        ),
+        (
+            "codex/0.174.0/app-server-fault-429-retry-after",
+            "turn failed",
+        ),
+        (
+            "codex/0.174.0/app-server-fault-500-retry-after",
+            "internalServerError",
+        ),
+        (
+            "codex/0.174.0/app-server-fault-502-retry-after",
+            "turn failed",
+        ),
+        (
+            "codex/0.174.0/app-server-fault-401-invalid-key",
+            "BLOCKED_AUTH",
+        ),
+        (
+            "codex/0.174.0/app-server-fault-unauthenticated",
+            "BLOCKED_AUTH",
+        ),
+        ("codex/0.174.0/exec-fault-usage-limit", "turn failed"),
+        ("codex/0.174.0/exec-fault-unauthenticated", "BLOCKED_AUTH"),
+    ];
+    for (case, failure) in want {
+        assert_eq!(
+            seen.get(case).cloned().flatten().as_deref(),
+            Some(failure),
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+/// The 429 App Server recording's own error through `failure_of`: `turn failed`, never the object's key (rules
+/// 501/551; the replay above pins the same through the whole adapter).
+#[test]
+fn s2c_failure_of_the_recorded_429_object_is_turn_failed() -> R {
+    let frames = faults::frames_of(&read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/protocol/_provider-faults/codex/0.174.0/app-server-fault-429-retry-after/stdout.jsonl"
+    ))?);
+    let error = &frames[16]["params"]["error"];
+    assert_eq!(
+        error["codexErrorInfo"],
+        json!({"responseTooManyFailedAttempts": {"httpStatusCode": 429}})
+    );
+    let failure = codex::failure_of(Some(error), false);
+    assert_eq!(failure, "turn failed");
+    let rule = faults::rule_of(faults::Family::CodexAppServer, &frames, 16).ok_or("no rule")?;
+    assert!(faults::allowed(
+        faults::Family::CodexAppServer,
+        rule,
+        faults::Terminal::Failed(&failure)
+    ));
+    assert!(!faults::allowed(
+        faults::Family::CodexAppServer,
+        rule,
+        faults::Terminal::Failed("responseTooManyFailedAttempts")
+    ));
+    Ok(())
+}
