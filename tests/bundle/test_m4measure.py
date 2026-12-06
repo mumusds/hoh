@@ -4536,7 +4536,7 @@ class BackfillLogReader(unittest.TestCase):
         segs=r.summary()['segments']
         self.assertTrue(segs[0]['deleted_while_held'],segs);self.assertEqual(segs[0]['bytes'],limit)
         self.assertTrue(r.reread().startswith(begin))
-    def rotation_case(self,limit,count,chunks,kills=True,attach_early=False):
+    def rotation_case(self,limit,count,chunks,kills=True,attach_early=False,pids=(11,12)):
         """`chunks` emitted by the product's rotation in turn (the reader polling after each when `attach_early`), then
         the record a subcase writes from the stopped clone's reread (backfill.log_fields) and attribute's codes."""
         import backfill
@@ -4545,7 +4545,7 @@ class BackfillLogReader(unittest.TestCase):
             emit(c)
             if attach_early:r.poll()
         r.poll()
-        hosts=[self.ident(11),self.ident(12)];k=[(hosts[0],hosts[1])] if kills else []
+        hosts=[self.ident(p) for p in pids];k=[(hosts[0],hosts[1])] if kills else []
         found,torn=backfill.records_of(r)
         codes=[c for c,_ in self.bl.attribute(found,torn,hosts,k)]
         return codes,dict(backfill.log_fields(r,found,torn,hosts,k),status='FAIL' if codes else 'PASS')
@@ -4602,6 +4602,69 @@ class BackfillLogReader(unittest.TestCase):
             codes,rec=self.rotation_case(limit,2,[head,begin+self.line('progress',11,t=500)+tear+b'\n'+tear,restarted])
             self.assertEqual(codes,['BACKFILL_LOG_UNATTRIBUTED']);self.assertEqual(len(rec['torn']),2)
             self.assertEqual(self.refused('first_attach_after_rotation',rec,forced,limit),{'torn_only_at_the_kill_boundary'})
+    def test_flake22_a_diagnostic_cut_before_its_newline_is_the_kill_boundary_tear(self):
+        # FLAKE-22's observed mechanism: the killed host's diagnostic `writeln!(stderr(), ..)` writes its text and its
+        # newline in two write(2) calls; a SIGKILL between them leaves the text unterminated in front of the restarted
+        # host's begin. One torn fragment inside attribute()'s kill boundary: accepted by attribute() and the variant.
+        limit=2048;head=b'#'*(limit-20)+b'\n'
+        diag=b'hoh: origin_miss run=r1 reason=unreachable'
+        codes,rec=self.rotation_case(limit,2,[head,self.line('begin',11)+self.line('progress',11,t=500)+diag,
+                                             self.line('begin',12,t=600)+self.line('progress',12,t=1000)])
+        self.assertEqual(codes,[]);self.assertEqual([(t['bytes'],t['whole_line']) for t in rec['torn']],[(len(diag),False)])
+        self.assertEqual(self.refused('first_attach_after_rotation',rec,[(0,len(head))],limit),set(),rec)
+    def test_flake22_begins_follow_the_identities_of_a_saved_record(self):
+        # FLAKE22-R-101: record.json is written with sort_keys, so `offsets` comes back in key order ('100/1100' sorts
+        # before '99/1099'); the variant pairs each forced rotation with the identity started at it, in start order.
+        import json as _json
+        limit=2048;head=b'#'*(limit-20)+b'\n'
+        codes,rec=self.rotation_case(limit,2,[head,self.line('begin',99)+self.line('progress',99,t=500),
+                                             self.line('begin',100,t=600)+self.line('progress',100,t=1000)],pids=(99,100))
+        self.assertEqual(codes,[])
+        rec['identities']=[{'pid':p,'start_time':str(1000+p),'boot_id':self.BOOT} for p in (99,100)]
+        saved=_json.loads(_json.dumps(rec,sort_keys=True))
+        self.assertEqual(list(saved['offsets']),['100/1100','99/1099'])
+        self.assertEqual(self.refused('first_attach_after_rotation',saved,[(0,len(head))],limit),set(),saved)
+    def test_flake22_boundary_cases_of_the_rotation_checks(self):
+        # FLAKE22-R-100: the arithmetic of each check at its edges (mutants M6, M7 and M9 of the review).
+        limit=2048;head=b'#'*(limit-20)+b'\n';forced=[(0,len(head))]
+        restarted=self.line('begin',12,t=600)+self.line('progress',12,t=1000)
+        def lines_of(data):
+            out,at=[],0
+            while (end:=data.find(b'\n',at))>=0:out.append((at,data[at:end]));at=end+1
+            return out
+        with self.subTest('a begin that starts at the segment end does not cross it'):
+            codes,rec=self.rotation_case(limit,2,[head,b'#'*18+b'\n',self.line('begin',11)+self.line('progress',11,t=500),
+                                                 restarted])
+            self.assertEqual(codes,[]);self.assertEqual(rec['offsets']['11/1011']['begin'],limit)
+            self.assertEqual(self.refused('first_attach_after_rotation',rec,forced,limit),
+                             {'crossing_begins_are_records','killed_begin_crosses'})
+        with self.subTest('a begin before where the prefill ended is not the forced one'):
+            codes,rec=self.rotation_case(limit,2,[head,self.line('begin',11)+self.line('progress',11,t=500),restarted])
+            self.assertEqual(codes,[])
+            self.assertEqual(self.refused('first_attach_after_rotation',rec,[(0,len(head)+1)],limit),
+                             {'crossing_begins_are_records'})
+        with self.subTest('a tear that starts exactly at a rotation'):
+            body=self.line('begin',11)+self.line('progress',11,t=500);tear=self.line('progress',11,t=600)[:30]
+            fill=b'#'*(limit-(len(body)-19)-1)+b'\n'
+            codes,rec=self.rotation_case(limit,3,[head,body,fill,tear,restarted])
+            self.assertEqual(codes,[]);self.assertEqual(rec['torn'],[{'offset':2*limit,'bytes':30,'whole_line':False}])
+            self.assertEqual(self.refused('first_attach_after_rotation',rec,forced,limit),
+                             {'no_torn_at_a_segment_boundary','first_attach_two_segments'})
+        with self.subTest('a negative segment order is refused'):
+            codes,rec=self.rotation_case(limit,2,[head,self.line('begin',11)+self.line('progress',11,t=500),restarted])
+            self.assertEqual(self.refused('first_attach_after_rotation',rec,[(-1,len(head))],limit),
+                             {'crossing_begins_are_records'})
+        with self.subTest('kill_boundaries ignores an identity outside the clone'):
+            r_found,_=self.bl.records(lines_of(self.line('begin',11)+self.line('progress',11,t=500)+self.line('begin',13,t=600)))
+            self.assertEqual(self.bl.kill_boundaries(r_found,[self.ident(11),self.ident(12)],
+                                                     [(self.ident(11),self.ident(13))]),
+                             [(len(self.line('begin',11)),None)])
+        with self.subTest('attribute reads one-shot kills and torn once each'):
+            found,torn=self.bl.records(lines_of(self.line('begin',11)+b'cut'+self.line('begin',12,t=600)))
+            hosts=[self.ident(11),self.ident(12)]
+            self.assertEqual(self.bl.attribute(found,iter(torn),hosts,iter([(hosts[0],hosts[1])])),[])
+            self.assertEqual([c for c,_ in self.bl.attribute(found,iter(torn+torn),hosts,iter([(hosts[0],hosts[1])]))],
+                             ['BACKFILL_LOG_UNATTRIBUTED'])
     def test_the_resume_checkpoint_criteria(self):
         k,n=self.ident(11),self.ident(12)
         def rec(kind,who,t,h=1000,ready=False,g=2):
