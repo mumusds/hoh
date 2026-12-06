@@ -3,6 +3,7 @@
 import unittest
 
 import cr046_s2a_sql_compare as compare
+import cr046_s2b_sql_compare as s2b
 
 
 class PreparationPlacement(unittest.TestCase):
@@ -30,6 +31,44 @@ class PreparationPlacement(unittest.TestCase):
             for task in tasks { conn.prepare("SELECT 1"); while ready {} }
         }'''
         self.assertNotEqual(self.statements(source), self.statements(hoisted))
+
+
+class IntegratedBaseline(unittest.TestCase):
+    def test_s4_session_model_is_in_the_s2b_comparison(self):
+        self.assertIn('latest_session_model', s2b.SCOPE['activity_projection'])
+
+    def test_prepared_reader_accepts_the_split_and_an_already_split_baseline(self):
+        raw = compare.tokens('fn evidence_where(conn: &Connection, sql: &str)')
+        typed = compare.tokens("fn evidence_where(statement: &mut Statement<'_>)")
+        original = [compare.Statement('sql', 'prepare', 'prepare')]
+        self.assertFalse(compare.prepared_reader(original, [], [raw, typed]))
+        self.assertTrue(compare.prepared_reader([], [], [typed, typed]))
+        for before, after, headers in [
+            ([], [], [raw, typed]),
+            (original, [], [raw, raw]),
+            (original, original, [raw, typed]),
+            (original, [], [typed, typed]),
+            ([compare.Statement('sql', 'prepare_cached', 'prepare_cached')], [], [raw, typed]),
+            ([compare.Statement('sql', 'prepare', 'prepare', ('for#0:row',))], [], [raw, typed]),
+        ]:
+            with self.subTest(before=before, after=after), self.assertRaises(AssertionError):
+                compare.prepared_reader(before, after, headers)
+
+    def test_rechecking_keeps_existing_bytes_and_initial_conversion_stays_exhaustive(self):
+        h = {'variant:H': b'SELECT 1'}
+        a = h | {'variant:A': b'SELECT 2'}
+        b = a | {'variant:B': b'SELECT 3'}
+        self.assertEqual(compare.compare_variants([h, a], {'variant:A'}, False), {'variant:A'})
+        self.assertEqual(compare.compare_variants([a, b], {'variant:A'}, True), {'variant:B'})
+        for values, used, rechecking in [
+            ([h, b], {'variant:A'}, False),  # An initial conversion cannot leave an addition unchecked.
+            ([a, b], {'variant:A', 'variant:B'}, True),  # A recheck cannot introduce a new S2a name.
+            ([a, h], {'variant:H'}, True),  # An existing variant cannot disappear.
+            ([a, a | {'variant:A': b'SELECT 4'}], {'variant:A'}, True),
+            ([a, a | {'variant:H': b'SELECT 4'}], {'variant:A'}, True),
+        ]:
+            with self.subTest(used=used, rechecking=rechecking), self.assertRaises(AssertionError):
+                compare.compare_variants(values, used, rechecking)
 
 
 if __name__ == '__main__':

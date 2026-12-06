@@ -7,6 +7,9 @@ program evaluates the old literals and the new ReadSql::ALL from the committed f
 so Rust (not Python escape decoding) defines the compared bytes. The source walker
 only accepts the mechanical forms of this slice and fails on other SQL arguments.
 The writer's evidence_where split is resolved at both callers, including prepare.
+An already-converted baseline is also supported: every S2a variant must already
+exist there and retain its bytes; variants added by another slice are reported
+separately and must be checked by that slice's comparison script.
 This is diagnostic evidence, not an acceptance gate or a general Rust parser.
 """
 import argparse
@@ -257,6 +260,34 @@ fn main() {{ persistence::dump(); }}
     return {name: bytes.fromhex(value) for name, value in (line.split(' ', 1) for line in output.splitlines())}
 
 
+def prepared_reader(before, after, headers):
+    """Check the original split or an unchanged prepared reader; never lose a prepare."""
+    prepared = [bool(re.search(r'statement:&mut(?:[A-Za-z_][A-Za-z0-9_]*::)*Statement<', compact(h)))
+                for h in headers]
+    assert after == [] and prepared[1], 'evidence_where: new reader must take a prepared statement'
+    if before:
+        assert [(s.expr, s.preparation, s.loops) for s in before] == [('sql', 'prepare', ())], \
+            'evidence_where: original preparation changed'
+        assert not prepared[0], 'evidence_where: prepared baseline unexpectedly prepares SQL'
+        return False
+    assert prepared[0], 'evidence_where: baseline lost its preparation without a prepared argument'
+    return True
+
+
+def compare_variants(values, used, rechecking):
+    """Initial conversion covers every addition; a recheck covers only existing S2a names."""
+    old, new = [{k for k in side if k.startswith('variant:')} for side in values]
+    assert old <= new, f'existing variants removed: {old - new}'
+    for key in old:
+        assert values[0][key] == values[1][key], f'existing variant changed: {key}'
+    added = new - old
+    if rechecking:
+        assert used <= old, f'S2a recheck introduced variants: {used - old}'
+    else:
+        assert used == added, f'added variants not exactly converted statements: {used ^ added}'
+    return added
+
+
 def compare(old, new):
     registries = [show(c, 'query_sql/read_sql.rs') for c in (old, new)]
     # No RouteSql conversions in this family; the Registered path and its source stay identical.
@@ -272,6 +303,7 @@ def compare(old, new):
         assert slices[0] == slices[1], f'{part} changed'
     prepared = []
     expressions = [[], []]
+    rechecking = False
     for module, names in SCOPE.items():
         sources = [show(c, module + '.rs') for c in (old, new)]
         fns = [functions(src) for src in sources]
@@ -280,9 +312,9 @@ def compare(old, new):
             # The shared reader loses its SQL argument at the split; compare its
             # callers above/below, and verify it accepts only a prepared statement.
             if module == 'closing' and name == 'evidence_where':
-                assert [(s.expr, s.preparation) for s in before] == [('sql', 'prepare')]
-                assert after == [] and re.search(r'statement:&mut(?:[A-Za-z_][A-Za-z0-9_]*::)*Statement<', compact(fns[1][name][0]))
-                print('PASS closing::evidence_where: prepare(sql) -> shared &mut Statement; both callers compared')
+                rechecking = prepared_reader(before, after, [fs[name][0] for fs in fns])
+                shape = 'unchanged shared &mut Statement' if rechecking else 'prepare(sql) -> shared &mut Statement'
+                print(f'PASS closing::evidence_where: {shape}; both callers compared')
                 continue
             assert len(before) == len(after), f'{module}::{name}: statement count {len(before)} != {len(after)}'
             if not (module == 'closing' and name == 'evidence'):
@@ -314,11 +346,13 @@ def compare(old, new):
             left, right = [v[k] for v, k in zip(values, keys)]
             assert left == right, f'{name}: SQL differs: {left!r} != {right!r}'
             print(f'PASS {name}: bytes={len(left)} sha256={hashlib.sha256(left).hexdigest()} preparation={a.preparation} loops={a.loops} old={a.via} new={b.via}/{b.expr if b.expr.startswith("ReadSql::") else "literal"}')
-        new_variants = set(values[1]) - set(values[0])
-        new_variants = {k for k in new_variants if k.startswith('variant:')}
         used = {ks[1] for _, _, _, ks in prepared if ks[1].startswith('variant:')}
-        assert used == new_variants, f'added variants not exactly converted statements: {used ^ new_variants}'
-        print(f'PASS: {len(prepared)} statement sites, {len(new_variants)} added ReadSql variants, seven modules; writer split included')
+        new_variants = compare_variants(values, used, rechecking)
+        if rechecking:
+            print(f'PASS: {len(prepared)} statement sites, {len(used)} existing ReadSql variants, seven modules; writer split included')
+            print(f'OUTSIDE S2a: {len(new_variants)} added variants; compare with the owning slice script')
+        else:
+            print(f'PASS: {len(prepared)} statement sites, {len(new_variants)} added ReadSql variants, seven modules; writer split included')
     finally:
         # Only the exact directory this invocation created.
         shutil.rmtree(temp)
