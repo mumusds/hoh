@@ -55,6 +55,8 @@ mod outputs;
 mod pages;
 mod plan;
 mod public;
+#[cfg(debug_assertions)]
+pub use public::{DebugImmediateLock, debug_count_native_parts, debug_seed_public_attempt};
 mod query_sql;
 pub mod questions;
 mod read_handle;

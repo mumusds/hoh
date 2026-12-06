@@ -645,3 +645,98 @@ pub(super) fn ended(
     let block = child_id(attempt, "public/end");
     Ok(gap(&id, attempt, "public/gap", &block, &end.reason, fields))
 }
+
+/// The running attempt the public-stream drain tests store into (debug builds only).
+#[cfg(debug_assertions)]
+pub fn debug_seed_public_attempt(db: &std::path::Path) -> Result<(), PersistError> {
+    let conn = Connection::open(db).map_err(sqlite_error)?;
+    conn.execute_batch(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now'); \
+         INSERT INTO specs VALUES('s','p',printf('%064d',1),1); \
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r','p','s','RUNNING','AUTO','now'); \
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('t','r','s','RUNNING','developer',1); \
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a','t','RUNNING',1,1,1);",
+    )
+    .map_err(sqlite_error)?;
+    Ok(())
+}
+
+/// Native parts of `attempt` visible to a connection that is not the writer (debug builds only).
+#[cfg(debug_assertions)]
+pub fn debug_count_native_parts(db: &std::path::Path, attempt: &str) -> Result<i64, PersistError> {
+    let conn = Connection::open(db).map_err(sqlite_error)?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(sqlite_error)?;
+    conn.query_row(
+        "SELECT count(*) FROM public_native_parts WHERE attempt_id=?1",
+        [attempt],
+        |row| row.get(0),
+    )
+    .map_err(sqlite_error)
+}
+
+/// Holds `BEGIN IMMEDIATE` on `db` until dropped, so the writer observes `Busy` (debug builds only).
+#[cfg(debug_assertions)]
+pub struct DebugImmediateLock {
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(debug_assertions)]
+impl DebugImmediateLock {
+    pub fn hold(db: &std::path::Path) -> Result<Self, PersistError> {
+        let path = db.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&release);
+        let thread = std::thread::spawn(move || {
+            let report = |result: Result<(), String>| {
+                let _ = tx.send(result);
+            };
+            let conn = match Connection::open(&path) {
+                Ok(conn) => conn,
+                Err(err) => {
+                    report(Err(err.to_string()));
+                    return;
+                }
+            };
+            if let Err(err) = conn.execute_batch("BEGIN IMMEDIATE") {
+                report(Err(err.to_string()));
+                return;
+            }
+            report(Ok(()));
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = conn.execute_batch("COMMIT");
+        });
+        match rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                release,
+                thread: Some(thread),
+            }),
+            Ok(Err(detail)) => Err(PersistError::Storage(detail)),
+            Err(_) => Err(PersistError::Storage(
+                "the debug write lock ended before it held the database".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl std::fmt::Debug for DebugImmediateLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DebugImmediateLock")
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for DebugImmediateLock {
+    fn drop(&mut self) {
+        self.release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
