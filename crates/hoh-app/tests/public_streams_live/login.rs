@@ -2,7 +2,7 @@
 //! scripts/product/live_login_status.py from the snapshot's status commands and copied by adapter-live.sh into the
 //! scenario's `login-status/`. The driver reads only those records (never `hoh_agents::login`, the code under test,
 //! S2D-R-355) and checks each one's stdout/stderr files against the digests it names.
-#![allow(dead_code, unused_imports, unused_mut, unused_variables)] // red: stubbed bodies
+
 #![allow(dead_code)]
 
 use super::verdict::Probe;
@@ -27,10 +27,53 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// `login-status/<agent>.json` in `dir` (the scenario directory), with its two output files.
 pub fn read(dir: &Path, agent: &str) -> Record {
-    let _ = (dir, agent);
-    Record {
+    let base = dir.join("login-status");
+    let unknown = |why: String, record: Value| Record {
         probe: Probe::Unknown,
-        record: Value::Null,
+        record,
+        problem: Some(why),
+    };
+    let record: Value = match std::fs::read(base.join(format!("{agent}.json")))
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+    {
+        Ok(v) => v,
+        Err(e) => return unknown(format!("login-status/{agent}.json: {e}"), Value::Null),
+    };
+    if record["agent"] != agent {
+        return unknown(
+            format!("login-status/{agent}.json names {}", record["agent"]),
+            record,
+        );
+    }
+    for stream in ["stdout", "stderr"] {
+        let want = record[format!("{stream}_sha256")].as_str();
+        let got = std::fs::read(base.join(format!("{agent}.{stream}"))).map(|b| sha256_hex(&b));
+        // A command that was not run (pi without a default provider) has no output files and no digests.
+        if want.is_none() && got.is_err() && record["ran"] == Value::Bool(false) {
+            continue;
+        }
+        if want.map(str::to_owned) != got.ok() {
+            return unknown(
+                format!("login-status/{agent}.{stream} is not the bytes its record names"),
+                record,
+            );
+        }
+    }
+    let probe = match record["conclusion"].as_str() {
+        Some("LOGGED_IN") => Probe::LoggedIn,
+        Some("MISSING") => Probe::Missing,
+        Some("UNKNOWN") => Probe::Unknown,
+        other => {
+            return unknown(
+                format!("login-status/{agent}.json conclusion {other:?}"),
+                record,
+            );
+        }
+    };
+    Record {
+        probe,
+        record,
         problem: None,
     }
 }

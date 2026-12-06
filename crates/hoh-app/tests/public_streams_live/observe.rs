@@ -5,7 +5,7 @@
 //! two update switches (their value must be `1`; no other value is kept) and pi's `PI_MANAGED_INSTALL_ROOT` (its name
 //! only). Nothing else of any environment is read or recorded. The gate's own image (`hoh __gate` before its exec) is
 //! allowed only before the first K1 exe.
-#![allow(dead_code, unused_imports, unused_mut, unused_variables)] // red: stubbed bodies
+
 #![allow(dead_code)]
 
 use super::judge::{Classes, ExeClass, executable_maps};
@@ -15,20 +15,50 @@ use std::path::{Path, PathBuf};
 
 /// `(ppid, starttime)` of `pid` from `/proc/<pid>/stat`, or none when it is gone.
 pub fn stat(pid: u32) -> Option<(u32, u64)> {
-    let _ = (pid,);
-    None
+    let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let rest = hoh_agents::identity::after_command_name(&raw)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After the command name: state(0) ppid(1) ... starttime is field 22 of the line, index 19 here.
+    Some((fields.get(1)?.parse().ok()?, fields.get(19)?.parse().ok()?))
 }
 
 /// Whether `pid` with `start` is alive and not a zombie.
 pub fn alive(pid: u32, start: u64) -> bool {
-    let _ = (pid, start);
-    false
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(rest) = hoh_agents::identity::after_command_name(&raw) else {
+        return false;
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    fields.first().is_some_and(|s| *s != "Z")
+        && fields.get(19).and_then(|s| s.parse::<u64>().ok()) == Some(start)
 }
 
 /// `root` and every process descending from it, from one scan of /proc.
 pub fn tree(root: u32) -> Vec<u32> {
-    let _ = (root,);
-    Vec::new()
+    let mut parent = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for e in entries.flatten() {
+            if let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok())
+                && let Some((ppid, _)) = stat(pid)
+            {
+                parent.insert(pid, ppid);
+            }
+        }
+    }
+    let mut out = vec![root];
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (pid, ppid) in &parent {
+            if out.contains(ppid) && !out.contains(pid) {
+                out.push(*pid);
+                grew = true;
+            }
+        }
+    }
+    out
 }
 
 /// One attempt's observation over its RUNNING time.
@@ -78,7 +108,75 @@ impl Observation {
     /// One sample of `root`'s tree. `agent` selects the neutralisation facts read; `gate` is the hoh binary under test
     /// (`canonicalize(CARGO_BIN_EXE_hoh)`, never the host's own exe, S2D-R-401).
     pub fn sample(&mut self, root: u32, agent: &str, classes: &Classes, gate: &Path) {
-        let _ = (root, agent, classes, gate);
+        let pids = tree(root);
+        let mut any = false;
+        for pid in pids {
+            let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
+                continue;
+            };
+            any = true;
+            let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+            if pid == root {
+                if exe == gate {
+                    if self.k1_seen {
+                        self.problems.push(format!(
+                            "gate_after_exec: pid {pid} shows the gate's image after a K1 exe"
+                        ));
+                    }
+                    continue;
+                }
+                if classes.of(&exe) == ExeClass::K1 && !self.k1_seen {
+                    self.k1_seen = true;
+                    let argv1 = std::fs::read(format!("/proc/{pid}/cmdline"))
+                        .ok()
+                        .and_then(|c| {
+                            c.split(|b| *b == 0)
+                                .nth(1)
+                                .map(|a| PathBuf::from(String::from_utf8_lossy(a).into_owned()))
+                        });
+                    self.identity = Some((exe.clone(), argv1));
+                }
+                if classes.of(&exe) == ExeClass::K1
+                    && let Some((names, switches)) = environ_facts(pid)
+                {
+                    if agent == "claude" {
+                        let both = switches.len() == 2 && switches.values().all(|v| *v);
+                        self.switches = Some(self.switches.unwrap_or(true) && both);
+                    }
+                    if agent == "pi" && names.iter().any(|n| n == "PI_MANAGED_INSTALL_ROOT") {
+                        self.managed_root_seen = true;
+                    }
+                }
+            }
+            let mut images = vec![exe];
+            if let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+                images.extend(
+                    executable_maps(&maps)
+                        .into_iter()
+                        .map(|p| std::fs::canonicalize(&p).unwrap_or(p)),
+                );
+            }
+            for image in images {
+                if image == gate {
+                    continue;
+                }
+                let class = classes.of(&image);
+                let entry = self
+                    .images
+                    .entry(image.clone())
+                    .or_insert_with(|| (format!("{class:?}"), sha256_file(&image), Vec::new()));
+                if !entry.2.contains(&pid) {
+                    entry.2.push(pid);
+                }
+                if class == ExeClass::K4a {
+                    self.user_config_derived
+                        .push(json!({"path": image, "pid": pid}));
+                }
+            }
+        }
+        if any {
+            self.samples += 1;
+        }
     }
 
     /// Decision 1's verdict inputs: K0/K3/K4b executable mappings, no sample, no K1 exe, the implementation identity
@@ -90,8 +188,57 @@ impl Observation {
         implementation: &Path,
         node: &Path,
     ) -> Vec<String> {
-        let _ = (agent, snapshot, implementation, node);
-        Vec::new()
+        let mut out = self.problems.clone();
+        if self.samples == 0 {
+            out.push("process_observation: no sample during the live turn".to_owned());
+        }
+        if !self.k1_seen {
+            out.push("implementation_not_observed: no exe inside the snapshot".to_owned());
+        }
+        for (path, (class, _, pids)) in &self.images {
+            match class.as_str() {
+                "K0" | "K4b" => out.push(format!(
+                    "exe_unclassified: {} in {pids:?} ({class})",
+                    path.display()
+                )),
+                "K3" => out.push(format!(
+                    "agent_snapshot_escape: {} in {pids:?}",
+                    path.display()
+                )),
+                _ => {}
+            }
+        }
+        if let Some((exe, argv1)) = &self.identity {
+            let script = agent == "pi";
+            let ok = if script {
+                exe == node
+                    && argv1
+                        .as_ref()
+                        .and_then(|a| std::fs::canonicalize(a).ok())
+                        .as_deref()
+                        == Some(implementation)
+            } else {
+                exe == implementation
+            };
+            if !ok {
+                out.push(format!(
+                    "implementation_outside_snapshot: exe {} argv[1] {:?} (snapshot {})",
+                    exe.display(),
+                    argv1,
+                    snapshot.display()
+                ));
+            }
+        }
+        if agent == "claude" && self.switches != Some(true) {
+            out.push(
+                "neutralisation: claude's DISABLE_AUTOUPDATER and DISABLE_UPDATES are not both 1"
+                    .to_owned(),
+            );
+        }
+        if agent == "pi" && self.managed_root_seen {
+            out.push("neutralisation: PI_MANAGED_INSTALL_ROOT is in pi's environment".to_owned());
+        }
+        out
     }
 
     pub fn json(&self) -> Value {

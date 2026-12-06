@@ -9,6 +9,10 @@ writes a report: a report written, PASS, FAIL or UNKNOWN, ends the search; a ses
 reporting session's report, attempt record and raw stream are copied to the check's declared artifacts
 independent-report.json, native-attempt.json and raw-session.jsonl, checked against the digests the report names;
 agent_task itself writes live-sessions.json. Every attempt is listed in $HOH_EVIDENCE_DIR/independent-attempts.json.
+A candidate whose frozen environment carries the agent snapshot block (probes.agent_snapshot, docs/adr/ADR-045.md
+decision 9, S2D-F-205) runs every session on that snapshot C': PATH=<C'>/bin:<C'>/node/bin:<PATH> with decision 2's
+E-live removals and switches; each attempt records the launcher it resolved there, and one outside <C'> is not run and
+makes the check exit 1 (launcher_outside_snapshot). A candidate without the block keeps the user's PATH.
 Exit 0 iff the report is PASS with no critical or high finding; 3 iff no attempt wrote a report and each was blocked
 from outside (the CLI never started, or its record shows an authentication, quota or capacity failure); else 1.
 """
@@ -139,13 +143,48 @@ def blocked(agent: str, directory: Path | None) -> str | None:
     return next((p for p in BLOCKS[agent] if any(p.lower() in t for t in texts)), None)
 
 
-def attempt(role: str, agent: str, model: str | None, prompt: Path, report: Path, timeout: float) -> dict:
-    """One fresh native session through tools/agent_task.py: its exit, attempt directory and whether it reported."""
+# E-live (docs/adr/ADR-045.md decision 2): inherited names removed before a C' copy runs; PI_CODING_AGENT_DIR is kept.
+E_LIVE_REMOVED = ('NODE_PATH', 'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH')
+E_LIVE_SET = {'DISABLE_AUTOUPDATER': '1', 'DISABLE_UPDATES': '1', 'PI_SKIP_VERSION_CHECK': '1', 'PI_OFFLINE': '1',
+              'PI_TELEMETRY': '0'}
+
+
+def snapshot_of(candidate: dict) -> Path | None:
+    """The snapshot C' the candidate's frozen environment describes (its probes.agent_snapshot block), or none."""
+    try:
+        environment = load_json(safe_path(ROOT, candidate['environment']['path']))
+        path = environment['probes']['agent_snapshot']['path']
+    except (ValueError, KeyError, TypeError, OSError):
+        return None
+    return Path(path) if isinstance(path, str) else None
+
+
+def snapshot_environment(snapshot: Path, env: dict) -> dict:
+    """E-live on `snapshot`: its two bin directories first on PATH, the redirecting names removed, the switches set."""
+    kept = {k: v for k, v in env.items() if not ((k.startswith('PI_') and k != 'PI_CODING_AGENT_DIR')
+                                                  or k.startswith('CODEX_MANAGED_') or k in E_LIVE_REMOVED)}
+    path = os.pathsep.join([str(snapshot / 'bin'), str(snapshot / 'node' / 'bin')] + ([env['PATH']] if env.get('PATH') else []))
+    return kept | E_LIVE_SET | {'PATH': path}
+
+
+def attempt(role: str, agent: str, model: str | None, prompt: Path, report: Path, timeout: float,
+            snapshot: Path | None = None) -> dict:
+    """One fresh native session through tools/agent_task.py: its exit, attempt directory and whether it reported. On a
+    snapshot it runs in E-live and only with a launcher inside the snapshot."""
     argv = [sys.executable, str(ROOT / 'tools/agent_task.py'), '--agent', agent, '--role', role, '--prompt-file',
             str(prompt), '--cwd', str(ROOT), '--timeout', f'{timeout:.0f}', '--report-out', str(report)]
     if model:
         argv += ['--model', model]
-    done = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    env = dict(os.environ) if snapshot is None else snapshot_environment(snapshot, dict(os.environ))
+    launcher = shutil.which(agent, path=env.get('PATH'))
+    if snapshot is not None:
+        inside = launcher is not None and Path(launcher).resolve().is_relative_to(snapshot.resolve()) \
+            and Path(launcher).parent == snapshot / 'bin'
+        if not inside:
+            return {'agent': agent, 'model': model, 'exit_code': None, 'attempt_dir': None, 'report': None,
+                    'external': False, 'pattern': None, 'launcher': launcher, 'snapshot': str(snapshot),
+                    'launcher_outside_snapshot': True}
+    done = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, text=True, env=env)
     record = None
     for line in reversed(done.stdout.splitlines()):
         try:
@@ -161,7 +200,8 @@ def attempt(role: str, agent: str, model: str | None, prompt: Path, report: Path
             # agent_task passes a started CLI's own exit code through: only with no attempt record did it end before
             # the CLI started (M2T10R-53).
             'external': not reported and ((directory is None and done.returncode in NOT_STARTED) or pattern is not None),
-            'pattern': pattern}
+            'pattern': pattern, 'launcher': launcher, 'snapshot': str(snapshot) if snapshot else None,
+            'launcher_outside_snapshot': False}
 
 
 def deliver(out: Path, chosen: dict) -> dict:
@@ -214,6 +254,7 @@ def main(argv=None) -> int:
     prompt.write_text(render(template, context(a.role, a.profile, candidate, judged, judgement_path, observations)),
                       encoding='utf-8')
     (out_dir / 'reports').mkdir(exist_ok=True)
+    snapshot = snapshot_of(candidate)
     attempts, chosen = [], None
     for n, (agent, model) in enumerate(ORDER[a.role], 1):
         remaining = budget - (time.monotonic() - started)
@@ -221,15 +262,22 @@ def main(argv=None) -> int:
             print('independent: the check\'s time ran out before every agent was tried', file=sys.stderr)
             break
         report = out_dir / 'reports' / f'{n}-{agent}{"-" + model if model else ""}.json'
-        tried = attempt(a.role, agent, model, prompt, report, remaining)
+        tried = attempt(a.role, agent, model, prompt, report, remaining, snapshot)
         attempts.append(tried)
+        if tried['launcher_outside_snapshot']:
+            print(f'independent: {agent}: launcher_outside_snapshot: {tried["launcher"]} is not in {snapshot}/bin', file=sys.stderr)
+            break
         print(f'independent: {agent}{" " + model if model else ""}: exit {tried["exit_code"]}, '
               f'{"report written" if tried["report"] else "external block: " + str(tried["pattern"] or "not started") if tried["external"] else "no report"}',
               file=sys.stderr)
         if tried['report']:
             chosen = tried
             break
-    atomic_json(out_dir / 'independent-attempts.json', {'role': a.role, 'check_id': check, 'attempts': attempts})
+    atomic_json(out_dir / 'independent-attempts.json', {'role': a.role, 'check_id': check,
+                                                         'snapshot': str(snapshot) if snapshot else None, 'attempts': attempts})
+    if any(t['launcher_outside_snapshot'] for t in attempts):
+        print('independent: FAIL (launcher_outside_snapshot)', file=sys.stderr)
+        return 1
     if chosen is None:
         external = bool(attempts) and all(t['external'] for t in attempts) and len(attempts) == len(ORDER[a.role])
         print(f'independent: no report; {"BLOCKED" if external else "FAIL"}', file=sys.stderr)

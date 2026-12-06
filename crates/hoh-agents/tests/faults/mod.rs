@@ -11,7 +11,7 @@
 //! frame where the agent gives up retrying (S2D-R-556): claude's `assistant` error or `result`, codex app-server's
 //! `error` with `willRetry:false`, codex exec's `error` that is not a `Reconnecting...`, pi's `agent_end` with
 //! `willRetry:false`.
-#![allow(dead_code, unused_imports, unused_mut, unused_variables)] // red: stubbed bodies
+
 #![allow(dead_code)]
 
 use serde_json::Value;
@@ -135,8 +135,87 @@ fn pi_status(text: &str) -> Option<(u16, Value)> {
 
 /// The rule frame `i` of `frames` (one attempt's raw log, in order) matches, if any.
 pub fn rule_of(family: Family, frames: &[Value], i: usize) -> Option<Rule> {
-    let _ = (family, frames, i);
-    None
+    let f = frames.get(i)?;
+    match family {
+        Family::Claude => match f["type"].as_str()? {
+            "assistant" => match f["error"].as_str()? {
+                "rate_limit" => rule("claude.assistant.rate_limit", Tag::Quota),
+                "server_error" => rule("claude.assistant.server_error", Tag::Service),
+                "authentication_failed" => {
+                    rule("claude.assistant.authentication_failed", Tag::Auth)
+                }
+                _ => None,
+            },
+            // Never by `subtype` alone (S2D-R-450): only an API error status.
+            "result" => match f["api_error_status"].as_i64()? {
+                429 => rule("claude.result.429", Tag::Quota),
+                500..=599 => rule("claude.result.5xx", Tag::Service),
+                401 | 403 => rule("claude.result.401_403", Tag::Auth),
+                _ => None,
+            },
+            _ => None,
+        },
+        Family::CodexAppServer => {
+            if f["method"] == "error" {
+                if f["params"]["willRetry"] != Value::Bool(false) {
+                    return None;
+                }
+                return codex_info(&f["params"]["error"]["codexErrorInfo"]);
+            }
+            // The backup (decision 6): a failed turn/completed whose error carries the same info.
+            if f["method"] == "turn/completed" && f["params"]["turn"]["status"] == "failed" {
+                return codex_info(&f["params"]["turn"]["error"]["codexErrorInfo"]);
+            }
+            None
+        }
+        Family::CodexExec => {
+            if f["type"] != "error" {
+                return None;
+            }
+            let message = f["message"].as_str()?;
+            if message.starts_with("You\u{2019}ve hit your usage limit") {
+                rule("codex.exec.usage_limit", Tag::Quota)
+            } else if message.starts_with("unexpected status 401 Unauthorized") {
+                rule("codex.exec.401", Tag::Auth)
+            } else {
+                None
+            }
+        }
+        Family::Pi => {
+            if f["type"] == "response"
+                && f["command"] == "prompt"
+                && f["success"] == Value::Bool(false)
+                && f["error"]
+                    .as_str()
+                    .is_some_and(|e| e.starts_with("No API key found"))
+            {
+                return rule("pi.prompt.no_api_key", Tag::Auth);
+            }
+            if f["type"] != "agent_end" || f["willRetry"] != Value::Bool(false) {
+                return None;
+            }
+            let message = pi_last_assistant(frames, i)?;
+            if message["stopReason"] != "error" {
+                return None;
+            }
+            let (code, body) = pi_status(message["errorMessage"].as_str()?)?;
+            let error = &body["error"];
+            match code {
+                429 if error["type"] == "rate_limit_error" => rule("pi.agent_end.429", Tag::Quota),
+                400 if error["type"] == "invalid_request_error"
+                    && error["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("credit balance is too low")) =>
+                {
+                    rule("pi.agent_end.400_credit", Tag::Quota)
+                }
+                500..=599 => rule("pi.agent_end.5xx", Tag::Service),
+                401 | 403 => rule("pi.agent_end.401_403", Tag::Auth),
+                402 => rule("pi.agent_end.402", Tag::Quota),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// An attempt's end as the product records it.
@@ -151,8 +230,30 @@ pub enum Terminal<'a> {
 /// `rule` of `family` is one the family's fault handling gives. `Cancelled` (the run cancelled by the driver first) is
 /// always allowed; `Settled` never is.
 pub fn allowed(family: Family, rule: Rule, terminal: Terminal<'_>) -> bool {
-    let _ = (family, rule, terminal);
-    false
+    let failure = match terminal {
+        Terminal::Cancelled => return true,
+        Terminal::Settled => return false,
+        Terminal::Failed(failure) => failure,
+    };
+    match (family, rule.tag) {
+        (_, Tag::Auth) => failure == "BLOCKED_AUTH",
+        (Family::Claude, Tag::Quota | Tag::Service) => failure == "is_error",
+        (Family::CodexAppServer, Tag::Quota) => {
+            matches!(failure, "TRANSIENT_EXTERNAL" | "usageLimitExceeded")
+                // Only for the recorded object form (S2D-R-501/551; codex.rs:352 reads no string, so :362).
+                || (failure == "turn failed" && rule.id == CODEX_TOO_MANY_429)
+        }
+        (Family::CodexAppServer, Tag::Service) => {
+            failure == "TRANSIENT_EXTERNAL"
+                // S2-c's replays (decision 6, "允许终态表的钉住"): native_code of the string, and codex.rs:362 for
+                // the object form; each only for its own recorded frame.
+                || (failure == "internalServerError" && rule.id == CODEX_INTERNAL)
+                || (failure == "turn failed" && rule.id == CODEX_CONNECTION_5XX)
+        }
+        (Family::CodexExec, Tag::Quota) => failure == "turn failed",
+        (Family::CodexExec, Tag::Service) => false,
+        (Family::Pi, Tag::Quota | Tag::Service) => failure == "PERMANENT_EXTERNAL",
+    }
 }
 
 /// A recording a positive row of the rule table cites: family, `<agent>/<version>/<case>` under `_provider-faults`, its
@@ -474,6 +575,5 @@ pub fn frames_of(text: &str) -> Vec<Value> {
 
 /// The first fault frame of `frames` (0-based index and rule), scanning in order as the driver tails a log.
 pub fn first_fault(family: Family, frames: &[Value]) -> Option<(usize, Rule)> {
-    let _ = (family, frames);
-    None
+    (0..frames.len()).find_map(|i| rule_of(family, frames, i).map(|r| (i, r)))
 }

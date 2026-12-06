@@ -1,7 +1,7 @@
 //! The driver's pure judgements over what it read (ADR-045 decision 6 items 2-4 and 7, decision 1's class table,
 //! decision 5's cli_version rule). Each returns whether its assertion holds and, if not, why: an input to
 //! DC-S2-VERDICT's row (a) or (e), never a verdict.
-#![allow(dead_code, unused_imports, unused_mut, unused_variables)] // red: stubbed bodies
+
 #![allow(dead_code)]
 
 use serde_json::Value;
@@ -52,19 +52,55 @@ impl Part {
 /// S2D-F-203: every public part of the attempt, in persisted `seq` order, has a raw offset no smaller than the one
 /// before it (one frame may give several parts).
 pub fn seq_follows_raw_order(parts: &[Part]) -> Result<(), String> {
-    let _ = (parts,);
+    let mut sorted: Vec<&Part> = parts.iter().collect();
+    sorted.sort_by_key(|p| p.seq);
+    for pair in sorted.windows(2) {
+        if pair[1].received_offset < pair[0].received_offset {
+            return Err(format!(
+                "seq_order: {} {} (offset {}) after {} {} (offset {})",
+                pair[1].kind,
+                pair[1].seq,
+                pair[1].received_offset,
+                pair[0].kind,
+                pair[0].seq,
+                pair[0].received_offset
+            ));
+        }
+    }
     Ok(())
 }
 
 /// The raw frame a part names: the line of `raw` starting at `offset` (item 2: one frame per identity).
 pub fn frame_at(raw: &[u8], offset: u64) -> Option<&[u8]> {
-    let _ = (raw, offset);
-    None
+    let at = usize::try_from(offset).ok()?;
+    if at >= raw.len() || (at > 0 && raw[at - 1] != b'\n') {
+        return None;
+    }
+    let end = raw[at..]
+        .iter()
+        .position(|b| *b == b'\n')
+        .map_or(raw.len(), |n| at + n);
+    Some(&raw[at..end])
 }
 
 /// Every part locates its frame in the raw log, and that frame names its native item (when it has one).
 pub fn parts_locate_frames(parts: &[Part], raw: &[u8]) -> Result<(), String> {
-    let _ = (parts, raw);
+    for p in parts {
+        let Some(frame) = frame_at(raw, p.received_offset) else {
+            return Err(format!(
+                "frame_identity: {} {} names offset {}, which starts no frame",
+                p.kind, p.seq, p.received_offset
+            ));
+        };
+        if !p.native_item_id.is_empty()
+            && !String::from_utf8_lossy(frame).contains(p.native_item_id.as_str())
+        {
+            return Err(format!(
+                "frame_identity: {} {}'s frame at {} does not carry its item {}",
+                p.kind, p.seq, p.received_offset, p.native_item_id
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -78,21 +114,93 @@ pub fn markers_hold(
     reply: &str,
     files: &[(&str, &str)],
 ) -> Result<(), String> {
-    let _ = (parts, raw, reply, files);
+    let all: Vec<&str> = std::iter::once(reply)
+        .chain(files.iter().map(|(_, m)| *m))
+        .collect();
+    for p in parts {
+        for marker in all.iter().filter(|m| p.text.contains(**m)) {
+            let carried = frame_at(raw, p.received_offset)
+                .is_some_and(|f| String::from_utf8_lossy(f).contains(*marker));
+            if !carried {
+                return Err(format!(
+                    "marker_invented: {marker} in {} {} is not in its raw frame",
+                    p.kind, p.seq
+                ));
+            }
+        }
+    }
+    let mut assistant: Vec<&Part> = parts
+        .iter()
+        .filter(|p| p.kind == "public.message" && p.speaker.as_deref() == Some("assistant"))
+        .collect();
+    assistant.sort_by_key(|p| p.seq);
+    // A block may come in several parts: a block carries the marker if one of its parts does.
+    let mut blocks: Vec<(&str, bool)> = Vec::new();
+    for p in &assistant {
+        match blocks.iter_mut().find(|(b, _)| *b == p.block_id) {
+            Some((_, has)) => *has |= p.text.contains(reply),
+            None => blocks.push((&p.block_id, p.text.contains(reply))),
+        }
+    }
+    if !blocks.iter().any(|(_, has)| *has) {
+        return Err(format!(
+            "reply_marker: no assistant message block carries {reply}"
+        ));
+    }
+    if let Some((last, false)) = blocks.last() {
+        return Err(format!(
+            "reply_marker: the last assistant message block {last} does not carry {reply}"
+        ));
+    }
+    for (file, marker) in files {
+        let read = parts.iter().any(|done| {
+            done.kind == "public.tool_completed"
+                && done.text.contains(*marker)
+                && parts.iter().any(|start| {
+                    start.kind == "public.tool_started"
+                        && start.native_item_id == done.native_item_id
+                        && start.text.contains(*file)
+                })
+        });
+        if !read {
+            return Err(format!(
+                "tool_read: no tool_completed reads {file} with its marker"
+            ));
+        }
+    }
     Ok(())
 }
 
 /// Item 2: at least two tool pairs (`tool_started` and `tool_completed` of one native item).
 pub fn tool_pairs(parts: &[Part]) -> usize {
-    let _ = (parts,);
-    0
+    let mut items: Vec<&str> = parts
+        .iter()
+        .filter(|p| p.kind == "public.tool_completed")
+        .filter(|done| {
+            parts
+                .iter()
+                .any(|s| s.kind == "public.tool_started" && s.native_item_id == done.native_item_id)
+        })
+        .map(|p| p.native_item_id.as_str())
+        .collect();
+    items.sort_unstable();
+    items.dedup();
+    items.len()
 }
 
 /// No part is `complete` unless its native item ended in the raw log: a `public.gap` or a completed part is what an
 /// open part may end with (invariant 4). `ended` says whether the raw log has the item's own end.
 pub fn no_invented_complete(parts: &[Part], ended: impl Fn(&Part) -> bool) -> Result<(), String> {
-    let _ = (parts, ended);
-    Ok(())
+    match parts
+        .iter()
+        .find(|p| p.complete && p.kind != "public.gap" && !ended(p))
+    {
+        Some(p) => Err(format!(
+            "complete_without_end: {} {} ({}) is complete without its native end",
+            p.kind, p.seq, p.native_item_id
+        )),
+        None => Ok(()),
+    }
 }
 
 /// A usage part as the family's mapping gives it (decision 6's source table): a `public.usage` part, or an activity
@@ -104,8 +212,11 @@ fn is_usage(p: &Part) -> bool {
 
 /// DC-S2-USAGE: the fold of the attempt's mapped usage parts committed by `h` (the latest one's value), or `None`.
 pub fn usage_oracle(parts: &[Part], h: u64) -> Option<Value> {
-    let _ = (parts, h);
-    None
+    parts
+        .iter()
+        .filter(|p| p.seq <= h && is_usage(p))
+        .max_by_key(|p| p.seq)
+        .and_then(|p| p.usage.clone())
 }
 
 /// Claude's family has usage only from `result`: no usage part before the result's part (`result_seq`, none while it
@@ -114,8 +225,16 @@ pub fn claude_usage_only_after_result(
     parts: &[Part],
     result_seq: Option<u64>,
 ) -> Result<(), String> {
-    let _ = (parts, result_seq);
-    Ok(())
+    match parts
+        .iter()
+        .find(|p| is_usage(p) && result_seq.is_none_or(|r| p.seq < r))
+    {
+        Some(p) => Err(format!(
+            "usage_before_result: usage part {} before claude's result",
+            p.seq
+        )),
+        None => Ok(()),
+    }
 }
 
 /// An activity of the run as the projection's `last_activity` counts them (`ui/baseline.rs:133-138`).
@@ -130,14 +249,26 @@ pub struct Activity {
 
 /// The 455 rule: the `last_activity` expected at `h` is the run's latest current activity before `h`, whatever it is.
 pub fn expected_last_activity(run: &[Activity], h: u64) -> Option<&Activity> {
-    let _ = (run, h);
-    None
+    run.iter()
+        .filter(|a| a.seq <= h && a.current)
+        .max_by_key(|a| a.seq)
 }
 
 /// The projection's `last_activity` at `h` against the 455 expectation (seq and usage).
 pub fn last_activity_holds(run: &[Activity], h: u64, projected: &Value) -> Result<(), String> {
-    let _ = (run, h, projected);
-    Ok(())
+    match (expected_last_activity(run, h), projected) {
+        (None, Value::Null) => Ok(()),
+        (Some(a), p)
+            if p["seq"].as_u64() == Some(a.seq)
+                && p.get("usage").filter(|u| !u.is_null()) == a.usage.as_ref() =>
+        {
+            Ok(())
+        }
+        (want, got) => Err(format!(
+            "last_activity at {h}: expected {:?}, projected {got}",
+            want.map(|a| (a.seq, &a.usage))
+        )),
+    }
 }
 
 /// Decision 1's process class of an executable mapping, by the first row that matches.
@@ -165,27 +296,89 @@ pub struct Classes {
 impl Classes {
     /// The class of `path` (already a realpath).
     pub fn of(&self, path: &Path) -> ExeClass {
-        let _ = (path,);
+        let under = |d: &Path| path.starts_with(d);
+        if under(&self.snapshot) {
+            return ExeClass::K1;
+        }
+        if self.owned.iter().any(|d| under(d)) {
+            return ExeClass::K0;
+        }
+        let h = &self.home;
+        let user_install = [
+            h.join(".local/share/claude"),
+            h.join(".nvm"),
+            h.join(".local/share/pi-node"),
+            h.join(".pi/agent/install"),
+            h.join(".pi/agent/bin"),
+            h.join(".local/bin"),
+        ];
+        if user_install.iter().any(|d| under(d)) {
+            return ExeClass::K3;
+        }
+        let config = [
+            h.join(".pi/agent"),
+            h.join(".claude"),
+            h.join(".codex"),
+            self.xdg_config.clone(),
+            self.xdg_cache.clone(),
+        ];
+        if config.iter().any(|d| under(d)) {
+            return ExeClass::K4a;
+        }
+        let system = [
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib32",
+            "/lib64",
+            "/libx32",
+            "/etc/alternatives",
+        ];
+        if system.iter().any(|d| under(Path::new(d))) {
+            return ExeClass::K2;
+        }
         ExeClass::K4b
     }
 }
 
 /// The executable, path-named mappings of a `/proc/<pid>/maps` text (permissions with `x`).
 pub fn executable_maps(maps: &str) -> Vec<PathBuf> {
-    let _ = (maps,);
-    Vec::new()
+    let mut out: Vec<PathBuf> = maps
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let perms = fields.nth(1)?;
+            let path = fields.nth(3)?;
+            (perms.contains('x') && path.starts_with('/')).then(|| PathBuf::from(path))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Decision 5: a session's `cli_version` is the snapshot's `version_line` or its `semver`, byte for byte.
 pub fn cli_version_holds(text: &str, version_line: &str, semver: &str) -> Result<(), String> {
-    let _ = (text, version_line, semver);
-    Ok(())
+    if text == version_line || text == semver {
+        Ok(())
+    } else {
+        Err(format!(
+            "cli_version_mismatch: {text:?} is neither {version_line:?} nor {semver:?}"
+        ))
+    }
 }
 
 /// Before/after reads: every event read before the end is in the after read with the same seq and the same payload,
 /// byte for byte (the before read is a prefix of the after read).
 pub fn before_is_prefix(before: &[(u64, Value)], after: &[(u64, Value)]) -> Result<(), String> {
-    let _ = (before, after);
+    for (seq, payload) in before {
+        match after.iter().find(|(s, _)| s == seq) {
+            Some((_, p)) if p == payload => {}
+            Some(_) => return Err(format!("prefix: event {seq} changed after the end")),
+            None => return Err(format!("prefix: event {seq} is gone after the end")),
+        }
+    }
     Ok(())
 }
 
