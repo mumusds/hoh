@@ -38,8 +38,6 @@ pub struct Decoder {
     since: Option<Instant>,
     /// What the sequence at the front became when bytes were fed after its deadline: given before those bytes.
     settled: Option<Event>,
-    /// Busy time already credited to the sequence at the front (`outside_poll`): at most `SEQUENCE_LIMIT`.
-    credited: Duration,
 }
 
 /// What the bytes not yet decoded wait for, which says how long the loop waits for more (M1T08R-20).
@@ -79,7 +77,6 @@ impl Decoder {
     fn take(&mut self, n: usize) {
         self.buf.drain(..n);
         self.since = None;
-        self.credited = Duration::ZERO;
     }
 
     /// Logical retained paste bytes, observed only by debug PTY diagnostics (not an RSS measurement).
@@ -106,24 +103,6 @@ impl Decoder {
     #[cfg(test)]
     fn age(&mut self, by: Duration) {
         self.since = self.since.and_then(|since| since.checked_sub(by));
-    }
-
-    /// Time the loop spent outside poll (paint, sync work) before its next wait. The 500 ms bound is wall-clock
-    /// time from `ESC [` / `ESC O` (CR-028 section 4). Only when bytes are already `queued` at the end of that busy
-    /// period may they have come in time (T07S3-200): then the busy time is credited, moving `since` forward, and
-    /// at most `SEQUENCE_LIMIT` in all per sequence. With nothing queued no time is credited, so a stream of
-    /// wake-ups with slow draws never keeps a sequence open (T07S3B-R-209).
-    pub fn outside_poll(&mut self, busy: Duration, queued: bool) {
-        if !queued {
-            return;
-        }
-        let credit = busy.min(SEQUENCE_LIMIT.saturating_sub(self.credited));
-        if let Some(since) = self.since.as_mut()
-            && let Some(moved) = since.checked_add(credit)
-        {
-            *since = moved;
-            self.credited += credit;
-        }
     }
 
     pub fn pending(&self) -> Pending {
@@ -180,7 +159,6 @@ impl Decoder {
                     };
                     self.buf.clear();
                     self.since = None;
-                    self.credited = Duration::ZERO;
                     if event.is_some() {
                         return event;
                     }
@@ -1400,36 +1378,36 @@ mod tests {
         }
     }
 
-    /// T07S3-200: time spent outside poll does not expire a sequence that is still inside its idle budget.
-    /// `outside_poll(500ms)` then `age(500ms)` leaves the deadline where it was, so the rest still joins.
+    /// T07S3-200, a documented limitation (ADR-014 S3 item 3, lead ruling on T07S3B-R-209): the deadline is judged
+    /// when bytes are read; the kernel gives no arrival time for terminal bytes. A report's rest that came in time
+    /// but is read only after the deadline, because the loop was busy (a slow draw), is read after it: the report is
+    /// dropped first and the rest is typed as text, as if typed alone; no key is swallowed.
     #[test]
-    fn s3b_200_time_outside_poll_does_not_expire_the_sequence() {
+    fn s3b_200_a_rest_read_after_a_busy_500ms_is_typed_not_swallowed() {
+        let rest = b"00;5Mx";
+        let mut alone = Decoder::default();
+        alone.feed(rest);
+        let typed: Vec<Event> = std::iter::from_fn(|| alone.next(false)).collect();
+        assert_eq!(typed.len(), rest.len());
         let mut d = Decoder::default();
         d.feed(b"\x1b[<0;3");
         assert_eq!(d.next(false), None);
-        let deadline = d.deadline().unwrap();
-        d.outside_poll(SEQUENCE_LIMIT, true);
-        d.age(SEQUENCE_LIMIT);
-        assert_eq!(d.deadline(), Some(deadline));
-        d.feed(b"00;5Mx");
+        slow_draw_wake(&mut d, SEQUENCE_LIMIT);
+        d.feed(rest);
         let events: Vec<_> = std::iter::from_fn(|| d.next(false)).collect();
-        assert!(
-            events.iter().any(|e| matches!(e, Event::Mouse(_))),
-            "{events:?}"
-        );
+        assert_eq!(events, typed, "the report is dropped, its rest typed");
     }
 
     /// T07S3B-R-209: a SIGWINCH stream with slow draws and nothing typed. Every wake-up spends 200 ms
-    /// drawing and finds no byte queued: none of that time is credited, so the sequence expires 500 ms
-    /// after `ESC [` was seen, by the wall clock.
+    /// drawing and finds no byte queued: the sequence expires 500 ms after `ESC [` was seen, by the wall
+    /// clock.
     #[test]
     fn s3b_fix1_209_slow_draws_with_nothing_queued_keep_the_wall_clock_bound() {
         let mut d = Decoder::default();
         d.feed(b"\x1b[<0;3");
         assert_eq!(d.next(false), None);
         for _ in 0..5 {
-            d.age(Duration::from_millis(200));
-            d.outside_poll(Duration::from_millis(200), false);
+            slow_draw_wake(&mut d, Duration::from_millis(200));
         }
         let deadline = d.deadline().unwrap();
         assert!(
@@ -1443,39 +1421,44 @@ mod tests {
         assert_eq!(d.next(false), Some(k(KeyCode::Char('a'), N)));
     }
 
-    /// T07S3B-R-209: bytes already queued when a busy period ends may have come in time, so that busy
-    /// time is credited; in all at most one `SEQUENCE_LIMIT` per sequence, so a stream of slow draws
-    /// with input arriving cannot keep a sequence open past twice the bound.
+    /// T07S3B-R-209: slow draws with input queued keep no sequence open past its 500 ms, and the next
+    /// sequence is timed from its own `ESC [`, not from the dropped one's.
     #[test]
-    fn s3b_fix1_209_credit_for_queued_input_is_capped() {
+    fn s3b_fix1_209_after_slow_draws_the_next_sequence_has_its_own_500ms() {
         let mut d = Decoder::default();
         d.feed(b"\x1b[<0;3");
         assert_eq!(d.next(false), None);
-        for _ in 0..10 {
-            d.age(Duration::from_millis(200));
-            d.outside_poll(Duration::from_millis(200), true);
+        for _ in 0..3 {
+            slow_draw_wake(&mut d, Duration::from_millis(200));
         }
         let deadline = d.deadline().unwrap();
         assert!(
             deadline <= Instant::now(),
-            "2 s after ESC [ with queued input the sequence is still open for {:?}",
+            "600 ms after ESC [ the sequence is still open for {:?}",
             deadline.saturating_duration_since(Instant::now())
         );
-        // A new sequence starts with a fresh credit.
-        assert_eq!(d.next(true), None);
+        assert_eq!(d.next(true), None, "the unfinished report is dropped whole");
         d.feed(b"\x1b[<0;3");
         assert_eq!(d.next(false), None);
-        let fresh = d.deadline().unwrap();
-        d.outside_poll(Duration::from_millis(300), true);
-        assert_eq!(d.deadline(), Some(fresh + Duration::from_millis(300)));
+        let left = d
+            .deadline()
+            .unwrap()
+            .saturating_duration_since(Instant::now());
+        assert!(
+            left > SEQUENCE_LIMIT - Duration::from_millis(100),
+            "the new sequence is timed from its own ESC [: {left:?} left"
+        );
+        for _ in 0..3 {
+            slow_draw_wake(&mut d, Duration::from_millis(200));
+        }
+        assert!(d.deadline().unwrap() <= Instant::now());
     }
 
     /// One wake-up of the event loop during a SIGWINCH stream (`tui.rs` `event_loop`): the redraw takes `busy`,
-    /// typed bytes are already queued in the terminal when it ends, and the loop makes its decoder calls before it
-    /// waits again.
+    /// typed bytes may already be queued in the terminal when it ends, and the loop makes its decoder calls before
+    /// it waits again. It makes none: the draw's time counts against the 500 ms like any other (T07S3B-R-209).
     fn slow_draw_wake(d: &mut Decoder, busy: Duration) {
         d.age(busy);
-        d.outside_poll(busy, true);
     }
 
     /// T07S3B-R-209, fix 2 (lead ruling): CR-028 section 4 bounds an unfinished `ESC [` / `ESC O` sequence at
