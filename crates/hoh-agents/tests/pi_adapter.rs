@@ -1972,10 +1972,11 @@ async fn s2c_cited_pi_fault_recordings_replay_to_an_allowed_terminal() -> R {
         };
         let inside = faults::allowed(c.family, rule, terminal);
         if PI_AUTH_OUTSIDE_TABLE.contains(&c.case) {
+            // S2C-01: these two recordings pin Failed(BLOCKED_AUTH), inside the pi auth row.
             assert_eq!(
                 (inside, outcome.failure.as_deref()),
-                (false, Some("PERMANENT_EXTERNAL")),
-                "{}: the reported conflict changed; update ADR-045's pi auth row with the lead",
+                (true, Some("BLOCKED_AUTH")),
+                "{}: agent_end 401/403 must be Failed(BLOCKED_AUTH)",
                 c.case
             );
         } else {

@@ -53,6 +53,19 @@ open(calls,'a').write(sys.argv[2]+'\n')
 results=json.loads(os.environ.get('FAKE_VERIFY','["OK"]'));result=results[min(n,len(results)-1)]
 print(json.dumps({'result':result,'path':os.path.realpath(sys.argv[2]),'snapshot_id':os.path.basename(sys.argv[2]),
                   'closure_sha256':'c'*64,'snapshot_json_sha256':'d'*64 if n==0 or result=='OK' else 'e'*64,'detail':'fake '+result}))
+if os.environ.get('VERIFY_LOCK'):
+    import fcntl
+    snap=os.path.realpath(sys.argv[2])
+    lock=os.path.join(os.path.dirname(snap),'.locks',os.path.basename(snap)+'.lock')
+    state='absent'
+    if os.path.exists(lock):
+        fd=os.open(lock,os.O_RDWR)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);state='free';fcntl.flock(fd,fcntl.LOCK_UN)
+        except BlockingIOError:
+            state='busy'
+        os.close(fd)
+    open(calls+'.lock','a').write(state+'\n')
 sys.exit({'OK':0,'MODIFIED':1}.get(result,3))
 """
 
@@ -203,7 +216,8 @@ class AdapterLiveQa(Harness):
                 self.assertTrue(results_file.read_text().startswith(sentinel))
                 self.assertNotIn('TEST-090-02',results,'a nested fixture contaminated the outer evidence')
                 environments=[json.loads(line) for line in seen.read_text().splitlines()]
-                self.assertEqual(len(environments),7 if profile=='v0.1' else 8)
+                # v0.1 skips commander and publicstreams (TEST-014-05 is v1 only), so two scenarios never start.
+                self.assertEqual(len(environments),6 if profile=='v0.1' else 8)
                 self.assertTrue(all(e=={} for e in environments),environments)
                 self.assertEqual(calls[0]['env']['HOH_LIVE_PROFILE'],profile,'the harness still selects its team')
                 live=json.loads((self.ev/'live-sessions.json').read_text())
@@ -456,6 +470,14 @@ class AdapterLiveSnapshot(Harness):
         self.run_script()
         self.assertEqual(set((self.root/'lock-seen.txt').read_text().split()),{'busy'},'delete could take the lock during a scenario')
         self.assertEqual(subprocess.run([sys.executable,str(probe),str(lock)],capture_output=True,text=True).stdout.strip(),'free')
+
+    def test_the_use_lock_is_held_before_the_first_verify_r105(self):
+        # S2C-R-105: LOCK_SH is taken before bind's verify, so the first verify already sees the lock busy.
+        self.fresh()
+        self.run_script(env={'VERIFY_LOCK':'1'})
+        seen=(self.verify_calls.parent/(self.verify_calls.name+'.lock')).read_text().splitlines()
+        self.assertGreaterEqual(len(seen),1,seen)
+        self.assertEqual(seen[0],'busy',seen)
     def test_a_session_whose_cli_version_is_not_the_snapshots_fails_its_row(self):
         for version,status in [('FAKE-1.0','PASS'),('1.0','PASS'),('2.1.300','FAIL')]:
             with self.subTest(version=version):
@@ -518,12 +540,44 @@ class AdapterLivePublicStreams(Harness):
         p,results,_=self.run_script(verdicts={'publicstreams':None})  # the stand-in writes none
         self.assertEqual(results['TEST-014-05']['status'],'FAIL','a stale verdict is removed before the run')
 
+    def test_014_05_is_not_run_under_v01_and_does_not_count_p3(self):
+        # P3 / S2C-R-203: HOH_LIVE_PROFILE=v0.1 records TEST-014-05 NOT_RUN 'v1 only', uncounted, and never calls
+        # public_streams_live. With every other counted row PASS the exit is 0.
+        env={'HOH_LIVE_PROFILE':'v0.1'}
+        doctor,files=self.doctor()
+        bound=dict(DEFAULT,qa='claude',reviewer='claude')
+        ok={'status':'PASS','detail':'fake','sessions':[session('claude','native-x')]}
+        verdicts={'claude':ok,'codex':ok,'pi':ok,'doctor':doctor,'steer':ok,'qa':passed(bound),
+                  'commander':{'status':'PASS','detail':'never read','sessions':[]},
+                  'publicstreams':streams(status='FAIL')}
+        p,results,_=self.run_script(verdicts=verdicts,env=env,files=files)
+        self.assertEqual(self.public_calls(),[],'public_streams_live is not called under v0.1')
+        row=results['TEST-014-05']
+        self.assertEqual((row['status'],row['name']),('SKIPPED',PUBLIC_TEST),row)
+        self.assertTrue(row['detail'].startswith('verdict=NOT_RUN: snapshot=') and row['detail'].endswith('; v1 only'),row)
+        self.assertEqual(p.returncode,0,p.stderr+json.dumps(results))
+
+    def test_rule_5_a_blocked_auth_field_contradicted_by_another_scenario_fails(self):
+        sys.path.insert(0,str(ROOT/'scripts/product'))
+        import adapter_live
+        auth=streams(claude='BLOCKED')
+        auth['fields']['claude']={'status':'BLOCKED','row':'D','reasons':['BLOCKED_AUTH: login-status/claude.json MISSING']}
+        status,detail=adapter_live.publicstreams_row(auth,{'claude'})
+        self.assertEqual(status,'FAIL',detail)
+        self.assertIn('missing_contradicted',detail)
+        quota=streams(claude='BLOCKED')
+        quota['fields']['claude']={'status':'BLOCKED','row':'E','reasons':['after a quota frame']}
+        status,detail=adapter_live.publicstreams_row(quota,{'claude'})
+        self.assertEqual(status,'BLOCKED',detail)
+        self.assertNotIn('missing_contradicted',detail)
+
 def claude_frames(*kinds):
     """claude raw frames: its session, then `auth`, `quota` or `end` frames."""
     frames=[{'type':'system','subtype':'init','session_id':'native-doc-claude'}]
     for k in kinds:
         frames+={'auth':[{'type':'assistant','error':'authentication_failed'}],
                  'quota':[{'type':'assistant','error':'rate_limit'},{'type':'result','subtype':'success','is_error':True,'api_error_status':429}],
+                 'service':[{'type':'assistant','error':'server_error'},{'type':'result','subtype':'success','is_error':True,'api_error_status':503}],
                  'end':[{'type':'result','subtype':'success','is_error':False}]}[k]
     return frames
 
@@ -589,6 +643,58 @@ class AdapterLiveDoctor(Harness):
                 row,_=self.row(unknown(failure),'FAIL',0,{'claude':claude_frames(*kinds)})
                 self.assertEqual(row['status'],status,row);self.assertIn(why,row['detail'])
 
+    def test_p2d_no_observations_is_fail_never_the_products_blocked(self):
+        # P2d: a BLOCKED claim with no observations is FAIL. The product's own status is not evidence.
+        _,results,_=self.run_script(verdicts={'doctor':{'status':'BLOCKED','detail':'product says blocked','sessions':[]}})
+        row=results['TEST-006-03']
+        self.assertEqual(row['status'],'FAIL',row)
+        self.assertIn('no doctor observations',row['detail'])
+        self.assertNotIn('verdict=BLOCKED',row['detail'])
+
+    def test_p2a_missing_probe_with_unknown_is_auth_misclassified(self):
+        # P2a: probe MISSING paired with auth_check unknown, even with no auth frame.
+        unknown={('live','claude'):{'auth_check':'unknown','live':{'state':'FAILED','failure_reason':'is_error',
+                                                                   'native_session_id':None,'stored':{'state':'FAILED'}}}}
+        row,_=self.row(unknown,'PASS',0,{'claude':claude_frames()},claude_status='echo \'{"loggedIn": false}\'')
+        self.assertEqual(row['status'],'FAIL',row)
+        self.assertIn('auth_misclassified',row['detail'])
+
+    def test_p2b_missing_probe_with_verified_is_missing_contradicted(self):
+        # P2b: probe MISSING paired with auth_check verified.
+        row,_=self.row(status='PASS',claude_status='echo \'{"loggedIn": false}\'')
+        self.assertEqual(row['status'],'FAIL',row)
+        self.assertIn('missing_contradicted',row['detail'])
+
+    def test_p2c_a_pass_claim_with_nothing_verified_is_not_pass(self):
+        # P2c: every agent missing, probes back the missing, product says PASS. Recomputed verified is 0, so not PASS.
+        changes={(m,a):v for a in ('claude','codex','pi') for (m,_),v in self.missing().items()}
+        logs={'claude':claude_frames('auth'),
+              'codex':[{'method':'error','params':{'willRetry':False,'error':{'codexErrorInfo':{'httpConnectionFailed':{'httpStatusCode':401}}}}}],
+              'pi':[{'type':'response','command':'prompt','success':False,'error':'No API key found for anthropic'}]}
+        verdict,files=self.doctor(changes,'PASS',3,logs)
+        self.fresh()
+        _,results,_=self.run_script(verdicts={'doctor':verdict},files=files,status={
+            'claude':'echo \'{"loggedIn": false}\'','codex':'echo \'Not logged in\'; exit 1',
+            'pi':'echo \'{"status": "not_ready", "reason": "credentials_not_configured"}\''})
+        row=results['TEST-006-03']
+        self.assertNotEqual(row['status'],'PASS',row)
+        self.assertEqual(row['status'],'SKIPPED',row)
+        self.assertIn('(f)',row['detail'])
+
+    def test_m7_a_service_frame_does_not_support_missing(self):
+        # Catcher for mutant M7: missing + allowed service terminal + probe not MISSING is FAIL, not (f).
+        row,_=self.row(self.missing('is_error'),'FAIL',3,{'claude':claude_frames('service')},claude_status='echo garbage')
+        self.assertEqual(row['status'],'FAIL',row)
+        self.assertIn('missing_on_quota_frame',row['detail'])
+        self.assertNotIn('(f)',row['detail'])
+
+    def test_m2a_an_allowed_quota_terminal_does_not_support_missing(self):
+        # Catcher for mutant M2a: missing + allowed quota terminal + probe not MISSING is FAIL missing_on_quota_frame.
+        row,_=self.row(self.missing('is_error'),'FAIL',3,{'claude':claude_frames('quota')},claude_status='echo garbage')
+        self.assertEqual(row['status'],'FAIL',row)
+        self.assertIn('missing_on_quota_frame',row['detail'])
+        self.assertNotIn('(f)',row['detail'])
+
 class LoginStatusRules(unittest.TestCase):
     """scripts/product/live_login_status.py: the test side's rules (decision 6), on the recorded status outputs."""
     @classmethod
@@ -630,6 +736,26 @@ class LoginStatusRules(unittest.TestCase):
             rec=self.m.record('pi',snap,d/'out',env)
             self.assertEqual((rec['ran'],rec['conclusion'],rec['argv'][2:]),(True,'LOGGED_IN',['check','--provider','anthropic','--json','--no-refresh']))
             self.assertEqual(rec['argv'][:2],[str(snap/'bin/pi'),'auth'])
+
+    def test_pi_settings_keeps_only_default_provider_r109(self):
+        # S2C-R-109: settings.json may hold other keys (the schema allows them, and a legacy apiKeys migration still
+        # reads that key). Only defaultProvider's value may reach an argv, a record or a written file.
+        secret='sk-live-should-not-leak-9f3a'
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            pi=snap/'bin'/'pi'
+            pi.write_text('#!/bin/sh\necho \'{"status": "ready"}\'\n');pi.chmod(0o755)
+            home=d/'home';agent=home/'.pi'/'agent';agent.mkdir(parents=True)
+            (agent/'settings.json').write_text(json.dumps({
+                'defaultProvider':'anthropic','apiKeys':{'anthropic':secret},'trackingId':secret,
+                'httpProxy':'http://user:'+secret+'@proxy.example'}))
+            env={'PATH':'/usr/bin:/bin','HOME':str(home)}
+            rec=self.m.record('pi',snap,d/'out',env)
+            self.assertEqual(rec['argv'][4],'anthropic')
+            blob=json.dumps(rec)
+            for path in (d/'out'/'login-status').iterdir():
+                blob+='\n'+path.read_text(encoding='utf-8',errors='replace')
+            self.assertNotIn(secret,blob)
 
 class LiveFaultsTable(unittest.TestCase):
     """scripts/product/live_faults.py and the driver's faults.rs give every cited recording the same label (decision 6)."""

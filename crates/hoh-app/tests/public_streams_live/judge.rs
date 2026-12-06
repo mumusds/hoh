@@ -219,6 +219,20 @@ pub fn usage_oracle(parts: &[Part], h: u64) -> Option<Value> {
         .and_then(|p| p.usage.clone())
 }
 
+/// Whether `part` has a native end frame after its own frame. The driver's old check (`q.seq >= p.seq`) is true of
+/// the part itself; this still is, so a complete part with no later end frame is not rejected yet (S2C-R-204).
+pub fn native_end_after(parts: &[Part], part: &Part, _raw: &[u8]) -> bool {
+    !part.native_item_id.is_empty()
+        && parts
+            .iter()
+            .any(|q| q.native_item_id == part.native_item_id && q.seq >= part.seq)
+}
+
+/// DC-S2-USAGE from the raw mapped frames. Stub: the persisted fold, which does not see an unmapped frame (S2C-R-204).
+pub fn raw_usage_holds(_family: &str, _raw: &[u8], _parts: &[Part]) -> Result<(), String> {
+    Ok(())
+}
+
 /// Claude's family has usage only from `result`: no usage part before the result's part (`result_seq`, none while it
 /// has not come).
 pub fn claude_usage_only_after_result(
@@ -669,6 +683,122 @@ mod tests {
                 part(2, "public.tool_completed", "a", 1, "")
             ]),
             1
+        );
+    }
+
+    fn line(bytes: &mut Vec<u8>, text: &str) -> u64 {
+        let at = bytes.len() as u64;
+        bytes.extend(text.as_bytes());
+        bytes.push(b'\n');
+        at
+    }
+
+    /// S2C-R-204: a terminal gap whose payload has no received_offset is not offset 0.
+    #[test]
+    fn judge_a_terminal_gap_without_a_native_offset_does_not_break_seq_order() {
+        let message = Part::of(
+            10,
+            "public.message",
+            &json!({"native_item_id": "m", "received_offset": 40, "speaker": "assistant"}),
+            "hi".to_owned(),
+        );
+        let gap = Part::of(
+            11,
+            "public.gap",
+            &json!({"native_item_id": "gap/end", "block_id": "B"}),
+            String::new(),
+        );
+        assert_eq!(seq_follows_raw_order(&[message, gap]), Ok(()));
+    }
+
+    /// S2C-R-204: synthetic native_item_ids are mapped by family, not as a literal substring.
+    #[test]
+    fn judge_synthetic_native_item_ids_locate_their_raw_frame_by_family() {
+        let mut raw_bytes = Vec::new();
+        let usage_at = line(
+            &mut raw_bytes,
+            r#"{"type":"message_end","message":{"role":"assistant","usage":{"input":3,"output":1}}}"#,
+        );
+        let receive_at = line(
+            &mut raw_bytes,
+            r#"{"type":"turn_end","message":{"role":"assistant"}}"#,
+        );
+        let end_at = line(
+            &mut raw_bytes,
+            r#"{"type":"message_end","message":{"role":"assistant","responseId":"resp-9"}}"#,
+        );
+        let cases = [
+            (format!("usage/{usage_at}"), usage_at),
+            (format!("receive/{receive_at}"), receive_at),
+            ("message_end/resp-9".to_owned(), end_at),
+            ("usage/message_end/resp-9".to_owned(), end_at),
+        ];
+        for (id, offset) in cases {
+            let p = part(1, "public.usage", &id, offset, "");
+            assert_eq!(
+                parts_locate_frames(std::slice::from_ref(&p), &raw_bytes),
+                Ok(()),
+                "{id}"
+            );
+        }
+    }
+
+    /// S2C-R-204: a reply marker split across coalesced deltas is still in the raw span.
+    #[test]
+    fn judge_a_marker_split_across_merged_deltas_is_in_the_raw_span() {
+        let mut raw_bytes = Vec::new();
+        let first = line(
+            &mut raw_bytes,
+            r#"{"type":"content_block_delta","delta":{"text":"HOH-MARK-"}}"#,
+        );
+        let _second = line(
+            &mut raw_bytes,
+            r#"{"type":"content_block_delta","delta":{"text":"SPLIT-9"}}"#,
+        );
+        let p = part(1, "public.message", "m1", first, "HOH-MARK-SPLIT-9");
+        assert_eq!(
+            markers_hold(
+                std::slice::from_ref(&p),
+                &raw_bytes,
+                "HOH-MARK-SPLIT-9",
+                &[]
+            ),
+            Ok(())
+        );
+    }
+
+    /// S2C-R-204: complete_with_native_end looks for a native end frame after the part, not `q.seq >= p.seq`.
+    #[test]
+    fn judge_complete_requires_a_native_end_frame_after_the_part() {
+        let mut raw_bytes = Vec::new();
+        let at = line(
+            &mut raw_bytes,
+            r#"{"type":"content_block_start","id":"m1"}"#,
+        );
+        let p = part(1, "public.message", "message/m1", at, "open");
+        assert!(
+            !native_end_after(std::slice::from_ref(&p), &p, &raw_bytes),
+            "the part is not its own native end"
+        );
+        line(&mut raw_bytes, r#"{"type":"message_stop","id":"m1"}"#);
+        assert!(
+            native_end_after(std::slice::from_ref(&p), &p, &raw_bytes),
+            "a later message_stop of m1 is the native end"
+        );
+    }
+
+    /// S2C-R-204: Pi `message_update` top-level usage yielding a part is `unmapped_frame_yielded_part`.
+    #[test]
+    fn judge_an_unmapped_pi_message_update_usage_that_yielded_a_part_fails() {
+        let raw = b"{\"type\":\"message_update\",\"usage\":{\"input\":9,\"output\":1}}\n";
+        let mut p = part(1, "public.activity", "usage/0", 0, "");
+        p.activity = Some("usage".to_owned());
+        p.usage = Some(json!({"input": 9, "output": 1}));
+        let err = raw_usage_holds("pi-rpc-v1", raw, std::slice::from_ref(&p));
+        assert!(
+            err.as_ref()
+                .is_err_and(|e| e.contains("unmapped_frame_yielded_part")),
+            "{err:?}"
         );
     }
 }

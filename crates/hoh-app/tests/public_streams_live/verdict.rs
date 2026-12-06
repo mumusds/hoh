@@ -815,4 +815,168 @@ mod tests {
         assert_eq!(row(&[Fail, Blocked, Pass, Pass]), Fail);
         assert_eq!(row(&[]), Fail);
     }
+
+    /// S2C-R-100 / R-200 and reviewer probes RA-P1 / P1: PASS only with `Some(Settled)` and no cancel.
+    /// A LOOP-deadline cancel, a bare `Cancelled`, or no terminal is table (g) FAIL; the deadline is cited.
+    #[test]
+    fn verdict_pass_requires_settled_and_no_cancel_ra_p1_and_p1() {
+        let mut deadline = passing();
+        deadline.outcome = Outcome::Started {
+            pid: 42,
+            terminal: Some(End::Cancelled),
+        };
+        deadline.cancel = Some(Cancel::Other("no cancel trigger within 3600 s".to_owned()));
+        let v = verdict(&deadline, None);
+        assert_eq!((v.status, v.row), (Status::Fail, Row::G), "{v:?}");
+        assert!(
+            v.reasons[0].contains("no cancel trigger within 3600 s"),
+            "{v:?}"
+        );
+
+        let mut bare = passing();
+        bare.outcome = Outcome::Started {
+            pid: 42,
+            terminal: Some(End::Cancelled),
+        };
+        let v = verdict(&bare, None);
+        assert_eq!((v.status, v.row), (Status::Fail, Row::G), "{v:?}");
+
+        let mut none = passing();
+        none.outcome = Outcome::Started {
+            pid: 42,
+            terminal: None,
+        };
+        none.cancel = Some(Cancel::Other("no cancel trigger within 3600 s".to_owned()));
+        let v = verdict(&none, None);
+        assert_eq!((v.status, v.row), (Status::Fail, Row::G), "{v:?}");
+        assert!(
+            v.reasons[0].contains("no cancel trigger within 3600 s"),
+            "{v:?}"
+        );
+
+        let mut open = passing();
+        open.outcome = Outcome::Started {
+            pid: 42,
+            terminal: None,
+        };
+        let v = verdict(&open, None);
+        assert_eq!((v.status, v.row), (Status::Fail, Row::G), "{v:?}");
+
+        // Already row (g); the probe records it so a later PASS shortcut cannot swallow it.
+        let mut failed = passing();
+        failed.outcome = Outcome::Started {
+            pid: 42,
+            terminal: Some(End::Failed("PROTOCOL_INCOMPLETE".to_owned())),
+        };
+        let v = verdict(&failed, None);
+        assert_eq!((v.status, v.row), (Status::Fail, Row::G), "{v:?}");
+        assert_eq!(v.reasons, vec!["unknown_case".to_owned()]);
+    }
+
+    /// P1 SIBLING_FAILED_PERM / SIBLING_UNBACKED_AUTH: a sibling is judged by its own frames.
+    /// No frame of its own may only end Cancelled; a Failed terminal is not row (e).
+    #[test]
+    fn verdict_row_e_judges_a_sibling_by_its_own_frames_p1() {
+        let mut perm = quota_cancelled();
+        perm.name = "pi".to_owned();
+        perm.family = Family::Pi;
+        perm.frames.clear();
+        perm.outcome = Outcome::Started {
+            pid: 99,
+            terminal: Some(End::Failed("PERMANENT_EXTERNAL".to_owned())),
+        };
+        let v = verdict(&perm, None);
+        assert_eq!((v.status, v.row), (Status::Fail, Row::G), "{v:?}");
+
+        let mut unbacked = passing();
+        unbacked.name = "pi".to_owned();
+        unbacked.family = Family::Pi;
+        unbacked.probe = Probe::Unknown;
+        unbacked.cancel = Some(Cancel::Fault(auth()));
+        unbacked.outcome = Outcome::Started {
+            pid: 99,
+            terminal: Some(End::Failed("BLOCKED_AUTH".to_owned())),
+        };
+        unbacked.assertions[2].seen = Seen::NotObserved("no reply".to_owned());
+        let v = verdict(&unbacked, None);
+        assert_ne!(v.row, Row::E, "{v:?}");
+        assert_eq!(v.status, Status::Fail, "{v:?}");
+
+        // Own quota frame, not the faulting agent's auth rule: is_error is allowed for that frame.
+        let mut own = quota_cancelled();
+        own.cancel = Some(Cancel::Fault(auth()));
+        own.outcome = Outcome::Started {
+            pid: 42,
+            terminal: Some(End::Failed("is_error".to_owned())),
+        };
+        assert_eq!(verdict(&own, None).row, Row::E, "{own:?}");
+    }
+
+    /// P1 OTHER_CANCEL_FAILS: row (a) keys NeedsAgentOutputAfterF on the fault, not on any cancel.
+    #[test]
+    fn verdict_row_a_a_failed_reply_under_a_non_fault_cancel_is_fail_p1() {
+        let mut t = passing();
+        t.cancel = Some(Cancel::Other("codex FAILED".to_owned()));
+        t.outcome = Outcome::Started {
+            pid: 42,
+            terminal: Some(End::Cancelled),
+        };
+        t.assertions[2].seen = Seen::Fails("wrong reply text".to_owned());
+        let v = verdict(&t, None);
+        assert_eq!((v.status, v.row), (Status::Fail, Row::A), "{v:?}");
+        assert!(v.reasons[0].contains("wrong reply text"), "{v:?}");
+    }
+
+    /// P1 CASCADE_MISMATCH: the lookup is Turn.name. The role "developer" does not hit a turn named "claude".
+    #[test]
+    fn verdict_cascade_matches_the_agent_name_not_the_role_p1() {
+        let mut dev = refused();
+        dev.name = "claude".to_owned();
+        dev.probe = Probe::Missing;
+        let waiter = |upstream: &str| Turn {
+            name: "pi".to_owned(),
+            family: Family::Pi,
+            probe: Probe::LoggedIn,
+            outcome: Outcome::NotStarted {
+                upstream: upstream.to_owned(),
+                cause: "no qa attempt".to_owned(),
+            },
+            raw_log: false,
+            frames: Vec::new(),
+            cancel: None,
+            latch: None,
+            same_agent_success: false,
+            assertions: Vec::new(),
+        };
+        let missed = verdicts(&[dev.clone(), waiter("developer")]);
+        assert_eq!(
+            (missed[1].status, missed[1].row),
+            (Status::Fail, Row::G),
+            "{missed:?}"
+        );
+        assert!(
+            missed[1].reasons[0].starts_with("turn_not_started"),
+            "{missed:?}"
+        );
+        let hit = verdicts(&[dev, waiter("claude")]);
+        assert_eq!(
+            (hit[1].status, hit[1].row),
+            (Status::Blocked, Row::D),
+            "{hit:?}"
+        );
+    }
+
+    /// S2C-R-205: BLOCKED_AUTH on a quota frame with the probe UNKNOWN is (c) `missing_on_quota_frame`, not (e).
+    #[test]
+    fn verdict_row_c_missing_on_a_quota_frame_is_fail() {
+        let mut t = quota_cancelled();
+        t.probe = Probe::Unknown;
+        t.outcome = Outcome::Started {
+            pid: 42,
+            terminal: Some(End::Failed("BLOCKED_AUTH".to_owned())),
+        };
+        let v = verdict(&t, None);
+        assert_eq!((v.status, v.row), (Status::Fail, Row::C), "{v:?}");
+        assert!(v.reasons[0].contains("missing_on_quota_frame"), "{v:?}");
+    }
 }

@@ -138,3 +138,56 @@ pub async fn clear_by(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn procs_stat_of_this_process_is_some_and_a_missing_pid_is_none() {
+        assert!(stat_of(std::process::id()).unwrap().is_some());
+        // pid_max is far below this; a missing stat is Ok(None), not an error.
+        assert_eq!(stat_of(u32::MAX).unwrap(), None);
+    }
+
+    /// CIR-001: a group is empty only when the kernel says so. A pid with no stat is not a gone group,
+    /// so `left_after` keeps that pgid. An empty world adds no process by working directory.
+    #[test]
+    fn procs_left_after_an_empty_world_keeps_a_missing_leader_until_the_kernel_says_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = left_after(u32::MAX, &[], dir.path()).unwrap();
+        assert_eq!(left, vec![u32::MAX], "{left:?}");
+        assert!(processes_in(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn procs_clear_by_a_scan_that_ends_past_the_bound_is_none_ra_m5() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let at = Instant::now() - Duration::from_millis(50);
+            let late = tokio::time::timeout(
+                Duration::from_secs(2),
+                clear_by(at, Duration::from_millis(10), || true),
+            )
+            .await
+            .expect("clear_by returned");
+            assert_eq!(
+                late, None,
+                "a check whose own scan ends past the bound is too late"
+            );
+            let held = tokio::time::timeout(
+                Duration::from_secs(2),
+                clear_by(Instant::now(), Duration::from_secs(2), || true),
+            )
+            .await
+            .expect("clear_by returned");
+            assert!(
+                held.is_some(),
+                "a check that holds inside the bound is kept"
+            );
+        });
+    }
+}

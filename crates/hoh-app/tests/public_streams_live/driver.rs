@@ -1702,6 +1702,113 @@ pub async fn main() -> R {
     Ok(())
 }
 
+/// K0 removal. Ignores a failed shutdown (S2C-R-102, red): only `cleared` decides.
+pub enum WorldFate {
+    Remove,
+    Keep { because: &'static str },
+}
+
+pub fn world_fate(_shutdown_stopped: bool, cleared: bool) -> WorldFate {
+    if cleared {
+        WorldFate::Remove
+    } else {
+        WorldFate::Keep {
+            because: "the turns' processes were not proven gone",
+        }
+    }
+}
+
+/// Reconnect synthesis. Drops `upto >= h1` (S2C-R-103 / RA-M6, red).
+pub fn reconnect_holds(
+    once_in_order: bool,
+    seqs: &[i64],
+    timeline: &[i64],
+    _upto: i64,
+    _h1: i64,
+) -> bool {
+    once_in_order && seqs == timeline
+}
+
+/// A completed reconnect that does not hold is a failure; the error path's `holds: false` is too (red).
+pub fn reconnect_failure(seen: &Value) -> Option<String> {
+    if seen["holds"] != true {
+        Some(seen.to_string())
+    } else {
+        None
+    }
+}
+
+/// Fault cancel gate. Drops `!cancel_requested` (RA-M9, red).
+pub fn fault_cancels_now(already: bool, other: bool, _cancel_requested: bool) -> bool {
+    !already && !other
+}
+
+/// The before-read a prefix is taken from. The first read, not the last (RA-M10, red).
+pub fn prefix_items(befores: &[Vec<Value>]) -> Option<&Vec<Value>> {
+    befores.first()
+}
+
+/// Upstream name of a turn that never started. The role, not the agent (S2C-R-201, red).
+pub fn upstream_agent(role: &str) -> &'static str {
+    match role {
+        "developer" => "developer",
+        "qa" => "qa",
+        _ => "reviewer",
+    }
+}
+
+/// Agents whose live turns settled. The cancel turn is not counted (contradiction rule (5), red).
+pub fn settled_agents(normal: &[(&str, &str)], _cancel_settled: bool) -> Vec<String> {
+    normal
+        .iter()
+        .filter(|(_, state)| *state == "SETTLED")
+        .map(|(agent, _)| (*agent).to_owned())
+        .collect()
+}
+
+pub fn same_agent_success(agent: &str, this_settled: bool, settled: &[String]) -> bool {
+    settled.iter().filter(|s| s.as_str() == agent).count() > usize::from(this_settled)
+}
+
+/// How an assertion that did not hold is seen. A non-fault cancel still Fails (S2C-R-205, red).
+pub fn seen_of(ok: bool, why: &str, _fault: bool, _other_cancel: bool, _class: Class) -> Seen {
+    if ok {
+        Seen::Holds
+    } else {
+        Seen::Fails(why.to_owned())
+    }
+}
+
+/// Fault-cancelled turns do not yet feed `left_after` into the verdict (S2C-R-101, red).
+pub fn left_after_holds(_gone_within_16s: bool) -> Result<(), String> {
+    Ok(())
+}
+
+/// Class of a fact that is normally pre-F. Always pre-F, even when no part could precede the fault (S2C-R-201, red).
+pub fn assertion_class_before_f(_name: &str, _no_part_before_f: bool) -> Class {
+    Class::PreFFact
+}
+
+/// Facts the cancel turn hands to the table. The old path maps the JSON status and never calls [`verdict`].
+#[derive(Clone, Debug)]
+pub struct CancelFacts {
+    pub pid: Option<u32>,
+    pub probe_missing: bool,
+    pub login_refused: bool,
+    pub latch_auth: bool,
+    pub product_failed: bool,
+    pub product_why: String,
+}
+
+/// Cancel-turn status from its JSON, not from [`verdict`] (S2C-R-201, red).
+pub fn cancel_verdict(facts: &CancelFacts) -> (Status, verdict::Row) {
+    if facts.product_failed {
+        (Status::Fail, verdict::Row::G)
+    } else {
+        (Status::Pass, verdict::Row::Pass)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1903,5 +2010,150 @@ mod tests {
                 .is_err_and(|e| e.starts_with("compat_pending"))
         );
         assert!(compat_holds(&Value::Null, &snap, "pi").is_err());
+    }
+
+    #[test]
+    fn driver_world_fate_keeps_k0_when_shutdown_fails_ra_m1() {
+        match world_fate(false, true) {
+            WorldFate::Keep { because } => {
+                assert_eq!(because, "host.shutdown returned false");
+            }
+            WorldFate::Remove => panic!("a failed shutdown must keep the K0 directory"),
+        }
+        match world_fate(true, false) {
+            WorldFate::Keep { because } => {
+                assert_eq!(because, "the turns' processes were not proven gone");
+            }
+            WorldFate::Remove => panic!("uncleared processes must keep the K0 directory"),
+        }
+        assert!(matches!(world_fate(true, true), WorldFate::Remove));
+    }
+
+    #[test]
+    fn driver_reconnect_holds_requires_upto_at_least_h1_ra_m6() {
+        let seqs = [2, 3];
+        assert!(!reconnect_holds(true, &seqs, &seqs, 3, 4));
+        assert!(reconnect_holds(true, &seqs, &seqs, 4, 4));
+        assert!(!reconnect_holds(false, &seqs, &seqs, 5, 4));
+    }
+
+    #[test]
+    fn driver_a_reconnect_error_is_not_observed_and_a_completed_miss_fails_any_turn() {
+        let err = json!({"error": "no public part", "not_observed": true});
+        assert_eq!(reconnect_failure(&err), None);
+        let missed = json!({"h0": 1, "h1": 4, "h": 3, "holds": false});
+        assert!(reconnect_failure(&missed).is_some());
+        assert_eq!(reconnect_failure(&json!({"holds": true})), None);
+    }
+
+    #[test]
+    fn driver_fault_cancel_stops_once_cancel_was_requested_ra_m9() {
+        assert!(!fault_cancels_now(false, false, true));
+        assert!(fault_cancels_now(false, false, false));
+        assert!(!fault_cancels_now(true, false, false));
+        assert!(!fault_cancels_now(false, true, false));
+    }
+
+    #[test]
+    fn driver_the_prefix_is_the_last_before_read_ra_m10() {
+        let first = vec![json!({"seq": 1})];
+        let last = vec![json!({"seq": 9})];
+        assert_eq!(prefix_items(&[first, last.clone()]), Some(&last));
+    }
+
+    #[test]
+    fn driver_a_missing_turn_names_its_upstream_by_the_agent_p1_cascade() {
+        // A developer with no attempt and no login refusal matches no turn (empty), so it does not cascade onto
+        // itself. qa and reviewer wait on the developer agent, whose Turn.name is "claude".
+        assert_eq!(upstream_agent("developer"), "");
+        assert_eq!(upstream_agent("qa"), "claude");
+        assert_eq!(upstream_agent("reviewer"), "claude");
+    }
+
+    #[test]
+    fn driver_contradiction_rule_counts_the_cancel_turn_of_the_same_agent() {
+        let normal = [
+            ("claude", "SETTLED"),
+            ("pi", "CANCELLED"),
+            ("codex", "SETTLED"),
+        ];
+        let names = settled_agents(&normal, true);
+        assert!(same_agent_success("claude", true, &names));
+        assert!(!same_agent_success("codex", true, &names));
+        let only_normal = settled_agents(&normal, false);
+        assert!(!same_agent_success("claude", true, &only_normal));
+        assert!(same_agent_success("claude", false, &only_normal));
+    }
+
+    #[test]
+    fn driver_a_non_fault_cancel_leaves_agent_output_not_observed() {
+        let seen = seen_of(
+            false,
+            "no reply before the driver's cancel",
+            false,
+            true,
+            Class::NeedsAgentOutputAfterF,
+        );
+        assert!(matches!(seen, Seen::NotObserved(_)), "{seen:?}");
+        let faulted = seen_of(false, "broken", true, false, Class::ProductAction);
+        assert!(matches!(faulted, Seen::Fails(_)), "{faulted:?}");
+    }
+
+    #[test]
+    fn driver_fault_cancelled_turns_fail_when_not_gone_within_16s() {
+        assert!(left_after_holds(false).is_err());
+        assert!(left_after_holds(true).is_ok());
+    }
+
+    #[test]
+    fn driver_a_first_request_fault_does_not_preempt_row_a_with_pre_f() {
+        assert_eq!(
+            assertion_class_before_f("prefix_before_end", true),
+            Class::NeedsAgentOutputAfterF
+        );
+        assert_eq!(
+            assertion_class_before_f("native_session", true),
+            Class::NeedsAgentOutputAfterF
+        );
+        assert_eq!(
+            assertion_class_before_f("prefix_before_end", false),
+            Class::PreFFact
+        );
+        assert_eq!(
+            assertion_class_before_f("frame_identity", true),
+            Class::PreFFact
+        );
+    }
+
+    #[test]
+    fn driver_cancel_turn_is_judged_by_verdict_not_its_json() {
+        let blocked = CancelFacts {
+            pid: None,
+            probe_missing: true,
+            login_refused: true,
+            latch_auth: false,
+            product_failed: false,
+            product_why: String::new(),
+        };
+        assert_eq!(
+            cancel_verdict(&blocked),
+            (Status::Blocked, verdict::Row::D),
+            "a login refusal with no pid is row (d), not a JSON PASS"
+        );
+        let acted = CancelFacts {
+            pid: Some(7),
+            probe_missing: false,
+            login_refused: false,
+            latch_auth: false,
+            product_failed: true,
+            product_why: "the open tool part has no public.gap".to_owned(),
+        };
+        let (status, row) = cancel_verdict(&acted);
+        assert_eq!(status, Status::Fail);
+        assert_eq!(
+            row,
+            verdict::Row::A,
+            "a product action with a pid is row (a)"
+        );
     }
 }
