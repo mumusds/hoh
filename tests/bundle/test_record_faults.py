@@ -971,6 +971,27 @@ LIVE_MUTANTS=[
                                                       for k in ('live:pi/1.8.0',) for w in ('','identity_before','identity_after')]),
 ]
 
+# S2B3-R-300/301 (fix round 2): Pi's re-review mutants O1/O2/O3/O6/O13 (they survived fix 1's check) and their
+# neighbours; each must turn the check red. The fault re-recording pi/1.8.0 has the same package path and release.
+C174,P180='live:codex/0.174.0','live:pi/1.8.0'
+FIX2_MUTANTS=[
+    ('O1 codex help_argv names a launcher outside the snapshot',[(C174,('help_argv',0),'/usr/local/bin/codex')]),
+    ('codex help_argv names another file of the snapshot',[(C174,('help_argv',0),lambda a:a.rsplit('/',1)[0]+'/codex-other')]),
+    ('O13 codex help_argv runs the app-server help for the exec help file',[(C174,('help_argv',1),'app-server')]),
+    ('codex help_argv without --help',[(C174,('help_argv',),lambda a:a[:2])]),
+    ('pi help_argv another probe',[(P180,('help_argv',),lambda a:a[:2]+['--version'])]),
+    ('pi help_argv names a node outside the shown form',[(P180,('help_argv',0),'/usr/bin/node')]),
+    ("O2 pi package_path shortened to <C'>/pi (still a prefix of the executed entry)",[(P180,('package_path',),lambda s:s.split('/pi/releases/')[0]+'/pi')]),
+    ('pi package_path one level deeper',[(P180,('package_path',),lambda s:s+'/dist')]),
+    ('O3 pi release another version',[(P180,('release',),'1.6.1')]),
+    ('pi release another version before and after too',[(P180,path,'1.6.1') for path in (('release',),('identity_before','release'),('identity_after','release'))]),
+    ('fault pi/1.8.0 package_path shortened',[('pi/1.8.0',('package_path',),lambda s:s.split('/pi/releases/')[0]+'/pi')]),
+    ('fault pi/1.8.0 release another version',[('pi/1.8.0',('release',),'1.6.1')]),
+    ('O6 codex recorded_cases without app-server-read-file-success',[(C174,('recorded_cases',),lambda c:[x for x in c if x!='app-server-read-file-success'])]),
+    ('codex recorded_cases with a case twice',[(C174,('recorded_cases',),lambda c:c+c[:1])]),
+    ('pi recorded_cases naming a case with no directory',[(P180,('recorded_cases',),lambda c:c+['rpc-other-case'])]),
+]
+
 class LiveSnapshotBinding(unittest.TestCase):
     """S2B3-R-100: the live recordings codex/0.174.0 and pi/1.8.0 bind the agent snapshot the fault re-recordings and
     the probe fixture bind (one agent_snapshot block, one node, each agent's relpaths and hashes the same everywhere and,
@@ -992,6 +1013,47 @@ class LiveSnapshotBinding(unittest.TestCase):
         self.assertEqual(failures(provs),set())
         for name,edits in LIVE_MUTANTS:
             with self.subTest(mutant=name):self.assertTrue(failures(changed(provs,*edits)),name)
+    def test_s2b3_fix2_301_every_help_package_release_and_case_list_mutant_turns_the_check_red(self):
+        # S2B3-R-301/300: help_argv is the block's launcher (codex; Pi's shown form) with the help probe of the hashed
+        # help file; Pi's package_path is the executed entry's package and its release the version and the executed
+        # entry's release directory; recorded_cases names each case directory once.
+        provs=self.provs();reg=registration_on_this_host(provs) or registration_stand_in(provs)
+        def failures(ps:dict[str,dict])->set[str]:
+            return set(binding_failures(ps,reg))|set(live_failures({k:v for k,v in ps.items() if k.startswith('live:')}))
+        self.assertEqual(failures(provs),set())
+        for name,edits in FIX2_MUTANTS:
+            with self.subTest(mutant=name):self.assertTrue(failures(changed(provs,*edits)),name)
+    def test_s2b3_fix2_300_every_case_directory_is_a_recorded_case_run_by_the_snapshot(self):
+        # S2B3-R-300: the set of case directories under each live version (the App Server schema export aside) equals
+        # its recorded_cases, and each case's meta.json is that case, run by the block's launcher (codex: argv[0]) or
+        # the block's node (Pi: final_entry_environ.exe) -- on a copy of the two live version directories.
+        t=tempfile.TemporaryDirectory(prefix='hoh-faults-live-cases-',dir=scratch_parent());self.addCleanup(t.cleanup);root=Path(t.name)
+        for v in LIVE:shutil.copytree(PROTOCOL/v,root/v)
+        live=live_bindings();self.assertEqual(live_failures(live,root),[])
+        codex,pi=root/'codex/0.174.0',root/'pi/1.8.0'
+        def red(why:str,undo:Callable[[],object])->None:
+            with self.subTest(mutant=why):
+                try:self.assertTrue(live_failures(live,root),why)
+                finally:undo()
+            self.assertEqual(live_failures(live,root),[],f'{why}: not undone')
+        def meta(case:Path,**edit)->Callable[[],object]:
+            f=case/'meta.json';old=f.read_text();f.write_text(json.dumps(json.loads(old)|edit));return lambda:f.write_text(old)
+        shutil.copytree(codex/'exec-read-file-success',codex/'exec-unlisted')  # a whole unlisted case, run by the right launcher
+        red('a codex case directory recorded_cases does not list',lambda:shutil.rmtree(codex/'exec-unlisted'))
+        shutil.copytree(pi/'rpc-read-file-success',pi/'rpc-unlisted')
+        red('a pi case directory recorded_cases does not list',lambda:shutil.rmtree(pi/'rpc-unlisted'))
+        (codex/'empty-dir').mkdir()
+        red('a directory without meta.json under codex',lambda:(codex/'empty-dir').rmdir())
+        shutil.move(codex/'app-server-read-file-success',root/'moved')
+        red('a listed codex case directory missing',lambda:shutil.move(root/'moved',codex/'app-server-read-file-success'))
+        m=json.loads((codex/'exec-read-file-success/meta.json').read_text())
+        red('a codex case run by another launcher',meta(codex/'exec-read-file-success',argv=['/usr/local/bin/codex',*m['argv'][1:]]))
+        red('a codex case meta.json of another case',meta(codex/'exec-read-file-success',case='app-server-read-file-success'))
+        m=json.loads((pi/'rpc-read-file-success/meta.json').read_text())
+        red('a pi case run by another node',meta(pi/'rpc-read-file-success',final_entry_environ=m['final_entry_environ']|{'exe':'/usr/bin/node'}))
+        red('a pi case argv not the shown entry',meta(pi/'rpc-read-file-success',argv=['/usr/bin/node',*m['argv'][1:]]))
+        (pi/'rpc-read-file-success/meta.json').write_text('{')
+        red('a pi case meta.json unreadable',lambda:(pi/'rpc-read-file-success/meta.json').write_text((PROTOCOL/'pi/1.8.0/rpc-read-file-success/meta.json').read_text()))
 
 class RuleTable(unittest.TestCase):
     """ADR-045 S2-b2 item 13: decision 6's rule table cites the re-recordings on the snapshot versions row by row; each
