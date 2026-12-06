@@ -681,6 +681,31 @@ class SnapshotInput(unittest.TestCase):
         self.assertEqual(snapshot_tool.delete(self.c,self.c.parent)['status'],'REFUSED');self.assertEqual(os.listdir(other/'.locks'),[])
         s.close();self.assertEqual(lock_state(self.lock()),'free')
         with self.assertRaises(record.SnapshotRefused):s.check()  # a post-verify needs the lock still held
+    # S2B3-R-302: while a Snapshot holds the use lock, a child the recorder starts (record.Proc, its own scope) and that
+    # child's descendants have no descriptor on the lock file: a member holding it would keep the snapshot "in use" for
+    # as long as it lives, and after a SIGKILLed recorder the lock would outlive the run.
+    @needs_scopes
+    def test_s2b3_fix2_302_no_member_of_a_child_s_scope_has_the_use_lock_open(self):
+        s=record.Snapshot(self.c);self.addCleanup(s.close);lock=os.path.realpath(self.lock())
+        def holders(pids:list[int])->list[tuple[int,str]]:
+            out=[]
+            for pid in pids:
+                try:fds=os.listdir(f'/proc/{pid}/fd')
+                except OSError:continue
+                for fd in fds:
+                    try:target=os.readlink(f'/proc/{pid}/fd/{fd}')
+                    except OSError:continue
+                    if target==lock:out.append((pid,fd))
+            return out
+        self.assertEqual(lock_state(self.lock()),'held');self.assertTrue(holders([os.getpid()]),'this process holds no descriptor on the lock')
+        self.addCleanup(record.stop_all)
+        p=record.Proc(['sh','-c','sleep 30 & sleep 30 & wait'],self.base,dict(os.environ))  # the child and two descendants
+        deadline=time.monotonic()+10
+        while len(record.members(p.cgroup))<3 and time.monotonic()<deadline:time.sleep(0.02)
+        scope=record.members(p.cgroup)
+        self.assertGreaterEqual(len(scope),3,scope);self.assertIn(p.p.pid,scope)
+        self.assertEqual(holders(scope),[],scope)
+        p.terminate();self.assertEqual(lock_state(self.lock()),'held')
     # S2B3-R-101: on a snapshot the C' is bound read-only in Pi's namespace too (as record_faults.py binds it), and each
     # child reports it among its watched mounts; S1-b's auth.json and ~/.pi binds are unchanged.
     def test_s2b3_fix1_101_pi_s_namespace_binds_the_snapshot_read_only(self):

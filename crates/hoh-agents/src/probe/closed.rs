@@ -784,6 +784,187 @@ mod tests {
     }
 
     #[test]
+    fn test_011_05_s2b3_fix2_350_display_decision_absent_reads_only_a_closed_object_variant() {
+        // S2B3-R-350: the rule reads the agentMessage variant's `properties` only, so the variant must be an object
+        // schema with no keyword but type "object", properties, required (names of its properties) and annotations
+        // without a schema or an instance as value. Every other keyword could add or allow a member the rule does not
+        // read (agy's probe P1: allOf adding moderation, additionalProperties true, a subset of the reviewed members
+        // with an allOf): undecided, never yes. The recorded variants carry only type, properties, required and title.
+        let decided = |edit: &dyn Fn(&mut Value)| {
+            let mut file = export("0.166.0");
+            edit(agent_message(&mut file));
+            display(&file)
+        };
+        let moderation = json!({"properties": {"moderation": {"type": "null"}}});
+        let reviewed_subset = |v: &mut Value| {
+            let ty = v["properties"]["type"].clone();
+            v["properties"] = json!({"type": ty});
+            v["required"] = json!(["type"]);
+        };
+        type Edit<'a> = Box<dyn Fn(&mut Value) + 'a>;
+        let keywords: Vec<(&str, Edit<'_>)> = vec![
+            (
+                "allOf",
+                Box::new(|v: &mut Value| v["allOf"] = json!([moderation])),
+            ),
+            ("allOf", {
+                let (subset, m) = (reviewed_subset, moderation.clone());
+                Box::new(move |v: &mut Value| {
+                    subset(v);
+                    v["allOf"] = json!([m]);
+                })
+            }),
+            (
+                "anyOf",
+                Box::new(|v: &mut Value| v["anyOf"] = json!([moderation, {}])),
+            ),
+            (
+                "oneOf",
+                Box::new(|v: &mut Value| v["oneOf"] = json!([moderation])),
+            ),
+            (
+                "$ref",
+                Box::new(|v: &mut Value| v["$ref"] = json!("#/definitions/AgentMessageModeration")),
+            ),
+            (
+                "additionalProperties",
+                Box::new(|v: &mut Value| v["additionalProperties"] = json!(true)),
+            ),
+            (
+                "additionalProperties",
+                Box::new(|v: &mut Value| v["additionalProperties"] = json!({"type": "object"})),
+            ),
+            (
+                "additionalProperties",
+                Box::new(|v: &mut Value| v["additionalProperties"] = json!(false)),
+            ),
+            (
+                "patternProperties",
+                Box::new(|v: &mut Value| v["patternProperties"] = json!({"^mod": {}})),
+            ),
+            (
+                "not",
+                Box::new(|v: &mut Value| v["not"] = json!({"required": ["x"]})),
+            ),
+            (
+                "if",
+                Box::new(|v: &mut Value| {
+                    v["if"] = json!({});
+                    v["then"] = json!(moderation);
+                    v["else"] = json!({});
+                }),
+            ),
+            (
+                "dependencies",
+                Box::new(|v: &mut Value| v["dependencies"] = json!({"text": moderation})),
+            ),
+            (
+                "propertyNames",
+                Box::new(|v: &mut Value| v["propertyNames"] = json!({"maxLength": 64})),
+            ),
+            (
+                "definitions",
+                Box::new(|v: &mut Value| v["definitions"] = json!({"M": moderation})),
+            ),
+            (
+                "default",
+                Box::new(|v: &mut Value| v["default"] = json!({"moderation": null})),
+            ),
+            (
+                "examples",
+                Box::new(|v: &mut Value| v["examples"] = json!([{"moderation": null}])),
+            ),
+            (
+                "x-hoh-future",
+                Box::new(|v: &mut Value| v["x-hoh-future"] = json!(true)),
+            ),
+        ];
+        for (keyword, edit) in &keywords {
+            let (truth, why) = decided(edit.as_ref());
+            assert_eq!(truth, Truth::Unknown, "{keyword}: {why}");
+            assert!(why.contains(keyword), "{keyword} in {why}");
+        }
+        // The type must be the one string "object"; required must list names of its properties.
+        let shapes: Vec<(&str, Edit<'_>)> = vec![
+            (
+                "no type",
+                Box::new(|v: &mut Value| {
+                    v.as_object_mut().expect("object").remove("type");
+                }),
+            ),
+            (
+                "type string",
+                Box::new(|v: &mut Value| v["type"] = json!("string")),
+            ),
+            (
+                "type list",
+                Box::new(|v: &mut Value| v["type"] = json!(["object"])),
+            ),
+            (
+                "type list with null",
+                Box::new(|v: &mut Value| v["type"] = json!(["object", "null"])),
+            ),
+            (
+                "required names an undescribed member",
+                Box::new(|v: &mut Value| {
+                    v["required"] = json!(["id", "moderation", "text", "type"])
+                }),
+            ),
+            (
+                "required no list",
+                Box::new(|v: &mut Value| v["required"] = json!("id")),
+            ),
+            (
+                "required not of names",
+                Box::new(|v: &mut Value| v["required"] = json!(["id", 7])),
+            ),
+            (
+                "properties no map",
+                Box::new(|v: &mut Value| v["properties"] = json!([])),
+            ),
+        ];
+        for (shape, edit) in &shapes {
+            let (truth, why) = decided(edit.as_ref());
+            assert_eq!(truth, Truth::Unknown, "{shape}: {why}");
+        }
+        // Annotations whose value is no schema and no instance change nothing: still yes. No required at all: yes.
+        for (annotation, value) in [
+            ("description", json!("An agent message.")),
+            ("$comment", json!("generated")),
+            ("readOnly", json!(true)),
+            ("writeOnly", json!(false)),
+            ("title", json!("AgentMessageThreadItem")),
+        ] {
+            let (truth, why) = decided(&|v: &mut Value| v[annotation] = value.clone());
+            assert_eq!(truth, Truth::Yes, "{annotation}: {why}");
+        }
+        let (truth, why) = decided(&|v: &mut Value| {
+            v.as_object_mut().expect("object").remove("required");
+        });
+        assert_eq!(truth, Truth::Yes, "{why}");
+        // The recorded variants: 0.166.0 yes, 0.171.0 and 0.174.0 no (unchanged by the closed reading).
+        for (version, want) in [
+            ("0.166.0", Truth::Yes),
+            ("0.171.0", Truth::No),
+            ("0.174.0", Truth::No),
+        ] {
+            let mut file = export(version);
+            let keys: BTreeSet<String> = agent_message(&mut file)
+                .as_object()
+                .expect("object")
+                .keys()
+                .cloned()
+                .collect();
+            assert_eq!(
+                keys,
+                BTreeSet::from(["properties", "required", "title", "type"].map(String::from)),
+                "{version}"
+            );
+            assert_eq!(display(&file).0, want, "{version}");
+        }
+    }
+
+    #[test]
     fn test_027_01_s2b3_schema_closed_is_not_run_on_the_snapshot_s_0_174_0() {
         // M4-T11 S2-b3: the agent snapshot's codex 0.174.0 selects the family, but its subgraph still has the members
         // the reviewed snapshot lacks (S2-b' decides moderation/display): undecided, never PASS.

@@ -979,10 +979,12 @@ fn test_027_01_codex_0_171_0_selects_the_family_but_its_public_group_is_not_run(
     // agentMessage.moderation; M4-T11 S2-b3 fix 1), every other exec case passes.
     let exec = public::summarize(&cases, Transport::Exec);
     assert_eq!(
-        (exec.status, exec.failed),
+        (exec.status, exec.failed, exec.not_run, exec.missing),
         (
             SuiteStatus::Fail,
-            vec!["display_decision_absent".to_owned()]
+            vec!["display_decision_absent".to_owned()],
+            vec![],
+            vec![]
         )
     );
     Ok(())
@@ -993,7 +995,8 @@ fn test_027_01_s2b3_codex_0_174_0_selects_the_family_but_its_app_server_group_is
     // M4-T11 S2-b3: the agent snapshot's codex 0.174.0 as recorded (helps and schema export). The members its subgraph
     // has beyond the reviewed snapshot (agentMessage moderation/display among them; S2-b' decides them) keep
     // schema_closed NOT_RUN and so its App Server group NOT_RUN, while the core cases decide the status on their own;
-    // its exec group passes. The detail is printed for the slice's record (--nocapture).
+    // its exec group fails on display_decision_absent alone (M4-T11 S2-b3 fix 1: exec withdrawn). The detail is printed
+    // for the slice's record (--nocapture).
     let bin = Bin::new()?;
     codex_as_recorded(
         &bin,
@@ -1028,10 +1031,12 @@ fn test_027_01_s2b3_codex_0_174_0_selects_the_family_but_its_app_server_group_is
     // Its exec group fails on the display decision exec drops (M4-T11 S2-b3 fix 1: exec withdrawn).
     let exec = public::summarize(&cases, Transport::Exec);
     assert_eq!(
-        (exec.status, exec.failed),
+        (exec.status, exec.failed, exec.not_run, exec.missing),
         (
             SuiteStatus::Fail,
-            vec!["display_decision_absent".to_owned()]
+            vec!["display_decision_absent".to_owned()],
+            vec![],
+            vec![]
         )
     );
     Ok(())
@@ -1115,10 +1120,17 @@ fn test_011_05_s2b3_fix1_exec_of_a_moderation_capable_codex_is_unsupported_namin
             assert!(detail.contains(named), "{version}: {named} in {detail}");
         }
         assert_eq!(
-            (summary.status, summary.failed.clone()),
+            (
+                summary.status,
+                summary.failed.clone(),
+                summary.not_run.clone(),
+                summary.missing.clone()
+            ),
             (
                 SuiteStatus::Fail,
-                vec!["display_decision_absent".to_owned()]
+                vec!["display_decision_absent".to_owned()],
+                vec![],
+                vec![]
             ),
             "{version}"
         );
