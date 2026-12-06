@@ -5,6 +5,11 @@
 //! A shell background job redirected from `/dev/tty` would leave fd 0 as the `/dev/tty` node, and this
 //! test process (no controlling terminal) gets ENXIO when it opens that path.
 //!
+//! Lifetime (T07S3B-R-101/R-102): Drop ends what a test started by pid and start time. A test killed
+//! by a signal runs no Drop, so the tmux client, the ssh client and the test sshd get
+//! PR_SET_PDEATHSIG (`setpriv --pdeathsig TERM`), and the pane's foreman follows the test process
+//! and ends its application when the test is gone (see `FOREMAN_PY`).
+//!
 //! Each test binary uses a subset of this module (the direct suite does not measure every path).
 #![allow(dead_code)]
 
@@ -271,12 +276,26 @@ impl Drop for Supervision {
     fn drop(&mut self) {
         preserve_temp(&self.temp.path);
         if let Some(sock) = &self.tmux_socket {
-            if let Ok(bin) = tmux_bin() {
-                let _ = Command::new(bin)
+            // At most 5 s for `kill-server` (T07S3B-R-107); then the server's registered pid and
+            // start time get KILL below. The tmux command itself is this test's child.
+            if let Ok(bin) = tmux_bin()
+                && let Ok(mut kill) = Command::new(bin)
                     .args(["-S"])
                     .arg(sock)
                     .arg("kill-server")
-                    .output();
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            {
+                let end = Instant::now() + Duration::from_secs(5);
+                while kill.try_wait().ok().flatten().is_none() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if kill.try_wait().ok().flatten().is_none() {
+                    let _ = kill.kill();
+                    let _ = kill.wait();
+                }
             }
             if let Some((pid, start)) = &self.tmux_server {
                 let end = Instant::now() + Duration::from_secs(2);
@@ -378,6 +397,26 @@ fn setsid_bin() -> R<PathBuf> {
         .map(PathBuf::from)
         .find(|p| p.exists())
         .ok_or_else(|| "setsid is not installed".into())
+}
+
+/// `setpriv --pdeathsig TERM -- <program>`: the kernel sends TERM when the spawning test thread
+/// ends, also when the test is killed by a signal and runs no Drop (T07S3B-R-101/R-102). setpriv
+/// sets PR_SET_PDEATHSIG and execs: the pid and start time stay the program's.
+fn setpriv_bin() -> R<PathBuf> {
+    ["/usr/bin/setpriv", "/bin/setpriv"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        .ok_or_else(|| "setpriv is not installed".into())
+}
+
+fn pdeath_args(program: &Path) -> Vec<String> {
+    vec![
+        "--pdeathsig".into(),
+        "TERM".into(),
+        "--".into(),
+        program.display().to_string(),
+    ]
 }
 
 fn sh_quote(text: &str) -> String {
@@ -590,15 +629,7 @@ fn pane_script(body: &str) -> String {
     format!("#!/bin/sh\n{body}\n")
 }
 
-fn hoh_body(
-    status: &Path,
-    pidfile: &Path,
-    project: &Path,
-    hoh: &str,
-    run: &str,
-    foreman: &Path,
-    env: &[(String, String)],
-) -> String {
+fn hoh_body(project: &Path, foreman: &Path, foreman_env: &str, env: &[(String, String)]) -> String {
     let exports = env
         .iter()
         .map(|(k, v)| format!("export {k}={}", sh_quote(v)))
@@ -607,36 +638,110 @@ fn hoh_body(
     // Foreground `exec` keeps the pane PTY as stdin. The foreman forks `hoh`, so STOP hits the
     // application and not tmux's direct child. See the module comment for the `/dev/tty` ENXIO.
     format!(
-        "{exports}\ncd {}\nexport HOH_BIN={}\nexport HOH_RUN={}\nexport HOH_PIDFILE={}\nexport HOH_STATUS={}\nexec /usr/bin/python3 {}\n",
+        "{exports}\ncd {}\n{foreman_env}exec /usr/bin/python3 {}\n",
         sh_quote(&project.display().to_string()),
-        sh_quote(hoh),
-        sh_quote(run),
-        sh_quote(&pidfile.display().to_string()),
-        sh_quote(&status.display().to_string()),
         sh_quote(&foreman.display().to_string()),
     )
 }
 
-/// Inherits the pane PTY, forks `hoh` with that slave as stdin, records pid and start time, then
-/// the shell-style wait status (128+signal). `fields[19]` is `starttime`, matching `identity::start_id`.
-const FOREMAN_PY: &str = r#"import os, pathlib
+/// Inherits the pane PTY, forks the application (`HOH_CHILD_ARGV`) with that slave as stdin, records
+/// its pid and start time, then the shell-style wait status (128+signal). `fields[19]` is
+/// `starttime`, matching `identity::start_id`.
+///
+/// It also ties the pane to the test's life (T07S3B-R-101): a test killed by a signal runs no Drop.
+/// The foreman watches the test process (`HOH_OWNER_PID` with its start time) and takes TERM, HUP
+/// and INT (tmux `kill-server`, an SSH hangup). When the test is gone or a signal came, it CONTs the
+/// application (the test may have left it stopped), TERMs it, KILLs it after 3 s, and exits: the
+/// pane closes and tmux's `exit-empty` ends the server. When the test is gone it also TERMs the
+/// test sshd registered in `sshd.ident` (pid and start time) and removes the owned temp dir, both
+/// only when their identity (start time; device and inode) still matches.
+const FOREMAN_PY: &str = r#"import json, os, pathlib, shutil, signal, time
+def start_of(pid):
+    try:
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    return stat[stat.rfind(b")") + 1:].split()[19].decode()
+stop = []
+for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(s, lambda n, f: stop.append(n))
+go = os.environ.get("HOH_GO")
+while go and not os.path.exists(go) and not stop:
+    time.sleep(0.01)
+argv = json.loads(os.environ["HOH_CHILD_ARGV"])
 child = os.fork()
 if child == 0:
     try:
-        os.execv(os.environ["HOH_BIN"], [os.environ["HOH_BIN"], "attach", os.environ["HOH_RUN"]])
+        os.execv(argv[0], argv)
     except OSError:
         os._exit(127)
-stat = pathlib.Path(f"/proc/{child}/stat").read_bytes()
-i = stat.rfind(b")")
-fields = stat[i + 1:].split()
-pathlib.Path(os.environ["HOH_PIDFILE"]).write_text(f"{child}\n{fields[19].decode()}\n")
-_pid, st = os.waitpid(child, 0)
-if os.WIFSIGNALED(st):
-    code = 128 + os.WTERMSIG(st)
-else:
-    code = os.WEXITSTATUS(st)
+pathlib.Path(os.environ["HOH_PIDFILE"]).write_text(f"{child}\n{start_of(child)}\n")
+owner = int(os.environ["HOH_OWNER_PID"])
+owner_start = os.environ["HOH_OWNER_START"]
+st = None
+reason = None
+while st is None:
+    pid, status = os.waitpid(child, os.WNOHANG)
+    if pid == child:
+        st = status
+    elif stop:
+        reason = f"signal {stop[0]}"
+    elif start_of(owner) != owner_start:
+        reason = "owner gone"
+    if reason is not None and st is None:
+        os.kill(child, signal.SIGCONT)
+        os.kill(child, signal.SIGTERM)
+        end = time.monotonic() + 3
+        while st is None and time.monotonic() < end:
+            pid, status = os.waitpid(child, os.WNOHANG)
+            if pid == child:
+                st = status
+            else:
+                time.sleep(0.02)
+        if st is None:
+            os.kill(child, signal.SIGKILL)
+            _pid, st = os.waitpid(child, 0)
+    elif st is None:
+        time.sleep(0.05)
+code = 128 + os.WTERMSIG(st) if os.WIFSIGNALED(st) else os.WEXITSTATUS(st)
 pathlib.Path(os.environ["HOH_STATUS"]).write_text(str(code))
+if reason is not None:
+    pathlib.Path(os.environ["HOH_STATUS"] + ".ended").write_text(reason)
+if reason == "owner gone":
+    owned = os.environ["HOH_OWNED_DIR"]
+    try:
+        pid_s, sshd_start = pathlib.Path(owned, "sshd.ident").read_text().split()
+        if start_of(int(pid_s)) == sshd_start:
+            os.kill(int(pid_s), signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    try:
+        meta = os.lstat(owned)
+        if (meta.st_dev, meta.st_ino) == (int(os.environ["HOH_OWNED_DEV"]), int(os.environ["HOH_OWNED_INO"])):
+            shutil.rmtree(owned, ignore_errors=True)
+    except OSError:
+        pass
 "#;
+
+/// The foreman's environment: the child it forks, where it reports, and whose life it follows.
+fn foreman_exports(sup: &Supervision, argv: &[&str], pidfile: &Path, status: &Path) -> R<String> {
+    let me = std::process::id();
+    let start = hoh_agents::identity::start_id(me)?.ok_or("test process start time")?;
+    let pairs = [
+        ("HOH_CHILD_ARGV", serde_json::to_string(argv)?),
+        ("HOH_PIDFILE", pidfile.display().to_string()),
+        ("HOH_STATUS", status.display().to_string()),
+        ("HOH_OWNER_PID", me.to_string()),
+        ("HOH_OWNER_START", start),
+        ("HOH_OWNED_DIR", sup.temp.path.display().to_string()),
+        ("HOH_OWNED_DEV", sup.temp.dev.to_string()),
+        ("HOH_OWNED_INO", sup.temp.ino.to_string()),
+    ];
+    Ok(pairs
+        .iter()
+        .map(|(k, v)| format!("export {k}={}\n", sh_quote(v)))
+        .collect())
+}
 
 const DIRECT_PY: &str = "import os,pathlib\npid=os.getpid()\nstat=pathlib.Path(f'/proc/{pid}/stat').read_bytes()\ni=stat.rfind(b')')\nfields=stat[i+1:].split()\npathlib.Path(os.environ['HOH_PIDFILE']).write_text(f'{pid}\\n{fields[19].decode()}\\n')\nos.execv(os.environ['HOH_BIN'],[os.environ['HOH_BIN'],'attach',os.environ['HOH_RUN']])\n";
 
@@ -748,17 +853,10 @@ fn launch_wrapped(
     let script = dir.join("pane.sh");
     let foreman = dir.join("foreman.py");
     fs::write(&foreman, FOREMAN_PY)?;
+    let foreman_env = foreman_exports(&sup, &[world::HOH, "attach", run], &pidfile, &status)?;
     fs::write(
         &script,
-        pane_script(&hoh_body(
-            &status,
-            &pidfile,
-            &world.project(),
-            world::HOH,
-            run,
-            &foreman,
-            &env,
-        )),
+        pane_script(&hoh_body(&world.project(), &foreman, &foreman_env, &env)),
     )?;
     let mut child = spawn_kind(kind, pty, world, &mut sup, &script)?;
     match wait_app(&pidfile, "hoh") {
@@ -820,14 +918,19 @@ fn spawn_kind(
         let port = fs::read_to_string(sup.temp.path.join("port"))?;
         let mut args = ssh_args(&sup.temp.path, port.trim());
         args.push("127.0.0.1".into());
+        // The remote HOME is the owned temp dir, as in `spawn_measure` (T07S3B-R-105): the remote
+        // tmux never reads the user's files. The pane script exports the world's own HOME for hoh.
         args.push(format!(
-            "exec env TERM=xterm-256color LC_ALL=C.UTF-8 /bin/sh -c {}",
+            "exec env TERM=xterm-256color LC_ALL=C.UTF-8 HOME={} /bin/sh -c {}",
+            sh_quote(&sup.temp.path.display().to_string()),
             sh_quote(&inner.0)
         ));
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut wrapped = pdeath_args(Path::new("/usr/bin/ssh"));
+        wrapped.extend(args);
+        let refs: Vec<&str> = wrapped.iter().map(String::as_str).collect();
         world.spawn_pty_with(
             pty,
-            std::ffi::OsStr::new("/usr/bin/ssh"),
+            setpriv_bin()?.as_os_str(),
             &refs,
             true,
             &[("LC_ALL", std::ffi::OsStr::new("C.UTF-8"))],
@@ -836,10 +939,15 @@ fn spawn_kind(
         let tmux = tmux_bin()?;
         let conf = sup.temp.path.join("tmux.conf");
         let sock = inner.1;
+        let wrapped = pdeath_args(&tmux);
         world.spawn_pty_with(
             pty,
-            tmux.as_os_str(),
+            setpriv_bin()?.as_os_str(),
             &[
+                wrapped[0].as_str(),
+                wrapped[1].as_str(),
+                wrapped[2].as_str(),
+                wrapped[3].as_str(),
                 "-S",
                 sock.to_str().ok_or("socket")?,
                 "-f",
@@ -974,7 +1082,8 @@ fn start_sshd(sup: &mut Supervision) -> R<u16> {
     );
     fs::write(dir.join("sshd.conf"), &cfg)?;
     fs::write(dir.join("port"), port.to_string())?;
-    let child = Command::new(sshd)
+    let child = Command::new(setpriv_bin()?)
+        .args(pdeath_args(Path::new(sshd)))
         .args(["-D", "-e", "-f"])
         .arg(dir.join("sshd.conf"))
         .stdin(Stdio::null())
@@ -984,6 +1093,10 @@ fn start_sshd(sup: &mut Supervision) -> R<u16> {
     let sshd_pid = child.id();
     sup.sshd_start = hoh_agents::identity::start_id(sshd_pid)?;
     sup.sshd = Some(child);
+    // The foreman ends this listener by its identity if the test dies without Drop (R-102).
+    if let Some(start) = &sup.sshd_start {
+        fs::write(dir.join("sshd.ident"), format!("{sshd_pid} {start}\n"))?;
+    }
     let end = Instant::now() + WAIT;
     while Instant::now() < end {
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -1039,13 +1152,24 @@ pub(crate) fn measure(kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
     let dir = sup.temp.path.clone();
     let pidfile = dir.join("app.pid");
     let log = dir.join("recv.bin");
-    fs::write(dir.join("rec.py"), REC_PY)?;
+    let rec = dir.join("rec.py");
+    fs::write(&rec, REC_PY)?;
+    let foreman = dir.join("foreman.py");
+    fs::write(&foreman, FOREMAN_PY)?;
     let script = dir.join("pane.sh");
+    // The recorder is the foreman's child, as hoh is in the keyboard phase: a STOPped recorder is
+    // CONTed and ended when the test dies (T07S3B-R-101).
+    let rec_path = rec.display().to_string();
+    let foreman_env = foreman_exports(
+        &sup,
+        &["/usr/bin/python3", rec_path.as_str()],
+        &pidfile,
+        &dir.join("rec.status"),
+    )?;
     let body = format!(
-        "export HOH_PIDFILE={}\nexport HOH_LOG={}\nexport LC_ALL=C.UTF-8\n/usr/bin/python3 {}\necho done\n",
-        sh_quote(&pidfile.display().to_string()),
+        "export HOH_LOG={}\nexport LC_ALL=C.UTF-8\n{foreman_env}exec /usr/bin/python3 {}\n",
         sh_quote(&log.display().to_string()),
-        sh_quote(&dir.join("rec.py").display().to_string()),
+        sh_quote(&foreman.display().to_string()),
     );
     fs::write(&script, pane_script(&body))?;
     let mut pty = Pty::new(super::ROWS, super::COLS)?;
@@ -1063,6 +1187,11 @@ pub(crate) fn measure(kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
         if !hoh_agents::identity::signal_if_same(app, &start, rustix::process::Signal::STOP)? {
             return Err("STOP was not delivered to the recorder".into());
         }
+        // Every return from here CONTs the recorder first (T07S3B-R-103).
+        let held = Held {
+            pid: app,
+            start: start.clone(),
+        };
         wait_state(app, 'T', Duration::from_secs(2))?;
         pty.send(sent.as_slice())?;
         // A wrapper may keep the bytes (tmux holds a bracketed-paste start until the end
@@ -1083,7 +1212,7 @@ pub(crate) fn measure(kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
                 }
             },
         };
-        let _ = hoh_agents::identity::signal_if_same(app, &start, rustix::process::Signal::CONT);
+        drop(held);
         let received = wait_log(&log, got_len, queued, Duration::from_secs(3))?;
         got_len += received.len();
         rows.push((sent, received));
@@ -1092,6 +1221,22 @@ pub(crate) fn measure(kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
     finish_child(&mut child);
     drop(sup);
     Ok(rows)
+}
+
+/// A STOPped recorder, CONTed on drop (by pid and start time), also on an early return.
+struct Held {
+    pid: u32,
+    start: String,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = hoh_agents::identity::signal_if_same(
+            self.pid,
+            &self.start,
+            rustix::process::Signal::CONT,
+        );
+    }
 }
 
 fn finish_child(child: &mut Hoh) {
@@ -1230,10 +1375,12 @@ fn spawn_measure(kind: Kind, pty: &Pty, sup: &mut Supervision, script: &Path) ->
             sh_quote(&home.display().to_string()),
             sh_quote(&run)
         ));
+        let mut wrapped = pdeath_args(Path::new("/usr/bin/ssh"));
+        wrapped.extend(args);
         spawn_raw(
             pty,
-            Path::new("/usr/bin/ssh"),
-            &args,
+            &setpriv_bin()?,
+            &wrapped,
             &[
                 ("HOME", home.as_os_str()),
                 ("PATH", std::ffi::OsStr::new("/usr/bin:/bin")),
@@ -1246,23 +1393,25 @@ fn spawn_measure(kind: Kind, pty: &Pty, sup: &mut Supervision, script: &Path) ->
         let conf = home.join("tmux.conf");
         let sock = home.join("tmux.sock");
         let pane = format!("/bin/sh {}", sh_quote(&script.display().to_string()));
+        let mut wrapped = pdeath_args(&tmux);
+        wrapped.extend([
+            "-S".into(),
+            sock.display().to_string(),
+            "-f".into(),
+            conf.display().to_string(),
+            "new-session".into(),
+            "-s".into(),
+            "s3b".into(),
+            "-x".into(),
+            super::COLS.to_string(),
+            "-y".into(),
+            super::ROWS.to_string(),
+            pane,
+        ]);
         spawn_raw(
             pty,
-            &tmux,
-            &[
-                "-S".into(),
-                sock.display().to_string(),
-                "-f".into(),
-                conf.display().to_string(),
-                "new-session".into(),
-                "-s".into(),
-                "s3b".into(),
-                "-x".into(),
-                super::COLS.to_string(),
-                "-y".into(),
-                super::ROWS.to_string(),
-                pane,
-            ],
+            &setpriv_bin()?,
+            &wrapped,
             &[
                 ("HOME", home.as_os_str()),
                 ("PATH", std::ffi::OsStr::new("/usr/bin:/bin")),
