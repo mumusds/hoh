@@ -326,7 +326,12 @@
      "dynamicToolCall",
      "mcpToolCall",
      "userMessage"
-    ]
+    ],
+    "thread_item_members_absent": {
+     "agentMessage": [
+      "moderation"
+     ]
+    }
    },
    "applicability": {
     "message": "mapped",
@@ -354,6 +359,141 @@
     "wait_absent",
     "schema_closed",
     "reviewed_keys"
+   ]
+  },
+  {
+   "id": "codex-app-server-v2",
+   "agent": "codex",
+   "transport": "app-server",
+   "mapping_revision": 1,
+   "active": true,
+   "normalizer_version": "0.174.0",
+   "reference_versions": [
+    {
+     "version": "0.174.0",
+     "role": "recorded-reference",
+     "provenance": {
+      "path": "tests/fixtures/protocol/codex/0.174.0/provenance.json",
+      "sha256": "c02e519732ea9535590447b0c7a9927bf9375c42a06d250f258858f2e67e5895"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/codex/0.174.0/known-frames.json",
+      "sha256": "49304650c551dd463e6d3ced983b72bc2e8e58bf6ac40fb77f3c979d1239c848"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/codex/0.174.0/app-server-read-file-success/stdout.jsonl",
+       "sha256": "0dc8eedf36ee53ec842a70311eeab097db5e447ac9e48372a356edbe66e37995"
+      },
+      {
+       "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/ServerNotification.json",
+       "sha256": "dd20650a4616e0cf5f2609d57c2649bf0c57b2b2f492941763cd16a64275f67d"
+      }
+     ],
+     "evidence": "M4-T11 S2-b' (CR-054, owner option A): the agent snapshot's codex 0.174.0 (snap-20261205-ac36c23c147a, recorded in S2-b3) adds agentMessage.moderation, the final answer's display decision (rust-v0.174.0: set only on a final_answer's item/completed; deltas and item/started are not gated), so its final answers are held until item/completed and published whole by that decision; a family of its own (ADR-043 decision 3: the agentMessage publication cannot be shared with codex-app-server-v1, and v1's snapshot stays 0.166.0's). Its reviewed subgraph (schema-snapshot.json, by an independent reader) adds, beside v1's: AgentMessageModeration, AgentMessageDisplay, AnswerAnnotation, AnswerReplacement, BlockReason, HelplineSubject, TrustedContacts (mapped: read by the hold's strict reader, the categories alone published), PromptWellbeingResult (reviewed_ignored), ItemCompletedNotification.contentTokenCount and mcpToolCall.environmentId (reviewed_ignored), CodexErrorInfo's new variants and UserInput's url|fileId (reviewed_ignored, as v1's); every frame of app-server-read-file-success is inside its reviewed keys; the registry adds thread/search/partial and thread/section/changed (never projected). 0.171.0's App Server is no version of it: its subgraph differs (no promptWellbeingResults, CodexErrorInfo's older variants) and its source was not verified (CR-054 section 6)."
+    }
+   ],
+   "known_frames": [
+    {
+     "path": "tests/fixtures/protocol/codex/0.174.0/known-frames.json",
+     "sections": [
+      [
+       "app_server",
+       "notifications"
+      ],
+      [
+       "app_server",
+       "requests"
+      ]
+     ]
+    }
+   ],
+   "fixtures": [],
+   "public_fixture": {
+    "path": "crates/hoh-agents/src/compat/fixtures/public/codex-app-server-v2.json",
+    "sha256": "3058aa2dade9aa716fa57197cbf95ed1094d6ea270325b4e86cd6ffc25e54c8b"
+   },
+   "public_derived_from": [
+    {
+     "path": "tests/fixtures/protocol/codex/0.174.0/app-server-read-file-success/stdout.jsonl",
+     "sha256": "0dc8eedf36ee53ec842a70311eeab097db5e447ac9e48372a356edbe66e37995"
+    },
+    {
+     "path": "tests/fixtures/protocol/codex/0.174.0/app-server-schema/ServerNotification.json",
+     "sha256": "dd20650a4616e0cf5f2609d57c2649bf0c57b2b2f492941763cd16a64275f67d"
+    }
+   ],
+   "reviewed_keys": {
+    "path": "tests/fixtures/protocol/families/codex-app-server-v2/reviewed-keys.json",
+    "sha256": "f439f29773a5e3b07e728d69e68921288d4f30a12282131ba8c2dbdba2bdadf3"
+   },
+   "schema_snapshot": {
+    "path": "tests/fixtures/protocol/families/codex-app-server-v2/schema-snapshot.json",
+    "sha256": "fa862aa1fe53e03c3c36eb587c1dc4f338e90a4aa84908a1e52a0ae0069d10ec"
+   },
+   "final_answer_hold": {
+    "thread_item_type": "agentMessage",
+    "decision_member": "moderation",
+    "evidence": "CR-054 sections 3.1 to 3.8; rust-v0.174.0 codex-rs: the display decision (AgentMessageModeration.display) is only on the final answer's item/completed, its deltas and item/started are not gated; turn/moderationMetadata is experimental (not received without experimentalApi)."
+   },
+   "selection": {
+    "kind": "schema",
+    "file": "ServerNotification.json",
+    "methods": [
+     "error",
+     "item/agentMessage/delta",
+     "item/completed",
+     "item/started",
+     "thread/tokenUsage/updated"
+    ],
+    "methods_absent": [],
+    "thread_item_types": [
+     "agentMessage",
+     "collabAgentToolCall",
+     "commandExecution",
+     "contextCompaction",
+     "dynamicToolCall",
+     "mcpToolCall",
+     "userMessage"
+    ],
+    "thread_item_members": {
+     "agentMessage": [
+      "moderation"
+     ]
+    }
+   },
+   "applicability": {
+    "message": "mapped",
+    "delta": "mapped",
+    "tool": "mapped",
+    "error": "mapped",
+    "usage": "mapped",
+    "compaction": "mapped",
+    "retry": "unmapped",
+    "wait": "absent"
+   },
+   "cases": [
+    "family_selection",
+    "message",
+    "tool_start",
+    "tool_end",
+    "error",
+    "usage",
+    "compaction",
+    "retry",
+    "malformed",
+    "unknown",
+    "interrupted",
+    "delta",
+    "wait_absent",
+    "schema_closed",
+    "reviewed_keys",
+    "hold_show",
+    "hold_hide",
+    "hold_block",
+    "hold_restricted",
+    "hold_unfinished",
+    "hold_streamed_restricted"
    ]
   },
   {

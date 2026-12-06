@@ -222,6 +222,10 @@ pub struct Normalizer {
     /// Blocks, or Pi message prefixes, a frame outside the review touched: nothing more of them is published and they
     /// never complete; what they published before stays, a gap marks the rest.
     tainted: BTreeSet<String>,
+    /// Whether the channel's family holds final answers until their item/completed (CR-054: codex-app-server-v2).
+    hold: bool,
+    /// Under [`Self::hold`], what is known of each agentMessage by its item id (fixed size: no text, CR-054 section 3.3).
+    held: BTreeMap<String, hold::Hold>,
 }
 /// Whether `block` is `key` or lies under it (`key/…`).
 fn under(block: &str, key: &str) -> bool {
@@ -238,8 +242,10 @@ impl Normalizer {
     /// The offline suite's normaliser core (docs/adr/ADR-043.md decision 2): the reviewed mapping of `mode` behind the
     /// runtime guard of `keys`, the same core a granted channel runs. It is no production authorization: product
     /// channels build theirs with [`Normalizer::admitted`].
-    pub(crate) fn reference_guarded(mode: Mode, keys: Arc<keys::Table>) -> Self {
-        Self::with(mode, None, Some(keys))
+    pub(crate) fn reference_guarded(mode: Mode, keys: Arc<keys::Table>, hold: bool) -> Self {
+        let mut n = Self::with(mode, None, Some(keys));
+        n.hold = hold && mode == Mode::CodexAppServer;
+        n
     }
     /// A product normaliser of a channel's `authorization`: maps frames only while it is granted (its mode is the
     /// authorization's transport), each behind the guard of the granted family's reviewed keys; otherwise, or when
@@ -248,7 +254,17 @@ impl Normalizer {
         let mode = crate::compat::public::mode_of(authorization.transport());
         match authorization.granted() {
             Some(grant) => match crate::compat::public::reviewed_keys(&grant.family_id) {
-                Ok(keys) => Self::with(mode, None, Some(keys)),
+                Ok(keys) => {
+                    let mut n = Self::with(mode, None, Some(keys));
+                    // CR-054: the granted family's final-answer hold (codex-app-server-v2).
+                    n.hold = mode == Mode::CodexAppServer
+                        && crate::compat::public::table().is_ok_and(|table| {
+                            table
+                                .family(&grant.family_id)
+                                .is_some_and(|f| f.final_answer_hold.is_some())
+                        });
+                    n
+                }
                 Err(why) => Self::with(
                     mode,
                     Some(format!(
@@ -288,6 +304,8 @@ impl Normalizer {
             unmapped: BTreeMap::new(),
             keys,
             tainted: BTreeSet::new(),
+            hold: false,
+            held: BTreeMap::new(),
         }
     }
     fn is_tainted(&self, block: &str) -> bool {
@@ -310,6 +328,10 @@ impl Normalizer {
     /// Taints the streamed text under `key`: its held tail and pending text are dropped unpublished, and a gap goes on
     /// each of its blocks (on `key` itself while it has none yet). Nothing for a key already tainted.
     fn taint(&mut self, key: &str, offset: u64) -> Vec<PublicPart> {
+        self.taint_for(key, offset, UNREVIEWED)
+    }
+    /// [`Self::taint`] with the gaps' `reason`.
+    fn taint_for(&mut self, key: &str, offset: u64, reason: &str) -> Vec<PublicPart> {
         if self.is_tainted(key) {
             return Vec::new();
         }
@@ -333,7 +355,7 @@ impl Normalizer {
             .collect();
         self.tainted.insert(key.to_owned());
         if existing.is_empty() {
-            return vec![self.block_gap(key, offset, UNREVIEWED)];
+            return vec![self.block_gap(key, offset, reason)];
         }
         fresh
             .iter()
@@ -343,9 +365,81 @@ impl Normalizer {
                     state.line_published = false;
                     state.line_redacted = false;
                 }
-                self.block_gap(block, offset, UNREVIEWED)
+                self.block_gap(block, offset, reason)
             })
             .collect()
+    }
+    /// CR-054 section 3.6, the held block's registration at its message's first frame (item/started, or a first delta):
+    /// one gap on its block at that frame's receive `offset`, naming the phase it started with, no body, never complete.
+    /// It is stored as the frame is, before any end: the host's cancel stops the attempt's reader and drain before the
+    /// stream's end could add anything (host/control.rs `cancel` aborts the runner), so only a block registered here has
+    /// its gap whatever ends the turn. A decided answer's part goes on the same block at its item/completed.
+    fn register_held(&mut self, id: &str, phase: &str, offset: u64) -> PublicPart {
+        let block = format!("message/{id}");
+        let mut p = self.part_already_redacted(
+            format!("gap/{offset}/{}/{phase}/{block}", hold::WITHHELD),
+            block,
+            offset,
+            PublicKind::Gap,
+            String::new(),
+            false,
+        );
+        p.activity = Some(hold::WITHHELD.into());
+        p
+    }
+    /// CR-054 section 3.6: every held answer whose item/completed has not come by the turn's end (turn/completed) or the
+    /// stream's end ([`Self::flush`]) is never published: nothing of it is accepted afterwards (a late item/completed,
+    /// a delta); its block keeps the gap it was registered with ([`Self::register_held`]).
+    fn withhold(&mut self) {
+        for hold in self.held.values_mut() {
+            if matches!(hold, hold::Hold::Held(_)) {
+                *hold = hold::Hold::Done;
+            }
+        }
+    }
+    /// CR-054 section 3.4: the parts of a held answer's item/completed by its display decision: the text whole, or the
+    /// notice (and for an unrecognised decision the diagnostic naming the message), never any piece of the original.
+    fn publish_held(
+        &mut self,
+        id: &str,
+        key: String,
+        offset: u64,
+        item: &Value,
+    ) -> Vec<PublicPart> {
+        let block = format!("message/{id}");
+        let mut out = Vec::new();
+        self.flush_pending_text(&mut out);
+        let display = hold::decision(item.get("moderation"));
+        let Some((text, activity, category)) = display.notice() else {
+            out.push(self.complete_text(key, block, offset, item["text"].as_str().unwrap_or("")));
+            return out;
+        };
+        let mut notice = self.part(key, block, offset, PublicKind::Message, text);
+        notice.complete = true;
+        notice.activity = Some(activity.into());
+        notice.name = category.map(Into::into);
+        out.push(notice);
+        if let hold::Display::Unrecognised(why) = display {
+            let (family, revision) = self.keys.as_ref().map_or((String::new(), 0), |k| {
+                (k.family.clone(), k.mapping_revision)
+            });
+            let named = safe_discriminant(&item["id"]).unwrap_or_else(|| "(id not shown)".into());
+            let diagnostic = format!("diagnostic/{}/{named}", hold::UNRECOGNISED);
+            let mut p = self.part(
+                diagnostic.clone(),
+                diagnostic,
+                offset,
+                PublicKind::Diagnostic,
+                format!(
+                    "公开流 {}：族 {family} rev {revision}；消息 {named}；原因：{why}；按 block 处理，原文不公开（CR-054）",
+                    hold::UNRECOGNISED
+                ),
+            );
+            p.activity = Some(hold::UNRECOGNISED.into());
+            p.complete = true;
+            out.push(p);
+        }
+        out
     }
     /// The blocks a frame would write, by the ids its mapping reads: (streamed text blocks or Pi message prefixes,
     /// other blocks), each with whether it may be named in public: every id in it a safe discriminant (T11S1E-106).
@@ -744,6 +838,7 @@ impl Normalizer {
     pub fn flush(&mut self) -> Vec<PublicPart> {
         let mut out = Vec::new();
         self.flush_held_tails(&mut out);
+        self.withhold();
         let keys: Vec<(String, String)> = self
             .unmapped
             .iter()
@@ -848,6 +943,14 @@ impl Normalizer {
         if let Some(why) = self.unsupported.clone() {
             return self.record_unmapped(UNSUPPORTED, frame, offset, &why);
         }
+        let out = self.feed_mapped(frame, offset, now);
+        if self.hold && frame["method"] == "turn/completed" {
+            self.withhold();
+        }
+        out
+    }
+    /// A frame of a mapping channel: the guard of its reviewed keys, then the mode's mapping.
+    fn feed_mapped(&mut self, frame: &Value, offset: u64, now: Instant) -> Vec<PublicPart> {
         if let Some(table) = self.keys.clone() {
             let findings = table.check(frame);
             if findings
@@ -1052,6 +1155,70 @@ impl Normalizer {
             let done = matches!(method, "item/completed" | "item.completed");
             let key = format!("{method}/{id}");
             match item["type"].as_str().unwrap_or("") {
+                "agentMessage" if app && self.hold && !done => {
+                    // CR-054 section 3.1: the first frame decides whether the message streams or is held; item/started
+                    // itself stays unpublished (its diagnostic, as codex-app-server-v1's).
+                    if !self.held.contains_key(id) {
+                        let class = hold::class_of(item);
+                        self.held.insert(id.to_owned(), class);
+                        if let hold::Hold::Held(phase) = class {
+                            out.push(self.register_held(id, phase, offset));
+                        }
+                    }
+                }
+                "agentMessage" if app && self.hold => {
+                    *handled = true;
+                    let block = format!("message/{id}");
+                    match self
+                        .held
+                        .get(id)
+                        .copied()
+                        .unwrap_or_else(|| hold::class_of(item))
+                    {
+                        hold::Hold::Done => {}
+                        hold::Hold::Held(_) => {
+                            self.held.insert(id.to_owned(), hold::Hold::Done);
+                            if !self.is_tainted(&block) {
+                                out.extend(self.publish_held(id, key, offset, item));
+                            }
+                        }
+                        hold::Hold::Streamed => {
+                            if hold::decision(item.get("moderation")) == hold::Display::Full {
+                                self.finish_stream_text(
+                                    StreamMeta {
+                                        id: key,
+                                        block,
+                                        offset,
+                                        part: 0,
+                                        model: None,
+                                    },
+                                    item["text"].as_str().unwrap_or(""),
+                                    &mut out,
+                                );
+                            } else if !self.is_tainted(&block) {
+                                // CR-054 section 3.7: what streamed stays, the rest never public, never complete.
+                                if self
+                                    .pending_text
+                                    .as_ref()
+                                    .is_some_and(|p| p.block_key != block)
+                                {
+                                    self.flush_pending_text(&mut out);
+                                }
+                                out.extend(self.record_unmapped(
+                                    hold::STREAMED_RESTRICTED,
+                                    f,
+                                    offset,
+                                    hold::STREAMED_RESTRICTED_TEXT,
+                                ));
+                                out.extend(self.taint_for(
+                                    &block,
+                                    offset,
+                                    hold::STREAMED_RESTRICTED,
+                                ));
+                            }
+                        }
+                    }
+                }
                 "agentMessage" | "agent_message" if done => {
                     *handled = true;
                     self.finish_stream_text(
@@ -1206,6 +1373,22 @@ impl Normalizer {
         } else if app && method == "item/agentMessage/delta" {
             if let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str()) {
                 *handled = true;
+                // CR-054 sections 3.1 to 3.3: a held answer's delta is counted, never kept or published (a message
+                // whose first frame is a delta is of unknown phase: held).
+                if self.hold {
+                    let first = !self.held.contains_key(id);
+                    let class = *self
+                        .held
+                        .entry(id.to_owned())
+                        .or_insert(hold::Hold::Held("unstarted"));
+                    if class != hold::Hold::Streamed {
+                        if first {
+                            out.push(self.register_held(id, "unstarted", offset));
+                        }
+                        out.extend(self.record_unmapped(hold::HELD, f, offset, hold::HELD_TEXT));
+                        return out;
+                    }
+                }
                 self.push_delta(
                     format!("delta/{id}/{offset}"),
                     format!("message/{id}"),
@@ -1583,6 +1766,7 @@ fn redact(text: &str) -> (String, bool) {
         .collect();
     (clean, changed)
 }
+pub mod hold;
 #[cfg(test)]
 mod hold_tests;
 #[cfg(test)]

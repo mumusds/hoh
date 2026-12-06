@@ -5,31 +5,37 @@
 //! `item/completed` and published whole by the display decision that frame carries (section 3.4); hide, block and an
 //! unreadable decision never put any part of the answer in public storage; a held answer whose completion never comes
 //! (the stream's end, the process killed, the run cancelled, the turn ending first) or whose completion frame is over
-//! the frame limit (REQ-027 behaviour 7) is never published (section 3.6). Protocol fakes, never live agents: the turns
+//! the frame limit (REQ-027 behaviour 7) is never published: its block has only the withheld gap its item/started
+//! registered, stored before any end (section 3.6). Protocol fakes, never live agents: the turns
 //! are synthetic, the recorded `codex/0.174.0/app-server-read-file-success` up to its final answer replayed as
 //! recorded, then the test's final answer (its text and its moderation; no recording with a non-null moderation
 //! exists); a fake's `hoh_hold`/`hoh_kill` pseudo-record is an instruction to the fake, not sent.
 use super::chain::{object_bytes, public_rows};
 use super::*;
 
-/// The held answer's deltas; none of them may be public before its item/completed, nor ever under hide, block, an
-/// unreadable decision or a completion that never comes.
-const CHAIN_LINES: [&str; 3] = ["S2BP_CHAIN_ONE\n", "S2BP_CHAIN_TWO\n", "S2BP_CHAIN_TAIL"];
+/// The held answer's deltas of a variant's task (each its own: the run's timeline holds every attempt's blocks); none
+/// of them may be public before its item/completed, nor ever under hide, block, an unreadable decision or a completion
+/// that never comes.
+fn chain_lines(task: &str) -> [String; 3] {
+    ["ONE\n", "TWO\n", "TAIL"].map(|piece| format!("S2BP_CHAIN_{task}_{piece}"))
+}
 /// A block decision's protection type: never public either.
 const CHAIN_PROTECTION: &str = "S2BP_CHAIN_PROTECTION_4b1e";
 const RECORDING: &str = "codex/0.174.0/app-server-read-file-success";
 
-fn chain_text() -> String {
-    CHAIN_LINES.concat()
+fn chain_text(task: &str) -> String {
+    chain_lines(task).concat()
 }
 
-/// Whether `text` holds any piece of the held answer or the protection type.
-fn leak(text: &str) -> Option<&'static str> {
-    CHAIN_LINES
+/// Whether `text` holds any piece of the held answer of `attempt`'s task (`<task>/attempt-<n>`, or the task) or the
+/// protection type.
+fn leak(attempt: &str, text: &str) -> Option<String> {
+    let task = attempt.split('/').next().unwrap_or(attempt);
+    chain_lines(task)
         .iter()
-        .map(|l| l.trim_end_matches('\n'))
-        .chain([CHAIN_PROTECTION])
-        .find(|piece| text.contains(piece))
+        .map(|l| l.trim_end_matches('\n').to_owned())
+        .chain([CHAIN_PROTECTION.to_owned()])
+        .find(|piece| text.contains(piece.as_str()))
 }
 
 /// Replace every string equal to `from` in `value` by `to`.
@@ -115,7 +121,7 @@ fn variants() -> Vec<Variant> {
 }
 
 /// The recorded 0.174.0 turn with the test's final answer: up to its final answer as recorded, the answer's
-/// item/started (no text), the three [`CHAIN_LINES`] deltas, then `end`.
+/// item/started (no text), the three [`chain_lines`] deltas of `task`, then `end`.
 fn turn(d: &Path, task: &str, end: End, moderation: &Value) -> R<String> {
     let recorded: Vec<Value> =
         std::fs::read_to_string(format!("{PROTOCOL}/{RECORDING}/stdout.jsonl"))?
@@ -145,17 +151,17 @@ fn turn(d: &Path, task: &str, end: End, moderation: &Value) -> R<String> {
     frames.push(started);
     let shape = recorded[first + 1].clone();
     assert_eq!(shape["method"], "item/agentMessage/delta", "{shape}");
-    for line in CHAIN_LINES {
+    for line in chain_lines(task) {
         let mut delta = shape.clone();
         delta["params"]["delta"] = json!(line);
         frames.push(delta);
     }
     let mut completed = recorded[done].clone();
-    completed["params"]["item"]["text"] = json!(chain_text());
+    completed["params"]["item"]["text"] = json!(chain_text(task));
     completed["params"]["item"]["moderation"] = moderation.clone();
     let mut rest: Vec<Value> = recorded[done + 1..].to_vec();
     for frame in &mut rest {
-        replace_strings(frame, &answer, &chain_text());
+        replace_strings(frame, &answer, &chain_text(task));
     }
     let release = json!({"hoh_hold": d.join(format!("release-{task}")).display().to_string()});
     match end {
@@ -176,7 +182,7 @@ fn turn(d: &Path, task: &str, end: End, moderation: &Value) -> R<String> {
         }
         End::Huge => {
             completed["params"]["item"]["text"] =
-                json!(format!("{}{}", chain_text(), "x".repeat(1 << 20)));
+                json!(format!("{}{}", chain_text(task), "x".repeat(1 << 20)));
             frames.push(completed);
             frames.extend(rest);
         }
@@ -189,10 +195,32 @@ fn turn(d: &Path, task: &str, end: End, moderation: &Value) -> R<String> {
     Ok(frames.iter().map(|f| format!("{f}\n")).collect())
 }
 
+/// The codex role of a variant's task: its own (`s2bp_show`, ...), so its attempt starts its own thread (one role's
+/// attempts resume the role's session, which no recorded turn answers).
+fn role(task: &str) -> String {
+    task.to_lowercase().replace('-', "_")
+}
+
 /// A world whose codex is 0.174.0 as recorded (helps, App Server schema), its App Server turns for an attempt of task
-/// `S2BP-*` the test's `codex.d/<task>.jsonl`, run with `codex.d/<task>.opt`'s options.
-fn world_174() -> R<World> {
+/// `S2BP-*` the test's `codex.d/<task>.jsonl`, run with `codex.d/<task>.opt`'s options; the project's team has a codex
+/// role of each of `tasks` ([`role`], the reviewer's contract).
+fn world_174(tasks: &[&str]) -> R<World> {
     let world = World::new()?;
+    let project = world.project();
+    std::fs::create_dir_all(project.join(".hoh"))?;
+    let team: String = tasks
+        .iter()
+        .map(|task| {
+            format!(
+                "[team.{}]\nagent = \"codex\"\nprompt = \"builtin:reviewer\"\n",
+                role(task)
+            )
+        })
+        .collect();
+    std::fs::write(
+        project.join(".hoh/config.toml"),
+        format!("config_version = \"1.0\"\n{team}"),
+    )?;
     world.claude(None)?;
     world.pi()?;
     let body = world
@@ -203,12 +231,14 @@ fn world_174() -> R<World> {
         )
         .replace("echo 'codex-cli 0.166.0'", "echo 'codex-cli 0.174.0'");
     assert_eq!(body.matches("0.174.0").count(), 2, "{body}");
-    let fallback = "*) frames=\"$d/frames.jsonl\"; opt=;;";
-    assert!(body.contains(fallback), "{body}");
+    // The test's branch first: before the world's own (`*HUGE*` would take S2BP-HUGE). The marker is
+    // `<project>/<task>/attempt-<n>`: the task is the part before `/attempt-`, after the project's id.
+    let cases = "case \"$HOH_ATTEMPT_ID\" in\n";
+    assert_eq!(body.matches(cases).count(), 1, "{body}");
     let body = body.replace(
-        fallback,
+        cases,
         &format!(
-            "*S2BP-*) n=\"${{HOH_ATTEMPT_ID%%/*}}\"; frames=\"$d/$n.jsonl\"; opt=$(cat \"$d/$n.opt\");;\n                    {fallback}"
+            "{cases}                    *S2BP-*) n=\"${{HOH_ATTEMPT_ID%/attempt-*}}\"; n=\"${{n##*/}}\"; frames=\"$d/$n.jsonl\"; opt=$(cat \"$d/$n.opt\");;\n"
         ),
     );
     world.script("codex", &body)?;
@@ -233,6 +263,34 @@ fn write_turn(world: &World, task: &str, end: End, moderation: &Value) -> R {
     Ok(())
 }
 
+/// What `attempt` has when a wait for it fails: its state, its task's, and each public event's kind, activity and
+/// leading text (fakes' synthetic text only).
+fn seen(project: &Path, attempt: &str) -> String {
+    let task = attempt.split('/').next().unwrap_or(attempt);
+    let state = query(
+        project,
+        &format!(
+            "SELECT coalesce((SELECT state||'/'||coalesce(failure_reason,'') FROM attempts WHERE attempt_id='{attempt}'),'none')||'; task '||\
+             coalesce((SELECT state||'/'||coalesce(blocked_reason,'') FROM tasks WHERE task_id='{task}'),'none')"
+        ),
+    )
+    .unwrap_or_else(|e| e.to_string());
+    let rows = public_rows(project, attempt).unwrap_or_default();
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let text: String = r["payload"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(240)
+                .collect();
+            format!("{} {} {text}", r["kind"], r["payload"]["activity"])
+        })
+        .collect();
+    format!("attempt {state}; public: {}", parts.join(" | "))
+}
+
 /// The run's public timeline as the API serves it.
 async fn timeline(host: &Host, run: &str) -> R<String> {
     let (status, body) = exchange(host, "GET", &format!("/v1/runs/{run}/timeline"), None).await?;
@@ -251,12 +309,20 @@ async fn nothing_leaks(
 ) -> R<Vec<Value>> {
     let rows = public_rows(project, attempt)?;
     let raw = serde_json::to_string(&rows)?;
-    assert_eq!(leak(&raw), None, "{attempt} {when}: public events: {raw}");
+    assert_eq!(
+        leak(attempt, &raw),
+        None,
+        "{attempt} {when}: public events: {raw}"
+    );
     let objects = object_bytes(project, &rows)?;
-    assert_eq!(leak(&objects), None, "{attempt} {when}: public objects");
+    assert_eq!(
+        leak(attempt, &objects),
+        None,
+        "{attempt} {when}: public objects"
+    );
     let timeline = timeline(host, run).await?;
     assert_eq!(
-        leak(&timeline),
+        leak(attempt, &timeline),
         None,
         "{attempt} {when}: timeline: {timeline}"
     );
@@ -278,7 +344,7 @@ fn streamed_as_before(rows: &[Value], attempt: &str) {
     assert!(
         rows.iter().any(|r| r["kind"] == "public.message"
             && r["payload"]["text"].as_str().is_some_and(|t| !t.is_empty())
-            && leak(r["payload"]["text"].as_str().unwrap_or_default()).is_none()),
+            && leak(attempt, r["payload"]["text"].as_str().unwrap_or_default()).is_none()),
         "{attempt}: the commentary streams: {raw}"
     );
     assert!(
@@ -289,6 +355,22 @@ fn streamed_as_before(rows: &[Value], attempt: &str) {
         rows.iter().any(|r| r["kind"] == "public.tool_completed"),
         "{attempt}: tool end: {raw}"
     );
+}
+
+/// The decided answer's `part` is on the block its item/started registered with the one withheld gap (section 3.6).
+fn registered_on(rows: &[Value], part: &Value, attempt: &str) -> R {
+    let raw = serde_json::to_string(rows)?;
+    let gaps = of(rows, "public.gap", "final_answer_withheld");
+    assert_eq!(gaps.len(), 1, "{attempt}: one registration gap: {raw}");
+    assert_eq!(
+        gaps[0]["payload"]["block_id"], part["payload"]["block_id"],
+        "{attempt}: {raw}"
+    );
+    assert!(
+        gaps[0]["seq"].as_i64() < part["seq"].as_i64(),
+        "{attempt}: {raw}"
+    );
+    Ok(())
 }
 
 /// The one withheld gap of an answer whose completion never came, and no complete message on its block.
@@ -310,7 +392,8 @@ fn withheld(rows: &[Value], attempt: &str) -> R {
 #[tokio::test]
 async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_through_product_runner()
 -> R {
-    let world = world_174()?;
+    let tasks: Vec<&str> = variants().iter().map(|v| v.task).collect();
+    let world = world_174(&tasks)?;
     for v in variants() {
         write_turn(&world, v.task, v.end, &v.moderation)?;
     }
@@ -319,7 +402,12 @@ async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_
     let project = world.project();
     let outcome = async {
         let run = started(&host, &project, "s2bp-hold").await?;
-        let tasks: Vec<(&str, &str)> = variants().iter().map(|v| (v.task, "reviewer")).collect();
+        let roles: Vec<String> = tasks.iter().map(|task| role(task)).collect();
+        let tasks: Vec<(&str, &str)> = tasks
+            .iter()
+            .zip(&roles)
+            .map(|(task, role)| (*task, role.as_str()))
+            .collect();
         ready(&project, &run, &tasks)?;
         // Section 3.2: while the held answer's deltas have come and its completion has not, nothing of it is public;
         // the commentary, the command and the usage before it are.
@@ -335,13 +423,15 @@ async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_
             Duration::from_secs(60),
         )
         .await
-        .map_err(|e| format!("the held answer's diagnostic: {e}"))?;
+        .map_err(|e| format!("the held answer's diagnostic: {e}; {}", seen(&project, show)))?;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(
             query(&project, &format!("SELECT state FROM attempts WHERE attempt_id='{show}'"))?,
             "RUNNING"
         );
         let before = nothing_leaks(&host, &project, &run, show, "before item/completed").await?;
+        // Section 3.6: the held block is registered at item/started with its gap, before any end.
+        withheld(&before, show)?;
         streamed_as_before(&before, show);
         std::fs::write(d.join("release-S2BP-SHOW"), "")?;
         for v in variants() {
@@ -350,7 +440,7 @@ async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_
                 &project,
                 &format!(
                     "SELECT count(*) FROM attempts WHERE attempt_id='{attempt}' AND \
-                     state IN ('SETTLED','FAILED','CANCELLED')"
+                     state NOT IN ('PREPARED','STARTING','RUNNING')"
                 ),
                 "1",
                 Duration::from_secs(60),
@@ -363,11 +453,12 @@ async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_
         let raw = serde_json::to_string(&rows)?;
         let whole: Vec<&Value> = rows
             .iter()
-            .filter(|r| r["kind"] == "public.message" && leak(r["payload"]["text"].as_str().unwrap_or_default()).is_some())
+            .filter(|r| r["kind"] == "public.message" && leak(show, r["payload"]["text"].as_str().unwrap_or_default()).is_some())
             .collect();
         assert_eq!(whole.len(), 1, "{show}: one part: {raw}");
-        assert_eq!(whole[0]["payload"]["text"], json!(chain_text()), "{raw}");
+        assert_eq!(whole[0]["payload"]["text"], json!(chain_text("S2BP-SHOW")), "{raw}");
         assert_eq!(whole[0]["payload"]["complete"], true, "{raw}");
+        registered_on(&rows, whole[0], show)?;
         streamed_as_before(&rows, show);
         // Hide, block and an unreadable decision: a notice naming the category (none for unreadable), no original.
         for (task, says, category, diagnostic) in [
@@ -397,7 +488,7 @@ async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_
                 diagnostic,
                 "{attempt}: {raw}"
             );
-            assert!(of(&rows, "public.gap", "final_answer_withheld").is_empty(), "{raw}");
+            registered_on(&rows, notices[0], &attempt)?;
             streamed_as_before(&rows, &attempt);
         }
         // Section 3.6: the stream's end, the process killed, the turn ending first: no body, one gap, never complete.
@@ -417,6 +508,7 @@ async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_
             "FAILED/PROTOCOL_FRAME_TOO_LARGE"
         );
         let rows = nothing_leaks(&host, &project, &run, huge, "after the oversized frame").await?;
+        withheld(&rows, huge)?;
         let raw = serde_json::to_string(&rows)?;
         assert!(
             !rows.iter().any(|r| r["kind"] == "public.message" && r["payload"]["complete"] == true
@@ -439,8 +531,8 @@ async fn test_011_05_s2bp_a_cancelled_held_final_answer_is_never_published_throu
 -> R {
     // Section 3.6: CancelRun while the answer is held: the attempt ends cancelled, nothing of the answer is public, its
     // block has the withheld gap and is never complete.
-    let world = world_174()?;
     let task = "S2BP-CANCEL";
+    let world = world_174(&[task])?;
     write_turn(&world, task, End::Held, &Value::Null)?;
     let d = world.bin().join("codex.d");
     let host = start_when_free(world.config()).await?;
@@ -448,7 +540,7 @@ async fn test_011_05_s2bp_a_cancelled_held_final_answer_is_never_published_throu
     let attempt = format!("{task}/attempt-1");
     let outcome = async {
         let run = started(&host, &project, "s2bp-cancel").await?;
-        ready(&project, &run, &[(task, "reviewer")])?;
+        ready(&project, &run, &[(task, &role(task))])?;
         until(
             &project,
             &format!(
@@ -459,8 +551,11 @@ async fn test_011_05_s2bp_a_cancelled_held_final_answer_is_never_published_throu
             "1",
             Duration::from_secs(60),
         )
-        .await?;
-        nothing_leaks(&host, &project, &run, &attempt, "before the cancel").await?;
+        .await
+        .map_err(|e| format!("the held answer's diagnostic: {e}; {}", seen(&project, &attempt)))?;
+        let before = nothing_leaks(&host, &project, &run, &attempt, "before the cancel").await?;
+        // Registered at item/started: the cancel stops the reader before the stream's end could add anything.
+        withheld(&before, &attempt)?;
         let revision = query(&project, &format!("SELECT revision FROM runs WHERE run_id='{run}'"))?
             .parse::<i64>()?;
         let (status, answer) = common::fresh(json!(revision), |revision| {

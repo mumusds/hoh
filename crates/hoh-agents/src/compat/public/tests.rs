@@ -290,6 +290,16 @@ fn test_027_01_s2b3_fix1_200_the_pi_accept_probes_cover_usage_image_output() {
 fn test_027_01_the_family_table_refuses_the_sentinel_duplicates_and_disagreements() {
     let base = table_json();
     parse(&base).expect("the table as built");
+    // exec's place in the table, by id (codex-app-server-v2 comes before it since S2-b', CR-054).
+    let exec = base["families"]
+        .as_array()
+        .expect("families")
+        .iter()
+        .position(|f| f["id"] == "codex-exec-v1")
+        .expect("codex-exec-v1");
+    let (v1, v2) = (1, exec - 1);
+    assert_eq!(base["families"][v1]["id"], "codex-app-server-v1");
+    assert_eq!(base["families"][v2]["id"], "codex-app-server-v2");
     let mutate = |edit: &dyn Fn(&mut Value)| {
         let mut value = base.clone();
         edit(&mut value);
@@ -353,7 +363,7 @@ fn test_027_01_the_family_table_refuses_the_sentinel_duplicates_and_disagreement
         (
             "the display decision case without its rule",
             mutate(&|v| {
-                v["families"][2]
+                v["families"][exec]
                     .as_object_mut()
                     .expect("object")
                     .remove("display_decision");
@@ -362,7 +372,7 @@ fn test_027_01_the_family_table_refuses_the_sentinel_duplicates_and_disagreement
         (
             "a display decision rule without its case",
             mutate(&|v| {
-                v["families"][2]["cases"]
+                v["families"][exec]["cases"]
                     .as_array_mut()
                     .expect("cases")
                     .retain(|c| c != "display_decision_absent");
@@ -371,16 +381,70 @@ fn test_027_01_the_family_table_refuses_the_sentinel_duplicates_and_disagreement
         (
             "a member both reviewed and a display decision",
             mutate(&|v| {
-                v["families"][2]["display_decision"]["decision_members"] =
+                v["families"][exec]["display_decision"]["decision_members"] =
                     json!(["moderation", "text"]);
             }),
         ),
         (
             "a display decision rule with no decision member",
-            mutate(&|v| v["families"][2]["display_decision"]["decision_members"] = json!([])),
+            mutate(&|v| v["families"][exec]["display_decision"]["decision_members"] = json!([])),
+        ),
+        // CR-054 (S2-b'): the final-answer hold is the App Server's, with its cases, and selects by its member.
+        (
+            "a final-answer hold on another transport",
+            mutate(&|v| {
+                v["families"][exec]["final_answer_hold"] =
+                    v["families"][v2]["final_answer_hold"].clone()
+            }),
+        ),
+        (
+            "the hold cases without the hold",
+            mutate(&|v| {
+                v["families"][v2]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("final_answer_hold");
+            }),
+        ),
+        (
+            "a hold without its cases",
+            mutate(&|v| {
+                v["families"][v2]["cases"]
+                    .as_array_mut()
+                    .expect("cases")
+                    .retain(|c| !c.as_str().unwrap_or_default().starts_with("hold_"));
+            }),
+        ),
+        (
+            "a hold of another member",
+            mutate(&|v| v["families"][v2]["final_answer_hold"]["decision_member"] = json!("text")),
+        ),
+        (
+            "a holding family whose selection does not name the member present",
+            mutate(&|v| {
+                v["families"][v2]["selection"]
+                    .as_object_mut()
+                    .expect("selection")
+                    .remove("thread_item_members");
+            }),
+        ),
+        (
+            "a streaming family of the same transport whose selection does not name it absent",
+            mutate(&|v| {
+                v["families"][v1]["selection"]
+                    .as_object_mut()
+                    .expect("selection")
+                    .remove("thread_item_members_absent");
+            }),
+        ),
+        (
+            "a streaming family naming it present",
+            mutate(&|v| {
+                v["families"][v1]["selection"]["thread_item_members"] =
+                    json!({"agentMessage": ["moderation"]});
+            }),
         ),
     ];
-    assert_eq!(base["families"][2]["id"], "codex-exec-v1");
     for (what, parsed) in refused {
         assert!(parsed.is_err(), "{what} was accepted");
     }

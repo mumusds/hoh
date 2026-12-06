@@ -151,6 +151,7 @@ impl Spec {
     fn has_members(&self) -> bool {
         !(self.mapped.is_empty()
             && self.reviewed_ignored.is_empty()
+            && self.decisions.is_empty()
             && self.required.is_empty()
             && self.objects.is_empty()
             && self.maps.is_empty()
@@ -242,6 +243,7 @@ impl Table {
             }
             if !spec.mapped.is_empty()
                 || !spec.reviewed_ignored.is_empty()
+                || !spec.decisions.is_empty()
                 || !spec.required.is_empty()
                 || !spec.objects.is_empty()
                 || !spec.maps.is_empty()
@@ -281,6 +283,17 @@ impl Table {
         }
         for key in twice(&spec.reviewed_ignored) {
             out.push(format!("{path}: {key:?} listed twice"));
+        }
+        // A decision member is read whole by its own strict reader (CR-054): never also mapped or ignored, listed once.
+        for key in &spec.decisions {
+            if spec.mapped.contains_key(key) || spec.reviewed_ignored.contains(key) {
+                out.push(format!(
+                    "{path}: decision {key:?} also mapped or reviewed_ignored"
+                ));
+            }
+        }
+        for key in twice(&spec.decisions) {
+            out.push(format!("{path}: decision {key:?} listed twice"));
         }
         for key in twice(&spec.required) {
             out.push(format!("{path}: required {key:?} listed twice"));
@@ -526,7 +539,7 @@ impl Table {
                         }
                     }
                 }
-            } else if !spec.reviewed_ignored.contains(key) {
+            } else if !spec.reviewed_ignored.contains(key) && !spec.decisions.contains(key) {
                 out.push(Finding::Unreviewed {
                     path: path.to_owned(),
                     key: key.clone(),
