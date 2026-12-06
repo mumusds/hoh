@@ -1470,6 +1470,69 @@ mod tests {
         assert_eq!(d.deadline(), Some(fresh + Duration::from_millis(300)));
     }
 
+    /// One wake-up of the event loop during a SIGWINCH stream (`tui.rs` `event_loop`): the redraw takes `busy`,
+    /// typed bytes are already queued in the terminal when it ends, and the loop makes its decoder calls before it
+    /// waits again.
+    fn slow_draw_wake(d: &mut Decoder, busy: Duration) {
+        d.age(busy);
+        d.outside_poll(busy, true);
+    }
+
+    /// T07S3B-R-209, fix 2 (lead ruling): CR-028 section 4 bounds an unfinished `ESC [` / `ESC O` sequence at
+    /// 500 ms of wall-clock time from its first two bytes, whatever the draws take. A SIGWINCH stream redraws for
+    /// 200 ms at every wake-up while typed bytes are queued: at no wake-up does the loop wait past 500 ms after
+    /// `ESC [` / `ESC O`, 600 ms after them the sequence has expired, and the bytes read then are decoded after it
+    /// is settled, as if typed alone, never joined to it.
+    #[test]
+    fn s3b_fix2_209_a_truncated_sequence_never_outlives_500ms_of_wall_clock() {
+        let busy = Duration::from_millis(200);
+        let rest = b"5Ma";
+        let mut alone = Decoder::default();
+        alone.feed(rest);
+        let typed: Vec<Event> = std::iter::from_fn(|| alone.next(false)).collect();
+        assert_eq!(typed.len(), rest.len());
+        for (start, settled) in [
+            (&b"\x1b[<0;3"[..], None),
+            (b"\x1b[1;", None),
+            (b"\x1b[", Some(k(KeyCode::Char('['), KeyModifiers::ALT))),
+            (
+                b"\x1bO",
+                Some(k(
+                    KeyCode::Char('O'),
+                    KeyModifiers::ALT | KeyModifiers::SHIFT,
+                )),
+            ),
+        ] {
+            let mut d = Decoder::default();
+            d.feed(start);
+            assert_eq!(d.next(false), None, "{start:?}");
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..3 {
+                slow_draw_wake(&mut d, busy);
+                elapsed += busy;
+                let wait = super::super::input_wait(&d);
+                assert!(
+                    wait <= SEQUENCE_LIMIT.saturating_sub(elapsed),
+                    "{start:?}: {elapsed:?} after it the loop still waits {wait:?}"
+                );
+            }
+            let left = d
+                .deadline()
+                .expect("still unfinished")
+                .saturating_duration_since(Instant::now());
+            assert_eq!(
+                left,
+                Duration::ZERO,
+                "{start:?}: {elapsed:?} after it the sequence is still open for {left:?}"
+            );
+            d.feed(rest);
+            let got: Vec<Event> = std::iter::from_fn(|| d.next(false)).collect();
+            let mut want = Vec::from_iter(settled);
+            want.extend(typed.iter().cloned());
+            assert_eq!(got, want, "{start:?}");
+        }
+    }
+
     /// T07S3-201: a lone ESC is waited for 30 ms, not the 500 ms sequence budget.
     #[test]
     fn s3b_201_a_lone_esc_waits_30ms() {
