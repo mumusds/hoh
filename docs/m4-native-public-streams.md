@@ -421,7 +421,11 @@ schema 导出 332 个文件（0.171.0 为 331，多 `v2/StartupGatewayOAuthChang
   `ThreadItem` 的 `agentMessage` 变体；`reviewed_members` 为 0.166.0 的成员 delivery、id、memoryCitation、phase、questions、
   text、type，`decision_members` 为 `moderation`；依据即上述源码与 hash）。用例由同一实现的 App Server schema 判定，不比较版本
   字符串：只有受审成员 → PASS；含 `moderation` → FAIL（exec 丢弃该决定）；有其他未受审成员、找不到唯一 `agentMessage` 变体或没有
-  schema → NOT_RUN。按成员名比较；受审成员定义内部的变化由 App Server 的 `schema_closed` 负责。
+  schema → NOT_RUN。按成员名比较；受审成员定义内部的变化由 App Server 的 `schema_closed` 负责。变体只按封闭的对象 schema
+  读取（S2B3-R-350，修复轮 2）：`type` 恰为 `"object"`、`properties` 是映射、`required`（若有）只列其中的名字，此外只允许值既非
+  schema 也非实例的注解（`title`、`description`、`$comment`、`readOnly`、`writeOnly`）；任何其他关键字（`allOf`、`anyOf`、
+  `oneOf`、`$ref`、`additionalProperties`、`patternProperties`、`not`、`if`/`then`/`else`、`dependencies`、`default`、
+  `examples` 或未知关键字）都可能增加或放开规则读不到的成员，用例为 NOT_RUN，绝不 PASS。
 - 0.171.0、0.174.0 的参考版本角色由 `joined` 改为 `withdrawn`（录制与键审查保留，帧分类不变）；来源清单的 family_candidate
   同步。按录制的 help 与 schema 导出跑整套：两版的 exec 公开组只有 `display_decision_absent` FAIL，补充核心组 PASS，exec 公开
   通道 unsupported，诊断原因写明“exec 丢弃最终回答展示决定”；0.166.0 的 exec 仍被接纳。

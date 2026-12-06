@@ -66,6 +66,17 @@ const OUTSIDE_ENVELOPE: [&str; 3] = ["$schema", "definitions", "oneOf"];
 
 const SPENT: &str = "the schema was not compared within the probe's budget";
 
+/// The keywords [`display_decision`] reads on the `ThreadItem` variant (S2B3-R-350): an object schema whose members
+/// are its `properties`, `required` naming some of them.
+const VARIANT_SHAPE: [&str; 3] = ["properties", "required", "type"];
+
+/// The draft-07 annotations whose value is neither a schema nor an instance (`title`, `description`, `readOnly`,
+/// `writeOnly`, and `$comment`, which validation ignores): they add, allow and forbid no member. `default` and
+/// `examples` are annotations too but hold instances, which can name a member `properties` does not describe: like
+/// every other keyword they leave the rule undecided.
+const VARIANT_ANNOTATIONS: [&str; 5] =
+    ["$comment", "description", "readOnly", "title", "writeOnly"];
+
 fn read_of(keyword: &str) -> Option<Read> {
     TRAVERSED
         .iter()
@@ -255,9 +266,11 @@ fn displays(
 }
 
 /// `display_decision_absent` from the indexed schema (M4-T11 S2-b3 fix 1): the members of the one `ThreadItem` variant
-/// `rule.thread_item_type`. A decision member present: no (the transport drops a decision the implementation makes);
-/// otherwise a member outside the reviewed ones, or no single such variant: unknown; only reviewed members: yes. The
-/// members are compared by name only; what a reviewed member's definition holds is the App Server's `schema_closed`.
+/// `rule.thread_item_type`, read only from a closed object variant ([`closed_object`], S2B3-R-350: any keyword that
+/// could add or allow a member the rule does not read leaves it unknown). A decision member present: no (the transport
+/// drops a decision the implementation makes); otherwise a member outside the reviewed ones, or no single such
+/// variant: unknown; only reviewed members: yes. The members are compared by name only; what a reviewed member's
+/// definition holds is the App Server's `schema_closed`.
 fn display_decision(rule: &DisplayDecision, index: &Index) -> (Truth, String) {
     let item = &rule.thread_item_type;
     let variant = match index.items.get(item.as_str()).map(Vec::as_slice) {
@@ -270,11 +283,9 @@ fn display_decision(rule: &DisplayDecision, index: &Index) -> (Truth, String) {
         }
         None => return (Truth::Unknown, format!("ThreadItem has no {item} variant")),
     };
-    let Some(properties) = variant["properties"].as_object() else {
-        return (
-            Truth::Unknown,
-            format!("ThreadItem {item} has no properties map"),
-        );
+    let properties = match closed_object(variant) {
+        Ok(properties) => properties,
+        Err(why) => return (Truth::Unknown, format!("ThreadItem {item} {why}")),
     };
     let members: BTreeSet<&str> = properties.keys().map(String::as_str).collect();
     let decisions: Vec<&str> = rule
@@ -312,6 +323,50 @@ fn display_decision(rule: &DisplayDecision, index: &Index) -> (Truth, String) {
             "ThreadItem {item} has only reviewed members {members:?}: no display decision to drop"
         ),
     )
+}
+
+/// The `properties` of `variant` when it is a closed object schema (S2B3-R-350): type the one string "object",
+/// `properties` a map, `required` (if present) a list of its property names, and no keyword beside these but
+/// [`VARIANT_ANNOTATIONS`]; otherwise why not. Every other keyword (`allOf`, `anyOf`, `oneOf`, `$ref`,
+/// `additionalProperties`, `patternProperties`, `not`, `if`/`then`/`else`, `dependencies`, `propertyNames`,
+/// `definitions`, `default`, `examples`, an unknown one) could add or allow a member that `properties` does not list.
+fn closed_object(variant: &Value) -> Result<&Map<String, Value>, String> {
+    let Some(object) = variant.as_object() else {
+        return Err(format!("is {}, not a schema object", json_type(variant)));
+    };
+    let other: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !VARIANT_SHAPE.contains(k) && !VARIANT_ANNOTATIONS.contains(k))
+        .collect();
+    if !other.is_empty() {
+        return Err(format!(
+            "has the keywords {other:?} beside type, properties, required and annotations: a member they add or \
+             allow is not read"
+        ));
+    }
+    if object.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(format!(
+            "is typed {}, not \"object\"",
+            object
+                .get("type")
+                .map_or_else(|| "nothing".to_owned(), Value::to_string)
+        ));
+    }
+    let Some(properties) = object.get("properties").and_then(Value::as_object) else {
+        return Err("has no properties map".to_owned());
+    };
+    match object.get("required") {
+        None => Ok(properties),
+        Some(Value::Array(names))
+            if names
+                .iter()
+                .all(|n| n.as_str().is_some_and(|n| properties.contains_key(n))) =>
+        {
+            Ok(properties)
+        }
+        Some(other) => Err(format!("requires {other}, not names of its properties")),
+    }
 }
 
 /// A schema node normalised at schema-node level: [`ANNOTATIONS`] dropped from it and from every schema below it, every
