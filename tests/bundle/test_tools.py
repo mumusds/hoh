@@ -544,6 +544,18 @@ if [[ " $* " == *" --test tui_matrix "* ]]; then
   printf 'test test_015_02_ssh ... '; printf 'ok'; printf '\n'
   printf 'test test_015_02_tmux ... '; printf 'ok'; printf '\n'
   printf 'test test_015_02_ssh_tmux ... '; printf 'ok'; printf '\n'
+  # One finished-variant record per path and tmux mouse setting, as the matrix appends them.
+  python3 - "$HOH_TUI_MATRIX_RECORD" <<'PY'
+import json, sys
+kb = ["multiline", "shift-enter", "escape-timing", "layers", "history", "noops", "rearm", "palette-cancel",
+      "detach-cancel", "ctrl-c", "armed-list", "rejected-paste", "rejected-history", "bounded-paste"]
+sgr = ["sgr-coordinate-300", "sgr-truncated-x10", "sgr-bounded", "sgr-split-after-csi", "sgr-winch-stream"]
+with open(sys.argv[1], "a") as out:
+    for path, mouse in (("direct", False), ("ssh", False), ("tmux", False), ("tmux", True),
+                        ("ssh-tmux", False), ("ssh-tmux", True)):
+        cases = kb + (sgr if path == "direct" else []) + (["mouse-capture-exit-pairing"] if mouse else [])
+        out.write(json.dumps({"path": path, "tmux_mouse": mouse, "cases": cases, "not_applicable": []}) + "\n")
+PY
   printf '\n' >&2
   printf 'hoh host: verification reconciled host_epoch=3' >&2; printf '\n' >&2
   printf '\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'

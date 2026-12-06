@@ -361,3 +361,62 @@ fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
     drop(tmux);
     Ok(())
 }
+
+/// AC-015-02's tmux mouse-capture clause on the active tmux path (tmux and SSH in tmux) with tmux's mouse on, as
+/// part of `test_015_02_tmux` / `test_015_02_ssh_tmux` (T07S3B-R-207). hoh runs with `ui.mouse = true` in the
+/// path's pane; the pane's output is tapped (`pipe-pane -O`) before hoh starts. Keys typed into the outer terminal
+/// arrive whole, a click tmux owns is exempt, nothing of it becomes text or a command, Enter sends exactly once, and
+/// hoh's own output turns each mode it enabled off exactly once after enabling it; 1003 is never enabled.
+#[allow(dead_code)] // the matrix binary calls this
+pub(crate) fn mouse_capture_exit_pairing() -> R {
+    let kind = super::transport::active_kind();
+    if !matches!(
+        kind,
+        super::transport::Kind::Tmux { mouse: true }
+            | super::transport::Kind::SshTmux { mouse: true }
+    ) {
+        return Err(
+            format!("the mouse-capture clause needs tmux with mouse on, not {kind:?}").into(),
+        );
+    }
+    let f = Fixture::with_ui("[ui]\nmouse = true\n")?;
+    let tap = f.world.root().join("mouse-capture.tap");
+    let mut c = super::Client::open_tapped(&f.world, &f.run, "mouse-capture", Some(&tap))?;
+    c.send("甲".as_bytes())?;
+    // A click on the pane: tmux owns it; whether it forwards it is not asserted (exempt either way).
+    c.pty.send(b"\x1b[<0;10;5M\x1b[<0;10;5m")?;
+    c.send("乙".as_bytes())?;
+    assert_eq!(c.draft()?, "甲乙", "{kind:?}: the next key arrived whole");
+    c.no_bound_commands()?;
+    c.send(b"\r")?;
+    c.bound_count(1)?;
+    f.sent("甲乙", 1)?;
+    c.close()?;
+    wait_until("the tap after the alternate screen left", || {
+        Ok(std::fs::read(&tap).is_ok_and(|t| count(&t, b"\x1b[?1049l") == 1))
+    })?;
+    let tapped = std::fs::read(&tap)?;
+    for mode in ["1000", "1002", "1006", "2004", "1049"] {
+        let on = format!("\x1b[?{mode}h");
+        let off = format!("\x1b[?{mode}l");
+        assert_eq!(
+            count(&tapped, on.as_bytes()),
+            1,
+            "{kind:?}: {mode} enabled once"
+        );
+        let at = pty::find(&tapped, on.as_bytes(), 0).ok_or("enable")?;
+        assert_eq!(
+            count(&tapped[at..], off.as_bytes()),
+            1,
+            "{kind:?}: {mode} turned off exactly once after it was enabled"
+        );
+    }
+    assert_eq!(
+        count(&tapped, b"\x1b[?1003h"),
+        0,
+        "{kind:?}: 1003 is never enabled"
+    );
+    f.untouched_but_sent(1)?;
+    super::transport::finished(super::transport::MOUSE_CAPTURE);
+    Ok(())
+}

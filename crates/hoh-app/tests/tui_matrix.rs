@@ -3,8 +3,11 @@
 //! the platform gate (`enforce`), which panics unless `HOH_CHECK_ID=tui-pty` and this machine's
 //! manifest lists all four paths. It never returns ok and never skips.
 //!
-//! Each path test is `test_015_02_<path>`: the S1 keyboard set, and for tmux the mouse-on
-//! rerun, has passed on all four paths. The tui-pty script requires each of these names to have run.
+//! Each path test is `test_015_02_<path>`: the S1 keyboard set on that path; on the direct path
+//! also the raw SGR clauses (written into the application PTY); on the tmux paths a second variant
+//! with tmux's mouse on, which adds the mouse-capture clause. Each finished variant is recorded in
+//! `HOH_TUI_MATRIX_RECORD`; the tui-pty script requires each name to have run and every variant to
+//! be recorded (scripts/product/tui_matrix_gate.py).
 
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
@@ -24,15 +27,31 @@ fn mouse_variant(kind: Kind) -> Option<Kind> {
     }
 }
 
+/// One variant: its delivery table, the keyboard set, the raw SGR clauses on the direct path, the
+/// tmux mouse-capture clause with tmux's mouse on. A variant counts only once every required case
+/// reached its end; it is then recorded for the gate (T07S3B-R-206, R-207).
+fn run_variant(kind: Kind) -> R {
+    transport::clear_ran();
+    transport::install(kind)?;
+    keyboard::run_keyboard_set()?;
+    if matches!(kind, Kind::Direct) {
+        keyboard::sgr::run_sgr_clauses()?;
+    }
+    if matches!(
+        kind,
+        Kind::Tmux { mouse: true } | Kind::SshTmux { mouse: true }
+    ) {
+        keyboard::tmux::mouse_capture_exit_pairing()?;
+    }
+    transport::record_variant(kind)
+}
+
 fn run_path(kind: Kind) -> R {
     let _scope = transport::PathScope::enter();
     transport::enforce();
-    transport::install(kind)?;
-    keyboard::run_keyboard_set()?;
+    run_variant(kind)?;
     if let Some(mouse) = mouse_variant(kind) {
-        transport::clear_ran();
-        transport::install(mouse)?;
-        keyboard::run_keyboard_set()?;
+        run_variant(mouse)?;
     }
     Ok(())
 }

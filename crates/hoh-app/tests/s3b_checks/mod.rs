@@ -70,7 +70,7 @@ fn s3b_skipped_keyboard_case_fails_the_set() {
         "rejected-history",
         "bounded-paste",
     ] {
-        transport::began(name);
+        transport::finished(name);
     }
     let missing = transport::missing_cases(&[
         "multiline",
@@ -177,12 +177,14 @@ fn s3b_fix1_measure_reaches_the_recorder_on_every_path() -> R {
     Ok(())
 }
 
-/// Measures and writes delivery tables when `HOH_S3B_WRITE_MANIFEST=1`. Otherwise it does not
-/// start a terminal: CI runs this binary and must not run the matrix.
+/// Measures and writes this platform's delivery tables, metadata and not-applicable clauses. A tool,
+/// not a check: ignored unless asked for (`HOH_S3B_WRITE_MANIFEST=1 ... -- --ignored --exact`), so a
+/// run without the switch is neither a pass nor a measurement (T07S3B-R-214).
 #[test]
+#[ignore = "records the platform manifest: HOH_S3B_WRITE_MANIFEST=1, --ignored"]
 fn s3b_record_delivery_tables() -> R {
     if std::env::var_os("HOH_S3B_WRITE_MANIFEST").is_none() {
-        return Ok(());
+        return Err("set HOH_S3B_WRITE_MANIFEST=1 to record the platform manifest".into());
     }
     for kind in [
         Kind::Direct,
@@ -302,4 +304,65 @@ fn s3b_zombie_stdin_queue_is_empty() {
         0
     );
     drop(reap);
+}
+
+/// T07S3B-R-206: a case counts only once it reached its end (`finished`); `began` alone is not a
+/// run, and a variant is recorded only with every case its path requires.
+#[test]
+fn s3b_fix1_206_a_case_counts_only_at_its_end_and_per_variant() {
+    transport::clear_active();
+    transport::began("ctrl-c");
+    assert!(
+        !transport::ran().iter().any(|c| c == "ctrl-c"),
+        "entry is not completion"
+    );
+    let keyboard = [
+        "multiline",
+        "shift-enter",
+        "escape-timing",
+        "layers",
+        "history",
+        "noops",
+        "rearm",
+        "palette-cancel",
+        "detach-cancel",
+        "ctrl-c",
+        "armed-list",
+        "rejected-paste",
+        "rejected-history",
+        "bounded-paste",
+    ];
+    for name in keyboard {
+        transport::finished(name);
+    }
+    assert!(transport::assert_cases().is_ok());
+    // tmux with mouse on also needs the mouse-capture clause; the direct path the raw SGR clauses.
+    let tmux_on = transport::required_cases(Kind::Tmux { mouse: true });
+    assert!(tmux_on.contains(&transport::MOUSE_CAPTURE));
+    let direct = transport::required_cases(Kind::Direct);
+    for sgr in transport::SGR_CASES {
+        assert!(direct.contains(sgr), "{sgr}");
+    }
+    assert!(!transport::required_cases(Kind::Ssh).contains(&transport::MOUSE_CAPTURE));
+    transport::clear_active();
+}
+
+/// T07S3B-R-205: a version, digest, TERM, locale or tmux configuration that differs from the
+/// manifest is drift, field by field.
+#[test]
+fn s3b_fix1_205_meta_drift_is_named() {
+    let fresh = json!({"term": "tmux-256color", "locale": "C.UTF-8",
+        "terminal": {"program": "/usr/bin/tmux", "version": "tmux 3.6", "sha256": "aa"}});
+    let mut entry = fresh.clone();
+    entry["delivery"] = json!([]);
+    assert_eq!(transport::meta_drift(&entry, &fresh), None);
+    entry["terminal"]["version"] = json!("tmux 3.5a");
+    let drift = transport::meta_drift(&entry, &fresh).expect("version drift");
+    assert!(drift.contains("terminal"), "{drift}");
+    let mut entry = fresh.clone();
+    entry["locale"] = json!("POSIX");
+    assert!(transport::meta_drift(&entry, &fresh).is_some());
+    let mut entry = fresh.clone();
+    entry.as_object_mut().expect("object").remove("term");
+    assert!(transport::meta_drift(&entry, &fresh).is_some());
 }

@@ -1,6 +1,17 @@
 //! M4-T07 S3a: the raw SGR group of AC-015-02, written straight into the application PTY (the direct path, where
 //! the client's terminal is that PTY; no wrapper can intercept the bytes). `ui.mouse = true`, so the client really
-//! enabled 1000/1002/1006 first. No TEST-015-02 name: the other three paths and the tmux mouse variant are S3b.
+//! enabled 1000/1002/1006 first. The formal matrix runs these as part of `test_015_02_direct` (T07S3B-R-207); the
+//! `s3_*` names are the tui_pty binary's wrappers (direct_names).
+
+/// The raw SGR clauses in order, each recording itself when it reaches its end.
+#[allow(dead_code)] // the matrix binary calls this; tui_pty runs each through direct_names
+pub(crate) fn run_sgr_clauses() -> R {
+    s3_sgr_coordinate_300_then_the_next_key_is_not_swallowed()?;
+    s3_truncated_sgr_hands_the_key_back_and_x10_is_skipped_whole()?;
+    s3_malformed_sgr_is_bounded_in_bytes_and_time()?;
+    s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_after_its_deadline()?;
+    s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open()
+}
 
 use super::{Client, Fixture, WAIT};
 use crate::pty::{self, R};
@@ -81,8 +92,7 @@ fn ch(c: char) -> Value {
 }
 
 /// A complete SGR report at column 300, written in the same write(2) as the next key: the key is not swallowed.
-#[test]
-fn s3_sgr_coordinate_300_then_the_next_key_is_not_swallowed() -> R {
+pub(crate) fn s3_sgr_coordinate_300_then_the_next_key_is_not_swallowed() -> R {
     let f = fixture()?;
     let mut c = f.open("sgr-enter")?;
     c.mouse_enabled()?;
@@ -120,13 +130,14 @@ fn s3_sgr_coordinate_300_then_the_next_key_is_not_swallowed() -> R {
     c.bound_count(1)?;
     f.sent("中文字", 2)?;
     f.untouched_but_sent(2)?;
-    c.close()
+    c.close()?;
+    super::transport::finished("sgr-coordinate-300");
+    Ok(())
 }
 
 /// A truncated SGR report ends at an Enter or a UTF-8 start byte, which is decoded as itself, in one write or in
 /// two; an X10 report is skipped whole, its three raw bytes (here CR, `!`, a UTF-8 lead) never becoming keys.
-#[test]
-fn s3_truncated_sgr_hands_the_key_back_and_x10_is_skipped_whole() -> R {
+pub(crate) fn s3_truncated_sgr_hands_the_key_back_and_x10_is_skipped_whole() -> R {
     let f = fixture()?;
     let mut c = f.open("sgr-truncated")?;
     c.mouse_enabled()?;
@@ -159,14 +170,15 @@ fn s3_truncated_sgr_hands_the_key_back_and_x10_is_skipped_whole() -> R {
     c.bound_count(1)?;
     f.sent("乙xy", 2)?;
     f.untouched_but_sent(2)?;
-    c.close()
+    c.close()?;
+    super::transport::finished("sgr-truncated-x10");
+    Ok(())
 }
 
 /// Malformed input is bounded: 64 bytes of an unterminated report are dropped and what follows is decoded as keys
 /// (no unbounded swallowing); a report trickled in 300 ms pieces is dropped at its 500 ms deadline, so its last
 /// piece is typed text, not part of a mouse event.
-#[test]
-fn s3_malformed_sgr_is_bounded_in_bytes_and_time() -> R {
+pub(crate) fn s3_malformed_sgr_is_bounded_in_bytes_and_time() -> R {
     let f = fixture()?;
     let mut c = f.open("sgr-64")?;
     c.mouse_enabled()?;
@@ -206,7 +218,9 @@ fn s3_malformed_sgr_is_bounded_in_bytes_and_time() -> R {
     assert!(c.mice()?.is_empty(), "no event from a dropped report");
     c.no_bound_commands()?;
     f.untouched_but_sent(1)?;
-    c.close()
+    c.close()?;
+    super::transport::finished("sgr-bounded");
+    Ok(())
 }
 
 /// The decoded keys of typed text: an upper-case letter carries SHIFT, as crossterm reports it.
@@ -224,8 +238,8 @@ fn decoded_alt(c: char, modifiers: u64) -> Value {
 /// `ESC [` (the clock starts at those two bytes, not at a third one): the middle piece, 250 ms in, joins it, and is
 /// dropped with it at the deadline; the last piece, 600 ms in, is typed text. With the clock started at the third
 /// byte, the last piece would land 350 ms into it and form Down(Left) at (299, 4).
-#[test]
-fn s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_after_its_deadline() -> R {
+pub(crate) fn s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_after_its_deadline() -> R
+{
     let f = fixture()?;
     let mut c = f.open("sgr-split-esc-bracket")?;
     c.mouse_enabled()?;
@@ -259,15 +273,16 @@ fn s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_after_its_deadl
     assert_eq!(c.draft()?, "00;5Mx");
     c.no_bound_commands()?;
     f.untouched()?;
-    c.close()
+    c.close()?;
+    super::transport::finished("sgr-split-after-csi");
+    Ok(())
 }
 
 /// T07S3-101: while the window is being resized (SIGWINCH every 100 ms for 1.5 s) an unfinished `ESC [` or `ESC O`
 /// is still settled at its deadline, 500 ms after it was read (ESC and one byte: Alt with that key, ADR-014
 /// decision 1), while the signals go on: they end the loop's waits but never restart them. A key typed after the stream is decoded as
 /// itself, not swallowed as the sequence's final byte.
-#[test]
-fn s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open() -> R {
+pub(crate) fn s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open() -> R {
     let f = fixture()?;
     for (label, start, settled) in [
         ("winch-csi", &b"\x1b["[..], decoded_alt('[', 4)),
@@ -308,5 +323,6 @@ fn s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open() -> R {
         f.untouched()?;
         c.close()?;
     }
+    super::transport::finished("sgr-winch-stream");
     Ok(())
 }
