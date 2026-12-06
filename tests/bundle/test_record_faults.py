@@ -804,6 +804,12 @@ def binding_failures(provs:dict[str,dict],registration:tuple[dict,str]|None=None
             if agent_key(k)!='pi':continue  # codex's live provenance names its launcher as the entry; only Pi runs node <entry>
             if (p.get('executed_entry_path'),p.get('executed_entry_sha256'))!=(f'{root}/{p.get("implementation_relpath")}',p.get('implementation_sha256')):out.append(f'{k}: the executed entry is not the implementation')
             if p.get('node_path')!=f'{root}/{p.get("node_relpath")}' or not str(p.get('executed_entry_path')).startswith(f'{p.get("package_path")}/'):out.append(f'{k}: the node or package path is not under the snapshot')
+            # S2B3-R-301: the package is the executed entry's (<package>/dist/bundle/cli.js, record.py's entry.parents[2])
+            # and the release is the version and the one release directory the executed entry lies in.
+            entry=Path(str(p.get('executed_entry_path')));releases=[b for a,b in zip(entry.parts,entry.parts[1:]) if a=='releases']
+            if len(entry.parents)<3 or p.get('package_path')!=str(entry.parents[2]):out.append(f'{k}: the package path {p.get("package_path")} is not the executed entry\'s package')
+            if p.get('release')!=p.get('cli_version') or releases!=[p.get('release')]:
+                out.append(f'{k}: release {p.get("release")}, version {p.get("cli_version")}, the executed entry\'s release directories {releases}')
     if registration is not None:
         reg,digest=registration;block=next(iter(blocks.values()),{})
         if digest!=block.get('snapshot_json_sha256'):out.append(f'snapshot.json hashes to {digest}, the provenances bind {block.get("snapshot_json_sha256")}')
@@ -879,6 +885,8 @@ REGISTRATION_MUTANTS=[
 # snapshot as the fault re-recordings and the probe fixture, and their own provenance holds together.
 LIVE=('codex/0.174.0','pi/1.8.0')
 IDENTITY=('agent_snapshot','launcher_relpath','launcher_sha256','implementation_relpath','implementation_sha256','node_relpath','node_sha256')
+NO_CASE={'app-server-schema'}  # the only directory of a live version that is no case: codex's App Server schema export
+PI_SHOWN=['<node>','<pi-coding-agent>/dist/bundle/cli.js']  # how record.py's PiLaunch.shown writes Pi's entry in argv
 
 def live_bindings()->dict[str,dict]:
     """The live version directories recorded on the agent snapshot, by live:<agent>/<version>."""
@@ -912,8 +920,10 @@ def pi_children_failures(k:str,p:dict)->list[str]:
 def live_failures(provs:dict[str,dict],root:Path=PROTOCOL)->list[str]:
     """The live provenances' own consistency, one line per inconsistency: the snapshot identity hashed before the
     recording equal to the one after it and to the top-level fields, the help hashes (before, after and help_sha256 of
-    the help the recorder names) equal to the committed help files' sha256, each recorded case run by the snapshot's
-    launcher (codex) or the snapshot's node with no managed install root (Pi), and Pi's isolation reports."""
+    the help the recorder names) equal to the committed help files' sha256, help_argv the block's launcher (Pi: its
+    shown entry) with the help probe of that file, every case directory (NO_CASE aside) named once by recorded_cases
+    and each case's meta.json that case run by the block's launcher (codex: argv[0]) or the block's node with no
+    managed install root (Pi: final_entry_environ, argv the shown entry), and Pi's isolation reports (S2B3-R-300/301)."""
     import hashlib
     out=[]
     for k,p in provs.items():
@@ -931,13 +941,22 @@ def live_failures(provs:dict[str,dict],root:Path=PROTOCOL)->list[str]:
         main=faults.record.HELP[agent][0]
         if p.get('help_sha256')!=(helps.get(main) or {}).get('sha256_before'):out.append(f'{k}: help_sha256 is not {main}\'s')
         root_path=(p.get('agent_snapshot') or {}).get('path')
-        for case in p.get('recorded_cases') or []:
-            meta=json.loads((d/case/'meta.json').read_text())
-            if agent=='codex' and (meta.get('argv') or [None])[0]!=f'{root_path}/{p.get("launcher_relpath")}':
-                out.append(f'{k}: {case} ran {(meta.get("argv") or [None])[0]}, not the snapshot\'s launcher')
+        shown=[f'{root_path}/{p.get("launcher_relpath")}'] if agent=='codex' else PI_SHOWN
+        probe=dict(faults.record.LAUNCHES[agent].helps).get(main)
+        if probe is None or p.get('help_argv')!=[*shown,*probe]:out.append(f'{k}: help_argv {p.get("help_argv")}, the recorder runs {[*shown,*(probe or [])]} for {main}')
+        listed=p.get('recorded_cases') or [];dirs=sorted(x.name for x in d.iterdir() if x.is_dir() and x.name not in NO_CASE) if d.is_dir() else []
+        if len(set(listed))!=len(listed) or sorted(listed)!=dirs:out.append(f'{k}: case directories {dirs}, recorded_cases {listed}')
+        for case in sorted(set(listed)|set(dirs)):
+            try:meta=json.loads((d/case/'meta.json').read_text())
+            except (OSError,ValueError) as exc:out.append(f'{k}: {case}/meta.json: {exc}');continue
+            if not isinstance(meta,dict):out.append(f'{k}: {case}/meta.json is no object');continue
+            argv=meta.get('argv') or [None]
+            if meta.get('case')!=case:out.append(f'{k}: {case}/meta.json records the case {meta.get("case")}')
+            if agent=='codex' and argv[0]!=shown[0]:out.append(f'{k}: {case} ran {argv[0]}, not the snapshot\'s launcher')
             if agent=='pi':
                 env=meta.get('final_entry_environ') or {}
-                if env.get('exe')!=p.get('node_path') or env.get('PI_MANAGED_INSTALL_ROOT_in_env') is not False:
+                if argv[:2]!=PI_SHOWN:out.append(f'{k}: {case} ran {argv[:2]}, not the shown entry {PI_SHOWN}')
+                if env.get('exe')!=f'{root_path}/{p.get("node_relpath")}' or env.get('exe')!=p.get('node_path') or env.get('PI_MANAGED_INSTALL_ROOT_in_env') is not False:
                     out.append(f'{k}: {case}\'s entry ran {env.get("exe")} (managed root {env.get("PI_MANAGED_INSTALL_ROOT_in_env")})')
         if agent=='pi':out+=pi_children_failures(k,p)
     return out

@@ -77,9 +77,16 @@ Without `--cases` the option is refused (the legacy cases start the names on PAT
 use lock -- `tools/agent_snapshot.py`'s own LOCK_SH on `<root>/.locks/<snapshot_id>.lock`, `<root>` the realpath of
 the snapshot's parent and the verified snapshot its child -- from before the first verify until after the last one: a
 concurrent `agent_snapshot.py delete` is refused meanwhile, and a snapshot a delete holds is refused at once (exit 69,
-nothing started). The live directories' provenance is checked against the fault re-recordings' snapshot binding and
-against itself (identity before == after, help hashes == the committed help files, Pi's isolation reports) by
-`tests/bundle/test_record_faults.py` (S2B3-R-100).
+nothing started). The lock is the recorder's own descriptor, opened `O_CLOEXEC`: no child the recorder starts and no
+descendant of one has it open (`tests/bundle/test_record.py`, S2B3-R-302), and the children must not inherit it, or
+the snapshot would stay "in use" for as long as any of them lives. A recorder killed by SIGKILL cannot stop its
+children: the kernel releases its lock at once while agent children it started may live on in their scopes, and a
+delete may then remove the C' under them. That is the same-user residual ADR-021 records (without privileges nothing
+contains a process of the same uid), accepted by design (S2B3-R-303). The live directories' provenance is checked
+against the fault re-recordings' snapshot binding and against itself (identity before == after, help hashes == the
+committed help files, `help_argv` the block's launcher -- Pi's shown entry -- with the help probe of the hashed file,
+every case directory one of `recorded_cases` and run by the block's launcher or node, Pi's package path and release
+those of its executed entry, Pi's isolation reports) by `tests/bundle/test_record_faults.py` (S2B3-R-100, -300, -301).
 
 The legacy pi cases (`record.py --agents pi` without `--cases`) still start pi through the user's launcher, so they
 refuse to run (`LegacyPiRefused`, nothing started) until they are ported to the package entry; their recordings stay
@@ -141,7 +148,9 @@ mapping (2.1.333 and 1.6.1 did, and in S2-b3 1.8.0; App Server 0.171.0 and 0.174
 `agentMessage.moderation`). Exec 0.171.0 and 0.174.0 joined and were withdrawn in S2-b3 fix 1 (role `withdrawn`): exec
 drops the final-answer display decision (`AgentMessage { text, .. }` in `event_processor_with_jsonl_output.rs`), so
 `codex-exec-v1`'s `display_decision_absent` case reads the same implementation's App Server schema and fails when its
-`agentMessage` carries `moderation`. A change that adds only reviewed_ignored members keeps `mapping_revision` (nothing
+`agentMessage` carries `moderation`; it reads only a closed object variant (type `object`, `properties`, `required`
+naming them, annotations without a schema or instance as value), any other keyword on it (`allOf`, `$ref`,
+`additionalProperties`, ...) leaves the case NOT_RUN (S2B3-R-350). A change that adds only reviewed_ignored members keeps `mapping_revision` (nothing
 new is projected; the suite digest changes with the files), as `Usage.imageOutput` in S2-b3.
 The table and everything it names for classification and review are part of the compat suite's digest
 (`crates/hoh-agents/tests/compat_definition.rs` checks the coverage and every recorded hash). Edit them only with a
