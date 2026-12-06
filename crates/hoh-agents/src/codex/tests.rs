@@ -756,3 +756,84 @@ fn test_024_05_replay_uses_the_recorded_exclude_turns_fact() {
     observations["launch"]["exclude_turns"] = json!("true");
     assert!(replay_facts(&stdout, &observations).sent.is_none());
 }
+
+#[test]
+fn test_011_05_s2bp_fix1_b_final_text_follows_the_display_decision() {
+    // M4-T11 S2-b' fix 1 (review A probe reviewer_a_commander_hidden_answer_is_not_input_answer): the adapter's final
+    // text feeds input.applied.answer, the supervision decision lines and the verifiers' reports
+    // (crates/hoh-core/src/persistence/inputs.rs finish, crates/hoh-app/src/host/product.rs and completion.rs). It is
+    // the text only when the completion's display decision lets the text be published whole (CR-054 section 3.4:
+    // moderation absent or null, moderated false without a display, show); for hide, block and an unrecognised
+    // decision it is the notice HoH publishes in the answer's place, never any piece of the text; an agentMessage
+    // completed after the turn's end (whose text the hold never publishes, section 3.6) is not the turn's final text.
+    let (stdout, _log, observed) = excerpt("app-ro-new");
+    let frames: Vec<Value> = String::from_utf8(stdout)
+        .expect("UTF-8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a frame"))
+        .collect();
+    let last = frames
+        .iter()
+        .rposition(|f| {
+            f["method"] == "item/completed" && f["params"]["item"]["type"] == "agentMessage"
+        })
+        .expect("a final agentMessage");
+    let text = frames[last]["params"]["item"]["text"]
+        .as_str()
+        .expect("its text")
+        .to_owned();
+    let replay = |frames: &[Value]| {
+        let bytes: String = frames.iter().map(|f| format!("{f}\n")).collect();
+        replay_facts(bytes.as_bytes(), &observed)
+    };
+    let with = |moderation: Value| {
+        let mut copy = frames.clone();
+        copy[last]["params"]["item"]["moderation"] = moderation;
+        replay(&copy).final_text
+    };
+    // The text whole.
+    for moderation in [
+        Value::Null,
+        json!({"moderated": false, "display": null}),
+        json!({"moderated": false, "display": {"mode": "show", "version": 1, "trustedContacts": "skip"}}),
+    ] {
+        assert_eq!(
+            with(moderation.clone()).as_deref(),
+            Some(text.as_str()),
+            "{moderation}"
+        );
+    }
+    // The notice, never the text.
+    for (moderation, notice) in [
+        (
+            json!({"moderated": true, "display": {"mode": "hide", "version": 1,
+                "replacement": {"kind": "wellbeingPromptHelpline"}}}),
+            "回答已被替换",
+        ),
+        (
+            json!({"moderated": true, "display": {"mode": "block", "version": 1,
+                "reason": {"kind": "protection", "protectionType": "S2BP_FIX1_PROTECTION"}}}),
+            "回答已被拦截",
+        ),
+        (json!({"moderated": true, "display": null}), "回答已被拦截"),
+        (
+            json!({"moderated": true, "display": {"mode": "future", "version": 1}}),
+            "回答已被拦截",
+        ),
+        (json!("unreadable"), "回答已被拦截"),
+    ] {
+        let got = with(moderation.clone()).unwrap_or_default();
+        assert!(got.starts_with(notice), "{moderation}: {got}");
+        assert!(
+            !got.contains(text.trim()) && !got.contains("S2BP_FIX1_PROTECTION"),
+            "{moderation}: {got}"
+        );
+    }
+    // A completion after the turn's end is not the turn's final text: the one before it is.
+    let mut late = frames.clone();
+    let mut after = frames[last].clone();
+    after["params"]["item"]["text"] = json!("S2BP_FIX1_LATE_ANSWER");
+    late.push(after);
+    let got = replay(&late).final_text.unwrap_or_default();
+    assert!(!got.contains("S2BP_FIX1_LATE_ANSWER"), "{got}");
+}

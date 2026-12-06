@@ -1,6 +1,6 @@
 """A fake `codex app-server` replaying recorded JSON-RPC frames (M1-T04 tests; test code, not part of the product).
 
-Usage: app_server.py FRAMES REQUESTS LOGDIR [--exit-when-done]
+Usage: app_server.py FRAMES REQUESTS LOGDIR [--exit-when-done] [--resume-as-start]
 
 FRAMES is the recorded server output (one JSON frame per line, ids as recorded); REQUESTS maps each recorded request
 id to its method ({"0": "initialize", ...}). Frames are sent in order. A response to the k-th recorded request of a
@@ -10,7 +10,8 @@ requests go out as soon as everything before them has. When every frame is out t
 pauses there; {"hoh_hold": PATH} is not sent: the fake waits there until PATH exists; {"hoh_wait": {"method": M,
 "count": N}} is not sent either: the fake waits there until the client has sent N requests of method M; {"hoh_close_stdin": true} closes the fake's stdin (it sends what follows, then
 exits); {"hoh_batch": [FRAME, ...]} sends those frames in one write; {"hoh_raw": {"byte": B, "count": N}} writes N
-bytes B with no LF (a line that never ends, AC-027-03); {"hoh_kill": true} is not sent: the fake kills itself with SIGKILL. In LOGDIR it keeps received.jsonl (every client line),
+bytes B with no LF (a line that never ends, AC-027-03); {"hoh_kill": true} is not sent: the fake kills itself with SIGKILL. With
+--resume-as-start a client thread/resume is answered as a thread/start (a resumed role's turn replays FRAMES too). In LOGDIR it keeps received.jsonl (every client line),
 sent.jsonl (the exact bytes sent) and trace.jsonl (both directions in order).
 """
 import json
@@ -24,6 +25,7 @@ from pathlib import Path
 def main() -> int:
     frames_path, requests_path, logdir = sys.argv[1], sys.argv[2], Path(sys.argv[3])
     exit_when_done = '--exit-when-done' in sys.argv[4:]
+    resume_as_start = '--resume-as-start' in sys.argv[4:]
     logdir.mkdir(parents=True, exist_ok=True)
     # LF only: str.splitlines() would also split on U+2028/U+2029 inside JSON strings.
     frames = [line for line in Path(frames_path).read_text(encoding='utf-8').split('\n') if line.strip()]
@@ -124,7 +126,8 @@ def main() -> int:
                                 'response': 'method' not in message}) + '\n')
         trace.flush()
         if 'method' in message and 'id' in message:
-            by_method.setdefault(message['method'], []).append(message['id'])
+            method = 'thread/start' if resume_as_start and message['method'] == 'thread/resume' else message['method']
+            by_method.setdefault(method, []).append(message['id'])
             received_methods.append(message['method'])
         pump()
         if closed:

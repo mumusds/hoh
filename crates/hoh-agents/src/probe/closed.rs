@@ -767,6 +767,7 @@ mod tests {
     //! `schema_closed` against docs/adr/ADR-043.md decision 2 and CR049-100/205/400: the recorded exports, and mutants
     //! of the reference export that must stay undecided (or, for annotations only, stay equal).
     use super::*;
+    use crate::compat::SuiteStatus;
     use serde_json::json;
 
     fn export(version: &str) -> Value {
@@ -1135,6 +1136,110 @@ mod tests {
         let (truth, why) = got.expect("compared");
         assert_eq!(truth, Truth::Unknown, "{why}");
         assert!(why.contains("2 branches"), "{why}");
+    }
+
+    #[test]
+    fn test_027_01_s2bp_fix1_dc_closed_a_non_closed_agent_message_selects_no_family_and_decides_nothing()
+     {
+        // DC-S2BP-CLOSED (S2BP-R-200, the class of S2B3-R-350): every reader of a ThreadItem variant's members reads
+        // them through closed_object(): codex-app-server-v1's members_absent, codex-app-server-v2's members (the
+        // CR-054 hold partition checked at table load names exactly these two) and exec's display_decision_absent. An
+        // agentMessage variant that is no closed object (agy's probe P1: allOf adding moderation, a $ref beside its
+        // properties, additionalProperties true) selects no App Server family (the public group is only
+        // `_unselected/family_selection` NOT_RUN) and decides nothing (exec's rule undecided), on each recorded export.
+        let moderation = json!({"properties": {"moderation": {"type": "null"}}});
+        type Edit<'a> = Box<dyn Fn(&mut Value) + 'a>;
+        let shapes: Vec<(&str, Edit<'_>)> = vec![
+            (
+                "allOf",
+                Box::new(|v: &mut Value| v["allOf"] = json!([moderation])),
+            ),
+            (
+                "$ref",
+                Box::new(|v: &mut Value| v["$ref"] = json!("#/definitions/AgentMessageModeration")),
+            ),
+            (
+                "additionalProperties",
+                Box::new(|v: &mut Value| v["additionalProperties"] = json!(true)),
+            ),
+        ];
+        for version in ["0.166.0", "0.171.0", "0.174.0"] {
+            for (keyword, edit) in &shapes {
+                let label = format!("{version} {keyword}");
+                let mut file = export(version);
+                edit(agent_message(&mut file));
+                let work = Work::new(VALIDATION_BUDGET, None);
+                let facts = facts(table(), &file, &work);
+                assert!(facts.hits.is_empty(), "{label}: {:?}", facts.hits);
+                assert!(facts.closed.is_empty(), "{label}: {:?}", facts.closed);
+                let (truth, why) = facts
+                    .display
+                    .get("codex-exec-v1")
+                    .cloned()
+                    .expect("exec's rule");
+                assert_eq!(truth, Truth::Unknown, "{label}: {why}");
+                assert!(why.contains(keyword), "{label}: {why}");
+                let group = public::group(
+                    Transport::AppServer,
+                    Some(&facts),
+                    "implementation",
+                    "suite",
+                );
+                let cases: Vec<(&str, SuiteStatus)> =
+                    group.iter().map(|c| (c.case.as_str(), c.status)).collect();
+                assert_eq!(
+                    cases,
+                    [(
+                        public::case_name(
+                            Transport::AppServer,
+                            public::SENTINEL,
+                            public::FAMILY_SELECTION
+                        )
+                        .as_str(),
+                        SuiteStatus::NotRun
+                    )],
+                    "{label}"
+                );
+            }
+        }
+        // The same shape on a second agentMessage variant beside a closed one: no family either (each variant of the
+        // type is read, every one must be closed).
+        for (base, keyword) in [("0.166.0", "allOf"), ("0.174.0", "additionalProperties")] {
+            let mut file = export(base);
+            let mut copy = agent_message(&mut file).clone();
+            match keyword {
+                "allOf" => copy["allOf"] = json!([moderation]),
+                _ => copy["additionalProperties"] = json!(true),
+            }
+            file["definitions"]["ThreadItem"]["oneOf"]
+                .as_array_mut()
+                .expect("variants")
+                .push(copy);
+            let (hits, _) = closed(&file);
+            assert!(hits.is_empty(), "{base} {keyword}: {hits:?}");
+        }
+        // Unchanged: the recorded exports select as before.
+        assert_eq!(closed(&export("0.166.0")).0, ["codex-app-server-v1"]);
+        assert_eq!(closed(&export("0.174.0")).0, ["codex-app-server-v2"]);
+        let (hits, got) = closed_in(&export("0.171.0"), "codex-app-server-v2");
+        assert_eq!(hits, ["codex-app-server-v2"]);
+        assert_eq!(got.expect("compared").0, Truth::Unknown);
+    }
+
+    #[test]
+    fn test_027_01_s2bp_fix1_dc_closed_schema_closed_names_a_non_closed_variant_by_its_keyword() {
+        // DC-S2BP-CLOSED: the comparison's account of a changed node reads its members through closed_object() too:
+        // a variant that is no closed object is named with the keyword that opens it, not as members unchanged.
+        let family = table().family("codex-app-server-v1").expect("v1");
+        let mut file = export("0.166.0");
+        agent_message(&mut file)["allOf"] =
+            json!([{"properties": {"moderation": {"type": "null"}}}]);
+        let (truth, why) = compare(family, &file, &Work::new(VALIDATION_BUDGET, None));
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        assert!(
+            why.contains("item/agentMessage") && why.contains("allOf"),
+            "{why}"
+        );
     }
 
     #[test]
@@ -1527,16 +1632,21 @@ mod tests {
                 }
             }
         }
-        let family = table().family("codex-app-server-v1").expect("the family");
-        let snapshot: Snapshot = serde_json::from_slice(
-            public::resolve(family.schema_snapshot.as_ref().expect("snapshot")).expect("embedded"),
-        )
-        .expect("a snapshot");
+        // S2BP-R-202: every App Server family's snapshot (codex-app-server-v1 and -v2).
         let mut seen = BTreeSet::new();
-        snapshot
-            .nodes
-            .values()
-            .for_each(|node| keywords(node, &mut seen));
+        let families: Vec<&public::Family> = table().of(Transport::AppServer).collect();
+        assert_eq!(families.len(), 2, "{families:?}");
+        for family in families {
+            let snapshot: Snapshot = serde_json::from_slice(
+                public::resolve(family.schema_snapshot.as_ref().expect("snapshot"))
+                    .expect("embedded"),
+            )
+            .expect("a snapshot");
+            snapshot
+                .nodes
+                .values()
+                .for_each(|node| keywords(node, &mut seen));
+        }
         let known: BTreeSet<String> = TRAVERSED.iter().map(|(k, _)| (*k).to_owned()).collect();
         assert!(seen.is_subset(&known), "{:?}", seen.difference(&known));
         // An unmapped method listed by two branches leaves the comparison undecided too: which branch is the method's
