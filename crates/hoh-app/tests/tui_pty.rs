@@ -2442,10 +2442,18 @@ fn test_047_02_tui_diff_and_restore_default() -> R {
         );
         // Scroll down through the deleted builtin contract lines to observe the added project override line.
         let deadline = std::time::Instant::now() + WAIT;
+        let mut screen = shown;
         let scrolled = loop {
-            pty.send(b"\x1b[6~")?;
-            std::thread::sleep(Duration::from_millis(120));
-            let screen = pty::snapshot(&pty.output(), 40, 120)?;
+            let (next, _) = pty::scroll_step_checked(
+                &mut pty,
+                40,
+                120,
+                b"\x1b[6~",
+                &screen,
+                Duration::from_secs(5),
+                &|| Ok(()),
+            )?;
+            screen = next;
             if screen
                 .lines()
                 .any(|line| line.contains("+CUSTOM SETTINGS CONTRACT"))
@@ -3876,7 +3884,7 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
         assert!(!compact.contains("host 已连接"), "{compact}");
         pty.send(b"a")?;
         pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains('a'))?;
-        let status_text = s4_read_status_page(&mut pty, 8, 40)?;
+        let status_text = pty::read_status_page(&mut pty, 8, 40)?;
         assert!(status_text.contains("mode BUILD"), "{status_text}");
         assert!(
             status_text.contains(&format!("phase {expected_phase}")),
@@ -3989,7 +3997,7 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
             screen.contains("稿aa") && screen.contains(&anchor)
         })?;
         assert!(!restored.contains("窗口过小"), "{restored}");
-        let focused = s4_focus_role(&mut pty, 32, 120, "auditor")?;
+        let focused = pty::focus_role(&mut pty, 32, 120, "auditor")?;
         assert!(focused.contains("已移除"), "{focused}");
         assert!(focused.contains(&anchor), "{focused}");
         assert!(focused.contains("稿aa"), "{focused}");
@@ -7175,10 +7183,17 @@ fn test_010_03_an_echo_before_the_202_of_a_retry_with_a_block_body_is_one_user_b
     // carries a running number, so no two rows read alike and a page that did not move is the top.
     let mut pages = vec![accepted];
     loop {
-        a.session.pty.send(b"\x1b[5~")?;
-        std::thread::sleep(Duration::from_millis(300));
-        let page = pty::snapshot(&a.session.pty.output(), 30, 100)?;
-        if pages.last() == Some(&page) {
+        let prev = pages.last().map(String::as_str).unwrap_or_default();
+        let (page, changed) = pty::scroll_step_checked(
+            &mut a.session.pty,
+            30,
+            100,
+            b"\x1b[5~",
+            prev,
+            Duration::from_secs(5),
+            &|| Ok(()),
+        )?;
+        if !changed {
             break;
         }
         pages.push(page);
@@ -8015,14 +8030,26 @@ fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> 
         }
         // Decisions: page up until every expected row has been on the screen.
         let mut seen = s5_flat(&first);
+        let mut page = first;
         for _ in 0..12 {
             if expected.iter().all(|line| seen.contains(&s5_flat(line))) {
                 break;
             }
-            pty.send(b"\x1b[5~")?;
-            std::thread::sleep(Duration::from_millis(300));
+            let (next, changed) = pty::scroll_step_checked(
+                &mut pty,
+                rows,
+                cols,
+                b"\x1b[5~",
+                &page,
+                Duration::from_secs(5),
+                &|| Ok(()),
+            )?;
+            page = next;
             seen.push(' ');
-            seen.push_str(&s5_flat(&pty::snapshot(&pty.output(), rows, cols)?));
+            seen.push_str(&s5_flat(&page));
+            if !changed {
+                break;
+            }
         }
         for line in &expected {
             if !seen.contains(&s5_flat(line)) {
@@ -8809,8 +8836,8 @@ fn t010_workspace_from_real_producers() -> R {
         let mut together = false;
         let user_row = format!("你：{input}");
         let mut pages = 0usize;
+        let mut screen = pty::snapshot(&pty.output(), rows, cols)?;
         for _ in 0..80 {
-            let screen = pty::snapshot(&pty.output(), rows, cols)?;
             let flat = s5_flat(&screen);
             let has_activity = screen.lines().any(|l| {
                 ["attempt.moved ", "task.", "candidate.", "plan.imported "]
@@ -8840,9 +8867,20 @@ fn t010_workspace_from_real_producers() -> R {
             {
                 break;
             }
-            pty.send(b"\x1b[5~")?;
+            let (next, changed) = pty::scroll_step_checked(
+                &mut pty,
+                rows,
+                cols,
+                b"\x1b[5~",
+                &screen,
+                Duration::from_secs(5),
+                &|| Ok(()),
+            )?;
             pages += 1;
-            std::thread::sleep(Duration::from_millis(150));
+            screen = next;
+            if !changed {
+                break;
+            }
         }
         if !together {
             failures.push(
@@ -9009,11 +9047,23 @@ fn t010_workspace_from_real_producers() -> R {
                 s5_flat(&rows.join(" "))
             };
             let mut flat = inner(&shown);
+            let mut drawer_screen = shown.clone();
             for _ in 0..items.len() + 2 {
-                pty.send(b"\x1b[B")?;
-                std::thread::sleep(Duration::from_millis(150));
+                let (next, changed) = pty::scroll_step_checked(
+                    &mut pty,
+                    rows,
+                    cols,
+                    b"\x1b[B",
+                    &drawer_screen,
+                    Duration::from_secs(5),
+                    &|| Ok(()),
+                )?;
+                drawer_screen = next;
                 flat.push(' ');
-                flat.push_str(&inner(&pty::snapshot(&pty.output(), rows, cols)?));
+                flat.push_str(&inner(&drawer_screen));
+                if !changed {
+                    break;
+                }
             }
             for item in &items {
                 let text = |v: &serde_json::Value| v.as_str().unwrap_or("无").to_owned();
@@ -9933,173 +9983,6 @@ fn s4_write_spec_revision(world: &world::World, spec: &[world::Requirement]) -> 
     Ok(index.sha256().to_owned())
 }
 
-/// Open Ctrl+P -> Status page (index 4), scroll through every line, collect all unique lines, then Esc.
-fn s4_read_status_page(pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
-    s4_read_status_page_checked(pty, rows, cols, &|| Ok(()))
-}
-
-fn s4_read_status_page_checked(
-    pty: &mut Pty,
-    rows: u16,
-    cols: u16,
-    check: &impl Fn() -> R,
-) -> R<String> {
-    check()?;
-    pty.send(&[0x10])?;
-    for _ in 0..4 {
-        pty.send(b"\x1b[B")?;
-    }
-    pty.send(b"\r")?;
-    let mut screen =
-        s4_screen_until_checked(pty, rows, cols, Duration::from_secs(15), check, |s| {
-            s.contains("mode ")
-        })?;
-    let mut seen: Vec<String> = Vec::new();
-    let mut add = |text: &str| {
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !seen.iter().any(|existing| existing == trimmed) {
-                seen.push(trimmed.to_owned());
-            }
-        }
-    };
-    add(&screen);
-    for _ in 0..45 {
-        check()?;
-        let prev = screen.clone();
-        pty.send(b"\x1b[B")?;
-        std::thread::sleep(Duration::from_millis(80));
-        check()?;
-        screen = pty::snapshot(&pty.output(), rows, cols)?;
-        add(&screen);
-        if screen == prev {
-            break;
-        }
-    }
-    pty.send(b"\x1b")?;
-    std::thread::sleep(Duration::from_millis(120));
-    check()?;
-    Ok(seen.join("\n"))
-}
-
-/// Team and focus-picker rows. A selected row is `> role · … epoch …`.
-fn s4_menu_rows(screen: &str) -> Vec<(bool, String)> {
-    let mut rows = Vec::new();
-    for line in screen.lines() {
-        let body = line.trim();
-        let body = body.trim_start_matches(['│', '┃', '|']);
-        let body = body.trim_end_matches(['│', '┃', '|']);
-        let body = body.trim();
-        let selected = body.starts_with('>');
-        let body = if selected {
-            body[1..].trim_start()
-        } else {
-            body
-        };
-        let Some((role, rest)) = body.split_once(" · ") else {
-            continue;
-        };
-        let role = role.trim();
-        if role.is_empty() || role.contains(' ') || !rest.contains("epoch") {
-            continue;
-        }
-        rows.push((selected, role.to_owned()));
-    }
-    rows
-}
-
-/// Move the menu selection to `role`, waiting after each key for the next selected row
-/// (T06S4-303). A fixed sleep snapshots the previous row and walks past the target.
-fn s4_move_to_role(
-    pty: &mut Pty,
-    rows: u16,
-    cols: u16,
-    role: &str,
-    mut screen: String,
-    check: &impl Fn() -> R,
-) -> R<String> {
-    for _ in 0..24 {
-        check()?;
-        let menu = s4_menu_rows(&screen);
-        let cur = menu.iter().position(|(selected, _)| *selected);
-        let target = menu.iter().position(|(_, name)| name == role);
-        let (Some(cur), Some(target_at)) = (cur, target) else {
-            return Err(format!(
-                "could not see {role} among {:?}:\n{screen}",
-                menu.iter()
-                    .map(|(_, name)| name.as_str())
-                    .collect::<Vec<_>>()
-            )
-            .into());
-        };
-        if cur == target_at {
-            return Ok(screen);
-        }
-        let next = if cur > target_at { cur - 1 } else { cur + 1 };
-        let expect = menu[next].1.clone();
-        pty.send(if cur > target_at {
-            b"\x1b[A"
-        } else {
-            b"\x1b[B"
-        })?;
-        screen =
-            s4_screen_until_checked(pty, rows, cols, Duration::from_secs(5), check, |shown| {
-                s4_menu_rows(shown)
-                    .iter()
-                    .any(|(selected, name)| *selected && name == &expect)
-            })?;
-    }
-    Err(format!("selection did not reach {role}:\n{screen}").into())
-}
-
-/// Open Ctrl+P -> Team (index 1), move selection to `role`, press Enter to Focus on `role`
-/// (handling the shared-agent disambiguation picker when the agent owns multiple roles).
-fn s4_focus_role(pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
-    s4_focus_role_checked(pty, rows, cols, role, &|| Ok(()))
-}
-
-fn s4_focus_role_checked(
-    pty: &mut Pty,
-    rows: u16,
-    cols: u16,
-    role: &str,
-    check: &impl Fn() -> R,
-) -> R<String> {
-    check()?;
-    let want = format!("> {role}");
-    let focused_head = format!("聚焦 {role}");
-    pty.send(&[0x10])?;
-    pty.send(b"\x1b[B")?;
-    pty.send(b"\r")?;
-    let opened = s4_screen_until_checked(pty, rows, cols, WAIT, check, |s| {
-        s.contains("团队") && s4_menu_rows(s).iter().any(|(selected, _)| *selected)
-    })?;
-    let screen = s4_move_to_role(pty, rows, cols, role, opened, check)?;
-    assert!(
-        screen.contains(&want),
-        "could not select {want} in:\n{screen}"
-    );
-    pty.send(b"\r")?;
-    let after = s4_screen_until_checked(pty, rows, cols, Duration::from_secs(15), check, |s| {
-        s.contains(&focused_head) || s.contains("选择聚焦")
-    })?;
-    if after.contains(&focused_head) {
-        return Ok(after);
-    }
-    let picker = s4_screen_until_checked(pty, rows, cols, Duration::from_secs(15), check, |s| {
-        s.contains("选择聚焦") && s4_menu_rows(s).iter().any(|(selected, _)| *selected)
-    })?;
-    let picked = s4_move_to_role(pty, rows, cols, role, picker, check)?;
-    assert!(
-        picked.contains(&want),
-        "could not pick {want} in focus picker:\n{picked}"
-    );
-    pty.send(b"\r")?;
-    s4_screen_until_checked(pty, rows, cols, Duration::from_secs(15), check, |s| {
-        s.contains(&focused_head)
-    })
-}
-
 /// Extract the exact `H<n>` watermark token from the factual statusline.
 fn s4_statusline_h(screen: &str) -> Option<i64> {
     screen.lines().find_map(|line| {
@@ -10425,7 +10308,7 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
             "Run-level blocked_reason must not be added to blocked task count:\n{screen1}"
         );
 
-        let status1 = s4_read_status_page(&mut pty, 32, 120)?;
+        let status1 = pty::read_status_page(&mut pty, 32, 120)?;
         assert!(status1.contains("requirements 2/3 accepted"), "{status1}");
         assert!(status1.contains("blocked 2"), "{status1}");
         assert!(status1.contains("open 2"), "{status1}");
@@ -10447,7 +10330,7 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
         assert_eq!(qa_team["model"], "requested-X");
 
         // Focus on qa (pi): must display resolved-Y (never requested-X) and explicit unknown for context & cost.
-        let qa_focus = s4_focus_role(&mut pty, 32, 120, "qa")?;
+        let qa_focus = pty::focus_role(&mut pty, 32, 120, "qa")?;
         assert!(
             qa_focus.contains("resolved-Y"),
             "Focus must show resolved_model resolved-Y:\n{qa_focus}"
@@ -10503,7 +10386,7 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
         pty::screen_until(&pty, 32, 120, Duration::from_secs(20), |s| {
             s.contains("0/3 accepted")
         })?;
-        let status2 = s4_read_status_page(&mut pty, 32, 120)?;
+        let status2 = pty::read_status_page(&mut pty, 32, 120)?;
         assert!(status2.contains("requirements 0/3 accepted"), "{status2}");
         assert!(
             status2.contains(&format!("历史 ACCEPTED {c5} (r1): 2/3 accepted")),
@@ -10547,7 +10430,7 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
             s.contains("0/3 accepted") && s.contains("r2 +1/-1")
         })?;
         assert!(screen3.contains("r2 +1/-1"), "{screen3}");
-        let status3 = s4_read_status_page(&mut pty, 32, 120)?;
+        let status3 = pty::read_status_page(&mut pty, 32, 120)?;
         assert!(status3.contains("requirements 0/3 accepted"), "{status3}");
         assert!(
             status3.contains("spec revision 2 added 1 removed 1"),
@@ -12028,41 +11911,15 @@ impl<'a> S4Hold<'a> {
         timeout: Duration,
         want: impl Fn(&str) -> bool,
     ) -> R<String> {
-        s4_screen_until_checked(pty, rows, cols, timeout, &|| self.check(), want)
+        pty::screen_until_checked(pty, rows, cols, timeout, &|| self.check(), want)
     }
 
     fn status_page(&self, pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
-        s4_read_status_page_checked(pty, rows, cols, &|| self.check())
+        pty::read_status_page_checked(pty, rows, cols, &|| self.check())
     }
 
     fn focus_role(&self, pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
-        s4_focus_role_checked(pty, rows, cols, role, &|| self.check())
-    }
-}
-
-/// Check the held run before every poll and before accepting even a matching, possibly old frame.
-fn s4_screen_until_checked(
-    pty: &Pty,
-    rows: u16,
-    cols: u16,
-    timeout: Duration,
-    check: &impl Fn() -> R,
-    want: impl Fn(&str) -> bool,
-) -> R<String> {
-    let end = std::time::Instant::now() + timeout;
-    loop {
-        check()?;
-        let screen = pty::snapshot(&pty.output(), rows, cols)?;
-        if want(&screen) {
-            check()?;
-            return Ok(screen);
-        }
-        if std::time::Instant::now() > end {
-            return Err(
-                format!("the screen was not as wanted within {timeout:?}:\n{screen}").into(),
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        pty::focus_role_checked(pty, rows, cols, role, &|| self.check())
     }
 }
 

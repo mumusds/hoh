@@ -805,3 +805,262 @@ pub fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .position(|w| w == needle)
         .map(|i| i + from)
 }
+
+/// CSI sequence ratatui emits at the end of every drawn frame (cursor show).
+pub const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+
+const MENU_WAIT: Duration = Duration::from_secs(15);
+
+/// Wait (at most `timeout`) until `pty`'s screen satisfies `want`, invoking `check` before every
+/// poll and before accepting even a matching frame (DC-T06S4-HOLD).
+pub fn screen_until_checked(
+    pty: &Pty,
+    rows: u16,
+    cols: u16,
+    timeout: Duration,
+    check: &impl Fn() -> R,
+    want: impl Fn(&str) -> bool,
+) -> R<String> {
+    let end = Instant::now() + timeout;
+    loop {
+        check()?;
+        let screen = snapshot(&pty.output(), rows, cols)?;
+        if want(&screen) {
+            check()?;
+            return Ok(screen);
+        }
+        if Instant::now() > end {
+            return Err(
+                format!("the screen was not as wanted within {timeout:?}:\n{screen}").into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Team and focus-picker rows. A selected row is `> role · … epoch …`.
+pub fn menu_rows(screen: &str) -> Vec<(bool, String)> {
+    let mut rows = Vec::new();
+    for line in screen.lines() {
+        let body = line.trim();
+        let body = body.trim_start_matches(['│', '┃', '|']);
+        let body = body.trim_end_matches(['│', '┃', '|']);
+        let body = body.trim();
+        let selected = body.starts_with('>');
+        let body = if selected {
+            body[1..].trim_start()
+        } else {
+            body
+        };
+        let Some((role, rest)) = body.split_once(" · ") else {
+            continue;
+        };
+        let role = role.trim();
+        if role.is_empty() || role.contains(' ') || !rest.contains("epoch") {
+            continue;
+        }
+        rows.push((selected, role.to_owned()));
+    }
+    rows
+}
+
+/// Move the Team / Focus-picker selection to `role`, waiting after each Up/Down for the frame
+/// whose selection actually moved (DC-T06S4-SELECT / T06S4-303). Never sleeps a fixed interval.
+pub fn move_to_role(
+    pty: &mut Pty,
+    rows: u16,
+    cols: u16,
+    role: &str,
+    mut screen: String,
+    check: &impl Fn() -> R,
+) -> R<String> {
+    for _ in 0..24 {
+        check()?;
+        let menu = menu_rows(&screen);
+        let cur = menu.iter().position(|(selected, _)| *selected);
+        let target = menu.iter().position(|(_, name)| name == role);
+        let (Some(cur), Some(target_at)) = (cur, target) else {
+            return Err(format!(
+                "could not see {role} among {:?}:\n{screen}",
+                menu.iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>()
+            )
+            .into());
+        };
+        if cur == target_at {
+            return Ok(screen);
+        }
+        let next = if cur > target_at { cur - 1 } else { cur + 1 };
+        let expect = menu[next].1.clone();
+        pty.send(if cur > target_at {
+            b"\x1b[A"
+        } else {
+            b"\x1b[B"
+        })?;
+        screen = screen_until_checked(pty, rows, cols, Duration::from_secs(5), check, |shown| {
+            menu_rows(shown)
+                .iter()
+                .any(|(selected, name)| *selected && name == &expect)
+        })?;
+    }
+    Err(format!("selection did not reach {role}:\n{screen}").into())
+}
+
+/// Open Ctrl+P -> Team (index 1), move selection to `role` one observed frame at a time, press
+/// Enter to Focus on `role` (handling the shared-agent disambiguation picker when the agent owns
+/// multiple roles).
+pub fn focus_role(pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
+    focus_role_checked(pty, rows, cols, role, &|| Ok(()))
+}
+
+/// As [`focus_role`], running `check` before every wait poll and accepted frame (DC-T06S4-SELECT).
+pub fn focus_role_checked(
+    pty: &mut Pty,
+    rows: u16,
+    cols: u16,
+    role: &str,
+    check: &impl Fn() -> R,
+) -> R<String> {
+    check()?;
+    let want = format!("> {role}");
+    let focused_head = format!("聚焦 {role}");
+    pty.send(&[0x10])?;
+    screen_until_checked(pty, rows, cols, MENU_WAIT, check, |s| {
+        s.contains("命令面板")
+    })?;
+    pty.send(b"\x1b[B")?;
+    screen_until_checked(pty, rows, cols, MENU_WAIT, check, |s| {
+        s.contains("命令面板") && s.contains("> 团队")
+    })?;
+    pty.send(b"\r")?;
+    let opened = screen_until_checked(pty, rows, cols, MENU_WAIT, check, |s| {
+        s.contains("团队") && menu_rows(s).iter().any(|(selected, _)| *selected)
+    })?;
+    let screen = move_to_role(pty, rows, cols, role, opened, check)?;
+    assert!(
+        screen.contains(&want),
+        "could not select {want} in:\n{screen}"
+    );
+    pty.send(b"\r")?;
+    let after = screen_until_checked(pty, rows, cols, MENU_WAIT, check, |s| {
+        s.contains(&focused_head) || s.contains("选择聚焦")
+    })?;
+    if after.contains(&focused_head) {
+        return Ok(after);
+    }
+    let picker = screen_until_checked(pty, rows, cols, MENU_WAIT, check, |s| {
+        s.contains("选择聚焦") && menu_rows(s).iter().any(|(selected, _)| *selected)
+    })?;
+    let picked = move_to_role(pty, rows, cols, role, picker, check)?;
+    assert!(
+        picked.contains(&want),
+        "could not pick {want} in focus picker:\n{picked}"
+    );
+    pty.send(b"\r")?;
+    screen_until_checked(pty, rows, cols, MENU_WAIT, check, |s| {
+        s.contains(&focused_head)
+    })
+}
+
+/// Send one scroll key (`key`) and wait for the rendered screen to change from `prev`, or—when
+/// clamped at the boundary—for the key to be read and a complete frame (`SHOW_CURSOR`) to settle
+/// unchanged. Returns `(screen, changed)`. Never breaks prematurely on a single fixed sleep.
+pub fn scroll_step_checked(
+    pty: &mut Pty,
+    rows: u16,
+    cols: u16,
+    key: &[u8],
+    prev: &str,
+    timeout: Duration,
+    check: &impl Fn() -> R,
+) -> R<(String, bool)> {
+    check()?;
+    let from = pty.output().len();
+    pty.send(key)?;
+    let end = Instant::now() + timeout;
+    let mut frame_seen_at: Option<Instant> = None;
+    loop {
+        check()?;
+        let out = pty.output();
+        let screen = snapshot(&out, rows, cols)?;
+        if screen != prev {
+            check()?;
+            return Ok((screen, true));
+        }
+        if frame_seen_at.is_none()
+            && pty.wait_for_queued(0, Duration::from_millis(1)).is_ok()
+            && find(&out, SHOW_CURSOR, from).is_some()
+        {
+            frame_seen_at = Some(Instant::now());
+        }
+        if frame_seen_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(150)) {
+            check()?;
+            return Ok((screen, false));
+        }
+        if Instant::now() > end {
+            return Ok((screen, false));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Open Ctrl+P -> Status page (index 4), scroll through every line with frame synchronisation,
+/// collect all unique lines, then Esc and wait for the status page to close.
+pub fn read_status_page(pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
+    read_status_page_checked(pty, rows, cols, &|| Ok(()))
+}
+
+/// As [`read_status_page`], running `check` before every poll and accepted frame.
+pub fn read_status_page_checked(
+    pty: &mut Pty,
+    rows: u16,
+    cols: u16,
+    check: &impl Fn() -> R,
+) -> R<String> {
+    check()?;
+    pty.send(&[0x10])?;
+    screen_until_checked(pty, rows, cols, MENU_WAIT, check, |s| {
+        s.contains("命令面板")
+    })?;
+    for label in ["> 团队", "> 聚焦", "> 分屏", "> 状态"] {
+        pty.send(b"\x1b[B")?;
+        screen_until_checked(pty, rows, cols, MENU_WAIT, check, |s| {
+            s.contains("命令面板") && s.contains(label)
+        })?;
+    }
+    pty.send(b"\r")?;
+    let mut screen =
+        screen_until_checked(pty, rows, cols, MENU_WAIT, check, |s| s.contains("mode "))?;
+    let mut seen: Vec<String> = Vec::new();
+    let mut add = |text: &str| {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !seen.iter().any(|existing| existing == trimmed) {
+                seen.push(trimmed.to_owned());
+            }
+        }
+    };
+    add(&screen);
+    for _ in 0..45 {
+        let (next, changed) = scroll_step_checked(
+            pty,
+            rows,
+            cols,
+            b"\x1b[B",
+            &screen,
+            Duration::from_secs(5),
+            check,
+        )?;
+        screen = next;
+        add(&screen);
+        if !changed {
+            break;
+        }
+    }
+    let last_status = screen;
+    pty.send(b"\x1b")?;
+    screen_until_checked(pty, rows, cols, MENU_WAIT, check, |s| s != last_status)?;
+    check()?;
+    Ok(seen.join("\n"))
+}

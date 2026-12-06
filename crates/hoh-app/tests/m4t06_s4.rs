@@ -112,86 +112,6 @@ fn assert_no_total(cost: &Value) {
     );
 }
 
-fn focus_role(pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
-    let want = format!("> {role}");
-    let focused_head = format!("聚焦 {role}");
-    pty.send(&[0x10])?;
-    pty.send(b"\x1b[B")?;
-    pty.send(b"\r")?;
-    pty::screen_until(pty, rows, cols, WAIT, |s| s.contains("团队"))?;
-    for _ in 0..10 {
-        pty.send(b"\x1b[A")?;
-    }
-    std::thread::sleep(Duration::from_millis(80));
-    let mut screen = pty::snapshot(&pty.output(), rows, cols)?;
-    for _ in 0..16 {
-        if screen.contains(&want) {
-            break;
-        }
-        pty.send(b"\x1b[B")?;
-        std::thread::sleep(Duration::from_millis(80));
-        screen = pty::snapshot(&pty.output(), rows, cols)?;
-    }
-    assert!(
-        screen.contains(&want),
-        "could not select {want} in:\n{screen}"
-    );
-    pty.send(b"\r")?;
-    let after = pty::screen_until(pty, rows, cols, WAIT, |s| {
-        s.contains(&focused_head) || s.contains("选择聚焦")
-    })?;
-    if after.contains(&focused_head) {
-        return Ok(after);
-    }
-    let mut picker = after;
-    for _ in 0..16 {
-        if picker.contains(&want) {
-            break;
-        }
-        pty.send(b"\x1b[B")?;
-        std::thread::sleep(Duration::from_millis(80));
-        picker = pty::snapshot(&pty.output(), rows, cols)?;
-    }
-    assert!(
-        picker.contains(&want),
-        "could not pick {want} in focus picker:\n{picker}"
-    );
-    pty.send(b"\r")?;
-    pty::screen_until(pty, rows, cols, WAIT, |s| s.contains(&focused_head))
-}
-
-fn read_status_page(pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
-    pty.send(&[0x10])?;
-    for _ in 0..4 {
-        pty.send(b"\x1b[B")?;
-    }
-    pty.send(b"\r")?;
-    let mut screen = pty::screen_until(pty, rows, cols, WAIT, |s| s.contains("mode "))?;
-    let mut seen: Vec<String> = Vec::new();
-    let mut add = |text: &str| {
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !seen.iter().any(|existing| existing == trimmed) {
-                seen.push(trimmed.to_owned());
-            }
-        }
-    };
-    add(&screen);
-    for _ in 0..45 {
-        let prev = screen.clone();
-        pty.send(b"\x1b[B")?;
-        std::thread::sleep(Duration::from_millis(80));
-        screen = pty::snapshot(&pty.output(), rows, cols)?;
-        add(&screen);
-        if screen == prev {
-            break;
-        }
-    }
-    pty.send(b"\x1b")?;
-    std::thread::sleep(Duration::from_millis(120));
-    Ok(seen.join("\n"))
-}
-
 fn approve_first_and_start_run(
     runtime: &tokio::runtime::Runtime,
     host: &hoh_app::host::Host,
@@ -397,7 +317,7 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
         pty::screen_until(&pty, 32, 140, WAIT, |s| s.contains(&run))?;
 
         // Observe Developer process_alive in Focus (never 空闲).
-        let dev_alive = focus_role(&mut pty, 32, 140, "developer")?;
+        let dev_alive = pty::focus_role(&mut pty, 32, 140, "developer")?;
         assert!(
             dev_alive.contains("进程存活；活动未知") && dev_alive.contains("最近活动 未知"),
             "Developer Focus must show 进程存活；活动未知 and 最近活动 未知:\n{dev_alive}"
@@ -505,10 +425,10 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             (qa_running && rev_queued) || qa_queued
         })?;
         if binding(&s_verify, "reviewer").is_some_and(|b| b["state"].as_str() == Some("queued")) {
-            let rev_q = focus_role(&mut pty, 32, 140, "reviewer")?;
+            let rev_q = pty::focus_role(&mut pty, 32, 140, "reviewer")?;
             assert!(rev_q.contains("活动 排队"), "Reviewer queued:\n{rev_q}");
         } else {
-            let qa_q = focus_role(&mut pty, 32, 140, "qa")?;
+            let qa_q = pty::focus_role(&mut pty, 32, 140, "qa")?;
             assert!(qa_q.contains("活动 排队"), "QA queued:\n{qa_q}");
         }
 
@@ -519,7 +439,7 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
                     && b["reason"].as_str() == Some("process_alive")
             })
         })?;
-        focus_role(&mut pty, 32, 140, "qa")?;
+        pty::focus_role(&mut pty, 32, 140, "qa")?;
 
         // QA compaction_start -> 压缩.
         open_gate(&world, "qa-compact.gate")?;
@@ -555,7 +475,7 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
         await_supervision_before_menu(&world, &run)?;
 
         // QA Focus: missing context_limit + missing cost_usd -> explicit unknown with reason.
-        let qa_done = focus_role(&mut pty, 32, 140, "qa")?;
+        let qa_done = pty::focus_role(&mut pty, 32, 140, "qa")?;
         assert!(
             qa_done.contains("未知（qa/pi，缺上下文上限）"),
             "QA missing limit reason:\n{qa_done}"
@@ -570,14 +490,14 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
         );
 
         // Reviewer Focus: missing input_tokens -> explicit unknown with reason.
-        let rev_done = focus_role(&mut pty, 32, 140, "reviewer")?;
+        let rev_done = pty::focus_role(&mut pty, 32, 140, "reviewer")?;
         assert!(
             rev_done.contains("未知（reviewer/claude，缺已用量）"),
             "Reviewer missing used reason:\n{rev_done}"
         );
 
         // Status page: known_partial cost lists $1.25 and missing identities, never a total.
-        let status_all = read_status_page(&mut pty, 32, 140)?;
+        let status_all = pty::read_status_page(&mut pty, 32, 140)?;
         assert!(status_all.contains("费用 已知部分"), "{status_all}");
         assert!(status_all.contains("$1.25"), "{status_all}");
         assert!(status_all.contains("缺项 未知（qa/pi，"), "{status_all}");
@@ -627,7 +547,7 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             binding(&s_rebound, "commander").and_then(|b| b["last_activity_at"].as_str()),
             Some("unknown")
         );
-        let cmd_focus = focus_role(&mut pty, 32, 140, "commander")?;
+        let cmd_focus = pty::focus_role(&mut pty, 32, 140, "commander")?;
         assert!(
             cmd_focus.contains("事件监测中") && cmd_focus.contains("最近活动 未知"),
             "Commander Focus must show 事件监测中 and 最近活动 未知:\n{cmd_focus}"
@@ -646,7 +566,7 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             s_rebound["projection"]["activity"]["cost"]
         );
 
-        let dev2_focus = focus_role(&mut pty, 32, 140, "developer")?;
+        let dev2_focus = pty::focus_role(&mut pty, 32, 140, "developer")?;
         assert!(
             dev2_focus.contains("epoch 2")
                 && !dev2_focus.contains("25% (25/100)")
@@ -857,10 +777,20 @@ fn test_014_04_focus_role_does_not_overshoot_when_frames_lag_behind_keys() -> R 
         });
         let _guard = Stop(stop, Some(handle));
 
-        let focused = focus_role(&mut pty, 32, 140, "qa")?;
+        let focused = pty::focus_role(&mut pty, 32, 140, "qa")?;
         assert!(
             focused.contains("聚焦 qa"),
             "start_team_at={start_team_at} must focus qa, got:\n{focused}"
+        );
+        // Check closure must abort selection immediately without waiting for timeout.
+        let aborted = pty::focus_role_checked(&mut pty, 32, 140, "qa", &|| {
+            Err("hold broken by #1 test".into())
+        });
+        assert!(
+            aborted
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("hold broken by #1 test")),
+            "focus_role_checked must surface check error immediately: {aborted:?}"
         );
     }
     Ok(())
