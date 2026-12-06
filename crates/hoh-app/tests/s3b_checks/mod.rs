@@ -141,6 +141,42 @@ fn s3b_smoke_test_sshd_digest() -> R {
     Ok(())
 }
 
+/// T07S3B-R-100: the wrapper's files are named by an absolute path, whatever the test's cwd.
+#[test]
+fn s3b_fix1_owned_temp_is_absolute() -> R {
+    let path = transport::owned_temp_path()?;
+    assert!(
+        path.is_absolute(),
+        "OwnedTemp path {} is relative",
+        path.display()
+    );
+    Ok(())
+}
+
+/// T07S3B-R-100/R-212: every path's recorder starts and reports through the wrapper: the tmux pane
+/// (its own cwd) and the SSH remote (its login directory) find the pane script and pid file. No
+/// TEST id: this is the transport smoke CI runs, not the matrix.
+#[test]
+fn s3b_fix1_measure_reaches_the_recorder_on_every_path() -> R {
+    for kind in [
+        Kind::Direct,
+        Kind::Tmux { mouse: false },
+        Kind::Ssh,
+        Kind::SshTmux { mouse: false },
+    ] {
+        let rows = transport::measure(kind).map_err(|e| format!("{}: {e}", kind.id()))?;
+        assert_eq!(rows.len(), 21, "{} rows", kind.id());
+        // Plain text is never rewritten by any wrapper.
+        let chinese = rows
+            .iter()
+            .find(|(sent, _)| sent.as_slice() == "甲".as_bytes())
+            .ok_or("no 甲 row")?;
+        assert_eq!(chinese.1, "甲".as_bytes(), "{}", kind.id());
+        eprintln!("s3b smoke: {} measured {} rows", kind.id(), rows.len());
+    }
+    Ok(())
+}
+
 /// Measures and writes delivery tables when `HOH_S3B_WRITE_MANIFEST=1`. Otherwise it does not
 /// start a terminal: CI runs this binary and must not run the matrix.
 #[test]

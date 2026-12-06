@@ -247,6 +247,13 @@ impl OwnedTemp {
     }
 }
 
+/// The path an `OwnedTemp` gets. A relative path resolves against each process's own cwd: the
+/// tmux pane (`-c project`) and the SSH remote (its login directory) would look elsewhere (T07S3B-R-100).
+pub(crate) fn owned_temp_path() -> R<PathBuf> {
+    let owned = OwnedTemp::new()?;
+    Ok(owned.path.clone())
+}
+
 impl Drop for OwnedTemp {
     fn drop(&mut self) {
         let Ok(meta) = fs::symlink_metadata(&self.path) else {
