@@ -5202,6 +5202,46 @@ fn probe_team_does_not_lose_ctrl_p_to_diagnosis(failures: &mut Vec<String>) {
     }
 }
 
+/// T07S3B-R-350. The loop's step before its wait is one function, `paint_then_wait`, which the decoder's R-209 tests
+/// drive with a slow draw. `event_loop` waits only through it, asks for no wait of its own, and calls no decoder
+/// method but `feed`: a credit or any other change to an open sequence's deadline cannot sit in the loop where those
+/// tests do not see it (fix 1's busy-time credit there passed every test: the re-review's mutant M1a).
+#[test]
+fn s3b_fix3_350_the_loop_waits_only_through_paint_then_wait() {
+    let fns = extract_functions(include_str!("../tui.rs")).expect("parse tui.rs");
+    let event_loop = fn_named(&fns, "event_loop").expect("event_loop");
+    let code = strip_code(&event_loop.interior);
+    assert_eq!(
+        code.matches("paint_then_wait(").count(),
+        1,
+        "event_loop does not wait through paint_then_wait once"
+    );
+    assert!(
+        !code_calls(&event_loop.interior, "input_wait"),
+        "event_loop computes its own wait"
+    );
+    let decoder_calls: Vec<String> = code
+        .match_indices("decoder.")
+        .filter(|(at, _)| *at == 0 || !is_ident(code.as_bytes()[at - 1]))
+        .map(|(at, found)| {
+            code[at + found.len()..]
+                .chars()
+                .take_while(|c| is_ident_char(*c))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        decoder_calls,
+        ["feed"],
+        "event_loop calls a decoder method outside paint_then_wait and handle"
+    );
+    assert_eq!(
+        callers(&fns, "paint_then_wait"),
+        Some(vec!["event_loop".to_owned()]),
+        "paint_then_wait is the loop's step"
+    );
+}
+
 struct FnItem {
     name: String,
     full: String,
