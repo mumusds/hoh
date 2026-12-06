@@ -184,6 +184,19 @@ pub(crate) fn expected(sent: &[u8]) -> Vec<u8> {
     })
 }
 
+/// How many bytes the active path delivers for `sent`, when the delivery table says so: the direct
+/// path (no table), a path whose every row is identity, or a write that is itself a row. `None`
+/// for a multi-key write on a path that rewrites some keys (T07S3B-R-211).
+pub(crate) fn expected_len(sent: &[u8]) -> Option<usize> {
+    TABLE.with(|t| {
+        let table = t.borrow();
+        if let Some((_, received)) = table.rows.iter().find(|(s, _)| s == sent) {
+            return Some(received.len());
+        }
+        table.rows.iter().all(|(s, r)| s == r).then_some(sent.len())
+    })
+}
+
 pub(crate) fn shift_enter_identifiable() -> bool {
     expected(SHIFT_ENTER) == SHIFT_ENTER
 }
