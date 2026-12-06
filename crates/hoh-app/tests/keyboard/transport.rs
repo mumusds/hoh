@@ -745,7 +745,11 @@ fn foreman_exports(sup: &Supervision, argv: &[&str], pidfile: &Path, status: &Pa
 
 const DIRECT_PY: &str = "import os,pathlib\npid=os.getpid()\nstat=pathlib.Path(f'/proc/{pid}/stat').read_bytes()\ni=stat.rfind(b')')\nfields=stat[i+1:].split()\npathlib.Path(os.environ['HOH_PIDFILE']).write_text(f'{pid}\\n{fields[19].decode()}\\n')\nos.execv(os.environ['HOH_BIN'],[os.environ['HOH_BIN'],'attach',os.environ['HOH_RUN']])\n";
 
-const REC_PY: &str = "import os,pathlib,select,tty\ntty.setraw(0)\npid=os.getpid()\nstat=pathlib.Path(f'/proc/{pid}/stat').read_bytes()\ni=stat.rfind(b')')\nfields=stat[i+1:].split()\npathlib.Path(os.environ['HOH_PIDFILE']).write_text(f'{pid}\\n{fields[19].decode()}\\n')\nlog=open(os.environ['HOH_LOG'],'ab',buffering=0)\npoll=select.poll()\npoll.register(0, select.POLLIN)\nwhile True:\n    poll.poll()\n    data=os.read(0,65536)\n    if not data:\n        break\n    log.write(data)\n";
+/// The delivery recorder. It first writes what hoh writes at start (terminal.rs): the private-mode
+/// reset, then the alternate screen and bracketed paste (no mouse modes: the keyboard set runs with
+/// `[ui] mouse = false`). tmux forwards paste markers only to a pane that enabled 2004
+/// (T07S3B-R-202), so the table records what hoh receives.
+const REC_PY: &str = "import os,pathlib,select,tty\ntty.setraw(0)\nos.write(1,b'\\x1b[?1000l\\x1b[?1002l\\x1b[?1003l\\x1b[?1006l\\x1b[?2004l\\x1b[?25h\\x1b[?1049h\\x1b[?2004h')\npid=os.getpid()\nstat=pathlib.Path(f'/proc/{pid}/stat').read_bytes()\ni=stat.rfind(b')')\nfields=stat[i+1:].split()\npathlib.Path(os.environ['HOH_PIDFILE']).write_text(f'{pid}\\n{fields[19].decode()}\\n')\nlog=open(os.environ['HOH_LOG'],'ab',buffering=0)\npoll=select.poll()\npoll.register(0, select.POLLIN)\nwhile True:\n    poll.poll()\n    data=os.read(0,65536)\n    if not data:\n        break\n    log.write(data)\n";
 
 fn world_env_pairs(world: &World) -> Vec<(String, String)> {
     world
