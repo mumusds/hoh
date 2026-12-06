@@ -194,7 +194,7 @@ M4-T11 S1-c（ADR-043 决定 2、3）新增受审协议族表 `tests/fixtures/pr
 | --- | --- | --- |
 | `claude-stream-json-v1` / stream-json | 2.1.317（历史）、2.1.318（录制参考）、2.1.333（加入） | 2.1.333 加入：公开投影读取的对象键集与 2.1.318 相同，只多 `result.written_at`（reviewed_ignored）；Read 的 `tool_result` 不带 `is_error`（`is_error` 为可选的 mapped：true→tool_error，false/缺失都不报错，也不声称成功）；分类表取 2.1.318 与 2.1.333 的并集（98 键） |
 | `codex-app-server-v1` / app-server | 0.166.0（录制参考） | 0.171.0 **未加入**：其 schema 命中本族选择谓词，但封闭子图与快照不同（`agentMessage.moderation` 及其 display 定义、`contentTokenCount`、`environmentId`、CodexErrorInfo、UserInput），`schema_closed=NOT_RUN`，公开组 NOT_RUN |
-| `codex-exec-v1` / exec | 0.166.0（录制参考）、0.171.0（加入） | 0.171.0 加入：键集相同，`exec_events.rs` 两 tag 字节相同；新 help 选项只影响启动 |
+| `codex-exec-v1` / exec | 0.166.0（录制参考）、0.171.0（加入；S2-b3 修复轮 1 撤回，`withdrawn`） | 0.171.0 加入：键集相同，`exec_events.rs` 两 tag 字节相同；新 help 选项只影响启动。S2-b3 修复轮 1 撤回：exec 丢弃同一实现给出的最终回答展示决定（见本文 S2-b3 修复轮 1） |
 | `pi-rpc-v1` / rpc | 1.5.0（历史）、1.6.0（录制参考）、1.6.1（加入） | 1.6.1 加入：消息与 agent 帧键集相同；`durationMs`、`result.structuredContent` 按 pi-agent-core `types.d.ts`（两版字节相同）判为 reviewed_ignored |
 
 新成员的判定：`moderation`/`display` 不判为 mapped，也不判为 reviewed_ignored。display 的 show/hide/block 可能作用于已经
@@ -384,7 +384,7 @@ agent 列出四个“版本”；`write_manifest` 现只列出 claude、codex、
 
 | 族 / 版本 | 判定 | 依据 |
 | --- | --- | --- |
-| `codex-exec-v1` / 0.174.0 | 加入（`joined`） | `exec-read-file-success` 的帧种类、顺序与键路径和 0.171.0 完全相同（`thread.started`、`turn.started` 前两条配置弃用 `error` 项、agent_message、command_execution 开始/完成、`turn.completed` 与 usage），没有需要判定的新成员；`codex-rs/exec/src/exec_events.rs` 在 rust-v0.174.0 与 rust-v0.171.0 字节相同（`dafa872d…c5e0`，与 S1-c 钉住的相同），`event_processor_with_jsonl_output.rs` 只多一个 import 和一个被忽略的 `&[PathUri]` 参数（`cf0e909f…` → `8a79d940…`）；exec 登记表 8 种类型、来源标签与 0.171.0 相同；`exec --help` 选项不变（`codex --help` 多出云端启动选项 `--cloud`、`--env`） |
+| `codex-exec-v1` / 0.174.0 | 加入（`joined`），修复轮 1 撤回（`withdrawn`，见下） | `exec-read-file-success` 的帧种类、顺序与键路径和 0.171.0 完全相同（`thread.started`、`turn.started` 前两条配置弃用 `error` 项、agent_message、command_execution 开始/完成、`turn.completed` 与 usage），没有需要判定的新成员；`codex-rs/exec/src/exec_events.rs` 在 rust-v0.174.0 与 rust-v0.171.0 字节相同（`dafa872d…c5e0`，与 S1-c 钉住的相同），`event_processor_with_jsonl_output.rs` 只多一个 import 和一个被忽略的 `&[PathUri]` 参数（`cf0e909f…` → `8a79d940…`）；exec 登记表 8 种类型、来源标签与 0.171.0 相同；`exec --help` 选项不变（`codex --help` 多出云端启动选项 `--cloud`、`--env`） |
 | `pi-rpc-v1` / 1.8.0 | 加入（`joined`） | `rpc-read-file-success` 的每个成员都已在受审表中：assistant 的 `thinking` 内容块（`thinking`、`thinkingSignature`）与 `thinking_*` 消息事件按“不投影”登记，assistant `message_end` 的 `durationMs`、`rawStopReason`、`thinkingLevel` 与 usage 的 `reasoning` 为 reviewed_ignored，system 消息的顶层成员与 1.6.1 相同；类型来源：pi-agent-core `dist/types.d.ts` 字节相同（`dbdda5a3…`），`docs/rpc.md`、`docs/json.md`、`docs/rpc-extension-ui.md` 与 1.6.1 字节相同（npm 包比对），`dist/core/agent-session.d.ts`（`9aac1437…` → `20a47452…`）只增加树导航与私有提示辅助函数，pi-ai `dist/types.d.ts`（`e1cdc7dd…` → `c4563613…`）增加图像 API 名称与请求选项（不是流成员）和可选的 `Usage.imageOutput`；known-frames 与 1.6.1 相同（26 键，来源标签相同）；`--help` 只多 `--agent-dir`（配置目录的启动选项，HoH 通过 `PI_CODING_AGENT_DIR` 设置） |
 | `pi-rpc-v1` 新成员 `Usage.imageOutput` | reviewed_ignored | 类型来源注明是图像输出 token、`output` 的子集（与 `reasoning` 同类）；公开用量只映射 input/output/totalTokens/cost；登记在 assistant `message_end` 的 `usage`，本录制中未出现；测试钉住带该成员的 usage 无发现 |
 | `codex-app-server-v1` / 0.174.0 | **不加入**，`schema_closed=NOT_RUN`，App Server 公开组 NOT_RUN（S2-b' 处理） | 见下 |
@@ -393,17 +393,60 @@ agent 列出四个“版本”；`write_manifest` 现只列出 claude、codex、
 其 known-frames；`codex-exec-v1` 与 `pi-rpc-v1` 的 `reviewed-keys.json` 只更新来源说明，pi 表多一个 reviewed_ignored 成员
 `imageOutput`；映射修订保持 2（投影不变）。两个新 known-frames 进入 `compat/definition.rs`，套件摘要随文件变化
 （`SUITE_SET_SHA256` 由嵌入文件计算，无手写摘要）。新测试：两份录制逐帧通过受审表，每个投影帧加一个未受审成员都成为
-`Unreviewed` 发现（反例仍为红）；族表测试断言两个新 `joined` 版本，App Server 仍只有 0.166.0。
+`Unreviewed` 发现（反例仍为红）；族表测试断言两个新 `joined` 版本，App Server 仍只有 0.166.0。（修复轮 1 起 exec 0.174.0 与
+0.171.0 的角色改为 `withdrawn`，见下。）
 
 **Codex App Server 0.174.0：`schema_closed` NOT_RUN（自测记录，`compat::suite` 用录制的 help 与 schema 导出跑整套）。**
 导出命中 `codex-app-server-v1` 的选择谓词，但封闭子图与受审快照不同：未受审定义 `AgentMessageDisplay`、`AgentMessageModeration`、
 `AnswerAnnotation`、`AnswerReplacement`、`BlockReason`、`HelplineSubject`、`PromptWellbeingResult`、`TrustedContacts`；变化
 `CodexErrorInfo`（关键字变化）、`ItemCompletedNotification`（新成员 `contentTokenCount`）、`UserInput`（关键字变化）、
 `item/agentMessage`（新成员 `moderation`）、`item/mcpToolCall`（新成员 `environmentId`）；无缺失。App Server 公开组只有
-`schema_closed` 为 NOT_RUN，核心用例自行决定 suite 状态，同一实现的 exec 公开组 PASS。相对 0.171.0 的导出：新增定义
+`schema_closed` 为 NOT_RUN，核心用例自行决定 suite 状态；同一实现的 exec 公开组当时 PASS，修复轮 1 起因
+`display_decision_absent` FAIL 而不 PASS（见下）。相对 0.171.0 的导出：新增定义
 `PromptWellbeingResult`（`AgentMessageModeration` 新成员 `promptWellbeingResults` 引用）与 `ThreadRealtimeSessionInputReason`，
 `CodexErrorInfo` 的枚举新增 `apiKeySpendLimitExceeded`、`projectSpendLimitExceeded`、`organizationSpendLimitExceeded`；
 schema 导出 332 个文件（0.171.0 为 331，多 `v2/StartupGatewayOAuthChangedNotification.json`），树 hash
 `7a0f63ac60db83c7ebf1f8c5a6c6cff118a2cef2746a247ca2658fa54d1d405f`；ServerNotification 方法 87 个、服务端请求 10 个，与 0.171.0 相同。
 本次正常回合两条 agentMessage 的 `moderation` 都是 `null`（`phase` 为 `commentary`、`final_answer`）；录制相对 0.171.0 多出
 `mcpServer/startupStatus/updated` 的 `durationMs` 与 thread 的 `daybreakProgramPropagationEnrolled`。这些成员的映射由 S2-b' 决定。
+
+### S2-b3 修复轮 1（自测，非验收）
+
+**codex exec 撤回（lead 的 exec 核对，`.hoh-dev/m4t11/s2bp-lead-exec-check/`）。** rust-v0.174.0 的
+`codex-rs/exec/src/event_processor_with_jsonl_output.rs`（sha256 `8a79d940…2f82`）把 `ThreadItemPayload::AgentMessage { text, .. }`
+映射为只含正文的 exec 项：同一实现给出的最终回答展示决定（show、带替换的 hide、带原因的 block）在 exec 中丢失，隐藏或拦截的回答
+正文仍会被发布，与 ADR-043 决定 4（展示约束未知时不发布完整正文）冲突。因此 `codex-exec-v1` 不再接纳 0.171.0 与 0.174.0：
+
+- 族表为 `codex-exec-v1` 增加必需用例 `display_decision_absent` 与规则 `display_decision`（读 `ServerNotification.json` 中
+  `ThreadItem` 的 `agentMessage` 变体；`reviewed_members` 为 0.166.0 的成员 delivery、id、memoryCitation、phase、questions、
+  text、type，`decision_members` 为 `moderation`；依据即上述源码与 hash）。用例由同一实现的 App Server schema 判定，不比较版本
+  字符串：只有受审成员 → PASS；含 `moderation` → FAIL（exec 丢弃该决定）；有其他未受审成员、找不到唯一 `agentMessage` 变体或没有
+  schema → NOT_RUN。按成员名比较；受审成员定义内部的变化由 App Server 的 `schema_closed` 负责。
+- 0.171.0、0.174.0 的参考版本角色由 `joined` 改为 `withdrawn`（录制与键审查保留，帧分类不变）；来源清单的 family_candidate
+  同步。按录制的 help 与 schema 导出跑整套：两版的 exec 公开组只有 `display_decision_absent` FAIL，补充核心组 PASS，exec 公开
+  通道 unsupported，诊断原因写明“exec 丢弃最终回答展示决定”；0.166.0 的 exec 仍被接纳。
+- exec 作为条目自身 transport（无 App Server，故无 schema）时，`display_decision_absent` 为 NOT_RUN，exec 公开通道
+  unsupported（原因：未证明不存在会被丢弃的展示决定）。这是 ADR-043 决定 4 的保守取向，核心 suite 状态不变；当前 codex 版本
+  都有可用的 App Server，此情形只在其不可用时出现。
+- 族表、嵌入定义随之变化，`SUITE_SET_SHA256` 由嵌入文件重新计算；映射修订保持 2（不新增投影）。
+
+**只增加 reviewed_ignored 成员时映射修订不变（S2B3-R-200）。** 只把成员登记为 reviewed_ignored（不投影）的变更保持
+`mapping_revision`，但嵌入文件变化使套件摘要变化、旧清单失效。`pi-rpc-v1` 的公开 fixture 增加带 `Usage.imageOutput` 的
+assistant `message_end` accept 探针，表若丢掉该成员，套件的 `reviewed_keys` 用例即不 PASS。
+
+**逐版本 known-frames 覆盖（S2B3-R-201）。** 族按各版本 known-frames 的并集分类；新测试要求每个带自有 known-frames 的参考版本
+覆盖其自身录制的全部帧键（按族的 sections 读取嵌入文件），从单一版本文件删掉一个键（并集仍有）也会被发现。
+
+**录制器的使用锁（S2B2-FIX1-2）。** `record.py --cases --agent-snapshot` 与 `record_faults.py --agent-snapshot`（外层与命名空间内
+的内层）在快照模式下从第一次 verify 之前到最后一次 verify 之后持有 `<root>/.locks/<id>.lock` 的 LOCK_SH（复用
+`agent_snapshot.py` 的 `_use_lock`：根为快照父目录的 realpath，且已验证快照须是其子目录）；期间并发 `delete` 被拒绝，delete
+持有锁时录制立即拒绝（退出 69，未启动任何进程）。
+
+**Pi 命名空间只读绑定 C'（S2B3-R-101）。** 快照模式下 `record.py` 的 Pi 命名空间除 `auth.json` 与 `~/.pi` 外，还把 `<C'>`
+自身绑定为只读，每个子进程的报告列出其挂载；S1-b 的认证处理不变。S2-b2 的故障录制已在 C' 只读绑定下运行过 Pi 1.8.0。本轮
+没有新录制，已提交录制的报告仍只含两个挂载。
+
+**live 录制与快照的绑定（S2B3-R-100）。** S2-b2 的绑定检查扩展到 `codex/0.174.0`、`pi/1.8.0`：与故障重录和探针 fixture 同一个
+`agent_snapshot` 块与 node，各 agent 的 relpath 与 hash 处处一致（本机有登记时与 `snapshot.json` 比较），`identity_before` 等于
+`identity_after` 与顶层身份，help hash 等于已提交 help 文件，codex 各 case 由快照 launcher 运行，Pi 的 6 个隔离报告按
+`pi_isolation_problems` 判定且顺序与探针一致。审查者的变异 M2、M4、M6 及其邻近变异都使检查变红。

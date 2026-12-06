@@ -70,9 +70,16 @@ helper and namespace, never `pi_entry()` or a user launcher; every child gets `P
 the version line must be the registered one and the version directory is the registered semver. Only the executables
 change: claude and codex use the operator's login as above, pi's settings defaults and read-only `auth.json` bind come
 from the user's agent dir at Pi's default location `$HOME/.pi/agent` (the directory S1-b derived from the managed
-launcher), with `~/.pi` read-only. `provenance.json` carries the snapshot identity (`agent_snapshot`: path, id, closure,
+launcher), with `~/.pi` read-only and, since S2-b3 fix 1, `<C'>` itself bound read-only in Pi's namespace too (each
+child reports its mount). `provenance.json` carries the snapshot identity (`agent_snapshot`: path, id, closure,
 `snapshot.json` sha256; relpaths and hashes of the launcher, implementation and node, equal before and after).
-Without `--cases` the option is refused (the legacy cases start the names on PATH).
+Without `--cases` the option is refused (the legacy cases start the names on PATH). The recorder holds the snapshot's
+use lock -- `tools/agent_snapshot.py`'s own LOCK_SH on `<root>/.locks/<snapshot_id>.lock`, `<root>` the realpath of
+the snapshot's parent and the verified snapshot its child -- from before the first verify until after the last one: a
+concurrent `agent_snapshot.py delete` is refused meanwhile, and a snapshot a delete holds is refused at once (exit 69,
+nothing started). The live directories' provenance is checked against the fault re-recordings' snapshot binding and
+against itself (identity before == after, help hashes == the committed help files, Pi's isolation reports) by
+`tests/bundle/test_record_faults.py` (S2B3-R-100).
 
 The legacy pi cases (`record.py --agents pi` without `--cases`) still start pi through the user's launcher, so they
 refuse to run (`LegacyPiRefused`, nothing started) until they are ported to the package entry; their recordings stay
@@ -130,8 +137,12 @@ provenance, known-frames and recordings (each by path and sha256), the replay fi
 public-stream fixture, its reviewed key table (`families/<id>/reviewed-keys.json`) and, for the App Server, the reviewed
 closed schema subgraph (`families/<id>/schema-snapshot.json`, written from the 0.166.0 export by an independent reader).
 Recordings stay where they are; a newer version joins a family's source table only when its fields share the reviewed
-mapping (2.1.333, exec 0.171.0 and 1.6.1 did, and in S2-b3 exec 0.174.0 and 1.8.0; App Server 0.171.0 and 0.174.0 did
-not: unreviewed `agentMessage.moderation`).
+mapping (2.1.333 and 1.6.1 did, and in S2-b3 1.8.0; App Server 0.171.0 and 0.174.0 did not: unreviewed
+`agentMessage.moderation`). Exec 0.171.0 and 0.174.0 joined and were withdrawn in S2-b3 fix 1 (role `withdrawn`): exec
+drops the final-answer display decision (`AgentMessage { text, .. }` in `event_processor_with_jsonl_output.rs`), so
+`codex-exec-v1`'s `display_decision_absent` case reads the same implementation's App Server schema and fails when its
+`agentMessage` carries `moderation`. A change that adds only reviewed_ignored members keeps `mapping_revision` (nothing
+new is projected; the suite digest changes with the files), as `Usage.imageOutput` in S2-b3.
 The table and everything it names for classification and review are part of the compat suite's digest
 (`crates/hoh-agents/tests/compat_definition.rs` checks the coverage and every recorded hash). Edit them only with a
 review of the mapping; never edit the recordings. A reviewed key table covers every frame key of its family's
@@ -185,8 +196,9 @@ records only the copies in a registered snapshot C': `tools/agent_snapshot.py ve
 run as `<C'>/bin/<agent>`, pi as `<C'>/node/bin/node <C'>/<implementation_relpath>` through the helper), PATH is
 `<C'>/bin:<C'>/node/bin:/usr/bin:/bin`, both update switches are set, nothing under `~/.pi` is read or bound (the
 namespace bind-mounts `<C'>` itself read-only instead) and `provenance.json` carries the snapshot identity (id, closure,
-`snapshot.json` sha256, relpaths and hashes, equal before and after). The recorder's own temporary directories follow
-`TMPDIR`. The sets `claude/2.1.333`, `codex/0.174.0` and `pi/1.8.0` were recorded this way on
+`snapshot.json` sha256, relpaths and hashes, equal before and after). The outer process holds the snapshot's use lock
+(LOCK_SH, as `record.py` does) from its verify until the inner run has ended, and the inner run its own from its first
+verify to its last. The recorder's own temporary directories follow `TMPDIR`. The sets `claude/2.1.333`, `codex/0.174.0` and `pi/1.8.0` were recorded this way on
 `snap-20261205-ac36c23c147a`, every existing case plus the shapes ADR-045 decision 6's rule table had no recording of:
 
 | Agent | Case | What the stream shows |
