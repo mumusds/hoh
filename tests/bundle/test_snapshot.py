@@ -1,6 +1,6 @@
 """ADR-045 S2-b: tools/agent_snapshot.py (make / verify / delete, root rule, snapshot.json) and preflight
 --agent-snapshot, with stand-in installation trees. Synthetic: no real agent installation is read or run."""
-import fcntl,functools,hashlib,json,os,platform,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
+import errno,fcntl,functools,hashlib,json,os,platform,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
@@ -1928,6 +1928,15 @@ class ObserveFix3(Base):
         s,x,pid,took=self.untraced('untraced-escape')
         bad=self.assert_untraced_failed_and_gone(x,pid,took)
         self.assertIn({'path':str(s.outside),'class':'K4b'},bad[0]['exes'],bad)
+
+    def test_s2b2_fix3_an_untraced_descendant_no_pidfd_pins_is_never_signalled_and_fails_observe(self):
+        # pidfd_open failing (not ESRCH): the process stays a failure and is reported left, never signalled by its pid.
+        with patch.object(snap.os,'pidfd_open',side_effect=OSError(errno.ENOSYS,'Function not implemented')),\
+             patch.object(snap,'REAP_TIMEOUT',0.5),patch.object(snap,'READER_GRACE',0.5,create=True):
+            with self.assertRaises(snap.MakeFailed) as cm:self.untraced('untraced-hold')
+        self.assertIn('"untraced": true',str(cm.exception));self.assertIn('pidfd_open: Function not implemented',str(cm.exception))
+        self.assertTrue(alive(int((self.base/'untraced-hold.pid').read_text())),'never signalled without a pidfd')
+        self.assertEqual(self.staging_children(),[])
 
     # S2B2-R-351: a fork/clone message naming a live task that another tracer traces (a stale message read after a
     # SIGKILL wake can name any tid) is not this thread's tracee: never added, waited for or signalled.
