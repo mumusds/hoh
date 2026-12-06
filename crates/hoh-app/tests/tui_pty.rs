@@ -10607,7 +10607,14 @@ impl S4Frames {
     fn caught_span(&self, h1: i64, h1_run_seq: i64) -> R<Vec<(usize, String)>> {
         let frames = s4_show_frames(&self.bytes, &self.sizes)?;
         let (caught_h, caught_seq) = self.caught_at.unwrap_or((h1, h1_run_seq));
-        s4_caught_span(&frames, caught_h, caught_seq)
+        let span = s4_caught_span(&frames, caught_h, caught_seq)?;
+        if self.caught_at.is_some() && span.is_empty() {
+            return Err(format!(
+                "reattach capture span empty: required H{caught_h} and Timeline #{caught_seq}; {} captured frames, {} bytes",
+                frames.len(), self.bytes.len()
+            ).into());
+        }
+        Ok(span)
     }
 }
 
@@ -11971,11 +11978,26 @@ impl<'a> S4Hold<'a> {
     // The scenario deliberately advances another run before capturing the final global H1.
     // Only that setup window uses this run-scoped check; every held screen uses check().
     fn check_run(&self) -> R {
-        self.check()
+        self.check_run_at(&Self::read(self.world, &self.run)?)
     }
 
     fn check(&self) -> R {
         let now = Self::read(self.world, &self.run)?;
+        if now.max_seq != self.max_seq {
+            let first = self.world.query(&format!(
+                "SELECT seq || ' ' || kind || ' run_id=' || coalesce(run_id, '<global>') \
+                 FROM events WHERE seq > {} ORDER BY seq LIMIT 1",
+                self.max_seq
+            ))?;
+            return Err(format!(
+                "hold broken by #{first}: held run={} max_seq={} -> {} run_seq={} -> {}; held attempts={}; current attempts={}",
+                self.run, self.max_seq, now.max_seq, self.run_seq, now.run_seq, self.attempts, now.attempts
+            ).into());
+        }
+        self.check_run_at(&now)
+    }
+
+    fn check_run_at(&self, now: &Self) -> R {
         if now.run_seq != self.run_seq {
             let first = self.world.query(&format!(
                 "SELECT seq || ' ' || kind FROM events WHERE run_id = '{}' \
@@ -12746,8 +12768,9 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
             "1"
         );
 
-        // Observe the full H1 -> H2 transition over SSE before taking an explicit settled
-        // snapshot. The final supervisor.horizon does not itself trigger a getRun refresh.
+        // The still-attached pty3 must display H2's facts at or beyond the last refresh event.
+        // All of its frames stay in cap3 for the single-H judge. The final supervisor.horizon
+        // is Timeline-only, so an exact settled snapshot is obtained separately by reattaching.
         s4_wait_live_snapshot(&h2_hold, &pty3, "pty3 H2")?;
         cap3.freeze(&pty3);
         cap3.seq_at = watch3.finish(&world)?;
@@ -12815,7 +12838,8 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
         assert_eq!(h3_hold.max_seq, h3_db);
         assert_eq!(h3_hold.run_seq, h3_run_seq);
 
-        // Prove the original attached client consumed SendInput through SSE before reattaching.
+        // pty4 must itself refresh through SendInput's last refresh event and show H3's facts;
+        // consuming the Timeline alone would let a frozen H2 snapshot pass (F6-100).
         s4_wait_live_snapshot(&h3_hold, &pty4, "pty4 H3")?;
 
         // supervisor.horizon advances Timeline but does not request getRun. Keep all frames
