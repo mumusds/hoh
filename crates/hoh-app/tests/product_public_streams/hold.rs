@@ -5,9 +5,10 @@
 //! `item/completed` and published whole by the display decision that frame carries (section 3.4); hide, block and an
 //! unreadable decision never put any part of the answer in public storage; a held answer whose completion never comes
 //! (the stream's end, the process killed, the run cancelled, the turn ending first) or whose completion frame is over
-//! the frame limit (REQ-027 behaviour 7) is never published: its block has only the withheld gap its item/started
-//! registered, stored before any end (section 3.6); a streamed commentary whose own completion hides it keeps what it
-//! published and never completes (section 3.7). Protocol fakes, never live agents: the turns
+//! the frame limit (REQ-027 behaviour 7) is never published: its block has the registration its first frame stored
+//! before any end and the one withheld gap the attempt's end wrote (section 3.6), while a block published whole has
+//! no gap (fix 1); a streamed commentary whose own completion hides it keeps what it published and never completes
+//! (section 3.7). Protocol fakes, never live agents: the turns
 //! are synthetic, the recorded `codex/0.174.0/app-server-read-file-success` up to its final answer replayed as
 //! recorded, then the test's final answer (its text and its moderation; no recording with a non-null moderation
 //! exists); a fake's `hoh_hold`/`hoh_kill` pseudo-record is an instruction to the fake, not sent.
@@ -377,33 +378,73 @@ fn streamed_as_before(rows: &[Value], attempt: &str) {
     );
 }
 
-/// The decided answer's `part` is on the block its item/started registered with the one withheld gap (section 3.6).
-fn registered_on(rows: &[Value], part: &Value, attempt: &str) -> R {
+/// The one registration of the held answer (section 3.6, fix 1 DC-S2BP-REG): a body-less diagnostic on its block,
+/// stored at its first frame, never complete, never a gap; its block.
+fn registration<'a>(rows: &'a [Value], attempt: &str) -> R<&'a Value> {
     let raw = serde_json::to_string(rows)?;
-    let gaps = of(rows, "public.gap", "final_answer_withheld");
-    assert_eq!(gaps.len(), 1, "{attempt}: one registration gap: {raw}");
-    assert_eq!(
-        gaps[0]["payload"]["block_id"], part["payload"]["block_id"],
-        "{attempt}: {raw}"
-    );
+    let registered = of(rows, "public.diagnostic", "final_answer_withheld");
+    assert_eq!(registered.len(), 1, "{attempt}: one registration: {raw}");
+    let r = registered[0];
+    assert_ne!(r["payload"]["complete"], true, "{attempt}: {raw}");
     assert!(
-        gaps[0]["seq"].as_i64() < part["seq"].as_i64(),
-        "{attempt}: {raw}"
+        r["payload"]["block_id"]
+            .as_str()
+            .is_some_and(|b| b.contains("/message/")),
+        "{attempt}: the registration is on the answer's block: {raw}"
+    );
+    Ok(&r["payload"]["block_id"])
+}
+
+/// Before its item/completed: the answer's block has its registration and nothing else, no gap (the gap goes on it
+/// only when the attempt ends without it published).
+fn registered(rows: &[Value], attempt: &str) -> R {
+    let raw = serde_json::to_string(rows)?;
+    let block = registration(rows, attempt)?;
+    assert!(
+        !rows.iter().any(|r| r["payload"]["block_id"] == *block
+            && matches!(r["kind"].as_str(), Some("public.message" | "public.gap"))),
+        "{attempt}: only the registration on the held answer's block: {raw}"
     );
     Ok(())
 }
 
-/// The one withheld gap of an answer whose completion never came, and no complete message on its block.
-fn withheld(rows: &[Value], attempt: &str) -> R {
+/// The decided answer's `part` is on the block its first frame registered, after the registration, and that block has
+/// no gap (fix 1, S2-b' review A (f): a block published whole reads complete).
+fn registered_on(rows: &[Value], part: &Value, attempt: &str) -> R {
     let raw = serde_json::to_string(rows)?;
-    let gaps = of(rows, "public.gap", "final_answer_withheld");
-    assert_eq!(gaps.len(), 1, "{attempt}: one withheld gap: {raw}");
-    let block = gaps[0]["payload"]["block_id"].as_str().ok_or("gap block")?;
-    assert_ne!(gaps[0]["payload"]["complete"], true, "{attempt}: {raw}");
+    let block = registration(rows, attempt)?;
+    assert_eq!(*block, part["payload"]["block_id"], "{attempt}: {raw}");
+    let registered = of(rows, "public.diagnostic", "final_answer_withheld");
+    assert!(
+        registered[0]["seq"].as_i64() < part["seq"].as_i64(),
+        "{attempt}: {raw}"
+    );
     assert!(
         !rows
             .iter()
-            .any(|r| r["kind"] == "public.message" && r["payload"]["block_id"] == block),
+            .any(|r| r["kind"] == "public.gap" && r["payload"]["block_id"] == *block),
+        "{attempt}: a block published whole has no gap: {raw}"
+    );
+    Ok(())
+}
+
+/// An answer whose completion never came: its registration, the one withheld gap after it on the same block (written
+/// when the attempt ended), never complete, nothing published on the block.
+fn withheld(rows: &[Value], attempt: &str) -> R {
+    let raw = serde_json::to_string(rows)?;
+    let block = registration(rows, attempt)?;
+    let gaps = of(rows, "public.gap", "final_answer_withheld");
+    assert_eq!(gaps.len(), 1, "{attempt}: one withheld gap: {raw}");
+    assert_eq!(gaps[0]["payload"]["block_id"], *block, "{attempt}: {raw}");
+    assert_ne!(gaps[0]["payload"]["complete"], true, "{attempt}: {raw}");
+    let registered = of(rows, "public.diagnostic", "final_answer_withheld");
+    assert!(
+        registered[0]["seq"].as_i64() < gaps[0]["seq"].as_i64(),
+        "{attempt}: {raw}"
+    );
+    assert!(
+        !rows.iter().any(|r| r["payload"]["block_id"] == *block
+            && (r["kind"] == "public.message" || r["payload"]["complete"] == true)),
         "{attempt}: nothing published on the held answer's block: {raw}"
     );
     Ok(())
@@ -450,8 +491,8 @@ async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_
             "RUNNING"
         );
         let before = nothing_leaks(&host, &project, &run, show, "before item/completed").await?;
-        // Section 3.6: the held block is registered at item/started with its gap, before any end.
-        withheld(&before, show)?;
+        // Section 3.6: the held block is registered at item/started, before any end; no gap while it is held.
+        registered(&before, show)?;
         streamed_as_before(&before, show);
         std::fs::write(d.join("release-S2BP-SHOW"), "")?;
         for v in variants() {
@@ -605,7 +646,7 @@ async fn test_011_05_s2bp_a_cancelled_held_final_answer_is_never_published_throu
         .map_err(|e| format!("the held answer's diagnostic: {e}; {}", seen(&project, &attempt)))?;
         let before = nothing_leaks(&host, &project, &run, &attempt, "before the cancel").await?;
         // Registered at item/started: the cancel stops the reader before the stream's end could add anything.
-        withheld(&before, &attempt)?;
+        registered(&before, &attempt)?;
         let revision = query(&project, &format!("SELECT revision FROM runs WHERE run_id='{run}'"))?
             .parse::<i64>()?;
         let (status, answer) = common::fresh(json!(revision), |revision| {
@@ -633,6 +674,550 @@ async fn test_011_05_s2bp_a_cancelled_held_final_answer_is_never_published_throu
     }
     .await;
     let _ = std::fs::write(d.join(format!("release-{task}")), "");
+    host.shutdown().await;
+    world.stop_fakes()?;
+    outcome
+}
+
+/// The run's SSE stream as a client reads it (`GET /v1/events?run_id=`), up to the replay's `: upto H` mark.
+async fn client_sse(host: &Host, run: &str) -> R<String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", host.port)).await?;
+    let request = format!(
+        "GET /v1/events?run_id={run} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-HoH-Token: {}\r\n\r\n",
+        host.port, host.token
+    );
+    stream.write_all(request.as_bytes()).await?;
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut buf = [0u8; 16384];
+        loop {
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if raw.windows(6).any(|w| w == b": upto") {
+                break;
+            }
+            if raw.windows(4).any(|w| w == b"\r\n\r\n") && !raw.starts_with(b"HTTP/1.1 200") {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await??;
+    let raw = String::from_utf8(raw)?;
+    if !raw.starts_with("HTTP/1.1 200") {
+        return Err(format!("SSE: {}", raw.lines().next().unwrap_or_default()).into());
+    }
+    Ok(raw)
+}
+
+/// Every surface a client reads for `run` (its SSE stream, getRun, its inputs, its timeline) holds no piece of
+/// `task`'s held answer.
+async fn no_client_surface_leaks(host: &Host, run: &str, tasks: &[&str], when: &str) -> R {
+    let sse = client_sse(host, run).await?;
+    let (status, got) = exchange(host, "GET", &format!("/v1/runs/{run}"), None).await?;
+    assert_eq!(status, 200, "{got}");
+    let (status, inputs) = exchange(host, "GET", &format!("/v1/runs/{run}/inputs"), None).await?;
+    assert_eq!(status, 200, "{inputs}");
+    let timeline = timeline(host, run).await?;
+    for task in tasks {
+        for (surface, text) in [
+            ("SSE", sse.clone()),
+            ("getRun", got.to_string()),
+            ("inputs", inputs.to_string()),
+            ("timeline", timeline.clone()),
+        ] {
+            if let Some(piece) = leak(task, &text) {
+                let at = text.find(&piece).unwrap_or(0);
+                let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+                let line: String = text[line_start..].chars().take(400).collect();
+                return Err(format!("{task} {when}: {surface} carries {piece}: {line}").into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_011_05_s2bp_fix1_a_no_client_readable_surface_carries_a_held_answer() -> R {
+    // M4-T11 S2-b' fix 1 (review A probe reviewer_a_sse_and_gap_surface_probes, probe-sse.txt): an oversized hidden
+    // completion's adapter.diagnostic (its first 4 KiB, AC-027-03) and an unregistered frame's adapter.unknown_event
+    // (the whole frame, AC-027-02) carried the held answer over SSE. No event a client reads (SSE, getRun, inputs,
+    // timeline) carries any byte of a held, hidden or blocked answer: raw frame bytes stay in the store's event and the
+    // raw audit (the attempt's raw logs), never in what a client is sent. The oversized frame's diagnosis keeps its
+    // length, prefix digest and first 4 KiB in the store (AC-027-03 unchanged). (f): an answer published whole (here
+    // one larger than a public event, segmented) has no gap on its block; one never completed has its one gap.
+    let tasks = ["S2BP-FXA-SHOW", "S2BP-FXA-HUGE", "S2BP-FXA-UNKNOWN"];
+    let world = world_174(&tasks)?;
+    let hidden = json!({"moderated": true, "display": {"mode": "hide", "version": 1,
+        "replacement": {"kind": "wellbeingPromptHelpline"}}});
+    write_turn(&world, tasks[0], End::Completed, &Value::Null)?;
+    let show_file = world.bin().join(format!("codex.d/{}.jsonl", tasks[0]));
+    let mut frames: Vec<Value> = std::fs::read_to_string(&show_file)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    for f in &mut frames {
+        if f["method"] == "item/completed" && f["params"]["item"]["phase"] == "final_answer" {
+            f["params"]["item"]["text"] = json!(chain_text(tasks[0]).repeat(400));
+        }
+    }
+    std::fs::write(
+        &show_file,
+        frames.iter().map(|f| format!("{f}\n")).collect::<String>(),
+    )?;
+    write_turn(&world, tasks[1], End::Huge, &hidden)?;
+    write_turn(&world, tasks[2], End::Completed, &hidden)?;
+    let unknown_file = world.bin().join(format!("codex.d/{}.jsonl", tasks[2]));
+    let mut frames: Vec<Value> = std::fs::read_to_string(&unknown_file)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let end = frames
+        .iter()
+        .position(|f| f["method"] == "turn/completed")
+        .ok_or("no turn end")?;
+    let thread = frames[end]["params"]["threadId"].clone();
+    frames.insert(
+        end,
+        json!({"method": "future/summary", "params": {"threadId": thread, "items": [{"type": "agentMessage",
+            "id": "msg_fx1_unknown", "text": chain_text(tasks[2])}]}}),
+    );
+    std::fs::write(
+        &unknown_file,
+        frames.iter().map(|f| format!("{f}\n")).collect::<String>(),
+    )?;
+    let host = start_when_free(world.config()).await?;
+    let project = world.project();
+    let outcome = async {
+        let run = started(&host, &project, "s2bp-fix1-surfaces").await?;
+        let roles: Vec<String> = tasks.iter().map(|t| role(t)).collect();
+        let pairs: Vec<(&str, &str)> = tasks.iter().zip(&roles).map(|(t, r)| (*t, r.as_str())).collect();
+        ready(&project, &run, &pairs)?;
+        for task in tasks {
+            let attempt = format!("{task}/attempt-1");
+            until(
+                &project,
+                &format!(
+                    "SELECT count(*) FROM attempts WHERE attempt_id='{attempt}' AND \
+                     state NOT IN ('PREPARED','STARTING','RUNNING')"
+                ),
+                "1",
+                Duration::from_secs(90),
+            )
+            .await
+            .map_err(|e| format!("{attempt}: {e}; {}", seen(&project, &attempt)))?;
+        }
+        // The raw bytes are kept where AC-027-02/03 keep them: in the store's events.
+        let head = query(
+            &project,
+            &format!(
+                "SELECT length(json_extract(payload_json,'$.head')) FROM events WHERE kind='adapter.diagnostic' AND \
+                 json_extract(payload_json,'$.attempt_id')='{}/attempt-1' AND \
+                 json_extract(payload_json,'$.reason')='PROTOCOL_FRAME_TOO_LARGE'",
+                tasks[1]
+            ),
+        )?;
+        assert_eq!(head, "4096", "the oversized frame's diagnosis keeps its head in the store");
+        let frame = query(
+            &project,
+            &format!(
+                "SELECT count(*) FROM events WHERE kind='adapter.unknown_event' AND \
+                 json_extract(payload_json,'$.attempt_id')='{}/attempt-1' AND \
+                 json_extract(payload_json,'$.frame.method')='future/summary'",
+                tasks[2]
+            ),
+        )?;
+        assert_eq!(frame, "1", "the unregistered frame is kept in the store");
+        no_client_surface_leaks(&host, &run, &tasks[1..], "after the attempts ended").await?;
+        // The SSE events still say what was diagnosed (length, digests), without the bytes.
+        let sse = client_sse(&host, &run).await?;
+        assert!(sse.contains("PROTOCOL_FRAME_TOO_LARGE") && sse.contains("prefix_sha256"), "diagnosis kept");
+        assert!(sse.contains("future/summary") && sse.contains("frame_sha256"), "unknown event kept");
+        // (f) A block published whole reads complete: no gap on it; the oversized one has its one withheld gap.
+        let show = format!("{}/attempt-1", tasks[0]);
+        let rows = public_rows(&project, &show)?;
+        let whole: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r["kind"] == "public.message" && r["payload"]["complete"] == true
+                && r["payload"]["block_id"].as_str().is_some_and(|b| b.contains("/message/msg_")))
+            .collect();
+        let answer: Vec<&&Value> = whole
+            .iter()
+            .filter(|r| {
+                of(&rows, "public.diagnostic", "final_answer_withheld")
+                    .iter()
+                    .any(|g| g["payload"]["block_id"] == r["payload"]["block_id"])
+            })
+            .collect();
+        assert_eq!(answer.len(), 1, "{show}: {}", serde_json::to_string(&rows)?);
+        registered_on(&rows, answer[0], &show)?;
+        let whole_text = object_bytes(&project, &rows)?;
+        assert!(whole_text.matches(&chain_text(tasks[0])).count() >= 400, "published whole");
+        let huge = format!("{}/attempt-1", tasks[1]);
+        withheld(&public_rows(&project, &huge)?, &huge)?;
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    world.stop_fakes()?;
+    outcome
+}
+
+#[tokio::test]
+async fn test_011_05_s2bp_fix1_b_a_hidden_answer_is_never_the_input_answer() -> R {
+    // M4-T11 S2-b' fix 1 (review A probe reviewer_a_commander_hidden_answer_is_not_input_answer, probe-ask-sse.txt):
+    // the Commander's codex answer to an ASK was hidden (display hide), its public block had only the notice, yet
+    // input.applied.answer carried the hidden text (the adapter's final text). The answer of an input is what the
+    // display decision lets be published: here the notice; no client surface carries the text.
+    let world = world_174(&[])?;
+    let d = world.bin().join("codex.d");
+    let hidden = json!({"moderated": true, "display": {"mode": "hide", "version": 1,
+        "replacement": {"kind": "wellbeingPromptHelpline"}}});
+    let mut frames: Vec<Value> = turn(&d, "S2BP-FXB-ASK", End::Completed, &hidden)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    // A conversation-only turn: no tool item for a read-only Commander to claim.
+    frames.retain(|f| {
+        !(matches!(
+            f["method"].as_str(),
+            Some("item/started" | "item/completed")
+        ) && f["params"]["item"]["type"] == "commandExecution")
+    });
+    std::fs::write(
+        d.join("frames.jsonl"),
+        frames.iter().map(|f| format!("{f}\n")).collect::<String>(),
+    )?;
+    // The Commander's ASK resumes its thread: this fake answers the resume with the same turn.
+    let script = std::fs::read_to_string(world.bin().join("codex"))?;
+    let body = script
+        .strip_prefix("#!/bin/bash\n")
+        .and_then(|b| b.strip_suffix('\n'))
+        .ok_or("the codex script")?;
+    let default = "*) frames=\"$d/frames.jsonl\"; opt=;;";
+    assert_eq!(body.matches(default).count(), 1, "{body}");
+    world.script(
+        "codex",
+        &body.replace(
+            default,
+            "*) frames=\"$d/frames.jsonl\"; opt=--resume-as-start;;",
+        ),
+    )?;
+    let host = start_when_free(world.config()).await?;
+    let project = world.project();
+    let outcome = async {
+        let run = started(&host, &project, "s2bp-fix1-ask").await?;
+        ready(&project, &run, &[])?;
+        until(
+            &project,
+            &format!(
+                "SELECT count(*) FROM role_bindings WHERE run_id='{run}' AND role='commander' AND session_id IS NOT NULL"
+            ),
+            "1",
+            Duration::from_secs(60),
+        )
+        .await?;
+        let revision = query(&project, &format!("SELECT revision FROM runs WHERE run_id='{run}'"))?
+            .parse::<i64>()?;
+        let (status, answer) = common::fresh(json!(revision), |revision| {
+            let host = &host;
+            let body = json!({"schema_version": "1.0", "command_id": "fx1-ask", "idempotency_key": "fx1-ask",
+                "expected_revision": revision, "kind": "SendInput", "run_id": run,
+                "payload": {"input_kind": "ASK", "target_role": "commander",
+                    "text": "Please answer this synthetic test question."}});
+            async move { exchange(host, "POST", "/v1/commands", Some(&body)).await }
+        })
+        .await?;
+        assert_eq!(status, 202, "{answer}");
+        until(
+            &project,
+            "SELECT count(*)>0 FROM events WHERE kind IN ('input.applied','input.rejected')",
+            "1",
+            Duration::from_secs(90),
+        )
+        .await?;
+        let applied = query(
+            &project,
+            "SELECT coalesce(json_extract(payload_json,'$.answer'),'') FROM events WHERE kind='input.applied'",
+        )?;
+        assert_eq!(leak("S2BP-FXB-ASK", &applied), None, "input.applied.answer: {applied}");
+        assert!(applied.starts_with("回答已被替换"), "the notice is the answer: {applied}");
+        no_client_surface_leaks(&host, &run, &["S2BP-FXB-ASK"], "after the answer").await?;
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    world.stop_fakes()?;
+    outcome
+}
+
+/// The turn of `task` cut after the held answer's first frame and `cut - 1` deltas (`cut` 1 to 4), the first frame's
+/// phase removed (1), null (2), outside the enum (3) or final_answer (4), its seed the held text; then `ending`: EOF,
+/// a kill, the turn's end, or a hold the test cancels during.
+fn cut_turn(d: &Path, task: &str, ending: &str, cut: usize) -> R {
+    let frames: Vec<Value> = turn(d, task, End::Completed, &Value::Null)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let first = frames
+        .iter()
+        .position(|f| {
+            f["method"] == "item/started" && f["params"]["item"]["phase"] == "final_answer"
+        })
+        .ok_or("no final answer")?;
+    let mut prefix = frames[..first + cut].to_vec();
+    prefix[first]["params"]["item"]["text"] = json!(chain_text(task));
+    match cut {
+        1 => {
+            prefix[first]["params"]["item"]
+                .as_object_mut()
+                .ok_or("item")?
+                .remove("phase");
+        }
+        2 => prefix[first]["params"]["item"]["phase"] = Value::Null,
+        3 => prefix[first]["params"]["item"]["phase"] = json!("future-phase"),
+        _ => {}
+    }
+    match ending {
+        "EOF" => {}
+        "KILL" => prefix.push(json!({"hoh_kill": true})),
+        "TURN" => prefix.extend(
+            frames
+                .iter()
+                .filter(|f| f["method"] == "turn/completed")
+                .cloned(),
+        ),
+        _ => prefix
+            .push(json!({"hoh_hold": d.join(format!("release-{task}")).display().to_string()})),
+    }
+    std::fs::write(
+        d.join(format!("{task}.jsonl")),
+        prefix.iter().map(|f| format!("{f}\n")).collect::<String>(),
+    )?;
+    std::fs::write(
+        d.join(format!("{task}.opt")),
+        if ending == "EOF" {
+            "--exit-when-done"
+        } else {
+            ""
+        },
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_011_05_s2bp_fix1_d_every_held_frame_ending_leaves_one_withheld_gap_through_product_runner()
+-> R {
+    // M4-T11 S2-b' fix 1 (review A probe reviewer_a_product_ends_at_each_held_frame): EOF, a kill, the turn's end and
+    // a cancel after the held answer's first frame and after each held delta (each phase class of section 3.2):
+    // nothing of the answer on any surface a client reads, no public segment of it, its block registered and given
+    // its one withheld gap when the attempt ended, never complete. The probe's cancel run started four reviewer
+    // attempts at once and waited for the third's registration, but only two reader slots exist
+    // (hoh_core::decision READER_SLOTS = 2): the third never started. Here a cancel run has two attempts.
+    let mut runs: Vec<Vec<(String, &str, usize)>> = Vec::new();
+    runs.push(
+        ["EOF", "KILL", "TURN"]
+            .iter()
+            .flat_map(|e| (1..=4).map(move |cut| (format!("S2BP-FXD-{e}-{cut}"), *e, cut)))
+            .collect(),
+    );
+    runs.push(
+        (1..=2)
+            .map(|cut| (format!("S2BP-FXD-CANCEL-{cut}"), "CANCEL", cut))
+            .collect(),
+    );
+    runs.push(
+        (3..=4)
+            .map(|cut| (format!("S2BP-FXD-CANCEL-{cut}"), "CANCEL", cut))
+            .collect(),
+    );
+    for (n, cases) in runs.iter().enumerate() {
+        let tasks: Vec<&str> = cases.iter().map(|(t, _, _)| t.as_str()).collect();
+        let cancelling = cases.iter().any(|(_, e, _)| *e == "CANCEL");
+        let world = world_174(&tasks)?;
+        let d = world.bin().join("codex.d");
+        for (task, ending, cut) in cases {
+            cut_turn(&d, task, ending, *cut)?;
+        }
+        let host = start_when_free(world.config()).await?;
+        let project = world.project();
+        let outcome = async {
+            let run = started(&host, &project, &format!("s2bp-fix1-ends-{n}")).await?;
+            let roles: Vec<String> = tasks.iter().map(|t| role(t)).collect();
+            let pairs: Vec<(&str, &str)> = tasks.iter().zip(&roles).map(|(t, r)| (*t, r.as_str())).collect();
+            ready(&project, &run, &pairs)?;
+            if cancelling {
+                for task in &tasks {
+                    let attempt = format!("{task}/attempt-1");
+                    until(
+                        &project,
+                        &format!(
+                            "SELECT count(*) FROM events WHERE kind='public.diagnostic' AND \
+                             json_extract(payload_json,'$.attempt_id')='{attempt}' AND \
+                             json_extract(payload_json,'$.activity')='final_answer_withheld'"
+                        ),
+                        "1",
+                        Duration::from_secs(60),
+                    )
+                    .await
+                    .map_err(|e| format!("{attempt} registered: {e}; {}", seen(&project, &attempt)))?;
+                }
+                let revision = query(&project, &format!("SELECT revision FROM runs WHERE run_id='{run}'"))?
+                    .parse::<i64>()?;
+                let (status, body) = common::fresh(json!(revision), |revision| {
+                    let host = &host;
+                    let body = json!({"schema_version": "1.0", "command_id": format!("fx1-stop-{n}"),
+                        "idempotency_key": format!("fx1-stop-{n}"), "expected_revision": revision,
+                        "kind": "CancelRun", "run_id": run, "payload": {"reason": "cancel at a held frame"}});
+                    async move { exchange(host, "POST", "/v1/commands", Some(&body)).await }
+                })
+                .await?;
+                assert_eq!(status, 202, "{body}");
+            }
+            for task in &tasks {
+                let attempt = format!("{task}/attempt-1");
+                until(
+                    &project,
+                    &format!(
+                        "SELECT count(*) FROM attempts WHERE attempt_id='{attempt}' AND \
+                         state NOT IN ('PREPARED','STARTING','RUNNING')"
+                    ),
+                    "1",
+                    Duration::from_secs(90),
+                )
+                .await
+                .map_err(|e| format!("{attempt}: {e}; {}", seen(&project, &attempt)))?;
+                let rows = nothing_leaks(&host, &project, &run, &attempt, "after its end").await?;
+                withheld(&rows, &attempt)?;
+                assert_eq!(
+                    query(&project, &format!("SELECT count(*) FROM public_segments WHERE attempt_id='{attempt}'"))?,
+                    "0",
+                    "{attempt}"
+                );
+            }
+            no_client_surface_leaks(&host, &run, &tasks, "after every end").await?;
+            R::Ok(())
+        }
+        .await;
+        for task in &tasks {
+            let _ = std::fs::write(d.join(format!("release-{task}")), "");
+        }
+        host.shutdown().await;
+        world.stop_fakes()?;
+        outcome?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_011_05_s2bp_fix1_c_a_cancel_while_the_registration_waits_for_storage_keeps_its_gap()
+-> R {
+    // M4-T11 S2-b' fix 1 (review A probe reviewer_a_cancel_with_registration_waiting_for_storage): with public storage
+    // busy when the held answer's first frame comes, its registration waits in the drain; a cancel aborts the drain.
+    // The held block's own registration and gap (its identity: attempt, native item id, phase) must survive in the
+    // cancel's own transaction, not only the attempt's interrupted gap (CR-054 section 3.6). The probe waited for an
+    // adapter.item of the answer before cancelling, but the runner writes adapter events at the attempt's end, so it
+    // never cancelled (its failure, "adapter.item ... 0, not 1", was that wait); here the wait is for the drain to hit
+    // the injected DB_BUSY after the answer's first frame.
+    use std::sync::{Arc, atomic::Ordering};
+    let task = "S2BP-FXC-BUSY";
+    let world = world_174(&[task])?;
+    write_turn(&world, task, End::Held, &Value::Null)?;
+    let path = world.bin().join(format!("codex.d/{task}.jsonl"));
+    let mut frames: Vec<Value> = std::fs::read_to_string(&path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let first = frames
+        .iter()
+        .position(|f| {
+            f["method"] == "item/started" && f["params"]["item"]["phase"] == "final_answer"
+        })
+        .ok_or("no final answer")?;
+    let release = world.bin().join("codex.d/release-fx1-first");
+    frames.insert(first, json!({"hoh_hold": release.display().to_string()}));
+    std::fs::write(
+        &path,
+        frames.iter().map(|f| format!("{f}\n")).collect::<String>(),
+    )?;
+    let faults = Arc::new(PublicBusy::default());
+    let mut config = world.config();
+    config.store.faults = faults.clone();
+    let host = start_when_free(config).await?;
+    let project = world.project();
+    let attempt = format!("{task}/attempt-1");
+    let outcome = async {
+        let run = started(&host, &project, "s2bp-fix1-busy").await?;
+        ready(&project, &run, &[(task, &role(task))])?;
+        until(
+            &project,
+            &format!(
+                "SELECT count(*)>0 FROM events WHERE kind='public.tool_completed' AND \
+                 json_extract(payload_json,'$.attempt_id')='{attempt}'"
+            ),
+            "1",
+            Duration::from_secs(60),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        faults.busy.store(true, Ordering::SeqCst);
+        let seen_before = faults.seen.load(Ordering::SeqCst);
+        std::fs::write(&release, "")?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while faults.seen.load(Ordering::SeqCst) <= seen_before + 2 {
+            if Instant::now() > deadline {
+                return Err("the drain never met the injected DB_BUSY".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            query(
+                &project,
+                &format!(
+                    "SELECT count(*) FROM events WHERE json_extract(payload_json,'$.attempt_id')='{attempt}' AND \
+                     json_extract(payload_json,'$.activity')='final_answer_withheld'"
+                )
+            )?,
+            "0",
+            "the registration is still waiting for storage"
+        );
+        let revision = query(&project, &format!("SELECT revision FROM runs WHERE run_id='{run}'"))?
+            .parse::<i64>()?;
+        let (status, body) = common::fresh(json!(revision), |revision| {
+            let host = &host;
+            let body = json!({"schema_version": "1.0", "command_id": "fx1-busy-stop", "idempotency_key": "fx1-busy-stop",
+                "expected_revision": revision, "kind": "CancelRun", "run_id": run,
+                "payload": {"reason": "cancel while the registration waits for storage"}});
+            async move { exchange(host, "POST", "/v1/commands", Some(&body)).await }
+        })
+        .await?;
+        assert_eq!(status, 202, "{body}");
+        until(
+            &project,
+            &format!("SELECT count(*) FROM attempts WHERE attempt_id='{attempt}' AND state='CANCELLED'"),
+            "1",
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(|e| format!("{e}; {}", seen(&project, &attempt)))?;
+        let rows = nothing_leaks(&host, &project, &run, &attempt, "after the cancel").await?;
+        withheld(&rows, &attempt)?;
+        let registered = of(&rows, "public.diagnostic", "final_answer_withheld");
+        let native = registered[0]["payload"]["native_item_id"].as_str().unwrap_or_default();
+        assert!(
+            native.contains("/final_answer/") && native.contains("msg_"),
+            "the registration names the message and its phase: {native}"
+        );
+        R::Ok(())
+    }
+    .await;
+    faults.busy.store(false, Ordering::SeqCst);
+    let _ = std::fs::write(world.bin().join(format!("codex.d/release-{task}")), "");
+    let _ = std::fs::write(&release, "");
     host.shutdown().await;
     world.stop_fakes()?;
     outcome

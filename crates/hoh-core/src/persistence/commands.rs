@@ -1398,3 +1398,80 @@ pub(super) fn refuses_writes(conn: &Connection) -> bool {
     conn.execute("UPDATE projects SET host_epoch = host_epoch WHERE 0", [])
         .is_err()
 }
+
+#[cfg(test)]
+mod sse_tests {
+    use super::{EventRow, sse_event_bytes, sse_event_json};
+    use serde_json::{Value, json};
+
+    fn row(kind: &str, payload: Value) -> EventRow {
+        EventRow {
+            seq: 7,
+            project_id: "p".into(),
+            event_id: "e".into(),
+            run_id: Some("R".into()),
+            kind: kind.into(),
+            payload,
+            created_at: "now".into(),
+        }
+    }
+
+    #[test]
+    fn test_011_05_s2bp_fix1_a_a_client_event_never_carries_an_agent_frame_s_raw_bytes() {
+        // M4-T11 S2-b' fix 1 (review A, probe-sse.txt): an oversized held completion's adapter.diagnostic head (its
+        // first 4 KiB, AC-027-03) and an unregistered frame's adapter.unknown_event frame (AC-027-02) went to SSE
+        // clients verbatim, the held answer among those bytes. The protocol event a client is sent keeps what was
+        // diagnosed (reason, length, digests, method, key) and names the fields kept only in the store and the raw
+        // audit; the stored row is unchanged.
+        const HELD: &str = "S2BP_FIX1_HELD_ANSWER";
+        let cases = [
+            (
+                "adapter.diagnostic",
+                json!({"attempt_id": "T/attempt-1", "reason": "PROTOCOL_FRAME_TOO_LARGE", "length": 1_048_700,
+                    "prefix_sha256": "ab", "head": format!("{{\"text\":\"{HELD}\"")}),
+                vec!["head"],
+            ),
+            (
+                "adapter.diagnostic",
+                json!({"attempt_id": "T/attempt-1", "reason": "an answer after the turn stopped or moved to exec",
+                    "frame": {"id": 3, "result": {"text": HELD}}}),
+                vec!["frame"],
+            ),
+            (
+                "adapter.unknown_event",
+                json!({"attempt_id": "T/attempt-1", "method": "future/summary", "key": "future/summary",
+                    "frame_sha256": "cd", "frame": {"method": "future/summary", "params": {"text": HELD}}}),
+                vec!["frame"],
+            ),
+        ];
+        for (kind, payload, redacted) in cases {
+            let event = row(kind, payload.clone());
+            let sent = sse_event_json(&event);
+            assert!(!sent.to_string().contains(HELD), "{kind}: {sent}");
+            assert_eq!(sent["payload"]["raw_audit_only"], json!(redacted), "{sent}");
+            for (key, value) in payload.as_object().into_iter().flatten() {
+                if redacted.contains(&key.as_str()) {
+                    assert!(sent["payload"].get(key).is_none(), "{kind}.{key}: {sent}");
+                } else {
+                    assert_eq!(&sent["payload"][key], value, "{kind}.{key} kept");
+                }
+            }
+            assert_eq!(event.payload, payload, "the stored row is unchanged");
+            assert_eq!(
+                sse_event_bytes(&event),
+                format!("id: 7\ndata: {sent}\n\n").len()
+            );
+        }
+        // Other kinds are sent as stored, a public message's text among them.
+        let public = row(
+            "public.message",
+            json!({"attempt_id": "T/attempt-1", "text": "shown", "head": "h"}),
+        );
+        assert_eq!(sse_event_json(&public)["payload"], public.payload);
+        let diagnosis = row(
+            "adapter.diagnostic",
+            json!({"attempt_id": "T/attempt-1", "reason": "x"}),
+        );
+        assert_eq!(sse_event_json(&diagnosis)["payload"], diagnosis.payload);
+    }
+}

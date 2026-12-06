@@ -113,7 +113,7 @@ const TRANSPORTS: [Transport; 4] = [
 ];
 
 #[test]
-fn test_027_01_the_family_table_names_four_reviewed_families_and_their_required_cases() {
+fn test_027_01_the_family_table_names_each_reviewed_family_and_its_required_cases() {
     let table = built();
     assert_eq!(table.sentinel, SENTINEL);
     for transport in TRANSPORTS {
@@ -1056,21 +1056,29 @@ fn test_027_01_t11s1c_102_a_frame_or_element_the_table_does_not_cover_is_a_findi
 #[test]
 fn test_027_01_t11s1c_103_app_server_tool_cases_cover_every_mapped_tool_item() {
     // ADR-043 decision 2's table: the App Server's tool cases include the command, MCP, dynamic and collab
-    // boundaries.
-    let fixture = fixture_of(built().family("codex-app-server-v1").expect("app server"));
-    for case in ["tool_start", "tool_end"] {
-        let types: BTreeSet<&str> = fixture.cases[case]
-            .frames
-            .iter()
-            .filter_map(|(_, f)| f["params"]["item"]["type"].as_str())
-            .collect();
-        for want in [
-            "commandExecution",
-            "mcpToolCall",
-            "dynamicToolCall",
-            "collabAgentToolCall",
-        ] {
-            assert!(types.contains(want), "{case} has no {want}: {types:?}");
+    // boundaries, in every App Server family's fixture (S2BP-R-202: codex-app-server-v1 and -v2).
+    let families: Vec<&Family> = built().of(Transport::AppServer).collect();
+    assert_eq!(families.len(), 2, "{families:?}");
+    for family in families {
+        let fixture = fixture_of(family);
+        for case in ["tool_start", "tool_end"] {
+            let types: BTreeSet<&str> = fixture.cases[case]
+                .frames
+                .iter()
+                .filter_map(|(_, f)| f["params"]["item"]["type"].as_str())
+                .collect();
+            for want in [
+                "commandExecution",
+                "mcpToolCall",
+                "dynamicToolCall",
+                "collabAgentToolCall",
+            ] {
+                assert!(
+                    types.contains(want),
+                    "{} {case} has no {want}: {types:?}",
+                    family.id
+                );
+            }
         }
     }
 }

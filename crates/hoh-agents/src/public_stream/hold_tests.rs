@@ -127,6 +127,27 @@ fn on_block<'a>(parts: &'a [PublicPart], block: &str) -> Vec<&'a PublicPart> {
     parts.iter().filter(|p| p.block_key == block).collect()
 }
 
+/// The registration of the held answer on `block` (fix 1, DC-S2BP-REG): a diagnostic part without body, never complete,
+/// with activity `final_answer_withheld`; never a gap (a gap goes on the block only when the attempt ends without the
+/// answer published, written by Persistence in the attempt's end transaction).
+fn registrations<'a>(parts: &'a [PublicPart], block: &str) -> Vec<&'a PublicPart> {
+    parts
+        .iter()
+        .filter(|p| {
+            p.block_key == block
+                && p.kind == PublicKind::Diagnostic
+                && p.activity.as_deref() == Some("final_answer_withheld")
+        })
+        .collect()
+}
+
+fn gaps_on<'a>(parts: &'a [PublicPart], block: &str) -> Vec<&'a PublicPart> {
+    parts
+        .iter()
+        .filter(|p| p.block_key == block && p.kind == PublicKind::Gap)
+        .collect()
+}
+
 fn messages<'a>(parts: &'a [PublicPart], block: &str) -> Vec<&'a PublicPart> {
     parts
         .iter()
@@ -158,8 +179,8 @@ fn test_011_05_s2bp_a_final_answer_publishes_nothing_before_its_item_completed()
             before.extend(n.flush_text());
             assert!(leaks(&before).is_none(), "{label}: {before:?}");
             assert!(messages(&before, "message/ans").is_empty(), "{label}");
-            // Section 3.6: the block is registered at its first frame, before any end, with its one gap (no body, never
-            // complete): what a cancel leaves, whose stop ends the reader before the stream's end (host/control.rs).
+            // Section 3.6: the block is registered at its first frame, before any end, without a body and never
+            // complete; it is no gap (fix 1, DC-S2BP-REG: an answer published whole later must not read incomplete).
             let registered: Vec<(PublicKind, Option<&str>, u64, bool, &str)> =
                 on_block(&before, "message/ans")
                     .iter()
@@ -175,7 +196,13 @@ fn test_011_05_s2bp_a_final_answer_publishes_nothing_before_its_item_completed()
                     .collect();
             assert_eq!(
                 registered,
-                [(PublicKind::Gap, Some("final_answer_withheld"), 1, false, "")],
+                [(
+                    PublicKind::Diagnostic,
+                    Some("final_answer_withheld"),
+                    1,
+                    false,
+                    ""
+                )],
                 "{label}: {before:?}"
             );
             let done = n.feed(
@@ -520,8 +547,10 @@ fn test_011_05_s2bp_a_held_answer_whose_completion_never_comes_is_never_publishe
     // CR-054 section 3.6: EOF and a killed process end the reader's stream (each runs the normaliser's flush, process.rs
     // read_stdout), a turn ends with turn/completed (whose summary items repeat the text); a cancel stops the reader
     // before (its block keeps what its first frame registered): the held answer is never published; its block has the
-    // one gap it was registered with at its first frame, with the phase it started with, no body, never complete; a late
-    // item/completed after the turn's end publishes nothing. A streamed message's committed prefix stays as before.
+    // one registration of its first frame, with the phase it started with, no body, never complete, and no gap from the
+    // normaliser (fix 1, DC-S2BP-REG: the attempt's end transaction in Persistence writes the one gap of a registered
+    // block never completed; product_public_streams::hold); a late item/completed after the turn's end publishes
+    // nothing. A streamed message's committed prefix stays as before.
     for (label, phase, phase_label) in [
         ("final_answer", Some(json!("final_answer")), "final_answer"),
         ("phase missing", None, "phase_missing"),
@@ -577,10 +606,11 @@ fn test_011_05_s2bp_a_held_answer_whose_completion_never_comes_is_never_publishe
             parts.extend(n.flush());
             assert!(leaks(&parts).is_none(), "{label}: {parts:?}");
             assert!(messages(&parts, "message/ans").is_empty(), "{label}");
-            let gaps: Vec<&PublicPart> = parts
-                .iter()
-                .filter(|p| p.kind == PublicKind::Gap && p.block_key == "message/ans")
-                .collect();
+            assert!(
+                gaps_on(&parts, "message/ans").is_empty(),
+                "{label}: {parts:?}"
+            );
+            let gaps = registrations(&parts, "message/ans");
             assert_eq!(gaps.len(), 1, "{label}: {parts:?}");
             let g = gaps[0];
             assert_eq!(
@@ -595,7 +625,7 @@ fn test_011_05_s2bp_a_held_answer_whose_completion_never_comes_is_never_publishe
             );
             assert!(
                 g.native_item_id.contains(phase_label) && g.native_item_id.contains("ans"),
-                "{label}: the gap names the started message and its phase: {g:?}"
+                "{label}: the registration names the started message and its phase: {g:?}"
             );
             assert_eq!(
                 g.received_offset, 2,
@@ -621,14 +651,12 @@ fn test_011_05_s2bp_a_held_answer_whose_completion_never_comes_is_never_publishe
     let mut parts = n.feed(&delta("bare", "S2BP_HELD_ONE\n"), 1);
     parts.extend(n.flush());
     assert!(leaks(&parts).is_none(), "{parts:?}");
-    let gaps: Vec<&PublicPart> = parts
-        .iter()
-        .filter(|p| p.kind == PublicKind::Gap && p.block_key == "message/bare")
-        .collect();
+    assert!(gaps_on(&parts, "message/bare").is_empty(), "{parts:?}");
+    let gaps = registrations(&parts, "message/bare");
     assert_eq!(gaps.len(), 1, "{parts:?}");
     assert_eq!(
         (gaps[0].received_offset, gaps[0].native_item_id.as_str()),
-        (1, "gap/1/final_answer_withheld/unstarted/message/bare"),
+        (1, "withheld/1/unstarted/message/bare"),
         "{parts:?}"
     );
 }
@@ -636,8 +664,8 @@ fn test_011_05_s2bp_a_held_answer_whose_completion_never_comes_is_never_publishe
 #[test]
 fn test_011_05_s2bp_a_rejected_completion_of_a_held_answer_gets_one_gap() {
     // A held answer's item/completed with a key outside the reviewed set is rejected by the guard (ADR-043 decision 4):
-    // nothing of it is published; its block has the gap it was registered with and the guard's, nothing more at the
-    // stream's end, never complete.
+    // nothing of it is published; its block has its registration and the guard's one gap, nothing more at the stream's
+    // end, never complete.
     let mut n = held(false);
     let mut parts = feed_all(
         &mut n,
@@ -659,11 +687,8 @@ fn test_011_05_s2bp_a_rejected_completion_of_a_held_answer_gets_one_gap() {
         .filter(|p| p.kind == PublicKind::Gap && p.block_key == "message/ans")
         .collect();
     let reasons: Vec<Option<&str>> = gaps.iter().map(|g| g.activity.as_deref()).collect();
-    assert_eq!(
-        reasons,
-        [Some("final_answer_withheld"), Some(UNREVIEWED)],
-        "{parts:?}"
-    );
+    assert_eq!(reasons, [Some(UNREVIEWED)], "{parts:?}");
+    assert_eq!(registrations(&parts, "message/ans").len(), 1, "{parts:?}");
     assert!(
         !parts
             .iter()
@@ -854,13 +879,13 @@ fn test_011_05_s2bp_no_other_frame_publishes_a_held_or_hidden_text() {
     parts.extend(n.flush());
     assert!(leaks(&parts).is_none(), "{parts:?}");
     assert_eq!(messages(&parts, "message/ans").len(), 1, "{parts:?}");
-    // The block's one gap is the one it was registered with at item/started; nothing after the decision adds one.
-    let gaps: Vec<u64> = parts
+    // The block's one registration is its item/started's; it has no gap, and nothing after the decision adds one.
+    let registered: Vec<u64> = registrations(&parts, "message/ans")
         .iter()
-        .filter(|p| p.kind == PublicKind::Gap && p.block_key == "message/ans")
         .map(|p| p.received_offset)
         .collect();
-    assert_eq!(gaps, [1], "{parts:?}");
+    assert_eq!(registered, [1], "{parts:?}");
+    assert!(gaps_on(&parts, "message/ans").is_empty(), "{parts:?}");
 }
 
 #[test]
@@ -889,4 +914,175 @@ fn test_011_05_s2bp_codex_app_server_v1_still_streams_its_final_answers() {
             .collect::<String>(),
         "Streams at once\n"
     );
+}
+
+#[test]
+fn test_011_05_s2bp_fix1_e_a_held_item_id_reused_by_another_item_type_publishes_nothing() {
+    // M4-T11 S2-b' fix 1 (review A probe reviewer_a_held_item_id_cannot_change_type_to_publish_body): an item frame of
+    // another type naming a held answer's item id (a tool's item/started or item/completed, whatever its own output)
+    // is no item of its own: nothing of it is published (it would carry the held text past the hold), a diagnostic
+    // names the reuse and a gap marks its block, never complete; the held answer's own completion after it is
+    // decided as before (here hidden: its notice). Before and after the held message's decision, with and without
+    // coalescing.
+    for coalescing in [false, true] {
+        for ty in ["commandExecution"] {
+            for decided_first in [false, true] {
+                let label = format!("{ty}, coalescing {coalescing}, decided first {decided_first}");
+                let mut n = held(coalescing);
+                let mut parts = feed_all(
+                    &mut n,
+                    &before_completion("ans", Some(json!("final_answer"))),
+                );
+                let hidden = item(
+                    "ans",
+                    &held_text(),
+                    Some(json!("final_answer")),
+                    &[(
+                        "moderation",
+                        json!({"moderated": true, "display": {"mode": "hide", "version": 1,
+                            "replacement": {"kind": "wellbeingPromptHelpline"}}}),
+                    )],
+                );
+                if decided_first {
+                    parts.extend(n.feed(&completed(hidden.clone()), 5));
+                }
+                let tool = json!({"type": ty, "id": "ans", "command": "cat notes.txt", "cwd": "/w",
+                    "processId": null, "source": "agent", "status": "completed", "commandActions": [],
+                    "aggregatedOutput": held_text(), "exitCode": 0, "durationMs": 3, "startedAtMs": 1,
+                    "completedAtMs": 2});
+                let start = json!({"method": "item/started", "params": {"threadId": "t", "turnId": "r",
+                    "startedAtMs": 1, "item": tool.clone()}, "emittedAtMs": 1});
+                let done = json!({"method": "item/completed", "params": {"threadId": "t", "turnId": "r",
+                    "completedAtMs": 2, "contentTokenCount": null, "item": tool}, "emittedAtMs": 2});
+                // Both frames pass the reviewed keys' guard: the mapping itself must refuse them.
+                let guard = n.keys.clone().expect("a guarded channel");
+                assert!(guard.check(&start).is_empty() && guard.check(&done).is_empty());
+                parts.extend(n.feed(&start, 6));
+                parts.extend(n.feed(&done, 7));
+                if !decided_first {
+                    parts.extend(n.feed(&completed(hidden), 8));
+                }
+                parts.extend(n.flush());
+                assert!(leaks(&parts).is_none(), "{label}: {parts:?}");
+                assert!(
+                    !parts
+                        .iter()
+                        .any(|p| p.block_key == "tool/ans" && p.complete),
+                    "{label}: {parts:?}"
+                );
+                assert!(
+                    parts.iter().any(|p| p.kind == PublicKind::Diagnostic
+                        && p.activity.as_deref() == Some("final_answer_item_id_reused")),
+                    "{label}: the reuse is diagnosed: {parts:?}"
+                );
+                let notice = messages(&parts, "message/ans");
+                assert_eq!(notice.len(), 1, "{label}: {parts:?}");
+                assert!(notice[0].text.starts_with("回答已被替换"), "{label}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_011_05_s2bp_fix1_e_a_tool_id_reused_by_no_held_message_streams_as_before() {
+    // The reuse rule names only held answers' ids: a tool whose id no agentMessage of the stream has used publishes as
+    // before, its output complete.
+    let mut n = held(false);
+    let tool = json!({"type": "commandExecution", "id": "cmd", "command": "true", "cwd": "/w", "processId": null,
+        "source": "agent", "status": "completed", "commandActions": [], "aggregatedOutput": "TOOL_OUT",
+        "exitCode": 0, "durationMs": 3, "startedAtMs": 1, "completedAtMs": 2});
+    let mut parts = n.feed(
+        &json!({"method": "item/started", "params": {"threadId": "t", "turnId": "r", "startedAtMs": 1,
+            "item": tool.clone()}, "emittedAtMs": 1}),
+        1,
+    );
+    parts.extend(n.feed(
+        &json!({"method": "item/completed", "params": {"threadId": "t", "turnId": "r", "completedAtMs": 2,
+            "contentTokenCount": null, "item": tool}, "emittedAtMs": 2}),
+        2,
+    ));
+    assert!(
+        parts
+            .iter()
+            .any(|p| p.block_key == "tool/cmd" && p.complete && p.text.contains("TOOL_OUT")),
+        "{parts:?}"
+    );
+}
+
+#[test]
+fn test_011_05_s2bp_fix1_every_held_prefix_end_and_reordering_publishes_nothing() {
+    // Adopted from review A's probe reviewer_a_every_held_prefix_end_and_reordering (it passed on 416be5cb; its
+    // assertion that the normaliser puts a gap on the block is replaced by the registration, DC-S2BP-REG: the gap of a
+    // block never completed is Persistence's, at the attempt's end): every phase class, cut after its first frame and
+    // after each held delta, with and without coalescing and a turn's end, then a late completion and delta: nothing
+    // published, the block registered once, never complete; a delta-first message is not reclassified by a later
+    // item/started of another phase.
+    let mut count = 0;
+    let mut all_phases = phases();
+    all_phases.extend([
+        ("boolean", Some(json!(false))),
+        ("number", Some(json!(1))),
+        ("array", Some(json!([]))),
+        ("object", Some(json!({}))),
+    ]);
+    for (_, phase) in all_phases {
+        for coalescing in [false, true] {
+            for cut in 1..=4 {
+                for turn_end in [false, true] {
+                    let mut n = held(coalescing);
+                    let frames = before_completion("ans", phase.clone());
+                    let mut parts = feed_all(&mut n, &frames[..cut]);
+                    parts.extend(n.flush_due(Instant::now() + Duration::from_secs(1)));
+                    parts.extend(n.flush_text());
+                    if turn_end {
+                        parts.extend(n.feed(
+                            &turn_completed(item(
+                                "ans",
+                                &held_text(),
+                                Some(json!("final_answer")),
+                                &[],
+                            )),
+                            10,
+                        ));
+                    }
+                    parts.extend(n.flush());
+                    parts.extend(n.feed(
+                        &completed(item("ans", &held_text(), Some(json!("commentary")), &[])),
+                        20,
+                    ));
+                    parts.extend(n.feed(&delta("ans", HELD_LINES[0]), 21));
+                    assert!(leaks(&parts).is_none(), "{parts:?}");
+                    assert_eq!(registrations(&parts, "message/ans").len(), 1, "{parts:?}");
+                    assert!(
+                        !on_block(&parts, "message/ans").iter().any(|p| p.complete),
+                        "{parts:?}"
+                    );
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(count, 128);
+    let mut n = held(true);
+    let mut parts = n.feed(&delta("ans", HELD_LINES[0]), 1);
+    parts.extend(n.feed(
+        &started(item("ans", SEED, Some(json!("commentary")), &[])),
+        2,
+    ));
+    parts.extend(n.feed(
+        &started(item("ans", SEED, Some(json!("partial_answer")), &[])),
+        3,
+    ));
+    parts.extend(n.feed(&delta("ans", HELD_LINES[1]), 4));
+    parts.extend(n.feed(
+        &completed(item(
+            "ans",
+            &held_text(),
+            Some(json!("commentary")),
+            &[("moderation", json!({"moderated": true}))],
+        )),
+        5,
+    ));
+    parts.extend(n.flush());
+    assert!(leaks(&parts).is_none(), "{parts:?}");
 }
