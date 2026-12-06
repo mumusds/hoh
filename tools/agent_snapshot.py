@@ -1916,6 +1916,10 @@ def observe_snapshot(c: Path, environ: Mapping[str,str], task: str='agent-snapsh
 # ---------------------------------------------------------------- CLI
 
 def main(argv=None) -> int:
+    # probe: the copy's arguments are every argument after the first '--', split off before argparse sees them, which
+    # before Python 3.12 refuses an option between the positionals and '--' and drops a later '--' (3.11-3.14 alike).
+    argv=list(sys.argv[1:] if argv is None else argv);copy_args=[]
+    if argv[:1]==['probe'] and '--' in argv:argv,copy_args=argv[:argv.index('--')],argv[argv.index('--')+1:]
     p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
     sub=p.add_subparsers(dest='cmd',required=True)
     m=sub.add_parser('make');m.add_argument('--root',type=Path)
@@ -1925,8 +1929,9 @@ def main(argv=None) -> int:
     sub.add_parser('root')
     ob=sub.add_parser('observe');ob.add_argument('path',type=Path);ob.add_argument('--out',type=Path)
     ob.add_argument('--task',default='agent-snapshot-observe',type=lambda v:v if TASK.match(v) else p.error(f'--task must match {TASK.pattern}'))
-    pr=sub.add_parser('probe');pr.add_argument('path',type=Path);pr.add_argument('agent',choices=AGENTS)
-    pr.add_argument('--out',type=Path);pr.add_argument('args',nargs='*',help="the copy's arguments, after --")
+    pr=sub.add_parser('probe',usage='%(prog)s [-h] [--out OUT] [--task TASK] path {claude,codex,pi} -- ARGS ...',
+                      epilog="ARGS: the copy's arguments, every argument after the first --")
+    pr.add_argument('path',type=Path);pr.add_argument('agent',choices=AGENTS);pr.add_argument('--out',type=Path)
     pr.add_argument('--task',default='agent-snapshot-probe',type=lambda v:v if TASK.match(v) else p.error(f'--task must match {TASK.pattern}'))
     a=p.parse_args(argv)
     out=lambda data:print(json.dumps(data,ensure_ascii=False,indent=2))
@@ -1942,11 +1947,10 @@ def main(argv=None) -> int:
                 {'probes':[{k:x[k] for k in ('agent','argv','status','identity','failures','attempt')} for x in r['probes']]})
             return {'PASS':0,'FAIL':1}.get(r['status'],3)
         if a.cmd=='probe':
-            args=a.args
             if a.out is not None:
                 for path in (a.out,a.out.parent/'provenance.json'):
                     if os.path.lexists(path):out({'status':'FAILED','reason':f'{path} exists: a recorded fixture is never overwritten'});return 1
-            rec,raw=probe_copy(a.path,a.agent,args,os.environ,task=a.task)
+            rec,raw=probe_copy(a.path,a.agent,copy_args,os.environ,task=a.task)
             if a.out is not None:write_probe_fixture(a.out,rec,raw)
             out(rec|{'stdout':raw.decode('utf-8','replace')});return 0 if rec['exit_code']==0 else 1
         root=a.root or snapshot_root(os.environ)
