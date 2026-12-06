@@ -66,19 +66,40 @@ def prefill(log):
     return log.stat().st_size
 
 
+# The shortest line the grammar accepts as a begin: a begin record that starts less than this before a segment's end
+# crosses it.
+MIN_BEGIN = len('ui.backfill.begin host_pid=0 host_start_time=0 boot_id=0 generation=0 indexed_through=0 '
+                'target_watermark=0 index_ready=true')
+
+
 def rotation_checks(variant, rec, forced, limit=LIMIT):
     """The rotation variants' checks of a subcase record (pure data). `forced`: (segment order, offset in it) where
-    each prefill ended."""
+    each prefill ended: the next host's begin starts there and crosses that segment's end.
+
+    Torn lines (FLAKE-22): a SIGKILL may cut the killed host's last write(2) at a page of host.log, rotation or not;
+    ADR-042 accepts that one torn fragment at the kill boundary, and so do these variants, by attribute()'s own kill
+    boundary. What they prove beyond attribute() is that no rotation tears a line: no torn fragment reaches a segment
+    boundary (their kill boundary is never at one: each forced rotation falls in a host's begin, and the killed host
+    writes far less than a segment between its begin and the kill), and each begin that crosses a forced rotation is
+    a record."""
     checks = {}
     segs = rec['log']['segments']
     begins = [o['begin'] for o in rec['offsets'].values()]
     checks['every_identity_one_begin'] = len(begins) == 2 and all(b is not None for b in begins)
     checks['rotated_segments_full'] = all(s['bytes'] == limit for s in segs[:-1])
-    checks['no_torn_lines'] = rec['torn'] == []
     bounds, base = [], 0
     for s in segs:
         bounds.append((base, base + s['bytes']))
         base += s['bytes']
+    torn = rec['torn']
+    checks['no_torn_at_a_segment_boundary'] = not any(t['offset'] <= hi <= t['offset'] + t['bytes']
+                                                      for t in torn for _, hi in bounds[:-1])
+    checks['torn_only_at_the_kill_boundary'] = len(torn) <= 1 and \
+        None not in backfill_log.place_torn(torn, rec['kill_boundaries'])
+    checks['crossing_begins_are_records'] = len(forced) == (2 if variant == 'rotation' else 1) <= len(begins) and all(
+        k < len(bounds) - 1 and begins[j] is not None
+        and bounds[k][0] + at <= begins[j] < bounds[k][1] < begins[j] + MIN_BEGIN
+        for j, (k, at) in enumerate(forced))
     crossing = [b for b in begins if b is not None and any(lo < b < hi and b + 100 > hi for lo, hi in bounds)]
     if variant == 'rotation':
         checks['two_begins_cross_segments'] = len(crossing) == 2
