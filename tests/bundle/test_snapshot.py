@@ -174,7 +174,7 @@ class RootRule(unittest.TestCase):
             self.assertEqual(snap.snapshot_root({},main),want)
             self.assertEqual(snap.snapshot_root({},wt),want)
     def test_t11s2b_no_git_and_no_env_is_blocked(self):
-        with tempfile.TemporaryDirectory(prefix='hoh-snap-root-') as d:
+        with tempfile.TemporaryDirectory(prefix='hoh-snap-root-',dir=scratch_parent()) as d:
             with self.assertRaises(snap.Blocked) as c:snap.snapshot_root({},Path(d))
             self.assertIn('HOH_AGENT_SNAPSHOT_ROOT',str(c.exception))
     def test_t11s2b_make_refuses_a_root_in_a_checkout_or_under_tmp(self):
@@ -1508,7 +1508,10 @@ class ElfStandIn(StandIn):
     --help pi also runs a copy of the ELF it put in its TMPDIR ('tmpdir') or the user's claude version file
     ('user-install'). The file `mode` (written after make, so make's own probes stay plain) makes pi --help exit 42
     ('exit42'), leave a setsid grandchild that writes its pid to <file> ('outlive:<file>'), write its
-    PR_GET_PDEATHSIG to <file> ('pdeathsig:<file>') or exit_group while a thread creates threads ('lost-clone')."""
+    PR_GET_PDEATHSIG to <file> ('pdeathsig:<file>'), exit_group while a thread creates threads ('lost-clone'), or make a
+    child with clone3(CLONE_UNTRACED) that writes its pid to <file> and sleeps 30 s holding stdout ('untraced-hold:<file>')
+    or closes stdio and execs the ELF outside every class, which writes its pid and sleeps ('untraced-escape:<file>'),
+    and exit 0 once <file> is there."""
     def __init__(self, base: Path, *, codex_mode='execve', pi_help_runs=None, **kw):
         super().__init__(base,**kw)
         def elf(dst: Path, extra: bytes=b''):
@@ -1522,6 +1525,7 @@ class ElfStandIn(StandIn):
         self.outside.write_bytes(Path(PYELF).read_bytes());self.outside.chmod(0o755)
         self.mode=base/'mode';escape={'k3':str(self.claude_bin),'k4b':str(self.outside)}
         native_code='import sys;a=sys.argv[1:];print("codex-cli 0.171.0" if a==["--version"] else "Usage: codex "+" ".join(a))'
+        hold='import os,sys,time\np=sys.argv[1]\nopen(p+".tmp","w").write(str(os.getpid()));os.rename(p+".tmp",p);time.sleep(30)\n'
         write(self.codex_pkg/'bin/codex.js',
               'import os,subprocess,sys\n'
               'pkg=os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[0])))\n'
@@ -1558,6 +1562,21 @@ class ElfStandIn(StandIn):
               '  while True:libc.pthread_create(ctypes.byref(t),None,start,None)\n'
               ' print("pi --mode --session-dir --no-extensions",flush=True)\n'
               ' threading.Thread(target=spawn,daemon=True).start();time.sleep(0.2);os._exit(0)\n'
+              'if mode.startswith("untraced-"):\n'
+              ' import ctypes,time\n'
+              f' kind,_,pidfile=mode.partition(":");hold={hold!r};outside={str(self.outside)!r}\n'
+              ' libc=ctypes.CDLL(None,use_errno=True);libc.syscall.restype=ctypes.c_long\n'
+              ' args=(ctypes.c_uint64*11)(0x00800000,0,0,0,17,0,0,0,0,0,0)\n'  # struct clone_args: CLONE_UNTRACED, exit signal SIGCHLD
+              ' pid=libc.syscall(435,ctypes.byref(args),ctypes.c_size_t(88))\n'
+              ' if pid==0:\n'
+              '  if kind=="untraced-escape":\n'
+              '   fd=os.open("/dev/null",os.O_RDWR)\n'
+              '   for n in (0,1,2):os.dup2(fd,n)\n'
+              '   os.execv(outside,[outside,"-c",hold,pidfile])\n'
+              '  sys.argv=["-c",pidfile];exec(hold);os._exit(0)\n'
+              ' if pid<0:sys.exit(5)\n'
+              ' while not os.path.exists(pidfile):time.sleep(0.01)\n'
+              ' print("pi --mode --session-dir --no-extensions",flush=True);os._exit(0)\n'
               'print("pi --mode --session-dir --no-extensions")\n',0o755,'#!/usr/bin/env node')
 
 class Observe(Base):
@@ -1834,5 +1853,144 @@ class ObserveFix1(Base):
         if scratch_outside_tmp() is None:self.skipTest('no writable scratch parent outside /tmp and the checkouts')
         self.assertFalse(self.base.is_relative_to(Path('/tmp').resolve()),self.base)
         self.assertEqual(self.base.parent,scratch_outside_tmp())
+
+def proc_stat(pid: int) -> tuple[str,int,int]|None:
+    """(state, ppid, start time) of a process from /proc/<pid>/stat; None once it is gone (reaped)."""
+    try:
+        f=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split();return f[0],int(f[1]),int(f[19])
+    except (OSError,IndexError,ValueError):return None
+
+class ObserveFix3(Base):
+    """S2-b2 fix round 3 (re-reviews, S2B2-R-300, -301, -350, -351): the use lock on the kernel's resolution of the
+    snapshot's parent and the verified snapshot a child of that locked root; a descendant made with CLONE_UNTRACED
+    fails the probe and is killed (the observer a child subreaper); a fork/clone message naming a task another tracer
+    traces never becomes a tracee; fix round 1's defensive branches under test."""
+    observed=Observe.observed;probe=Observe.probe
+    standin=ObserveFix1.standin;observe=ObserveFix1.observe;spawned=ObserveFix1.spawned;outlived=ObserveFix1.outlived
+
+    # S2B2-R-300 (ADV-9a): <other>/link/../snap-<id> with link -> <root>/sub and an <other>/.locks. A lexical fold of
+    # '..' locked <other>/.locks/<id>.lock while verify opened <root>/snap-<id>: a concurrent delete removed the copy.
+    def test_s2b2_fix3_a_path_through_a_linked_directory_and_dotdot_locks_the_real_root(self):
+        s,c,env=self.standin();other=self.base/'other';(other/'.locks').mkdir(parents=True);(self.root/'sub').mkdir()
+        os.symlink(self.root/'sub',other/'link');tricky=other/'link'/'..'/c.name;deleted=[]
+        real_once,real_run=snap._observe_once,snap.run_probe
+        def deleting(real):
+            def during(*a,**k):
+                deleted.append(snap.delete(c,self.root));return real(*a,**k)
+            return during
+        with patch.object(snap,'_observe_once',side_effect=deleting(real_once)):o=self.observe(s,tricky,env,{'pi':[['--version']]})
+        with patch.object(snap,'run_probe',side_effect=deleting(real_run)):
+            rec,raw=snap.probe_copy(tricky,'codex',['exec','--help'],env,task='t11s2b2')
+        self.assertEqual((o['status'],o['snapshot']['path'],rec['exit_code'],rec['snapshot']['path']),('PASS',str(c),0,str(c)))
+        self.assertEqual([(d['status'],'in use' in d['reason']) for d in deleted],[('REFUSED',True)]*2,deleted)
+        self.assertEqual(os.listdir(other/'.locks'),[]);self.assertEqual(snap.verify(c)['result'],'OK')
+    def test_s2b2_fix3_a_snapshot_verified_outside_the_locked_root_is_blocked(self):
+        s,c,env=self.standin();elsewhere=self.base/'elsewhere';elsewhere.mkdir();real=snap.verify_registration
+        def moved(path):  # verify opened a snapshot that is not under the root locked before it (a parent swapped meanwhile)
+            res,reg=real(path);return res|{'path':str(elsewhere/c.name)},reg
+        spawned=self.spawned();n=len(s.calls())
+        with patch.object(snap,'verify_registration',side_effect=moved):
+            for run in (lambda:self.observe(s,c,env,{'pi':[['--version']]}),
+                        lambda:snap.probe_copy(c,'codex',['exec','--help'],env,task='t11s2b2')):
+                with self.assertRaises(snap.Blocked) as cm:run()
+                self.assertIn(f'not a child of the locked root {self.root}',str(cm.exception))
+        self.assertEqual((spawned,len(s.calls()),os.listdir(elsewhere)),([],n,[]))
+
+    # S2B2-R-350: a child made with clone3(CLONE_UNTRACED) gets no fork/clone stop and is not traced; the scans find
+    # it as the probe's process not traced by this thread: the probe FAILs and it is killed (and reaped: the observer
+    # is a child subreaper, so the orphan is its child) before observe returns.
+    def untraced(self, kind: str) -> tuple[ElfStandIn,dict,int,float]:
+        s,c,env=self.standin();pidfile=self.base/f'{kind}.pid';s.mode.write_text(f'{kind}:{pidfile}')
+        def cleanup():  # an observer that leaves it running: killed here through a pidfd, once its exe shows it is ours
+            if not pidfile.exists():return
+            try:fd=os.pidfd_open(int(pidfile.read_text()))
+            except OSError:return
+            try:
+                if os.readlink(f'/proc/{int(pidfile.read_text())}/exe').startswith(str(self.base)+'/'):
+                    signal.pidfd_send_signal(fd,signal.SIGKILL)
+            except OSError:pass
+            finally:os.close(fd)
+        self.addCleanup(cleanup)
+        t=time.monotonic();o=self.observe(s,c,env,{'pi':[['--help']]});took=time.monotonic()-t
+        return s,self.probe(o,'pi','--help')|{'overall':o['status']},int(pidfile.read_text()),took
+    def assert_untraced_failed_and_gone(self, x: dict, pid: int, took: float) -> list[dict]:
+        self.assertEqual((x['overall'],x['status'],x['exit_code']),('FAIL','FAIL',0),x['failures'])
+        bad=[f for f in x['failures'] if f['reason']=='untraced_descendant']
+        self.assertEqual([f['pid'] for f in bad],[pid],x['failures'])
+        self.assertIsNone(proc_stat(pid),'killed and reaped before observe returned: nothing left running, no zombie')
+        self.assertLess(took,8,'killed, not waited for (it sleeps 30 s)');self.assertEqual(self.staging_children(),[])
+        return bad
+    def test_s2b2_fix3_an_untraced_descendant_holding_stdout_fails_the_probe_and_is_killed(self):
+        s,x,pid,took=self.untraced('untraced-hold')
+        bad=self.assert_untraced_failed_and_gone(x,pid,took)
+        self.assertEqual([e['class'] for e in bad[0]['exes']],['K1'],bad)  # the forked C' node, never exec'd
+    def test_s2b2_fix3_an_untraced_descendant_closing_stdio_and_executing_outside_the_closure_fails_and_is_killed(self):
+        s,x,pid,took=self.untraced('untraced-escape')
+        bad=self.assert_untraced_failed_and_gone(x,pid,took)
+        self.assertIn({'path':str(s.outside),'class':'K4b'},bad[0]['exes'],bad)
+
+    # S2B2-R-351: a fork/clone message naming a live task that another tracer traces (a stale message read after a
+    # SIGKILL wake can name any tid) is not this thread's tracee: never added, waited for or signalled.
+    def test_s2b2_fix3_an_event_message_naming_a_task_another_tracer_traces_is_never_waited_for_or_signalled(self):
+        stopped=lambda sig,event=0:(((event<<8)|sig)<<8)|0x7f
+        foreign=4242;tracer=threading.get_native_id();waited=[];signalled=[];messages=[foreign,foreign]
+        script={101:[stopped(signal.SIGTRAP,snap.EVENT_CLONE),stopped(signal.SIGTRAP,snap.EVENT_FORK)]}
+        def waitpid(pid,flags):
+            waited.append(pid);q=script.get(pid);return (pid,q.pop(0)) if q else (0,0)
+        def ptrace(req,pid,data=0):
+            return messages.pop(0) if req==snap.PTRACE_GETEVENTMSG else 0
+        record=lambda how:lambda *a:signalled.append((how,*a))  # nothing is sent: the tids here are made up
+        class P:pid=100;returncode=None
+        with patch.object(snap.os,'waitpid',side_effect=waitpid),patch.object(snap,'_ptrace',side_effect=ptrace),\
+             patch.object(snap,'_tracer_of',side_effect=lambda tid:tracer if tid in (100,101) else 77 if tid==foreign else None),\
+             patch.object(snap._Trace,'scan',lambda self:set()),patch.object(snap,'REAP_TIMEOUT',0.05),\
+             patch.object(snap.os,'kill',side_effect=record('kill')),patch.object(snap.os,'killpg',side_effect=record('killpg')),\
+             patch.object(snap.signal,'pidfd_send_signal',side_effect=record('pidfd')):
+            t=snap._Trace(P(),lambda tid:None);t.live.add(101)
+            for _ in range(4):t.poll()
+            self.assertEqual(t.live,{100,101})
+            self.assertIn('tracees left',t.finish())
+        self.assertNotIn(foreign,waited);self.assertEqual([x for x in signalled if foreign in x[1:2]],[])
+        self.assertIn(('kill',101,signal.SIGKILL),signalled)
+
+    # S2B2-R-301: fix round 1's defensive branches.
+    def test_s2b2_fix3_a_deferred_signal_keeps_the_tracees_left_after_the_cleanup(self):
+        live_thread(self);s,c,env=self.standin();gc=self.base/'gc.pid';self.outlived(s,gc);real=snap._Trace.finish
+        residual='tracees left 10 s after SIGKILL: [stand-in residual]'
+        def finishing(trace):
+            real(trace);os.kill(os.getpid(),signal.SIGTERM);return residual
+        with patch.object(snap,'OUTLIVE',1,create=True),patch.object(snap._Trace,'finish',finishing):
+            with self.assertRaises(snap.Terminated) as cm:self.observe(s,c,env,{'pi':[['--help']]})
+        self.assertIn(residual,str(cm.exception))
+        self.assertFalse(alive(int(gc.read_text())));self.assertEqual(self.staging_children(),[])
+    def test_s2b2_fix3_the_use_lock_refuses_a_fifo_a_symlink_a_missing_locks_and_a_bad_name(self):
+        s,c,env=self.standin();lock=self.root/'.locks'/f'{c.name}.lock';spawned=self.spawned();n=len(s.calls())
+        def blocked(path: Path, why: str) -> None:
+            for run in (lambda:self.observe(s,path,env,{'pi':[['--version']]}),
+                        lambda:snap.probe_copy(path,'codex',['--version'],env,task='t11s2b2')):
+                with self.assertRaises(snap.Blocked) as cm:run()
+                self.assertIn(why,str(cm.exception))
+        if os.path.lexists(lock):lock.unlink()
+        os.mkfifo(lock);blocked(c,f'.locks/{c.name}.lock is not a regular file');lock.unlink()
+        target=self.base/'lock-target';os.symlink(target,lock)
+        blocked(c,f'.locks/{c.name}.lock: Too many levels of symbolic links');self.assertFalse(os.path.lexists(target));lock.unlink()
+        (self.base/'no-locks'/c.name).mkdir(parents=True);blocked(self.base/'no-locks'/c.name,'(not a snapshot root)')
+        blocked(self.base/'snap-1-x','is not a snap-<yyyymmdd>-<12 hex> name')
+        self.assertEqual((spawned,len(s.calls())),([],n));self.assertEqual(snap.verify(c)['result'],'OK')
+    def test_s2b2_fix3_stdout_held_outside_the_trace_fails_after_one_reader_grace_period(self):
+        # Every descendant is gone but a process outside the trace (here this test) holds the probe's stdout: the
+        # readers are given READER_GRACE s together, then observe fails rather than block.
+        s,c,env=self.standin();held=[];real=subprocess.Popen
+        def popen(*a,**k):
+            p=real(*a,**k)
+            if k.get('start_new_session'):held.append(os.open(f'/proc/{p.pid}/fd/1',os.O_WRONLY|os.O_CLOEXEC))
+            return p
+        self.addCleanup(lambda:[os.close(fd) for fd in held])
+        t=time.monotonic()
+        with patch.object(snap,'READER_GRACE',0.5,create=True),patch.object(snap.subprocess,'Popen',side_effect=popen):
+            with self.assertRaises(snap.MakeFailed) as cm:self.observe(s,c,env,{'pi':[['--version']]})
+        took=time.monotonic()-t
+        self.assertIn('held outside the trace',str(cm.exception));self.assertEqual(len(held),1)
+        self.assertLess(took,4,'one grace period for both readers together');self.assertEqual(self.staging_children(),[])
 
 if __name__=='__main__':unittest.main()
