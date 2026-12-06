@@ -516,10 +516,12 @@ fn s3b_fix3_301_kill_server_sees_only_path() -> R {
         .filter_map(|line| line.split_once('=').map(|(name, _)| name))
         .filter(|name| *name != "PWD")
         .collect();
-    assert_eq!(names, ["PATH"], "kill-server saw:\n{env}");
-    assert!(
-        env.lines().any(|line| line == "PATH=/usr/bin:/bin"),
-        "{env}"
-    );
+    // Names only in the messages: a value of the test's environment may be a secret.
+    assert_eq!(names, ["PATH"], "kill-server saw these variables");
+    let path: Vec<&str> = env
+        .lines()
+        .filter(|line| line.starts_with("PATH="))
+        .collect();
+    assert_eq!(path, ["PATH=/usr/bin:/bin"], "kill-server's PATH");
     Ok(())
 }
