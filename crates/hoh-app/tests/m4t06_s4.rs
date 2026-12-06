@@ -675,3 +675,193 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
     runtime.block_on(host.shutdown());
     outcome
 }
+
+/// Deterministic DC-T06S4-SELECT reproduction: a simulated slow TUI on a real PTY whose frames
+/// arrive every `render_delay` (> 80 ms) while coalescing keys that arrived during the slow draw,
+/// just like `hoh` under CI load. A fixed-sleep selection loop sends keys faster than frames
+/// arrive and overshoots `> qa`; a frame-synchronised helper waits for each row transition.
+#[test]
+fn test_014_04_focus_role_does_not_overshoot_when_frames_lag_behind_keys() -> R {
+    use rustix::event::{PollFd, PollFlags, Timespec};
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const ROLES: [(&str, &str); 6] = [
+        ("commander", "codex"),
+        ("cto", "claude"),
+        ("developer", "claude"),
+        ("qa", "pi"),
+        ("researcher", "pi"),
+        ("reviewer", "claude"),
+    ];
+    const PICKER: [(&str, &str); 2] = [("researcher", "pi"), ("qa", "pi")];
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Workspace,
+        Palette(usize),
+        Team,
+        FocusPicker(usize),
+        Focused(&'static str),
+    }
+
+    fn render(mode: Mode, team_at: usize) -> String {
+        let mut out = String::from("\x1b[2J\x1b[1;1H");
+        match mode {
+            Mode::Workspace => {
+                out.push_str("hoh demo · run R\r\n");
+            }
+            Mode::Palette(sel) => {
+                out.push_str("┌ 命令面板 · ↑↓ 选择 · Enter 执行 · Esc 返回 ┐\r\n");
+                for (i, label) in ["工作区", "团队", "聚焦", "分屏", "状态"]
+                    .iter()
+                    .enumerate()
+                {
+                    let mark = if i == sel { ">" } else { " " };
+                    out.push_str(&format!("│ {mark} {label} │\r\n"));
+                }
+            }
+            Mode::Team => {
+                out.push_str("┌ 团队 · ↑↓ 选择 · Enter 聚焦 · Esc 工作区 ┐\r\n");
+                for (i, (role, agent)) in ROLES.iter().enumerate() {
+                    let mark = if i == team_at { ">" } else { " " };
+                    out.push_str(&format!(
+                        "│ {mark} {role} · {agent} · epoch 1 · session s-{i} │\r\n"
+                    ));
+                }
+            }
+            Mode::FocusPicker(sel) => {
+                out.push_str("┌ 聚焦内容为空 · 选择聚焦 · 未选择 ┐\r\n");
+                for (i, (role, agent)) in PICKER.iter().enumerate() {
+                    let mark = if i == sel { ">" } else { " " };
+                    out.push_str(&format!(
+                        "│ {mark} {role} · {agent} · epoch 1 · session s-pi │\r\n"
+                    ));
+                }
+            }
+            Mode::Focused(role) => {
+                out.push_str(&format!("聚焦 {role} · epoch 1\r\n"));
+            }
+        }
+        out.push_str("\x1b[?25h");
+        out
+    }
+
+    struct Stop(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.1.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    for start_team_at in [0usize, 5usize] {
+        let mut pty = Pty::new(32, 140)?;
+        let mut slave = pty.raw_slave()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        // 340 ms > 4 × 80 ms: while a single frame is delayed under load, a fixed-80 ms loop
+        // queues 4+ Down keys that drain together and overshoot row 3 (`> qa`) to `> researcher`.
+        let render_delay = Duration::from_millis(340);
+
+        let handle = std::thread::spawn(move || {
+            let mut mode = Mode::Workspace;
+            let mut team_at = start_team_at;
+            let _ = slave.write_all(render(mode, team_at).as_bytes());
+            let _ = slave.flush();
+
+            let mut buf = [0u8; 256];
+            let mut pending = Vec::<u8>::new();
+            let tick = Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            while !stopped.load(Ordering::SeqCst) {
+                let mut fds = [PollFd::new(&slave, PollFlags::IN)];
+                match rustix::event::poll(&mut fds, Some(&tick)) {
+                    Ok(0) => continue,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                let Ok(n @ 1..) = slave.read(&mut buf) else {
+                    break;
+                };
+                pending.extend_from_slice(&buf[..n]);
+                // Slow render under load: keys sent faster than frames queue in the PTY and
+                // drain together before the frame is drawn, just as `hoh` drains stdin per tick.
+                std::thread::sleep(render_delay);
+                loop {
+                    let mut more = [PollFd::new(&slave, PollFlags::IN)];
+                    let zero = Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    if matches!(rustix::event::poll(&mut more, Some(&zero)), Ok(1..)) {
+                        match slave.read(&mut buf) {
+                            Ok(m @ 1..) => pending.extend_from_slice(&buf[..m]),
+                            _ => break,
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let mut i = 0usize;
+                while i < pending.len() {
+                    if pending[i] == 0x10 {
+                        mode = Mode::Palette(0);
+                        i += 1;
+                    } else if pending[i] == b'\r' {
+                        mode = match mode {
+                            Mode::Palette(1) => Mode::Team,
+                            Mode::Team => {
+                                let (role, agent) = ROLES[team_at];
+                                if agent == "pi" {
+                                    Mode::FocusPicker(0)
+                                } else {
+                                    Mode::Focused(role)
+                                }
+                            }
+                            Mode::FocusPicker(sel) => Mode::Focused(PICKER[sel].0),
+                            other => other,
+                        };
+                        i += 1;
+                    } else if pending[i..].starts_with(b"\x1b[A") {
+                        match &mut mode {
+                            Mode::Palette(sel) | Mode::FocusPicker(sel) => {
+                                *sel = sel.saturating_sub(1);
+                            }
+                            Mode::Team => team_at = team_at.saturating_sub(1),
+                            _ => {}
+                        }
+                        i += 3;
+                    } else if pending[i..].starts_with(b"\x1b[B") {
+                        match &mut mode {
+                            Mode::Palette(sel) => *sel = (*sel + 1).min(4),
+                            Mode::Team => team_at = (team_at + 1).min(ROLES.len() - 1),
+                            Mode::FocusPicker(sel) => *sel = (*sel + 1).min(PICKER.len() - 1),
+                            _ => {}
+                        }
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                pending.clear();
+                let _ = slave.write_all(render(mode, team_at).as_bytes());
+                let _ = slave.flush();
+            }
+        });
+        let _guard = Stop(stop, Some(handle));
+
+        let focused = focus_role(&mut pty, 32, 140, "qa")?;
+        assert!(
+            focused.contains("聚焦 qa"),
+            "start_team_at={start_team_at} must focus qa, got:\n{focused}"
+        );
+    }
+    Ok(())
+}

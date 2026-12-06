@@ -295,6 +295,17 @@ impl Pty {
         Ok(Stdio::from(slave.try_clone()?))
     }
 
+    /// Clone the slave side in raw mode for in-process simulated TUI tests of PTY helpers.
+    pub fn raw_slave(&self) -> R<std::fs::File> {
+        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+        let slave = self.slave.as_ref().ok_or("the PTY is closed")?;
+        let cloned = slave.try_clone()?;
+        let mut termios = tcgetattr(&cloned)?;
+        termios.make_raw();
+        tcsetattr(&cloned, OptionalActions::Now, &termios)?;
+        Ok(std::fs::File::from(cloned))
+    }
+
     /// `stty -g` of the terminal.
     pub fn stty(&self) -> R<String> {
         let out = Command::new("stty")
