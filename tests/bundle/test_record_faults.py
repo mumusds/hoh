@@ -1055,8 +1055,8 @@ class LiveSnapshotBinding(unittest.TestCase):
                 try:self.assertTrue(live_failures(live,root),why)
                 finally:undo()
             self.assertEqual(live_failures(live,root),[],f'{why}: not undone')
-        def meta(case:Path,**edit)->Callable[[],object]:
-            f=case/'meta.json';old=f.read_text();f.write_text(json.dumps(json.loads(old)|edit));return lambda:f.write_text(old)
+        def meta(where:Path,/,**edit)->Callable[[],object]:
+            f=where/'meta.json';old=f.read_text();f.write_text(json.dumps(json.loads(old)|edit));return lambda:f.write_text(old)
         shutil.copytree(codex/'exec-read-file-success',codex/'exec-unlisted')  # a whole unlisted case, run by the right launcher
         red('a codex case directory recorded_cases does not list',lambda:shutil.rmtree(codex/'exec-unlisted'))
         shutil.copytree(pi/'rpc-read-file-success',pi/'rpc-unlisted')
