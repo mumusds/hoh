@@ -47,17 +47,31 @@ const COMMON: [&str; 11] = [
     "interrupted",
 ];
 
-/// Decision 2's table, written out: each transport's family and the cases its group requires.
-fn required(transport: Transport) -> (&'static str, Vec<&'static str>) {
+/// The cases CR-054 adds to the group of a family that holds final answers (`codex-app-server-v2`).
+const HOLD_CASES: [&str; 6] = [
+    "hold_show",
+    "hold_hide",
+    "hold_block",
+    "hold_restricted",
+    "hold_unfinished",
+    "hold_streamed_restricted",
+];
+
+/// Decision 2's table, written out: each transport's families, in the table's order, and the cases their groups
+/// require (the App Server's: codex-app-server-v1, and codex-app-server-v2 with the final-answer hold, CR-054).
+fn families_required(transport: Transport) -> Vec<(&'static str, Vec<&'static str>)> {
+    if transport == Transport::AppServer {
+        let extra = ["delta", "wait_absent", "schema_closed", "reviewed_keys"];
+        let v1: Vec<&str> = COMMON.iter().chain(&extra).copied().collect();
+        let v2: Vec<&str> = v1.iter().chain(&HOLD_CASES).copied().collect();
+        return vec![("codex-app-server-v1", v1), ("codex-app-server-v2", v2)];
+    }
     let (family, extra): (&str, &[&str]) = match transport {
         Transport::StreamJson => (
             "claude-stream-json-v1",
             &["delta_absent", "wait_absent", "reviewed_keys"],
         ),
-        Transport::AppServer => (
-            "codex-app-server-v1",
-            &["delta", "wait_absent", "schema_closed", "reviewed_keys"],
-        ),
+        Transport::AppServer => unreachable!("above"),
         // M4-T11 S2-b3 fix 1: exec drops the final-answer display decision (`AgentMessage { text, .. }`), so its group
         // also requires that the same implementation makes none.
         Transport::Exec => (
@@ -71,7 +85,24 @@ fn required(transport: Transport) -> (&'static str, Vec<&'static str>) {
         ),
         Transport::Rpc => ("pi-rpc-v1", &["delta", "wait_absent", "reviewed_keys"]),
     };
-    (family, COMMON.iter().chain(extra).copied().collect())
+    vec![(family, COMMON.iter().chain(extra).copied().collect())]
+}
+
+/// The first family of `transport` and its required cases (the App Server's: codex-app-server-v1).
+fn required(transport: Transport) -> (&'static str, Vec<&'static str>) {
+    families_required(transport).remove(0)
+}
+
+/// Every family of the table with its transport and required cases.
+fn every_family() -> Vec<(Transport, &'static str, Vec<&'static str>)> {
+    TRANSPORTS
+        .into_iter()
+        .flat_map(|t| {
+            families_required(t)
+                .into_iter()
+                .map(move |(id, cases)| (t, id, cases))
+        })
+        .collect()
 }
 
 const TRANSPORTS: [Transport; 4] = [
@@ -86,24 +117,33 @@ fn test_027_01_the_family_table_names_four_reviewed_families_and_their_required_
     let table = built();
     assert_eq!(table.sentinel, SENTINEL);
     for transport in TRANSPORTS {
-        let (id, cases) = required(transport);
+        let required = families_required(transport);
         let families: Vec<&str> = table.of(transport).map(|f| f.id.as_str()).collect();
-        assert_eq!(families, [id], "{transport:?}");
-        let family = table.family(id).expect("the family");
-        assert_eq!(family.cases, cases, "{id}");
-        // Every reviewed definition and fixture it names is embedded with the hash it records.
-        resolve(&family.public_fixture).expect("public fixture");
-        keys::Table::parse(resolve(&family.reviewed_keys).expect("reviewed keys"))
-            .expect("a well-formed reviewed-key table");
-        if let Some(snapshot) = &family.schema_snapshot {
-            resolve(snapshot).expect("snapshot");
-        }
-        for registry in &family.known_frames {
-            assert!(
-                crate::compat::embedded(&registry.path).is_some(),
-                "{}",
-                registry.path
+        let ids: Vec<&str> = required.iter().map(|(id, _)| *id).collect();
+        assert_eq!(families, ids, "{transport:?}");
+        for (id, cases) in required {
+            let family = table.family(id).expect("the family");
+            assert_eq!(family.cases, cases, "{id}");
+            // The final-answer hold is the App Server family's whose reviewed agentMessage has moderation (CR-054).
+            assert_eq!(
+                family.final_answer_hold.is_some(),
+                id == "codex-app-server-v2",
+                "{id}"
             );
+            // Every reviewed definition and fixture it names is embedded with the hash it records.
+            resolve(&family.public_fixture).expect("public fixture");
+            keys::Table::parse(resolve(&family.reviewed_keys).expect("reviewed keys"))
+                .expect("a well-formed reviewed-key table");
+            if let Some(snapshot) = &family.schema_snapshot {
+                resolve(snapshot).expect("snapshot");
+            }
+            for registry in &family.known_frames {
+                assert!(
+                    crate::compat::embedded(&registry.path).is_some(),
+                    "{}",
+                    registry.path
+                );
+            }
         }
     }
     // One active family per schema-less transport (decision 3).
@@ -124,8 +164,8 @@ fn test_027_01_the_family_table_names_four_reviewed_families_and_their_required_
     assert!(versions("claude-stream-json-v1").contains(&("2.1.333".into(), "joined".into())));
     assert!(versions("codex-exec-v1").contains(&("0.171.0".into(), "withdrawn".into())));
     assert!(versions("pi-rpc-v1").contains(&("1.6.1".into(), "joined".into())));
-    // M4-T11 S2-b3: the agent snapshot's versions; its App Server 0.174.0 waits for S2-b' (moderation/display), its
-    // exec is withdrawn with 0.171.0's (fix 1).
+    // M4-T11 S2-b3: the agent snapshot's versions; its exec is withdrawn with 0.171.0's (fix 1); its App Server 0.174.0
+    // is codex-app-server-v2's reference (S2-b', CR-054), 0.171.0's App Server is no family's version.
     assert!(versions("codex-exec-v1").contains(&("0.174.0".into(), "withdrawn".into())));
     assert!(
         !versions("codex-exec-v1")
@@ -137,6 +177,19 @@ fn test_027_01_the_family_table_names_four_reviewed_families_and_their_required_
     assert_eq!(
         versions("codex-app-server-v1"),
         [("0.166.0".to_owned(), "recorded-reference".to_owned())]
+    );
+    assert_eq!(
+        versions("codex-app-server-v2"),
+        [("0.174.0".to_owned(), "recorded-reference".to_owned())]
+    );
+    let v2 = table.family("codex-app-server-v2").expect("v2");
+    assert_eq!(
+        (
+            v2.mapping_revision,
+            v2.normalizer_version.as_str(),
+            v2.fixtures.len()
+        ),
+        (1, "0.174.0", 0)
     );
 }
 
@@ -446,8 +499,7 @@ fn fixture_of(family: &Family) -> PublicFixture {
 #[test]
 fn test_027_01_every_public_case_matches_its_hand_written_expectation_field_by_field() {
     let table = built();
-    for transport in TRANSPORTS {
-        let (id, cases) = required(transport);
+    for (_, id, cases) in every_family() {
         let family = table.family(id).expect(id);
         let fixture = fixture_of(family);
         assert!(fixture.synthetic, "{id}");
@@ -485,8 +537,7 @@ fn test_027_01_every_public_case_matches_its_hand_written_expectation_field_by_f
 fn test_027_01_a_public_case_fails_on_one_changed_field_or_frame() {
     // Mutants that must turn a case red: each changes one expected field or one frame.
     let table = built();
-    for transport in TRANSPORTS {
-        let (id, _) = required(transport);
+    for (_, id, _) in every_family() {
         let family = table.family(id).expect(id);
         let fixture = fixture_of(family);
         for (name, case) in &fixture.cases {
@@ -533,8 +584,7 @@ fn test_027_01_a_public_case_fails_on_one_changed_field_or_frame() {
 #[test]
 fn test_027_01_reviewed_keys_close_the_projected_objects_but_not_maps_or_bags() {
     let table = built();
-    for transport in TRANSPORTS {
-        let (id, _) = required(transport);
+    for (_, id, _) in every_family() {
         let family = table.family(id).expect(id);
         let keys = keys::Table::parse(resolve(&family.reviewed_keys).expect("keys")).expect("keys");
         let fixture = fixture_of(family);
@@ -1134,8 +1184,7 @@ fn declared_frames(family: &Family) -> Vec<(String, Value)> {
 #[test]
 fn test_027_01_t11s1c_102_the_declared_recordings_pass_and_never_projected_frames_are_never_projected()
  {
-    for transport in TRANSPORTS {
-        let (id, _) = required(transport);
+    for (_, id, _) in every_family() {
         let family = built().family(id).expect(id);
         let keys = keys_of(id);
         let frames = declared_frames(family);
@@ -1236,8 +1285,7 @@ fn test_011_05_reviewed_tables_name_required_members_and_report_their_absence() 
     assert!(table(json!(["nope"])).is_err());
     assert!(table(json!(["id", "id"])).is_err());
     // This build's tables require what their projections read: each family's malformed fixture frame is reported.
-    for transport in TRANSPORTS {
-        let (id, _) = required(transport);
+    for (_, id, _) in every_family() {
         let family = built().family(id).expect(id);
         let keys = resolve(&family.reviewed_keys)
             .and_then(keys::Table::parse)
@@ -1326,4 +1374,70 @@ fn test_027_01_t11s1e_110_every_copy_of_a_family_mapping_revision_agrees() {
             );
         }
     }
+}
+
+#[test]
+fn test_011_05_s2bp_a_decision_member_is_left_to_its_strict_reader_by_the_guard() {
+    // CR-054 section 3.4: an unknown display mode, version or variant is decided by the final-answer hold (a block
+    // without category and a diagnostic), not rejected by the guard (which would leave only a gap): the reviewed-key
+    // table names the decision member under `decisions`, and the guard checks nothing inside it. A decision member is
+    // never also mapped or ignored, and is listed once.
+    let table = |spec: Value| {
+        keys::Table::parse(
+            &serde_json::to_vec(
+                &json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1,
+                "frame_key": "type", "sources": "", "frames": {"item": spec}}),
+            )
+            .expect("JSON"),
+        )
+    };
+    let reviewed = table(
+        json!({"mapped": {"type": "string", "id": "string"}, "required": ["id"],
+        "decisions": ["moderation"]}),
+    )
+    .expect("a table with a decision member parses");
+    for moderation in [
+        json!(null),
+        json!({"moderated": true, "display": {"mode": "hoh_future", "version": 9}}),
+        json!("not even an object"),
+    ] {
+        assert_eq!(
+            reviewed.check(&json!({"type": "item", "id": "a", "moderation": moderation})),
+            [],
+            "{moderation}"
+        );
+    }
+    // Other unreviewed members are still findings.
+    assert!(
+        !reviewed
+            .check(&json!({"type": "item", "id": "a", "hohFuture": 1}))
+            .is_empty()
+    );
+    for broken in [
+        json!({"mapped": {"type": "string", "moderation": "object|null"}, "decisions": ["moderation"]}),
+        json!({"mapped": {"type": "string"}, "reviewed_ignored": ["moderation"], "decisions": ["moderation"]}),
+        json!({"mapped": {"type": "string"}, "decisions": ["moderation", "moderation"]}),
+    ] {
+        assert!(table(broken.clone()).is_err(), "{broken}");
+    }
+    // codex-app-server-v2 reads agentMessage's moderation this way; codex-app-server-v1 reviews no moderation at all.
+    let v2 = keys_of("codex-app-server-v2");
+    let message = |moderation: Value| {
+        json!({"method": "item/completed", "params": {"threadId": "t", "turnId": "r", "completedAtMs": 1,
+            "contentTokenCount": 1, "item": {"type": "agentMessage", "id": "m", "text": "x",
+            "moderation": moderation}}})
+    };
+    assert_eq!(
+        v2.check(&message(
+            json!({"moderated": true, "display": {"mode": "hoh_future"}})
+        )),
+        []
+    );
+    let v1 = keys_of("codex-app-server-v1");
+    let mut old = message(Value::Null);
+    old["params"]
+        .as_object_mut()
+        .expect("params")
+        .remove("contentTokenCount");
+    assert!(!v1.check(&old).is_empty());
 }

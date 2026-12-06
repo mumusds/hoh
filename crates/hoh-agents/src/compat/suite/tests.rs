@@ -238,6 +238,36 @@ fn public_cases(transport: Transport) -> Vec<String> {
     .collect()
 }
 
+/// The App Server cases `codex-app-server-v2` requires (CR-054: codex-app-server-v1's and the final-answer hold's), by
+/// name, in the family table's order.
+fn held_app_server_cases() -> Vec<String> {
+    let v1 = public_cases(Transport::AppServer);
+    v1.iter()
+        .map(|c| c.replace("/codex-app-server-v1/", "/codex-app-server-v2/"))
+        .chain(
+            [
+                "hold_show",
+                "hold_hide",
+                "hold_block",
+                "hold_restricted",
+                "hold_unfinished",
+                "hold_streamed_restricted",
+            ]
+            .iter()
+            .map(|case| public::case_name(Transport::AppServer, "codex-app-server-v2", case)),
+        )
+        .collect()
+}
+
+/// Every case a run of an App Server entry selecting `codex-app-server-v2` records, in order.
+fn every_held_case() -> Vec<String> {
+    let mut cases: Vec<String> = the_cases().into_iter().map(str::to_owned).collect();
+    cases.extend(held_app_server_cases());
+    cases.extend(public_cases(Transport::Exec));
+    cases.extend(admission::supplemental_cases());
+    cases
+}
+
 /// Every case a run of `transport` records, in order: the core cases, live, read_only, then the public groups (the
 /// transport's own, and for an App Server entry exec's too).
 fn every_case(transport: Transport) -> Vec<String> {
@@ -932,39 +962,47 @@ fn test_027_01_public_groups_never_change_the_core_status_or_verdict() -> R {
 
 #[test]
 fn test_027_01_codex_0_171_0_selects_the_family_but_its_public_group_is_not_run() -> R {
-    // The recorded 0.171.0 (helps and schema export): its unreviewed agentMessage.moderation and other new members
-    // keep schema_closed NOT_RUN (decision 4: no verifiable mapping that the display rules cannot apply to text
-    // already streamed), so its App Server group is NOT_RUN while the core cases decide the status on their own.
+    // The recorded 0.171.0 (helps and schema export): its agentMessage has moderation, so it selects
+    // codex-app-server-v2 (CR-054), whose reviewed snapshot is 0.174.0's; 0.171.0's subgraph differs from it
+    // (AgentMessageModeration without promptWellbeingResults, CodexErrorInfo's older variants), so schema_closed stays
+    // NOT_RUN and its App Server group NOT_RUN (CR-054 section 6: 0.171.0's source was not verified) while the core
+    // cases decide the status on their own.
     let bin = Bin::new()?;
     let export = protocol().join("codex/0.171.0/app-server-schema");
     codex_0_171_0(&bin, &export)?;
     let (looked, ran) = bin.suite(Agent::Codex)?;
     let result = ran?;
     assert_eq!(looked.transport, Transport::AppServer);
-    assert_eq!(names(&result), every_case(Transport::AppServer));
+    assert_eq!(names(&result), every_held_case());
     assert_eq!(core_status(&result), result.entry.suite.status);
     let closed = result
         .case(&public::case_name(
             Transport::AppServer,
-            "codex-app-server-v1",
+            "codex-app-server-v2",
             "schema_closed",
         ))
         .expect("schema_closed");
     assert_eq!(closed.status, SuiteStatus::NotRun, "{:#?}", closed.findings);
-    assert!(
-        closed.findings[0].detail.contains("moderation"),
-        "{:#?}",
-        closed.findings
-    );
+    for named in [
+        "def/AgentMessageModeration",
+        "promptWellbeingResults",
+        "def/CodexErrorInfo",
+    ] {
+        assert!(
+            closed.findings[0].detail.contains(named),
+            "{named}: {:#?}",
+            closed.findings
+        );
+    }
     let selection = result
         .case(&public::case_name(
             Transport::AppServer,
-            "codex-app-server-v1",
+            "codex-app-server-v2",
             "family_selection",
         ))
         .expect("family_selection");
     let detail: Value = serde_json::from_str(&selection.findings[0].detail)?;
-    assert_eq!(detail["hits"], serde_json::json!(["codex-app-server-v1"]));
+    assert_eq!(detail["hits"], serde_json::json!(["codex-app-server-v2"]));
     assert_eq!(detail["transport"], "app-server");
     assert_eq!(
         detail["implementation_sha256"],
@@ -991,12 +1029,13 @@ fn test_027_01_codex_0_171_0_selects_the_family_but_its_public_group_is_not_run(
 }
 
 #[test]
-fn test_027_01_s2b3_codex_0_174_0_selects_the_family_but_its_app_server_group_is_not_run() -> R {
-    // M4-T11 S2-b3: the agent snapshot's codex 0.174.0 as recorded (helps and schema export). The members its subgraph
-    // has beyond the reviewed snapshot (agentMessage moderation/display among them; S2-b' decides them) keep
-    // schema_closed NOT_RUN and so its App Server group NOT_RUN, while the core cases decide the status on their own;
-    // its exec group fails on display_decision_absent alone (M4-T11 S2-b3 fix 1: exec withdrawn). The detail is printed
-    // for the slice's record (--nocapture).
+fn test_027_01_s2bp_codex_0_174_0_selects_codex_app_server_v2_and_its_app_server_group_passes() -> R
+{
+    // M4-T11 S2-b' (CR-054, ADR-043 decision 3): the agent snapshot's codex 0.174.0 as recorded (helps and schema
+    // export) selects codex-app-server-v2 alone (its agentMessage has moderation); its reviewed subgraph equals v2's
+    // snapshot, so schema_closed PASSes and every case of the App Server group PASSes (the final answer held until
+    // item/completed among them); the core cases decide the status on their own; its exec group still fails on
+    // display_decision_absent alone (M4-T11 S2-b3 fix 1: exec withdrawn). The detail is printed for the record.
     let bin = Bin::new()?;
     codex_as_recorded(
         &bin,
@@ -1006,28 +1045,45 @@ fn test_027_01_s2b3_codex_0_174_0_selects_the_family_but_its_app_server_group_is
     let (looked, ran) = bin.suite(Agent::Codex)?;
     let result = ran?;
     assert_eq!(looked.transport, Transport::AppServer);
+    assert_eq!(names(&result), every_held_case());
     assert_eq!(core_status(&result), result.entry.suite.status);
     let closed = result
         .case(&public::case_name(
             Transport::AppServer,
-            "codex-app-server-v1",
+            "codex-app-server-v2",
             "schema_closed",
         ))
         .expect("schema_closed");
-    assert_eq!(closed.status, SuiteStatus::NotRun, "{:#?}", closed.findings);
-    let detail = &closed.findings[0].detail;
-    println!("codex 0.174.0 schema_closed NOT_RUN: {detail}");
-    for named in [
-        "moderation",
-        "def/AgentMessageModeration",
-        "def/AgentMessageDisplay",
-    ] {
-        assert!(detail.contains(named), "{named} in {detail}");
-    }
+    assert_eq!(closed.status, SuiteStatus::Pass, "{:#?}", closed.findings);
+    println!("codex 0.174.0 schema_closed: {}", closed.findings[0].detail);
+    let selection = result
+        .case(&public::case_name(
+            Transport::AppServer,
+            "codex-app-server-v2",
+            "family_selection",
+        ))
+        .expect("family_selection");
+    let detail: Value = serde_json::from_str(&selection.findings[0].detail)?;
+    assert_eq!(detail["hits"], serde_json::json!(["codex-app-server-v2"]));
     let cases = result.entry.suite.cases.clone().unwrap_or_default();
     let summary = public::summarize(&cases, Transport::AppServer);
-    assert_eq!(summary.status, SuiteStatus::NotRun);
-    assert_eq!(summary.not_run, ["schema_closed"]);
+    assert_eq!(
+        (
+            summary.status,
+            summary.family.as_deref(),
+            summary.failed.clone(),
+            summary.not_run.clone(),
+            summary.missing.clone()
+        ),
+        (
+            SuiteStatus::Pass,
+            Some("codex-app-server-v2"),
+            vec![],
+            vec![],
+            vec![]
+        ),
+        "{cases:#?}"
+    );
     // Its exec group fails on the display decision exec drops (M4-T11 S2-b3 fix 1: exec withdrawn).
     let exec = public::summarize(&cases, Transport::Exec);
     assert_eq!(
@@ -1094,6 +1150,20 @@ fn test_011_05_s2b3_fix1_exec_of_a_moderation_capable_codex_is_unsupported_namin
         );
         assert_eq!(admission.verdict(), &Compat::Verified, "{version}");
         let exec = admission.grant(Transport::Exec);
+        // CR-054 (S2-b'): the same implementation's App Server is admitted by its own family's group where the reviewed
+        // mapping holds: 0.166.0 by codex-app-server-v1 (no moderation), 0.174.0 by codex-app-server-v2 (the final
+        // answer held until item/completed); 0.171.0's App Server stays unadmitted (its subgraph is not v2's snapshot:
+        // CR-054 section 6, its source was not verified). Exec stays unsupported on the moderation-capable versions.
+        let app = admission.grant(Transport::AppServer);
+        assert_eq!(
+            app.granted().map(|g| g.family_id.as_str()),
+            match version {
+                "0.166.0" => Some("codex-app-server-v1"),
+                "0.174.0" => Some("codex-app-server-v2"),
+                _ => None,
+            },
+            "{version}: {app:?}"
+        );
         if admitted {
             assert_eq!(
                 display.status,

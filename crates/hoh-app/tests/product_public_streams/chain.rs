@@ -35,7 +35,7 @@ fn family_of(mode: &str) -> &'static str {
 }
 
 /// The public events of `attempt` in commit order, each `{kind, seq, payload}`.
-fn public_rows(project: &Path, attempt: &str) -> R<Vec<Value>> {
+pub(super) fn public_rows(project: &Path, attempt: &str) -> R<Vec<Value>> {
     let raw = query(
         project,
         &format!(
@@ -48,7 +48,7 @@ fn public_rows(project: &Path, attempt: &str) -> R<Vec<Value>> {
 }
 
 /// Every byte of the public objects `rows` refer to.
-fn object_bytes(project: &Path, rows: &[Value]) -> R<String> {
+pub(super) fn object_bytes(project: &Path, rows: &[Value]) -> R<String> {
     let mut out = Vec::new();
     for row in rows {
         for reference in row["payload"]["refs"].as_array().into_iter().flatten() {

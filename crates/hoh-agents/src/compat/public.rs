@@ -113,6 +113,16 @@ pub struct DisplayDecision {
     pub evidence: String,
 }
 
+/// A family that holds a final answer until its completion (CR-054, owner option A): the App Server's agentMessage whose
+/// reviewed variant has the display decision member `decision_member`; its group runs the hold cases.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalAnswerHold {
+    pub thread_item_type: String,
+    pub decision_member: String,
+    pub evidence: String,
+}
+
 /// One reviewed protocol family.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,6 +146,9 @@ pub struct Family {
     /// The display decision rule of a transport that drops it (with the `display_decision_absent` case).
     #[serde(default)]
     pub display_decision: Option<DisplayDecision>,
+    /// The final-answer hold (CR-054): a family whose reviewed agentMessage carries the display decision.
+    #[serde(default)]
+    pub final_answer_hold: Option<FinalAnswerHold>,
     pub selection: Selection,
     /// Per capability: `mapped`, `absent` (not provided) or `unmapped` (provided, not mapped by HoH).
     pub applicability: BTreeMap<String, String>,

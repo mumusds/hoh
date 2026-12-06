@@ -29,6 +29,10 @@ pub struct Spec {
     /// Keys reviewed and never projected.
     #[serde(default)]
     pub reviewed_ignored: Vec<String>,
+    /// Keys whose whole value a dedicated strict reader decides (CR-054: agentMessage's `moderation`, read by the
+    /// final-answer hold); the guard checks nothing inside them.
+    #[serde(default)]
+    pub decisions: Vec<String>,
     /// Mapped keys every object of the spec must hold: the identity and body members its projection reads (their
     /// absence is a finding, never an empty value: docs/adr/ADR-043.md decision 4).
     #[serde(default)]
