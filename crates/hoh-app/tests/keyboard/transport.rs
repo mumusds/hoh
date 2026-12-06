@@ -219,15 +219,17 @@ struct OwnedTemp {
 
 impl OwnedTemp {
     fn new() -> R<Self> {
-        // Parent is mktemp's default (TMPDIR). A literal home path fails the machine-path scan.
-        let made = Command::new("mktemp")
-            .args(["-d", "m4t07-s3b-XXXXXXXX"])
-            .output()?;
-        if !made.status.success() {
-            return Err(format!("mktemp: {}", String::from_utf8_lossy(&made.stderr)).into());
+        // Parent is `env::temp_dir()` (TMPDIR), as the keyboard Fixture's. A literal home path fails the
+        // machine-path scan. The path is made absolute: the tmux pane (`-c project`) and the SSH remote
+        // (its login directory) resolve it from another cwd than this test's (T07S3B-R-100).
+        let made = tempfile::Builder::new()
+            .prefix("m4t07-s3b-")
+            .tempdir()?
+            .keep();
+        let path = fs::canonicalize(&made)?;
+        if !path.is_absolute() {
+            return Err(format!("temp dir {} is not absolute", path.display()).into());
         }
-        let path = PathBuf::from(String::from_utf8(made.stdout)?);
-        let path = PathBuf::from(path.to_string_lossy().trim_end());
         let meta = fs::symlink_metadata(&path)?;
         let owned = Self {
             path,
