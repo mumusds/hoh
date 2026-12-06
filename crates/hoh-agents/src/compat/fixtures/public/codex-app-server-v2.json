@@ -7,7 +7,7 @@
  ],
  "cases": {
   "message": {
-   "about": "a phase-null agentMessage is held: its item/started registers its block with the withheld gap (no body) and no delta publishes; its item/completed text (moderation null) is one complete message on that block",
+   "about": "a phase-null agentMessage is held: its item/started registers its block with the withheld registration (a diagnostic with no body, no gap) and no delta publishes; its item/completed text (moderation null) is one complete message on that block",
    "frames": [
     [
      1,
@@ -52,10 +52,10 @@
    "expected": [
     {
      "native_stream": "codex-app-server",
-     "native_item_id": "gap/1/final_answer_withheld/phase_null/message/msg-1",
+     "native_item_id": "withheld/1/phase_null/message/msg-1",
      "received_offset": 1,
      "block_key": "message/msg-1",
-     "kind": "gap",
+     "kind": "diagnostic",
      "activity": "final_answer_withheld"
     },
     {
@@ -1022,10 +1022,10 @@
    "expected": [
     {
      "native_stream": "codex-app-server",
-     "native_item_id": "gap/1/final_answer_withheld/final_answer/message/ans-1",
+     "native_item_id": "withheld/1/final_answer/message/ans-1",
      "received_offset": 1,
      "block_key": "message/ans-1",
-     "kind": "gap",
+     "kind": "diagnostic",
      "activity": "final_answer_withheld"
     },
     {
@@ -1136,10 +1136,10 @@
    "expected": [
     {
      "native_stream": "codex-app-server",
-     "native_item_id": "gap/1/final_answer_withheld/final_answer/message/ans-2",
+     "native_item_id": "withheld/1/final_answer/message/ans-2",
      "received_offset": 1,
      "block_key": "message/ans-2",
-     "kind": "gap",
+     "kind": "diagnostic",
      "activity": "final_answer_withheld"
     },
     {
@@ -1310,10 +1310,10 @@
    "expected": [
     {
      "native_stream": "codex-app-server",
-     "native_item_id": "gap/1/final_answer_withheld/phase_null/message/b1",
+     "native_item_id": "withheld/1/phase_null/message/b1",
      "received_offset": 1,
      "block_key": "message/b1",
-     "kind": "gap",
+     "kind": "diagnostic",
      "activity": "final_answer_withheld"
     },
     {
@@ -1341,10 +1341,10 @@
     },
     {
      "native_stream": "codex-app-server",
-     "native_item_id": "gap/4/final_answer_withheld/final_answer/message/b2",
+     "native_item_id": "withheld/4/final_answer/message/b2",
      "received_offset": 4,
      "block_key": "message/b2",
-     "kind": "gap",
+     "kind": "diagnostic",
      "activity": "final_answer_withheld"
     },
     {
@@ -1478,10 +1478,10 @@
    "expected": [
     {
      "native_stream": "codex-app-server",
-     "native_item_id": "gap/1/final_answer_withheld/final_answer/message/r1",
+     "native_item_id": "withheld/1/final_answer/message/r1",
      "received_offset": 1,
      "block_key": "message/r1",
-     "kind": "gap",
+     "kind": "diagnostic",
      "activity": "final_answer_withheld"
     },
     {
@@ -1507,10 +1507,10 @@
     },
     {
      "native_stream": "codex-app-server",
-     "native_item_id": "gap/3/final_answer_withheld/final_answer/message/r2",
+     "native_item_id": "withheld/3/final_answer/message/r2",
      "received_offset": 3,
      "block_key": "message/r2",
-     "kind": "gap",
+     "kind": "diagnostic",
      "activity": "final_answer_withheld"
     },
     {
@@ -1578,10 +1578,10 @@
    "expected": [
     {
      "native_stream": "codex-app-server",
-     "native_item_id": "gap/1/final_answer_withheld/final_answer/message/u1",
+     "native_item_id": "withheld/1/final_answer/message/u1",
      "received_offset": 1,
      "block_key": "message/u1",
-     "kind": "gap",
+     "kind": "diagnostic",
      "activity": "final_answer_withheld"
     },
     {

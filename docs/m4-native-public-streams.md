@@ -469,8 +469,15 @@ M4-T11 S2-b' 按 CR-054（owner 方案 A）接纳 C' 的 codex App Server 0.174.
 不修订 `codex-app-server-v1`：一个族只有一份受审快照，若把 v1 的快照换成 0.174.0 的，0.166.0 的 `schema_closed` 即成
 NOT_RUN（违背“0.166.0 行为不变”）；且 agentMessage 的发布语义不同（v1 逐增量流式，v2 扣留后整段发布），属于“字段语义无法
 共享时另建族”。选择谓词互补：v1 要求 `ThreadItem` 的 `agentMessage` 变体都不在 `properties` 中列出 `moderation`
-（`thread_item_members_absent`），v2 要求某个变体列出它（`thread_item_members`），一份 schema 只满足其一；变体的其他内容
-（如未受审关键字）由选中族的封闭比较判定（不符即 `schema_closed=NOT_RUN`）；族表加载时校验：有
+（`thread_item_members_absent`），v2 要求某个变体列出它（`thread_item_members`），一份 schema 只满足其一。两个谓词只从
+封闭对象变体读成员（修复轮 1 DC-S2BP-CLOSED：`closed_object()`，类型恰为 "object"、`properties` 为映射、`required` 只列
+其属性、除注解外别无关键字；`allOf`、`$ref`、`additionalProperties` 等任何可能增减成员的关键字都使该变体不可读），该类型
+任一变体不是封闭对象时两个谓词都不满足：不选任何族（公开组只有 `_unselected/family_selection` NOT_RUN），exec 的
+`display_decision_absent` 也判不了（Unknown，原因写明关键字）。读取变体成员的位置共四处，都经同一读取器：选择谓词的
+`thread_item_members` 与 `thread_item_members_absent`（`probe/closed.rs` 的 `Index::members_of`）、exec 的
+`display_decision`、封闭比较对变化节点的成员描述；族表加载时的划分校验只读族表数据，其互补性依赖上述同一读取器。
+`tagged()` 只读判别字段 `properties.type.enum`（`imageGeneration` 等变体本身用 anyOf，不能要求全部封闭），不读成员。变体的
+其他内容（如未受审关键字）由选中族的封闭比较判定（不符即 `schema_closed=NOT_RUN`）；族表加载时校验：有
 `final_answer_hold` 的族必须声明该成员存在，同 transport 的其他族必须声明其不存在，任何 schema 都不会同时命中两族。
 内建 App Server 登记表（选择之前的分类）仍是两族登记表的交集，即 0.166.0 的登记表（0.174.0 只多两个键）。
 
@@ -481,10 +488,10 @@ NOT_RUN（违背“0.166.0 行为不变”）；且 agentMessage 的发布语义
   没有新增缓冲，没有新增或放宽任何上限；队列、分段预算不变；不启用 experimentalApi。
 - 分类看消息的第一帧（3.1）：`commentary`、`partial_answer` 照旧流式；`final_answer`、缺失、null 与枚举外的相位都扣留；
   第一帧就是增量（没有 `item/started`）的消息相位未知，同样扣留（标签 `unstarted`）。被扣留消息的第一帧产出其块的登记
-  缺口（见下文 3.6），因此该 `item/started` 不再得到 `private_or_unmapped_native_frame` 诊断；流式消息的 `item/started`
+  （见下文 3.6），因此该 `item/started` 不再得到 `private_or_unmapped_native_frame` 诊断；流式消息的 `item/started`
   仍只得该诊断（与 v1 相同）。
 - 发布走既有路径（3.4）：完成帧之前的待合并文本先按原样冲出，然后在完成帧的接收位置产出一条消息部件（块
-  `message/<id>`，即登记时带缺口的同一块，`first_offset` 0，`complete=true`），与其他部件一样经同一队列、同一分段规则（超过 16 KiB 的正文外置为段）
+  `message/<id>`，即登记的同一块，`first_offset` 0，`complete=true`），与其他部件一样经同一队列、同一分段规则（超过 16 KiB 的正文外置为段）
   写入。判定表：moderation 缺失或 null、`moderated=false` 且无 display、`show`（有无 annotation）→ 正文整段；`hide` → 只发布
   “回答已被替换”通知，写明替换类别 `wellbeingPromptHelpline`（`name` 为类别，活动 `final_answer_replaced`）；`block` → “回答已
   被拦截”通知，写明原因类别 `protection`/`cyber`，不含 `protectionType`、`trustedAccess`（活动 `final_answer_blocked`）；
@@ -492,21 +499,37 @@ NOT_RUN（违背“0.166.0 行为不变”）；且 agentMessage 的发布语义
   `final_answer_display_unrecognised`（写明族、修订、消息 id 与路径/类型原因，不写任何值）。通知永不为空。
 - 判定由严格读取器读取：受审表把 `moderation` 登记为决定成员（`decisions`），守卫不检查其内部，交给读取器按 0.174.0 schema
   逐成员判定；这样未知判定得到 3.4 要求的拦截通知与诊断，而不是守卫的缺口。其余成员仍由守卫检查（如完成帧多出未受审键，
-  守卫拒绝，该块除登记缺口外只多守卫的一个缺口，结束时不再补）。
+  守卫拒绝，该块除登记外只有守卫的一个缺口，结束时不再补）。
 - 完成永不到来（3.6）：被扣留消息的块在其第一帧（通常是 `item/started`，没有时为第一个增量）就登记：在该帧的接收位置写
-  一个缺口 `final_answer_withheld`（`native_item_id` 写明起始相位与块），无正文、不完整，与其他部件一样经队列落库。之后
-  若回合结束（`turn/completed`）或流结束（EOF、进程被杀，均走读取器的 `flush`）而完成帧未到，该块就停在这个状态：无正文，
-  永不完整；迟到的完成帧与增量都不再发布。**登记时机的选择：在第一帧登记，而不是在终止时补登。** 取消时宿主中止该
-  attempt 的 runner（`crates/hoh-app/src/host/control.rs` 的 `cancel` 对在途任务 `task.abort()`），读取器结束时的 `flush`
-  与其后的部件不会再落库（attempt 只得 `public/interrupted` 缺口，原因 `CANCELLED`）；只有在第一帧就落库的登记缺口能使被
-  取消的扣留块仍然存在且带缺口（M4-T11 S2-b' 产品测试先按终止时补登实现，取消变体因此为红，据此改为第一帧登记）。登记用
-  缺口而不是空消息：空消息部件会被读成“空回答”，CR 禁止以空块充当替换。判定到达时（show/hide/block/无法识别）在同一块上
-  追加完成的部件，块上的登记缺口表示该消息的增量未逐条发布。状态仍为每条消息一个定长枚举。
+  一条诊断 `final_answer_withheld`（`native_item_id` 为 `withheld/<接收位置>/<起始相位>/message/<id>`），无正文、不完整、
+  不是缺口，与其他部件一样经队列落库。之后若回合结束（`turn/completed`）或流结束（EOF、进程被杀，均走读取器的 `flush`）
+  而完成帧未到，规范化器不再接受该消息的任何内容（迟到的完成帧与增量都不发布）；attempt 结束时（任何终态或
+  UNKNOWN_EFFECT，在结束本身的事务里，`interrupted` 缺口之前）存储层对每个已登记、块上既无完整部件也无缺口的块写该块
+  自己的缺口 `final_answer_withheld`（hoh-core `public::withheld`；身份取自登记：原生 id、接收位置、流；`current=false`；以
+  `<登记 id>/gap` 作为原生部件，重复执行不重复写）。于是整段发布（或以通知发布）的块读作完整、没有缺口，从未完成的块
+  恰有一个缺口、永不完整（修复轮 1，审查 A (f)：原先登记本身就是缺口，整段发布的块也带缺口，时间线、TUI、读模型都把它读成
+  不完整）。**登记时机：在第一帧登记，缺口在结束时由存储层补。** 取消时宿主中止该 attempt 的 runner
+  （`crates/hoh-app/src/host/control.rs` 的 `cancel` 对在途任务 `task.abort()` 并等待其结束，然后才写取消事务），读取器的
+  `flush` 与其后的部件不会再落库；登记若仍在公开写入队列中（例如存储忙、drain 在重试 DB_BUSY，审查 A (c)），drain 被丢弃
+  时把未落库的登记交给存储（`Loss::unsettled_registrations` → `Store::keep_unwritten_public`，只收登记，按 attempt 保存，
+  上限 4096 条），取消事务先写这些登记、再写其缺口；写入线程稍后若仍处理到同一登记，按原生部件去重，不重复。登记用诊断
+  而不是空消息：空消息部件会被读成“空回答”，CR 禁止以空块充当替换。判定到达时（show/hide/block/无法识别）在同一块上
+  追加完成的部件。状态仍为每条消息一个定长枚举。
+- 被扣留消息的 item id 被其他类型的 item 复用（修复轮 1，审查 A (e)）：该 item 什么都不发布（它的输出可能就是被扣留的
+  正文），只得诊断 `final_answer_item_id_reused`，并在它会写的每个块上记同名缺口；被扣留消息本身之后的完成帧照常按判定发布。
+- 回合的最终文本（`final_text`，修复轮 1，审查 A (b)）：它是 `input.applied.answer`、监督决定行与验证报告的来源
+  （`persistence/inputs.rs` 的 `finish`、`host/product.rs`、`host/completion.rs`），取最后一个在回合结束前完成的
+  agentMessage：判定允许整段发布时为其正文，否则为 HoH 代替它发布的通知（hide/block/无法识别），绝不含正文的任何部分；
+  回合结束后才完成的 agentMessage 不是最终文本（3.6 不发布它）。exec 传输丢弃判定，因此仍 unsupported。
+- 客户端可读事件不带原始帧字节（修复轮 1，审查 A (a)）：`adapter.diagnostic` 的 `head`、`frame` 与 `adapter.unknown_event`
+  的 `frame` 只留在存储的事件与 attempt 的原始审计（raw 日志、diagnostics.jsonl）中，发给客户端的协议事件（SSE，TUI 经由
+  它读取）去掉这些字段并以 `raw_audit_only` 列出；长度、前缀/整帧摘要、原因、方法名保留（AC-027-02/03 要求的是诊断保存
+  这些内容，并可从 raw 旁路取回原始帧，不要求客户端事件携带）。getRun、输入列表与时间线本来不带这些字段。
 - 已流式的消息在完成时被限制（3.7/第 6 节）：已发布的前缀保留，未发布的尾部与待合并文本丢弃，块永不完整，记缺口
   `streamed_answer_display_restricted` 与同名聚合诊断（流结束时给出计数）。
 - 其余（3.8）：commentary、partial_answer、工具开始/结束、用量、错误与 v1 相同。
 - 超过 1 MiB 的 `item/completed` 帧（REQ-027 行为 7）在规范化之前由帧读取器拒绝：attempt `FAILED/PROTOCOL_FRAME_TOO_LARGE`，
-  被扣留的正文从未发布，该块只有登记时的扣留缺口。
+  被扣留的正文从未发布，该块只有登记与 attempt 结束时写的扣留缺口。
 - exec 不变：同一实现的 exec 仍因 `display_decision_absent` FAIL 而 unsupported（S2-b3 修复轮 1）。
 
 **0.174.0 封闭子图的新成员（S1-c 方法，逐成员判定；分类写在 `codex-app-server-v2/schema-snapshot.json`）。**
@@ -523,7 +546,7 @@ NOT_RUN（违背“0.166.0 行为不变”）；且 agentMessage 的发布语义
 | `item/agentMessage.{delivery, questions, memoryCitation}` | reviewed_ignored（同 v1，不变） | CR-054 第 10 节点名的“其他新成员”在 0.166.0 中已存在，v1 已登记为 reviewed_ignored；0.174.0 中定义不变，不投影 |
 | `PromptWellbeingResult.{inputItemId, labels, scores}` | reviewed_ignored | 提示词评估结果，不投影 |
 | `ItemCompletedNotification.contentTokenCount` | reviewed_ignored | schema 注明为完成遥测 |
-| `item/mcpToolCall.environmentId` | reviewed_ignored | 执行位置，不投影 |
+| `item/mcpToolCall.environmentId` | reviewed_ignored | schema 注明为注册范围（“Registration scope, not necessarily the server's execution environment”），不投影 |
 | `CodexErrorInfo` 新变体（anyOf 7→8，路径后移）与新枚举值 | reviewed_ignored（同 v1） | `codexErrorInfo` 整体不公开 |
 | `UserInput` 第 4 变体的 `url`/`fileId`（anyOf） | reviewed_ignored（同 v1 的 `url`） | 非 text 输入不投影 |
 | 登记表新键 `thread/search/partial`、`thread/section/changed` | 不投影（`unprojected`） | 不读取 |

@@ -1016,16 +1016,20 @@ fn test_011_05_s2bp_fix1_every_held_prefix_end_and_reordering_publishes_nothing(
     // block never completed is Persistence's, at the attempt's end): every phase class, cut after its first frame and
     // after each held delta, with and without coalescing and a turn's end, then a late completion and delta: nothing
     // published, the block registered once, never complete; a delta-first message is not reclassified by a later
-    // item/started of another phase.
+    // item/started of another phase. A phase of another type (the reviewed keys allow `string|null`) is the guard's:
+    // that item/started publishes nothing and its block gets the guard's gap; a held delta after it registers the
+    // block then (its first frame the guard let through), so the block has the guard's gap and at most the one
+    // registration.
     let mut count = 0;
-    let mut all_phases = phases();
+    let mut all_phases: Vec<(&str, Option<Value>, bool)> =
+        phases().into_iter().map(|(n, p)| (n, p, true)).collect();
     all_phases.extend([
-        ("boolean", Some(json!(false))),
-        ("number", Some(json!(1))),
-        ("array", Some(json!([]))),
-        ("object", Some(json!({}))),
+        ("boolean", Some(json!(false)), false),
+        ("number", Some(json!(1)), false),
+        ("array", Some(json!([])), false),
+        ("object", Some(json!({})), false),
     ]);
-    for (_, phase) in all_phases {
+    for (_, phase, reviewed) in all_phases {
         for coalescing in [false, true] {
             for cut in 1..=4 {
                 for turn_end in [false, true] {
@@ -1052,7 +1056,18 @@ fn test_011_05_s2bp_fix1_every_held_prefix_end_and_reordering_publishes_nothing(
                     ));
                     parts.extend(n.feed(&delta("ans", HELD_LINES[0]), 21));
                     assert!(leaks(&parts).is_none(), "{parts:?}");
-                    assert_eq!(registrations(&parts, "message/ans").len(), 1, "{parts:?}");
+                    let registered = registrations(&parts, "message/ans").len();
+                    let gaps: Vec<Option<&str>> = gaps_on(&parts, "message/ans")
+                        .iter()
+                        .map(|p| p.activity.as_deref())
+                        .collect();
+                    if reviewed {
+                        assert_eq!(registered, 1, "{parts:?}");
+                        assert!(gaps.is_empty(), "{parts:?}");
+                    } else {
+                        assert!(registered <= 1, "{parts:?}");
+                        assert_eq!(gaps, [Some(UNREVIEWED)], "{parts:?}");
+                    }
                     assert!(
                         !on_block(&parts, "message/ans").iter().any(|p| p.complete),
                         "{parts:?}"

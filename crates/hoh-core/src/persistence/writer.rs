@@ -13,6 +13,7 @@ use crate::kinds::ProducedEventKind;
 use crate::lifecycle::AttemptState;
 use crate::lifecycle::{self, Lifecycle};
 use crate::protocol::{RunState, TaskState};
+use crate::public_output::PublicPart;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -349,6 +350,52 @@ pub(super) struct Ctx<'a> {
     /// Debug builds only: the job as every line of the `HOH_DEBUG_WRITER_WAIT` probe names it ([`Job::probe_name`]).
     #[cfg(debug_assertions)]
     probe: &'a str,
+    /// The held answers' registrations an aborted public drain could not store ([`Unwritten`]); none outside the
+    /// writer loop.
+    pub(super) unwritten: Option<&'a Unwritten>,
+}
+
+/// A held final answer's registration (CR-054 section 3.6) that a public drain held when it was aborted (a cancel
+/// while public storage was busy): by attempt, with its role epoch, until the attempt's end writes it with its gap in
+/// that end's transaction (M4-T11 S2-b' fix 1, review A probe c). Kept as given (a part the writer already stored is
+/// stored once: `public_native_parts`), at most [`UNWRITTEN_MAX`] parts (the oldest attempt's go first).
+#[derive(Debug, Default)]
+pub(super) struct Unwritten(
+    std::sync::Mutex<std::collections::BTreeMap<String, Vec<(i64, PublicPart)>>>,
+);
+
+/// The most registrations [`Unwritten`] keeps.
+const UNWRITTEN_MAX: usize = 4096;
+
+impl Unwritten {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Vec<(i64, PublicPart)>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Keeps `parts` of `attempt` (registrations only).
+    pub(super) fn keep(&self, attempt: &str, epoch: i64, parts: Vec<PublicPart>) {
+        let mut map = self.lock();
+        let kept = map.entry(attempt.to_owned()).or_default();
+        for part in parts
+            .into_iter()
+            .filter(PublicPart::is_withheld_registration)
+        {
+            if !kept.iter().any(|(_, p)| *p == part) {
+                kept.push((epoch, part));
+            }
+        }
+        while map.values().map(Vec::len).sum::<usize>() > UNWRITTEN_MAX {
+            let Some(oldest) = map.keys().next().cloned() else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+    /// What is kept for `attempt`.
+    pub(super) fn of(&self, attempt: &str) -> Vec<(i64, PublicPart)> {
+        self.lock().get(attempt).cloned().unwrap_or_default()
+    }
 }
 
 /// A request's wait for the write lock (DC-FLK14b, reports/reviews/M3-cleanup.md): its DB_BUSY comes one busy_timeout
@@ -436,6 +483,7 @@ impl Ctx<'_> {
             min_free_bytes: crate::space::DEFAULT_MIN_FREE_BYTES,
             #[cfg(debug_assertions)]
             probe: "Test",
+            unwritten: None,
         }
     }
 
@@ -703,6 +751,8 @@ pub(super) struct Writer {
     /// (still held) instead ([`Kept`]).
     ended: watch::Receiver<bool>,
     index_progress: watch::Receiver<Result<super::UiIndexStatus, String>>,
+    /// Shared with the writer thread's requests ([`Ctx::unwritten`]).
+    unwritten: std::sync::Arc<Unwritten>,
 }
 
 impl std::fmt::Debug for Job {
@@ -868,6 +918,8 @@ impl Writer {
         // opens only an older schema. It must not prevent opening the authoritative store.
         let (index_changed, index_progress) =
             watch::channel(super::ui::status(&conn).map_err(|error| error.to_string()));
+        let unwritten = std::sync::Arc::new(Unwritten::default());
+        let kept_unwritten = unwritten.clone();
         std::thread::Builder::new()
             .name("hoh-db-writer".to_owned())
             .spawn(move || {
@@ -916,6 +968,7 @@ impl Writer {
                         min_free_bytes,
                         #[cfg(debug_assertions)]
                         probe: &probe,
+                        unwritten: Some(&kept_unwritten),
                     };
                     let mut deferred: Option<Reply> = None;
                     match job {
@@ -1227,6 +1280,7 @@ impl Writer {
                             min_free_bytes,
                             #[cfg(debug_assertions)]
                             probe: "UiRecovery",
+                            unwritten: None,
                         };
                         match super::ui::recover_live_failure(&mut conn, error, &recovery_ctx) {
                             Ok(_) => {
@@ -1289,6 +1343,7 @@ impl Writer {
                     min_free_bytes,
                     #[cfg(debug_assertions)]
                     probe: "Close",
+                    unwritten: None,
                 };
                 let _ = super::outbox::unclaim_all(&mut conn, &left, &close);
                 drop(conn);
@@ -1302,7 +1357,13 @@ impl Writer {
             busy_timeout: options.busy_timeout,
             ended,
             index_progress,
+            unwritten,
         })
+    }
+
+    /// Keeps the held answers' registrations an aborted public drain of `attempt` could not store ([`Unwritten`]).
+    pub(super) fn keep_unwritten(&self, attempt: &str, epoch: i64, parts: Vec<PublicPart>) {
+        self.unwritten.keep(attempt, epoch, parts);
     }
 
     pub(super) fn ui_index_changes(&self) -> watch::Receiver<Result<super::UiIndexStatus, String>> {

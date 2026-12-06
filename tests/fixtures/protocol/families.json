@@ -411,7 +411,7 @@
    "fixtures": [],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/codex-app-server-v2.json",
-    "sha256": "3058aa2dade9aa716fa57197cbf95ed1094d6ea270325b4e86cd6ffc25e54c8b"
+    "sha256": "8d055d0eaedde4f294d547279a8f46b9091e316e4909d81ac4288e4335f84b80"
    },
    "public_derived_from": [
     {
@@ -425,7 +425,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v2/reviewed-keys.json",
-    "sha256": "f439f29773a5e3b07e728d69e68921288d4f30a12282131ba8c2dbdba2bdadf3"
+    "sha256": "f74796af111009cbdf55841bae60882fab716fa8aa88fedf20903cea771024d4"
    },
    "schema_snapshot": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v2/schema-snapshot.json",

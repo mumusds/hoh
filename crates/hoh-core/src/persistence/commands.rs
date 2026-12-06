@@ -1313,8 +1313,32 @@ pub(super) fn events_after(
     Ok(events)
 }
 
-/// Protocol `Event` JSON representation of a stored event row (shared by persistence byte-bounding and HTTP SSE).
+/// The payload fields of an agent's raw bytes, by event kind: kept in the store's event and the attempt's raw audit
+/// (AC-027-02, -03), never sent to a client (M4-T11 S2-b' fix 1: an oversized held answer's head, an unregistered frame
+/// carrying an answer). The sent payload names them in `raw_audit_only`.
+const RAW_AUDIT_ONLY: [(&str, &[&str]); 2] = [
+    ("adapter.diagnostic", &["head", "frame"]),
+    ("adapter.unknown_event", &["frame"]),
+];
+
+/// Protocol `Event` JSON representation of a stored event row (shared by persistence byte-bounding and HTTP SSE): the
+/// payload as stored, but for an agent's raw bytes ([`RAW_AUDIT_ONLY`]).
 pub fn sse_event_json(event: &EventRow) -> serde_json::Value {
+    let fields = RAW_AUDIT_ONLY
+        .iter()
+        .find(|(kind, _)| *kind == event.kind)
+        .map_or(&[][..], |(_, fields)| *fields);
+    let mut payload = event.payload.clone();
+    if let Some(map) = payload.as_object_mut() {
+        let kept: Vec<&str> = fields
+            .iter()
+            .copied()
+            .filter(|field| map.remove(*field).is_some())
+            .collect();
+        if !kept.is_empty() {
+            map.insert("raw_audit_only".into(), serde_json::json!(kept));
+        }
+    }
     serde_json::json!({
         "schema_version": "1.0",
         "project_id": event.project_id,
@@ -1324,7 +1348,7 @@ pub fn sse_event_json(event: &EventRow) -> serde_json::Value {
         "attempt_id": event.payload.get("attempt_id").and_then(serde_json::Value::as_str),
         "at": event.created_at,
         "kind": event.kind,
-        "payload": event.payload,
+        "payload": payload,
     })
 }
 

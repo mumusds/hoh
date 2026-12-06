@@ -971,3 +971,133 @@ async fn test_011_05_a_running_attempts_part_past_its_bindings_epoch_is_not_curr
     );
     Ok(())
 }
+
+/// A held final answer's registration (CR-054 section 3.6): a body-less diagnostic on its block.
+fn registration(id: &str, offset: u64) -> PublicPart {
+    let mut p = part(
+        &format!("withheld/{offset}/final_answer/message/{id}"),
+        0,
+        0,
+    );
+    p.native_stream = "codex-app-server".into();
+    p.block_key = format!("message/{id}");
+    p.received_offset = offset;
+    p.kind = PublicKind::Diagnostic;
+    p.speaker = None;
+    p.text = String::new();
+    p.activity = Some(crate::public_output::WITHHELD.into());
+    p
+}
+
+/// M4-T11 S2-b' fix 1 (review A (c), (f)): at an attempt's end, in that end's transaction, each registered held block
+/// that nothing complete and no gap came on gets its one `final_answer_withheld` gap (after its registration, with its
+/// identity, history); a block published whole gets none. A registration an aborted drain could not store
+/// (`Store::keep_unwritten_public`) is written first, then its gap; one stored already is not stored twice, and what is
+/// not a registration is not kept.
+#[tokio::test]
+async fn test_011_05_s2bp_fix1_c_f_the_attempt_end_gives_each_never_completed_held_block_its_gap()
+-> R {
+    use crate::persistence::{Ending, Observed};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".hoh/state.db");
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    Connection::open(&path)?.execute_batch(SESSION_WORLD)?;
+    let now = crate::time::parse_rfc3339("2026-11-07T00:00:00Z").ok_or("time")?;
+    let (attempt, epoch) = running_in_session(&store, now).await?;
+    // whole: registered, then published whole; never: registered only; lost: registered in a drain that was aborted.
+    store
+        .record_public(&attempt, epoch, registration("whole", 1))
+        .await?;
+    let mut answer = part("item/completed/whole", 0, 0);
+    answer.native_stream = "codex-app-server".into();
+    answer.block_key = "message/whole".into();
+    answer.received_offset = 5;
+    answer.text = "the answer\n".into();
+    answer.complete = true;
+    store.record_public(&attempt, epoch, answer.clone()).await?;
+    store
+        .record_public(&attempt, epoch, registration("never", 7))
+        .await?;
+    store.keep_unwritten_public(
+        &attempt,
+        epoch,
+        vec![registration("lost", 9), registration("never", 7), answer],
+    );
+    assert!(
+        store
+            .runner_finished(
+                &attempt,
+                Ending {
+                    success: false,
+                    detail: "CANCELLED".into(),
+                    class: crate::retry::FailureClass::Transient { retry_after: None },
+                    at: now + std::time::Duration::from_secs(1),
+                    draw: 0,
+                    observed: Observed::default(),
+                    unknown_effect: false,
+                },
+            )
+            .await?
+    );
+    let conn = Connection::open(&path)?;
+    let rows: Vec<(i64, String, serde_json::Value)> = conn
+        .prepare(
+            "SELECT seq,kind,payload_json FROM events WHERE kind LIKE 'public.%' ORDER BY seq",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))?
+        .map(|r| {
+            let (seq, kind, payload) = r?;
+            Ok((
+                seq,
+                kind,
+                serde_json::from_str(&payload).unwrap_or_default(),
+            ))
+        })
+        .collect::<Result<_, rusqlite::Error>>()?;
+    let on = |id: &str, kind: &str| -> Vec<(i64, serde_json::Value)> {
+        rows.iter()
+            .filter(|(_, k, p)| {
+                k == kind
+                    && p["native_item_id"]
+                        .as_str()
+                        .is_some_and(|n| n.ends_with(&format!("/message/{id}")))
+            })
+            .map(|(seq, _, p)| (*seq, p.clone()))
+            .collect()
+    };
+    let all = serde_json::to_string(&rows.iter().map(|(_, k, p)| (k, p)).collect::<Vec<_>>())?;
+    assert!(on("whole", "public.gap").is_empty(), "whole: {all}");
+    for id in ["never", "lost"] {
+        let registered = on(id, "public.diagnostic");
+        let gaps = on(id, "public.gap");
+        assert_eq!(registered.len(), 1, "{id}: one registration: {all}");
+        assert_eq!(gaps.len(), 1, "{id}: one gap: {all}");
+        let ((r, registration), (g, gap)) = (&registered[0], &gaps[0]);
+        assert!(r < g, "{id}: the gap after its registration: {all}");
+        assert_eq!(gap["block_id"], registration["block_id"], "{all}");
+        assert_eq!(gap["reason"], crate::public_output::WITHHELD, "{all}");
+        assert_eq!(gap["activity"], crate::public_output::WITHHELD, "{all}");
+        assert_eq!(gap["complete"], false, "{all}");
+        assert_eq!(gap["current"], false, "{all}");
+        assert_eq!(gap["attempt_id"], registration["attempt_id"], "{all}");
+        assert_eq!(gap["session_id"], registration["session_id"], "{all}");
+        assert_eq!(
+            gap["native_item_id"], registration["native_item_id"],
+            "{all}"
+        );
+    }
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, k, p)| k == "public.message" && p["complete"] == true)
+            .count(),
+        1,
+        "the published answer once, kept parts not re-stored: {all}"
+    );
+    Ok(())
+}

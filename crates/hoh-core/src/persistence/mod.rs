@@ -1345,6 +1345,18 @@ impl Store {
             .await
     }
 
+    /// Keeps the held final answers' registrations (CR-054 section 3.6) that `attempt`'s public drain held unstored
+    /// when it was aborted (a cancel while public storage was busy): the attempt's end writes each with its gap in that
+    /// end's transaction (M4-T11 S2-b' fix 1). Parts other than registrations are not kept.
+    pub fn keep_unwritten_public(
+        &self,
+        attempt: &str,
+        epoch: i64,
+        parts: Vec<crate::public_output::PublicPart>,
+    ) {
+        self.writer.keep_unwritten(attempt, epoch, parts);
+    }
+
     /// Record the gap of a public part whose body was dropped, in the part's place and with its attempt's identity
     /// (M4T09R-201); idempotent per native part.
     pub async fn record_public_gap(

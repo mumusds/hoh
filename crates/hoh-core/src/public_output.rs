@@ -27,6 +27,10 @@ pub struct PublicUsage {
     pub cost_usd: Option<f64>,
     pub context_limit: Option<u64>,
 }
+/// The activity of a held final answer's registration (CR-054 section 3.6, M4-T11 S2-b' fix 1): a `public.diagnostic`
+/// with no body stored at the answer's first frame on its block, and of the one `public.gap` the attempt's end writes on
+/// that block when nothing complete came on it ([`PublicPart::is_withheld_registration`]).
+pub const WITHHELD: &str = "final_answer_withheld";
 /// No arbitrary provider object crosses this boundary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PublicPart {
@@ -52,6 +56,15 @@ pub struct PublicPart {
     pub count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<String>,
+}
+impl PublicPart {
+    /// Whether this is a held final answer's registration ([`WITHHELD`]): a diagnostic with no body, never complete.
+    pub fn is_withheld_registration(&self) -> bool {
+        self.kind == PublicKind::Diagnostic
+            && self.activity.as_deref() == Some(WITHHELD)
+            && self.text.is_empty()
+            && !self.complete
+    }
 }
 /// A public part whose body the drain could not store, recorded as a gap in its place (M4T09R-201). `part` names the
 /// dropped occurrence (its text is not carried); `details` are non-secret storage facts (bytes, an error code).
