@@ -1723,7 +1723,7 @@ fn event_loop(
         }
         // Paint before waiting, so a frame that only changed from SSE is on screen.
         paint(&mut terminal, app, &mut dirty)?;
-        decoder.outside_poll(outside.elapsed());
+        decoder.outside_poll(outside.elapsed(), stdin_ready(&stdin));
         let idle = match wait(&stdin, input_wait(&decoder))? {
             Wait::Input => {
                 outside = std::time::Instant::now();
