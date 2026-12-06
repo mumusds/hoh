@@ -88,6 +88,7 @@
         }
       ],
       "locale": "C.UTF-8",
+      "not_applicable": [],
       "term": "xterm-256color",
       "terminal": {
         "program": "pty",
@@ -183,6 +184,7 @@
         }
       ],
       "locale": "C.UTF-8",
+      "not_applicable": [],
       "sshd": {
         "installed_as_system_package": false,
         "package": "openssh-server",
@@ -259,11 +261,11 @@
           "sent": "7f"
         },
         {
-          "received": "",
+          "received": "1b5b3230307e",
           "sent": "1b5b3230307e"
         },
         {
-          "received": "",
+          "received": "1b5b3230317e",
           "sent": "1b5b3230317e"
         },
         {
@@ -346,11 +348,11 @@
           "sent": "7f"
         },
         {
-          "received": "",
+          "received": "1b5b3230307e",
           "sent": "1b5b3230307e"
         },
         {
-          "received": "",
+          "received": "1b5b3230317e",
           "sent": "1b5b3230317e"
         },
         {
@@ -378,7 +380,27 @@
           "sent": "1b5b337e"
         }
       ],
+      "mouse_on_not_applicable": [
+        {
+          "clause": "AC-015-02 identifiable Shift+Enter",
+          "delivery_row": {
+            "received": "0d",
+            "sent": "1b5b31333b3275"
+          },
+          "reason": "the wrapper delivers Shift+Enter as CR (tmux 3.6 without extended keys): identifiable Shift+Enter is not applicable on this path (lead ruling Q3); Shift+Enter submits"
+        }
+      ],
       "mouse_on_tmux_config_sha256": "f86bbd07571ae03142399f1ee8c537ea1794ce03934c28aedc2576a4f66c8d75",
+      "not_applicable": [
+        {
+          "clause": "AC-015-02 identifiable Shift+Enter",
+          "delivery_row": {
+            "received": "0d",
+            "sent": "1b5b31333b3275"
+          },
+          "reason": "the wrapper delivers Shift+Enter as CR (tmux 3.6 without extended keys): identifiable Shift+Enter is not applicable on this path (lead ruling Q3); Shift+Enter submits"
+        }
+      ],
       "sshd": {
         "installed_as_system_package": false,
         "package": "openssh-server",
@@ -461,11 +483,11 @@
           "sent": "7f"
         },
         {
-          "received": "",
+          "received": "1b5b3230307e",
           "sent": "1b5b3230307e"
         },
         {
-          "received": "",
+          "received": "1b5b3230317e",
           "sent": "1b5b3230317e"
         },
         {
@@ -548,11 +570,11 @@
           "sent": "7f"
         },
         {
-          "received": "",
+          "received": "1b5b3230307e",
           "sent": "1b5b3230307e"
         },
         {
-          "received": "",
+          "received": "1b5b3230317e",
           "sent": "1b5b3230317e"
         },
         {
@@ -580,7 +602,27 @@
           "sent": "1b5b337e"
         }
       ],
+      "mouse_on_not_applicable": [
+        {
+          "clause": "AC-015-02 identifiable Shift+Enter",
+          "delivery_row": {
+            "received": "0d",
+            "sent": "1b5b31333b3275"
+          },
+          "reason": "the wrapper delivers Shift+Enter as CR (tmux 3.6 without extended keys): identifiable Shift+Enter is not applicable on this path (lead ruling Q3); Shift+Enter submits"
+        }
+      ],
       "mouse_on_tmux_config_sha256": "f86bbd07571ae03142399f1ee8c537ea1794ce03934c28aedc2576a4f66c8d75",
+      "not_applicable": [
+        {
+          "clause": "AC-015-02 identifiable Shift+Enter",
+          "delivery_row": {
+            "received": "0d",
+            "sent": "1b5b31333b3275"
+          },
+          "reason": "the wrapper delivers Shift+Enter as CR (tmux 3.6 without extended keys): identifiable Shift+Enter is not applicable on this path (lead ruling Q3); Shift+Enter submits"
+        }
+      ],
       "term": "tmux-256color",
       "terminal": {
         "program": "/usr/bin/tmux",
