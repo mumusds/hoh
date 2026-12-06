@@ -1118,7 +1118,7 @@
     "path": "tests/fixtures/protocol/codex/0.171.0/exec-read-file-success/stdout.jsonl",
     "sha256": "78a5a81defdddbff67aa1e868504a0206e7a3ae49a994121b71b57c7568aacab",
     "source": "recorded",
-    "family_candidate": "codex-exec-v1: joined its source table in M4-T11 S1-c (tests/fixtures/protocol/families.json); a reviewed mapping, not a verdict of any implementation"
+    "family_candidate": "codex-exec-v1: joined its source table in M4-T11 S1-c, withdrawn in M4-T11 S2-b3 fix 1 (tests/fixtures/protocol/families.json role withdrawn): exec drops the final-answer display decision this version's App Server schema carries (agentMessage.moderation), so display_decision_absent FAILs and exec's public channel is unsupported; the frames stay reviewed"
   },
   {
     "agent": "codex",
@@ -1771,7 +1771,7 @@
     "path": "tests/fixtures/protocol/codex/0.174.0/exec-read-file-success/stdout.jsonl",
     "sha256": "c774a2784e38ab94bda1574419821509b9ae494089e967fa38403dc7a96d3c18",
     "source": "recorded",
-    "family_candidate": "codex-exec-v1: joined its source table in M4-T11 S2-b3 (tests/fixtures/protocol/families.json); a reviewed mapping, not a verdict of any implementation"
+    "family_candidate": "codex-exec-v1: joined its source table in M4-T11 S2-b3, withdrawn in S2-b3 fix 1 (tests/fixtures/protocol/families.json role withdrawn): exec drops the final-answer display decision this version's App Server schema carries (agentMessage.moderation with its display), so display_decision_absent FAILs and exec's public channel is unsupported; the frames stay reviewed"
   },
   {
     "agent": "codex",
