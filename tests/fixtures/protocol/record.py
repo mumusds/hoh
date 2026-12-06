@@ -29,7 +29,7 @@ failed re-recording never leaves older successes looking current (M0R3-01, M0R3-
 Child processes are stopped with bounded escalation: close stdin, SIGTERM, SIGKILL, reap (M0R3-03).
 """
 from __future__ import annotations
-import argparse, ctypes, errno, hashlib, json, os, re, selectors, shutil, signal, subprocess, sys, tempfile, time
+import argparse, contextlib, ctypes, errno, hashlib, json, os, re, selectors, shutil, signal, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn
@@ -1518,13 +1518,36 @@ class SnapshotRefused(RuntimeError):
 
 
 class Snapshot:
-    """A registered agent snapshot: verified OK on construction, every agent resolved from its snapshot.json."""
+    """A registered agent snapshot: verified OK on construction, every agent resolved from its snapshot.json. Its use
+    lock -- agent_snapshot's own LOCK_SH on <root>/.locks/<snapshot_id>.lock, <root> the realpath of the snapshot's
+    parent and the verified snapshot its child -- is taken before that pre-verify and held until close(), after the
+    last post-verify (check()): a delete is refused meanwhile, and a snapshot a delete holds is refused at once
+    (ADR-045 decision 2 (3); S2B2-FIX1-2). The lock's descriptor is O_CLOEXEC: no recorded child inherits it."""
 
     def __init__(self, path: Path | str):
-        res, reg = agent_snapshot.verify_registration(Path(path))
-        if res['result'] != 'OK' or reg is None:
-            raise SnapshotRefused(f'agent snapshot {path}: verify {res["result"]}: {res["detail"]}')
+        self._held = contextlib.ExitStack()
+        try:
+            root = self._held.enter_context(agent_snapshot._use_lock(Path(path)))
+            res, reg = agent_snapshot._verified(Path(path), root)
+        except agent_snapshot.Blocked as exc:
+            self._held.close()
+            raise SnapshotRefused(str(exc)) from None
+        except BaseException:
+            self._held.close()
+            raise
+        self.locked = True
         self.verified, self.reg, self.path = res, reg, Path(res['path'])
+
+    def close(self) -> None:
+        """Release the use lock (after the last post-verify)."""
+        self.locked = False
+        self._held.close()
+
+    def __enter__(self) -> 'Snapshot':
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     @property
     def env_path(self) -> str:
@@ -1555,7 +1578,9 @@ class Snapshot:
                 'node_relpath': self.reg['node']['relpath'], 'node_sha256': file_sha256(self.node())}
 
     def check(self) -> None:
-        """verify again: still OK and still the same registration."""
+        """verify again, still under the use lock: still OK and still the same registration."""
+        if not self.locked:
+            raise SnapshotRefused(f'agent snapshot {self.path}: its use lock was released before this post-verify')
         res = agent_snapshot.verify(self.path)
         if res['result'] != 'OK' or any(res[k] != self.verified[k] for k in ('snapshot_id', 'closure_sha256', 'snapshot_json_sha256')):
             raise SnapshotRefused(f'agent snapshot {self.path} changed: verify {res["result"]} {res["closure_sha256"]}: {res["detail"]}')
@@ -1696,7 +1721,8 @@ class CodexLaunch(Launch):
 # point, not in ~/.pi) and ~/.pi itself is read-only, so nothing a Pi child does can write the user's credentials,
 # install lock or staging. setpriv returns to the caller's uid, with no_new_privs, before anything of Pi runs.
 PI_NAMESPACE = ('set -e; mount --bind "$1" "$2"; mount -o remount,bind,ro "$2"; mount --bind "$3" "$3"; '
-                'mount -o remount,bind,ro "$3"; uid=$4; gid=$5; shift 5; '
+                'mount -o remount,bind,ro "$3"; uid=$4; gid=$5; n=$6; shift 6; '
+                'while [ "$n" -gt 0 ]; do mount --bind "$1" "$1"; mount -o remount,bind,ro "$1"; shift; n=$((n - 1)); done; '
                 'exec setpriv --reuid="$uid" --regid="$gid" --init-groups --no-new-privs -- "$@"')
 # Runs as the caller inside that namespace: writes what it sees (pid, its real/effective/saved ids, effective
 # capabilities, no_new_privs, the watched mounts' options, the environment's names), then replaces itself (same pid)
@@ -1766,10 +1792,13 @@ def pi_identity(launcher: Path, package: Path, entry: Path, node: str, release: 
 class PiIsolation:
     """The task-own directories, environment and argv of every Pi child: `task` holds the agent dir (with the empty
     auth.json mount point when the user's auth file is bound), TMPDIR, the environment file (0600) and one report per
-    child, numbered in start order."""
+    child, numbered in start order. `readonly` are further directories the namespace binds read-only onto themselves
+    (the agent snapshot C' a recording runs, S2B3-R-101); every child reports their mounts too."""
 
-    def __init__(self, task: Path, entry: Path, node: str, auth_source: Path | None, pi_home: Path, base: dict[str, str]):
+    def __init__(self, task: Path, entry: Path, node: str, auth_source: Path | None, pi_home: Path, base: dict[str, str],
+                 readonly: tuple[Path, ...] = ()):
         self.task, self.entry, self.node, self.auth_source, self.pi_home = task, entry, node, auth_source, pi_home
+        self.readonly = tuple(readonly)
         self.agent_dir = task / 'pi-agent'
         self.agent_dir.mkdir(mode=0o700)
         self.auth_target: Path | None = None
@@ -1782,7 +1811,7 @@ class PiIsolation:
         self.env = {k: v for k, v in base.items() if not k.startswith('PI_')} | {
             'PI_CODING_AGENT_DIR': str(self.agent_dir), 'TMPDIR': str(task / 'tmp'),
             'PI_SKIP_VERSION_CHECK': '1', 'PI_OFFLINE': '1', 'PI_TELEMETRY': '0'}
-        self.watched = ([str(self.auth_target)] if self.auth_target else []) + [str(pi_home)]
+        self.watched = ([str(self.auth_target)] if self.auth_target else []) + [str(pi_home)] + [str(d) for d in self.readonly]
         self.spec = task / 'pi-env.json'
         with os.fdopen(os.open(self.spec, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
             json.dump({'env': self.env, 'watch': self.watched}, f)
@@ -1803,7 +1832,8 @@ class PiIsolation:
             raise ValueError('no auth file to bind: use local() inside a namespace that already made pi_home read-only')
         inner = self.helper(args)
         return ['sudo', '-n', 'unshare', '--mount', '--propagation', 'private', '--', 'sh', '-c', PI_NAMESPACE, 'sh',
-                str(self.auth_source), str(self.auth_target), str(self.pi_home), str(os.getuid()), str(os.getgid()), *inner]
+                str(self.auth_source), str(self.auth_target), str(self.pi_home), str(os.getuid()), str(os.getgid()),
+                str(len(self.readonly)), *map(str, self.readonly), *inner]
 
     def local(self, args: list[str]) -> list[str]:
         """For a caller already inside a namespace that made pi_home read-only (record_faults.py's): no sudo, the same
@@ -1814,11 +1844,13 @@ class PiIsolation:
         return [json.loads(p.read_text()) for p in sorted((self.task / 'reports').glob('*.json'))]
 
     def provenance(self) -> dict:
+        bound = ['auth.json', *map(str, (self.pi_home, *self.readonly))]
         return {'executed': [self.node, str(self.entry)], 'launcher_run': False, 'env_removed': self.inherited,
                 'env_set': {'PI_CODING_AGENT_DIR': '<task>/pi-agent', 'TMPDIR': '<task>/tmp', 'PI_SKIP_VERSION_CHECK': '1',
                             'PI_OFFLINE': '1', 'PI_TELEMETRY': '0'},
                 'agent_dir': {'auth.json': f'read-only bind mount of {self.auth_source}; not copied, never read by the recorder'},
-                'namespace': f'sudo -n unshare --mount --propagation private; auth.json and {self.pi_home} bind-mounted read-only; '
+                'namespace': f'sudo -n unshare --mount --propagation private; {", ".join(bound[:-1])} and {bound[-1]} '
+                             'bind-mounted read-only; '
                              'setpriv back to the caller with no_new_privs; every child reports its ids, effective capabilities, '
                              'no_new_privs, mounts and environment names',
                 'children': [{k: r.get(k) for k in ('uid', 'resuid', 'resgid', 'cap_eff', 'no_new_privs', 'argv', 'mounts')}
@@ -1907,7 +1939,8 @@ class PiLaunch(Launch):
         self.model = {k: settings.get(k) for k in ('defaultProvider', 'defaultModel', 'defaultThinkingLevel')}
         if not all(isinstance(v, str) and v for v in self.model.values()):
             raise RuntimeError(f'pi settings name no default provider, model and thinking level: {sorted(self.model)}')
-        self.iso = PiIsolation(tempdir('hoh-pi-task-').resolve(), entry, node, agent / 'auth.json', agent.parent, ENV)
+        self.iso = PiIsolation(tempdir('hoh-pi-task-').resolve(), entry, node, agent / 'auth.json', agent.parent, ENV,
+                               readonly=(SNAPSHOT.path,) if SNAPSHOT is not None else ())  # S2B3-R-101: the C' read-only too
 
     def argv(self, args: list[str]) -> list[str]:
         return self.iso.argv(args)
@@ -2302,14 +2335,22 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             ap.error(str(exc))
     chosen = args.agent_snapshot or (Path(os.environ['HOH_AGENT_SNAPSHOT']) if os.environ.get('HOH_AGENT_SNAPSHOT') else None)
-    if chosen is not None:  # only the registered copies (ADR-045 S2-b3), verified before anything starts
+    snapshot = None
+    if chosen is not None:  # only the registered copies (ADR-045 S2-b3), verified under its use lock before anything starts
         if picked is None:
             ap.error('an agent snapshot is recorded with --cases only: the legacy cases start the names on PATH')
         try:
-            use_snapshot(Snapshot(chosen))
+            snapshot = Snapshot(chosen)
         except SnapshotRefused as exc:
             print(f'refusing to record: {exc}', file=sys.stderr)
             return 69
+        use_snapshot(snapshot)
+    with snapshot if snapshot is not None else contextlib.nullcontext():  # its use lock until the last post-verify
+        return record_selected(selected, picked)
+
+
+def record_selected(selected: list[str], picked: dict[str, list[str]] | None) -> int:
+    """Record the selected agents (their selected cases, if any) and write the manifest; the process's exit code."""
     try:
         require_scopes()
     except RuntimeError as exc:
