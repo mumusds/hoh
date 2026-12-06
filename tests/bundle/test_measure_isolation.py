@@ -372,25 +372,21 @@ if op == 'restore':
     time.sleep(float(os.environ.get('S2_RESTORE_SLEEP', '0')))
 open(log, 'a').write(f'iso {op} -> 0\\n')
 '''
+# Like the real m4measure exclusive (wrapper.py run/cancel): the handlers are in place before it reports that it
+# started, a cancel is caught, it cleans up and returns its own code (143: its workload ended by its TERM). It never
+# dies by the signal, so a 130 can only come from the step-2 script's own INT trap (T07S3B-R-208).
 STEP2_EXCLUSIVE='''import os, signal, sys, time
 log = os.environ['S2_LOG']
 hit = []
 for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(s, lambda n, f: hit.append(n))
-# Log only after the handler is installed. A kill that arrives in the gap used to
-# terminate this process with the default action under a quiet machine, and to be
-# caught (then exited 1) when the runner was busy. Bash runs its INT trap, and
-# keeps 130, only when the foreground command actually dies by that signal.
 open(log, 'a').write('exclusive\\n')
 end = time.time() + 20
 while time.time() < end and not hit:
     time.sleep(0.05)
 time.sleep(0.5)  # its cleanup
 open(log, 'a').write(f'exclusive cancelled by {hit[:1]}\\n')
-if hit:
-    signal.signal(hit[0], signal.SIG_DFL)
-    os.kill(os.getpid(), hit[0])
-sys.exit(1)
+sys.exit(143 if hit else 1)
 '''
 
 class Step2Script(unittest.TestCase):
@@ -416,7 +412,14 @@ class Step2Script(unittest.TestCase):
         (cwd/'step2.sh').write_text(script)
         log=cwd/'calls.log';log.write_text('')
         env=dict(os.environ,S2_LOG=str(log),S2_RESTORE_SLEEP='2',PYTHONDONTWRITEBYTECODE='1')
-        p=subprocess.Popen(['bash','step2.sh'],cwd=cwd,env=env,start_new_session=True,stderr=subprocess.PIPE,text=True)
+        # The script starts with INT, TERM and HUP at their default dispositions, as from an operator's terminal. A runner
+        # started as a background job of a non-interactive shell has INT ignored, and a non-interactive bash cannot trap a
+        # signal ignored on entry (POSIX): the INT trap was then a no-op and the stand-in's own code came through
+        # (1 != 130 in the detached bundle runs of S3b; T07S3B-R-208, .hoh-dev/self-tests/m4t07/s3b-fix1/red-208.log).
+        def defaults():
+            for s in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP,signal.SIGQUIT):signal.signal(s,signal.SIG_DFL)
+        p=subprocess.Popen(['bash','step2.sh'],cwd=cwd,env=env,start_new_session=True,stderr=subprocess.PIPE,text=True,
+                           preexec_fn=defaults)
         self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
         def until(line):
             end=time.monotonic()+30
