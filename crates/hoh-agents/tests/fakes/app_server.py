@@ -10,11 +10,12 @@ requests go out as soon as everything before them has. When every frame is out t
 pauses there; {"hoh_hold": PATH} is not sent: the fake waits there until PATH exists; {"hoh_wait": {"method": M,
 "count": N}} is not sent either: the fake waits there until the client has sent N requests of method M; {"hoh_close_stdin": true} closes the fake's stdin (it sends what follows, then
 exits); {"hoh_batch": [FRAME, ...]} sends those frames in one write; {"hoh_raw": {"byte": B, "count": N}} writes N
-bytes B with no LF (a line that never ends, AC-027-03). In LOGDIR it keeps received.jsonl (every client line),
+bytes B with no LF (a line that never ends, AC-027-03); {"hoh_kill": true} is not sent: the fake kills itself with SIGKILL. In LOGDIR it keeps received.jsonl (every client line),
 sent.jsonl (the exact bytes sent) and trace.jsonl (both directions in order).
 """
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -71,6 +72,8 @@ def main() -> int:
                 while not Path(frame['hoh_hold']).exists():
                     time.sleep(0.01)
                 continue
+            if 'hoh_kill' in frame:  # not sent: the fake kills itself (SIGKILL), a process gone mid-turn
+                os.kill(os.getpid(), signal.SIGKILL)
             if 'hoh_close_stdin' in frame:  # not sent: close stdin, so the client's next write fails
                 frames.pop(0)
                 os.close(0)

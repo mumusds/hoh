@@ -1584,6 +1584,8 @@ fn redact(text: &str) -> (String, bool) {
     (clean, changed)
 }
 #[cfg(test)]
+mod hold_tests;
+#[cfg(test)]
 mod tests;
 
 use std::sync::Arc;

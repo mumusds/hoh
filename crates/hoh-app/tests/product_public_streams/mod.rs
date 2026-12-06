@@ -1,6 +1,7 @@
 //! Included by product integration; protocol fakes drive the actual runner and writer, never live agents.
 use super::*;
 mod chain;
+mod hold;
 const SECRET: &str = "M4T09_NATIVE_FAULT_SECRET_c17d40b2";
 fn public_fixture(mode: &str) -> R<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(

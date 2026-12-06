@@ -746,9 +746,14 @@ mod tests {
     }
 
     fn closed(file: &Value) -> (Vec<String>, Option<(Truth, String)>) {
+        closed_in(file, "codex-app-server-v1")
+    }
+
+    /// The families `file` selects and `family`'s schema_closed on it (none when the family is not selected).
+    fn closed_in(file: &Value, family: &str) -> (Vec<String>, Option<(Truth, String)>) {
         let work = Work::new(VALIDATION_BUDGET, None);
         let facts = facts(table(), file, &work);
-        let closed = facts.closed.get("codex-app-server-v1").cloned();
+        let closed = facts.closed.get(family).cloned();
         (facts.hits, closed)
     }
 
@@ -767,10 +772,28 @@ mod tests {
         assert_eq!(hits, ["codex-app-server-v1"]);
         let (truth, why) = got.expect("compared");
         assert_eq!(truth, Truth::Yes, "{why}");
-        // 0.171.0 still selects the family, but its subgraph has unreviewed members: never PASS.
-        let (hits, got) = closed(&export("0.171.0"));
-        assert_eq!(hits, ["codex-app-server-v1"]);
+        // 0.171.0's agentMessage has moderation: it selects codex-app-server-v2 (CR-054), whose snapshot is 0.174.0's;
+        // its subgraph differs from it (no promptWellbeingResults, CodexErrorInfo's older variants): never PASS
+        // (CR-054 section 6: 0.171.0's App Server stays unadmitted).
+        let (hits, got) = closed_in(&export("0.171.0"), "codex-app-server-v2");
+        assert_eq!(hits, ["codex-app-server-v2"]);
         let (truth, why) = got.expect("compared");
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        for named in [
+            "promptWellbeingResults",
+            "def/PromptWellbeingResult",
+            "def/AgentMessageModeration",
+            "def/CodexErrorInfo",
+        ] {
+            assert!(why.contains(named), "{named} in {why}");
+        }
+        // Measured against codex-app-server-v1's snapshot (the S1-c finding), its new members are still listed.
+        let family = table().family("codex-app-server-v1").expect("v1");
+        let (truth, why) = compare(
+            family,
+            &export("0.171.0"),
+            &Work::new(VALIDATION_BUDGET, None),
+        );
         assert_eq!(truth, Truth::Unknown, "{why}");
         for named in [
             "moderation",
@@ -1020,12 +1043,20 @@ mod tests {
     }
 
     #[test]
-    fn test_027_01_s2b3_schema_closed_is_not_run_on_the_snapshot_s_0_174_0() {
-        // M4-T11 S2-b3: the agent snapshot's codex 0.174.0 selects the family, but its subgraph still has the members
-        // the reviewed snapshot lacks (S2-b' decides moderation/display): undecided, never PASS.
-        let (hits, got) = closed(&export("0.174.0"));
-        assert_eq!(hits, ["codex-app-server-v1"]);
+    fn test_027_01_s2bp_schema_closed_passes_the_snapshot_s_0_174_0_on_codex_app_server_v2() {
+        // M4-T11 S2-b' (CR-054): the agent snapshot's codex 0.174.0 selects codex-app-server-v2 alone, and its reviewed
+        // subgraph equals v2's snapshot (moderation/display and every other new member decided); against v1's
+        // snapshot (S2-b3's finding) it still differs.
+        let (hits, got) = closed_in(&export("0.174.0"), "codex-app-server-v2");
+        assert_eq!(hits, ["codex-app-server-v2"]);
         let (truth, why) = got.expect("compared");
+        assert_eq!(truth, Truth::Yes, "{why}");
+        let family = table().family("codex-app-server-v1").expect("v1");
+        let (truth, why) = compare(
+            family,
+            &export("0.174.0"),
+            &Work::new(VALIDATION_BUDGET, None),
+        );
         assert_eq!(truth, Truth::Unknown, "{why}");
         for named in [
             "moderation",
@@ -1037,23 +1068,66 @@ mod tests {
     }
 
     #[test]
+    fn test_027_01_s2bp_the_moderation_member_selects_exactly_one_app_server_family() {
+        // ADR-043 decision 3 (CR049-103) with CR-054 section 3.1: codex-app-server-v1 requires that no agentMessage
+        // variant lists moderation, codex-app-server-v2 that one does; no schema selects both, whatever else it holds.
+        // 0.166.0: v1; 0.174.0: v2; 0.174.0 without moderation: v1 (and v1's comparison stays undecided: its other new
+        // members); 0.166.0 with a second agentMessage variant listing moderation: v2 alone (undecided: two variants).
+        let (hits, _) = closed(&export("0.166.0"));
+        assert_eq!(hits, ["codex-app-server-v1"]);
+        let (hits, _) = closed(&export("0.174.0"));
+        assert_eq!(hits, ["codex-app-server-v2"]);
+        let mut without = export("0.174.0");
+        agent_message(&mut without)["properties"]
+            .as_object_mut()
+            .expect("properties")
+            .remove("moderation");
+        let (hits, got) = closed(&without);
+        assert_eq!(hits, ["codex-app-server-v1"]);
+        let (truth, why) = got.expect("compared");
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        assert!(why.contains("contentTokenCount"), "{why}");
+        let mut two = export("0.166.0");
+        let mut copy = agent_message(&mut two).clone();
+        copy["properties"]["moderation"] = json!({"type": "null"});
+        two["definitions"]["ThreadItem"]["oneOf"]
+            .as_array_mut()
+            .expect("variants")
+            .push(copy);
+        let (hits, got) = closed_in(&two, "codex-app-server-v2");
+        assert_eq!(hits, ["codex-app-server-v2"]);
+        let (truth, why) = got.expect("compared");
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        assert!(why.contains("2 branches"), "{why}");
+    }
+
+    #[test]
     fn test_027_01_an_unreviewed_optional_member_keeps_old_frames_valid_but_schema_closed_not_run()
     {
-        let mut file = export("0.166.0");
-        agent_message(&mut file)["properties"]["moderation"] =
-            json!({"anyOf": [{"type": "object"}, {"type": "null"}], "default": null});
-        // The old frame is still valid under the new schema (draft-07 alone would pass it)...
-        let frame = json!({"method": "item/completed", "params": {"threadId": "t", "turnId": "r",
-            "completedAtMs": 1, "item": {"type": "agentMessage", "id": "m", "text": "x"}}});
-        let work = Work::new(VALIDATION_BUDGET, None);
-        assert_eq!(frame_valid(Some(&file), &frame, &work), Truth::Yes);
-        // ...and the closed comparison is still undecided.
-        let (truth, why) = closed(&file).1.expect("compared");
-        assert_eq!(truth, Truth::Unknown);
-        assert!(
-            why.contains("item/agentMessage") && why.contains("moderation"),
-            "{why}"
-        );
+        // An unreviewed optional member on v1's agentMessage (hohFuture), then the decision member itself (since
+        // CR-054 moderation selects codex-app-server-v2, whose snapshot this subgraph is not either).
+        for (member, family) in [
+            ("hohFuture", "codex-app-server-v1"),
+            ("moderation", "codex-app-server-v2"),
+        ] {
+            let mut file = export("0.166.0");
+            agent_message(&mut file)["properties"][member] =
+                json!({"anyOf": [{"type": "object"}, {"type": "null"}], "default": null});
+            // The old frame is still valid under the new schema (draft-07 alone would pass it)...
+            let frame = json!({"method": "item/completed", "params": {"threadId": "t", "turnId": "r",
+                "completedAtMs": 1, "item": {"type": "agentMessage", "id": "m", "text": "x"}}});
+            let work = Work::new(VALIDATION_BUDGET, None);
+            assert_eq!(frame_valid(Some(&file), &frame, &work), Truth::Yes);
+            // ...and the closed comparison of the family it selects is still undecided.
+            let (hits, got) = closed_in(&file, family);
+            assert_eq!(hits, [family], "{member}");
+            let (truth, why) = got.expect("compared");
+            assert_eq!(truth, Truth::Unknown, "{member}");
+            assert!(why.contains("item/agentMessage"), "{member}: {why}");
+            if member == "hohFuture" {
+                assert!(why.contains(member), "{why}");
+            }
+        }
     }
 
     #[test]
