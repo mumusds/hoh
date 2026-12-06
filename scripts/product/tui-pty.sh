@@ -31,6 +31,8 @@ python3 scripts/product/test_results.py --log "$log" --check-stdout
 HOH_TUI_MATRIX_RECORD="$record" cargo test -p hoh-app --locked --features tui-acceptance --test tui_matrix -- --test-threads=1 | tee "$matrix_log" || rc=$?
 if [[ -n "${HOH_EVIDENCE_DIR:-}" ]]; then
   python3 scripts/product/test_results.py --log "$matrix_log" --out "$HOH_EVIDENCE_DIR/test-results.jsonl"
+  # The finished-variant records the gate reads, also those of a failed matrix (T07S3B-R-352).
+  cp "$record" "$HOH_EVIDENCE_DIR/tui-matrix-variants.jsonl"
 fi
 [[ "$rc" -eq 0 ]] || exit "$rc"
 python3 scripts/product/test_results.py --log "$matrix_log" --check-stdout
@@ -46,9 +48,6 @@ arch = subprocess.check_output(["uname", "-m"], text=True).strip()
 print(f"{vals['ID']}-{vals['VERSION_ID']}-{arch}")
 PY
 )"
-if [[ -n "${HOH_EVIDENCE_DIR:-}" ]]; then
-  cp "$record" "$HOH_EVIDENCE_DIR/tui-matrix-variants.jsonl"  # the finished-variant records the gate reads
-fi
 python3 scripts/product/tui_matrix_gate.py --log "$matrix_log" --manifest "tests/fixtures/tui-matrix/${platform}.json" \
   --record "$record"
 passed="$(grep -h -Eo 'test result: [a-z]+\. [0-9]+ passed' "$log" "$matrix_log" | awk '{s+=$4} END {print s+0}')"

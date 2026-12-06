@@ -558,6 +558,11 @@ with open(sys.argv[1], "a") as out:
 PY
   printf '\n' >&2
   printf 'hoh host: verification reconciled host_epoch=3' >&2; printf '\n' >&2
+  if [[ -n "${HOH_FAKE_MATRIX_FAIL:-}" ]]; then
+    # A failed matrix: the variants that finished have still appended their records.
+    printf '\ntest result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+    exit 101
+  fi
   printf '\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
   exit 0
 fi
@@ -576,7 +581,7 @@ class TestLogStreams(unittest.TestCase):
     """M3QA-018 / DC-QA018: a check that parses libtest's result lines parses its stdout only; diagnostics of processes the
     tests start, on the inherited stderr, cannot break a result line. A failed build still fails the check, visibly."""
     SCRIPTS=('cargo-tests.sh','recovery.sh','tui-pty.sh')
-    def run_script(self,script,*args,env_extra=None):
+    def run_script(self,script,*args,env_extra=None,evidence_file=None):
         with tempfile.TemporaryDirectory(prefix='hoh-qa018-') as d:
             d=Path(d);product=d/'repo/scripts/product';product.mkdir(parents=True)
             for name in (script,'test_results.py'):shutil.copy(ROOT/'scripts/product'/name,product/name)
@@ -597,6 +602,9 @@ class TestLogStreams(unittest.TestCase):
             r=subprocess.run(['bash',str(product/script),*args],capture_output=True,text=True,env=env,timeout=60)
             path=evidence/'test-results.jsonl'
             results=[(x['test_id'],x['status']) for x in map(json.loads,path.read_text().splitlines())] if path.exists() else []
+            if evidence_file is not None:
+                kept=evidence/evidence_file
+                return r,results,(kept.read_text() if kept.exists() else None)
             return r,results
     def args(self,script):
         return ('integration',) if script=='cargo-tests.sh' else ()
@@ -617,6 +625,19 @@ class TestLogStreams(unittest.TestCase):
                 self.assertIn('test test_001_01_first ... ok\n',r.stdout)
                 self.assertIn('hoh host: verification reconciled host_epoch=3\n',r.stderr)
                 self.assertNotIn('hoh host:',r.stdout)
+    def test_r352_the_variant_records_reach_the_evidence_also_when_the_matrix_fails(self):
+        """T07S3B-R-352: tui-pty.sh copies the matrix's finished-variant records into the check's evidence before it looks
+        at the matrix's exit code, so a failed matrix keeps what its variants recorded."""
+        for fails in (False,True):
+            with self.subTest(matrix_fails=fails):
+                r,_results,kept=self.run_script('tui-pty.sh',env_extra={'HOH_FAKE_MATRIX_FAIL':'1'} if fails else {},
+                                                evidence_file='tui-matrix-variants.jsonl')
+                self.assertEqual(r.returncode,101 if fails else 0,r.stdout+r.stderr)
+                self.assertIsNotNone(kept,'no tui-matrix-variants.jsonl in the evidence')
+                records=[json.loads(line) for line in kept.splitlines()]
+                self.assertEqual([(x['path'],x['tmux_mouse']) for x in records],
+                                 [('direct',False),('ssh',False),('tmux',False),('tmux',True),
+                                  ('ssh-tmux',False),('ssh-tmux',True)])
     def test_qa018_a_build_error_fails_the_check_and_stays_visible(self):
         for script in self.SCRIPTS:
             with self.subTest(script=script):
