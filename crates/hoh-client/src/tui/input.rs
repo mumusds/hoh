@@ -1392,7 +1392,7 @@ mod tests {
         let mut d = Decoder::default();
         d.feed(b"\x1b[<0;3");
         assert_eq!(d.next(false), None);
-        slow_draw_wake(&mut d, SEQUENCE_LIMIT);
+        slow_draw_wake(&mut d, SEQUENCE_LIMIT, true);
         d.feed(rest);
         let events: Vec<_> = std::iter::from_fn(|| d.next(false)).collect();
         assert_eq!(events, typed, "the report is dropped, its rest typed");
@@ -1407,7 +1407,7 @@ mod tests {
         d.feed(b"\x1b[<0;3");
         assert_eq!(d.next(false), None);
         for _ in 0..5 {
-            slow_draw_wake(&mut d, Duration::from_millis(200));
+            slow_draw_wake(&mut d, Duration::from_millis(200), false);
         }
         let deadline = d.deadline().unwrap();
         assert!(
@@ -1429,7 +1429,7 @@ mod tests {
         d.feed(b"\x1b[<0;3");
         assert_eq!(d.next(false), None);
         for _ in 0..3 {
-            slow_draw_wake(&mut d, Duration::from_millis(200));
+            slow_draw_wake(&mut d, Duration::from_millis(200), true);
         }
         let deadline = d.deadline().unwrap();
         assert!(
@@ -1449,21 +1449,42 @@ mod tests {
             "the new sequence is timed from its own ESC [: {left:?} left"
         );
         for _ in 0..3 {
-            slow_draw_wake(&mut d, Duration::from_millis(200));
+            slow_draw_wake(&mut d, Duration::from_millis(200), true);
         }
         assert!(d.deadline().unwrap() <= Instant::now());
     }
 
-    /// One wake-up of the event loop during a SIGWINCH stream (`tui.rs` `event_loop`): the redraw takes `busy`,
-    /// typed bytes may already be queued in the terminal when it ends, and the loop makes its decoder calls before
-    /// it waits again. It makes none: the draw's time counts against the 500 ms like any other (T07S3B-R-209).
-    fn slow_draw_wake(d: &mut Decoder, busy: Duration) {
-        d.age(busy);
+    /// One wake-up of the event loop during a SIGWINCH stream: the loop's own step before its wait (`tui.rs`
+    /// `paint_then_wait`, which `event_loop` waits through, T07S3B-R-350), with a redraw that takes `busy` of
+    /// wall-clock time and a terminal that has typed bytes `queued` when the redraw ends (poll then reports input
+    /// at once) or none (the next SIGWINCH interrupts the wait). Returns how long the step asked poll to wait.
+    fn slow_draw_wake(d: &mut Decoder, busy: Duration, queued: bool) -> Duration {
+        let mut asked = None;
+        let woke = super::super::paint_then_wait(
+            d,
+            || {
+                std::thread::sleep(busy);
+                Ok(())
+            },
+            |timeout| {
+                asked = Some(timeout);
+                Ok(if queued {
+                    super::super::Wait::Input
+                } else {
+                    super::super::Wait::Interrupted
+                })
+            },
+        );
+        if let Err(e) = woke {
+            panic!("the step's draw and wait failed: {e}");
+        }
+        asked.expect("the step waits")
     }
 
     /// T07S3B-R-209, fix 2 (lead ruling): CR-028 section 4 bounds an unfinished `ESC [` / `ESC O` sequence at
     /// 500 ms of wall-clock time from its first two bytes, whatever the draws take. A SIGWINCH stream redraws for
-    /// 200 ms at every wake-up while typed bytes are queued: at no wake-up does the loop wait past 500 ms after
+    /// 200 ms at every wake-up while typed bytes are queued, through the loop's own step before its wait
+    /// (`paint_then_wait`, T07S3B-R-350): at no wake-up does the loop wait past 500 ms after
     /// `ESC [` / `ESC O`, 600 ms after them the sequence has expired, and the bytes read then are decoded after it
     /// is settled, as if typed alone, never joined to it.
     #[test]
@@ -1491,9 +1512,8 @@ mod tests {
             assert_eq!(d.next(false), None, "{start:?}");
             let mut elapsed = Duration::ZERO;
             for _ in 0..3 {
-                slow_draw_wake(&mut d, busy);
+                let wait = slow_draw_wake(&mut d, busy, true);
                 elapsed += busy;
-                let wait = super::super::input_wait(&d);
                 assert!(
                     wait <= SEQUENCE_LIMIT.saturating_sub(elapsed),
                     "{start:?}: {elapsed:?} after it the loop still waits {wait:?}"

@@ -1719,8 +1719,12 @@ fn event_loop(
             dirty = true;
         }
         // Paint before waiting, so a frame that only changed from SSE is on screen.
-        paint(&mut terminal, app, &mut dirty)?;
-        let idle = match wait(&stdin, input_wait(&decoder))? {
+        let woke = paint_then_wait(
+            &mut decoder,
+            || paint(&mut terminal, app, &mut dirty),
+            |timeout| wait(&stdin, timeout),
+        )?;
+        let idle = match woke {
             Wait::Input => {
                 // A signal that came while the loop drew (a held terminal blocks the write) ends it before it reads
                 // what was typed after the signal (M1T08R-19).
@@ -2016,6 +2020,21 @@ fn input_wait(decoder: &input::Decoder) -> Duration {
                 .min(SEQUENCE_WAIT)
         }),
     }
+}
+
+/// The loop's step before its wait, and the wait (T07S3B-R-350): draw what changed, then wait no longer than what
+/// `decoder` holds allows. Nothing here moves a deadline: an unfinished `ESC [` / `ESC O` sequence is settled 500 ms
+/// of wall-clock time after its first two bytes, however long the draw took and whether or not typed bytes are
+/// already queued (CR-028 section 4, T07S3B-R-209). `event_loop` waits only through this, and the decoder's R-209
+/// tests drive it with a slow draw. The decoder is lent mutably: whatever the loop does to it between its draw and
+/// its wait belongs here, where those tests see it.
+fn paint_then_wait(
+    decoder: &mut input::Decoder,
+    paint: impl FnOnce() -> std::io::Result<()>,
+    wait: impl FnOnce(Duration) -> std::io::Result<Wait>,
+) -> std::io::Result<Wait> {
+    paint()?;
+    wait(input_wait(decoder))
 }
 
 /// How a wait for input ended.
