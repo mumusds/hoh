@@ -1101,3 +1101,112 @@ async fn test_011_05_s2bp_fix1_c_f_the_attempt_end_gives_each_never_completed_he
     );
     Ok(())
 }
+
+/// Fails every write commit while armed (the attempt end's transaction rolls back).
+#[derive(Debug, Default)]
+struct FailCommits(std::sync::atomic::AtomicBool);
+impl crate::persistence::FaultHooks for FailCommits {
+    fn before_commit(&self) -> Result<(), crate::persistence::PersistError> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(crate::persistence::PersistError::Storage(
+                "test fault: the commit fails".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// S2BP-R-304 (review A3): a registration kept for an attempt's end ([`Store::keep_unwritten_public`]) is removed once
+/// the attempt-end transaction that wrote it commits, never before: an end whose commit fails keeps it for the next try,
+/// which writes it (with its gap) once and then lets it go.
+#[tokio::test]
+async fn test_011_05_s2bp_fix2_r304_a_kept_registration_goes_once_the_end_that_wrote_it_commits()
+-> R {
+    use crate::persistence::{Ending, Observed};
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".hoh/state.db");
+    let faults = std::sync::Arc::new(FailCommits::default());
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            faults: faults.clone(),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    Connection::open(&path)?.execute_batch(SESSION_WORLD)?;
+    let now = crate::time::parse_rfc3339("2026-11-07T00:00:00Z").ok_or("time")?;
+    let (attempt, epoch) = running_in_session(&store, now).await?;
+    store.keep_unwritten_public(&attempt, epoch, vec![registration("lost", 9)]);
+    assert_eq!(store.unwritten_public(&attempt).len(), 1);
+    let ending = Ending {
+        success: false,
+        detail: "CANCELLED".into(),
+        class: crate::retry::FailureClass::Transient { retry_after: None },
+        at: now + std::time::Duration::from_secs(1),
+        draw: 0,
+        observed: Observed::default(),
+        unknown_effect: false,
+    };
+    faults.0.store(true, Ordering::SeqCst);
+    assert!(
+        store
+            .runner_finished(&attempt, ending.clone())
+            .await
+            .is_err()
+    );
+    faults.0.store(false, Ordering::SeqCst);
+    assert_eq!(
+        store.unwritten_public(&attempt).len(),
+        1,
+        "a rolled-back end keeps it"
+    );
+    assert!(store.runner_finished(&attempt, ending).await?);
+    assert!(
+        store.unwritten_public(&attempt).is_empty(),
+        "the committed end that wrote it lets it go"
+    );
+    let conn = Connection::open(&path)?;
+    let count = |kind: &str| -> rusqlite::Result<i64> {
+        conn.query_row(
+            "SELECT count(*) FROM events WHERE kind=?1 AND json_extract(payload_json,'$.native_item_id') LIKE '%/message/lost'",
+            [kind],
+            |r| r.get(0),
+        )
+    };
+    assert_eq!(count("public.diagnostic")?, 1);
+    assert_eq!(count("public.gap")?, 1);
+    Ok(())
+}
+
+/// S2BP-R-304 (review A3): past [`writer::UNWRITTEN_MAX`] registrations the oldest by insertion go, whatever the order
+/// of their attempts' ids: an attempt kept first loses its oldest; one kept later, with an id that sorts first, keeps
+/// all of its own.
+#[test]
+fn test_011_05_s2bp_fix2_r304_unwritten_evicts_the_oldest_by_insertion() {
+    let unwritten = super::super::writer::Unwritten::default();
+    let max = super::super::writer::UNWRITTEN_MAX;
+    let early: Vec<PublicPart> = (0..max as u64)
+        .map(|i| registration(&format!("early-{i}"), i))
+        .collect();
+    unwritten.keep("p/z-kept-first", 1, early);
+    let late: Vec<PublicPart> = (0..100u64)
+        .map(|i| registration(&format!("late-{i}"), i))
+        .collect();
+    unwritten.keep("p/a-kept-later", 1, late.clone());
+    let kept_late: Vec<PublicPart> = unwritten
+        .of("p/a-kept-later")
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(kept_late, late, "the later attempt keeps all of its own");
+    let kept_early = unwritten.of("p/z-kept-first");
+    assert_eq!(kept_early.len(), max - 100);
+    assert_eq!(
+        kept_early.first().map(|(_, p)| p.block_key.clone()),
+        Some("message/early-100".to_owned()),
+        "its oldest went first"
+    );
+}
