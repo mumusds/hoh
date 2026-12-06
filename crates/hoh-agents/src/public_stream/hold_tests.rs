@@ -919,11 +919,13 @@ fn test_011_05_s2bp_codex_app_server_v1_still_streams_its_final_answers() {
 #[test]
 fn test_011_05_s2bp_fix1_e_a_held_item_id_reused_by_another_item_type_publishes_nothing() {
     // M4-T11 S2-b' fix 1 (review A probe reviewer_a_held_item_id_cannot_change_type_to_publish_body): an item frame of
-    // another type naming a held answer's item id (a tool's item/started or item/completed, whatever its own output)
-    // is no item of its own: nothing of it is published (it would carry the held text past the hold), a diagnostic
-    // names the reuse and a gap marks its block, never complete; the held answer's own completion after it is
-    // decided as before (here hidden: its notice). Before and after the held message's decision, with and without
-    // coalescing.
+    // another type naming a held answer's item id (a tool's item/completed, whatever its own output) is no item of its
+    // own: nothing of it is published (it would carry the held text past the hold), a diagnostic names the reuse and a
+    // gap marks its block, never complete. The normaliser takes one frame per method and item id (`native_seen`): the
+    // tool's item/started repeats the held message's and is dropped as a duplicate; before the held message's decision
+    // its own item/completed then repeats the tool's and is dropped too, so the answer stays registered, never
+    // published (the attempt's end gives its block the gap); after the decision (here hidden: its notice) both tool
+    // frames are duplicates. With and without coalescing.
     for coalescing in [false, true] {
         for ty in ["commandExecution"] {
             for decided_first in [false, true] {
@@ -967,17 +969,39 @@ fn test_011_05_s2bp_fix1_e_a_held_item_id_reused_by_another_item_type_publishes_
                 assert!(
                     !parts
                         .iter()
-                        .any(|p| p.block_key == "tool/ans" && p.complete),
+                        .any(|p| p.block_key == "tool/ans"
+                            && (p.complete || p.kind != PublicKind::Gap)),
                     "{label}: {parts:?}"
                 );
-                assert!(
-                    parts.iter().any(|p| p.kind == PublicKind::Diagnostic
-                        && p.activity.as_deref() == Some("final_answer_item_id_reused")),
-                    "{label}: the reuse is diagnosed: {parts:?}"
-                );
+                assert_eq!(registrations(&parts, "message/ans").len(), 1, "{label}");
+                let reused = parts.iter().any(|p| {
+                    p.kind == PublicKind::Diagnostic
+                        && p.activity.as_deref() == Some("final_answer_item_id_reused")
+                });
                 let notice = messages(&parts, "message/ans");
-                assert_eq!(notice.len(), 1, "{label}: {parts:?}");
-                assert!(notice[0].text.starts_with("回答已被替换"), "{label}");
+                if decided_first {
+                    assert!(
+                        !reused,
+                        "{label}: both tool frames are duplicates: {parts:?}"
+                    );
+                    assert_eq!(notice.len(), 1, "{label}: {parts:?}");
+                    assert!(notice[0].text.starts_with("回答已被替换"), "{label}");
+                } else {
+                    assert!(reused, "{label}: the reuse is diagnosed: {parts:?}");
+                    assert_eq!(
+                        gaps_on(&parts, "tool/ans")
+                            .iter()
+                            .map(|p| p.activity.as_deref())
+                            .collect::<Vec<_>>(),
+                        [Some("final_answer_item_id_reused")],
+                        "{label}: {parts:?}"
+                    );
+                    assert!(notice.is_empty(), "{label}: {parts:?}");
+                    assert!(
+                        !on_block(&parts, "message/ans").iter().any(|p| p.complete),
+                        "{label}: {parts:?}"
+                    );
+                }
             }
         }
     }
@@ -1100,4 +1124,162 @@ fn test_011_05_s2bp_fix1_every_held_prefix_end_and_reordering_publishes_nothing(
     ));
     parts.extend(n.flush());
     assert!(leaks(&parts).is_none(), "{parts:?}");
+}
+
+#[test]
+fn test_011_05_s2bp_fix1_every_unrecognised_decision_shape_fails_closed() {
+    // Adopted from review A's probe reviewer_a_decision_shapes_fail_closed (it passed on 416be5cb: no finding, kept as
+    // a regression test): from the four recognised decisions (show, hide, block protection, block cyber), every member
+    // of the wrong type, missing, out of range, of an unknown kind or with an unreviewed member is a decision HoH does
+    // not recognise, and a held answer completed with it publishes no piece of its text.
+    use super::hold::{Display, decision};
+    let show = json!({"moderated": false, "display": {"mode": "show", "version": 1, "trustedContacts": "skip", "annotation": null}});
+    let hide = json!({"moderated": true, "display": {"mode": "hide", "version": 1, "replacement": {"kind": "wellbeingPromptHelpline"}}});
+    let protection = json!({"moderated": true, "display": {"mode": "block", "version": 1, "reason": {"kind": "protection", "protectionType": "private"}}});
+    let cyber = json!({"moderated": true, "display": {"mode": "block", "version": 1, "reason": {"kind": "cyber", "trustedAccess": false}}});
+    let mut rejected: Vec<Value> = vec![
+        json!(false),
+        json!(7),
+        json!("private"),
+        json!([]),
+        json!({}),
+        json!({"moderated": true}),
+        json!({"moderated": true, "display": null}),
+    ];
+    let bads = [
+        Value::Null,
+        json!(false),
+        json!(0),
+        json!(1.0),
+        json!("private"),
+        json!([]),
+        json!({}),
+    ];
+    let with = |base: &Value, change: &dyn Fn(&mut Value)| {
+        let mut x = base.clone();
+        change(&mut x);
+        x
+    };
+    for base in [&show, &hide, &protection, &cyber] {
+        for value in &bads {
+            if !value.is_boolean() {
+                rejected.push(with(base, &|x| x["moderated"] = value.clone()));
+            }
+            if !value.is_null() && !value.is_object() {
+                rejected.push(with(base, &|x| x["display"] = value.clone()));
+            }
+            rejected.push(with(base, &|x| x["display"]["mode"] = value.clone()));
+            rejected.push(with(base, &|x| x["display"]["version"] = value.clone()));
+            if !value.is_null() && !value.is_array() {
+                rejected.push(with(base, &|x| x["promptWellbeingResults"] = value.clone()));
+            }
+        }
+        rejected.push(with(base, &|x| {
+            x.as_object_mut().expect("object").remove("moderated");
+        }));
+        for key in ["mode", "version"] {
+            rejected.push(with(base, &|x| {
+                x["display"].as_object_mut().expect("object").remove(key);
+            }));
+        }
+        rejected.push(with(base, &|x| x["unreviewed"] = json!("private")));
+        rejected.push(with(base, &|x| {
+            x["display"]["unreviewed"] = json!("private")
+        }));
+        for v in [json!(-1), json!(0), json!(2)] {
+            rejected.push(with(base, &|x| x["display"]["version"] = v.clone()));
+        }
+    }
+    for v in bads.iter().chain([json!("future")].iter()) {
+        rejected.push(with(&show, &|x| {
+            x["display"]["trustedContacts"] = v.clone()
+        }));
+        if !v.is_null() {
+            rejected.push(with(&show, &|x| x["display"]["annotation"] = v.clone()));
+        }
+        rejected.push(with(&hide, &|x| x["display"]["replacement"] = v.clone()));
+        for base in [&protection, &cyber] {
+            rejected.push(with(base, &|x| x["display"]["reason"] = v.clone()));
+        }
+    }
+    for (base, key) in [
+        (&show, "trustedContacts"),
+        (&hide, "replacement"),
+        (&protection, "reason"),
+        (&cyber, "reason"),
+    ] {
+        rejected.push(with(base, &|x| {
+            x["display"].as_object_mut().expect("object").remove(key);
+        }));
+    }
+    for (base, child) in [
+        (&hide, "replacement"),
+        (&protection, "reason"),
+        (&cyber, "reason"),
+    ] {
+        rejected.push(with(base, &|x| {
+            x["display"][child]["extra"] = json!("private")
+        }));
+        rejected.push(with(base, &|x| {
+            x["display"][child]["kind"] = json!("future")
+        }));
+        rejected.push(with(base, &|x| {
+            x["display"][child]
+                .as_object_mut()
+                .expect("object")
+                .remove("kind");
+        }));
+    }
+    for v in &bads {
+        if !v.is_string() {
+            rejected.push(with(&protection, &|x| {
+                x["display"]["reason"]["protectionType"] = v.clone()
+            }));
+        }
+        if !v.is_null() && !v.is_boolean() {
+            rejected.push(with(&cyber, &|x| {
+                x["display"]["reason"]["trustedAccess"] = v.clone()
+            }));
+        }
+    }
+    rejected.push(with(&protection, &|x| {
+        x["display"]["reason"]
+            .as_object_mut()
+            .expect("object")
+            .remove("protectionType");
+    }));
+    for annotation in [
+        json!({"kind": "future", "subject": "answer"}),
+        json!({"kind": "wellbeingHelpline", "subject": "future"}),
+        json!({"kind": "wellbeingHelpline"}),
+        json!({"kind": "wellbeingHelpline", "subject": "answer", "extra": "private"}),
+    ] {
+        rejected.push(with(&show, &|x| {
+            x["display"]["annotation"] = annotation.clone()
+        }));
+    }
+    assert_eq!(rejected.len(), 227, "review A's count of shapes");
+    for (i, v) in rejected.iter().enumerate() {
+        assert!(
+            matches!(decision(Some(v)), Display::Unrecognised(_)),
+            "case {i}: {v} -> {:?}",
+            decision(Some(v))
+        );
+        let mut n = held(true);
+        let mut parts = feed_all(
+            &mut n,
+            &before_completion("ans", Some(json!("final_answer"))),
+        );
+        parts.extend(n.feed(
+            &completed(item(
+                "ans",
+                &held_text(),
+                Some(json!("final_answer")),
+                &[("moderation", v.clone())],
+            )),
+            5,
+        ));
+        parts.extend(n.flush());
+        assert!(leaks(&parts).is_none(), "case {i}: {parts:?}");
+    }
 }

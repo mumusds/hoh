@@ -1525,7 +1525,9 @@ mod tests {
     #[test]
     fn test_027_01_t11s1c_100_a_keyword_outside_the_reviewed_sets_fails_closed() {
         // Each keyword family the comparison does not walk: a $ref inside it would never be followed, so a change of
-        // what it references would stay invisible. The reason names the keyword.
+        // what it references would stay invisible. The reason names the keyword. On the agentMessage variant itself
+        // such a keyword leaves the variant no closed object, so it selects no family at all (DC-S2BP-CLOSED, M4-T11
+        // S2-b' fix 1: nothing is compared); on a member's schema the family is selected and its comparison refuses.
         let refused = [
             (
                 "patternProperties",
@@ -1547,7 +1549,14 @@ mod tests {
             ("x-hoh-unknown", json!({"$ref": "#/definitions/ByteRange"})),
         ];
         for (keyword, value) in refused {
-            let (_, got) = mutant(|f| agent_message(f)[keyword] = value.clone());
+            let (hits, got) = mutant(|f| agent_message(f)[keyword] = value.clone());
+            assert!(
+                hits.is_empty() && got.is_none(),
+                "{keyword}: {hits:?} {got:?}"
+            );
+            let (hits, got) =
+                mutant(|f| agent_message(f)["properties"]["text"][keyword] = value.clone());
+            assert_eq!(hits, ["codex-app-server-v1"], "{keyword}");
             let (truth, why) = got.expect("compared");
             assert_eq!(truth, Truth::Unknown, "{keyword}: {why}");
             assert!(

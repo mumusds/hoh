@@ -516,7 +516,9 @@ NOT_RUN（违背“0.166.0 行为不变”）；且 agentMessage 的发布语义
   而不是空消息：空消息部件会被读成“空回答”，CR 禁止以空块充当替换。判定到达时（show/hide/block/无法识别）在同一块上
   追加完成的部件。状态仍为每条消息一个定长枚举。
 - 被扣留消息的 item id 被其他类型的 item 复用（修复轮 1，审查 A (e)）：该 item 什么都不发布（它的输出可能就是被扣留的
-  正文），只得诊断 `final_answer_item_id_reused`，并在它会写的每个块上记同名缺口；被扣留消息本身之后的完成帧照常按判定发布。
+  正文），只得诊断 `final_answer_item_id_reused`，并在它会写的每个块上记同名缺口。规范化器按（方法，item id）只取一帧：
+  工具的 item/started 与被扣留消息的相同而作为重复帧丢弃；被扣留消息自己的 item/completed 若在工具的之后到来，也是重复帧，
+  于是该回答不发布，块停在登记状态，attempt 结束时得到缺口（判定已先到时，工具的两帧都是重复帧）。
 - 回合的最终文本（`final_text`，修复轮 1，审查 A (b)）：它是 `input.applied.answer`、监督决定行与验证报告的来源
   （`persistence/inputs.rs` 的 `finish`、`host/product.rs`、`host/completion.rs`），取最后一个在回合结束前完成的
   agentMessage：判定允许整段发布时为其正文，否则为 HoH 代替它发布的通知（hide/block/无法识别），绝不含正文的任何部分；
