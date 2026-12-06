@@ -652,9 +652,36 @@ fn activity_scenario(delay_other_handoff: bool) -> R {
             binding(&s_rebound, "commander").and_then(|b| b["last_activity_at"].as_str()),
             Some("unknown")
         );
-        // ConfigureTeam/handover writes are drained too, including other runs' checkpoints.
-        // The test never answers the stall question: epoch 2 has no wake left to execute.
+        // ConfigureTeam affects the bootstrap too. A checkpoint is not a delivery barrier:
+        // wait for every runtime session.start ACK and both runs' supervision before Focus.
+        // The test never answers either question, so no new producer can start in the window.
         await_supervision_before_menu(&world, &run)?;
+        for expected_run in [&bootstrap, &run] {
+            let deliveries = world.rows(&format!(
+                "SELECT h.handoff_id, h.run_id, h.to_role, h.state, o.state AS outbox_state, \
+                 (SELECT count(*) FROM events e WHERE e.run_id = h.run_id AND e.kind = 'handoff.delivered' \
+                  AND json_extract(e.payload_json, '$.message_id') = h.handoff_id) AS delivered_events, \
+                 (SELECT count(*) FROM receipts r WHERE r.message_id = h.handoff_id \
+                  AND json_extract(r.result_json, '$.session_id') = b.session_id \
+                  AND json_extract(r.result_json, '$.role_epoch') = h.role_epoch) AS receipts \
+                 FROM handoffs h JOIN outbox o ON o.message_id = h.handoff_id \
+                 JOIN role_bindings b ON b.run_id = h.run_id AND b.role = h.to_role \
+                 WHERE h.run_id = '{expected_run}' AND h.role_epoch = 2 \
+                   AND h.to_role IN ('commander', 'developer') ORDER BY h.to_role"
+            ))?;
+            assert_eq!(
+                deliveries.len(),
+                2,
+                "both rebound roles must deliver: {deliveries:?}"
+            );
+            for delivery in &deliveries {
+                assert_eq!(delivery["state"], "DELIVERED", "{delivery}");
+                assert_eq!(delivery["outbox_state"], "ACKED", "{delivery}");
+                assert_eq!(delivery["delivered_events"], 1, "{delivery}");
+                assert_eq!(delivery["receipts"], 1, "{delivery}");
+            }
+            eprintln!("S4 rebind delivery proof: {deliveries:?}");
+        }
         assert_eq!(
             world.query(&format!(
                 "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \

@@ -7,13 +7,22 @@ use crate::{
 };
 use std::time::Duration;
 
+// The runner can deliver these even when their run is BLOCKED. A team checkpoint only
+// prepares them; receipt + ACKED + handoff.delivered commit later (FLAKE-20).
+const PENDING_SESSION_STARTS: &str = "FROM outbox o JOIN runs r ON r.run_id = o.run_id \
+     WHERE r.state NOT IN ('CANCELLED', 'FAILED', 'COMPLETED', 'INCOMPLETE') \
+       AND o.state <> 'ACKED' AND json_extract(o.payload_json, '$.notice') = 'runtime' \
+       AND json_extract(o.payload_json, '$.kind') = 'session.start'";
+
 /// Wait until Commander supervision has settled for `run` (FLAKE-17 / T06S4-105 pattern):
 /// at least `min_iterations` `iteration.completed` events committed, zero PENDING supervisor triggers,
 /// zero open commander tasks, zero in-flight attempts except an optional `held_task` parked on its
 /// gate, `supervisor_cursor.last_handled_seq >= max(seq)` for the run, and zero undisposed
 /// `supervisor.output` events. When `expect_end_triggers` is true (all work tasks accepted), also
 /// requires `iteration.completed`, `milestone_ready`, and `release_request` triggers to be HANDLED
-/// with SETTLED commander turns.
+/// with SETTLED commander turns. Every other run must be BLOCKED on its test-controlled
+/// question or ended, with no in-flight attempt. Checkpoints, session.start deliveries and
+/// supervision are drained across the whole World before any global hold is captured.
 pub(super) fn s4_await_quiescent(
     world: &world::World,
     run: &str,
@@ -86,14 +95,21 @@ pub(super) fn s4_await_quiescent_tasks(
          AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.state NOT IN ('CANCELLED', 'FAILED', 'COMPLETED', 'INCOMPLETE') \
              AND r.config_revision < (SELECT coalesce(max(tr.revision), 0) FROM team_revisions tr \
                                       WHERE tr.project_id = r.project_id AND tr.state = 'APPLIED')) \
-         AND (SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING') = 0 \
+         AND NOT EXISTS (SELECT 1 {PENDING_SESSION_STARTS}) \
+         AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.run_id <> '{run}' \
+             AND r.state NOT IN ('BLOCKED', 'CANCELLED', 'FAILED', 'COMPLETED', 'INCOMPLETE')) \
+         AND NOT EXISTS (SELECT 1 FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+             WHERE t.run_id <> '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) \
+         AND (SELECT count(*) FROM supervisor_triggers WHERE state = 'PENDING') = 0 \
          {inflight_clause}\
-         AND (SELECT count(*) FROM tasks WHERE run_id = '{run}' AND role = 'commander' \
+         AND (SELECT count(*) FROM tasks WHERE role = 'commander' \
               AND state NOT IN ('IMPLEMENTED', 'CANCELLED', 'ACCEPTED')) = 0 \
-         AND CAST((SELECT coalesce(last_handled_seq, -1) FROM supervisor_cursor WHERE run_id = '{run}') AS INTEGER) \
-             >= CAST((SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}') AS INTEGER) \
-         AND (SELECT count(*) FROM events o WHERE o.run_id = '{run}' AND o.kind = 'supervisor.output' \
-              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = '{run}' \
+         AND NOT EXISTS (SELECT 1 FROM runs r \
+             WHERE r.state NOT IN ('CANCELLED', 'FAILED', 'COMPLETED', 'INCOMPLETE') \
+               AND coalesce((SELECT last_handled_seq FROM supervisor_cursor WHERE run_id = r.run_id), -1) \
+                   < (SELECT coalesce(max(seq), 0) FROM events WHERE run_id = r.run_id)) \
+         AND (SELECT count(*) FROM events o WHERE o.kind = 'supervisor.output' \
+              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = o.run_id \
                   AND e.kind IN ('supervisor.output_disposed', 'decision.applied', 'decision.rejected') \
                   AND json_extract(e.payload_json, '$.output_id') = json_extract(o.payload_json, '$.output_id'))) = 0 \
          THEN '1' ELSE '0' END"
@@ -117,9 +133,14 @@ pub(super) fn s4_await_quiescent_tasks(
             let max_seq = world.query(&format!(
                 "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
             ))?;
+            let pending_starts = world.rows(&format!(
+                "SELECT o.run_id, o.message_id, o.state {PENDING_SESSION_STARTS}"
+            ))?;
+            let runs =
+                world.rows("SELECT run_id, state, config_revision FROM runs ORDER BY run_id")?;
             return Err(format!(
                 "s4 run {run} not quiescent within 60s: pending_triggers={pending} \
-                 inflight={inflight} cursor={cursor} max_seq={max_seq}"
+                 inflight={inflight} cursor={cursor} max_seq={max_seq}; runs={runs:?}; pending session.start={pending_starts:?}"
             )
             .into());
         }
@@ -134,13 +155,21 @@ pub(super) struct S4Hold<'a> {
     pub(super) max_seq: i64,
     pub(super) run_seq: i64,
     pub(super) attempts: serde_json::Value,
+    pending_session_starts: Vec<serde_json::Value>,
 }
 
 impl<'a> S4Hold<'a> {
     pub(super) fn capture(world: &'a world::World, run: &str) -> R<Self> {
         let held = Self::read(world, run)?;
+        if !held.pending_session_starts.is_empty() {
+            return Err(format!(
+                "cannot enter S4 hold: pending session.start {}",
+                serde_json::to_string(&held.pending_session_starts)?
+            )
+            .into());
+        }
         eprintln!(
-            "S4 hold: run={} max_seq={} run_seq={} attempts={}",
+            "S4 hold: run={} max_seq={} run_seq={} pending_session_starts=[] attempts={}",
             held.run, held.max_seq, held.run_seq, held.attempts
         );
         Ok(held)
@@ -151,6 +180,8 @@ impl<'a> S4Hold<'a> {
             .rows(&format!(
                 "SELECT (SELECT coalesce(max(seq), 0) FROM events) AS max_seq, \
                  (SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}') AS run_seq, \
+                 (SELECT json_group_array(json_object('message_id', o.message_id, 'run_id', o.run_id, \
+                     'role_epoch', o.role_epoch, 'state', o.state)) {PENDING_SESSION_STARTS}) AS pending_session_starts, \
                  (SELECT json_group_array(json_object('attempt_id', a.attempt_id, 'role', t.role, \
                      'role_epoch', a.role_epoch, 'state', a.state, 'task_state', t.state, 'started_at', a.started_at, 'ended_at', a.ended_at)) \
                   FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = '{run}') AS attempts"
@@ -166,6 +197,11 @@ impl<'a> S4Hold<'a> {
             max_seq: row["max_seq"].as_i64().ok_or("hold max seq missing")?,
             run_seq: row["run_seq"].as_i64().ok_or("hold run seq missing")?,
             attempts: serde_json::Value::Array(attempts),
+            pending_session_starts: serde_json::from_str(
+                row["pending_session_starts"]
+                    .as_str()
+                    .ok_or("hold pending session starts missing")?,
+            )?,
         })
     }
 

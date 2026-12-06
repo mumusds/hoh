@@ -12030,6 +12030,10 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
             std::thread::sleep(Duration::from_millis(50));
         }
 
+        // The explicitly advanced other run is now cancelled. Drain its supervision tail too
+        // before opening the global H1 UI window; the bootstrap stays on its unanswered question.
+        s4_await_quiescent(&world, &run, Some(&d2_task), 1, false)?;
+
         // Independent DB oracle for H1 in one query (never read from getRun).
         let seq_pair = world.query(&format!(
             "SELECT coalesce(max(seq), 0) || ',' || coalesce(max(CASE WHEN run_id = '{run}' THEN seq END), 0) FROM events"
