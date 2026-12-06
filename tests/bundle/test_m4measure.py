@@ -4536,6 +4536,72 @@ class BackfillLogReader(unittest.TestCase):
         segs=r.summary()['segments']
         self.assertTrue(segs[0]['deleted_while_held'],segs);self.assertEqual(segs[0]['bytes'],limit)
         self.assertTrue(r.reread().startswith(begin))
+    def rotation_case(self,limit,count,chunks,kills=True,attach_early=False):
+        """`chunks` emitted by the product's rotation in turn (the reader polling after each when `attach_early`), then
+        the record a subcase writes from the stopped clone's reread (backfill.log_fields) and attribute's codes."""
+        import backfill
+        self.dir=tmpdir(self);emit,_=self.product(limit,count);r=self.reader(limit,count)
+        for c in chunks:
+            emit(c)
+            if attach_early:r.poll()
+        r.poll()
+        hosts=[self.ident(11),self.ident(12)];k=[(hosts[0],hosts[1])] if kills else []
+        found,torn=backfill.records_of(r)
+        codes=[c for c,_ in self.bl.attribute(found,torn,hosts,k)]
+        return codes,dict(backfill.log_fields(r,found,torn,hosts,k),status='FAIL' if codes else 'PASS')
+    def resume_variant(self):
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('m4_r3_resume',ROOT/'crates/hoh-app/tests/m4_backfill/resume.py')
+        resume=importlib.util.module_from_spec(spec);spec.loader.exec_module(resume);return resume
+    def refused(self,variant,rec,forced,limit):
+        checks=self.resume_variant().rotation_checks(variant,rec,forced,limit)
+        return {c for c,ok in checks.items() if not ok}
+    def test_flake22_one_kill_boundary_tear_passes_the_rotation_variants(self):
+        # FLAKE-22: the SIGKILL may cut the killed host's last write(2) at a page boundary of host.log (no rotation
+        # involved): one torn fragment between its last record and the restarted host's first, which ADR-042 accepts.
+        # The rotation variants must accept it too; what they refuse is a tear at a segment boundary (below).
+        limit=2048;head=b'#'*(limit-20)+b'\n'
+        tear=self.line('progress',11,t=600)[:30]
+        first=[head,self.line('begin',11)+self.line('progress',11,t=500)+tear,
+               self.line('begin',12,t=600)+self.line('progress',12,t=1000)]
+        codes,rec=self.rotation_case(limit,2,first)
+        self.assertEqual(codes,[]);self.assertEqual([t['bytes'] for t in rec['torn']],[30])
+        self.assertEqual(self.refused('first_attach_after_rotation',rec,[(0,len(head))],limit),set(),rec)
+        # The rotation variant: the second prefill follows the kill, so the torn line runs into a '#' line.
+        filler=lambda used:b'#'*(limit-20-used)+b'\n'
+        killed=self.line('begin',11)+self.line('progress',11,t=500)+tear
+        tail=len(killed)-19
+        chunks=[head,killed,filler(tail),self.line('begin',12,t=600)+self.line('progress',12,t=1000)]
+        codes,rec=self.rotation_case(limit,2,chunks,attach_early=True)
+        self.assertEqual(codes,[]);self.assertEqual([t['whole_line'] for t in rec['torn']],[True])
+        self.assertEqual(self.refused('rotation',rec,[(0,len(head)),(1,tail+len(filler(tail)))],limit),set(),rec)
+    def test_flake22_a_tear_at_a_rotation_or_a_torn_crossing_begin_stays_refused(self):
+        limit=2048;head=b'#'*(limit-20)+b'\n';begin=self.line('begin',11);forced=[(0,len(head))]
+        restarted=self.line('begin',12,t=600)+self.line('progress',12,t=1000)
+        torn_checks={'no_torn_at_a_segment_boundary','torn_only_at_the_kill_boundary'}
+        lost_begin={'every_identity_one_begin','crossing_begins_are_records','killed_begin_crosses'}
+        with self.subTest('the crossing begin cut at the boundary, its tail lost'):
+            codes,rec=self.rotation_case(limit,2,[head,begin[:19],self.line('progress',11,t=500),restarted])
+            self.assertEqual(rec['torn'],[{'offset':len(head),'bytes':19,'whole_line':False}])
+            self.assertEqual(set(codes),{'BACKFILL_LOG_ORDER','BACKFILL_LOG_UNATTRIBUTED'})
+            self.assertEqual(self.refused('first_attach_after_rotation',rec,forced,limit),torn_checks|lost_begin)
+        with self.subTest('the crossing begin parsed as a torn line'):
+            broken=begin[:19]+begin[19:].replace(b'generation=2',b'generation=x')
+            codes,rec=self.rotation_case(limit,2,[head,broken,self.line('progress',11,t=500),restarted])
+            self.assertEqual(rec['torn'],[{'offset':len(head),'bytes':len(broken)-1,'whole_line':True}])
+            self.assertEqual(self.refused('first_attach_after_rotation',rec,forced,limit),torn_checks|lost_begin)
+        with self.subTest('the killed host\'s last write cut at a rotation: attribute accepts it, the variant does not'):
+            body=begin+self.line('progress',11,t=500);tear=self.line('progress',11,t=600)[:30]
+            fill=b'#'*(limit-(len(body)-19)-len(tear)-1)+b'\n'
+            codes,rec=self.rotation_case(limit,3,[head,body,fill,tear,restarted])
+            self.assertEqual(codes,[]);self.assertEqual(rec['torn'],[{'offset':2*limit-30,'bytes':30,'whole_line':False}])
+            self.assertEqual(self.refused('first_attach_after_rotation',rec,forced,limit),
+                             {'no_torn_at_a_segment_boundary','first_attach_two_segments'})
+        with self.subTest('two tears at the kill boundary'):
+            tear=self.line('progress',11,t=600)[:30]
+            codes,rec=self.rotation_case(limit,2,[head,begin+self.line('progress',11,t=500)+tear+b'\n'+tear,restarted])
+            self.assertEqual(codes,['BACKFILL_LOG_UNATTRIBUTED']);self.assertEqual(len(rec['torn']),2)
+            self.assertEqual(self.refused('first_attach_after_rotation',rec,forced,limit),{'torn_only_at_the_kill_boundary'})
     def test_the_resume_checkpoint_criteria(self):
         k,n=self.ident(11),self.ident(12)
         def rec(kind,who,t,h=1000,ready=False,g=2):

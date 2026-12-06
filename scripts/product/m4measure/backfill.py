@@ -252,6 +252,17 @@ def records_of(log):
     return found, torn
 
 
+def log_fields(log, found, torn, hosts, kills):
+    """The record's host.log fields after the final reread: the held segments, each identity's begin and last record
+    offsets, the torn fragments and the kill boundaries `attribute` accepts a torn fragment in."""
+    return {'log': log.summary(),
+            'offsets': {f'{i[0]}/{i[1]}': {
+                'begin': next((r.offset for r in found if r.identity == i and r.kind == 'begin'), None),
+                'last': max((r.offset for r in found if r.identity == i), default=None)} for i in hosts},
+            'torn': torn,
+            'kill_boundaries': backfill_log.kill_boundaries(found, hosts, kills)}
+
+
 def subcase(name, project, launch, *, deadline=None, **kw):
     """Run one clone (`_subcase`), every helper read in it clamped to the clone's deadline (pattern a, M4T03R23-100)."""
     end = deadline or (deadline_now() + BACKFILL_S)
@@ -491,11 +502,7 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         found, torn = records_of(log)
         kills = [(hosts[0], hosts[1])] if kill_it and len(hosts) == 2 else []
         bad += [{'code': c, 'detail': d} for c, d in backfill_log.attribute(found, torn, hosts, kills)]
-        rec['log'] = log.summary()
-        rec['offsets'] = {f'{i[0]}/{i[1]}': {
-            'begin': next((r.offset for r in found if r.identity == i and r.kind == 'begin'), None),
-            'last': max((r.offset for r in found if r.identity == i), default=None)} for i in hosts}
-        rec['torn'] = torn
+        rec.update(log_fields(log, found, torn, hosts, kills))
         if helper is not None and fixture_readback is not None:
             db = project / '.hoh/state.db'
             inv, facts = candidate_readback.invariants(helper, db, project / '.hoh/objects', fixture_readback, ranges,

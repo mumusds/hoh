@@ -53,7 +53,7 @@ def show(unit):
 
 def prefill(log):
     """Fill host.log with '#' lines to less than one backfill line short of LIMIT (the rotation variants' own fixture;
-    the release measurement never prefills)."""
+    the release measurement never prefills). Returns its length: where the line that crosses the rotation starts."""
     size = log.stat().st_size if log.exists() else 0
     left = LIMIT - size - 40
     assert left > 0, (size, LIMIT)
@@ -63,6 +63,30 @@ def prefill(log):
             f.write(b'#' * (n - 1) + b'\n')
             left -= n
     assert LIMIT - 64 < log.stat().st_size < LIMIT, log.stat().st_size
+    return log.stat().st_size
+
+
+def rotation_checks(variant, rec, forced, limit=LIMIT):
+    """The rotation variants' checks of a subcase record (pure data). `forced`: (segment order, offset in it) where
+    each prefill ended."""
+    checks = {}
+    segs = rec['log']['segments']
+    begins = [o['begin'] for o in rec['offsets'].values()]
+    checks['every_identity_one_begin'] = len(begins) == 2 and all(b is not None for b in begins)
+    checks['rotated_segments_full'] = all(s['bytes'] == limit for s in segs[:-1])
+    checks['no_torn_lines'] = rec['torn'] == []
+    bounds, base = [], 0
+    for s in segs:
+        bounds.append((base, base + s['bytes']))
+        base += s['bytes']
+    crossing = [b for b in begins if b is not None and any(lo < b < hi and b + 100 > hi for lo, hi in bounds)]
+    if variant == 'rotation':
+        checks['two_begins_cross_segments'] = len(crossing) == 2
+        checks['held_segment_deleted_and_read'] = any(s['deleted_while_held'] for s in segs)
+    else:
+        checks['first_attach_two_segments'] = [a['name'] for a in rec['log']['attach']] == ['host.log.1', 'host.log']
+        checks['killed_begin_crosses'] = len(crossing) >= 1
+    return checks
 
 
 def main(variant, project, unit, out):
@@ -71,17 +95,18 @@ def main(variant, project, unit, out):
     launch = backfill.Launch(client=lambda ledger: Client(project, ledger), unit=lambda pid: show(unit),
                              stop=lambda: systemctl('stop', unit))
     hooks = backfill.Hooks()
+    forced = []   # (segment order, offset in it) where each prefill ended: the next host's begin crosses there
     if variant == 'delayed_signal':
         hooks.signal_delay_s = 0.5
     elif variant == 'delayed_reread':
         hooks.reread_after_restart_progress = True
     elif variant in ('rotation', 'first_attach_after_rotation'):
-        prefill(hoh / 'host.log')
+        forced.append((0, prefill(hoh / 'host.log')))
         if variant == 'rotation':
             def before_restart():
                 # The drop-in's RestartSec leaves the time; no host may run while the test writes.
                 assert show(unit).get('MainPID') == '0', show(unit)
-                prefill(hoh / 'host.log')
+                forced.append((1, prefill(hoh / 'host.log')))
             hooks.before_restart = before_restart
         else:
             seen = {}
@@ -112,22 +137,7 @@ def main(variant, project, unit, out):
         checks['the_race_happened'] = rec.get('last_progress_is_restarted') is True
         checks['P_last_equals_the_immediate_reread'] = cp.get('P_last') == rec.get('P_last_immediate')
     if variant in ('rotation', 'first_attach_after_rotation'):
-        segs = rec['log']['segments']
-        begins = [o['begin'] for o in rec['offsets'].values()]
-        checks['every_identity_one_begin'] = len(begins) == 2 and all(b is not None for b in begins)
-        checks['rotated_segments_full'] = all(s['bytes'] == LIMIT for s in segs[:-1])
-        checks['no_torn_lines'] = rec['torn'] == []
-        bounds, base = [], 0
-        for s in segs:
-            bounds.append((base, base + s['bytes']))
-            base += s['bytes']
-        crossing = [b for b in begins if b is not None and any(lo < b < hi and b + 100 > hi for lo, hi in bounds)]
-        if variant == 'rotation':
-            checks['two_begins_cross_segments'] = len(crossing) == 2
-            checks['held_segment_deleted_and_read'] = any(s['deleted_while_held'] for s in segs)
-        else:
-            checks['first_attach_two_segments'] = [a['name'] for a in rec['log']['attach']] == ['host.log.1', 'host.log']
-            checks['killed_begin_crosses'] = len(crossing) >= 1
+        checks.update(rotation_checks(variant, rec, forced))
     print(json.dumps({'variant': variant, 'checks': checks, 'checkpoint': cp, 'P_seen': rec.get('P_seen'),
                       'first_ready_s': rec.get('first_ready_s'), 'kill_ready_s': rec.get('kill_ready_s'),
                       'kill_reconcile_s': rec.get('kill_reconcile_s'), 'failures': rec['failures']}, default=str))
