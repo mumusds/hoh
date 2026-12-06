@@ -1357,6 +1357,16 @@ impl Store {
         self.writer.keep_unwritten(attempt, epoch, parts);
     }
 
+    /// The registrations kept for `attempt`'s end ([`Store::keep_unwritten_public`]) not yet written by it (tests).
+    #[cfg(test)]
+    pub(crate) fn unwritten_public(&self, attempt: &str) -> Vec<crate::public_output::PublicPart> {
+        self.writer
+            .unwritten_of(attempt)
+            .into_iter()
+            .map(|(_, part)| part)
+            .collect()
+    }
+
     /// Record the gap of a public part whose body was dropped, in the part's place and with its attempt's identity
     /// (M4T09R-201); idempotent per native part.
     pub async fn record_public_gap(

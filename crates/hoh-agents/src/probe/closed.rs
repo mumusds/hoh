@@ -1247,6 +1247,115 @@ mod tests {
     }
 
     #[test]
+    fn test_027_01_s2bp_fix2_r400_a_thread_item_base_object_not_closed_or_unreviewed_selects_no_family_and_decides_nothing()
+     {
+        // S2BP-R-400 (review B2's probe P3; DC-S2BP-CLOSED extended to the ThreadItem node's base object): the members
+        // and combinators of definitions.ThreadItem itself, beside its oneOf, are every variant's too, so they are read
+        // through closed_object() like a variant's: a base object that is no closed object (allOf, $ref,
+        // additionalProperties true, patternProperties) or one with a member outside the reviewed shared set
+        // (completedAtMs and startedAtMs, as 0.166.0's, 0.171.0's and 0.174.0's exports have it) selects no family (the
+        // public group is only `_unselected/family_selection` NOT_RUN) and decides nothing (exec's
+        // display_decision_absent undecided), on each recorded export.
+        type Edit<'a> = Box<dyn Fn(&mut Value) + 'a>;
+        let shapes: Vec<(&str, Edit<'_>)> = vec![
+            (
+                "moderation",
+                Box::new(|t: &mut Value| t["properties"]["moderation"] = json!({"type": "null"})),
+            ),
+            (
+                "allOf",
+                Box::new(|t: &mut Value| {
+                    t["allOf"] = json!([{"properties": {"moderation": {"type": "null"}}}])
+                }),
+            ),
+            (
+                "$ref",
+                Box::new(|t: &mut Value| t["$ref"] = json!("#/definitions/AgentMessageModeration")),
+            ),
+            (
+                "additionalProperties",
+                Box::new(|t: &mut Value| t["additionalProperties"] = json!(true)),
+            ),
+            (
+                "patternProperties",
+                Box::new(|t: &mut Value| t["patternProperties"] = json!({"^m": {"type": "null"}})),
+            ),
+            (
+                "turnId",
+                Box::new(|t: &mut Value| t["properties"]["turnId"] = json!({"type": "string"})),
+            ),
+        ];
+        for version in ["0.166.0", "0.171.0", "0.174.0"] {
+            let recorded = export(version);
+            let base: Vec<&String> = recorded["definitions"]["ThreadItem"]["properties"]
+                .as_object()
+                .expect("the base object's properties")
+                .keys()
+                .collect();
+            assert_eq!(base, ["completedAtMs", "startedAtMs"], "{version}");
+            for (shape, edit) in &shapes {
+                let label = format!("{version} {shape}");
+                let mut file = recorded.clone();
+                edit(&mut file["definitions"]["ThreadItem"]);
+                let work = Work::new(VALIDATION_BUDGET, None);
+                let facts = facts(table(), &file, &work);
+                assert!(facts.hits.is_empty(), "{label}: {:?}", facts.hits);
+                assert!(facts.closed.is_empty(), "{label}: {:?}", facts.closed);
+                let (truth, why) = facts
+                    .display
+                    .get("codex-exec-v1")
+                    .cloned()
+                    .expect("exec's rule");
+                assert_eq!(truth, Truth::Unknown, "{label}: {why}");
+                assert!(why.contains(shape), "{label}: {why}");
+                let group = public::group(
+                    Transport::AppServer,
+                    Some(&facts),
+                    "implementation",
+                    "suite",
+                );
+                let cases: Vec<(&str, SuiteStatus)> =
+                    group.iter().map(|c| (c.case.as_str(), c.status)).collect();
+                assert_eq!(
+                    cases,
+                    [(
+                        public::case_name(
+                            Transport::AppServer,
+                            public::SENTINEL,
+                            public::FAMILY_SELECTION
+                        )
+                        .as_str(),
+                        SuiteStatus::NotRun
+                    )],
+                    "{label}"
+                );
+            }
+        }
+        // Unchanged: the recorded exports select and decide as before.
+        assert_eq!(closed(&export("0.166.0")).0, ["codex-app-server-v1"]);
+        assert_eq!(closed(&export("0.174.0")).0, ["codex-app-server-v2"]);
+        let (hits, got) = closed_in(&export("0.171.0"), "codex-app-server-v2");
+        assert_eq!(hits, ["codex-app-server-v2"]);
+        assert_eq!(got.expect("compared").0, Truth::Unknown);
+        for (version, want) in [
+            ("0.166.0", Truth::Yes),
+            ("0.171.0", Truth::No),
+            ("0.174.0", Truth::No),
+        ] {
+            let facts = facts(
+                table(),
+                &export(version),
+                &Work::new(VALIDATION_BUDGET, None),
+            );
+            assert_eq!(
+                facts.display.get("codex-exec-v1").map(|d| d.0),
+                Some(want),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
     fn test_027_01_s2bp_fix1_dc_closed_schema_closed_names_a_non_closed_variant_by_its_keyword() {
         // DC-S2BP-CLOSED: the comparison's account of a changed node reads its members through closed_object() too:
         // a variant that is no closed object is named with the keyword that opens it, not as members unchanged.

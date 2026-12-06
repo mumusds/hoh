@@ -921,11 +921,10 @@ fn test_011_05_s2bp_fix1_e_a_held_item_id_reused_by_another_item_type_publishes_
     // M4-T11 S2-b' fix 1 (review A probe reviewer_a_held_item_id_cannot_change_type_to_publish_body): an item frame of
     // another type naming a held answer's item id (a tool's item/completed, whatever its own output) is no item of its
     // own: nothing of it is published (it would carry the held text past the hold), a diagnostic names the reuse and a
-    // gap marks its block, never complete. The normaliser takes one frame per method and item id (`native_seen`): the
-    // tool's item/started repeats the held message's and is dropped as a duplicate; before the held message's decision
-    // its own item/completed then repeats the tool's and is dropped too, so the answer stays registered, never
-    // published (the attempt's end gives its block the gap); after the decision (here hidden: its notice) both tool
-    // frames are duplicates. With and without coalescing.
+    // gap marks its block, never complete. Fix 2 (DC-S2BP-REUSE): the id's hold state alone decides, the (method, id)
+    // dedup never does: before the held message's decision the tool's frames are the reuse and the answer stays held
+    // until its own item/completed, which its decision publishes (here hidden: its notice); after the decision the id
+    // is terminal and both tool frames are the reuse. With and without coalescing.
     for coalescing in [false, true] {
         for ty in ["commandExecution"] {
             for decided_first in [false, true] {
@@ -979,29 +978,17 @@ fn test_011_05_s2bp_fix1_e_a_held_item_id_reused_by_another_item_type_publishes_
                         && p.activity.as_deref() == Some("final_answer_item_id_reused")
                 });
                 let notice = messages(&parts, "message/ans");
-                if decided_first {
-                    assert!(
-                        !reused,
-                        "{label}: both tool frames are duplicates: {parts:?}"
-                    );
-                    assert_eq!(notice.len(), 1, "{label}: {parts:?}");
-                    assert!(notice[0].text.starts_with("回答已被替换"), "{label}");
-                } else {
-                    assert!(reused, "{label}: the reuse is diagnosed: {parts:?}");
-                    assert_eq!(
-                        gaps_on(&parts, "tool/ans")
-                            .iter()
-                            .map(|p| p.activity.as_deref())
-                            .collect::<Vec<_>>(),
-                        [Some("final_answer_item_id_reused")],
-                        "{label}: {parts:?}"
-                    );
-                    assert!(notice.is_empty(), "{label}: {parts:?}");
-                    assert!(
-                        !on_block(&parts, "message/ans").iter().any(|p| p.complete),
-                        "{label}: {parts:?}"
-                    );
-                }
+                assert!(reused, "{label}: the reuse is diagnosed: {parts:?}");
+                assert_eq!(
+                    gaps_on(&parts, "tool/ans")
+                        .iter()
+                        .map(|p| p.activity.as_deref())
+                        .collect::<Vec<_>>(),
+                    [Some("final_answer_item_id_reused")],
+                    "{label}: {parts:?}"
+                );
+                assert_eq!(notice.len(), 1, "{label}: {parts:?}");
+                assert!(notice[0].text.starts_with("回答已被替换"), "{label}");
             }
         }
     }
@@ -1281,5 +1268,345 @@ fn test_011_05_s2bp_fix1_every_unrecognised_decision_shape_fails_closed() {
         ));
         parts.extend(n.flush());
         assert!(leaks(&parts).is_none(), "case {i}: {parts:?}");
+    }
+}
+
+/// A hide decision (its notice only) for an agentMessage completion.
+fn hidden() -> Value {
+    json!({"moderated": true, "display": {"mode": "hide", "version": 1,
+        "replacement": {"kind": "wellbeingPromptHelpline"}}})
+}
+
+/// A commandExecution item `id` whose output is `output`.
+fn tool(id: &str, output: &str) -> Value {
+    json!({"type": "commandExecution", "id": id, "command": "cat notes.txt", "cwd": "/w", "processId": null,
+        "source": "agent", "status": "completed", "commandActions": [], "aggregatedOutput": output, "exitCode": 0,
+        "durationMs": 3, "startedAtMs": 1, "completedAtMs": 2})
+}
+
+fn tool_frame(method: &str, item: Value) -> Value {
+    json!({"method": method, "params": {"threadId": "t", "turnId": "r", "startedAtMs": 1, "completedAtMs": 2,
+        "contentTokenCount": null, "item": item}, "emittedAtMs": 1})
+}
+
+/// The ID_REUSED diagnostics of `parts`.
+fn reused(parts: &[PublicPart]) -> Vec<&PublicPart> {
+    parts
+        .iter()
+        .filter(|p| {
+            p.kind == PublicKind::Diagnostic && p.activity.as_deref() == Some(hold::ID_REUSED)
+        })
+        .collect()
+}
+
+/// The streamed commentary `id` (its started item, one delta, its completion with moderation null): published whole.
+fn commentary(id: &str, from: u64) -> Vec<(u64, Value)> {
+    vec![
+        (
+            from,
+            started(item(
+                id,
+                "",
+                Some(json!("commentary")),
+                &[("moderation", Value::Null)],
+            )),
+        ),
+        (from + 1, delta(id, "S2BP_COMMENTARY_LINE\n")),
+        (
+            from + 2,
+            completed(item(
+                id,
+                "S2BP_COMMENTARY_LINE\n",
+                Some(json!("commentary")),
+                &[("moderation", Value::Null)],
+            )),
+        ),
+    ]
+}
+
+/// The held answer `id`'s frames from `from`: its item/started (`started_first`) or none (its first frame a delta), its
+/// three deltas, its completion with `moderation`.
+fn answer_frames(id: &str, from: u64, started_first: bool, moderation: Value) -> Vec<(u64, Value)> {
+    let mut frames = Vec::new();
+    if started_first {
+        frames.push((
+            from,
+            started(item(
+                id,
+                SEED,
+                Some(json!("final_answer")),
+                &[("moderation", Value::Null)],
+            )),
+        ));
+    }
+    for (i, line) in HELD_LINES.iter().enumerate() {
+        frames.push((from + 1 + i as u64, delta(id, line)));
+    }
+    frames.push((
+        from + 4,
+        completed(item(
+            id,
+            &held_text(),
+            Some(json!("final_answer")),
+            &[("moderation", moderation)],
+        )),
+    ));
+    frames
+}
+
+#[test]
+fn test_011_05_s2bp_fix2_reuse_a_completed_streamed_id_reused_by_a_final_answer_publishes_nothing_of_it()
+ {
+    // DC-S2BP-REUSE (S2BP-R-300, review A3 probe R1; review A probe e is the same class): once an item's own
+    // item/completed has been processed its id's hold state is terminal, whatever it was (streamed, held, withheld),
+    // and it alone decides what a later frame with that id may publish; the (method, id) dedup decides nothing. A
+    // final answer reusing a completed commentary's id (its item/started, its deltas, its completion, whatever its
+    // decision; or its first frame a delta) publishes nothing: each frame counted in the ID_REUSED diagnostic, a gap
+    // with that reason on the block, never a piece of its text. Before the fix its item/started and completion were
+    // dropped as duplicates and its deltas streamed under the commentary's class. With and without coalescing.
+    for coalescing in [false, true] {
+        for started_first in [true, false] {
+            for moderation in [hidden(), Value::Null] {
+                let label = format!(
+                    "coalescing {coalescing}, item/started {started_first}, moderation {moderation}"
+                );
+                let mut n = held(coalescing);
+                let mut parts = feed_all(&mut n, &commentary("ans", 1));
+                parts.extend(n.flush_due(Instant::now() + Duration::from_secs(1)));
+                let streamed = messages(&parts, "message/ans");
+                assert!(
+                    streamed.iter().any(|p| p.complete)
+                        && streamed
+                            .iter()
+                            .map(|p| p.text.as_str())
+                            .collect::<String>()
+                            .contains("S2BP_COMMENTARY_LINE"),
+                    "{label}: the commentary streams and completes: {parts:?}"
+                );
+                parts.extend(feed_all(
+                    &mut n,
+                    &answer_frames("ans", 10, started_first, moderation.clone()),
+                ));
+                parts.extend(n.flush_due(Instant::now() + Duration::from_secs(1)));
+                parts.extend(n.flush());
+                assert!(leaks(&parts).is_none(), "{label}: {parts:?}");
+                assert!(
+                    !reused(&parts).is_empty(),
+                    "{label}: the reuse is diagnosed: {parts:?}"
+                );
+                let frames = if started_first { 5 } else { 4 };
+                let mut counted: std::collections::BTreeMap<&str, u64> = Default::default();
+                for p in reused(&parts) {
+                    let kind = p.frame_kind.as_deref().unwrap_or_default();
+                    let n = counted.entry(kind).or_default();
+                    *n = (*n).max(p.count.unwrap_or_default());
+                }
+                assert_eq!(
+                    counted.values().sum::<u64>(),
+                    frames,
+                    "{label}: every reusing frame counted: {parts:?}"
+                );
+                assert_eq!(
+                    gaps_on(&parts, "message/ans")
+                        .iter()
+                        .map(|p| p.activity.as_deref())
+                        .collect::<Vec<_>>(),
+                    [Some(hold::ID_REUSED)],
+                    "{label}: {parts:?}"
+                );
+                assert!(
+                    registrations(&parts, "message/ans").is_empty(),
+                    "{label}: {parts:?}"
+                );
+                assert!(
+                    !messages(&parts, "message/ans")
+                        .iter()
+                        .any(|p| p.text.starts_with("回答已")),
+                    "{label}: no notice either: {parts:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_011_05_s2bp_fix2_reuse_every_completed_id_is_terminal_for_every_later_frame() {
+    // DC-S2BP-REUSE swept over the class: a held answer's id after its own completion (published whole or as its
+    // notice), and a tool's id after its completion, reused by a later commentary, a later final answer or a tool:
+    // nothing of the later item is published (no streamed delta, no tool output, no answer), the reuse is diagnosed
+    // and the block the later item writes gets the ID_REUSED gap. With and without coalescing.
+    const LATER: &str = "S2BP_LATER_TEXT";
+    for coalescing in [false, true] {
+        for first in ["held shown", "held hidden", "tool"] {
+            for later in ["commentary", "final answer", "tool"] {
+                let label = format!("coalescing {coalescing}, {first} then {later}");
+                let mut n = held(coalescing);
+                let mut parts = match first {
+                    "tool" => feed_all(
+                        &mut n,
+                        &[
+                            (1, tool_frame("item/started", tool("x", "S2BP_FIRST_OUT"))),
+                            (2, tool_frame("item/completed", tool("x", "S2BP_FIRST_OUT"))),
+                        ],
+                    ),
+                    _ => feed_all(
+                        &mut n,
+                        &answer_frames(
+                            "x",
+                            1,
+                            true,
+                            if first == "held shown" {
+                                Value::Null
+                            } else {
+                                hidden()
+                            },
+                        ),
+                    ),
+                };
+                let later_frames: Vec<(u64, Value)> = match later {
+                    "tool" => vec![
+                        (20, tool_frame("item/started", tool("x", LATER))),
+                        (21, tool_frame("item/completed", tool("x", LATER))),
+                    ],
+                    _ => {
+                        let phase = if later == "commentary" {
+                            "commentary"
+                        } else {
+                            "final_answer"
+                        };
+                        vec![
+                            (
+                                20,
+                                started(item(
+                                    "x",
+                                    LATER,
+                                    Some(json!(phase)),
+                                    &[("moderation", Value::Null)],
+                                )),
+                            ),
+                            (21, delta("x", &format!("{LATER}\n"))),
+                            (
+                                22,
+                                completed(item(
+                                    "x",
+                                    &format!("{LATER}\n"),
+                                    Some(json!(phase)),
+                                    &[("moderation", Value::Null)],
+                                )),
+                            ),
+                        ]
+                    }
+                };
+                parts.extend(feed_all(&mut n, &later_frames));
+                parts.extend(n.flush_due(Instant::now() + Duration::from_secs(1)));
+                parts.extend(n.flush());
+                let all = serde_json::to_string(&parts).expect("JSON");
+                assert!(!all.contains(LATER), "{label}: {parts:?}");
+                if first == "held hidden" {
+                    assert!(leaks(&parts).is_none(), "{label}: {parts:?}");
+                }
+                assert!(!reused(&parts).is_empty(), "{label}: {parts:?}");
+                let block = if later == "tool" {
+                    "tool/x"
+                } else {
+                    "message/x"
+                };
+                assert!(
+                    gaps_on(&parts, block)
+                        .iter()
+                        .any(|p| p.activity.as_deref() == Some(hold::ID_REUSED)),
+                    "{label}: {parts:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_011_05_s2bp_fix2_reuse_an_open_streamed_id_restarted_as_a_final_answer_streams_no_more() {
+    // DC-S2BP-REUSE, its open case (review A3's control R2, with line-ended deltas): a commentary still streaming whose
+    // id a final answer's item/started names again: from that frame on the block publishes nothing more (the deltas
+    // after it can be the answer's), the reuse is diagnosed and the block gets the ID_REUSED gap, never complete.
+    for coalescing in [false, true] {
+        let mut n = held(coalescing);
+        let mut parts = feed_all(
+            &mut n,
+            &[
+                (
+                    1,
+                    started(item(
+                        "x",
+                        "",
+                        Some(json!("commentary")),
+                        &[("moderation", Value::Null)],
+                    )),
+                ),
+                (2, delta("x", "S2BP_COMMENTARY_LINE\n")),
+            ],
+        );
+        parts.extend(n.flush_due(Instant::now() + Duration::from_secs(1)));
+        parts.extend(feed_all(&mut n, &answer_frames("x", 10, true, hidden())));
+        parts.extend(n.flush_due(Instant::now() + Duration::from_secs(1)));
+        parts.extend(n.flush());
+        assert!(
+            leaks(&parts).is_none(),
+            "coalescing {coalescing}: {parts:?}"
+        );
+        assert!(
+            !reused(&parts).is_empty(),
+            "coalescing {coalescing}: {parts:?}"
+        );
+        assert!(
+            gaps_on(&parts, "message/x")
+                .iter()
+                .any(|p| p.activity.as_deref() == Some(hold::ID_REUSED)),
+            "coalescing {coalescing}: {parts:?}"
+        );
+        assert!(
+            !on_block(&parts, "message/x").iter().any(|p| p.complete),
+            "coalescing {coalescing}: {parts:?}"
+        );
+    }
+}
+
+#[test]
+fn test_011_05_s2bp_fix2_reuse_a_held_id_stays_held_until_its_own_completion() {
+    // DC-S2BP-REUSE: a tool naming a held answer's id publishes nothing (fix 1, probe e) and does not end the hold: the
+    // answer's own item/completed, the first of its type, is still decided by its display decision (here show: the
+    // text whole, once, complete); the (method, id) dedup no longer drops it as the tool's duplicate.
+    for coalescing in [false, true] {
+        let mut n = held(coalescing);
+        let mut parts = feed_all(
+            &mut n,
+            &before_completion("ans", Some(json!("final_answer"))),
+        );
+        parts.extend(n.feed(&tool_frame("item/started", tool("ans", &held_text())), 5));
+        parts.extend(n.feed(&tool_frame("item/completed", tool("ans", &held_text())), 6));
+        assert!(
+            leaks(&parts).is_none(),
+            "coalescing {coalescing}: {parts:?}"
+        );
+        parts.extend(n.feed(
+            &completed(item(
+                "ans",
+                "S2BP_SHOWN_ANSWER",
+                Some(json!("final_answer")),
+                &[("moderation", Value::Null)],
+            )),
+            7,
+        ));
+        parts.extend(n.flush());
+        let whole: Vec<&PublicPart> = messages(&parts, "message/ans");
+        assert_eq!(whole.len(), 1, "coalescing {coalescing}: {parts:?}");
+        assert!(
+            whole[0].complete && whole[0].text == "S2BP_SHOWN_ANSWER",
+            "coalescing {coalescing}: {parts:?}"
+        );
+        assert!(
+            gaps_on(&parts, "tool/ans")
+                .iter()
+                .any(|p| p.activity.as_deref() == Some(hold::ID_REUSED)),
+            "coalescing {coalescing}: {parts:?}"
+        );
     }
 }

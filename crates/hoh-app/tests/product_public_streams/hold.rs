@@ -252,6 +252,10 @@ fn world_174(tasks: &[&str]) -> R<World> {
         )
         .replace("echo 'codex-cli 0.166.0'", "echo 'codex-cli 0.174.0'");
     assert_eq!(body.matches("0.174.0").count(), 2, "{body}");
+    // Its exec turns (a turn degraded to exec) print 0.174.0's recorded exec turn.
+    let exec = "cat \"$f/exec/stdout.jsonl\"";
+    assert_eq!(body.matches(exec).count(), 1, "{body}");
+    let body = body.replace(exec, "cat \"$f/exec-read-file-success/stdout.jsonl\"");
     // The test's branch first: before the world's own (`*HUGE*` would take S2BP-HUGE). The marker is
     // `<project>/<task>/attempt-<n>`: the task is the part before `/attempt-`, after the project's id.
     let cases = "case \"$HOH_ATTEMPT_ID\" in\n";
@@ -1218,6 +1222,338 @@ async fn test_011_05_s2bp_fix1_c_a_cancel_while_the_registration_waits_for_stora
     faults.busy.store(false, Ordering::SeqCst);
     let _ = std::fs::write(world.bin().join(format!("codex.d/release-{task}")), "");
     let _ = std::fs::write(&release, "");
+    host.shutdown().await;
+    world.stop_fakes()?;
+    outcome
+}
+
+#[tokio::test]
+async fn test_011_05_s2bp_fix2_reuse_a_final_answer_reusing_the_commentarys_id_reaches_no_client_surface()
+-> R {
+    // DC-S2BP-REUSE (S2BP-R-300, review A3's product probe S2BP-RVA3-REUSE): the recorded 0.174.0 turn whose final
+    // answer (hidden by its display decision) reuses the item id of the commentary completed before it. Through the
+    // product runner (coalescing), the host's drain, the writer and Persistence: no byte of the hidden answer in the
+    // run's SSE stream, its public events, their objects, getRun, its inputs or its timeline; the commentary stays as
+    // it was published, and the reuse is diagnosed (ID_REUSED). Before the fix the answer's deltas streamed under the
+    // completed commentary's class.
+    let task = "S2BP-FX2-REUSE";
+    let world = world_174(&[task])?;
+    let hidden = json!({"moderated": true, "display": {"mode": "hide", "version": 1,
+        "replacement": {"kind": "wellbeingPromptHelpline"}}});
+    write_turn(&world, task, End::Completed, &hidden)?;
+    let path = world.bin().join(format!("codex.d/{task}.jsonl"));
+    let mut frames: Vec<Value> = std::fs::read_to_string(&path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let commentary = frames
+        .iter()
+        .find(|f| {
+            f["method"] == "item/completed"
+                && f["params"]["item"]["type"] == "agentMessage"
+                && f["params"]["item"]["phase"] == "commentary"
+        })
+        .map(|f| f["params"]["item"]["id"].clone())
+        .ok_or("no commentary")?;
+    let answer = frames
+        .iter()
+        .find(|f| f["method"] == "item/started" && f["params"]["item"]["phase"] == "final_answer")
+        .map(|f| f["params"]["item"]["id"].clone())
+        .ok_or("no final answer")?;
+    assert_ne!(commentary, answer);
+    for f in &mut frames {
+        if f["params"]["item"]["id"] == answer {
+            f["params"]["item"]["id"] = commentary.clone();
+        }
+        if f["params"]["itemId"] == answer {
+            f["params"]["itemId"] = commentary.clone();
+        }
+    }
+    std::fs::write(
+        &path,
+        frames.iter().map(|f| format!("{f}\n")).collect::<String>(),
+    )?;
+    let host = start_when_free(world.config()).await?;
+    let project = world.project();
+    let attempt = format!("{task}/attempt-1");
+    let outcome = async {
+        let run = started(&host, &project, "s2bp-fix2-reuse").await?;
+        ready(&project, &run, &[(task, &role(task))])?;
+        until(
+            &project,
+            &format!(
+                "SELECT count(*) FROM attempts WHERE attempt_id='{attempt}' AND \
+                 state NOT IN ('PREPARED','STARTING','RUNNING')"
+            ),
+            "1",
+            Duration::from_secs(90),
+        )
+        .await
+        .map_err(|e| format!("{attempt}: {e}; {}", seen(&project, &attempt)))?;
+        let rows = nothing_leaks(&host, &project, &run, &attempt, "after its end").await?;
+        no_client_surface_leaks(&host, &run, &[task], "after its end").await?;
+        let raw = serde_json::to_string(&rows)?;
+        assert!(
+            !of(&rows, "public.diagnostic", "final_answer_item_id_reused").is_empty(),
+            "the reuse is diagnosed: {raw}"
+        );
+        assert!(
+            rows.iter().any(|r| r["kind"] == "public.message"
+                && r["payload"]["complete"] == true
+                && r["payload"]["text"].as_str().is_some_and(|t| !t.is_empty())),
+            "the commentary stays published: {raw}"
+        );
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    world.stop_fakes()?;
+    outcome
+}
+
+/// The product's executor whose turn of `target` (an attempt id) loses its end when `lose` is notified: the runner then
+/// settles that attempt as one whose executor lost its process (`executor_lost`). Every other call goes to the product's.
+#[derive(Debug)]
+struct Losing {
+    inner: std::sync::Arc<dyn hoh_app::host::Executor>,
+    target: String,
+    lose: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl hoh_app::host::Executor for Losing {
+    fn registry(&self) -> Option<std::sync::Arc<hoh_app::host::agents::Registry>> {
+        self.inner.registry()
+    }
+    fn check_gate(&self) -> Option<PathBuf> {
+        self.inner.check_gate()
+    }
+    fn deliver(
+        &self,
+        work: &hoh_app::host::Work,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+        self.inner.deliver(work)
+    }
+    fn start(
+        &self,
+        work: &hoh_app::host::Work,
+    ) -> Result<hoh_app::host::Started, hoh_app::host::Refusal> {
+        let mut started = self.inner.start(work)?;
+        if work.attempt_id == self.target {
+            let (end, ended) = tokio::sync::oneshot::channel();
+            let inner = std::mem::replace(&mut started.ended, ended);
+            let lose = self.lose.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    outcome = inner => {
+                        if let Ok(outcome) = outcome {
+                            let _ = end.send(outcome);
+                        }
+                    }
+                    () = lose.notified() => drop(end),
+                }
+            });
+        }
+        Ok(started)
+    }
+    fn open_session(
+        &self,
+        start: &hoh_core::persistence::SessionStart,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+        self.inner.open_session(start)
+    }
+    fn steer(
+        &self,
+        work: &hoh_app::host::Work,
+        input: &hoh_core::persistence::InputRow,
+    ) -> tokio::sync::oneshot::Receiver<hoh_agents::codex::SteerReceipt> {
+        self.inner.steer(work, input)
+    }
+    fn cancel(&self, work: &hoh_app::host::Work) -> bool {
+        self.inner.cancel(work)
+    }
+    fn take_public_stream(
+        &self,
+        work: &hoh_app::host::Work,
+    ) -> Option<hoh_agents::public_stream::Receiver> {
+        self.inner.take_public_stream(work)
+    }
+    fn release_public_stream(&self, work: &hoh_app::host::Work) {
+        self.inner.release_public_stream(work)
+    }
+    fn local_backpressure(&self, work: &hoh_app::host::Work) -> (Duration, bool) {
+        self.inner.local_backpressure(work)
+    }
+    fn output_bytes(&self, work: &hoh_app::host::Work) -> Option<u64> {
+        self.inner.output_bytes(work)
+    }
+    fn stop(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.inner.stop()
+    }
+}
+
+#[tokio::test]
+async fn test_011_05_s2bp_fix2_r303_an_executor_lost_with_a_registration_queued_keeps_its_gap() -> R
+{
+    // S2BP-R-303 (review A3): with public storage busy when the held answer's first frame comes, its registration
+    // waits in the drain; then the executor loses the turn (its end never comes). The runner settles the attempt as
+    // executor_lost; the drain must be finished or dropped first, its waiting registration handed over, so the attempt's
+    // end writes the registration and the block's one withheld gap (CR-054 section 3.6), as a cancel does (fix 1 c).
+    // Before the fix the attempt ended first and the registration was handed over after it: never written, no gap.
+    use std::sync::{Arc, atomic::Ordering};
+    let task = "S2BP-FX2-LOST";
+    let world = world_174(&[task])?;
+    write_turn(&world, task, End::Held, &Value::Null)?;
+    let path = world.bin().join(format!("codex.d/{task}.jsonl"));
+    let mut frames: Vec<Value> = std::fs::read_to_string(&path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let first = frames
+        .iter()
+        .position(|f| {
+            f["method"] == "item/started" && f["params"]["item"]["phase"] == "final_answer"
+        })
+        .ok_or("no final answer")?;
+    let release = world.bin().join("codex.d/release-fx2-first");
+    frames.insert(first, json!({"hoh_hold": release.display().to_string()}));
+    std::fs::write(
+        &path,
+        frames.iter().map(|f| format!("{f}\n")).collect::<String>(),
+    )?;
+    let faults = Arc::new(PublicBusy::default());
+    let lose = Arc::new(tokio::sync::Notify::new());
+    let attempt = format!("{task}/attempt-1");
+    let mut config = world.config();
+    config.store.faults = faults.clone();
+    let runner = config.runner.as_mut().ok_or("a runner")?;
+    runner.executor = Arc::new(Losing {
+        inner: runner.executor.clone(),
+        target: attempt.clone(),
+        lose: lose.clone(),
+    });
+    let host = start_when_free(config).await?;
+    let project = world.project();
+    let outcome = async {
+        let run = started(&host, &project, "s2bp-fix2-lost").await?;
+        ready(&project, &run, &[(task, &role(task))])?;
+        until(
+            &project,
+            &format!(
+                "SELECT count(*)>0 FROM events WHERE kind='public.tool_completed' AND \
+                 json_extract(payload_json,'$.attempt_id')='{attempt}'"
+            ),
+            "1",
+            Duration::from_secs(60),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        faults.busy.store(true, Ordering::SeqCst);
+        let seen_before = faults.seen.load(Ordering::SeqCst);
+        std::fs::write(&release, "")?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while faults.seen.load(Ordering::SeqCst) <= seen_before + 2 {
+            if Instant::now() > deadline {
+                return Err("the drain never met the injected DB_BUSY".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            query(
+                &project,
+                &format!(
+                    "SELECT count(*) FROM events WHERE json_extract(payload_json,'$.attempt_id')='{attempt}' AND \
+                     json_extract(payload_json,'$.activity')='final_answer_withheld'"
+                )
+            )?,
+            "0",
+            "the registration is still waiting for storage"
+        );
+        lose.notify_one();
+        until(
+            &project,
+            &format!(
+                "SELECT count(*) FROM attempts WHERE attempt_id='{attempt}' AND \
+                 state NOT IN ('PREPARED','STARTING','RUNNING')"
+            ),
+            "1",
+            Duration::from_secs(60),
+        )
+        .await
+        .map_err(|e| format!("{e}; {}", seen(&project, &attempt)))?;
+        let rows = nothing_leaks(&host, &project, &run, &attempt, "after the executor lost it").await?;
+        withheld(&rows, &attempt)?;
+        R::Ok(())
+    }
+    .await;
+    faults.busy.store(false, Ordering::SeqCst);
+    let _ = std::fs::write(world.bin().join(format!("codex.d/release-{task}")), "");
+    let _ = std::fs::write(&release, "");
+    host.shutdown().await;
+    world.stop_fakes()?;
+    outcome
+}
+
+#[tokio::test]
+async fn test_011_05_s2bp_fix2_r302_an_exec_fallback_turn_on_0_174_0_answers_with_the_diagnosed_notice()
+-> R {
+    // S2BP-R-302 (CR-054 sections 1 and 4): 0.174.0's App Server cannot start the turn (initialize is "method not
+    // found"), so the task's next attempt runs on exec through the product runner. 0.174.0's exec admission has not
+    // proven display_decision_absent (its record says FAIL): exec prints a hidden or blocked answer verbatim, so the
+    // turn's final text (input.applied.answer, supervision decision lines, verifiers' reports) is the unknown decision's
+    // notice, diagnosed by one adapter.diagnostic final_text_withheld of the attempt; the agent still runs and its
+    // attempt ends. Before the fix the exec turn's agent_message text was its final text, undiagnosed.
+    let task = "S2BP-FX2-EXEC";
+    let world = world_174(&[task])?;
+    let d = world.bin().join("codex.d");
+    std::fs::write(
+        d.join(format!("{task}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"id": 0, "error": {"code": -32601, "message": "Method not found"}})
+        ),
+    )?;
+    std::fs::write(d.join(format!("{task}.opt")), "")?;
+    let host = start_when_free(world.config()).await?;
+    let project = world.project();
+    let second = format!("{task}/attempt-2");
+    let outcome = async {
+        let run = started(&host, &project, "s2bp-fix2-exec").await?;
+        ready(&project, &run, &[(task, &role(task))])?;
+        until(
+            &project,
+            &format!(
+                "SELECT count(*) FROM attempts WHERE attempt_id='{second}' AND \
+                 state NOT IN ('PREPARED','STARTING','RUNNING')"
+            ),
+            "1",
+            Duration::from_secs(90),
+        )
+        .await
+        .map_err(|e| format!("{second}: {e}; {}", seen(&project, &second)))?;
+        let calls = std::fs::read_to_string(d.join("calls"))?;
+        assert!(
+            calls
+                .lines()
+                .any(|l| l.contains(&format!("/{second} exec")) && !l.contains("--help")),
+            "the second attempt ran on exec: {calls}"
+        );
+        let diagnosed = query(
+            &project,
+            &format!(
+                "SELECT count(*) FROM events WHERE kind='adapter.diagnostic' AND \
+                 json_extract(payload_json,'$.attempt_id')='{second}' AND \
+                 json_extract(payload_json,'$.reason')='final_text_withheld'"
+            ),
+        )?;
+        assert_eq!(
+            diagnosed,
+            "1",
+            "the exec turn's final text is the diagnosed notice: {}",
+            seen(&project, &second)
+        );
+        R::Ok(())
+    }
+    .await;
     host.shutdown().await;
     world.stop_fakes()?;
     outcome

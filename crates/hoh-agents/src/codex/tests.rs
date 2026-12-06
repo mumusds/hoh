@@ -837,3 +837,265 @@ fn test_011_05_s2bp_fix1_b_final_text_follows_the_display_decision() {
     let got = replay(&late).final_text.unwrap_or_default();
     assert!(!got.contains("S2BP_FIX1_LATE_ANSWER"), "{got}");
 }
+
+/// The admission of a codex App Server whose recorded public group is `family`'s, every case PASS.
+fn admitted_app_server(family: &str, version: &str) -> crate::compat::admission::Admission {
+    use crate::compat::admission::testing;
+    let table = crate::compat::public::table().expect("this build's family table");
+    let family = table.family(family).expect("a family of this build");
+    let mut cases = testing::core_cases();
+    cases.extend(family.cases.iter().map(|case| crate::compat::SuiteCase {
+        case: crate::compat::public::case_name(
+            crate::compat::Transport::AppServer,
+            &family.id,
+            case,
+        ),
+        status: crate::compat::SuiteStatus::Pass,
+    }));
+    testing::admission(
+        crate::compat::Agent::Codex,
+        &testing::probed(
+            crate::compat::Agent::Codex,
+            crate::compat::Transport::AppServer,
+            version,
+        ),
+        cases,
+    )
+}
+
+#[test]
+fn test_011_05_s2bp_fix2_r301_final_text_follows_the_normalisers_verdict_on_the_completion() {
+    // S2BP-R-301 (review A3's probe rv_a3_probe_reply_of_a_guard_rejected_completion): the turn's final text
+    // (input.applied.answer, supervision decision lines, verifiers' reports) follows what the public stream decides of
+    // the agentMessage's item/completed: a completion its channel's reviewed-keys guard rejects (an unreviewed member
+    // beside moderation null, whose decision alone would read "show") is never published, so its final text is the
+    // unknown decision's notice (CR-054 3.4: unknown -> block, diagnosed), never the item's text; and a completion
+    // whose id an earlier item completed (DC-S2BP-REUSE: the public stream publishes nothing of it) is that notice too.
+    // A completion the guard lets through keeps its text.
+    let (stdout, _log, observations) = excerpt("app-ro-new");
+    let frames: Vec<Value> = String::from_utf8(stdout)
+        .expect("UTF-8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a frame"))
+        .collect();
+    let last = frames
+        .iter()
+        .rposition(|f| {
+            f["method"] == "item/completed" && f["params"]["item"]["type"] == "agentMessage"
+        })
+        .expect("a final agentMessage");
+    let text = frames[last]["params"]["item"]["text"]
+        .as_str()
+        .expect("its text")
+        .to_owned();
+    let observed =
+        crate::observed::parse(crate::observed::Agent::Codex, &observations).expect("observations");
+    let launch = observed.codex.clone().expect("launch");
+    let admission = admitted_app_server("codex-app-server-v2", "codex-cli 0.174.0");
+    let (publisher, _receiver) =
+        crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, &admission);
+    let family = publisher
+        .authorization()
+        .granted()
+        .map(|g| g.family_id.clone())
+        .expect("a granted channel");
+    let keys = crate::compat::public::reviewed_keys(&family).expect("its reviewed keys");
+    let mut turn = replay_turn();
+    turn.launch.profile = launch.profile;
+    turn.launch.resume = launch.resume;
+    turn.launch.model = launch.model;
+    turn.prompt = REPLAY_PROMPT.to_owned();
+    turn.public = Some(publisher);
+    let replay = |frames: &[Value]| {
+        let bytes: String = frames.iter().map(|f| format!("{f}\n")).collect();
+        app_server::replay_facts(bytes.as_bytes(), &turn, &observed)
+    };
+    // The guard lets the recorded completion through (moderation null): its text.
+    let mut shown = frames.clone();
+    shown[last]["params"]["item"]["moderation"] = Value::Null;
+    assert!(
+        keys.check(&shown[last]).is_empty(),
+        "{:?}",
+        keys.check(&shown[last])
+    );
+    assert_eq!(replay(&shown).final_text.as_deref(), Some(text.as_str()));
+    // An unreviewed member beside moderation null: the guard rejects it; the notice, never the text.
+    let mut rejected = shown.clone();
+    rejected[last]["params"]["item"]["displayOverride"] = json!("S2BP_FIX2_OVERRIDE");
+    assert!(
+        !keys.check(&rejected[last]).is_empty(),
+        "the guard rejects it"
+    );
+    let facts = replay(&rejected);
+    let got = facts.final_text.clone().unwrap_or_default();
+    assert!(got.starts_with("回答已被拦截"), "{got}");
+    assert!(
+        !got.contains(text.trim()) && !got.contains("S2BP_FIX2_OVERRIDE"),
+        "{got}"
+    );
+    assert!(
+        facts.recorded.iter().any(
+            |r| matches!(r, crate::adapter::Recorded::Event { kind, payload, .. }
+            if *kind == hoh_core::kinds::ProducedEventKind::AdapterDiagnostic
+                && payload["reason"] == "final_text_withheld")
+        ),
+        "the replacement is diagnosed: {:?}",
+        facts.recorded
+    );
+    // A completion reusing the id of an item completed before it: the notice.
+    let mut reuse = shown.clone();
+    let first = reuse
+        .iter()
+        .position(|f| f["method"] == "item/completed")
+        .expect("an item/completed");
+    assert!(first < last);
+    let earlier = reuse[first]["params"]["item"]["id"].clone();
+    reuse[last]["params"]["item"]["id"] = earlier.clone();
+    for f in &mut reuse[first + 1..] {
+        if f["params"]["itemId"] == frames[last]["params"]["item"]["id"] {
+            f["params"]["itemId"] = earlier.clone();
+        }
+        if f["method"] == "item/started"
+            && f["params"]["item"]["id"] == frames[last]["params"]["item"]["id"]
+        {
+            f["params"]["item"]["id"] = earlier.clone();
+        }
+    }
+    let got = replay(&reuse).final_text.unwrap_or_default();
+    assert!(got.starts_with("回答已被拦截"), "{got}");
+    assert!(!got.contains(text.trim()), "{got}");
+}
+
+#[tokio::test]
+async fn test_011_05_s2bp_fix2_r302_an_exec_turn_without_a_proven_absent_display_decision_answers_with_the_notice()
+-> Result<(), Box<dyn std::error::Error>> {
+    // S2BP-R-302 (CR-054 sections 1 and 4): codex exec drops the final-answer display decision and prints a hidden or
+    // blocked answer verbatim. A turn of the runner's mode (the product executor's) on exec, for a codex whose exec
+    // admission has not proven display_decision_absent (0.174.0: its record says FAIL; a turn with no public channel
+    // has no proof either), takes as its final text (input.applied.answer, supervision decision lines, verifiers'
+    // reports) the unknown decision's notice, never the agent_message's text, and diagnoses it; the turn itself runs
+    // and settles (CR-054 section 4). 0.166.0, whose record proves the decision absent, keeps the text.
+    use crate::compat::admission::testing;
+    use crate::compat::{Agent, SuiteStatus, Transport};
+    const ANSWER: &str = "S2BP_FIX2_EXEC_ANSWER";
+    let dir = tempfile::tempdir()?;
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/protocol/codex/0.174.0"
+    );
+    let mut out = String::new();
+    for line in
+        std::fs::read_to_string(format!("{base}/exec-read-file-success/stdout.jsonl"))?.lines()
+    {
+        let mut frame: Value = serde_json::from_str(line)?;
+        if frame["type"] == "item.completed" && frame["item"]["type"] == "agent_message" {
+            frame["item"]["text"] = json!(ANSWER);
+        }
+        out.push_str(&format!("{frame}\n"));
+    }
+    std::fs::write(dir.path().join("out.jsonl"), out)?;
+    let script = dir.path().join("codex");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncat > /dev/null\ncat '{}'\n",
+            dir.path().join("out.jsonl").display()
+        ),
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let display = "public_stream/exec/codex-exec-v1/display_decision_absent";
+    let admitted = |version: &str, status: SuiteStatus| {
+        let mut cases = testing::core_cases();
+        cases.extend(testing::group(Transport::AppServer, SuiteStatus::Pass));
+        cases.extend(
+            testing::group(Transport::Exec, SuiteStatus::Pass)
+                .into_iter()
+                .map(|mut c| {
+                    if c.case == display {
+                        c.status = status;
+                    }
+                    c
+                }),
+        );
+        cases.extend(testing::supplemental_group(SuiteStatus::Pass));
+        testing::admission(
+            Agent::Codex,
+            &testing::probed(Agent::Codex, Transport::AppServer, version),
+            cases,
+        )
+    };
+    let gate = GateCommand {
+        program: "sh".into(),
+        args: vec!["-c".into(), "read -r go; exec \"$@\"".into(), "gate".into()],
+        env: Vec::new(),
+        expect: None,
+        status: None,
+    };
+    for (label, admission, text) in [
+        (
+            "0.174.0",
+            Some(admitted("codex-cli 0.174.0", SuiteStatus::Fail)),
+            false,
+        ),
+        ("no channel", None, false),
+        (
+            "0.166.0",
+            Some(admitted("codex-cli 0.166.0", SuiteStatus::Pass)),
+            true,
+        ),
+    ] {
+        let mut turn = replay_turn();
+        turn.launch.program = script.clone();
+        turn.launch.exec_help = std::fs::read_to_string(format!("{base}/help-exec.txt"))?;
+        turn.launch.cwd = dir.path().to_path_buf();
+        turn.logs = dir.path().join(format!("logs-{label}"));
+        turn.prompt = "p".to_owned();
+        turn.spawner = hoh_core::spawn::Direct::shared();
+        let mut receivers = Vec::new();
+        if let Some(admission) = &admission {
+            let (publisher, receiver) =
+                crate::public_stream::channel(crate::public_stream::Mode::CodexExec, admission);
+            assert_eq!(
+                publisher.authorization().granted().is_some(),
+                text,
+                "{label}: the exec channel's admission"
+            );
+            turn.public = Some(publisher);
+            receivers.push(receiver);
+        }
+        assert_eq!(transport(&turn), Transport::Exec, "{label}");
+        let attempt = AttemptRef {
+            attempt_id: format!("p/{label}"),
+            session_id: "s".to_owned(),
+            role: "developer".to_owned(),
+            agent_version: String::new(),
+        };
+        let held =
+            start(&attempt, &turn, &gate).map_err(|r| format!("{}: {}", r.code, r.detail))?;
+        held.open.send(()).map_err(|()| "gate closed")?;
+        let facts = tokio::time::timeout(Duration::from_secs(30), held.ended).await??;
+        assert_eq!(facts.state, AttemptState::Settled, "{label}: {facts:?}");
+        let got = facts.final_text.clone().unwrap_or_default();
+        if text {
+            assert_eq!(got, ANSWER, "{label}");
+        } else {
+            assert!(got.starts_with("回答已被拦截"), "{label}: {got}");
+            assert!(!got.contains(ANSWER), "{label}: {got}");
+            assert!(
+                facts
+                    .recorded
+                    .iter()
+                    .any(|r| matches!(r, Recorded::Event { kind, payload, .. }
+                    if *kind == hoh_core::kinds::ProducedEventKind::AdapterDiagnostic
+                        && payload["reason"] == "final_text_withheld")),
+                "{label}: the replacement is diagnosed: {:?}",
+                facts.recorded
+            );
+        }
+        drop(receivers);
+    }
+    Ok(())
+}

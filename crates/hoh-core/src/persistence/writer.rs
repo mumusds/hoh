@@ -365,7 +365,7 @@ pub(super) struct Unwritten(
 );
 
 /// The most registrations [`Unwritten`] keeps.
-const UNWRITTEN_MAX: usize = 4096;
+pub(super) const UNWRITTEN_MAX: usize = 4096;
 
 impl Unwritten {
     fn lock(
@@ -1364,6 +1364,12 @@ impl Writer {
     /// Keeps the held answers' registrations an aborted public drain of `attempt` could not store ([`Unwritten`]).
     pub(super) fn keep_unwritten(&self, attempt: &str, epoch: i64, parts: Vec<PublicPart>) {
         self.unwritten.keep(attempt, epoch, parts);
+    }
+
+    /// What [`Unwritten`] keeps for `attempt` (tests).
+    #[cfg(test)]
+    pub(super) fn unwritten_of(&self, attempt: &str) -> Vec<(i64, PublicPart)> {
+        self.unwritten.of(attempt)
     }
 
     pub(super) fn ui_index_changes(&self) -> watch::Receiver<Result<super::UiIndexStatus, String>> {
