@@ -625,17 +625,17 @@ impl Client {
             self.same_process()?;
             pty::in_input_wait(self.app_pid, WAIT)?;
             let stopped = Stopped::new(self)?;
+            // Time the arrivals themselves: the instant the application PTY first holds the bytes
+            // the path delivers for ESC, then for ESC and CR. A settle window here would put 30 ms
+            // between the writes whatever was requested (T07S3B-R-203).
+            let first_n = transport::expected(b"\x1b").len();
+            let second_n = first_n + transport::expected(b"\r").len();
             self.pty.send(b"\x1b")?;
-            let (first_n, first_at) = transport::wait_app_queue_settled(self.app_pid, WAIT)?;
-            assert!(first_n >= 1, "ESC did not arrive on the application PTY");
+            let first_at = transport::wait_app_queued(self.app_pid, first_n, WAIT)?;
             let requested = Duration::from_millis(millis);
             until(first_at + requested);
             self.pty.send(b"\r")?;
-            let (second_n, second_at) = transport::wait_app_queue_settled(self.app_pid, WAIT)?;
-            assert!(
-                second_n > first_n,
-                "Enter did not arrive while the application was stopped ({first_n} then {second_n})"
-            );
+            let second_at = transport::wait_app_queued(self.app_pid, second_n, WAIT)?;
             let gap = second_at.saturating_duration_since(first_at);
             assert!(
                 gap >= requested,

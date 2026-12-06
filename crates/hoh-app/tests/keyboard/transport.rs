@@ -1300,6 +1300,26 @@ pub(super) fn wait_app_queue_settled(pid: u32, timeout: Duration) -> R<(usize, I
     Err(format!("application PTY queue did not settle (last {last:?})").into())
 }
 
+/// The instant the application PTY first holds `n` bytes, with no settle window: the 10/20 ms
+/// sub-case times the arrivals themselves (T07S3B-R-203). More than `n` is an error.
+pub(super) fn wait_app_queued(pid: u32, n: usize, timeout: Duration) -> R<Instant> {
+    let end = Instant::now() + timeout;
+    loop {
+        let queued = usize::try_from(pty::queued_pid(pid)?)?;
+        let at = Instant::now();
+        if queued > n {
+            return Err(format!("application PTY holds {queued} bytes, expected {n}").into());
+        }
+        if queued == n {
+            return Ok(at);
+        }
+        if at >= end {
+            return Err(format!("application PTY holds {queued} of {n} bytes").into());
+        }
+        std::thread::yield_now();
+    }
+}
+
 fn permission_denied(err: &(dyn std::error::Error + 'static)) -> bool {
     err.downcast_ref::<std::io::Error>()
         .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
