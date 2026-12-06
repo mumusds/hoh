@@ -344,8 +344,18 @@ impl Client {
         self.pty
             .send(bytes)
             .map_err(|e| format!("deliver write: {e}"))?;
-        let (queued, _) = transport::wait_app_queue_settled(self.app_pid, WAIT)
-            .map_err(|e| format!("deliver settled: {e}"))?;
+        // The delivery table says how many bytes arrive: wait for exactly that many (more is an
+        // error), else for a non-empty queue that stays put for 30 ms (T07S3B-R-211).
+        let queued = match transport::expected_len(bytes) {
+            Some(n) => transport::wait_app_queued(self.app_pid, n, WAIT)
+                .map(|_| n)
+                .map_err(|e| format!("deliver expected {n} bytes: {e}"))?,
+            None => {
+                transport::wait_app_queue_settled(self.app_pid, WAIT)
+                    .map_err(|e| format!("deliver settled: {e}"))?
+                    .0
+            }
+        };
         if queued == 0 {
             return Err("nothing queued on the application PTY".into());
         }
