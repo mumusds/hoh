@@ -1,6 +1,6 @@
 """ADR-045 S2-b: tools/agent_snapshot.py (make / verify / delete, root rule, snapshot.json) and preflight
 --agent-snapshot, with stand-in installation trees. Synthetic: no real agent installation is read or run."""
-import errno,fcntl,functools,hashlib,json,os,platform,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
+import contextlib,errno,fcntl,functools,hashlib,io,json,os,platform,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
@@ -1496,6 +1496,29 @@ class Probe(Base):
         with patch.dict(os.environ,env,clear=True):
             self.assertEqual(snap.main(['probe',str(c),'codex','--out',str(self.base/'other.txt'),'--','exec','--help']),3)
         self.assertEqual(len(s.calls()),n);self.assertFalse((self.base/'other.txt').exists())
+    def test_s2b2_12_the_copy_s_arguments_are_everything_after_the_first_double_dash_on_every_python(self):
+        # The same on every Python the bundle supports (3.11-3.14): argparse before 3.12 refused an option between the
+        # positionals and '--' and dropped a later '--' (PR #194 CI, 3.11). Nothing runs: probe_copy is recorded.
+        seen=[];written=[]
+        def probe_copy(c,agent,args,environ,task):seen.append((str(c),agent,args,task));return {'exit_code':0},b''
+        def run(argv):
+            seen.clear();written.clear()
+            with patch.object(snap,'probe_copy',side_effect=probe_copy),\
+                 patch.object(snap,'write_probe_fixture',side_effect=lambda out,rec,raw:written.append(str(out))),\
+                 contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                try:return snap.main(argv)
+                except SystemExit as e:return f'usage error {e.code}'
+        o=str(self.base/'o.txt')
+        cases=[(['probe','C','codex','--out',o,'--','exec','--help'],('C','codex',['exec','--help'],'agent-snapshot-probe'),[o]),
+               (['probe','C','codex','--task','t2','--','--version'],('C','codex',['--version'],'t2'),[]),
+               (['probe','--task','t1','C','pi','--','--help'],('C','pi',['--help'],'t1'),[]),
+               (['probe','C','codex','--','exec','--','x'],('C','codex',['exec','--','x'],'agent-snapshot-probe'),[]),
+               (['probe','C','claude','--'],('C','claude',[],'agent-snapshot-probe'),[])]
+        for argv,want,outs in cases:
+            with self.subTest(argv=argv):self.assertEqual((run(argv),seen,written),(0,[want],outs))
+        # The copy's arguments only after '--', the tool's own positionals only before it: anything else is a usage error.
+        for argv in (['probe','C','codex','exec'],['probe','C','codex','--out',o,'exec'],['probe','C','--','codex','exec']):
+            with self.subTest(argv=argv):self.assertEqual((run(argv),seen,written),('usage error 2',[],[]))
 
 PYELF=os.path.realpath(sys.executable)  # an ELF interpreter: copies of it stand in for the native executables
 
