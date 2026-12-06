@@ -2088,6 +2088,11 @@ impl Receiver {
     pub async fn recv(&mut self) -> Option<Pending> {
         self.inner.recv().await
     }
+
+    /// A part already queued, if one is. Empty and disconnected are both "nothing waiting": the drain does not wait.
+    pub fn try_recv(&mut self) -> Option<Pending> {
+        self.inner.try_recv().ok()
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Publisher {

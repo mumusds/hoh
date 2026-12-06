@@ -56,7 +56,9 @@ mod pages;
 mod plan;
 mod public;
 #[cfg(debug_assertions)]
-pub use public::{DebugImmediateLock, debug_count_native_parts, debug_seed_public_attempt};
+pub use public::{
+    DebugImmediateLock, DebugPartCount, debug_count_native_parts, debug_seed_public_attempt,
+};
 mod query_sql;
 pub mod questions;
 mod read_handle;
@@ -1367,6 +1369,18 @@ impl Store {
             .into_iter()
             .map(|(_, part)| part)
             .collect()
+    }
+
+    /// Store parts already waiting in one `BEGIN IMMEDIATE` … `COMMIT` (DC-C5SSE). Each part keeps its own event.
+    pub async fn record_public_group(
+        &self,
+        attempt: &str,
+        epoch: i64,
+        parts: Vec<crate::public_output::PublicPart>,
+    ) -> Result<Vec<Option<i64>>, PersistError> {
+        self.writer
+            .record_public_group(attempt.to_owned(), epoch, parts)
+            .await
     }
 
     /// Record the gap of a public part whose body was dropped, in the part's place and with its attempt's identity

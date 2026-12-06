@@ -172,6 +172,29 @@ pub(super) fn native(
     Ok(Some(seq))
 }
 
+/// Parts already waiting, in channel order, in one transaction (DC-C5SSE). An error rolls the group back.
+/// It commits when a part was written now: a prior-hit group does not fsync.
+pub(super) fn native_group(
+    conn: &mut Connection,
+    attempt: &str,
+    epoch: i64,
+    parts: &[PublicPart],
+    ctx: &writer::Ctx<'_>,
+) -> Result<Vec<Option<i64>>, PersistError> {
+    let tx = writer::begin(conn, ctx)?;
+    let mut stored_now = false;
+    let mut seqs = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (seq, written) = native_in(&tx, attempt, epoch, part, ctx)?;
+        stored_now |= written;
+        seqs.push(Some(seq));
+    }
+    if stored_now {
+        writer::commit(tx, ctx)?;
+    }
+    Ok(seqs)
+}
+
 /// [`native`] in `tx`: the part's event seq, and whether it was written now (false: stored before).
 fn native_in(
     tx: &Transaction<'_>,
@@ -673,6 +696,39 @@ pub fn debug_count_native_parts(db: &std::path::Path, attempt: &str) -> Result<i
         |row| row.get(0),
     )
     .map_err(sqlite_error)
+}
+
+/// One read connection for sampling how many native parts are visible (debug builds only).
+#[cfg(debug_assertions)]
+pub struct DebugPartCount {
+    conn: Connection,
+}
+
+#[cfg(debug_assertions)]
+impl DebugPartCount {
+    pub fn open(db: &std::path::Path) -> Result<Self, PersistError> {
+        let conn = Connection::open(db).map_err(sqlite_error)?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))
+            .map_err(sqlite_error)?;
+        Ok(Self { conn })
+    }
+
+    pub fn count(&self, attempt: &str) -> Result<i64, PersistError> {
+        self.conn
+            .query_row(
+                "SELECT count(*) FROM public_native_parts WHERE attempt_id=?1",
+                [attempt],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)
+    }
+}
+
+#[cfg(debug_assertions)]
+impl std::fmt::Debug for DebugPartCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DebugPartCount")
+    }
 }
 
 /// Holds `BEGIN IMMEDIATE` on `db` until dropped, so the writer observes `Busy` (debug builds only).

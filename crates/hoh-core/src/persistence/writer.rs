@@ -165,6 +165,13 @@ enum Job {
         Box<crate::public_output::PublicPart>,
         oneshot::Sender<Result<Option<i64>, PersistError>>,
     ),
+    /// Parts already waiting, stored in one `BEGIN IMMEDIATE` … `COMMIT` (DC-C5SSE).
+    PublicGroup(
+        String,
+        i64,
+        Vec<crate::public_output::PublicPart>,
+        oneshot::Sender<Result<Vec<Option<i64>>, PersistError>>,
+    ),
     PublicGap(
         String,
         i64,
@@ -817,6 +824,7 @@ impl Job {
     fn name(&self) -> &'static str {
         match self {
             Job::Public(..) => "Public",
+            Job::PublicGroup(..) => "PublicGroup",
             Job::PublicGap(..) => "PublicGap",
             Job::UiBackfill(..) => "UiBackfill",
             Job::ObjectLifecycle(..) => "ObjectLifecycle",
@@ -1060,6 +1068,15 @@ impl Writer {
                                 &ctx,
                                 reply,
                                 super::public::native(&mut conn, &attempt, epoch, &part, &ctx),
+                            ));
+                        }
+                        Job::PublicGroup(attempt, epoch, parts, reply) => {
+                            deferred = Some(answer(
+                                &ctx,
+                                reply,
+                                super::public::native_group(
+                                    &mut conn, &attempt, epoch, &parts, &ctx,
+                                ),
                             ));
                         }
                         Job::PublicGap(attempt, epoch, drop, reply) => {
@@ -1489,6 +1506,16 @@ impl Writer {
         part: crate::public_output::PublicPart,
     ) -> Result<Option<i64>, PersistError> {
         self.submit(|reply| Job::Public(attempt, epoch, Box::new(part), reply))
+            .await
+    }
+
+    pub(super) async fn record_public_group(
+        &self,
+        attempt: String,
+        epoch: i64,
+        parts: Vec<crate::public_output::PublicPart>,
+    ) -> Result<Vec<Option<i64>>, PersistError> {
+        self.submit(|reply| Job::PublicGroup(attempt, epoch, parts, reply))
             .await
     }
 

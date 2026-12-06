@@ -134,7 +134,7 @@ async fn drain_received(
 const GROUP_PARTS: usize = 8;
 const GROUP_BYTES: usize = 1 << 20;
 
-/// `max_parts` and `max_bytes` bound a group. This revision still stores one part per commit.
+/// `max_parts` and `max_bytes` bound a group of parts already waiting. A lone part commits at once.
 #[allow(clippy::too_many_arguments)]
 async fn drain_limited(
     store: &hoh_core::persistence::Store,
@@ -146,11 +146,127 @@ async fn drain_limited(
     max_parts: usize,
     max_bytes: usize,
 ) -> Result<(), &'static str> {
-    let _limits = (max_parts, max_bytes);
-    while let Some(pending) = receiver.recv().await {
-        store_one(store, receiver, attempt, epoch, project, run, pending).await;
+    // try_recv cannot put a part back. A part that would pass the byte cap waits here for the next group.
+    let mut stashed: Option<hoh_agents::public_stream::Pending> = None;
+    loop {
+        let first = if let Some(pending) = stashed.take() {
+            pending
+        } else {
+            let Some(pending) = receiver.recv().await else {
+                break;
+            };
+            pending
+        };
+        let mut bytes = first.part.text.len();
+        let mut batch = vec![first];
+        while batch.len() < max_parts {
+            let Some(next) = receiver.try_recv() else {
+                break;
+            };
+            let add = next.part.text.len();
+            if bytes + add > max_bytes {
+                stashed = Some(next);
+                break;
+            }
+            bytes += add;
+            batch.push(next);
+        }
+        if batch.len() == 1 {
+            store_one(
+                store,
+                receiver,
+                attempt,
+                epoch,
+                project,
+                run,
+                batch.remove(0),
+            )
+            .await;
+        } else {
+            store_group(store, receiver, attempt, epoch, project, run, batch).await;
+        }
     }
     Ok(())
+}
+
+/// One writer job, one `BEGIN IMMEDIATE` … `COMMIT`, for parts already waiting (DC-C5SSE).
+/// `Busy` retries the whole group. Any other error rolls it back and stores each part on today's path.
+async fn store_group(
+    store: &hoh_core::persistence::Store,
+    receiver: &mut hoh_agents::public_stream::Receiver,
+    attempt: &str,
+    epoch: i64,
+    project: &str,
+    run: &str,
+    pending: Vec<hoh_agents::public_stream::Pending>,
+) {
+    let parts: Vec<_> = pending.iter().map(|item| item.part.clone()).collect();
+    let mut blocked = None;
+    let mut since = None;
+    loop {
+        match store
+            .record_public_group(attempt, epoch, parts.clone())
+            .await
+        {
+            Ok(_) => {
+                for item in &pending {
+                    receiver.loss.settled();
+                    if let Some(since) = since {
+                        record_backpressure(store, attempt, epoch, project, run, &item.part, since)
+                            .await;
+                    }
+                }
+                drop(blocked);
+                drop(pending);
+                return;
+            }
+            Err(PersistError::Busy(_)) => {
+                if blocked.is_none() {
+                    blocked = Some(receiver.backpressure.blocked());
+                    since = Some(std::time::Instant::now());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => {
+                drop(blocked.take());
+                for item in pending {
+                    store_one(store, receiver, attempt, epoch, project, run, item).await;
+                }
+                return;
+            }
+        }
+    }
+}
+
+async fn record_backpressure(
+    store: &hoh_core::persistence::Store,
+    attempt: &str,
+    epoch: i64,
+    project: &str,
+    run: &str,
+    part: &hoh_core::public_output::PublicPart,
+    since: std::time::Instant,
+) {
+    let event = hoh_core::persistence::NewEvent {
+        intent: hoh_core::persistence::Intent::Record,
+        project_id: project.to_owned(),
+        run_id: Some(run.to_owned()),
+        event_id: hoh_core::ids::child_id(
+            attempt,
+            &format!(
+                "public/backpressure/{}/{}/{}/{}",
+                part.native_stream, part.received_offset, part.native_item_id, part.part
+            ),
+        ),
+        kind: hoh_core::kinds::ProducedEventKind::RunnerDiagnostic,
+        payload: serde_json::json!({
+            "attempt_id": attempt,
+            "role_epoch": epoch,
+            "reason": "public_storage_backpressure",
+            "blocked_ms": u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }),
+    };
+    commit_best_effort(store, event, "public_storage_backpressure").await;
 }
 
 /// Today's path for one part: `Busy` retries, any other error records that part's gap.
@@ -211,26 +327,7 @@ async fn store_one(
     receiver.loss.settled();
     drop(blocked);
     if persisted && let Some(since) = since {
-        let event = hoh_core::persistence::NewEvent {
-            intent: hoh_core::persistence::Intent::Record,
-            project_id: project.to_owned(),
-            run_id: Some(run.to_owned()),
-            event_id: hoh_core::ids::child_id(
-                attempt,
-                &format!(
-                    "public/backpressure/{}/{}/{}/{}",
-                    part.native_stream, part.received_offset, part.native_item_id, part.part
-                ),
-            ),
-            kind: hoh_core::kinds::ProducedEventKind::RunnerDiagnostic,
-            payload: serde_json::json!({
-                "attempt_id": attempt,
-                "role_epoch": epoch,
-                "reason": "public_storage_backpressure",
-                "blocked_ms": u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
-            }),
-        };
-        commit_best_effort(store, event, "public_storage_backpressure").await;
+        record_backpressure(store, attempt, epoch, project, run, part, since).await;
     }
     drop(pending);
 }
@@ -921,6 +1018,189 @@ mod tests {
                 .collect();
             assert_eq!(messages, vec!["left".to_owned(), "right".to_owned()]);
             assert_eq!(gaps, vec!["big".to_owned()]);
+        }
+
+        struct Pace {
+            delay: std::time::Duration,
+            job: Mutex<&'static str>,
+            commits: AtomicUsize,
+        }
+
+        impl std::fmt::Debug for Pace {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Pace")
+            }
+        }
+
+        impl FaultHooks for Pace {
+            fn before_job(&self, job: &'static str) {
+                *self.job.lock().expect("job") = job;
+            }
+            fn before_commit(&self) -> Result<(), PersistError> {
+                if !matches!(*self.job.lock().expect("job"), "Public" | "PublicGroup") {
+                    return Ok(());
+                }
+                if !self.delay.is_zero() {
+                    std::thread::sleep(self.delay);
+                }
+                self.commits.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct PaceStats {
+            commits: usize,
+            elapsed_ms: u128,
+            enqueue_p50_us: u128,
+            enqueue_p95_us: u128,
+            enqueue_mean_us: u128,
+            full_p95_us: u128,
+        }
+
+        fn percentile(samples: &[u128], p: f64) -> u128 {
+            let rank = (p * samples.len() as f64).ceil() as usize;
+            samples[rank.saturating_sub(1)]
+        }
+
+        /// Paced 100/s through the product drain. `delay` is added inside the writer's commit hook.
+        async fn run_paced(delay: std::time::Duration, n: usize) -> PaceStats {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join(".hoh/state.db");
+            let hooks = Arc::new(Pace {
+                delay,
+                job: Mutex::new(""),
+                commits: AtomicUsize::new(0),
+            });
+            let store = Store::open(
+                &path,
+                Options {
+                    wal_probe: Some(probe()),
+                    faults: hooks.clone(),
+                    ..Options::new(hoh_core::spawn::Direct::shared())
+                },
+            )
+            .expect("store opens");
+            hoh_core::persistence::debug_seed_public_attempt(&path).expect("attempt seed");
+            let (publisher, mut receiver) = open_channel();
+            let store_for_drain = store;
+            let drain = tokio::spawn(async move {
+                drain_received(&store_for_drain, &mut receiver, "a", 1, "p", "r")
+                    .await
+                    .expect("drain");
+            });
+            let watch_path = path.clone();
+            let sampler = tokio::task::spawn_blocking(move || {
+                let counter = hoh_core::persistence::DebugPartCount::open(&watch_path)
+                    .expect("count connection");
+                let mut seen: i64 = 0;
+                let mut at = vec![None; n];
+                let started = std::time::Instant::now();
+                loop {
+                    let now_count = counter.count("a").expect("count");
+                    let now = std::time::Instant::now();
+                    while seen < now_count {
+                        at[seen as usize] = Some(now);
+                        seen += 1;
+                    }
+                    if seen as usize == n {
+                        return at;
+                    }
+                    if started.elapsed() > std::time::Duration::from_secs(180) {
+                        panic!("paced drain stored {seen} of {n}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            });
+            let origin = std::time::Instant::now();
+            let mut started_at = Vec::with_capacity(n);
+            let mut enqueued_at = Vec::with_capacity(n);
+            for i in 0..n {
+                let slot = origin + std::time::Duration::from_millis(10 * i as u64);
+                let now = std::time::Instant::now();
+                if let Some(wait) = slot.checked_duration_since(now) {
+                    tokio::time::sleep(wait).await;
+                }
+                let started = std::time::Instant::now();
+                publisher
+                    .send(message(&format!("m{i:05}"), "body"))
+                    .await
+                    .expect("queued");
+                started_at.push(started);
+                enqueued_at.push(std::time::Instant::now());
+            }
+            drop(publisher);
+            drain.await.expect("drain task");
+            let visible = sampler.await.expect("sampler");
+            let mut enqueue_us = Vec::with_capacity(n);
+            let mut full_us = Vec::with_capacity(n);
+            for ((started, enqueued), seen_at) in started_at.iter().zip(&enqueued_at).zip(visible) {
+                let seen_at = seen_at.expect("part became visible");
+                enqueue_us.push(
+                    seen_at
+                        .checked_duration_since(*enqueued)
+                        .expect("visible before enqueue")
+                        .as_micros(),
+                );
+                full_us.push(
+                    seen_at
+                        .checked_duration_since(*started)
+                        .expect("visible before send")
+                        .as_micros(),
+                );
+            }
+            enqueue_us.sort_unstable();
+            full_us.sort_unstable();
+            let sum: u128 = enqueue_us.iter().sum();
+            let stats = PaceStats {
+                commits: hooks.commits.load(Ordering::SeqCst),
+                elapsed_ms: origin.elapsed().as_millis(),
+                enqueue_p50_us: percentile(&enqueue_us, 0.50),
+                enqueue_p95_us: percentile(&enqueue_us, 0.95),
+                enqueue_mean_us: sum / n as u128,
+                full_p95_us: percentile(&full_us, 0.95),
+            };
+            println!(
+                "PACE {{\"n\":{n},\"delay_ms\":{},\"commits\":{},\"elapsed_ms\":{},\"enqueue_p50_us\":{},\"enqueue_p95_us\":{},\"enqueue_mean_us\":{},\"full_p95_us\":{}}}",
+                delay.as_millis(),
+                stats.commits,
+                stats.elapsed_ms,
+                stats.enqueue_p50_us,
+                stats.enqueue_p95_us,
+                stats.enqueue_mean_us,
+                stats.full_p95_us
+            );
+            stats
+        }
+
+        #[tokio::test]
+        #[ignore]
+        async fn group_commit_paced_100_per_s() {
+            let stats = run_paced(std::time::Duration::ZERO, 4000).await;
+            assert!(
+                stats.full_p95_us < 500_000,
+                "paced full_p95_us={} enqueue_p95_us={} commits={}",
+                stats.full_p95_us,
+                stats.enqueue_p95_us,
+                stats.commits
+            );
+        }
+
+        #[tokio::test]
+        #[ignore]
+        async fn group_commit_slow_commit_stays_under_bound() {
+            let stats = run_paced(std::time::Duration::from_millis(15), 4000).await;
+            assert!(
+                stats.commits < 4000,
+                "a 15 ms commit at 100/s must group waiting parts, commits={}",
+                stats.commits
+            );
+            assert!(
+                stats.full_p95_us < 250_000,
+                "with a ~15-20 ms commit, per-part p95 stays under 250 ms, full_p95_us={} enqueue_p95_us={} commits={}",
+                stats.full_p95_us,
+                stats.enqueue_p95_us,
+                stats.commits
+            );
         }
     }
 }
