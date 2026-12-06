@@ -387,24 +387,42 @@ def attribute(found, torn, identities, kills):
             bad.append(('BACKFILL_LOG_ORDER', f'host {i} has {len(begins)} begin records'))
         elif any(r.offset < begins[0].offset for r in rs if r.kind == 'progress'):
             bad.append(('BACKFILL_LOG_ORDER', f'host {i} has progress before its begin'))
-    allowed = []
-    for killed, restarted in kills:
-        last = max((r.offset for r in per.get(killed, [])), default=None)
+    allowed = kill_boundaries(found, identities, kills)
+    for (killed, restarted), (last, _first) in zip(kills, allowed):
         begin = min((r.offset for r in per.get(restarted, []) if r.kind == 'begin'), default=None)
         if last is not None and begin is not None and not last < begin:
             bad.append(('BACKFILL_LOG_ORDER', f'killed host {killed} wrote at {last} after the restarted begin {begin}'))
-        first = min((r.offset for r in per.get(restarted, [])), default=None)
-        allowed.append((last, first))
-    used = [False] * len(allowed)
-    for t in torn:
-        ok = False
-        for n, (last, first) in enumerate(allowed):
-            if not used[n] and last is not None and first is not None and last < t['offset'] <= first:
-                used[n] = ok = True
-                break
-        if not ok:
+    for t, at in zip(torn, place_torn(torn, allowed)):
+        if at is None:
             bad.append(('BACKFILL_LOG_UNATTRIBUTED', f'torn line at {t["offset"]} outside a kill boundary'))
     return bad
+
+
+def kill_boundaries(found, identities, kills):
+    """[(last, first)] per kill (killed, restarted) of `attribute`: the global offset of the killed identity's last
+    record and of the restarted identity's first record (None where it has none; an identity outside `identities` has
+    none). A torn fragment at `offset` belongs to that kill boundary when last < offset <= first."""
+    known = set(identities)
+
+    def offsets(ident):
+        return [r.offset for r in found if r.identity == ident] if ident in known else []
+    return [(max(offsets(killed), default=None), min(offsets(restarted), default=None)) for killed, restarted in kills]
+
+
+def place_torn(torn, boundaries):
+    """Per torn fragment, the index of the kill boundary `attribute` accepts it in (the first one not used yet that
+    holds its offset; each boundary accepts at most one), else None."""
+    used = [False] * len(boundaries)
+    placed = []
+    for t in torn:
+        at = None
+        for n, (last, first) in enumerate(boundaries):
+            if not used[n] and last is not None and first is not None and last < t['offset'] <= first:
+                used[n] = True
+                at = n
+                break
+        placed.append(at)
+    return placed
 
 
 def checkpoint(found, killed, restarted, p_seen):
