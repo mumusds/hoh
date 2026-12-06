@@ -1,6 +1,6 @@
 """ADR-045 S2-b: tools/agent_snapshot.py (make / verify / delete, root rule, snapshot.json) and preflight
 --agent-snapshot, with stand-in installation trees. Synthetic: no real agent installation is read or run."""
-import contextlib,errno,fcntl,functools,hashlib,io,json,os,platform,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
+import contextlib,errno,fcntl,functools,hashlib,io,json,os,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
@@ -1520,32 +1520,63 @@ class Probe(Base):
         for argv in (['probe','C','codex','exec'],['probe','C','codex','--out',o,'exec'],['probe','C','--','codex','exec']):
             with self.subTest(argv=argv):self.assertEqual((run(argv),seen,written),('usage error 2',[],[]))
 
-PYELF=os.path.realpath(sys.executable)  # an ELF interpreter: copies of it stand in for the native executables
+SYSTEM_PYTHON='/usr/bin/python3'
+# Run by SYSTEM_PYTHON: its version and every file it maps executable once the modules the ELF stand-ins' scripts use
+# are loaded.
+MAPS_PROBE=('import ctypes,json,platform,shutil,subprocess,threading\n'
+            'maps=set()\n'
+            'for line in open("/proc/self/maps"):\n'
+            ' f=line.split(None,5)\n'
+            ' if len(f)==6 and "x" in f[1] and f[5].startswith("/"):maps.add(f[5].rstrip("\\n"))\n'
+            'print(json.dumps({"version":platform.python_version(),"maps":sorted(maps)}))\n')
+
+@functools.cache
+def elf_interpreter() -> tuple[str,str]:
+    """(path, version) of the ELF interpreter whose copies stand in for the native executables: the system's python3,
+    never the interpreter running these tests. A copy loads its libpython and extension modules from where its original
+    was installed (a CI runner's /opt/hostedtoolcache/Python/<v>/x64/lib/libpython3.x.so.1.0) or cannot start at all (a
+    relocatable build looking for its /install prefix): with the tests' own interpreter the observe verdicts under test
+    -- rightly K4b exe_unclassified for such a mapping -- would depend on where that interpreter lives (PR #194 CI).
+    The product's class table is not widened for the tests; the premise that the system interpreter is an ELF under the
+    system directories that maps only files there is checked here, and a host without it fails the tests that need it."""
+    path=os.path.realpath(SYSTEM_PYTHON);under=lambda p:any(snap._within(p,r) for r in snap.SYSTEM_ROOTS)
+    problem=None
+    if not under(path):problem=f'{path} is not under the system directories {snap.SYSTEM_ROOTS}'
+    elif not os.path.isfile(path) or Path(path).read_bytes()[:4]!=b'\x7fELF':problem=f'{path} is not an ELF file'
+    else:
+        r=subprocess.run([path,'-I','-c',MAPS_PROBE],env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'},capture_output=True,
+                         text=True,timeout=60)
+        if r.returncode!=0:problem=f'{path} exited {r.returncode}: {r.stderr[-400:]}'
+        else:
+            got=json.loads(r.stdout);outside=[m for m in got['maps'] if not under(m)]
+            if outside:problem=f'{path} maps files outside the system directories: {outside}'
+    if problem:raise AssertionError(f'the ELF stand-ins need {SYSTEM_PYTHON}, a system interpreter: {problem}')
+    return path,got['version']
 
 class ElfStandIn(StandIn):
-    """StandIn whose claude, node and codex native binary are copies of the Python interpreter ELF, so
-    /proc/<pid>/exe names the copy as for the real ELFs; codex.js and pi's cli.js are Python scripts run by that node
-    through `#!/usr/bin/env node`. codex_mode: 'execve' (replace the node process in place, as codex.js does on Node
-    >= 22), 'spawn' (a child, the older Node fallback), 'none' (never run the native binary), 'k3' or 'k4b' (exec,
-    instead of the vendored ELF, the user's claude version file or an ELF outside every class). pi_help_runs: on
-    --help pi also runs a copy of the ELF it put in its TMPDIR ('tmpdir') or the user's claude version file
-    ('user-install'). The file `mode` (written after make, so make's own probes stay plain) makes pi --help exit 42
-    ('exit42'), leave a setsid grandchild that writes its pid to <file> ('outlive:<file>'), write its
+    """StandIn whose claude, node and codex native binary are copies of the system Python interpreter ELF
+    (elf_interpreter), so /proc/<pid>/exe names the copy as for the real ELFs; codex.js and pi's cli.js are Python
+    scripts run by that node through `#!/usr/bin/env node`. codex_mode: 'execve' (replace the node process in place,
+    as codex.js does on Node >= 22), 'spawn' (a child, the older Node fallback), 'none' (never run the native binary),
+    'k3' or 'k4b' (exec, instead of the vendored ELF, the user's claude version file or an ELF outside every class).
+    pi_help_runs: on --help pi also runs a copy of the ELF it put in its TMPDIR ('tmpdir') or the user's claude
+    version file ('user-install'). The file `mode` (written after make, so make's own probes stay plain) makes pi
+    --help exit 42 ('exit42'), leave a setsid grandchild that writes its pid to <file> ('outlive:<file>'), write its
     PR_GET_PDEATHSIG to <file> ('pdeathsig:<file>'), exit_group while a thread creates threads ('lost-clone'), or make a
     child with clone3(CLONE_UNTRACED) that writes its pid to <file> and sleeps 30 s holding stdout ('untraced-hold:<file>')
     or closes stdio and execs the ELF outside every class, which writes its pid and sleeps ('untraced-escape:<file>'),
     and exit 0 once <file> is there."""
     def __init__(self, base: Path, *, codex_mode='execve', pi_help_runs=None, **kw):
-        super().__init__(base,**kw)
+        super().__init__(base,**kw);py,version=elf_interpreter()
         def elf(dst: Path, extra: bytes=b''):
-            dst.unlink();dst.write_bytes(Path(PYELF).read_bytes()+extra);dst.chmod(0o755)
+            dst.unlink();dst.write_bytes(Path(py).read_bytes()+extra);dst.chmod(0o755)
         # make checks the copy's --version against the version file's name: the interpreter's version names it.
-        version=platform.python_version();self.claude_bin=self.claude_bin.parent/version;self.claude_bin.write_bytes(b'')
+        self.claude_bin=self.claude_bin.parent/version;self.claude_bin.write_bytes(b'')
         (self.home/'.local/bin/claude').unlink();link(self.home/'.local/bin/claude',f'../share/claude/versions/{version}')
         elf(self.claude_bin,b'\n'+b'DISABLE_'+b'AUTOUPDATER DISABLE_'+b'UPDATES\n');elf(self.nvm_bin/'node')
         self.native=self.platform/'vendor/x86_64-unknown-linux-musl/bin/codex';elf(self.native)
         self.outside=base.parent/'outside-k4b/elf';self.outside.parent.mkdir(parents=True,exist_ok=True)
-        self.outside.write_bytes(Path(PYELF).read_bytes());self.outside.chmod(0o755)
+        self.outside.write_bytes(Path(py).read_bytes());self.outside.chmod(0o755)
         self.mode=base/'mode';escape={'k3':str(self.claude_bin),'k4b':str(self.outside)}
         native_code='import sys;a=sys.argv[1:];print("codex-cli 0.171.0" if a==["--version"] else "Usage: codex "+" ".join(a))'
         hold='import os,sys,time\np=sys.argv[1]\nopen(p+".tmp","w").write(str(os.getpid()));os.rename(p+".tmp",p);time.sleep(30)\n'
@@ -1563,7 +1594,7 @@ class ElfStandIn(StandIn):
               'if a==["--version"]:print("1.6.1");sys.exit(0)\n'
               f'runs={pi_help_runs!r}\n'
               'if runs=="tmpdir":\n'
-              f' x=os.path.join(os.environ["TMPDIR"],"helper");shutil.copy({PYELF!r},x);os.chmod(x,0o755);subprocess.call([x,"-c","import time;time.sleep(0.3)"])\n'
+              f' x=os.path.join(os.environ["TMPDIR"],"helper");shutil.copy({py!r},x);os.chmod(x,0o755);subprocess.call([x,"-c","import time;time.sleep(0.3)"])\n'
               f'if runs=="user-install":subprocess.call([{str(self.claude_bin)!r},"-c","import time;time.sleep(0.3)"])\n'
               f'mode=open({str(self.mode)!r}).read() if os.path.exists({str(self.mode)!r}) else ""\n'
               'if mode=="exit42":print("pi --mode --session-dir --no-extensions");sys.exit(42)\n'
@@ -1607,7 +1638,7 @@ class Observe(Base):
     E-probe environment and samples exe, cmdline and executable mappings of the probe process and its descendants from
     before the exec until the end; decision 1's class table (K1 K0 K3 K4a K2 K4b, first hit), E1 for Claude, the
     offline E2 for the JS launchers (exe = C' node, realpath(argv[1]) = realpath(launcher)), Codex's ELF on the same
-    pid or a child (S2D-F-100), else BLOCKED after one more try. ELF stand-ins: copies of this Python interpreter."""
+    pid or a child (S2D-F-100), else BLOCKED after one more try. ELF stand-ins: copies of the system Python interpreter."""
     def observed(self, **kw):
         s=ElfStandIn(self.base/'install',**kw)
         r=snap.make(self.root,s.environ,task='t11s2b2');self.assertEqual(r['status'],'OK',r)
