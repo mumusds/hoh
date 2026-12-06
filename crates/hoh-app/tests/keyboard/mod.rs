@@ -601,6 +601,10 @@ impl Drop for Stopped {
     }
 }
 
+/// The lone-Esc wait (30 ms, ADR-014 decision 1): the two writes of the 10/20 ms sub-case must
+/// arrive closer together than this.
+const FAST_PAIR_BOUND: Duration = Duration::from_millis(30);
+
 fn until(deadline: Instant) {
     // The client is either proven stopped (fast case), or ESC was proven read (slow case).
     // This deadline never substitutes for either handshake. No scheduling sleep decides which
@@ -637,8 +641,12 @@ impl Client {
                 gap >= requested,
                 "arrival gap {gap:?} is shorter than the requested {requested:?}"
             );
-            // A slow wrapper may make the gap longer than 30 ms. Both bytes are already queued,
-            // so the decoder still sees them together; the gap alone is not a failure.
+            // The sub-case is two writes less than the 30 ms Esc wait apart (CR-028 section 4):
+            // an arrival gap of 30 ms or more is not that case (T07S3B-R-203).
+            assert!(
+                gap < FAST_PAIR_BOUND,
+                "arrival gap {gap:?} for the requested {requested:?} is not under {FAST_PAIR_BOUND:?}"
+            );
             eprintln!(
                 "S3b {} fast requested={millis}ms arrival_gap={gap:?} queued={second_n}",
                 self.label
