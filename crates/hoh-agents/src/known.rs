@@ -222,6 +222,98 @@ mod tests {
         assert!(!is_known(claude(), Some("system/hoh_future")));
     }
 
+    /// The frame keys of `version`'s own recordings (JSON lines) its own known-frames file (`text`, read at the
+    /// family's sections for it) does not know: the family classifies by the union of its versions' files, so a key
+    /// dropped from one version's file would go unseen there (S2B3-R-201).
+    fn uncovered(family: &Family, version: &public::ReferenceVersion, text: &str) -> Vec<String> {
+        let Some(known) = &version.known_frames else {
+            return Vec::new();
+        };
+        let sections = family
+            .known_frames
+            .iter()
+            .find(|k| k.path == known.path)
+            .map(|k| k.sections.clone())
+            .unwrap_or_default();
+        let registry = Registry::parse(text, &sections);
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let mut out = Vec::new();
+        for recording in version
+            .recordings
+            .iter()
+            .filter(|r| r.path.ends_with(".jsonl"))
+        {
+            let stdout = std::fs::read_to_string(format!("{root}/{}", recording.path))
+                .expect("a recording the family table names");
+            for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+                let frame: Value = serde_json::from_str(line).expect("a JSON frame");
+                let key = match family.transport {
+                    Transport::StreamJson => claude_key(&frame),
+                    Transport::Rpc => pi_key(&frame),
+                    Transport::Exec => frame["type"].as_str().map(str::to_owned),
+                    // A response is matched by its id, never classified by a method.
+                    Transport::AppServer => match frame["method"].as_str() {
+                        Some(method) => Some(method.to_owned()),
+                        None => continue,
+                    },
+                };
+                if !is_known(&registry, key.as_deref()) {
+                    out.push(format!("{} {}: {key:?}", version.version, recording.path));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn s2b3_fix1_201_each_version_s_known_frames_cover_its_own_recordings() {
+        // S2B3-R-201: every reference version with a known-frames file of its own knows every frame key of its own
+        // recordings, read from the file this build embeds; a key dropped from one version's file (the reviewer's M3b,
+        // the family's union still knowing it) is found.
+        let table = public::table().expect("this build's family table");
+        let mut checked = 0;
+        for family in &table.families {
+            for version in &family.reference_versions {
+                let Some(known) = &version.known_frames else {
+                    continue;
+                };
+                let text = std::str::from_utf8(
+                    crate::compat::embedded(&known.path).expect("an embedded registry"),
+                )
+                .expect("UTF-8");
+                assert_eq!(
+                    uncovered(family, version, text),
+                    Vec::<String>::new(),
+                    "{} {}",
+                    family.id,
+                    version.version
+                );
+                checked += version
+                    .recordings
+                    .iter()
+                    .filter(|r| r.path.ends_with(".jsonl"))
+                    .count();
+            }
+        }
+        assert!(checked >= 12, "{checked} recordings checked");
+        let pi = table.family("pi-rpc-v1").expect("pi-rpc-v1");
+        let v1_8 = pi
+            .reference_versions
+            .iter()
+            .find(|r| r.version == "1.8.0")
+            .expect("pi 1.8.0");
+        let path = &v1_8.known_frames.as_ref().expect("its known-frames").path;
+        let mut doc: Value =
+            serde_json::from_slice(crate::compat::embedded(path).expect("embedded")).expect("JSON");
+        doc["frames"]
+            .as_array_mut()
+            .expect("frames")
+            .retain(|e| e["key"] != "message_end");
+        let gaps = uncovered(pi, v1_8, &doc.to_string());
+        assert!(gaps.iter().any(|g| g.contains("message_end")), "{gaps:?}");
+        assert!(family_registry(pi).contains("message_end"));
+    }
+
     /// pi 1.6.0's registry (its recordings and its docs, PI16) has the keys of the built-in pi registry, so the one
     /// built-in registry judges 1.6.0's records as it judges 1.5.0's (REQ-027), and every record type 1.6.0 was
     /// recorded writing is in it.

@@ -58,9 +58,16 @@ fn required(transport: Transport) -> (&'static str, Vec<&'static str>) {
             "codex-app-server-v1",
             &["delta", "wait_absent", "schema_closed", "reviewed_keys"],
         ),
+        // M4-T11 S2-b3 fix 1: exec drops the final-answer display decision (`AgentMessage { text, .. }`), so its group
+        // also requires that the same implementation makes none.
         Transport::Exec => (
             "codex-exec-v1",
-            &["delta_absent", "wait_absent", "reviewed_keys"],
+            &[
+                "delta_absent",
+                "wait_absent",
+                "reviewed_keys",
+                "display_decision_absent",
+            ],
         ),
         Transport::Rpc => ("pi-rpc-v1", &["delta", "wait_absent", "reviewed_keys"]),
     };
@@ -103,7 +110,8 @@ fn test_027_01_the_family_table_names_four_reviewed_families_and_their_required_
     for transport in [Transport::StreamJson, Transport::Exec, Transport::Rpc] {
         assert_eq!(select(table, transport, None).len(), 1, "{transport:?}");
     }
-    // The S1-b recordings that joined, and the one that did not (0.171.0's App Server: unreviewed moderation).
+    // The S1-b recordings that joined, and the one that did not (0.171.0's App Server: unreviewed moderation). The
+    // moderation-capable exec versions are withdrawn (M4-T11 S2-b3 fix 1): exec drops the display decision.
     let versions = |id: &str| -> Vec<(String, String)> {
         table
             .family(id)
@@ -114,10 +122,17 @@ fn test_027_01_the_family_table_names_four_reviewed_families_and_their_required_
             .collect()
     };
     assert!(versions("claude-stream-json-v1").contains(&("2.1.333".into(), "joined".into())));
-    assert!(versions("codex-exec-v1").contains(&("0.171.0".into(), "joined".into())));
+    assert!(versions("codex-exec-v1").contains(&("0.171.0".into(), "withdrawn".into())));
     assert!(versions("pi-rpc-v1").contains(&("1.6.1".into(), "joined".into())));
-    // M4-T11 S2-b3: the agent snapshot's versions; its App Server 0.174.0 waits for S2-b' (moderation/display).
-    assert!(versions("codex-exec-v1").contains(&("0.174.0".into(), "joined".into())));
+    // M4-T11 S2-b3: the agent snapshot's versions; its App Server 0.174.0 waits for S2-b' (moderation/display), its
+    // exec is withdrawn with 0.171.0's (fix 1).
+    assert!(versions("codex-exec-v1").contains(&("0.174.0".into(), "withdrawn".into())));
+    assert!(
+        !versions("codex-exec-v1")
+            .iter()
+            .any(|(_, role)| role == "joined"),
+        "codex-exec-v1 admits no joined version"
+    );
     assert!(versions("pi-rpc-v1").contains(&("1.8.0".into(), "joined".into())));
     assert_eq!(
         versions("codex-app-server-v1"),
@@ -174,6 +189,48 @@ fn test_027_01_s2b3_the_snapshot_s_recordings_pass_and_an_unreviewed_member_in_t
     let frame = json!({"type": "message_end", "message": {"role": "assistant", "content": [], "usage":
         {"input": 1, "output": 2, "totalTokens": 3, "imageOutput": 1, "cost": {"total": 0.0}}}});
     assert_eq!(pi.check(&frame), []);
+}
+
+#[test]
+fn test_027_01_s2b3_fix1_200_the_pi_accept_probes_cover_usage_image_output() {
+    // S2B3-R-200: the reviewed_ignored member S2-b3 added (pi-ai 1.8.0 Usage.imageOutput) is probed by the family's own
+    // fixture, so the suite's reviewed_keys case -- not only a unit test -- fails if the table lost it. Adding only
+    // reviewed_ignored members keeps mapping_revision (nothing new is projected); SUITE_SET_SHA256 still changes.
+    let family = built().family("pi-rpc-v1").expect("pi-rpc-v1");
+    let fixture: PublicFixture =
+        serde_json::from_slice(resolve(&family.public_fixture).expect("fixture")).expect("fixture");
+    assert!(
+        fixture
+            .reviewed_keys
+            .accept
+            .iter()
+            .any(|f| f["type"] == "message_end"
+                && f["message"]["role"] == "assistant"
+                && f["message"]["usage"]["imageOutput"].is_number()),
+        "{:?}",
+        fixture.reviewed_keys.accept
+    );
+    let (truth, why) = reviewed_keys_case(&keys_of("pi-rpc-v1"), &fixture);
+    assert_eq!(truth, Truth::Yes, "{why}");
+    // The same table without imageOutput reports that probe: the case is not PASS.
+    let mut table: Value =
+        serde_json::from_slice(resolve(&family.reviewed_keys).expect("keys")).expect("JSON");
+    fn drop_member(value: &mut Value, name: &str) {
+        match value {
+            Value::Array(items) => {
+                items.retain(|v| v != name);
+                items.iter_mut().for_each(|v| drop_member(v, name));
+            }
+            Value::Object(map) => map.values_mut().for_each(|v| drop_member(v, name)),
+            _ => {}
+        }
+    }
+    drop_member(&mut table, "imageOutput");
+    let without = keys::Table::parse(&serde_json::to_vec(&table).expect("JSON")).expect("keys");
+    let (truth, why) = reviewed_keys_case(&without, &fixture);
+    assert_eq!(truth, Truth::No, "{why}");
+    assert!(why.contains("accept probe"), "{why}");
+    assert_eq!(family.mapping_revision, 2);
 }
 
 #[test]
@@ -239,7 +296,38 @@ fn test_027_01_the_family_table_refuses_the_sentinel_duplicates_and_disagreement
             "an unknown member",
             mutate(&|v| v["families"][0]["x_future"] = json!(1)),
         ),
+        // M4-T11 S2-b3 fix 1: exec's display decision case and its rule come together.
+        (
+            "the display decision case without its rule",
+            mutate(&|v| {
+                v["families"][2]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("display_decision");
+            }),
+        ),
+        (
+            "a display decision rule without its case",
+            mutate(&|v| {
+                v["families"][2]["cases"]
+                    .as_array_mut()
+                    .expect("cases")
+                    .retain(|c| c != "display_decision_absent");
+            }),
+        ),
+        (
+            "a member both reviewed and a display decision",
+            mutate(&|v| {
+                v["families"][2]["display_decision"]["decision_members"] =
+                    json!(["moderation", "text"]);
+            }),
+        ),
+        (
+            "a display decision rule with no decision member",
+            mutate(&|v| v["families"][2]["display_decision"]["decision_members"] = json!([])),
+        ),
     ];
+    assert_eq!(base["families"][2]["id"], "codex-exec-v1");
     for (what, parsed) in refused {
         assert!(parsed.is_err(), "{what} was accepted");
     }

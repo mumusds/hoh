@@ -1,12 +1,12 @@
 """Provider-fault fixtures (M2T07R-256, REQ-042): the fake provider, the sealed-namespace entry, the case validators and
 the committed recordings under tests/fixtures/protocol/_provider-faults."""
-import copy,errno,importlib.util,json,os,re,shutil,sys,tempfile,unittest,urllib.error,urllib.request
+import copy,errno,fcntl,importlib.util,json,os,re,shutil,sys,tempfile,unittest,urllib.error,urllib.request
 from typing import Callable,NamedTuple
 from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT
 from test_record import FakeChildren,good_report,pi_install
-from test_snapshot import StandIn,make_writable,scratch_outside_tmp,scratch_parent
+from test_snapshot import StandIn,lock_state,make_writable,scratch_outside_tmp,scratch_parent
 import agent_snapshot as snapshot_tool
 
 spec=importlib.util.spec_from_file_location('record_faults',ROOT/'tests/fixtures/protocol/record_faults.py')
@@ -387,6 +387,47 @@ class SnapshotInput(unittest.TestCase):
         s.check()
         self.modify()
         with self.assertRaises(faults.SnapshotRefused):s.check()
+    # S2B2-FIX1-2 (S2-b3 fix round 1): the outer process holds the snapshot's use lock (LOCK_SH, agent_snapshot's
+    # _use_lock on the realpath of its parent) from its pre-verify until the inner run has ended; the inner run holds its
+    # own from its pre-verify to its last post-verify. A delete is refused meanwhile; a lock a delete holds refuses both
+    # at once, before anything runs.
+    def lock(self):
+        return self.c.parent/'.locks'/f'{self.c.name}.lock'
+    def test_s2b3_fix1_the_outer_run_holds_the_use_lock_while_the_inner_one_records(self):
+        during=[]
+        def inner(cmd,*a,**k):
+            during.append((lock_state(self.lock()),snapshot_tool.delete(self.c,self.c.parent)))
+            return faults.record.subprocess.CompletedProcess(cmd,0)
+        with patch.object(faults.record.subprocess,'run',side_effect=inner):
+            self.assertEqual(faults.main(['--agents','codex','--agent-snapshot',str(self.c)]),0)
+        self.assertEqual([(state,d['status'],'in use' in d['reason']) for state,d in during],[('held','REFUSED',True)],during)
+        self.assertEqual(lock_state(self.lock()),'free');self.assertEqual(snapshot_tool.verify(self.c)['result'],'OK')
+    def test_s2b3_fix1_the_inner_run_holds_the_use_lock_from_the_pre_verify_to_the_post_verify(self):
+        seen=[];real=snapshot_tool.verify_registration;deleted=[];recorded=[]
+        def watched(path):
+            seen.append(lock_state(self.lock()));r=real(path);seen.append(lock_state(self.lock()));return r
+        def agent(name,namespace):
+            deleted.append(snapshot_tool.delete(self.c,self.c.parent));faults.SNAPSHOT.check();recorded.append(name);return self.base/name
+        with patch.object(faults,'interfaces',return_value=['lo']),patch.object(faults,'route_out',return_value=[errno.ENETUNREACH]*2),\
+             patch.object(faults.record,'require_scopes'),patch.object(faults,'record_agent',side_effect=agent),\
+             patch.object(faults,'SNAPSHOT',None),patch.object(snapshot_tool,'verify_registration',side_effect=watched),\
+             patch.dict(faults.record.ENV,{}):
+            self.assertEqual(faults.inside(['codex','pi'],self.c),0)
+        self.assertEqual(recorded,['codex','pi'])
+        self.assertGreaterEqual(len(seen),6);self.assertEqual(set(seen),{'held'},seen)  # the pre-verify and both post-verifies
+        self.assertEqual([(d['status'],'in use' in d['reason']) for d in deleted],[('REFUSED',True)]*2,deleted)
+        self.assertEqual(lock_state(self.lock()),'free');self.assertEqual(snapshot_tool.verify(self.c)['result'],'OK')
+    def test_s2b3_fix1_a_snapshot_a_delete_holds_is_refused_at_once(self):
+        fd=os.open(self.lock(),os.O_RDONLY|os.O_CREAT|os.O_CLOEXEC,0o644);self.addCleanup(os.close,fd);fcntl.flock(fd,fcntl.LOCK_EX)
+        started=AssertionError('something was started')
+        self.assertEqual(faults.main(['--agents','codex','--agent-snapshot',str(self.c)]),69)
+        with patch.object(faults,'interfaces',return_value=['lo']),patch.object(faults,'route_out',return_value=[errno.ENETUNREACH]*2),\
+             patch.object(faults.record,'require_scopes',side_effect=started),patch.object(faults,'record_agent',side_effect=started),\
+             patch.object(faults,'SNAPSHOT',None):
+            self.assertEqual(faults.inside(['codex'],self.c),69)
+        self.assertEqual(self.sudo,[])
+        with self.assertRaises(faults.SnapshotRefused) as cm:faults.Snapshot(self.c)
+        self.assertIn('lock',str(cm.exception))
 
 ADR=ROOT/'docs/adr/ADR-045.md'
 PROTOCOL=ROOT/'tests/fixtures/protocol'
@@ -729,7 +770,7 @@ BLOCK_KEYS=('closure_sha256','path','snapshot_id','snapshot_json_sha256')
 AGENT_FIELDS=('launcher_relpath','launcher_sha256','implementation_relpath','implementation_sha256')
 
 def agent_key(key:str)->str:
-    return key.removeprefix('probe:').split('/')[0]
+    return key.removeprefix('probe:').removeprefix('live:').split('/')[0]
 
 def binding_failures(provs:dict[str,dict],registration:tuple[dict,str]|None=None)->list[str]:
     """The provenances' agent_snapshot bindings, one line per inconsistency (empty: they bind one snapshot): one block
@@ -742,7 +783,7 @@ def binding_failures(provs:dict[str,dict],registration:tuple[dict,str]|None=None
         block=p.get('snapshot') if k.startswith('probe:') else p.get('agent_snapshot')
         if not isinstance(block,dict) or tuple(sorted(block))!=BLOCK_KEYS:out.append(f'{k}: snapshot block {block}');continue
         blocks[k]=block
-        if not k.startswith('probe:') and (p.get('namespace') or {}).get('agent_snapshot')!=block:
+        if not k.startswith(('probe:','live:')) and (p.get('namespace') or {}).get('agent_snapshot')!=block:
             out.append(f'{k}: the namespace binds {(p.get("namespace") or {}).get("agent_snapshot")}, the provenance {block}')
     if len({json.dumps(b,sort_keys=True) for b in blocks.values()})>1:out.append(f'the provenances bind different snapshots: {blocks}')
     for k,b in blocks.items():
@@ -760,6 +801,7 @@ def binding_failures(provs:dict[str,dict],registration:tuple[dict,str]|None=None
         if 'entry_sha256' in p and k in blocks:
             root=blocks[k]['path']
             if (p.get('entry_path'),p.get('entry_sha256'))!=(f'{root}/{p.get("launcher_relpath")}',p.get('launcher_sha256')):out.append(f'{k}: the entry is not the launcher')
+            if agent_key(k)!='pi':continue  # codex's live provenance names its launcher as the entry; only Pi runs node <entry>
             if (p.get('executed_entry_path'),p.get('executed_entry_sha256'))!=(f'{root}/{p.get("implementation_relpath")}',p.get('implementation_sha256')):out.append(f'{k}: the executed entry is not the implementation')
             if p.get('node_path')!=f'{root}/{p.get("node_relpath")}' or not str(p.get('executed_entry_path')).startswith(f'{p.get("package_path")}/'):out.append(f'{k}: the node or package path is not under the snapshot')
     if registration is not None:
@@ -832,6 +874,124 @@ REGISTRATION_MUTANTS=[
     ('M3e claude launcher and implementation hash together',[('claude/2.1.333',('launcher_sha256',),flip),('claude/2.1.333',('implementation_sha256',),flip)]),
     ('node hash everywhere',[(k,('node_sha256',),flip) for k in ('claude/2.1.333','codex/0.174.0','pi/1.8.0')]),
 ]
+
+# S2B3-R-100: the live recordings on the agent snapshot (record.py --cases --agent-snapshot, S2-b3) bind the same
+# snapshot as the fault re-recordings and the probe fixture, and their own provenance holds together.
+LIVE=('codex/0.174.0','pi/1.8.0')
+IDENTITY=('agent_snapshot','launcher_relpath','launcher_sha256','implementation_relpath','implementation_sha256','node_relpath','node_sha256')
+
+def live_bindings()->dict[str,dict]:
+    """The live version directories recorded on the agent snapshot, by live:<agent>/<version>."""
+    return {f'live:{v}':json.loads((PROTOCOL/v/'provenance.json').read_text()) for v in LIVE}
+
+def pi_children_failures(k:str,p:dict)->list[str]:
+    """A Pi provenance's isolation reports (ADR-043 CR049-104), judged by record.py's own pi_isolation_problems: one
+    child per probe in record_cases' order (version, help, the auth check, one per recorded case, help, version), each
+    the snapshot's node running the registered entry, as one non-root uid/gid with no capabilities and no_new_privs, the
+    task's auth.json mount point and the user's ~/.pi read-only, PI_MANAGED_INSTALL_ROOT absent."""
+    out=[];launch=p.get('launch') or {};children=launch.get('children') or [];executed=[p.get('node_path'),p.get('executed_entry_path')]
+    if launch.get('executed')!=executed:out.append(f'{k}: launch.executed {launch.get("executed")}, the provenance runs {executed}')
+    cases=p.get('recorded_cases') or []
+    want=[['--version'],['--help'],['auth','check'],*[['--mode','rpc']]*len(cases),['--help'],['--version']]
+    got=[(c.get('argv') or [])[2:2+len(w)] for c,w in zip(children,want)]
+    if len(children)!=len(want) or got!=want:out.append(f'{k}: {len(children)} children {got}, expected {len(want)} {want}')
+    if not children:return out+[f'{k}: no isolation report']
+    uid=children[0].get('uid');gid=(children[0].get('resgid') or [None])[0]
+    if not isinstance(uid,int) or uid==0 or not isinstance(gid,int) or gid==0:out.append(f'{k}: pi ran as uid {uid} gid {gid}')
+    snapshot=(p.get('agent_snapshot') or {}).get('path')
+    for n,c in enumerate(children,1):
+        watched=sorted(c.get('mounts') or {});home=[w for w in watched if w.endswith('/.pi')];auth=[w for w in watched if w.endswith('/pi-agent/auth.json')]
+        if len(home)!=1 or len(auth)!=1 or set(watched)-{*home,*auth,snapshot}:  # <C'> too, once a recording binds it (S2B3-R-101)
+            out.append(f'{k}: child {n} watched {watched}, not the user\'s ~/.pi and the task\'s auth.json mount point')
+        if (c.get('argv') or [])[:2]!=executed:out.append(f'{k}: child {n} ran {(c.get("argv") or [])[:2]}, not {executed}')
+        if c.get('PI_MANAGED_INSTALL_ROOT_in_env') is not False:out.append(f'{k}: child {n} had PI_MANAGED_INSTALL_ROOT')
+        report=dict(c)|{'env_names':['PI_MANAGED_INSTALL_ROOT'] if c.get('PI_MANAGED_INSTALL_ROOT_in_env') else []}
+        out+=[f'{k}: child {n}: {problem}' for problem in faults.record.pi_isolation_problems(report,uid,watched,gid)]
+    return out
+
+def live_failures(provs:dict[str,dict],root:Path=PROTOCOL)->list[str]:
+    """The live provenances' own consistency, one line per inconsistency: the snapshot identity hashed before the
+    recording equal to the one after it and to the top-level fields, the help hashes (before, after and help_sha256 of
+    the help the recorder names) equal to the committed help files' sha256, each recorded case run by the snapshot's
+    launcher (codex) or the snapshot's node with no managed install root (Pi), and Pi's isolation reports."""
+    import hashlib
+    out=[]
+    for k,p in provs.items():
+        v=k.removeprefix('live:');agent=agent_key(k);d=root/v
+        top={f:p.get(f) for f in IDENTITY}
+        for when in ('identity_before','identity_after'):
+            ident=p.get(when) or {}
+            if {f:ident.get(f) for f in IDENTITY}!=top:out.append(f'{k}: {when} is not the provenance\'s identity')
+        if p.get('identity_before')!=p.get('identity_after'):out.append(f'{k}: the identity changed during the recording')
+        helps=p.get('help_files') or {}
+        if not helps:out.append(f'{k}: no help files')
+        for name,h in helps.items():
+            f=d/name;digest=hashlib.sha256(f.read_bytes()).hexdigest() if f.is_file() else None
+            if (h.get('sha256_before'),h.get('sha256_after'))!=(digest,digest):out.append(f'{k}: {name} hashes to {digest}, recorded {h}')
+        main=faults.record.HELP[agent][0]
+        if p.get('help_sha256')!=(helps.get(main) or {}).get('sha256_before'):out.append(f'{k}: help_sha256 is not {main}\'s')
+        root_path=(p.get('agent_snapshot') or {}).get('path')
+        for case in p.get('recorded_cases') or []:
+            meta=json.loads((d/case/'meta.json').read_text())
+            if agent=='codex' and (meta.get('argv') or [None])[0]!=f'{root_path}/{p.get("launcher_relpath")}':
+                out.append(f'{k}: {case} ran {(meta.get("argv") or [None])[0]}, not the snapshot\'s launcher')
+            if agent=='pi':
+                env=meta.get('final_entry_environ') or {}
+                if env.get('exe')!=p.get('node_path') or env.get('PI_MANAGED_INSTALL_ROOT_in_env') is not False:
+                    out.append(f'{k}: {case}\'s entry ran {env.get("exe")} (managed root {env.get("PI_MANAGED_INSTALL_ROOT_in_env")})')
+        if agent=='pi':out+=pi_children_failures(k,p)
+    return out
+
+# The reviewer's M2, M4 and M6 (S2B3-R-100) and their neighbours: each must turn the live check red.
+LIVE_MUTANTS=[
+    ('M2 closure of both live provenances, three places each',
+     [(k,path,'f'*64) for k in ('live:codex/0.174.0','live:pi/1.8.0')
+      for path in (('agent_snapshot','closure_sha256'),('identity_before','agent_snapshot','closure_sha256'),('identity_after','agent_snapshot','closure_sha256'))]),
+    ('M2 closure of one live provenance only',[('live:pi/1.8.0',('agent_snapshot','closure_sha256'),flip)]),
+    ('snapshot.json hash of the codex live provenance',[('live:codex/0.174.0',('agent_snapshot','snapshot_json_sha256'),flip)]),
+    ('M4 codex help_sha256 and every help file after',[('live:codex/0.174.0',('help_sha256',),'e'*64)]+
+     [('live:codex/0.174.0',('help_files',n,'sha256_after'),'e'*64) for n in ('help.txt','help-exec.txt','help-app-server.txt')]),
+    ('M4 one help file before',[('live:pi/1.8.0',('help_files','help.txt','sha256_before'),flip)]),
+    ('M4 help_sha256 only',[('live:codex/0.174.0',('help_sha256',),flip)]),
+    ('M6 child 1 with capabilities and without no_new_privs, child 2 ~/.pi read-write',
+     [('live:pi/1.8.0',('launch','children',0,'cap_eff'),'0000000000000003'),('live:pi/1.8.0',('launch','children',0,'no_new_privs'),0),
+      ('live:pi/1.8.0',('launch','children',1,'mounts'),lambda m:{k:('rw,relatime' if k.endswith('/.pi') else v) for k,v in m.items()})]),
+    ('M6 child 4 (the case) as root',[('live:pi/1.8.0',('launch','children',3,'uid'),0)]),
+    ('M6 child 3 auth.json mount read-write',
+     [('live:pi/1.8.0',('launch','children',2,'mounts'),lambda m:{k:('rw,relatime' if k.endswith('auth.json') else v) for k,v in m.items()})]),
+    ('M6 one child report missing',[('live:pi/1.8.0',('launch','children'),lambda c:c[:3]+c[4:])]),
+    ('M6 a child running another entry',[('live:pi/1.8.0',('launch','children',0,'argv',1),lambda a:a+'.other')]),
+    ('M6 a child watching only ~/.pi',[('live:pi/1.8.0',('launch','children',5,'mounts'),lambda m:{k:v for k,v in m.items() if k.endswith('/.pi')})]),
+    ('identity after the recording changed',[('live:codex/0.174.0',('identity_after','implementation_sha256'),flip)]),
+    ('node hash of the identity before',[('live:pi/1.8.0',('identity_before','node_sha256'),flip)]),
+    ('codex launcher hash of the live provenance',[('live:codex/0.174.0',('launcher_sha256',),flip),
+                                                   ('live:codex/0.174.0',('identity_before','launcher_sha256'),flip),
+                                                   ('live:codex/0.174.0',('identity_after','launcher_sha256'),flip)]),
+    ('pi implementation hash of the live provenance',[(k,('implementation_sha256',) if not w else (w,'implementation_sha256'),flip)
+                                                      for k in ('live:pi/1.8.0',) for w in ('','identity_before','identity_after')]),
+]
+
+class LiveSnapshotBinding(unittest.TestCase):
+    """S2B3-R-100: the live recordings codex/0.174.0 and pi/1.8.0 bind the agent snapshot the fault re-recordings and
+    the probe fixture bind (one agent_snapshot block, one node, each agent's relpaths and hashes the same everywhere and,
+    where this host has the registration, snapshot.json's), the identity before the recording equals the one after,
+    the help hashes are the committed help files', and Pi's isolation reports hold."""
+    def provs(self)->dict[str,dict]:
+        return committed_bindings()|live_bindings()
+    def test_s2b3_fix1_100_the_live_recordings_bind_the_snapshot_of_the_re_recordings(self):
+        self.assertEqual(sorted(live_bindings()),['live:codex/0.174.0','live:pi/1.8.0'])
+        self.assertEqual(binding_failures(self.provs()),[]);self.assertEqual(live_failures(live_bindings()),[])
+    def test_s2b3_fix1_100_the_registration_on_this_host_matches_when_present(self):
+        provs=self.provs();reg=registration_on_this_host(provs)
+        if reg is None:self.skipTest('the registered agent snapshot is not on this host')
+        self.assertEqual(binding_failures(provs,reg),[])
+    def test_s2b3_fix1_100_every_live_mutant_turns_the_check_red(self):
+        provs=self.provs();reg=registration_on_this_host(provs) or registration_stand_in(provs)
+        def failures(ps:dict[str,dict])->set[str]:
+            return set(binding_failures(ps,reg))|set(live_failures({k:v for k,v in ps.items() if k.startswith('live:')}))
+        self.assertEqual(failures(provs),set())
+        for name,edits in LIVE_MUTANTS:
+            with self.subTest(mutant=name):self.assertTrue(failures(changed(provs,*edits)),name)
 
 class RuleTable(unittest.TestCase):
     """ADR-045 S2-b2 item 13: decision 6's rule table cites the re-recordings on the snapshot versions row by row; each
