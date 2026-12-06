@@ -10,6 +10,7 @@
 
 mod pty;
 mod s4;
+mod s4_rebind_race;
 mod world;
 
 use s4::{S4Hold, s4_await_quiescent};
@@ -120,10 +121,10 @@ fn approve_first_and_start_run(
     host: &hoh_app::host::Host,
     key: &str,
     sha: &str,
-) -> R<String> {
+) -> R<(String, String)> {
     let first = start_run(runtime, host, &format!("{key}-bootstrap"))?;
     approve_spec(runtime, host, &first, &format!("{key}-approve-r1"), sha)?;
-    start_run(runtime, host, key)
+    Ok((first, start_run(runtime, host, key)?))
 }
 
 fn open_gate(world: &world::World, name: &str) -> R {
@@ -154,6 +155,18 @@ fn hold_role<'a>(world: &'a world::World, run: &str, role: &str) -> R<S4Hold<'a>
 /// AC-014-04 full host + PTY end-to-end proof through real adapters, normalizers, scheduler and PTY.
 #[test]
 fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() -> R {
+    activity_scenario(false)
+}
+
+/// FLAKE-20: put the bootstrap run's real rebind delivery at the final hold boundary.
+/// Admission must refuse the pending producer. Without that guard, deliver it inside the
+/// admitted window and report the very same first-breaking-event error as CI.
+#[test]
+fn test_014_04_hold_refuses_pending_other_run_handoff() -> R {
+    activity_scenario(true)
+}
+
+fn activity_scenario(delay_other_handoff: bool) -> R {
     let world = world::World::named("m4t06-01404")?;
     let spec = world::fixture_spec();
     let sha = world.commit_project(&spec)?;
@@ -288,9 +301,20 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let host = runtime.block_on(world.start_host())?;
+    let ticks = std::sync::Arc::new(s4_rebind_race::RebindTicks::default());
+    let mut config = world.host_config()?;
+    config.hooks = ticks.clone();
+    let executor = config
+        .runner
+        .as_ref()
+        .ok_or("product runner missing")?
+        .executor
+        .clone();
+    let host = runtime.block_on(world.start_host_with(config))?;
+    let _release_ticks = s4_rebind_race::ReleaseOnDrop(ticks.clone());
     let outcome = (|| -> R {
-        let run = approve_first_and_start_run(&runtime, &host, "s4-01404", &sha)?;
+        let (bootstrap, run) = approve_first_and_start_run(&runtime, &host, "s4-01404", &sha)?;
+        eprintln!("S4 runs: bootstrap={bootstrap} measured={run}");
 
         // Phase 1: Developer attempt is RUNNING with pid, no classifying public fact yet ->
         // unknown / process_alive + unknown time.
@@ -528,6 +552,11 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
 
         // Phase 7: Rebind developer & commander via real ConfigureTeam + team_checkpoint (epoch 1 -> 2):
         // developer clears epoch 1 usage/cost; commander has no epoch 2 attempt -> monitoring (`事件监测中`).
+        eprintln!("S4 phase 7 rebind: bootstrap={bootstrap} measured={run}");
+        if delay_other_handoff {
+            ticks.arm(1);
+            ticks.wait(1)?;
+        }
         let team_rev: i64 = world
             .query("SELECT coalesce(max(revision),0) FROM team_revisions")?
             .parse()?;
@@ -557,6 +586,62 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
             host.store()
                 .team_checkpoint(&run, std::collections::BTreeSet::<String>::new()),
         )?;
+        if delay_other_handoff {
+            // The runner is held before delivery. Commit the bootstrap checkpoint through the
+            // real store too, then let exactly one tick staff both new bindings and park again.
+            runtime.block_on(
+                host.store()
+                    .team_checkpoint(&bootstrap, std::collections::BTreeSet::<String>::new()),
+            )?;
+            ticks.arm(2);
+            ticks.release(1);
+            ticks.wait(2)?;
+            let project = world.query("SELECT project_id FROM projects")?;
+            let starts = runtime.block_on(host.store().session_starts(&project))?;
+            let start = starts
+                .iter()
+                .find(|s| s.run_id == bootstrap && s.role == "commander")
+                .ok_or("bootstrap commander delivery missing at rebind barrier")?;
+            let session = start
+                .session_id
+                .as_deref()
+                .ok_or("rebound bootstrap session missing")?;
+            eprintln!(
+                "S4 delayed delivery: run={} message={} session={session}",
+                start.run_id, start.message_id
+            );
+            let runs =
+                world.rows("SELECT run_id, state, config_revision FROM runs ORDER BY run_id")?;
+            assert_eq!(runs.len(), 2, "only bootstrap and measured runs: {runs:?}");
+            eprintln!("S4 rebind runs: {runs:?}");
+            eprintln!("S4 prepared handoffs: {:?}", world.rows("SELECT handoff_id, run_id, to_role, role_epoch, state FROM handoffs WHERE handoff_id LIKE '%session-start/%' ORDER BY handoff_id")?);
+            match S4Hold::capture(&world, &run) {
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(
+                        error.contains("pending session.start")
+                            && error.contains(&start.message_id),
+                        "{error}"
+                    );
+                    eprintln!("refused pending producer: {error}");
+                }
+                Ok(hold) => {
+                    // Red witness: actual executor publication + actual store delivery, no
+                    // fabricated events. The primary run stays unchanged; global H must move.
+                    runtime.block_on(executor.open_session(start))??;
+                    assert!(
+                        runtime.block_on(
+                            host.store()
+                                .deliver_session_start(&start.message_id, session)
+                        )?
+                    );
+                    ticks.check();
+                    hold.check()?;
+                    return Err("a pending other-run delivery entered the hold undetected".into());
+                }
+            }
+            ticks.release(2);
+        }
         let s_rebound = wait_run(&runtime, &host, &run, WAIT, |s| {
             binding(s, "developer").is_some_and(|b| b["role_epoch"].as_i64() == Some(2))
                 && binding(s, "commander").is_some_and(|b| {
@@ -611,6 +696,8 @@ fn test_014_04_activity_states_times_analysis_context_partial_cost_and_rebind() 
         pty.drained(WAIT)?;
         Ok(())
     })();
+    ticks.release(usize::MAX);
+    ticks.check();
     // Always open gates on exit so no fake agent stays blocked on shutdown.
     for gate in [
         "dev-tool-start.gate",
