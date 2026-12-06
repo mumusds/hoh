@@ -27,7 +27,7 @@ pub(in super::super) fn sweep_open(
     ctx: &Ctx<'_>,
 ) -> Result<(), PersistError> {
     let tasks: Vec<String> = {
-        let mut q=tx.prepare(&format!("SELECT json_extract(e.payload_json,'$.task_id') FROM events e JOIN outbox o ON o.message_id=json_extract(e.payload_json,'$.waiting_id') WHERE e.project_id=?1 AND (?2 IS NULL OR e.run_id=?2) AND e.kind='task.consult' AND o.state IN ('PENDING','DELIVERING') AND {} ORDER BY e.seq", super::super::hold::not_held("e.run_id"))).map_err(sqlite_error)?;
+        let mut q = tx.prepare(&open_waiting_sql()).map_err(sqlite_error)?;
         q.query_map(params![project, run], |r| r.get(0))
             .map_err(sqlite_error)?
             .collect::<Result<_, _>>()
@@ -37,6 +37,31 @@ pub(in super::super) fn sweep_open(
         settle(tx, &task, ctx)?;
     }
     Ok(())
+}
+
+/// Open consultations whose waiting notice is still PENDING or DELIVERING.
+///
+/// The waiting row is committed with its `task.consult` event (`children`: outbox `event` 0,
+/// `message_id` = payload `waiting_id`), so `event_seq` is that event. The poll used to start at
+/// `events_project_seq` and apply `kind='task.consult'` as a residual filter, which walked every
+/// event of the project on each input sweep (about 119 ms on the million-event fixture) and held
+/// the single writer between backfill batches. `outbox_dispatch` is `(state, next_retry_at)`;
+/// a quiet project has no PENDING or DELIVERING row, so the poll does not touch `events`.
+/// `message_id = waiting_id` keeps a consult-shaped event whose notice is a different row out of
+/// the result (fixtures insert those with an empty payload).
+fn open_waiting_sql() -> String {
+    format!(
+        "SELECT json_extract(e.payload_json,'$.task_id') \
+         FROM outbox o INDEXED BY outbox_dispatch \
+         JOIN events e ON e.seq = o.event_seq \
+         WHERE o.state IN ('PENDING','DELIVERING') \
+           AND e.project_id=?1 AND (?2 IS NULL OR e.run_id=?2) \
+           AND e.kind='task.consult' \
+           AND o.message_id = json_extract(e.payload_json,'$.waiting_id') \
+           AND {} \
+         ORDER BY e.seq",
+        super::super::hold::not_held("e.run_id")
+    )
 }
 
 /// Close open consultations before the terminal Run's result publishes its stop, in that same transaction.
@@ -433,4 +458,69 @@ pub(in super::super) fn check_terminals(conn: &Connection) -> Result<(), Persist
         require_terminal(conn, task, has_result)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_waiting_sql;
+    use crate::persistence::{Options, Store, selftest};
+    use rusqlite::{Connection, StatementStatus};
+
+    /// A quiet input sweep must not walk the events table. The upgraded million-event fixture has
+    /// no pending consult, and this poll runs on the writer between backfill batches.
+    #[test]
+    fn consult_sweep_pending_lookup_does_not_walk_the_event_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let store = Store::open(
+            &path,
+            Options {
+                wal_probe: Some(selftest::test_probe(None)),
+                ..Options::new(crate::spawn::Direct::shared())
+            },
+        )
+        .unwrap();
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             INSERT INTO projects(project_id, repo_path, created_at) VALUES ('p1','/repo','2026-11-04T00:00:00Z');
+             INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES ('s1','p1', printf('%064d', 1), 1);
+             INSERT INTO runs(run_id, project_id, spec_id, state, mode, created_at) VALUES ('R','p1','s1','RUNNING','AUTO','2026-11-04T00:00:00Z');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
+             INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+             SELECT 'p1','filler-'||i,'R','adapter.item','{}','2026-11-04T00:00:00Z' FROM n;
+             INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES
+               ('p1','consult-1','R','task.consult','{\"task_id\":\"T1\",\"waiting_id\":\"W1\"}','2026-11-04T00:00:00Z'),
+               ('p1','consult-decoy','R','task.consult','{}','2026-11-04T00:00:00Z'),
+               ('p1','consult-acked','R','task.consult','{\"task_id\":\"Tack\",\"waiting_id\":\"Wack\"}','2026-11-04T00:00:00Z');
+             INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,role_epoch,payload_json,state)
+               SELECT 'W1', seq, 'R', 'developer', 1, '{}', 'PENDING' FROM events WHERE event_id='consult-1';
+             INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,role_epoch,payload_json,state)
+               SELECT 'decoy', seq, 'R', 'developer', 1, '{}', 'PENDING' FROM events WHERE event_id='consult-decoy';
+             INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,role_epoch,payload_json,state)
+               SELECT 'noise', seq, 'R', 'developer', 1, '{}', 'PENDING' FROM events WHERE event_id='filler-1';
+             INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,role_epoch,payload_json,state)
+               SELECT 'Wack', seq, 'R', 'developer', 1, '{}', 'ACKED' FROM events WHERE event_id='consult-acked';",
+        )
+        .unwrap();
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+            true,
+        )
+        .unwrap();
+        let mut stmt = conn.prepare(&open_waiting_sql()).unwrap();
+        stmt.reset_status(StatementStatus::VmStep);
+        let rows: Vec<String> = stmt
+            .query_map(rusqlite::params!["p1", None::<String>], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let vm = stmt.get_status(StatementStatus::VmStep);
+        assert_eq!(rows, vec!["T1".to_owned()]);
+        assert!(
+            vm < 800,
+            "open-consult poll took {vm} vm steps on 4000 unrelated events"
+        );
+    }
 }
