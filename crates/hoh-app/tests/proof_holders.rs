@@ -17,7 +17,7 @@ mod world;
 use serde_json::json;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use world::product_host::ProductHost;
+use world::product_host::{ProductHost, wait_for_adoption};
 use world::{R, World};
 
 /// One test of this binary at a time: taken while it is free, given back when its [`One`] is dropped, a panic's unwind
@@ -74,11 +74,12 @@ fn written_pid(file: &std::path::Path) -> R<u32> {
 }
 
 /// A shell command that leaves a process (a `sleep` of 600 s) in its process group behind a subshell that exits,
-/// writing its pid to `file`: its parent gone, it is adopted by the nearest subreaper.
+/// writing its pid to `file`: its parent gone, it is adopted by the nearest subreaper. FLAKE-19: keep the original
+/// parent alive for 2 s after publishing the pid, so the file alone cannot establish the adoption premise.
 fn leave_member(file: &std::path::Path) -> String {
     let file = file.display();
     format!(
-        "(sleep 600 </dev/null >/dev/null 2>&1 & echo $! > '{file}.tmp'; mv '{file}.tmp' '{file}')"
+        "(sleep 600 </dev/null >/dev/null 2>&1 & echo $! > '{file}.tmp'; mv '{file}.tmp' '{file}'; sleep 2)"
     )
 }
 
@@ -138,11 +139,7 @@ fn a_cancel_reaps_an_orphan_of_its_group_adopted_by_the_host() -> R {
     let member = world.root().join("member");
     let (host, run, _) = developing(&world, 600.0, &leave_member(&member))?;
     let pid = written_pid(&member)?;
-    assert_eq!(
-        parent_of(pid)?,
-        host.pid,
-        "premise: the member was adopted by the product host"
-    );
+    wait_for_adoption(pid, host.pid, Duration::from_secs(60))?;
     host.command(&run, "cancel", "CancelRun", json!({"reason": "cancel"}))?;
     world.wait(
         &format!("SELECT state FROM runs WHERE run_id = '{run}'"),
@@ -163,11 +160,7 @@ fn the_runners_first_path_ends_when_a_group_member_was_adopted_by_the_host() -> 
     let member = world.root().join("member");
     let (host, run, attempt) = developing(&world, 3.0, &leave_member(&member))?;
     let pid = written_pid(&member)?;
-    assert_eq!(
-        parent_of(pid)?,
-        host.pid,
-        "premise: the member was adopted by the product host"
-    );
+    wait_for_adoption(pid, host.pid, Duration::from_secs(60))?;
     let end = Instant::now() + WAIT;
     loop {
         let state = world.query(&format!(

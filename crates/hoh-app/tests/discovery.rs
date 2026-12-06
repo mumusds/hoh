@@ -1010,10 +1010,12 @@ fn a_host_stop_with_a_member_the_host_adopted_ends_cleanly() -> R {
     let member = world.root().join("member");
     let index = brownfield(&world)?;
     std::fs::remove_file(world.project().join("Cargo.toml"))?;
+    // FLAKE-19: publishing the member's pid does not mean its original parent has exited. Keep that parent alive
+    // after the publication so an immediate adoption premise observes it instead of the product host.
     std::fs::write(
         world.project().join("Makefile"),
         format!(
-            "test:\n\t@sh -c '(sleep 600 </dev/null >/dev/null 2>&1 & echo $$! > {}.tmp; mv {}.tmp {}); \
+            "test:\n\t@sh -c '(sleep 600 </dev/null >/dev/null 2>&1 & echo $$! > {}.tmp; mv {}.tmp {}; sleep 2); \
              sleep 600'\n",
             member.display(),
             member.display(),
@@ -1080,17 +1082,7 @@ fn a_host_stop_with_a_member_the_host_adopted_ends_cleanly() -> R {
         );
         std::thread::sleep(Duration::from_millis(20));
     };
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let parent = stat
-        .rsplit_once(") ")
-        .and_then(|(_, rest)| rest.split(' ').nth(1))
-        .ok_or("no parent")?
-        .to_owned();
-    assert_eq!(
-        parent,
-        host.pid.to_string(),
-        "premise: the member was adopted by the product host"
-    );
+    world::product_host::wait_for_adoption(pid, host.pid, Duration::from_secs(60))?;
     let code = host.terminate()?;
     let log = host.log_text();
     assert_eq!(code, Some(0), "the host's stop: {log}");
@@ -1108,5 +1100,27 @@ fn a_host_stop_with_a_member_the_host_adopted_ends_cleanly() -> R {
         "1",
         "{log}"
     );
+    Ok(())
+}
+
+#[test]
+fn adoption_wait_has_a_deadline_and_reports_the_observed_ppid() -> R {
+    // FLAKE-19: an already matching parent succeeds; this test process can never be adopted by itself, so that
+    // wait must fail at its deadline and name the real parent rather than silently accepting the member's pid.
+    let pid = std::process::id();
+    let parent = u32::try_from(
+        rustix::process::getppid()
+            .ok_or("the test has no parent")?
+            .as_raw_pid(),
+    )?;
+    world::product_host::wait_for_adoption(pid, parent, Duration::from_secs(1))?;
+    let error = world::product_host::wait_for_adoption(pid, pid, Duration::from_millis(40))
+        .expect_err("a process cannot be its own parent")
+        .to_string();
+    assert!(
+        error.contains(&format!("observed ppid {parent}")),
+        "{error}"
+    );
+    assert!(error.contains(&format!("product host {pid}")), "{error}");
     Ok(())
 }

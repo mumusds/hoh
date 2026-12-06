@@ -18,6 +18,32 @@ static UNITS: AtomicUsize = AtomicUsize::new(0);
 /// killed before it drops its service (an outer timeout's SIGKILL) leaves none running past it (DCF35I-101).
 pub const UNIT_LIVES_AT_MOST: u32 = 900;
 
+/// Wait for a member's original parent to exit and the product host to adopt it. Publishing the member's pid can
+/// precede that exit (FLAKE-19); the observed parent, not the pid file, establishes the premise.
+pub fn wait_for_adoption(pid: u32, host_pid: u32, timeout: Duration) -> R {
+    let end = Instant::now() + timeout;
+    loop {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let parent: u32 = stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .ok_or("no parent")?
+            .parse()?;
+        let observed_at = Instant::now();
+        if parent == host_pid && observed_at <= end {
+            return Ok(());
+        }
+        if observed_at >= end {
+            return Err(format!(
+                "premise: member {pid} was not observed adopted by product host {host_pid} within {timeout:?}; \
+                 observed ppid {parent}"
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(20).min(end - observed_at));
+    }
+}
+
 /// A running product host.
 pub struct ProductHost {
     pub unit: String,
