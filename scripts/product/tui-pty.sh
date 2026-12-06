@@ -46,6 +46,9 @@ arch = subprocess.check_output(["uname", "-m"], text=True).strip()
 print(f"{vals['ID']}-{vals['VERSION_ID']}-{arch}")
 PY
 )"
+if [[ -n "${HOH_EVIDENCE_DIR:-}" ]]; then
+  cp "$record" "$HOH_EVIDENCE_DIR/tui-matrix-variants.jsonl"  # the finished-variant records the gate reads
+fi
 python3 scripts/product/tui_matrix_gate.py --log "$matrix_log" --manifest "tests/fixtures/tui-matrix/${platform}.json" \
   --record "$record"
 passed="$(grep -h -Eo 'test result: [a-z]+\. [0-9]+ passed' "$log" "$matrix_log" | awk '{s+=$4} END {print s+0}')"
