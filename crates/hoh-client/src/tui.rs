@@ -642,17 +642,26 @@ fn connect(project: &Path, state: &State) -> Result<(HostInfo, Vec<Value>), u8> 
     found.map_err(|failure| crate::session::fail(&failure))
 }
 
+/// The terminal's mouse setting, read with the client's own registry before the terminal changes: `hoh attach` and the
+/// run picker exit with the configuration code on an invalid file, as bare `hoh` does before it connects, and never fall
+/// back to a default (ADR-041 decision 79, T08S1-R-114).
+fn terminal_mouse(app: &mut App) -> Result<bool, u8> {
+    app.reload_ui()
+        .map(|config| config.ui.mouse)
+        .map_err(|error| {
+            say!("hoh：配置无效：{error}");
+            code(ClientEvent::Config)
+        })
+}
+
 fn run_with(mut app: App, state: &State, conn: &Conn, mut link: Option<Link>) -> u8 {
     // The shell only restores the terminal: nothing else says a signal (the design correction, rule 2).
     state.mark_said();
     let (signal, resized) = (state.signal(), state.resized());
     terminal::restore_on_panic();
-    let mouse = match app.reload_ui() {
-        Ok(config) => config.ui.mouse,
-        Err(error) => {
-            say!("hoh：配置无效：{error}");
-            return code(ClientEvent::Config);
-        }
+    let mouse = match terminal_mouse(&mut app) {
+        Ok(mouse) => mouse,
+        Err(code) => return code,
     };
     let (guard, entered) = terminal::enter(mouse);
     let end = entered.and_then(|()| event_loop(&mut app, signal, resized, conn, &mut link));

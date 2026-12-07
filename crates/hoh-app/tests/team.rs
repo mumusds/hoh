@@ -2101,3 +2101,130 @@ async fn test_016_03_first_ui_only_file_does_not_replace_the_builtin_team() -> R
     host.shutdown().await;
     Ok(())
 }
+
+/// Make the configuration file's revision `revision` look as a host before M4-T08 S1 wrote it: its source names the
+/// raw file's sha256 and no identity (ADR-022 decision 6 before the S1 note).
+fn legacy_file_source(project: &Path, revision: i64) -> R {
+    use sha2::Digest as _;
+    let raw = std::fs::read(project.join(hoh_core::config::FILE))?;
+    let sha: String = Sha256::digest(&raw)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    exec(
+        project,
+        &format!(
+            "UPDATE team_revisions SET config_json = json_set(config_json, '$.source', \
+             json_object('kind', 'file', 'path', '{}', 'sha256', '{sha}')) WHERE revision = {revision};",
+            hoh_core::config::FILE
+        ),
+    )
+}
+
+#[tokio::test]
+async fn test_016_03_unchanged_legacy_file_identity_makes_no_revision() -> R {
+    // T08S1-R-202, without an API change: a legacy raw-file identity whose file is untouched (and then changed only in
+    // its UI keys) makes no file revision across a host start, StartRun and a restart.
+    let dir = tempfile::Builder::new()
+        .prefix("m4t08s1-legacy-")
+        .tempdir()?;
+    std::fs::create_dir_all(dir.path().join(".hoh"))?;
+    let file = dir.path().join(hoh_core::config::FILE);
+    let original =
+        "config_version = '1.0'\n[ui]\nmouse = false\n[team.developer]\nmodel = 'file-v1'\n";
+    std::fs::write(&file, original)?;
+    let host = start_when_free(config(dir.path())).await?;
+    started(&host, "legacy-first").await?;
+    host.shutdown().await;
+    let revisions = "SELECT max(revision) FROM team_revisions";
+    let team_commands = "SELECT count(*) FROM commands WHERE kind='ConfigureTeam'";
+    assert_eq!(query(dir.path(), revisions)?, "1");
+    legacy_file_source(dir.path(), 1)?;
+    let commands = query(dir.path(), team_commands)?;
+    let host = start_when_free(config(dir.path())).await?;
+    started(&host, "legacy-after-upgrade").await?;
+    host.shutdown().await;
+    let host = start_when_free(config(dir.path())).await?;
+    started(&host, "legacy-after-restart").await?;
+    assert_eq!(
+        query(dir.path(), revisions)?,
+        "1",
+        "an unchanged legacy file makes no revision"
+    );
+    std::fs::write(&file, original.replace("mouse = false", "mouse = true"))?;
+    started(&host, "legacy-after-ui-edit").await?;
+    host.shutdown().await;
+    assert_eq!(
+        query(dir.path(), revisions)?,
+        "1",
+        "a ui-only edit of a legacy file makes no revision"
+    );
+    assert_eq!(query(dir.path(), team_commands)?, commands);
+    assert_eq!(
+        query(
+            dir.path(),
+            "SELECT count(*) FROM events WHERE kind = 'team.binding_applied'"
+        )?,
+        "0"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_016_03_unchanged_legacy_file_keeps_an_api_team_change() -> R {
+    // T08S1-R-202 with an API change (ADR-022 decision 6: only the last file revision is compared, so a later API
+    // change stays): legacy file revision 1, API ConfigureTeam revision 2, file untouched; the upgraded host keeps
+    // revision 2 and runs started after it bind its model.
+    let dir = tempfile::Builder::new()
+        .prefix("m4t08s1-legacy-api-")
+        .tempdir()?;
+    std::fs::create_dir_all(dir.path().join(".hoh"))?;
+    std::fs::write(
+        dir.path().join(hoh_core::config::FILE),
+        "config_version = '1.0'\n[team.developer]\nmodel = 'file-v1'\n",
+    )?;
+    let host = start_when_free(config(dir.path())).await?;
+    started(&host, "legacy-api-first").await?;
+    let (status, body) = exchange(
+        &host,
+        "POST",
+        "/v1/commands",
+        Some(&configure(
+            "legacy-api",
+            None,
+            1,
+            json!({"bindings": {"developer": {"model": "api-v2"}}, "apply_at": "checkpoint"}),
+        )),
+    )
+    .await?;
+    assert_eq!(status, 202, "{body}");
+    host.shutdown().await;
+    let revisions = "SELECT max(revision) FROM team_revisions";
+    let latest_model = "SELECT json_extract(config_json, '$.team.developer.model') FROM team_revisions \
+                        ORDER BY revision DESC LIMIT 1";
+    assert_eq!(query(dir.path(), revisions)?, "2");
+    assert_eq!(query(dir.path(), latest_model)?, "api-v2");
+    legacy_file_source(dir.path(), 1)?;
+    let team_commands = "SELECT count(*) FROM commands WHERE kind='ConfigureTeam'";
+    let commands = query(dir.path(), team_commands)?;
+    let host = start_when_free(config(dir.path())).await?;
+    let run = started(&host, "legacy-api-after-upgrade").await?;
+    host.shutdown().await;
+    assert_eq!(
+        query(dir.path(), revisions)?,
+        "2",
+        "the untouched legacy file did not revert the API change"
+    );
+    assert_eq!(query(dir.path(), latest_model)?, "api-v2");
+    assert_eq!(query(dir.path(), team_commands)?, commands);
+    assert_eq!(
+        query(
+            dir.path(),
+            &format!(
+                "SELECT config_revision || ':' || model FROM role_bindings WHERE run_id = '{run}' AND role = 'developer'"
+            )
+        )?,
+        "2:api-v2"
+    );
+    Ok(())
+}

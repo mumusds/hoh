@@ -10232,3 +10232,25 @@ fn s4_statusline_levels_wrapping_focus_isolation_and_persistence() {
         "{qa_screen}"
     );
 }
+
+/// T08S1-R-114 (ADR-041 decision 79): `hoh attach` and the run picker read the configuration with the client's own
+/// registry before the terminal changes; an invalid file ends them with the configuration exit (78), never a
+/// fallback to the default mouse setting.
+#[test]
+fn s1_114_attach_and_pick_exit_with_the_config_code_on_an_invalid_file() {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t08s1-attach-config-")
+        .tempdir()
+        .unwrap();
+    std::fs::create_dir(dir.path().join(".hoh")).unwrap();
+    let file = dir.path().join(hoh_core::config::FILE);
+    std::fs::write(&file, "config_version = \"1.0\"\n[ui]\nmouse = false\n").unwrap();
+    let mut app = App::open(dir.path());
+    assert_eq!(super::terminal_mouse(&mut app), Ok(false));
+    std::fs::write(
+        &file,
+        "config_version = \"1.0\"\n[ui]\nmouse = false\nkeybindings = [{action='palette.open',scope='global',key='F99'}]\n",
+    )
+    .unwrap();
+    assert_eq!(super::terminal_mouse(&mut app), Err(78));
+}

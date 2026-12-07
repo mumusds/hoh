@@ -43,6 +43,23 @@ fn audit(fixture: &Fixture, phase: &str) -> R {
     Ok(())
 }
 
+/// The highest event seq (`#N kind ...` rows) on `screen`: where the body is reading.
+fn newest_event(screen: &str) -> R<u64> {
+    screen
+        .lines()
+        .filter_map(|line| {
+            let digits: String = line
+                .trim_start()
+                .strip_prefix('#')?
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse().ok()
+        })
+        .max()
+        .ok_or_else(|| format!("no event row on screen: {screen}").into())
+}
+
 fn choose(client: &mut Client, shortcut: &[u8], label: &str) -> R {
     client.send(shortcut)?;
     assert!(shown(client)?.contains("命令面板"));
@@ -81,6 +98,10 @@ pub(crate) fn test_016_03_keys_completion_focus_save_restart_restore() -> R {
     let mut client = fixture.open("m4t08s1-completion")?;
     client.send(b"/he\t")?;
     assert_eq!(client.draft()?, "/help");
+    assert!(
+        shown(&client)?.contains("> 焦点 editor"),
+        "completion keeps the editor focus"
+    );
     client.no_bound_commands()?;
     fixture.untouched()?;
     client.send(b"\x03/\t")?;
@@ -117,19 +138,32 @@ pub(crate) fn test_016_03_keys_completion_focus_save_restart_restore() -> R {
         "old palette key removed"
     );
     client.send(b"\x0e")?;
-    let anchor = shown(&client)?
+    let before = shown(&client)?;
+    let anchor = before
         .lines()
         .find(|line| line.contains("锚 "))
         .ok_or("visible original anchor")?
         .trim()
         .to_owned();
-    client.send(b"\t\x06")?;
+    let tail = newest_event(&before)?;
+    client.send(b"\t")?;
+    assert!(shown(&client)?.contains("焦点 list"));
+    // List focus moves the reading position (PageUp twice), so restoring it on Esc is observable.
+    client.send(b"\x1b[5~\x1b[5~")?;
+    let moved = newest_event(&shown(&client)?)?;
+    assert!(moved < tail, "list focus scrolled: #{moved} < #{tail}");
+    client.send(b"\x06")?;
     assert!(shown(&client)?.contains("列表搜索"));
     client.escaped()?;
     client.escaped()?;
     assert_eq!(client.draft()?, "? / f y n");
+    let after = shown(&client)?;
     assert!(
-        shown(&client)?.lines().any(|line| line.trim() == anchor),
+        newest_event(&after)? >= tail,
+        "Esc returned to the original reading position: {after}"
+    );
+    assert!(
+        after.lines().any(|line| line.trim() == anchor),
         "Esc restored the original anchor"
     );
     client.no_bound_commands()?;
