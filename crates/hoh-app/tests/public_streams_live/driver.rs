@@ -457,7 +457,7 @@ fn raw_logs(project: &Path, attempt: &str, agent: &str) -> Vec<(Family, PathBuf)
         .collect()
 }
 
-/// What the driver followed of one attempt.
+/// What the driver followed of one attempt (S2C-R-400: one per attempt row, never one slot per role).
 #[derive(Debug, Default)]
 pub struct Followed {
     pub attempt: String,
@@ -622,6 +622,7 @@ fn public_parts(project: &Path, attempt: &str) -> R<Vec<Part>> {
 /// Everything the check observed, for the verdict file.
 #[derive(Debug, Default)]
 pub struct Watch {
+    /// By attempt id.
     pub followed: BTreeMap<String, Followed>,
     pub fault_cancel: Option<Fault>,
     pub other_cancel: Option<String>,
@@ -714,7 +715,7 @@ pub async fn run(
         let drained = drained(&project).await;
         // After reads: the turns ended and their pids gone.
         let mut after = BTreeMap::new();
-        for (role, f) in &watch.followed {
+        for (attempt, f) in &watch.followed {
             let gone = f
                 .pid
                 .zip(f.start)
@@ -729,7 +730,7 @@ pub async fn run(
                 })
                 .await??
             };
-            after.insert(role.clone(), (gone, h, run, items));
+            after.insert(attempt.clone(), (gone, h, run, items));
         }
         let cancel_turn = cancel_turn(
             &host,
@@ -940,13 +941,8 @@ async fn follow(
             let attempt = a["attempt_id"].as_str().unwrap_or_default().to_owned();
             let role = a["role"].as_str().unwrap_or_default().to_owned();
             let agent = a["agent"].as_str().unwrap_or_default().to_owned();
-            let f = watch.followed.entry(role.clone()).or_default();
-            if !f.attempt.is_empty() && f.attempt != attempt {
-                // Attempts share this role observation slot; retain the existing stop trigger for a retry.
-                watch
-                    .other_cancel
-                    .get_or_insert_with(|| format!("{role}: a second attempt {attempt}"));
-            }
+            // Each attempt row is followed on its own (S2C-R-400); a retry is an input of the table, not a stop.
+            let f = watch.followed.entry(attempt.clone()).or_default();
             f.attempt.clone_from(&attempt);
             f.role.clone_from(&role);
             f.agent.clone_from(&agent);
@@ -962,7 +958,11 @@ async fn follow(
                     f.observation.sample(pid, &agent, classes, gate);
                 }
             }
-            states.insert(role.clone(), f.state.clone());
+            // A role's state for the cancel trigger: a FAILED or BLOCKED attempt stays its state, else its latest.
+            let state = states.entry(role.clone()).or_insert_with(String::new);
+            if !matches!(state.as_str(), "FAILED" | "BLOCKED") {
+                state.clone_from(&f.state);
+            }
             let native_cancel = native_cancel_seen(project, &attempt)?;
             for fault in observed_faults(project, &attempt, &agent, &mut offsets, &mut frames) {
                 let existing = watch
@@ -1021,8 +1021,8 @@ async fn follow(
                 {
                     f.before.push((h, run, items));
                 }
-                // The reconnect, once, when the attempt has a committed public part.
-                if !reconnects.contains_key(&role)
+                // The reconnect, once per attempt, when the attempt has a committed public part.
+                if !reconnects.contains_key(&attempt)
                     && rows(
                         project,
                         &format!(
@@ -1037,7 +1037,7 @@ async fn follow(
                     let (info, port, run_id, attempt) =
                         (info.clone(), host.port, run_id.to_owned(), attempt.clone());
                     reconnects.insert(
-                        role.clone(),
+                        attempt.clone(),
                         std::thread::spawn(move || reconnect(&info, port, &run_id, &attempt)),
                     );
                 }
@@ -1140,11 +1140,11 @@ async fn follow(
             f.cleanup = Some(turn::Cleanup { gone_after: None });
         }
     }
-    for (role, handle) in reconnects {
+    for (attempt, handle) in reconnects {
         let seen = handle.join().unwrap_or_else(
             |_| json!({"error": "the reconnect thread panicked", "not_observed": true}),
         );
-        if let Some(f) = watch.followed.get_mut(&role) {
+        if let Some(f) = watch.followed.get_mut(&attempt) {
             f.reconnect = Some(seen);
         }
     }
@@ -1153,7 +1153,8 @@ async fn follow(
 
 #[derive(Debug)]
 struct CancelObserved {
-    facts: turn::TurnFacts,
+    /// One TurnFacts per attempt row of the cancel task ([`turn::turn_attempts`]).
+    facts: Vec<turn::TurnFacts>,
     record: Value,
 }
 
@@ -1173,6 +1174,9 @@ async fn cancel_turn(
     let mut facts = turn::TurnFacts::new("cancel", "claude", Family::Claude, probe);
     facts.prior_frames = prior_frames;
     let mut checks = Vec::new();
+    // The cancel task's attempt rows, and the one the loop followed (its observations are `facts`').
+    let mut attempt_rows: Vec<Value> = Vec::new();
+    let mut followed = String::new();
     let result = async {
         let run_id = host_io::started(host, "t01405-cancel", "TEST-014-05 cancel").await?;
         seed(project, &run_id, CANCEL_TASK, CANCEL_PROMPT)?;
@@ -1191,13 +1195,19 @@ async fn cancel_turn(
         let mut start = None;
         loop {
             facts.staffing = staffing_binding(project, &run_id, "developer")?;
-            facts.attempts = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
-            if turn::staffing_refusal(facts.staffing.as_ref()).is_some() && facts.attempts.iter().all(|a| a["pid"].is_null()) {
+            attempt_rows = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
+            if turn::staffing_refusal(facts.staffing.as_ref()).is_some() && attempt_rows.iter().all(|a| a["pid"].is_null()) {
                 return Ok::<Value, Box<dyn std::error::Error>>(json!({"run_id":run_id,"role_binding":facts.staffing,
-                    "attempt_rows":facts.attempts,"stopped_before_wait":"staffing refusal"}));
+                    "attempt_rows":attempt_rows,"stopped_before_wait":"staffing refusal"}));
             }
-            if let Some(a) = facts.attempts.last().cloned() {
+            // The loop follows the first attempt row it sees; any other row is judged by its row, not followed (S2C-R-400).
+            if let Some(a) = attempt_rows
+                .iter()
+                .find(|r| followed.is_empty() || r["attempt_id"] == followed.as_str())
+                .cloned()
+            {
                 attempt = a["attempt_id"].as_str().unwrap_or_default().to_owned();
+                followed.clone_from(&attempt);
                 pid = a["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
                 if let Some(p) = pid {
                     start = start.or_else(|| observe::stat(p).map(|(_, s)| s));
@@ -1247,7 +1257,7 @@ async fn cancel_turn(
                 super::procs::left_after(p, &sleeps, &world_of(project)).is_ok_and(|left| left.is_empty())).await })
         } else { None };
         let _ = drained(project).await;
-        facts.attempts = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
+        attempt_rows = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
         let after = public_parts(project, &attempt)?;
         let logs = raw_logs(project, &attempt, "claude");
         if let Some((family, path)) = logs.iter().find(|(_, p)| p.is_file()) {
@@ -1282,23 +1292,41 @@ async fn cancel_turn(
             checks.push(("run_terminal",Class::ProductAction,if state[0]["state"]=="CANCELLED" {Ok(())} else {Err(format!("cancel run terminal is {}",state[0]["state"]))}));
         }
         facts.assertions = turn::turn_assertions(pid.is_some(), facts.cancel.as_ref(), std::mem::take(&mut checks), reconnected.as_ref(), cleanup);
-        Ok(json!({"run_id":run_id,"attempt":attempt,"attempt_rows":facts.attempts,"role_binding":facts.staffing,
+        Ok(json!({"run_id":run_id,"attempt":attempt,"attempt_rows":attempt_rows,"role_binding":facts.staffing,
             "pid":pid,"start":start,"accepted":accepted,"answers":answers,"cancel":format!("{:?}",facts.cancel),
             "raw_file":facts.raw_file,"raw_log":facts.raw_log,"gone_after_ms":cleanup.and_then(|c| c.gone_after).map(|d|d.as_millis()),
             "ladder":ladder,"reconnect":reconnected,"open_tool_had_gap":open_tool && gap,"observation":observation.json()}))
     }.await;
     let record = result.unwrap_or_else(|e| {
         facts.cause = format!("the cancel turn stopped: {e}");
-        if facts.attempts.iter().any(|a| a["pid"].is_u64()) {
+        if attempt_rows.iter().any(|a| a["pid"].is_u64()) {
             facts.assertions.push(Assertion::new(
                 "driver",
                 Class::ProductAction,
                 Seen::Fails(facts.cause.clone()),
             ));
         }
-        json!({"detail":facts.cause,"attempt_rows":facts.attempts,"role_binding":facts.staffing})
+        json!({"detail":facts.cause,"attempt_rows":attempt_rows,"role_binding":facts.staffing})
     });
-    CancelObserved { facts, record }
+    // S2C-R-400: one TurnFacts per attempt row; only the followed one carries the loop's observations.
+    let mut template = facts.clone();
+    template.attempt = None;
+    let per_row = attempt_rows
+        .iter()
+        .map(|row| {
+            if !followed.is_empty() && row["attempt_id"] == followed.as_str() {
+                let mut own = facts.clone();
+                own.attempt = Some(row.clone());
+                own
+            } else {
+                turn::unfollowed(&template, row.clone())
+            }
+        })
+        .collect();
+    CancelObserved {
+        facts: turn::turn_attempts(template, per_row),
+        record,
+    }
 }
 
 /// The K0 world directory of the project (its parent).
@@ -1360,7 +1388,7 @@ fn judge_check(
     let mut turn_obs = serde_json::Map::new();
     for (role, agent) in ROLES {
         let probe = logins.get(agent).map_or(Probe::Unknown, |r| r.probe);
-        let mut facts = turn::TurnFacts::new(
+        let mut template = turn::TurnFacts::new(
             agent,
             agent,
             match agent {
@@ -1370,363 +1398,376 @@ fn judge_check(
             },
             probe,
         );
-        facts.staffing =
+        template.staffing =
             staffing_binding(project, run_id, role)?.or_else(|| watch.bindings.get(role).cloned());
-        facts.attempts = final_attempts
-            .iter()
-            .filter(|a| a["role"] == role)
-            .cloned()
-            .collect();
-        facts.upstream = upstream_agent(role).into();
-        facts.cause = format!("no {role} attempt; run {}", watch.run_state);
-        facts.cancel = watch
+        template.upstream = upstream_agent(role).into();
+        template.cause = format!("no {role} attempt; run {}", watch.run_state);
+        template.cancel = watch
             .fault_cancel
             .clone()
             .map(Cancel::Fault)
             .or_else(|| watch.other_cancel.clone().map(Cancel::Other));
-        let Some(f) = watch.followed.get(role) else {
-            turns.push(facts);
-            continue;
-        };
-        let parts = public_parts(project, &f.attempt)?;
-        let sources: Vec<_> = raw_logs(project, &f.attempt, agent)
-            .into_iter()
-            .filter_map(|(family, path)| {
-                std::fs::read(&path).ok().map(|bytes| (family, path, bytes))
-            })
-            .collect();
-        let raw_for = |p: &Part| {
-            sources
-                .iter()
-                .find(|(family, _, _)| native_stream(*family) == p.native_stream)
-                .map_or(&[][..], |(_, _, bytes)| bytes.as_slice())
-        };
-        let (family, log, raw_bytes) = sources
+        // S2C-R-400: one TurnFacts per attempt row of the role, each with its own parts, raw file, frames, terminal.
+        let mut attempts = Vec::new();
+        let mut observed = Vec::new();
+        for (k, row) in final_attempts
             .iter()
-            .find(|(family, _, _)| {
-                parts.iter().any(|p| {
-                    p.speaker.as_deref() == Some("assistant")
-                        && p.native_stream == native_stream(*family)
+            .filter(|a| a["role"] == role)
+            .enumerate()
+        {
+            let id = row["attempt_id"].as_str().unwrap_or_default().to_owned();
+            let Some(f) = watch.followed.get(&id) else {
+                attempts.push(turn::unfollowed(&template, row.clone()));
+                observed.push(json!({"attempt": id, "role": role, "followed": false, "row": row}));
+                continue;
+            };
+            let suffix = if k == 0 {
+                String::new()
+            } else {
+                format!("-{}", k + 1)
+            };
+            let mut facts = template.clone();
+            facts.attempt = Some(row.clone());
+            let parts = public_parts(project, &f.attempt)?;
+            let sources: Vec<_> = raw_logs(project, &f.attempt, agent)
+                .into_iter()
+                .filter_map(|(family, path)| {
+                    std::fs::read(&path).ok().map(|bytes| (family, path, bytes))
                 })
-            })
-            .or_else(|| sources.first())
-            .cloned()
-            .unwrap_or((facts.family, PathBuf::new(), Vec::new()));
-        let mut checks = Vec::new();
-        let fault = watch.fault_cancel.is_some();
-        let other_cancel = watch.other_cancel.is_some();
-        let no_part_before_f =
-            turn::no_part_before_fault(&f.attempt, &log, &parts, watch.fault_cancel.as_ref());
-        let unsettled = f.state != "SETTLED" && f.state != "FAILED";
-        let output = if fault || (other_cancel && unsettled) {
-            Class::NeedsAgentOutputAfterF
-        } else {
-            Class::PreFFact
-        };
-        let mut push = |name: &'static str, class: Class, result: Result<(), String>| {
-            checks.push((name, class, result));
-        };
-        // 1. The native session id from the raw frames equals the sessions row.
-        let native = rows(
-            project,
-            &format!(
-                "SELECT s.native_id FROM sessions s JOIN attempts a ON a.session_id = s.session_id \
-            WHERE a.attempt_id = {}",
-                quoted(&f.attempt)
-            ),
-        )?;
-        let native_id = native[0]["native_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        push(
-            "native_session",
-            assertion_class_before_f("native_session", no_part_before_f),
-            if !native_id.is_empty() && String::from_utf8_lossy(&raw_bytes).contains(&native_id) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "native session {native_id:?} is not in {}",
-                    log.display()
-                ))
-            },
-        );
-        // 2. Tool pairs with both files, and each part's identity at its frame.
-        let files: Vec<(&str, &str)> = markers.files[role]
-            .iter()
-            .map(|(n, m)| (n.as_str(), m.as_str()))
-            .collect();
-        push(
-            "tool_pairs",
-            output,
-            if judge::tool_pairs(&parts) >= 2 {
-                Ok(())
-            } else {
-                Err(format!("{} tool pairs", judge::tool_pairs(&parts)))
-            },
-        );
-        push(
-            "frame_identity",
-            assertion_class_before_f("frame_identity", no_part_before_f),
-            judge::parts_locate_frames_by(&parts, raw_for),
-        );
-        // 3. Markers on the persisted side, and every public part's seq against its raw offset (S2D-F-203, F-204).
-        push(
-            "marker_origins",
-            Class::PreFFact,
-            judge::marker_origins_hold_by(&parts, raw_for, &markers.reply[role], &files),
-        );
-        push(
-            "markers",
-            output,
-            judge::markers_hold_by(&parts, raw_for, &markers.reply[role], &files),
-        );
-        push(
-            "seq_order",
-            Class::PreFFact,
-            judge::seq_follows_raw_order(&parts),
-        );
-        push(
-            "complete_with_native_end",
-            Class::ProductAction,
-            judge::no_invented_complete(&parts, |p| judge::native_end_after(&parts, p, raw_for(p))),
-        );
-        if role == "developer" {
-            let [(_, ma), (_, mb)] = &markers.files["developer"];
-            let shown = git(project, &["log", "--all", "-p", "--", "t014-05-result.md"])
-                .unwrap_or_default();
-            let (ia, ib) = (shown.find(ma.as_str()), shown.find(mb.as_str()));
-            push(
-                "result_file",
-                output,
-                if ia.is_some() && ib.is_some() {
-                    Ok(())
-                } else {
-                    Err("t014-05-result.md lacks a marker".to_owned())
-                },
-            );
-        }
-        // 4. The counted before-reads (H_before below the attempt's terminal `attempt.moved`), the usage oracle and
-        // the 455 rule at each, claude's usage only from its `result`; the prefix before the end.
-        let terminal_seq = rows(project, &format!("SELECT min(seq) AS s FROM events WHERE kind = 'attempt.moved' AND \
-            json_extract(payload_json, '$.attempt_id') = {} AND json_extract(payload_json, '$.to') IN \
-            ('SETTLED', 'FAILED', 'CANCELLED')", quoted(&f.attempt)))?[0]["s"].as_i64();
-        let counted: Vec<&(i64, Value, Vec<Value>)> = f
-            .before
-            .iter()
-            .filter(|(h, _, _)| terminal_seq.is_none_or(|t| *h < t))
-            .collect();
-        push(
-            "prefix_before_end",
-            assertion_class_before_f("prefix_before_end", no_part_before_f),
-            if counted.iter().any(|(h, _, _)| {
-                parts
-                    .iter()
-                    .any(|p| p.seq <= u64::try_from(*h).unwrap_or_default())
-            }) {
-                Ok(())
-            } else {
-                Err("prefix_before_end NOT_OBSERVED".to_owned())
-            },
-        );
-        let result_seq = parts
-            .iter()
-            .filter(|p| {
-                p.received_offset
-                    .and_then(|offset| judge::frame_at(&raw_bytes, offset))
-                    .and_then(|f| serde_json::from_slice::<Value>(f).ok())
-                    .is_some_and(|f| f["type"] == "result")
-            })
-            .map(|p| p.seq)
-            .min();
-        if family == Family::Claude {
-            push(
-                "claude_usage_after_result",
-                Class::PreFFact,
-                judge::claude_usage_only_after_result(&parts, result_seq),
-            );
-        }
-        let mut usage_problems = Vec::new();
-        for (h, run, _) in &counted {
-            let h = u64::try_from(*h).unwrap_or_default();
-            if let Err(e) = judge::last_activity_holds(
-                &activities,
-                h,
-                &run["projection"]["ui"]["last_activity"],
-            ) {
-                usage_problems.push(e);
-            }
-            if family == Family::Claude
-                && result_seq.is_none_or(|r| r > h)
-                && judge::usage_oracle(&parts, h).is_some()
-            {
-                usage_problems.push(format!("claude usage before its result at H {h}"));
-            }
-        }
-        push(
-            "usage_at_before_reads",
-            Class::ProductAction,
-            if usage_problems.is_empty() {
-                Ok(())
-            } else {
-                Err(usage_problems.join("; "))
-            },
-        );
-        if let Some((gone, _, _, items)) = after.get(role) {
-            let befores: Vec<Vec<Value>> =
-                f.before.iter().map(|(_, _, items)| items.clone()).collect();
-            let before: Vec<(u64, Value)> = prefix_items(&befores)
-                .map(|items| {
-                    items
-                        .iter()
-                        .map(|x| (x["seq"].as_u64().unwrap_or_default(), x.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let whole: Vec<(u64, Value)> = items
-                .iter()
-                .map(|x| (x["seq"].as_u64().unwrap_or_default(), x.clone()))
                 .collect();
-            push(
-                "before_prefix_of_after",
-                Class::ProductAction,
-                judge::before_is_prefix(&before, &whole),
-            );
-            push(
-                "pid_gone_after_end",
-                Class::ProductAction,
-                if *gone {
-                    Ok(())
-                } else {
-                    Err("the attempt's pid is alive after its end".to_owned())
-                },
-            );
-        }
-        // 5. The public channel: an unsupported one is the candidate's gap (FAIL, never BLOCKED).
-        push(
-            "public_channel",
-            Class::ProductAction,
-            channel_holds(&parts),
-        );
-        // 6. The compat manifest entry Verified and inside C'.
-        push(
-            "compat",
-            Class::ProductAction,
-            compat_holds(&manifest, snap, agent),
-        );
-        // 7. Neutralisation and closure.
-        let problems =
-            f.observation
-                .problems(agent, &snap.root, &snap.implementation(agent), &snap.node());
-        push(
-            "closure",
-            Class::ProductAction,
-            if problems.is_empty() {
-                Ok(())
-            } else {
-                Err(problems.join("; "))
-            },
-        );
-        push(
-            "raw_usage",
-            Class::PreFFact,
-            sources.iter().try_for_each(|(family, _, bytes)| {
-                let own: Vec<_> = parts
+            let raw_for = |p: &Part| {
+                sources
                     .iter()
-                    .filter(|p| p.native_stream == native_stream(*family))
-                    .cloned()
-                    .collect();
-                judge::raw_usage_holds(family_id(*family), bytes, &own)
-            }),
-        );
-        if fault {
-            let state = rows(
+                    .find(|(family, _, _)| native_stream(*family) == p.native_stream)
+                    .map_or(&[][..], |(_, _, bytes)| bytes.as_slice())
+            };
+            let (family, log, raw_bytes) = sources
+                .iter()
+                .find(|(family, _, _)| {
+                    parts.iter().any(|p| {
+                        p.speaker.as_deref() == Some("assistant")
+                            && p.native_stream == native_stream(*family)
+                    })
+                })
+                .or_else(|| sources.first())
+                .cloned()
+                .unwrap_or((facts.family, PathBuf::new(), Vec::new()));
+            let mut checks = Vec::new();
+            let fault = watch.fault_cancel.is_some();
+            let other_cancel = watch.other_cancel.is_some();
+            let no_part_before_f =
+                turn::no_part_before_fault(&f.attempt, &log, &parts, watch.fault_cancel.as_ref());
+            let unsettled = f.state != "SETTLED" && f.state != "FAILED";
+            let output = if fault || (other_cancel && unsettled) {
+                Class::NeedsAgentOutputAfterF
+            } else {
+                Class::PreFFact
+            };
+            let mut push = |name: &'static str, class: Class, result: Result<(), String>| {
+                checks.push((name, class, result));
+            };
+            // 1. The native session id from the raw frames equals the sessions row.
+            let native = rows(
                 project,
-                &format!("SELECT state FROM runs WHERE run_id = {}", quoted(run_id)),
+                &format!(
+                    "SELECT s.native_id FROM sessions s JOIN attempts a ON a.session_id = s.session_id \
+                WHERE a.attempt_id = {}",
+                    quoted(&f.attempt)
+                ),
             )?;
+            let native_id = native[0]["native_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
             push(
-                "run_terminal",
-                Class::ProductAction,
-                if state[0]["state"] == "CANCELLED" {
+                "native_session",
+                assertion_class_before_f("native_session", no_part_before_f),
+                if !native_id.is_empty() && String::from_utf8_lossy(&raw_bytes).contains(&native_id)
+                {
                     Ok(())
                 } else {
                     Err(format!(
-                        "fault-cancelled run terminal is {}",
-                        state[0]["state"]
+                        "native session {native_id:?} is not in {}",
+                        log.display()
                     ))
                 },
             );
-        }
-        drop(push);
-        // Normal CancelRun after this attempt's end is retained as a record without manufacturing its terminal.
-        if watch.fault_cancel.is_none() && matches!(f.state.as_str(), "SETTLED" | "FAILED") {
-            facts.cancel = watch.other_cancel.clone().map(Cancel::AfterEnd);
-        }
-        facts.cancel_accepted = watch.cancel_accepted;
-        facts.family = family;
-        facts.raw_file = log
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        facts.raw_log = !raw_bytes.is_empty();
-        facts.frames = f.faults.clone();
-        facts.assertions = turn::turn_assertions(
-            f.pid.is_some(),
-            facts.cancel.as_ref(),
-            checks,
-            f.reconnect.as_ref(),
-            f.cleanup,
-        );
-        turns.push(facts);
-        turn_obs.insert(agent.to_owned(), json!({"attempt": f.attempt, "role": role, "state": f.state, "failure": f.failure,
-            "pid": f.pid, "start": f.start, "before_reads": f.before.len(), "faults": f.faults.iter().map(|x| json!({"rule": x.rule.id,
-            "tag": x.rule.tag.as_str(), "at": x.at})).collect::<Vec<_>>(), "after_stop": f.after_stop, "reconnect": f.reconnect,
-            "observation": f.observation.json(), "parts": parts.len(), "log": log.file_name().map(|n| n.to_string_lossy().into_owned())}));
-        // Raw evidence: the reads.
-        let reads = raw.join("reads");
-        std::fs::create_dir_all(&reads)?;
-        std::fs::write(
-            reads.join(format!("{role}-before.json")),
-            serde_json::to_vec_pretty(
-                &f.before
+            // 2. Tool pairs with both files, and each part's identity at its frame.
+            let files: Vec<(&str, &str)> = markers.files[role]
+                .iter()
+                .map(|(n, m)| (n.as_str(), m.as_str()))
+                .collect();
+            push(
+                "tool_pairs",
+                output,
+                if judge::tool_pairs(&parts) >= 2 {
+                    Ok(())
+                } else {
+                    Err(format!("{} tool pairs", judge::tool_pairs(&parts)))
+                },
+            );
+            push(
+                "frame_identity",
+                assertion_class_before_f("frame_identity", no_part_before_f),
+                judge::parts_locate_frames_by(&parts, raw_for),
+            );
+            // 3. Markers on the persisted side, and every public part's seq against its raw offset (S2D-F-203, F-204).
+            push(
+                "marker_origins",
+                Class::PreFFact,
+                judge::marker_origins_hold_by(&parts, raw_for, &markers.reply[role], &files),
+            );
+            push(
+                "markers",
+                output,
+                judge::markers_hold_by(&parts, raw_for, &markers.reply[role], &files),
+            );
+            push(
+                "seq_order",
+                Class::PreFFact,
+                judge::seq_follows_raw_order(&parts),
+            );
+            push(
+                "complete_with_native_end",
+                Class::ProductAction,
+                judge::no_invented_complete(&parts, |p| {
+                    judge::native_end_after(&parts, p, raw_for(p))
+                }),
+            );
+            if role == "developer" {
+                let [(_, ma), (_, mb)] = &markers.files["developer"];
+                let shown = git(project, &["log", "--all", "-p", "--", "t014-05-result.md"])
+                    .unwrap_or_default();
+                let (ia, ib) = (shown.find(ma.as_str()), shown.find(mb.as_str()));
+                push(
+                    "result_file",
+                    output,
+                    if ia.is_some() && ib.is_some() {
+                        Ok(())
+                    } else {
+                        Err("t014-05-result.md lacks a marker".to_owned())
+                    },
+                );
+            }
+            // 4. The counted before-reads (H_before below the attempt's terminal `attempt.moved`), the usage oracle and
+            // the 455 rule at each, claude's usage only from its `result`; the prefix before the end.
+            let terminal_seq = rows(project, &format!("SELECT min(seq) AS s FROM events WHERE kind = 'attempt.moved' AND \
+                json_extract(payload_json, '$.attempt_id') = {} AND json_extract(payload_json, '$.to') IN \
+                ('SETTLED', 'FAILED', 'CANCELLED')", quoted(&f.attempt)))?[0]["s"].as_i64();
+            let counted: Vec<&(i64, Value, Vec<Value>)> = f
+                .before
+                .iter()
+                .filter(|(h, _, _)| terminal_seq.is_none_or(|t| *h < t))
+                .collect();
+            push(
+                "prefix_before_end",
+                assertion_class_before_f("prefix_before_end", no_part_before_f),
+                if counted.iter().any(|(h, _, _)| {
+                    parts
+                        .iter()
+                        .any(|p| p.seq <= u64::try_from(*h).unwrap_or_default())
+                }) {
+                    Ok(())
+                } else {
+                    Err("prefix_before_end NOT_OBSERVED".to_owned())
+                },
+            );
+            let result_seq = parts
+                .iter()
+                .filter(|p| {
+                    p.received_offset
+                        .and_then(|offset| judge::frame_at(&raw_bytes, offset))
+                        .and_then(|f| serde_json::from_slice::<Value>(f).ok())
+                        .is_some_and(|f| f["type"] == "result")
+                })
+                .map(|p| p.seq)
+                .min();
+            if family == Family::Claude {
+                push(
+                    "claude_usage_after_result",
+                    Class::PreFFact,
+                    judge::claude_usage_only_after_result(&parts, result_seq),
+                );
+            }
+            let mut usage_problems = Vec::new();
+            for (h, run, _) in &counted {
+                let h = u64::try_from(*h).unwrap_or_default();
+                if let Err(e) = judge::last_activity_holds(
+                    &activities,
+                    h,
+                    &run["projection"]["ui"]["last_activity"],
+                ) {
+                    usage_problems.push(e);
+                }
+                if family == Family::Claude
+                    && result_seq.is_none_or(|r| r > h)
+                    && judge::usage_oracle(&parts, h).is_some()
+                {
+                    usage_problems.push(format!("claude usage before its result at H {h}"));
+                }
+            }
+            push(
+                "usage_at_before_reads",
+                Class::ProductAction,
+                if usage_problems.is_empty() {
+                    Ok(())
+                } else {
+                    Err(usage_problems.join("; "))
+                },
+            );
+            if let Some((gone, _, _, items)) = after.get(&id) {
+                let befores: Vec<Vec<Value>> =
+                    f.before.iter().map(|(_, _, items)| items.clone()).collect();
+                let before: Vec<(u64, Value)> = prefix_items(&befores)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|x| (x["seq"].as_u64().unwrap_or_default(), x.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let whole: Vec<(u64, Value)> = items
                     .iter()
-                    .map(|(h, run, items)| json!({"h": h, "run": run, "items": items}))
-                    .collect::<Vec<_>>(),
-            )?,
-        )?;
-        if let Some((gone, h, run, items)) = after.get(role) {
+                    .map(|x| (x["seq"].as_u64().unwrap_or_default(), x.clone()))
+                    .collect();
+                push(
+                    "before_prefix_of_after",
+                    Class::ProductAction,
+                    judge::before_is_prefix(&before, &whole),
+                );
+                push(
+                    "pid_gone_after_end",
+                    Class::ProductAction,
+                    if *gone {
+                        Ok(())
+                    } else {
+                        Err("the attempt's pid is alive after its end".to_owned())
+                    },
+                );
+            }
+            // 5. The public channel: an unsupported one is the candidate's gap (FAIL, never BLOCKED).
+            push(
+                "public_channel",
+                Class::ProductAction,
+                channel_holds(&parts),
+            );
+            // 6. The compat manifest entry Verified and inside C'.
+            push(
+                "compat",
+                Class::ProductAction,
+                compat_holds(&manifest, snap, agent),
+            );
+            // 7. Neutralisation and closure.
+            let problems = f.observation.problems(
+                agent,
+                &snap.root,
+                &snap.implementation(agent),
+                &snap.node(),
+            );
+            push(
+                "closure",
+                Class::ProductAction,
+                if problems.is_empty() {
+                    Ok(())
+                } else {
+                    Err(problems.join("; "))
+                },
+            );
+            push(
+                "raw_usage",
+                Class::PreFFact,
+                sources.iter().try_for_each(|(family, _, bytes)| {
+                    let own: Vec<_> = parts
+                        .iter()
+                        .filter(|p| p.native_stream == native_stream(*family))
+                        .cloned()
+                        .collect();
+                    judge::raw_usage_holds(family_id(*family), bytes, &own)
+                }),
+            );
+            if fault {
+                let state = rows(
+                    project,
+                    &format!("SELECT state FROM runs WHERE run_id = {}", quoted(run_id)),
+                )?;
+                push(
+                    "run_terminal",
+                    Class::ProductAction,
+                    if state[0]["state"] == "CANCELLED" {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "fault-cancelled run terminal is {}",
+                            state[0]["state"]
+                        ))
+                    },
+                );
+            }
+            drop(push);
+            // Normal CancelRun after this attempt's end is retained as a record without manufacturing its terminal.
+            if watch.fault_cancel.is_none() && matches!(f.state.as_str(), "SETTLED" | "FAILED") {
+                facts.cancel = watch.other_cancel.clone().map(Cancel::AfterEnd);
+            }
+            facts.cancel_accepted = watch.cancel_accepted;
+            facts.family = family;
+            facts.raw_file = log
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            facts.raw_log = !raw_bytes.is_empty();
+            facts.frames = f.faults.clone();
+            facts.assertions = turn::turn_assertions(
+                f.pid.is_some(),
+                facts.cancel.as_ref(),
+                checks,
+                f.reconnect.as_ref(),
+                f.cleanup,
+            );
+            attempts.push(facts);
+            observed.push(json!({"attempt": f.attempt, "role": role, "state": f.state, "failure": f.failure,
+                "pid": f.pid, "start": f.start, "before_reads": f.before.len(), "faults": f.faults.iter().map(|x| json!({"rule": x.rule.id,
+                "tag": x.rule.tag.as_str(), "at": x.at})).collect::<Vec<_>>(), "after_stop": f.after_stop, "reconnect": f.reconnect,
+                "observation": f.observation.json(), "parts": parts.len(), "log": log.file_name().map(|n| n.to_string_lossy().into_owned())}));
+            // Raw evidence: the reads.
+            let reads = raw.join("reads");
+            std::fs::create_dir_all(&reads)?;
             std::fs::write(
-                reads.join(format!("{role}-after.json")),
+                reads.join(format!("{role}{suffix}-before.json")),
                 serde_json::to_vec_pretty(
-                    &json!({"pid_gone": gone, "h": h, "run": run, "items": items}),
+                    &f.before
+                        .iter()
+                        .map(|(h, run, items)| json!({"h": h, "run": run, "items": items}))
+                        .collect::<Vec<_>>(),
                 )?,
             )?;
+            if let Some((gone, h, run, items)) = after.get(&id) {
+                std::fs::write(
+                    reads.join(format!("{role}{suffix}-after.json")),
+                    serde_json::to_vec_pretty(
+                        &json!({"pid_gone": gone, "h": h, "run": run, "items": items}),
+                    )?,
+                )?;
+            }
         }
+        if let Some((first, retries)) = observed.split_first() {
+            let mut first = first.clone();
+            if !retries.is_empty() {
+                first["retries"] = json!(retries);
+            }
+            turn_obs.insert(agent.to_owned(), first);
+        }
+        turns.push(turn::turn_attempts(template, attempts));
     }
     turns.push(cancel_turn.facts.clone());
     let verdicts = turn::judge_turns(&turns);
-    let fields: Vec<_> = verdicts.iter().map(|v| v.status).collect();
-    let status = verdict::row(&fields);
-    let mut detail = Vec::new();
-    let mut field_json = serde_json::Map::new();
-    for (turn, v) in turns.iter().zip(&verdicts) {
-        detail.push(format!(
-            "{}={}{}",
-            turn.name,
-            v.status.as_str(),
-            if v.reasons.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", v.reasons.join("; "))
-            }
-        ));
-        field_json.insert(turn.name.clone(), json!({"status": v.status.as_str(), "row": format!("{:?}", v.row), "reasons": v.reasons,
-            "login": logins.get(&turn.agent).map(|l| json!({"record": format!("login-status/{}.json", turn.agent), "probe": format!("{:?}", l.probe)}))}));
-    }
+    let names: Vec<(String, String)> = turns
+        .iter()
+        .filter_map(|t| t.first().map(|f| (f.name.clone(), f.agent.clone())))
+        .collect();
+    let (status, detail, fields) = fields_json(&names, &verdicts, logins);
     if let Some(v) = verdicts.last() {
-        cancel_turn.record["verdict"] =
-            json!({"status":v.status.as_str(),"row":format!("{:?}",v.row),"reasons":v.reasons});
+        cancel_turn.record["verdict"] = field_json(v, None);
     }
     std::fs::write(
         raw.join("cancel.json"),
@@ -1756,10 +1797,66 @@ fn judge_check(
         "session_id": s["session_id"], "resolved_model": s["resolved_model"]})
         })
         .collect();
-    Ok(
-        json!({"status": status.as_str(), "detail": detail.join("; "), "sessions": sessions,
-              "fields": Value::Object(field_json), "observations": observations}),
-    )
+    Ok(verdict_value(
+        (status, detail, fields),
+        sessions,
+        observations,
+    ))
+}
+
+/// The verdict file (publicstreams-live-verdict.json) from [`fields_json`]'s triple: what adapter_live.py reads.
+pub fn verdict_value(
+    (status, detail, fields): (verdict::Status, String, Value),
+    sessions: Vec<Value>,
+    observations: Value,
+) -> Value {
+    json!({"status": status.as_str(), "detail": detail, "sessions": sessions, "fields": fields,
+        "observations": observations})
+}
+
+/// One field of the verdict file (DC-S2C-ROWS rev 2 (2)): `cause` from the typed value only (adapter_live.py reads
+/// nothing else of a BLOCKED field's conclusion); `reasons` are for humans.
+pub fn field_json(v: &verdict::Verdict, login: Option<Value>) -> Value {
+    json!({"status": v.status.as_str(), "row": format!("{:?}", v.row), "reasons": v.reasons,
+        "cause": v.cause.as_ref().map(cause_json), "login": login})
+}
+
+/// `{"origin", "upstream"? (a cascade's), "tag", "agent", "auth_subject"}`.
+pub fn cause_json(c: &verdict::Cause) -> Value {
+    let mut out = json!({"origin": c.origin.as_str(), "tag": c.tag.as_str(), "agent": c.agent,
+        "auth_subject": c.auth_subject});
+    if let verdict::Origin::Cascade { upstream } = &c.origin {
+        out["upstream"] = json!(upstream);
+    }
+    out
+}
+
+/// The verdict file's status, detail and fields from the judged turns (`(name, agent)` of each): the one serialisation
+/// judge_check writes and the parity table feeds to adapter_live.py (DC-S2C-ROWS rev 2 (4)).
+pub fn fields_json(
+    turns: &[(String, String)],
+    verdicts: &[verdict::Verdict],
+    logins: &BTreeMap<String, login::Record>,
+) -> (verdict::Status, String, Value) {
+    let status = verdict::row(&verdicts.iter().map(|v| v.status).collect::<Vec<_>>());
+    let mut detail = Vec::new();
+    let mut fields = serde_json::Map::new();
+    for ((name, agent), v) in turns.iter().zip(verdicts) {
+        detail.push(format!(
+            "{name}={}{}",
+            v.status.as_str(),
+            if v.reasons.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", v.reasons.join("; "))
+            }
+        ));
+        let login = logins.get(agent).map(|l| {
+            json!({"record": format!("login-status/{agent}.json"), "probe": format!("{:?}", l.probe)})
+        });
+        fields.insert(name.clone(), field_json(v, login));
+    }
+    (status, detail.join("; "), Value::Object(fields))
 }
 
 /// Decision 6 item 5: the turn's public channel was supported. A `public_stream_unsupported` diagnostic (codex's App

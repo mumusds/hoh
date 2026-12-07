@@ -77,12 +77,25 @@ def passed(agents=DEFAULT):
     return {'status':'PASS','detail':'fake','agents':agents,
             'sessions':[session(agents[r],f'native-{r}') for r in ('developer','qa','reviewer')]}
 
+FIELD_AGENT={'claude':'claude','codex':'codex','pi':'pi','cancel':'claude'}
+
+def cause(origin,tag,agent,subject=None,upstream=None):
+    """A field's typed cause as driver.rs cause_json writes it (DC-S2C-ROWS rev 2)."""
+    return {'origin':origin,'tag':tag,'agent':agent,'auth_subject':subject}|({'upstream':upstream} if upstream else {})
+
+def field(name,status):
+    """A field as driver.rs field_json writes one: PASS row Pass, FAIL row A, BLOCKED an (e) after its own quota frame."""
+    if status=='PASS':return {'status':'PASS','row':'Pass','reasons':[],'cause':None}
+    if status=='FAIL':return {'status':'FAIL','row':'A','reasons':['broken'],'cause':None}
+    if status=='BLOCKED':return {'status':'BLOCKED','row':'E','reasons':['after quota frame'],'cause':cause('own','quota',FIELD_AGENT[name])}
+    return {'status':status}
+
 def streams(claude='PASS',codex='PASS',pi='PASS',cancel='PASS',status=None,sessions=('claude','codex','pi')):
     """A TEST-014-05 verdict as the driver writes one: its four fields and the row DC-S2-VERDICT gives them."""
     fields={'claude':claude,'codex':codex,'pi':pi,'cancel':cancel}
     row='FAIL' if 'FAIL' in fields.values() else 'PASS' if set(fields.values())=={'PASS'} else 'BLOCKED'
     return {'status':status or row,'detail':'; '.join(f'{k}={v}' for k,v in fields.items()),
-            'sessions':[session(a,f'native-ps-{a}') for a in sessions],'fields':{k:{'status':v} for k,v in fields.items()}}
+            'sessions':[session(a,f'native-ps-{a}') for a in sessions],'fields':{k:field(k,v) for k,v in fields.items()}}
 
 class Harness(unittest.TestCase):
     """The script in a directory of its own, with this test's fakes, stand-in cargo and stand-in snapshot only."""
@@ -574,12 +587,13 @@ class AdapterLivePublicStreams(Harness):
         sys.path.insert(0,str(ROOT/'scripts/product'))
         import adapter_live
         auth=streams(claude='BLOCKED')
-        auth['fields']['claude']={'status':'BLOCKED','row':'D','reasons':['BLOCKED_AUTH: login-status/claude.json MISSING']}
+        auth['fields']['claude']={'status':'BLOCKED','row':'D','reasons':['BLOCKED_AUTH: login-status/claude.json MISSING'],
+                                  'cause':cause('own','probe_missing','claude','claude')}
         status,detail=adapter_live.publicstreams_row(auth,{'claude'})
         self.assertEqual(status,'FAIL',detail)
         self.assertIn('missing_contradicted',detail)
         quota=streams(claude='BLOCKED')
-        quota['fields']['claude']={'status':'BLOCKED','row':'E','reasons':['after a quota frame']}
+        quota['fields']['claude']={'status':'BLOCKED','row':'E','reasons':['after a quota frame'],'cause':cause('own','quota','claude')}
         status,detail=adapter_live.publicstreams_row(quota,{'claude'})
         self.assertEqual(status,'BLOCKED',detail)
         self.assertNotIn('missing_contradicted',detail)
@@ -588,17 +602,18 @@ class AdapterLivePublicStreams(Harness):
         sys.path.insert(0,str(ROOT/'scripts/product'))
         import adapter_live
         cases = [
-            ('claude', 'D', ['BLOCKED_AUTH: login-status/claude.json MISSING'], 'FAIL'),
-            ('claude', 'E', ['after auth frame claude.assistant.authentication_failed (claude) of A1 at stdout.jsonl:4@100'], 'FAIL'),
-            ('cancel', 'D', ['LoginMissing'], 'FAIL'),
-            ('cancel', 'E', ['after auth frame claude.result.401_403 (claude)'], 'FAIL'),
-            ('claude', 'E', ['after quota frame'], 'BLOCKED'),
-            ('cancel', 'E', ['after service frame'], 'BLOCKED'),
+            ('claude', 'D', ['BLOCKED_AUTH: login-status/claude.json MISSING'], cause('own','probe_missing','claude','claude'), 'FAIL'),
+            ('claude', 'E', ['after auth frame claude.assistant.authentication_failed (claude) of A1 at stdout.jsonl:4@100'],
+             cause('own','auth','claude','claude'), 'FAIL'),
+            ('cancel', 'D', ['LoginMissing'], cause('own','latch','claude','claude'), 'FAIL'),
+            ('cancel', 'E', ['after auth frame claude.result.401_403 (claude)'], cause('own','auth','claude','claude'), 'FAIL'),
+            ('claude', 'E', ['after quota frame'], cause('own','quota','claude'), 'BLOCKED'),
+            ('cancel', 'E', ['after service frame'], cause('own','service','claude'), 'BLOCKED'),
         ]
-        for field, row, reasons, expected in cases:
-            with self.subTest(field=field, row=row, reasons=reasons):
-                v=streams(**{field:'BLOCKED'})
-                v['fields'][field]={'status':'BLOCKED','row':row,'reasons':reasons}
+        for name, row, reasons, why, expected in cases:
+            with self.subTest(field=name, row=row, reasons=reasons):
+                v=streams(**{name:'BLOCKED'})
+                v['fields'][name]={'status':'BLOCKED','row':row,'reasons':reasons,'cause':why}
                 status, detail=adapter_live.publicstreams_row(v, {'claude'})
                 self.assertEqual(status,expected,detail)
                 self.assertEqual('missing_contradicted' in detail, expected=='FAIL',detail)
@@ -608,6 +623,8 @@ class AdapterLivePublicStreams(Harness):
 class AdapterLiveRows(unittest.TestCase):
     """The normative row precedence, including each BLOCKED row and the fail-closed default."""
     def test_fix2_row_e_exemptions_use_the_fault_citation(self):
+        # DC-S2C-ROWS rev 2: the exemption is the typed cause's tag (no auth_subject); the reason text, which says
+        # otherwise here, is never read.
         sys.path.insert(0,str(ROOT/'scripts/product'))
         import adapter_live
         for tag, later, expected in [
@@ -617,8 +634,8 @@ class AdapterLiveRows(unittest.TestCase):
         ]:
             with self.subTest(tag=tag):
                 value=streams(cancel='BLOCKED')
-                value['fields']['cancel']={'status':'BLOCKED','row':'E',
-                    'reasons':[f'after {tag} frame recorded.rule (claude) of A at stdout.jsonl:2@100', later]}
+                value['fields']['cancel']={'status':'BLOCKED','row':'E','cause':cause('own',tag,'claude','claude' if tag=='auth' else None),
+                    'reasons':[f'after {"auth" if tag!="auth" else "quota"} frame recorded.rule (claude) of A at stdout.jsonl:2@100', later]}
                 status,detail=adapter_live.publicstreams_row(value,{'claude'})
                 self.assertEqual(status,expected,detail)
 
@@ -646,21 +663,22 @@ class AdapterLiveRows(unittest.TestCase):
 def p8a_cascade():
     """S2C-R-450 P8a (round 3 half B): claude's login missing, the other turns cascade from it."""
     claude=['role_bindings: state="BLOCKED"; BLOCKED_AUTH; : login-status/claude.json MISSING']
+    own=cause('own','probe_missing','claude','claude');cascade=cause('cascade','probe_missing','claude','claude','claude')
     return {'status':'BLOCKED','detail':'claude=BLOCKED; pi=BLOCKED; codex=BLOCKED; cancel=BLOCKED','sessions':[],
-            'fields':{'claude':{'status':'BLOCKED','row':'D','reasons':claude},
-                      'pi':{'status':'BLOCKED','row':'D','reasons':['not started: claude BLOCKED (d)']+claude},
-                      'codex':{'status':'BLOCKED','row':'D','reasons':['not started: claude BLOCKED (d)']+claude},
-                      'cancel':{'status':'BLOCKED','row':'D','reasons':claude}}}
+            'fields':{'claude':{'status':'BLOCKED','row':'D','reasons':claude,'cause':own},
+                      'pi':{'status':'BLOCKED','row':'D','reasons':['not started: claude BLOCKED (d)']+claude,'cause':cascade},
+                      'codex':{'status':'BLOCKED','row':'D','reasons':['not started: claude BLOCKED (d)']+claude,'cause':cascade},
+                      'cancel':{'status':'BLOCKED','row':'D','reasons':claude,'cause':own}}}
 
 def p8b_sibling():
     """S2C-R-450 P8b: pi's auth frame cancels the run; codex is its sibling (e)."""
     cite='after auth frame pi.agent_end.401_403 (pi) of A2 at stdout.jsonl:2@50'
     return {'status':'BLOCKED','detail':'claude=PASS; pi=BLOCKED; codex=BLOCKED; cancel=PASS',
             'sessions':[session('claude','native-c1')],
-            'fields':{'claude':{'status':'PASS','row':'Pass','reasons':[]},
-                      'pi':{'status':'BLOCKED','row':'E','reasons':[cite,'markers']},
-                      'codex':{'status':'BLOCKED','row':'E','reasons':[cite,'markers']},
-                      'cancel':{'status':'PASS','row':'Pass','reasons':[]}}}
+            'fields':{'claude':{'status':'PASS','row':'Pass','reasons':[],'cause':None},
+                      'pi':{'status':'BLOCKED','row':'E','reasons':[cite,'markers'],'cause':cause('own','auth','pi','pi')},
+                      'codex':{'status':'BLOCKED','row':'E','reasons':[cite,'markers'],'cause':cause('sibling','auth','pi','pi')},
+                      'cancel':{'status':'PASS','row':'Pass','reasons':[],'cause':None}}}
 
 class AdapterLiveRowsFix3(Harness):
     """S2C-R-450 / R-453 (DC-S2C-ROWS rev 2): an auth conclusion contradicts only its own subject's success elsewhere,
@@ -698,6 +716,32 @@ class AdapterLiveRowsFix3(Harness):
                 v['fields']['claude']={'status':'BLOCKED','row':row,'reasons':reasons}
                 status,detail=self.rows().publicstreams_row(v,succeeded)
                 self.assertEqual(status,'FAIL',detail);self.assertIn('(a) malformed field facts: claude',detail)
+    def test_014_05_fix3_p8c_every_cause_shape_outside_the_closed_sets_fails_closed(self):
+        # DC-S2C-ROWS rev 2 (3): each BLOCKED field shape verdict.rs cannot produce, and a cause on PASS or FAIL.
+        own_d=cause('own','probe_missing','claude','claude')
+        bad=[('PASS','Pass',own_d),('FAIL','A',own_d),('FAIL','G',cause('own','quota','claude')),
+             ('BLOCKED','D',cause('own','probe_missing','claude')),('BLOCKED','D',cause('own','quota','claude','claude')),
+             ('BLOCKED','D',cause('sibling','latch','claude','claude')),('BLOCKED','D',cause('cascade','latch','claude','claude')),
+             ('BLOCKED','D',cause('own','latch','codex','claude')),('BLOCKED','E',cause('own','quota','claude','claude')),
+             ('BLOCKED','E',cause('own','auth','claude')),('BLOCKED','E',cause('sibling','auth','pi','claude')),
+             ('BLOCKED','E',cause('cascade','auth','claude','claude','claude')),('BLOCKED','E',cause('own','probe_missing','claude','claude')),
+             ('BLOCKED','E',cause('own','quota','gemini')),('BLOCKED','E',cause('own','quota','claude')|{'extra':1}),
+             ('BLOCKED','E','quota'),('BLOCKED','D',cause('cascade','latch','claude','claude','developer')),
+             ('PASS','pass',None),('BLOCKED','e',cause('own','quota','claude')),('SKIPPED','Pass',None)]
+        for status,row,why in bad:
+            with self.subTest(status=status,row=row,cause=why):
+                v=streams(claude='BLOCKED' if status=='BLOCKED' else status if status in ('PASS','FAIL') else 'BLOCKED')
+                v['fields']['claude']={'status':status,'row':row,'reasons':['text never read'],'cause':why}
+                for succeeded in (set(),{'claude','codex','pi'}):
+                    got,detail=self.rows().publicstreams_row(v,succeeded)
+                    self.assertEqual(got,'FAIL',detail);self.assertIn('(a) malformed field facts: claude',detail)
+        # The shapes verdict.rs produces stay valid.
+        for row,why,expected in [('D',own_d,'BLOCKED'),('D',cause('cascade','latch','claude','claude','claude'),'BLOCKED'),
+                                 ('E',cause('sibling','auth','pi','pi'),'BLOCKED'),('E',cause('own','service','claude'),'BLOCKED')]:
+            with self.subTest(row=row,cause=why):
+                v=streams(claude='BLOCKED');v['fields']['claude']={'status':'BLOCKED','row':row,'reasons':[],'cause':why}
+                got,detail=self.rows().publicstreams_row(v,set())
+                self.assertEqual(got,expected,detail)
 
 
 def claude_frames(*kinds):

@@ -482,16 +482,18 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
                     | "collabAgentToolCall"
                     | "mcpToolCall"
                     | "dynamicToolCall" => {
-                        let text = if ty == "commandExecution" || ty == "command_execution" {
-                            string(
-                                &it[if !done {
-                                    "command"
-                                } else if app {
-                                    "aggregatedOutput"
-                                } else {
-                                    "aggregated_output"
-                                }],
-                            )
+                        let command = ty == "commandExecution" || ty == "command_execution";
+                        let output = if app {
+                            "aggregatedOutput"
+                        } else {
+                            "aggregated_output"
+                        };
+                        // S2C-R-451: the product's OUTPUT_UNAVAILABLE condition read from the frame
+                        // (public_stream.rs `unavailable = done && output.is_none()`): a command completed without its
+                        // output (absent or null) is an end, never a complete one; an empty string is complete.
+                        let unavailable = command && done && it[output].as_str().is_none();
+                        let text = if command {
+                            string(&it[if done { output } else { "command" }])
                         } else if !done {
                             arguments(&it["arguments"])
                         } else if ty == "mcpToolCall" {
@@ -517,7 +519,7 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
                                 "public.tool_started"
                             },
                             text,
-                            done,
+                            done && !unavailable,
                             0,
                         ));
                     }
@@ -702,6 +704,9 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
         (Family::Pi, "tool_execution_start" | "tool_execution_end") => {
             if let Some(call) = v["toolCallId"].as_str() {
                 let done = kind == "tool_execution_end";
+                // S2C-R-451: the product's condition (public_stream.rs: a tool end whose full output could not be
+                // saved, `result.details.fullOutputError`) ends the tool incomplete.
+                let unavailable = done && v["result"]["details"].get("fullOutputError").is_some();
                 out.items.push(item(
                     &format!("{kind}/{call}"),
                     format!("tool/{call}"),
@@ -715,7 +720,7 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
                     } else {
                         arguments(&v["args"])
                     },
-                    done,
+                    done && !unavailable,
                     0,
                 ));
             }
