@@ -10342,10 +10342,12 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
         assert_eq!(snap3["projection"]["progress"]["scope_removed"], 1);
 
         // FLAKE-23: superseding C6 reopens its sole source, blk1. If cancellation
-        // wins the race with r2's spec review, readiness blocks blk1 and the run
-        // parks before readiness can revisit it. Once the real review passes,
-        // answer blk2 to wake that branch too; blk2 still blocks without committing.
-        // Both schedules must exercise blk1's next attempt before the r2 UI hold.
+        // wins the race with r2's spec review, readiness blocks blk1 until that
+        // review passes; the run may park BLOCKED on blk2's unanswered question
+        // meanwhile. The review's PASS alone releases blk1 and the run resumes
+        // (READY-01: readiness releases a parked run's tasks, its pace takes it
+        // back), so the test gives no input here. Both schedules must exercise
+        // blk1's next attempt before the r2 UI hold.
         let retry = format!("{run}-blk1/attempt-3");
         world.wait(
             &format!(
@@ -10357,40 +10359,6 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
             "1",
             Duration::from_secs(60),
         )?;
-        let retry_exists = format!("SELECT count(*) FROM attempts WHERE attempt_id = '{retry}'");
-        world.wait(
-            &format!(
-                "SELECT CASE WHEN ({retry_exists}) = 1 OR \
-                 ((SELECT state FROM runs WHERE run_id = '{run}') = 'BLOCKED' \
-                  AND (SELECT blocked_reason FROM tasks WHERE task_id = '{run}-blk1') = 'READINESS_NOT_MET') \
-                 THEN '1' ELSE '0' END"
-            ),
-            "1",
-            Duration::from_secs(60),
-        )?;
-        if world.query(&retry_exists)? == "0" {
-            s4_await_quiescent(&world, &run, None, 6, false)?;
-            let blk2_qid = snap1["projection"]["questions"]
-                .as_array()
-                .and_then(|questions| {
-                    questions.iter().find(|q| {
-                        q["task_id"]
-                            .as_str()
-                            .is_some_and(|id| id.ends_with("-blk2"))
-                    })
-                })
-                .and_then(|q| q["question_id"].as_str())
-                .ok_or("missing blk2 question for r2 readiness wake")?;
-            eprintln!("FLAKE23 r2: spec review passed; wake readiness-blocked blk1 via blk2");
-            s4_run_command(
-                &runtime,
-                &host,
-                &run,
-                "s4-01401-r2-readiness-wake",
-                "AnswerQuestion",
-                json!({"question_id": blk2_qid, "choice_id": "continue", "answer": "continue"}),
-            )?;
-        }
         world.wait(
             &format!("SELECT state FROM attempts WHERE attempt_id = '{retry}'"),
             "SETTLED",
@@ -10428,7 +10396,8 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
         );
 
         // Spec cancellation and its supervision finish before the r2 UI assertions.
-        // Resumption remains controlled by the unanswered question.
+        // No question is answered after C6: blk1's attempt-3 ended without a
+        // commit (asserted above) and blk2 still waits on its first question.
         s4_await_quiescent(&world, &run, None, 6, false)?;
         assert_eq!(world.query(&rounds_after_c6)?, "0");
         let hold = S4Hold::capture(&world, &run)?;
