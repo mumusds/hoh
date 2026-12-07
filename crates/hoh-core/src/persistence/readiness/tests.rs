@@ -183,8 +183,8 @@ async fn a_specifying_run_is_ready_only_when_its_readiness_passes() -> R {
     Ok(())
 }
 
-/// READY-01 (decision 8): a run parked BLOCKED is looked at by the state it resumes to, and there the step only
-/// releases. Without the review nothing changes and no write begins; once the review passes, TA goes back to READY and
+/// READY-01 (decision 8): a run parked BLOCKED (for TD's question) is looked at by the state it resumes to, and there
+/// the step only releases. Without the review nothing changes and no write begins; once the review passes, TA goes back to READY and
 /// TC, which waits for TA, to PENDING, while TB (REQ-B1 has no criterion) is not newly BLOCKED and the run is not moved
 /// (its pace takes it back). A BLOCKED run that resumes to a state the step does not look at stays out of it.
 #[tokio::test]
@@ -192,10 +192,15 @@ async fn a_parked_run_has_only_its_ready_tasks_released() -> R {
     let dir = tempfile::tempdir()?;
     let (store, path) = world(dir.path())?;
     let conn = rusqlite::Connection::open(&path)?;
+    // Parked for TD's question (its need_decision anchor), TA and TC held for the missing review.
     conn.execute_batch(
         "UPDATE runs SET state = 'BLOCKED', resume_state = 'RUNNING', blocked_reason = 'NEED_DECISION', \
          blocked_reasons_json = '[\"NEED_DECISION\"]', revision = 4; \
-         UPDATE tasks SET state = 'BLOCKED', blocked_reason = 'READINESS_NOT_MET' WHERE task_id IN ('TA', 'TC');",
+         UPDATE tasks SET state = 'BLOCKED', blocked_reason = 'READINESS_NOT_MET' WHERE task_id IN ('TA', 'TC'); \
+         INSERT INTO tasks(task_id, run_id, spec_id, state, revision, role, writer, created_seq, blocked_reason) \
+           VALUES ('TD', 'R', 's1', 'BLOCKED', 0, 'developer', 1, 4, 'NEED_DECISION'); \
+         INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES ('p1', 'ev-q-TD', \
+           'R', 'need_decision', json_object('task_id', 'TD', 'reason', 'retries_exhausted'), '2026-11-22T00:00:00Z');",
     )?;
     assert!(
         !store.settle_readiness("R").await?,
@@ -203,7 +208,15 @@ async fn a_parked_run_has_only_its_ready_tasks_released() -> R {
     );
     pass(&path, "s1", "sv")?;
     assert!(store.settle_readiness("R").await?);
-    assert_eq!(states(&path)?, ["TA READY -", "TB READY -", "TC PENDING -"]);
+    assert_eq!(
+        states(&path)?,
+        [
+            "TA READY -",
+            "TB READY -",
+            "TC PENDING -",
+            "TD BLOCKED NEED_DECISION"
+        ]
+    );
     assert_eq!(
         texts(
             &path,
