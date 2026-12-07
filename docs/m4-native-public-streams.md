@@ -476,6 +476,11 @@ NOT_RUN（违背“0.166.0 行为不变”）；且 agentMessage 的发布语义
 `display_decision_absent` 也判不了（Unknown，原因写明关键字）。读取变体成员的位置共四处，都经同一读取器：选择谓词的
 `thread_item_members` 与 `thread_item_members_absent`（`probe/closed.rs` 的 `Index::members_of`）、exec 的
 `display_decision`、封闭比较对变化节点的成员描述；族表加载时的划分校验只读族表数据，其互补性依赖上述同一读取器。
+`ThreadItem` 节点自身（`oneOf` 之外的基对象）的成员与组合关键字也是每个变体的（修复轮 2，S2BP-R-400，审查 B2 的探针
+P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注解时没有成员），且其成员只能是受审的共享集合
+`completedAtMs`、`startedAtMs`（0.166.0、0.171.0、0.174.0 三份导出的基对象恰为这两个成员）。基对象不封闭（`allOf`、`$ref`、
+`additionalProperties`、`patternProperties` 等）或多出成员（如 `properties.moderation`）时该文件不被索引：不选任何族，
+`display_decision` 与 exec 的 `display_decision_absent` 都判不了（Unknown，原因写明关键字或成员）。
 `tagged()` 只读判别字段 `properties.type.enum`（`imageGeneration` 等变体本身用 anyOf，不能要求全部封闭），不读成员。变体的
 其他内容（如未受审关键字）由选中族的封闭比较判定（不符即 `schema_closed=NOT_RUN`）；族表加载时校验：有
 `final_answer_hold` 的族必须声明该成员存在，同 transport 的其他族必须声明其不存在，任何 schema 都不会同时命中两族。
@@ -483,7 +488,8 @@ NOT_RUN（违背“0.166.0 行为不变”）；且 agentMessage 的发布语义
 
 **扣留的实现（CR-054 第 3 节）。**
 
-- 状态只在规范化器内：`held` 按 item id 记一个定长枚举（`Streamed`、`Held(相位标签)`、`Done`），不存任何增量正文；
+- 状态只在规范化器内：`held` 按 item id 记一个定长枚举（`Streamed`、`Held(相位标签)`、`Done`，修复轮 2 加上其他类型的
+  未完成 item `Other` 与终态 `Completed`），不存任何增量正文；
   被扣留的增量只计入聚合诊断 `final_answer_held`（首次一条带说明，流结束时一条带计数），不进合并缓冲，也不进入队列。
   没有新增缓冲，没有新增或放宽任何上限；队列、分段预算不变；不启用 experimentalApi。
 - 分类看消息的第一帧（3.1）：`commentary`、`partial_answer` 照旧流式；`final_answer`、缺失、null 与枚举外的相位都扣留；
@@ -506,23 +512,39 @@ NOT_RUN（违背“0.166.0 行为不变”）；且 agentMessage 的发布语义
   而完成帧未到，规范化器不再接受该消息的任何内容（迟到的完成帧与增量都不发布）；attempt 结束时（任何终态或
   UNKNOWN_EFFECT，在结束本身的事务里，`interrupted` 缺口之前）存储层对每个已登记、块上既无完整部件也无缺口的块写该块
   自己的缺口 `final_answer_withheld`（hoh-core `public::withheld`；身份取自登记：原生 id、接收位置、流；`current=false`；以
-  `<登记 id>/gap` 作为原生部件，重复执行不重复写）。于是整段发布（或以通知发布）的块读作完整、没有缺口，从未完成的块
+  `<登记 id>/gap` 作为原生部件，重复执行不重复写）。于是整段发布（或以通知发布）的块读作完整、没有缺口（之后若有帧复用其 id，
+  按下文 DC-S2BP-REUSE 记一个 `final_answer_item_id_reused` 缺口，修复轮 2），从未完成的块
   恰有一个缺口、永不完整（修复轮 1，审查 A (f)：原先登记本身就是缺口，整段发布的块也带缺口，时间线、TUI、读模型都把它读成
   不完整）。**登记时机：在第一帧登记，缺口在结束时由存储层补。** 取消时宿主中止该 attempt 的 runner
   （`crates/hoh-app/src/host/control.rs` 的 `cancel` 对在途任务 `task.abort()` 并等待其结束，然后才写取消事务），读取器的
   `flush` 与其后的部件不会再落库；登记若仍在公开写入队列中（例如存储忙、drain 在重试 DB_BUSY，审查 A (c)），drain 被丢弃
   时把未落库的登记交给存储（`Loss::unsettled_registrations` → `Store::keep_unwritten_public`，只收登记，按 attempt 保存，
-  上限 4096 条），取消事务先写这些登记、再写其缺口；写入线程稍后若仍处理到同一登记，按原生部件去重，不重复。登记用诊断
+  上限 4096 条，超出时按存入顺序丢最旧的，修复轮 2 S2BP-R-304），取消事务先写这些登记、再写其缺口，该事务提交后这些登记
+  才从保存处移除（回滚则留给下一次结束）；executor 丢失回合（`executor_lost`）时 runner 也先结束 drain、交出登记，再写结束事务
+  （S2BP-R-303）；写入线程稍后若仍处理到同一登记，按原生部件去重，不重复。登记用诊断
   而不是空消息：空消息部件会被读成“空回答”，CR 禁止以空块充当替换。判定到达时（show/hide/block/无法识别）在同一块上
   追加完成的部件。状态仍为每条消息一个定长枚举。
-- 被扣留消息的 item id 被其他类型的 item 复用（修复轮 1，审查 A (e)）：该 item 什么都不发布（它的输出可能就是被扣留的
-  正文），只得诊断 `final_answer_item_id_reused`，并在它会写的每个块上记同名缺口。规范化器按（方法，item id）只取一帧：
-  工具的 item/started 与被扣留消息的相同而作为重复帧丢弃；被扣留消息自己的 item/completed 若在工具的之后到来，也是重复帧，
-  于是该回答不发布，块停在登记状态，attempt 结束时得到缺口（判定已先到时，工具的两帧都是重复帧）。
+- item id 复用（DC-S2BP-REUSE，修复轮 1 审查 A (e)，修复轮 2 S2BP-R-300 审查 A3）：在扣留族下，一个 id 的状态是它的帧能
+  发布什么的唯一依据，（方法，item id）去重不再参与决定（`hold::reuse`，规范化器的 `feed_frame` 在映射之前调用）。该 id
+  自己的 `item/completed` 一经处理（发布、按判定替换、被守卫拒绝或未映射），无论原先是流式、扣留、已扣留到底还是其他类型，
+  状态都成为终态 `Completed`；之后任何带该 id 的帧（item/started、增量、item/completed，agentMessage 或任何其他类型）都不发布，
+  逐帧计入诊断 `final_answer_item_id_reused`（按帧类聚合，流结束时给出计数），并在它会写的块上记同名缺口（每块一次；id 不是
+  安全判别值时缺口记在接收位置）。另外三种也是复用：agentMessage 的帧落在作为其他类型打开的 id 上；其他类型的帧落在
+  agentMessage 的 id 上（流式、扣留中或已扣留到底）；流式消息尚未完成时，同一 id 又以扣留相位的 `item/started` 开始
+  （其后的增量可能是最终回答的；该 id 从此为终态）。被扣留的 id 被其他类型复用时仍保持扣留，直到它自己的
+  `item/completed` 按判定发布。未完成 item 的重复 `item/started` 不发布也不诊断。按 id 记状态的位置逐一核对：规范化器的
+  `native_seen`（扣留族下不再查询，其他族与 exec、Claude、Pi 照旧去重）、`held`（即上述状态）、`streams`、`tainted` 与
+  `pending_text`（按块，块由 id 命名，复用时经 `taint_for` 清除尾部与待合并文本并记缺口）、`unmapped`（按帧类聚合诊断，
+  不决定发布）、`pi_message`（只用于 Pi）；存储层按（attempt，原生流，原生部件 id，部件序号）去重（复用帧不产生部件，
+  不受影响）；驱动的 `seen_items`（只认 userMessage，用于输入回执）与最终文本（下一条）按同一 `hold::reuse` 记状态。
 - 回合的最终文本（`final_text`，修复轮 1，审查 A (b)）：它是 `input.applied.answer`、监督决定行与验证报告的来源
-  （`persistence/inputs.rs` 的 `finish`、`host/product.rs`、`host/completion.rs`），取最后一个在回合结束前完成的
-  agentMessage：判定允许整段发布时为其正文，否则为 HoH 代替它发布的通知（hide/block/无法识别），绝不含正文的任何部分；
-  回合结束后才完成的 agentMessage 不是最终文本（3.6 不发布它）。exec 传输丢弃判定，因此仍 unsupported。
+  （`persistence/inputs.rs` 的 `finish`、`host/product.rs` 的 Observed 与监督决定行、`host/completion.rs` 的验证报告与规格
+  审查报告），取最后一个在回合结束前完成的 agentMessage：判定允许整段发布时为其正文，否则为 HoH 代替它发布的通知
+  （hide/block/无法识别），绝不含正文的任何部分；回合结束后才完成的 agentMessage 不是最终文本（3.6 不发布它）。修复轮 2
+  （S2BP-R-301）：最终文本跟随公开流对该完成帧的结论。回合的公开通道获准时，完成帧被受审键守卫拒绝（例如未受审成员加
+  `moderation: null`），或其 id 按上条是复用，公开流都不发布它，最终文本因此是无法识别判定的通知（CR-054 3.4：未知即按 block
+  处理），并记 `adapter.diagnostic`（`reason` 为 `final_text_withheld`，`why` 为 `unreviewed_native_shape` 或
+  `item_id_reused`），绝不取该 item 的正文。没有获准通道的回合（直连模式）仍只看判定。
 - 客户端可读事件不带原始帧字节（修复轮 1，审查 A (a)）：`adapter.diagnostic` 的 `head`、`frame` 与 `adapter.unknown_event`
   的 `frame` 只留在存储的事件与 attempt 的原始审计（raw 日志、diagnostics.jsonl）中，发给客户端的协议事件（SSE，TUI 经由
   它读取）去掉这些字段并以 `raw_audit_only` 列出；长度、前缀/整帧摘要、原因、方法名保留（AC-027-02/03 要求的是诊断保存
@@ -532,7 +554,13 @@ NOT_RUN（违背“0.166.0 行为不变”）；且 agentMessage 的发布语义
 - 其余（3.8）：commentary、partial_answer、工具开始/结束、用量、错误与 v1 相同。
 - 超过 1 MiB 的 `item/completed` 帧（REQ-027 行为 7）在规范化之前由帧读取器拒绝：attempt `FAILED/PROTOCOL_FRAME_TOO_LARGE`，
   被扣留的正文从未发布，该块只有登记与 attempt 结束时写的扣留缺口。
-- exec 不变：同一实现的 exec 仍因 `display_decision_absent` FAIL 而 unsupported（S2-b3 修复轮 1）。
+- exec：同一实现的 exec 公开通道仍因 `display_decision_absent` FAIL 而 unsupported（S2-b3 修复轮 1）。修复轮 2
+  （S2BP-R-302）：exec 丢弃判定，会把被 hide/block 的回答原样打印，所以 runner 模式下（产品执行器的 `codex::start`）一个 exec
+  回合，除非其准入证明该实现没有会被丢弃的展示判定（`Admission::display_decision_absent`：exec 公开组选中的族要求
+  `display_decision_absent` 且记录为 PASS，例如 0.166.0），最终文本都是无法识别判定的通知，并记 `adapter.diagnostic`
+  （`final_text_withheld`，`why` 为 `display_decision_absent_not_proven`）；Agent 照常运行、回合照常结束（CR-054 第 4 节）。
+  没有公开通道的回合同样没有证明，取通知。0.166.0 的 exec 回合保留其正文。直连模式（`codex::run`，只供 doctor live 比对
+  令牌，不存储也不显示回答）不变。
 
 **0.174.0 封闭子图的新成员（S1-c 方法，逐成员判定；分类写在 `codex-app-server-v2/schema-snapshot.json`）。**
 

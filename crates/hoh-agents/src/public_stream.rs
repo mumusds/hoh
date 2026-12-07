@@ -224,7 +224,9 @@ pub struct Normalizer {
     tainted: BTreeSet<String>,
     /// Whether the channel's family holds final answers until their item/completed (CR-054: codex-app-server-v2).
     hold: bool,
-    /// Under [`Self::hold`], what is known of each agentMessage by its item id (fixed size: no text, CR-054 section 3.3).
+    /// Under [`Self::hold`], what is known of each item by its id (fixed size: no text, CR-054 section 3.3): an
+    /// agentMessage's class, an open item of another type, or terminal once the id's item/completed was processed. It
+    /// alone decides what a frame naming the id may publish (DC-S2BP-REUSE); [`Self::native_seen`] decides nothing then.
     held: BTreeMap<String, hold::Hold>,
 }
 /// Whether `block` is `key` or lies under it (`key/…`).
@@ -939,15 +941,53 @@ impl Normalizer {
                 }
             }
         };
-        if native_key.is_some_and(|key| !self.native_seen.insert(key)) {
+        // DC-S2BP-REUSE: under the hold the id's state alone decides what an item frame publishes ([`hold::reuse`]);
+        // the (method, id) dedup never does (a final answer reusing a completed commentary's id was dropped as its
+        // duplicate at item/started and streamed its deltas under the commentary's class, S2BP-R-300).
+        if !self.hold && native_key.is_some_and(|key| !self.native_seen.insert(key)) {
             return Vec::new();
         }
         if let Some(why) = self.unsupported.clone() {
             return self.record_unmapped(UNSUPPORTED, frame, offset, &why);
         }
+        if self.hold {
+            match hold::reuse(&mut self.held, frame) {
+                hold::Reuse::Reused => return self.id_reused(frame, offset),
+                hold::Reuse::Repeated => return Vec::new(),
+                hold::Reuse::Mapped => {}
+            }
+        }
         let out = self.feed_mapped(frame, offset, now);
-        if self.hold && frame["method"] == "turn/completed" {
-            self.withhold();
+        if self.hold {
+            if frame["method"] == "item/completed"
+                && let Some(id) = frame["params"]["item"]["id"].as_str()
+            {
+                // Its own completion processed (published, decided, refused by the guard or unmapped): terminal.
+                self.held.insert(id.to_owned(), hold::Hold::Completed);
+            }
+            if frame["method"] == "turn/completed" {
+                self.withhold();
+            }
+        }
+        out
+    }
+    /// A frame DC-S2BP-REUSE refuses: nothing of it is published; it is counted in the [`hold::ID_REUSED`] diagnostic
+    /// (per frame kind) and each block it would write is tainted with that gap (once; a block whose id is no safe
+    /// discriminant is not named: its gap goes to the receive offset, as [`Self::reject`]'s).
+    fn id_reused(&mut self, f: &Value, offset: u64) -> Vec<PublicPart> {
+        let mut out = self.record_unmapped(hold::ID_REUSED, f, offset, hold::ID_REUSED_TEXT);
+        let (streams, others) = self.blocks(f, offset);
+        let mut unnamed = false;
+        for (block, named) in streams.into_iter().chain(others) {
+            let gaps = self.taint_for(&block, offset, hold::ID_REUSED);
+            if named {
+                out.extend(gaps);
+            } else {
+                unnamed |= !gaps.is_empty();
+            }
+        }
+        if unnamed {
+            out.push(gap(self.mode, offset, hold::ID_REUSED));
         }
         out
     }
@@ -1157,24 +1197,7 @@ impl Normalizer {
             let done = matches!(method, "item/completed" | "item.completed");
             let key = format!("{method}/{id}");
             let kind = item["type"].as_str().unwrap_or("");
-            if app
-                && self.hold
-                && kind != "agentMessage"
-                && matches!(
-                    self.held.get(id),
-                    Some(hold::Hold::Held(_) | hold::Hold::Done)
-                )
-            {
-                // M4-T11 S2-b' fix 1 (review A probe e): an item of another type under a held answer's id publishes
-                // nothing (its output could be the held text): a diagnostic, and a gap on each block it would write.
-                *handled = true;
-                out.extend(self.record_unmapped(hold::ID_REUSED, f, offset, hold::ID_REUSED_TEXT));
-                let (streams, others) = self.blocks(f, offset);
-                for (block, _) in streams.into_iter().chain(others) {
-                    out.extend(self.taint_for(&block, offset, hold::ID_REUSED));
-                }
-                return out;
-            }
+            // Under the hold an id another item reuses never reaches here: [`hold::reuse`] decided it (DC-S2BP-REUSE).
             match kind {
                 "agentMessage" if app && self.hold && !done => {
                     // CR-054 section 3.1: the first frame decides whether the message streams or is held; item/started
@@ -1196,7 +1219,8 @@ impl Normalizer {
                         .copied()
                         .unwrap_or_else(|| hold::class_of(item))
                     {
-                        hold::Hold::Done => {}
+                        // Withheld, or (never here: [`hold::reuse`]) another type's or terminal: nothing.
+                        hold::Hold::Done | hold::Hold::Other | hold::Hold::Completed => {}
                         hold::Hold::Held(_) => {
                             self.held.insert(id.to_owned(), hold::Hold::Done);
                             if !self.is_tainted(&block) {
@@ -2033,6 +2057,11 @@ impl Publisher {
     /// What this channel may publish.
     pub fn authorization(&self) -> &Authorization {
         &self.authorization
+    }
+    /// Whether the admission proves that a turn on `mode` drops no final-answer display decision
+    /// ([`Admission::display_decision_absent`], S2BP-R-302).
+    pub fn display_decision_absent(&self, mode: Mode) -> bool {
+        self.admission.display_decision_absent(mode.transport())
     }
     pub fn backpressure(&self) -> Backpressure {
         self.pressure.clone()

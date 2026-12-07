@@ -356,45 +356,86 @@ pub(super) struct Ctx<'a> {
 }
 
 /// A held final answer's registration (CR-054 section 3.6) that a public drain held when it was aborted (a cancel
-/// while public storage was busy): by attempt, with its role epoch, until the attempt's end writes it with its gap in
-/// that end's transaction (M4-T11 S2-b' fix 1, review A probe c). Kept as given (a part the writer already stored is
-/// stored once: `public_native_parts`), at most [`UNWRITTEN_MAX`] parts (the oldest attempt's go first).
+/// while public storage was busy, an executor that lost its turn): with its attempt and role epoch, until the attempt's
+/// end writes it with its gap in that end's transaction (M4-T11 S2-b' fix 1, review A probe c). Kept as given (a part
+/// the writer already stored is stored once: `public_native_parts`), in insertion order, at most [`UNWRITTEN_MAX`]
+/// parts: past it the oldest kept goes first, whatever its attempt (S2BP-R-304). An entry goes once the transaction
+/// that read it for its attempt's end ([`Unwritten::read`]) commits ([`Unwritten::committed`]); a transaction that
+/// rolls back leaves it for the next end.
 #[derive(Debug, Default)]
-pub(super) struct Unwritten(
-    std::sync::Mutex<std::collections::BTreeMap<String, Vec<(i64, PublicPart)>>>,
-);
+pub(super) struct Unwritten(std::sync::Mutex<UnwrittenParts>);
+
+#[derive(Debug, Default)]
+struct UnwrittenParts {
+    /// (insertion number, attempt, epoch, part), oldest first.
+    parts: std::collections::VecDeque<(u64, String, i64, PublicPart)>,
+    /// The next insertion number.
+    next: u64,
+    /// The insertion numbers the current transaction read: what its commit removes.
+    read: Vec<u64>,
+}
 
 /// The most registrations [`Unwritten`] keeps.
 pub(super) const UNWRITTEN_MAX: usize = 4096;
 
 impl Unwritten {
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Vec<(i64, PublicPart)>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, UnwrittenParts> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// Keeps `parts` of `attempt` (registrations only).
     pub(super) fn keep(&self, attempt: &str, epoch: i64, parts: Vec<PublicPart>) {
-        let mut map = self.lock();
-        let kept = map.entry(attempt.to_owned()).or_default();
+        let mut kept = self.lock();
         for part in parts
             .into_iter()
             .filter(PublicPart::is_withheld_registration)
         {
-            if !kept.iter().any(|(_, p)| *p == part) {
-                kept.push((epoch, part));
+            if !kept
+                .parts
+                .iter()
+                .any(|(_, a, _, p)| a == attempt && *p == part)
+            {
+                let n = kept.next;
+                kept.next += 1;
+                kept.parts.push_back((n, attempt.to_owned(), epoch, part));
             }
         }
-        while map.values().map(Vec::len).sum::<usize>() > UNWRITTEN_MAX {
-            let Some(oldest) = map.keys().next().cloned() else {
-                break;
-            };
-            map.remove(&oldest);
+        while kept.parts.len() > UNWRITTEN_MAX {
+            kept.parts.pop_front();
         }
     }
-    /// What is kept for `attempt`.
+    /// What is kept for `attempt`, oldest first.
+    #[cfg(test)]
     pub(super) fn of(&self, attempt: &str) -> Vec<(i64, PublicPart)> {
-        self.lock().get(attempt).cloned().unwrap_or_default()
+        self.lock()
+            .parts
+            .iter()
+            .filter(|(_, a, _, _)| a == attempt)
+            .map(|(_, _, epoch, part)| (*epoch, part.clone()))
+            .collect()
+    }
+    /// [`Unwritten::of`] for the transaction that writes them: its commit removes them ([`Unwritten::committed`]).
+    pub(super) fn read(&self, attempt: &str) -> Vec<(i64, PublicPart)> {
+        let mut kept = self.lock();
+        let (numbers, out): (Vec<u64>, Vec<(i64, PublicPart)>) = kept
+            .parts
+            .iter()
+            .filter(|(_, a, _, _)| a == attempt)
+            .map(|(n, _, epoch, part)| (*n, (*epoch, part.clone())))
+            .unzip();
+        kept.read.extend(numbers);
+        out
+    }
+    /// The transaction that read entries committed: they go.
+    pub(super) fn committed(&self) {
+        let mut kept = self.lock();
+        let read = std::mem::take(&mut kept.read);
+        if !read.is_empty() {
+            kept.parts.retain(|(n, _, _, _)| !read.contains(n));
+        }
+    }
+    /// A transaction begins (or the writer takes its next request): what an earlier one read and did not commit stays.
+    pub(super) fn forget_reads(&self) {
+        self.lock().read.clear();
     }
 }
 
@@ -523,6 +564,13 @@ impl Ctx<'_> {
         self.hooks.before_commit()
     }
 
+    /// The transaction committed: the unwritten registrations it read went with it (S2BP-R-304).
+    fn committed(&self) {
+        if let Some(unwritten) = self.unwritten {
+            unwritten.committed();
+        }
+    }
+
     /// After a step of the compat manifest's replacement: a fault hook's error fails it.
     pub(super) fn manifest_at(&self, step: crate::compat_manifest::Step) -> std::io::Result<()> {
         self.hooks.manifest_at(step)
@@ -545,6 +593,9 @@ pub(super) fn begin<'c>(
     ctx: &Ctx<'_>,
 ) -> Result<Transaction<'c>, PersistError> {
     let tx = immediate(conn, ctx)?;
+    if let Some(unwritten) = ctx.unwritten {
+        unwritten.forget_reads();
+    }
     // What a transaction registers is gone by its end, by its commit (`commit`) or its rollback: a row left here is a
     // commit that went around `commit` (docs/adr/ADR-031.md decision 3).
     temp_tables(&tx)?;
@@ -970,6 +1021,7 @@ impl Writer {
                         probe: &probe,
                         unwritten: Some(&kept_unwritten),
                     };
+                    kept_unwritten.forget_reads();
                     let mut deferred: Option<Reply> = None;
                     match job {
                         #[cfg(debug_assertions)]
@@ -1986,7 +2038,9 @@ pub(super) fn commit(tx: Transaction<'_>, ctx: &Ctx<'_>) -> Result<(), PersistEr
     check_test_invariants(&tx)?;
     ctx.before_commit()?;
     let db = tx.path().map(std::path::PathBuf::from);
-    tx.commit().map_err(|e| commit_error(e, db.as_deref()))
+    tx.commit().map_err(|e| commit_error(e, db.as_deref()))?;
+    ctx.committed();
+    Ok(())
 }
 
 /// [`commit`] for the transactions that never were a point of the fault hooks (CR-006): no `before_commit` hook; a failed
@@ -1996,7 +2050,9 @@ pub(super) fn commit_unhooked(tx: Transaction<'_>, ctx: &Ctx<'_>) -> Result<(), 
     #[cfg(test)]
     check_test_invariants(&tx)?;
     let db = tx.path().map(std::path::PathBuf::from);
-    tx.commit().map_err(|e| commit_error(e, db.as_deref()))
+    tx.commit().map_err(|e| commit_error(e, db.as_deref()))?;
+    ctx.committed();
+    Ok(())
 }
 
 /// What every write transaction of the writer does last (docs/adr/ADR-031.md decisions 3 and 4): each run registered in

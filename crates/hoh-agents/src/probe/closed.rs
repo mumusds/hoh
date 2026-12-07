@@ -77,6 +77,12 @@ const VARIANT_SHAPE: [&str; 3] = ["properties", "required", "type"];
 const VARIANT_ANNOTATIONS: [&str; 5] =
     ["$comment", "description", "readOnly", "title", "writeOnly"];
 
+/// The members of `definitions.ThreadItem`'s own object beside its `oneOf` (its base object) that the review decided,
+/// shared by every variant (S2BP-R-400): each recorded export (0.166.0, 0.171.0, 0.174.0) has exactly these, the item's
+/// timestamps. A base member outside them could be every variant's (a display decision among them), so it is read as
+/// a change the review did not decide.
+const THREAD_ITEM_BASE: [&str; 2] = ["completedAtMs", "startedAtMs"];
+
 fn read_of(keyword: &str) -> Option<Read> {
     TRAVERSED
         .iter()
@@ -166,12 +172,15 @@ impl<'a> Index<'a> {
         )?;
         let items = match &file["definitions"]["ThreadItem"] {
             Value::Null => Tagged::new(),
-            Value::Object(item) => tagged(
-                item.get("oneOf").unwrap_or(&Value::Null),
-                "type",
-                "ThreadItem's oneOf",
-                work,
-            )?,
+            Value::Object(item) => {
+                thread_item_base(item)?;
+                tagged(
+                    item.get("oneOf").unwrap_or(&Value::Null),
+                    "type",
+                    "ThreadItem's oneOf",
+                    work,
+                )?
+            }
             other => {
                 return Err(format!(
                     "ThreadItem is {}, not a schema object",
@@ -371,6 +380,38 @@ fn display_decision(rule: &DisplayDecision, index: &Index) -> (Truth, String) {
             "ThreadItem {item} has only reviewed members {members:?}: no display decision to drop"
         ),
     )
+}
+
+/// DC-S2BP-CLOSED extended to the `ThreadItem` node's base object (S2BP-R-400, review B2's probe P3): its own members
+/// and combinators beside `oneOf` are every variant's too, so they are read through [`closed_object`] as a variant's
+/// are (a base of annotations only has none), and every member must be one of [`THREAD_ITEM_BASE`]. Otherwise why not:
+/// the file is not indexed, so it selects no family and decides nothing (`display_decision`, `display_decision_absent`).
+fn thread_item_base(item: &Map<String, Value>) -> Result<(), String> {
+    let base: Map<String, Value> = item
+        .iter()
+        .filter(|(keyword, _)| keyword.as_str() != "oneOf")
+        .map(|(keyword, value)| (keyword.clone(), value.clone()))
+        .collect();
+    if base
+        .keys()
+        .all(|keyword| VARIANT_ANNOTATIONS.contains(&keyword.as_str()))
+    {
+        return Ok(());
+    }
+    let base = Value::Object(base);
+    let members = closed_object(&base).map_err(|why| format!("ThreadItem's base object {why}"))?;
+    let unreviewed: Vec<&str> = members
+        .keys()
+        .map(String::as_str)
+        .filter(|member| !THREAD_ITEM_BASE.contains(member))
+        .collect();
+    if unreviewed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "ThreadItem's base object has members no review decided, every variant's: {unreviewed:?}"
+        ))
+    }
 }
 
 /// The `properties` of `variant` when it is a closed object schema (S2B3-R-350): type the one string "object",

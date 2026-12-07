@@ -12,9 +12,14 @@ pub const HELD: &str = "final_answer_held";
 /// completion never comes (the stream's end, a kill, a cancel, the turn's end) the attempt's end writes the block's one
 /// gap (hoh-core `public::withheld`).
 pub const WITHHELD: &str = hoh_core::public_output::WITHHELD;
-/// A held answer's item id reused by an item of another type (M4-T11 S2-b' fix 1, review A probe e): that item publishes
-/// nothing on the held id's blocks (a gap instead), so the held text can never come out as its output.
+/// An item id reused (DC-S2BP-REUSE; M4-T11 S2-b' fix 1, review A probe e, and fix 2, review A3 S2BP-R-300): a frame
+/// of another item under an id the stream knows (completed, or open as another type, or a held answer's) publishes
+/// nothing (a gap on its blocks instead), so a hidden answer's text can never come out under another item's class.
 pub const ID_REUSED: &str = "final_answer_item_id_reused";
+/// The diagnostic of a turn's final text replaced by the unknown decision's notice (S2BP-R-301, S2BP-R-302): the
+/// completion's public verdict was not its text (the reviewed keys' guard rejected it, or its id was reused), or exec
+/// ran for an implementation whose display decision absence is not proven.
+pub const FINAL_TEXT_WITHHELD: &str = "final_text_withheld";
 /// The notice of a hidden answer (`hide`).
 pub const REPLACED: &str = "final_answer_replaced";
 /// The notice of a blocked answer (`block`, or a decision HoH does not recognise).
@@ -26,9 +31,8 @@ pub const STREAMED_RESTRICTED: &str = "streamed_answer_display_restricted";
 
 /// The first held delta's diagnostic text.
 pub const HELD_TEXT: &str = "最终回答在 item/completed 之前扣留：其增量不发布，完成时按 Codex 的展示判定整段发布或替换（CR-054）";
-/// The diagnostic text of a held item id reused by another item type.
-pub const ID_REUSED_TEXT: &str =
-    "最终回答的 item id 被另一类型的 item 复用：该 item 不发布，其 block 记缺口（CR-054）";
+/// The diagnostic text of a reused item id.
+pub const ID_REUSED_TEXT: &str = "item id 被复用（已完成的 item，另一类型的 item 或被扣留的最终回答）：该帧不发布，其 block 记缺口（CR-054）";
 /// The first restricted streamed message's diagnostic text.
 pub const STREAMED_RESTRICTED_TEXT: &str = "流式消息在 item/completed 时被 Codex 的展示判定限制：已发布部分保留，\
      不再完成，其余不公开（CR-054）";
@@ -41,8 +45,81 @@ pub enum Hold {
     /// Held until its item/completed (section 3.1): the phase its first frame named (`final_answer`, `phase_missing`,
     /// `phase_null`, `phase_unknown`, or `unstarted` for a message whose first frame is a delta).
     Held(&'static str),
-    /// Decided, or withheld at the turn's or the stream's end: nothing more of it is published.
+    /// Withheld at the turn's or the stream's end before its item/completed: nothing more of it is published.
     Done,
+    /// An item of another type (a tool, reasoning, ...) started under this id and not completed yet (DC-S2BP-REUSE).
+    Other,
+    /// Terminal (DC-S2BP-REUSE): the id's own item/completed was processed, whatever its state was (streamed, held,
+    /// withheld, another type). Every later frame naming the id publishes nothing ([`ID_REUSED`]).
+    Completed,
+}
+
+/// What DC-S2BP-REUSE decides of an item frame by the state of the id it names ([`reuse`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reuse {
+    /// The reuse: nothing of the frame is published; it is diagnosed ([`ID_REUSED`]) and its blocks get that gap.
+    Reused,
+    /// A repeated item/started of an item still open: nothing published, nothing diagnosed.
+    Repeated,
+    /// The mapping decides (and an item/completed it processes makes the id terminal: [`Hold::Completed`]).
+    Mapped,
+}
+
+/// DC-S2BP-REUSE (S2BP-R-300): what the state in `ids` of the id `frame` names (item/started, item/completed: its
+/// item's id; an agentMessage delta: its itemId) lets the frame publish, the one authority over it (never a (method, id)
+/// dedup). The reuse: an id whose own item/completed was processed (terminal, whatever it was); an agentMessage frame
+/// under an id open as another type; another type's frame under an agentMessage's id (streamed, held or withheld: a held
+/// one stays held until its own completion, fix 1's review A probe e); an open streamed message whose id an item/started
+/// of a held class names again (review A3's R2: the deltas after it can be the answer's; the id is terminal from then
+/// on). An item of another type started under a new id is recorded as open ([`Hold::Other`]). Frames of other methods,
+/// or without the id, are [`Reuse::Mapped`].
+pub fn reuse(ids: &mut std::collections::BTreeMap<String, Hold>, frame: &Value) -> Reuse {
+    let method = frame["method"].as_str().unwrap_or("");
+    let params = &frame["params"];
+    let (id, kind) = match method {
+        "item/started" | "item/completed" => (
+            params["item"]["id"].as_str(),
+            params["item"]["type"].as_str().unwrap_or(""),
+        ),
+        "item/agentMessage/delta" => (params["itemId"].as_str(), "agentMessage"),
+        _ => (None, ""),
+    };
+    let Some(id) = id else {
+        return Reuse::Mapped;
+    };
+    let message = kind == "agentMessage";
+    let started = method == "item/started";
+    match ids.get(id).copied() {
+        Some(Hold::Completed) => Reuse::Reused,
+        Some(Hold::Other) if message => Reuse::Reused,
+        Some(Hold::Other) if started => Reuse::Repeated,
+        Some(Hold::Streamed | Hold::Held(_) | Hold::Done) if !message => Reuse::Reused,
+        Some(Hold::Streamed) if started => {
+            if class_of(&params["item"]) == Hold::Streamed {
+                Reuse::Repeated
+            } else {
+                ids.insert(id.to_owned(), Hold::Completed);
+                Reuse::Reused
+            }
+        }
+        Some(Hold::Held(_) | Hold::Done) if started => Reuse::Repeated,
+        Some(_) => Reuse::Mapped,
+        None => {
+            if started && !message {
+                ids.insert(id.to_owned(), Hold::Other);
+            }
+            Reuse::Mapped
+        }
+    }
+}
+
+/// The unknown decision's notice (section 3.4: unknown -> block, no category): what a turn's final text is when the
+/// public stream did not publish the completion's text (S2BP-R-301, S2BP-R-302).
+pub fn unknown_notice() -> String {
+    Display::Unrecognised(String::new())
+        .notice()
+        .map(|(text, _, _)| text)
+        .unwrap_or_default()
 }
 
 /// The class of a message by its first frame's item (section 3.1): commentary and partial_answer stream; final_answer
