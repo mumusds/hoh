@@ -1595,7 +1595,7 @@ pub(super) fn replay_facts(
 
 /// `bytes` through this transport's own judging as the runner's mode drives `turn`, no process started: how the turn
 /// ended, or why it could not be judged.
-fn drove(bytes: &[u8], turn: &Turn) -> Result<Drove, String> {
+pub(super) fn drove(bytes: &[u8], turn: &Turn) -> Result<Drove, String> {
     let attempt = AttemptRef {
         attempt_id: "replay".to_owned(),
         session_id: "replay".to_owned(),

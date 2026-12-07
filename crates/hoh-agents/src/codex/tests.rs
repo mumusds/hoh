@@ -1055,6 +1055,12 @@ async fn test_011_05_s2bp_fix2_r302_an_exec_turn_without_a_proven_absent_display
             false,
         ),
         ("no channel", None, false),
+        // S2BP-R-550 (mutant M5): a record whose display_decision_absent is NOT_RUN proves nothing.
+        (
+            "0.166.0-not-run",
+            Some(admitted("codex-cli 0.166.0", SuiteStatus::NotRun)),
+            false,
+        ),
         (
             "0.166.0",
             Some(admitted("codex-cli 0.166.0", SuiteStatus::Pass)),
@@ -1112,4 +1118,585 @@ async fn test_011_05_s2bp_fix2_r302_an_exec_turn_without_a_proven_absent_display
         drop(receivers);
     }
     Ok(())
+}
+
+// DC-S2BP-ONE-VERDICT (M4-T11 S2-b' fix round 3; S2BP-R-500, -501, -552; review A4's driver probes d1-d5 and review
+// B3's 3A and 3B): whether a codex agentMessage item's text becomes the turn's final text (input.applied.answer,
+// supervision decision lines, verifiers' reports) is decided once, by the public stream normaliser's own verdict on
+// that item; the driver never re-derives it. The final text is the item's text exactly when the stream published that
+// block's text whole, else a notice (the stream's own notice in its place, or the unknown decision's), never any of the
+// text; one final_text_withheld diagnostic per withheld item; a duplicate changes nothing.
+
+/// The committed app-ro-new excerpt's frames, every agentMessage completion's moderation null (the v2 guard accepts
+/// it): (frames, its first agentMessage completion, its last, the last one's id).
+fn one_verdict_base() -> (Vec<Value>, usize, usize, String) {
+    let (stdout, _log, _observations) = excerpt("app-ro-new");
+    let mut frames: Vec<Value> = String::from_utf8(stdout)
+        .expect("UTF-8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a frame"))
+        .collect();
+    let message = |f: &Value| {
+        f["method"] == "item/completed" && f["params"]["item"]["type"] == "agentMessage"
+    };
+    for f in &mut frames {
+        if message(f) {
+            f["params"]["item"]["moderation"] = Value::Null;
+        }
+    }
+    let last = frames.iter().rposition(message).expect("a final answer");
+    let first = frames.iter().position(message).expect("a commentary");
+    assert!(first < last);
+    let id = frames[last]["params"]["item"]["id"]
+        .as_str()
+        .expect("its id")
+        .to_owned();
+    (frames, first, last, id)
+}
+
+fn one_verdict_v2() -> crate::compat::admission::Admission {
+    admitted_app_server("codex-app-server-v2", "codex-cli 0.174.0")
+}
+
+fn one_verdict_hide() -> Value {
+    json!({"moderated": true, "display": {"mode": "hide", "version": 1,
+        "replacement": {"kind": "wellbeingPromptHelpline"}}})
+}
+
+/// The driver's final text for `frames` replayed as the runner's mode drives the app-ro-new turn on a public channel
+/// that `admission` admits, with the `why` of each final_text_withheld diagnostic.
+fn one_verdict_driver(
+    frames: &[Value],
+    admission: &crate::compat::admission::Admission,
+) -> (Option<String>, Vec<String>) {
+    let (_, _, observations) = excerpt("app-ro-new");
+    let observed =
+        crate::observed::parse(crate::observed::Agent::Codex, &observations).expect("observations");
+    let launch = observed.codex.clone().expect("launch");
+    let (publisher, _receiver) =
+        crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, admission);
+    let mut turn = replay_turn();
+    turn.launch.profile = launch.profile;
+    turn.launch.resume = launch.resume;
+    turn.launch.model = launch.model;
+    turn.prompt = REPLAY_PROMPT.to_owned();
+    turn.public = Some(publisher);
+    let bytes: String = frames.iter().map(|f| format!("{f}\n")).collect();
+    let facts = app_server::replay_facts(bytes.as_bytes(), &turn, &observed);
+    let whys = facts
+        .recorded
+        .iter()
+        .filter_map(|r| match r {
+            Recorded::Event { payload, .. }
+                if payload["reason"] == crate::public_stream::hold::FINAL_TEXT_WITHHELD =>
+            {
+                Some(payload["why"].as_str().unwrap_or_default().to_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    (facts.final_text, whys)
+}
+
+/// What the product normaliser of `admission`'s App Server grant publishes for `frames` (receive offsets are the frame
+/// indices), coalescing or not.
+fn one_verdict_stream(
+    frames: &[Value],
+    admission: &crate::compat::admission::Admission,
+    coalescing: bool,
+) -> Vec<hoh_core::public_output::PublicPart> {
+    let grant = admission.grant(crate::compat::Transport::AppServer);
+    let mut n = if coalescing {
+        crate::public_stream::Normalizer::admitted_coalescing(&grant)
+    } else {
+        crate::public_stream::Normalizer::admitted(&grant)
+    };
+    let mut parts = Vec::new();
+    for (i, f) in frames.iter().enumerate() {
+        parts.extend(n.feed(f, i as u64));
+    }
+    parts.extend(n.flush());
+    parts
+}
+
+/// Whether the stream published block `message/<id>` as `text` whole: its message parts make up exactly `text`, one
+/// of them complete, and the block has no gap.
+fn one_verdict_whole(parts: &[hoh_core::public_output::PublicPart], id: &str, text: &str) -> bool {
+    use hoh_core::public_output::PublicKind;
+    let block = format!("message/{id}");
+    let on: Vec<_> = parts.iter().filter(|p| p.block_key == block).collect();
+    let messages: String = on
+        .iter()
+        .filter(|p| p.kind == PublicKind::Message)
+        .map(|p| p.text.as_str())
+        .collect();
+    on.iter()
+        .any(|p| p.kind == PublicKind::Message && p.complete)
+        && !on.iter().any(|p| p.kind == PublicKind::Gap)
+        && messages == text
+}
+
+/// One probe's check: in both coalescing modes the stream publishes item `id` as `text` whole exactly when
+/// `published`; the driver's final text is then `text`, else `notice` (the unknown decision's when `None`), never any
+/// of `text`; with `withheld` final_text_withheld diagnostics.
+fn one_verdict(
+    name: &str,
+    frames: &[Value],
+    (id, text): (&str, &str),
+    published: bool,
+    notice: Option<&str>,
+    withheld: usize,
+) {
+    for coalescing in [false, true] {
+        let parts = one_verdict_stream(frames, &one_verdict_v2(), coalescing);
+        assert_eq!(
+            one_verdict_whole(&parts, id, text),
+            published,
+            "{name} (coalescing {coalescing}): the stream's parts on the block: {:?}",
+            parts
+                .iter()
+                .filter(|p| p.block_key == format!("message/{id}"))
+                .map(|p| (p.kind, p.complete, p.activity.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+    let (final_text, whys) = one_verdict_driver(frames, &one_verdict_v2());
+    if published {
+        assert_eq!(final_text.as_deref(), Some(text), "{name}");
+    } else {
+        let want = notice.map_or_else(crate::public_stream::hold::unknown_notice, str::to_owned);
+        assert!(!want.contains(text.trim()), "{name}");
+        assert_eq!(final_text.as_deref(), Some(want.as_str()), "{name}");
+    }
+    assert_eq!(whys.len(), withheld, "{name}: {whys:?}");
+}
+
+/// The text of the item completed at `at`.
+fn one_verdict_text(frames: &[Value], at: usize) -> String {
+    frames[at]["params"]["item"]["text"]
+        .as_str()
+        .expect("its text")
+        .to_owned()
+}
+
+/// The index of the item/started of item `id`.
+fn one_verdict_started(frames: &[Value], id: &str) -> usize {
+    frames
+        .iter()
+        .position(|f| f["method"] == "item/started" && f["params"]["item"]["id"] == id)
+        .expect("its item/started")
+}
+
+/// No part of the stream (both coalescing modes) was made by the frame at `at` (its receive offset).
+fn one_verdict_silent(frames: &[Value], at: usize) {
+    for coalescing in [false, true] {
+        let parts = one_verdict_stream(frames, &one_verdict_v2(), coalescing);
+        assert!(
+            !parts.iter().any(|p| p.received_offset == at as u64),
+            "coalescing {coalescing}: the duplicate at {at} published nothing"
+        );
+    }
+}
+
+#[test]
+fn test_011_05_s2bp_fix3_one_verdict_d1_a_duplicate_of_an_earlier_completion_changes_nothing() {
+    // Review A4 d1 (S2BP-R-500): after a hidden final answer (its notice), an identical replay of the EARLIER
+    // commentary's completion; the stream takes it as a duplicate. The final text stays the hide notice.
+    let (mut frames, first, last, id) = one_verdict_base();
+    frames[last]["params"]["item"]["moderation"] = one_verdict_hide();
+    let text = one_verdict_text(&frames, last);
+    let hide = crate::public_stream::hold::decision(Some(&one_verdict_hide()))
+        .notice()
+        .expect("a notice")
+        .0;
+    let dup = frames[first].clone();
+    frames.insert(last + 1, dup);
+    one_verdict_silent(&frames, last + 1);
+    one_verdict("d1", &frames, (&id, &text), false, Some(&hide), 0);
+}
+
+#[test]
+fn test_011_05_s2bp_fix3_one_verdict_d2_a_guard_rejected_item_started_withholds_the_text() {
+    // Review A4 d2 (S2BP-R-501): the final answer's item/started carries an unreviewed member; the stream's guard rejects
+    // it and the block publishes nothing of the answer (a gap), though its completion passes the guard.
+    let (mut frames, _, last, id) = one_verdict_base();
+    let started = one_verdict_started(&frames, &id);
+    frames[started]["params"]["item"]["displayOverride"] = json!("ONE_VERDICT_OVERRIDE");
+    let text = one_verdict_text(&frames, last);
+    one_verdict("d2", &frames, (&id, &text), false, None, 1);
+}
+
+#[test]
+fn test_011_05_s2bp_fix3_one_verdict_d2b_a_guard_rejected_delta_withholds_the_text() {
+    // Review A4 d2b (S2BP-R-501): a delta of the final answer carries an unreviewed params member; the guard rejects it
+    // and the block publishes nothing of the answer.
+    let (mut frames, _, last, id) = one_verdict_base();
+    let thread = frames[last]["params"]["threadId"].clone();
+    let turn = frames[last]["params"]["turnId"].clone();
+    frames.insert(
+        last,
+        json!({"method": "item/agentMessage/delta", "params": {"threadId": thread, "turnId": turn,
+            "itemId": id, "delta": "ONE_VERDICT_DELTA", "oneVerdictUnreviewed": true}}),
+    );
+    let text = one_verdict_text(&frames, last + 1);
+    one_verdict("d2b", &frames, (&id, &text), false, None, 1);
+}
+
+#[test]
+fn test_011_05_s2bp_fix3_one_verdict_d3_another_turns_completion_under_the_id_withholds_the_text() {
+    // Review A4 d3 (S2BP-R-501): an agentMessage completion of ANOTHER turn under the final answer's id comes first; the
+    // normaliser (fed every frame of the process) makes the id terminal and publishes nothing of this turn's answer.
+    let (mut frames, _, last, id) = one_verdict_base();
+    let started = one_verdict_started(&frames, &id);
+    let mut other = frames[last].clone();
+    other["params"]["turnId"] = json!("one-verdict-other-turn");
+    other["params"]["item"]["text"] = json!("ONE_VERDICT_OTHER_TURN_TEXT");
+    frames.insert(started, other);
+    let text = one_verdict_text(&frames, last + 1);
+    one_verdict("d3", &frames, (&id, &text), false, None, 1);
+}
+
+#[test]
+fn test_011_05_s2bp_fix3_one_verdict_d4_a_duplicate_of_a_guard_rejected_completion_changes_nothing()
+{
+    // Review A4 d4 (S2BP-R-500): the final answer's completion carries an unreviewed ENVELOPE member (outside params:
+    // the guard rejects the frame, the stream gaps the block); then the same completion without it (identical method
+    // and params: the stream's duplicate). The final text stays the notice, diagnosed once.
+    let (mut frames, _, last, id) = one_verdict_base();
+    let clean = frames[last].clone();
+    frames[last]["oneVerdictEnvelope"] = json!(1);
+    frames.insert(last + 1, clean);
+    let text = one_verdict_text(&frames, last + 1);
+    one_verdict_silent(&frames, last + 1);
+    one_verdict("d4", &frames, (&id, &text), false, None, 1);
+}
+
+#[test]
+fn test_011_05_s2bp_fix3_one_verdict_d5_a_delta_first_answer_named_by_a_tool_keeps_its_text() {
+    // Review A4 d5 (S2BP-R-501, fail-closed the other way): the final answer's first frame is a delta (held,
+    // `unstarted`), a tool's item/started then names its id (a reuse of the tool's frame only: the answer stays held),
+    // then its completion with moderation null. The stream publishes the answer whole: the final text is its text.
+    let (mut frames, _, last, id) = one_verdict_base();
+    let started = one_verdict_started(&frames, &id);
+    let thread = frames[last]["params"]["threadId"].clone();
+    let turn = frames[last]["params"]["turnId"].clone();
+    frames[started] = json!({"method": "item/agentMessage/delta", "params": {"threadId": thread,
+        "turnId": turn, "itemId": id, "delta": "ONE_VERDICT_DELTA"}});
+    let tool = frames
+        .iter()
+        .position(|f| {
+            f["method"] == "item/started" && f["params"]["item"]["type"] == "commandExecution"
+        })
+        .expect("a tool");
+    let mut named = frames[tool].clone();
+    named["params"]["item"]["id"] = json!(id);
+    frames.insert(started + 1, named);
+    let text = one_verdict_text(&frames, last + 1);
+    one_verdict("d5", &frames, (&id, &text), true, None, 0);
+}
+
+/// Review B3's probe frames: a commentary c1 and a final answer f1 of the excerpt's turn, inserted after its last
+/// agentMessage completion.
+fn one_verdict_b3() -> (Vec<Value>, usize, [Value; 6]) {
+    let (frames, _, last, _) = one_verdict_base();
+    let thread = frames[last]["params"]["threadId"].clone();
+    let turn = frames[last]["params"]["turnId"].clone();
+    let item = |method: &str, id: &str, phase: &str, text: &str, extra: Value| {
+        let mut item = json!({"type": "agentMessage", "id": id, "phase": phase, "text": text,
+            "moderation": Value::Null});
+        if let (Some(item), Value::Object(extra)) = (item.as_object_mut(), extra) {
+            item.extend(extra);
+        }
+        json!({"method": method, "params": {"threadId": thread, "turnId": turn, "item": item}})
+    };
+    (
+        frames,
+        last,
+        [
+            item("item/started", "b3-c1", "commentary", "", json!({})),
+            item(
+                "item/completed",
+                "b3-c1",
+                "commentary",
+                "B3_COMMENTARY_TEXT",
+                json!({}),
+            ),
+            item("item/started", "b3-f1", "final_answer", "", json!({})),
+            item(
+                "item/completed",
+                "b3-f1",
+                "final_answer",
+                "B3_HIDDEN_TEXT",
+                json!({"moderation": one_verdict_hide()}),
+            ),
+            item(
+                "item/completed",
+                "b3-f1",
+                "final_answer",
+                "B3_VALID_FINAL",
+                json!({}),
+            ),
+            item(
+                "item/completed",
+                "b3-c1",
+                "commentary",
+                "B3_COMMENTARY_TEXT",
+                json!({"displayOverride": "B3_OVERRIDE"}),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn test_011_05_s2bp_fix3_one_verdict_b3_3a_a_replayed_commentary_completion_keeps_the_hide_notice()
+{
+    // Review B3 case 3A (S2BP-R-552): c1 completes, f1 completes hidden (its notice), then c1's completion again,
+    // identical: a duplicate. The final text stays f1's hide notice; nothing is diagnosed.
+    let (mut frames, last, [c1_start, c1_done, f1_start, f1_hide, _, _]) = one_verdict_b3();
+    let hide = crate::public_stream::hold::decision(Some(&one_verdict_hide()))
+        .notice()
+        .expect("a notice")
+        .0;
+    frames.splice(
+        last + 1..last + 1,
+        [c1_start, c1_done.clone(), f1_start, f1_hide, c1_done],
+    );
+    one_verdict_silent(&frames, last + 5);
+    one_verdict(
+        "3A",
+        &frames,
+        ("b3-f1", "B3_HIDDEN_TEXT"),
+        false,
+        Some(&hide),
+        0,
+    );
+}
+
+#[test]
+fn test_011_05_s2bp_fix3_one_verdict_b3_3b_a_replayed_rejected_completion_keeps_the_valid_answer() {
+    // Review B3 case 3B (S2BP-R-552): c1's completion is rejected by the guard (diagnosed once), f1 completes valid,
+    // then c1's rejected completion again, identical: a duplicate. The final text stays f1's text, diagnosed once.
+    let (mut frames, last, [c1_start, _, f1_start, _, f1_valid, c1_bad]) = one_verdict_b3();
+    frames.splice(
+        last + 1..last + 1,
+        [c1_start, c1_bad.clone(), f1_start, f1_valid, c1_bad],
+    );
+    one_verdict_silent(&frames, last + 5);
+    one_verdict("3B", &frames, ("b3-f1", "B3_VALID_FINAL"), true, None, 1);
+}
+
+/// A sequence of the equivalence test: its name, the admission of its channel, its frames, and the deciding item (id,
+/// text) when it has one.
+type OneVerdictSequence = (
+    String,
+    crate::compat::admission::Admission,
+    Vec<Value>,
+    Option<(String, String)>,
+);
+
+/// The sequences the equivalence test drives: the recorded codex App Server turns under tests/fixtures/protocol and
+/// the committed excerpts, each on the family its version selects (0.171.0, which no family admits, on v2: the
+/// agreement holds whatever the stream decides), and the probe shapes above; each with the item whose verdict decides
+/// the final text (the last agentMessage completed in its turn that is no duplicate).
+fn one_verdict_sequences() -> Vec<OneVerdictSequence> {
+    let read = |path: &str, skip: usize| -> Vec<Value> {
+        std::fs::read_to_string(format!(
+            "{}/../../tests/fixtures/{path}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect(path)
+        .lines()
+        .skip(skip)
+        .map(|l| serde_json::from_str(l).expect("a frame"))
+        .collect()
+    };
+    let last_answer = |frames: &[Value]| {
+        let done = frames
+            .iter()
+            .position(|f| f["method"] == "turn/completed")
+            .unwrap_or(frames.len());
+        frames[..done]
+            .iter()
+            .rev()
+            .find(|f| {
+                f["method"] == "item/completed" && f["params"]["item"]["type"] == "agentMessage"
+            })
+            .map(|f| {
+                (
+                    f["params"]["item"]["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    f["params"]["item"]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+    };
+    let v1 = || admitted_app_server("codex-app-server-v1", "codex-cli 0.166.0");
+    let mut out = Vec::new();
+    for case in ["turn", "resume", "steer", "interrupt"] {
+        let frames = read(
+            &format!("protocol/codex/0.166.0/app-server-{case}/stdout.jsonl"),
+            0,
+        );
+        let answer = last_answer(&frames);
+        out.push((format!("0.166.0 app-server-{case}"), v1(), frames, answer));
+    }
+    for version in ["0.171.0", "0.174.0"] {
+        let frames = read(
+            &format!("protocol/codex/{version}/app-server-read-file-success/stdout.jsonl"),
+            0,
+        );
+        let answer = last_answer(&frames);
+        out.push((
+            format!("{version} app-server-read-file-success"),
+            one_verdict_v2(),
+            frames,
+            answer,
+        ));
+    }
+    for case in ["app-ro-new", "app-ro-resumed", "app-control"] {
+        let frames = read(
+            &format!("commander-readonly/excerpts/codex/{case}.stdout.excerpt.jsonl"),
+            1,
+        );
+        let answer = last_answer(&frames);
+        out.push((
+            format!("excerpt {case}"),
+            one_verdict_v2(),
+            frames.clone(),
+            answer.clone(),
+        ));
+        let mut null = frames;
+        for f in &mut null {
+            if f["method"] == "item/completed" && f["params"]["item"]["type"] == "agentMessage" {
+                f["params"]["item"]["moderation"] = Value::Null;
+            }
+        }
+        out.push((
+            format!("excerpt {case}, moderation null"),
+            one_verdict_v2(),
+            null,
+            answer,
+        ));
+    }
+    // The probe shapes.
+    let (base, first, last, id) = one_verdict_base();
+    let text = one_verdict_text(&base, last);
+    let shape =
+        |frames: Vec<Value>, id: &str, text: &str| (frames, Some((id.to_owned(), text.to_owned())));
+    let mut shapes = Vec::new();
+    let mut d1 = base.clone();
+    d1[last]["params"]["item"]["moderation"] = one_verdict_hide();
+    d1.insert(last + 1, base[first].clone());
+    shapes.push(("d1", shape(d1, &id, &text)));
+    let mut d2 = base.clone();
+    d2[one_verdict_started(&base, &id)]["params"]["item"]["displayOverride"] =
+        json!("ONE_VERDICT_OVERRIDE");
+    shapes.push(("d2", shape(d2, &id, &text)));
+    let thread = base[last]["params"]["threadId"].clone();
+    let turn = base[last]["params"]["turnId"].clone();
+    let mut d2b = base.clone();
+    d2b.insert(
+        last,
+        json!({"method": "item/agentMessage/delta", "params": {"threadId": thread, "turnId": turn,
+            "itemId": id, "delta": "ONE_VERDICT_DELTA", "oneVerdictUnreviewed": true}}),
+    );
+    shapes.push(("d2b", shape(d2b, &id, &text)));
+    let mut d3 = base.clone();
+    let mut other = base[last].clone();
+    other["params"]["turnId"] = json!("one-verdict-other-turn");
+    other["params"]["item"]["text"] = json!("ONE_VERDICT_OTHER_TURN_TEXT");
+    d3.insert(one_verdict_started(&base, &id), other);
+    shapes.push(("d3", shape(d3, &id, &text)));
+    let mut d4 = base.clone();
+    d4[last]["oneVerdictEnvelope"] = json!(1);
+    d4.insert(last + 1, base[last].clone());
+    shapes.push(("d4", shape(d4, &id, &text)));
+    let mut d5 = base.clone();
+    let started = one_verdict_started(&base, &id);
+    d5[started] = json!({"method": "item/agentMessage/delta", "params": {"threadId": thread,
+        "turnId": turn, "itemId": id, "delta": "ONE_VERDICT_DELTA"}});
+    let tool = base
+        .iter()
+        .position(|f| {
+            f["method"] == "item/started" && f["params"]["item"]["type"] == "commandExecution"
+        })
+        .expect("a tool");
+    let mut named = base[tool].clone();
+    named["params"]["item"]["id"] = json!(id);
+    d5.insert(started + 1, named);
+    shapes.push(("d5", shape(d5, &id, &text)));
+    let (b3, b3_last, [c1_start, c1_done, f1_start, f1_hide, f1_valid, c1_bad]) = one_verdict_b3();
+    let mut a = b3.clone();
+    a.splice(
+        b3_last + 1..b3_last + 1,
+        [
+            c1_start.clone(),
+            c1_done.clone(),
+            f1_start.clone(),
+            f1_hide,
+            c1_done,
+        ],
+    );
+    shapes.push(("3A", shape(a, "b3-f1", "B3_HIDDEN_TEXT")));
+    let mut b = b3;
+    b.splice(
+        b3_last + 1..b3_last + 1,
+        [c1_start, c1_bad.clone(), f1_start, f1_valid, c1_bad],
+    );
+    shapes.push(("3B", shape(b, "b3-f1", "B3_VALID_FINAL")));
+    for (name, (frames, answer)) in shapes {
+        out.push((format!("probe {name}"), one_verdict_v2(), frames, answer));
+    }
+    out
+}
+
+#[tokio::test]
+async fn test_011_05_s2bp_fix3_one_verdict_equivalence_of_the_stdout_readers_stream_and_the_drivers_final_text()
+ {
+    // DC-S2BP-ONE-VERDICT, the equivalence: each sequence goes through the product's stdout reader (process.rs
+    // read_stdout, with its normaliser and a public channel the sequence's family admits) and through the driver (the
+    // runner's mode replay of the same bytes on a turn with that channel). Per item: the driver's final text is the
+    // deciding item's text exactly when the reader's stream published that block's text whole, else a notice holding
+    // none of it.
+    for (name, admission, frames, answer) in one_verdict_sequences() {
+        let bytes: String = frames.iter().map(|f| format!("{f}\n")).collect();
+        let (publisher, receiver) =
+            crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, &admission);
+        let (events, parts) =
+            crate::process::read_stdout_for_test(bytes.as_bytes(), publisher, receiver).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, crate::process::Event::Frame(_)))
+                .count(),
+            frames.len(),
+            "{name}: the driver gets every frame"
+        );
+        let (publisher, _receiver) =
+            crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, &admission);
+        let mut turn = replay_turn();
+        turn.public = Some(publisher);
+        let Ok(app_server::Drove::Ended(driven)) = app_server::drove(bytes.as_bytes(), &turn)
+        else {
+            panic!("{name}: the replay ended");
+        };
+        let Some((id, text)) = answer else {
+            assert_eq!(driven.reply, None, "{name}");
+            continue;
+        };
+        if one_verdict_whole(&parts, &id, &text) {
+            assert_eq!(driven.reply.as_deref(), Some(text.as_str()), "{name}");
+        } else {
+            let got = driven.reply.unwrap_or_default();
+            assert!(got.starts_with("回答已被"), "{name}: {got}");
+            assert!(
+                text.trim().is_empty() || !got.contains(text.trim()),
+                "{name}: {got}"
+            );
+        }
+    }
 }

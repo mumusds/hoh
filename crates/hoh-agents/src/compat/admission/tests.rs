@@ -624,3 +624,371 @@ fn test_011_05_s2b3_fix1_an_exec_record_short_of_the_display_case_is_unsupported
         }
     }
 }
+
+/// The exec public group's display case (the one family of this build that requires it: `codex-exec-v1`).
+const DISPLAY_CASE: &str = "public_stream/exec/codex-exec-v1/display_decision_absent";
+
+/// Whether `admission` proves display decision absence for `transport`, asked of the admission and of its public
+/// channels (every mode of the channel reads the same start-time admission).
+fn absence(admission: &Admission, transport: Transport) -> (bool, bool) {
+    use crate::public_stream::{Mode, channel};
+    let mode = match transport {
+        Transport::StreamJson => Mode::Claude,
+        Transport::AppServer => Mode::CodexAppServer,
+        Transport::Exec => Mode::CodexExec,
+        Transport::Rpc => Mode::Pi,
+    };
+    let (publisher, _receiver) = channel(Mode::CodexAppServer, admission);
+    let (own, _own_receiver) = channel(mode, admission);
+    assert_eq!(
+        publisher.display_decision_absent(mode),
+        own.display_decision_absent(mode),
+        "{transport:?}: the channel's mode does not decide"
+    );
+    (
+        admission.display_decision_absent(transport),
+        own.display_decision_absent(mode),
+    )
+}
+
+/// A codex App Server record (0.166.0) with every core, App Server, exec and supplemental case PASS.
+fn codex_full() -> Vec<SuiteCase> {
+    let mut cases = with(core_cases(), group(Transport::AppServer, SuiteStatus::Pass));
+    cases.extend(group(Transport::Exec, SuiteStatus::Pass));
+    cases.extend(supplemental_group(SuiteStatus::Pass));
+    cases
+}
+
+#[test]
+fn test_011_05_s2bp_fix3_r550_display_decision_absent_is_proven_only_by_its_own_verified_exec_case()
+{
+    // S2BP-R-550 (review B3, mutants M5-M8): Admission::display_decision_absent and Publisher::display_decision_absent
+    // (S2BP-R-302: a codex exec turn's final text is its own only when they prove it) answer yes only for exec of a
+    // verified codex record whose exec group names codex-exec-v1 and records its display_decision_absent PASS once;
+    // NOT_RUN (M5), a missing case (M6), a case of another transport, family or the sentinel, a duplicate or an unknown
+    // case (M7), a transport whose family does not require the case (M8), and an unverified, expired or changed
+    // record all answer no. Synthetic records; never live.
+    let app = probed(Agent::Codex, Transport::AppServer, "codex-cli 0.166.0");
+    let exec = probed(Agent::Codex, Transport::Exec, "codex-cli 0.166.0");
+    let exec_main = || with(core_cases(), group(Transport::Exec, SuiteStatus::Pass));
+    let others = [Transport::AppServer, Transport::StreamJson, Transport::Rpc];
+    // The positive controls: an App Server entry (exec its supplementary branch) and an exec entry (its main branch).
+    for (label, admission) in [
+        (
+            "an App Server entry",
+            admission(Agent::Codex, &app, codex_full()),
+        ),
+        ("an exec entry", admission(Agent::Codex, &exec, exec_main())),
+    ] {
+        assert_eq!(
+            absence(&admission, Transport::Exec),
+            (true, true),
+            "{label}"
+        );
+        // No other transport's family requires the case (M8: a family that does not require it proves nothing).
+        for transport in others {
+            assert_eq!(
+                absence(&admission, transport),
+                (false, false),
+                "{label} on {transport:?}"
+            );
+        }
+    }
+    let sentinel = SuiteCase {
+        case: public::case_name(Transport::Exec, public::SENTINEL, public::FAMILY_SELECTION),
+        status: SuiteStatus::NotRun,
+    };
+    let pass = |case: &str| SuiteCase {
+        case: case.to_owned(),
+        status: SuiteStatus::Pass,
+    };
+    let app_only = || {
+        let mut cases = with(core_cases(), group(Transport::AppServer, SuiteStatus::Pass));
+        cases.extend(supplemental_group(SuiteStatus::Pass));
+        cases
+    };
+    let of = |manifest: Option<CompatManifest>, probed: &AgentEntry, changed: Option<&str>| {
+        Admission::of(
+            manifest.as_ref(),
+            Agent::Codex,
+            probed,
+            &SUITE_SET_SHA256,
+            changed,
+        )
+    };
+    let mut negatives: Vec<(&str, Admission)> = vec![
+        (
+            "NOT_RUN (M5)",
+            admission(
+                Agent::Codex,
+                &app,
+                set(codex_full(), DISPLAY_CASE, SuiteStatus::NotRun),
+            ),
+        ),
+        (
+            "NOT_RUN on an exec entry (M5)",
+            admission(
+                Agent::Codex,
+                &exec,
+                set(exec_main(), DISPLAY_CASE, SuiteStatus::NotRun),
+            ),
+        ),
+        (
+            "FAIL",
+            admission(
+                Agent::Codex,
+                &app,
+                set(codex_full(), DISPLAY_CASE, SuiteStatus::Fail),
+            ),
+        ),
+        (
+            "missing (M6)",
+            admission(Agent::Codex, &app, without(codex_full(), DISPLAY_CASE)),
+        ),
+        (
+            "missing on an exec entry (M6)",
+            admission(Agent::Codex, &exec, without(exec_main(), DISPLAY_CASE)),
+        ),
+        (
+            "an empty exec group",
+            admission(Agent::Codex, &app, app_only()),
+        ),
+        (
+            "only the sentinel",
+            admission(Agent::Codex, &app, with(app_only(), vec![sentinel.clone()])),
+        ),
+        (
+            "the sentinel beside a PASS display case (M7)",
+            admission(Agent::Codex, &app, with(codex_full(), vec![sentinel])),
+        ),
+        (
+            "the display case twice (M7)",
+            admission(
+                Agent::Codex,
+                &app,
+                with(codex_full(), vec![pass(DISPLAY_CASE)]),
+            ),
+        ),
+        (
+            "the display case PASS and FAIL",
+            admission(
+                Agent::Codex,
+                &app,
+                with(
+                    codex_full(),
+                    vec![SuiteCase {
+                        case: DISPLAY_CASE.to_owned(),
+                        status: SuiteStatus::Fail,
+                    }],
+                ),
+            ),
+        ),
+        (
+            "an unknown exec case (M7)",
+            admission(
+                Agent::Codex,
+                &app,
+                with(
+                    codex_full(),
+                    vec![pass("public_stream/exec/codex-exec-v1/extra_case")],
+                ),
+            ),
+        ),
+        (
+            "the case under another family (M7)",
+            admission(
+                Agent::Codex,
+                &app,
+                with(
+                    app_only(),
+                    vec![pass(
+                        "public_stream/exec/codex-app-server-v1/display_decision_absent",
+                    )],
+                ),
+            ),
+        ),
+        (
+            "the case under another transport (M7)",
+            admission(
+                Agent::Codex,
+                &app,
+                with(
+                    app_only(),
+                    vec![pass(
+                        "public_stream/app-server/codex-exec-v1/display_decision_absent",
+                    )],
+                ),
+            ),
+        ),
+        ("no manifest (unverified)", of(None, &app, None)),
+        (
+            "files changed since the look",
+            of(
+                Some(manifest(Agent::Codex, recorded(&app, codex_full()))),
+                &app,
+                Some("the launcher changed"),
+            ),
+        ),
+    ];
+    let mut expired = recorded(&app, codex_full());
+    expired.suite.fixture_set_sha256 = "9".repeat(64);
+    negatives.push((
+        "an old suite set (expired)",
+        of(Some(manifest(Agent::Codex, expired)), &app, None),
+    ));
+    let mut probe_only = recorded(&app, codex_full());
+    probe_only.suite = Suite {
+        status: SuiteStatus::NotRun,
+        fixture_set_sha256: SUITE_SET_SHA256.clone(),
+        run_at: None,
+        cases: Some(codex_full()),
+    };
+    negatives.push((
+        "probed only (unverified)",
+        of(Some(manifest(Agent::Codex, probe_only)), &app, None),
+    ));
+    let mut crossed = recorded(&app, codex_full());
+    crossed.transport = Transport::Exec;
+    negatives.push((
+        "a record of another transport",
+        of(Some(manifest(Agent::Codex, crossed)), &app, None),
+    ));
+    for (agent, transport) in [
+        (Agent::Claude, Transport::StreamJson),
+        (Agent::Pi, Transport::Rpc),
+    ] {
+        let (_, version) = reference(transport);
+        negatives.push((
+            if agent == Agent::Claude {
+                "a verified Claude record (M8)"
+            } else {
+                "a verified Pi record (M8)"
+            },
+            admission(
+                agent,
+                &probed(agent, transport, version),
+                with(core_cases(), group(transport, SuiteStatus::Pass)),
+            ),
+        ));
+    }
+    for (label, admission) in &negatives {
+        for transport in [
+            Transport::Exec,
+            Transport::AppServer,
+            Transport::StreamJson,
+            Transport::Rpc,
+        ] {
+            assert_eq!(
+                absence(admission, transport),
+                (false, false),
+                "{label} on {transport:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_011_05_s2bp_fix3_r551_display_decision_absent_needs_a_branch_of_the_record_and_its_family_selection()
+ {
+    // S2BP-R-551 (review B3, probe B3-P2 EDGE_A, EDGE_B1-B3): display decision absence is proven only for a transport a
+    // turn of the admission can run on, as Admission::grant decides it (its main branch, or exec beside a codex App
+    // Server entry), and only when the exec group's family_selection is neither FAIL, NOT_RUN nor missing.
+    let claude = probed(
+        Agent::Claude,
+        Transport::StreamJson,
+        "2.1.333 (Claude Code)",
+    );
+    let pi = probed(Agent::Pi, Transport::Rpc, "1.6.1");
+    let app = probed(Agent::Codex, Transport::AppServer, "codex-cli 0.166.0");
+    let exec_group = || group(Transport::Exec, SuiteStatus::Pass);
+    let selection = "public_stream/exec/codex-exec-v1/family_selection";
+    let edges: Vec<(&str, Admission)> = vec![
+        (
+            "EDGE_A: a verified Claude record with a stray exec display case PASS",
+            admission(
+                Agent::Claude,
+                &claude,
+                with(
+                    with(
+                        core_cases(),
+                        group(Transport::StreamJson, SuiteStatus::Pass),
+                    ),
+                    vec![SuiteCase {
+                        case: DISPLAY_CASE.to_owned(),
+                        status: SuiteStatus::Pass,
+                    }],
+                ),
+            ),
+        ),
+        (
+            "EDGE_A': a verified Claude record with a whole exec group PASS",
+            admission(
+                Agent::Claude,
+                &claude,
+                with(
+                    with(
+                        core_cases(),
+                        group(Transport::StreamJson, SuiteStatus::Pass),
+                    ),
+                    exec_group(),
+                ),
+            ),
+        ),
+        (
+            "EDGE_A'': a verified Pi record with a whole exec group PASS",
+            admission(
+                Agent::Pi,
+                &pi,
+                with(
+                    with(core_cases(), group(Transport::Rpc, SuiteStatus::Pass)),
+                    exec_group(),
+                ),
+            ),
+        ),
+        (
+            "EDGE_B1: only the display case PASS (family_selection missing)",
+            admission(
+                Agent::Codex,
+                &app,
+                with(
+                    with(core_cases(), group(Transport::AppServer, SuiteStatus::Pass)),
+                    vec![SuiteCase {
+                        case: DISPLAY_CASE.to_owned(),
+                        status: SuiteStatus::Pass,
+                    }],
+                ),
+            ),
+        ),
+        (
+            "EDGE_B2: family_selection FAIL",
+            admission(
+                Agent::Codex,
+                &app,
+                set(codex_full(), selection, SuiteStatus::Fail),
+            ),
+        ),
+        (
+            "EDGE_B3: family_selection NOT_RUN",
+            admission(
+                Agent::Codex,
+                &app,
+                set(codex_full(), selection, SuiteStatus::NotRun),
+            ),
+        ),
+    ];
+    for (label, admission) in &edges {
+        assert_eq!(
+            absence(admission, Transport::Exec),
+            (false, false),
+            "{label}"
+        );
+    }
+    // The same shape on a legal branch still proves it (the positive control of EDGE_A).
+    assert_eq!(
+        absence(
+            &admission(Agent::Codex, &app, codex_full()),
+            Transport::Exec
+        ),
+        (true, true)
+    );
+}
