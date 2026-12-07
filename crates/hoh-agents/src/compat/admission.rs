@@ -185,14 +185,19 @@ impl Admission {
     }
 
     /// Whether the verified record proves that the implementation makes no final-answer display decision a turn on
-    /// `transport` would drop (CR-054 sections 1 and 4, S2BP-R-302): the transport's public group names one family of
-    /// this build that requires `display_decision_absent`, and that case is recorded PASS. Not proven (a record not
-    /// verified, the case FAIL, NOT_RUN or missing, no family that requires it): exec may print a hidden or blocked
-    /// answer verbatim, so its final text is never used as the turn's answer.
+    /// `transport` would drop (CR-054 sections 1 and 4, S2BP-R-302): `transport` is a branch a turn of this admission
+    /// can run on, as [`Admission::grant`] decides it (S2BP-R-551), the transport's public group names one family of
+    /// this build that requires `display_decision_absent`, and that case and the group's `family_selection` are
+    /// recorded PASS. Not proven (a record not verified, no such branch, either case FAIL, NOT_RUN or missing, no family
+    /// that requires it): exec may print a hidden or blocked answer verbatim, so its final text is never used as the
+    /// turn's answer.
     pub fn display_decision_absent(&self, transport: Transport) -> bool {
         let Ok(cases) = &self.verified else {
             return false;
         };
+        if !self.branch(transport) {
+            return false;
+        }
         let summary = public::summarize(cases, transport);
         let required = summary.family.as_deref().is_some_and(|family| {
             public::table().is_ok_and(|table| {
@@ -203,8 +208,22 @@ impl Admission {
         });
         let short = [&summary.failed, &summary.not_run, &summary.missing]
             .iter()
-            .any(|cases| cases.iter().any(|c| c == public::DISPLAY_DECISION_ABSENT));
+            .any(|cases| {
+                cases
+                    .iter()
+                    .any(|c| c == public::DISPLAY_DECISION_ABSENT || c == public::FAMILY_SELECTION)
+            });
         summary.why.is_none() && required && !short
+    }
+
+    /// Whether a turn of this admission can run on `transport` (decision 1's branches): its probed transport (the main
+    /// branch), or exec beside a codex App Server entry (the supplementary branch).
+    fn branch(&self, transport: Transport) -> bool {
+        let main = transport == self.probed;
+        let supplementary = self.agent == Agent::Codex
+            && self.probed == Transport::AppServer
+            && transport == Transport::Exec;
+        main || supplementary
     }
 
     /// The authorization of a turn that actually runs on `transport`.
@@ -213,11 +232,7 @@ impl Admission {
             Ok(cases) => cases,
             Err(why) => return self.unsupported(transport, None, None, why.clone()),
         };
-        let main = transport == self.probed;
-        let supplementary = self.agent == Agent::Codex
-            && self.probed == Transport::AppServer
-            && transport == Transport::Exec;
-        if !main && !supplementary {
+        if !self.branch(transport) {
             return self.unsupported(
                 transport,
                 None,
@@ -230,6 +245,8 @@ impl Admission {
                 ),
             );
         }
+        // A branch other than the probed transport's own is the supplementary one.
+        let supplementary = transport != self.probed;
         // P(F,T,f): the actual transport's own group, never another transport's.
         let summary = public::summarize(cases, transport);
         let family = match (&summary.status, &summary.family) {
