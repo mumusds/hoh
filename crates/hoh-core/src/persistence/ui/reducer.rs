@@ -618,9 +618,10 @@ pub(super) fn apply_one(
                 )));
             };
             let start = if state == "PREPARED" { None } else { start };
-            stmt(conn, StmtId::AttemptHeadUpsert)?
-                .execute(params![g, id, task, state, start])
-                .map_err(sqlite_error)?;
+            crate::persistence::writer::write_stmt(
+                &mut *stmt(conn, StmtId::AttemptHeadUpsert)?,
+                params![g, id, task, state, start],
+            )?;
             let state: Option<String> = stmt(conn, StmtId::TaskHeadGet)?
                 .query_row(params![g, task], |r| r.get(0))
                 .optional()
@@ -656,9 +657,10 @@ pub(super) fn apply_one(
             }
         }
         Change::Publication(id) => {
-            stmt(conn, StmtId::PublicationInsert)?
-                .execute(params![g, id, seq])
-                .map_err(sqlite_error)?;
+            crate::persistence::writer::write_stmt(
+                &mut *stmt(conn, StmtId::PublicationInsert)?,
+                params![g, id, seq],
+            )?;
         }
         Change::CandidateFrozen { .. }
         | Change::CandidateRound { .. }
@@ -702,11 +704,13 @@ fn snapshot(
     let (sec, ns) = instant.unwrap_or_default();
     let sec = i64::try_from(sec)
         .map_err(|_| PersistError::IntegrityViolation("start seconds overflow".into()))?;
-    stmt(conn, StmtId::TaskHeadUpsert)?
-        .execute(params![g, id, run, state, instant.is_some(), sec, ns])
-        .map_err(sqlite_error)?;
-    stmt(conn, StmtId::TaskFactUpsert)?
-        .execute(params![
+    crate::persistence::writer::write_stmt(
+        &mut *stmt(conn, StmtId::TaskHeadUpsert)?,
+        params![g, id, run, state, instant.is_some(), sec, ns],
+    )?;
+    crate::persistence::writer::write_stmt(
+        &mut *stmt(conn, StmtId::TaskFactUpsert)?,
+        params![
             g,
             seq,
             id,
@@ -718,11 +722,12 @@ fn snapshot(
             instant.is_some(),
             sec,
             ns
-        ])
-        .map_err(sqlite_error)?;
-    stmt(conn, StmtId::PendingRunInsert)?
-        .execute(params![g, seq, run])
-        .map_err(sqlite_error)?;
+        ],
+    )?;
+    crate::persistence::writer::write_stmt(
+        &mut *stmt(conn, StmtId::PendingRunInsert)?,
+        params![g, seq, run],
+    )?;
     Ok(())
 }
 pub(super) fn birth_page(
@@ -799,12 +804,14 @@ pub(super) fn winner(conn: &Connection, g: i64, seq: i64, run: &str) -> Result<(
         .query_row(params![g, run], |r| r.get(0))
         .optional()
         .map_err(sqlite_error)?;
-    stmt(conn, StmtId::WinnerInsert)?
-        .execute(params![g, run, seq, winner])
-        .map_err(sqlite_error)?;
-    stmt(conn, StmtId::PendingRunDelete)?
-        .execute(params![g, seq, run])
-        .map_err(sqlite_error)?;
+    crate::persistence::writer::write_stmt(
+        &mut *stmt(conn, StmtId::WinnerInsert)?,
+        params![g, run, seq, winner],
+    )?;
+    crate::persistence::writer::write_stmt(
+        &mut *stmt(conn, StmtId::PendingRunDelete)?,
+        params![g, seq, run],
+    )?;
     Ok(())
 }
 

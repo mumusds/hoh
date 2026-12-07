@@ -362,7 +362,9 @@ pub(super) fn artifact_id(sha256: &str, path: &str) -> String {
 /// of the same digest and path that says another size is no registration of it.
 pub(super) fn register(tx: &Transaction<'_>, rows: &[ArtifactRow]) -> Result<(), PersistError> {
     for a in rows {
-        tx.execute(
+        // Counted by a public group's meter (DC-C5SSE-COUNT); a plain write elsewhere.
+        super::writer::write_sql(
+            tx,
             "INSERT OR IGNORE INTO artifacts(artifact_id, sha256, path, bytes, mime) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 artifact_id(&a.sha256, &a.path),
@@ -371,8 +373,7 @@ pub(super) fn register(tx: &Transaction<'_>, rows: &[ArtifactRow]) -> Result<(),
                 i64::try_from(a.bytes).unwrap_or(i64::MAX),
                 a.mime
             ],
-        )
-        .map_err(sqlite_error)?;
+        )?;
         let bytes: i64 = tx
             .query_row(
                 "SELECT bytes FROM artifacts WHERE sha256 = ?1 AND path = ?2",
@@ -387,16 +388,25 @@ pub(super) fn register(tx: &Transaction<'_>, rows: &[ArtifactRow]) -> Result<(),
             )));
         }
         if let Some(text) = a.sha256.text_classification() {
-            tx.execute("INSERT INTO ui_object_metadata(object_sha256,bytes,text_kind,validated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(object_sha256) DO UPDATE SET bytes=excluded.bytes,text_kind=excluded.text_kind,validated_at=excluded.validated_at", params![a.sha256,a.bytes as i64,if text {"text"} else {"binary"},crate::time::rfc3339_millis_utc(std::time::SystemTime::now())]).map_err(sqlite_error)?;
+            super::writer::write_sql(
+                tx,
+                "INSERT INTO ui_object_metadata(object_sha256,bytes,text_kind,validated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(object_sha256) DO UPDATE SET bytes=excluded.bytes,text_kind=excluded.text_kind,validated_at=excluded.validated_at",
+                params![
+                    a.sha256,
+                    a.bytes as i64,
+                    if text { "text" } else { "binary" },
+                    crate::time::rfc3339_millis_utc(std::time::SystemTime::now())
+                ],
+            )?;
         }
         // A new put holds its reservation until this transaction commits. Historical/deserialized rows alone
         // cannot resurrect a collected object. GC cannot unlink between reuse and this publication (Q5).
         if a.sha256.published_canonical() {
-            tx.execute(
+            super::writer::write_sql(
+                tx,
                 "DELETE FROM ui_object_tombstones WHERE object_sha256=?1",
-                [&a.sha256],
-            )
-            .map_err(sqlite_error)?;
+                params![a.sha256],
+            )?;
         }
     }
     Ok(())

@@ -144,7 +144,7 @@ pub struct Committed {
 
 /// Native parts already handed to the writer: `(native_stream, native_item_id, part)`.
 type HandedKeys = Vec<(String, String, u64)>;
-type HandedAnswer = oneshot::Sender<Result<HandedKeys, PersistError>>;
+type HandedAnswer = oneshot::Sender<Result<Vec<crate::public_output::CommittedPart>, PersistError>>;
 
 enum Job {
     #[cfg(debug_assertions)]
@@ -1537,7 +1537,7 @@ impl Writer {
         &self,
         attempt: String,
         keys: HandedKeys,
-    ) -> Result<HandedKeys, PersistError> {
+    ) -> Result<Vec<crate::public_output::CommittedPart>, PersistError> {
         // The normal lane, behind a group already handed to the writer. The priority lane would
         // answer before that group and report its committed parts as still unrecorded (C5SSE-R-203).
         self.submit(|reply| Job::PublicHanded(attempt, keys, reply))
@@ -2420,6 +2420,93 @@ fn debug_drop_evidence_artifact_tx(
     Ok(artifact)
 }
 
+/// What a public group wrote, counted while it writes (DC-C5SSE-COUNT, CR-028 §5.1): the rows each write statement
+/// changed (SQLite's `changes()`) and, for each changed row, the serialized bytes of the values bound to the statement
+/// (text and blob lengths, 8 for a number, 0 for NULL). Nothing is read back: no statement aggregates a table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Written {
+    pub(super) rows: u64,
+    pub(super) bytes: u64,
+}
+
+thread_local! {
+    /// The meter of this thread while a group runs on it ([`Meter::start`]); `None` otherwise, and [`write_stmt`] only writes.
+    static WRITTEN: std::cell::Cell<Option<Written>> = const { std::cell::Cell::new(None) };
+}
+
+/// Counts every [`write_stmt`] and [`write_sql`] on this thread until dropped.
+pub(super) struct Meter(());
+
+impl Meter {
+    pub(super) fn start() -> Self {
+        WRITTEN.with(|written| written.set(Some(Written::default())));
+        Meter(())
+    }
+
+    pub(super) fn written(&self) -> Written {
+        WRITTEN.with(|written| written.get().unwrap_or_default())
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        WRITTEN.with(|written| written.set(None));
+    }
+}
+
+/// Run write statement `stmt` with `values`; a running [`Meter`] counts what it wrote.
+pub(super) fn write_stmt(
+    stmt: &mut rusqlite::Statement<'_>,
+    values: &[&dyn rusqlite::ToSql],
+) -> Result<usize, PersistError> {
+    let changed = stmt.execute(values).map_err(sqlite_error)?;
+    count_written(changed, values);
+    Ok(changed)
+}
+
+/// [`write_stmt`] of the SQL text `sql` on `conn`.
+pub(super) fn write_sql(
+    conn: &Connection,
+    sql: &str,
+    values: &[&dyn rusqlite::ToSql],
+) -> Result<usize, PersistError> {
+    let changed = conn.execute(sql, values).map_err(sqlite_error)?;
+    count_written(changed, values);
+    Ok(changed)
+}
+
+fn count_written(changed: usize, values: &[&dyn rusqlite::ToSql]) {
+    WRITTEN.with(|written| {
+        if let Some(mut so_far) = written.get() {
+            let rows = u64::try_from(changed).unwrap_or(u64::MAX);
+            let bytes = values
+                .iter()
+                .fold(0u64, |sum, value| sum.saturating_add(value_bytes(*value)));
+            so_far.rows = so_far.rows.saturating_add(rows);
+            so_far.bytes = so_far.bytes.saturating_add(bytes.saturating_mul(rows));
+            written.set(Some(so_far));
+        }
+    });
+}
+
+/// The serialized size of one bound value. A value it cannot measure counts as over any bound.
+fn value_bytes(value: &dyn rusqlite::ToSql) -> u64 {
+    use rusqlite::types::{ToSqlOutput, Value, ValueRef};
+    let len = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    match value.to_sql() {
+        Ok(ToSqlOutput::Borrowed(ValueRef::Null)) | Ok(ToSqlOutput::Owned(Value::Null)) => 0,
+        Ok(ToSqlOutput::Borrowed(ValueRef::Integer(_) | ValueRef::Real(_)))
+        | Ok(ToSqlOutput::Owned(Value::Integer(_) | Value::Real(_))) => 8,
+        Ok(ToSqlOutput::Borrowed(ValueRef::Text(bytes) | ValueRef::Blob(bytes))) => {
+            len(bytes.len())
+        }
+        Ok(ToSqlOutput::Owned(Value::Text(text))) => len(text.len()),
+        Ok(ToSqlOutput::Owned(Value::Blob(bytes))) => len(bytes.len()),
+        Ok(ToSqlOutput::ZeroBlob(n)) => n,
+        _ => u64::MAX,
+    }
+}
+
 /// The only `INSERT INTO events` of the product (docs/adr/ADR-031.md correction D, rule 1, E17); every writer's events
 /// come through it. An event of run R is written as it is unless R has stopped (`hold::stopped`); then it is written
 /// as it is when R is the run of the command this transaction accepts, project-scoped when it is a Record (its
@@ -2471,7 +2558,8 @@ fn insert(tx: &Connection, event: InsertRow<'_>) -> Result<i64, PersistError> {
         }
     }
     let kind_wire = event.kind.as_str();
-    tx.execute(
+    write_sql(
+        tx,
         "INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             event.project_id,
@@ -2481,8 +2569,7 @@ fn insert(tx: &Connection, event: InsertRow<'_>) -> Result<i64, PersistError> {
             payload.to_string(),
             crate::time::now_rfc3339()
         ],
-    )
-    .map_err(sqlite_error)?;
+    )?;
     let seq = tx.last_insert_rowid();
     super::ui::inserted(tx, seq, run_id, kind_wire, &payload)?;
     Ok(seq)

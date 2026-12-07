@@ -119,9 +119,10 @@ fn insert_live(
         return Ok(());
     }
     if status(conn)?.generation == 0 {
-        stmt(conn, StmtId::GenerationCreate)?
-            .execute(params![1, seq, seq == 1])
-            .map_err(sqlite_error)?;
+        super::writer::write_stmt(
+            &mut *stmt(conn, StmtId::GenerationCreate)?,
+            params![1, seq, seq == 1],
+        )?;
     }
     // A building generation is never a live target, even while it is the newest generation.
     let active = status_counted(conn, &mut super::pages::QueryStats::default())?;
@@ -134,9 +135,10 @@ fn insert_live(
                 // CR-028: a missing authoritative close is a distinct domain condition.
                 // Keep the engineering event, diagnose it and refuse a complete index.
                 // SQL errors in any of these operations still propagate and roll back.
-                let changed = stmt(conn, StmtId::LiveBoundaryInvalidate)?
-                    .execute([active.generation])
-                    .map_err(sqlite_error)?;
+                let changed = super::writer::write_stmt(
+                    &mut *stmt(conn, StmtId::LiveBoundaryInvalidate)?,
+                    params![active.generation],
+                )?;
                 exact_one(changed, "invalidate iteration boundary")?;
                 diagnose(
                     conn,
@@ -148,9 +150,10 @@ fn insert_live(
             }
         }
         let diagnostic = try_index(conn, active.generation, seq, run, kind, payload)?;
-        let changed = stmt(conn, StmtId::LiveGenerationAdvance)?
-            .execute(params![active.generation, seq])
-            .map_err(sqlite_error)?;
+        let changed = super::writer::write_stmt(
+            &mut *stmt(conn, StmtId::LiveGenerationAdvance)?,
+            params![active.generation, seq],
+        )?;
         exact_one(changed, "LiveGenerationAdvance")?;
         if let Some(reason) = diagnostic {
             diagnose(conn, active.generation, seq, &reason)?;
@@ -201,18 +204,20 @@ fn index_base(
     let iteration = if let Some(run) = run {
         let (number, start) = iteration_bounds(conn, generation, run)?;
         let key = child_id(run, &format!("iteration/{number}"));
-        stmt(conn, StmtId::IterationRangeInsert)?
-            .execute(params![generation, run, number, key, start])
-            .map_err(sqlite_error)?;
+        super::writer::write_stmt(
+            &mut *stmt(conn, StmtId::IterationRangeInsert)?,
+            params![generation, run, number, key, start],
+        )?;
         if kind == "iteration.completed" {
             if payload["iteration"].as_i64() != Some(number) {
                 return Err(PersistError::IntegrityViolation(format!(
                     "UI iteration boundary at {seq}: expected {number}"
                 )));
             }
-            stmt(conn, StmtId::IterationRangeClose)?
-                .execute(params![seq, generation, run, number])
-                .map_err(sqlite_error)?;
+            super::writer::write_stmt(
+                &mut *stmt(conn, StmtId::IterationRangeClose)?,
+                params![seq, generation, run, number],
+            )?;
         }
         Some(key)
     } else {
@@ -248,8 +253,9 @@ fn index_base(
         None
     };
     let h13 = h13_members(kind, payload);
-    super::query_sql::stmt(conn, super::query_sql::StmtId::ProjectionInsert)?
-        .execute(params![
+    super::writer::write_stmt(
+        &mut *super::query_sql::stmt(conn, super::query_sql::StmtId::ProjectionInsert)?,
+        params![
             generation,
             seq,
             run,
@@ -268,8 +274,8 @@ fn index_base(
             h13.to_session,
             h13.from_epoch,
             h13.to_epoch
-        ])
-        .map_err(sqlite_error)?;
+        ],
+    )?;
     Ok(())
 }
 

@@ -15,9 +15,11 @@ pub(super) struct Drain {
 }
 /// What the process-end gap says: why the public stream ended early, and what of it was lost (M4T09R-301). The store
 /// builds its event with the attempt's identity in the attempt's end transaction (DC-M4T09c).
+/// `upper_bound`: why `unrecorded_parts` is only an upper bound (the reconciliation did not answer).
 fn end_gap(
     reason: &str,
     loss: &hoh_agents::public_stream::LossSummary,
+    upper_bound: Option<String>,
 ) -> hoh_core::public_output::PublicEndGap {
     hoh_core::public_output::PublicEndGap {
         reason: reason.to_owned(),
@@ -26,9 +28,14 @@ fn end_gap(
         unrecorded_parts: loss.unrecorded,
         dropped_bytes: loss.bytes,
         frames_after_close: loss.frames_after_close,
-        unrecorded_upper_bound: None,
+        unrecorded_upper_bound: upper_bound,
     }
 }
+/// `Drain::finish`'s whole budget, unchanged (DC-C5SSE), and the drain's share of it. The rest is the end-of-stream
+/// reconciliation's: it has the same deadline (C5SSE-R-203, R-351).
+const FINISH_BUDGET: Duration = Duration::from_secs(1);
+const DRAIN_SHARE: Duration = Duration::from_millis(800);
+const INTERRUPTED: &str = "public_storage_interrupted_at_process_end";
 /// Pauses before the second and third attempt at a dropped body's gap: all three take well under one quiet period
 /// (M4T09R-300).
 const GAP_RETRY: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(100)];
@@ -62,22 +69,26 @@ impl Drain {
             shared: Some(kept),
         }
     }
-    /// The process-end gap, if the stream ended early or lost output that no gap of its own records.
+    /// The process-end gap, if the stream ended early or lost output that no gap of its own records. Takes at most
+    /// [`FINISH_BUDGET`].
     pub(super) async fn finish(
         self,
         store: Option<&hoh_core::persistence::Store>,
     ) -> Option<hoh_core::public_output::PublicEndGap> {
-        self.finish_within(store, Duration::from_secs(1), Duration::from_secs(1))
-            .await
+        self.finish_within(store, DRAIN_SHARE, FINISH_BUDGET).await
     }
 
-    /// [`Drain::finish`] with its budgets: the drain's share and the whole.
+    /// [`Drain::finish`] with its budgets: the drain's share and the whole. After a budget abort the writer is asked,
+    /// behind every job already handed to it, which still-queued parts committed (DC-C5SSE). Answered by the
+    /// deadline: the count is exact. Failed or past the deadline: no part is taken as committed, and the end gap
+    /// states that its unrecorded count is an upper bound, and why.
     async fn finish_within(
         mut self,
         store: Option<&hoh_core::persistence::Store>,
         drain_budget: Duration,
-        _budget: Duration,
+        budget: Duration,
     ) -> Option<hoh_core::public_output::PublicEndGap> {
+        let deadline = tokio::time::Instant::now() + budget;
         let reason = if let Some(task) = self.task.as_mut() {
             // Local storage cannot hold up process end, cancellation or the runner's budget accounting indefinitely.
             match tokio::time::timeout(drain_budget, &mut *task).await {
@@ -87,28 +98,38 @@ impl Drain {
                 Err(_) => {
                     task.abort();
                     let _ = task.await;
-                    Some("public_storage_interrupted_at_process_end")
+                    Some(INTERRUPTED)
                 }
             }
         } else {
             None
         };
-        if reason == Some("public_storage_interrupted_at_process_end")
-            && let Some(store) = store
-        {
+        let mut upper_bound = None;
+        if reason == Some(INTERRUPTED) {
             let keys = self.loss.unsettled_native();
-            if !keys.is_empty()
-                && let Ok(committed) = store
-                    .committed_public_parts(&self.work.attempt_id, keys)
+            if !keys.is_empty() {
+                upper_bound = match store {
+                    None => Some("reconciliation_unavailable".to_owned()),
+                    Some(store) => match tokio::time::timeout_at(
+                        deadline,
+                        store.committed_public_parts(&self.work.attempt_id, keys),
+                    )
                     .await
-            {
-                self.loss.settle_native(&committed);
+                    {
+                        Ok(Ok(committed)) => {
+                            self.loss.settle_native(&committed);
+                            None
+                        }
+                        Ok(Err(err)) => Some(format!("reconciliation_failed: {err}")),
+                        Err(_) => Some("reconciliation_deadline_passed".to_owned()),
+                    },
+                };
             }
         }
         let loss = self.loss.summary();
         match reason {
-            Some(reason) => Some(end_gap(reason, &loss)),
-            None if loss.needs_gap() => Some(end_gap("public_output_lost", &loss)),
+            Some(reason) => Some(end_gap(reason, &loss, upper_bound)),
+            None if loss.needs_gap() => Some(end_gap("public_output_lost", &loss, None)),
             None => None,
         }
     }
@@ -709,11 +730,17 @@ mod tests {
             channel(Mode::Claude, &admission)
         }
 
-        async fn seed(_store: &Store, path: &std::path::Path) {
-            hoh_core::persistence::debug_seed_public_attempt(path).expect("attempt seed");
+        async fn seed(store: &Store, path: &std::path::Path) {
+            store
+                .debug_seed_public_attempt(path)
+                .await
+                .expect("attempt seed");
         }
 
-        fn open_store(dir: &tempfile::TempDir, faults: Arc<dyn FaultHooks>) -> (Store, PathBuf) {
+        async fn open_store(
+            dir: &tempfile::TempDir,
+            faults: Arc<dyn FaultHooks>,
+        ) -> (Store, PathBuf) {
             let path = dir.path().join(".hoh/state.db");
             let store = Store::open(
                 &path,
@@ -724,7 +751,7 @@ mod tests {
                 },
             )
             .expect("store opens");
-            hoh_core::persistence::debug_seed_public_attempt(&path).expect("attempt seed");
+            seed(&store, &path).await;
             (store, path)
         }
 
@@ -860,7 +887,7 @@ mod tests {
         async fn test_011_05_waiting_parts_commit_in_groups_of_eight() {
             let dir = tempfile::tempdir().expect("dir");
             let hooks = Arc::new(PublicJobs::new());
-            let (store, _) = open_store(&dir, hooks.clone());
+            let (store, _) = open_store(&dir, hooks.clone()).await;
             let ids: Vec<(String, String)> = (0..20)
                 .map(|i| (format!("p{i:02}"), "body".into()))
                 .collect();
@@ -878,8 +905,10 @@ mod tests {
                 "20 parts already waiting are stored in ceil(20/8)=3 commits, commits={commits}"
             );
             let events = store.reader().expect("reader").events("r").expect("events");
+            // The seed's attempt events (C5SSE-LEAD-01) come first; the order asserted is the public parts'.
             let got: Vec<_> = events
                 .iter()
+                .filter(|(kind, _)| kind.starts_with("public."))
                 .map(|(_, payload)| payload["native_item_id"].as_str().unwrap_or("").to_owned())
                 .collect();
             let want: Vec<_> = (0..20).map(|i| format!("p{i:02}")).collect();
@@ -890,7 +919,7 @@ mod tests {
         async fn test_011_05_one_waiting_part_is_one_public_commit() {
             let dir = tempfile::tempdir().expect("dir");
             let hooks = Arc::new(PublicJobs::new());
-            let (store, _) = open_store(&dir, hooks.clone());
+            let (store, _) = open_store(&dir, hooks.clone()).await;
             let mut receiver = send_all(&[("only", "body")]).await;
             drain_received(&store, &mut receiver, "a", 1, "p", "r")
                 .await
@@ -911,7 +940,7 @@ mod tests {
         async fn test_011_05_waiting_bodies_stay_within_the_byte_cap() {
             let dir = tempfile::tempdir().expect("dir");
             let hooks = Arc::new(PublicJobs::new());
-            let (store, _) = open_store(&dir, hooks.clone());
+            let (store, _) = open_store(&dir, hooks.clone()).await;
             let mut receiver = send_all(&[
                 ("a", "0123456789"),
                 ("b", "0123456789"),
@@ -953,7 +982,7 @@ mod tests {
                 },
             )
             .expect("store opens");
-            hoh_core::persistence::debug_seed_public_attempt(&path).expect("attempt seed");
+            seed(&store, &path).await;
             let ids: Vec<(String, String)> =
                 (0..8).map(|i| (format!("g{i}"), "body".into())).collect();
             let borrowed: Vec<(&str, &str)> = ids
@@ -1041,7 +1070,7 @@ mod tests {
                 },
             )
             .expect("store opens");
-            hoh_core::persistence::debug_seed_public_attempt(&path).expect("attempt seed");
+            seed(&store, &path).await;
             let ids: Vec<(String, String)> =
                 (0..8).map(|i| (format!("b{i}"), "body".into())).collect();
             let borrowed: Vec<(&str, &str)> = ids
@@ -1073,7 +1102,7 @@ mod tests {
             let hooks = Arc::new(SealFails {
                 jobs: Mutex::new(Vec::new()),
             });
-            let (store, _) = open_store(&dir, hooks.clone());
+            let (store, _) = open_store(&dir, hooks.clone()).await;
             let big = "b".repeat(20 * 1024);
             let mut receiver =
                 send_all(&[("left", "L"), ("big", big.as_str()), ("right", "R")]).await;
@@ -1126,7 +1155,7 @@ mod tests {
             let hooks = Arc::new(SpaceAfterFirst {
                 first_path: first_path.clone(),
             });
-            let (store, db) = open_store(&dir, hooks.clone());
+            let (store, db) = open_store(&dir, hooks.clone()).await;
             let mut receiver = send_all(&[("left", &left), ("right", &right), ("tail", "T")]).await;
             drain_limited(&store, &mut receiver, "a", 1, "p", "r", group_size, 1 << 20)
                 .await
@@ -1146,6 +1175,7 @@ mod tests {
                 .events("r")
                 .expect("events")
                 .into_iter()
+                .filter(|(kind, _)| kind.starts_with("public."))
                 .map(|(kind, payload)| {
                     (
                         kind,
@@ -1175,7 +1205,7 @@ mod tests {
         async fn test_011_05_groups_settle_each_part_once() {
             let dir = tempfile::tempdir().expect("dir");
             let hooks = Arc::new(PublicJobs::new());
-            let (store, _) = open_store(&dir, hooks.clone());
+            let (store, _) = open_store(&dir, hooks.clone()).await;
             let (publisher, mut receiver) = open_channel();
             for i in 0..20 {
                 publisher
@@ -1246,7 +1276,7 @@ mod tests {
                 },
             )
             .expect("store opens");
-            hoh_core::persistence::debug_seed_public_attempt(&path).expect("seed");
+            seed(&store, &path).await;
             let (publisher, mut receiver) = open_channel();
             for i in 0..20 {
                 publisher
@@ -1406,7 +1436,7 @@ mod tests {
                 },
             )
             .expect("store opens");
-            hoh_core::persistence::debug_seed_public_attempt(&path).expect("seed");
+            seed(&store, &path).await;
             for i in 0..8 {
                 publisher
                     .send(message(&format!("q{i}"), "body"))
@@ -1482,7 +1512,7 @@ mod tests {
             for n in [3usize, 4] {
                 let dir = tempfile::tempdir().expect("dir");
                 let hooks = Arc::new(PublicJobs::new());
-                let (store, _) = open_store(&dir, hooks);
+                let (store, _) = open_store(&dir, hooks).await;
                 let (publisher, mut receiver) = open_channel();
                 let ids: Vec<String> = (0..n).map(|i| format!("k{i}")).collect();
                 for id in &ids {
@@ -1561,7 +1591,9 @@ mod tests {
                 elapsed: Mutex::new(None),
                 commits: AtomicUsize::new(0),
             });
-            let (store, _) = open_store(&dir, hooks.clone());
+            let (store, _) = open_store(&dir, hooks.clone()).await;
+            // Only the public commits below count: the seed's attempt commits came first.
+            hooks.commits.store(0, Ordering::SeqCst);
             let (publisher, mut receiver) = open_channel();
             let drain = tokio::spawn(async move {
                 drain_received(&store, &mut receiver, "a", 1, "p", "r")
@@ -1605,7 +1637,7 @@ mod tests {
         async fn test_011_05_over_bound_group_falls_back_to_single_commits() {
             let dir = tempfile::tempdir().expect("dir");
             let hooks = Arc::new(PublicJobs::new());
-            let (store, path) = open_store(&dir, hooks.clone());
+            let (store, path) = open_store(&dir, hooks.clone()).await;
             let (publisher, mut receiver) = open_channel();
             for i in 0..8 {
                 let mut item = message(&format!("wide{i}"), "x");
@@ -1747,7 +1779,7 @@ mod tests {
                 after,
                 drop,
             });
-            let (store, _) = open_store(&dir, hooks);
+            let (store, _) = open_store(&dir, hooks).await;
             let (publisher, mut receiver) = open_channel();
             for part in parts {
                 publisher.send(part.clone()).await.expect("queued");
@@ -1949,7 +1981,7 @@ mod tests {
         async fn test_011_05_reconciliation_runs_behind_a_still_queued_group() {
             let dir = tempfile::tempdir().expect("dir");
             let hooks = Arc::new(WriterGate::default());
-            let (store, path) = open_store(&dir, hooks.clone());
+            let (store, path) = open_store(&dir, hooks.clone()).await;
             let store = Arc::new(store);
             let (publisher, mut receiver) = open_channel();
             for i in 0..8 {
@@ -2160,7 +2192,7 @@ mod tests {
         async fn test_011_05_a_committed_drop_gap_counts_as_dropped() {
             let dir = tempfile::tempdir().expect("dir");
             let hooks = Arc::new(FullThenHeldGap::default());
-            let (store, _path) = open_store(&dir, hooks.clone());
+            let (store, _path) = open_store(&dir, hooks.clone()).await;
             let store = Arc::new(store);
             let (publisher, mut receiver) = open_channel();
             publisher
@@ -2287,7 +2319,7 @@ mod tests {
                 },
             )
             .expect("store opens");
-            hoh_core::persistence::debug_seed_public_attempt(&path).expect("attempt seed");
+            seed(&store, &path).await;
             let (publisher, mut receiver) = open_channel();
             let store_for_drain = store;
             let drain = tokio::spawn(async move {
@@ -2303,7 +2335,7 @@ mod tests {
                 let mut at = vec![None; n];
                 let started = std::time::Instant::now();
                 loop {
-                    let now_count = counter.count("a").expect("count");
+                    let now_count = counter.visible_native_parts("a").expect("count");
                     let now = std::time::Instant::now();
                     while seen < now_count {
                         at[seen as usize] = Some(now);
