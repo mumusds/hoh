@@ -76,15 +76,20 @@ def rotation_checks(variant, rec, forced, limit=LIMIT):
     """The rotation variants' checks of a subcase record (pure data). `forced`: (segment order, offset in it) where
     each prefill ended: the next host's begin starts there and crosses that segment's end.
 
-    Torn lines (FLAKE-22): a SIGKILL may cut the killed host's last write(2) at a page of host.log, rotation or not;
-    ADR-042 accepts that one torn fragment at the kill boundary, and so do these variants, by attribute()'s own kill
-    boundary. What they prove beyond attribute() is that no rotation tears a line: no torn fragment reaches a segment
-    boundary (their kill boundary is never at one: each forced rotation falls in a host's begin, and the killed host
-    writes far less than a segment between its begin and the kill), and each begin that crosses a forced rotation is
-    a record."""
+    Torn lines (FLAKE-22): a SIGKILL may leave the killed host's last line unterminated -- a diagnostic whose text and
+    newline are two write(2) calls (`writeln!(stderr(), ..)`, the case observed in first_attach_after_rotation), or a
+    write cut at a page of host.log; ADR-042 accepts that one torn fragment at the kill boundary, and so do these
+    variants, by attribute()'s own kill boundary. What they prove beyond attribute() is that no rotation tears a line:
+    no torn fragment reaches a segment boundary (their kill boundary is never at one: each forced rotation falls in a
+    host's begin, and the killed host writes far less than a segment between its begin and the kill), and each begin
+    that crosses a forced rotation is a record."""
     checks = {}
     segs = rec['log']['segments']
-    begins = [o['begin'] for o in rec['offsets'].values()]
+    # Identity start order: a saved record.json has its `offsets` keys sorted (FLAKE22-R-101).
+    if 'identities' in rec:
+        begins = [rec['offsets'].get(f"{i['pid']}/{i['start_time']}", {}).get('begin') for i in rec['identities']]
+    else:
+        begins = [o['begin'] for o in rec['offsets'].values()]
     checks['every_identity_one_begin'] = len(begins) == 2 and all(b is not None for b in begins)
     checks['rotated_segments_full'] = all(s['bytes'] == limit for s in segs[:-1])
     bounds, base = [], 0
@@ -97,7 +102,7 @@ def rotation_checks(variant, rec, forced, limit=LIMIT):
     checks['torn_only_at_the_kill_boundary'] = len(torn) <= 1 and \
         None not in backfill_log.place_torn(torn, rec['kill_boundaries'])
     checks['crossing_begins_are_records'] = len(forced) == (2 if variant == 'rotation' else 1) <= len(begins) and all(
-        k < len(bounds) - 1 and begins[j] is not None
+        0 <= k < len(bounds) - 1 and begins[j] is not None
         and bounds[k][0] + at <= begins[j] < bounds[k][1] < begins[j] + MIN_BEGIN
         for j, (k, at) in enumerate(forced))
     crossing = [b for b in begins if b is not None and any(lo < b < hi and b + 100 > hi for lo, hi in bounds)]
