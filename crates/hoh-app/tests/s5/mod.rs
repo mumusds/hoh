@@ -187,9 +187,19 @@ fn fixture(
     world.configure(&[("cto", "claude"), ("developer", "claude")], "")?;
     let initial = runtime.block_on(world.start_plain_host(None))?;
     runtime.block_on(initial.shutdown());
+    // docs/adr/ADR-022.md decision 6 and its M4-T08 S1 note: this file's team and scheduler (cto and developer claude,
+    // every other role and the scheduler built in) have the built-in team identity, so the host's start makes no team
+    // revision. The current revision stays the built-in revision 0, whose row the first team transaction writes
+    // (decision 3); the run's roles are bound at it, as StartRun binds them at the current revision.
+    assert_eq!(
+        team_revisions(world)?,
+        json!([]),
+        "a built-in-identity file makes no team revision"
+    );
     let p = world.query("SELECT project_id FROM projects")?;
-    world.exec(&format!("{}\nINSERT INTO role_bindings(run_id,role,agent,role_epoch,config_revision,bound_at)
-        VALUES ('R','cto','claude',1,1,'2026-11-22T00:00:00Z');
+    world.exec(&format!("{}\nUPDATE role_bindings SET config_revision={BUILTIN_TEAM_REVISION} WHERE run_id='R';
+        INSERT INTO role_bindings(run_id,role,agent,role_epoch,config_revision,bound_at)
+        VALUES ('R','cto','claude',1,{BUILTIN_TEAM_REVISION},'2026-11-22T00:00:00Z');
         UPDATE sessions SET capabilities_json=json_set(capabilities_json,'$.mid_turn_steer',json('true'));
         UPDATE tasks SET state='{}';", ATTACH_WORLD.replace(":p", &format!("'{p}'")), if active {"READY"} else {"BLOCKED"}))?;
     let mut config = HostConfig::new(&world.project());
@@ -216,6 +226,30 @@ fn fixture(
         )?;
     }
     Ok(host)
+}
+
+/// The built-in team's revision (docs/adr/ADR-022.md decision 3): the current one while no team revision row exists.
+const BUILTIN_TEAM_REVISION: i64 = 0;
+
+/// Every team revision row of the project in revision order: its revision, state and source (`{"kind": "builtin"}`, a
+/// command and its id, or the configuration file).
+fn team_revisions(world: &world::World) -> R<serde_json::Value> {
+    Ok(serde_json::from_str(&world.query(
+        "SELECT json_group_array(json_object('revision', revision, 'state', state, \
+         'source', json_extract(config_json, '$.source'))) FROM (SELECT * FROM team_revisions ORDER BY revision)",
+    )?)?)
+}
+
+/// The project's current team revision as a client reads it, run R's `projection.team_revision` (docs/adr/ADR-022.md
+/// decision 18): what a ConfigureTeam names as its `expected_revision`.
+fn current_team_revision(runtime: &tokio::runtime::Runtime, host: &Host) -> R<i64> {
+    let (status, run) = runtime.block_on(world::exchange(host, "GET", "/v1/runs/R", None))?;
+    if status != 200 {
+        return Err(format!("GET /v1/runs/R: {status} {run}").into());
+    }
+    run["projection"]["team_revision"]
+        .as_i64()
+        .ok_or_else(|| format!("no projection.team_revision: {run}").into())
 }
 
 fn runtime() -> R<tokio::runtime::Runtime> {
@@ -446,9 +480,11 @@ fn test_017_04_role_resolution_and_stale_epoch() -> R {
         ))?,
         "PENDING:1"
     );
-    let team_revision: i64 = world
-        .query("SELECT max(revision) FROM team_revisions")?
-        .parse()?;
+    // The fixture's file made no team revision (ADR-022 decision 6, M4-T08 S1 note): the client's expected revision is
+    // the built-in revision 0 both roles are bound at, and no revision row exists before this first ConfigureTeam.
+    let team_revision = current_team_revision(&runtime, &host)?;
+    assert_eq!(team_revision, BUILTIN_TEAM_REVISION);
+    assert_eq!(team_revisions(&world)?, json!([]));
     let change = json!({"schema_version":"1.0","command_id":"rebind","idempotency_key":"rebind","kind":"ConfigureTeam","run_id":"R","expected_revision":team_revision,
         "payload":{"bindings":{"developer":{"agent":"codex"}},"apply_at":"checkpoint"}});
     let (status, reply) = runtime.block_on(world::exchange(
@@ -458,6 +494,7 @@ fn test_017_04_role_resolution_and_stale_epoch() -> R {
         Some(&change),
     ))?;
     assert_eq!(status, 202, "{reply}");
+    assert_eq!(reply["revision"], 1, "{reply}");
     // Release the fake turn through its pipe; the host runner settles it and applies the rebind checkpoint itself.
     for mut stdin in agent.releases.lock().unwrap().drain(..) {
         use std::io::Write as _;
@@ -473,6 +510,24 @@ fn test_017_04_role_resolution_and_stale_epoch() -> R {
         "codex:2",
         WAIT,
     )?;
+    // The ConfigureTeam's transaction wrote the built-in revision 0 and its own revision 1 (decision 3); the developer
+    // was rebound at revision 1.
+    assert_eq!(
+        team_revisions(&world)?,
+        json!([
+            {"revision": 0, "state": "APPLIED", "source": {"kind": "builtin"}},
+            {"revision": 1, "state": "APPLIED", "source": {"kind": "command", "command_id": "rebind"}},
+        ])
+    );
+    assert_eq!(
+        world.query("SELECT config_revision FROM role_bindings WHERE role='developer'")?,
+        "1"
+    );
+    // The attempt keeps the revision it was created at, the built-in one (ADR-022, M4-T08 S1 note).
+    assert_eq!(
+        world.query("SELECT config_revision FROM attempts WHERE task_id='T1'")?,
+        BUILTIN_TEAM_REVISION.to_string()
+    );
     // Release the delivery hook; `late` ACKs and the host's own delivery loop processes `late-outbox` (epoch 1)
     // against epoch 2 while the sweep rejects `late` (ASK, epoch 1).
     hold.release();
@@ -549,9 +604,9 @@ fn test_017_04_role_resolution_and_stale_epoch() -> R {
         "QUEUED:1",
         "SendInput must enqueue epoch-1 cto probe before rebinding cto"
     );
-    let team_revision: i64 = world
-        .query("SELECT max(revision) FROM team_revisions")?
-        .parse()?;
+    // The developer's ConfigureTeam made revision 1, the current one a client now reads.
+    let team_revision = current_team_revision(&runtime, &host)?;
+    assert_eq!(team_revision, 1);
     let cto_rebind = json!({"schema_version":"1.0","command_id":"rebind-cto","idempotency_key":"rebind-cto","kind":"ConfigureTeam","run_id":"R","expected_revision":team_revision,
         "payload":{"bindings":{"cto":{"agent":"codex"}},"apply_at":"checkpoint"}});
     let (status, reply) = runtime.block_on(world::exchange(
@@ -561,11 +616,24 @@ fn test_017_04_role_resolution_and_stale_epoch() -> R {
         Some(&cto_rebind),
     ))?;
     assert_eq!(status, 202, "{reply}");
+    assert_eq!(reply["revision"], 2, "{reply}");
     world.wait(
         "SELECT agent || ':' || role_epoch FROM role_bindings WHERE role='cto'",
         "codex:2",
         WAIT,
     )?;
+    assert_eq!(
+        team_revisions(&world)?,
+        json!([
+            {"revision": 0, "state": "APPLIED", "source": {"kind": "builtin"}},
+            {"revision": 1, "state": "APPLIED", "source": {"kind": "command", "command_id": "rebind"}},
+            {"revision": 2, "state": "APPLIED", "source": {"kind": "command", "command_id": "rebind-cto"}},
+        ])
+    );
+    assert_eq!(
+        world.query("SELECT config_revision FROM role_bindings WHERE role='cto'")?,
+        "2"
+    );
     world.wait(
         &format!("SELECT state FROM input_queue WHERE input_id='{probe_id}'"),
         "REJECTED",
