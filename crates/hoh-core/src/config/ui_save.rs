@@ -411,12 +411,17 @@ fn recheck_unchanged<E>(
     expected: &ConfigSnapshot,
 ) -> Result<Vec<PathBuf>, UiSaveError<E>> {
     let hoh_dir = project_root.join(".hoh");
+    let target = project_root.join(FILE);
     let lock = if ensure_hoh_dir_kind(&hoh_dir)? {
         Some(lock_writers(&hoh_dir)?)
     } else {
         None
     };
-    let actual = current_digest(&project_root.join(FILE))?;
+    let actual = match &lock {
+        Some(lock) => digest_under_lock(lock, &target)?,
+        // No `.hoh/`, so no lock file: a no-op never creates `.hoh/`, and a cooperating writer creates it first.
+        None => current_digest(&target)?,
+    };
     if actual != expected.digest {
         return Err(UiSaveError::CasConflict {
             expected: expected.digest.clone(),
@@ -583,7 +588,7 @@ fn commit_atomic_with_seams<E>(
             return Err(err);
         }
     };
-    let actual_digest = match current_digest(&target) {
+    let actual_digest = match digest_under_lock(&lock, &target) {
         Ok(digest) => digest,
         Err(err) => {
             let _ = std::fs::remove_file(&temp_path);
@@ -599,7 +604,7 @@ fn commit_atomic_with_seams<E>(
     }
 
     (seams.before_rename)();
-    if let Err(err) = rename_into_place(&temp_path, &target, expected.digest.is_none()) {
+    if let Err(err) = rename_into_place(&lock, &temp_path, &target, expected.digest.is_none()) {
         let _ = std::fs::remove_file(&temp_path);
         if err.raw_os_error() == Some(rustix::io::Errno::EXIST.raw_os_error()) {
             // A file appeared after an absent snapshot (a writer outside the lock): never replace it.
@@ -630,10 +635,16 @@ fn commit_atomic_with_seams<E>(
 /// Name of the advisory lock file inside `.hoh/` that serialises cooperating writers (decision Q8, ADR-041 d79).
 const LOCK_FILE_NAME: &str = "config.toml.lock";
 
+/// The writers' exclusive advisory `flock` on `.hoh/<LOCK_FILE_NAME>`, held until this is dropped. Each step that must
+/// run under the lock takes `&WritersLock`, so releasing the lock before such a step does not compile (T08S1-R-350).
+struct WritersLock {
+    _file: std::fs::File,
+}
+
 /// Takes the exclusive advisory `flock` on `.hoh/<LOCK_FILE_NAME>` (created `0o600`, never through a symlink); the
-/// lock is held until the returned file is dropped. The file is never unlinked: a writer locking a fresh inode while
+/// lock is held until the returned guard is dropped. The file is never unlinked: a writer locking a fresh inode while
 /// another still holds the old one would not be excluded.
-fn lock_writers<E>(hoh_dir: &Path) -> Result<std::fs::File, UiSaveError<E>> {
+fn lock_writers<E>(hoh_dir: &Path) -> Result<WritersLock, UiSaveError<E>> {
     let path = hoh_dir.join(LOCK_FILE_NAME);
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -655,7 +666,7 @@ fn lock_writers<E>(hoh_dir: &Path) -> Result<std::fs::File, UiSaveError<E>> {
     }
     loop {
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(WritersLock { _file: file }),
             Err(rustix::io::Errno::INTR) => {}
             Err(errno) => return Err(UiSaveError::Io(errno.into())),
         }
@@ -665,7 +676,12 @@ fn lock_writers<E>(hoh_dir: &Path) -> Result<std::fs::File, UiSaveError<E>> {
 /// Renames the temp file onto the target. After an absent snapshot the rename never replaces a file
 /// (`renameat2(RENAME_NOREPLACE)`, `EEXIST` when one appeared); a filesystem without `RENAME_NOREPLACE` (`EINVAL`)
 /// falls back to `rename(2)`, which the writers' lock still serialises against cooperating writers.
-fn rename_into_place(temp: &Path, target: &Path, no_replace: bool) -> std::io::Result<()> {
+fn rename_into_place(
+    _held: &WritersLock,
+    temp: &Path,
+    target: &Path,
+    no_replace: bool,
+) -> std::io::Result<()> {
     if no_replace {
         match rustix::fs::renameat_with(
             rustix::fs::CWD,
@@ -742,6 +758,14 @@ fn current_digest<E>(target: &Path) -> Result<Option<String>, UiSaveError<E>> {
         return Ok(None);
     }
     Ok(read_target_no_follow(target)?.map(|(bytes, _)| sha256_hex(&bytes)))
+}
+
+/// [`current_digest`] for a recheck that must run while the writers' lock is held (decision Q8).
+fn digest_under_lock<E>(
+    _held: &WritersLock,
+    target: &Path,
+) -> Result<Option<String>, UiSaveError<E>> {
+    current_digest(target)
 }
 
 fn unique_temp_path<E>(dir: &Path) -> Result<PathBuf, UiSaveError<E>> {
