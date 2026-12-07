@@ -149,9 +149,26 @@ pub(crate) fn keymap(overrides: &[Keybinding]) -> Result<Keymap, KeymapError> {
         ACTIONS.iter().map(|a| a.spec().id),
         Action::PaletteOpen.spec().id,
         &defaults,
-    )?;
+    )?
+    .with_intrinsic_keys(INTRINSIC)?;
     Keymap::from_schema_with_overrides(schema, overrides)
 }
+
+/// Keys a layer handles itself beyond the reserved, text, editing and navigation keys validation already refuses
+/// (ADR-041 d79): the Settings dialog's `r` restores the default Prompt; the history search (an editor-scope layer)
+/// cancels with Ctrl+G.
+const INTRINSIC: &[(Scope, &str, &str)] = &[
+    (
+        Scope::Dialog,
+        "r",
+        "the Settings dialog's own key (restore the default Prompt)",
+    ),
+    (
+        Scope::Editor,
+        "Ctrl+G",
+        "the history search's own key (cancel the search)",
+    ),
+];
 
 /// Semantic key validation belongs to the client which owns this registry (REQ-018).
 pub(crate) fn load(root: &Path) -> Result<(Config, Keymap), ConfigError> {

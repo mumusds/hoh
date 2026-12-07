@@ -9,14 +9,20 @@
 //! 3. Re-parse the edited text with `config::parse`, verify every field other than `ui.keybindings` equals the prior
 //!    configuration, verify `ui.keybindings` matches the intended bindings, and run the caller's keymap validator.
 //! 4. Write to a same-directory temp file (`config.toml.ui-save.<pid>-<rand>-<seq>.tmp`) inside `.hoh/` (ensuring
-//!    `.hoh/` via `state_dir::ensure`), apply the original file mode, `fsync` the temp file, re-read the target file's
-//!    digest and refuse on any mismatch with `d0` (removing the temp file and leaving the target unchanged), rename
-//!    atomically into place, `fsync` the `.hoh/` directory, and clean up stale temp files matching only our own naming.
+//!    `.hoh/` via `state_dir::ensure`), apply the original file mode and `fsync` the temp file; then, holding the
+//!    writers' lock, re-read the target file's digest and refuse on any mismatch with `d0` (removing the temp file and
+//!    leaving the target unchanged) and rename into place; then `fsync` the `.hoh/` directory and clean up stale temp
+//!    files matching only our own naming.
 //!
-//! # Concurrency and filesystem semantics (decision Q8)
-//! No inter-process lock is taken in S0. Because POSIX does not provide an atomic compare-and-rename, a narrow TOCTOU
-//! window exists between the pre-rename digest re-read and `rename(2)`: if two writers race inside that window, the
-//! later rename wins. Stale own temp files left by a crash are ignored by git (`.hoh/.gitignore` holds `*`) and cleaned
+//! # Concurrency and filesystem semantics (decision Q8, ADR-041 d79)
+//! Every HoH writer takes an exclusive advisory `flock` on `.hoh/config.toml.lock` (opened `O_NOFOLLOW`, created
+//! `0o600`, never unlinked) across the final digest re-read and the rename, and across the digest check of a restore
+//! that changes no byte. Of two HoH writers (threads or processes) saving from one snapshot, exactly one commits and
+//! the other gets [`UiSaveError::CasConflict`]; no update is lost. After an absent snapshot the rename is
+//! `renameat2(RENAME_NOREPLACE)`, so a file created by anyone after the re-read is never replaced (`EEXIST` is a
+//! `CasConflict`; a filesystem without `RENAME_NOREPLACE` falls back to `rename(2)` under the lock). The only remaining window: a writer that does not take the lock (an external editor) replacing an
+//! existing file between the locked re-read and `rename(2)` loses its write to the later rename. Stale own temp files
+//! left by a crash are ignored by git (`.hoh/.gitignore` holds `*`) and cleaned
 //! on the next save only when they are regular files matching this module's exact `<pid>-<16hex>-<seq>` naming whose
 //! embedded PID is no longer alive (`kill(pid, 0) == ESRCH`) and whose mtime is at least [`STALE_TEMP_MIN_AGE`] old;
 //! temps belonging to a live PID and unrelated files are never removed. Cleanup assumes all writers share the same
@@ -368,20 +374,7 @@ where
         // File was absent at d0: validate defaults, verify still absent, clean stale own temp files if .hoh exists.
         validate(&[]).map_err(UiSaveError::InvalidKeymap)?;
         before_cas_check();
-        let target = project_root.join(FILE);
-        let actual = current_digest(&target)?;
-        if actual != expected.digest {
-            return Err(UiSaveError::CasConflict {
-                expected: expected.digest.clone(),
-                actual,
-            });
-        }
-        let hoh_dir = project_root.join(".hoh");
-        let cleaned = if ensure_hoh_dir_kind(&hoh_dir)? {
-            clean_stale_own_temps(&hoh_dir, None)
-        } else {
-            Vec::new()
-        };
+        let cleaned = recheck_unchanged(project_root, expected)?;
         return Ok(SaveOutcome {
             digest: None,
             config: Config::default(),
@@ -395,20 +388,7 @@ where
     let new_config = verify_edited_config(&new_text, expected, &[], validate)?;
     if new_text == raw_text {
         before_cas_check();
-        let target = project_root.join(FILE);
-        let actual = current_digest(&target)?;
-        if actual != expected.digest {
-            return Err(UiSaveError::CasConflict {
-                expected: expected.digest.clone(),
-                actual,
-            });
-        }
-        let hoh_dir = project_root.join(".hoh");
-        let cleaned = if ensure_hoh_dir_kind(&hoh_dir)? {
-            clean_stale_own_temps(&hoh_dir, None)
-        } else {
-            Vec::new()
-        };
+        let cleaned = recheck_unchanged(project_root, expected)?;
         return Ok(SaveOutcome {
             digest: expected.digest.clone(),
             config: new_config,
@@ -422,6 +402,33 @@ where
         new_config,
         before_cas_check,
     )
+}
+
+/// A restore that changes no byte still proves its precondition: the digest is rechecked under the writers' lock
+/// when `.hoh/` exists (a no-op never creates `.hoh/`), then stale own temps are cleaned.
+fn recheck_unchanged<E>(
+    project_root: &Path,
+    expected: &ConfigSnapshot,
+) -> Result<Vec<PathBuf>, UiSaveError<E>> {
+    let hoh_dir = project_root.join(".hoh");
+    let lock = if ensure_hoh_dir_kind(&hoh_dir)? {
+        Some(lock_writers(&hoh_dir)?)
+    } else {
+        None
+    };
+    let actual = current_digest(&project_root.join(FILE))?;
+    if actual != expected.digest {
+        return Err(UiSaveError::CasConflict {
+            expected: expected.digest.clone(),
+            actual,
+        });
+    }
+    drop(lock);
+    Ok(if ensure_hoh_dir_kind(&hoh_dir)? {
+        clean_stale_own_temps(&hoh_dir, None)
+    } else {
+        Vec::new()
+    })
 }
 
 fn verify_edited_config<E, F>(
@@ -567,7 +574,15 @@ fn commit_atomic_with_seams<E>(
 
     (seams.before_cas_check)();
 
-    // Decision Q8: re-read target digest right before rename; refuse on any mismatch with original untouched.
+    // Decision Q8: the final digest recheck and the rename run under the writers' lock, so of two cooperating
+    // writers from one snapshot exactly one commits and the other sees the changed digest.
+    let lock = match lock_writers(&hoh_dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+    };
     let actual_digest = match current_digest(&target) {
         Ok(digest) => digest,
         Err(err) => {
@@ -584,10 +599,18 @@ fn commit_atomic_with_seams<E>(
     }
 
     (seams.before_rename)();
-    if let Err(err) = std::fs::rename(&temp_path, &target) {
+    if let Err(err) = rename_into_place(&temp_path, &target, expected.digest.is_none()) {
         let _ = std::fs::remove_file(&temp_path);
+        if err.raw_os_error() == Some(rustix::io::Errno::EXIST.raw_os_error()) {
+            // A file appeared after an absent snapshot (a writer outside the lock): never replace it.
+            return Err(UiSaveError::CasConflict {
+                expected: None,
+                actual: current_digest(&target)?,
+            });
+        }
         return Err(UiSaveError::Io(err));
     }
+    drop(lock);
     let dir_sync_result = (seams.sync_dir)(&hoh_dir);
     let cleaned = clean_stale_own_temps(&hoh_dir, Some(&temp_path));
     let outcome = SaveOutcome {
@@ -602,6 +625,60 @@ fn commit_atomic_with_seams<E>(
         });
     }
     Ok(outcome)
+}
+
+/// Name of the advisory lock file inside `.hoh/` that serialises cooperating writers (decision Q8, ADR-041 d79).
+const LOCK_FILE_NAME: &str = "config.toml.lock";
+
+/// Takes the exclusive advisory `flock` on `.hoh/<LOCK_FILE_NAME>` (created `0o600`, never through a symlink); the
+/// lock is held until the returned file is dropped. The file is never unlinked: a writer locking a fresh inode while
+/// another still holds the old one would not be excluded.
+fn lock_writers<E>(hoh_dir: &Path) -> Result<std::fs::File, UiSaveError<E>> {
+    let path = hoh_dir.join(LOCK_FILE_NAME);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                UiSaveError::SymlinkNotAllowed(path.clone())
+            } else {
+                UiSaveError::Io(e)
+            }
+        })?;
+    let meta = file.metadata().map_err(UiSaveError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(UiSaveError::NotRegularFile(path));
+    }
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(errno) => return Err(UiSaveError::Io(errno.into())),
+        }
+    }
+}
+
+/// Renames the temp file onto the target. After an absent snapshot the rename never replaces a file
+/// (`renameat2(RENAME_NOREPLACE)`, `EEXIST` when one appeared); a filesystem without `RENAME_NOREPLACE` (`EINVAL`)
+/// falls back to `rename(2)`, which the writers' lock still serialises against cooperating writers.
+fn rename_into_place(temp: &Path, target: &Path, no_replace: bool) -> std::io::Result<()> {
+    if no_replace {
+        match rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            temp,
+            rustix::fs::CWD,
+            target,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Err(rustix::io::Errno::INVAL) => {}
+            other => return other.map_err(Into::into),
+        }
+    }
+    std::fs::rename(temp, target)
 }
 
 /// Checks `.hoh` via `symlink_metadata`: returns `Ok(true)` if it exists as a real directory, `Ok(false)` if absent,
@@ -1013,6 +1090,9 @@ fn edit_set_statusline(
     statusline: &str,
     fields: Option<&[String]>,
 ) -> Result<String, String> {
+    if let Some(text) = raw_text {
+        refuse_mixed_endings(text)?;
+    }
     let mut doc = match raw_text {
         Some(text) => text
             .parse::<toml_edit::DocumentMut>()
@@ -2814,7 +2894,7 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, before_bytes);
         Ok(())
     }
-}
 
-#[cfg(test)]
-mod s1_tests;
+    // AC-016-03 save safety and the S0 deferrals; under a `tests` directory, outside the host's spawn scan.
+    mod s1;
+}

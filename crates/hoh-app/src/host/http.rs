@@ -580,12 +580,15 @@ pub(super) async fn sync_config(
             return Err(Unsynced::Invalid(error));
         }
     };
-    // Q6: file identity is parsed team+scheduler, never UI, prompt, comments or budget bytes.
-    let team_digest = |cfg: &hoh_core::config::Config| {
-        sha(json!({"team": cfg.team, "scheduler": cfg.scheduler})
+    // Q6: file identity is the parsed team+scheduler (a role's prompt path included), never the bytes of UI settings,
+    // budgets, comments or prompt files.
+    let identity = |team: &std::collections::BTreeMap<String, hoh_core::config::Role>,
+                    scheduler: &hoh_core::schedule::Params| {
+        sha(json!({"team": team, "scheduler": scheduler})
             .to_string()
             .as_bytes())
     };
+    let team_digest = |cfg: &hoh_core::config::Config| identity(&cfg.team, &cfg.scheduler);
     let digest = team_digest(&config);
     let builtin_digest = team_digest(&hoh_core::config::Config::default());
     let source = match &text {
@@ -599,20 +602,26 @@ pub(super) async fn sync_config(
         let project = shared.project_id.clone();
         let latest = read(shared, move |reader| {
             Ok((
-                reader.team_file_source(&project)?,
+                reader.team_file_revision(&project)?,
                 reader.team_revision(&project)?,
             ))
         })
         .await;
         let (made, base) = latest.map_err(Unsynced::Store)?;
         let previous_digest = match made.as_ref() {
-            None => Some(builtin_digest.as_str()),
-            Some(old) if old["kind"] == "builtin" => Some(builtin_digest.as_str()),
-            Some(old) if old["identity"] == "team-scheduler-v1" => old["sha256"].as_str(),
-            // Legacy raw-file identities migrate once through the existing revision transaction.
-            Some(_) => None,
+            None => Some(builtin_digest.clone()),
+            Some(old) if old.source["kind"] == "builtin" => Some(builtin_digest.clone()),
+            Some(old) if old.source["identity"] == "team-scheduler-v1" => {
+                old.source["sha256"].as_str().map(str::to_owned)
+            }
+            // A legacy raw-file identity: the identity of the team and scheduler that revision recorded, so an
+            // unchanged file makes no revision and a later API ConfigureTeam stays current (T08S1-R-202).
+            Some(old) => Some(identity(
+                &old.team,
+                &hoh_core::schedule::Params::from_settings(Some(&old.scheduler)),
+            )),
         };
-        if previous_digest == Some(digest.as_str()) {
+        if previous_digest.as_deref() == Some(digest.as_str()) {
             return Ok(config);
         }
         shared.hooks.before_file_revision();

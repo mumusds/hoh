@@ -53,14 +53,52 @@ impl App {
         }
     }
 
+    /// The visible focus marker, `> 焦点 <scope> · `, once focus has been moved; empty before. The Team and Focus
+    /// overlays carry it in their titles because they cover the body's marker (T08S1-R-105).
+    pub(super) fn focus_mark(&self) -> String {
+        if self.focus_visible {
+            format!("> 焦点 {} · ", self.active_scope())
+        } else {
+            String::new()
+        }
+    }
+
     pub(super) fn bound_action(&self, key: KeyEvent) -> Option<Action> {
+        let spec = crate::keys::KeySpec::from_key_event(key);
         // Reserved keys are intrinsic even if a future caller supplies a bad map.
-        if crate::keys::KeySpec::from_key_event(key).is_some_and(|k| k.is_reserved()) {
+        if spec.is_some_and(|k| k.is_reserved()) {
             return None;
         }
+        // Text owners keep their text (T08S1-R-104): the key-settings and list-search fields edit it, the 1x1
+        // diagnosis forwards it to the layer beneath, and the Plan question gives it to the editor, whose scope
+        // validation keeps free of text and editing keys.
+        let text = spec.is_some_and(|k| k.is_text_input() || k.is_editing_key());
+        let scope = match self.stack.last() {
+            Some(Layer::Keybindings | Layer::ListSearch | Layer::Diagnosis) if text => return None,
+            Some(Layer::Question) if text => Scope::Editor,
+            _ => self.active_scope(),
+        };
         self.keymap
-            .resolve_event(self.active_scope(), key)
+            .resolve_event(scope, key)
             .and_then(Action::named)
+    }
+
+    /// The effective keys of `action` where `scope` is active (its own bindings and global ones), as every hint
+    /// names them (T08S1-R-106).
+    pub(super) fn key_hint(&self, action: Action, scope: Scope) -> String {
+        let id = action.spec().id;
+        let keys: Vec<String> = self
+            .keymap
+            .effective_bindings()
+            .iter()
+            .filter(|b| b.action == id && (b.scope == scope || b.scope == Scope::Global))
+            .map(|b| b.key.canonical_name())
+            .collect();
+        if keys.is_empty() {
+            "未绑定".to_owned()
+        } else {
+            keys.join("/")
+        }
     }
 
     pub(super) fn toggle_palette(&mut self) {
@@ -234,7 +272,7 @@ impl App {
         self.focus_visible = true;
     }
 
-    fn leave_body_focus(&mut self) {
+    pub(super) fn leave_body_focus(&mut self) {
         self.pop_layer(Layer::Body);
         if let Some(saved) = self.focus_bookmark.take() {
             self.anchor_identity = saved.identity;
@@ -401,8 +439,9 @@ impl App {
                     super::super::fold::visible(dialog.input.text())
                 ),
                 format!(
-                    "{} 保存 · Enter 保存 · Tab 移焦 · Esc 返回",
-                    if dialog.save_focus { ">" } else { " " }
+                    "{} 保存 · Enter 保存 · {} 移焦 · Esc 返回",
+                    if dialog.save_focus { ">" } else { " " },
+                    self.key_hint(Action::FocusNext, Scope::Dialog)
                 ),
             ];
             if let Some(error) = &dialog.error {
