@@ -1,6 +1,7 @@
 //! M4-T07 S1: the direct PTY keyboard clauses of AC-015-02. No TEST-015-02 name:
 //! the mouse and four-path matrix belong to S3. Product client/host, scripted Team, not live agents.
 
+pub(super) mod keybindings;
 pub(crate) mod sgr;
 pub(crate) mod tmux;
 pub(crate) mod transport;

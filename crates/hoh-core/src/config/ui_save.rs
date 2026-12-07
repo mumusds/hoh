@@ -1121,7 +1121,7 @@ mod tests {
 
     type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-    fn kb(action: &str, scope: &str, key: &str) -> Keybinding {
+    pub(super) fn kb(action: &str, scope: &str, key: &str) -> Keybinding {
         Keybinding {
             action: action.to_owned(),
             scope: scope.to_owned(),
@@ -1129,11 +1129,11 @@ mod tests {
         }
     }
 
-    fn accept_all(_: &[Keybinding]) -> Result<(), String> {
+    pub(super) fn accept_all(_: &[Keybinding]) -> Result<(), String> {
         Ok(())
     }
 
-    fn write_config(root: &Path, content: &str) -> R<PathBuf> {
+    pub(super) fn write_config(root: &Path, content: &str) -> R<PathBuf> {
         let dir = root.join(".hoh");
         std::fs::create_dir_all(&dir)?;
         let path = root.join(FILE);
@@ -2687,3 +2687,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod s1_tests;

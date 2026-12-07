@@ -1118,7 +1118,9 @@ async fn a_configuration_file_becomes_a_team_revision_at_the_hosts_start_and_at_
         )
     };
     let sha = |text: &str| {
-        let digest = <Sha256 as sha2::Digest>::digest(text.as_bytes());
+        let config = hoh_core::config::parse(text).expect("valid fixture");
+        let identity = json!({"team": config.team, "scheduler": config.scheduler});
+        let digest = <Sha256 as sha2::Digest>::digest(identity.to_string().as_bytes());
         digest
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -1974,5 +1976,127 @@ async fn a_team_change_takes_effect_at_a_paused_runs_checkpoint_without_a_resume
         log.0.lock().map(|h| h.clone()).unwrap_or_default(),
         Vec::new()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_016_03_ui_only_file_sync_keeps_team_revision_epochs_and_run_snapshot() -> R {
+    let dir = tempfile::Builder::new().prefix("m4t08s1-host-").tempdir()?;
+    std::fs::create_dir_all(dir.path().join(".hoh"))?;
+    let file = dir.path().join(".hoh/config.toml");
+    let original = "config_version = '1.0'\n[ui]\nmode_cycle = ['BUILD','PLAN']\n[team.developer]\nmodel = 'file-team'\n";
+    std::fs::write(&file, original)?;
+    let host = start_when_free(config(dir.path())).await?;
+    let run = started(&host, "s1-ui-original").await?;
+    let bindings_sql = format!(
+        "SELECT group_concat(role || ':' || role_epoch || ':' || config_revision, '|') FROM role_bindings WHERE run_id='{run}' ORDER BY role"
+    );
+    let bindings = query(dir.path(), &bindings_sql)?;
+    let snapshot_sql = format!("SELECT config_snapshot_json FROM runs WHERE run_id='{run}'");
+    let snapshot = query(dir.path(), &snapshot_sql)?;
+    let team_commands = query(
+        dir.path(),
+        "SELECT count(*) FROM commands WHERE kind='ConfigureTeam'",
+    )?;
+    hoh_core::config::ui_save::update_keybindings(
+        dir.path(),
+        &[hoh_core::config::Keybinding {
+            action: "palette.open".into(),
+            scope: "global".into(),
+            key: "Ctrl+O".into(),
+        }],
+        |_| Ok::<(), String>(()),
+    )?;
+    started(&host, "s1-ui-after-save").await?;
+    assert_eq!(
+        query(dir.path(), "SELECT max(revision) FROM team_revisions")?,
+        "1",
+        "ui-only edit must not configure team"
+    );
+    assert_eq!(
+        query(
+            dir.path(),
+            "SELECT count(*) FROM commands WHERE kind='ConfigureTeam'"
+        )?,
+        team_commands
+    );
+    assert_eq!(query(dir.path(), &bindings_sql)?, bindings);
+    assert_eq!(query(dir.path(), &snapshot_sql)?, snapshot);
+    host.shutdown().await;
+    let host = start_when_free(config(dir.path())).await?;
+    hoh_core::config::ui_save::restore_default_keybindings(dir.path(), |_| Ok::<(), String>(()))?;
+    started(&host, "s1-ui-restored").await?;
+    assert_eq!(
+        query(dir.path(), "SELECT max(revision) FROM team_revisions")?,
+        "1"
+    );
+    assert_eq!(
+        query(
+            dir.path(),
+            "SELECT count(*) FROM commands WHERE kind='ConfigureTeam'"
+        )?,
+        team_commands
+    );
+    assert_eq!(query(dir.path(), &bindings_sql)?, bindings);
+    assert_eq!(query(dir.path(), &snapshot_sql)?, snapshot);
+    assert_eq!(std::fs::read_to_string(&file)?, original);
+    // An actual team edit still goes through ConfigureTeam; old runs/Attempts are not rewritten.
+    std::fs::write(&file, original.replace("file-team", "changed-team"))?;
+    let next = started(&host, "s1-team-changed").await?;
+    assert_eq!(
+        query(dir.path(), "SELECT max(revision) FROM team_revisions")?,
+        "2"
+    );
+    assert_eq!(query(dir.path(), &bindings_sql)?, bindings);
+    assert_eq!(
+        query(
+            dir.path(),
+            &format!(
+                "SELECT config_revision || ':' || role_epoch || ':' || model FROM role_bindings WHERE run_id='{next}' AND role='developer'"
+            )
+        )?,
+        "2:1:changed-team"
+    );
+    host.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_016_03_first_ui_only_file_does_not_replace_the_builtin_team() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t08s1-first-ui-")
+        .tempdir()?;
+    let host = start_when_free(config(dir.path())).await?;
+    started(&host, "s1-before-first-ui").await?;
+    assert_eq!(
+        query(dir.path(), "SELECT max(revision) FROM team_revisions")?,
+        "0"
+    );
+    let commands = query(
+        dir.path(),
+        "SELECT count(*) FROM commands WHERE kind='ConfigureTeam'",
+    )?;
+    hoh_core::config::ui_save::update_keybindings(
+        dir.path(),
+        &[hoh_core::config::Keybinding {
+            action: "palette.open".into(),
+            scope: "global".into(),
+            key: "Ctrl+O".into(),
+        }],
+        |_| Ok::<(), String>(()),
+    )?;
+    started(&host, "s1-after-first-ui").await?;
+    assert_eq!(
+        query(dir.path(), "SELECT max(revision) FROM team_revisions")?,
+        "0"
+    );
+    assert_eq!(
+        query(
+            dir.path(),
+            "SELECT count(*) FROM commands WHERE kind='ConfigureTeam'"
+        )?,
+        commands
+    );
+    host.shutdown().await;
     Ok(())
 }

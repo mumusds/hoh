@@ -6167,3 +6167,6 @@ mod keyboard_tests;
 
 #[cfg(test)]
 mod wheel_tests;
+
+#[cfg(test)]
+mod keybinding_tests;
