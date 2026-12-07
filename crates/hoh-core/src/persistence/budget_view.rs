@@ -1,7 +1,9 @@
 //! DC-T10: one transactional snapshot, one admission rule for dispatch, pace, recovery and supervision.
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::{PersistError, sqlite_error};
 use crate::budget::{Budget, Ledger, Stop};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -172,12 +174,8 @@ impl View {
     }
 }
 
-fn rows(
-    conn: &Connection,
-    scope: &str,
-    id: &str,
-) -> Result<BTreeMap<String, Amount>, PersistError> {
-    let mut q = conn.prepare("SELECT kind,limit_value,used_value,reserved_value,price_known FROM budgets WHERE scope_kind=?1 AND scope_id=?2 ORDER BY kind").map_err(sqlite_error)?;
+fn rows(conn: &dyn Reads, scope: &str, id: &str) -> Result<BTreeMap<String, Amount>, PersistError> {
+    let mut q = conn.statement(ReadSql::BudgetAmounts)?;
     q.query_map(params![scope, id], |r| {
         Ok((
             r.get(0)?,
@@ -199,7 +197,7 @@ fn rows(
 
 /// Read-only Run-level budget rows from the single `budgets` query, inside the caller's read transaction.
 pub(super) fn run_caps(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
 ) -> Result<Vec<(String, Ledger, bool)>, PersistError> {
     Ok(rows(conn, "run", run_id)?

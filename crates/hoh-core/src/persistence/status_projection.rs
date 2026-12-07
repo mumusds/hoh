@@ -8,12 +8,14 @@
 //! - `last_accepted`: newest `candidate.accepted` event at `seq <= H`, with its historical requirement acceptance count
 //!   computed under that candidate's own spec via [`crate::verification::requirement_progress::aggregate`].
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::{PersistError, sqlite_error};
 use crate::verification::acceptance::Label;
 use crate::verification::requirement_progress::{
     AcFact, CandidateInput, FactSource, ProgressInput, RequirementInput, aggregate,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,18 +72,9 @@ pub struct LastAcceptedView {
     pub requirements_degraded: i64,
 }
 
-const BLOCKED_TASKS: &str = "SELECT count(*) FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED'";
-const RUN_TIMES: &str = "SELECT created_at, deadline_at FROM runs WHERE run_id = ?1";
-const BUDGET_RISKS: &str = "SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'budget.risk' AND seq <= ?2 ORDER BY seq DESC LIMIT 8";
-const PROJECT_REPO: &str = "SELECT repo_path FROM projects WHERE project_id = ?1";
-const LAST_ACCEPTED_CANDIDATE: &str = "SELECT c.candidate_id, c.spec_sha256 FROM events e JOIN candidates c ON c.candidate_id = json_extract(e.payload_json, '$.candidate_id') AND c.run_id = e.run_id WHERE e.run_id = ?1 AND e.kind = 'candidate.accepted' AND e.seq <= ?2 ORDER BY e.seq DESC LIMIT 1";
-const SPEC_BY_SHA: &str = "SELECT spec_id, revision FROM specs WHERE project_id = ?1 AND sha256 = ?2 ORDER BY revision DESC LIMIT 1";
-const SPEC_TASK_REQUIREMENTS: &str = "SELECT DISTINCT q.requirement_id FROM task_requirements q JOIN tasks t ON t.task_id = q.task_id WHERE t.run_id = ?1 AND q.spec_id = ?2";
-const CANDIDATE_AC_ROWS: &str = "SELECT ar.ac_id, ar.status, e.candidate_id = ar.candidate_id AND e.outcome = ar.status AND a.artifact_id IS NOT NULL FROM acceptance_results ar LEFT JOIN evidence e ON e.evidence_id = ar.evidence_id LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE ar.candidate_id = ?1 AND ar.spec_id = ?2 ORDER BY ar.rowid";
-
 /// Load `projection.status` for `run_id` at `watermark` inside `run_projection`'s read transaction.
 pub(super) fn load(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     project_id: &str,
     watermark: i64,
@@ -108,17 +101,19 @@ pub(super) fn load(
     })
 }
 
-fn blocked_tasks(conn: &Connection, run_id: &str) -> Result<i64, PersistError> {
-    conn.query_row(BLOCKED_TASKS, params![run_id], |r| r.get(0))
+fn blocked_tasks(conn: &dyn Reads, run_id: &str) -> Result<i64, PersistError> {
+    conn.statement(ReadSql::StatusBlockedTasks)?
+        .query_row(params![run_id], |r| r.get(0))
         .map_err(sqlite_error)
 }
 
-fn run_times(conn: &Connection, run_id: &str) -> Result<(String, Option<String>), PersistError> {
-    conn.query_row(RUN_TIMES, params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))
+fn run_times(conn: &dyn Reads, run_id: &str) -> Result<(String, Option<String>), PersistError> {
+    conn.statement(ReadSql::StatusRunTimes)?
+        .query_row(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(sqlite_error)
 }
 
-fn budget_caps(conn: &Connection, run_id: &str) -> Result<Vec<BudgetCapView>, PersistError> {
+fn budget_caps(conn: &dyn Reads, run_id: &str) -> Result<Vec<BudgetCapView>, PersistError> {
     Ok(super::budget_view::run_caps(conn, run_id)?
         .into_iter()
         .map(|(kind, ledger, price_known)| BudgetCapView {
@@ -132,11 +127,11 @@ fn budget_caps(conn: &Connection, run_id: &str) -> Result<Vec<BudgetCapView>, Pe
 }
 
 fn budget_risks(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     watermark: i64,
 ) -> Result<Vec<BudgetRiskView>, PersistError> {
-    let mut stmt = conn.prepare(BUDGET_RISKS).map_err(sqlite_error)?;
+    let mut stmt = conn.statement(ReadSql::StatusBudgetRisks)?;
     let rows = stmt
         .query_map(params![run_id, watermark], |r| {
             Ok((
@@ -166,22 +161,22 @@ fn budget_risks(
     Ok(out)
 }
 
-fn project_repo(conn: &Connection, project_id: &str) -> Result<Option<String>, PersistError> {
-    conn.query_row(PROJECT_REPO, params![project_id], |r| r.get(0))
+fn project_repo(conn: &dyn Reads, project_id: &str) -> Result<Option<String>, PersistError> {
+    conn.statement(ReadSql::StatusProjectRepo)?
+        .query_row(params![project_id], |r| r.get(0))
         .optional()
         .map_err(sqlite_error)
 }
 
 fn last_accepted(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     project_id: &str,
     watermark: i64,
 ) -> Result<Option<LastAcceptedView>, PersistError> {
     let found: Option<(String, String)> = conn
-        .query_row(LAST_ACCEPTED_CANDIDATE, params![run_id, watermark], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .statement(ReadSql::StatusLastAcceptedCandidate)?
+        .query_row(params![run_id, watermark], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(sqlite_error)?;
     let Some((candidate_id, spec_sha)) = found else {
@@ -234,23 +229,24 @@ fn last_accepted(
 }
 
 fn spec_by_sha(
-    conn: &Connection,
+    conn: &dyn Reads,
     project_id: &str,
     spec_sha: &str,
 ) -> Result<Option<(String, i64)>, PersistError> {
-    conn.query_row(SPEC_BY_SHA, params![project_id, spec_sha], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })
-    .optional()
-    .map_err(sqlite_error)
+    conn.statement(ReadSql::StatusSpecBySha)?
+        .query_row(params![project_id, spec_sha], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .map_err(sqlite_error)
 }
 
 fn spec_task_requirements(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     spec_id: &str,
 ) -> Result<BTreeSet<String>, PersistError> {
-    let mut stmt = conn.prepare(SPEC_TASK_REQUIREMENTS).map_err(sqlite_error)?;
+    let mut stmt = conn.statement(ReadSql::StatusSpecTaskRequirements)?;
     let rows = stmt
         .query_map(params![run_id, spec_id], |r| r.get(0))
         .map_err(sqlite_error)?;
@@ -258,11 +254,11 @@ fn spec_task_requirements(
 }
 
 fn candidate_ac_rows(
-    conn: &Connection,
+    conn: &dyn Reads,
     candidate_id: &str,
     spec_id: &str,
 ) -> Result<BTreeMap<String, Label>, PersistError> {
-    let mut stmt = conn.prepare(CANDIDATE_AC_ROWS).map_err(sqlite_error)?;
+    let mut stmt = conn.statement(ReadSql::StatusCandidateAcRows)?;
     let rows = stmt
         .query_map(params![candidate_id, spec_id], |r| {
             Ok((
