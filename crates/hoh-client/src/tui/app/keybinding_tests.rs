@@ -69,6 +69,7 @@ fn test_016_03_tab_completes_only_unique_prefix_and_moves_visible_focus() {
     assert!(app.take_requests().is_empty());
     app.key(ctrl('c'));
     typed(&mut app, "draft ? / f y n");
+    app.refusal = Some("prior submission refused".into());
     app.key(key(KeyCode::Tab));
     assert!(screen(&app, 120, 30).join("\n").contains("焦点 list"));
     app.key(key(KeyCode::Tab));
@@ -83,11 +84,21 @@ fn test_016_03_tab_completes_only_unique_prefix_and_moves_visible_focus() {
 
 #[test]
 fn test_016_03_client_save_reload_restart_restore_and_mode_cycle() {
-    let dir =
-        project("# keep me\n[ui]\nmode_cycle = ['BUILD','PLAN']\n[budget]\nmax_iterations = 7\n");
+    let dir = project(
+        "# keep me\n[team.developer]\nmodel = 'kept-model'\nprompt = '.hoh/prompts/developer.md'\n[ui]\nmode_cycle = ['BUILD','PLAN']\n[budget]\nmax_iterations = 7\n",
+    );
     let path = dir.path().join(hoh_core::config::FILE);
     let original = std::fs::read(&path).unwrap();
+    std::fs::create_dir_all(dir.path().join(".hoh/prompts")).unwrap();
+    let prompt = dir.path().join(".hoh/prompts/developer.md");
+    std::fs::write(&prompt, "fixture Prompt").unwrap();
     let mut app = App::open(dir.path());
+    assert!(
+        app.configuration_error.is_none(),
+        "{:?}",
+        app.configuration_error
+    );
+    assert_eq!(app.mode_cycle, ["BUILD", "PLAN"]);
     typed(&mut app, "draft");
     for line in [
         "palette.open global Ctrl+O",
@@ -115,6 +126,7 @@ fn test_016_03_client_save_reload_restart_restore_and_mode_cycle() {
     assert!(reopened.palette.is_some());
     choose(&mut reopened, "keybindings.reset");
     assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(prompt).unwrap(), "fixture Prompt");
     reopened.key(ctrl('p'));
     assert!(reopened.palette.is_some());
 }
@@ -188,4 +200,31 @@ fn test_016_03_real_registry_override_replaces_defaults_in_every_scope() {
     assert_ne!(app.palette, before, "explicit dialog override works");
     app.key(key(KeyCode::Esc));
     assert_eq!(app.editor_text(), "/he");
+}
+
+#[test]
+fn s1_301_committed_warning_applies_and_reloads_the_client_map() {
+    let dir = project("[ui]\nmouse=false\n");
+    let mut app = App::open(dir.path());
+    let outcome = hoh_core::config::ui_save::update_keybindings(
+        dir.path(),
+        &[hoh_core::config::Keybinding {
+            action: "palette.open".into(),
+            scope: "global".into(),
+            key: "Ctrl+O".into(),
+        }],
+        |bindings| app.keymap.validate_overrides(bindings).map(|_| ()),
+    )
+    .unwrap();
+    app.finish_key_save(Err(
+        hoh_core::config::ui_save::UiSaveError::CommittedDirSyncFailed {
+            outcome: Box::new(outcome),
+            source: std::io::Error::other("injected directory fsync error"),
+        },
+    ));
+    assert!(screen(&app, 160, 30).join("\n").contains("fsync"));
+    app.key(ctrl('p'));
+    assert!(app.palette.is_none());
+    app.key(ctrl('o'));
+    assert!(app.palette.is_some());
 }

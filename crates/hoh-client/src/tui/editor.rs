@@ -112,7 +112,7 @@ impl Editor {
             .sum()
     }
 
-    #[cfg(test)]
+    /// Byte cursor for prefix completion; editor edits still own the cursor.
     pub fn cursor_byte(&self) -> usize {
         self.inner.cursor()
     }

@@ -7,6 +7,8 @@
 //! loop does in order. The Ctrl+C choice offers only "脱离" with no run attached; attached (docs/adr/ADR-021.md decision
 //! 10) the run's events are shown and counted on the status bar, and the choice also offers "暂停" and "取消任务".
 
+mod bindings;
+
 use super::actions::{ACTIONS, Action};
 use super::editor::{Editor, cells as grapheme_cells};
 use super::history::History;
@@ -1191,6 +1193,9 @@ enum View {
 /// (ADR-041 DC-M4T02). Opening pushes; closing pops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layer {
+    Body,
+    Keybindings,
+    ListSearch,
     Team,
     Focus,
     RunPicker,
@@ -1429,6 +1434,12 @@ struct Search {
 
 #[derive(Debug)]
 pub struct App {
+    keymap: crate::keymap::Keymap,
+    configuration_error: Option<hoh_core::config::ConfigError>,
+    binding_dialog: Option<bindings::BindingDialog>,
+    list_filter: Option<bindings::ListFilter>,
+    focus_bookmark: Option<bindings::FocusBookmark>,
+    focus_visible: bool,
     root: Option<std::path::PathBuf>,
     settings: Option<super::settings::Settings>,
     project: String,
@@ -1567,6 +1578,12 @@ impl App {
             .into_iter()
             .collect();
         App {
+            keymap: super::actions::default_keymap(),
+            configuration_error: None,
+            binding_dialog: None,
+            list_filter: None,
+            focus_bookmark: None,
+            focus_visible: false,
             root: None,
             settings: None,
             project,
@@ -1653,10 +1670,9 @@ impl App {
         let mut app = App::new(name, History::load(project));
         app.mode = mode_of(project);
         app.root = Some(project.to_path_buf());
-        if let Ok(config) = hoh_core::config::load(project) {
-            app.mode_cycle = config.ui.mode_cycle;
-            app.statusline = config.ui.statusline;
-            app.statusline_fields = config.ui.statusline_fields;
+        if let Err(error) = app.reload_ui() {
+            app.say(format!("REQ-018 配置无效：{error}"));
+            app.configuration_error = Some(error);
         }
         app
     }
@@ -3159,7 +3175,8 @@ impl App {
                 && matches!((layer, key.code),
                     (Some(Layer::Search), KeyCode::Char('c' | 'g'))
                     | (Some(Layer::Detach | Layer::Target | Layer::RunPicker), KeyCode::Char('c'))
-                    | (Some(Layer::Palette), KeyCode::Char('p' | 'c')))));
+                    | (Some(Layer::Palette), KeyCode::Char('c'))))
+                || (layer == Some(Layer::Palette) && self.bound_action(*key) == Some(Action::PaletteOpen)));
         let exit = match input {
             Input::Key(key)
                 if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::ALT) =>
@@ -3218,6 +3235,9 @@ impl App {
         self.withdraw_target_picker();
         self.stack.clear();
         self.search = None;
+        self.binding_dialog = None;
+        self.list_filter = None;
+        self.focus_bookmark = None;
         self.slash = None;
         self.palette = None;
         self.menu = None;
@@ -3245,10 +3265,26 @@ impl App {
 
     /// Give `key` to the top layer, or to the editor when the stack is empty.
     fn dispatch_top(&mut self, key: KeyEvent) -> Option<Exit> {
+        if let Some(action) = self.bound_action(key) {
+            self.apply_action(action);
+            return None;
+        }
         let Some(layer) = self.stack.last().copied() else {
             return self.editor_key(key);
         };
         match layer {
+            Layer::Body => {
+                self.body_key(key);
+                None
+            }
+            Layer::Keybindings => {
+                self.binding_key(key);
+                None
+            }
+            Layer::ListSearch => {
+                self.list_search_key(key);
+                None
+            }
             Layer::Detach => self.menu_key(key),
             Layer::Settings => {
                 self.settings_key(key);
@@ -3303,10 +3339,7 @@ impl App {
                 self.pop_layer(Layer::Baseline);
                 self.ctrl_c();
             }
-            KeyCode::Char('p') if ctrl => {
-                self.palette = Some(0);
-                self.push_layer(Layer::Palette);
-            }
+
             _ => {}
         }
     }
@@ -3337,10 +3370,7 @@ impl App {
                 self.pop_layer(Layer::Drawer);
                 self.ctrl_c();
             }
-            KeyCode::Char('p') if ctrl => {
-                self.palette = Some(0);
-                self.push_layer(Layer::Palette);
-            }
+
             _ => {}
         }
     }
@@ -3381,19 +3411,6 @@ impl App {
             return self.dispatch_top(key);
         }
         let options = self.question_options();
-        if key.code == KeyCode::Tab && !options.is_empty() {
-            let next = self
-                .question_choice
-                .as_ref()
-                .and_then(|(q, c)| {
-                    options
-                        .iter()
-                        .position(|(id, choice, _)| id == q && choice == c)
-                })
-                .map_or(0, |i| (i + 1) % options.len());
-            self.question_choice = Some((options[next].0.clone(), options[next].1.clone()));
-            return None;
-        }
         if let Some((q, c)) = self.question_choice.clone() {
             let selected = options
                 .iter()
@@ -3505,12 +3522,7 @@ impl App {
     /// Keys of the 1×1 diagnosis. Anything else is given to the layer underneath, then this
     /// layer is put back unless that key opened the detach menu.
     fn diagnosis_key(&mut self, key: KeyEvent) -> Option<Exit> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('p') if ctrl => {
-                self.diag_scroll = self.diag_scroll.saturating_add(1);
-                None
-            }
             KeyCode::Down => {
                 self.diag_scroll = self.diag_scroll.saturating_add(1);
                 None
@@ -3671,46 +3683,19 @@ impl App {
         let plain = !ctrl && !key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('c') if ctrl => self.ctrl_c(),
-            KeyCode::Char('p') if ctrl => {
-                if self.tiny_frame() {
-                    self.diag_scroll = 0;
-                    self.palette = None;
-                    self.pop_layer(Layer::Palette);
-                    self.push_layer(Layer::Diagnosis);
-                } else {
-                    self.palette = Some(0);
-                    self.push_layer(Layer::Palette);
-                }
-            }
-            KeyCode::Char('n') if ctrl => self.bump_anchor(),
+
             KeyCode::Char('j') if ctrl => {
                 self.editor.insert("\n");
                 self.browsing = None;
                 self.update_slash();
             }
-            KeyCode::Char('r') if ctrl => {
-                self.slash = None;
-                self.pop_layer(Layer::Slash);
-                self.search = Some(Search {
-                    query: String::new(),
-                    found: None,
-                    draft: self.editor.text().to_owned(),
-                });
-                self.push_layer(Layer::Search);
-            }
+
             KeyCode::Char(c) if plain => {
                 self.editor.insert(c.encode_utf8(&mut [0; 4]));
                 self.browsing = None;
                 self.update_slash();
             }
-            KeyCode::BackTab => {
-                if self.has_run() {
-                    let id = self.open_exchange("切换模式");
-                    self.push_request(id, Request::CycleMode);
-                } else {
-                    self.mode = self.next_mode();
-                }
-            }
+
             KeyCode::Enter => self.submit(),
             KeyCode::Backspace => {
                 self.editor.backspace();
@@ -3818,12 +3803,6 @@ impl App {
         };
         let total = self.history.entries().len();
         match key.code {
-            KeyCode::Char('r') if ctrl => {
-                let before = search.found.unwrap_or(total);
-                if let Some(i) = self.history.search(&search.query, before) {
-                    search.found = Some(i);
-                }
-            }
             KeyCode::Esc => {
                 let draft = std::mem::take(&mut search.draft);
                 self.editor.set(&draft);
@@ -3905,7 +3884,8 @@ impl App {
             return;
         };
         match layer {
-            Layer::Diagnosis
+            Layer::Body
+            | Layer::Diagnosis
             | Layer::Detach
             | Layer::RunPicker
             | Layer::Palette
@@ -3914,6 +3894,8 @@ impl App {
             | Layer::Settings
             | Layer::Baseline
             | Layer::Drawer => {}
+            Layer::Keybindings => self.binding_paste(text),
+            Layer::ListSearch => self.list_search_paste(text),
             Layer::Search => self.paste_into_search(text),
             Layer::Question | Layer::RejectNote | Layer::Slash | Layer::Team | Layer::Focus => {
                 if self.editor_on_screen() {
@@ -3960,7 +3942,12 @@ impl App {
         match self.stack.last().copied() {
             None
             | Some(
-                Layer::Team | Layer::Focus | Layer::Slash | Layer::Question | Layer::RejectNote,
+                Layer::Body
+                | Layer::Team
+                | Layer::Focus
+                | Layer::Slash
+                | Layer::Question
+                | Layer::RejectNote,
             ) => self.scroll_body(older),
             Some(Layer::Settings) => {
                 if let Some(settings) = self.settings.as_mut() {
@@ -4710,8 +4697,8 @@ impl App {
         self.anchor_offset = self.anchor_offset.saturating_add(1);
     }
 
-    /// Run the palette's row `selected` by its [`Action`]. Client state only: nothing is posted,
-    /// and a drawer only asks for a read-only page.
+    /// Run the palette's row by its registry Action. Host actions queue the existing typed
+    /// request for the event loop; drawers only ask for read-only pages.
     fn apply_palette(&mut self, selected: usize) {
         self.pop_layer(Layer::Palette);
         self.palette = None;
@@ -4782,6 +4769,18 @@ impl App {
                 }
             }
             Action::StatuslineCycle => self.cycle_statusline(),
+            Action::PaletteOpen => self.toggle_palette(),
+            Action::KeybindingsEdit => self.open_keybindings(),
+            Action::KeybindingsReset => self.reset_keybindings(),
+            Action::ModeCycle => self.cycle_mode(),
+            Action::HistorySearch => self.history_search(),
+            Action::AnchorNext => self.bump_anchor(),
+            Action::ListSearch => self.open_list_search(),
+            Action::Help => {
+                let id = self.open_exchange("/help");
+                self.information(&id, "/help");
+            }
+            Action::FocusNext => self.next_focus(),
         }
     }
 
@@ -4911,7 +4910,7 @@ impl App {
                 self.palette = None;
                 self.apply_palette(selected);
             }
-            KeyCode::Esc | KeyCode::Char('p') if ctrl || key.code == KeyCode::Esc => {
+            KeyCode::Esc => {
                 self.palette = None;
                 self.pop_layer(Layer::Palette);
             }
@@ -4969,10 +4968,7 @@ impl App {
                 self.pop_layer(Layer::Focus);
                 self.ctrl_c();
             }
-            KeyCode::Char('p') if ctrl => {
-                self.palette = Some(0);
-                self.push_layer(Layer::Palette);
-            }
+
             _ => {}
         }
         None
@@ -4994,10 +4990,7 @@ impl App {
                 self.pop_layer(Layer::Team);
             }
             KeyCode::Char('c') if ctrl => self.ctrl_c(),
-            KeyCode::Char('p') if ctrl => {
-                self.palette = Some(0);
-                self.push_layer(Layer::Palette);
-            }
+
             _ => return false,
         }
         true
@@ -5045,12 +5038,7 @@ impl App {
                 self.pop_layer(Layer::Status);
                 self.ctrl_c();
             }
-            KeyCode::Char('p') if ctrl => {
-                self.status_page = false;
-                self.pop_layer(Layer::Status);
-                self.palette = Some(0);
-                self.push_layer(Layer::Palette);
-            }
+
             _ => {}
         }
     }
@@ -5187,6 +5175,9 @@ impl App {
         }
         if let Some(refusal) = self.refusal.as_ref().or(self.input_hint.as_ref()) {
             blocks.push(BodyBlock::Pinned(refusal.clone()));
+        }
+        if self.focus_visible {
+            blocks.push(BodyBlock::Pinned(format!("> 焦点 {}", self.active_scope())));
         }
         blocks
     }
@@ -5569,7 +5560,10 @@ impl App {
         self.stack.iter().any(|layer| {
             matches!(
                 layer,
-                Layer::Team
+                Layer::Body
+                    | Layer::Keybindings
+                    | Layer::ListSearch
+                    | Layer::Team
                     | Layer::Focus
                     | Layer::RunPicker
                     | Layer::Palette
@@ -5612,6 +5606,9 @@ impl App {
     fn cover(&self, frame: &mut Frame, body: Rect) {
         for layer in &self.stack {
             match layer {
+                Layer::Body => {}
+                Layer::Keybindings => self.draw_bindings(frame, body),
+                Layer::ListSearch => self.draw_list_search(frame, body),
                 Layer::RunPicker => {
                     if let Some(picker) = &self.picker {
                         Self::draw_picker(frame, body, picker);
@@ -5640,7 +5637,7 @@ impl App {
                             frame,
                             body,
                             " 命令面板 · ↑↓ 选择 · Enter 执行 · Esc 返回 ",
-                            &super::actions::palette_labels(),
+                            &super::actions::palette_labels(&self.keymap),
                             selected,
                         );
                     }

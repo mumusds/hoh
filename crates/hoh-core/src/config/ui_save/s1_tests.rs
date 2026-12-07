@@ -229,3 +229,11 @@ fn test_016_03_crash_after_temp_fsync_leaves_only_complete_original_and_temp() -
     );
     Ok(())
 }
+
+#[test]
+fn s1_204_permission_denied_probe_keeps_the_owner_alive() {
+    assert!(pid_probe_is_alive(Err(rustix::io::Errno::PERM)));
+    assert!(pid_probe_is_alive(Ok(())));
+    assert!(!pid_probe_is_alive(Err(rustix::io::Errno::SRCH)));
+    assert!(pid_probe_is_alive(Err(rustix::io::Errno::IO)));
+}
