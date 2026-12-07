@@ -93,6 +93,15 @@ pub(in crate::persistence) enum ReadSql {
     RunIssues,
     ProgressTaskRequirements,
     PreviousSpec,
+    StatusBlockedTasks,
+    StatusRunTimes,
+    StatusBudgetRisks,
+    StatusProjectRepo,
+    StatusLastAcceptedCandidate,
+    StatusSpecBySha,
+    StatusSpecTaskRequirements,
+    StatusCandidateAcRows,
+    BudgetAmounts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +121,7 @@ pub(in crate::persistence) enum RouteSql {
 }
 
 impl ReadSql {
-    pub(in crate::persistence) const ALL: [ReadSql; 88] = [
+    pub(in crate::persistence) const ALL: [ReadSql; 97] = [
         ReadSql::H,
         ReadSql::SnapshotRunSpec,
         ReadSql::SnapshotScope,
@@ -201,6 +210,15 @@ impl ReadSql {
         ReadSql::RunIssues,
         ReadSql::ProgressTaskRequirements,
         ReadSql::PreviousSpec,
+        ReadSql::StatusBlockedTasks,
+        ReadSql::StatusRunTimes,
+        ReadSql::StatusBudgetRisks,
+        ReadSql::StatusProjectRepo,
+        ReadSql::StatusLastAcceptedCandidate,
+        ReadSql::StatusSpecBySha,
+        ReadSql::StatusSpecTaskRequirements,
+        ReadSql::StatusCandidateAcRows,
+        ReadSql::BudgetAmounts,
     ];
 
     pub(in crate::persistence) const fn sql(self) -> &'static str {
@@ -569,6 +587,29 @@ impl ReadSql {
             }
             ReadSql::PreviousSpec => {
                 "SELECT spec_id FROM specs WHERE project_id = ?1 AND revision < ?2 ORDER BY revision DESC LIMIT 1"
+            }
+            ReadSql::StatusBlockedTasks => {
+                "SELECT count(*) FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED'"
+            }
+            ReadSql::StatusRunTimes => "SELECT created_at, deadline_at FROM runs WHERE run_id = ?1",
+            ReadSql::StatusBudgetRisks => {
+                "SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'budget.risk' AND seq <= ?2 ORDER BY seq DESC LIMIT 8"
+            }
+            ReadSql::StatusProjectRepo => "SELECT repo_path FROM projects WHERE project_id = ?1",
+            ReadSql::StatusLastAcceptedCandidate => {
+                "SELECT c.candidate_id, c.spec_sha256 FROM events e JOIN candidates c ON c.candidate_id = json_extract(e.payload_json, '$.candidate_id') AND c.run_id = e.run_id WHERE e.run_id = ?1 AND e.kind = 'candidate.accepted' AND e.seq <= ?2 ORDER BY e.seq DESC LIMIT 1"
+            }
+            ReadSql::StatusSpecBySha => {
+                "SELECT spec_id, revision FROM specs WHERE project_id = ?1 AND sha256 = ?2 ORDER BY revision DESC LIMIT 1"
+            }
+            ReadSql::StatusSpecTaskRequirements => {
+                "SELECT DISTINCT q.requirement_id FROM task_requirements q JOIN tasks t ON t.task_id = q.task_id WHERE t.run_id = ?1 AND q.spec_id = ?2"
+            }
+            ReadSql::StatusCandidateAcRows => {
+                "SELECT ar.ac_id, ar.status, e.candidate_id = ar.candidate_id AND e.outcome = ar.status AND a.artifact_id IS NOT NULL FROM acceptance_results ar LEFT JOIN evidence e ON e.evidence_id = ar.evidence_id LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE ar.candidate_id = ?1 AND ar.spec_id = ?2 ORDER BY ar.rowid"
+            }
+            ReadSql::BudgetAmounts => {
+                "SELECT kind,limit_value,used_value,reserved_value,price_known FROM budgets WHERE scope_kind=?1 AND scope_id=?2 ORDER BY kind"
             }
         }
     }

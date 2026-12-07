@@ -33,6 +33,11 @@ SCOPE = {
     'activity_projection': ('load', 'binding_window', 'in_flight', 'latest_session_model', 'latest_marks'),
     'issues': ('world', 'issues', 'judged'),
     'requirement_progress': ('load', 'judged_issues', 'task_requirement_ids', 'previous_requirement_ids'),
+    # S3 STEP 0: M4-T06 S4's new component and its shared budget dependency (CR-056).
+    'status_projection': ('load', 'blocked_tasks', 'run_times', 'budget_caps', 'budget_risks',
+                          'project_repo', 'last_accepted', 'spec_by_sha', 'spec_task_requirements',
+                          'candidate_ac_rows'),
+    'budget_view': ('rows', 'run_caps'),
 }
 HELPERS = {'trace': ('rows',), 'activity_projection': ('latest_marks',)}
 
@@ -62,6 +67,11 @@ def compare(old, new, modules):
     for module in modules:
         sources = [source(c, module + '.rs') for c in (old, new)]
         fns = [base.functions(s, SCOPE[module]) for s in sources]
+        if module == 'budget_view':
+            loads = [base.functions(s, ('load',))['load'] for s in sources]
+            assert [base.compact(part) for part in loads[0]] == [base.compact(part) for part in loads[1]], \
+                'budget_view::load: writer signature or body changed'
+            print('PASS budget_view::load: unchanged writer signature and body')
         for name in SCOPE[module]:
             assert re.search(r'(?:conn|tx|db):&dynReads[,)]', base.compact(fns[1][name][0])), f'{module}::{name}: not &dyn Reads'
             before, after = [reads(s, module, name) for s in sources]

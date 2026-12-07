@@ -443,3 +443,248 @@ fn test_023_01_dc4_injected_state_writer_is_refused() -> R {
     }
     Ok(())
 }
+
+// CR-056 section 4: mutate a copy of the actual sources, never the checkout under test.
+fn cr056_source<'a>(all: &'a mut [(String, String)], file: &str) -> R<&'a mut String> {
+    all.iter_mut()
+        .find(|(name, _)| name == file)
+        .map(|(_, source)| source)
+        .ok_or_else(|| format!("missing source: {file}").into())
+}
+
+fn cr056_refusal(case: &str, all: &[(String, String)], expected: &str) -> R {
+    let refusal = std::panic::catch_unwind(|| audit(all));
+    let Some(error) = refusal.err() else {
+        println!("CR056 {case}: escaped audit");
+        return Err(format!("{case}: budget mutant escaped audit").into());
+    };
+    let message = error
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| error.downcast_ref::<&str>().copied())
+        .ok_or("panic message")?;
+    println!("CR056 {case}: {message}");
+    if message.contains(expected) {
+        Ok(())
+    } else {
+        Err(format!("{case}: expected {expected}, got {message}").into())
+    }
+}
+
+fn cr056_arm(source: &str) -> R<&str> {
+    let start = source
+        .find("ReadSql::BudgetAmounts =>")
+        .ok_or("budget arm")?;
+    let end = start + source[start..].find('}').ok_or("budget arm end")? + 1;
+    Ok(&source[start..end])
+}
+
+#[test]
+fn test_023_01_cr056_n1_other_budget_text() -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "query_sql/read_sql.rs")?
+        .push_str("\nconst OTHER: &str = \"SELECT limit_value FROM budgets\";\n");
+    cr056_refusal(
+        "N1",
+        &all,
+        "private budget access in query_sql/read_sql.rs: limit_value",
+    )
+}
+
+#[test]
+fn test_023_01_cr056_n2_duplicate_arm() -> R {
+    let mut unexpected = Vec::new();
+    for spaced in [false, true] {
+        let mut all = sources()?;
+        let source = cr056_source(&mut all, "query_sql/read_sql.rs")?;
+        let arm = cr056_arm(source)?.to_owned();
+        source.push_str(&if spaced {
+            arm.replace(" =>", "  \n =>")
+        } else {
+            arm
+        });
+        if let Err(error) = cr056_refusal(
+            if spaced { "N2-space" } else { "N2" },
+            &all,
+            "budget view statement changed: query_sql/read_sql.rs",
+        ) {
+            unexpected.push(error.to_string());
+        }
+    }
+    if unexpected.is_empty() {
+        Ok(())
+    } else {
+        Err(unexpected.join("; ").into())
+    }
+}
+
+#[test]
+fn test_023_01_cr056_n3_changed_or_extended_text() -> R {
+    let mut unexpected = Vec::new();
+    for (case, from, to) in [
+        ("N3-changed", "ORDER BY kind", "ORDER BY scope_id"),
+        ("N3-suffix", "ORDER BY kind", "ORDER BY kind DESC"),
+        (
+            "N3-prefix",
+            "SELECT kind,limit_value",
+            "WITH budgets AS (SELECT 1) SELECT kind,limit_value",
+        ),
+    ] {
+        let mut all = sources()?;
+        let source = cr056_source(&mut all, "query_sql/read_sql.rs")?;
+        let arm = cr056_arm(source)?.to_owned();
+        assert_eq!(arm.matches(from).count(), 1);
+        *source = source.replacen(&arm, &arm.replace(from, to), 1);
+        if let Err(error) = cr056_refusal(
+            case,
+            &all,
+            "budget view statement changed: query_sql/read_sql.rs",
+        ) {
+            unexpected.push(error.to_string());
+        }
+    }
+    if unexpected.is_empty() {
+        Ok(())
+    } else {
+        Err(unexpected.join("; ").into())
+    }
+}
+
+#[test]
+fn test_023_01_cr056_n4_other_variant_carries_text() -> R {
+    let mut all = sources()?;
+    let source = cr056_source(&mut all, "query_sql/read_sql.rs")?;
+    let arm = cr056_arm(source)?.to_owned();
+    *source = source.replacen(
+        &arm,
+        &format!(
+            "ReadSql::BudgetAmounts => {{ \"SELECT 1\" }}\n{}",
+            arm.replace("ReadSql::BudgetAmounts", "ReadSql::Other")
+        ),
+        1,
+    );
+    cr056_refusal(
+        "N4",
+        &all,
+        "budget view statement changed: query_sql/read_sql.rs",
+    )
+}
+
+#[test]
+fn test_023_01_cr056_n5_status_executes_variant() -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "status_projection.rs")?
+        .push_str("\nfn bypass(db: &dyn Reads) { db.statement(ReadSql::BudgetAmounts); }\n");
+    cr056_refusal(
+        "N5",
+        &all,
+        "budget view statement used outside budget_view.rs: status_projection.rs",
+    )
+}
+
+#[test]
+fn test_023_01_cr056_n6_alias() -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "inputs.rs")?.push_str(
+        "\nuse super::query_sql::read_sql::ReadSql::BudgetAmounts as X;\nfn bypass(db: &dyn Reads) { db.statement(X); }\n");
+    cr056_refusal(
+        "N6",
+        &all,
+        "budget view statement used outside budget_view.rs: inputs.rs",
+    )
+}
+
+#[test]
+fn test_023_01_cr056_n7_glob() -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "inputs.rs")?.push_str(
+        "\nuse super::query_sql::read_sql::ReadSql::*;\nfn bypass(db: &dyn Reads) { db.statement(BudgetAmounts); }\n");
+    cr056_refusal(
+        "N7",
+        &all,
+        "budget view statement used outside budget_view.rs: inputs.rs",
+    )
+}
+
+#[test]
+fn test_023_01_cr056_n8_product_after_test_item() -> R {
+    let mut all = sources()?;
+    let source = cr056_source(&mut all, "inputs.rs")?;
+    let marker = source.find("#[cfg(test)]").ok_or("test marker")?;
+    let end = marker + source[marker..].find("mod tests;").ok_or("test item")? + "mod tests;".len();
+    source.insert_str(
+        end,
+        "\nfn bypass(db: &dyn Reads) { db.statement(ReadSql::BudgetAmounts); }\n",
+    );
+    cr056_refusal(
+        "N8",
+        &all,
+        "budget view statement used outside budget_view.rs: inputs.rs",
+    )
+}
+
+#[test]
+fn test_023_01_cr056_n9_second_view_use() -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "budget_view.rs")?
+        .push_str("\nfn bypass(db: &dyn Reads) { db.statement(ReadSql::BudgetAmounts); }\n");
+    cr056_refusal(
+        "N9",
+        &all,
+        "budget view statement count changed: budget_view.rs",
+    )
+}
+
+#[test]
+fn test_023_01_cr056_n10_second_run_caps_caller() -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "inputs.rs")?
+        .push_str("\nfn bypass(db: &dyn Reads) { super::budget_view::run_caps(db, \"r\"); }\n");
+    cr056_refusal("N10", &all, "budget_view::run_caps call sites changed")
+}
+
+#[test]
+fn test_023_01_cr056_p1_only_complete_identifiers_count() -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "inputs.rs")?
+        .push_str("\nstruct TaskBudgetAmounts;\nstruct BudgetAmountsX;\n");
+    audit(&all)?;
+    println!("CR056 P1: accepted");
+    Ok(())
+}
+
+#[test]
+fn test_023_01_cr056_p2_test_item_is_omitted() -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "inputs.rs")?
+        .push_str("\n#[cfg(test)]\nfn only_a_test() { let _ = ReadSql::BudgetAmounts; }\n");
+    audit(&all)?;
+    println!("CR056 P2: accepted");
+    Ok(())
+}
+
+#[test]
+fn test_023_01_cr056_accepts_unbraced_arm() -> R {
+    let mut all = sources()?;
+    let source = cr056_source(&mut all, "query_sql/read_sql.rs")?;
+    let arm = cr056_arm(source)?.to_owned();
+    *source = source.replacen(&arm, &arm.replace(['{', '}'], ""), 1);
+    audit(&all)
+}
+
+#[test]
+fn test_023_01_cr056_pins_registry_count() -> R {
+    let mut all = sources()?;
+    source_extra_registry_use(&mut all)?;
+    cr056_refusal(
+        "registry-count",
+        &all,
+        "budget view statement count changed: query_sql/read_sql.rs",
+    )
+}
+
+fn source_extra_registry_use(all: &mut [(String, String)]) -> R {
+    cr056_source(all, "query_sql/read_sql.rs")?
+        .push_str("\nconst EXTRA: ReadSql = ReadSql::BudgetAmounts;\n");
+    Ok(())
+}
