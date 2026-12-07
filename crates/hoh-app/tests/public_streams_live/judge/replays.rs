@@ -1,0 +1,373 @@
+//! DC-S2C-JUDGE: recorded native frames through the product normaliser, never hand-written persisted parts.
+use super::*;
+use hoh_agents::compat::{self, Agent, AgentEntry, CompatManifest, Suite, SuiteCase, SuiteStatus};
+use hoh_agents::public_stream::{Mode, Normalizer};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+fn normalizer(mode: Mode, version: &str, coalesce: bool) -> Normalizer {
+    let transport = mode.transport();
+    let agent = match mode {
+        Mode::Claude => Agent::Claude,
+        Mode::Pi => Agent::Pi,
+        _ => Agent::Codex,
+    };
+    let table = compat::public::table().expect("family table");
+    let family = table
+        .of(transport)
+        .find(|f| f.active)
+        .expect("active family");
+    let mut cases: Vec<_> = std::iter::once("probe")
+        .chain(compat::fixtures::CASES)
+        .chain(["read_only"])
+        .map(|case| SuiteCase {
+            case: case.into(),
+            status: SuiteStatus::Pass,
+        })
+        .collect();
+    cases.extend(family.cases.iter().map(|case| SuiteCase {
+        case: compat::public::case_name(transport, &family.id, case),
+        status: SuiteStatus::Pass,
+    }));
+    let entry = AgentEntry {
+        cli_version: version.into(),
+        launcher_path: "/fixture/launcher".into(),
+        launcher_sha256: "1".repeat(64),
+        implementation_path: "/fixture/implementation".into(),
+        implementation_sha256: "2".repeat(64),
+        transport,
+        help_sha256: "3".repeat(64),
+        schema_sha256: None,
+        capabilities: BTreeMap::new(),
+        suite: Suite {
+            status: SuiteStatus::Pass,
+            fixture_set_sha256: compat::SUITE_SET_SHA256.clone(),
+            run_at: Some(Some("2026-12-07T00:00:00Z".into())),
+            cases: Some(cases),
+        },
+    };
+    let manifest = CompatManifest::new([(agent, entry.clone())].into());
+    let admission = compat::admission::Admission::of(
+        Some(&manifest),
+        agent,
+        &entry,
+        &compat::SUITE_SET_SHA256,
+        None,
+    );
+    let grant = admission.grant(transport);
+    assert!(
+        grant.granted().is_some(),
+        "fixture authorization: {grant:?}"
+    );
+    if coalesce {
+        Normalizer::admitted_coalescing(&grant)
+    } else {
+        Normalizer::admitted(&grant)
+    }
+}
+
+fn replay(mode: Mode, version: &str, raw: &[u8], coalesce: bool) -> Vec<Part> {
+    let mut normalizer = normalizer(mode, version, coalesce);
+    let mut native = Vec::new();
+    let mut at = 0;
+    let now = Instant::now();
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        if let Ok(frame) = serde_json::from_slice::<Value>(line) {
+            native.extend(normalizer.feed_at(&frame, at, now));
+        }
+        at += line.len() as u64;
+    }
+    native.extend(normalizer.flush());
+    native
+        .into_iter()
+        .enumerate()
+        .map(|(seq, p)| Part {
+            seq: seq as u64 + 1,
+            kind: p.kind.event_kind().into(),
+            block_id: p.block_key,
+            native_stream: p.native_stream,
+            native_item_id: p.native_item_id,
+            part: p.part,
+            received_offset: Some(p.received_offset),
+            speaker: p.speaker,
+            activity: p.activity,
+            usage: p.usage.map(|u| serde_json::to_value(u).expect("usage")),
+            complete: p.complete,
+            current: true,
+            text: p.text,
+        })
+        .collect()
+}
+
+fn recording(path: &str) -> Vec<u8> {
+    std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/protocol")
+            .join(path),
+    )
+    .expect(path)
+}
+fn mode_for(agent: &str, case: &str) -> Mode {
+    match agent {
+        "claude" => Mode::Claude,
+        "pi" => Mode::Pi,
+        "codex" if case.starts_with("exec") => Mode::CodexExec,
+        "codex" => Mode::CodexAppServer,
+        _ => unreachable!(),
+    }
+}
+fn family(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Claude => "claude-stream-json-v1",
+        Mode::Pi => "pi-rpc-v1",
+        Mode::CodexExec => "codex-exec-v1",
+        Mode::CodexAppServer => "codex-app-server-v1",
+    }
+}
+
+#[test]
+fn fix2_judge_accepts_every_real_recording_through_product_normalizer_p4() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/protocol");
+    let mut used = Vec::new();
+    let mut failures = Vec::new();
+    for agent in ["claude", "codex", "pi"] {
+        for version in std::fs::read_dir(root.join(agent)).expect("agent recordings") {
+            let version = version.expect("version");
+            if !version.path().is_dir() {
+                continue;
+            }
+            for case in std::fs::read_dir(version.path()).expect("cases") {
+                let path = case.expect("case").path().join("stdout.jsonl");
+                if !path.is_file() {
+                    continue;
+                }
+                let name = path
+                    .strip_prefix(&root)
+                    .expect("relative")
+                    .to_string_lossy()
+                    .into_owned();
+                let mode = mode_for(
+                    agent,
+                    path.parent()
+                        .expect("case")
+                        .file_name()
+                        .expect("name")
+                        .to_str()
+                        .expect("utf8"),
+                );
+                let raw = std::fs::read(&path).expect("recording");
+                for coalesce in [false, true] {
+                    let parts =
+                        replay(mode, &version.file_name().to_string_lossy(), &raw, coalesce);
+                    assert!(!parts.is_empty(), "{name}: no product parts");
+                    let mut checks = vec![
+                        ("identity", parts_locate_frames(&parts, &raw)),
+                        (
+                            "native_end",
+                            no_invented_complete(&parts, |p| native_end_after(&parts, p, &raw)),
+                        ),
+                        ("usage", raw_usage_holds(family(mode), &raw, &parts)),
+                    ];
+                    for p in parts.iter().filter(|p| {
+                        p.kind == "public.message"
+                            && p.speaker.as_deref() == Some("assistant")
+                            && !p.text.is_empty()
+                    }) {
+                        checks.push((
+                            "text",
+                            markers_hold(std::slice::from_ref(p), &raw, &p.text, &[]),
+                        ));
+                    }
+                    for (check, result) in checks {
+                        if let Err(why) = result {
+                            failures.push(format!("{name} coalesce={coalesce} {check}: {why}"));
+                        }
+                    }
+                }
+                used.push(name);
+            }
+        }
+    }
+    used.sort();
+    println!("recordings ({}):\n{}", used.len(), used.join("\n"));
+    assert!(
+        used.iter()
+            .any(|p| p == "claude/2.1.333/read-file-success/stdout.jsonl")
+    );
+    assert!(
+        used.iter()
+            .any(|p| p == "claude/2.1.318/sigint-cancel/stdout.jsonl")
+    );
+    assert!(
+        used.iter()
+            .any(|p| p == "codex/0.174.0/app-server-read-file-success/stdout.jsonl")
+    );
+    assert!(
+        used.iter()
+            .any(|p| p == "pi/1.8.0/rpc-read-file-success/stdout.jsonl")
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn fix2_judge_refuses_sigint_invented_complete_p4a() {
+    let raw = recording("claude/2.1.318/sigint-cancel/stdout.jsonl");
+    let parts = replay(Mode::Claude, "2.1.318", &raw, true);
+    let mut forged = parts
+        .iter()
+        .find(|p| p.kind == "public.tool_started")
+        .expect("tool")
+        .clone();
+    forged.complete = true;
+    assert!(
+        no_invented_complete(&[forged], |p| native_end_after(&parts, p, &raw)).is_err(),
+        "Claude result must not end unfinished tool_use"
+    );
+}
+
+#[test]
+fn fix2_judge_refuses_wrong_codex_id_and_pi_call_p4bc() {
+    for (mode, version, path, id) in [
+        (
+            Mode::CodexAppServer,
+            "0.174.0",
+            "codex/0.174.0/app-server-read-file-success/stdout.jsonl",
+            "item/completed/forged-item",
+        ),
+        (
+            Mode::Pi,
+            "1.8.0",
+            "pi/1.8.0/rpc-read-file-success/stdout.jsonl",
+            "tool_execution_end/forged-call",
+        ),
+    ] {
+        let raw = recording(path);
+        let _ = version;
+        // This checkout's guard may keep newer command fields private. Forge at the real tool-end frame,
+        // independently of whether that positive product run published a tool or a gap there.
+        let mut offset = 0u64;
+        let at = raw
+            .split_inclusive(|b| *b == b'\n')
+            .find_map(|line| {
+                let here = offset;
+                offset += line.len() as u64;
+                let value: Value = serde_json::from_slice(line).ok()?;
+                let end = match mode {
+                    Mode::CodexAppServer => {
+                        value["method"] == "item/completed"
+                            && value["params"]["item"]["type"] == "commandExecution"
+                    }
+                    Mode::Pi => value["type"] == "tool_execution_end",
+                    _ => false,
+                };
+                end.then_some(here)
+            })
+            .expect("recorded native tool end");
+        let stream = if mode == Mode::Pi {
+            "pi"
+        } else {
+            "codex-app-server"
+        };
+        let p = Part::of(
+            1,
+            "public.tool_completed",
+            &json!({"native_stream":stream,"native_item_id":id,"received_offset":at}),
+            String::new(),
+        );
+        assert!(
+            parts_locate_frames(&[p], &raw).is_err(),
+            "{path}: forged identity accepted"
+        );
+    }
+}
+
+#[test]
+fn fix2_judge_refuses_usage_value_forgery_p4d() {
+    for (mode, version, path) in [
+        (
+            Mode::Claude,
+            "2.1.333",
+            "claude/2.1.333/read-file-success/stdout.jsonl",
+        ),
+        (
+            Mode::CodexAppServer,
+            "0.174.0",
+            "codex/0.174.0/app-server-read-file-success/stdout.jsonl",
+        ),
+        (
+            Mode::Pi,
+            "1.8.0",
+            "pi/1.8.0/rpc-read-file-success/stdout.jsonl",
+        ),
+    ] {
+        let raw = recording(path);
+        let mut parts = replay(mode, version, &raw, true);
+        let p = parts.iter_mut().find(|p| p.usage.is_some()).expect("usage");
+        p.usage.as_mut().expect("usage")["input_tokens"] = json!(999999);
+        assert!(
+            raw_usage_holds(family(mode), &raw, &parts).is_err(),
+            "{path}: invented usage accepted"
+        );
+    }
+}
+
+#[test]
+fn fix2_judge_refuses_auto_compaction_activity_p4d() {
+    let raw = b"{\"type\":\"auto_compaction_start\",\"reason\":\"threshold\"}\n";
+    let p = Part::of(
+        1,
+        "public.activity",
+        &json!({"native_stream":"pi", "native_item_id":"receive/0", "received_offset":0,
+        "activity":"auto_compaction_start"}),
+        String::new(),
+    );
+    assert!(
+        raw_usage_holds("pi-rpc-v1", raw, &[p]).is_err(),
+        "unmapped activity must be refused"
+    );
+}
+
+#[test]
+fn fix2_judge_synthetic_grammar_never_accepts_native_words_as_identity_p4() {
+    let raw = b"{\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"real\",\"type\":\"agentMessage\",\"text\":\"forged-item\"}}}\n";
+    for id in [
+        "item/completed/forged-item",
+        "nonsense/item/completed",
+        "usage/999",
+        "receive/0/extra",
+        "delta/real/999",
+        "tail/message/forged-item/0",
+    ] {
+        let p = Part::of(
+            1,
+            "public.message",
+            &json!({"native_stream":"codex-app-server", "native_item_id":id, "received_offset":0}),
+            String::new(),
+        );
+        assert!(
+            parts_locate_frames(&[p], raw).is_err(),
+            "forged synthetic/native id accepted: {id}"
+        );
+    }
+}
+
+#[test]
+fn fix2_seq_offsets_do_not_cross_native_raw_files_r354() {
+    let app = Part::of(
+        1,
+        "public.message",
+        &json!({"native_stream":"codex-app-server","received_offset":900}),
+        "app".into(),
+    );
+    let exec = Part::of(
+        2,
+        "public.message",
+        &json!({"native_stream":"codex-exec","received_offset":10}),
+        "exec".into(),
+    );
+    assert_eq!(seq_follows_raw_order(&[app.clone(), exec.clone()]), Ok(()));
+    let mut same = exec;
+    same.native_stream = app.native_stream.clone();
+    assert!(seq_follows_raw_order(&[app, same]).is_err());
+}

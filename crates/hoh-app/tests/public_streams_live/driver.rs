@@ -1053,7 +1053,7 @@ async fn follow(
         let world = std::fs::canonicalize(world_of(project)).unwrap_or_else(|_| world_of(project));
         for f in watch.followed.values_mut() {
             if let Some(pid) = f.pid {
-                let gone = super::procs::clear_by(Instant::now(), GONE, || {
+                let gone = observe_cleanup(Instant::now(), || {
                     super::procs::left_after(pid, &[], &world).is_ok_and(|left| left.is_empty())
                 })
                 .await;
@@ -1206,10 +1206,7 @@ fn judge_check(
         .iter()
         .map(|(agent, state)| (agent.as_str(), state.as_str()))
         .collect();
-    let successes = settled_agents(
-        &normal_ref,
-        cancel_turn["state"].as_str() == Some("SETTLED"),
-    );
+    let successes = normal_successes(&normal_ref, &cancel_turn);
     // The run's activity facts as the projection counts them (ui/baseline.rs:133-138), for the 455 rule.
     let activities: Vec<judge::Activity> = rows(
         project,
@@ -1313,18 +1310,8 @@ fn judge_check(
         let fault = watch.fault_cancel.is_some();
         let other_cancel = watch.other_cancel.is_some();
         let record_assertions = f.pid.is_some();
-        let fault_off = watch.fault_cancel.as_ref().and_then(|fault| {
-            fault
-                .at
-                .rsplit('@')
-                .next()
-                .and_then(|offset| offset.parse::<u64>().ok())
-        });
-        let no_part_before_f = fault_off.is_some_and(|off| {
-            !parts
-                .iter()
-                .any(|p| p.received_offset.is_some_and(|got| got < off))
-        });
+        let no_part_before_f =
+            no_part_before_fault(&f.attempt, &log, &parts, watch.fault_cancel.as_ref());
         let unsettled = f.state != "SETTLED" && f.state != "FAILED";
         let output = if fault || (other_cancel && unsettled) {
             Class::NeedsAgentOutputAfterF
@@ -1621,39 +1608,11 @@ fn judge_check(
         }
     }
     let verdicts = verdict::verdicts(&turns);
-    let cancel_problems = cancel_turn["problems"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str())
-                .collect::<Vec<_>>()
-                .join("; ")
-        })
-        .unwrap_or_default();
-    let cancel_detail = cancel_turn["detail"].as_str().unwrap_or("");
-    let cancel_failure = cancel_turn["failure"].as_str().unwrap_or("");
-    let product_why = if !cancel_problems.is_empty() {
-        cancel_problems
-    } else {
-        cancel_detail.to_owned()
-    };
-    let login_text = format!("{cancel_failure} {cancel_detail} {product_why}");
-    let (cancel_status, cancel_row) = cancel_verdict(&CancelFacts {
-        pid: cancel_turn["pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok()),
-        probe_missing: logins
-            .get("claude")
-            .is_some_and(|record| record.probe == Probe::Missing),
-        login_refused: login_text.contains("BLOCKED_AUTH") || login_text.contains("Login"),
-        latch_auth: watch
-            .fault_cancel
-            .as_ref()
-            .is_some_and(|fault| fault.rule.tag == faults::Tag::Auth),
-        product_failed: cancel_turn["pid"].is_u64() && cancel_turn["status"] != "PASS",
-        product_why,
-    });
+    let (cancel_status, cancel_row) = cancel_verdict(&cancel_facts(
+        &cancel_turn,
+        logins.get("claude").map_or(Probe::Unknown, |r| r.probe),
+        watch.fault_cancel.as_ref(),
+    ));
 
     let mut fields: Vec<Status> = verdicts.iter().map(|v| v.status).collect();
     fields.push(cancel_status);
@@ -1910,6 +1869,10 @@ pub fn upstream_agent(role: &str) -> &'static str {
     }
 }
 
+pub fn normal_successes(normal: &[(&str, &str)], cancel: &Value) -> Vec<String> {
+    settled_agents(normal, cancel["state"].as_str() == Some("SETTLED"))
+}
+
 /// Agents whose live turns settled, plus the cancel turn's agent when that turn settled (rule (5)).
 pub fn settled_agents(normal: &[(&str, &str)], cancel_settled: bool) -> Vec<String> {
     let mut names: Vec<String> = normal
@@ -1939,6 +1902,10 @@ pub fn seen_of(ok: bool, why: &str, fault: bool, other_cancel: bool, class: Clas
     }
 }
 
+pub async fn observe_cleanup(_cancel_at: Instant, clear: impl FnMut() -> bool) -> Option<Duration> {
+    super::procs::clear_by(Instant::now(), GONE, clear).await
+}
+
 /// Fault-cancelled turns: the group must be gone within 16 s (S2C-R-101). `cleared == false` fails.
 pub fn left_after_holds(gone_within_16s: bool) -> Result<(), String> {
     if gone_within_16s {
@@ -1946,6 +1913,20 @@ pub fn left_after_holds(gone_within_16s: bool) -> Result<(), String> {
     } else {
         Err("the turns' processes were not gone within 16 s".to_owned())
     }
+}
+
+pub fn no_part_before_fault(
+    _attempt: &str,
+    _log: &Path,
+    parts: &[Part],
+    fault: Option<&Fault>,
+) -> bool {
+    let offset = fault.and_then(|f| f.at.rsplit('@').next()?.parse::<u64>().ok());
+    offset.is_some_and(|off| {
+        !parts
+            .iter()
+            .any(|p| p.received_offset.is_some_and(|got| got < off))
+    })
 }
 
 /// Class of a fact that is normally pre-F.
@@ -1966,6 +1947,38 @@ pub fn family_id(family: Family) -> &'static str {
         Family::CodexAppServer => "codex-app-server-v1",
         Family::CodexExec => "codex-exec-v1",
         Family::Pi => "pi-rpc-v1",
+    }
+}
+
+/// Collect the cancel caller's observations before judgement.
+pub fn cancel_facts(record: &Value, probe: Probe, fault: Option<&Fault>) -> CancelFacts {
+    let cancel_problems = record["problems"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_default();
+    let cancel_detail = record["detail"].as_str().unwrap_or("");
+    let cancel_failure = record["failure"].as_str().unwrap_or("");
+    let product_why = if !cancel_problems.is_empty() {
+        cancel_problems
+    } else {
+        cancel_detail.to_owned()
+    };
+    let login_text = format!("{cancel_failure} {cancel_detail} {product_why}");
+    CancelFacts {
+        pid: record["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok()),
+        probe_missing: probe == Probe::Missing,
+        login_refused: login_text.contains("BLOCKED_AUTH") || login_text.contains("Login"),
+        latch_auth: fault.is_some_and(|fault| fault.rule.tag == faults::Tag::Auth),
+        product_failed: record["pid"].is_u64() && record["status"] != "PASS",
+        product_why,
     }
 }
 
@@ -2064,6 +2077,130 @@ pub fn cancel_verdict(facts: &CancelFacts) -> (Status, verdict::Row) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fix2_cleanup_deadline_is_anchored_at_cancel_r304() {
+        let cancel_at = Instant::now() - GONE - Duration::from_secs(1);
+        assert_eq!(
+            observe_cleanup(cancel_at, || true).await,
+            None,
+            "a delayed observation cannot start a fresh 16-second window"
+        );
+    }
+
+    #[test]
+    fn fix2_offsets_are_comparable_only_in_the_same_raw_file_r354() {
+        let fault = Fault {
+            family: Family::CodexAppServer,
+            rule: faults::Rule {
+                id: "quota",
+                tag: faults::Tag::Quota,
+            },
+            attempt: "A1".into(),
+            at: "app-server.stdout.jsonl:2@10".into(),
+        };
+        let part = Part::of(
+            1,
+            "public.message",
+            &json!({"received_offset":100}),
+            "prefix".into(),
+        );
+        assert!(
+            !no_part_before_fault(
+                "A2",
+                Path::new("stdout.jsonl"),
+                std::slice::from_ref(&part),
+                Some(&fault)
+            ),
+            "sibling offset cannot be compared to F's file"
+        );
+        assert!(
+            !no_part_before_fault(
+                "A1",
+                Path::new("exec.stdout.jsonl"),
+                std::slice::from_ref(&part),
+                Some(&fault)
+            ),
+            "a fallback file has its own offset space"
+        );
+        assert!(no_part_before_fault(
+            "A1",
+            Path::new("app-server.stdout.jsonl"),
+            &[part],
+            Some(&fault)
+        ));
+    }
+
+    #[test]
+    fn fix2_cancel_latch_only_own_family_a1() {
+        let fault = Fault {
+            family: Family::Pi,
+            rule: faults::Rule {
+                id: "pi.prompt.no_api_key",
+                tag: faults::Tag::Auth,
+            },
+            attempt: "A-pi".into(),
+            at: "stdout.jsonl:2@100".into(),
+        };
+        let record = json!({"status":"PASS", "pid":42, "state":"CANCELLED"});
+        let facts = cancel_facts(&record, Probe::LoggedIn, Some(&fault));
+        assert_eq!(
+            cancel_verdict(&facts).0,
+            Status::Pass,
+            "a Pi auth frame must not forge a Claude latch"
+        );
+    }
+
+    #[test]
+    fn fix2_cancel_staffing_refusal_a2_a2c() {
+        let fault = Fault {
+            family: Family::Claude,
+            rule: faults::Rule {
+                id: "claude.assistant.authentication_failed",
+                tag: faults::Tag::Auth,
+            },
+            attempt: "A-claude".into(),
+            at: "stdout.jsonl:2@100".into(),
+        };
+        for record in [
+            json!({"role_binding":{"blocked_reason":"BLOCKED_AUTH", "missing_json":"[]"}}),
+            json!({"failure":"BLOCKED_AUTH"}),
+        ] {
+            let facts = cancel_facts(&record, Probe::LoggedIn, Some(&fault));
+            assert_eq!(
+                cancel_verdict(&facts),
+                (Status::Blocked, verdict::Row::D),
+                "staffing and attempt refusal share row d"
+            );
+        }
+    }
+
+    #[test]
+    fn fix2_cancel_unknown_probe_is_not_logged_in_p6a() {
+        let facts = CancelFacts {
+            pid: None,
+            probe_missing: false,
+            login_refused: true,
+            latch_auth: false,
+            product_failed: false,
+            product_why: "BLOCKED_AUTH".into(),
+        };
+        assert_eq!(
+            cancel_verdict(&facts),
+            (Status::Fail, verdict::Row::G),
+            "Unknown observed probe must stay Unknown; no contradictory LoggedIn evidence exists"
+        );
+    }
+
+    #[test]
+    fn fix2_cancel_success_counts_cancelled_not_settled_p6c() {
+        let cancel = json!({"status":"PASS", "state":"CANCELLED"});
+        let successes = normal_successes(&[("pi", "SETTLED"), ("codex", "SETTLED")], &cancel);
+        assert!(
+            same_agent_success("claude", false, &successes),
+            "passing cancel must count for rule (5)"
+        );
+    }
 
     #[test]
     fn driver_cancel_trigger_is_the_first_of_the_four_conditions() {

@@ -1146,3 +1146,6 @@ mod tests {
         assert!(raw_usage_holds("codex-exec-v1", exec, &[]).is_err());
     }
 }
+
+#[cfg(test)]
+mod replays;

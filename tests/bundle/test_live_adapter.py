@@ -584,6 +584,26 @@ class AdapterLivePublicStreams(Harness):
         self.assertEqual(status,'BLOCKED',detail)
         self.assertNotIn('missing_contradicted',detail)
 
+    def test_fix2_row_table_includes_auth_e_and_cancel_d_p5a_p5b(self):
+        sys.path.insert(0,str(ROOT/'scripts/product'))
+        import adapter_live
+        cases = [
+            ('claude', 'D', ['BLOCKED_AUTH: login-status/claude.json MISSING'], 'FAIL'),
+            ('claude', 'E', ['after auth frame claude.assistant.authentication_failed (claude) of A1 at stdout.jsonl:4@100'], 'FAIL'),
+            ('cancel', 'D', ['LoginMissing'], 'FAIL'),
+            ('cancel', 'E', ['after auth frame claude.result.401_403 (claude)'], 'FAIL'),
+            ('claude', 'E', ['after quota frame'], 'BLOCKED'),
+            ('cancel', 'E', ['after service frame'], 'BLOCKED'),
+        ]
+        for field, row, reasons, expected in cases:
+            with self.subTest(field=field, row=row, reasons=reasons):
+                v=streams(**{field:'BLOCKED'})
+                v['fields'][field]={'status':'BLOCKED','row':row,'reasons':reasons}
+                status, detail=adapter_live.publicstreams_row(v, {'claude'})
+                self.assertEqual(status,expected,detail)
+                self.assertEqual('missing_contradicted' in detail, expected=='FAIL',detail)
+
+
 def claude_frames(*kinds):
     """claude raw frames: its session, then `auth`, `quota` or `end` frames."""
     frames=[{'type':'system','subtype':'init','session_id':'native-doc-claude'}]
@@ -650,11 +670,27 @@ class AdapterLiveDoctor(Harness):
                                                                                     'native_session_id':None,'stored':{'state':'FAILED'}}}}
         for failure,kinds,status,why in [('is_error',('auth',),'FAIL','auth_misclassified'),
                                          ('is_error',('quota',),'SKIPPED','(f)'),
+                                         ('is_error',('service',),'SKIPPED','(f)'),
                                          ('PROTOCOL_INCOMPLETE',('quota',),'FAIL','(c)'),
                                          ('is_error',(),'FAIL','(g)')]:
             with self.subTest(failure=failure,kinds=kinds):
                 row,_=self.row(unknown(failure),'FAIL',0,{'claude':claude_frames(*kinds)})
                 self.assertEqual(row['status'],status,row);self.assertIn(why,row['detail'])
+
+    def test_fix2_doctor_missing_probe_pairs_every_auth_failure_p7a(self):
+        for check in ['not_verified', 'unknown', 'unrecognised', None]:
+            with self.subTest(check=check):
+                changes={('live','claude'):{'auth_check':check,'live':{'state':'FAILED','failure_reason':'is_error',
+                    'native_session_id':None,'stored':{'state':'FAILED'}}}}
+                row,_=self.row(changes,'FAIL',0,{'claude':claude_frames('quota')},claude_status='echo \'{"loggedIn": false}\'')
+                self.assertEqual(row['status'],'FAIL',row)
+                self.assertIn('(b) auth_misclassified',row['detail'])
+
+    def test_fix2_publicstreams_success_contradicts_doctor_missing_r354(self):
+        row,_=self.row(self.missing(),'PASS',3,{'claude':claude_frames('auth')},others={'publicstreams':streams()})
+        self.assertEqual(row['status'],'FAIL',row)
+        self.assertIn('missing_contradicted',row['detail'])
+
 
     def test_p2d_no_observations_is_fail_never_the_products_blocked(self):
         # P2d: a BLOCKED claim with no observations is FAIL. The product's own status is not evidence.
