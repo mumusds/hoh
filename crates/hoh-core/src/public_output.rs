@@ -75,7 +75,6 @@ pub struct PublicDrop {
     pub reason: String,
     pub details: serde_json::Map<String, serde_json::Value>,
 }
-/// The process-end gap of an attempt's public stream: why it ended early and what of it no gap of its own records
 /// A native part the store already committed (end-of-stream reconciliation, DC-C5SSE): its key, and whether what
 /// it committed is a gap event, i.e. its body was dropped with its own gap recorded (C5SSE-R-353).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +85,7 @@ pub struct CommittedPart {
     pub gap: bool,
 }
 
+/// The process-end gap of an attempt's public stream: why it ended early and what of it no gap of its own records
 /// (M4T09R-301). The store builds its event, with the attempt's identity, in the attempt's end transaction
 /// (DC-M4T09c).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,8 +96,9 @@ pub struct PublicEndGap {
     pub unrecorded_parts: u64,
     pub dropped_bytes: u64,
     pub frames_after_close: u64,
-    /// Why `unrecorded_parts` is only an upper bound: the end-of-stream reconciliation of committed parts failed or
-    /// passed its deadline. `None`: the count is exact.
+    /// Why `unrecorded_parts` is only an upper bound: the end-of-stream reconciliation of committed parts failed,
+    /// passed its deadline or had no store to ask. The committed gap event carries it as `unrecorded_upper_bound`
+    /// (C5SSE-R-450). `None`: the count is exact, and the event has no such field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unrecorded_upper_bound: Option<String>,
 }

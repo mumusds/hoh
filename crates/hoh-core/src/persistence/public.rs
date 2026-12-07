@@ -803,6 +803,11 @@ pub(super) fn ended(
     fields.insert("unrecorded_parts".into(), json!(end.unrecorded_parts));
     fields.insert("dropped_bytes".into(), json!(end.dropped_bytes));
     fields.insert("frames_after_close".into(), json!(end.frames_after_close));
+    // DC-C5SSE-END (C5SSE-R-450): a count the end-of-stream reconciliation could not make exact says so in the
+    // committed event, and why; an exact count's event is unchanged.
+    if let Some(why) = &end.unrecorded_upper_bound {
+        fields.insert("unrecorded_upper_bound".into(), json!(why));
+    }
     let block = child_id(attempt, "public/end");
     Ok(gap(&id, attempt, "public/gap", &block, &end.reason, fields))
 }

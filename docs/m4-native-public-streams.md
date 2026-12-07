@@ -83,10 +83,16 @@ attempt、run、task、role、role_epoch、session、config_revision、spec 与 
 进程结束的 gap 在 Attempt 结束事务里生成，current 为 false。因此每种 gap 在 `ui_event_index` 中都与该 Attempt 的公开块
 同一 session，会话筛选的 Focus 能看到它。源码守卫测试禁止在别处构造 `public.gap`。gap 本身最多尝试 3 次（间隔 50 ms、100 ms，合计远小于一个 quiet 周期），
 所以 gap 可能比后续正文晚一些出现；仍写不进时，这次丢失被计数，并写进进程结束时的 `public.gap`
-（`reason=public_output_lost`，带 `first_dropped_offset`、`unrecorded_parts`、`dropped_bytes`）。
+（`reason=public_output_lost`，带 `first_dropped_offset`、`unrecorded_parts`、`dropped_bytes`；`unrecorded_parts`
+只是上界时另带 `unrecorded_upper_bound`，见下）。
 诊断失败不终止排水，排水消失时原生 stdout 读取与取消继续可达，此后未发布的帧数同样计入结束 gap。
 只有 inactivity 暂停 `DB_BUSY` 本地阻塞时间，已累计的 quiet 时间保留；进程结束、取消、期限和预算继续推进。
 进程结束后最多等待公开队列一秒，未完成则在原结束事务中写 gap，并附上排队未写的部分；恢复也保留已提交正文并写 gap。
+这一秒里排水用前 800 ms，余下时间向写者核对排队的部分哪些已经提交（DC-C5SSE-END）；核对在一秒内得到回答时计数精确，
+结束 gap 与以前相同。没有得到精确回答时，结束 gap 另带 `unrecorded_upper_bound`，值写明原因（`reconciliation_deadline_passed`、
+`reconciliation_failed: …` 或 `reconciliation_unavailable`），表示 `unrecorded_parts` 只是上界；host 同时在 stderr
+（`.hoh/host.log`）写一行 `hoh host: the public stream of <attempt> ended with unrecorded_parts=<n> as an upper bound:
+unrecorded_upper_bound=<原因>`。
 读取被放弃时不再等待：已合并和被保留的文本（按上述规则去敏）与 `native_stream_unfinished` gap 以不阻塞方式送入队列，
 放不下的部分计入结束 gap；放弃时尚未送入队列就被取消的一批（M4T09R-501）同样计入。丢失账本依赖单一发布者：
 每个队列只有 stdout 读取任务发布、只有一个排水任务按队列顺序结算（M4T09R-504）。
