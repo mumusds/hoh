@@ -960,6 +960,30 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
             &mut watch,
         )
         .await;
+        // S2BP-R-302 (CR-054 sections 1 and 4): exec drops the final-answer display decision and prints a hidden or
+        // blocked answer verbatim. Unless the turn's admission proves the implementation makes none (0.166.0: the exec
+        // record's display_decision_absent PASS), the final text (input.applied.answer, supervision decision lines,
+        // verifiers' reports) is the unknown decision's notice, diagnosed; the agent still runs and the turn settles.
+        let proven = turn
+            .public
+            .as_ref()
+            .is_some_and(|p| p.display_decision_absent(crate::public_stream::Mode::CodexExec));
+        let driven = match driven {
+            Ok(mut driven) if driven.reply.is_some() && !proven => {
+                driven.reply = Some(crate::public_stream::hold::unknown_notice());
+                let _ = recorder
+                    .event(
+                        "exec-final-text-withheld",
+                        hoh_core::kinds::ProducedEventKind::AdapterDiagnostic,
+                        json!({"attempt_id": attempt.attempt_id,
+                               "reason": crate::public_stream::hold::FINAL_TEXT_WITHHELD,
+                               "why": "display_decision_absent_not_proven"}),
+                    )
+                    .await;
+                Ok(driven)
+            }
+            other => other,
+        };
         let (recorded, observer) = match recorder {
             Recorder::Collect(recorded, observer) => (recorded, observer),
             Recorder::Store { .. } => (Vec::new(), Observer::default()),

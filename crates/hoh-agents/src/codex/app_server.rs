@@ -63,12 +63,30 @@ enum Phase {
 /// A completed agentMessage's contribution to the turn's final text (input.applied.answer, supervision decision lines,
 /// verifiers' reports): its text only when its display decision lets the text be published whole (CR-054 section 3.4:
 /// `moderation` absent or null, moderated false, show), otherwise the notice HoH publishes in its place, never a piece
-/// of the text (M4-T11 S2-b' fix 1, review A probe b).
+/// of the text (M4-T11 S2-b' fix 1, review A probe b). A completion the public stream does not decide by its display
+/// decision (its guard rejects it, or its id is reused) never comes here ([`State::withheld_by_stream`], S2BP-R-301).
 fn reply_of(item: &Value) -> Option<String> {
     match crate::public_stream::hold::decision(item.get("moderation")).notice() {
         None => item["text"].as_str().map(str::to_owned),
         Some((notice, _, _)) => Some(notice),
     }
+}
+
+/// The reviewed keys of `turn`'s granted App Server channel and whether its family holds final answers
+/// ([`State::withheld_by_stream`]).
+fn channel_of(turn: &Turn) -> Option<(std::sync::Arc<crate::compat::public::keys::Table>, bool)> {
+    let publisher = turn
+        .public
+        .as_ref()?
+        .for_mode(crate::public_stream::Mode::CodexAppServer);
+    let grant = publisher.authorization().granted()?;
+    let keys = crate::compat::public::reviewed_keys(&grant.family_id).ok()?;
+    let holds = crate::compat::public::table().is_ok_and(|table| {
+        table
+            .family(&grant.family_id)
+            .is_some_and(|family| family.final_answer_hold.is_some())
+    });
+    Some((keys, holds))
 }
 
 /// Our side of the JSON-RPC connection: lines go to a writer task, so writing never holds up the loop.
@@ -206,6 +224,13 @@ struct State<'a> {
     sent: Vec<SentSteer>,
     /// User message item ids already looked at.
     seen_items: HashSet<String>,
+    /// The turn's granted public channel (`turn.public` on the App Server): its family's reviewed keys and whether the
+    /// family holds final answers (CR-054). The final text follows what that channel decides of the completion
+    /// (S2BP-R-301); none (no channel, not granted, keys unreadable): its display decision alone.
+    channel: Option<(std::sync::Arc<crate::compat::public::keys::Table>, bool)>,
+    /// Under a holding family, the state of each item id of the turn as the public stream keeps it (DC-S2BP-REUSE,
+    /// [`crate::public_stream::hold::reuse`]).
+    ids: BTreeMap<String, crate::public_stream::hold::Hold>,
     /// The prompt's own user message has been seen (it is matched before any steer).
     prompt_seen: bool,
     /// Turn-scoped notifications of this thread that came before this turn's id was known, with their bytes.
@@ -444,6 +469,53 @@ impl State<'_> {
         .map(drop)
     }
 
+    /// Why the public stream does not decide `frame` (an agentMessage's item/completed) by its display decision, so the
+    /// final text is the unknown decision's notice (S2BP-R-301, CR-054 section 3.4: unknown -> block, diagnosed): its
+    /// id reused (DC-S2BP-REUSE: the stream publishes nothing of it), or its channel's reviewed keys reject it (the
+    /// stream publishes nothing of it either). `None`: its display decision decides ([`reply_of`]). Under a holding
+    /// family it also keeps the ids' states as the stream does: called for every item frame and delta of the turn.
+    fn withheld_by_stream(&mut self, method: &str, frame: &Value) -> Option<&'static str> {
+        use crate::public_stream::hold::{self, Hold, Reuse};
+        let (keys, holds) = self.channel.clone()?;
+        let mut reused = false;
+        if holds {
+            reused = hold::reuse(&mut self.ids, frame) == Reuse::Reused;
+            let item = &frame["params"]["item"];
+            match (
+                method,
+                frame["params"]["itemId"].as_str(),
+                item["id"].as_str(),
+            ) {
+                _ if reused => {}
+                ("item/started", _, Some(id)) if item["type"] == "agentMessage" => {
+                    self.ids
+                        .entry(id.to_owned())
+                        .or_insert_with(|| hold::class_of(item));
+                }
+                ("item/agentMessage/delta", Some(id), _) => {
+                    self.ids
+                        .entry(id.to_owned())
+                        .or_insert(Hold::Held("unstarted"));
+                }
+                ("item/completed", _, Some(id)) => {
+                    self.ids.insert(id.to_owned(), Hold::Completed);
+                }
+                _ => {}
+            }
+        }
+        let completion =
+            method == "item/completed" && frame["params"]["item"]["type"] == "agentMessage";
+        if !completion {
+            None
+        } else if reused {
+            Some("item_id_reused")
+        } else if !keys.check(frame).is_empty() {
+            Some("unreviewed_native_shape")
+        } else {
+            None
+        }
+    }
+
     /// A notification of this thread and turn.
     async fn on_turn_notification(
         &mut self,
@@ -451,6 +523,7 @@ impl State<'_> {
         frame: &Value,
     ) -> Result<(), PersistError> {
         let params = &frame["params"];
+        let withheld = self.withheld_by_stream(method, frame);
         match method {
             "item/started" | "item/completed" => {
                 let n = self.next("item");
@@ -476,7 +549,17 @@ impl State<'_> {
                 .await?;
                 if method == "item/completed" && kind == "agentMessage" && self.phase < Phase::Done
                 {
-                    self.reply = reply_of(item);
+                    self.reply = match withheld {
+                        Some(why) => {
+                            let reason = crate::public_stream::hold::FINAL_TEXT_WITHHELD;
+                            self.diagnostic(
+                                json!({"reason": reason, "why": why, "itemId": item["id"]}),
+                            )
+                            .await?;
+                            Some(crate::public_stream::hold::unknown_notice())
+                        }
+                        None => reply_of(item),
+                    };
                 }
                 if method == "item/started" && !is_text_item(kind) {
                     self.tool_started = true;
@@ -853,6 +936,8 @@ impl<'a> State<'a> {
             counters: HashMap::new(),
             sent: Vec::new(),
             seen_items: HashSet::new(),
+            channel: channel_of(turn),
+            ids: BTreeMap::new(),
             prompt_seen: false,
             early: Vec::new(),
             limits: RateLimits::default(),

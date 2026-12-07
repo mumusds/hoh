@@ -184,6 +184,29 @@ impl Admission {
         transports
     }
 
+    /// Whether the verified record proves that the implementation makes no final-answer display decision a turn on
+    /// `transport` would drop (CR-054 sections 1 and 4, S2BP-R-302): the transport's public group names one family of
+    /// this build that requires `display_decision_absent`, and that case is recorded PASS. Not proven (a record not
+    /// verified, the case FAIL, NOT_RUN or missing, no family that requires it): exec may print a hidden or blocked
+    /// answer verbatim, so its final text is never used as the turn's answer.
+    pub fn display_decision_absent(&self, transport: Transport) -> bool {
+        let Ok(cases) = &self.verified else {
+            return false;
+        };
+        let summary = public::summarize(cases, transport);
+        let required = summary.family.as_deref().is_some_and(|family| {
+            public::table().is_ok_and(|table| {
+                table
+                    .family(family)
+                    .is_some_and(|f| f.cases.iter().any(|c| c == public::DISPLAY_DECISION_ABSENT))
+            })
+        });
+        let short = [&summary.failed, &summary.not_run, &summary.missing]
+            .iter()
+            .any(|cases| cases.iter().any(|c| c == public::DISPLAY_DECISION_ABSENT));
+        summary.why.is_none() && required && !short
+    }
+
     /// The authorization of a turn that actually runs on `transport`.
     pub fn grant(&self, transport: Transport) -> Authorization {
         let cases = match &self.verified {

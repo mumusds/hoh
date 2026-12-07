@@ -541,7 +541,8 @@ pub(super) fn interrupted(
 }
 
 /// CR-054 section 3.6 at an attempt's end, in that end's transaction (M4-T11 S2-b' fix 1): first the held answers'
-/// registrations its aborted drain could not store ([`writer::Unwritten`], a cancel while public storage was busy),
+/// registrations its aborted drain could not store ([`writer::Unwritten`], a cancel while public storage was busy or an
+/// executor that lost its turn; they go once this transaction commits, S2BP-R-304),
 /// then one gap on each registered block that nothing complete and no gap came on: the held block's own gap, with its
 /// registration's identity (native item id naming the phase and the message, receive offset), history (`current`
 /// false). A block published whole (or as its notice) reads complete, with no gap; one never completed never does.
@@ -551,7 +552,7 @@ pub(super) fn withheld(
     attempt: &str,
     ctx: &writer::Ctx<'_>,
 ) -> Result<(), PersistError> {
-    for (epoch, part) in ctx.unwritten.map(|u| u.of(attempt)).unwrap_or_default() {
+    for (epoch, part) in ctx.unwritten.map(|u| u.read(attempt)).unwrap_or_default() {
         match native_in(tx, attempt, epoch, &part, ctx) {
             Ok(_) | Err(PersistError::IntegrityViolation(_)) => {}
             Err(other) => return Err(other),

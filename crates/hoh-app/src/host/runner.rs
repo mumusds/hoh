@@ -1856,7 +1856,9 @@ async fn attempt(
         return Ok(());
     }
     if let Err(detail) = started.gate.open() {
-        // The gate cannot be opened (the process is gone): what happened is the settle's to find out.
+        // The gate cannot be opened (the process is gone): what happened is the settle's to find out. The public drain
+        // goes first, handing over what it could not store, so the settle's end writes it (S2BP-R-303).
+        drop(public);
         let entry = common.inflight.lock().ok().and_then(|mut f| f.remove(&id));
         settle(
             common,
@@ -1919,7 +1921,10 @@ async fn attempt(
     drop(look);
     let Ok(outcome) = end else {
         // The executor lost the process: its end is not known, so it is settled as an expired lease would be, never
-        // taken as a failure to run again (M2T05R-04).
+        // taken as a failure to run again (M2T05R-04). The public drain is finished first (S2BP-R-303): it stores what
+        // it can within its wait and hands over the held answers' registrations it could not store, so the settle's end
+        // transaction writes each with its gap (CR-054 section 3.6), as a cancel's does.
+        let _ = public.finish().await;
         let entry = common.inflight.lock().ok().and_then(|mut f| f.remove(&id));
         settle(
             common,

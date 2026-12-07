@@ -879,13 +879,23 @@ fn test_011_05_s2bp_no_other_frame_publishes_a_held_or_hidden_text() {
     parts.extend(n.flush());
     assert!(leaks(&parts).is_none(), "{parts:?}");
     assert_eq!(messages(&parts, "message/ans").len(), 1, "{parts:?}");
-    // The block's one registration is its item/started's; it has no gap, and nothing after the decision adds one.
+    // The block's one registration is its item/started's. Fix 2 (DC-S2BP-REUSE): the decision makes the id terminal, so
+    // the replayed item/completed is a reuse (nothing published, diagnosed) and gives the block its one ID_REUSED gap;
+    // the later delta and turn/completed add none.
     let registered: Vec<u64> = registrations(&parts, "message/ans")
         .iter()
         .map(|p| p.received_offset)
         .collect();
     assert_eq!(registered, [1], "{parts:?}");
-    assert!(gaps_on(&parts, "message/ans").is_empty(), "{parts:?}");
+    assert_eq!(
+        gaps_on(&parts, "message/ans")
+            .iter()
+            .map(|p| p.activity.as_deref())
+            .collect::<Vec<_>>(),
+        [Some(hold::ID_REUSED)],
+        "{parts:?}"
+    );
+    assert!(!reused(&parts).is_empty(), "{parts:?}");
 }
 
 #[test]
@@ -1074,7 +1084,10 @@ fn test_011_05_s2bp_fix1_every_held_prefix_end_and_reordering_publishes_nothing(
                         .collect();
                     if reviewed {
                         assert_eq!(registered, 1, "{parts:?}");
-                        assert!(gaps.is_empty(), "{parts:?}");
+                        // Fix 2 (DC-S2BP-REUSE): the late completion is the id's own, processed (nothing published);
+                        // the id is terminal, so the late delta after it is a reuse and its gap is the block's one
+                        // (Persistence writes no withheld gap on a block that has a gap).
+                        assert_eq!(gaps, [Some(hold::ID_REUSED)], "{parts:?}");
                     } else {
                         assert!(registered <= 1, "{parts:?}");
                         assert_eq!(gaps, [Some(UNREVIEWED)], "{parts:?}");
