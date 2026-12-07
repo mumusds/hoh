@@ -259,15 +259,16 @@ pub fn turn_attempts(template: TurnFacts, attempts: Vec<TurnFacts>) -> Vec<TurnF
         .collect()
 }
 
-/// An attempt row the driver did not follow (its process, parts and reads were never observed): judged by its row alone
-/// and the `followed` input of [`TurnFacts::turn`], never by another attempt's observations (S2C-R-400).
-pub fn unfollowed(template: &TurnFacts, row: Value) -> TurnFacts {
+/// An attempt row the driver did not follow (its process, parts and reads were never observed): judged by its row, its
+/// own raw log (`raw_file`, `raw_log`: whether it has content; judge_check reads it as for a followed row) and the
+/// `followed` input of [`TurnFacts::turn`], never by another attempt's observations (S2C-R-400).
+pub fn unfollowed(template: &TurnFacts, row: Value, raw_file: &str, raw_log: bool) -> TurnFacts {
     let mut facts = template.clone();
     facts.attempt = Some(row);
     facts.followed = false;
     facts.frames.clear();
-    facts.raw_log = false;
-    facts.raw_file.clear();
+    facts.raw_log = raw_log;
+    raw_file.clone_into(&mut facts.raw_file);
     facts.assertions.clear();
     facts
 }

@@ -584,6 +584,8 @@ fn fix3_a_retry_kept_from_starting_or_latched_is_judged_by_the_table_r400() {
             unfollowed(
                 &base,
                 json!({"attempt_id":"A-dev-2","pid":32,"state":"CANCELLED","cancel_requested":1}),
+                "stdout.jsonl",
+                true,
             ),
         ],
     );
@@ -604,6 +606,8 @@ fn fix3_a_retry_kept_from_starting_or_latched_is_judged_by_the_table_r400() {
         vec![unfollowed(
             &base,
             json!({"attempt_id":"A-dev-1","pid":31,"state":"CANCELLED","cancel_requested":1}),
+            "stdout.jsonl",
+            true,
         )],
     );
     let v = judge_turns(std::slice::from_ref(&first));
@@ -633,4 +637,116 @@ fn fix3_a_retry_kept_from_starting_or_latched_is_judged_by_the_table_r400() {
     );
     assert_eq!(lone.len(), 1);
     assert!(lone[0].attempt.is_none() && lone[0].earlier.is_empty());
+}
+
+/// S2C-R-500 (round 4 half A, probe P1): an attempt row without a pid whose own raw log has content ran; the product did
+/// not record its pid (ADR-045 table row (a), "产品没记 pid"). That is a failing ProductAction `pid_recorded` with the
+/// attempt's own checks kept: row (a) under a fault cancel or another one, followed or not, whatever its state. Only a row
+/// with neither a pid nor raw log content was kept from starting ((e) under the fault cancel) or refused before start
+/// ((d) with the probe's MISSING).
+#[test]
+fn fix4_a_pidless_attempt_with_its_raw_log_ran_r500() {
+    let f = Fault {
+        family: Family::CodexAppServer,
+        rule: Rule {
+            id: "codex.app.usageLimitExceeded",
+            tag: Tag::Quota,
+        },
+        attempt: "A-rv-1".into(),
+        at: "app-server.stdout.jsonl:9@900".into(),
+    };
+    let mut qa = TurnFacts::new("pi", "pi", Family::Pi, Probe::LoggedIn);
+    qa.cancel = Some(Cancel::Fault(f));
+    qa.cancel_accepted = Some(true);
+    let cancelled =
+        || json!({"attempt_id":"A-qa-1","pid":null,"state":"CANCELLED","cancel_requested":1});
+    // P1: followed, its own raw file read and not empty, its own checks as judge_check gives them.
+    let mut p1 = qa.clone();
+    p1.attempt = Some(cancelled());
+    p1.raw_log = true;
+    p1.raw_file = "stdout.jsonl".into();
+    p1.assertions = vec![
+        Assertion::new(
+            "closure",
+            Class::ProductAction,
+            Seen::Fails("process_observation: no sample during the live turn".into()),
+        ),
+        Assertion::new(
+            "native_session",
+            Class::PreFFact,
+            Seen::Fails("native session \"\" is not in stdout.jsonl".into()),
+        ),
+    ];
+    let turn = p1.turn();
+    assert!(
+        matches!(
+            turn.outcome,
+            Outcome::Started {
+                terminal: Some(verdict::End::Cancelled),
+                ..
+            }
+        ),
+        "a pid-less row with its raw log ran: {turn:?}"
+    );
+    let ran = |v: &[Verdict]| {
+        assert_eq!(
+            (v[0].status, v[0].row),
+            (Status::Fail, verdict::Row::A),
+            "{v:?}"
+        );
+        assert!(
+            v[0].reasons
+                .iter()
+                .any(|r| r.starts_with("pid_recorded: attempt A-qa-1")),
+            "{v:?}"
+        );
+    };
+    let v = judge_turns(&[turn_attempts(qa.clone(), vec![p1.clone()])]);
+    ran(&v);
+    assert!(
+        v[0].reasons.iter().any(|r| r.starts_with("closure: ")),
+        "its own checks are kept: {v:?}"
+    );
+    // The same row under another cancel: (a), never (g).
+    let mut other = p1.clone();
+    other.cancel = Some(Cancel::Other("qa FAILED".into()));
+    ran(&judge_turns(&[vec![other]]));
+    // A pid-less FAILED row with its raw log is no refusal before start: no (d), whatever the probe.
+    let mut refused = qa.clone();
+    refused.cancel = None;
+    refused.probe = Probe::Missing;
+    refused.attempt = Some(
+        json!({"attempt_id":"A-qa-1","pid":null,"state":"FAILED","failure_reason":"BLOCKED_AUTH"}),
+    );
+    refused.raw_log = true;
+    refused.raw_file = "stdout.jsonl".into();
+    ran(&judge_turns(&[vec![refused.clone()]]));
+    // Never followed: judged by its row and its own raw log (judge_check reads that log by the same rule).
+    let u = unfollowed(&qa, cancelled(), "stdout.jsonl", true);
+    ran(&judge_turns(&[turn_attempts(qa.clone(), vec![u])]));
+    // Never started: no pid and no raw log content (absent or empty) keeps its verdict.
+    for followed in [true, false] {
+        let kept = if followed {
+            let mut k = qa.clone();
+            k.attempt = Some(cancelled());
+            k.raw_file = "stdout.jsonl".into();
+            k
+        } else {
+            unfollowed(&qa, cancelled(), "", false)
+        };
+        assert!(matches!(kept.turn().outcome, Outcome::NotStarted { .. }));
+        let v = judge_turns(&[turn_attempts(qa.clone(), vec![kept])]);
+        assert_eq!(
+            (v[0].status, v[0].row),
+            (Status::Blocked, verdict::Row::E),
+            "kept from starting by the fault cancel: {v:?}"
+        );
+    }
+    refused.raw_log = false;
+    let v = judge_turns(&[vec![refused]]);
+    assert_eq!(
+        (v[0].status, v[0].row),
+        (Status::Blocked, verdict::Row::D),
+        "refused before start with the probe's MISSING: {v:?}"
+    );
 }

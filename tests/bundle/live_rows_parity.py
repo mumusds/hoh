@@ -6,9 +6,9 @@ crates/hoh-app/tests/public_streams_live/parity.rs (never by unittest discovery:
 
 <dir> holds the case files the Rust test wrote with the live driver's own serialisation: {name, verdict, expect:
 [{succeeded, status, row}], e2e: null | {missing}}. Each verdict goes through adapter_live.publicstreams_row with each
-succeeded set; an e2e case also runs adapter-live.sh end to end through test_live_adapter's harness, the missing
-agent's own scenario BLOCKED and every other *_live scenario PASS, and must give TEST-014-05 SKIPPED (BLOCKED) and exit
-3. Prints one line per check and `checked <n>`; exits 1 on any mismatch. No agent runs and no environment value is
+succeeded set; an e2e case also runs adapter-live.sh end to end through test_live_adapter's harness and must give
+TEST-014-05 SKIPPED (BLOCKED) and exit 3: with `missing` an agent, that agent's own scenario BLOCKED and every other
+*_live scenario PASS; with `missing` null, every login present and every other row PASS (so exit 3 is TEST-014-05's). Prints one line per check and `checked <n>`; exits 1 on any mismatch. No agent runs and no environment value is
 printed."""
 from __future__ import annotations
 import json, re, sys, unittest
@@ -28,16 +28,29 @@ def row_of(status: str, detail: str) -> str:
     return m.group(1) if m else f'unlabelled: {detail}'
 
 
-def e2e(verdict: dict, missing: str) -> tuple[str, int, str]:
-    """adapter-live.sh with `verdict` as the publicstreams scenario's, `missing`'s login missing everywhere."""
+def e2e(verdict: dict, missing: str | None) -> tuple[str, int, str]:
+    """adapter-live.sh with `verdict` as the publicstreams scenario's: `missing`'s login missing everywhere, or (None)
+    every login present and every other scenario PASS; then every row but TEST-014-05 must be PASS."""
     import test_live_adapter as t
-    if missing != 'claude':
-        raise SystemExit(f'the end-to-end run supports a missing claude login only, not {missing}')
+    if missing not in ('claude', None):
+        raise SystemExit(f'the end-to-end run supports a missing claude login or none, not {missing}')
     out = {}
 
     class Run(t.Harness):
         def runTest(self):
             ok = lambda a: {'status': 'PASS', 'detail': 'fake', 'sessions': [t.session(a, f'native-{a}-1')]}
+            if missing is None:
+                doctor, files = self.doctor()
+                p, results, _ = self.run_script(
+                    verdicts={'claude': ok('claude'), 'codex': ok('codex'), 'pi': ok('pi'), 'doctor': doctor,
+                              'steer': ok('codex'), 'qa': t.passed(), 'commander': ok('codex'),
+                              'publicstreams': verdict},
+                    files=files)
+                out['row'] = results['TEST-014-05']
+                out['rc'] = p.returncode
+                out['others'] = sorted(f"{k}={r['status']}" for k, r in results.items()
+                                       if k != 'TEST-014-05' and r['status'] != 'PASS')
+                return
             blocked = {'status': 'BLOCKED', 'detail': f'{missing} missing', 'sessions': []}
             doctor, files = self.doctor(
                 changes={('live', missing): {'auth_check': 'missing', 'live': {
@@ -54,6 +67,8 @@ def e2e(verdict: dict, missing: str) -> tuple[str, int, str]:
     result = unittest.TextTestRunner(stream=sys.stderr, verbosity=0).run(Run())
     if not result.wasSuccessful():
         return 'harness error', -1, ''
+    if out.get('others'):
+        return 'other rows not PASS', out['rc'], ', '.join(out['others'])
     return out['row']['status'], out['rc'], out['row'].get('detail', '')
 
 
