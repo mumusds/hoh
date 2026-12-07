@@ -1,7 +1,8 @@
 //! The Readiness Gate's reads and its step (REQ-031 behaviour 5 to 7; docs/adr/ADR-035.md decisions 1, 4 and 8): the
 //! run's approved revision, plan and specification review read for `crate::readiness`, and the tick's step that marks
-//! the plan's tasks that are not ready BLOCKED(READINESS_NOT_MET), releases them once ready, and moves a SPECIFYING run
-//! whose readiness passes to READY with `readiness.passed`. A step that changes nothing writes nothing.
+//! the plan's tasks that are not ready BLOCKED(READINESS_NOT_MET), releases them once ready (in a parked BLOCKED run
+//! too), and moves a SPECIFYING run whose readiness passes to READY with `readiness.passed`. A step that changes
+//! nothing writes nothing.
 
 use super::query_sql::read_sql::ReadSql;
 use super::read_handle::Reads;
@@ -321,7 +322,9 @@ pub(super) fn run_readiness(
 /// VERIFYING only. Each planned PENDING or READY task of the run's revision whose readiness does not pass is BLOCKED
 /// (READINESS_NOT_MET, `task.blocked{details: {reasons, paths}}`); each one BLOCKED for it whose readiness passes goes
 /// back to READY (its dependencies all ACCEPTED) or PENDING with `task.unblocked`; a SPECIFYING run whose readiness
-/// passes moves to READY with `readiness.passed{run_id, spec_revision}`. Whether it wrote anything.
+/// passes moves to READY with `readiness.passed{run_id, spec_revision}`. A BLOCKED run that resumes to one of those
+/// states has only that release (READY-01, docs/adr/ADR-035.md decision 8: a review's PASS that lands once its run is
+/// parked); nothing else of it moves. Whether it wrote anything.
 pub(super) fn settle(
     conn: &mut Connection,
     run_id: &str,
@@ -417,28 +420,41 @@ fn build_content_gaps(conn: &Connection, run: &str) -> Result<Vec<Value>, Persis
 }
 
 /// What run `run_id`'s readiness step would write, read from `conn`: its commit and each task's `blocked_reason` to
-/// set first (none: cleared); `None` when nothing changes.
+/// set first (none: cleared); `None` when nothing changes. A BLOCKED run whose resume state is one of the step's
+/// states only has its ready tasks released.
 #[allow(clippy::type_complexity)]
 fn judged(
     tx: &Connection,
     run_id: &str,
 ) -> Result<Option<(Commit, Vec<(String, Option<&'static str>)>)>, PersistError> {
-    let run: Option<(String, String, i64, Option<String>)> = tx
+    let run: Option<(String, String, i64, Option<String>, Option<String>)> = tx
         .query_row(
-            "SELECT project_id, state, revision, spec_id FROM runs WHERE run_id = ?1",
+            "SELECT project_id, state, revision, spec_id, resume_state FROM runs WHERE run_id = ?1",
             params![run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(sqlite_error)?;
-    let Some((project_id, state, run_revision, Some(spec_id))) = run else {
+    let Some((project_id, state, run_revision, Some(spec_id), resume)) = run else {
         return Ok(None);
     };
     let state = writer::parse::<RunState>(&state)?;
-    if !matches!(
-        state,
-        RunState::Specifying | RunState::Ready | RunState::Running | RunState::Verifying
-    ) {
+    let working = |s: RunState| {
+        matches!(
+            s,
+            RunState::Specifying | RunState::Ready | RunState::Running | RunState::Verifying
+        )
+    };
+    // A BLOCKED run is looked at by the state it resumes to (READY-01, decision 8): there the step only releases. The
+    // run stays BLOCKED; its pace takes it back once one of its tasks can move on and no other claim holds it
+    // (ADR-025 decision 5).
+    let parked = state == RunState::Blocked
+        && resume
+            .as_deref()
+            .map(writer::parse::<RunState>)
+            .transpose()?
+            .is_some_and(working);
+    if !working(state) && !parked {
         return Ok(None);
     }
     let revision = revision(tx, &spec_id)?;
@@ -479,7 +495,7 @@ fn judged(
         let judged = readiness::judge_task(&revision, &plan, &review, &task_id);
         let reason = BlockedReason::ReadinessNotMet.as_str();
         match (task_state, judged) {
-            (TaskState::Pending | TaskState::Ready, Readiness::NotReady(reasons)) => {
+            (TaskState::Pending | TaskState::Ready, Readiness::NotReady(reasons)) if !parked => {
                 reasons_set.push((task_id.clone(), Some(reason)));
                 commit.cas.push(StateCas {
                     id: task_id.clone(),

@@ -135,8 +135,8 @@ async fn test_031_02_unready_task_blocks_alone() -> R {
 
 /// READY-01's world (FLAKE23-R-001, docs/adr/ADR-035.md decision 8): run R RUNNING on the committed revision (REQ-A,
 /// complete) that has no specification review yet, its planned TA (REQ-A) held as the readiness step leaves it
-/// (BLOCKED(READINESS_NOT_MET), `details.reasons` spec_review missing), TA's blocked reason `ta_reason` instead when
-/// given, and `rest(run, spec)` (SQL) for the rest of the world. The host's runner is the scripted Team, which takes
+/// (BLOCKED(READINESS_NOT_MET) with its `task.blocked`, `details.reasons` spec_review missing) or, when `ta_reason` is
+/// given, BLOCKED for that, and `rest(run, spec)` (SQL) for the rest of the world. The host's runner is the scripted Team, which takes
 /// work; on its first tick no task of R can move on, so R parks BLOCKED (for what `rest` blocks: READINESS_NOT_MET never
 /// blocks a run) and no review is opened in it (REQ-031 behaviour 3: none in BLOCKED). R, TA, the spec id and the host.
 async fn parked(
@@ -160,11 +160,19 @@ async fn parked(
          INSERT INTO task_requirements(task_id,requirement_id,spec_id) VALUES ('{ta}','REQ-A','{spec_id}');
          INSERT INTO events(project_id,run_id,event_id,kind,payload_json,created_at) VALUES
            (:p,'{run}','ready01-plan','plan.imported',json_object('run_id','{run}','tasks',json_array(
-             json_object('task_id','{ta}','paths',json_array('src/a')))),'2026-12-07T00:00:00Z'),
-           (:p,'{run}','ready01-blocked','task.blocked',json_object('task_id','{ta}','reason','{reason}',
-             'spec_revision',1,'details',json_object('reasons',json_array(json_object('reason','spec_review',
-             'ids',json_array(),'detail','missing')),'paths',json_array('src/a'))),'2026-12-07T00:00:00Z');
+             json_object('task_id','{ta}','paths',json_array('src/a')))),'2026-12-07T00:00:00Z');
+         {}
          {}",
+        if ta_reason.is_none() {
+            format!(
+                "INSERT INTO events(project_id,run_id,event_id,kind,payload_json,created_at) VALUES
+                   (:p,'{run}','ready01-blocked','task.blocked',json_object('task_id','{ta}','reason','{reason}',
+                     'spec_revision',1,'details',json_object('reasons',json_array(json_object('reason','spec_review',
+                     'ids',json_array(),'detail','missing')),'paths',json_array('src/a'))),'2026-12-07T00:00:00Z');"
+            )
+        } else {
+            String::new()
+        },
         rest(&run, &spec_id)
     ))?;
     setup.shutdown().await;
@@ -299,6 +307,187 @@ async fn test_031_04_a_review_pass_releases_the_readiness_block_of_a_parked_run(
             "0",
             "no input but the review's report"
         );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+/// What READY-01's negatives watch after the review's PASS: no tick of the next 3 s (15 of them) moves run `run` out
+/// of `state` or gives TA an attempt or takes the run back to work.
+async fn stays(world: &World, run: &str, ta: &str, state: &str) -> R {
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        assert_eq!(
+            world.query(&format!(
+                "SELECT state || ' ' || blocked_reasons_json FROM runs WHERE run_id = '{run}'"
+            ))?,
+            state
+        );
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM attempts WHERE task_id = '{ta}'"
+            ))?,
+            "0"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        world.query(&format!(
+            "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'run.resumed'"
+        ))?,
+        "0"
+    );
+    Ok(())
+}
+
+/// READY-01's negative for a question: run R parked BLOCKED for its planned TA's question (NEED_DECISION; the
+/// revision has no review yet either) is not woken by the review's PASS. The readiness step releases only tasks it
+/// blocked itself: TA keeps its question, no task.unblocked, R stays BLOCKED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_031_04_a_review_pass_does_not_wake_a_run_parked_on_a_question() -> R {
+    let world = World::new()?;
+    let (run, ta, spec, host) = parked(&world, Some("NEED_DECISION"), |_, _| String::new()).await?;
+    let outcome = async {
+        let parked = "BLOCKED [\"NEED_DECISION\"]";
+        world
+            .until(
+                &format!(
+                    "SELECT state || ' ' || blocked_reasons_json FROM runs WHERE run_id = '{run}'"
+                ),
+                parked,
+                WAIT,
+            )
+            .await?;
+        world.review_spec(&spec)?;
+        stays(&world, &run, &ta, parked).await?;
+        assert_eq!(task_state(&world, &ta)?, "BLOCKED NEED_DECISION");
+        assert_eq!(
+            task_events(&world, &run, "task.unblocked", &ta)?,
+            Vec::<Value>::new()
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+/// READY-01's negative for a budget R cannot enforce (a cost limit with an unknown price: BUDGET_UNENFORCEABLE, the
+/// budget's claim): the review's PASS releases TA (decision 8), but R stays BLOCKED for the budget, which the pace
+/// keeps claiming, and TA is not dispatched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_031_04_a_review_pass_does_not_wake_a_run_blocked_for_its_budget() -> R {
+    let world = World::new()?;
+    let (run, ta, spec, host) = parked(&world, None, |run, _| {
+        format!(
+            "INSERT INTO budgets(scope_kind, scope_id, kind, limit_value, price_known) VALUES \
+             ('run', '{run}', 'usd', 5, 0);"
+        )
+    })
+    .await?;
+    let outcome = async {
+        let parked = "BLOCKED [\"BUDGET_UNENFORCEABLE\"]";
+        world
+            .until(
+                &format!("SELECT state || ' ' || blocked_reasons_json FROM runs WHERE run_id = '{run}'"),
+                parked,
+                WAIT,
+            )
+            .await?;
+        world.review_spec(&spec)?;
+        world
+            .until(
+                &format!(
+                    "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'task.unblocked' \
+                     AND json_extract(payload_json, '$.task_id') = '{ta}'"
+                ),
+                "1",
+                WAIT,
+            )
+            .await?;
+        stays(&world, &run, &ta, parked).await?;
+        assert_eq!(task_state(&world, &ta)?, "READY -");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+/// READY-01's negative for a budget stop (its deadline passed): R does not park BLOCKED but ends INCOMPLETE once
+/// nothing of it runs (REQ-042 behaviour 6), a state the readiness step does not look at: the review's PASS releases
+/// nothing and R stays INCOMPLETE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_031_04_a_review_pass_does_not_wake_a_run_stopped_by_its_budget() -> R {
+    let world = World::new()?;
+    let (run, ta, spec, host) = parked(&world, None, |run, _| {
+        format!("UPDATE runs SET deadline_at = '2000-01-01T00:00:00Z' WHERE run_id = '{run}';")
+    })
+    .await?;
+    let outcome = async {
+        let stopped = "INCOMPLETE []";
+        world
+            .until(
+                &format!(
+                    "SELECT state || ' ' || blocked_reasons_json FROM runs WHERE run_id = '{run}'"
+                ),
+                stopped,
+                WAIT,
+            )
+            .await?;
+        world.review_spec(&spec)?;
+        stays(&world, &run, &ta, stopped).await?;
+        assert_eq!(task_state(&world, &ta)?, "BLOCKED READINESS_NOT_MET");
+        assert_eq!(
+            task_events(&world, &run, "task.unblocked", &ta)?,
+            Vec::<Value>::new()
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+/// READY-01's negative for authentication: R's developer binding is BLOCKED(BLOCKED_AUTH) and its TB BLOCKED for it, so
+/// R parks BLOCKED(BLOCKED_AUTH). The review's PASS releases TA (decision 8); the pace finds TA's role vacant, marks TA
+/// BLOCKED(BLOCKED_AUTH) (ADR-030 decision 7) and keeps R BLOCKED; TA is not dispatched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_031_04_a_review_pass_does_not_wake_a_run_blocked_for_authentication() -> R {
+    let world = World::new()?;
+    let (run, ta, spec, host) = parked(&world, None, |run, spec| {
+        format!(
+            "UPDATE role_bindings SET state = 'BLOCKED', blocked_reason = 'BLOCKED_AUTH' \
+             WHERE run_id = '{run}' AND role = 'developer';
+             {}",
+            blocked_task(run, spec, &format!("{run}-TB"), 2, "BLOCKED_AUTH")
+        )
+    })
+    .await?;
+    let outcome = async {
+        let parked = "BLOCKED [\"BLOCKED_AUTH\"]";
+        world
+            .until(
+                &format!("SELECT state || ' ' || blocked_reasons_json FROM runs WHERE run_id = '{run}'"),
+                parked,
+                WAIT,
+            )
+            .await?;
+        world.review_spec(&spec)?;
+        world
+            .until(
+                &format!(
+                    "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'task.unblocked' \
+                     AND json_extract(payload_json, '$.task_id') = '{ta}'"
+                ),
+                "1",
+                WAIT,
+            )
+            .await?;
+        stays(&world, &run, &ta, parked).await?;
+        assert_eq!(task_state(&world, &ta)?, "BLOCKED BLOCKED_AUTH");
         Ok::<_, Box<dyn std::error::Error>>(())
     }
     .await;
