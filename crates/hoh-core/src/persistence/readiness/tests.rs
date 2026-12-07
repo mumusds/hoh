@@ -183,6 +183,62 @@ async fn a_specifying_run_is_ready_only_when_its_readiness_passes() -> R {
     Ok(())
 }
 
+/// READY-01 (decision 8): a run parked BLOCKED is looked at by the state it resumes to, and there the step only
+/// releases. Without the review nothing changes and no write begins; once the review passes, TA goes back to READY and
+/// TC, which waits for TA, to PENDING, while TB (REQ-B1 has no criterion) is not newly BLOCKED and the run is not moved
+/// (its pace takes it back). A BLOCKED run that resumes to a state the step does not look at stays out of it.
+#[tokio::test]
+async fn a_parked_run_has_only_its_ready_tasks_released() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = world(dir.path())?;
+    let conn = rusqlite::Connection::open(&path)?;
+    conn.execute_batch(
+        "UPDATE runs SET state = 'BLOCKED', resume_state = 'RUNNING', blocked_reason = 'NEED_DECISION', \
+         blocked_reasons_json = '[\"NEED_DECISION\"]', revision = 4; \
+         UPDATE tasks SET state = 'BLOCKED', blocked_reason = 'READINESS_NOT_MET' WHERE task_id IN ('TA', 'TC');",
+    )?;
+    assert!(
+        !store.settle_readiness("R").await?,
+        "nothing is ready without the review"
+    );
+    pass(&path, "s1", "sv")?;
+    assert!(store.settle_readiness("R").await?);
+    assert_eq!(states(&path)?, ["TA READY -", "TB READY -", "TC PENDING -"]);
+    assert_eq!(
+        texts(
+            &path,
+            "SELECT json_extract(payload_json, '$.task_id') || ' ' || json_extract(payload_json, '$.to') \
+             FROM events WHERE kind = 'task.unblocked' ORDER BY seq"
+        )?,
+        ["TA READY", "TC PENDING"]
+    );
+    assert_eq!(
+        texts(
+            &path,
+            "SELECT CAST(count(*) AS TEXT) FROM events WHERE kind = 'task.blocked'"
+        )?,
+        ["0"]
+    );
+    assert_eq!(
+        texts(
+            &path,
+            "SELECT state || ' ' || resume_state || ' ' || revision || ' ' || blocked_reasons_json FROM runs"
+        )?,
+        ["BLOCKED RUNNING 4 [\"NEED_DECISION\"]"]
+    );
+    assert!(!store.settle_readiness("R").await?, "nothing more to write");
+    conn.execute_batch(
+        "UPDATE runs SET resume_state = 'DISCOVERING'; \
+         UPDATE tasks SET state = 'BLOCKED', blocked_reason = 'READINESS_NOT_MET' WHERE task_id = 'TA';",
+    )?;
+    assert!(
+        !store.settle_readiness("R").await?,
+        "a run that resumes to DISCOVERING is not looked at"
+    );
+    assert_eq!(states(&path)?[0], "TA BLOCKED READINESS_NOT_MET");
+    Ok(())
+}
+
 /// TEST-031-03's store half: a non-blocking open question does not hold readiness and is listed, with its id, text,
 /// mark and revision, in the run's projection read.
 #[tokio::test]
