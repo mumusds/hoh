@@ -228,6 +228,9 @@ pub struct Normalizer {
     /// agentMessage's class, an open item of another type, or terminal once the id's item/completed was processed. It
     /// alone decides what a frame naming the id may publish (DC-S2BP-REUSE); [`Self::native_seen`] decides nothing then.
     held: BTreeMap<String, hold::Hold>,
+    /// Under [`Self::hold`], the digests of the item frames processed (DC-S2BP-REUSE-DUP: an identical one later is a
+    /// duplicate, not a reuse).
+    processed: hold::Processed,
 }
 /// Whether `block` is `key` or lies under it (`key/…`).
 fn under(block: &str, key: &str) -> bool {
@@ -308,6 +311,7 @@ impl Normalizer {
             tainted: BTreeSet::new(),
             hold: false,
             held: BTreeMap::new(),
+            processed: hold::Processed::new(),
         }
     }
     fn is_tainted(&self, block: &str) -> bool {
@@ -951,7 +955,7 @@ impl Normalizer {
             return self.record_unmapped(UNSUPPORTED, frame, offset, &why);
         }
         if self.hold {
-            match hold::reuse(&mut self.held, frame) {
+            match hold::reuse(&mut self.held, &mut self.processed, frame) {
                 hold::Reuse::Reused => return self.id_reused(frame, offset),
                 hold::Reuse::Repeated => return Vec::new(),
                 hold::Reuse::Mapped => {}

@@ -231,6 +231,8 @@ struct State<'a> {
     /// Under a holding family, the state of each item id of the turn as the public stream keeps it (DC-S2BP-REUSE,
     /// [`crate::public_stream::hold::reuse`]).
     ids: BTreeMap<String, crate::public_stream::hold::Hold>,
+    /// The digests of the item frames the stream processed (DC-S2BP-REUSE-DUP), as the public stream keeps them.
+    processed: crate::public_stream::hold::Processed,
     /// The prompt's own user message has been seen (it is matched before any steer).
     prompt_seen: bool,
     /// Turn-scoped notifications of this thread that came before this turn's id was known, with their bytes.
@@ -479,7 +481,7 @@ impl State<'_> {
         let (keys, holds) = self.channel.clone()?;
         let mut reused = false;
         if holds {
-            reused = hold::reuse(&mut self.ids, frame) == Reuse::Reused;
+            reused = hold::reuse(&mut self.ids, &mut self.processed, frame) == Reuse::Reused;
             let item = &frame["params"]["item"];
             match (
                 method,
@@ -938,6 +940,7 @@ impl<'a> State<'a> {
             seen_items: HashSet::new(),
             channel: channel_of(turn),
             ids: BTreeMap::new(),
+            processed: crate::public_stream::hold::Processed::new(),
             prompt_seen: false,
             early: Vec::new(),
             limits: RateLimits::default(),
