@@ -196,6 +196,35 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
                 "SELECT json_group_array(json_object('kind',kind,'seq',seq,'payload',json(payload_json))) FROM (SELECT kind,seq,payload_json FROM events WHERE kind LIKE 'public.%' AND json_extract(payload_json,'$.attempt_id')='PUBLIC/attempt-1' ORDER BY seq)",
             )?;
             let rows: Vec<Value> = serde_json::from_str(&raw)?;
+            // docs/adr/ADR-022.md, M4-T08 S1 note: the default-identity file makes no team revision (builtin 0 stays).
+            let (config_revision, source) = if mode == "codex-exec" {
+                (1, json!({"kind": "command", "command_id": "c-exec-binding"}))
+            } else {
+                (0, json!({"kind": "builtin"}))
+            };
+            let revisions: Value = serde_json::from_str(&query(
+                &project,
+                "SELECT json_group_array(json_object('revision', revision, 'state', state, \
+                 'source', json_extract(config_json, '$.source'))) FROM (SELECT * FROM team_revisions ORDER BY revision)",
+            )?)?;
+            let revisions = revisions.as_array().ok_or("team revisions")?;
+            let carried = revisions
+                .iter()
+                .find(|r| r["revision"] == config_revision)
+                .ok_or_else(|| format!("{mode}: no team revision {config_revision}: {revisions:?}"))?;
+            assert_eq!(
+                carried["source"], source,
+                "{mode}: the source of the revision the attempt carries: {revisions:?}"
+            );
+            let sources: Vec<&Value> = revisions.iter().map(|r| &r["source"]).collect();
+            let builtin = json!({"kind": "builtin"});
+            let expected: Vec<&Value> = if mode == "codex-exec" {
+                vec![&builtin, &source]
+            } else {
+                vec![&builtin]
+            };
+            assert_eq!(sources, expected, "{mode}: no file revision is made: {revisions:?}");
+            eprintln!("{mode}: team revisions {revisions:?}");
             let messages: Vec<&Value> = rows.iter().map(|r| &r["payload"]).collect();
             assert!(
                 !messages.is_empty(),
@@ -213,7 +242,7 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
                 assert_eq!(p["role"], role);
                 assert_eq!(p["role_epoch"], 1);
                 assert!(p["session_id"].is_string());
-                assert_eq!(p["config_revision"], if mode == "codex-exec" { 2 } else { 1 });
+                assert_eq!(p["config_revision"], config_revision);
                 assert_eq!(p["attempt_id"], "PUBLIC/attempt-1");
                 assert!(p["block_id"].is_string());
                 assert!(p["native_stream"].is_string());

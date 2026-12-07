@@ -823,7 +823,8 @@ async fn started(host: &Host, project: &Path, key: &str) -> R<String> {
     Ok(accepted["run_id"].as_str().ok_or("no run_id")?.to_owned())
 }
 
-/// The project's current team revision (1 once a project file is loaded, e.g. by [`World::bind_installed`]).
+/// The project's current team revision (0 until a team other than the builtin default is configured: a project file
+/// with the default team identity makes none, docs/adr/ADR-022.md S1 note).
 fn team_revision(project: &Path) -> R<i64> {
     Ok(query(
         project,

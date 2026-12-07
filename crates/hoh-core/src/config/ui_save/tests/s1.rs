@@ -605,183 +605,68 @@ fn probe_word(path: &Path) -> &'static str {
     }
 }
 
-/// T08S1-R-350. The seam runs while the writers' lock is held, and `rename(2)` itself still runs under that
-/// lock: a non-blocking exclusive flock from another open file description gets `EWOULDBLOCK` at the rename
-/// syscall. Moving `drop(lock)` to just before `rename_into_place` (after the seam has returned) releases the
-/// lock before that syscall, so the probe there succeeds and this test fails. After the save returns, on both
-/// the committed path and the `CasConflict` path, the same flock can be taken.
+/// T08S1-R-350. The writers' lock is held exclusively when the seam right before `rename(2)` runs, on the committed
+/// path and on the `CasConflict` path (a file appearing after an absent snapshot), and it is free once the save
+/// returns. That it is still held at the rename itself is pinned by type: `rename_into_place` takes `&WritersLock`,
+/// so dropping the lock before the rename does not compile.
 #[test]
 fn test_016_03_writers_lock_is_held_exclusively_at_rename() -> R {
-    const MODE: &str = "HOH_M4T08S1_LOCK_AT_RENAME";
-    if std::env::var_os(MODE).is_some() {
-        lock_at_rename_child()?;
-        std::process::exit(0);
-    }
+    let created = "config_version = '1.0'\n# created while the lock is held\n";
     for mode in ["ok", "err"] {
-        let dir = tempfile::Builder::new()
-            .prefix("m4t08s1-lock-rename-")
-            .tempdir()?;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
         if mode == "ok" {
-            write_config(dir.path(), "config_version = '1.0'\n[ui]\nmouse = false\n")?;
+            write_config(root, "config_version = '1.0'\n[ui]\nmouse = false\n")?;
         } else {
-            std::fs::create_dir_all(dir.path().join(".hoh"))?;
+            std::fs::create_dir_all(root.join(".hoh"))?;
         }
-        let probed = trace_rename(&std::env::current_exe()?, mode, dir.path())?;
-        let syscalls =
-            std::fs::read_to_string(dir.path().join("rename-syscalls")).unwrap_or_default();
-        let outcome = std::fs::read_to_string(dir.path().join("child-outcome"))?;
-        assert!(
-            outcome.contains("seam=wouldblock"),
-            "{mode}: the seam must see the lock held: {outcome}"
-        );
-        assert!(
-            outcome.contains("after=acquired"),
-            "{mode}: the lock must be free once save returns: {outcome}"
-        );
-        assert_eq!(
-            probed.as_str(),
-            "wouldblock",
-            "{mode}: rename syscall must run while the writers' lock is held, probe={probed} syscalls={}",
-            syscalls.trim()
-        );
-        let held = try_exclusive(&lock_path(dir.path()));
-        assert!(
-            held.is_ok(),
-            "{mode}: the lock must be acquirable after the child has exited"
-        );
-        drop(held);
-        if mode == "ok" {
-            assert!(outcome.contains("result=Ok"), "{outcome}");
-            assert_eq!(
-                parse(&std::fs::read_to_string(dir.path().join(FILE))?)?
-                    .ui
-                    .keybindings,
-                vec![kb("palette.open", "global", "Ctrl+O")]
-            );
-        } else {
-            assert!(outcome.contains("result=CasConflict"), "{outcome}");
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join(FILE))?,
-                "config_version = '1.0'\n# created while the lock is held\n"
-            );
-        }
-    }
-    Ok(())
-}
-
-fn lock_at_rename_child() -> R {
-    let mode = std::env::var("HOH_M4T08S1_LOCK_AT_RENAME").map_err(|_| "mode")?;
-    let root = PathBuf::from(std::env::var("HOH_M4T08S1_LOCK_AT_RENAME_ROOT").map_err(|_| "root")?);
-    // The tracer attaches only after this marker, then releases the child. No environment value is printed.
-    std::fs::write(root.join("child-ready"), "1")?;
-    let go = root.join("child-go");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !go.exists() {
-        if std::time::Instant::now() > deadline {
-            return Err("tracer did not release the child".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let lock = lock_path(&root);
-    let record_seam = |lock: &Path| {
-        let _ = std::fs::write(lock.parent().unwrap().join("seam-probe"), probe_word(lock));
-    };
-    let result = if mode == "ok" {
-        let snapshot = read_snapshot::<String>(&root)?;
-        save_keybindings_with_seams(
-            &root,
-            &snapshot,
-            &[kb("palette.open", "global", "Ctrl+O")],
-            accept_all,
-            Seams {
-                before_cas_check: &mut || {},
-                before_rename: &mut || record_seam(&lock),
-                sync_file: &mut |file: &std::fs::File| file.sync_all(),
-                sync_dir: &mut sync_directory,
-            },
-        )
-        .map(|_| "Ok")
-        .unwrap_or("Err")
-    } else {
-        let snapshot = read_snapshot::<String>(&root)?;
-        assert!(snapshot.digest.is_none());
+        let snapshot = read_snapshot::<String>(root)?;
+        assert_eq!(snapshot.digest.is_none(), mode == "err");
+        let lock = lock_path(root);
         let target = root.join(FILE);
+        let mut seam = "not run";
         let saved = save_keybindings_with_seams(
-            &root,
+            root,
             &snapshot,
             &[kb("palette.open", "global", "Ctrl+O")],
             accept_all,
             Seams {
                 before_cas_check: &mut || {},
                 before_rename: &mut || {
-                    record_seam(&lock);
-                    std::fs::write(
-                        &target,
-                        "config_version = '1.0'\n# created while the lock is held\n",
-                    )
-                    .unwrap();
+                    seam = probe_word(&lock);
+                    if mode == "err" {
+                        std::fs::write(&target, created).unwrap();
+                    }
                 },
                 sync_file: &mut |file: &std::fs::File| file.sync_all(),
                 sync_dir: &mut sync_directory,
             },
         );
-        match saved {
-            Err(UiSaveError::CasConflict { expected: None, .. }) => "CasConflict",
-            Ok(_) => "Ok",
-            Err(_) => "Err",
+        assert_eq!(
+            seam, "wouldblock",
+            "{mode}: the lock must be held at the rename seam"
+        );
+        assert_eq!(
+            probe_word(&lock),
+            "acquired",
+            "{mode}: the lock must be free once the save returns"
+        );
+        if mode == "ok" {
+            assert!(saved.is_ok(), "{saved:?}");
+            assert_eq!(
+                parse(&std::fs::read_to_string(&target)?)?.ui.keybindings,
+                vec![kb("palette.open", "global", "Ctrl+O")]
+            );
+        } else {
+            assert!(
+                matches!(saved, Err(UiSaveError::CasConflict { expected: None, .. })),
+                "{saved:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&target)?, created);
         }
-    };
-    let after = probe_word(&lock);
-    let seam =
-        std::fs::read_to_string(root.join(".hoh/seam-probe")).unwrap_or_else(|_| "missing".into());
-    std::fs::write(
-        root.join("child-outcome"),
-        format!("result={result}\nseam={}\nafter={after}\n", seam.trim()),
-    )?;
-    Ok(())
-}
-
-/// Runs `rename_lock_tracer.py` against a re-exec of this test. The tracer stops the child at the
-/// rename syscall and tries a non-blocking exclusive flock. Returns that probe word (`wouldblock`
-/// while the writers' lock is held).
-fn trace_rename(
-    binary: &Path,
-    mode: &str,
-    root: &Path,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let mut child = std::process::Command::new("python3")
-        .arg("-")
-        .arg(binary)
-        .arg(mode)
-        .arg(root)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    std::io::Write::write_all(
-        &mut child.stdin.take().ok_or("tracer stdin")?,
-        include_str!("rename_lock_tracer.py").as_bytes(),
-    )?;
-    let output = child.wait_with_output()?;
-    let probe =
-        std::fs::read_to_string(root.join("rename-probe")).unwrap_or_else(|_| "missing".into());
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        let child_out = std::fs::read_to_string(root.join("child-stdio")).unwrap_or_default();
-        let syscalls = std::fs::read_to_string(root.join("rename-syscalls")).unwrap_or_default();
-        let tail: String = child_out.chars().rev().take(400).collect();
-        let tail: String = tail.chars().rev().collect();
-        return Err(format!(
-            "rename tracer status {} probe={} syscalls={} stderr={} child_stdio_tail={}",
-            output.status,
-            probe.trim(),
-            syscalls.trim(),
-            err.trim(),
-            tail.trim()
-        )
-        .into());
+        assert_eq!(own_temps(root)?, 0, "{mode}: no temp file is left");
     }
-    Ok(probe.trim().to_owned())
+    Ok(())
 }
 
 fn thread_tid() -> Result<String, Box<dyn std::error::Error>> {
