@@ -1210,3 +1210,282 @@ fn test_011_05_s2bp_fix2_r304_unwritten_evicts_the_oldest_by_insertion() {
         "its oldest went first"
     );
 }
+
+fn open_attempt() -> R<(tempfile::TempDir, Store, std::path::PathBuf)> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".hoh/state.db");
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    Connection::open(&path)?.execute_batch(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now'); \
+         INSERT INTO specs VALUES('s','p',printf('%064d',1),1); \
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r','p','s','RUNNING','AUTO','now'); \
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('t','r','s','RUNNING','developer',1); \
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a','t','RUNNING',1,1,1);",
+    )?;
+    Ok((dir, store, path))
+}
+
+fn table_count(path: &std::path::Path, table: &str) -> R<i64> {
+    let conn = Connection::open(path)?;
+    Ok(
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+/// CR-028 §5.1: a group the writer actually writes past 500 rows rolls back before COMMIT.
+#[tokio::test]
+async fn test_064_05_writer_rejects_a_group_over_500_rows() -> R {
+    let (_dir, store, path) = open_attempt()?;
+    let parts: Vec<_> = (0..501)
+        .map(|i| {
+            let mut item = part(&format!("rows{i}"), 0, 0);
+            item.text = "x".into();
+            item
+        })
+        .collect();
+    let result = store.record_public_group("a", 1, parts).await;
+    let rows: i64 = Connection::open(&path)?.query_row(
+        "SELECT (SELECT count(*) FROM events) + (SELECT count(*) FROM public_native_parts) + (SELECT count(*) FROM ui_event_index)",
+        [],
+        |row| row.get(0),
+    )?;
+    let watermark = *store.watermark().borrow();
+    assert!(
+        result.is_err(),
+        "writer must reject an oversized group, accepted={} rows={rows} watermark={watermark}",
+        result.is_ok()
+    );
+    assert_eq!(rows, 0, "the refused group rolls back, rows={rows}");
+    assert_eq!(watermark, 0, "watermark stays until a committed group");
+    store
+        .record_public("a", 1, part("after-rows", 0, 0))
+        .await?;
+    Ok(())
+}
+
+/// CR-028 §5.1 counts serialized event bytes, not only the body text.
+#[tokio::test]
+async fn test_064_05_writer_rejects_a_group_over_one_mebibyte() -> R {
+    let (_dir, store, path) = open_attempt()?;
+    let parts: Vec<_> = (0..8)
+        .map(|i| {
+            let mut item = part(&format!("bytes{i}"), 0, 0);
+            item.text = "x".into();
+            item.model = Some("M".repeat(160 * 1024));
+            item
+        })
+        .collect();
+    let result = store.record_public_group("a", 1, parts).await;
+    let bytes: i64 = Connection::open(&path)?.query_row(
+        "SELECT coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM events",
+        [],
+        |row| row.get(0),
+    )?;
+    let watermark = *store.watermark().borrow();
+    assert!(
+        result.is_err(),
+        "writer must bound serialized row bytes, accepted={} event_payload_bytes={bytes} watermark={watermark}",
+        result.is_ok()
+    );
+    assert_eq!(
+        bytes, 0,
+        "the refused group rolls back, event_payload_bytes={bytes}"
+    );
+    assert_eq!(watermark, 0, "watermark stays until a committed group");
+    Ok(())
+}
+
+/// A duplicate inside one group, and a replay after the caller missed COMMIT, stay one row each.
+#[tokio::test]
+async fn test_011_05_group_prior_lookup_ui_rows_and_replay() -> R {
+    let (_dir, store, path) = open_attempt()?;
+    let old = part("prior", 0, 0);
+    let first = store.record_public("a", 1, old.clone()).await?;
+    let new = part("fresh", 0, 0);
+    let batch = vec![old.clone(), new.clone(), new, old];
+    let got = store.record_public_group("a", 1, batch.clone()).await?;
+    assert_eq!(
+        got[0], first,
+        "the group's prior hit returns the existing seq"
+    );
+    assert_eq!(
+        got[0], got[3],
+        "the same part twice in one group is one seq"
+    );
+    assert_eq!(got[1], got[2], "a new part twice in one group is one seq");
+    let before = store.reader()?.events("r")?;
+    assert_eq!(before.len(), 2, "one event per distinct part");
+    assert_eq!(
+        store.record_public_group("a", 1, batch).await?,
+        got,
+        "a replay after a lost COMMIT result writes nothing new"
+    );
+    assert_eq!(store.reader()?.events("r")?, before);
+    for table in [
+        "events",
+        "public_native_parts",
+        "public_segments",
+        "ui_event_index",
+    ] {
+        let count = table_count(&path, table)?;
+        assert_eq!(
+            count, 2,
+            "each distinct part has one row in {table}, count={count}"
+        );
+    }
+    assert_eq!(*store.watermark().borrow(), 2);
+    Ok(())
+}
+
+/// An error at any member rolls the whole group back, including rows written earlier in it.
+#[tokio::test]
+async fn test_011_05_failed_group_leaves_zero_rows() -> R {
+    for bad_at in 0..8 {
+        let (dir, store, path) = open_attempt()?;
+        let parts: Vec<_> = (0..8).map(|i| part(&format!("k{i}"), 0, 0)).collect();
+        let mut bad = parts.clone();
+        bad[bad_at].received_offset = u64::MAX;
+        let result = store.record_public_group("a", 1, bad).await;
+        assert!(
+            result.is_err(),
+            "bad_at={bad_at} must fail, accepted={}",
+            result.is_ok()
+        );
+        for table in [
+            "events",
+            "public_native_parts",
+            "public_segments",
+            "artifacts",
+            "ui_event_index",
+        ] {
+            let count = table_count(&path, table)?;
+            assert_eq!(
+                count, 0,
+                "rollback at {bad_at} removes {table} rows, count={count}"
+            );
+        }
+        assert_eq!(
+            *store.watermark().borrow(),
+            0,
+            "bad_at={bad_at} publishes no watermark"
+        );
+        let sha = super::digest(&parts[0].text);
+        let object =
+            crate::objects::object_path(dir.path(), &sha).map_err(|err| err.to_string())?;
+        assert!(
+            object.exists(),
+            "bad_at={bad_at} keeps the sealed object for a later part to reuse"
+        );
+        if bad_at == 0 {
+            for item in parts {
+                store.record_public("a", 1, item).await?;
+            }
+            assert_eq!(store.reader()?.events("r")?.len(), 8);
+            assert_eq!(
+                table_count(&path, "artifacts")?,
+                1,
+                "the orphan object is reused"
+            );
+            assert_eq!(table_count(&path, "public_segments")?, 8);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct HoldGroupCommit {
+    job: std::sync::Mutex<&'static str>,
+    ready: std::sync::atomic::AtomicBool,
+    release: std::sync::atomic::AtomicBool,
+}
+
+impl crate::persistence::FaultHooks for HoldGroupCommit {
+    fn before_job(&self, job: &'static str) {
+        *self.job.lock().expect("job") = job;
+    }
+    fn before_commit(&self) -> Result<(), crate::persistence::PersistError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if *self.job.lock().expect("job") == "PublicGroup" && !self.ready.swap(true, SeqCst) {
+            let started = std::time::Instant::now();
+            while !self.release.load(SeqCst) {
+                if started.elapsed() > std::time::Duration::from_secs(10) {
+                    return Err(crate::persistence::PersistError::Storage(
+                        "group commit hold timed out".into(),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The watermark moves only after COMMIT. A caller that misses the answer replays without a second event.
+#[tokio::test]
+async fn test_011_05_group_watermark_unpublished_before_commit() -> R {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".hoh/state.db");
+    let hook = Arc::new(HoldGroupCommit {
+        job: Mutex::new(""),
+        ready: std::sync::atomic::AtomicBool::new(false),
+        release: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store = Arc::new(Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            faults: hook.clone(),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?);
+    Connection::open(&path)?.execute_batch(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now'); \
+         INSERT INTO specs VALUES('s','p',printf('%064d',1),1); \
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r','p','s','RUNNING','AUTO','now'); \
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('t','r','s','RUNNING','developer',1); \
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a','t','RUNNING',1,1,1);",
+    )?;
+    let batch: Vec<_> = (0..8).map(|i| part(&format!("hold{i}"), 0, 0)).collect();
+    let owned = store.clone();
+    let submitted = batch.clone();
+    let task = tokio::spawn(async move { owned.record_public_group("a", 1, submitted).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !hook.ready.load(SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| "group commit did not pause")?;
+    let watermark = *store.watermark().borrow();
+    let conn = Connection::open(&path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))?;
+    let visible: i64 = conn.query_row("SELECT count(*) FROM public_native_parts", [], |row| {
+        row.get(0)
+    })?;
+    task.abort();
+    let _ = task.await;
+    hook.release.store(true, SeqCst);
+    let replay = store.record_public_group("a", 1, batch).await?;
+    assert_eq!(
+        watermark, 0,
+        "watermark must stay unchanged before COMMIT, watermark={watermark}"
+    );
+    assert_eq!(
+        visible, 0,
+        "a second connection sees no uncommitted group, visible={visible}"
+    );
+    assert_eq!(replay, (1..=8).map(Some).collect::<Vec<_>>());
+    assert_eq!(*store.watermark().borrow(), 8);
+    assert_eq!(store.reader()?.events("r")?.len(), 8);
+    Ok(())
+}
