@@ -167,12 +167,19 @@ fn product(source: &str) -> R<String> {
 
 fn audit(sources: &[(String, String)]) -> R {
     let mut loads = std::collections::BTreeMap::new();
+    let mut run_caps = std::collections::BTreeMap::new();
     let mut answers = std::collections::BTreeMap::new();
     let mut task_stops = std::collections::BTreeMap::new();
     let mut consult_stops = std::collections::BTreeMap::new();
     let mut legacy = Vec::new();
     for (name, source) in sources {
         let text = product(source)?;
+        // CR-056 rule 2: match the complete identifier before removing whitespace.
+        // Strings count too; only product()'s exact cfg(test) items and comments are omitted.
+        let budget_uses = text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|word| *word == "BudgetAmounts")
+            .count();
         for old in [
             "load_budget(",
             "task_budget_stop(",
@@ -217,6 +224,37 @@ fn audit(sources: &[(String, String)]) -> R {
                 text = text.replacen(&statement, "", 1);
             }
         }
+        // CR-056 rule 1: an exact read arm, separate from the unchanged consumption writes.
+        // Quotes delimit the SQL; both rustfmt arm spellings are accepted, exactly once in total.
+        const EXACT_READS: &[(&str, &str)] = &[(
+            "query_sql/read_sql.rs",
+            r#"ReadSql::BudgetAmounts=>{"SELECT kind,limit_value,used_value,reserved_value,price_known FROM budgets WHERE scope_kind=?1 AND scope_id=?2 ORDER BY kind"}"#,
+        )];
+        for &(file, statement) in EXACT_READS {
+            if name == file {
+                let braced: String = statement.chars().filter(|c| !c.is_whitespace()).collect();
+                let unbraced = braced.replace(['{', '}'], "");
+                assert!(
+                    text.matches(&braced).count() + text.matches(&unbraced).count() == 1,
+                    "budget view statement changed: {name}"
+                );
+                text = text.replacen(&braced, "", 1).replacen(&unbraced, "", 1);
+            }
+        }
+        match name.as_str() {
+            "budget_view.rs" => assert!(
+                budget_uses == 1,
+                "budget view statement count changed: {name}"
+            ),
+            "query_sql/read_sql.rs" => assert!(
+                budget_uses == 3,
+                "budget view statement count changed: {name}"
+            ),
+            _ => assert!(
+                budget_uses == 0,
+                "budget view statement used outside budget_view.rs: {name}"
+            ),
+        }
         if ![
             "budget_view.rs",
             "consult/children.rs",
@@ -245,6 +283,10 @@ fn audit(sources: &[(String, String)]) -> R {
         let n = text.matches(".consult_stop(").count();
         if n > 0 {
             consult_stops.insert(name.to_owned(), n);
+        }
+        let n = text.matches("budget_view::run_caps(").count();
+        if n > 0 {
+            run_caps.insert(name.to_owned(), n);
         }
         let n = text.matches("budget_view::load(").count();
         if n > 0 {
@@ -297,6 +339,12 @@ fn audit(sources: &[(String, String)]) -> R {
         ])
     );
     assert_eq!(consult_stops, expected(&[("budget_view.rs", 1)]));
+    // CR-056 rule 3: only status_projection obtains the raw Run caps from the shared view.
+    assert_eq!(
+        run_caps,
+        expected(&[("status_projection.rs", 1)]),
+        "budget_view::run_caps call sites changed"
+    );
     Ok(())
 }
 
