@@ -1724,27 +1724,39 @@ async fn test_011_05_s2bp_fix3_one_verdict_equivalence_of_the_stdout_readers_str
     // runner's mode replay of the same bytes on a turn with that channel). The reader hands every frame on with its
     // normaliser's verdict, the same frame by frame as a normaliser of the channel gives it in either coalescing mode,
     // and each verdict agrees with what its frame published; the driver on the reader's own verdicts and the replay on
-    // its judge's end with the same final text and diagnostics. Per item: the driver's final text is the deciding
-    // item's text exactly when the reader's stream published that block's text whole, else a notice holding none of
-    // it.
+    // its judge's end with the same final text and diagnostics; with the channel's queue closed from the start the
+    // reader's verdicts are the same; a completion that comes without a verdict is withheld. Per item: the driver's final text is the deciding item's text exactly when the
+    // reader's stream published that block's text whole, else a notice holding none of it.
     use crate::public_stream::hold::Verdict;
     for (name, admission, frames, answer) in one_verdict_sequences() {
         let bytes: String = frames.iter().map(|f| format!("{f}\n")).collect();
         let (publisher, receiver) =
             crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, &admission);
         let (delivered, parts) =
-            crate::process::read_stdout_for_test(bytes.as_bytes(), publisher, receiver).await;
-        let verdicts: Vec<Option<Verdict>> = delivered
-            .iter()
-            .filter_map(|(event, verdict)| {
-                matches!(event, crate::process::Event::Frame(_)).then_some(*verdict)
-            })
-            .collect();
+            crate::process::read_stdout_for_test(bytes.as_bytes(), publisher, Some(receiver)).await;
+        let judged = |delivered: &[crate::process::Judged]| -> Vec<Option<Verdict>> {
+            delivered
+                .iter()
+                .filter_map(|(event, verdict)| {
+                    matches!(event, crate::process::Event::Frame(_)).then_some(*verdict)
+                })
+                .collect()
+        };
+        let verdicts = judged(&delivered);
         assert_eq!(
             verdicts.len(),
             frames.len(),
             "{name}: the driver gets every frame"
         );
+        // The channel's delivery never counts: with its queue closed from the start (nothing published), the reader's
+        // normaliser judges every frame as it does when every part is delivered.
+        let (publisher, receiver) =
+            crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, &admission);
+        drop(receiver);
+        let (closed, unpublished) =
+            crate::process::read_stdout_for_test(bytes.as_bytes(), publisher, None).await;
+        assert!(unpublished.is_empty(), "{name}: the queue was closed");
+        assert_eq!(judged(&closed), verdicts, "{name}: the queue closed");
         let grant = admission.grant(crate::compat::Transport::AppServer);
         for coalescing in [false, true] {
             let mut n = if coalescing {
@@ -1788,6 +1800,26 @@ async fn test_011_05_s2bp_fix3_one_verdict_equivalence_of_the_stdout_readers_str
             one_verdict_diagnosed(&driven.recorded),
             "{name}"
         );
+        // A judged channel's completion that reached the driver without the stream's verdict is withheld: the driver
+        // never decides it by itself.
+        let Ok(app_server::Drove::Ended(unjudged)) =
+            app_server::drove_judged(bytes.as_bytes(), &turn, |_| None)
+        else {
+            panic!("{name}: the replay without verdicts ended");
+        };
+        if answer.is_some() && verdicts.iter().any(Option::is_some) {
+            let got = unjudged.reply.clone().unwrap_or_default();
+            assert!(
+                got.starts_with("回答已被"),
+                "{name}: without a verdict: {got}"
+            );
+            assert!(
+                one_verdict_diagnosed(&unjudged.recorded)
+                    .iter()
+                    .all(|d| d["why"] == "no_public_verdict"),
+                "{name}: without a verdict"
+            );
+        }
         let Some((id, text)) = answer else {
             assert_eq!(driven.reply, None, "{name}");
             continue;
