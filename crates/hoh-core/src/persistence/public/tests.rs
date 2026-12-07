@@ -1956,3 +1956,36 @@ async fn test_064_05_group_cost_does_not_grow_with_the_history() -> R {
     );
     Ok(())
 }
+
+/// The rebase onto S2-b' (DC-C5SSE-COUNT): a held final answer's body-less registration (CR-054 section 3.6) on the
+/// group path is metered whole, so a group holding one commits as one group (no `unmetered_rows` refusal) and stores
+/// the registration once.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_05_group_meters_a_held_answers_registration() -> R {
+    let (_dir, store, path) = open_attempt()?;
+    store.record_public("a", 1, inline_part("first")).await?;
+    let before = table_count(&path, "public_native_parts")?;
+    let group = store
+        .record_public_group(
+            "a",
+            1,
+            vec![
+                inline_part("m1"),
+                registration("held", 7),
+                inline_part("m2"),
+            ],
+        )
+        .await;
+    let written = table_count(&path, "public_native_parts")? - before;
+    assert!(
+        group.is_ok(),
+        "a group holding a registration commits as one group: {:?}",
+        group.as_ref().err().map(ToString::to_string)
+    );
+    assert_eq!(
+        written, 3,
+        "the registration and both messages are stored once"
+    );
+    Ok(())
+}
