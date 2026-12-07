@@ -26,7 +26,7 @@
 
 No agent is executed here, and no environment value is written (names only)."""
 from __future__ import annotations
-import argparse, fcntl, hashlib, json, os, subprocess, sys
+import argparse, fcntl, hashlib, json, os, re, subprocess, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -230,6 +230,49 @@ def write_json(path: Path, data) -> None:
     staged.write_text(json.dumps(data, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
     os.replace(staged, path)
 
+# DC-S2C-ROWS: one ordered table for the post-assertions. PASS is a precondition,
+# between FAIL rows and BLOCKED rows; (d)/(e) are inherited publicstreams turn rows,
+# (f) is doctor's recomputed failure set. (g) is explicit and fail closed.
+ROW_TABLE = (('a', 'FAIL'), ('b', 'FAIL'), ('c', 'FAIL'), ('pass', 'PASS'),
+             ('d', 'BLOCKED'), ('e', 'BLOCKED'), ('f', 'BLOCKED'), ('g', 'FAIL'))
+ROW_E_EXEMPTIONS = frozenset(('quota', 'service'))
+PUBLIC_FIELDS = (('claude', 'claude'), ('codex', 'codex'), ('pi', 'pi'), ('cancel', 'claude'))
+
+
+def decide_row(reasons: dict[str, list[str]]) -> tuple[str, str]:
+    """DC-S2-VERDICT (a)-(g), first match; every caller supplies facts, never its desired status."""
+    for row, status in ROW_TABLE:
+        if reasons.get(row):
+            detail = '; '.join(reasons[row])
+            return status, detail if row == 'pass' else f'({row}) {detail}'
+    return 'FAIL', '(g) unknown_case'
+
+
+def auth_contradiction(field: dict, agent: str, succeeded: set) -> bool:
+    """Usage note (iv): D and auth-cancelled E count; quota/service E are named exemptions."""
+    if field.get('status') != 'BLOCKED' or agent not in succeeded:
+        return False
+    row = str(field.get('row', '')).upper()
+    reasons = field.get('reasons', [])
+    if row == 'E':
+        # verdict.rs puts the fault citation first; later assertion names are not auth evidence.
+        citation = str(reasons[0]) if reasons else ''
+        matched = re.search(r'\b(auth|quota|service) frame\b', citation)
+        tag = matched.group(1) if matched else None
+        if tag in ROW_E_EXEMPTIONS:
+            return False
+        return tag == 'auth'
+    return row == 'D' or any(word in ' '.join(map(str, reasons))
+                             for word in ('BLOCKED_AUTH', 'auth', 'Login', 'missing'))
+
+
+def scenario_successes(verdicts: dict, *, exclude: str) -> set:
+    """A publicstreams success counts for doctor; only publicstreams excludes its own sessions."""
+    return {s.get('agent') for scenario, verdict in verdicts.items()
+            if scenario not in ('doctor', exclude) and verdict.get('status') == 'PASS'
+            for s in verdict.get('sessions', []) if isinstance(s, dict) and s.get('session_id')}
+
+
 # ---------------------------------------------------------------- post: the doctor row (decision 7)
 
 def whitelisted(args: list) -> bool:
@@ -261,7 +304,7 @@ def doctor_row(scenario: Path, verdict: dict, snapshot: dict, logins: dict, succ
     obs = verdict.get('observations')
     if not isinstance(obs, dict) or not isinstance(obs.get('default'), dict) or not isinstance(obs.get('live'), dict):
         # No observations to recompute from: FAIL. The product's own BLOCKED or NOT_RUN is not evidence (S2C-R-202).
-        return 'FAIL', f"(a) no doctor observations to recompute: {verdict.get('detail', '')}", {}
+        return (*decide_row({'a': [f"no doctor observations to recompute: {verdict.get('detail', '')}"]}), {})
     native, default, live = obs.get('native_versions') or {}, obs['default'], obs['live']
     nonauth, auth_fail, missing = [], {}, []
     assert_record = {'agents': {}}
@@ -329,95 +372,84 @@ def doctor_row(scenario: Path, verdict: dict, snapshot: dict, logins: dict, succ
                                           'auth_check': item.get('auth_check'), 'failure_reason': record.get('failure_reason'),
                                           'state': record.get('state')}
     cite = lambda a: ', '.join(f'doctor-live/{a}/{t[1]}:{t[2]} {t[3]} ({t[4]})' for t in frames[a]) or 'no tagged frame'
-    reasons = []
-    # (a)
-    if nonauth:
-        return 'FAIL', '(a) ' + '; '.join(nonauth), assert_record
-    # (b)
+    facts = {'a': nonauth, 'b': [], 'c': [], 'pass': [], 'f': [], 'g': []}
     for agent in auth_fail:
         if any(t[4] == 'auth' for t in frames[agent]):
-            reasons.append(f'(b) auth_misclassified: {agent}: an auth frame ({cite(agent)}) but auth_check is not missing')
+            facts['b'].append(f'auth_misclassified: {agent}: an auth frame ({cite(agent)}) but auth_check is not missing')
+        if (logins.get(agent) or {}).get('conclusion') == 'MISSING':
+            facts['b'].append(f'auth_misclassified: {agent}: login-status/{agent}.json MISSING; {auth_fail[agent]}')
     for agent in missing:
         if agent in succeeded:
-            reasons.append(f'(b) missing_contradicted: {agent} has a successful live session in this check')
+            facts['b'].append(f'missing_contradicted: {agent} has a successful live session in this check')
         elif (logins.get(agent) or {}).get('conclusion') == 'LOGGED_IN' and not any(t[4] == 'auth' for t in frames[agent]):
-            reasons.append(f'(b) missing_contradicted: {agent}: login-status/{agent}.json LOGGED_IN and no auth frame')
-    # Row (b) also pairs the probe with the live auth_check, whatever the product's own status says (S2C-R-202).
+            facts['b'].append(f'missing_contradicted: {agent}: login-status/{agent}.json LOGGED_IN and no auth frame')
     for agent in AGENTS:
         probe = (logins.get(agent) or {}).get('conclusion')
         check = ((live.get('agents') or {}).get(agent) or {}).get('auth_check')
-        if probe == 'MISSING' and check == 'unknown':
-            reasons.append(f'(b) auth_misclassified: {agent}: login-status/{agent}.json MISSING and auth_check unknown')
         if probe == 'MISSING' and check == 'verified':
-            reasons.append(f'(b) missing_contradicted: {agent}: login-status/{agent}.json MISSING and auth_check verified')
-    if reasons:
-        return 'FAIL', '; '.join(reasons), assert_record
-    # (c)
+            facts['b'].append(f'missing_contradicted: {agent}: login-status/{agent}.json MISSING and auth_check verified')
     for agent in list(auth_fail) + missing:
         record = ((live.get('agents') or {}).get(agent) or {}).get('live') or {}
         for family, name, line, rid, tag in frames[agent]:
             if tag != 'auth' and not live_faults.allowed(family, (rid, tag), record.get('failure_reason'), record.get('state') or 'FAILED'):
                 extra = ' (missing_on_quota_frame)' if agent in missing else ''
-                reasons.append(f"(c) {agent}: {rid} at doctor-live/{agent}/{name}:{line} ended {record.get('state')} "
-                               f"{record.get('failure_reason')!r}, not in the allowed table{extra}")
-    if reasons:
-        return 'FAIL', '; '.join(reasons), assert_record
+                facts['c'].append(f"{agent}: {rid} at doctor-live/{agent}/{name}:{line} ended {record.get('state')} "
+                                  f"{record.get('failure_reason')!r}, not in the allowed table{extra}")
     def supported(agent):
         if agent in missing:
             return (logins.get(agent) or {}).get('conclusion') == 'MISSING' or any(t[4] == 'auth' for t in frames[agent])
-        return bool(frames[agent])
-    # PASS only when the recomputed observations have a verified login. The product's own PASS is not enough.
+        return any(t[4] in ('auth', 'quota', 'service') for t in frames[agent])
     verified_n = sum(1 for agent in AGENTS
                      if ((live.get('agents') or {}).get(agent) or {}).get('auth_check') == 'verified')
     if verified_n > 0 and not auth_fail and all(supported(a) for a in missing):
-        return 'PASS', verdict.get('detail', ''), assert_record
+        facts['pass'].append(verdict.get('detail') or 'verified live session')
     if (auth_fail or missing) and all(supported(a) for a in list(auth_fail) + missing):
-        return 'BLOCKED', '(f) ' + '; '.join(f'{a}: {cite(a)}; login-status/{a}.json {(logins.get(a) or {}).get("conclusion")}'
-                                              for a in list(auth_fail) + missing), assert_record
-    why = []
+        facts['f'] = [f'{a}: {cite(a)}; login-status/{a}.json {(logins.get(a) or {}).get("conclusion")}'
+                      for a in list(auth_fail) + missing]
     for agent in missing:
         if not supported(agent):
-            why.append(f'{agent}: missing_on_quota_frame' if frames[agent] else f'{agent}: missing_without_evidence')
+            facts['g'].append(f'{agent}: missing_on_quota_frame' if frames[agent] else f'{agent}: missing_without_evidence')
     for agent in auth_fail:
         if not supported(agent):
-            why.append(f'{agent}: {auth_fail[agent]} without a tagged frame')
-    return 'FAIL', '(g) ' + ('; '.join(why) or f"unknown_case: doctor {verdict.get('status')}"), assert_record
+            facts['g'].append(f'{agent}: {auth_fail[agent]} without a tagged frame')
+    if not facts['g']:
+        facts['g'].append(f"unknown_case: doctor {verdict.get('status')}")
+    return (*decide_row(facts), assert_record)
 
 # ---------------------------------------------------------------- post
 
 def publicstreams_row(verdict: dict, succeeded: set | None = None) -> tuple[str, str]:
-    """TEST-014-05: its four fields' row (any FAIL, else all PASS, else BLOCKED), and a PASS with the three agents'
-    native sessions only. A BLOCKED auth field (row D, or reasons that name an auth conclusion) contradicted by
-    another scenario's success of the same agent is missing_contradicted (rule (5)). A quota row (E) is not."""
+    """The four turn fields use the same ordered rows, with every usage-note (iv) exemption explicit."""
     fields = verdict.get('fields') if isinstance(verdict.get('fields'), dict) else {}
-    statuses = [(fields.get(k) or {}).get('status') for k in ('claude', 'codex', 'pi', 'cancel')]
     if verdict.get('status') in ('BLOCKED', 'NOT_RUN') and not fields:
+        # Check-level prerequisites (usage note i) have no turn facts.
         return verdict['status'], verdict.get('detail', '')
+    statuses = [(fields.get(name) or {}).get('status') for name, _ in PUBLIC_FIELDS]
+    facts = {row: [] for row, _ in ROW_TABLE}
+    detail = verdict.get('detail') or 'four public stream fields'
     if any(s not in ('PASS', 'BLOCKED', 'FAIL') for s in statuses):
-        return 'FAIL', f"the verdict lacks its four fields: {verdict.get('detail', '')}"
-    row = 'FAIL' if 'FAIL' in statuses else 'PASS' if all(s == 'PASS' for s in statuses) else 'BLOCKED'
-    if row != verdict.get('status'):
-        return 'FAIL', f"the verdict says {verdict.get('status')} but its fields make {row}: {verdict.get('detail', '')}"
-    if row == 'PASS':
+        facts['a'].append(f'the verdict lacks its four fields: {detail}')
+    aggregate = 'FAIL' if 'FAIL' in statuses else 'PASS' if all(s == 'PASS' for s in statuses) else 'BLOCKED'
+    if aggregate != verdict.get('status'):
+        facts['a'].append(f"the verdict says {verdict.get('status')} but its fields make {aggregate}: {detail}")
+    if aggregate == 'PASS':
         ran = {s.get('agent') for s in verdict.get('sessions', []) if isinstance(s, dict) and s.get('session_id')}
         if not set(AGENTS) <= ran:
-            return 'FAIL', f"PASS without the live sessions of the three agents: {verdict.get('detail', '')}"
-    # Contradiction rule (5) across scenarios. This row's own sessions are not in `succeeded`. Row (e) is a quota
-    # block and is not an auth conclusion.
-    contradicted = []
-    for agent in AGENTS:
-        field = fields.get(agent) or {}
-        if field.get('status') != 'BLOCKED' or field.get('row') == 'E' or agent not in (succeeded or ()):
-            continue
-        reasons = ' '.join(str(item) for item in (field.get('reasons') or []))
-        auth = field.get('row') == 'D' or any(
-            word in reasons for word in ('BLOCKED_AUTH', 'auth', 'Login', 'missing'))
-        if auth:
-            contradicted.append(agent)
-    if contradicted:
-        return 'FAIL', (f"{verdict.get('detail', '')}; missing_contradicted: "
-                        f"{', '.join(contradicted)} contradicted by another scenario")
-    return row, verdict.get('detail', '')
+            facts['a'].append(f'PASS without the live sessions of the three agents: {detail}')
+        facts['pass'].append(detail)
+    for name, agent in PUBLIC_FIELDS:
+        field = fields.get(name) or {}
+        if auth_contradiction(field, agent, succeeded or set()):
+            facts['b'].append(f'missing_contradicted: {name} ({agent}) contradicted by another scenario')
+        if field.get('status') == 'FAIL':
+            row = str(field.get('row', 'a')).lower()
+            # A field failure must beat any unrelated blocked field, including an unknown-case failure.
+            facts[row if row in ('a', 'b', 'c') else 'a'].append(f'{name} FAIL: {field.get("reasons", [])}')
+        elif field.get('status') == 'BLOCKED':
+            row = str(field.get('row', 'e')).lower()
+            facts[row if row in ('d', 'e') else 'e'].append(f'{name}: {field.get("reasons", [])}')
+    facts['g'].append(f'unknown_case: {detail}')
+    return decide_row(facts)
 
 def post(out: Path, env: dict) -> int:
     bound = read_json(out / 'agent-snapshot.json')
@@ -446,10 +478,9 @@ def post(out: Path, env: dict) -> int:
         except (OSError, ValueError) as exc:
             verdicts[agent] = {'status': 'FAIL', 'detail': f'no verdict ({type(exc).__name__}); see {agent}-live.log', 'sessions': []}
     rows, sessions, counted = [], [], []
-    # publicstreams' own sessions do not contradict its own row; doctor is not a live agent success.
-    succeeded = {s.get('agent') for a, v in verdicts.items()
-                 if a not in ('doctor', 'publicstreams') and v.get('status') == 'PASS'
-                 for s in v.get('sessions', []) if isinstance(s, dict) and s.get('session_id')}
+    # Rule (5) excludes only the scenario whose own field is being judged; doctor cannot supply a success.
+    public_successes = scenario_successes(verdicts, exclude='publicstreams')
+    doctor_successes = scenario_successes(verdicts, exclude='doctor')
     snap_text = f"snapshot={snapshot['snapshot_id'] if snapshot else 'none'}; user_path={user_path_text(bound.get('user_path') or {})}"
     doctor_assert = None
     for agent, test_id, name in CASES:
@@ -468,9 +499,9 @@ def post(out: Path, env: dict) -> int:
                         or not set(b.values()) <= {s.get('agent') for s in ran} or len({s['session_id'] for s in ran}) < 2):
                     status, detail = 'FAIL', f'PASS without the live sessions of its bindings {b}: {detail}'
             if agent == 'publicstreams':
-                status, detail = publicstreams_row(v, succeeded)
+                status, detail = publicstreams_row(v, public_successes)
             if agent == 'doctor':
-                status, detail, doctor_assert = doctor_row(out / 'doctor', v, snapshot, logins, succeeded)
+                status, detail, doctor_assert = doctor_row(out / 'doctor', v, snapshot, logins, doctor_successes)
             for s in v.get('sessions', []):
                 if not isinstance(s, dict) or s.get('agent') not in AGENTS or not s.get('session_id'):
                     continue

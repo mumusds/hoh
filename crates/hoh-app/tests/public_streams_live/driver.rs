@@ -12,9 +12,8 @@ use super::host_io::{self, R, exchange, quoted, rows};
 use super::judge::{self, Classes, Part};
 use super::login;
 use super::observe::{self, Observation};
-use super::verdict::{
-    self, Assertion, Cancel, Class, End, Fault, Outcome, Probe, Seen, Status, Turn,
-};
+use super::turn;
+use super::verdict::{self, Assertion, Cancel, Class, Fault, Probe, Seen};
 use hoh_app::host::{Executor, Gate, Host, HostConfig, Outcome as Ended, Refusal, Started, Work};
 use hoh_core::persistence::SessionStart;
 use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
@@ -477,7 +476,7 @@ pub struct Followed {
     pub before: Vec<(i64, Value, Vec<Value>)>,
     pub reconnect: Option<Value>,
     /// Fault-cancelled turns: whether the group was gone within 16 s (S2C-R-101). `None` when no fault cancel.
-    pub left_within_16s: Option<bool>,
+    pub cleanup: Option<turn::Cleanup>,
 }
 
 /// The first frames of `path` not yet read (complete lines only), with their byte offsets.
@@ -629,6 +628,9 @@ pub struct Watch {
     pub cancel_answers: Vec<Value>,
     pub run_state: String,
     pub timed_out: bool,
+    pub cancel_at: Option<Instant>,
+    pub cancel_accepted: Option<bool>,
+    pub bindings: BTreeMap<String, Value>,
 }
 
 /// The driver's run: everything up to the verdict file, in the K0 directory `world`. The returned value says whether
@@ -729,7 +731,21 @@ pub async fn run(
             };
             after.insert(role.clone(), (gone, h, run, items));
         }
-        let cancel_turn = cancel_turn(&host, &info, &project, snap, &classes, &gate).await;
+        let cancel_turn = cancel_turn(
+            &host,
+            &info,
+            &project,
+            snap,
+            &classes,
+            &gate,
+            logins.get("claude").map_or(Probe::Unknown, |r| r.probe),
+            watch
+                .followed
+                .values()
+                .flat_map(|f| f.faults.clone())
+                .collect(),
+        )
+        .await;
         Ok::<_, Box<dyn std::error::Error>>((run_id, watch, drained, after, cancel_turn))
     }
     .await;
@@ -858,6 +874,43 @@ async fn drained(project: &Path) -> Value {
     }
 }
 
+fn staffing_binding(project: &Path, run: &str, role: &str) -> R<Option<Value>> {
+    Ok(rows(project, &format!("SELECT state, blocked_reason, missing_json FROM role_bindings WHERE run_id = {} AND role = {}", quoted(run), quoted(role)))?
+        .as_array().and_then(|rows| rows.first().cloned()))
+}
+fn native_cancel_seen(project: &Path, attempt: &str) -> R<bool> {
+    Ok(rows(project, &format!("SELECT count(*) AS n FROM events WHERE kind = 'cancel.native_cancel' AND json_extract(payload_json, '$.attempt_id') = {}", quoted(attempt)))?[0]["n"].as_u64().unwrap_or(0) > 0)
+}
+fn observed_faults(
+    project: &Path,
+    attempt: &str,
+    agent: &str,
+    offsets: &mut BTreeMap<PathBuf, u64>,
+    frames: &mut BTreeMap<PathBuf, Vec<Value>>,
+) -> Vec<Fault> {
+    let mut found = Vec::new();
+    for (family, log) in raw_logs(project, attempt, agent) {
+        let all = frames.entry(log.clone()).or_default();
+        for (offset, frame) in tail(&log, offsets.entry(log.clone()).or_default()) {
+            all.push(frame);
+            let i = all.len() - 1;
+            if let Some(rule) = faults::rule_of(family, all, i) {
+                found.push(Fault {
+                    family,
+                    rule,
+                    attempt: attempt.into(),
+                    at: format!(
+                        "{}:{}@{offset}",
+                        log.file_name().unwrap_or_default().to_string_lossy(),
+                        i + 1
+                    ),
+                });
+            }
+        }
+    }
+    found
+}
+
 /// Follow the normal run until the cancel trigger (or a fault frame) and cancel it: every attempt sampled, its raw log
 /// tailed against the rule table, its counted before-reads taken, its reconnect observed once.
 async fn follow(
@@ -877,6 +930,11 @@ async fn follow(
     let _ = snap;
     loop {
         let found = attempts(project, run_id)?;
+        for (role, _) in ROLES {
+            if let Some(binding) = staffing_binding(project, run_id, role)? {
+                watch.bindings.insert(role.into(), binding);
+            }
+        }
         let mut states = BTreeMap::new();
         for a in &found {
             let attempt = a["attempt_id"].as_str().unwrap_or_default().to_owned();
@@ -884,7 +942,7 @@ async fn follow(
             let agent = a["agent"].as_str().unwrap_or_default().to_owned();
             let f = watch.followed.entry(role.clone()).or_default();
             if !f.attempt.is_empty() && f.attempt != attempt {
-                // A second attempt of a role: kept under its own key, counted by the verdict (decision 6, "夹具").
+                // Attempts share this role observation slot; retain the existing stop trigger for a retry.
                 watch
                     .other_cancel
                     .get_or_insert_with(|| format!("{role}: a second attempt {attempt}"));
@@ -905,47 +963,34 @@ async fn follow(
                 }
             }
             states.insert(role.clone(), f.state.clone());
-            // The raw log against the rule table; a fault frame read before any stop cancels the run at once.
-            for (family, log) in raw_logs(project, &attempt, &agent) {
-                let from = offsets.entry(log.clone()).or_insert(0);
-                let all = frames.entry(log.clone()).or_default();
-                for (offset, frame) in tail(&log, from) {
-                    all.push(frame);
-                    let i = all.len() - 1;
-                    if let Some(rule) = faults::rule_of(family, all, i) {
-                        let at = format!(
-                            "{}:{}@{offset}",
-                            log.file_name().unwrap_or_default().to_string_lossy(),
-                            i + 1
-                        );
-                        let fault = Fault {
-                            family,
-                            rule,
-                            attempt: attempt.clone(),
-                            at,
-                        };
-                        if fault_cancels_now(
-                            watch.fault_cancel.is_some(),
-                            watch.other_cancel.is_some(),
-                            f.cancel_requested,
-                        ) {
-                            let (_, answers) = host_io::cancel(
-                                host,
-                                project,
-                                run_id,
-                                "t01405-fault",
-                                "TEST-014-05: a fault frame",
-                            )
-                            .await;
-                            watch.cancel_answers.push(answers);
-                            watch.fault_cancel = Some(fault.clone());
-                            f.faults.push(fault);
-                        } else {
-                            f.after_stop.push(
-                                json!({"rule": rule.id, "tag": rule.tag.as_str(), "at": fault.at}),
-                            );
-                        }
-                    }
+            let native_cancel = native_cancel_seen(project, &attempt)?;
+            for fault in observed_faults(project, &attempt, &agent, &mut offsets, &mut frames) {
+                let existing = watch
+                    .fault_cancel
+                    .clone()
+                    .map(Cancel::Fault)
+                    .or_else(|| watch.other_cancel.clone().map(Cancel::Other));
+                if turn::fault_action(
+                    existing.as_ref(),
+                    f.cancel_requested,
+                    f.failure.as_deref(),
+                    native_cancel,
+                ) {
+                    watch.cancel_at = Some(Instant::now());
+                    let (accepted, answers) = host_io::cancel(
+                        host,
+                        project,
+                        run_id,
+                        "t01405-fault",
+                        "TEST-014-05: a fault frame",
+                    )
+                    .await;
+                    watch.cancel_accepted = Some(accepted);
+                    watch.cancel_answers.push(answers);
+                    watch.fault_cancel = Some(fault.clone());
+                    f.faults.push(fault);
+                } else {
+                    f.after_stop.push(json!({"rule":fault.rule.id,"tag":fault.rule.tag.as_str(),"at":fault.at,"family":family_id(fault.family)}));
                 }
             }
             // A counted before-read (decision 6, "结束前后读").
@@ -998,6 +1043,26 @@ async fn follow(
                 }
             }
         }
+        if watch.fault_cancel.is_none()
+            && watch
+                .bindings
+                .values()
+                .any(|b| turn::staffing_refusal(Some(b)).is_some())
+        {
+            watch.cancel_at = Some(Instant::now());
+            let (accepted, answers) = host_io::cancel(
+                host,
+                project,
+                run_id,
+                "t01405-staffing",
+                "TEST-014-05: staffing refusal",
+            )
+            .await;
+            watch.cancel_accepted = Some(accepted);
+            watch.cancel_answers.push(answers);
+            watch.other_cancel = Some("staffing refusal before wait".into());
+            break;
+        }
         let run_now = rows(
             project,
             &format!(
@@ -1012,7 +1077,8 @@ async fn follow(
             break;
         }
         if let Some(why) = cancel_trigger(&states, &watch.run_state, closed) {
-            let (_, answers) = host_io::cancel(
+            watch.cancel_at = Some(Instant::now());
+            let (accepted, answers) = host_io::cancel(
                 host,
                 project,
                 run_id,
@@ -1020,12 +1086,14 @@ async fn follow(
                 &format!("TEST-014-05: {why}"),
             )
             .await;
+            watch.cancel_accepted = Some(accepted);
             watch.cancel_answers.push(answers);
             watch.other_cancel = Some(why);
             break;
         }
         if Instant::now() > until {
-            let (_, answers) = host_io::cancel(
+            watch.cancel_at = Some(Instant::now());
+            let (accepted, answers) = host_io::cancel(
                 host,
                 project,
                 run_id,
@@ -1033,12 +1101,44 @@ async fn follow(
                 "TEST-014-05: out of time",
             )
             .await;
+            watch.cancel_accepted = Some(accepted);
             watch.cancel_answers.push(answers);
             watch.other_cancel = Some(format!("no cancel trigger within {} s", LOOP.as_secs()));
             watch.timed_out = true;
             break;
         }
         tokio::time::sleep(POLL).await;
+    }
+    // All groups are sampled together against ONE CancelRun Instant, before joining any reconnect thread.
+    if let Some(at) = watch.cancel_at {
+        let world = std::fs::canonicalize(world_of(project)).unwrap_or_else(|_| world_of(project));
+        loop {
+            for f in watch
+                .followed
+                .values_mut()
+                .filter(|f| f.pid.is_some() && f.cleanup.is_none())
+            {
+                let clear = super::procs::left_after(f.pid.unwrap_or_default(), &[], &world)
+                    .is_ok_and(|left| left.is_empty());
+                f.cleanup = turn::cleanup_sample(at.elapsed(), clear);
+            }
+            if at.elapsed() > GONE
+                || watch
+                    .followed
+                    .values()
+                    .all(|f| f.pid.is_none() || f.cleanup.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for f in watch
+            .followed
+            .values_mut()
+            .filter(|f| f.pid.is_some() && f.cleanup.is_none())
+        {
+            f.cleanup = Some(turn::Cleanup { gone_after: None });
+        }
     }
     for (role, handle) in reconnects {
         let seen = handle.join().unwrap_or_else(
@@ -1048,25 +1148,18 @@ async fn follow(
             f.reconnect = Some(seen);
         }
     }
-    // Fault-cancelled turns: the group must be gone within 16 s (S2C-R-101). Read-only; no signal is sent.
-    if watch.fault_cancel.is_some() {
-        let world = std::fs::canonicalize(world_of(project)).unwrap_or_else(|_| world_of(project));
-        for f in watch.followed.values_mut() {
-            if let Some(pid) = f.pid {
-                let gone = observe_cleanup(Instant::now(), || {
-                    super::procs::left_after(pid, &[], &world).is_ok_and(|left| left.is_empty())
-                })
-                .await;
-                f.left_within_16s = Some(gone.is_some());
-            }
-        }
-    }
     Ok(watch)
 }
 
-/// The controlled cancel turn (decision 6, "受控取消回合"): a run of its own with claude's developer task running a
-/// background `sleep 120`; once its Bash tool part is committed and the sleep descends from the attempt's pid, a
-/// required detach/reconnect, then CancelRun; the cancel ladder, the prefix, the gap and the groups within 16 s.
+#[derive(Debug)]
+struct CancelObserved {
+    facts: turn::TurnFacts,
+    record: Value,
+}
+
+/// The controlled run uses the same TurnFacts and assertion composition as normal and faulted turns.
+/// Refusal is read before every wait; a fault is cancelled at the frame, with its actual family and offset.
+#[allow(clippy::too_many_arguments)]
 async fn cancel_turn(
     host: &Host,
     info: &hoh_client::HostInfo,
@@ -1074,93 +1167,138 @@ async fn cancel_turn(
     snap: &Snapshot,
     classes: &Classes,
     gate: &Path,
-) -> Value {
+    probe: Probe,
+    prior_frames: Vec<Fault>,
+) -> CancelObserved {
+    let mut facts = turn::TurnFacts::new("cancel", "claude", Family::Claude, probe);
+    facts.prior_frames = prior_frames;
+    let mut checks = Vec::new();
     let result = async {
         let run_id = host_io::started(host, "t01405-cancel", "TEST-014-05 cancel").await?;
         seed(project, &run_id, CANCEL_TASK, CANCEL_PROMPT)?;
         let until = Instant::now() + CANCEL_TOOL;
         let mut observation = Observation::default();
-        let (attempt, pid, start, sleeps) = loop {
-            let found = attempts(project, &run_id)?;
-            if let Some(a) = found.iter().find(|a| a["task_id"] == CANCEL_TASK) {
-                let attempt = a["attempt_id"].as_str().unwrap_or_default().to_owned();
-                if let Some(pid) = a["pid"].as_u64().and_then(|p| u32::try_from(p).ok())
-                    && a["state"] == "RUNNING"
-                {
-                    observation.sample(pid, "claude", classes, gate);
-                    let tool = rows(project, &format!("SELECT count(*) AS n FROM events WHERE kind = 'public.tool_started' \
-                        AND json_extract(payload_json, '$.attempt_id') = {}", quoted(&attempt)))?[0]["n"].as_i64() > Some(0);
-                    let sleeps = super::procs::tool_sleeps(&std::fs::canonicalize(world_of(project))?, pid);
-                    if tool && !sleeps.is_empty() {
-                        break (attempt, pid, observe::stat(pid).map(|(_, s)| s), sleeps);
+        let mut offsets = BTreeMap::new();
+        let mut frames = BTreeMap::new();
+        let mut sleeps = Vec::new();
+        let mut reconnected = None;
+        let mut cancel_at = None;
+        let mut answers = Value::Null;
+        let mut accepted = false;
+        let mut before = Vec::new();
+        let mut attempt = String::new();
+        let mut pid = None;
+        let mut start = None;
+        loop {
+            facts.staffing = staffing_binding(project, &run_id, "developer")?;
+            facts.attempts = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
+            if turn::staffing_refusal(facts.staffing.as_ref()).is_some() && facts.attempts.iter().all(|a| a["pid"].is_null()) {
+                return Ok::<Value, Box<dyn std::error::Error>>(json!({"run_id":run_id,"role_binding":facts.staffing,
+                    "attempt_rows":facts.attempts,"stopped_before_wait":"staffing refusal"}));
+            }
+            if let Some(a) = facts.attempts.last().cloned() {
+                attempt = a["attempt_id"].as_str().unwrap_or_default().to_owned();
+                pid = a["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+                if let Some(p) = pid {
+                    start = start.or_else(|| observe::stat(p).map(|(_, s)| s));
+                    if a["state"] == "RUNNING" { observation.sample(p, "claude", classes, gate); }
+                }
+                let native_cancel = native_cancel_seen(project, &attempt)?;
+                for fault in observed_faults(project, &attempt, "claude", &mut offsets, &mut frames) {
+                    if turn::fault_action(facts.cancel.as_ref(), a["cancel_requested"].as_i64() == Some(1), a["failure_reason"].as_str(), native_cancel) {
+                        facts.frames.push(fault.clone());
+                        facts.cancel = Some(Cancel::Fault(fault));
+                        cancel_at = Some(Instant::now());
+                        (accepted, answers) = host_io::cancel(host, project, &run_id, "t01405-cancel-fault", "TEST-014-05: cancel turn fault frame").await;
+                        break;
+                    }
+                }
+                if cancel_at.is_some() { break; }
+                if let Some(p) = pid.filter(|_| a["state"] == "RUNNING") {
+                    before = public_parts(project, &attempt)?;
+                    sleeps = super::procs::tool_sleeps(&std::fs::canonicalize(world_of(project))?, p);
+                    if before.iter().any(|p| p.kind == "public.tool_started") && !sleeps.is_empty() {
+                        let (i, port, r, a) = (info.clone(), host.port, run_id.clone(), attempt.clone());
+                        reconnected = Some(tokio::task::spawn_blocking(move || reconnect(&i, port, &r, &a)).await?);
+                        before = public_parts(project, &attempt)?;
+                        facts.cancel = Some(Cancel::Controlled("tool and sleep observed; detach/reconnect completed".into()));
+                        cancel_at = Some(Instant::now());
+                        (accepted, answers) = host_io::cancel(host, project, &run_id, "t01405-cancel-turn", "TEST-014-05: the controlled cancel").await;
+                        break;
                     }
                 }
                 if matches!(a["state"].as_str(), Some("SETTLED" | "FAILED" | "CANCELLED")) {
-                    return Ok::<Value, Box<dyn std::error::Error>>(json!({"status": "FAIL", "attempt": attempt,
-                        "detail": format!("the cancel turn ended {} before its tool was seen", a["state"]),
-                        "failure": a["failure_reason"], "observation": observation.json()}));
+                    checks.push(("tool_running", Class::NeedsAgentOutputAfterF, Err("the turn ended before its tool and sleep were observed".into())));
+                    break;
                 }
             }
             if Instant::now() > until {
-                return Ok(json!({"status": "FAIL", "detail": "no Bash tool with its sleep 120 within the bound",
-                                 "observation": observation.json()}));
+                checks.push(("tool_running", Class::NeedsAgentOutputAfterF, Err("no Bash tool and sleep within the bound".into())));
+                facts.cancel = Some(Cancel::Other("cancel tool deadline".into()));
+                cancel_at = Some(Instant::now());
+                (accepted, answers) = host_io::cancel(host, project, &run_id, "t01405-cancel-late", "TEST-014-05: cancel tool deadline").await;
+                break;
             }
             tokio::time::sleep(POLL).await;
-        };
-        let reconnected = {
-            let (info, port, r, a) = (info.clone(), host.port, run_id.clone(), attempt.clone());
-            tokio::task::spawn_blocking(move || reconnect(&info, port, &r, &a)).await?
-        };
-        let before = public_parts(project, &attempt)?;
-        let (accepted, answers) = host_io::cancel(host, project, &run_id, "t01405-cancel-turn", "TEST-014-05: the controlled cancel").await;
-        let at = Instant::now();
-        let gone = super::procs::clear_by(at, GONE, || {
-            super::procs::left_after(pid, &sleeps, &world_of(project)).is_ok_and(|l| l.is_empty())
-        })
-        .await;
+        }
+        facts.cancel_accepted = cancel_at.map(|_| accepted);
+        let cleanup = if let (Some(at), Some(p)) = (cancel_at, pid) {
+            Some(turn::Cleanup { gone_after: observe_cleanup(at, ||
+                super::procs::left_after(p, &sleeps, &world_of(project)).is_ok_and(|left| left.is_empty())).await })
+        } else { None };
         let _ = drained(project).await;
-        let row = rows(project, &format!("SELECT state, cancel_requested, failure_reason FROM attempts WHERE attempt_id = {}", quoted(&attempt)))?;
+        facts.attempts = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
         let after = public_parts(project, &attempt)?;
+        let logs = raw_logs(project, &attempt, "claude");
+        if let Some((family, path)) = logs.iter().find(|(_, p)| p.is_file()) {
+            facts.family = *family;
+            facts.raw_file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let bytes = std::fs::read(path)?;
+            facts.raw_log = !bytes.is_empty();
+            checks.push(("frame_identity", Class::PreFFact, judge::parts_locate_frames(&after, &bytes)));
+            checks.push(("complete_with_native_end", Class::ProductAction,
+                judge::no_invented_complete(&after, |p| judge::native_end_after(&after, p, &bytes))));
+            checks.push(("raw_usage", Class::PreFFact, judge::raw_usage_holds(family_id(*family), &bytes, &after)));
+        }
         let ladder = rows(project, &format!("SELECT seq, kind, created_at FROM events WHERE kind LIKE 'cancel.%' AND \
-            (json_extract(payload_json, '$.attempt_id') = {a} OR run_id = {r}) ORDER BY seq", a = quoted(&attempt), r = quoted(&run_id)))?;
-        let mut problems = Vec::new();
-        if row[0]["state"] != "CANCELLED" || row[0]["cancel_requested"].as_i64() != Some(1) {
-            problems.push(format!("the attempt is {} with cancel_requested {}", row[0]["state"], row[0]["cancel_requested"]));
+            (json_extract(payload_json, '$.attempt_id') = {a} OR run_id = {r}) ORDER BY seq", a=quoted(&attempt), r=quoted(&run_id)))?;
+        if facts.cancel.is_some() && pid.is_some() {
+            let kinds:Vec<_> = ladder.as_array().into_iter().flatten().filter_map(|e| e["kind"].as_str()).collect();
+            checks.push(("cancel_ladder", Class::ProductAction, if accepted && kinds.first() == Some(&"cancel.native_cancel") && kinds.last() == Some(&"cancel.reaped") { Ok(()) } else { Err(format!("accepted={accepted}; cancel ladder {kinds:?}")) }));
         }
-        let kinds: Vec<&str> = ladder.as_array().into_iter().flatten().filter_map(|e| e["kind"].as_str()).collect();
-        let ordered = kinds.first() == Some(&"cancel.native_cancel") && kinds.last() == Some(&"cancel.reaped");
-        if !ordered {
-            problems.push(format!("cancel ladder {kinds:?}"));
-        }
-        let prefix: Vec<(u64, Value)> = before.iter().map(|p| (p.seq, json!(p.text))).collect();
-        let whole: Vec<(u64, Value)> = after.iter().map(|p| (p.seq, json!(p.text))).collect();
-        if let Err(e) = judge::before_is_prefix(&prefix, &whole) {
-            problems.push(e);
-        }
-        let open_tool = after.iter().any(|p| p.kind == "public.tool_started")
-            && !after.iter().any(|p| p.kind == "public.tool_completed");
+        let prefix:Vec<_> = before.iter().map(|p| (p.seq,json!(p.text))).collect();
+        let whole:Vec<_> = after.iter().map(|p| (p.seq,json!(p.text))).collect();
+        checks.push(("before_prefix_of_after", Class::ProductAction, judge::before_is_prefix(&prefix,&whole)));
+        let open_tool = after.iter().any(|p| p.kind == "public.tool_started") && !after.iter().any(|p| p.kind == "public.tool_completed");
         let gap = after.iter().any(|p| p.kind == "public.gap");
-        if open_tool && !gap {
-            problems.push("the open tool part has no public.gap".to_owned());
+        checks.push(("open_tool_gap", Class::ProductAction, if !open_tool || gap {Ok(())} else {Err("the open tool part has no public.gap".into())}));
+        if matches!(facts.cancel, Some(Cancel::Fault(_))) {
+            checks.push(("controlled_cancel_observation", Class::NeedsAgentOutputAfterF, Err("fault arrived before controlled tool/reconnect observation".into())));
         }
-        if gone.is_none() {
-            problems.push(format!("claude's group, the sleep's group or a repository process is left after {} s", GONE.as_secs()));
+        let problems = observation.problems("claude", &snap.root, &snap.implementation("claude"), &snap.node());
+        checks.push(("closure", Class::ProductAction, if problems.is_empty() {Ok(())} else {Err(problems.join("; "))}));
+        if facts.cancel.is_some() {
+            let state=rows(project,&format!("SELECT state FROM runs WHERE run_id = {}",quoted(&run_id)))?;
+            checks.push(("run_terminal",Class::ProductAction,if state[0]["state"]=="CANCELLED" {Ok(())} else {Err(format!("cancel run terminal is {}",state[0]["state"]))}));
         }
-        if reconnected["holds"] != true {
-            problems.push(format!("reconnect: {reconnected}"));
+        facts.assertions = turn::turn_assertions(pid.is_some(), facts.cancel.as_ref(), std::mem::take(&mut checks), reconnected.as_ref(), cleanup);
+        Ok(json!({"run_id":run_id,"attempt":attempt,"attempt_rows":facts.attempts,"role_binding":facts.staffing,
+            "pid":pid,"start":start,"accepted":accepted,"answers":answers,"cancel":format!("{:?}",facts.cancel),
+            "raw_file":facts.raw_file,"raw_log":facts.raw_log,"gone_after_ms":cleanup.and_then(|c| c.gone_after).map(|d|d.as_millis()),
+            "ladder":ladder,"reconnect":reconnected,"open_tool_had_gap":open_tool && gap,"observation":observation.json()}))
+    }.await;
+    let record = result.unwrap_or_else(|e| {
+        facts.cause = format!("the cancel turn stopped: {e}");
+        if facts.attempts.iter().any(|a| a["pid"].is_u64()) {
+            facts.assertions.push(Assertion::new(
+                "driver",
+                Class::ProductAction,
+                Seen::Fails(facts.cause.clone()),
+            ));
         }
-        let implementation = snap.implementation("claude");
-        problems.extend(observation.problems("claude", &snap.root, &implementation, &snap.node()));
-        Ok(json!({"status": if problems.is_empty() { "PASS" } else { "FAIL" }, "attempt": attempt, "run_id": run_id,
-                  "state": row[0]["state"], "pid": pid, "failure": row[0]["failure_reason"],
-                  "start": start, "accepted": accepted, "answers": answers, "gone_after_ms": gone.map(|d| d.as_millis()),
-                  "ladder": ladder, "reconnect": reconnected, "open_tool_had_gap": open_tool && gap,
-                  "problems": problems, "observation": observation.json()}))
-    }
-    .await;
-    result.unwrap_or_else(
-        |e| json!({"status": "FAIL", "detail": format!("the cancel turn stopped: {e}")}),
-    )
+        json!({"detail":facts.cause,"attempt_rows":facts.attempts,"role_binding":facts.staffing})
+    });
+    CancelObserved { facts, record }
 }
 
 /// The K0 world directory of the project (its parent).
@@ -1183,7 +1321,7 @@ fn judge_check(
     watch: &Watch,
     drained: Value,
     after: &BTreeMap<String, (bool, i64, Value, Vec<Value>)>,
-    cancel_turn: Value,
+    mut cancel_turn: CancelObserved,
     manifest: Option<&[u8]>,
     sessions: &[Value],
     mut observations: Value,
@@ -1191,22 +1329,7 @@ fn judge_check(
     let manifest: Value = manifest
         .and_then(|m| serde_json::from_slice(m).ok())
         .unwrap_or(Value::Null);
-    let normal: Vec<(String, String)> = ROLES
-        .iter()
-        .map(|(role, agent)| {
-            let state = watch
-                .followed
-                .get(*role)
-                .map(|f| f.state.clone())
-                .unwrap_or_default();
-            ((*agent).to_owned(), state)
-        })
-        .collect();
-    let normal_ref: Vec<(&str, &str)> = normal
-        .iter()
-        .map(|(agent, state)| (agent.as_str(), state.as_str()))
-        .collect();
-    let successes = normal_successes(&normal_ref, &cancel_turn);
+    let final_attempts = attempts(project, run_id)?;
     // The run's activity facts as the projection counts them (ui/baseline.rs:133-138), for the 455 rule.
     let activities: Vec<judge::Activity> = rows(
         project,
@@ -1237,96 +1360,71 @@ fn judge_check(
     let mut turn_obs = serde_json::Map::new();
     for (role, agent) in ROLES {
         let probe = logins.get(agent).map_or(Probe::Unknown, |r| r.probe);
+        let mut facts = turn::TurnFacts::new(
+            agent,
+            agent,
+            match agent {
+                "codex" => Family::CodexAppServer,
+                "pi" => Family::Pi,
+                _ => Family::Claude,
+            },
+            probe,
+        );
+        facts.staffing =
+            staffing_binding(project, run_id, role)?.or_else(|| watch.bindings.get(role).cloned());
+        facts.attempts = final_attempts
+            .iter()
+            .filter(|a| a["role"] == role)
+            .cloned()
+            .collect();
+        facts.upstream = upstream_agent(role).into();
+        facts.cause = format!("no {role} attempt; run {}", watch.run_state);
+        facts.cancel = watch
+            .fault_cancel
+            .clone()
+            .map(Cancel::Fault)
+            .or_else(|| watch.other_cancel.clone().map(Cancel::Other));
         let Some(f) = watch.followed.get(role) else {
-            let binding = rows(
-                project,
-                &format!(
-                    "SELECT blocked_reason, missing_json FROM role_bindings WHERE run_id = {} AND role = {}",
-                    quoted(run_id),
-                    quoted(role)
-                ),
-            )
-            .ok()
-            .and_then(|rows| rows.as_array().and_then(|rows| rows.first().cloned()));
-            let blocked = binding
-                .as_ref()
-                .and_then(|row| row["blocked_reason"].as_str())
-                .unwrap_or("");
-            let missing = binding
-                .as_ref()
-                .and_then(|row| row["missing_json"].as_str())
-                .unwrap_or("");
-            let login = [blocked, missing].iter().any(|text| {
-                text.contains("AUTH") || text.contains("Login") || text.contains("BLOCKED_AUTH")
-            });
-            let outcome = if login {
-                Outcome::RefusedBeforeStart {
-                    login: true,
-                    reason: if blocked.is_empty() {
-                        missing.to_owned()
-                    } else {
-                        blocked.to_owned()
-                    },
-                }
-            } else {
-                Outcome::NotStarted {
-                    upstream: upstream_agent(role).to_owned(),
-                    cause: format!("no {role} attempt; run {}", watch.run_state),
-                }
-            };
-            turns.push(Turn {
-                name: agent.to_owned(),
-                family: if agent == "codex" {
-                    Family::CodexAppServer
-                } else if agent == "pi" {
-                    Family::Pi
-                } else {
-                    Family::Claude
-                },
-                probe,
-                outcome,
-                raw_log: false,
-                frames: Vec::new(),
-                cancel: watch.fault_cancel.clone().map(Cancel::Fault),
-                latch: None,
-                same_agent_success: false,
-                assertions: Vec::new(),
-            });
+            turns.push(facts);
             continue;
         };
-        let logs = raw_logs(project, &f.attempt, agent);
-        let (family, log) = logs
-            .iter()
-            .find(|(_, p)| p.is_file())
-            .cloned()
-            .unwrap_or_else(|| {
-                logs.first()
-                    .cloned()
-                    .unwrap_or((Family::Claude, PathBuf::new()))
-            });
-        let raw_bytes = std::fs::read(&log).unwrap_or_default();
         let parts = public_parts(project, &f.attempt)?;
-        let mut a = Vec::new();
+        let sources: Vec<_> = raw_logs(project, &f.attempt, agent)
+            .into_iter()
+            .filter_map(|(family, path)| {
+                std::fs::read(&path).ok().map(|bytes| (family, path, bytes))
+            })
+            .collect();
+        let raw_for = |p: &Part| {
+            sources
+                .iter()
+                .find(|(family, _, _)| native_stream(*family) == p.native_stream)
+                .map_or(&[][..], |(_, _, bytes)| bytes.as_slice())
+        };
+        let (family, log, raw_bytes) = sources
+            .iter()
+            .find(|(family, _, _)| {
+                parts.iter().any(|p| {
+                    p.speaker.as_deref() == Some("assistant")
+                        && p.native_stream == native_stream(*family)
+                })
+            })
+            .or_else(|| sources.first())
+            .cloned()
+            .unwrap_or((facts.family, PathBuf::new(), Vec::new()));
+        let mut checks = Vec::new();
         let fault = watch.fault_cancel.is_some();
         let other_cancel = watch.other_cancel.is_some();
-        let record_assertions = f.pid.is_some();
         let no_part_before_f =
-            no_part_before_fault(&f.attempt, &log, &parts, watch.fault_cancel.as_ref());
+            turn::no_part_before_fault(&f.attempt, &log, &parts, watch.fault_cancel.as_ref());
         let unsettled = f.state != "SETTLED" && f.state != "FAILED";
         let output = if fault || (other_cancel && unsettled) {
             Class::NeedsAgentOutputAfterF
         } else {
             Class::PreFFact
         };
-        let mut push = |name: &str, class: Class, r: Result<(), String>| {
-            if !record_assertions {
-                return;
-            }
-            let seen = match r {
-                Ok(()) => seen_of(true, "", fault, other_cancel, class),
-                Err(why) => seen_of(false, &why, fault, other_cancel, class),
-            };
-            a.push(Assertion::new(name, class, seen));
+        let mut push = |name: &'static str, class: Class, result: Result<(), String>| {
+            checks.push((name, class, result));
         };
         // 1. The native session id from the raw frames equals the sessions row.
         let native = rows(
@@ -1370,13 +1468,18 @@ fn judge_check(
         push(
             "frame_identity",
             assertion_class_before_f("frame_identity", no_part_before_f),
-            judge::parts_locate_frames(&parts, &raw_bytes),
+            judge::parts_locate_frames_by(&parts, raw_for),
         );
         // 3. Markers on the persisted side, and every public part's seq against its raw offset (S2D-F-203, F-204).
         push(
+            "marker_origins",
+            Class::PreFFact,
+            judge::marker_origins_hold_by(&parts, raw_for, &markers.reply[role], &files),
+        );
+        push(
             "markers",
             output,
-            judge::markers_hold(&parts, &raw_bytes, &markers.reply[role], &files),
+            judge::markers_hold_by(&parts, raw_for, &markers.reply[role], &files),
         );
         push(
             "seq_order",
@@ -1386,7 +1489,7 @@ fn judge_check(
         push(
             "complete_with_native_end",
             Class::ProductAction,
-            judge::no_invented_complete(&parts, |p| judge::native_end_after(&parts, p, &raw_bytes)),
+            judge::no_invented_complete(&parts, |p| judge::native_end_after(&parts, p, raw_for(p))),
         );
         if role == "developer" {
             let [(_, ma), (_, mb)] = &markers.files["developer"];
@@ -1524,64 +1627,58 @@ fn judge_check(
                 Err(problems.join("; "))
             },
         );
-        // The reconnect: a completed miss fails any turn. An error is not observed (S2C-R-103).
-        if let Some(seen) = &f.reconnect
-            && let Some(why) = reconnect_failure(seen)
-        {
-            push("reconnect", Class::ProductAction, Err(why));
-        }
-        if fault {
-            push(
-                "left_after",
-                Class::ProductAction,
-                left_after_holds(f.left_within_16s.unwrap_or(false)),
-            );
-        }
         push(
             "raw_usage",
             Class::PreFFact,
-            judge::raw_usage_holds(family_id(family), &raw_bytes, &parts),
+            sources.iter().try_for_each(|(family, _, bytes)| {
+                let own: Vec<_> = parts
+                    .iter()
+                    .filter(|p| p.native_stream == native_stream(*family))
+                    .cloned()
+                    .collect();
+                judge::raw_usage_holds(family_id(*family), bytes, &own)
+            }),
         );
-        // The cancel ladder and terminal state of a fault-cancelled turn are the product's actions after F.
-        let terminal = match f.state.as_str() {
-            "SETTLED" => Some(End::Settled),
-            "CANCELLED" => Some(End::Cancelled),
-            "FAILED" => Some(End::Failed(f.failure.clone().unwrap_or_default())),
-            _ => None,
-        };
-        let outcome = match f.pid {
-            Some(pid) => Outcome::Started { pid, terminal },
-            None => Outcome::RefusedBeforeStart {
-                reason: f.failure.clone().unwrap_or_else(|| f.state.clone()),
-                login: f
-                    .failure
-                    .as_deref()
-                    .is_some_and(|r| r.contains("BLOCKED_AUTH") || r.contains("Login")),
-            },
-        };
-        let cancel = match (&watch.fault_cancel, &watch.other_cancel) {
-            (Some(fault), _) => Some(Cancel::Fault(fault.clone())),
-            // A settled turn can still PASS. A FAILED terminal is the failure, not "no terminal".
-            // CANCELLED, or no terminal, under the driver's deadline is table (g).
-            (None, Some(why)) if f.state != "SETTLED" && f.state != "FAILED" => {
-                Some(Cancel::Other(why.clone()))
-            }
-            _ => None,
-        };
-        // The push closure borrows `a`. Drop it before the turn takes ownership.
+        if fault {
+            let state = rows(
+                project,
+                &format!("SELECT state FROM runs WHERE run_id = {}", quoted(run_id)),
+            )?;
+            push(
+                "run_terminal",
+                Class::ProductAction,
+                if state[0]["state"] == "CANCELLED" {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "fault-cancelled run terminal is {}",
+                        state[0]["state"]
+                    ))
+                },
+            );
+        }
         drop(push);
-        turns.push(Turn {
-            name: agent.to_owned(),
-            family,
-            probe,
-            outcome,
-            raw_log: !raw_bytes.is_empty(),
-            frames: f.faults.clone(),
-            cancel,
-            latch: None,
-            same_agent_success: same_agent_success(agent, f.state == "SETTLED", &successes),
-            assertions: a,
-        });
+        // Normal CancelRun after this attempt's end is retained as a record without manufacturing its terminal.
+        if watch.fault_cancel.is_none() && matches!(f.state.as_str(), "SETTLED" | "FAILED") {
+            facts.cancel = watch.other_cancel.clone().map(Cancel::AfterEnd);
+        }
+        facts.cancel_accepted = watch.cancel_accepted;
+        facts.family = family;
+        facts.raw_file = log
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        facts.raw_log = !raw_bytes.is_empty();
+        facts.frames = f.faults.clone();
+        facts.assertions = turn::turn_assertions(
+            f.pid.is_some(),
+            facts.cancel.as_ref(),
+            checks,
+            f.reconnect.as_ref(),
+            f.cleanup,
+        );
+        turns.push(facts);
         turn_obs.insert(agent.to_owned(), json!({"attempt": f.attempt, "role": role, "state": f.state, "failure": f.failure,
             "pid": f.pid, "start": f.start, "before_reads": f.before.len(), "faults": f.faults.iter().map(|x| json!({"rule": x.rule.id,
             "tag": x.rule.tag.as_str(), "at": x.at})).collect::<Vec<_>>(), "after_stop": f.after_stop, "reconnect": f.reconnect,
@@ -1607,15 +1704,9 @@ fn judge_check(
             )?;
         }
     }
-    let verdicts = verdict::verdicts(&turns);
-    let (cancel_status, cancel_row) = cancel_verdict(&cancel_facts(
-        &cancel_turn,
-        logins.get("claude").map_or(Probe::Unknown, |r| r.probe),
-        watch.fault_cancel.as_ref(),
-    ));
-
-    let mut fields: Vec<Status> = verdicts.iter().map(|v| v.status).collect();
-    fields.push(cancel_status);
+    turns.push(cancel_turn.facts.clone());
+    let verdicts = turn::judge_turns(&turns);
+    let fields: Vec<_> = verdicts.iter().map(|v| v.status).collect();
     let status = verdict::row(&fields);
     let mut detail = Vec::new();
     let mut field_json = serde_json::Map::new();
@@ -1631,16 +1722,15 @@ fn judge_check(
             }
         ));
         field_json.insert(turn.name.clone(), json!({"status": v.status.as_str(), "row": format!("{:?}", v.row), "reasons": v.reasons,
-            "login": logins.get(&turn.name).map(|l| json!({"record": format!("login-status/{}.json", turn.name), "probe": format!("{:?}", l.probe)}))}));
+            "login": logins.get(&turn.agent).map(|l| json!({"record": format!("login-status/{}.json", turn.agent), "probe": format!("{:?}", l.probe)}))}));
     }
-    detail.push(format!("cancel={}", cancel_status.as_str()));
-    field_json.insert(
-        "cancel".to_owned(),
-        json!({"status": cancel_status.as_str(), "row": format!("{cancel_row:?}")}),
-    );
+    if let Some(v) = verdicts.last() {
+        cancel_turn.record["verdict"] =
+            json!({"status":v.status.as_str(),"row":format!("{:?}",v.row),"reasons":v.reasons});
+    }
     std::fs::write(
         raw.join("cancel.json"),
-        serde_json::to_vec_pretty(&cancel_turn)?,
+        serde_json::to_vec_pretty(&cancel_turn.record)?,
     )?;
     std::fs::write(
         raw.join("fault-frames.json"),
@@ -1655,7 +1745,7 @@ fn judge_check(
         )?,
     )?;
     observations["turns"] = Value::Object(turn_obs);
-    observations["cancel"] = cancel_turn;
+    observations["cancel"] = cancel_turn.record;
     observations["run_id"] = json!(run_id);
     observations["drained"] = drained;
     observations["other_cancel"] = json!(watch.other_cancel);
@@ -1770,32 +1860,12 @@ pub async fn main() -> R {
             false,
         ),
     };
-    // A driver error has no observations object. Insert one before the K0 fields (S2C-R-102).
-    if let Some(map) = verdict.as_object_mut() {
-        let obs = map.entry("observations").or_insert_with(|| json!({}));
-        if !obs.is_object() {
-            *obs = json!({});
-        }
-    }
+    let (finalized, fate) = turn::finalize_check(verdict, stopped, cleared);
+    verdict = finalized;
     verdict["observations"]["world"] = json!(world);
-    match world_fate(stopped, cleared) {
-        WorldFate::Remove => {
-            let removed = std::fs::remove_dir_all(&world);
-            verdict["observations"]["world_removed"] = json!(removed.is_ok());
-        }
-        WorldFate::Keep { because } => {
-            verdict["observations"]["world_removed"] = json!(false);
-            verdict["observations"]["world_kept_because"] = json!(because);
-            if verdict["status"] != "FAIL" {
-                let detail = verdict["detail"].as_str().unwrap_or("").to_owned();
-                verdict["status"] = json!("FAIL");
-                verdict["detail"] = json!(if detail.is_empty() {
-                    because.to_owned()
-                } else {
-                    format!("{detail}; {because}")
-                });
-            }
-        }
+    if matches!(fate, WorldFate::Remove) {
+        let removed = std::fs::remove_dir_all(&world);
+        verdict["observations"]["world_removed"] = json!(removed.is_ok());
     }
     write(&verdict)?;
     if verdict["status"] == "FAIL" {
@@ -1869,27 +1939,6 @@ pub fn upstream_agent(role: &str) -> &'static str {
     }
 }
 
-pub fn normal_successes(normal: &[(&str, &str)], cancel: &Value) -> Vec<String> {
-    settled_agents(normal, cancel["state"].as_str() == Some("SETTLED"))
-}
-
-/// Agents whose live turns settled, plus the cancel turn's agent when that turn settled (rule (5)).
-pub fn settled_agents(normal: &[(&str, &str)], cancel_settled: bool) -> Vec<String> {
-    let mut names: Vec<String> = normal
-        .iter()
-        .filter(|(_, state)| *state == "SETTLED")
-        .map(|(agent, _)| (*agent).to_owned())
-        .collect();
-    if cancel_settled {
-        names.push("claude".to_owned());
-    }
-    names
-}
-
-pub fn same_agent_success(agent: &str, this_settled: bool, settled: &[String]) -> bool {
-    settled.iter().filter(|s| s.as_str() == agent).count() > usize::from(this_settled)
-}
-
 /// How an assertion that did not hold is seen.
 /// A non-fault cancel leaves class-N output unobserved (S2C-R-205); everything else that fails is `Fails`.
 pub fn seen_of(ok: bool, why: &str, fault: bool, other_cancel: bool, class: Class) -> Seen {
@@ -1902,8 +1951,15 @@ pub fn seen_of(ok: bool, why: &str, fault: bool, other_cancel: bool, class: Clas
     }
 }
 
-pub async fn observe_cleanup(_cancel_at: Instant, clear: impl FnMut() -> bool) -> Option<Duration> {
-    super::procs::clear_by(Instant::now(), GONE, clear).await
+pub async fn observe_cleanup(cancel_at: Instant, clear: impl FnMut() -> bool) -> Option<Duration> {
+    let mut clear = clear;
+    loop {
+        let held = clear();
+        if let Some(proof) = turn::cleanup_sample(cancel_at.elapsed(), held) {
+            return proof.gone_after;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Fault-cancelled turns: the group must be gone within 16 s (S2C-R-101). `cleared == false` fails.
@@ -1916,17 +1972,12 @@ pub fn left_after_holds(gone_within_16s: bool) -> Result<(), String> {
 }
 
 pub fn no_part_before_fault(
-    _attempt: &str,
-    _log: &Path,
+    attempt: &str,
+    log: &Path,
     parts: &[Part],
     fault: Option<&Fault>,
 ) -> bool {
-    let offset = fault.and_then(|f| f.at.rsplit('@').next()?.parse::<u64>().ok());
-    offset.is_some_and(|off| {
-        !parts
-            .iter()
-            .any(|p| p.received_offset.is_some_and(|got| got < off))
-    })
+    turn::no_part_before_fault(attempt, log, parts, fault)
 }
 
 /// Class of a fact that is normally pre-F.
@@ -1940,6 +1991,15 @@ pub fn assertion_class_before_f(name: &str, no_part_before_f: bool) -> Class {
     }
 }
 
+pub(super) fn native_stream(family: Family) -> &'static str {
+    match family {
+        Family::Claude => "claude",
+        Family::CodexAppServer => "codex-app-server",
+        Family::CodexExec => "codex-exec",
+        Family::Pi => "pi",
+    }
+}
+
 /// The raw-log family id `raw_usage_holds` keys on (ADR-045 family source table).
 pub fn family_id(family: Family) -> &'static str {
     match family {
@@ -1948,130 +2008,6 @@ pub fn family_id(family: Family) -> &'static str {
         Family::CodexExec => "codex-exec-v1",
         Family::Pi => "pi-rpc-v1",
     }
-}
-
-/// Collect the cancel caller's observations before judgement.
-pub fn cancel_facts(record: &Value, probe: Probe, fault: Option<&Fault>) -> CancelFacts {
-    let cancel_problems = record["problems"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str())
-                .collect::<Vec<_>>()
-                .join("; ")
-        })
-        .unwrap_or_default();
-    let cancel_detail = record["detail"].as_str().unwrap_or("");
-    let cancel_failure = record["failure"].as_str().unwrap_or("");
-    let product_why = if !cancel_problems.is_empty() {
-        cancel_problems
-    } else {
-        cancel_detail.to_owned()
-    };
-    let login_text = format!("{cancel_failure} {cancel_detail} {product_why}");
-    CancelFacts {
-        pid: record["pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok()),
-        probe_missing: probe == Probe::Missing,
-        login_refused: login_text.contains("BLOCKED_AUTH") || login_text.contains("Login"),
-        latch_auth: fault.is_some_and(|fault| fault.rule.tag == faults::Tag::Auth),
-        product_failed: record["pid"].is_u64() && record["status"] != "PASS",
-        product_why,
-    }
-}
-
-/// Facts the cancel turn hands to the table.
-#[derive(Clone, Debug)]
-pub struct CancelFacts {
-    pub pid: Option<u32>,
-    pub probe_missing: bool,
-    pub login_refused: bool,
-    pub latch_auth: bool,
-    pub product_failed: bool,
-    pub product_why: String,
-}
-
-/// The cancel field is a turn judged by [`verdict`], including its fault latch (S2C-R-201).
-pub fn cancel_verdict(facts: &CancelFacts) -> (Status, verdict::Row) {
-    let login = facts.login_refused
-        || facts.product_why.contains("BLOCKED_AUTH")
-        || facts.product_why.contains("Login");
-    let probe = if facts.probe_missing {
-        Probe::Missing
-    } else {
-        Probe::LoggedIn
-    };
-    let (outcome, assertions, raw_log) =
-        if facts.pid.is_none() && (facts.login_refused || facts.probe_missing) {
-            (
-                Outcome::RefusedBeforeStart {
-                    login,
-                    reason: if login {
-                        "LoginMissing".to_owned()
-                    } else {
-                        facts.product_why.clone()
-                    },
-                },
-                Vec::new(),
-                false,
-            )
-        } else if let Some(pid) = facts.pid.filter(|_| facts.product_failed) {
-            (
-                Outcome::Started {
-                    pid,
-                    terminal: Some(End::Cancelled),
-                },
-                vec![Assertion::new(
-                    "product_action",
-                    Class::ProductAction,
-                    Seen::Fails(facts.product_why.clone()),
-                )],
-                true,
-            )
-        } else if let Some(pid) = facts.pid {
-            (
-                Outcome::Started {
-                    pid,
-                    terminal: Some(End::Settled),
-                },
-                Vec::new(),
-                true,
-            )
-        } else {
-            (
-                Outcome::NotStarted {
-                    upstream: String::new(),
-                    cause: facts.product_why.clone(),
-                },
-                Vec::new(),
-                false,
-            )
-        };
-    let latch = facts.latch_auth.then(|| Fault {
-        family: Family::Claude,
-        rule: faults::Rule {
-            id: "latch",
-            tag: faults::Tag::Auth,
-        },
-        attempt: String::new(),
-        at: String::new(),
-    });
-    let turn = Turn {
-        name: "cancel".to_owned(),
-        family: Family::Claude,
-        probe,
-        outcome,
-        raw_log,
-        frames: Vec::new(),
-        cancel: None,
-        latch,
-        same_agent_success: false,
-        assertions,
-    };
-    let decided = verdict::verdict(&turn, None);
-    (decided.status, decided.row)
 }
 
 #[cfg(test)]
@@ -2102,7 +2038,7 @@ mod tests {
         let part = Part::of(
             1,
             "public.message",
-            &json!({"received_offset":100}),
+            &json!({"received_offset":100,"native_stream":"codex-app-server"}),
             "prefix".into(),
         );
         assert!(
@@ -2126,79 +2062,20 @@ mod tests {
         assert!(no_part_before_fault(
             "A1",
             Path::new("app-server.stdout.jsonl"),
-            &[part],
+            std::slice::from_ref(&part),
             Some(&fault)
         ));
-    }
-
-    #[test]
-    fn fix2_cancel_latch_only_own_family_a1() {
-        let fault = Fault {
-            family: Family::Pi,
-            rule: faults::Rule {
-                id: "pi.prompt.no_api_key",
-                tag: faults::Tag::Auth,
-            },
-            attempt: "A-pi".into(),
-            at: "stdout.jsonl:2@100".into(),
-        };
-        let record = json!({"status":"PASS", "pid":42, "state":"CANCELLED"});
-        let facts = cancel_facts(&record, Probe::LoggedIn, Some(&fault));
-        assert_eq!(
-            cancel_verdict(&facts).0,
-            Status::Pass,
-            "a Pi auth frame must not forge a Claude latch"
-        );
-    }
-
-    #[test]
-    fn fix2_cancel_staffing_refusal_a2_a2c() {
-        let fault = Fault {
-            family: Family::Claude,
-            rule: faults::Rule {
-                id: "claude.assistant.authentication_failed",
-                tag: faults::Tag::Auth,
-            },
-            attempt: "A-claude".into(),
-            at: "stdout.jsonl:2@100".into(),
-        };
-        for record in [
-            json!({"role_binding":{"blocked_reason":"BLOCKED_AUTH", "missing_json":"[]"}}),
-            json!({"failure":"BLOCKED_AUTH"}),
-        ] {
-            let facts = cancel_facts(&record, Probe::LoggedIn, Some(&fault));
-            assert_eq!(
-                cancel_verdict(&facts),
-                (Status::Blocked, verdict::Row::D),
-                "staffing and attempt refusal share row d"
-            );
-        }
-    }
-
-    #[test]
-    fn fix2_cancel_unknown_probe_is_not_logged_in_p6a() {
-        let facts = CancelFacts {
-            pid: None,
-            probe_missing: false,
-            login_refused: true,
-            latch_auth: false,
-            product_failed: false,
-            product_why: "BLOCKED_AUTH".into(),
-        };
-        assert_eq!(
-            cancel_verdict(&facts),
-            (Status::Fail, verdict::Row::G),
-            "Unknown observed probe must stay Unknown; no contradictory LoggedIn evidence exists"
-        );
-    }
-
-    #[test]
-    fn fix2_cancel_success_counts_cancelled_not_settled_p6c() {
-        let cancel = json!({"status":"PASS", "state":"CANCELLED"});
-        let successes = normal_successes(&[("pi", "SETTLED"), ("codex", "SETTLED")], &cancel);
+        let mut other = part.clone();
+        other.native_stream = "codex-exec".into();
+        other.received_offset = Some(1);
         assert!(
-            same_agent_success("claude", false, &successes),
-            "passing cancel must count for rule (5)"
+            !no_part_before_fault(
+                "A1",
+                Path::new("app-server.stdout.jsonl"),
+                &[part, other],
+                Some(&fault)
+            ),
+            "a second transport has no offset ordering relative to F"
         );
     }
 
@@ -2460,21 +2337,6 @@ mod tests {
     }
 
     #[test]
-    fn driver_contradiction_rule_counts_the_cancel_turn_of_the_same_agent() {
-        let normal = [
-            ("claude", "SETTLED"),
-            ("pi", "CANCELLED"),
-            ("codex", "SETTLED"),
-        ];
-        let names = settled_agents(&normal, true);
-        assert!(same_agent_success("claude", true, &names));
-        assert!(!same_agent_success("codex", true, &names));
-        let only_normal = settled_agents(&normal, false);
-        assert!(!same_agent_success("claude", true, &only_normal));
-        assert!(same_agent_success("claude", false, &only_normal));
-    }
-
-    #[test]
     fn driver_a_non_fault_cancel_leaves_agent_output_not_observed() {
         let seen = seen_of(
             false,
@@ -2511,38 +2373,6 @@ mod tests {
         assert_eq!(
             assertion_class_before_f("frame_identity", true),
             Class::PreFFact
-        );
-    }
-
-    #[test]
-    fn driver_cancel_turn_is_judged_by_verdict_not_its_json() {
-        let blocked = CancelFacts {
-            pid: None,
-            probe_missing: true,
-            login_refused: true,
-            latch_auth: false,
-            product_failed: false,
-            product_why: String::new(),
-        };
-        assert_eq!(
-            cancel_verdict(&blocked),
-            (Status::Blocked, verdict::Row::D),
-            "a login refusal with no pid is row (d), not a JSON PASS"
-        );
-        let acted = CancelFacts {
-            pid: Some(7),
-            probe_missing: false,
-            login_refused: false,
-            latch_auth: false,
-            product_failed: true,
-            product_why: "the open tool part has no public.gap".to_owned(),
-        };
-        let (status, row) = cancel_verdict(&acted);
-        assert_eq!(status, Status::Fail);
-        assert_eq!(
-            row,
-            verdict::Row::A,
-            "a product action with a pid is row (a)"
         );
     }
 }

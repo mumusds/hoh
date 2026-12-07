@@ -90,6 +90,7 @@ fn replay(mode: Mode, version: &str, raw: &[u8], coalesce: bool) -> Vec<Part> {
             native_item_id: p.native_item_id,
             part: p.part,
             received_offset: Some(p.received_offset),
+            first_offset: p.first_offset,
             speaker: p.speaker,
             activity: p.activity,
             usage: p.usage.map(|u| serde_json::to_value(u).expect("usage")),
@@ -370,4 +371,81 @@ fn fix2_seq_offsets_do_not_cross_native_raw_files_r354() {
     let mut same = exec;
     same.native_stream = app.native_stream.clone();
     assert!(seq_follows_raw_order(&[app, same]).is_err());
+}
+
+#[test]
+fn fix2_recorded_native_error_text_is_located_in_its_own_frame() {
+    for (mode, version, path) in [
+        (
+            Mode::Claude,
+            "2.1.318",
+            "claude/2.1.318/max-turns-error/stdout.jsonl",
+        ),
+        (
+            Mode::CodexExec,
+            "0.166.0",
+            "codex/0.166.0/exec-turn-failed/stdout.jsonl",
+        ),
+        (Mode::Pi, "1.6.0", "pi/1.6.0/rpc-invalid-model/stdout.jsonl"),
+    ] {
+        let raw = recording(path);
+        let parts = replay(mode, version, &raw, true);
+        let errors: Vec<_> = parts
+            .iter()
+            .filter(|p| p.activity.as_deref() == Some("error") && !p.text.is_empty())
+            .collect();
+        assert!(
+            !errors.is_empty(),
+            "{path}: expected recorded product error parts"
+        );
+        let log = native::Log::new(native::Family::of(family(mode)).expect("family"), &raw);
+        for part in errors {
+            assert!(
+                log.carries_text(part, &part.text),
+                "{path}: native error text is missing from the parsed table"
+            );
+        }
+    }
+}
+
+#[test]
+fn fix2_tool_text_paths_are_specific_to_the_native_item_type() {
+    for (stream, id, frame, accepted) in [
+        (
+            "claude",
+            "result-frame",
+            json!({"type":"user","uuid":"result-frame","message":{"content":[
+                {"type":"tool_result","tool_use_id":"call","content":[{"type":"inputText","text":"marker"}]}]}}),
+            false,
+        ),
+        (
+            "codex-app-server",
+            "item/completed/call",
+            json!({"method":"item/completed","params":{"item":{"id":"call","type":"dynamicToolCall",
+                "contentItems":[{"type":"inputText","text":"marker"}]}}}),
+            true,
+        ),
+        (
+            "codex-app-server",
+            "item/completed/call",
+            json!({"method":"item/completed","params":{"item":{"id":"call","type":"collabAgentToolCall",
+                "contentItems":[{"type":"text","text":"marker"}]}}}),
+            false,
+        ),
+    ] {
+        let raw = serde_json::to_vec(&frame).expect("frame");
+        let part = Part::of(
+            1,
+            "public.tool_completed",
+            &json!({"native_stream":stream,
+            "native_item_id":id,"received_offset":0}),
+            "marker".into(),
+        );
+        let log = native::Log::new(native::Family::of(stream).expect("family"), &raw);
+        assert_eq!(
+            log.carries_text(&part, "marker"),
+            accepted,
+            "{stream}: {frame}"
+        );
+    }
 }

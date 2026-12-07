@@ -81,6 +81,10 @@ pub enum Cancel {
     Fault(Fault),
     /// For another reason (the controlled cancel turn's own cancel, the first round closed, another turn's FAIL).
     Other(String),
+    /// Other-reason cancellation with the controlled turn's observed tool/detach and cancel record.
+    Controlled(String),
+    /// The normal run's closing CancelRun was issued after this attempt's observed terminal.
+    AfterEnd(String),
 }
 
 /// An assertion's class by whose output it needs (DC-S2-EVIDENCE (4')).
@@ -222,7 +226,7 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         .frames
         .iter()
         .chain(turn.latch.iter())
-        .filter(|f| f.rule.tag == Tag::Auth)
+        .filter(|f| f.family == turn.family && f.rule.tag == Tag::Auth)
         .collect();
     let conclusion = conclusion(turn);
     let end = match &turn.outcome {
@@ -232,18 +236,28 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         } => Some(end),
         _ => None,
     };
-    // Nothing to judge: PASS only with a settled terminal and no cancel (S2C-R-100 / R-200).
-    // A LOOP-deadline cancel, a bare Cancelled, or no terminal is left for row (g).
-    if matches!(
-        turn.outcome,
-        Outcome::Started {
-            terminal: Some(End::Settled),
-            ..
-        }
-    ) && turn.cancel.is_none()
+    // A successful controlled cancellation keeps CANCELLED. Other/deadline cancellation, a bare Cancelled,
+    // or no terminal remains row (g); no synthetic Settled outcome is manufactured by the caller.
+    let successful_end = matches!(
+        (&turn.outcome, &turn.cancel),
+        (
+            Outcome::Started {
+                terminal: Some(End::Settled),
+                ..
+            },
+            None | Some(Cancel::AfterEnd(_))
+        ) | (
+            Outcome::Started {
+                terminal: Some(End::Cancelled),
+                ..
+            },
+            Some(Cancel::Controlled(_))
+        )
+    );
+    if successful_end
         && turn.assertions.iter().all(|a| a.seen == Seen::Holds)
         && turn.frames.is_empty()
-        && turn.latch.is_none()
+        && auth_frames.is_empty()
         && fault.is_none()
         && conclusion.is_none()
         && turn.probe != Probe::Missing
@@ -302,13 +316,9 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         );
     }
     let auth_conclusion = auth_evidence || conclusion == Some(Conclusion::Missing);
-    let own_success = matches!(
-        turn.outcome,
-        Outcome::Started {
-            terminal: Some(End::Settled),
-            ..
-        }
-    );
+    // The turn's own observed success contradicts a missing probe/conclusion too; cross-turn success is supplied
+    // only by judge_turns' PASS set. A controlled cancellation keeps its real Cancelled terminal here.
+    let own_success = successful_end;
     if auth_conclusion && (turn.same_agent_success || own_success) {
         return decided(
             Status::Fail,
@@ -348,7 +358,11 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
                 )],
             );
         }
-        if let Some(latch) = turn.latch.as_ref().filter(|f| f.rule.tag == Tag::Auth) {
+        if let Some(latch) = turn
+            .latch
+            .as_ref()
+            .filter(|f| f.family == turn.family && f.rule.tag == Tag::Auth)
+        {
             return decided(
                 Status::Blocked,
                 Row::D,
