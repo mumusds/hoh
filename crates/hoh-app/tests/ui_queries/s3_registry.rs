@@ -1,14 +1,67 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 /// ADR-044 D6 / CR-053 section 4: names, exclusivity and the independent text snapshot.
 /// This function only compares its inputs; neither a source parser nor a trace provides its inventory.
-fn registry_problems(
-    _names: &[String],
-    _lookup: impl Fn(&str) -> Option<String>,
-    _inventory: &[&str],
-    _outside: &[(&str, &str)],
-    _conditional: &[(&str, &str, &str)],
-    _snapshot: &[(&str, &str)],
+pub(crate) fn registry_problems(
+    names: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+    inventory: &[&str],
+    outside: &[(&str, &str)],
+    conditional: &[(&str, &str, &str)],
+    snapshot: &[(&str, &str)],
 ) -> Vec<String> {
-    Vec::new() // RED: comparison is not implemented yet.
+    let all: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let named: BTreeSet<&str> = inventory.iter().copied().collect();
+    let outside: BTreeSet<&str> = outside.iter().map(|(_, name)| *name).collect();
+    let conditional: BTreeSet<&str> = conditional.iter().map(|(_, _, name)| *name).collect();
+    let listed: BTreeSet<&str> = named
+        .iter()
+        .chain(&outside)
+        .chain(&conditional)
+        .copied()
+        .collect();
+    let snap: BTreeMap<&str, &str> = snapshot.iter().copied().collect();
+    let mut wrong = Vec::new();
+    if all.len() != names.len() {
+        wrong.push("registry names are not unique".into());
+    }
+    if snap.len() != snapshot.len() {
+        wrong.push("snapshot names are not unique".into());
+    }
+    for name in all.difference(&listed) {
+        wrong.push(format!("registry variant not listed: {name}"));
+    }
+    for name in listed.difference(&all) {
+        wrong.push(format!("listed name not in registry: {name}"));
+    }
+    for name in outside.intersection(&conditional) {
+        wrong.push(format!(
+            "variant in outside and conditional inventories: {name}"
+        ));
+    }
+    for name in named.intersection(&outside.union(&conditional).copied().collect()) {
+        wrong.push(format!("named variant also in another inventory: {name}"));
+    }
+    for name in &all {
+        let text = lookup(name);
+        if text.is_none() {
+            wrong.push(format!("registry name has no text: {name}"));
+        }
+        match snap.get(name) {
+            None => wrong.push(format!("snapshot missing name: {name}")),
+            Some(want) => {
+                if let Some(text) = text
+                    && text != *want
+                {
+                    wrong.push(format!("snapshot text differs: {name}"));
+                }
+            }
+        }
+    }
+    for name in snap.keys().filter(|name| !all.contains(**name)) {
+        wrong.push(format!("snapshot name not in registry: {name}"));
+    }
+    wrong
 }
 
 #[test]
@@ -128,18 +181,18 @@ fn cr046_typed_g3_eight_negatives_are_independent() {
     );
 }
 
-/// CR-053 section 4: keep the old text-only duplicate policy until the red run records its gap.
-fn outside_duplicates(outside: &[(&str, &str)]) -> bool {
-    let texts: std::collections::BTreeSet<&str> = outside.iter().map(|(_, text)| *text).collect();
+/// CR-053 section 4: duplicates are (function, variant) pairs, not SQL text alone.
+pub(crate) fn outside_duplicates(outside: &[(&str, &str)]) -> bool {
+    let texts: std::collections::BTreeSet<(&str, &str)> = outside.iter().copied().collect();
     texts.len() != outside.len()
 }
 
-/// CR-053 section 15.3: the old variant_stream policy drops lookup failures.
-fn variant_inventory(
+/// CR-053 section 15.3: lookup failures propagate to the variant-stream caller.
+pub(crate) fn variant_inventory(
     names: &[&str],
     lookup: impl Fn(&str) -> Result<String, String>,
 ) -> Result<std::collections::BTreeSet<String>, String> {
-    Ok(names.iter().filter_map(|name| lookup(name).ok()).collect())
+    names.iter().map(|name| lookup(name)).collect()
 }
 
 #[test]

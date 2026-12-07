@@ -1168,6 +1168,8 @@ fn open_reader(path: &Path, options: &Options) -> Result<Reader, PersistError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    #[cfg(debug_assertions)]
+    read_handle::debug_assert_can_open();
     let conn = Connection::open_with_flags(path, flags).map_err(sqlite_error)?;
     configure(&conn, options, false)?;
     // CR-047, DC-CR046d: debug builds trace the statements of an observed getRun on this connection.
@@ -1303,6 +1305,8 @@ impl Store {
         migrations: &[(i64, &str)],
     ) -> Result<Store, PersistError> {
         let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        #[cfg(debug_assertions)]
+        read_handle::debug_assert_can_open();
         let conn = Connection::open_with_flags(path, flags).map_err(sqlite_error)?;
         configure(&conn, &options, true)?;
         migrate(&conn, migrations)?;
@@ -3287,7 +3291,10 @@ impl Reader {
         let _traced = self
             .trace
             .record(&self.conn as *const Connection as usize, run_id);
-        commands::run_projection(&self.conn, run_id, &self.resource_version)
+        let tx = read_handle::GetRunTx::begin(&self.conn, run_id)?;
+        let result = commands::run_projection(&tx, run_id, &self.resource_version);
+        tx.finish();
+        result
     }
 
     /// Debug builds only (DCF35-INT-1): when a test observes run `run_id`, every statement this connection runs until

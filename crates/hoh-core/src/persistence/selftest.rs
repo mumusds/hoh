@@ -484,6 +484,8 @@ fn steps(
 
     at(Step::Open)?;
     let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    #[cfg(debug_assertions)]
+    super::read_handle::debug_assert_can_open();
     let ours = Connection::open_with_flags(db, flags).map_err(sql(Step::Open))?;
 
     at(Step::EnableWal)?;

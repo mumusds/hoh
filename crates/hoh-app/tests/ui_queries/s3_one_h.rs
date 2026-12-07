@@ -6,9 +6,10 @@ use super::s3_projection_ui::{s3_candidate_events, s3_seed_candidate_tasks};
 use super::*;
 use hoh_core::ids::child_id;
 use hoh_core::persistence::{
-    Change, DebugGetRunTrace, DebugUiProjectionReadPoint, Entity, StateCas,
-    debug_install_ui_projection_read_barrier_at, debug_install_ui_projection_read_barrier_each,
-    debug_observe_get_run_trace, debug_registered_sql,
+    Change, DebugGetRunTrace, DebugUiProjectionReadPoint, Entity, StateCas, debug_get_run_sql,
+    debug_get_run_sql_names, debug_install_ui_projection_read_barrier_at,
+    debug_install_ui_projection_read_barrier_each, debug_observe_get_run_trace,
+    debug_registered_sql,
 };
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -60,8 +61,8 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "H",
         file: "commands.rs",
-        at: "    let read = (|| {\n        let watermark = max_seq(conn)?;\n",
-        stmt: "max_seq",
+        at: "    let watermark = max_seq(tx)?;\n",
+        stmt: "H",
         rows: "events: max(seq), fixes H (first read of the transaction)",
         input: Input::Mutable("not a key: every later read is bounded by this H"),
         params: &[],
@@ -71,7 +72,7 @@ const INVENTORY: &[Read] = &[
         key: "team_revision",
         file: "team.rs",
         at: "    let latest: Option<(i64, String)> = conn\n",
-        stmt: "team::view inline SQL",
+        stmt: "TeamLatest",
         rows: "team_revisions(project_id, state='APPLIED'): revision, config_json, newest first",
         input: Input::Mutable("insert an APPLIED revision 1"),
         params: &[P::Project],
@@ -81,7 +82,7 @@ const INVENTORY: &[Read] = &[
         key: "acceptance",
         file: "snapshot.rs",
         at: "            let links = evidence_links(conn, acs.iter().flat_map(|a| &a.rows))?;\n",
-        stmt: "snapshot::evidence_links inline SQL",
+        stmt: "EvidenceLinks",
         rows: "evidence(evidence_id in the ids the latest candidate's AC rows cite) left-joined to \
                candidates and artifacts: evidence_id, candidate_id, the candidate's state, outcome, \
                whether the artifact row exists; no H bound (M4-T06 S2, DC-T06S2d item 3)",
@@ -819,6 +820,438 @@ const TEAM_REVISION_SQL: &str = "SELECT revision, config_json FROM team_revision
 /// integration; inline SQL like team::view's.
 const EVIDENCE_LINKS_SQL: &str = "SELECT e.evidence_id, e.candidate_id, c.state, e.outcome, a.artifact_id IS NOT NULL FROM evidence e LEFT JOIN candidates c ON c.candidate_id = e.candidate_id LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE e.evidence_id IN (SELECT value FROM json_each(?1))";
 
+/// ADR-044 D6: independent expected text, compared byte-for-byte with both registers by G3.
+const READ_SQL_SNAPSHOT: &[(&str, &str)] = &[
+    ("H", H_SQL),
+    (
+        "SnapshotRunSpec",
+        "SELECT r.spec_id, s.revision FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
+    ),
+    (
+        "SnapshotScope",
+        "SELECT a.ac_id,a.requirement_id,q.release_class='degradable',CASE WHEN json_valid(a.body) THEN json_extract(a.body,'$.test_id') END FROM acceptance_criteria a JOIN requirements q ON q.requirement_id=a.requirement_id AND q.spec_id=a.spec_id WHERE a.spec_id=?1 ORDER BY a.ac_id",
+    ),
+    (
+        "SnapshotCandidates",
+        "SELECT c.candidate_id, c.state, coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) AS frozen, c.rowid, c.spec_sha256 FROM candidates c WHERE c.run_id = ?1 ORDER BY frozen DESC, c.rowid DESC",
+    ),
+    (
+        "SnapshotStanding",
+        "SELECT EXISTS(SELECT 1 FROM evidence WHERE candidate_id = ?1 AND outcome = 'INVALID')",
+    ),
+    (
+        "SnapshotRows",
+        "SELECT status, evidence_id, reason FROM acceptance_results WHERE candidate_id = ?1 AND ac_id = ?2 AND spec_id = ?3 ORDER BY rowid",
+    ),
+    (
+        "SnapshotClaimed",
+        "SELECT EXISTS(SELECT 1 FROM independent_reports r JOIN attempts a ON a.attempt_id = r.attempt_id WHERE a.task_id = ?1 AND r.role = 'qa' AND r.state <> 'REJECTED'), (SELECT json_group_array(DISTINCT check_id) FROM evidence WHERE attempt_id IN (SELECT value FROM json_each(?2))), (SELECT json_group_array(DISTINCT ar.ac_id) FROM acceptance_results ar JOIN evidence ev ON ev.evidence_id = ar.evidence_id WHERE ar.candidate_id = ?3 AND ev.attempt_id IN (SELECT value FROM json_each(?2)))",
+    ),
+    (
+        "ScenarioChecks",
+        "SELECT ac_id, check_id FROM acceptance_criteria WHERE spec_id = ?1",
+    ),
+    ("EvidenceLinks", EVIDENCE_LINKS_SQL),
+    (
+        "SnapshotTaskState",
+        "SELECT state FROM tasks WHERE task_id = ?1",
+    ),
+    (
+        "SnapshotSpecDigest",
+        "SELECT sha256 FROM specs WHERE spec_id=?1",
+    ),
+    (
+        "ResultRun",
+        "SELECT r.state, r.blocked_reason, r.spec_id, s.revision FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
+    ),
+    (
+        "ResultRequirements",
+        "SELECT requirement_id FROM requirements WHERE spec_id = ?1 ORDER BY requirement_id",
+    ),
+    (
+        "ResultAcceptedCandidates",
+        "SELECT candidate_id FROM candidates WHERE run_id = ?1 AND state = 'ACCEPTED' ORDER BY candidate_id",
+    ),
+    (
+        "ClosingRounds",
+        "SELECT seq, payload_json FROM events WHERE kind = ?1 AND run_id = ?2 ORDER BY seq",
+    ),
+    (
+        "ClosingClosed",
+        "SELECT json_extract(payload_json, '$.round_id'), json_extract(payload_json, '$.verdict') FROM events WHERE kind = ?1 AND run_id = ?2",
+    ),
+    (
+        "ClosingAttempts",
+        "SELECT attempt_id FROM attempts WHERE task_id IN (?1, ?2) ORDER BY rowid",
+    ),
+    (
+        "CandidateEvidence",
+        "SELECT ev.evidence_id, ev.check_id, ev.outcome, (SELECT payload_json FROM events WHERE event_id = ev.evidence_id || '/evidence') FROM evidence ev WHERE ev.candidate_id = ?1 AND ev.kind = 'check' ORDER BY ev.rowid",
+    ),
+    (
+        "CriteriaCandidate",
+        "SELECT c.state, c.spec_sha256 = s.sha256, EXISTS(SELECT 1 FROM evidence e WHERE e.candidate_id = c.candidate_id AND e.outcome = 'INVALID') FROM candidates c JOIN specs s ON s.spec_id = ?2 WHERE c.candidate_id = ?3 AND c.run_id = ?1",
+    ),
+    (
+        "CriteriaScope",
+        "SELECT q.requirement_id, q.release_class = 'degradable', a.ac_id, a.check_id FROM requirements q JOIN acceptance_criteria a ON a.requirement_id = q.requirement_id AND a.spec_id = q.spec_id WHERE q.spec_id = ?1 ORDER BY q.requirement_id, a.ac_id",
+    ),
+    (
+        "CriteriaRows",
+        "SELECT x.status, e.candidate_id = x.candidate_id AND e.check_id = ?4 AND e.outcome = x.status FROM acceptance_results x LEFT JOIN evidence e ON e.evidence_id = x.evidence_id WHERE x.ac_id = ?1 AND x.spec_id = ?2 AND x.candidate_id = ?3",
+    ),
+    (
+        "TaskRound",
+        "SELECT json_extract(payload_json, '$.round_id'), coalesce(json_extract(payload_json, '$.chain_root'), json_extract(payload_json, '$.round_id')) FROM events WHERE kind = ?1 AND run_id = ?2 AND ?3 IN (json_extract(payload_json, '$.tasks.qa'), json_extract(payload_json, '$.tasks.reviewer'))",
+    ),
+    (
+        "RefusedTasks",
+        "SELECT DISTINCT json_extract(n.payload_json, '$.task_id') FROM events n WHERE n.kind = 'need_decision' AND n.run_id = ?1 AND json_extract(n.payload_json, '$.reason') IN ('local_repairs_exhausted', 'protocol_repairs_exhausted', 'reverify_exhausted') AND n.seq > coalesce((SELECT max(c.seq) FROM events c WHERE c.kind = 'repair.refusal_cleared' AND c.run_id = ?1 AND json_extract(c.payload_json, '$.task_id') = json_extract(n.payload_json, '$.task_id')), 0)",
+    ),
+    (
+        "ReportStatus",
+        "SELECT r.status, (SELECT json_extract(e.payload_json, '$.findings') FROM events e WHERE e.run_id = r.run_id AND e.kind = 'verification.report' AND json_extract(e.payload_json, '$.attempt_id') = r.attempt_id ORDER BY e.seq DESC LIMIT 1) FROM independent_reports r WHERE r.attempt_id = ?1 AND r.role = ?2 AND r.state = 'CURRENT' ORDER BY r.rowid DESC LIMIT 1",
+    ),
+    (
+        "RunPriceKnown",
+        "SELECT price_known FROM budgets WHERE scope_kind = 'run' AND scope_id = ?1 AND kind = 'usd'",
+    ),
+    (
+        "RunCost",
+        "SELECT count(*) FILTER (WHERE a.cost_usd IS NULL), COALESCE(sum(a.cost_usd), 0) FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1",
+    ),
+    (
+        "QuestionBlockedTasks",
+        "SELECT task_id FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED' AND blocked_reason = 'NEED_DECISION' ORDER BY created_seq, task_id",
+    ),
+    (
+        "QuestionDecision",
+        "SELECT payload_json, state FROM decisions WHERE decision_id = ?1 AND run_id = ?2",
+    ),
+    (
+        "QuestionAskedSeq",
+        "SELECT min(seq) FROM events WHERE run_id = ?1 AND kind = ?2 AND json_extract(payload_json, '$.question_id') = ?3",
+    ),
+    (
+        "QuestionClaimSeq",
+        "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?1 AND kind = 'run.blocker_claimed' AND json_extract(payload_json, '$.source') = ?2",
+    ),
+    (
+        "RuntimeQuestion",
+        "SELECT seq, event_id, payload_json FROM events WHERE run_id = ?1 AND kind = ?2 AND json_extract(payload_json, '$.reason') = ?3 ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "TaskRefusalQuestion",
+        "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') IN ('local_repairs_exhausted', 'protocol_repairs_exhausted', 'reverify_exhausted') AND seq > coalesce((SELECT max(c.seq) FROM events c WHERE c.kind = 'repair.refusal_cleared' AND c.run_id = ?1 AND json_extract(c.payload_json, '$.task_id') = ?2), 0) ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "TaskQuestion",
+        "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') <> 'repair_refused' ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "QuestionCandidateState",
+        "SELECT state FROM candidates WHERE candidate_id = ?1",
+    ),
+    (
+        "ClaimsRunState",
+        "SELECT blocked_reasons_json FROM runs WHERE run_id = ?1",
+    ),
+    (
+        "ClaimsSnapshot",
+        "SELECT seq, payload_json FROM events WHERE run_id = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "ClaimsEvents",
+        "SELECT kind, payload_json FROM events WHERE run_id = ?1 AND kind IN (?2, ?3) ORDER BY seq",
+    ),
+    (
+        "PendingFirstInput",
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE message_id = ?1 AND state <> 'ACKED')",
+    ),
+    (
+        "TeamAtRevision",
+        "SELECT config_json FROM team_revisions WHERE project_id = ?1 AND revision = ?2",
+    ),
+    (
+        "TeamBindings",
+        "SELECT role, agent, model, role_epoch, config_revision, session_id FROM role_bindings WHERE run_id = ?1 AND (?2 IS NULL OR role = ?2)",
+    ),
+    (
+        "TeamVerdictCount",
+        "SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3",
+    ),
+    (
+        "TeamLastVerdict",
+        "SELECT kind, json_extract(payload_json, '$.reason'), json_extract(payload_json, '$.detail') FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3 ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "ResourceLagProject",
+        "SELECT project_id FROM runs WHERE run_id = ?1",
+    ),
+    ("TeamLatest", TEAM_REVISION_SQL),
+    (
+        "TeamViewBindings",
+        "SELECT role, agent, model, role_epoch, config_revision, session_id, state, blocked_reason, missing_json FROM role_bindings WHERE run_id = ?1",
+    ),
+    (
+        "SeriesLatest",
+        "SELECT kind, payload_json FROM events WHERE event_id >= ?1 AND event_id < ?2 AND length(event_id) > ?3 AND substr(event_id, ?3 + 1) NOT GLOB '*[^0-9]*' ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "ResourceLatest",
+        "SELECT payload_json FROM events WHERE run_id = ?1 AND kind = 'resource.pinned' AND json_extract(payload_json, '$.role') = ?2 AND (?3 IS NULL OR json_extract(payload_json, '$.resource_bundle_version') = ?3) ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "SpecAuthors",
+        "WITH roles(run_id, role) AS (SELECT ?1, 'commander' UNION SELECT t.run_id, t.role FROM tasks t WHERE t.task_id IN (SELECT json_extract(payload_json, '$.task_id') FROM events WHERE project_id = ?2 AND kind IN ('spec.draft_completed','spec.drafting') AND json_extract(payload_json, '$.spec_sha256') = ?3)) SELECT b.session_id FROM role_bindings b JOIN roles r ON r.run_id = b.run_id AND r.role = b.role WHERE b.session_id IS NOT NULL UNION SELECT a.session_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id JOIN roles r ON r.run_id = t.run_id AND r.role = t.role WHERE a.session_id IS NOT NULL UNION SELECT s.session_id FROM events e JOIN sessions s ON s.session_id = json_extract(e.payload_json, '$.session_id') JOIN roles r ON r.run_id = e.run_id AND r.role = s.role WHERE e.kind = 'session.native'",
+    ),
+    (
+        "SpecIdentities",
+        "SELECT s.agent, s.native_id FROM sessions s WHERE s.session_id = ?1 AND s.native_id IS NOT NULL UNION SELECT s.agent, json_extract(e.payload_json, '$.native_id') FROM events e JOIN sessions s ON s.session_id = json_extract(e.payload_json, '$.session_id') WHERE s.session_id = ?1 AND e.kind = 'session.native' AND json_extract(e.payload_json, '$.native_id') IS NOT NULL",
+    ),
+    (
+        "SpecQuestions",
+        "SELECT payload_json FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.spec_id') = ?2 ORDER BY seq DESC LIMIT 1",
+    ),
+    ("RunSpecId", "SELECT spec_id FROM runs WHERE run_id = ?1"),
+    (
+        "ReadinessRevision",
+        "SELECT revision, sha256 FROM specs WHERE spec_id = ?1",
+    ),
+    (
+        "RevisionRequirements",
+        "SELECT requirement_id, release_class FROM requirements WHERE spec_id = ?1 ORDER BY requirement_id",
+    ),
+    (
+        "RevisionCriteria",
+        "SELECT ac_id, body, check_id FROM acceptance_criteria WHERE spec_id = ?1 AND requirement_id = ?2 ORDER BY ac_id",
+    ),
+    (
+        "PlanRequirements",
+        "SELECT requirement_id FROM task_requirements WHERE task_id = ?1 AND spec_id = ?2 ORDER BY requirement_id",
+    ),
+    (
+        "PlanDependencies",
+        "SELECT depends_on FROM task_dependencies WHERE task_id = ?1 ORDER BY depends_on",
+    ),
+    (
+        "PlanTaskIds",
+        "SELECT DISTINCT json_extract(j.value, '$.task_id') FROM events e, json_each(json_extract(e.payload_json, '$.tasks')) j WHERE e.run_id = ?1 AND e.kind = 'plan.imported' AND json_extract(j.value, '$.task_id') IN (SELECT task_id FROM tasks WHERE run_id = ?1)",
+    ),
+    (
+        "SpecReviewOpened",
+        "SELECT project_id, payload_json FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.spec_id') = ?2 ORDER BY json_extract(payload_json, '$.state') = 'CURRENT' DESC, seq DESC LIMIT 1",
+    ),
+    (
+        "ReviewSpecDigest",
+        "SELECT sha256 FROM specs WHERE spec_id = ?1",
+    ),
+    (
+        "SpecReviewRun",
+        "SELECT json_extract(payload_json, '$.run_id') FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.review_id') = ?2 ORDER BY seq LIMIT 1",
+    ),
+    (
+        "IndexedRequirements",
+        "SELECT requirement_id,title,release_class FROM requirements WHERE spec_id=?1 ORDER BY requirement_id",
+    ),
+    (
+        "IndexedCriteria",
+        "SELECT ac_id,body,check_id FROM acceptance_criteria WHERE spec_id=?1 AND requirement_id=?2 ORDER BY ac_id",
+    ),
+    (
+        "TraceRun",
+        "SELECT r.spec_id, s.revision, s.sha256 FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
+    ),
+    (
+        "TraceLatestCandidate",
+        "SELECT c.candidate_id, c.spec_sha256, coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) AS frozen FROM candidates c WHERE c.run_id = ?1 ORDER BY frozen DESC, c.rowid DESC LIMIT 1",
+    ),
+    (
+        "TraceCandidates",
+        "SELECT candidate_id, state FROM candidates WHERE run_id = ?1 ORDER BY rowid",
+    ),
+    (
+        "TraceEvidence",
+        "SELECT e.evidence_id, e.candidate_id, e.check_id, e.outcome FROM evidence e LEFT JOIN candidates c ON c.candidate_id = e.candidate_id LEFT JOIN attempts p ON p.attempt_id = e.attempt_id LEFT JOIN tasks t ON t.task_id = p.task_id WHERE c.run_id = ?1 OR (c.candidate_id IS NULL AND t.run_id = ?1) ORDER BY e.rowid",
+    ),
+    (
+        "TraceResults",
+        "SELECT a.ac_id, s.revision, a.candidate_id, a.evidence_id, a.status FROM acceptance_results a JOIN specs s ON s.spec_id = a.spec_id LEFT JOIN candidates c ON c.candidate_id = a.candidate_id LEFT JOIN evidence e ON e.evidence_id = a.evidence_id LEFT JOIN attempts p ON p.attempt_id = e.attempt_id LEFT JOIN tasks t ON t.task_id = p.task_id WHERE c.run_id = ?1 OR (c.candidate_id IS NULL AND t.run_id = ?1) ORDER BY a.rowid",
+    ),
+    (
+        "TraceTasks",
+        "SELECT t.task_id, (SELECT json_group_array(requirement_id) FROM (SELECT DISTINCT requirement_id FROM task_requirements q WHERE q.task_id = t.task_id ORDER BY requirement_id)) FROM tasks t WHERE t.run_id = ?1 ORDER BY t.created_seq, t.task_id",
+    ),
+    (
+        "BaselineUnsettled",
+        "SELECT e.run_id, e.event_id, json_extract(e.payload_json, '$.pid'), json_extract(e.payload_json, '$.boot_id'), json_extract(e.payload_json, '$.process_start_id'), json_extract(e.payload_json, '$.log') FROM events e WHERE e.kind = ?1 AND (?2 IS NULL OR e.project_id = ?2) AND (?3 IS NULL OR e.run_id = ?3) AND NOT EXISTS (SELECT 1 FROM events x WHERE x.kind = ?4 AND x.run_id = e.run_id AND json_extract(x.payload_json, '$.process') = e.event_id) ORDER BY e.seq",
+    ),
+    (
+        "BaselineTestsAsked",
+        "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND (event_id = ?2 OR (kind = 'question.answered' AND json_extract(payload_json, '$.question_id') = ?2)))",
+    ),
+    (
+        "BaselineTestEvent",
+        "SELECT payload_json FROM events WHERE event_id = ?1",
+    ),
+    (
+        "BaselineCandidate",
+        "SELECT c.candidate_id FROM candidates c WHERE c.run_id = ?1 ORDER BY coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) DESC, c.rowid DESC LIMIT 1",
+    ),
+    (
+        "BaselineEvidence",
+        "SELECT a.path FROM evidence e JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE e.candidate_id = ?1 ORDER BY e.rowid",
+    ),
+    (
+        "RunSnapshot",
+        "SELECT run_id, project_id, state, mode, revision, resume_state, blocked_reason FROM runs WHERE run_id = ?1",
+    ),
+    (
+        "DegradedTracking",
+        "SELECT json_extract(payload_json, '$.attempt_id'), coalesce(json_extract(payload_json, '$.reason'), '') FROM events WHERE run_id = ?1 AND kind = 'attempt.tracking' AND json_extract(payload_json, '$.tracking') = 'proc' ORDER BY seq",
+    ),
+    (
+        "RunLiveAttempts",
+        "SELECT a.attempt_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1 AND a.state IN ('PREPARED', 'STARTING', 'RUNNING') ORDER BY a.attempt_id",
+    ),
+    (
+        "ActivityLatestRoundWaited",
+        "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'schedule.round' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waited') JOIN tasks t ON t.task_id = json_each.value",
+    ),
+    (
+        "ActivityLatestRunWaiting",
+        "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'run.waiting' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waiting') JOIN tasks t ON t.task_id = json_each.value",
+    ),
+    (
+        "ActivityBindingWindow",
+        "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq FROM ui_event_index INDEXED BY ui_events_binding_seq WHERE generation = ?1 AND run_id = ?4 AND role = ?2 AND role_epoch = ?5 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq",
+    ),
+    (
+        "ActivityInFlight",
+        "SELECT t.role, a.role_epoch, a.state, a.pid, a.resolved_model FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')",
+    ),
+    (
+        "ActivityLatestSessionModel",
+        "SELECT a.role_epoch, a.resolved_model FROM (SELECT rowid FROM attempts WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1) w JOIN attempts a ON a.rowid = w.rowid",
+    ),
+    (
+        "IssueCandidateOrder",
+        "SELECT json_extract(payload_json, '$.candidate_id'), min(seq) FROM events WHERE run_id = ?1 AND kind = 'candidate.frozen' GROUP BY 1",
+    ),
+    (
+        "IssueVetoes",
+        "SELECT DISTINCT ev.candidate_id FROM evidence ev JOIN candidates c ON c.candidate_id = ev.candidate_id WHERE c.run_id = ?1 AND ev.outcome = 'INVALID'",
+    ),
+    (
+        "IssueObservations",
+        "SELECT event_id, kind, payload_json FROM events WHERE run_id = ?1 AND (kind = ?2 OR (kind = 'issue.opened' AND json_extract(payload_json, '$.source') = 'change_request')) ORDER BY seq",
+    ),
+    (
+        "IssueAcceptanceRows",
+        "SELECT ar.ac_id, ar.candidate_id, ar.status, ar.reason, coalesce(s.sha256 = c.spec_sha256, 0), coalesce((SELECT r.release_class FROM acceptance_criteria a JOIN requirements r ON r.requirement_id = a.requirement_id AND r.spec_id = a.spec_id WHERE a.ac_id = ar.ac_id AND a.spec_id = ar.spec_id), '') = 'degradable', (SELECT payload_json FROM events WHERE event_id = ar.evidence_id || '/evidence') FROM acceptance_results ar JOIN candidates c ON c.candidate_id = ar.candidate_id LEFT JOIN specs s ON s.spec_id = ar.spec_id WHERE c.run_id = ?1 ORDER BY ar.rowid",
+    ),
+    (
+        "RunIssues",
+        "SELECT i.issue_id, coalesce(i.candidate_id, ''), i.fingerprint, i.state, (SELECT e.payload_json FROM events e WHERE e.run_id = i.run_id AND e.kind = 'issue.opened' AND json_extract(e.payload_json, '$.issue_id') = i.issue_id ORDER BY e.seq LIMIT 1) FROM issues i WHERE i.run_id = ?1 ORDER BY i.issue_id",
+    ),
+    (
+        "ProgressTaskRequirements",
+        "SELECT DISTINCT q.requirement_id FROM task_requirements q JOIN tasks t ON t.task_id = q.task_id WHERE t.run_id = ?1",
+    ),
+    (
+        "PreviousSpec",
+        "SELECT spec_id FROM specs WHERE project_id = ?1 AND revision < ?2 ORDER BY revision DESC LIMIT 1",
+    ),
+    (
+        "StatusBlockedTasks",
+        "SELECT count(*) FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED'",
+    ),
+    (
+        "StatusRunTimes",
+        "SELECT created_at, deadline_at FROM runs WHERE run_id = ?1",
+    ),
+    (
+        "StatusBudgetRisks",
+        "SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'budget.risk' AND seq <= ?2 ORDER BY seq DESC LIMIT 8",
+    ),
+    (
+        "StatusProjectRepo",
+        "SELECT repo_path FROM projects WHERE project_id = ?1",
+    ),
+    (
+        "StatusLastAcceptedCandidate",
+        "SELECT c.candidate_id, c.spec_sha256 FROM events e JOIN candidates c ON c.candidate_id = json_extract(e.payload_json, '$.candidate_id') AND c.run_id = e.run_id WHERE e.run_id = ?1 AND e.kind = 'candidate.accepted' AND e.seq <= ?2 ORDER BY e.seq DESC LIMIT 1",
+    ),
+    (
+        "StatusSpecBySha",
+        "SELECT spec_id, revision FROM specs WHERE project_id = ?1 AND sha256 = ?2 ORDER BY revision DESC LIMIT 1",
+    ),
+    (
+        "StatusSpecTaskRequirements",
+        "SELECT DISTINCT q.requirement_id FROM task_requirements q JOIN tasks t ON t.task_id = q.task_id WHERE t.run_id = ?1 AND q.spec_id = ?2",
+    ),
+    (
+        "StatusCandidateAcRows",
+        "SELECT ar.ac_id, ar.status, e.candidate_id = ar.candidate_id AND e.outcome = ar.status AND a.artifact_id IS NOT NULL FROM acceptance_results ar LEFT JOIN evidence e ON e.evidence_id = ar.evidence_id LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE ar.candidate_id = ?1 AND ar.spec_id = ?2 ORDER BY ar.rowid",
+    ),
+    (
+        "BudgetAmounts",
+        "SELECT kind,limit_value,used_value,reserved_value,price_known FROM budgets WHERE scope_kind=?1 AND scope_id=?2 ORDER BY kind",
+    ),
+    (
+        "Watermark",
+        "SELECT coalesce((SELECT seq FROM events WHERE seq <= 9223372036854775807 ORDER BY seq DESC LIMIT 1),0)",
+    ),
+    (
+        "UiRunSpec",
+        "SELECT s.spec_id, s.revision, s.sha256 FROM runs r JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
+    ),
+    (
+        "UiProjectBaselineAtH",
+        "SELECT run_id, candidate_id, git_commit, accepted_seq FROM ui_project_baseline_facts WHERE generation = ?1 AND project_id = ?2 AND seq <= ?3 ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "UiRunBaselineUnsettledAtH",
+        "SELECT unsettled_count FROM ui_run_baseline_process_facts WHERE generation = ?1 AND run_id = ?2 AND seq <= ?3 ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "UiRunLastActivityAtH",
+        "SELECT f.seq, e.kind, e.payload_json, e.created_at FROM ui_run_last_activity_facts f JOIN events e ON e.seq = f.seq WHERE f.generation = ?1 AND f.run_id = ?2 AND f.current = 1 AND f.seq <= ?3 ORDER BY f.seq DESC LIMIT 1",
+    ),
+    (
+        "UiEventPayloadAtH",
+        "SELECT payload_json FROM events WHERE event_id = ?1 AND seq <= ?2",
+    ),
+    (
+        "TaskRework",
+        "SELECT i.seq,e.event_id,e.run_id,e.kind,e.payload_json FROM ui_event_index i INDEXED BY ui_events_task_kind_h JOIN events e ON e.seq=i.seq WHERE i.generation=?1 AND i.task_id=?2 AND i.kind=?3 AND i.seq>?4 AND i.seq<=?5 ORDER BY i.seq DESC LIMIT 1",
+    ),
+    (
+        "TaskWorkOf",
+        "SELECT i.seq,e.event_id,e.run_id,e.kind,e.payload_json FROM ui_event_index i INDEXED BY ui_events_task_kind_h JOIN events e ON e.seq=i.seq WHERE i.generation=?1 AND i.task_id=?2 AND i.kind=?3 AND i.seq>?4 AND i.seq<=?5 ORDER BY i.seq ASC LIMIT 1",
+    ),
+    (
+        "TaskStateAtH",
+        "SELECT task_id,state,running_count,running_attempt_id,rank_known,started_sec,started_ns FROM ui_task_facts WHERE generation=?1 AND task_id=?2 AND seq<=?3 ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "TaskWinnerAtH",
+        "SELECT task_id FROM ui_run_winner_facts WHERE generation=?1 AND run_id=?2 AND seq<=?3 ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "ImmutableTaskMeta",
+        "SELECT run_id,role,writer,kind,created_seq FROM tasks WHERE task_id=?1",
+    ),
+    (
+        "ServingGeneration",
+        "SELECT generation,indexed_through,target_watermark,index_ready FROM ui_index_generations INDEXED BY ui_one_active_generation WHERE active=1 AND index_ready=1 AND access_version=5",
+    ),
+    (
+        "ActiveRoles",
+        "SELECT DISTINCT t.role FROM tasks t JOIN attempts a ON a.task_id=t.task_id JOIN role_bindings b ON b.run_id=t.run_id AND b.role=t.role AND b.role_epoch=a.role_epoch WHERE t.run_id=?1 AND t.state='RUNNING' AND a.state='RUNNING' ORDER BY t.role",
+    ),
+];
+
 fn first_keyword(sql: &str) -> String {
     sql.split(|c: char| !c.is_ascii_alphabetic())
         .find(|word| !word.is_empty())
@@ -826,19 +1259,32 @@ fn first_keyword(sql: &str) -> String {
         .to_ascii_uppercase()
 }
 
-/// The text a named read of the inventory runs, exactly as SQLite's statement trace reports it:
-/// H, team_revision and the evidence links are inline SQL (prepared as written), the others
-/// registered statements, which `query_sql::stmt` prepares through rusqlite's statement cache,
-/// and the cache prepares the text trimmed (rusqlite 0.41.0 `src/cache.rs`, `StatementCache::get`).
+/// Independent expected text: neither the named inventory nor the stream oracle reads product SQL.
+fn snapshot_sql(name: &str) -> Result<String, String> {
+    READ_SQL_SNAPSHOT
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, text)| (*text).to_owned())
+        .ok_or_else(|| format!("{name}: snapshot lookup failed"))
+}
+
 fn inventory_sql(read: &Read) -> Result<String, String> {
-    match read.stmt {
-        "max_seq" => Ok(H_SQL.to_owned()),
-        "team::view inline SQL" => Ok(TEAM_REVISION_SQL.to_owned()),
-        "snapshot::evidence_links inline SQL" => Ok(EVIDENCE_LINKS_SQL.to_owned()),
-        name => debug_registered_sql(name)
-            .map(|sql| sql.trim().to_owned())
-            .ok_or_else(|| format!("{name}: not a registered statement")),
-    }
+    snapshot_sql(read.stmt)
+}
+
+#[test]
+fn cr046_typed_lists_are_the_read_registry() {
+    let names = debug_get_run_sql_names();
+    let inventory: Vec<&str> = INVENTORY.iter().map(|read| read.stmt).collect();
+    let wrong = super::s3_registry::registry_problems(
+        &names,
+        debug_get_run_sql,
+        &inventory,
+        OUTSIDE_INVENTORY,
+        CONDITIONAL_READS,
+        READ_SQL_SNAPSHOT,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// CR046I-300 (DC-CR046c, DC-CR046d item 2): the statement trace of the one getRun on its read
@@ -966,287 +1412,118 @@ fn transaction_shape(trace: &DebugGetRunTrace) -> Vec<String> {
     wrong
 }
 
-/// getRun's reads outside the inventory, by the exact text SQLite's statement trace reports, with
+/// getRun's reads outside the inventory, by variant name resolved through the snapshot, with
 /// the function that runs each. They are covered by component, not read by read (ADR-041 C46-10
 /// limit 5): the whole-body oracle compares their components and B-post changes them. Made from
 /// the trace of the one-H fixture's getRun; `whole_stream` keeps it equal to that stream.
 const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
     (
         "activity_projection.rs binding_window",
-        "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq FROM ui_event_index INDEXED BY ui_events_binding_seq WHERE generation = ?1 AND run_id = ?4 AND role = ?2 AND role_epoch = ?5 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq",
+        "ActivityBindingWindow",
     ),
-    (
-        "activity_projection.rs in_flight",
-        "SELECT t.role, a.role_epoch, a.state, a.pid, a.resolved_model FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')",
-    ),
+    ("activity_projection.rs in_flight", "ActivityInFlight"),
     (
         "activity_projection.rs latest_session_model",
-        "SELECT a.role_epoch, a.resolved_model FROM (SELECT rowid FROM attempts WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1) w JOIN attempts a ON a.rowid = w.rowid",
+        "ActivityLatestSessionModel",
     ),
     (
         "activity_projection.rs load (latest run.waiting)",
-        "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'run.waiting' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waiting') JOIN tasks t ON t.task_id = json_each.value",
+        "ActivityLatestRunWaiting",
     ),
     (
         "activity_projection.rs load (latest schedule.round)",
-        "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'schedule.round' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waited') JOIN tasks t ON t.task_id = json_each.value",
+        "ActivityLatestRoundWaited",
     ),
-    (
-        "baseline.rs record_tests or team.rs bind_session or team.rs lag_scope",
-        "SELECT project_id FROM runs WHERE run_id = ?1",
-    ),
-    (
-        "baseline.rs regression",
-        "SELECT a.path FROM evidence e JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE e.candidate_id = ?1 ORDER BY e.rowid",
-    ),
-    (
-        "baseline.rs regression",
-        "SELECT c.candidate_id FROM candidates c WHERE c.run_id = ?1 ORDER BY coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) DESC, c.rowid DESC LIMIT 1",
-    ),
-    (
-        "baseline.rs regression or baseline.rs tests_waiting or baseline.rs uncommitted or closing.rs row_of_evidence",
-        "SELECT payload_json FROM events WHERE event_id = ?1",
-    ),
-    (
-        "baseline.rs tests_asked",
-        "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND (event_id = ?2 OR (kind = 'question.answered' AND json_extract(payload_json, '$.question_id') = ?2)))",
-    ),
-    (
-        "baseline.rs unsettled",
-        "SELECT e.run_id, e.event_id, json_extract(e.payload_json, '$.pid'), json_extract(e.payload_json, '$.boot_id'), json_extract(e.payload_json, '$.process_start_id'), json_extract(e.payload_json, '$.log') FROM events e WHERE e.kind = ?1 AND (?2 IS NULL OR e.project_id = ?2) AND (?3 IS NULL OR e.run_id = ?3) AND NOT EXISTS (SELECT 1 FROM events x WHERE x.kind = ?4 AND x.run_id = e.run_id AND json_extract(x.payload_json, '$.process') = e.event_id) ORDER BY e.seq",
-    ),
-    (
-        "blockers.rs load",
-        "SELECT seq, payload_json FROM events WHERE run_id = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT 1",
-    ),
-    (
-        "blockers.rs load or blockers.rs recorded",
-        "SELECT blocked_reasons_json FROM runs WHERE run_id = ?1",
-    ),
-    (
-        "budget_view.rs rows",
-        "SELECT kind,limit_value,used_value,reserved_value,price_known FROM budgets WHERE scope_kind=?1 AND scope_id=?2 ORDER BY kind",
-    ),
-    (
-        "closing.rs closed",
-        "SELECT json_extract(payload_json, '$.round_id'), json_extract(payload_json, '$.verdict') FROM events WHERE kind = ?1 AND run_id = ?2",
-    ),
-    (
-        "closing.rs evidence_where",
-        "SELECT ev.evidence_id, ev.check_id, ev.outcome, (SELECT payload_json FROM events WHERE event_id = ev.evidence_id || '/evidence') FROM evidence ev WHERE ev.candidate_id = ?1 AND ev.kind = 'check' ORDER BY ev.rowid",
-    ),
-    (
-        "closing.rs rounds",
-        "SELECT seq, payload_json FROM events WHERE kind = ?1 AND run_id = ?2 ORDER BY seq",
-    ),
-    (
-        "commands.rs attempt_event or readiness.rs spec_questions",
-        "SELECT payload_json FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.spec_id') = ?2 ORDER BY seq DESC LIMIT 1",
-    ),
-    (
-        "commands.rs degraded_tracking",
-        "SELECT json_extract(payload_json, '$.attempt_id'), coalesce(json_extract(payload_json, '$.reason'), '') FROM events WHERE run_id = ?1 AND kind = 'attempt.tracking' AND json_extract(payload_json, '$.tracking') = 'proc' ORDER BY seq",
-    ),
+    ("baseline.rs record_tests", "ResourceLagProject"),
+    ("team.rs bind_session", "ResourceLagProject"),
+    ("team.rs lag_scope", "ResourceLagProject"),
+    ("baseline.rs regression", "BaselineEvidence"),
+    ("baseline.rs regression", "BaselineCandidate"),
+    ("baseline.rs regression", "BaselineTestEvent"),
+    ("baseline.rs tests_waiting", "BaselineTestEvent"),
+    ("baseline.rs uncommitted", "BaselineTestEvent"),
+    ("closing.rs row_of_evidence", "BaselineTestEvent"),
+    ("baseline.rs tests_asked", "BaselineTestsAsked"),
+    ("baseline.rs unsettled", "BaselineUnsettled"),
+    ("blockers.rs load", "ClaimsSnapshot"),
+    ("blockers.rs load", "ClaimsRunState"),
+    ("blockers.rs recorded", "ClaimsRunState"),
+    ("budget_view.rs rows", "BudgetAmounts"),
+    ("closing.rs closed", "ClosingClosed"),
+    ("closing.rs evidence_where", "CandidateEvidence"),
+    ("closing.rs rounds", "ClosingRounds"),
+    ("commands.rs attempt_event", "SpecQuestions"),
+    ("readiness.rs spec_questions", "SpecQuestions"),
+    ("commands.rs degraded_tracking", "DegradedTracking"),
     (
         "commands.rs run_live_attempts (batch1 DCF35-INT-1: base and every matrix variant; which held proofs proof_held keeps)",
-        "SELECT a.attempt_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1 AND a.state IN ('PREPARED', 'STARTING', 'RUNNING') ORDER BY a.attempt_id",
+        "RunLiveAttempts",
     ),
-    (
-        "commands.rs run_projection",
-        "SELECT DISTINCT t.role FROM tasks t JOIN attempts a ON a.task_id=t.task_id JOIN role_bindings b ON b.run_id=t.run_id AND b.role=t.role AND b.role_epoch=a.role_epoch WHERE t.run_id=?1 AND t.state='RUNNING' AND a.state='RUNNING' ORDER BY t.role",
-    ),
-    (
-        "commands.rs snapshot_rows",
-        "SELECT run_id, project_id, state, mode, revision, resume_state, blocked_reason FROM runs WHERE run_id = ?1",
-    ),
-    (
-        "context.rs reverification or decide.rs answered or modes.rs pending or resources.rs latest or staffing.rs exclusions_of",
-        "SELECT payload_json FROM events WHERE run_id = ?1 AND kind = 'resource.pinned' AND json_extract(payload_json, '$.role') = ?2 AND (?3 IS NULL OR json_extract(payload_json, '$.resource_bundle_version') = ?3) ORDER BY seq DESC LIMIT 1",
-    ),
-    (
-        "handover.rs first_input_pending",
-        "SELECT EXISTS(SELECT 1 FROM outbox WHERE message_id = ?1 AND state <> 'ACKED')",
-    ),
-    (
-        "issues.rs issues",
-        "SELECT i.issue_id, coalesce(i.candidate_id, ''), i.fingerprint, i.state, (SELECT e.payload_json FROM events e WHERE e.run_id = i.run_id AND e.kind = 'issue.opened' AND json_extract(e.payload_json, '$.issue_id') = i.issue_id ORDER BY e.seq LIMIT 1) FROM issues i WHERE i.run_id = ?1 ORDER BY i.issue_id",
-    ),
-    (
-        "issues.rs world",
-        "SELECT DISTINCT ev.candidate_id FROM evidence ev JOIN candidates c ON c.candidate_id = ev.candidate_id WHERE c.run_id = ?1 AND ev.outcome = 'INVALID'",
-    ),
-    (
-        "issues.rs world",
-        "SELECT event_id, kind, payload_json FROM events WHERE run_id = ?1 AND (kind = ?2 OR (kind = 'issue.opened' AND json_extract(payload_json, '$.source') = 'change_request')) ORDER BY seq",
-    ),
-    (
-        "issues.rs world",
-        "SELECT json_extract(payload_json, '$.candidate_id'), min(seq) FROM events WHERE run_id = ?1 AND kind = 'candidate.frozen' GROUP BY 1",
-    ),
-    (
-        "questions.rs open",
-        "SELECT task_id FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED' AND blocked_reason = 'NEED_DECISION' ORDER BY created_seq, task_id",
-    ),
-    (
-        "questions.rs runtime",
-        "SELECT seq, event_id, payload_json FROM events WHERE run_id = ?1 AND kind = ?2 AND json_extract(payload_json, '$.reason') = ?3 ORDER BY seq DESC LIMIT 1",
-    ),
-    (
-        "readiness.rs plan",
-        "SELECT depends_on FROM task_dependencies WHERE task_id = ?1 ORDER BY depends_on",
-    ),
-    (
-        "readiness.rs plan",
-        "SELECT requirement_id FROM task_requirements WHERE task_id = ?1 AND spec_id = ?2 ORDER BY requirement_id",
-    ),
-    (
-        "readiness.rs plan_ids",
-        "SELECT DISTINCT json_extract(j.value, '$.task_id') FROM events e, json_each(json_extract(e.payload_json, '$.tasks')) j WHERE e.run_id = ?1 AND e.kind = 'plan.imported' AND json_extract(j.value, '$.task_id') IN (SELECT task_id FROM tasks WHERE run_id = ?1)",
-    ),
-    (
-        "readiness.rs review",
-        "SELECT project_id, payload_json FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.spec_id') = ?2 ORDER BY json_extract(payload_json, '$.state') = 'CURRENT' DESC, seq DESC LIMIT 1",
-    ),
-    (
-        "readiness.rs revision",
-        "SELECT ac_id, body, check_id FROM acceptance_criteria WHERE spec_id = ?1 AND requirement_id = ?2 ORDER BY ac_id",
-    ),
-    (
-        "readiness.rs revision",
-        "SELECT requirement_id, release_class FROM requirements WHERE spec_id = ?1 ORDER BY requirement_id",
-    ),
-    (
-        "readiness.rs revision",
-        "SELECT revision, sha256 FROM specs WHERE spec_id = ?1",
-    ),
-    (
-        "readiness.rs run_questions or readiness.rs run_readiness",
-        "SELECT spec_id FROM runs WHERE run_id = ?1",
-    ),
+    ("commands.rs run_projection", "ActiveRoles"),
+    ("commands.rs snapshot_rows", "RunSnapshot"),
+    ("context.rs reverification", "ResourceLatest"),
+    ("decide.rs answered", "ResourceLatest"),
+    ("modes.rs pending", "ResourceLatest"),
+    ("resources.rs latest", "ResourceLatest"),
+    ("staffing.rs exclusions_of", "ResourceLatest"),
+    ("handover.rs first_input_pending", "PendingFirstInput"),
+    ("issues.rs issues", "RunIssues"),
+    ("issues.rs world", "IssueVetoes"),
+    ("issues.rs world", "IssueObservations"),
+    ("issues.rs world", "IssueCandidateOrder"),
+    ("questions.rs open", "QuestionBlockedTasks"),
+    ("questions.rs runtime", "RuntimeQuestion"),
+    ("readiness.rs plan", "PlanDependencies"),
+    ("readiness.rs plan", "PlanRequirements"),
+    ("readiness.rs plan_ids", "PlanTaskIds"),
+    ("readiness.rs review", "SpecReviewOpened"),
+    ("readiness.rs revision", "RevisionCriteria"),
+    ("readiness.rs revision", "RevisionRequirements"),
+    ("readiness.rs revision", "ReadinessRevision"),
+    ("readiness.rs run_questions", "RunSpecId"),
+    ("readiness.rs run_readiness", "RunSpecId"),
     (
         "requirement_progress.rs previous_requirement_ids",
-        "SELECT spec_id FROM specs WHERE project_id = ?1 AND revision < ?2 ORDER BY revision DESC LIMIT 1",
+        "PreviousSpec",
     ),
     (
         "requirement_progress.rs task_requirement_ids",
-        "SELECT DISTINCT q.requirement_id FROM task_requirements q JOIN tasks t ON t.task_id = q.task_id WHERE t.run_id = ?1",
+        "ProgressTaskRequirements",
     ),
-    (
-        "results.rs view",
-        "SELECT r.state, r.blocked_reason, r.spec_id, s.revision FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
-    ),
-    (
-        "results.rs view",
-        "SELECT requirement_id FROM requirements WHERE spec_id = ?1 ORDER BY requirement_id",
-    ),
-    (
-        "results.rs view or stall.rs recovery_owed",
-        "SELECT candidate_id FROM candidates WHERE run_id = ?1 AND state = 'ACCEPTED' ORDER BY candidate_id",
-    ),
-    (
-        "retry.rs run_cost",
-        "SELECT count(*) FILTER (WHERE a.cost_usd IS NULL), COALESCE(sum(a.cost_usd), 0) FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1",
-    ),
-    (
-        "retry.rs run_cost",
-        "SELECT price_known FROM budgets WHERE scope_kind = 'run' AND scope_id = ?1 AND kind = 'usd'",
-    ),
-    (
-        "series.rs latest",
-        "SELECT kind, payload_json FROM events WHERE event_id >= ?1 AND event_id < ?2 AND length(event_id) > ?3 AND substr(event_id, ?3 + 1) NOT GLOB '*[^0-9]*' ORDER BY seq DESC LIMIT 1",
-    ),
-    (
-        "snapshot.rs candidates",
-        "SELECT c.candidate_id, c.state, coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) AS frozen, c.rowid, c.spec_sha256 FROM candidates c WHERE c.run_id = ?1 ORDER BY frozen DESC, c.rowid DESC",
-    ),
-    (
-        "snapshot.rs rows",
-        "SELECT status, evidence_id, reason FROM acceptance_results WHERE candidate_id = ?1 AND ac_id = ?2 AND spec_id = ?3 ORDER BY rowid",
-    ),
-    (
-        "snapshot.rs run_spec",
-        "SELECT r.spec_id, s.revision FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
-    ),
-    (
-        "snapshot.rs scenario_checks",
-        "SELECT ac_id, check_id FROM acceptance_criteria WHERE spec_id = ?1",
-    ),
-    (
-        "snapshot.rs scope",
-        "SELECT a.ac_id,a.requirement_id,q.release_class='degradable',CASE WHEN json_valid(a.body) THEN json_extract(a.body,'$.test_id') END FROM acceptance_criteria a JOIN requirements q ON q.requirement_id=a.requirement_id AND q.spec_id=a.spec_id WHERE a.spec_id=?1 ORDER BY a.ac_id",
-    ),
-    (
-        "snapshot.rs standing",
-        "SELECT EXISTS(SELECT 1 FROM evidence WHERE candidate_id = ?1 AND outcome = 'INVALID')",
-    ),
-    (
-        "snapshot.rs view_in",
-        "SELECT sha256 FROM specs WHERE spec_id=?1",
-    ),
-    (
-        "spec.rs indexed",
-        "SELECT ac_id,body,check_id FROM acceptance_criteria WHERE spec_id=?1 AND requirement_id=?2 ORDER BY ac_id",
-    ),
-    (
-        "spec.rs indexed",
-        "SELECT requirement_id,title,release_class FROM requirements WHERE spec_id=?1 ORDER BY requirement_id",
-    ),
-    (
-        "stall.rs progress or trace.rs export",
-        "SELECT candidate_id, state FROM candidates WHERE run_id = ?1 ORDER BY rowid",
-    ),
-    (
-        "status_projection.rs blocked_tasks",
-        "SELECT count(*) FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED'",
-    ),
-    (
-        "status_projection.rs budget_risks",
-        "SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'budget.risk' AND seq <= ?2 ORDER BY seq DESC LIMIT 8",
-    ),
+    ("results.rs view", "ResultRun"),
+    ("results.rs view", "ResultRequirements"),
+    ("results.rs view", "ResultAcceptedCandidates"),
+    ("stall.rs recovery_owed", "ResultAcceptedCandidates"),
+    ("retry.rs run_cost", "RunCost"),
+    ("retry.rs run_cost", "RunPriceKnown"),
+    ("series.rs latest", "SeriesLatest"),
+    ("snapshot.rs candidates", "SnapshotCandidates"),
+    ("snapshot.rs rows", "SnapshotRows"),
+    ("snapshot.rs run_spec", "SnapshotRunSpec"),
+    ("snapshot.rs scenario_checks", "ScenarioChecks"),
+    ("snapshot.rs scope", "SnapshotScope"),
+    ("snapshot.rs standing", "SnapshotStanding"),
+    ("snapshot.rs view_in", "SnapshotSpecDigest"),
+    ("spec.rs indexed", "IndexedCriteria"),
+    ("spec.rs indexed", "IndexedRequirements"),
+    ("stall.rs progress", "TraceCandidates"),
+    ("trace.rs export", "TraceCandidates"),
+    ("status_projection.rs blocked_tasks", "StatusBlockedTasks"),
+    ("status_projection.rs budget_risks", "StatusBudgetRisks"),
     (
         "status_projection.rs last_accepted",
-        "SELECT c.candidate_id, c.spec_sha256 FROM events e JOIN candidates c ON c.candidate_id = json_extract(e.payload_json, '$.candidate_id') AND c.run_id = e.run_id WHERE e.run_id = ?1 AND e.kind = 'candidate.accepted' AND e.seq <= ?2 ORDER BY e.seq DESC LIMIT 1",
+        "StatusLastAcceptedCandidate",
     ),
-    (
-        "status_projection.rs project_repo",
-        "SELECT repo_path FROM projects WHERE project_id = ?1",
-    ),
-    (
-        "status_projection.rs run_times",
-        "SELECT created_at, deadline_at FROM runs WHERE run_id = ?1",
-    ),
-    (
-        "team.rs at_revision",
-        "SELECT config_json FROM team_revisions WHERE project_id = ?1 AND revision = ?2",
-    ),
-    (
-        "team.rs bound",
-        "SELECT role, agent, model, role_epoch, config_revision, session_id FROM role_bindings WHERE run_id = ?1 AND (?2 IS NULL OR role = ?2)",
-    ),
-    (
-        "team.rs view",
-        "SELECT role, agent, model, role_epoch, config_revision, session_id, state, blocked_reason, missing_json FROM role_bindings WHERE run_id = ?1",
-    ),
-    (
-        "trace.rs export",
-        "SELECT a.ac_id, s.revision, a.candidate_id, a.evidence_id, a.status FROM acceptance_results a JOIN specs s ON s.spec_id = a.spec_id LEFT JOIN candidates c ON c.candidate_id = a.candidate_id LEFT JOIN evidence e ON e.evidence_id = a.evidence_id LEFT JOIN attempts p ON p.attempt_id = e.attempt_id LEFT JOIN tasks t ON t.task_id = p.task_id WHERE c.run_id = ?1 OR (c.candidate_id IS NULL AND t.run_id = ?1) ORDER BY a.rowid",
-    ),
-    (
-        "trace.rs export",
-        "SELECT c.candidate_id, c.spec_sha256, coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) AS frozen FROM candidates c WHERE c.run_id = ?1 ORDER BY frozen DESC, c.rowid DESC LIMIT 1",
-    ),
-    (
-        "trace.rs export",
-        "SELECT e.evidence_id, e.candidate_id, e.check_id, e.outcome FROM evidence e LEFT JOIN candidates c ON c.candidate_id = e.candidate_id LEFT JOIN attempts p ON p.attempt_id = e.attempt_id LEFT JOIN tasks t ON t.task_id = p.task_id WHERE c.run_id = ?1 OR (c.candidate_id IS NULL AND t.run_id = ?1) ORDER BY e.rowid",
-    ),
-    (
-        "trace.rs export",
-        "SELECT r.spec_id, s.revision, s.sha256 FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
-    ),
-    (
-        "trace.rs tasks",
-        "SELECT t.task_id, (SELECT json_group_array(requirement_id) FROM (SELECT DISTINCT requirement_id FROM task_requirements q WHERE q.task_id = t.task_id ORDER BY requirement_id)) FROM tasks t WHERE t.run_id = ?1 ORDER BY t.created_seq, t.task_id",
-    ),
+    ("status_projection.rs project_repo", "StatusProjectRepo"),
+    ("status_projection.rs run_times", "StatusRunTimes"),
+    ("team.rs at_revision", "TeamAtRevision"),
+    ("team.rs bound", "TeamBindings"),
+    ("team.rs view", "TeamViewBindings"),
+    ("trace.rs export", "TraceResults"),
+    ("trace.rs export", "TraceLatestCandidate"),
+    ("trace.rs export", "TraceEvidence"),
+    ("trace.rs export", "TraceRun"),
+    ("trace.rs tasks", "TraceTasks"),
 ];
 
 /// The whole statement stream of the one observed getRun (already `one_read_transaction`): inside
@@ -1268,18 +1545,22 @@ fn whole_stream(traces: &[DebugGetRunTrace]) -> Result<(), String> {
         .iter()
         .map(inventory_sql)
         .collect::<Result<_, _>>()?;
-    let listed: BTreeSet<&str> = OUTSIDE_INVENTORY.iter().map(|(_, sql)| *sql).collect();
+    let listed: BTreeSet<String> = OUTSIDE_INVENTORY
+        .iter()
+        .map(|(_, name)| snapshot_sql(name))
+        .collect::<Result<_, _>>()?;
     let mut wrong = Vec::new();
-    if listed.len() != OUTSIDE_INVENTORY.len() {
-        wrong.push("a statement is listed twice outside the inventory".to_owned());
+    if super::s3_registry::outside_duplicates(OUTSIDE_INVENTORY) {
+        wrong.push("a (function, variant) is listed twice outside the inventory".to_owned());
     }
-    for (function, sql) in OUTSIDE_INVENTORY {
-        if named.contains(*sql) {
+    for (function, name) in OUTSIDE_INVENTORY {
+        let sql = snapshot_sql(name)?;
+        if named.contains(&sql) {
             wrong.push(format!(
                 "{function}: listed outside the inventory but named in it: {sql:?}"
             ));
         }
-        if !inner.iter().any(|ran| ran == sql) {
+        if !inner.iter().any(|ran| ran == &sql) {
             wrong.push(format!(
                 "{function}: listed but not run by this getRun: {sql:?}"
             ));
@@ -1288,7 +1569,7 @@ fn whole_stream(traces: &[DebugGetRunTrace]) -> Result<(), String> {
     let unlisted: BTreeSet<&str> = inner
         .iter()
         .map(String::as_str)
-        .filter(|sql| !named.contains(*sql) && !listed.contains(sql))
+        .filter(|sql| !named.contains(*sql) && !listed.contains(*sql))
         .collect();
     for sql in unlisted {
         wrong.push(format!(
@@ -1392,157 +1673,105 @@ const BRANCHES: &[(&str, &str, &str)] = &[
 /// is a statement no variant runs, with the reason (DC-CR046e amendment (b)); hoh-core's
 /// `cr046e_get_run_statement_texts_are_listed` keeps every getRun statement text in one of the lists.
 const CONDITIONAL_READS: &[(&str, &str, &str)] = &[
-    (
-        "blockers.rs load (replay)",
-        "no_spec",
-        "SELECT kind, payload_json FROM events WHERE run_id = ?1 AND kind IN (?2, ?3) ORDER BY seq",
-    ),
-    (
-        "closing.rs attempts",
-        "round",
-        "SELECT attempt_id FROM attempts WHERE task_id IN (?1, ?2) ORDER BY rowid",
-    ),
+    ("blockers.rs load (replay)", "no_spec", "ClaimsEvents"),
+    ("closing.rs attempts", "round", "ClosingAttempts"),
     (
         "decide.rs criteria_satisfied",
         "accepted",
-        "SELECT c.state, c.spec_sha256 = s.sha256, EXISTS(SELECT 1 FROM evidence e WHERE e.candidate_id = c.candidate_id AND e.outcome = 'INVALID') FROM candidates c JOIN specs s ON s.spec_id = ?2 WHERE c.candidate_id = ?3 AND c.run_id = ?1",
+        "CriteriaCandidate",
     ),
-    (
-        "decide.rs criteria_satisfied",
-        "accepted",
-        "SELECT q.requirement_id, q.release_class = 'degradable', a.ac_id, a.check_id FROM requirements q JOIN acceptance_criteria a ON a.requirement_id = q.requirement_id AND a.spec_id = q.spec_id WHERE q.spec_id = ?1 ORDER BY q.requirement_id, a.ac_id",
-    ),
-    (
-        "decide.rs criteria_satisfied",
-        "accepted",
-        "SELECT x.status, e.candidate_id = x.candidate_id AND e.check_id = ?4 AND e.outcome = x.status FROM acceptance_results x LEFT JOIN evidence e ON e.evidence_id = x.evidence_id WHERE x.ac_id = ?1 AND x.spec_id = ?2 AND x.candidate_id = ?3",
-    ),
+    ("decide.rs criteria_satisfied", "accepted", "CriteriaScope"),
+    ("decide.rs criteria_satisfied", "accepted", "CriteriaRows"),
     (
         "issues.rs world (acceptance rows, M4T06S3-101)",
         "issue",
-        "SELECT ar.ac_id, ar.candidate_id, ar.status, ar.reason, coalesce(s.sha256 = c.spec_sha256, 0), coalesce((SELECT r.release_class FROM acceptance_criteria a JOIN requirements r ON r.requirement_id = a.requirement_id AND r.spec_id = a.spec_id WHERE a.ac_id = ar.ac_id AND a.spec_id = ar.spec_id), '') = 'degradable', (SELECT payload_json FROM events WHERE event_id = ar.evidence_id || '/evidence') FROM acceptance_results ar JOIN candidates c ON c.candidate_id = ar.candidate_id LEFT JOIN specs s ON s.spec_id = ar.spec_id WHERE c.run_id = ?1 ORDER BY ar.rowid",
+        "IssueAcceptanceRows",
     ),
     (
         "questions.rs asked_seq (a Commander question's ask)",
         "commander",
-        "SELECT min(seq) FROM events WHERE run_id = ?1 AND kind = ?2 AND json_extract(payload_json, '$.question_id') = ?3",
+        "QuestionAskedSeq",
     ),
     (
         "questions.rs asked_seq (its claim)",
         "commander",
-        "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?1 AND kind = 'run.blocker_claimed' AND json_extract(payload_json, '$.source') = ?2",
+        "QuestionClaimSeq",
     ),
-    (
-        "questions.rs commander",
-        "commander",
-        "SELECT payload_json, state FROM decisions WHERE decision_id = ?1 AND run_id = ?2",
-    ),
+    ("questions.rs commander", "commander", "QuestionDecision"),
     (
         "questions.rs task_question (candidate state, M4T06S3-201)",
         "source_round",
-        "SELECT state FROM candidates WHERE candidate_id = ?1",
+        "QuestionCandidateState",
     ),
-    (
-        "questions.rs task_question",
-        "question",
-        "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') <> 'repair_refused' ORDER BY seq DESC LIMIT 1",
-    ),
+    ("questions.rs task_question", "question", "TaskQuestion"),
     (
         "questions.rs task_question (latest refusal, M4T06S3-202)",
         "refused",
-        "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') IN ('local_repairs_exhausted', 'protocol_repairs_exhausted', 'reverify_exhausted') AND seq > coalesce((SELECT max(c.seq) FROM events c WHERE c.kind = 'repair.refusal_cleared' AND c.run_id = ?1 AND json_extract(c.payload_json, '$.task_id') = ?2), 0) ORDER BY seq DESC LIMIT 1",
+        "TaskRefusalQuestion",
     ),
     (
         "readiness.rs review (its revision's digest)",
         "spec_review",
-        "SELECT sha256 FROM specs WHERE spec_id = ?1",
+        "ReviewSpecDigest",
     ),
     (
         "readiness.rs review (the review's Run)",
         "spec_review",
-        "SELECT json_extract(payload_json, '$.run_id') FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.review_id') = ?2 ORDER BY seq LIMIT 1",
+        "SpecReviewRun",
     ),
-    (
-        "reports.rs report_status",
-        "round",
-        "SELECT r.status, (SELECT json_extract(e.payload_json, '$.findings') FROM events e WHERE e.run_id = r.run_id AND e.kind = 'verification.report' AND json_extract(e.payload_json, '$.attempt_id') = r.attempt_id ORDER BY e.seq DESC LIMIT 1) FROM independent_reports r WHERE r.attempt_id = ?1 AND r.role = ?2 AND r.state = 'CURRENT' ORDER BY r.rowid DESC LIMIT 1",
-    ),
-    (
-        "snapshot.rs claimed",
-        "round",
-        "SELECT EXISTS(SELECT 1 FROM independent_reports r JOIN attempts a ON a.attempt_id = r.attempt_id WHERE a.task_id = ?1 AND r.role = 'qa' AND r.state <> 'REJECTED'), (SELECT json_group_array(DISTINCT check_id) FROM evidence WHERE attempt_id IN (SELECT value FROM json_each(?2))), (SELECT json_group_array(DISTINCT ar.ac_id) FROM acceptance_results ar JOIN evidence ev ON ev.evidence_id = ar.evidence_id WHERE ar.candidate_id = ?3 AND ev.attempt_id IN (SELECT value FROM json_each(?2)))",
-    ),
-    (
-        "snapshot.rs reports",
-        "round",
-        "SELECT state FROM tasks WHERE task_id = ?1",
-    ),
-    (
-        "spec_review.rs authors",
-        "spec_review",
-        "WITH roles(run_id, role) AS (SELECT ?1, 'commander' UNION SELECT t.run_id, t.role FROM tasks t WHERE t.task_id IN (SELECT json_extract(payload_json, '$.task_id') FROM events WHERE project_id = ?2 AND kind IN ('spec.draft_completed','spec.drafting') AND json_extract(payload_json, '$.spec_sha256') = ?3)) SELECT b.session_id FROM role_bindings b JOIN roles r ON r.run_id = b.run_id AND r.role = b.role WHERE b.session_id IS NOT NULL UNION SELECT a.session_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id JOIN roles r ON r.run_id = t.run_id AND r.role = t.role WHERE a.session_id IS NOT NULL UNION SELECT s.session_id FROM events e JOIN sessions s ON s.session_id = json_extract(e.payload_json, '$.session_id') JOIN roles r ON r.run_id = e.run_id AND r.role = s.role WHERE e.kind = 'session.native'",
-    ),
+    ("reports.rs report_status", "round", "ReportStatus"),
+    ("snapshot.rs claimed", "round", "SnapshotClaimed"),
+    ("snapshot.rs reports", "round", "SnapshotTaskState"),
+    ("spec_review.rs authors", "spec_review", "SpecAuthors"),
     (
         "spec_review.rs identities_of",
         "spec_review",
-        "SELECT s.agent, s.native_id FROM sessions s WHERE s.session_id = ?1 AND s.native_id IS NOT NULL UNION SELECT s.agent, json_extract(e.payload_json, '$.native_id') FROM events e JOIN sessions s ON s.session_id = json_extract(e.payload_json, '$.session_id') WHERE s.session_id = ?1 AND e.kind = 'session.native' AND json_extract(e.payload_json, '$.native_id') IS NOT NULL",
+        "SpecIdentities",
     ),
     (
         "status_projection.rs candidate_ac_rows",
         "accepted",
-        "SELECT ar.ac_id, ar.status, e.candidate_id = ar.candidate_id AND e.outcome = ar.status AND a.artifact_id IS NOT NULL FROM acceptance_results ar LEFT JOIN evidence e ON e.evidence_id = ar.evidence_id LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE ar.candidate_id = ?1 AND ar.spec_id = ?2 ORDER BY ar.rowid",
+        "StatusCandidateAcRows",
     ),
     (
         "status_projection.rs spec_by_sha",
         "accepted",
-        "SELECT spec_id, revision FROM specs WHERE project_id = ?1 AND sha256 = ?2 ORDER BY revision DESC LIMIT 1",
+        "StatusSpecBySha",
     ),
     (
         "status_projection.rs spec_task_requirements",
         "accepted",
-        "SELECT DISTINCT q.requirement_id FROM task_requirements q JOIN tasks t ON t.task_id = q.task_id WHERE t.run_id = ?1 AND q.spec_id = ?2",
+        "StatusSpecTaskRequirements",
     ),
     (
         "team.rs verdicts (count)",
         "team_change",
-        "SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3",
+        "TeamVerdictCount",
     ),
-    (
-        "team.rs verdicts (last)",
-        "team_change",
-        "SELECT kind, json_extract(payload_json, '$.reason'), json_extract(payload_json, '$.detail') FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3 ORDER BY seq DESC LIMIT 1",
-    ),
-    (
-        "verification.rs refused",
-        "question",
-        "SELECT DISTINCT json_extract(n.payload_json, '$.task_id') FROM events n WHERE n.kind = 'need_decision' AND n.run_id = ?1 AND json_extract(n.payload_json, '$.reason') IN ('local_repairs_exhausted', 'protocol_repairs_exhausted', 'reverify_exhausted') AND n.seq > coalesce((SELECT max(c.seq) FROM events c WHERE c.kind = 'repair.refusal_cleared' AND c.run_id = ?1 AND json_extract(c.payload_json, '$.task_id') = json_extract(n.payload_json, '$.task_id')), 0)",
-    ),
-    (
-        "verification.rs round_of_task",
-        "question",
-        "SELECT json_extract(payload_json, '$.round_id'), coalesce(json_extract(payload_json, '$.chain_root'), json_extract(payload_json, '$.round_id')) FROM events WHERE kind = ?1 AND run_id = ?2 AND ?3 IN (json_extract(payload_json, '$.tasks.qa'), json_extract(payload_json, '$.tasks.reviewer'))",
-    ),
+    ("team.rs verdicts (last)", "team_change", "TeamLastVerdict"),
+    ("verification.rs refused", "question", "RefusedTasks"),
+    ("verification.rs round_of_task", "question", "TaskRound"),
 ];
 
 /// One DC-CR046e matrix variant's getRun stream: nothing in it neither named nor listed (base,
 /// outside or conditional), and every conditional read of this variant runs in it.
-fn variant_stream(variant: &str, trace: &DebugGetRunTrace) -> Vec<String> {
+fn variant_stream(variant: &str, trace: &DebugGetRunTrace) -> Result<Vec<String>, String> {
     let inner = trace
         .statements
         .get(1..trace.statements.len().saturating_sub(1))
         .unwrap_or(&[]);
-    let named: BTreeSet<String> = INVENTORY
+    let names: Vec<&str> = INVENTORY.iter().map(|read| read.stmt).collect();
+    let named = super::s3_registry::variant_inventory(&names, snapshot_sql)?;
+    let listed: BTreeSet<String> = OUTSIDE_INVENTORY
         .iter()
-        .filter_map(|r| inventory_sql(r).ok())
-        .collect();
-    let listed: BTreeSet<&str> = OUTSIDE_INVENTORY
-        .iter()
-        .map(|(_, sql)| *sql)
-        .chain(CONDITIONAL_READS.iter().map(|(_, _, sql)| *sql))
-        .collect();
+        .map(|(_, name)| *name)
+        .chain(CONDITIONAL_READS.iter().map(|(_, _, name)| *name))
+        .map(snapshot_sql)
+        .collect::<Result<_, _>>()?;
     let mut wrong = Vec::new();
-    for (function, of, sql) in CONDITIONAL_READS {
-        if *of == variant && !inner.iter().any(|ran| ran == sql) {
+    for (function, of, name) in CONDITIONAL_READS {
+        let sql = snapshot_sql(name)?;
+        if *of == variant && !inner.iter().any(|ran| ran == &sql) {
             wrong.push(format!(
                 "{variant}: {function}: listed for this variant but not run: {sql:?}"
             ));
@@ -1551,14 +1780,14 @@ fn variant_stream(variant: &str, trace: &DebugGetRunTrace) -> Vec<String> {
     let unlisted: BTreeSet<&str> = inner
         .iter()
         .map(String::as_str)
-        .filter(|sql| !named.contains(*sql) && !listed.contains(sql))
+        .filter(|sql| !named.contains(*sql) && !listed.contains(*sql))
         .collect();
     for sql in unlisted {
         wrong.push(format!(
             "{variant}: a statement in getRun's read transaction neither named in the inventory nor listed: {sql:?}"
         ));
     }
-    wrong
+    Ok(wrong)
 }
 
 /// A Run of the matrix: StartRun through the host, on spec-a when `spec` is set, with one RUNNING
@@ -1944,7 +2173,7 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
             match traced_get(&host, run).await {
                 Ok((_, trace)) => {
                     failures.extend(transaction_shape(&trace).into_iter().map(|w| format!("{variant}: {w}")));
-                    failures.extend(variant_stream(variant, &trace));
+                    failures.extend(variant_stream(variant, &trace)?);
                     streams.push((variant, trace.statements));
                 }
                 Err(error) => failures.push(format!("{variant}: {error}")),
@@ -1994,7 +2223,7 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
         match traced_get(&host, &team_run).await {
             Ok((_, trace)) => {
                 failures.extend(transaction_shape(&trace).into_iter().map(|w| format!("team_change: {w}")));
-                failures.extend(variant_stream("team_change", &trace));
+                failures.extend(variant_stream("team_change", &trace)?);
                 streams.push(("team_change", trace.statements));
             }
             Err(error) => failures.push(format!("team_change: {error}")),
@@ -2005,7 +2234,7 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
         match traced_get(&host, &f.run).await {
             Ok((body, trace)) => {
                 failures.extend(transaction_shape(&trace).into_iter().map(|w| format!("rebuild: {w}")));
-                failures.extend(variant_stream("rebuild", &trace));
+                failures.extend(variant_stream("rebuild", &trace)?);
                 streams.push(("rebuild", trace.statements.clone()));
                 let activity = at(&body, "/projection/activity");
                 if activity.and_then(|a| a.get("unavailable")) != Some(&json!("rebuilding"))
@@ -2013,8 +2242,9 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
                 {
                     failures.push(format!("rebuild: activity is not unavailable with no bindings: {}", shown(activity)));
                 }
-                for (function, sql) in OUTSIDE_INVENTORY.iter().filter(|(f, _)| f.starts_with("activity_projection.rs")) {
-                    if trace.statements.iter().any(|ran| ran == sql) {
+                for (function, name) in OUTSIDE_INVENTORY.iter().filter(|(f, _)| f.starts_with("activity_projection.rs")) {
+                    let sql = snapshot_sql(name)?;
+                    if trace.statements.iter().any(|ran| ran == &sql) {
                         failures.push(format!("rebuild: {function} ran while rebuilding: {sql:?}"));
                     }
                 }
@@ -2031,10 +2261,11 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
                 failures.push(format!("{function}: names no matrix variant: {variant}"));
             }
         }
-        for (function, variant, sql) in CONDITIONAL_READS {
+        for (function, variant, name) in CONDITIONAL_READS {
+            let sql = snapshot_sql(name)?;
             if variant.starts_with("none: ") {
                 // A `none:` statement that a variant runs has a variant: name it there.
-                if let Some((ran_in, _)) = streams.iter().find(|(_, inner)| inner.iter().any(|ran| ran == sql)) {
+                if let Some((ran_in, _)) = streams.iter().find(|(_, inner)| inner.iter().any(|ran| ran == &sql)) {
                     failures.push(format!("{function}: listed as none but variant {ran_in} runs it: {sql:?}"));
                 }
             } else if !variants.contains(variant) {

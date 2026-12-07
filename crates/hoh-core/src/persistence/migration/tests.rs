@@ -263,7 +263,7 @@ fn test_064_01_cr046_upgrade_004_with_active_ready_v4_generation_to_005() -> R {
     // Until the backfill finishes, getRun at H reads as rebuilding; then generation 2 serves.
     let at_h = |conn: &Connection| -> Result<ui_projection::UiProjection, PersistError> {
         conn.execute_batch("BEGIN").map_err(sqlite_error)?;
-        let read = ui_projection::read_in_tx(conn, "r0", "p", max, 0);
+        let read = ui_projection::read_in_tx(conn, ("r0".to_owned(), "p".to_owned(), max, 0));
         conn.execute_batch("ROLLBACK").map_err(sqlite_error)?;
         read
     };

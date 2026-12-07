@@ -1683,3 +1683,71 @@ fn dc_typed_g2_part6_reader_projection_negatives() {
     ];
     assert!(wrong_verdicts("part6", &negatives, reader_projection_problems, true).is_empty());
 }
+
+#[test]
+fn dc_typed_g2_part4_s3_transaction_and_route_shape_negatives() {
+    let b = READ_HANDLE;
+    let negatives = [
+        (
+            "second_inherent_impl",
+            format!("{b}\nimpl<'d> GetRunTx<'d> {{}}\n"),
+        ),
+        (
+            "route_borrowed_arguments",
+            mutate(b, "fn route<A: 'static, R>", "fn route<A, R>"),
+        ),
+        (
+            "route_closure",
+            mutate(
+                b,
+                "route: fn(&dyn RouteReads, A) -> R",
+                "route: impl FnOnce(&dyn RouteReads, A) -> R",
+            ),
+        ),
+        (
+            "public_raw_field",
+            b.replacen(
+                "    conn: &'c Connection,",
+                "    pub conn: &'c Connection,",
+                1,
+            ),
+        ),
+        (
+            "root_has_route_capability",
+            format!("{b}\nimpl RouteReads for GetRunTx<'_> {{}}\n"),
+        ),
+        (
+            "borrowed_finish",
+            mutate(b, "fn finish(self)", "fn finish(&self)"),
+        ),
+        (
+            "commit_in_begin",
+            mutate(
+                b,
+                "conn.execute_batch(\"BEGIN\")",
+                "conn.execute_batch(\"COMMIT\")",
+            ),
+        ),
+        (
+            "begin_in_drop",
+            mutate(
+                b,
+                "self.conn.execute_batch(\"COMMIT\")",
+                "self.conn.execute_batch(\"BEGIN\")",
+            ),
+        ),
+    ];
+    let mut accepted = Vec::new();
+    for (name, source) in &negatives {
+        let problems = read_handle_problems(source);
+        let shape: Vec<_> = problems.iter().filter(|p| !p.contains("sha256")).collect();
+        println!("G2CASE part4-S3 {name}: {shape:?}");
+        if shape.is_empty() {
+            accepted.push(*name);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "shape-only checks accepted {accepted:?}"
+    );
+}

@@ -140,3 +140,97 @@ impl RouteReads for Transaction<'_> {
         Connection::is_autocommit(self)
     }
 }
+
+/// D1: the one read transaction; only this file holds its connection capability.
+pub(in crate::persistence) struct GetRunTx<'c> {
+    conn: &'c Connection,
+    #[cfg(debug_assertions)]
+    _hugging: super::ui_projection::DebugAfterHArmed,
+}
+
+/// The capability handed to a CR-044 route, constructed only by GetRunTx::route.
+struct RouteTx<'c> {
+    conn: &'c Connection,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static GET_RUN_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// G6 is a runtime tripwire for the three in-process opening sites, not a proof against R1.
+#[cfg(debug_assertions)]
+pub(in crate::persistence) fn debug_assert_can_open() {
+    GET_RUN_ACTIVE.with(|active| {
+        assert!(
+            !active.get(),
+            "G6: opening a connection while GetRunTx is alive on this thread"
+        );
+    });
+}
+
+impl<'c> GetRunTx<'c> {
+    pub(in crate::persistence) fn begin(
+        conn: &'c Connection,
+        _run_id: &str,
+    ) -> Result<Self, PersistError> {
+        // B-pre arms B-post before BEGIN; a failed BEGIN drops that guard here.
+        #[cfg(debug_assertions)]
+        let _hugging =
+            super::ui_projection::debug_before_begin(_run_id, std::ptr::from_ref(conn) as usize);
+        conn.execute_batch("BEGIN").map_err(sqlite_error)?;
+        #[cfg(debug_assertions)]
+        GET_RUN_ACTIVE.with(|active| active.set(true));
+        Ok(Self {
+            conn,
+            #[cfg(debug_assertions)]
+            _hugging,
+        })
+    }
+
+    pub(in crate::persistence) fn finish(self) {
+        drop(self);
+    }
+
+    pub(in crate::persistence) fn route<A: 'static, R>(
+        &self,
+        args: A,
+        route: fn(&dyn RouteReads, A) -> R,
+    ) -> R {
+        route(&RouteTx { conn: self.conn }, args)
+    }
+}
+
+impl Drop for GetRunTx<'_> {
+    fn drop(&mut self) {
+        // Match the existing read path's error policy; _hugging disarms after this body.
+        let _ = self.conn.execute_batch("COMMIT");
+        #[cfg(debug_assertions)]
+        GET_RUN_ACTIVE.with(|active| active.set(false));
+    }
+}
+
+impl Sealed for GetRunTx<'_> {}
+impl Sealed for RouteTx<'_> {}
+
+impl Reads for GetRunTx<'_> {
+    fn statement(&self, sql: ReadSql) -> Result<ReadStatement<'_>, PersistError> {
+        prepare_read(self.conn, sql)
+    }
+    fn project_root(&self) -> Option<PathBuf> {
+        project_root_of(self.conn)
+    }
+    #[cfg(debug_assertions)]
+    fn debug_address(&self) -> usize {
+        std::ptr::from_ref(self.conn) as usize
+    }
+}
+
+impl RouteReads for RouteTx<'_> {
+    fn registered(&self, sql: RouteSql) -> Result<ReadStatement<'_>, PersistError> {
+        prepare_route(self.conn, sql)
+    }
+    fn is_autocommit(&self) -> bool {
+        self.conn.is_autocommit()
+    }
+}

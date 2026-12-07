@@ -2351,4 +2351,36 @@ mod typed_s3_runtime {
         );
         Ok(())
     }
+    #[test]
+    fn dc_typed_s3_result_and_begin_errors_release_only_owned_transaction() -> R {
+        let db = reader()?;
+        assert!(db.run_projection("typed-s3-absent")?.is_none());
+        assert!(db.conn.is_autocommit());
+        read_handle::debug_assert_can_open();
+
+        // A failure before H still finishes the transaction that begin succeeded in opening.
+        db.conn.execute_batch("DROP TABLE events")?;
+        let trace = get_run_trace::observe("typed-s3-read-error");
+        assert!(db.run_projection("typed-s3-read-error").is_err());
+        assert!(db.conn.is_autocommit());
+        read_handle::debug_assert_can_open();
+        let traces = trace.take();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(
+            traces[0].statements.first().map(String::as_str),
+            Some("BEGIN")
+        );
+        assert_eq!(
+            traces[0].statements.last().map(String::as_str),
+            Some("COMMIT")
+        );
+
+        // Failed acquisition does not COMMIT a transaction owned by the caller or leave G6 armed.
+        db.conn.execute_batch("BEGIN")?;
+        assert!(db.run_projection("typed-s3-begin-error").is_err());
+        assert!(!db.conn.is_autocommit());
+        read_handle::debug_assert_can_open();
+        db.conn.execute_batch("ROLLBACK")?;
+        Ok(())
+    }
 }

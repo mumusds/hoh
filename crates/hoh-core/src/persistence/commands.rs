@@ -8,7 +8,7 @@
 //! a row (`accepted_at` is required): a rejected command is decided again when it is retried.
 
 use super::query_sql::read_sql::ReadSql;
-use super::read_handle::Reads;
+use super::read_handle::{GetRunTx, Reads};
 use super::writer::{self, Change, Commit, Intent, NewEvent, NewOutbox, StateCas};
 use super::{PersistError, sqlite_error};
 use crate::lifecycle::Lifecycle as _;
@@ -1025,103 +1025,89 @@ fn run_live_attempts(conn: &dyn Reads, run_id: &str) -> Result<Vec<String>, Pers
 
 /// [`run_view`] with the run's acceptance snapshot (docs/adr/ADR-029.md decision 5), in one read transaction.
 pub(super) fn run_projection(
-    conn: &Connection,
+    tx: &GetRunTx<'_>,
     run_id: &str,
     resource_version: &str,
 ) -> Result<Option<RunProjection>, PersistError> {
-    // DC-CR046e B-pre: a test commits here, immediately before the read transaction begins; the
-    // whole answer must show it. It also arms B-post for this connection's H read.
+    let watermark = max_seq(tx)?;
     #[cfg(debug_assertions)]
-    let _hugging =
-        super::ui_projection::debug_before_begin(run_id, conn as *const Connection as usize);
-    conn.execute_batch("BEGIN").map_err(sqlite_error)?;
-    let read = (|| {
-        let watermark = max_seq(conn)?;
-        #[cfg(debug_assertions)]
-        super::ui_projection::debug_pause_ui_projection(
-            run_id,
-            super::ui_projection::DebugUiProjectionReadPoint::AfterWatermark,
-        );
-        let Some((run, _)) = snapshot_rows(conn, run_id)? else {
-            return Ok(None);
-        };
-        // projection.ui.team_revision is read here, in team::view (M4T02S3-302).
-        #[cfg(debug_assertions)]
-        super::ui_projection::debug_pause_ui_projection(
-            run_id,
-            super::ui_projection::DebugUiProjectionReadPoint::BeforeTeamRevision,
-        );
-        let team = super::team::view(conn, run_id, &run.project_id, resource_version)?;
-        let Some(acceptance) = super::snapshot::view_in(conn, run_id, watermark)? else {
-            return Ok(None);
-        };
-        // The run's result as of the watermark (docs/adr/ADR-031.md decision 12): in the same read.
-        let result = super::results::view(conn, run_id, watermark)?;
-        // Its open questions (docs/adr/ADR-031.md decision 6), in the same read.
-        let questions = super::questions::open(conn, run_id)?;
-        // Its attempts tracked degraded (docs/adr/ADR-021.md decision 8d, M2T06R-560), in the same read.
-        let degraded = degraded_tracking(conn, run_id)?;
-        // Its attempts that are prepared, start or run: the held proofs getRun shows are of these (DC-FLAKE35), in the
-        // same read (DCF35-INT-1).
-        let live = run_live_attempts(conn, run_id)?;
-        // A client resolves a multi-role agent against running tasks at the current binding epoch.
-        let mut statement = conn.prepare(
-            "SELECT DISTINCT t.role FROM tasks t JOIN attempts a ON a.task_id=t.task_id \
-             JOIN role_bindings b ON b.run_id=t.run_id AND b.role=t.role AND b.role_epoch=a.role_epoch \
-             WHERE t.run_id=?1 AND t.state='RUNNING' AND a.state='RUNNING' ORDER BY t.role"
-        ).map_err(sqlite_error)?;
-        let active_roles = statement
-            .query_map(params![run_id], |r| r.get::<_, String>(0))
-            .map_err(sqlite_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?;
-        // Its revision's open questions (REQ-031 behaviour 6), in the same read.
-        let open_questions = super::readiness::run_questions(conn, run_id)?;
-        // Its readiness now (REQ-031 behaviour 1), none without a specification, in the same read.
-        let readiness = super::readiness::run_readiness(conn, run_id)?;
-        // Its requirement trace (docs/adr/ADR-039.md decision 2), in the same read.
-        let trace = super::trace::export(conn, run_id)?.unwrap_or(serde_json::Value::Null);
-        // Its latest candidate's regression judgement against its baseline (docs/adr/ADR-039.md decision 8).
-        let regression = super::baseline::regression(conn, run_id)?;
-        // Same-watermark UI projection (CR-028 §2/C3, CR-044 CR044-104).
-        let ui = super::ui_projection::read_in_tx(
-            conn,
-            run_id,
-            &run.project_id,
+    super::ui_projection::debug_pause_ui_projection(
+        run_id,
+        super::ui_projection::DebugUiProjectionReadPoint::AfterWatermark,
+    );
+    let Some((run, _)) = snapshot_rows(tx, run_id)? else {
+        return Ok(None);
+    };
+    // projection.ui.team_revision is read here, in team::view (M4T02S3-302).
+    #[cfg(debug_assertions)]
+    super::ui_projection::debug_pause_ui_projection(
+        run_id,
+        super::ui_projection::DebugUiProjectionReadPoint::BeforeTeamRevision,
+    );
+    let team = super::team::view(tx, run_id, &run.project_id, resource_version)?;
+    let Some(acceptance) = super::snapshot::view_in(tx, run_id, watermark)? else {
+        return Ok(None);
+    };
+    // The run's result as of the watermark (docs/adr/ADR-031.md decision 12): in the same read.
+    let result = super::results::view(tx, run_id, watermark)?;
+    // Its open questions (docs/adr/ADR-031.md decision 6), in the same read.
+    let questions = super::questions::open(tx, run_id)?;
+    // Its attempts tracked degraded (docs/adr/ADR-021.md decision 8d, M2T06R-560), in the same read.
+    let degraded = degraded_tracking(tx, run_id)?;
+    // Its attempts that are prepared, start or run: the held proofs getRun shows are of these (DC-FLAKE35), in the
+    // same read (DCF35-INT-1).
+    let live = run_live_attempts(tx, run_id)?;
+    // A client resolves a multi-role agent against running tasks at the current binding epoch.
+    let mut statement = tx.statement(ReadSql::ActiveRoles)?;
+    let active_roles = statement
+        .query_map(params![run_id], |r| r.get::<_, String>(0))
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    // Its revision's open questions (REQ-031 behaviour 6), in the same read.
+    let open_questions = super::readiness::run_questions(tx, run_id)?;
+    // Its readiness now (REQ-031 behaviour 1), none without a specification, in the same read.
+    let readiness = super::readiness::run_readiness(tx, run_id)?;
+    // Its requirement trace (docs/adr/ADR-039.md decision 2), in the same read.
+    let trace = super::trace::export(tx, run_id)?.unwrap_or(serde_json::Value::Null);
+    // Its latest candidate's regression judgement against its baseline (docs/adr/ADR-039.md decision 8).
+    let regression = super::baseline::regression(tx, run_id)?;
+    // Same-watermark UI projection (CR-028 §2/C3, CR-044 CR044-104).
+    let ui = tx.route(
+        (
+            run_id.to_owned(),
+            run.project_id.clone(),
             watermark,
             team.team_revision,
-        )?;
-        // CR-028 projection.progress, same read transaction and the same aggregation as the unit tests (AC-014-02).
-        let progress =
-            super::requirement_progress::load(conn, run_id, &run.project_id, &acceptance)?;
-        // CR-028 activity and usage (AC-014-04). Same read. Rebuilding skips the fact tables.
-        let activity =
-            super::activity_projection::load(conn, run_id, watermark, &ui.index_status, &team)?;
-        // CR-028 statusline/status-page facts (AC-014-01, AC-014-03, AC-011-04). Same read.
-        let status = super::status_projection::load(conn, run_id, &run.project_id, watermark)?;
-        Ok::<_, PersistError>(Some((
-            run,
-            team,
-            acceptance,
-            result,
-            watermark,
-            questions,
-            degraded,
-            active_roles,
-            open_questions,
-            readiness,
-            trace,
-            regression,
-            ui,
-            live,
-            progress,
-            activity,
-            status,
-        )))
-    })();
-    // Ends the read transaction either way; nothing was written.
-    let _ = conn.execute_batch("COMMIT");
-    read
+        ),
+        super::ui_projection::read_in_tx,
+    )?;
+    // CR-028 projection.progress, same read transaction and the same aggregation as the unit tests (AC-014-02).
+    let progress = super::requirement_progress::load(tx, run_id, &run.project_id, &acceptance)?;
+    // CR-028 activity and usage (AC-014-04). Same read. Rebuilding skips the fact tables.
+    let activity =
+        super::activity_projection::load(tx, run_id, watermark, &ui.index_status, &team)?;
+    // CR-028 statusline/status-page facts (AC-014-01, AC-014-03, AC-011-04). Same read.
+    let status = super::status_projection::load(tx, run_id, &run.project_id, watermark)?;
+    Ok::<_, PersistError>(Some((
+        run,
+        team,
+        acceptance,
+        result,
+        watermark,
+        questions,
+        degraded,
+        active_roles,
+        open_questions,
+        readiness,
+        trace,
+        regression,
+        ui,
+        live,
+        progress,
+        activity,
+        status,
+    )))
 }
 
 /// A page of runs: each with its creation time, the next page's cursor if there may be one, and the watermark.
