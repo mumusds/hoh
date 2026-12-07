@@ -34,6 +34,14 @@ class PreparationPlacement(unittest.TestCase):
 
 
 class IntegratedBaseline(unittest.TestCase):
+    def test_s3_step0_covers_status_and_shared_budget_readers(self):
+        self.assertEqual(s2b.SCOPE.get('status_projection'), (
+            'load', 'blocked_tasks', 'run_times', 'budget_caps', 'budget_risks',
+            'project_repo', 'last_accepted', 'spec_by_sha', 'spec_task_requirements',
+            'candidate_ac_rows',
+        ))
+        self.assertEqual(s2b.SCOPE.get('budget_view'), ('rows', 'run_caps'))
+
     def test_s4_session_model_is_in_the_s2b_comparison(self):
         self.assertIn('latest_session_model', s2b.SCOPE['activity_projection'])
 
