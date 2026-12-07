@@ -26,6 +26,23 @@ fn digest(text: &str) -> String {
         .collect()
 }
 
+/// Bytes of `text` whose content-addressed segments are not already sealed objects.
+fn unsealed_segment_bytes(root: &std::path::Path, text: &str) -> u64 {
+    let mut rest = text;
+    let mut missing = 0u64;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(SEGMENT);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        if !crate::objects::present(root, &digest(&rest[..end])) {
+            missing += end as u64;
+        }
+        rest = &rest[end..];
+    }
+    missing
+}
+
 /// What every public event of an attempt names (DC-M4T09c): the facts [`native`] binds.
 struct Identity {
     project: String,
@@ -172,8 +189,13 @@ pub(super) fn native(
     Ok(Some(seq))
 }
 
+/// Rows and serialized event bytes one public group may write (CR-028 §5.1).
+const GROUP_ROW_LIMIT: u64 = 500;
+const GROUP_BYTE_LIMIT: u64 = 1 << 20;
+
 /// Parts already waiting, in channel order, in one transaction (DC-C5SSE). An error rolls the group back.
-/// It commits when a part was written now: a prior-hit group does not fsync.
+/// It commits when a part was written now: a prior-hit group does not fsync. Over the batch bound the group rolls
+/// back before COMMIT.
 pub(super) fn native_group(
     conn: &mut Connection,
     attempt: &str,
@@ -182,6 +204,7 @@ pub(super) fn native_group(
     ctx: &writer::Ctx<'_>,
 ) -> Result<Vec<Option<i64>>, PersistError> {
     let tx = writer::begin(conn, ctx)?;
+    let (rows_before, bytes_before) = group_usage(&tx)?;
     let mut stored_now = false;
     let mut seqs = Vec::with_capacity(parts.len());
     for part in parts {
@@ -189,10 +212,65 @@ pub(super) fn native_group(
         stored_now |= written;
         seqs.push(Some(seq));
     }
+    let (rows_after, bytes_after) = group_usage(&tx)?;
+    let rows = rows_after.saturating_sub(rows_before);
+    let bytes = bytes_after.saturating_sub(bytes_before);
+    if rows > GROUP_ROW_LIMIT || bytes > GROUP_BYTE_LIMIT {
+        drop(tx);
+        return Err(PersistError::BatchLimit { rows, bytes });
+    }
     if stored_now {
         writer::commit(tx, ctx)?;
     }
     Ok(seqs)
+}
+
+/// Rows and serialized event bytes visible in this transaction, including its own uncommitted writes.
+fn group_usage(tx: &Transaction<'_>) -> Result<(u64, u64), PersistError> {
+    let rows: i64 = tx
+        .query_row(
+            "SELECT (SELECT count(*) FROM events)                + (SELECT count(*) FROM ui_event_index)                + (SELECT count(*) FROM public_native_parts)                + (SELECT count(*) FROM artifacts)                + (SELECT count(*) FROM public_segments)                + (SELECT count(*) FROM ui_object_metadata)                + (SELECT count(*) FROM ui_object_references)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sqlite_error)?;
+    let bytes: i64 = tx
+        .query_row(
+            "SELECT coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM events",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sqlite_error)?;
+    Ok((
+        u64::try_from(rows).unwrap_or(u64::MAX),
+        u64::try_from(bytes).unwrap_or(u64::MAX),
+    ))
+}
+
+/// Which of `keys` already have a committed native-part row. No transaction: this runs on the writer
+/// connection after the group job that may have committed them.
+pub(super) fn committed_parts(
+    conn: &Connection,
+    attempt: &str,
+    keys: &[(String, String, u64)],
+) -> Result<Vec<(String, String, u64)>, PersistError> {
+    let mut found = Vec::new();
+    for (stream, item, part) in keys {
+        let Ok(part_n) = i64::try_from(*part) else {
+            continue;
+        };
+        let hit: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM public_native_parts WHERE attempt_id=?1 AND native_stream=?2 AND native_item_id=?3 AND part=?4)",
+                params![attempt, stream, item, part_n],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+        if hit {
+            found.push((stream.clone(), item.clone(), *part));
+        }
+    }
+    Ok(found)
 }
 
 /// [`native`] in `tx`: the part's event seq, and whether it was written now (false: stored before).
@@ -427,11 +505,17 @@ fn body(
             PersistError::Storage("public object needs a file-backed project database".into())
         })?;
     let min_free = ctx.min_free_bytes();
-    let write_bytes = (if streaming {
-        text.len().max(SEGMENT)
+    // A segment the rolled-back group already sealed is not reserved again, and is not deleted.
+    let write_bytes = if streaming {
+        let missing = unsealed_segment_bytes(root, text);
+        if missing == 0 {
+            0
+        } else {
+            missing.max(SEGMENT as u64)
+        }
     } else {
-        text.len()
-    }) as u64;
+        text.len() as u64
+    };
     if let Err(err) = crate::space::preflight_with(
         &root.join(".hoh"),
         Some(write_bytes),
@@ -728,71 +812,5 @@ impl DebugPartCount {
 impl std::fmt::Debug for DebugPartCount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DebugPartCount")
-    }
-}
-
-/// Holds `BEGIN IMMEDIATE` on `db` until dropped, so the writer observes `Busy` (debug builds only).
-#[cfg(debug_assertions)]
-pub struct DebugImmediateLock {
-    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(debug_assertions)]
-impl DebugImmediateLock {
-    pub fn hold(db: &std::path::Path) -> Result<Self, PersistError> {
-        let path = db.to_path_buf();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = std::sync::Arc::clone(&release);
-        let thread = std::thread::spawn(move || {
-            let report = |result: Result<(), String>| {
-                let _ = tx.send(result);
-            };
-            let conn = match Connection::open(&path) {
-                Ok(conn) => conn,
-                Err(err) => {
-                    report(Err(err.to_string()));
-                    return;
-                }
-            };
-            if let Err(err) = conn.execute_batch("BEGIN IMMEDIATE") {
-                report(Err(err.to_string()));
-                return;
-            }
-            report(Ok(()));
-            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            let _ = conn.execute_batch("COMMIT");
-        });
-        match rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                release,
-                thread: Some(thread),
-            }),
-            Ok(Err(detail)) => Err(PersistError::Storage(detail)),
-            Err(_) => Err(PersistError::Storage(
-                "the debug write lock ended before it held the database".into(),
-            )),
-        }
-    }
-}
-
-#[cfg(debug_assertions)]
-impl std::fmt::Debug for DebugImmediateLock {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DebugImmediateLock")
-    }
-}
-
-#[cfg(debug_assertions)]
-impl Drop for DebugImmediateLock {
-    fn drop(&mut self) {
-        self.release
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }

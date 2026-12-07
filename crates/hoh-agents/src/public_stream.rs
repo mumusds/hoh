@@ -1944,13 +1944,24 @@ pub struct Loss(Arc<std::sync::Mutex<LossState>>);
 #[derive(Debug, Default)]
 struct LossState {
     summary: LossSummary,
-    /// Parts handed to the queue and not yet settled by the drain, in queue order: (ticket, offset, bytes, the part when
-    /// it is a held answer's registration).
-    queued: std::collections::VecDeque<(u64, u64, u64, Option<PublicPart>)>,
+    /// Parts handed to the queue and not yet settled by the drain, in queue order.
+    queued: std::collections::VecDeque<Queued>,
     /// Held answers' registrations lost before the drain had them (M4-T11 S2-b' fix 1).
     lost_registrations: Vec<PublicPart>,
     next: u64,
 }
+#[derive(Debug)]
+struct Queued {
+    id: u64,
+    offset: u64,
+    bytes: u64,
+    native_stream: String,
+    native_item_id: String,
+    part: u64,
+    /// The part, when it is a held answer's registration (M4-T11 S2-b' fix 1).
+    registration: Option<PublicPart>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LossSummary {
     /// First receive offset of any public output that was dropped or lost.
@@ -1984,12 +1995,15 @@ impl Loss {
         let mut s = self.state();
         let id = s.next;
         s.next += 1;
-        s.queued.push_back((
+        s.queued.push_back(Queued {
             id,
-            part.received_offset,
-            part.text.len() as u64,
-            part.is_withheld_registration().then(|| part.clone()),
-        ));
+            offset: part.received_offset,
+            bytes: part.text.len() as u64,
+            native_stream: part.native_stream.clone(),
+            native_item_id: part.native_item_id.clone(),
+            part: part.part,
+            registration: part.is_withheld_registration().then(|| part.clone()),
+        });
         Ticket {
             loss: self,
             id,
@@ -2004,6 +2018,31 @@ impl Loss {
     /// by ticket id.
     pub fn settled(&self) {
         self.state().queued.pop_front();
+    }
+
+    /// Native keys still queued. The process-end gap asks the writer which of these committed.
+    pub fn unsettled_native(&self) -> Vec<(String, String, u64)> {
+        self.state()
+            .queued
+            .iter()
+            .map(|item| {
+                (
+                    item.native_stream.clone(),
+                    item.native_item_id.clone(),
+                    item.part,
+                )
+            })
+            .collect()
+    }
+
+    /// Drop every queued entry whose native key committed. Do not count those parts lost.
+    pub fn settle_native(&self, keys: &[(String, String, u64)]) {
+        let mut state = self.state();
+        state.queued.retain(|item| {
+            !keys.iter().any(|(stream, id, part)| {
+                item.native_stream == *stream && item.native_item_id == *id && item.part == *part
+            })
+        });
     }
     /// The drain dropped a part's body; `gap_recorded` says whether its own gap was written.
     pub fn dropped(&self, part: &PublicPart, gap_recorded: bool) {
@@ -2035,9 +2074,9 @@ impl Loss {
     pub fn summary(&self) -> LossSummary {
         let s = self.state();
         let mut summary = s.summary.clone();
-        for (_, offset, bytes, _) in &s.queued {
+        for item in &s.queued {
             summary.unrecorded += 1;
-            summary.note(*offset, *bytes);
+            summary.note(item.offset, item.bytes);
         }
         summary
     }
@@ -2049,7 +2088,7 @@ impl Loss {
         s.lost_registrations
             .iter()
             .cloned()
-            .chain(s.queued.iter().filter_map(|(_, _, _, r)| r.clone()))
+            .chain(s.queued.iter().filter_map(|item| item.registration.clone()))
             .collect()
     }
 }
@@ -2063,12 +2102,12 @@ impl Drop for Ticket<'_> {
     fn drop(&mut self) {
         if self.armed {
             let mut s = self.loss.state();
-            if let Some(at) = s.queued.iter().position(|(id, _, _, _)| *id == self.id)
-                && let Some((_, offset, bytes, registration)) = s.queued.remove(at)
+            if let Some(at) = s.queued.iter().position(|item| item.id == self.id)
+                && let Some(item) = s.queued.remove(at)
             {
                 s.summary.unrecorded += 1;
-                s.summary.note(offset, bytes);
-                s.lost_registrations.extend(registration);
+                s.summary.note(item.offset, item.bytes);
+                s.lost_registrations.extend(item.registration);
             }
         }
     }

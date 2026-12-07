@@ -56,9 +56,7 @@ mod pages;
 mod plan;
 mod public;
 #[cfg(debug_assertions)]
-pub use public::{
-    DebugImmediateLock, DebugPartCount, debug_count_native_parts, debug_seed_public_attempt,
-};
+pub use public::{DebugPartCount, debug_count_native_parts, debug_seed_public_attempt};
 mod query_sql;
 pub mod questions;
 mod read_handle;
@@ -427,6 +425,8 @@ pub enum PersistError {
         required_bytes: u64,
         min_free_bytes: u64,
     },
+    /// A public group wrote more than CR-028 §5.1 allows. The group rolled back before COMMIT.
+    BatchLimit { rows: u64, bytes: u64 },
     /// The idempotency key was accepted before with another payload (`KEY_REUSE`); nothing was written.
     KeyReuse(String),
     /// A change or removal of a row of an append-only table (`acceptance_results`, `evidence`) was refused by the
@@ -615,6 +615,12 @@ impl std::fmt::Display for PersistError {
                 f,
                 "STORAGE_LOW_SPACE: available={available_bytes}, required={required_bytes}, reserve={min_free_bytes}"
             ),
+            PersistError::BatchLimit { rows, bytes } => {
+                write!(
+                    f,
+                    "public group exceeds the batch bound: rows={rows} bytes={bytes}"
+                )
+            }
             PersistError::KeyReuse(key) => write!(
                 f,
                 "KEY_REUSE: idempotency key {key} was accepted with another payload"
@@ -1380,6 +1386,17 @@ impl Store {
     ) -> Result<Vec<Option<i64>>, PersistError> {
         self.writer
             .record_public_group(attempt.to_owned(), epoch, parts)
+            .await
+    }
+
+    /// Native parts of `attempt` that a committed group already stored (process-end gap).
+    pub async fn committed_public_parts(
+        &self,
+        attempt: &str,
+        keys: Vec<(String, String, u64)>,
+    ) -> Result<Vec<(String, String, u64)>, PersistError> {
+        self.writer
+            .committed_public_parts(attempt.to_owned(), keys)
             .await
     }
 

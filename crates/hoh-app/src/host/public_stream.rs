@@ -62,7 +62,10 @@ impl Drain {
         }
     }
     /// The process-end gap, if the stream ended early or lost output that no gap of its own records.
-    pub(super) async fn finish(mut self) -> Option<hoh_core::public_output::PublicEndGap> {
+    pub(super) async fn finish(
+        mut self,
+        store: Option<&hoh_core::persistence::Store>,
+    ) -> Option<hoh_core::public_output::PublicEndGap> {
         let reason = if let Some(task) = self.task.as_mut() {
             // Local storage cannot hold up process end, cancellation or the runner's budget accounting indefinitely.
             match tokio::time::timeout(Duration::from_secs(1), &mut *task).await {
@@ -78,6 +81,18 @@ impl Drain {
         } else {
             None
         };
+        if reason == Some("public_storage_interrupted_at_process_end")
+            && let Some(store) = store
+        {
+            let keys = self.loss.unsettled_native();
+            if !keys.is_empty()
+                && let Ok(committed) = store
+                    .committed_public_parts(&self.work.attempt_id, keys)
+                    .await
+            {
+                self.loss.settle_native(&committed);
+            }
+        }
         let loss = self.loss.summary();
         match reason {
             Some(reason) => Some(end_gap(reason, &loss)),
@@ -209,15 +224,17 @@ async fn store_group(
             .await
         {
             Ok(_) => {
-                for item in &pending {
+                for _ in &pending {
                     receiver.loss.settled();
-                    if let Some(since) = since {
-                        record_backpressure(store, attempt, epoch, project, run, &item.part, since)
-                            .await;
-                    }
                 }
+                let blocked_since = since;
                 drop(blocked);
                 drop(pending);
+                if let Some(since) = blocked_since {
+                    for part in &parts {
+                        record_backpressure(store, attempt, epoch, project, run, part, since).await;
+                    }
+                }
                 return;
             }
             Err(PersistError::Busy(_)) => {
@@ -494,7 +511,7 @@ mod tests {
             shared: None,
         };
         assert!(
-            tokio::time::timeout(Duration::from_millis(20), drain.finish())
+            tokio::time::timeout(Duration::from_millis(20), drain.finish(None))
                 .await
                 .is_err()
         );
@@ -556,6 +573,53 @@ mod tests {
 
         use hoh_core::persistence::{FaultHooks, Options, PersistError, Store};
         use hoh_core::public_output::{PublicKind, PublicPart};
+
+        /// Holds `BEGIN IMMEDIATE` until dropped. Test code: python's sqlite3, so the product
+        /// tree has no thread spawn for this lock (the host scan blanks this test module).
+        #[derive(Debug)]
+        struct DebugImmediateLock(std::process::Child);
+
+        impl DebugImmediateLock {
+            fn hold(db: &std::path::Path) -> Result<Self, String> {
+                use std::io::BufRead as _;
+                let mut child = std::process::Command::new("python3")
+                    .args([
+                        "-c",
+                        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1], isolation_level=None);                          c.execute('BEGIN IMMEDIATE'); print('locked', flush=True);                          sys.stdin.readline(); c.execute('COMMIT')",
+                    ])
+                    .arg(db)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|err| err.to_string())?;
+                let stdout = child.stdout.take();
+                let lock = DebugImmediateLock(child);
+                let mut line = String::new();
+                std::io::BufReader::new(stdout.ok_or("no stdout")?)
+                    .read_line(&mut line)
+                    .map_err(|err| err.to_string())?;
+                if line.trim() != "locked" {
+                    return Err("write lock was not taken".into());
+                }
+                Ok(lock)
+            }
+        }
+
+        impl Drop for DebugImmediateLock {
+            fn drop(&mut self) {
+                use std::io::Write as _;
+                if let Some(mut stdin) = self.0.stdin.take() {
+                    let _ = stdin.write_all(b"\n");
+                }
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while matches!(self.0.try_wait(), Ok(None)) && std::time::Instant::now() < end {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
 
         fn probe() -> hoh_core::persistence::selftest::ProbeCommand {
             hoh_core::persistence::selftest::ProbeCommand {
@@ -726,7 +790,7 @@ mod tests {
             job: Mutex<&'static str>,
             started: AtomicUsize,
             commits: AtomicUsize,
-            lock: Mutex<Option<hoh_core::persistence::DebugImmediateLock>>,
+            lock: Mutex<Option<DebugImmediateLock>>,
         }
 
         impl FaultHooks for BusyHold {
@@ -737,8 +801,7 @@ mod tests {
                 }
                 let n = self.started.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
-                    let held = hoh_core::persistence::DebugImmediateLock::hold(&self.path)
-                        .expect("write lock");
+                    let held = DebugImmediateLock::hold(&self.path).expect("write lock");
                     *self.lock.lock().expect("lock") = Some(held);
                 } else if n == 1 {
                     self.lock.lock().expect("lock").take();
@@ -1219,7 +1282,8 @@ mod tests {
                 work,
                 shared: None,
             };
-            let finish = tokio::spawn(async move { drain.finish().await });
+            let store_for_finish = store.clone();
+            let finish = tokio::spawn(async move { drain.finish(Some(&store_for_finish)).await });
             tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
             {
                 let mut hold = hooks.hold.lock().expect("hold");
@@ -1264,7 +1328,7 @@ mod tests {
         struct DiagAfterRelease {
             path: PathBuf,
             started: AtomicUsize,
-            lock: Mutex<Option<hoh_core::persistence::DebugImmediateLock>>,
+            lock: Mutex<Option<DebugImmediateLock>>,
             pressure: hoh_agents::public_stream::Backpressure,
             diag_held: Mutex<Vec<bool>>,
         }
@@ -1282,8 +1346,7 @@ mod tests {
                 }
                 let n = self.started.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
-                    let held = hoh_core::persistence::DebugImmediateLock::hold(&self.path)
-                        .expect("write lock");
+                    let held = DebugImmediateLock::hold(&self.path).expect("write lock");
                     *self.lock.lock().expect("lock") = Some(held);
                 } else if n == 1 {
                     // The guard starts when the first Busy returns, so that wait is not in the
