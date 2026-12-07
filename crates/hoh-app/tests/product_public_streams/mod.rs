@@ -397,6 +397,9 @@ async fn test_011_05_db_busy_pauses_inactivity_and_cancel_still_reaches_process(
     for cancel_while_busy in [true, false] {
         let world = World::new()?;
         let body = world.claude_body(None)?;
+        // All frames in one write (C5SSE-R-453): the reader's first read holds the init and many frames, so the drain's
+        // first take while Busy holds several parts and meets the group path (a lone first part would stay on the
+        // single path for as long as Busy lasts).
         let script = world.bin().join("claude.d/public-busy.py");
         let emitted = world.bin().join("claude.d/public-emitted");
         std::fs::write(
@@ -404,9 +407,9 @@ async fn test_011_05_db_busy_pauses_inactivity_and_cancel_still_reaches_process(
             r#"import json,signal,sys
 signal.signal(signal.SIGINT,lambda *_:sys.exit(0))
 signal.signal(signal.SIGTERM,lambda *_:sys.exit(0))
-print(json.dumps({'type':'system','subtype':'init','session_id':'public-busy','model':'fixture'}),flush=True)
-for n in range(300):
- print(json.dumps({'type':'assistant','uuid':str(n),'message':{'id':str(n),'content':[{'type':'text','text':'x'*4096}]}}),flush=True)
+frames=[json.dumps({'type':'system','subtype':'init','session_id':'public-busy','model':'fixture'})]
+frames+=[json.dumps({'type':'assistant','uuid':str(n),'message':{'id':str(n),'content':[{'type':'text','text':'x'*4096}]}}) for n in range(300)]
+sys.stdout.write(''.join(f+'\n' for f in frames));sys.stdout.flush()
 open(sys.argv[1],'w').close()
 signal.pause()
 "#,

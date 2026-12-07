@@ -1989,3 +1989,107 @@ async fn test_064_05_group_meters_a_held_answers_registration() -> R {
     );
     Ok(())
 }
+
+/// The process-end gap event the attempt's end commits through `runner_finished` (the product's path to
+/// `public::ended`) for an end gap whose `unrecorded_upper_bound` is `upper_bound`.
+async fn committed_end_gap(upper_bound: Option<&str>) -> R<serde_json::Value> {
+    use crate::persistence::{Ending, Observed};
+    use crate::public_output::PublicEndGap;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".hoh/state.db");
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    Connection::open(&path)?.execute_batch(SESSION_WORLD)?;
+    let now = crate::time::parse_rfc3339("2026-11-07T00:00:00Z").ok_or("time")?;
+    let (attempt, epoch) = running_in_session(&store, now).await?;
+    let mut message = part("m1", 0, 0);
+    message.text = "hello\n".into();
+    store.record_public(&attempt, epoch, message).await?;
+    assert!(
+        store
+            .runner_finished(
+                &attempt,
+                Ending {
+                    success: false,
+                    detail: "FAILED".into(),
+                    class: crate::retry::FailureClass::Transient { retry_after: None },
+                    at: now + std::time::Duration::from_secs(1),
+                    draw: 0,
+                    observed: Observed {
+                        public_end_gap: Some(PublicEndGap {
+                            reason: "public_storage_interrupted_at_process_end".into(),
+                            first_dropped_offset: Some(6),
+                            unrecorded_parts: 8,
+                            dropped_bytes: 32,
+                            unrecorded_upper_bound: upper_bound.map(str::to_owned),
+                            ..PublicEndGap::default()
+                        }),
+                        ..Observed::default()
+                    },
+                    unknown_effect: false,
+                },
+            )
+            .await?
+    );
+    let raw: String = Connection::open(&path)?.query_row(
+        "SELECT payload_json FROM events WHERE kind='public.gap' AND json_extract(payload_json,'$.reason')='public_storage_interrupted_at_process_end'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+/// C5SSE-R-450 (DC-C5SSE-END): when the end-of-stream reconciliation is not exact, the process-end gap EVENT the
+/// attempt's end commits says why its `unrecorded_parts` is only an upper bound (review B3's probe p1, through
+/// `runner_finished`); an exact reconciliation leaves the event as it was, with no such field.
+#[tokio::test]
+async fn test_064_05_the_committed_end_gap_states_its_upper_bound() -> R {
+    for why in [
+        "reconciliation_deadline_passed",
+        "reconciliation_failed: DB_BUSY: writer queue full",
+        "reconciliation_unavailable",
+    ] {
+        let end = committed_end_gap(Some(why)).await?;
+        assert_eq!(end["unrecorded_parts"], 8, "{end}");
+        assert_eq!(
+            end["unrecorded_upper_bound"], why,
+            "the committed process-end gap states why its unrecorded count is an upper bound: {end}"
+        );
+    }
+    let exact = committed_end_gap(None).await?;
+    assert_eq!(exact["unrecorded_parts"], 8, "{exact}");
+    assert!(
+        exact.get("unrecorded_upper_bound").is_none(),
+        "an exact count's event is unchanged: {exact}"
+    );
+    Ok(())
+}
+
+/// DC-C5SSE-COUNT counts, for each row a write statement changed, the bytes of every value bound to it
+/// (C5SSE-R-403): one statement that changes three rows with one 4-byte value is 3 rows and 12 bytes.
+#[test]
+fn test_064_05_meter_counts_bound_bytes_once_per_changed_row() -> R {
+    use crate::persistence::writer;
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch("CREATE TABLE t(v TEXT)")?;
+    let meter = writer::Meter::start();
+    let changed = writer::write_sql(
+        &conn,
+        "INSERT INTO t(v) SELECT ?1 FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3)",
+        rusqlite::params!["abcd"],
+    )?;
+    let written = meter.written();
+    drop(meter);
+    assert_eq!(changed, 3, "the statement changed three rows");
+    assert_eq!(
+        (written.rows, written.bytes),
+        (3, 12),
+        "three rows, each with the 4 bytes bound to the statement"
+    );
+    Ok(())
+}
