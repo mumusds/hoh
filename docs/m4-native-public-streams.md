@@ -590,7 +590,9 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   响应到达）保留各自的结论（R-650）；v1 中完全相同的完成帧重放，结论为 `Repeated`，最终文本不变、不诊断（R-651）；
   `process::normalise` 对被缩减的、本应 `Decided` 的完成帧给 `Withheld(native_frame_reduced)` 并记缺口，对不是完成帧的缩减帧
   不给结论，对被截断的帧（Partial）给 `Withheld(native_frame_incomplete_or_skipped)` 且不含其正文（R-652）。每条由审查给出的
-  对应变异证红（A5M6–A5M9、A5M13、b4m8、b4m10、b4m11）。
+  对应变异证红（A5M6–A5M9、A5M13、b4m8、b4m10、b4m11）。测试辅助 `process::read_stdout_for_test` 把读取器、字节写入、
+  事件收集与公开队列的排空作为调用任务内的 future 一起驱动（`tokio::join!`），不另起任务（S2BP-LEAD-01：`host::begun` 的
+  spawn 扫描只略过测试模块，这个 `#[cfg(test)]` 函数在测试模块之外，按生产源码扫描）。
 - 客户端可读事件不带原始帧字节（修复轮 1，审查 A (a)）：`adapter.diagnostic` 的 `head`、`frame` 与 `adapter.unknown_event`
   的 `frame` 只留在存储的事件与 attempt 的原始审计（raw 日志、diagnostics.jsonl）中，发给客户端的协议事件（SSE，TUI 经由
   它读取）去掉这些字段并以 `raw_audit_only` 列出；长度、前缀/整帧摘要、原因、方法名保留（AC-027-02/03 要求的是诊断保存
