@@ -375,6 +375,7 @@ def records(lines, locate=None):
 def attribute(found, torn, identities, kills):
     """Codes of the ownership and order rules. `identities`: the (host_pid, host_start_time, boot_id) records of every
     host of the clone, in start order; `kills`: [(killed identity, restarted identity)]."""
+    kills, torn = list(kills), list(torn)  # each is read twice below (FLAKE22-R-102)
     bad = []
     known = set(identities)
     for r in found:

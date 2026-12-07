@@ -4650,10 +4650,15 @@ class BackfillLogReader(unittest.TestCase):
             self.assertEqual(codes,[]);self.assertEqual(rec['torn'],[{'offset':2*limit,'bytes':30,'whole_line':False}])
             self.assertEqual(self.refused('first_attach_after_rotation',rec,forced,limit),
                              {'no_torn_at_a_segment_boundary','first_attach_two_segments'})
-        with self.subTest('a negative segment order is refused'):
-            codes,rec=self.rotation_case(limit,2,[head,self.line('begin',11)+self.line('progress',11,t=500),restarted])
-            self.assertEqual(self.refused('first_attach_after_rotation',rec,[(-1,len(head))],limit),
-                             {'crossing_begins_are_records'})
+        with self.subTest('a negative segment order is refused, not read from the end'):
+            # Three segments, the begin crossing the second's end: (-2, at) would name that segment from the end.
+            codes,rec=self.rotation_case(limit,3,[b'#'*(limit-1)+b'\n',head,
+                                                 self.line('begin',11)+self.line('progress',11,t=500),restarted])
+            self.assertEqual(codes,[]);self.assertEqual(rec['offsets']['11/1011']['begin'],limit+len(head))
+            self.assertEqual(self.refused('first_attach_after_rotation',rec,[(1,len(head))],limit),
+                             {'first_attach_two_segments'})
+            self.assertEqual(self.refused('first_attach_after_rotation',rec,[(-2,len(head))],limit),
+                             {'crossing_begins_are_records','first_attach_two_segments'})
         with self.subTest('kill_boundaries ignores an identity outside the clone'):
             r_found,_=self.bl.records(lines_of(self.line('begin',11)+self.line('progress',11,t=500)+self.line('begin',13,t=600)))
             self.assertEqual(self.bl.kill_boundaries(r_found,[self.ident(11),self.ident(12)],
