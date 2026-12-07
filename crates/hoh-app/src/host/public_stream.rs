@@ -127,6 +127,9 @@ impl Drain {
             }
         }
         let loss = self.loss.summary();
+        if let Some(why) = &upper_bound {
+            upper_bound_line(&self.work.attempt_id, loss.unrecorded, why);
+        }
         match reason {
             Some(reason) => Some(end_gap(reason, &loss, upper_bound)),
             None if loss.needs_gap() => Some(end_gap("public_output_lost", &loss, None)),
@@ -160,6 +163,20 @@ impl Drop for Drain {
 std::thread_local! {
     /// The upper-bound lines this thread wrote on the host's stderr, for the tests (C5SSE-R-450).
     static UPPER_BOUND_LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One line on the host's stderr, which `hoh __host` moves to `.hoh/host.log` once ready (the convention of the
+/// origin lookup's miss line): the process-end gap's unrecorded count is only an upper bound, and why
+/// (DC-C5SSE-END, C5SSE-R-450). The committed gap event carries the same reason. A write error changes nothing.
+fn upper_bound_line(attempt: &str, unrecorded: u64, why: &str) {
+    use std::io::Write as _;
+    let line = format!(
+        "hoh host: the public stream of {attempt} ended with unrecorded_parts={unrecorded} as an upper bound: \
+         unrecorded_upper_bound={why}"
+    );
+    #[cfg(all(test, debug_assertions))]
+    UPPER_BOUND_LINES.with(|lines| lines.borrow_mut().push(line.clone()));
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// The upper-bound lines this thread wrote since the last call (the drain tests, which are debug-only).
