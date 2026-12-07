@@ -292,19 +292,29 @@ class Shared(unittest.TestCase):
         r=self.run_shared(sys.executable,'-c','print("ran")')
         self.assertEqual(r.returncode,1);self.assertNotIn('ran',r.stdout);self.assertIn('FAIL',r.stderr)
 
-def read_fifo_log(fifo,through,read=os.read):
-    """Drain the writer released by this reader, retaining every byte for log restoration."""
-    fd=os.open(fifo,os.O_RDONLY|os.O_NONBLOCK);got=b'';end=time.monotonic()+5
-    try:
-        while time.monotonic()<end:
-            try:chunk=read(fd,1<<16)
-            except BlockingIOError:time.sleep(0.01);continue
-            if chunk:got+=chunk
-            elif got:break
-            else:time.sleep(0.01)
-    finally:os.close(fd)
-    text=got.decode();through.append(text)
-    return text
+def read_fifo_log(fifo,through,readers,read=os.read):
+    """Return only the gated record; drain and retain later, ungated records as well.
+
+    The guardian test retires this FIFO before opening it: future guardian opens use a new inode. EOF then means this
+    writer is done, without a close/reopen race that could give its next write EPIPE. On a timeout/error retain the
+    descriptor until the caller's writer cleanup has run; never close a reader underneath a partial write.
+    """
+    fd=os.open(fifo,os.O_RDONLY|os.O_NONBLOCK);readers.append(fd);got=b'';end=time.monotonic()+5
+    while time.monotonic()<end:
+        try:chunk=read(fd,1<<16)
+        except BlockingIOError:time.sleep(0.01);continue
+        if chunk:got+=chunk;through.append(chunk)
+        elif got:
+            os.close(fd);readers.remove(fd)
+            if not got.endswith(b'\n'):raise AssertionError('guardian log ended mid-record')
+            return got.split(b'\n',1)[0]  # only this open was blocked at the caller's registered() snapshot
+        else:time.sleep(0.01)
+    raise AssertionError('guardian log writer did not close within 5 s')
+
+def retire_fifo(log,held):
+    """Keep the blocked open's inode and put the next open behind a separate gate, before releasing this one."""
+    held.unlink(missing_ok=True);os.link(log,held)
+    fresh=held.with_suffix('.next');os.mkfifo(fresh);os.replace(fresh,log)
 
 class FifoLogProtocol(unittest.TestCase):
     def test_flake24_a_reopened_writer_is_not_judged_against_the_first_open(self):
@@ -330,17 +340,49 @@ class FifoLogProtocol(unittest.TestCase):
             return chunk
         wait_for(lambda:Path(f'/proc/self/task/{thread.native_id}/wchan').read_text().strip()=='wait_for_partner',
                  5,'the scripted writer blocked on its first open')
-        through=[];before=man.exists()
-        try:line=read_fifo_log(fifo,through,read=delayed_eof)
+        through=[];readers=[];before=man.exists()
+        self.addCleanup(lambda:[os.close(fd) for fd in readers])
+        try:line=read_fifo_log(fifo,through,readers,read=delayed_eof)
         finally:thread.join(5)
         self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
         self.assertFalse(before);self.assertTrue(json.loads(man.read_text())['registered'])
         self.assertEqual(order,['registration_durable','sight_written'])
-        self.assertEqual([json.loads(x) for x in ''.join(through).splitlines()],[first,sight])
+        self.assertEqual([json.loads(x) for x in b''.join(through).splitlines()],[first,sight])
         rows=[json.loads(x) for x in line.splitlines()]
         self.assertFalse(any(r.get('event')=='scope_first_sight' and r.get('registered') for r in rows),
                          'FLAKE-24: judged a later open against registered=False; evidence: '+
                          json.dumps({'writer_order':order,'durable_manifest':json.loads(man.read_text()),'received':rows}))
+
+    def test_flake24_a_fragmented_record_is_drained_before_the_reader_closes(self):
+        d=tmpdir(self);fifo=d/'guardian.jsonl';held=d/'held.fifo';os.mkfifo(fifo)
+        payload=(json.dumps({'event':'sample','padding':'甲'*70000},ensure_ascii=False)+'\n').encode()
+        next_line=b'{"event":"next"}\n';errors=[];second=threading.Event()
+        def writer():
+            try:
+                with fifo.open('wb',buffering=0) as f:
+                    for offset in range(0,len(payload),97):f.write(payload[offset:offset+97])
+                with fifo.open('wb',buffering=0) as f:second.set();f.write(next_line)
+            except BaseException as exc:errors.append(exc)
+        thread=threading.Thread(target=writer);thread.start()
+        def blocked():
+            return Path(f'/proc/self/task/{thread.native_id}/wchan').read_text().strip()=='wait_for_partner'
+        through=[];readers=[]
+        # Both opens must wait for their own reader; in particular the second cannot start a write as the first closes.
+        wait_for(blocked,5,'the scripted writer blocked on its first open')
+        retire_fifo(fifo,held);first=read_fifo_log(held,through,readers)
+        wait_for(blocked,5,'the scripted writer blocked on its next open');self.assertFalse(second.is_set())
+        retire_fifo(fifo,held);next_record=read_fifo_log(held,through,readers)
+        thread.join(5);self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
+        self.assertEqual(readers,[]);self.assertEqual(first,payload[:-1]);self.assertEqual(next_record,next_line[:-1])
+        self.assertEqual(b''.join(through),payload+next_line)
+
+    def test_flake24_a_read_error_keeps_the_reader_open_for_writer_cleanup(self):
+        d=tmpdir(self);fifo=d/'guardian.jsonl';os.mkfifo(fifo);readers=[];through=[]
+        self.addCleanup(lambda:[os.close(fd) for fd in readers])
+        def broken_read(fd,size):raise OSError('scripted read failure')
+        with self.assertRaisesRegex(OSError,'scripted read failure'):
+            read_fifo_log(fifo,through,readers,read=broken_read)
+        self.assertEqual(len(readers),1);os.fstat(readers[0])
 
 def free(path):
     fd=os.open(path,os.O_RDONLY)
@@ -898,6 +940,8 @@ class Exclusive(unittest.TestCase):
         # C5FIX-201/204: the guardian dies between a first-sight registration and its log (here it blocks on a FIFO in
         # place of guardian.jsonl and is SIGKILLed there). The registration is already durable, so the wrapper's own
         # cleanup ends the scope, whose process ignores SIGTERM (cgroup.kill after the grace).
+        readers=[]
+        self.addCleanup(lambda:[os.close(fd) for fd in readers])
         info,go=self.dir/'scope.json',self.dir/'go'
         literal='--expand-environment=no' if lifecycle.systemd_run_version()>=254 else ''
         inner=f'trap "" TERM; echo "$$ $(cut -d" " -f22 /proc/$$/stat)" > {info}.part; mv {info}.part {info}; while :; do sleep 1; done'
@@ -918,12 +962,18 @@ class Exclusive(unittest.TestCase):
         def blocked():  # the guardian's serve loop waits in open() for a reader of its log
             try:return Path(f'/proc/{guardian["pid"]}/wchan').read_text().strip()=='wait_for_partner'
             except OSError:return False
-        saved=log.read_text();log.unlink();os.mkfifo(log);through=[];log_fifo=self.dir/'log.fifo';os.link(log,log_fifo)
+        saved=log.read_bytes();log.unlink();os.mkfifo(log);through=[];log_fifo=self.dir/'log.fifo'
         def restore_log():
             if log.is_fifo():
-                log.unlink();log.write_text(saved+''.join(through))
-                while blocked():  # a guardian still waiting on the FIFO's inode goes on with its own cleanup
-                    read_fifo_log(log_fifo,through)
+                # Switch future opens back to the regular log, then release any old blocked open. Append its
+                # drained bytes too (the old cleanup wrote the log before draining and lost those bytes).
+                log_fifo.unlink(missing_ok=True);os.link(log,log_fifo)
+                log.unlink();log.write_bytes(saved+b''.join(through));restored=len(through)
+                try:
+                    while blocked():  # a guardian still waiting on the FIFO's inode goes on with its own cleanup
+                        read_fifo_log(log_fifo,through,readers)
+                finally:
+                    with log.open('ab') as f:f.write(b''.join(through[restored:]))
         self.addCleanup(restore_log)
         go.write_text('')
         def registered():
@@ -935,7 +985,8 @@ class Exclusive(unittest.TestCase):
                 time.sleep(0.02);continue
             if registered():
                 break  # blocked at a log with the registration already durable: C5FIX-201's window
-            line=read_fifo_log(log,through)  # another event's log, or the defect
+            retire_fifo(log,log_fifo)  # the next open blocks even if it beats this reader's EOF/close
+            line=read_fifo_log(log_fifo,through,readers)  # another event's log, or the defect
             rows=[json.loads(x) for x in line.splitlines() if x.strip()]
             self.assertFalse(any(r.get('event')=='scope_first_sight' and transient_scope(r.get('cgroup','')) and r.get('registered')
                                  for r in rows),'the first sight was logged before its registration was durable')
@@ -945,6 +996,8 @@ class Exclusive(unittest.TestCase):
         wait_for(info.exists,10,'the scope\'s process wrote its identity')
         ident=self.ident_file(info);self.addCleanup(self.kill_ids,[ident])
         p.wait(timeout=90)
+        self.assertEqual(readers,[])
+        self.assertFalse('BrokenPipeError' in (self.out/'guardian/guardian.out').read_text(),'guardian log write hit BrokenPipeError')
         rec=self.record();own=json.loads((self.out/'wrapper-cleanup.json').read_text())
         self.assertEqual((rec['reason'],rec['cleanup']['by'],rec['proof_ok']),('guardian_died','wrapper',True),rec)
         rows=[r for r in own['steps']['scopes'] if r.get('role')=='descendant']
