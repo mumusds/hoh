@@ -1437,3 +1437,117 @@ fn cr046_501_live_path_statements_are_registered() {
         Vec::<String>::new()
     );
 }
+
+const TYPED_ROOT_EXAMPLE: &str = r#"
+pub(super) fn run_projection(tx: &GetRunTx<'_>, run_id: &str, resource_version: &str) {
+    let watermark = max_seq(tx)?;
+    let ui = tx.route((run_id.to_owned(), run.project_id.clone(), watermark, team.team_revision), super::ui_projection::read_in_tx)?;
+}
+"#;
+const TYPED_READER_EXAMPLE: &str = r#"
+pub fn run_projection(&self, run_id: &str) {
+    #[cfg(debug_assertions)]
+    let _traced = self.trace.record(&self.conn as *const Connection as usize, run_id);
+    let tx = read_handle::GetRunTx::begin(&self.conn, run_id)?;
+    let result = commands::run_projection(&tx, run_id, &self.resource_version);
+    tx.finish();
+    result
+}
+"#;
+
+fn typed_projection_tx_violation(ui: &str, root: &str, _reader: &str) -> Option<String> {
+    ui_projection_tx_violation(ui, root)
+}
+
+#[test]
+fn cr053_s3_transaction_shape_accepts_typed_entry() {
+    assert_eq!(
+        typed_projection_tx_violation("fn ok() {}", TYPED_ROOT_EXAMPLE, TYPED_READER_EXAMPLE),
+        None
+    );
+}
+
+#[test]
+fn cr053_s3_transaction_shape_negatives_each_have_their_own_reason() {
+    let root = TYPED_ROOT_EXAMPLE;
+    let reader = TYPED_READER_EXAMPLE;
+    let mut cases = Vec::new();
+    for (name, call, expected) in [
+        (
+            "execute",
+            "tx.execute(\"commit\", [])?; tx.execute(\"begin\", [])?;",
+            "run_projection contains transaction SQL literal:",
+        ),
+        (
+            "execute_batch",
+            "tx.execute_batch(\"cOmMiT; BeGiN\")?;",
+            "run_projection must stay inside the caller's read transaction; found execute_batch",
+        ),
+        (
+            "prepare",
+            "tx.prepare(\"commit\")?.execute([])?; tx.prepare(\"begin\")?.execute([])?;",
+            "run_projection contains transaction SQL literal:",
+        ),
+    ] {
+        cases.push((
+            name,
+            root.replace("let ui =", &format!("{call} let ui =")),
+            reader.to_owned(),
+            expected,
+        ));
+    }
+    let h = "    let watermark = max_seq(tx)?;\n";
+    let route = "    let ui = tx.route((run_id.to_owned(), run.project_id.clone(), watermark, team.team_revision), super::ui_projection::read_in_tx)?;\n";
+    assert_eq!(root.matches(h).count(), 1);
+    assert_eq!(root.matches(route).count(), 1);
+    cases.push((
+        "route_before_H",
+        root.replace(&(h.to_owned() + route), &(route.to_owned() + h)),
+        reader.to_owned(),
+        "run_projection must read max_seq(tx) before tx.route(",
+    ));
+    cases.push((
+        "second_begin",
+        root.to_owned(),
+        reader.replace(
+            "let tx =",
+            "let extra = read_handle::GetRunTx::begin(&self.conn, run_id)?; let tx =",
+        ),
+        "Reader::run_projection must contain exactly one GetRunTx::begin(",
+    ));
+    cases.push((
+        "early_finish",
+        root.to_owned(),
+        reader
+            .replace("    tx.finish();\n", "")
+            .replace("let result =", "tx.finish(); let result ="),
+        "Reader::run_projection must begin, project, then finish",
+    ));
+    cases.push((
+        "third_connection",
+        root.to_owned(),
+        reader.replace("    result\n", "    let _extra = &self.conn;\n    result\n"),
+        "Reader::run_projection uses &self.conn only for begin and the debug trace address",
+    ));
+    cases.push((
+        "raw_connection",
+        root.replace("&GetRunTx<'_>", "&Connection"),
+        reader.to_owned(),
+        "run_projection must take &GetRunTx<'_>, never Connection or Transaction",
+    ));
+    cases.push((
+        "variable_route",
+        root.replace("super::ui_projection::read_in_tx", "saved_route"),
+        reader.to_owned(),
+        "run_projection route must receive ui_projection::read_in_tx as a function value",
+    ));
+    let mut wrong = Vec::new();
+    for (case, root, reader, expected) in cases {
+        let refusal = typed_projection_tx_violation("fn ok() {}", &root, &reader);
+        println!("M4T02S3-100 {case}: {refusal:?}");
+        if !refusal.as_deref().is_some_and(|s| s.starts_with(expected)) {
+            wrong.push((case, refusal, expected));
+        }
+    }
+    assert!(wrong.is_empty(), "incorrect refusals: {wrong:?}");
+}

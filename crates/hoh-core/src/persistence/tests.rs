@@ -2243,3 +2243,112 @@ async fn cr044_nonempty_evidence_first_open_component() -> R {
     );
     Ok(())
 }
+
+#[cfg(debug_assertions)]
+mod typed_s3_runtime {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn reader() -> Result<Reader, Box<dyn std::error::Error>> {
+        let mut conn = Connection::open_in_memory()?;
+        migrate(&conn, MIGRATIONS)?;
+        let trace = get_run_trace::install(&mut conn)?;
+        Ok(Reader {
+            conn,
+            resource_version: test_options().resource_bundle.version(),
+            trace,
+        })
+    }
+
+    #[test]
+    fn dc_typed_g6_runtime_openings_during_get_run_are_refused() -> R {
+        let mut missing = Vec::new();
+        for site in ["reader", "writer", "selftest"] {
+            let dir = tempfile::Builder::new().prefix("typed-s3-g6-").tempdir()?;
+            let path = dir.path().join("absent-parent/db");
+            let root = dir.path().to_owned();
+            let run = format!("typed-s3-g6-{site}");
+            let db = reader()?;
+            let _hook = ui_projection::debug_install_ui_projection_read_barrier_at(
+                run.clone(),
+                ui_projection::DebugUiProjectionReadPoint::AfterH,
+                move || match site {
+                    "reader" => {
+                        let _ = open_reader(&path, &test_options());
+                    }
+                    "writer" => {
+                        let _ = Store::open_checked(&path, test_options(), MIGRATIONS);
+                    }
+                    "selftest" => {
+                        let _ = selftest::run(
+                            &root,
+                            &selftest::test_probe(None),
+                            crate::spawn::Direct::shared().as_ref(),
+                            &|step| {
+                                if step == selftest::Step::EnableWal {
+                                    Err("stop after the opening".into())
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        );
+                    }
+                    _ => unreachable!(),
+                },
+            );
+            let result = catch_unwind(AssertUnwindSafe(|| db.run_projection(&run)));
+            let message = result.err().map(|error| {
+                error
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| error.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_default()
+            });
+            println!("G6 runtime {site}: {message:?}");
+            if !message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("G6: opening a connection"))
+            {
+                missing.push(site);
+            }
+        }
+        assert!(missing.is_empty(), "G6 did not reject: {missing:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn dc_typed_s3_unwind_ends_the_read_transaction() -> R {
+        let db = reader()?;
+        let run = "typed-s3-panic";
+        let trace = get_run_trace::observe(run);
+        let _hook = ui_projection::debug_install_ui_projection_read_barrier_at(
+            run,
+            ui_projection::DebugUiProjectionReadPoint::AfterH,
+            || panic!("typed-s3 deliberate unwind"),
+        );
+        assert!(catch_unwind(AssertUnwindSafe(|| db.run_projection(run))).is_err());
+        assert!(
+            db.conn.is_autocommit(),
+            "unwind must end the read transaction"
+        );
+        let traces = trace.take();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(
+            traces[0].statements.first().map(String::as_str),
+            Some("BEGIN")
+        );
+        assert_eq!(
+            traces[0].statements.last().map(String::as_str),
+            Some("COMMIT")
+        );
+        assert_eq!(
+            traces[0]
+                .statements
+                .iter()
+                .filter(|sql| *sql == "COMMIT")
+                .count(),
+            1
+        );
+        Ok(())
+    }
+}

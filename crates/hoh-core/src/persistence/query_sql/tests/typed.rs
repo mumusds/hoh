@@ -1591,3 +1591,95 @@ fn dc_typed_g2_part5_register_file_negatives() {
     }
     assert!(wrong.is_empty(), "accepted: {wrong:?}");
 }
+
+// ---- Part 6: Reader::run_projection is one fixed transaction entry point -----------------------
+
+const READER_RUN_PROJECTION: &str = r#"
+pub fn run_projection(&self, run_id: &str) -> Result<Option<RunProjection>, PersistError> {
+    // CR-047, DC-CR046d: when a test observes the Run, every statement this connection runs from before the read
+    // transaction begins until after it ends.
+    #[cfg(debug_assertions)]
+    let _traced = self.trace.record(&self.conn as *const Connection as usize, run_id);
+    let tx = read_handle::GetRunTx::begin(&self.conn, run_id)?;
+    let result = commands::run_projection(&tx, run_id, &self.resource_version);
+    tx.finish();
+    result
+}
+"#;
+
+fn reader_projection_problems(_source: &str) -> Vec<String> {
+    Vec::new() // RED: the token pin is not implemented yet.
+}
+
+#[test]
+fn dc_typed_g2_part6_reader_projection_is_pinned() {
+    assert_eq!(
+        reader_projection_problems(PERSISTENCE_MOD_RS),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn dc_typed_g2_part6_reader_projection_negatives() {
+    // The future shape is exercised before the switch; the product binding above is the red test.
+    assert!(reader_projection_problems(READER_RUN_PROJECTION).is_empty());
+    let baseline = READER_RUN_PROJECTION;
+    let begin = "let tx = read_handle::GetRunTx::begin(&self.conn, run_id)?;";
+    let finish = "tx.finish();";
+    let negatives = vec![
+        (
+            "statement_after_BEGIN",
+            mutate(
+                baseline,
+                begin,
+                &format!("{begin} self.conn.execute_batch(\"SELECT 1\")?;"),
+            ),
+        ),
+        (
+            "statement_after_COMMIT",
+            mutate(
+                baseline,
+                finish,
+                &format!("{finish} self.conn.execute_batch(\"SELECT 1\")?;"),
+            ),
+        ),
+        (
+            "UFCS_after_BEGIN",
+            mutate(
+                baseline,
+                begin,
+                &format!(
+                    "{begin} Connection::query_row(&self.conn, \"SELECT 1\", [], |_| Ok(()))?;"
+                ),
+            ),
+        ),
+        (
+            "UFCS_after_COMMIT",
+            mutate(
+                baseline,
+                finish,
+                &format!(
+                    "{finish} Connection::query_row(&self.conn, \"SELECT 1\", [], |_| Ok(()))?;"
+                ),
+            ),
+        ),
+        (
+            "cfg",
+            mutate(
+                baseline,
+                "pub fn run_projection",
+                "#[cfg(debug_assertions)]\npub fn run_projection",
+            ),
+        ),
+        (
+            "ordinary_comment",
+            mutate(
+                baseline,
+                "pub fn run_projection",
+                "// alternate implementation\npub fn run_projection",
+            ),
+        ),
+        ("duplicate", format!("{baseline}\n{baseline}")),
+    ];
+    assert!(wrong_verdicts("part6", &negatives, reader_projection_problems, true).is_empty());
+}
