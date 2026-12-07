@@ -1291,7 +1291,7 @@ async fn cancel_turn(
             let state=rows(project,&format!("SELECT state FROM runs WHERE run_id = {}",quoted(&run_id)))?;
             checks.push(("run_terminal",Class::ProductAction,if state[0]["state"]=="CANCELLED" {Ok(())} else {Err(format!("cancel run terminal is {}",state[0]["state"]))}));
         }
-        facts.assertions = turn::turn_assertions(pid.is_some(), facts.cancel.as_ref(), std::mem::take(&mut checks), reconnected.as_ref(), cleanup);
+        facts.assertions = turn::turn_assertions(turn::started(pid, facts.raw_log), facts.cancel.as_ref(), std::mem::take(&mut checks), reconnected.as_ref(), cleanup);
         Ok(json!({"run_id":run_id,"attempt":attempt,"attempt_rows":attempt_rows,"role_binding":facts.staffing,
             "pid":pid,"start":start,"accepted":accepted,"answers":answers,"cancel":format!("{:?}",facts.cancel),
             "raw_file":facts.raw_file,"raw_log":facts.raw_log,"gone_after_ms":cleanup.and_then(|c| c.gone_after).map(|d|d.as_millis()),
@@ -1319,7 +1319,9 @@ async fn cancel_turn(
                 own.attempt = Some(row.clone());
                 own
             } else {
-                turn::unfollowed(&template, row.clone(), "", false)
+                let id = row["attempt_id"].as_str().unwrap_or_default();
+                let (raw_file, raw_log) = own_raw_log(project, id, "claude");
+                turn::unfollowed(&template, row.clone(), &raw_file, raw_log)
             }
         })
         .collect();
@@ -1386,6 +1388,13 @@ fn judge_check(
     .collect();
     let mut turns = Vec::new();
     let mut turn_obs = serde_json::Map::new();
+    // DC-S2-EVIDENCE (6): F covers the attempts its CancelRun cancelled, ordered by the product's own events.
+    let cancel_seq = if watch.fault_cancel.is_some() {
+        fault_cancel_seq(project, run_id)?
+    } else {
+        None
+    };
+    let mut scope_notes = Vec::new();
     for (role, agent) in ROLES {
         let probe = logins.get(agent).map_or(Probe::Unknown, |r| r.probe);
         let mut template = turn::TurnFacts::new(
@@ -1413,18 +1422,31 @@ fn judge_check(
             .enumerate()
         {
             let id = row["attempt_id"].as_str().unwrap_or_default().to_owned();
+            let order = CancelOrder {
+                terminal_seq: terminal_seq(project, &id)?,
+                cancel_seq,
+            };
+            let (cancel, note) = attempt_cancel(
+                watch.fault_cancel.as_ref(),
+                watch.other_cancel.as_deref(),
+                watch.followed.get(&id).map(|f| f.state.as_str()),
+                row,
+                order,
+            );
+            let scope = json!({"cancel": format!("{cancel:?}"), "terminal_seq": order.terminal_seq,
+                "cancel_seq": order.cancel_seq, "note": note});
+            if let Some(why) = &note {
+                scope_notes.push(format!("{id}: {why}"));
+            }
             let Some(f) = watch.followed.get(&id) else {
-                let mut facts = turn::unfollowed(&template, row.clone(), "", false);
-                facts.cancel = attempt_cancel(
-                    watch.fault_cancel.as_ref(),
-                    watch.other_cancel.as_deref(),
-                    None,
-                    row,
-                    CancelOrder::default(),
-                )
-                .0;
+                let (raw_file, raw_log) = own_raw_log(project, &id, agent);
+                let mut facts = turn::unfollowed(&template, row.clone(), &raw_file, raw_log);
+                facts.cancel = cancel;
                 attempts.push(facts);
-                observed.push(json!({"attempt": id, "role": role, "followed": false, "row": row}));
+                observed.push(
+                    json!({"attempt": id, "role": role, "followed": false, "row": row,
+                    "raw_log": raw_log, "raw_file": raw_file, "fault_scope": scope}),
+                );
                 continue;
             };
             let suffix = if k == 0 {
@@ -1459,10 +1481,15 @@ fn judge_check(
                 .cloned()
                 .unwrap_or((facts.family, PathBuf::new(), Vec::new()));
             let mut checks = Vec::new();
-            let fault = watch.fault_cancel.is_some();
+            // Judged under F only when F's CancelRun covers this attempt (DC-S2-EVIDENCE (6)).
+            let fault = matches!(cancel, Some(Cancel::Fault(_)));
             let other_cancel = watch.other_cancel.is_some();
-            let no_part_before_f =
-                turn::no_part_before_fault(&f.attempt, &log, &parts, watch.fault_cancel.as_ref());
+            let no_part_before_f = turn::no_part_before_fault(
+                &f.attempt,
+                &log,
+                &parts,
+                watch.fault_cancel.as_ref().filter(|_| fault),
+            );
             let unsettled = f.state != "SETTLED" && f.state != "FAILED";
             let output = if fault || (other_cancel && unsettled) {
                 Class::NeedsAgentOutputAfterF
@@ -1557,13 +1584,10 @@ fn judge_check(
             }
             // 4. The counted before-reads (H_before below the attempt's terminal `attempt.moved`), the usage oracle and
             // the 455 rule at each, claude's usage only from its `result`; the prefix before the end.
-            let terminal_seq = rows(project, &format!("SELECT min(seq) AS s FROM events WHERE kind = 'attempt.moved' AND \
-                json_extract(payload_json, '$.attempt_id') = {} AND json_extract(payload_json, '$.to') IN \
-                ('SETTLED', 'FAILED', 'CANCELLED')", quoted(&f.attempt)))?[0]["s"].as_i64();
             let counted: Vec<&(i64, Value, Vec<Value>)> = f
                 .before
                 .iter()
-                .filter(|(h, _, _)| terminal_seq.is_none_or(|t| *h < t))
+                .filter(|(h, _, _)| order.terminal_seq.is_none_or(|t| *h < t))
                 .collect();
             push(
                 "prefix_before_end",
@@ -1691,7 +1715,7 @@ fn judge_check(
                     judge::raw_usage_holds(family_id(*family), bytes, &own)
                 }),
             );
-            if fault {
+            if watch.fault_cancel.is_some() {
                 let state = rows(
                     project,
                     &format!("SELECT state FROM runs WHERE run_id = {}", quoted(run_id)),
@@ -1710,14 +1734,7 @@ fn judge_check(
                 );
             }
             drop(push);
-            facts.cancel = attempt_cancel(
-                watch.fault_cancel.as_ref(),
-                watch.other_cancel.as_deref(),
-                Some(&f.state),
-                row,
-                CancelOrder::default(),
-            )
-            .0;
+            facts.cancel = cancel;
             facts.cancel_accepted = watch.cancel_accepted;
             facts.family = family;
             facts.raw_file = log
@@ -1725,10 +1742,12 @@ fn judge_check(
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            facts.raw_log = !raw_bytes.is_empty();
+            // S2C-R-500: any own raw log with content, as for an unfollowed row.
+            let wrote = sources.iter().any(|(_, _, bytes)| !bytes.is_empty());
+            facts.raw_log = wrote;
             facts.frames = f.faults.clone();
             facts.assertions = turn::turn_assertions(
-                f.pid.is_some(),
+                turn::started(f.pid, facts.raw_log),
                 facts.cancel.as_ref(),
                 checks,
                 f.reconnect.as_ref(),
@@ -1736,6 +1755,7 @@ fn judge_check(
             );
             attempts.push(facts);
             observed.push(json!({"attempt": f.attempt, "role": role, "state": f.state, "failure": f.failure,
+                "fault_scope": scope, "raw_log": wrote,
                 "pid": f.pid, "start": f.start, "before_reads": f.before.len(), "faults": f.faults.iter().map(|x| json!({"rule": x.rule.id,
                 "tag": x.rule.tag.as_str(), "at": x.at})).collect::<Vec<_>>(), "after_stop": f.after_stop, "reconnect": f.reconnect,
                 "observation": f.observation.json(), "parts": parts.len(), "log": log.file_name().map(|n| n.to_string_lossy().into_owned())}));
@@ -1800,6 +1820,8 @@ fn judge_check(
     observations["run_id"] = json!(run_id);
     observations["drained"] = drained;
     observations["other_cancel"] = json!(watch.other_cancel);
+    // Attempts whose order against F's CancelRun the product facts left open: covered, fail closed (S2C-R-501).
+    observations["fault_scope_unproven"] = json!(scope_notes);
     let sessions: Vec<Value> = sessions
         .iter()
         .map(|s| {
@@ -2066,6 +2088,15 @@ pub fn template_cancel(fault: Option<&Fault>, other: Option<&str>) -> Option<Can
 
 /// The cancel one attempt row of the normal run carries in its facts: judge_check's one mapping, for followed and
 /// unfollowed rows alike. The second value notes an attempt whose order against F's CancelRun the facts left open.
+///
+/// With F, DC-S2-EVIDENCE (6) "F 的作用域" from product facts only (S2C-R-501): F covers an attempt exactly when F's
+/// CancelRun cancelled it. The attempt whose raw log holds F is F's own and covered. Another attempt whose terminal
+/// `attempt.moved` committed before F's `run.cancel_requested` event, and which that command therefore did not mark
+/// (`cancel_requested` 0; hoh-core persistence/commands.rs marks the run's attempts not yet ended in the same
+/// transaction), had ended: `Cancel::AfterEnd` with F as its record, judged by the table like any turn (the PASS
+/// precondition, rows (a)-(g)). When the facts cannot establish that order the attempt stays covered (fail closed) and
+/// the note says why. Without F, the other-reason CancelRun is a record after an end the driver observed
+/// (`observed_state`), else the turn's cancel.
 pub fn attempt_cancel(
     fault: Option<&Fault>,
     other: Option<&str>,
@@ -2073,12 +2104,104 @@ pub fn attempt_cancel(
     row: &Value,
     order: CancelOrder,
 ) -> (Option<Cancel>, Option<String>) {
-    let _ = (row, order);
-    if fault.is_none() && matches!(observed_state, Some("SETTLED" | "FAILED")) {
-        // Normal CancelRun after this attempt's end is retained as a record without manufacturing its terminal.
-        return (other.map(|why| Cancel::AfterEnd(why.to_owned())), None);
+    let Some(f) = fault else {
+        if matches!(observed_state, Some("SETTLED" | "FAILED")) {
+            // Normal CancelRun after this attempt's end is retained as a record without manufacturing its terminal.
+            return (other.map(|why| Cancel::AfterEnd(why.to_owned())), None);
+        }
+        return (template_cancel(None, other), None);
+    };
+    let covered = Some(Cancel::Fault(f.clone()));
+    if row["attempt_id"] == f.attempt.as_str() {
+        return (covered, None);
     }
-    (template_cancel(fault, other), None)
+    let ended = matches!(
+        row["state"].as_str(),
+        Some("SETTLED" | "FAILED" | "CANCELLED")
+    );
+    match (order.terminal_seq, order.cancel_seq) {
+        (Some(terminal), Some(cancel)) if terminal < cancel => {
+            if row["cancel_requested"].as_i64() == Some(0) {
+                (
+                    Some(Cancel::AfterEnd(format!(
+                        "ended at seq {terminal}, before the fault CancelRun at seq {cancel} after {}",
+                        f.cite()
+                    ))),
+                    None,
+                )
+            } else {
+                (
+                    covered,
+                    Some(format!(
+                        "ended at seq {terminal} before the fault CancelRun at seq {cancel}, but cancel_requested is \
+                         {}: order not established, covered",
+                        row["cancel_requested"]
+                    )),
+                )
+            }
+        }
+        (Some(_), Some(_)) => (covered, None),
+        (None, Some(_)) if !ended => (covered, None),
+        (None, Some(_)) => (
+            covered,
+            Some(format!(
+                "state {} without its terminal attempt.moved: order not established, covered",
+                row["state"]
+            )),
+        ),
+        (_, None) => (
+            covered,
+            Some(
+                "no run.cancel_requested event of the fault CancelRun: order not established, covered"
+                    .to_owned(),
+            ),
+        ),
+    }
+}
+
+/// The seq of an attempt's terminal `attempt.moved` (to SETTLED, FAILED or CANCELLED), if any.
+fn terminal_seq(project: &Path, attempt: &str) -> R<Option<i64>> {
+    Ok(rows(
+        project,
+        &format!(
+            "SELECT min(seq) AS s FROM events WHERE kind = 'attempt.moved' AND \
+        json_extract(payload_json, '$.attempt_id') = {} AND json_extract(payload_json, '$.to') IN \
+        ('SETTLED', 'FAILED', 'CANCELLED')",
+            quoted(attempt)
+        ),
+    )?[0]["s"]
+        .as_i64())
+}
+
+/// The seq of the run's `run.cancel_requested` event committed by the driver's fault CancelRun (host_io::cancel's
+/// command ids `c-t01405-fault-<n>`, named in the event's payload), if any.
+fn fault_cancel_seq(project: &Path, run_id: &str) -> R<Option<i64>> {
+    Ok(rows(
+        project,
+        &format!(
+            "SELECT min(seq) AS s FROM events WHERE run_id = {} AND kind = 'run.cancel_requested' \
+        AND json_extract(payload_json, '$.command_id') LIKE 'c-t01405-fault-%'",
+            quoted(run_id)
+        ),
+    )?[0]["s"]
+        .as_i64())
+}
+
+/// Whether an attempt's own raw log has content, and the name of the first file that has (the facts
+/// [`turn::started`] decides by, read for rows the driver never followed as for followed ones; S2C-R-500).
+fn own_raw_log(project: &Path, attempt: &str, agent: &str) -> (String, bool) {
+    raw_logs(project, attempt, agent)
+        .into_iter()
+        .find(|(_, path)| std::fs::metadata(path).is_ok_and(|m| m.len() > 0))
+        .map_or((String::new(), false), |(_, path)| {
+            (
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                true,
+            )
+        })
 }
 
 /// How an assertion that did not hold is seen.

@@ -281,7 +281,7 @@ fn base(field: &str) -> Turn {
         family: family_of(field),
         probe: Probe::LoggedIn,
         outcome: Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Settled),
         },
         raw_log: true,
@@ -386,7 +386,7 @@ fn covered(field: &str, f: &Fault, frames: Vec<Fault>, end: End) -> Turn {
     t.cancel = mapped(f, &id, &end, 1, CANCELLED_BY_IT);
     t.frames = frames;
     t.outcome = Outcome::Started {
-        pid: 42,
+        pid: Some(42),
         terminal: Some(end),
     };
     t.assertions[1].seen = Seen::NotObserved("no reply after F".to_owned());

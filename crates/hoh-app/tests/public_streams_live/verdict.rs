@@ -32,7 +32,8 @@ pub struct Fault {
 }
 
 impl Fault {
-    fn cite(&self) -> String {
+    /// `<tag> frame <rule> (<agent>) of <attempt> at <file:line@offset>`.
+    pub fn cite(&self) -> String {
         format!(
             "{} frame {} ({}) of {} at {}",
             self.rule.tag.as_str(),
@@ -52,8 +53,13 @@ pub enum Outcome {
     RefusedBeforeStart { reason: String, login: bool },
     /// Never started because an upstream turn did not give it its start (note (ii)).
     NotStarted { upstream: String, cause: String },
-    /// Started with a pid; its terminal state, if it reached one.
-    Started { pid: u32, terminal: Option<End> },
+    /// Started: with the pid the product recorded, or `None` when it recorded none though the attempt's own raw log
+    /// has content (it ran; the failing `pid_recorded` assertion is the table's row (a), S2C-R-500); its terminal
+    /// state, if it reached one.
+    Started {
+        pid: Option<u32>,
+        terminal: Option<End>,
+    },
 }
 
 /// A terminal state and its failure reason.
@@ -705,7 +711,7 @@ mod tests {
             family: Family::Claude,
             probe: Probe::LoggedIn,
             outcome: Outcome::Started {
-                pid: 42,
+                pid: Some(42),
                 terminal: Some(End::Settled),
             },
             raw_log: true,
@@ -727,7 +733,7 @@ mod tests {
         t.frames = vec![quota()];
         t.cancel = Some(Cancel::Fault(quota()));
         t.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Cancelled),
         };
         t.assertions[2].seen = Seen::NotObserved("no reply after F".to_owned());
@@ -781,7 +787,7 @@ mod tests {
         let mut t = passing();
         t.frames = vec![auth()];
         t.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Failed("is_error".to_owned())),
         };
         let v = verdict(&t, None);
@@ -791,7 +797,7 @@ mod tests {
         let mut t = passing();
         t.probe = Probe::Missing;
         t.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Failed("TRANSIENT_EXTERNAL".to_owned())),
         };
         let v = verdict(&t, None);
@@ -802,7 +808,7 @@ mod tests {
     fn verdict_row_b_missing_with_the_probe_logged_in_and_no_auth_frame_is_missing_contradicted() {
         let mut t = passing();
         t.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Failed("BLOCKED_AUTH".to_owned())),
         };
         let v = verdict(&t, None);
@@ -821,7 +827,7 @@ mod tests {
         t.frames = vec![auth()];
         t.cancel = Some(Cancel::Fault(auth()));
         t.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Cancelled),
         };
         t.assertions[2].seen = Seen::NotObserved("no reply after F".to_owned());
@@ -848,7 +854,7 @@ mod tests {
         ] {
             let mut t = quota_cancelled();
             t.outcome = Outcome::Started {
-                pid: 42,
+                pid: Some(42),
                 terminal: Some(terminal.clone()),
             };
             let v = verdict(&t, None);
@@ -861,7 +867,7 @@ mod tests {
         // The family's own terminal is allowed: is_error for claude's quota.
         let mut t = quota_cancelled();
         t.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Failed("is_error".to_owned())),
         };
         assert_eq!(verdict(&t, None).row, Row::E);
@@ -959,7 +965,7 @@ mod tests {
         let mut t = passing();
         t.probe = Probe::Unknown;
         t.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Failed("BLOCKED_AUTH".to_owned())),
         };
         let v = verdict(&t, None);
@@ -968,7 +974,7 @@ mod tests {
         // A quota conclusion without a quota frame is unknown too (its terminal is not evidence).
         let mut t = passing();
         t.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Failed("is_error".to_owned())),
         };
         assert_eq!(verdict(&t, None).reasons, vec!["unknown_case".to_owned()]);
@@ -980,7 +986,7 @@ mod tests {
         let mut t = passing();
         t.cancel = Some(Cancel::Other("codex FAILED".to_owned()));
         t.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Cancelled),
         };
         t.assertions[2].seen = Seen::NotObserved("cancelled before its reply".to_owned());
@@ -1038,7 +1044,7 @@ mod tests {
     fn verdict_pass_requires_settled_and_no_cancel_ra_p1_and_p1() {
         let mut deadline = passing();
         deadline.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Cancelled),
         };
         deadline.cancel = Some(Cancel::Other("no cancel trigger within 3600 s".to_owned()));
@@ -1051,7 +1057,7 @@ mod tests {
 
         let mut bare = passing();
         bare.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Cancelled),
         };
         let v = verdict(&bare, None);
@@ -1059,7 +1065,7 @@ mod tests {
 
         let mut none = passing();
         none.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: None,
         };
         none.cancel = Some(Cancel::Other("no cancel trigger within 3600 s".to_owned()));
@@ -1072,7 +1078,7 @@ mod tests {
 
         let mut open = passing();
         open.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: None,
         };
         let v = verdict(&open, None);
@@ -1081,7 +1087,7 @@ mod tests {
         // Already row (g); the probe records it so a later PASS shortcut cannot swallow it.
         let mut failed = passing();
         failed.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Failed("PROTOCOL_INCOMPLETE".to_owned())),
         };
         let v = verdict(&failed, None);
@@ -1098,7 +1104,7 @@ mod tests {
         perm.family = Family::Pi;
         perm.frames.clear();
         perm.outcome = Outcome::Started {
-            pid: 99,
+            pid: Some(99),
             terminal: Some(End::Failed("PERMANENT_EXTERNAL".to_owned())),
         };
         let v = verdict(&perm, None);
@@ -1110,7 +1116,7 @@ mod tests {
         unbacked.probe = Probe::Unknown;
         unbacked.cancel = Some(Cancel::Fault(auth()));
         unbacked.outcome = Outcome::Started {
-            pid: 99,
+            pid: Some(99),
             terminal: Some(End::Failed("BLOCKED_AUTH".to_owned())),
         };
         unbacked.assertions[2].seen = Seen::NotObserved("no reply".to_owned());
@@ -1122,7 +1128,7 @@ mod tests {
         let mut own = quota_cancelled();
         own.cancel = Some(Cancel::Fault(auth()));
         own.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Failed("is_error".to_owned())),
         };
         assert_eq!(verdict(&own, None).row, Row::E, "{own:?}");
@@ -1134,7 +1140,7 @@ mod tests {
         let mut t = passing();
         t.cancel = Some(Cancel::Other("codex FAILED".to_owned()));
         t.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Cancelled),
         };
         t.assertions[2].seen = Seen::Fails("wrong reply text".to_owned());
@@ -1188,7 +1194,7 @@ mod tests {
         let mut t = quota_cancelled();
         t.probe = Probe::Unknown;
         t.outcome = Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Failed("BLOCKED_AUTH".to_owned())),
         };
         let v = verdict(&t, None);

@@ -62,7 +62,12 @@ impl TurnFacts {
         let pid = row
             .and_then(|r| r["pid"].as_u64())
             .and_then(|p| u32::try_from(p).ok());
-        let outcome = if let Some(pid) = pid {
+        let id = row
+            .and_then(|r| r["attempt_id"].as_str())
+            .unwrap_or_default();
+        // S2C-R-500: an attempt row whose own raw log has content ran, pid or not (ADR-045 table row (a), "产品没记 pid").
+        let ran = row.is_some() && started(pid, self.raw_log);
+        let outcome = if ran {
             let row = row.unwrap_or(&Value::Null);
             let end = match row["state"].as_str() {
                 Some("SETTLED") => Some(End::Settled),
@@ -76,7 +81,8 @@ impl TurnFacts {
         } else if let Some(refusal) = staffing_refusal(self.staffing.as_ref()) {
             refusal
         } else if let Some(row) = row.filter(|r| r["state"] == "CANCELLED") {
-            // Cancelled before it had a process: kept from starting by the run's cancel (note (ii)), never a refusal.
+            // Cancelled with neither a pid nor raw log content: kept from starting by the run's cancel (note (ii)), never
+            // a refusal.
             Outcome::NotStarted {
                 upstream: String::new(),
                 cause: format!(
@@ -108,18 +114,25 @@ impl TurnFacts {
         } else {
             None
         };
-        let mut assertions = if pid.is_some() {
+        let mut assertions = if ran {
             self.assertions.clone()
         } else {
             Vec::new()
         };
+        if ran && pid.is_none() {
+            assertions.push(Assertion::new(
+                "pid_recorded",
+                Class::ProductAction,
+                Seen::Fails(format!(
+                    "attempt {id} wrote its raw log {} but the product recorded no pid",
+                    self.raw_file
+                )),
+            ));
+        }
         // ADR-045 table row (a): a second Attempt that is not inside a fault cancel. Inside one, it follows a fault frame
         // the driver cited on an earlier attempt of this turn and the same CancelRun covers it (decision 6 fixture).
         let covered =
             matches!(&self.cancel, Some(Cancel::Fault(f)) if self.earlier.contains(&f.attempt));
-        let id = row
-            .and_then(|r| r["attempt_id"].as_str())
-            .unwrap_or_default();
         if !self.earlier.is_empty() {
             assertions.push(Assertion::new(
                 "second_attempt",
@@ -136,7 +149,7 @@ impl TurnFacts {
         }
         // A started attempt the driver did not follow: a retry inside the fault cancel began after F, so what it would
         // show needs the agent's output after F (NOT_OBSERVED); any other one fails closed (row (a)).
-        if !self.followed && pid.is_some() {
+        if !self.followed && ran {
             assertions.push(if covered {
                 Assertion::new(
                     "followed",
@@ -155,10 +168,7 @@ impl TurnFacts {
                 )
             });
         }
-        if pid.is_some()
-            && self.cancel.is_some()
-            && !matches!(self.cancel, Some(Cancel::AfterEnd(_)))
-        {
+        if ran && self.cancel.is_some() && !matches!(self.cancel, Some(Cancel::AfterEnd(_))) {
             assertions.push(Assertion::new(
                 "cancel_accepted",
                 Class::ProductAction,
@@ -169,7 +179,7 @@ impl TurnFacts {
                 },
             ));
         }
-        if pid.is_some() && matches!(self.cancel, Some(Cancel::Controlled(_))) {
+        if ran && matches!(self.cancel, Some(Cancel::Controlled(_))) {
             let holds = row.is_some_and(|r| {
                 r["state"] == "CANCELLED" && r["cancel_requested"].as_i64() == Some(1)
             });
@@ -198,6 +208,11 @@ impl TurnFacts {
             assertions,
         }
     }
+}
+/// Whether an attempt ran (S2C-R-500): it has a pid, or its own raw log has content (`raw_log`). The one rule
+/// [`TurnFacts::turn`], judge_check and cancel_turn decide by, for followed and unfollowed rows alike.
+pub fn started(pid: Option<u32>, raw_log: bool) -> bool {
+    pid.is_some() || raw_log
 }
 fn login_reason(reason: &str) -> bool {
     ["BLOCKED_AUTH", "BlockedAuth", "LoginMissing"]
