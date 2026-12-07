@@ -964,6 +964,20 @@ fn test_011_05_s2bp_fix2_r301_final_text_follows_the_normalisers_verdict_on_the_
     let got = replay(&reuse).final_text.unwrap_or_default();
     assert!(got.starts_with("回答已被拦截"), "{got}");
     assert!(!got.contains(text.trim()), "{got}");
+    // DC-S2BP-REUSE-DUP: an identical replay of the completion is its duplicate, not a reuse: the text stays, nothing
+    // is withheld or diagnosed.
+    let mut replayed = shown.clone();
+    replayed.insert(last + 1, shown[last].clone());
+    let facts = replay(&replayed);
+    assert_eq!(facts.final_text.as_deref(), Some(text.as_str()));
+    assert!(
+        !facts.recorded.iter().any(
+            |r| matches!(r, crate::adapter::Recorded::Event { payload, .. }
+            if payload["reason"] == "final_text_withheld")
+        ),
+        "{:?}",
+        facts.recorded
+    );
 }
 
 #[tokio::test]

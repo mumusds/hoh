@@ -1623,3 +1623,87 @@ fn test_011_05_s2bp_fix2_reuse_a_held_id_stays_held_until_its_own_completion() {
         );
     }
 }
+
+#[test]
+fn test_011_05_s2bp_lead_dup_an_identical_replay_of_a_completed_ids_item_frame_is_a_duplicate() {
+    // DC-S2BP-REUSE-DUP (the lead's ruling on fix 2's question; CR-054 section 3.8: duplicate handling unchanged;
+    // AC-011-05: a repeat makes no duplicate block): an item/started or item/completed identical (method and params) to
+    // one already processed under a terminal id is a duplicate, as codex-app-server-v1's dedup drops it: nothing
+    // published, no ID_REUSED, no gap. Any other later frame naming the id stays a reuse: a delta, or an item frame
+    // differing in any member of its params (here one counter). A streamed commentary, a final answer shown whole and a
+    // hidden one (its notice), with and without coalescing.
+    for coalescing in [false, true] {
+        for (label, frames, block) in [
+            ("commentary", commentary("x", 1), "message/x"),
+            (
+                "shown answer",
+                answer_frames("x", 1, true, Value::Null),
+                "message/x",
+            ),
+            (
+                "hidden answer",
+                answer_frames("x", 1, true, hidden()),
+                "message/x",
+            ),
+        ] {
+            let run = |extra: &[Value]| {
+                let mut n = held(coalescing);
+                let mut parts = feed_all(&mut n, &frames);
+                for (i, frame) in extra.iter().enumerate() {
+                    parts.extend(n.feed(frame, 20 + i as u64));
+                }
+                parts.extend(n.flush());
+                parts
+            };
+            let items: Vec<Value> = frames
+                .iter()
+                .map(|(_, f)| f.clone())
+                .filter(|f| f["method"] != "item/agentMessage/delta")
+                .collect();
+            assert_eq!(
+                items.len(),
+                2,
+                "{label}: its item/started and item/completed"
+            );
+            let baseline = run(&[]);
+            assert!(
+                reused(&baseline).is_empty() && gaps_on(&baseline, block).is_empty(),
+                "{label}, coalescing {coalescing}: {baseline:?}"
+            );
+            for replay in [
+                vec![items[1].clone()],
+                vec![items[0].clone()],
+                items.clone(),
+                vec![items[1].clone(), items[1].clone()],
+            ] {
+                assert_eq!(
+                    run(&replay),
+                    baseline,
+                    "{label}, coalescing {coalescing}: an identical replay is a duplicate"
+                );
+            }
+            let mut changed = items[1].clone();
+            changed["params"]["contentTokenCount"] = json!(8);
+            let reuses = [changed, delta("x", "S2BP_REPLAYED_DELTA\n")];
+            for reuse in reuses {
+                let parts = run(std::slice::from_ref(&reuse));
+                assert!(
+                    !reused(&parts).is_empty(),
+                    "{label}, coalescing {coalescing}: {reuse} is a reuse: {parts:?}"
+                );
+                assert_eq!(
+                    gaps_on(&parts, block)
+                        .iter()
+                        .map(|p| p.activity.as_deref())
+                        .collect::<Vec<_>>(),
+                    [Some(hold::ID_REUSED)],
+                    "{label}, coalescing {coalescing}: {reuse}: {parts:?}"
+                );
+                assert!(
+                    !parts.iter().any(|p| p.text.contains("S2BP_REPLAYED_DELTA")),
+                    "{label}, coalescing {coalescing}: {parts:?}"
+                );
+            }
+        }
+    }
+}
