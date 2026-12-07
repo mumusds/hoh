@@ -92,7 +92,7 @@ fn fix2_turn_rule5_uses_verdict_pass_including_cancelled_p6c() {
     assert_eq!(
         cancel.turn().outcome,
         Outcome::Started {
-            pid: 42,
+            pid: Some(42),
             terminal: Some(End::Cancelled)
         }
     );
