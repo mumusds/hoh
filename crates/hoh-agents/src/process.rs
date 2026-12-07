@@ -1019,7 +1019,9 @@ async fn drain_stderr<R: AsyncRead + Unpin>(
 
 /// The stdout reader over `bytes` with the public channel `public` (DC-S2BP-ONE-VERDICT, for unit tests elsewhere in
 /// the crate): every event it hands on with its verdict, in order, and every part `receiver` got, drained as the reader
-/// publishes. Without a receiver the channel's queue is closed from the start (its receiver dropped).
+/// publishes. Without a receiver the channel's queue is closed from the start (its receiver dropped). The reader, the
+/// writer of `bytes`, the event collector and the drain are futures of the calling task, never spawned tasks
+/// (S2BP-LEAD-01: host::begun's spawn scan).
 #[cfg(test)]
 pub(crate) async fn read_stdout_for_test(
     bytes: &[u8],
@@ -1038,8 +1040,18 @@ pub(crate) async fn read_stdout_for_test(
     );
     let (events, mut rx) = mpsc::channel(1 << 16);
     let (_stop, abandoned) = watch::channel(false);
-    let task = tokio::spawn(read_stdout(reader, events, abandoned, Some(public)));
-    let drain = tokio::spawn(async move {
+    let writer = async move {
+        write.write_all(bytes).await.expect("the reader reads");
+        drop(write);
+    };
+    let collect = async move {
+        let mut delivered = Vec::new();
+        while let Some(event) = rx.recv().await {
+            delivered.push(event);
+        }
+        delivered
+    };
+    let drain = async move {
         let mut parts = Vec::new();
         let Some(mut receiver) = receiver else {
             return parts;
@@ -1049,15 +1061,16 @@ pub(crate) async fn read_stdout_for_test(
             parts.push(pending.part);
         }
         parts
-    });
-    write.write_all(bytes).await.expect("the reader reads");
-    drop(write);
-    let mut delivered = Vec::new();
-    while let Some(event) = rx.recv().await {
-        delivered.push(event);
-    }
-    task.await.expect("the reader ends");
-    (delivered, drain.await.expect("the drain ends"))
+    };
+    // join! drops each future as it completes: the reader's end drops its event sender and its publisher, which ends
+    // the collector and the drain.
+    let (_report, (), delivered, parts) = tokio::join!(
+        read_stdout(reader, events, abandoned, Some(public)),
+        writer,
+        collect,
+        drain
+    );
+    (delivered, parts)
 }
 
 #[cfg(test)]
