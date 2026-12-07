@@ -604,6 +604,45 @@ class AdapterLivePublicStreams(Harness):
                 self.assertEqual('missing_contradicted' in detail, expected=='FAIL',detail)
 
 
+
+class AdapterLiveRows(unittest.TestCase):
+    """The normative row precedence, including each BLOCKED row and the fail-closed default."""
+    def test_fix2_row_e_exemptions_use_the_fault_citation(self):
+        sys.path.insert(0,str(ROOT/'scripts/product'))
+        import adapter_live
+        for tag, later, expected in [
+            ('quota', 'auth_response_not_observed', 'BLOCKED'),
+            ('service', 'missing_reply_after_fault', 'BLOCKED'),
+            ('auth', 'service_response_not_observed', 'FAIL'),
+        ]:
+            with self.subTest(tag=tag):
+                value=streams(cancel='BLOCKED')
+                value['fields']['cancel']={'status':'BLOCKED','row':'E',
+                    'reasons':[f'after {tag} frame recorded.rule (claude) of A at stdout.jsonl:2@100', later]}
+                status,detail=adapter_live.publicstreams_row(value,{'claude'})
+                self.assertEqual(status,expected,detail)
+
+    def test_fix2_every_verdict_row_and_fail_before_blocked(self):
+        sys.path.insert(0,str(ROOT/'scripts/product'))
+        import adapter_live
+        cases=[
+            ({'a':['broken product action'],'d':['login refusal']},'FAIL','(a)'),
+            ({'b':['auth contradiction'],'f':['doctor failure set']},'FAIL','(b)'),
+            ({'c':['terminal outside allowed table'],'e':['fault cancelled']},'FAIL','(c)'),
+            ({'pass':['observed success']},'PASS','observed success'),
+            ({'d':['supported login refusal']},'BLOCKED','(d)'),
+            ({'e':['agent output missing after service fault']},'BLOCKED','(e)'),
+            ({'f':['doctor failures all supported by recorded frames']},'BLOCKED','(f)'),
+            ({},'FAIL','(g)'),
+            ({'g':['unknown observation']},'FAIL','(g)'),
+        ]
+        for facts,status,prefix in cases:
+            with self.subTest(facts=facts):
+                got,detail=adapter_live.decide_row(facts)
+                self.assertEqual(got,status,detail)
+                self.assertTrue(detail.startswith(prefix),detail)
+
+
 def claude_frames(*kinds):
     """claude raw frames: its session, then `auth`, `quota` or `end` frames."""
     frames=[{'type':'system','subtype':'init','session_id':'native-doc-claude'}]
