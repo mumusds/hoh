@@ -171,18 +171,142 @@ pub enum Row {
     G,
 }
 
+/// A FAIL row of the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailRow {
+    A,
+    B,
+    C,
+    G,
+}
+
+/// A BLOCKED row of the table (row (f) is the doctor row, decided by adapter_live.py).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockedRow {
+    D,
+    E,
+}
+
+/// DC-S2C-ROWS rev 2: where a BLOCKED conclusion comes from, relative to the turn it is the verdict of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// The turn's own refusal ((d)) or a fault frame of the turn's own family ((e)).
+    Own,
+    /// (d) inherited from the turn this one waited for (note (ii)).
+    Cascade { upstream: String },
+    /// (e) after a fault frame of another family (DC-S2-EVIDENCE (6)).
+    Sibling,
+}
+
+impl Origin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Origin::Own => "own",
+            Origin::Cascade { .. } => "cascade",
+            Origin::Sibling => "sibling",
+        }
+    }
+}
+
+/// What backs a BLOCKED conclusion: (d) the probe's MISSING or a cited auth frame's latch; (e) the fault frame's label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CauseTag {
+    ProbeMissing,
+    Latch,
+    Auth,
+    Quota,
+    Service,
+}
+
+impl CauseTag {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CauseTag::ProbeMissing => "probe_missing",
+            CauseTag::Latch => "latch",
+            CauseTag::Auth => "auth",
+            CauseTag::Quota => "quota",
+            CauseTag::Service => "service",
+        }
+    }
+
+    fn of(tag: Tag) -> CauseTag {
+        match tag {
+            Tag::Auth => CauseTag::Auth,
+            Tag::Quota => CauseTag::Quota,
+            Tag::Service => CauseTag::Service,
+        }
+    }
+}
+
+/// The typed fact of a BLOCKED verdict, set only by the deciding row and never parsed from reason text:
+/// `auth_subject` is the agent whose login the conclusion is about (the contradiction rule (5) reads only it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cause {
+    pub origin: Origin,
+    pub tag: CauseTag,
+    pub agent: String,
+    pub auth_subject: Option<String>,
+}
+
+/// A verdict is built by [`passed`], [`failed`] or [`blocked`] only (its private field keeps literals out of other
+/// modules): a BLOCKED verdict without its cause does not compile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
     pub status: Status,
     pub row: Row,
     pub reasons: Vec<String>,
+    /// `Some` exactly for BLOCKED.
+    pub cause: Option<Cause>,
+    sealed: (),
 }
 
-fn decided(status: Status, row: Row, reasons: Vec<String>) -> Verdict {
+/// The PASS verdict (no cause).
+pub fn passed() -> Verdict {
     Verdict {
-        status,
-        row,
+        status: Status::Pass,
+        row: Row::Pass,
+        reasons: Vec::new(),
+        cause: None,
+        sealed: (),
+    }
+}
+
+fn failed(row: FailRow, reasons: Vec<String>) -> Verdict {
+    Verdict {
+        status: Status::Fail,
+        row: match row {
+            FailRow::A => Row::A,
+            FailRow::B => Row::B,
+            FailRow::C => Row::C,
+            FailRow::G => Row::G,
+        },
         reasons,
+        cause: None,
+        sealed: (),
+    }
+}
+
+fn blocked(row: BlockedRow, reasons: Vec<String>, cause: Cause) -> Verdict {
+    Verdict {
+        status: Status::Blocked,
+        row: match row {
+            BlockedRow::D => Row::D,
+            BlockedRow::E => Row::E,
+        },
+        reasons,
+        cause: Some(cause),
+        sealed: (),
+    }
+}
+
+/// The turn's own (d) cause: its family's agent is the subject.
+fn own_login(turn: &Turn, tag: CauseTag) -> Cause {
+    let agent = turn.family.agent().to_owned();
+    Cause {
+        origin: Origin::Own,
+        tag,
+        auth_subject: Some(agent.clone()),
+        agent,
     }
 }
 
@@ -262,7 +386,7 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         && conclusion.is_none()
         && turn.probe != Probe::Missing
     {
-        return decided(Status::Pass, Row::Pass, Vec::new());
+        return passed();
     }
     // (a) a product-action or pre-F assertion that does not hold. Without a fault cancel there is no F: every fact is
     // before it and is judged as it is (DC-S2-EVIDENCE (6)), except what a non-fault cancel left unobserved (note iii).
@@ -283,15 +407,14 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         })
         .collect();
     if !failing.is_empty() {
-        return decided(Status::Fail, Row::A, failing);
+        return failed(FailRow::A, failing);
     }
     // (b) misclassified or contradicted auth conclusions; the contradiction rule (5) on every auth conclusion (iv).
     let auth_evidence = !auth_frames.is_empty() || turn.probe == Probe::Missing;
     if auth_evidence && let Some(Conclusion::Other(why)) = &conclusion {
         let cited: Vec<String> = auth_frames.iter().map(|f| f.cite()).collect();
-        return decided(
-            Status::Fail,
-            Row::B,
+        return failed(
+            FailRow::B,
             vec![format!(
                 "auth_misclassified: {why} with {}",
                 if cited.is_empty() {
@@ -306,9 +429,8 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         && turn.probe == Probe::LoggedIn
         && auth_frames.is_empty()
     {
-        return decided(
-            Status::Fail,
-            Row::B,
+        return failed(
+            FailRow::B,
             vec![
                 "missing_contradicted: missing with the probe LOGGED_IN and no auth frame"
                     .to_owned(),
@@ -320,9 +442,8 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
     // only by judge_turns' PASS set. A controlled cancellation keeps its real Cancelled terminal here.
     let own_success = successful_end;
     if auth_conclusion && (turn.same_agent_success || own_success) {
-        return decided(
-            Status::Fail,
-            Row::B,
+        return failed(
+            FailRow::B,
             vec![format!(
                 "missing_contradicted: an auth conclusion on {} with a successful live session of it in this check",
                 turn.family.agent()
@@ -338,7 +459,7 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
             if conclusion == Some(Conclusion::Missing) {
                 why.push_str(" (missing_on_quota_frame)");
             }
-            return decided(Status::Fail, Row::C, vec![why]);
+            return failed(FailRow::C, vec![why]);
         }
     }
     // (d) a login refusal before start, backed by the probe's MISSING or a cited auth frame's latch; and its cascade.
@@ -349,13 +470,13 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         && !turn.raw_log
     {
         if turn.probe == Probe::Missing {
-            return decided(
-                Status::Blocked,
-                Row::D,
+            return blocked(
+                BlockedRow::D,
                 vec![format!(
                     "{reason}: login-status/{}.json MISSING",
                     turn.family.agent()
                 )],
+                own_login(turn, CauseTag::ProbeMissing),
             );
         }
         if let Some(latch) = turn
@@ -363,20 +484,28 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
             .as_ref()
             .filter(|f| f.family == turn.family && f.rule.tag == Tag::Auth)
         {
-            return decided(
-                Status::Blocked,
-                Row::D,
+            return blocked(
+                BlockedRow::D,
                 vec![format!("{reason}: the latch of {}", latch.cite())],
+                own_login(turn, CauseTag::Latch),
             );
         }
     }
     if let Outcome::NotStarted { upstream: up, .. } = &turn.outcome
         && let Some(v) = upstream
         && v.row == Row::D
+        && let Some(first) = &v.cause
     {
         let mut reasons = vec![format!("not started: {up} BLOCKED (d)")];
         reasons.extend(v.reasons.iter().cloned());
-        return decided(Status::Blocked, Row::D, reasons);
+        // A cascade of a cascade keeps the first origin's tag, agent and subject.
+        let cause = Cause {
+            origin: Origin::Cascade {
+                upstream: up.clone(),
+            },
+            ..first.clone()
+        };
+        return blocked(BlockedRow::D, reasons, cause);
     }
     // (e) an assertion that needs the agent's output after a fault cancel, the frame's rule matched and the terminal
     // allowed; a turn the same fault cancel kept from starting with it (note ii, item (6)).
@@ -405,7 +534,18 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         if terminal_allowed && (!needs.is_empty() || not_started) {
             let mut reasons = vec![format!("after {}", f.cite())];
             reasons.extend(needs);
-            return decided(Status::Blocked, Row::E, reasons);
+            let agent = f.family.agent().to_owned();
+            let cause = Cause {
+                origin: if f.family == turn.family {
+                    Origin::Own
+                } else {
+                    Origin::Sibling
+                },
+                tag: CauseTag::of(f.rule.tag),
+                auth_subject: (f.rule.tag == Tag::Auth).then(|| agent.clone()),
+                agent,
+            };
+            return blocked(BlockedRow::E, reasons, cause);
         }
     }
     // (g) the default: fail closed, with the notation of notes (ii) and (iii).
@@ -418,48 +558,85 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         }
         _ => "unknown_case".to_owned(),
     };
-    decided(Status::Fail, Row::G, vec![reason])
+    failed(FailRow::G, vec![reason])
 }
 
-/// The verdicts of a check's turns, each `NotStarted` one after the turn it waited for (the cascade, S2D-F-200).
-pub fn verdicts(turns: &[Turn]) -> Vec<Verdict> {
+/// The verdicts of a check's turns, one per turn. A turn is its attempts in order (a turn with no attempt row is one
+/// `Turn` with that outcome): every attempt is judged by [`verdict`] and the turn's verdict is [`worst`] of them
+/// (S2C-R-400); each `NotStarted` one is judged after the turn it waited for (the cascade, S2D-F-200).
+pub fn verdicts(turns: &[Vec<Turn>]) -> Vec<Verdict> {
     let mut out: Vec<Option<Verdict>> = vec![None; turns.len()];
     // Up to as many passes as turns: an upstream is judged before what waited for it.
     for _ in 0..=turns.len() {
-        for (i, turn) in turns.iter().enumerate() {
+        'turns: for (i, attempts) in turns.iter().enumerate() {
             if out[i].is_some() {
                 continue;
             }
-            let upstream = match &turn.outcome {
-                Outcome::NotStarted { upstream, .. } => {
-                    match turns.iter().position(|t| &t.name == upstream) {
-                        Some(j) if j != i => match &out[j] {
-                            Some(v) => Some(v.clone()),
-                            None => continue,
-                        },
-                        _ => None,
+            let mut judged = Vec::with_capacity(attempts.len());
+            for turn in attempts {
+                let upstream = match &turn.outcome {
+                    Outcome::NotStarted { upstream, .. } => {
+                        match turns
+                            .iter()
+                            .position(|t| t.first().is_some_and(|t| &t.name == upstream))
+                        {
+                            Some(j) if j != i => match &out[j] {
+                                Some(v) => Some(v.clone()),
+                                None => continue 'turns,
+                            },
+                            _ => None,
+                        }
                     }
-                }
-                _ => None,
-            };
-            out[i] = Some(verdict(turn, upstream.as_ref()));
+                    _ => None,
+                };
+                judged.push(verdict(turn, upstream.as_ref()));
+            }
+            out[i] = Some(worst(judged));
         }
     }
     out.into_iter()
         .zip(turns)
         .map(|(v, t)| {
             v.unwrap_or_else(|| {
-                decided(
-                    Status::Fail,
-                    Row::G,
+                failed(
+                    FailRow::G,
                     vec![format!(
                         "turn_not_started ({}: a cycle of upstreams)",
-                        t.name
+                        t.first().map_or("", |t| t.name.as_str())
                     )],
                 )
             })
         })
         .collect()
+}
+
+/// A turn's verdict from its attempts' verdicts (S2C-R-400): FAIL over BLOCKED over PASS; the first attempt with the
+/// worst status decides (its row, reasons and cause). A turn without any verdict is fail closed.
+pub fn worst(attempts: Vec<Verdict>) -> Verdict {
+    let rank = |s: Status| match s {
+        Status::Fail => 2,
+        Status::Blocked => 1,
+        Status::Pass => 0,
+    };
+    let n = attempts.len();
+    let Some(top) = attempts.iter().map(|v| rank(v.status)).max() else {
+        return failed(
+            FailRow::G,
+            vec!["unknown_case: a turn without attempts".to_owned()],
+        );
+    };
+    let Some((k, mut v)) = attempts
+        .into_iter()
+        .enumerate()
+        .find(|(_, v)| rank(v.status) == top)
+    else {
+        return failed(FailRow::G, vec!["unknown_case".to_owned()]);
+    };
+    if n > 1 && v.status != Status::Pass {
+        v.reasons
+            .push(format!("decided by attempt {} of {n}", k + 1));
+    }
+    v
 }
 
 /// The row's status from its fields (ADR-043:167; decision 6 "四个字段混合时"): any FAIL is FAIL, all PASS is PASS,
@@ -477,6 +654,24 @@ pub fn row(fields: &[Status]) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DC-S2C-ROWS rev 2 (4): these tests' `verdict` and `verdicts` shadow the module's; every verdict they reach with a
+    /// BLOCKED turn is also written by the driver's serialisation and checked through adapter_live.py.
+    fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
+        let v = super::verdict(turn, upstream);
+        super::super::parity::exported(
+            &[(turn.name.clone(), turn.family.agent().to_owned())],
+            std::slice::from_ref(&v),
+        )
+        .unwrap();
+        v
+    }
+
+    fn verdicts(turns: &[Vec<Turn>]) -> Vec<Verdict> {
+        let v = super::verdicts(turns);
+        super::super::parity::exported(&super::super::parity::names_of(turns), &v).unwrap();
+        v
+    }
 
     fn frame(family: Family, id: &'static str, tag: Tag) -> Fault {
         Fault {
@@ -707,7 +902,7 @@ mod tests {
         };
         let mut upstream = refused();
         upstream.probe = Probe::Missing;
-        let all = verdicts(&[waited.clone(), upstream]);
+        let all = verdicts(&[vec![waited.clone()], vec![upstream]]);
         assert_eq!(
             (all[0].status, all[0].row),
             (Status::Blocked, Row::D),
@@ -721,7 +916,7 @@ mod tests {
         // And what waited for that one is not BLOCKED either: turn_not_started.
         let mut unknown = refused();
         unknown.probe = Probe::Unknown;
-        let all = verdicts(&[waited, unknown]);
+        let all = verdicts(&[vec![waited], vec![unknown]]);
         assert_eq!(
             (all[0].status, all[0].row),
             (Status::Fail, Row::G),
@@ -811,10 +1006,7 @@ mod tests {
             same_agent_success: false,
             assertions: Vec::new(),
         };
-        let v = verdict(
-            &t,
-            Some(&decided(Status::Fail, Row::A, vec!["x".to_owned()])),
-        );
+        let v = verdict(&t, Some(&failed(FailRow::A, vec!["x".to_owned()])));
         assert_eq!((v.status, v.row), (Status::Fail, Row::G), "{v:?}");
         assert_eq!(
             v.reasons,
@@ -972,7 +1164,7 @@ mod tests {
             same_agent_success: false,
             assertions: Vec::new(),
         };
-        let missed = verdicts(&[dev.clone(), waiter("developer")]);
+        let missed = verdicts(&[vec![dev.clone()], vec![waiter("developer")]]);
         assert_eq!(
             (missed[1].status, missed[1].row),
             (Status::Fail, Row::G),
@@ -982,7 +1174,7 @@ mod tests {
             missed[1].reasons[0].starts_with("turn_not_started"),
             "{missed:?}"
         );
-        let hit = verdicts(&[dev, waiter("claude")]);
+        let hit = verdicts(&[vec![dev], vec![waiter("claude")]]);
         assert_eq!(
             (hit[1].status, hit[1].row),
             (Status::Blocked, Row::D),
@@ -1002,5 +1194,150 @@ mod tests {
         let v = verdict(&t, None);
         assert_eq!((v.status, v.row), (Status::Fail, Row::C), "{v:?}");
         assert!(v.reasons[0].contains("missing_on_quota_frame"), "{v:?}");
+    }
+
+    fn cause(origin: Origin, tag: CauseTag, agent: &str, subject: Option<&str>) -> Option<Cause> {
+        Some(Cause {
+            origin,
+            tag,
+            agent: agent.to_owned(),
+            auth_subject: subject.map(str::to_owned),
+        })
+    }
+
+    /// DC-S2C-ROWS rev 2 (1): the deciding row sets the typed cause; PASS and the FAIL rows have none.
+    #[test]
+    fn fix3_the_deciding_row_sets_the_cause_and_its_auth_subject_r450() {
+        let mut t = refused();
+        t.probe = Probe::Missing;
+        let v = verdict(&t, None);
+        assert_eq!(
+            v.cause,
+            cause(
+                Origin::Own,
+                CauseTag::ProbeMissing,
+                "claude",
+                Some("claude")
+            )
+        );
+        let mut latched = refused();
+        latched.latch = Some(auth());
+        assert_eq!(
+            verdict(&latched, None).cause,
+            cause(Origin::Own, CauseTag::Latch, "claude", Some("claude"))
+        );
+        // The cascade copies the upstream's cause; a cascade of a cascade keeps the first origin's subject.
+        let waiter = |name: &str, family: Family, upstream: &str| Turn {
+            name: name.to_owned(),
+            family,
+            probe: Probe::LoggedIn,
+            outcome: Outcome::NotStarted {
+                upstream: upstream.to_owned(),
+                cause: "refused before start".to_owned(),
+            },
+            raw_log: false,
+            frames: Vec::new(),
+            cancel: None,
+            latch: None,
+            same_agent_success: false,
+            assertions: Vec::new(),
+        };
+        let all = verdicts(&[
+            vec![waiter("codex", Family::CodexAppServer, "pi")],
+            vec![waiter("pi", Family::Pi, "claude")],
+            vec![t],
+        ]);
+        assert_eq!(
+            all[1].cause,
+            cause(
+                Origin::Cascade {
+                    upstream: "claude".to_owned()
+                },
+                CauseTag::ProbeMissing,
+                "claude",
+                Some("claude")
+            )
+        );
+        assert_eq!(
+            all[0].cause,
+            cause(
+                Origin::Cascade {
+                    upstream: "pi".to_owned()
+                },
+                CauseTag::ProbeMissing,
+                "claude",
+                Some("claude")
+            )
+        );
+        // (e): own or sibling by the fault frame's family; the subject only for an auth frame, the frame's agent.
+        let own = verdict(&quota_cancelled(), None);
+        assert_eq!(
+            own.cause,
+            cause(Origin::Own, CauseTag::Quota, "claude", None)
+        );
+        let mut sibling = quota_cancelled();
+        sibling.family = Family::Pi;
+        sibling.frames.clear();
+        assert_eq!(
+            verdict(&sibling, None).cause,
+            cause(Origin::Sibling, CauseTag::Quota, "claude", None)
+        );
+        let service = frame(
+            Family::Claude,
+            "claude.assistant.server_error",
+            Tag::Service,
+        );
+        sibling.cancel = Some(Cancel::Fault(service));
+        assert_eq!(
+            verdict(&sibling, None).cause,
+            cause(Origin::Sibling, CauseTag::Service, "claude", None)
+        );
+        sibling.cancel = Some(Cancel::Fault(auth()));
+        assert_eq!(
+            verdict(&sibling, None).cause,
+            cause(Origin::Sibling, CauseTag::Auth, "claude", Some("claude"))
+        );
+        let mut own_auth = quota_cancelled();
+        own_auth.frames = vec![auth()];
+        own_auth.cancel = Some(Cancel::Fault(auth()));
+        assert_eq!(
+            verdict(&own_auth, None).cause,
+            cause(Origin::Own, CauseTag::Auth, "claude", Some("claude"))
+        );
+        // PASS and every FAIL row: no cause.
+        assert_eq!(verdict(&passing(), None).cause, None);
+        let mut failing = quota_cancelled();
+        failing.assertions[1].seen = Seen::Fails("broken".to_owned());
+        assert_eq!(verdict(&failing, None).cause, None);
+        let mut unknown = refused();
+        unknown.probe = Probe::Unknown;
+        assert_eq!(verdict(&unknown, None).cause, None);
+    }
+
+    /// S2C-R-400: a turn's verdict is the worst of its attempts' verdicts, the first such attempt deciding.
+    #[test]
+    fn fix3_a_turns_verdict_is_the_worst_attempt_r400() {
+        let pass = verdict(&passing(), None);
+        let blocked = verdict(&quota_cancelled(), None);
+        let mut broken = quota_cancelled();
+        broken.assertions[1].seen = Seen::Fails("broken".to_owned());
+        let fail = verdict(&broken, None);
+        assert_eq!(worst(vec![pass.clone()]), pass);
+        let v = worst(vec![pass.clone(), blocked.clone()]);
+        assert_eq!(
+            (v.status, v.row, v.cause),
+            (Status::Blocked, Row::E, blocked.cause.clone())
+        );
+        assert_eq!(
+            v.reasons.last().map(String::as_str),
+            Some("decided by attempt 2 of 2")
+        );
+        let v = worst(vec![blocked.clone(), fail.clone(), blocked]);
+        assert_eq!((v.status, v.row, v.cause), (Status::Fail, Row::A, None));
+        assert_eq!(v.reasons[0], fail.reasons[0]);
+        assert_eq!(worst(Vec::new()).row, Row::G);
+        // verdicts() judges every attempt of a turn.
+        let all = verdicts(&[vec![passing(), broken]]);
+        assert_eq!((all[0].status, all[0].row), (Status::Fail, Row::A));
     }
 }

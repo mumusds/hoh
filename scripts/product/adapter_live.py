@@ -26,7 +26,7 @@
 
 No agent is executed here, and no environment value is written (names only)."""
 from __future__ import annotations
-import argparse, fcntl, hashlib, json, os, re, subprocess, sys
+import argparse, fcntl, hashlib, json, os, subprocess, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -235,8 +235,12 @@ def write_json(path: Path, data) -> None:
 # (f) is doctor's recomputed failure set. (g) is explicit and fail closed.
 ROW_TABLE = (('a', 'FAIL'), ('b', 'FAIL'), ('c', 'FAIL'), ('pass', 'PASS'),
              ('d', 'BLOCKED'), ('e', 'BLOCKED'), ('f', 'BLOCKED'), ('g', 'FAIL'))
-ROW_E_EXEMPTIONS = frozenset(('quota', 'service'))
-PUBLIC_FIELDS = (('claude', 'claude'), ('codex', 'codex'), ('pi', 'pi'), ('cancel', 'claude'))
+# DC-S2C-ROWS rev 2: the verdict file's four fields and the closed shapes of each (verdict.rs's typed Verdict as the
+# driver serialises it, driver.rs field_json / cause_json). A field that is none of them fails closed into (a).
+PUBLIC_FIELDS = ('claude', 'codex', 'pi', 'cancel')
+FIELD_ROWS = {'PASS': ('Pass',), 'FAIL': ('A', 'B', 'C', 'G'), 'BLOCKED': ('D', 'E')}
+CAUSE_SHAPES = {'D': (('own', 'cascade'), ('probe_missing', 'latch')),
+                'E': (('own', 'sibling'), ('auth', 'quota', 'service'))}
 
 
 def decide_row(reasons: dict[str, list[str]]) -> tuple[str, str]:
@@ -248,22 +252,39 @@ def decide_row(reasons: dict[str, list[str]]) -> tuple[str, str]:
     return 'FAIL', '(g) unknown_case'
 
 
-def auth_contradiction(field: dict, agent: str, succeeded: set) -> bool:
-    """Usage note (iv): D and auth-cancelled E count; quota/service E are named exemptions."""
-    if field.get('status') != 'BLOCKED' or agent not in succeeded:
-        return False
-    row = str(field.get('row', '')).upper()
-    reasons = field.get('reasons', [])
-    if row == 'E':
-        # verdict.rs puts the fault citation first; later assertion names are not auth evidence.
-        citation = str(reasons[0]) if reasons else ''
-        matched = re.search(r'\b(auth|quota|service) frame\b', citation)
-        tag = matched.group(1) if matched else None
-        if tag in ROW_E_EXEMPTIONS:
-            return False
-        return tag == 'auth'
-    return row == 'D' or any(word in ' '.join(map(str, reasons))
-                             for word in ('BLOCKED_AUTH', 'auth', 'Login', 'missing'))
+def field_problem(field) -> str | None:
+    """DC-S2C-ROWS rev 2 (3): why a publicstreams field is not one of the table's shapes, or None. PASS has row Pass and
+    no cause; FAIL a FAIL row and no cause; BLOCKED row D or E and a cause from the closed sets, D with its auth subject
+    (the agent the refusal is about), E with an auth subject exactly when its fault frame is auth, the frame's agent."""
+    if not isinstance(field, dict):
+        return 'absent' if field is None else 'not an object'
+    status, row, cause = field.get('status'), field.get('row'), field.get('cause')
+    if status not in FIELD_ROWS:
+        return f'status {status!r}'
+    if row not in FIELD_ROWS[status]:
+        return f'{status} with row {row!r}'
+    if status != 'BLOCKED':
+        return None if cause is None else f'{status} with a cause'
+    if not isinstance(cause, dict):
+        return f'BLOCKED ({row}) without a cause'
+    origin, tag, agent, subject = (cause.get(k) for k in ('origin', 'tag', 'agent', 'auth_subject'))
+    keys = {'origin', 'tag', 'agent', 'auth_subject'} | ({'upstream'} if origin == 'cascade' else set())
+    if set(cause) != keys:
+        return f'cause keys {sorted(cause)}'
+    origins, tags = CAUSE_SHAPES[row]
+    if origin not in origins or tag not in tags:
+        return f'{row} with origin {origin!r} and tag {tag!r}'
+    if origin == 'cascade' and not (isinstance(cause['upstream'], str) and cause['upstream'] in PUBLIC_FIELDS):
+        return f"cascade from {cause['upstream']!r}"
+    if agent not in AGENTS or (subject is not None and subject not in AGENTS):
+        return f'cause agent {agent!r}, auth_subject {subject!r}'
+    if row == 'D' and subject is None:
+        return 'D without an auth subject'
+    if row == 'E' and (subject is not None) != (tag == 'auth'):
+        return f'E with tag {tag!r} and auth_subject {subject!r}'
+    if subject is not None and subject != agent:
+        return f'auth_subject {subject!r} is not the cause agent {agent!r}'
+    return None
 
 
 def scenario_successes(verdicts: dict, *, exclude: str) -> set:
@@ -388,6 +409,21 @@ def doctor_row(scenario: Path, verdict: dict, snapshot: dict, logins: dict, succ
         check = ((live.get('agents') or {}).get(agent) or {}).get('auth_check')
         if probe == 'MISSING' and check == 'verified':
             facts['b'].append(f'missing_contradicted: {agent}: login-status/{agent}.json MISSING and auth_check verified')
+    # DC-S2C-ROWS rev 2 (5): a verified agent whose own live turn has a tagged frame is not PASS (verdict.rs's PASS
+    # precondition): auth evidence with its own success, or a quota/service frame against its SETTLED end.
+    tagged_verified = []
+    for agent in AGENTS:
+        if ((live.get('agents') or {}).get(agent) or {}).get('auth_check') != 'verified':
+            continue
+        for family, name, line, rid, tag in frames[agent]:
+            tagged_verified.append(agent)
+            at = f'{rid} at doctor-live/{agent}/{name}:{line}'
+            if tag == 'auth':
+                facts['b'].append(f'missing_contradicted: {agent}: an auth frame ({at}) in its own verified live turn')
+            elif not live_faults.allowed(family, (rid, tag), None, 'SETTLED'):
+                facts['c'].append(f'{agent}: {at} in its verified live turn, which ended SETTLED: not in the allowed table')
+            else:
+                facts['g'].append(f'{agent}: {at} ({tag}) in its verified live turn')
     for agent in list(auth_fail) + missing:
         record = ((live.get('agents') or {}).get(agent) or {}).get('live') or {}
         for family, name, line, rid, tag in frames[agent]:
@@ -401,7 +437,7 @@ def doctor_row(scenario: Path, verdict: dict, snapshot: dict, logins: dict, succ
         return any(t[4] in ('auth', 'quota', 'service') for t in frames[agent])
     verified_n = sum(1 for agent in AGENTS
                      if ((live.get('agents') or {}).get(agent) or {}).get('auth_check') == 'verified')
-    if verified_n > 0 and not auth_fail and all(supported(a) for a in missing):
+    if verified_n > 0 and not auth_fail and not tagged_verified and all(supported(a) for a in missing):
         facts['pass'].append(verdict.get('detail') or 'verified live session')
     if (auth_fail or missing) and all(supported(a) for a in list(auth_fail) + missing):
         facts['f'] = [f'{a}: {cite(a)}; login-status/{a}.json {(logins.get(a) or {}).get("conclusion")}'
@@ -419,35 +455,42 @@ def doctor_row(scenario: Path, verdict: dict, snapshot: dict, logins: dict, succ
 # ---------------------------------------------------------------- post
 
 def publicstreams_row(verdict: dict, succeeded: set | None = None) -> tuple[str, str]:
-    """The four turn fields use the same ordered rows, with every usage-note (iv) exemption explicit."""
+    """The four turn fields by the same ordered rows (DC-S2C-ROWS rev 2): each field validated first, and usage note
+    (iv)'s contradiction read from the typed cause's auth_subject alone (quota/service (e) have none)."""
     fields = verdict.get('fields') if isinstance(verdict.get('fields'), dict) else {}
     if verdict.get('status') in ('BLOCKED', 'NOT_RUN') and not fields:
         # Check-level prerequisites (usage note i) have no turn facts.
         return verdict['status'], verdict.get('detail', '')
-    statuses = [(fields.get(name) or {}).get('status') for name, _ in PUBLIC_FIELDS]
     facts = {row: [] for row, _ in ROW_TABLE}
     detail = verdict.get('detail') or 'four public stream fields'
-    if any(s not in ('PASS', 'BLOCKED', 'FAIL') for s in statuses):
-        facts['a'].append(f'the verdict lacks its four fields: {detail}')
+    # Every field is validated first; a malformed one fails closed and no other fact of it is read.
+    valid = {}
+    for name in PUBLIC_FIELDS:
+        problem = field_problem(fields.get(name))
+        if problem:
+            facts['a'].append(f'malformed field facts: {name}: {problem}')
+        else:
+            valid[name] = fields[name]
+    statuses = [field['status'] for field in valid.values()]
     aggregate = 'FAIL' if 'FAIL' in statuses else 'PASS' if all(s == 'PASS' for s in statuses) else 'BLOCKED'
-    if aggregate != verdict.get('status'):
+    if len(valid) == len(PUBLIC_FIELDS) and aggregate != verdict.get('status'):
         facts['a'].append(f"the verdict says {verdict.get('status')} but its fields make {aggregate}: {detail}")
-    if aggregate == 'PASS':
+    if aggregate == 'PASS' and len(valid) == len(PUBLIC_FIELDS):
         ran = {s.get('agent') for s in verdict.get('sessions', []) if isinstance(s, dict) and s.get('session_id')}
         if not set(AGENTS) <= ran:
             facts['a'].append(f'PASS without the live sessions of the three agents: {detail}')
         facts['pass'].append(detail)
-    for name, agent in PUBLIC_FIELDS:
-        field = fields.get(name) or {}
-        if auth_contradiction(field, agent, succeeded or set()):
-            facts['b'].append(f'missing_contradicted: {name} ({agent}) contradicted by another scenario')
-        if field.get('status') == 'FAIL':
-            row = str(field.get('row', 'a')).lower()
-            # A field failure must beat any unrelated blocked field, including an unknown-case failure.
-            facts[row if row in ('a', 'b', 'c') else 'a'].append(f'{name} FAIL: {field.get("reasons", [])}')
-        elif field.get('status') == 'BLOCKED':
-            row = str(field.get('row', 'e')).lower()
-            facts[row if row in ('d', 'e') else 'e'].append(f'{name}: {field.get("reasons", [])}')
+    for name, field in valid.items():
+        row, subject = field['row'].lower(), (field.get('cause') or {}).get('auth_subject')
+        # The contradiction rule (5) reads the typed subject only: the agent whose login the conclusion is about.
+        if field['status'] == 'BLOCKED' and subject is not None and subject in (succeeded or set()):
+            facts['b'].append(f'missing_contradicted: {name}: an auth conclusion on {subject} with its successful '
+                              f'live session in another scenario')
+        if field['status'] == 'FAIL':
+            # A field failure beats any blocked field; its (g) is the post-assertion's fail-closed (a).
+            facts['a' if row == 'g' else row].append(f'{name} FAIL: {field.get("reasons", [])}')
+        elif field['status'] == 'BLOCKED':
+            facts[row].append(f'{name}: {field.get("reasons", [])}')
     facts['g'].append(f'unknown_case: {detail}')
     return decide_row(facts)
 

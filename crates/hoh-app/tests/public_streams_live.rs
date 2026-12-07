@@ -34,6 +34,7 @@ mod public_streams_live {
     pub mod judge;
     pub mod login;
     pub mod observe;
+    pub mod parity;
     pub mod procs;
     pub mod rule_table;
     pub mod turn;

@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
 
+/// The facts of ONE attempt row of a turn (S2C-R-400: its own parts, raw file, frames and terminal), or of a turn with
+/// no attempt row at all (`attempt: None`). A turn is the [`turn_attempts`] of its rows, judged by [`judge_turns`].
 #[derive(Debug, Clone)]
 pub struct TurnFacts {
     pub name: String,
@@ -15,7 +17,12 @@ pub struct TurnFacts {
     pub family: Family,
     pub probe: Probe,
     pub staffing: Option<Value>,
-    pub attempts: Vec<Value>,
+    /// This attempt's own row (`attempt_id`, `pid`, `state`, `failure_reason`, `cancel_requested`).
+    pub attempt: Option<Value>,
+    /// The ids of the turn's attempts before this one, in order (set by [`turn_attempts`]).
+    pub earlier: Vec<String>,
+    /// The driver followed this attempt (sampled its process, read its parts and raw log); false for [`unfollowed`].
+    pub followed: bool,
     pub raw_file: String,
     pub raw_log: bool,
     pub frames: Vec<Fault>,
@@ -35,7 +42,9 @@ impl TurnFacts {
             family,
             probe,
             staffing: None,
-            attempts: Vec::new(),
+            attempt: None,
+            earlier: Vec::new(),
+            followed: true,
             raw_file: String::new(),
             raw_log: false,
             frames: Vec::new(),
@@ -49,7 +58,7 @@ impl TurnFacts {
         }
     }
     pub fn turn(&self) -> Turn {
-        let row = self.attempts.last();
+        let row = self.attempt.as_ref();
         let pid = row
             .and_then(|r| r["pid"].as_u64())
             .and_then(|p| u32::try_from(p).ok());
@@ -66,6 +75,15 @@ impl TurnFacts {
             Outcome::Started { pid, terminal: end }
         } else if let Some(refusal) = staffing_refusal(self.staffing.as_ref()) {
             refusal
+        } else if let Some(row) = row.filter(|r| r["state"] == "CANCELLED") {
+            // Cancelled before it had a process: kept from starting by the run's cancel (note (ii)), never a refusal.
+            Outcome::NotStarted {
+                upstream: String::new(),
+                cause: format!(
+                    "attempt {} cancelled before start",
+                    row["attempt_id"].as_str().unwrap_or_default()
+                ),
+            }
         } else if let Some(row) = row {
             let reason = row["failure_reason"]
                 .as_str()
@@ -95,6 +113,48 @@ impl TurnFacts {
         } else {
             Vec::new()
         };
+        // ADR-045 table row (a): a second Attempt that is not inside a fault cancel. Inside one, it follows a fault frame
+        // the driver cited on an earlier attempt of this turn and the same CancelRun covers it (decision 6 fixture).
+        let covered =
+            matches!(&self.cancel, Some(Cancel::Fault(f)) if self.earlier.contains(&f.attempt));
+        let id = row
+            .and_then(|r| r["attempt_id"].as_str())
+            .unwrap_or_default();
+        if !self.earlier.is_empty() {
+            assertions.push(Assertion::new(
+                "second_attempt",
+                Class::ProductAction,
+                if covered {
+                    Seen::Holds
+                } else {
+                    Seen::Fails(format!(
+                        "attempt {id} is attempt {} of the turn, outside any fault cancel",
+                        self.earlier.len() + 1
+                    ))
+                },
+            ));
+        }
+        // A started attempt the driver did not follow: a retry inside the fault cancel began after F, so what it would
+        // show needs the agent's output after F (NOT_OBSERVED); any other one fails closed (row (a)).
+        if !self.followed && pid.is_some() {
+            assertions.push(if covered {
+                Assertion::new(
+                    "followed",
+                    Class::NeedsAgentOutputAfterF,
+                    Seen::NotObserved(format!(
+                        "attempt {id} began after the fault frame the run was cancelled on; not followed"
+                    )),
+                )
+            } else {
+                Assertion::new(
+                    "followed",
+                    Class::ProductAction,
+                    Seen::Fails(format!(
+                        "attempt {id} was not followed by the driver: no observation of its process or reads"
+                    )),
+                )
+            });
+        }
         if pid.is_some()
             && self.cancel.is_some()
             && !matches!(self.cancel, Some(Cancel::AfterEnd(_)))
@@ -172,15 +232,63 @@ pub fn staffing_refusal(binding: Option<&Value>) -> Option<Outcome> {
     }
 }
 
+/// One turn's facts from the per-attempt facts of its rows in order (S2C-R-400): each attempt knows the ids of the
+/// earlier ones, and their tagged frames join its `prior_frames` (the latch a later refusal may follow). With no attempt
+/// row the turn is `template` alone.
+pub fn turn_attempts(template: TurnFacts, attempts: Vec<TurnFacts>) -> Vec<TurnFacts> {
+    if attempts.is_empty() {
+        return vec![template];
+    }
+    let mut earlier: Vec<String> = Vec::new();
+    let mut frames: Vec<Fault> = Vec::new();
+    attempts
+        .into_iter()
+        .map(|mut a| {
+            a.earlier.clone_from(&earlier);
+            a.prior_frames.extend(frames.iter().cloned());
+            earlier.push(
+                a.attempt
+                    .as_ref()
+                    .and_then(|r| r["attempt_id"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+            frames.extend(a.frames.iter().cloned());
+            a
+        })
+        .collect()
+}
+
+/// An attempt row the driver did not follow (its process, parts and reads were never observed): judged by its row alone
+/// and the `followed` input of [`TurnFacts::turn`], never by another attempt's observations (S2C-R-400).
+pub fn unfollowed(template: &TurnFacts, row: Value) -> TurnFacts {
+    let mut facts = template.clone();
+    facts.attempt = Some(row);
+    facts.followed = false;
+    facts.frames.clear();
+    facts.raw_log = false;
+    facts.raw_file.clear();
+    facts.assertions.clear();
+    facts
+}
+
 /// First derive successful sessions from PASS, including a controlled CANCELLED turn; then rule (5) across turns.
-/// No SETTLED shortcut and no self-contradiction against a turn's own session.
-pub fn judge_turns(facts: &[TurnFacts]) -> Vec<Verdict> {
-    let mut turns: Vec<_> = facts.iter().map(TurnFacts::turn).collect();
+/// No SETTLED shortcut and no self-contradiction against a turn's own session. Each element of `facts` is one turn's
+/// attempts ([`turn_attempts`]); every attempt is judged and the turn's verdict is the worst (S2C-R-400).
+pub fn judge_turns(facts: &[Vec<TurnFacts>]) -> Vec<Verdict> {
+    let agent = |turn: &[TurnFacts]| turn.first().map(|f| f.agent.clone());
+    let mut turns: Vec<Vec<Turn>> = facts
+        .iter()
+        .map(|t| t.iter().map(TurnFacts::turn).collect())
+        .collect();
     let first = verdict::verdicts(&turns);
-    for (i, turn) in turns.iter_mut().enumerate() {
-        turn.same_agent_success |= facts.iter().zip(&first).enumerate().any(|(j, (other, v))| {
-            i != j && other.agent == facts[i].agent && v.status == Status::Pass
+    for (i, attempts) in turns.iter_mut().enumerate() {
+        let success = facts.iter().zip(&first).enumerate().any(|(j, (other, v))| {
+            i != j && agent(other) == agent(&facts[i]) && v.status == Status::Pass
         });
+        for turn in attempts {
+            turn.same_agent_success |= success;
+        }
     }
     verdict::verdicts(&turns)
 }
