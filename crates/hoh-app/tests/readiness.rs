@@ -132,3 +132,176 @@ async fn test_031_02_unready_task_blocks_alone() -> R {
     host.shutdown().await;
     outcome
 }
+
+/// READY-01's world (FLAKE23-R-001, docs/adr/ADR-035.md decision 8): run R RUNNING on the committed revision (REQ-A,
+/// complete) that has no specification review yet, its planned TA (REQ-A) held as the readiness step leaves it
+/// (BLOCKED(READINESS_NOT_MET), `details.reasons` spec_review missing), TA's blocked reason `ta_reason` instead when
+/// given, and `rest(run, spec)` (SQL) for the rest of the world. The host's runner is the scripted Team, which takes
+/// work; on its first tick no task of R can move on, so R parks BLOCKED (for what `rest` blocks: READINESS_NOT_MET never
+/// blocks a run) and no review is opened in it (REQ-031 behaviour 3: none in BLOCKED). R, TA, the spec id and the host.
+async fn parked(
+    world: &World,
+    ta_reason: Option<&str>,
+    rest: impl Fn(&str, &str) -> String,
+) -> R<(String, String, String, hoh_app::host::Host)> {
+    world.configure(&[], "")?;
+    world.commit_project(&spec()[..1])?;
+    world.init_store().await?;
+    let spec_id = world.seed_spec_unreviewed()?;
+    let setup = world.start_plain_host(None).await?;
+    let run = world::start_run(&setup, "ready01", "做 A").await?;
+    world.staff(&run)?;
+    let ta = format!("{run}-TA");
+    let reason = ta_reason.unwrap_or("READINESS_NOT_MET");
+    world.exec(&format!(
+        "UPDATE runs SET state='RUNNING',revision=revision+1 WHERE run_id='{run}';
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq,blocked_reason) VALUES
+           ('{ta}','{run}','{spec_id}','BLOCKED','developer',1,1,'{reason}');
+         INSERT INTO task_requirements(task_id,requirement_id,spec_id) VALUES ('{ta}','REQ-A','{spec_id}');
+         INSERT INTO events(project_id,run_id,event_id,kind,payload_json,created_at) VALUES
+           (:p,'{run}','ready01-plan','plan.imported',json_object('run_id','{run}','tasks',json_array(
+             json_object('task_id','{ta}','paths',json_array('src/a')))),'2026-12-07T00:00:00Z'),
+           (:p,'{run}','ready01-blocked','task.blocked',json_object('task_id','{ta}','reason','{reason}',
+             'spec_revision',1,'details',json_object('reasons',json_array(json_object('reason','spec_review',
+             'ids',json_array(),'detail','missing')),'paths',json_array('src/a'))),'2026-12-07T00:00:00Z');
+         {}",
+        rest(&run, &spec_id)
+    ))?;
+    setup.shutdown().await;
+    let host = world
+        .team_host(
+            world::Team::working(|_| Vec::new(), Duration::from_secs(60)),
+            None,
+        )
+        .await?;
+    Ok((run, ta, spec_id, host))
+}
+
+/// A planned developer task `task` of run `run` on revision `spec` (REQ-A), BLOCKED for `reason`.
+fn blocked_task(run: &str, spec: &str, task: &str, seq: i64, reason: &str) -> String {
+    format!(
+        "INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq,blocked_reason) VALUES
+           ('{task}','{run}','{spec}','BLOCKED','developer',1,{seq},'{reason}');
+         INSERT INTO task_requirements(task_id,requirement_id,spec_id) VALUES ('{task}','REQ-A','{spec}');
+         INSERT INTO events(project_id,run_id,event_id,kind,payload_json,created_at) VALUES
+           (:p,'{run}','ready01-plan-{seq}','plan.imported',json_object('run_id','{run}','tasks',json_array(
+             json_object('task_id','{task}','paths',json_array('src/a')))),'2026-12-07T00:00:00Z');"
+    )
+}
+
+/// Task `task`'s state and blocked reason.
+fn task_state(world: &World, task: &str) -> R<String> {
+    world.query(&format!(
+        "SELECT state || ' ' || coalesce(blocked_reason, '-') FROM tasks WHERE task_id = '{task}'"
+    ))
+}
+
+/// The `kind` events of run `run`'s task `task`: their payloads in order.
+fn task_events(world: &World, run: &str, kind: &str, task: &str) -> R<Vec<Value>> {
+    world
+        .rows(&format!(
+            "SELECT payload_json FROM events WHERE run_id = '{run}' AND kind = '{kind}' \
+             AND json_extract(payload_json, '$.task_id') = '{task}' ORDER BY seq"
+        ))?
+        .iter()
+        .map(|r| {
+            Ok(serde_json::from_str(
+                r["payload_json"].as_str().unwrap_or("null"),
+            )?)
+        })
+        .collect()
+}
+
+/// READY-01 (TEST-031-04's family; REQ-031 behaviour 3 and 7, docs/adr/ADR-035.md decision 8): run R parked BLOCKED
+/// -- its planned TA BLOCKED(READINESS_NOT_MET) for the revision's missing specification review, TB BLOCKED on a
+/// question (NEED_DECISION) -- resumes once the review reports PASS, with no other input: the readiness step releases TA
+/// (task.unblocked to READY), the pace then finds a task that can move on and takes R back to RUNNING (run.resumed,
+/// ADR-025 decision 5), and TA is dispatched. TB's question stays unanswered and TB BLOCKED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_031_04_a_review_pass_releases_the_readiness_block_of_a_parked_run() -> R {
+    let world = World::new()?;
+    let (run, ta, spec, host) = parked(&world, None, |run, spec| {
+        blocked_task(run, spec, &format!("{run}-TB"), 2, "NEED_DECISION")
+    })
+    .await?;
+    let tb = format!("{run}-TB");
+    let outcome = async {
+        // Given: R parked BLOCKED for TB's question alone, TA held for the review, no review opened.
+        world
+            .until(
+                &format!("SELECT state || ' ' || blocked_reasons_json FROM runs WHERE run_id = '{run}'"),
+                "BLOCKED [\"NEED_DECISION\"]",
+                WAIT,
+            )
+            .await?;
+        assert_eq!(task_state(&world, &ta)?, "BLOCKED READINESS_NOT_MET");
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'spec_review.opened'"
+            ))?,
+            "0"
+        );
+        // When: the revision's review reports PASS (a CURRENT PASS report of the revision).
+        world.review_spec(&spec)?;
+        let reported = world.query(&format!(
+            "SELECT seq FROM events WHERE kind = 'spec_review.reported' AND json_extract(payload_json, '$.spec_id') = '{spec}'"
+        ))?;
+        // Then, with no command: TA released by the readiness step, R resumed, TA dispatched.
+        world
+            .until(
+                &format!(
+                    "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'task.unblocked' \
+                     AND json_extract(payload_json, '$.task_id') = '{ta}' AND seq > {reported}"
+                ),
+                "1",
+                WAIT,
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "READY-01: the review's PASS released nothing; TA is {:?} and R {:?}: {e}",
+                    task_state(&world, &ta),
+                    world.query(&format!("SELECT state FROM runs WHERE run_id = '{run}'"))
+                )
+            })?;
+        assert_eq!(
+            task_events(&world, &run, "task.unblocked", &ta)?,
+            [json!({"task_id": ta, "reason": "READINESS_NOT_MET", "to": "READY", "spec_revision": 1})]
+        );
+        world
+            .until(
+                &format!("SELECT count(*) > 0 FROM attempts WHERE task_id = '{ta}'"),
+                "1",
+                WAIT,
+            )
+            .await?;
+        let resumed: Vec<Value> = world
+            .rows(&format!(
+                "SELECT payload_json FROM events WHERE run_id = '{run}' AND kind = 'run.resumed' AND seq > {reported}"
+            ))?
+            .iter()
+            .map(|r| serde_json::from_str(r["payload_json"].as_str().unwrap_or("null")))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            resumed,
+            [json!({"from": "BLOCKED", "to": "RUNNING", "due": [ta]})],
+            "R resumed by its pace once TA could move on"
+        );
+        assert_eq!(
+            world.query(&format!("SELECT state FROM runs WHERE run_id = '{run}'"))?,
+            "RUNNING"
+        );
+        assert_eq!(task_state(&world, &tb)?, "BLOCKED NEED_DECISION");
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM commands WHERE run_id = '{run}' AND kind <> 'StartRun'"
+            ))?,
+            "0",
+            "no input but the review's report"
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
