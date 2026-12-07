@@ -476,6 +476,8 @@ pub struct Followed {
     /// Counted before-reads: `(H_before, run snapshot, timeline items)`.
     pub before: Vec<(i64, Value, Vec<Value>)>,
     pub reconnect: Option<Value>,
+    /// Fault-cancelled turns: whether the group was gone within 16 s (S2C-R-101). `None` when no fault cancel.
+    pub left_within_16s: Option<bool>,
 }
 
 /// The first frames of `path` not yet read (complete lines only), with their byte offsets.
@@ -554,12 +556,13 @@ pub fn reconnect(info: &hoh_client::HostInfo, port: u16, run_id: &str, attempt: 
         sorted.sort_unstable();
         sorted.dedup();
         let once_in_order = sorted == seqs;
+        let holds = reconnect_holds(once_in_order, &seqs, &timeline, upto, h1);
         Ok(
-            json!({"h0": h0, "h1": h1, "h": upto, "replayed": seqs, "timeline": timeline,
-                  "holds": once_in_order && seqs == timeline && upto >= h1}),
+            json!({"h0": h0, "h1": h1, "h": upto, "replayed": seqs, "timeline": timeline, "holds": holds}),
         )
     })();
-    result.unwrap_or_else(|e| json!({"error": e.to_string(), "holds": false}))
+    // An error is not observed: it is not a failing product action (S2C-R-103).
+    result.unwrap_or_else(|e| json!({"error": e.to_string(), "not_observed": true}))
 }
 
 /// The run's attempts of the normal roles (not the Commander's).
@@ -635,7 +638,7 @@ pub async fn run(
     path: &std::ffi::OsString,
     snap: &Snapshot,
     world: &Path,
-) -> R<(Value, bool)> {
+) -> R<(Value, bool, bool)> {
     let raw = out.join(RAW);
     std::fs::create_dir_all(raw.join("login-status"))?;
     let mut logins = BTreeMap::new();
@@ -735,7 +738,7 @@ pub async fn run(
         .ok()
         .and_then(|r| r[0]["project_id"].as_str().map(str::to_owned));
     let manifest = std::fs::read(project.join(".hoh/compat-manifest.json")).ok();
-    host.shutdown().await;
+    let stopped = host.shutdown().await;
     let killed = project_id
         .as_deref()
         .map(host_io::kill_marked)
@@ -765,28 +768,36 @@ pub async fn run(
     observations["raw_logs"] = kept;
     observations["snapshot"] = json!({"root": snap.root, "snapshot_id": snap.id()});
     let verdict = match outcome {
-        Ok((run_id, watch, drained, after, cancel_turn)) => judge_check(
-            &project,
-            &raw,
-            snap,
-            &markers,
-            &blobs,
-            &logins,
-            &run_id,
-            &watch,
-            drained,
-            &after,
-            cancel_turn,
-            manifest.as_deref(),
-            &sessions,
-            observations,
-        )?,
+        Ok((run_id, watch, drained, after, cancel_turn)) => {
+            match judge_check(
+                &project,
+                &raw,
+                snap,
+                &markers,
+                &blobs,
+                &logins,
+                &run_id,
+                &watch,
+                drained,
+                &after,
+                cancel_turn,
+                manifest.as_deref(),
+                &sessions,
+                observations,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    json!({"status": "FAIL", "detail": format!("the driver stopped: {e}"), "sessions": [],
+                                 "fields": {}, "observations": {}})
+                }
+            }
+        }
         Err(e) => {
             json!({"status": "FAIL", "detail": format!("the driver stopped: {e}"), "sessions": sessions,
                          "fields": {}, "observations": observations})
         }
     };
-    Ok((verdict, cleared))
+    Ok((verdict, cleared, stopped))
 }
 
 /// Processes carrying the project's attempt marker (name and project id compared only).
@@ -913,10 +924,11 @@ async fn follow(
                             attempt: attempt.clone(),
                             at,
                         };
-                        if watch.fault_cancel.is_none()
-                            && watch.other_cancel.is_none()
-                            && !f.cancel_requested
-                        {
+                        if fault_cancels_now(
+                            watch.fault_cancel.is_some(),
+                            watch.other_cancel.is_some(),
+                            f.cancel_requested,
+                        ) {
                             let (_, answers) = host_io::cancel(
                                 host,
                                 project,
@@ -1029,11 +1041,24 @@ async fn follow(
         tokio::time::sleep(POLL).await;
     }
     for (role, handle) in reconnects {
-        let seen = handle
-            .join()
-            .unwrap_or_else(|_| json!({"error": "the reconnect thread panicked", "holds": false}));
+        let seen = handle.join().unwrap_or_else(
+            |_| json!({"error": "the reconnect thread panicked", "not_observed": true}),
+        );
         if let Some(f) = watch.followed.get_mut(&role) {
             f.reconnect = Some(seen);
+        }
+    }
+    // Fault-cancelled turns: the group must be gone within 16 s (S2C-R-101). Read-only; no signal is sent.
+    if watch.fault_cancel.is_some() {
+        let world = std::fs::canonicalize(world_of(project)).unwrap_or_else(|_| world_of(project));
+        for f in watch.followed.values_mut() {
+            if let Some(pid) = f.pid {
+                let gone = super::procs::clear_by(Instant::now(), GONE, || {
+                    super::procs::left_after(pid, &[], &world).is_ok_and(|left| left.is_empty())
+                })
+                .await;
+                f.left_within_16s = Some(gone.is_some());
+            }
         }
     }
     Ok(watch)
@@ -1127,6 +1152,7 @@ async fn cancel_turn(
         let implementation = snap.implementation("claude");
         problems.extend(observation.problems("claude", &snap.root, &implementation, &snap.node()));
         Ok(json!({"status": if problems.is_empty() { "PASS" } else { "FAIL" }, "attempt": attempt, "run_id": run_id,
+                  "state": row[0]["state"], "pid": pid, "failure": row[0]["failure_reason"],
                   "start": start, "accepted": accepted, "answers": answers, "gone_after_ms": gone.map(|d| d.as_millis()),
                   "ladder": ladder, "reconnect": reconnected, "open_tool_had_gap": open_tool && gap,
                   "problems": problems, "observation": observation.json()}))
@@ -1165,16 +1191,25 @@ fn judge_check(
     let manifest: Value = manifest
         .and_then(|m| serde_json::from_slice(m).ok())
         .unwrap_or(Value::Null);
-    let successes: Vec<String> = ROLES
+    let normal: Vec<(String, String)> = ROLES
         .iter()
-        .filter(|(role, _)| {
-            watch
+        .map(|(role, agent)| {
+            let state = watch
                 .followed
                 .get(*role)
-                .is_some_and(|f| f.state == "SETTLED")
+                .map(|f| f.state.clone())
+                .unwrap_or_default();
+            ((*agent).to_owned(), state)
         })
-        .map(|(_, agent)| (*agent).to_owned())
         .collect();
+    let normal_ref: Vec<(&str, &str)> = normal
+        .iter()
+        .map(|(agent, state)| (agent.as_str(), state.as_str()))
+        .collect();
+    let successes = settled_agents(
+        &normal_ref,
+        cancel_turn["state"].as_str() == Some("SETTLED"),
+    );
     // The run's activity facts as the projection counts them (ui/baseline.rs:133-138), for the 455 rule.
     let activities: Vec<judge::Activity> = rows(
         project,
@@ -1206,6 +1241,42 @@ fn judge_check(
     for (role, agent) in ROLES {
         let probe = logins.get(agent).map_or(Probe::Unknown, |r| r.probe);
         let Some(f) = watch.followed.get(role) else {
+            let binding = rows(
+                project,
+                &format!(
+                    "SELECT blocked_reason, missing_json FROM role_bindings WHERE run_id = {} AND role = {}",
+                    quoted(run_id),
+                    quoted(role)
+                ),
+            )
+            .ok()
+            .and_then(|rows| rows.as_array().and_then(|rows| rows.first().cloned()));
+            let blocked = binding
+                .as_ref()
+                .and_then(|row| row["blocked_reason"].as_str())
+                .unwrap_or("");
+            let missing = binding
+                .as_ref()
+                .and_then(|row| row["missing_json"].as_str())
+                .unwrap_or("");
+            let login = [blocked, missing].iter().any(|text| {
+                text.contains("AUTH") || text.contains("Login") || text.contains("BLOCKED_AUTH")
+            });
+            let outcome = if login {
+                Outcome::RefusedBeforeStart {
+                    login: true,
+                    reason: if blocked.is_empty() {
+                        missing.to_owned()
+                    } else {
+                        blocked.to_owned()
+                    },
+                }
+            } else {
+                Outcome::NotStarted {
+                    upstream: upstream_agent(role).to_owned(),
+                    cause: format!("no {role} attempt; run {}", watch.run_state),
+                }
+            };
             turns.push(Turn {
                 name: agent.to_owned(),
                 family: if agent == "codex" {
@@ -1216,10 +1287,7 @@ fn judge_check(
                     Family::Claude
                 },
                 probe,
-                outcome: Outcome::NotStarted {
-                    upstream: "developer".to_owned(),
-                    cause: format!("no {role} attempt; run {}", watch.run_state),
-                },
+                outcome,
                 raw_log: false,
                 frames: Vec::new(),
                 cancel: watch.fault_cancel.clone().map(Cancel::Fault),
@@ -1242,18 +1310,36 @@ fn judge_check(
         let raw_bytes = std::fs::read(&log).unwrap_or_default();
         let parts = public_parts(project, &f.attempt)?;
         let mut a = Vec::new();
-        let mut push = |name: &str, class: Class, r: Result<(), String>| {
-            a.push(Assertion::new(
-                name,
-                class,
-                r.map_or_else(Seen::Fails, |()| Seen::Holds),
-            ));
-        };
         let fault = watch.fault_cancel.is_some();
-        let output = if fault {
+        let other_cancel = watch.other_cancel.is_some();
+        let record_assertions = f.pid.is_some();
+        let fault_off = watch.fault_cancel.as_ref().and_then(|fault| {
+            fault
+                .at
+                .rsplit('@')
+                .next()
+                .and_then(|offset| offset.parse::<u64>().ok())
+        });
+        let no_part_before_f = fault_off.is_some_and(|off| {
+            !parts
+                .iter()
+                .any(|p| p.received_offset.is_some_and(|got| got < off))
+        });
+        let unsettled = f.state != "SETTLED" && f.state != "FAILED";
+        let output = if fault || (other_cancel && unsettled) {
             Class::NeedsAgentOutputAfterF
         } else {
             Class::PreFFact
+        };
+        let mut push = |name: &str, class: Class, r: Result<(), String>| {
+            if !record_assertions {
+                return;
+            }
+            let seen = match r {
+                Ok(()) => seen_of(true, "", fault, other_cancel, class),
+                Err(why) => seen_of(false, &why, fault, other_cancel, class),
+            };
+            a.push(Assertion::new(name, class, seen));
         };
         // 1. The native session id from the raw frames equals the sessions row.
         let native = rows(
@@ -1270,7 +1356,7 @@ fn judge_check(
             .to_owned();
         push(
             "native_session",
-            Class::PreFFact,
+            assertion_class_before_f("native_session", no_part_before_f),
             if !native_id.is_empty() && String::from_utf8_lossy(&raw_bytes).contains(&native_id) {
                 Ok(())
             } else {
@@ -1296,7 +1382,7 @@ fn judge_check(
         );
         push(
             "frame_identity",
-            Class::PreFFact,
+            assertion_class_before_f("frame_identity", no_part_before_f),
             judge::parts_locate_frames(&parts, &raw_bytes),
         );
         // 3. Markers on the persisted side, and every public part's seq against its raw offset (S2D-F-203, F-204).
@@ -1313,12 +1399,7 @@ fn judge_check(
         push(
             "complete_with_native_end",
             Class::ProductAction,
-            judge::no_invented_complete(&parts, |p| {
-                !p.native_item_id.is_empty()
-                    && parts
-                        .iter()
-                        .any(|q| q.native_item_id == p.native_item_id && q.seq >= p.seq)
-            }),
+            judge::no_invented_complete(&parts, |p| judge::native_end_after(&parts, p, &raw_bytes)),
         );
         if role == "developer" {
             let [(_, ma), (_, mb)] = &markers.files["developer"];
@@ -1347,7 +1428,7 @@ fn judge_check(
             .collect();
         push(
             "prefix_before_end",
-            Class::PreFFact,
+            assertion_class_before_f("prefix_before_end", no_part_before_f),
             if counted.iter().any(|(h, _, _)| {
                 parts
                     .iter()
@@ -1361,7 +1442,8 @@ fn judge_check(
         let result_seq = parts
             .iter()
             .filter(|p| {
-                judge::frame_at(&raw_bytes, p.received_offset)
+                p.received_offset
+                    .and_then(|offset| judge::frame_at(&raw_bytes, offset))
                     .and_then(|f| serde_json::from_slice::<Value>(f).ok())
                     .is_some_and(|f| f["type"] == "result")
             })
@@ -1401,11 +1483,12 @@ fn judge_check(
             },
         );
         if let Some((gone, _, _, items)) = after.get(role) {
-            let before: Vec<(u64, Value)> = f
-                .before
-                .last()
-                .map(|(_, _, i)| {
-                    i.iter()
+            let befores: Vec<Vec<Value>> =
+                f.before.iter().map(|(_, _, items)| items.clone()).collect();
+            let before: Vec<(u64, Value)> = prefix_items(&befores)
+                .map(|items| {
+                    items
+                        .iter()
                         .map(|x| (x["seq"].as_u64().unwrap_or_default(), x.clone()))
                         .collect()
                 })
@@ -1454,13 +1537,24 @@ fn judge_check(
                 Err(problems.join("; "))
             },
         );
-        // The reconnect: required only when the turn was still RUNNING through it.
-        if let Some(r) = &f.reconnect
-            && r["holds"] != true
-            && f.state == "RUNNING"
+        // The reconnect: a completed miss fails any turn. An error is not observed (S2C-R-103).
+        if let Some(seen) = &f.reconnect
+            && let Some(why) = reconnect_failure(seen)
         {
-            push("reconnect", Class::ProductAction, Err(r.to_string()));
+            push("reconnect", Class::ProductAction, Err(why));
         }
+        if fault {
+            push(
+                "left_after",
+                Class::ProductAction,
+                left_after_holds(f.left_within_16s.unwrap_or(false)),
+            );
+        }
+        push(
+            "raw_usage",
+            Class::PreFFact,
+            judge::raw_usage_holds(family_id(family), &raw_bytes, &parts),
+        );
         // The cancel ladder and terminal state of a fault-cancelled turn are the product's actions after F.
         let terminal = match f.state.as_str() {
             "SETTLED" => Some(End::Settled),
@@ -1480,9 +1574,15 @@ fn judge_check(
         };
         let cancel = match (&watch.fault_cancel, &watch.other_cancel) {
             (Some(fault), _) => Some(Cancel::Fault(fault.clone())),
-            (None, Some(why)) if f.state == "CANCELLED" => Some(Cancel::Other(why.clone())),
+            // A settled turn can still PASS. A FAILED terminal is the failure, not "no terminal".
+            // CANCELLED, or no terminal, under the driver's deadline is table (g).
+            (None, Some(why)) if f.state != "SETTLED" && f.state != "FAILED" => {
+                Some(Cancel::Other(why.clone()))
+            }
             _ => None,
         };
+        // The push closure borrows `a`. Drop it before the turn takes ownership.
+        drop(push);
         turns.push(Turn {
             name: agent.to_owned(),
             family,
@@ -1492,8 +1592,7 @@ fn judge_check(
             frames: f.faults.clone(),
             cancel,
             latch: None,
-            same_agent_success: successes.iter().filter(|s| *s == agent).count()
-                > usize::from(f.state == "SETTLED"),
+            same_agent_success: same_agent_success(agent, f.state == "SETTLED", &successes),
             assertions: a,
         });
         turn_obs.insert(agent.to_owned(), json!({"attempt": f.attempt, "role": role, "state": f.state, "failure": f.failure,
@@ -1522,11 +1621,40 @@ fn judge_check(
         }
     }
     let verdicts = verdict::verdicts(&turns);
-    let cancel_status = if cancel_turn["status"] == "PASS" {
-        Status::Pass
+    let cancel_problems = cancel_turn["problems"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_default();
+    let cancel_detail = cancel_turn["detail"].as_str().unwrap_or("");
+    let cancel_failure = cancel_turn["failure"].as_str().unwrap_or("");
+    let product_why = if !cancel_problems.is_empty() {
+        cancel_problems
     } else {
-        Status::Fail
+        cancel_detail.to_owned()
     };
+    let login_text = format!("{cancel_failure} {cancel_detail} {product_why}");
+    let (cancel_status, cancel_row) = cancel_verdict(&CancelFacts {
+        pid: cancel_turn["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok()),
+        probe_missing: logins
+            .get("claude")
+            .is_some_and(|record| record.probe == Probe::Missing),
+        login_refused: login_text.contains("BLOCKED_AUTH") || login_text.contains("Login"),
+        latch_auth: watch
+            .fault_cancel
+            .as_ref()
+            .is_some_and(|fault| fault.rule.tag == faults::Tag::Auth),
+        product_failed: cancel_turn["pid"].is_u64() && cancel_turn["status"] != "PASS",
+        product_why,
+    });
+
     let mut fields: Vec<Status> = verdicts.iter().map(|v| v.status).collect();
     fields.push(cancel_status);
     let status = verdict::row(&fields);
@@ -1549,7 +1677,7 @@ fn judge_check(
     detail.push(format!("cancel={}", cancel_status.as_str()));
     field_json.insert(
         "cancel".to_owned(),
-        json!({"status": cancel_status.as_str()}),
+        json!({"status": cancel_status.as_str(), "row": format!("{cancel_row:?}")}),
     );
     std::fs::write(
         raw.join("cancel.json"),
@@ -1675,21 +1803,40 @@ pub async fn main() -> R {
         .tempdir_in(&base)?
         .keep();
     let result = run(&out, &path, &snap, &world).await;
-    let (mut verdict, cleared) = match result {
+    let (mut verdict, cleared, stopped) = match result {
         Ok(v) => v,
         Err(e) => (
             json!({"status": "FAIL", "detail": format!("the driver stopped: {e}"), "sessions": [], "fields": {}}),
             false,
+            false,
         ),
     };
+    // A driver error has no observations object. Insert one before the K0 fields (S2C-R-102).
+    if let Some(map) = verdict.as_object_mut() {
+        let obs = map.entry("observations").or_insert_with(|| json!({}));
+        if !obs.is_object() {
+            *obs = json!({});
+        }
+    }
     verdict["observations"]["world"] = json!(world);
-    if cleared {
-        let removed = std::fs::remove_dir_all(&world);
-        verdict["observations"]["world_removed"] = json!(removed.is_ok());
-    } else {
-        verdict["observations"]["world_removed"] = json!(false);
-        verdict["observations"]["world_kept_because"] =
-            json!("the turns' processes were not proven gone");
+    match world_fate(stopped, cleared) {
+        WorldFate::Remove => {
+            let removed = std::fs::remove_dir_all(&world);
+            verdict["observations"]["world_removed"] = json!(removed.is_ok());
+        }
+        WorldFate::Keep { because } => {
+            verdict["observations"]["world_removed"] = json!(false);
+            verdict["observations"]["world_kept_because"] = json!(because);
+            if verdict["status"] != "FAIL" {
+                let detail = verdict["detail"].as_str().unwrap_or("").to_owned();
+                verdict["status"] = json!("FAIL");
+                verdict["detail"] = json!(if detail.is_empty() {
+                    because.to_owned()
+                } else {
+                    format!("{detail}; {because}")
+                });
+            }
+        }
     }
     write(&verdict)?;
     if verdict["status"] == "FAIL" {
@@ -1702,94 +1849,127 @@ pub async fn main() -> R {
     Ok(())
 }
 
-/// K0 removal. Ignores a failed shutdown (S2C-R-102, red): only `cleared` decides.
+/// K0 removal. A failed shutdown keeps the directory even when the turns are gone (S2C-R-102).
 pub enum WorldFate {
     Remove,
     Keep { because: &'static str },
 }
 
-pub fn world_fate(_shutdown_stopped: bool, cleared: bool) -> WorldFate {
-    if cleared {
-        WorldFate::Remove
-    } else {
+pub fn world_fate(shutdown_stopped: bool, cleared: bool) -> WorldFate {
+    if !shutdown_stopped {
+        WorldFate::Keep {
+            because: "host.shutdown returned false",
+        }
+    } else if !cleared {
         WorldFate::Keep {
             because: "the turns' processes were not proven gone",
         }
+    } else {
+        WorldFate::Remove
     }
 }
 
-/// Reconnect synthesis. Drops `upto >= h1` (S2C-R-103 / RA-M6, red).
+/// Reconnect synthesis. `upto` must reach `h1` (S2C-R-103 / RA-M6).
 pub fn reconnect_holds(
     once_in_order: bool,
     seqs: &[i64],
     timeline: &[i64],
-    _upto: i64,
-    _h1: i64,
+    upto: i64,
+    h1: i64,
 ) -> bool {
-    once_in_order && seqs == timeline
+    once_in_order && seqs == timeline && upto >= h1
 }
 
-/// A completed reconnect that does not hold is a failure; the error path's `holds: false` is too (red).
+/// A completed reconnect that does not hold fails any turn. An error (`not_observed`) is not a product action.
 pub fn reconnect_failure(seen: &Value) -> Option<String> {
-    if seen["holds"] != true {
+    if seen["not_observed"] == true || seen["holds"] == true {
+        None
+    } else if seen.get("holds").is_some() {
         Some(seen.to_string())
     } else {
         None
     }
 }
 
-/// Fault cancel gate. Drops `!cancel_requested` (RA-M9, red).
-pub fn fault_cancels_now(already: bool, other: bool, _cancel_requested: bool) -> bool {
-    !already && !other
+/// Fault cancel gate. A cancel already requested is not asked again (RA-M9).
+pub fn fault_cancels_now(already: bool, other: bool, cancel_requested: bool) -> bool {
+    !already && !other && !cancel_requested
 }
 
-/// The before-read a prefix is taken from. The first read, not the last (RA-M10, red).
+/// The before-read a prefix is taken from: the last counted read (RA-M10).
 pub fn prefix_items(befores: &[Vec<Value>]) -> Option<&Vec<Value>> {
-    befores.first()
+    befores.last()
 }
 
-/// Upstream name of a turn that never started. The role, not the agent (S2C-R-201, red).
+/// Upstream name of a turn that never started. qa and reviewer wait on the developer agent (`claude`).
+/// A developer turn names no upstream, so it does not cascade onto itself.
 pub fn upstream_agent(role: &str) -> &'static str {
     match role {
-        "developer" => "developer",
-        "qa" => "qa",
-        _ => "reviewer",
+        "qa" | "reviewer" => "claude",
+        _ => "",
     }
 }
 
-/// Agents whose live turns settled. The cancel turn is not counted (contradiction rule (5), red).
-pub fn settled_agents(normal: &[(&str, &str)], _cancel_settled: bool) -> Vec<String> {
-    normal
+/// Agents whose live turns settled, plus the cancel turn's agent when that turn settled (rule (5)).
+pub fn settled_agents(normal: &[(&str, &str)], cancel_settled: bool) -> Vec<String> {
+    let mut names: Vec<String> = normal
         .iter()
         .filter(|(_, state)| *state == "SETTLED")
         .map(|(agent, _)| (*agent).to_owned())
-        .collect()
+        .collect();
+    if cancel_settled {
+        names.push("claude".to_owned());
+    }
+    names
 }
 
 pub fn same_agent_success(agent: &str, this_settled: bool, settled: &[String]) -> bool {
     settled.iter().filter(|s| s.as_str() == agent).count() > usize::from(this_settled)
 }
 
-/// How an assertion that did not hold is seen. A non-fault cancel still Fails (S2C-R-205, red).
-pub fn seen_of(ok: bool, why: &str, _fault: bool, _other_cancel: bool, _class: Class) -> Seen {
+/// How an assertion that did not hold is seen.
+/// A non-fault cancel leaves class-N output unobserved (S2C-R-205); everything else that fails is `Fails`.
+pub fn seen_of(ok: bool, why: &str, fault: bool, other_cancel: bool, class: Class) -> Seen {
     if ok {
         Seen::Holds
+    } else if !fault && other_cancel && class == Class::NeedsAgentOutputAfterF {
+        Seen::NotObserved(why.to_owned())
     } else {
         Seen::Fails(why.to_owned())
     }
 }
 
-/// Fault-cancelled turns do not yet feed `left_after` into the verdict (S2C-R-101, red).
-pub fn left_after_holds(_gone_within_16s: bool) -> Result<(), String> {
-    Ok(())
+/// Fault-cancelled turns: the group must be gone within 16 s (S2C-R-101). `cleared == false` fails.
+pub fn left_after_holds(gone_within_16s: bool) -> Result<(), String> {
+    if gone_within_16s {
+        Ok(())
+    } else {
+        Err("the turns' processes were not gone within 16 s".to_owned())
+    }
 }
 
-/// Class of a fact that is normally pre-F. Always pre-F, even when no part could precede the fault (S2C-R-201, red).
-pub fn assertion_class_before_f(_name: &str, _no_part_before_f: bool) -> Class {
-    Class::PreFFact
+/// Class of a fact that is normally pre-F.
+/// On a first-request fault (`no_part_before_f`), `prefix_before_end` and `native_session` need agent output
+/// after F, so they do not pre-empt row (a). Other names stay pre-F.
+pub fn assertion_class_before_f(name: &str, no_part_before_f: bool) -> Class {
+    if no_part_before_f && matches!(name, "prefix_before_end" | "native_session") {
+        Class::NeedsAgentOutputAfterF
+    } else {
+        Class::PreFFact
+    }
 }
 
-/// Facts the cancel turn hands to the table. The old path maps the JSON status and never calls [`verdict`].
+/// The raw-log family id `raw_usage_holds` keys on (ADR-045 family source table).
+pub fn family_id(family: Family) -> &'static str {
+    match family {
+        Family::Claude => "claude-stream-json-v1",
+        Family::CodexAppServer => "codex-app-server-v1",
+        Family::CodexExec => "codex-exec-v1",
+        Family::Pi => "pi-rpc-v1",
+    }
+}
+
+/// Facts the cancel turn hands to the table.
 #[derive(Clone, Debug)]
 pub struct CancelFacts {
     pub pid: Option<u32>,
@@ -1800,13 +1980,85 @@ pub struct CancelFacts {
     pub product_why: String,
 }
 
-/// Cancel-turn status from its JSON, not from [`verdict`] (S2C-R-201, red).
+/// The cancel field is a turn judged by [`verdict`], including its fault latch (S2C-R-201).
 pub fn cancel_verdict(facts: &CancelFacts) -> (Status, verdict::Row) {
-    if facts.product_failed {
-        (Status::Fail, verdict::Row::G)
+    let login = facts.login_refused
+        || facts.product_why.contains("BLOCKED_AUTH")
+        || facts.product_why.contains("Login");
+    let probe = if facts.probe_missing {
+        Probe::Missing
     } else {
-        (Status::Pass, verdict::Row::Pass)
-    }
+        Probe::LoggedIn
+    };
+    let (outcome, assertions, raw_log) =
+        if facts.pid.is_none() && (facts.login_refused || facts.probe_missing) {
+            (
+                Outcome::RefusedBeforeStart {
+                    login,
+                    reason: if login {
+                        "LoginMissing".to_owned()
+                    } else {
+                        facts.product_why.clone()
+                    },
+                },
+                Vec::new(),
+                false,
+            )
+        } else if let Some(pid) = facts.pid.filter(|_| facts.product_failed) {
+            (
+                Outcome::Started {
+                    pid,
+                    terminal: Some(End::Cancelled),
+                },
+                vec![Assertion::new(
+                    "product_action",
+                    Class::ProductAction,
+                    Seen::Fails(facts.product_why.clone()),
+                )],
+                true,
+            )
+        } else if let Some(pid) = facts.pid {
+            (
+                Outcome::Started {
+                    pid,
+                    terminal: Some(End::Settled),
+                },
+                Vec::new(),
+                true,
+            )
+        } else {
+            (
+                Outcome::NotStarted {
+                    upstream: String::new(),
+                    cause: facts.product_why.clone(),
+                },
+                Vec::new(),
+                false,
+            )
+        };
+    let latch = facts.latch_auth.then(|| Fault {
+        family: Family::Claude,
+        rule: faults::Rule {
+            id: "latch",
+            tag: faults::Tag::Auth,
+        },
+        attempt: String::new(),
+        at: String::new(),
+    });
+    let turn = Turn {
+        name: "cancel".to_owned(),
+        family: Family::Claude,
+        probe,
+        outcome,
+        raw_log,
+        frames: Vec::new(),
+        cancel: None,
+        latch,
+        same_agent_success: false,
+        assertions,
+    };
+    let decided = verdict::verdict(&turn, None);
+    (decided.status, decided.row)
 }
 
 #[cfg(test)]

@@ -115,11 +115,24 @@ class Harness(unittest.TestCase):
         for agent in agents:self.script(agent,answers[agent],self.snap/'bin')
         if root:self.script('id','[ "$1" = -u ] && { echo 0; exit 0; }; exit 1')
         # The other live tests' verdicts are given too, so the path under test is the only one that matters.
+        caller_files={k: dict(v) for k, v in (files or {}).items()}
         given={a:{'status':'BLOCKED','detail':'fake','sessions':[]} for a in ('claude','codex','pi','commander','steer','publicstreams')}
-        given['doctor']={'status':'BLOCKED','detail':'fake','sessions':[]}
+        # A caller that does not supply doctor gets observations that recompute to PASS. No observations would be
+        # FAIL (S2C-R-202) and would change every other row's exit code.
+        if not verdicts or 'doctor' not in verdicts:
+            doctor_verdict, doctor_files = self.doctor()
+            # Observations recompute to PASS. Drop the stand-in sessions so live-sessions.json
+            # stays the caller's (S2C-R-202 must not invent sessions for every other row).
+            doctor_verdict = {**doctor_verdict, 'sessions': []}
+            given['doctor'] = doctor_verdict
+            caller_files.setdefault('doctor', {})
+            for rel, text in doctor_files.get('doctor', {}).items():
+                caller_files['doctor'].setdefault(rel, text)
+        else:
+            given['doctor'] = {'status': 'BLOCKED', 'detail': 'fake', 'sessions': []}
         given|=(verdicts or {})
         base={'PATH':own_python(self.bin,str(self.tools)),'HOME':str(self.root),'HOH_EVIDENCE_DIR':str(self.ev),
-              'CALLS':str(self.calls),'FAKE_VERDICTS':json.dumps(given),'FAKE_FILES':json.dumps(files or {}),
+              'CALLS':str(self.calls),'FAKE_VERDICTS':json.dumps(given),'FAKE_FILES':json.dumps(caller_files),
               'VERIFY_CALLS':str(self.verify_calls)}
         if snapshot:base['HOH_AGENT_SNAPSHOT']=str(self.snap)
         p=subprocess.run([shutil.which('bash'),str(self.root/'scripts/product/adapter-live.sh')],capture_output=True,text=True,

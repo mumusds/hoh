@@ -1921,20 +1921,17 @@ async fn test_027_05_pi_an_unknown_head_or_a_cut_short_line_still_fails() -> R {
 /// crates/hoh-app/tests/public_streams_live/faults.rs (S2D-F-202).
 mod faults;
 
-/// The pi recordings whose replayed terminal state the allowed-terminal table does NOT list today: pi's 401/403
-/// provider refusals end PERMANENT_EXTERNAL (`error_class` reads no status out of provider text, pi.rs:236-252), while
-/// the table's pi auth row allows only BLOCKED_AUTH or Cancelled, and DC-S2-VERDICT row (b) makes an auth frame with
-/// a non-`missing` conclusion `auth_misclassified`. Changing the table to the replay would contradict row (b): a
-/// conflict between ADR-045 and the product reported to the lead, not reinterpreted here. Pinned so a product change
-/// turns this red.
-const PI_AUTH_OUTSIDE_TABLE: &[&str] = &[
+/// S2C-01: these two recordings are `agent_end` `willRetry:false` whose last assistant `errorMessage` matches
+/// `^(401|403) \{`. The product classifies them `Failed(BLOCKED_AUTH)`, inside the pi auth row. 402 stays
+/// `PERMANENT_EXTERNAL` (`error_class` still reads no status; `provider_failure_class` only matches that envelope).
+const PI_AGENT_END_AUTH: &[&str] = &[
     "pi/1.8.0/rpc-fault-401-authentication",
     "pi/1.8.0/rpc-fault-403-permission",
 ];
 
 /// S2D-F-202 (DC-S2-VERDICT (V3)): every pi recording the rule table cites on the snapshot version (1.8.0), replayed
-/// through the product's adapter, ends in a terminal state the allowed-terminal table lists for its cited frame's rule,
-/// except the two auth refusals listed in [`PI_AUTH_OUTSIDE_TABLE`].
+/// through the product's adapter, ends in a terminal state the allowed-terminal table lists for its cited frame's rule.
+/// The two `agent_end` 401/403 recordings in [`PI_AGENT_END_AUTH`] pin `Failed(BLOCKED_AUTH)` (S2C-01).
 #[tokio::test]
 async fn s2c_cited_pi_fault_recordings_replay_to_an_allowed_terminal() -> R {
     let world = World::new()?;
@@ -1971,7 +1968,7 @@ async fn s2c_cited_pi_fault_recordings_replay_to_an_allowed_terminal() -> R {
             _ => faults::Terminal::Settled,
         };
         let inside = faults::allowed(c.family, rule, terminal);
-        if PI_AUTH_OUTSIDE_TABLE.contains(&c.case) {
+        if PI_AGENT_END_AUTH.contains(&c.case) {
             // S2C-01: these two recordings pin Failed(BLOCKED_AUTH), inside the pi auth row.
             assert_eq!(
                 (inside, outcome.failure.as_deref()),
