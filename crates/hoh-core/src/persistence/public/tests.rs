@@ -1489,3 +1489,470 @@ async fn test_011_05_group_watermark_unpublished_before_commit() -> R {
     assert_eq!(store.reader()?.events("r")?.len(), 8);
     Ok(())
 }
+
+// DC-C5SSE-COUNT (C5SSE-R-102, R-300, R-350): the writer counts what a group writes while it writes it.
+
+#[cfg(debug_assertions)]
+fn inline_part(id: &str) -> PublicPart {
+    message_part(id, "x".into())
+}
+
+#[cfg(debug_assertions)]
+fn refused(result: &Result<Vec<Option<i64>>, crate::persistence::PersistError>) -> bool {
+    matches!(
+        result,
+        Err(crate::persistence::PersistError::BatchLimit { .. })
+    )
+}
+
+/// CR-028 §5.1 counts rows changed: an inline part changes four (its event, its UI index row, the UI
+/// generation's advance and its native-part row).
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_05_group_counts_every_row_change_of_inline_parts() -> R {
+    let (_dir, store, path) = open_attempt()?;
+    // The UI generation and the run's iteration range exist before the groups.
+    store.record_public("a", 1, inline_part("first")).await?;
+    let at_bound: Vec<_> = (0..125).map(|i| inline_part(&format!("in{i}"))).collect();
+    let within = store.record_public_group("a", 1, at_bound).await;
+    assert!(
+        within.is_ok(),
+        "125 inline parts change 500 rows: within the bound, refused={}",
+        within.is_err()
+    );
+    let events = table_count(&path, "events")?;
+    let over = store
+        .record_public_group(
+            "a",
+            1,
+            (0..126).map(|i| inline_part(&format!("over{i}"))).collect(),
+        )
+        .await;
+    let after_over = table_count(&path, "events")?;
+    // Reviewer A's count: 166 inline parts change 664 rows.
+    let reviewers = store
+        .record_public_group(
+            "a",
+            1,
+            (0..166).map(|i| inline_part(&format!("rv{i}"))).collect(),
+        )
+        .await;
+    let after_reviewers = table_count(&path, "events")?;
+    assert!(
+        refused(&over),
+        "126 inline parts change 504 rows: refused, accepted={}",
+        over.is_ok()
+    );
+    assert!(
+        refused(&reviewers),
+        "166 inline parts change 664 rows: refused, accepted={}",
+        reviewers.is_ok()
+    );
+    assert_eq!(
+        (after_over, after_reviewers),
+        (events, events),
+        "a refused group rolls back before COMMIT"
+    );
+    Ok(())
+}
+
+/// Parts sharing one object change eight rows each: the object's metadata is written again by every part,
+/// its occurrence and reference rows are new, and the first part registers the object (CR-028 §5.1).
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_05_group_counts_every_row_change_of_shared_object_parts() -> R {
+    let (_dir, store, path) = open_attempt()?;
+    store.record_public("a", 1, inline_part("first")).await?;
+    let body = "s".repeat(20 * 1024);
+    let shared = |prefix: &str, n: usize| -> Vec<PublicPart> {
+        (0..n)
+            .map(|i| message_part(&format!("{prefix}{i}"), body.clone()))
+            .collect()
+    };
+    // Reviewer A's count: 100 parts sharing one object change 800 rows.
+    let reviewers = store.record_public_group("a", 1, shared("rv", 100)).await;
+    // The object's first registration (1) and 62 parts of 8 rows: 497 rows.
+    let within = store.record_public_group("a", 1, shared("ok", 62)).await;
+    let events = table_count(&path, "events")?;
+    // 63 parts of 8 rows (the object is registered): 504 rows.
+    let over = store.record_public_group("a", 1, shared("over", 63)).await;
+    let after_over = table_count(&path, "events")?;
+    assert!(
+        refused(&reviewers),
+        "100 shared-object parts change 800 rows: refused, accepted={}",
+        reviewers.is_ok()
+    );
+    assert!(
+        within.is_ok(),
+        "62 shared-object parts change 497 rows: within the bound, refused={}",
+        within.is_err()
+    );
+    assert!(
+        refused(&over),
+        "63 shared-object parts change 504 rows: refused, accepted={}",
+        over.is_ok()
+    );
+    assert_eq!(
+        after_over, events,
+        "a refused group rolls back before COMMIT"
+    );
+    Ok(())
+}
+
+/// CR-028 §5.1's 1 MiB counts the serialized bytes of every value the group writes, not only its events'
+/// payloads: a native item id is written in the event's payload and again in its native-part row.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_05_group_bytes_count_every_value_written() -> R {
+    let (_dir, store, path) = open_attempt()?;
+    store.record_public("a", 1, inline_part("first")).await?;
+    let wide = |prefix: &str, n: usize| -> Vec<PublicPart> {
+        (0..n)
+            .map(|i| {
+                let mut item = inline_part(&format!("{prefix}{i}{}", "n".repeat(70 * 1024)));
+                item.block_key = format!("{prefix}{i}");
+                item
+            })
+            .collect()
+    };
+    let payload_bytes = || -> R<i64> {
+        Ok(Connection::open(&path)?.query_row(
+            "SELECT coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM events",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    // Four parts write about 4 x 140 KiB: within the bound.
+    let within = store.record_public_group("a", 1, wide("half", 4)).await;
+    let before = payload_bytes()?;
+    // Eight parts: their payloads are about 570 KiB, everything they write about 1.1 MiB.
+    let over = store.record_public_group("a", 1, wide("over", 8)).await;
+    let added = payload_bytes()? - before;
+    assert!(
+        within.is_ok(),
+        "four parts are within the bound, refused={}",
+        within.is_err()
+    );
+    assert!(
+        refused(&over),
+        "eight parts write more than 1 MiB of values: refused, accepted={} added_payload_bytes={added}",
+        over.is_ok()
+    );
+    assert_eq!(added, 0, "a refused group rolls back before COMMIT");
+    Ok(())
+}
+
+/// A public activity or usage part also writes its run's last-activity fact (the UI baseline's
+/// `apply_change`). The meter counts that row as well, so a group holding an activity part commits as one
+/// group. An uncounted row would refuse the group (`unmetered_rows`) and send every part down the single path:
+/// the product DB_FULL and backpressure fixtures end with a usage part.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_05_group_meters_the_last_activity_fact() -> R {
+    let (_dir, store, path) = open_attempt()?;
+    store.record_public("a", 1, inline_part("first")).await?;
+    let mut activity = message_part("act", String::new());
+    activity.kind = PublicKind::Activity;
+    activity.stream = "activity".into();
+    activity.activity = Some("usage".into());
+    let facts = table_count(&path, "ui_run_last_activity_facts")?;
+    let group = store
+        .record_public_group("a", 1, vec![inline_part("m1"), activity, inline_part("m2")])
+        .await;
+    let written = table_count(&path, "ui_run_last_activity_facts")? - facts;
+    assert!(
+        group.is_ok(),
+        "a group holding an activity part commits as one group: {:?}",
+        group.as_ref().err().map(ToString::to_string)
+    );
+    assert_eq!(
+        written, 1,
+        "the activity part wrote its run's last-activity fact"
+    );
+    Ok(())
+}
+
+/// The name of a top-level `fn` declared on `line`, if any.
+#[cfg(debug_assertions)]
+fn top_level_fn(line: &str) -> Option<&str> {
+    let rest = ["fn ", "pub fn ", "pub(super) fn ", "pub(crate) fn "]
+        .iter()
+        .find_map(|head| line.strip_prefix(head))?;
+    rest.split(['(', '<']).next()
+}
+
+/// DC-C5SSE-COUNT keeps every write of the live UI index path on the meter. A public part's event runs
+/// `ui::insert_live`, which writes through the index, the reducer and the baseline facts; a direct
+/// `.execute(` there changes rows the meter does not count, and a group that meets it rolls back for an
+/// unmetered row (twice in fix round 2: the reducer's winners, then the baseline's last-activity fact). Only
+/// the index's rebuild and recovery functions, which no group runs, execute statements directly.
+#[cfg(debug_assertions)]
+#[test]
+fn test_064_05_live_index_writes_go_through_the_meter() -> R {
+    let files: [(&str, &str, &[&str]); 3] = [
+        (
+            "ui.rs",
+            include_str!("../ui.rs"),
+            &[
+                "recover_live_failure",
+                "activate",
+                "backfill",
+                "begin_new_generation",
+                "complete_boundaries",
+            ],
+        ),
+        ("ui/reducer.rs", include_str!("../ui/reducer.rs"), &[]),
+        ("ui/baseline.rs", include_str!("../ui/baseline.rs"), &[]),
+    ];
+    let mut direct = Vec::new();
+    for (file, source, outside_the_path) in files {
+        let product = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .ok_or("empty source")?;
+        let mut function = "";
+        for line in product.lines() {
+            if let Some(name) = top_level_fn(line) {
+                function = name;
+            }
+            if line.contains(".execute(") && !outside_the_path.contains(&function) {
+                direct.push(format!("{file}: fn {function}"));
+            }
+        }
+    }
+    assert!(
+        direct.is_empty(),
+        "direct writes on the live UI index path: {direct:?}"
+    );
+    Ok(())
+}
+
+/// Every SQL text literal of a Rust source: what `"..."` holds, escapes kept as written.
+#[cfg(debug_assertions)]
+fn sql_literals(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = source.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if c != '"' || source[..at].ends_with('\'') {
+            continue;
+        }
+        let mut text = String::new();
+        let mut escaped = false;
+        for (_, c) in chars.by_ref() {
+            if escaped {
+                text.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                break;
+            } else {
+                text.push(c);
+            }
+        }
+        let head = text.trim_start().to_ascii_uppercase();
+        if ["SELECT ", "INSERT ", "UPDATE ", "DELETE ", "WITH "]
+            .iter()
+            .any(|verb| head.starts_with(verb))
+        {
+            out.push(text);
+        }
+    }
+    out
+}
+
+/// The text of `fn <name>(` in `source`, up to the end of its body (a line `}` at column 0).
+#[cfg(debug_assertions)]
+fn function_text<'a>(source: &'a str, name: &str) -> R<&'a str> {
+    let start = source
+        .find(&format!("fn {name}("))
+        .ok_or_else(|| format!("no fn {name}"))?;
+    let rest = &source[start..];
+    let end = rest.find("\n}\n").ok_or("unterminated fn")?;
+    Ok(&rest[..end])
+}
+
+/// The SQL texts a public group runs itself (public.rs before its debug-only helpers), and those of the
+/// writer's event insert and of the object registration it calls. The UI index statements are registered
+/// statements whose plans their own tests declare (`registered_query_plans_use_declared_identity_and_range_searches`).
+#[cfg(debug_assertions)]
+fn group_path_sql() -> R<Vec<String>> {
+    let public = include_str!("../public.rs");
+    let product = public
+        .split("#[cfg(debug_assertions)]")
+        .next()
+        .ok_or("no public.rs")?;
+    let mut texts = sql_literals(product);
+    texts.extend(sql_literals(function_text(
+        include_str!("../runner.rs"),
+        "register",
+    )?));
+    texts.extend(sql_literals(function_text(
+        include_str!("../writer.rs"),
+        "insert",
+    )?));
+    Ok(texts)
+}
+
+/// A history of `n` public messages of about 1 KiB each, written by the group path itself.
+#[cfg(debug_assertions)]
+fn write_history(
+    conn: &mut Connection,
+    ctx: &crate::persistence::writer::Ctx<'_>,
+    from: usize,
+    n: usize,
+) -> R {
+    let mut at = from;
+    while at < from + n {
+        let end = (at + 125).min(from + n);
+        let parts: Vec<_> = (at..end)
+            .map(|i| message_part(&format!("h{i:06}"), format!("{i:06} {}", "h".repeat(1000))))
+            .collect();
+        super::native_group(conn, "a", 1, &parts, ctx)?;
+        at = end;
+    }
+    Ok(())
+}
+
+/// Median wall time of `runs` single-part records (the path a refused group falls back to), printed beside the
+/// group's as a control.
+#[cfg(debug_assertions)]
+fn single_millis(
+    conn: &mut Connection,
+    ctx: &crate::persistence::writer::Ctx<'_>,
+    label: &str,
+    runs: usize,
+) -> R<f64> {
+    let _timing = ProductTiming::start();
+    let mut times = Vec::with_capacity(runs);
+    for run in 0..runs {
+        let part = message_part(&format!("{label}-single{run}"), format!("single {run}"));
+        let started = std::time::Instant::now();
+        super::native(conn, "a", 1, &part, ctx)?;
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    Ok(times[runs / 2])
+}
+
+/// `PRAGMA wal_checkpoint(TRUNCATE)` on `conn`: (busy, log frames, checkpointed frames).
+#[cfg(debug_assertions)]
+fn checkpoint(conn: &Connection) -> R<(i64, i64, i64)> {
+    Ok(
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?,
+    )
+}
+
+/// While alive, this thread's commits skip the test build's per-commit invariant oracle, which scans `events` by
+/// kind (`writer::TIMING_WITHOUT_TEST_INVARIANTS`): the timings below are the product's write path.
+#[cfg(debug_assertions)]
+struct ProductTiming;
+
+#[cfg(debug_assertions)]
+impl ProductTiming {
+    fn start() -> Self {
+        super::super::writer::TIMING_WITHOUT_TEST_INVARIANTS.with(|skip| skip.set(true));
+        ProductTiming
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for ProductTiming {
+    fn drop(&mut self) {
+        super::super::writer::TIMING_WITHOUT_TEST_INVARIANTS.with(|skip| skip.set(false));
+    }
+}
+
+/// Median wall time of `runs` groups of eight new parts (seven inline, one already-sealed object).
+#[cfg(debug_assertions)]
+fn group_millis(
+    conn: &mut Connection,
+    ctx: &crate::persistence::writer::Ctx<'_>,
+    label: &str,
+    runs: usize,
+) -> R<f64> {
+    let shared = "o".repeat(20 * 1024);
+    let _timing = ProductTiming::start();
+    let mut times = Vec::with_capacity(runs);
+    for run in 0..runs {
+        let mut parts: Vec<_> = (0..7)
+            .map(|i| message_part(&format!("{label}{run}-{i}"), format!("inline {run} {i}")))
+            .collect();
+        parts.push(message_part(
+            &format!("{label}{run}-object"),
+            shared.clone(),
+        ));
+        let started = std::time::Instant::now();
+        super::native_group(conn, "a", 1, &parts, ctx)?;
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    Ok(times[runs / 2])
+}
+
+/// C5SSE-R-300 / R-350: a group's statements read no aggregate of the history (no SCAN of any table in
+/// their plans on a 50 000-event store) and the group's cost does not grow with the history.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_05_group_cost_does_not_grow_with_the_history() -> R {
+    let (_dir, _store, path) = open_attempt()?;
+    // The test's own connection, off the store's writer: the history is built fast (no fsync) and the
+    // timing below is the statements', not the disk's.
+    let mut conn = Connection::open(&path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "synchronous", "OFF")?;
+    let ctx = crate::persistence::writer::Ctx::quiet();
+    write_history(&mut conn, &ctx, 0, 100)?;
+    // Seal the shared object once, so the timed groups write rows only.
+    super::native_group(
+        &mut conn,
+        "a",
+        1,
+        &[message_part("seal", "o".repeat(20 * 1024))],
+        &ctx,
+    )?;
+    // Both timings start from a checkpointed WAL: what is timed is the group's statements, not a WAL the test's
+    // synchronous=OFF history left behind (`wal` prints SQLite's busy, log and checkpointed frame counts).
+    let wal_small = checkpoint(&conn)?;
+    let small = group_millis(&mut conn, &ctx, "small", 9)?;
+    let single_small = single_millis(&mut conn, &ctx, "small", 9)?;
+    write_history(&mut conn, &ctx, 100, 50_000)?;
+    let events: i64 = conn.query_row("SELECT count(*) FROM events", [], |row| row.get(0))?;
+    let wal_large = checkpoint(&conn)?;
+    let large = group_millis(&mut conn, &ctx, "large", 9)?;
+    let single_large = single_millis(&mut conn, &ctx, "large", 9)?;
+    let mut scans = Vec::new();
+    for sql in group_path_sql()? {
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        // The plan of a statement with parameters needs them bound; NULL leaves the plan as it is.
+        let nulls = vec![rusqlite::types::Null; plan.parameter_count()];
+        let details: Vec<String> = plan
+            .query_map(rusqlite::params_from_iter(nulls), |row| {
+                row.get::<_, String>(3)
+            })?
+            .collect::<Result<_, _>>()?;
+        for detail in details {
+            if detail.starts_with("SCAN ") && detail != "SCAN CONSTANT ROW" {
+                scans.push(format!(
+                    "{detail} in {}",
+                    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+                ));
+            }
+        }
+    }
+    println!(
+        "GROUP_COST events={events} small_ms={small:.3} large_ms={large:.3} single_small_ms={single_small:.3} single_large_ms={single_large:.3} wal_small={wal_small:?} wal_large={wal_large:?}"
+    );
+    assert!(events >= 50_000, "the history has {events} events");
+    assert!(
+        scans.is_empty(),
+        "a group's statements scan a table on a {events}-event store: {scans:#?}"
+    );
+    assert!(
+        large <= small * 3.0 + 2.0,
+        "a group's cost grows with the history: small_ms={small:.3} large_ms={large:.3} events={events}"
+    );
+    Ok(())
+}

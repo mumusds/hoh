@@ -26,6 +26,7 @@ fn end_gap(
         unrecorded_parts: loss.unrecorded,
         dropped_bytes: loss.bytes,
         frames_after_close: loss.frames_after_close,
+        unrecorded_upper_bound: None,
     }
 }
 /// Pauses before the second and third attempt at a dropped body's gap: all three take well under one quiet period
@@ -63,12 +64,23 @@ impl Drain {
     }
     /// The process-end gap, if the stream ended early or lost output that no gap of its own records.
     pub(super) async fn finish(
+        self,
+        store: Option<&hoh_core::persistence::Store>,
+    ) -> Option<hoh_core::public_output::PublicEndGap> {
+        self.finish_within(store, Duration::from_secs(1), Duration::from_secs(1))
+            .await
+    }
+
+    /// [`Drain::finish`] with its budgets: the drain's share and the whole.
+    async fn finish_within(
         mut self,
         store: Option<&hoh_core::persistence::Store>,
+        drain_budget: Duration,
+        _budget: Duration,
     ) -> Option<hoh_core::public_output::PublicEndGap> {
         let reason = if let Some(task) = self.task.as_mut() {
             // Local storage cannot hold up process end, cancellation or the runner's budget accounting indefinitely.
-            match tokio::time::timeout(Duration::from_secs(1), &mut *task).await {
+            match tokio::time::timeout(drain_budget, &mut *task).await {
                 Ok(Ok(Ok(()))) => None,
                 Ok(Ok(Err(reason))) => Some(reason),
                 Ok(Err(_)) => Some("public_drain_lost"),
@@ -697,6 +709,10 @@ mod tests {
             channel(Mode::Claude, &admission)
         }
 
+        async fn seed(_store: &Store, path: &std::path::Path) {
+            hoh_core::persistence::debug_seed_public_attempt(path).expect("attempt seed");
+        }
+
         fn open_store(dir: &tempfile::TempDir, faults: Arc<dyn FaultHooks>) -> (Store, PathBuf) {
             let path = dir.path().join(".hoh/state.db");
             let store = Store::open(
@@ -1283,7 +1299,17 @@ mod tests {
                 shared: None,
             };
             let store_for_finish = store.clone();
-            let finish = tokio::spawn(async move { drain.finish(Some(&store_for_finish)).await });
+            // The drain's share ends at 300 ms; the reconciliation may wait for the held COMMIT (released at
+            // 2 s) until 5 s. finish's own 1 s budget is test_011_05_finish_keeps_its_budget_and_states_an_upper_bound.
+            let finish = tokio::spawn(async move {
+                drain
+                    .finish_within(
+                        Some(&store_for_finish),
+                        std::time::Duration::from_millis(300),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+            });
             tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
             {
                 let mut hold = hooks.hold.lock().expect("hold");
@@ -1601,6 +1627,604 @@ mod tests {
                 names.contains(&"Public"),
                 "an over-bound group rolls back and the drain stores each part alone, names={names:?}"
             );
+        }
+
+        /// What a disk reports (DC-C5SSE-SPACE): `base` less the bytes of every object sealed so far, less
+        /// `drop` from the start (`after` None) or once the object `after` names is sealed.
+        #[derive(Debug)]
+        struct Disk {
+            objects: Vec<(PathBuf, u64)>,
+            base: u64,
+            after: Option<usize>,
+            drop: u64,
+        }
+
+        impl FaultHooks for Disk {
+            fn public_available_bytes(&self) -> Option<u64> {
+                let sealed: u64 = self
+                    .objects
+                    .iter()
+                    .filter(|(path, _)| path.exists())
+                    .map(|(_, bytes)| *bytes)
+                    .sum();
+                let dropped = match self.after {
+                    None => self.drop,
+                    Some(k) if self.objects.get(k).is_some_and(|(path, _)| path.exists()) => {
+                        self.drop
+                    }
+                    Some(_) => 0,
+                };
+                Some(self.base.saturating_sub(sealed).saturating_sub(dropped))
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Shape {
+            Inline,
+            Large,
+            Shared,
+            Gap,
+        }
+
+        fn shaped(n: usize, shape: Shape) -> PublicPart {
+            let id = format!("p{n}");
+            match shape {
+                Shape::Inline => message(&id, &format!("inline {n}")),
+                Shape::Large => message(&id, &format!("{n:06}{}", "L".repeat(20 * 1024))),
+                Shape::Shared => message(&id, &"S".repeat(20 * 1024)),
+                Shape::Gap => {
+                    let mut gap = message(&id, "");
+                    gap.kind = PublicKind::Gap;
+                    gap.activity = Some("probe_gap".into());
+                    gap
+                }
+            }
+        }
+
+        fn sha256_hex(text: &str) -> String {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+
+        /// The distinct objects of `parts` (bodies over 16 KiB), in the order they are first sealed.
+        fn objects_of(parts: &[PublicPart]) -> Vec<(String, u64)> {
+            let mut out: Vec<(String, u64)> = Vec::new();
+            for part in parts {
+                if part.text.len() > 16 * 1024 {
+                    let sha = sha256_hex(&part.text);
+                    if !out.iter().any(|(known, _)| *known == sha) {
+                        out.push((sha, part.text.len() as u64));
+                    }
+                }
+            }
+            out
+        }
+
+        fn object_files(root: &std::path::Path) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut stack = vec![root.join(".hoh/objects")];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if let Ok(rel) = path.strip_prefix(root) {
+                        out.push(rel.display().to_string());
+                    }
+                }
+            }
+            out.sort();
+            out
+        }
+
+        /// Committed public events (bodies by their object refs, gaps with their capacity facts) and the
+        /// object files, after the drain stores `parts` in groups of at most `group` under `disk`.
+        async fn capacity_outcome(
+            parts: &[PublicPart],
+            schedule: (u64, Option<usize>, u64),
+            group: usize,
+        ) -> (Vec<String>, Vec<String>) {
+            let dir = tempfile::tempdir().expect("dir");
+            let objects = objects_of(parts)
+                .into_iter()
+                .map(|(sha, bytes)| {
+                    (
+                        hoh_core::objects::object_path(dir.path(), &sha).expect("object path"),
+                        bytes,
+                    )
+                })
+                .collect();
+            let (base, after, drop) = schedule;
+            let hooks = Arc::new(Disk {
+                objects,
+                base,
+                after,
+                drop,
+            });
+            let (store, _) = open_store(&dir, hooks);
+            let (publisher, mut receiver) = open_channel();
+            for part in parts {
+                publisher.send(part.clone()).await.expect("queued");
+            }
+            std::mem::drop(publisher);
+            drain_limited(&store, &mut receiver, "a", 1, "p", "r", group, 1 << 20)
+                .await
+                .expect("drain");
+            let events = store
+                .reader()
+                .expect("reader")
+                .events("r")
+                .expect("events")
+                .into_iter()
+                .filter(|(kind, _)| kind.starts_with("public."))
+                .map(|(kind, payload)| {
+                    let refs: Vec<String> = payload["refs"]
+                        .as_array()
+                        .map(|refs| {
+                            refs.iter()
+                                .map(|r| r["sha256"].as_str().unwrap_or("").to_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        "{kind} {} reason={} required={} available={} refs={refs:?}",
+                        payload["native_item_id"],
+                        payload["reason"],
+                        payload["required_bytes"],
+                        payload["available_bytes"]
+                    )
+                })
+                .collect();
+            (events, object_files(dir.path()))
+        }
+
+        /// DC-C5SSE-SPACE (C5SSE-R-100): for every capacity schedule, a group that rolls back and stores its
+        /// parts one by one leaves the same bodies, gaps and object files as one commit per part. Generated
+        /// part sequences (inline, unique and shared objects over 16 KiB, native gaps); capacity dropping
+        /// before, inside and after the group. Reviewer A's case: 20 KiB objects, min_free - 1 after the first.
+        #[tokio::test]
+        async fn test_011_05_group_fallback_equals_single_path_over_capacity_schedules() {
+            let reserve = hoh_core::space::DEFAULT_MIN_FREE_BYTES;
+            let segment: u64 = 1 << 20;
+            let plenty = reserve + 64 * segment;
+            let mut sequences = vec![vec![Shape::Large, Shape::Large, Shape::Inline]];
+            let mut seed: u64 = 0x5eed_c55e;
+            for _ in 0..8 {
+                let mut next = || {
+                    seed = seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    (seed >> 33) as usize
+                };
+                let len = 3 + next() % 4;
+                let mut shapes: Vec<Shape> = (0..len)
+                    .map(|_| match next() % 8 {
+                        0 | 1 => Shape::Inline,
+                        2..=4 => Shape::Large,
+                        5 | 6 => Shape::Shared,
+                        _ => Shape::Gap,
+                    })
+                    .collect();
+                if !shapes
+                    .iter()
+                    .any(|s| matches!(s, Shape::Large | Shape::Shared))
+                {
+                    shapes[0] = Shape::Large;
+                }
+                sequences.push(shapes);
+            }
+            let mut compared = 0;
+            for (case, shapes) in sequences.iter().enumerate() {
+                let parts: Vec<_> = shapes
+                    .iter()
+                    .enumerate()
+                    .map(|(n, shape)| shaped(n, *shape))
+                    .collect();
+                let objects = objects_of(&parts);
+                let first = objects[0].1;
+                let all: u64 = objects.iter().map(|(_, bytes)| *bytes).sum();
+                let last = objects.len() - 1;
+                let mid = objects.len() / 2;
+                // (base, after, drop): what the disk reports is base - sealed - drop.
+                let schedules = [
+                    ("plenty", (plenty, None, 0)),
+                    ("tight_from_start", (reserve + segment + 10 * 1024, None, 0)),
+                    (
+                        "below_reserve_after_first",
+                        (plenty, Some(0), plenty - first - (reserve - 1)),
+                    ),
+                    (
+                        "one_reservation_after_first",
+                        (plenty, Some(0), plenty - first - (reserve + segment)),
+                    ),
+                    (
+                        "below_any_new_object_inside",
+                        (plenty, Some(mid), 63 * segment),
+                    ),
+                    (
+                        "below_reserve_after_last",
+                        (plenty, Some(last), plenty - all - (reserve - 1)),
+                    ),
+                ];
+                for (name, schedule) in schedules {
+                    let single = capacity_outcome(&parts, schedule, 1).await;
+                    let grouped = capacity_outcome(&parts, schedule, 8).await;
+                    assert_eq!(
+                        grouped, single,
+                        "case={case} shapes={shapes:?} schedule={name}: group then fallback must equal one commit per part"
+                    );
+                    if case == 0 && name == "below_reserve_after_first" {
+                        let kinds: Vec<&str> = single
+                            .0
+                            .iter()
+                            .map(|line| line.split(' ').next().unwrap_or(""))
+                            .collect();
+                        assert_eq!(
+                            kinds,
+                            ["public.message", "public.gap", "public.message"],
+                            "reviewer A's case on the single path: {single:?}"
+                        );
+                    }
+                    compared += 1;
+                }
+            }
+            assert_eq!(compared, 54, "every sequence under every schedule");
+        }
+
+        #[derive(Debug, Default)]
+        struct WriterGate {
+            handed: AtomicUsize,
+            gate: Mutex<(bool, bool)>,
+            cv: Condvar,
+        }
+
+        impl FaultHooks for WriterGate {
+            fn before_job(&self, job: &'static str) {
+                if job == "PublicHanded" && self.handed.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let mut gate = self.gate.lock().expect("gate");
+                    gate.0 = true;
+                    self.cv.notify_all();
+                    while !gate.1 {
+                        gate = self.cv.wait(gate).expect("wait");
+                    }
+                }
+            }
+        }
+
+        impl WriterGate {
+            async fn entered(self: &Arc<Self>) {
+                let wait = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut gate = wait.gate.lock().expect("gate");
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while !gate.0 {
+                        assert!(
+                            std::time::Instant::now() < end,
+                            "the blocker never reached the writer"
+                        );
+                        gate = wait
+                            .cv
+                            .wait_timeout(gate, std::time::Duration::from_millis(100))
+                            .expect("wait")
+                            .0;
+                    }
+                })
+                .await
+                .expect("blocker in");
+            }
+
+            fn open(&self) {
+                let mut gate = self.gate.lock().expect("gate");
+                gate.1 = true;
+                self.cv.notify_all();
+            }
+        }
+
+        fn drain_of(
+            task: tokio::task::JoinHandle<Result<(), &'static str>>,
+            loss: hoh_agents::public_stream::Loss,
+        ) -> super::super::Drain {
+            let mut work = super::work(None);
+            work.attempt_id = "a".into();
+            let executor: Arc<dyn Executor> = Arc::new(super::Idle);
+            super::super::Drain {
+                task: Some(task),
+                loss,
+                executor,
+                work,
+                shared: None,
+            }
+        }
+
+        /// RB2-P1 (C5SSE-R-352): the drain is aborted while its group is still queued at the writer. The
+        /// reconciliation query runs behind that group in the writer's FIFO, so the group's committed parts
+        /// are not reported unrecorded (the urgent lane would answer before the group commits).
+        #[tokio::test]
+        async fn test_011_05_reconciliation_runs_behind_a_still_queued_group() {
+            let dir = tempfile::tempdir().expect("dir");
+            let hooks = Arc::new(WriterGate::default());
+            let (store, path) = open_store(&dir, hooks.clone());
+            let store = Arc::new(store);
+            let (publisher, mut receiver) = open_channel();
+            for i in 0..8 {
+                publisher
+                    .send(message(&format!("g{i}"), "body"))
+                    .await
+                    .expect("queued");
+            }
+            let loss = receiver.loss.clone();
+            let blocker_store = store.clone();
+            let blocker = tokio::spawn(async move {
+                blocker_store
+                    .committed_public_parts("a", Vec::new())
+                    .await
+                    .map(|_| ())
+            });
+            hooks.entered().await;
+            let in_task = store.clone();
+            let task = tokio::spawn(async move {
+                drain_received(&in_task, &mut receiver, "a", 1, "p", "r").await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(
+                loss.summary().unrecorded,
+                8,
+                "nothing settles while the writer is blocked"
+            );
+            let drain = drain_of(task, loss.clone());
+            let for_finish = store.clone();
+            // The drain's share ends at 300 ms (aborted with its group queued); the reconciliation may
+            // take until 5 s. The writer opens at 1 s, after the query is queued behind the group.
+            let finish = tokio::spawn(async move {
+                drain
+                    .finish_within(
+                        Some(&for_finish),
+                        std::time::Duration::from_millis(300),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            hooks.open();
+            let gap = finish.await.expect("finish");
+            let _ = blocker.await;
+            let stored =
+                hoh_core::persistence::debug_count_native_parts(&path, "a").expect("count");
+            std::mem::drop(publisher);
+            assert_eq!(stored, 8, "the queued group commits after the abort");
+            assert_eq!(
+                gap.as_ref()
+                    .map(|g| (g.unrecorded_parts, g.unrecorded_upper_bound.clone())),
+                Some((0, None)),
+                "the answered reconciliation is exact: committed parts of a queued group are not unrecorded, gap={gap:?}"
+            );
+        }
+
+        /// RB2-P2 (C5SSE-R-351, R-203): another process holds the write lock and busy_timeout is 3 s. The
+        /// reconciliation has a deadline inside finish's 1 s budget; past it the unrecorded count is an
+        /// upper bound and the end gap names why.
+        #[tokio::test]
+        async fn test_011_05_finish_keeps_its_budget_and_states_an_upper_bound() {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join(".hoh/state.db");
+            let store = Store::open(
+                &path,
+                Options {
+                    wal_probe: Some(probe()),
+                    busy_timeout: std::time::Duration::from_millis(3000),
+                    ..Options::new(hoh_core::spawn::Direct::shared())
+                },
+            )
+            .expect("store opens");
+            seed(&store, &path).await;
+            let store = Arc::new(store);
+            let lock = DebugImmediateLock::hold(&path).expect("write lock");
+            let (publisher, mut receiver) = open_channel();
+            for i in 0..8 {
+                publisher
+                    .send(message(&format!("b{i}"), "body"))
+                    .await
+                    .expect("queued");
+            }
+            let loss = receiver.loss.clone();
+            let in_task = store.clone();
+            let task = tokio::spawn(async move {
+                drain_received(&in_task, &mut receiver, "a", 1, "p", "r").await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let drain = drain_of(task, loss.clone());
+            let started = std::time::Instant::now();
+            let gap = drain.finish(Some(&store)).await;
+            let elapsed = started.elapsed();
+            std::mem::drop(lock);
+            std::mem::drop(publisher);
+            let gap = gap.expect("end gap");
+            assert!(
+                elapsed < std::time::Duration::from_millis(1300),
+                "finish keeps its 1 s budget, finish_elapsed_ms={}",
+                elapsed.as_millis()
+            );
+            assert_eq!(gap.reason, "public_storage_interrupted_at_process_end");
+            assert_eq!(gap.unrecorded_parts, 8, "gap={gap:?}");
+            assert!(
+                gap.unrecorded_upper_bound
+                    .as_deref()
+                    .is_some_and(|why| why.contains("deadline")),
+                "an unanswered reconciliation states an upper bound and why, gap={gap:?}"
+            );
+        }
+
+        /// C5SSE-R-203: the reconciliation query fails (the writer's queue stays full: Busy). The failure is
+        /// not ignored: the count is an upper bound and the end gap names the failure.
+        #[tokio::test]
+        async fn test_011_05_failed_reconciliation_is_never_silent() {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join(".hoh/state.db");
+            let hooks = Arc::new(WriterGate::default());
+            let store = Store::open(
+                &path,
+                Options {
+                    wal_probe: Some(probe()),
+                    busy_timeout: std::time::Duration::from_millis(100),
+                    queue: 1,
+                    faults: hooks.clone(),
+                    ..Options::new(hoh_core::spawn::Direct::shared())
+                },
+            )
+            .expect("store opens");
+            seed(&store, &path).await;
+            let store = Arc::new(store);
+            let (publisher, mut receiver) = open_channel();
+            for i in 0..8 {
+                publisher
+                    .send(message(&format!("q{i}"), "body"))
+                    .await
+                    .expect("queued");
+            }
+            let loss = receiver.loss.clone();
+            let blocker_store = store.clone();
+            let blocker = tokio::spawn(async move {
+                blocker_store
+                    .committed_public_parts("a", Vec::new())
+                    .await
+                    .map(|_| ())
+            });
+            hooks.entered().await;
+            let in_task = store.clone();
+            let task = tokio::spawn(async move {
+                drain_received(&in_task, &mut receiver, "a", 1, "p", "r").await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let drain = drain_of(task, loss.clone());
+            let started = std::time::Instant::now();
+            let gap = drain.finish(Some(&store)).await;
+            let elapsed = started.elapsed();
+            hooks.open();
+            let _ = blocker.await;
+            std::mem::drop(publisher);
+            let gap = gap.expect("end gap");
+            assert_eq!(
+                gap.unrecorded_parts, 8,
+                "no committed part is reported recorded without an answer, gap={gap:?}"
+            );
+            assert!(
+                gap.unrecorded_upper_bound
+                    .as_deref()
+                    .is_some_and(|why| !why.is_empty()),
+                "a failed reconciliation is stated, never ignored, gap={gap:?}"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_millis(1300),
+                "finish keeps its budget, finish_elapsed_ms={}",
+                elapsed.as_millis()
+            );
+        }
+
+        #[derive(Debug, Default)]
+        struct FullThenHeldGap {
+            job: Mutex<&'static str>,
+            gate: Mutex<(bool, bool)>,
+            cv: Condvar,
+        }
+
+        impl FaultHooks for FullThenHeldGap {
+            fn before_job(&self, job: &'static str) {
+                *self.job.lock().expect("job") = job;
+            }
+            fn before_commit(&self) -> Result<(), PersistError> {
+                let job = *self.job.lock().expect("job");
+                if matches!(job, "Public" | "PublicGroup") {
+                    return Err(PersistError::Full("injected public DB_FULL".into()));
+                }
+                if job == "PublicGap" {
+                    let mut gate = self.gate.lock().expect("gate");
+                    gate.0 = true;
+                    self.cv.notify_all();
+                    while !gate.1 {
+                        gate = self.cv.wait(gate).expect("wait");
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        /// RB2-P8 (C5SSE-R-353): the drain is aborted while a dropped body's own gap is at COMMIT. The gap
+        /// commits, so the part is dropped with its gap recorded (LossSummary), not stored and not unrecorded.
+        #[tokio::test]
+        async fn test_011_05_a_committed_drop_gap_counts_as_dropped() {
+            let dir = tempfile::tempdir().expect("dir");
+            let hooks = Arc::new(FullThenHeldGap::default());
+            let (store, _path) = open_store(&dir, hooks.clone());
+            let store = Arc::new(store);
+            let (publisher, mut receiver) = open_channel();
+            publisher
+                .send(message("full0", "body"))
+                .await
+                .expect("queued");
+            let loss = receiver.loss.clone();
+            let in_task = store.clone();
+            let task = tokio::spawn(async move {
+                drain_received(&in_task, &mut receiver, "a", 1, "p", "r").await
+            });
+            let wait = hooks.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut gate = wait.gate.lock().expect("gate");
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !gate.0 {
+                    assert!(
+                        std::time::Instant::now() < end,
+                        "the gap never reached COMMIT"
+                    );
+                    gate = wait
+                        .cv
+                        .wait_timeout(gate, std::time::Duration::from_millis(100))
+                        .expect("wait")
+                        .0;
+                }
+            })
+            .await
+            .expect("gap held");
+            let drain = drain_of(task, loss.clone());
+            let for_finish = store.clone();
+            let finish = tokio::spawn(async move {
+                drain
+                    .finish_within(
+                        Some(&for_finish),
+                        std::time::Duration::from_millis(300),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            {
+                let mut gate = hooks.gate.lock().expect("gate");
+                gate.1 = true;
+                hooks.cv.notify_all();
+            }
+            let gap = finish.await.expect("finish");
+            let inline = store
+                .reader()
+                .expect("reader")
+                .events("r")
+                .expect("events")
+                .into_iter()
+                .filter(|(kind, _)| kind == "public.gap")
+                .count();
+            std::mem::drop(publisher);
+            let gap = gap.expect("end gap");
+            assert_eq!(inline, 1, "the dropped body's own gap committed");
+            assert_eq!(
+                (gap.dropped_parts, gap.unrecorded_parts, gap.dropped_bytes),
+                (1, 0, 4),
+                "the end gap counts the part dropped with its gap recorded, gap={gap:?}"
+            );
+            assert_eq!(gap.first_dropped_offset, Some(0), "gap={gap:?}");
         }
 
         struct Pace {

@@ -86,4 +86,8 @@ pub struct PublicEndGap {
     pub unrecorded_parts: u64,
     pub dropped_bytes: u64,
     pub frames_after_close: u64,
+    /// Why `unrecorded_parts` is only an upper bound: the end-of-stream reconciliation of committed parts failed or
+    /// passed its deadline. `None`: the count is exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrecorded_upper_bound: Option<String>,
 }

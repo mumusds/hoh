@@ -2924,7 +2924,18 @@ impl Drop for Claimed {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Test builds check invariants at every commit ([`check_test_invariants`]); some of them scan `events` by kind.
+    /// A test that times the product's own write path against the history size sets this while it times
+    /// (C5SSE-R-102), so it measures the product's statements rather than the test oracle.
+    pub(super) static TIMING_WITHOUT_TEST_INVARIANTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 fn check_test_invariants(tx: &Transaction<'_>) -> Result<(), PersistError> {
+    if TIMING_WITHOUT_TEST_INVARIANTS.with(std::cell::Cell::get) {
+        return Ok(());
+    }
     super::questions::check_invariants(tx)?;
     super::ui::audit::verify(tx)?;
     Ok(())

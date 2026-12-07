@@ -360,7 +360,10 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
 struct PublicBusy {
     busy: std::sync::atomic::AtomicBool,
     public: std::sync::atomic::AtomicBool,
+    group: std::sync::atomic::AtomicBool,
     seen: std::sync::atomic::AtomicUsize,
+    /// Busy answers given to a grouped job (C5SSE-R-354: the group path ran).
+    group_refusals: std::sync::atomic::AtomicUsize,
 }
 impl hoh_core::persistence::FaultHooks for PublicBusy {
     fn before_job(&self, job: &'static str) {
@@ -368,11 +371,17 @@ impl hoh_core::persistence::FaultHooks for PublicBusy {
             job == "Public" || job == "PublicGroup",
             std::sync::atomic::Ordering::SeqCst,
         );
+        self.group
+            .store(job == "PublicGroup", std::sync::atomic::Ordering::SeqCst);
     }
     fn before_commit(&self) -> Result<(), hoh_core::persistence::PersistError> {
         if self.public.load(std::sync::atomic::Ordering::SeqCst)
             && self.busy.load(std::sync::atomic::Ordering::SeqCst)
         {
+            if self.group.load(std::sync::atomic::Ordering::SeqCst) {
+                self.group_refusals
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(hoh_core::persistence::PersistError::Busy(
                 "public stream fault injection".into(),
@@ -427,6 +436,8 @@ signal.pause()
             while faults.seen.load(Ordering::SeqCst)==0 {if Instant::now()>until{return Err("no real public persistence attempt".into());}tokio::time::sleep(Duration::from_millis(10)).await;}
             tokio::time::sleep(Duration::from_millis(1500)).await;
             assert_eq!(query(&project,&watchdog_events("PUBLIC-BUSY/attempt-1","attempt.inactive"))?,"0","local storage blocking is not agent silence");
+            let grouped=faults.group_refusals.load(Ordering::SeqCst);
+            assert!(grouped>=1,"the Busy fault met the group path (a PublicGroup job), group_refusals={grouped}");
             if !cancel_while_busy {
                 faults.busy.store(false,Ordering::SeqCst);until_file(&emitted,Duration::from_secs(10)).await?;
                 super::until(&project,&watchdog_events("PUBLIC-BUSY/attempt-1","attempt.inactive"),"1",Duration::from_secs(10)).await?;
@@ -646,6 +657,8 @@ struct PublicFullFault {
     public_count: std::sync::atomic::AtomicUsize,
     gap_refusals_left: std::sync::atomic::AtomicUsize,
     gap_attempts: std::sync::atomic::AtomicUsize,
+    /// DB_FULL answers given to a grouped job (C5SSE-R-354: the group path ran and fell back).
+    group_refusals: std::sync::atomic::AtomicUsize,
 }
 impl hoh_core::persistence::FaultHooks for PublicFullFault {
     fn before_job(&self, job: &'static str) {
@@ -659,6 +672,7 @@ impl hoh_core::persistence::FaultHooks for PublicFullFault {
         // A grouped job is the same full database. Do not consume the per-part counter: the
         // fallback Public jobs still see frame 0 as n=0 and DROPPED_BODY as n=1.
         if current == "PublicGroup" {
+            self.group_refusals.fetch_add(1, Ordering::SeqCst);
             return Err(hoh_core::persistence::PersistError::Full(
                 "injected public DB_FULL".into(),
             ));
@@ -731,6 +745,11 @@ async fn test_011_05_db_full_drops_body_retries_its_gap_and_reports_unrecorded_l
                 faults.gap_attempts.load(Ordering::SeqCst),
                 3,
                 "{label}: the gap is tried a bounded number of times"
+            );
+            let grouped = faults.group_refusals.load(Ordering::SeqCst);
+            assert!(
+                grouped >= 1,
+                "{label}: DB_FULL met the group path and it fell back (a PublicGroup job), group_refusals={grouped}"
             );
             assert_eq!(
                 query(&project, "SELECT count(*) FROM events WHERE kind='public.message' AND json_extract(payload_json,'$.attempt_id')='FULL/attempt-1' AND json_extract(payload_json,'$.text')='AFTER_FULL'")?,
