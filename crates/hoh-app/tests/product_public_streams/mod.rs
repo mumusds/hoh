@@ -364,8 +364,10 @@ struct PublicBusy {
 }
 impl hoh_core::persistence::FaultHooks for PublicBusy {
     fn before_job(&self, job: &'static str) {
-        self.public
-            .store(job == "Public", std::sync::atomic::Ordering::SeqCst);
+        self.public.store(
+            job == "Public" || job == "PublicGroup",
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
     fn before_commit(&self) -> Result<(), hoh_core::persistence::PersistError> {
         if self.public.load(std::sync::atomic::Ordering::SeqCst)
@@ -511,12 +513,13 @@ impl hoh_core::persistence::FaultHooks for PublicDiagnosticFault {
     fn before_commit(&self) -> Result<(), hoh_core::persistence::PersistError> {
         use std::sync::atomic::Ordering;
         let current = self.job.lock().map(|g| *g).unwrap_or("");
-        if current == "Public" {
+        if current == "Public" || current == "PublicGroup" {
             let n = self.public_count.fetch_add(1, Ordering::SeqCst);
-            // Frame 0 (init, offset 0): n=0 refused -> n=1 ok (optionally refuses its diagnostic Commit).
-            // Frame 1 (FIRST_BLOCK, offset 1): n=2 ok.
-            // Frame 2 part 0 (PART_ZERO, offset 2): n=3 refused -> n=4 ok.
-            // Frame 2 part 1 (tool_use, offset 2): n=5 refused -> n=6 ok.
+            // The single-thread product runtime publishes this fixture's six parts before the drain
+            // runs, so they are one PublicGroup. n=0 refuses that group (every member is blocked)
+            // and n=1 commits it. A lone Public job still refuses n in {0, 3, 5}, the single-path
+            // frames. One diagnostic is written per blocked member after the guard is released;
+            // refusing the next Commit drops the first of those diagnostics.
             if matches!(n, 0 | 3 | 5) {
                 self.public_refusals.fetch_add(1, Ordering::SeqCst);
                 if n == 0 && self.arm_diag_refusal.load(Ordering::SeqCst) {
@@ -579,7 +582,7 @@ async fn test_011_05_drain_survives_backpressure_diagnostic_busy_and_same_offset
                 Duration::from_secs(30),
             )
             .await?;
-            assert_eq!(faults.public_refusals.load(Ordering::SeqCst), 3, "refuse_diag_commit={refuse_diag_commit}");
+            assert_eq!(faults.public_refusals.load(Ordering::SeqCst), 1, "refuse_diag_commit={refuse_diag_commit}");
             assert_eq!(
                 faults.diagnostic_refusals.load(Ordering::SeqCst),
                 usize::from(refuse_diag_commit),
@@ -616,14 +619,15 @@ async fn test_011_05_drain_survives_backpressure_diagnostic_busy_and_same_offset
                 "0",
                 "refuse_diag_commit={refuse_diag_commit}: no drain death gap expected"
             );
-            // One backpressure diagnostic per blocked part, including both parts of the same offset: frame 0's
-            // (unless its commit was refused) and frame 2's part 0 and part 1 (M4T09R-303).
+            // The group Busy blocks all six members, so each gets one diagnostic after the guard is
+            // released (today's single path writes one per blocked part). Refusing the next Commit
+            // drops the first of those six.
             assert_eq!(
                 query(
                     &project,
                     "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.attempt_id')='DIAG/attempt-1' AND json_extract(payload_json,'$.reason')='public_storage_backpressure'",
                 )?,
-                if refuse_diag_commit { "2" } else { "3" },
+                if refuse_diag_commit { "5" } else { "6" },
                 "refuse_diag_commit={refuse_diag_commit}: per-part backpressure diagnostics"
             );
             R::Ok(())
@@ -652,6 +656,13 @@ impl hoh_core::persistence::FaultHooks for PublicFullFault {
     fn before_commit(&self) -> Result<(), hoh_core::persistence::PersistError> {
         use std::sync::atomic::Ordering;
         let current = self.job.lock().map(|g| *g).unwrap_or("");
+        // A grouped job is the same full database. Do not consume the per-part counter: the
+        // fallback Public jobs still see frame 0 as n=0 and DROPPED_BODY as n=1.
+        if current == "PublicGroup" {
+            return Err(hoh_core::persistence::PersistError::Full(
+                "injected public DB_FULL".into(),
+            ));
+        }
         // Frame 0 (init) is public job 0; frame 1 (DROPPED_BODY) is job 1 and meets a full state DB.
         if current == "Public" && self.public_count.fetch_add(1, Ordering::SeqCst) == 1 {
             return Err(hoh_core::persistence::PersistError::Full(

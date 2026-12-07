@@ -142,6 +142,10 @@ pub struct Committed {
     pub event_seqs: Vec<i64>,
 }
 
+/// Native parts already handed to the writer: `(native_stream, native_item_id, part)`.
+type HandedKeys = Vec<(String, String, u64)>;
+type HandedAnswer = oneshot::Sender<Result<HandedKeys, PersistError>>;
+
 enum Job {
     #[cfg(debug_assertions)]
     ObjectRootsFixture(oneshot::Sender<Result<Vec<(String, String)>, PersistError>>),
@@ -178,6 +182,8 @@ enum Job {
         Box<crate::public_output::PublicDrop>,
         oneshot::Sender<Result<Option<i64>, PersistError>>,
     ),
+    /// Which native parts of an attempt are already committed (process-end gap).
+    PublicHanded(String, HandedKeys, HandedAnswer),
     UiBackfill(oneshot::Sender<Result<super::UiIndexStatus, PersistError>>),
     #[cfg(debug_assertions)]
     DebugRebuildUiIndex(
@@ -826,6 +832,7 @@ impl Job {
             Job::Public(..) => "Public",
             Job::PublicGroup(..) => "PublicGroup",
             Job::PublicGap(..) => "PublicGap",
+            Job::PublicHanded(..) => "PublicHanded",
             Job::UiBackfill(..) => "UiBackfill",
             Job::ObjectLifecycle(..) => "ObjectLifecycle",
             Job::ObjectGcScan(..) => "ObjectGcScan",
@@ -1084,6 +1091,13 @@ impl Writer {
                                 &ctx,
                                 reply,
                                 super::public::dropped(&mut conn, &attempt, epoch, &drop, &ctx),
+                            ));
+                        }
+                        Job::PublicHanded(attempt, keys, reply) => {
+                            deferred = Some(answer(
+                                &ctx,
+                                reply,
+                                super::public::committed_parts(&conn, &attempt, &keys),
                             ));
                         }
                         Job::UiBackfill(reply) => {
@@ -1516,6 +1530,17 @@ impl Writer {
         parts: Vec<crate::public_output::PublicPart>,
     ) -> Result<Vec<Option<i64>>, PersistError> {
         self.submit(|reply| Job::PublicGroup(attempt, epoch, parts, reply))
+            .await
+    }
+
+    pub(super) async fn committed_public_parts(
+        &self,
+        attempt: String,
+        keys: HandedKeys,
+    ) -> Result<HandedKeys, PersistError> {
+        // The normal lane, behind a group already handed to the writer. The priority lane would
+        // answer before that group and report its committed parts as still unrecorded (C5SSE-R-203).
+        self.submit(|reply| Job::PublicHanded(attempt, keys, reply))
             .await
     }
 

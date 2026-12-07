@@ -1924,7 +1924,7 @@ async fn attempt(
         // taken as a failure to run again (M2T05R-04). The public drain is finished first (S2BP-R-303): it stores what
         // it can within its wait and hands over the held answers' registrations it could not store, so the settle's end
         // transaction writes each with its gap (CR-054 section 3.6), as a cancel's does.
-        let _ = public.finish().await;
+        let _ = public.finish(Some(store)).await;
         let entry = common.inflight.lock().ok().and_then(|mut f| f.remove(&id));
         settle(
             common,
@@ -1942,7 +1942,7 @@ async fn attempt(
     // A failure whose provider said when its limit lifts waits for that as its Retry-After, counted by this clock from
     // the time it ended, so its task is due exactly then (REQ-042 behaviour 1, M2T07R-256).
     let mut outcome = outcome;
-    outcome.observed.public_end_gap = public.finish().await;
+    outcome.observed.public_end_gap = public.finish(Some(store)).await;
     if !outcome.success {
         outcome.class = outcome.class.with_reset(outcome.retry_at, ended);
     }
