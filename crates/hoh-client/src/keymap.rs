@@ -827,6 +827,70 @@ mod tests {
         Ok(())
     }
 
+    /// T08S1-R-103: text belongs to its owner. Unmodified printable keys (letters, Shift+letters, digits,
+    /// punctuation, Space) and editing keys (Backspace, Delete, Left, Right, Home, End, with any modifier) are refused
+    /// in the editor and global scopes; the list and dialog scopes keep their letter hotkeys.
+    #[test]
+    fn s1_103_editor_text_and_editing_keys_are_refused_in_editor_and_global() -> R {
+        let mut map = Keymap::from_schema(test_schema()?);
+        let before = map.clone();
+        for key in [
+            "n",
+            "Q",
+            "Shift+q",
+            "7",
+            "Space",
+            "/",
+            "Backspace",
+            "Delete",
+            "Ctrl+Delete",
+            "Left",
+            "Shift+Right",
+            "Home",
+            "Ctrl+End",
+        ] {
+            for in_scope in ["editor", "global"] {
+                let res = map.apply_overrides(&[kb("list.copy", in_scope, key)]);
+                assert!(
+                    matches!(res, Err(KeymapError::ScopeDisallowedKey { ref scope, .. }) if scope == in_scope),
+                    "{key} in {in_scope}: {res:?}"
+                );
+                assert_eq!(map, before);
+            }
+        }
+        for key in ["n", "Q", "7", "Space", "Left", "Home", "Delete"] {
+            map.apply_overrides(&[kb("list.copy", "list", key)])?;
+            map.apply_overrides(&[kb("list.copy", "dialog", key)])?;
+        }
+        Ok(())
+    }
+
+    /// T08S1-R-107: Up, Down, PageUp and PageDown are every layer's own navigation (history and paging in the
+    /// editor, scrolling in lists, selection in dialogs); a binding of one is refused in every scope.
+    #[test]
+    fn s1_107_navigation_keys_are_refused_in_every_scope() -> R {
+        let mut map = Keymap::from_schema(test_schema()?);
+        let before = map.clone();
+        for key in [
+            "Up",
+            "Down",
+            "PageUp",
+            "PageDown",
+            "Ctrl+Up",
+            "Shift+PageDown",
+        ] {
+            for scope in ["global", "editor", "list", "dialog"] {
+                let res = map.apply_overrides(&[kb("list.copy", scope, key)]);
+                assert!(
+                    matches!(res, Err(KeymapError::ScopeDisallowedKey { .. })),
+                    "{key} in {scope}: {res:?}"
+                );
+                assert_eq!(map, before);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn rebinding_reserved_keys_is_refused() -> R {
         let mut map = Keymap::from_schema(test_schema()?);

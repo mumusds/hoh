@@ -4828,9 +4828,11 @@ impl App {
             return;
         }
         let persist_fields = (level == "custom" && !extra.is_empty()).then_some(extra.as_slice());
-        if let Some(root) = &self.root
-            && let Err(err) =
-                hoh_core::config::ui_save::update_statusline::<String>(root, level, persist_fields)
+        let saved = self.root.as_ref().map(|root| {
+            hoh_core::config::ui_save::update_statusline::<String>(root, level, persist_fields)
+        });
+        if let Some(result) = saved
+            && let Err(err) = self.statusline_saved(result)
         {
             self.outcome(
                 id,
@@ -4856,15 +4858,32 @@ impl App {
             self.note(format!("statusline 拒绝：{err}"));
             return;
         }
-        if let Some(root) = &self.root
-            && let Err(err) =
-                hoh_core::config::ui_save::update_statusline::<String>(root, next, None)
+        let saved = self
+            .root
+            .as_ref()
+            .map(|root| hoh_core::config::ui_save::update_statusline::<String>(root, next, None));
+        if let Some(result) = saved
+            && let Err(err) = self.statusline_saved(result)
         {
             self.note(format!("无法保存状态行配置：{err}"));
             return;
         }
         self.statusline = next.to_owned();
         self.note(format!("状态行已切换：{next}"));
+    }
+
+    /// The result of a statusline save through `ui_save`, for the in-memory statusline.
+    pub(super) fn statusline_saved(
+        &mut self,
+        result: Result<
+            hoh_core::config::ui_save::SaveOutcome,
+            hoh_core::config::ui_save::UiSaveError<String>,
+        >,
+    ) -> Result<Option<String>, String> {
+        match result {
+            Ok(_) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     /// Open `kind`'s drawer over the body and ask the event loop for its first page. Without an

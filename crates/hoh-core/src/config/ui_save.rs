@@ -328,6 +328,31 @@ where
     )
 }
 
+/// [`save_keybindings_cas`] with every seam of the commit path supplied by a test.
+#[cfg(test)]
+fn save_keybindings_with_seams<E, F>(
+    project_root: &Path,
+    expected: &ConfigSnapshot,
+    bindings: &[Keybinding],
+    validate: F,
+    seams: Seams<'_>,
+) -> Result<SaveOutcome, UiSaveError<E>>
+where
+    F: FnOnce(&[Keybinding]) -> Result<(), E>,
+{
+    expected.verify()?;
+    let raw_text = match &expected.raw_bytes {
+        Some(bytes) => Some(
+            std::str::from_utf8(bytes)
+                .map_err(|_| UiSaveError::InvalidUtf8(project_root.join(FILE)))?,
+        ),
+        None => None,
+    };
+    let new_text = edit_set_keybindings(raw_text, bindings).map_err(UiSaveError::TomlEdit)?;
+    let new_config = verify_edited_config(&new_text, expected, bindings, validate)?;
+    commit_atomic_with_seams(project_root, expected, &new_text, new_config, seams)
+}
+
 fn restore_default_keybindings_with_hook<E, F, H>(
     project_root: &Path,
     expected: &ConfigSnapshot,
@@ -471,13 +496,22 @@ fn commit_atomic<E, H>(
 where
     H: FnOnce(),
 {
-    commit_atomic_with_dir_sync(
+    let mut hook = Some(before_cas_check);
+    commit_atomic_with_seams(
         project_root,
         expected,
         new_text,
         new_config,
-        before_cas_check,
-        sync_directory,
+        Seams {
+            before_cas_check: &mut || {
+                if let Some(hook) = hook.take() {
+                    hook();
+                }
+            },
+            before_rename: &mut || {},
+            sync_file: &mut |file: &std::fs::File| file.sync_all(),
+            sync_dir: &mut sync_directory,
+        },
     )
 }
 
@@ -485,18 +519,25 @@ fn sync_directory(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir).and_then(|d| d.sync_all())
 }
 
-fn commit_atomic_with_dir_sync<E, H, S>(
+/// The points of the commit path a test can observe or fail; the product passes the real syncs and no-op hooks.
+struct Seams<'a> {
+    /// After the temp file is written and synced, before the final digest recheck.
+    before_cas_check: &'a mut dyn FnMut(),
+    /// After the final digest recheck, right before `rename(2)`.
+    before_rename: &'a mut dyn FnMut(),
+    /// `fsync` of the written temp file, which must complete before `rename(2)`.
+    sync_file: &'a mut dyn FnMut(&std::fs::File) -> std::io::Result<()>,
+    /// `fsync` of `.hoh/` after `rename(2)`.
+    sync_dir: &'a mut dyn FnMut(&Path) -> std::io::Result<()>,
+}
+
+fn commit_atomic_with_seams<E>(
     project_root: &Path,
     expected: &ConfigSnapshot,
     new_text: &str,
     new_config: Config,
-    before_cas_check: H,
-    sync_dir: S,
-) -> Result<SaveOutcome, UiSaveError<E>>
-where
-    H: FnOnce(),
-    S: FnOnce(&Path) -> std::io::Result<()>,
-{
+    seams: Seams<'_>,
+) -> Result<SaveOutcome, UiSaveError<E>> {
     let hoh_dir = project_root.join(".hoh");
     let target = project_root.join(FILE);
     ensure_hoh_dir_kind(&hoh_dir)?;
@@ -516,7 +557,7 @@ where
         file.write_all(new_bytes)?;
         // Set permissions explicitly so process umask cannot strip bits from an existing file's mode.
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        file.sync_all()?;
+        (seams.sync_file)(&file)?;
         Ok(())
     })();
     if let Err(err) = write_result {
@@ -524,7 +565,7 @@ where
         return Err(UiSaveError::Io(err));
     }
 
-    before_cas_check();
+    (seams.before_cas_check)();
 
     // Decision Q8: re-read target digest right before rename; refuse on any mismatch with original untouched.
     let actual_digest = match current_digest(&target) {
@@ -542,11 +583,12 @@ where
         });
     }
 
+    (seams.before_rename)();
     if let Err(err) = std::fs::rename(&temp_path, &target) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(UiSaveError::Io(err));
     }
-    let dir_sync_result = sync_dir(&hoh_dir);
+    let dir_sync_result = (seams.sync_dir)(&hoh_dir);
     let cleaned = clean_stale_own_temps(&hoh_dir, Some(&temp_path));
     let outcome = SaveOutcome {
         digest: Some(new_digest),
@@ -1896,13 +1938,19 @@ mod tests {
         let new_text = edit_set_keybindings(Some(raw_text), &bindings)?;
         let new_config = verify_edited_config(&new_text, &snapshot, &bindings, accept_all)?;
 
-        let err = match commit_atomic_with_dir_sync::<String, _, _>(
+        let err = match commit_atomic_with_seams::<String>(
             dir.path(),
             &snapshot,
             &new_text,
             new_config,
-            || {},
-            |_| Err(std::io::Error::other("simulated directory fsync error")),
+            Seams {
+                before_cas_check: &mut || {},
+                before_rename: &mut || {},
+                sync_file: &mut |file: &std::fs::File| file.sync_all(),
+                sync_dir: &mut |_: &Path| {
+                    Err(std::io::Error::other("simulated directory fsync error"))
+                },
+            },
         ) {
             Ok(out) => panic!("expected CommittedDirSyncFailed, got {out:?}"),
             Err(e) => e,

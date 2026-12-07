@@ -502,3 +502,21 @@ fn edit_field(editor: &mut Editor, key: KeyEvent) -> Option<String> {
     }
     editor.take_error().map(|e| e.message().to_owned())
 }
+
+#[cfg(test)]
+impl BindingDialog {
+    pub(super) fn field(&self) -> &str {
+        self.input.text()
+    }
+
+    pub(super) fn error_text(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+}
+
+#[cfg(test)]
+impl ListFilter {
+    pub(super) fn field(&self) -> &str {
+        self.input.text()
+    }
+}
