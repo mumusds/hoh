@@ -3,7 +3,10 @@
 //! Parametrised by the caller's known action list and palette-open action ID (the final canonical action IDs come
 //! from M4-T02 S5). Validates every binding whole before mutating any effective map:
 //! - Rejects unknown action, unknown scope, unknown/unproducible key, reserved keys (`Ctrl+C`, `Esc`, `Enter`,
-//!   `Ctrl+J`), and editor text punctuation (`/`, `?`, `.`, `,`) in `editor` or `global` scope.
+//!   `Ctrl+J`), text input (unmodified or Shift-only printable keys, `Space` included) and editing keys
+//!   (`Backspace`, `Delete`, `Left`, `Right`, `Home`, `End`) in `editor` or `global` scope, navigation keys (`Up`,
+//!   `Down`, `PageUp`, `PageDown`) in every scope, and any key overlapping a layer's declared intrinsic key
+//!   ([`KeymapSchema::with_intrinsic_keys`]; ADR-041 d79).
 //! - Rejects same-scope same-key conflicts and any `global` binding overlapping an active scope (`editor`, `list`,
 //!   `dialog`), carrying `{ a: { action, scope, key }, b: { action, scope, key } }` details.
 //! - Allows the same key in mutually exclusive scopes (`editor`/`list`/`dialog`).
@@ -257,6 +260,15 @@ pub struct KeymapSchema {
     known_actions: Vec<String>,
     palette_action: String,
     defaults: Vec<Binding>,
+    intrinsic: Vec<IntrinsicKey>,
+}
+
+/// A key a layer handles itself (for example a dialog's own letter); no binding may overlap its scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IntrinsicKey {
+    scope: Scope,
+    key: KeySpec,
+    reason: String,
 }
 
 impl KeymapSchema {
@@ -290,7 +302,33 @@ impl KeymapSchema {
             known_actions: known,
             palette_action,
             defaults,
+            intrinsic: Vec::new(),
         })
+    }
+
+    /// Declares the keys layers handle themselves as `(scope, key, reason)`: a binding whose scope overlaps one is
+    /// refused with [`KeymapError::ScopeDisallowedKey`], defaults included.
+    pub fn with_intrinsic_keys(
+        mut self,
+        keys: &[(Scope, &str, &str)],
+    ) -> Result<Self, KeymapError> {
+        for (scope, key, reason) in keys {
+            let spec = KeySpec::parse(key).map_err(|err| KeymapError::UnknownKey {
+                action: String::new(),
+                scope: scope.as_str().to_owned(),
+                key: (*key).to_owned(),
+                reason: err.reason,
+            })?;
+            self.intrinsic.push(IntrinsicKey {
+                scope: *scope,
+                key: spec,
+                reason: (*reason).to_owned(),
+            });
+        }
+        for binding in &self.defaults {
+            refuse_intrinsic(&self.intrinsic, binding)?;
+        }
+        Ok(self)
     }
 
     pub fn known_actions(&self) -> &[String] {
@@ -371,7 +409,9 @@ impl Keymap {
             .collect();
         let mut parsed_overrides = Vec::with_capacity(overrides.len());
         for raw in overrides {
-            parsed_overrides.push(parse_binding(&known, raw)?);
+            let binding = parse_binding(&known, raw)?;
+            refuse_intrinsic(&self.schema.intrinsic, &binding)?;
+            parsed_overrides.push(binding);
         }
 
         let overridden_actions: HashSet<&str> =
@@ -497,20 +537,50 @@ fn parse_binding(known_actions: &HashSet<&str>, raw: &Keybinding) -> Result<Bind
             key: key.canonical_name(),
         });
     }
-    if key.is_editor_text_punctuation() && matches!(scope, Scope::Editor | Scope::Global) {
-        return Err(KeymapError::ScopeDisallowedKey {
-            action: raw.action.clone(),
-            scope: scope.as_str().to_owned(),
-            key: key.canonical_name(),
-            reason: "editor text punctuation (/, ?, ., ,) is only allowed outside editor and global scopes"
-                .to_owned(),
-        });
+    let disallowed = |reason: &str| KeymapError::ScopeDisallowedKey {
+        action: raw.action.clone(),
+        scope: scope.as_str().to_owned(),
+        key: key.canonical_name(),
+        reason: reason.to_owned(),
+    };
+    if matches!(scope, Scope::Editor | Scope::Global) {
+        if key.is_text_input() {
+            return Err(disallowed(
+                "printable keys are editor text; they are only allowed outside editor and global scopes",
+            ));
+        }
+        if key.is_editing_key() {
+            return Err(disallowed(
+                "editing keys (Backspace, Delete, Left, Right, Home, End) belong to the editor; they are only \
+                 allowed outside editor and global scopes",
+            ));
+        }
+    }
+    if key.is_navigation_key() {
+        return Err(disallowed(
+            "navigation keys (Up, Down, PageUp, PageDown) belong to every layer and cannot be bound",
+        ));
     }
     Ok(Binding {
         action: raw.action.clone(),
         scope,
         key,
     })
+}
+
+fn refuse_intrinsic(intrinsic: &[IntrinsicKey], binding: &Binding) -> Result<(), KeymapError> {
+    match intrinsic
+        .iter()
+        .find(|own| own.key == binding.key && own.scope.overlaps(binding.scope))
+    {
+        Some(own) => Err(KeymapError::ScopeDisallowedKey {
+            action: binding.action.clone(),
+            scope: binding.scope.as_str().to_owned(),
+            key: binding.key.canonical_name(),
+            reason: own.reason.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 fn validate_effective_bindings(

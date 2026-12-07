@@ -313,12 +313,12 @@ fn latest(conn: &Connection, project_id: &str) -> Result<Option<(i64, TeamConfig
         .transpose()
 }
 
-/// The source of the project's latest revision made from its configuration file or the built-in defaults (decision 6);
-/// none before any revision.
-pub(super) fn file_source(
+/// The project's latest revision made from its configuration file or the built-in defaults (decision 6); none before
+/// any revision.
+pub(super) fn file_revision(
     conn: &Connection,
     project_id: &str,
-) -> Result<Option<serde_json::Value>, PersistError> {
+) -> Result<Option<TeamConfig>, PersistError> {
     let mut statement = conn
         .prepare(
             "SELECT revision, config_json FROM team_revisions WHERE project_id = ?1 AND state = 'APPLIED' \
@@ -331,9 +331,9 @@ pub(super) fn file_source(
         .collect::<Result<_, _>>()
         .map_err(sqlite_error)?;
     for (revision, json) in rows {
-        let source = parsed(project_id, revision, &json)?.source;
-        if matches!(source["kind"].as_str(), Some("file" | "builtin")) {
-            return Ok(Some(source));
+        let config = parsed(project_id, revision, &json)?;
+        if matches!(config.source["kind"].as_str(), Some("file" | "builtin")) {
+            return Ok(Some(config));
         }
     }
     Ok(None)

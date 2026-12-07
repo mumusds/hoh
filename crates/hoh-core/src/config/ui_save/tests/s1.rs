@@ -1,6 +1,6 @@
 //! S0 review deferrals and AC-016-03 save safety. Product filesystem, no live agents.
-use super::tests::{accept_all, kb, write_config};
-use super::*;
+use super::super::*;
+use super::{accept_all, kb, write_config};
 type R = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
@@ -331,7 +331,7 @@ fn test_016_03_concurrent_hoh_writer_processes_commit_exactly_once() -> R {
                 std::process::Command::new(std::env::current_exe()?)
                     .args([
                         "--exact",
-                        "config::ui_save::s1_tests::test_016_03_concurrent_hoh_writer_processes_commit_exactly_once",
+                        "config::ui_save::tests::s1::test_016_03_concurrent_hoh_writer_processes_commit_exactly_once",
                         "--test-threads=1",
                     ])
                     .env(CHILD, dir.path().join(format!("child-{i}")))
@@ -541,7 +541,7 @@ fn test_016_03_crash_after_temp_fsync_leaves_only_complete_original_and_temp() -
     let original = "config_version = '1.0'\n# original intact\n[ui]\nmouse = false\n";
     let path = write_config(dir.path(), original)?;
     let output = std::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", "config::ui_save::s1_tests::test_016_03_crash_after_temp_fsync_leaves_only_complete_original_and_temp", "--nocapture"])
+        .args(["--exact", "config::ui_save::tests::s1::test_016_03_crash_after_temp_fsync_leaves_only_complete_original_and_temp", "--nocapture"])
         .env(CHILD, dir.path()).output()?;
     use std::os::unix::process::ExitStatusExt as _;
     assert_eq!(

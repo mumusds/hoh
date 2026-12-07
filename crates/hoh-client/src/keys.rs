@@ -17,7 +17,9 @@
 //! unknown names.
 //!
 //! Reserved keys that cannot be rebound: `Ctrl+C`, `Esc`, `Enter`, `Ctrl+J`.
-//! Editor text punctuation (`/`, `?`, `.`, `,`) is only allowed outside the `editor` (and `global`) scope.
+//! Text input (an unmodified or Shift-only printable key, `Space` included) and editing keys (`Backspace`, `Delete`,
+//! `Left`, `Right`, `Home`, `End` with any modifier) are only allowed outside the `editor` (and `global`) scope;
+//! navigation keys (`Up`, `Down`, `PageUp`, `PageDown` with any modifier) belong to every layer (ADR-041 d79).
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::fmt;
@@ -188,6 +190,33 @@ impl KeySpec {
     pub fn is_editor_text_punctuation(self) -> bool {
         self.modifiers == KeyModifiers::NONE
             && matches!(self.code, KeyCode::Char('/' | '?' | '.' | ','))
+    }
+
+    /// A printable key a text owner receives as text: a character with no modifier but Shift (`Space` included).
+    pub fn is_text_input(self) -> bool {
+        matches!(self.code, KeyCode::Char(_)) && KeyModifiers::SHIFT.contains(self.modifiers)
+    }
+
+    /// A key every text field edits with, whatever its modifiers: `Backspace`, `Delete`, `Left`, `Right`, `Home`,
+    /// `End`.
+    pub fn is_editing_key(self) -> bool {
+        matches!(
+            self.code,
+            KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Home
+                | KeyCode::End
+        )
+    }
+
+    /// A key every layer navigates with, whatever its modifiers: `Up`, `Down`, `PageUp`, `PageDown`.
+    pub fn is_navigation_key(self) -> bool {
+        matches!(
+            self.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+        )
     }
 
     /// Canonical key name for display and error reporting.

@@ -1990,7 +1990,8 @@ async fn test_016_03_ui_only_file_sync_keeps_team_revision_epochs_and_run_snapsh
     let host = start_when_free(config(dir.path())).await?;
     let run = started(&host, "s1-ui-original").await?;
     let bindings_sql = format!(
-        "SELECT group_concat(role || ':' || role_epoch || ':' || config_revision, '|') FROM role_bindings WHERE run_id='{run}' ORDER BY role"
+        "SELECT group_concat(binding, '|') FROM (SELECT role || ':' || role_epoch || ':' || config_revision AS binding \
+         FROM role_bindings WHERE run_id='{run}' ORDER BY role)"
     );
     let bindings = query(dir.path(), &bindings_sql)?;
     let snapshot_sql = format!("SELECT config_snapshot_json FROM runs WHERE run_id='{run}'");

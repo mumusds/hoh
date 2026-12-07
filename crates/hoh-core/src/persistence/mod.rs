@@ -3265,13 +3265,10 @@ impl Reader {
             .map_err(sqlite_error)
     }
 
-    /// The source of the project's latest team revision made from its configuration file or the built-in defaults
+    /// The project's latest team revision made from its configuration file or the built-in defaults
     /// (docs/adr/ADR-022.md decision 6), none before any.
-    pub fn team_file_source(
-        &self,
-        project_id: &str,
-    ) -> Result<Option<serde_json::Value>, PersistError> {
-        team::file_source(&self.conn, project_id)
+    pub fn team_file_revision(&self, project_id: &str) -> Result<Option<TeamConfig>, PersistError> {
+        team::file_revision(&self.conn, project_id)
     }
 
     /// The run `run_id`, its team (docs/adr/ADR-022.md decision 18) and the highest event seq, read together.

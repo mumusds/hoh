@@ -3599,7 +3599,8 @@ impl App {
                 self.menu = Some(0);
                 self.push_layer(Layer::Detach);
             }
-            KeyCode::Char('r') => {
+            // Intrinsic to this layer: validation refuses a dialog binding of `r` (ADR-041 d79).
+            KeyCode::Char('r') if key.modifiers.is_empty() => {
                 if let Some(root) = &self.root {
                     settings.restore(root);
                 }
@@ -3652,7 +3653,7 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Esc => self.focus_key(key),
-            KeyCode::Char('c' | 'p') if ctrl => self.focus_key(key),
+            KeyCode::Char('c') if ctrl => self.focus_key(key),
             _ if self.keep_off_hidden_editor(&key) => None,
             _ => self.editor_key(key),
         }
@@ -3884,8 +3885,12 @@ impl App {
             return;
         };
         match layer {
-            Layer::Body
-            | Layer::Diagnosis
+            // A paste is text for the editor: list focus gives focus back to it first (T08S1-R-108).
+            Layer::Body => {
+                self.leave_body_focus();
+                self.paste_top(text);
+            }
+            Layer::Diagnosis
             | Layer::Detach
             | Layer::RunPicker
             | Layer::Palette
@@ -4331,7 +4336,9 @@ impl App {
         let mode = self.mode().to_owned();
         let text = if command == "/help" {
             format!(
-                "键位：Enter 发送 · Shift+Tab 切换模式 · ↑↓ 选择/历史 · PgUp/PgDn 翻阅正文 · Esc 返回 · Ctrl+R 搜索 · Ctrl+C 清空/退出 命令：{}；/agent <role> <text> 显式转发；@role 正文指定职位",
+                "键位：Enter 发送 · {} 切换模式 · ↑↓ 选择/历史 · PgUp/PgDn 翻阅正文 · Esc 返回 · {} 搜索 · Ctrl+C 清空/退出 命令：{}；/agent <role> <text> 显式转发；@role 正文指定职位",
+                self.key_hint(Action::ModeCycle, crate::keymap::Scope::Editor),
+                self.key_hint(Action::HistorySearch, crate::keymap::Scope::Editor),
                 COMMANDS.join(" ")
             )
         } else if let Some(run) = &self.run {
@@ -4831,20 +4838,32 @@ impl App {
         let saved = self.root.as_ref().map(|root| {
             hoh_core::config::ui_save::update_statusline::<String>(root, level, persist_fields)
         });
-        if let Some(result) = saved
-            && let Err(err) = self.statusline_saved(result)
-        {
-            self.outcome(
-                id,
-                Outcome::error("无法保存状态行配置", format!("statusline 拒绝：{err}")),
-            );
-            return;
-        }
-        self.statusline = level.to_owned();
-        if let Some(new_fields) = persist_fields {
-            self.statusline_fields = new_fields.to_vec();
-        }
-        self.outcome(id, Outcome::answer(format!("状态行已切换：{level}")));
+        let warning = match saved {
+            Some(result) => match self.statusline_saved(result) {
+                Ok(warning) => warning,
+                Err(err) => {
+                    self.outcome(
+                        id,
+                        Outcome::error("无法保存状态行配置", format!("statusline 拒绝：{err}")),
+                    );
+                    return;
+                }
+            },
+            None => {
+                self.statusline = level.to_owned();
+                if let Some(new_fields) = persist_fields {
+                    self.statusline_fields = new_fields.to_vec();
+                }
+                None
+            }
+        };
+        self.outcome(
+            id,
+            Outcome::answer(warning.map_or_else(
+                || format!("状态行已切换：{level}"),
+                |w| format!("状态行已切换：{level}；{w}"),
+            )),
+        );
     }
 
     fn cycle_statusline(&mut self) {
@@ -4862,17 +4881,27 @@ impl App {
             .root
             .as_ref()
             .map(|root| hoh_core::config::ui_save::update_statusline::<String>(root, next, None));
-        if let Some(result) = saved
-            && let Err(err) = self.statusline_saved(result)
-        {
-            self.note(format!("无法保存状态行配置：{err}"));
-            return;
-        }
-        self.statusline = next.to_owned();
-        self.note(format!("状态行已切换：{next}"));
+        let warning = match saved {
+            Some(result) => match self.statusline_saved(result) {
+                Ok(warning) => warning,
+                Err(err) => {
+                    self.note(format!("无法保存状态行配置：{err}"));
+                    return;
+                }
+            },
+            None => {
+                self.statusline = next.to_owned();
+                None
+            }
+        };
+        self.note(warning.map_or_else(
+            || format!("状态行已切换：{next}"),
+            |w| format!("状态行已切换：{next}；{w}"),
+        ));
     }
 
-    /// The result of a statusline save through `ui_save`, for the in-memory statusline.
+    /// The result of a statusline save through `ui_save`: a committed save (a failed directory fsync included, which
+    /// is said as a warning and never retried) sets the in-memory statusline from its outcome (T08S1-R-204).
     pub(super) fn statusline_saved(
         &mut self,
         result: Result<
@@ -4880,10 +4909,17 @@ impl App {
             hoh_core::config::ui_save::UiSaveError<String>,
         >,
     ) -> Result<Option<String>, String> {
-        match result {
-            Ok(_) => Ok(None),
-            Err(err) => Err(err.to_string()),
-        }
+        let (outcome, warning) = match result {
+            Ok(outcome) => (outcome, None),
+            Err(hoh_core::config::ui_save::UiSaveError::CommittedDirSyncFailed {
+                outcome,
+                source,
+            }) => (*outcome, Some(format!("目录 fsync 失败：{source}"))),
+            Err(err) => return Err(err.to_string()),
+        };
+        self.statusline = outcome.config.ui.statusline;
+        self.statusline_fields = outcome.config.ui.statusline_fields;
+        Ok(warning)
     }
 
     /// Open `kind`'s drawer over the body and ask the event loop for its first page. Without an
@@ -5125,7 +5161,10 @@ impl App {
             }
         }
         if !lines.is_empty() {
-            lines.push("Tab 选择答复 · ↑↓ 选项 · Enter 确认 · Esc 返回输入".to_owned());
+            lines.push(format!(
+                "{} 选择答复 · ↑↓ 选项 · Enter 确认 · Esc 返回输入",
+                self.key_hint(Action::FocusNext, crate::keymap::Scope::Dialog)
+            ));
         }
         lines
     }
@@ -5479,15 +5518,17 @@ impl App {
                     waiting => format!(" · 证明等待 {waiting}"),
                 };
                 format!(
-                    " {} │ 事件 {} · #{}{stale}{degraded}{held} │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
+                    " {} │ 事件 {} · #{}{stale}{degraded}{held} │ Enter 发送 · ↑↓ 历史 · {} 搜索 · Ctrl+C 清空/退出",
                     self.mode(),
                     run.events,
                     run.last,
+                    self.key_hint(Action::HistorySearch, crate::keymap::Scope::Editor),
                 )
             }
             (None, None) => format!(
-                " {} │ host 已连接 │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
-                self.mode()
+                " {} │ host 已连接 │ Enter 发送 · ↑↓ 历史 · {} 搜索 · Ctrl+C 清空/退出",
+                self.mode(),
+                self.key_hint(Action::HistorySearch, crate::keymap::Scope::Editor),
             ),
         };
         if planned.status_bar.height > 0 {
@@ -5610,13 +5651,14 @@ impl App {
             return;
         }
         let line = format!(
-            " 反向搜索：{}{} │ Enter 选定 · Esc 取消 · Ctrl+R 更早",
+            " 反向搜索：{}{} │ Enter 选定 · Esc 取消 · {} 更早",
             search.query,
             if search.found.is_none() && !search.query.is_empty() {
                 "（无匹配）"
             } else {
                 ""
-            }
+            },
+            self.key_hint(Action::HistorySearch, crate::keymap::Scope::Editor)
         );
         frame.render_widget(Paragraph::new(line), rect);
     }
@@ -5635,7 +5677,11 @@ impl App {
                 }
                 Layer::Team => {
                     let members = self.members();
-                    Self::draw_team(frame, body, &members, self.team_at);
+                    let title = format!(
+                        " {}团队 · ↑↓ 选择 · Enter 聚焦 · Esc 工作区 ",
+                        self.focus_mark()
+                    );
+                    Self::draw_team(frame, body, &title, &members, self.team_at);
                 }
                 Layer::Focus => {
                     if let Some(selected) = self.focus_at {
@@ -5644,7 +5690,7 @@ impl App {
                         Self::draw_options(
                             frame,
                             body,
-                            " 聚焦内容为空 · 选择聚焦 · 未选择 ",
+                            &format!(" {}聚焦内容为空 · 选择聚焦 · 未选择 ", self.focus_mark()),
                             &options,
                             selected,
                         );
@@ -6009,10 +6055,8 @@ impl App {
         super::statusline::diagnosis_line(&input)
     }
 
-    fn draw_team(frame: &mut Frame, body: Rect, members: &[Member], selected: usize) {
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .title(" 团队 · ↑↓ 选择 · Enter 聚焦 · Esc 工作区 ");
+    fn draw_team(frame: &mut Frame, body: Rect, title: &str, members: &[Member], selected: usize) {
+        let block = Block::new().borders(Borders::ALL).title(title);
         let inner = block.inner(body);
         let mut rows: Vec<(usize, String)> = Vec::new();
         let mut cursor_row = 0usize;
