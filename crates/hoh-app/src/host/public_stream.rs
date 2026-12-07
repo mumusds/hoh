@@ -548,6 +548,7 @@ mod tests {
 
     #[cfg(debug_assertions)]
     mod group_commit {
+        use super::super::super::runner::Executor;
         use super::super::{drain_limited, drain_received};
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1018,6 +1019,525 @@ mod tests {
                 .collect();
             assert_eq!(messages, vec!["left".to_owned(), "right".to_owned()]);
             assert_eq!(gaps, vec!["big".to_owned()]);
+        }
+
+        /// Available bytes drop only after the first object is sealed (Codex low-space probe).
+        #[derive(Debug)]
+        struct SpaceAfterFirst {
+            first_path: PathBuf,
+        }
+
+        impl FaultHooks for SpaceAfterFirst {
+            fn public_available_bytes(&self) -> Option<u64> {
+                let reserve = hoh_core::space::DEFAULT_MIN_FREE_BYTES + (1 << 20);
+                Some(if self.first_path.exists() {
+                    reserve - 20 * 1024
+                } else {
+                    reserve
+                })
+            }
+        }
+
+        async fn space_shape(group_size: usize) -> Vec<(String, String)> {
+            let dir = tempfile::tempdir().expect("dir");
+            let left = "A".repeat(20 * 1024);
+            let right = "B".repeat(20 * 1024);
+            let sha = "89912c6e26df2a8fe39ee263746cc548b12e652dcb9aaa778a796d019e88bf5e";
+            let first_path = hoh_core::objects::object_path(dir.path(), sha).expect("object path");
+            let hooks = Arc::new(SpaceAfterFirst {
+                first_path: first_path.clone(),
+            });
+            let (store, db) = open_store(&dir, hooks.clone());
+            let mut receiver = send_all(&[("left", &left), ("right", &right), ("tail", "T")]).await;
+            drain_limited(&store, &mut receiver, "a", 1, "p", "r", group_size, 1 << 20)
+                .await
+                .expect("drain");
+            assert!(
+                first_path.exists(),
+                "the sealed object stays on disk, group_size={group_size}"
+            );
+            assert_eq!(
+                hoh_core::persistence::debug_count_native_parts(&db, "a").expect("count"),
+                3,
+                "group_size={group_size}"
+            );
+            store
+                .reader()
+                .expect("reader")
+                .events("r")
+                .expect("events")
+                .into_iter()
+                .map(|(kind, payload)| {
+                    (
+                        kind,
+                        payload["native_item_id"].as_str().unwrap_or("").to_owned(),
+                    )
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn test_011_05_grouped_low_space_matches_the_single_path() {
+            let single = space_shape(1).await;
+            let grouped = space_shape(8).await;
+            let want = vec![
+                ("public.message".to_owned(), "left".to_owned()),
+                ("public.gap".to_owned(), "right".to_owned()),
+                ("public.message".to_owned(), "tail".to_owned()),
+            ];
+            assert_eq!(single, want, "single={single:?}");
+            assert_eq!(
+                grouped, single,
+                "grouped fallback must match one commit per part, grouped={grouped:?} single={single:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_011_05_groups_settle_each_part_once() {
+            let dir = tempfile::tempdir().expect("dir");
+            let hooks = Arc::new(PublicJobs::new());
+            let (store, _) = open_store(&dir, hooks.clone());
+            let (publisher, mut receiver) = open_channel();
+            for i in 0..20 {
+                publisher
+                    .send(message(&format!("s{i:02}"), "body"))
+                    .await
+                    .expect("queued");
+            }
+            drop(publisher);
+            let loss = receiver.loss.clone();
+            assert_eq!(loss.summary().unrecorded, 20, "20 queued before the drain");
+            drain_received(&store, &mut receiver, "a", 1, "p", "r")
+                .await
+                .expect("drain");
+            assert_eq!(
+                loss.summary(),
+                hoh_agents::public_stream::LossSummary::default(),
+                "each of the 20 parts is settled once, summary={:?}",
+                loss.summary()
+            );
+        }
+
+        #[derive(Debug)]
+        struct HoldSecondGroup {
+            job: Mutex<&'static str>,
+            groups: AtomicUsize,
+            hold: Mutex<(bool, bool)>,
+            cv: Condvar,
+        }
+
+        impl FaultHooks for HoldSecondGroup {
+            fn before_job(&self, job: &'static str) {
+                *self.job.lock().expect("job") = job;
+            }
+            fn before_commit(&self) -> Result<(), PersistError> {
+                if *self.job.lock().expect("job") != "PublicGroup" {
+                    return Ok(());
+                }
+                if self.groups.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let mut hold = self.hold.lock().expect("hold");
+                    hold.0 = true;
+                    self.cv.notify_all();
+                    while !hold.1 {
+                        hold = self.cv.wait(hold).expect("wait");
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        /// Drain::finish's budget aborts the drain while a group is at COMMIT. Parts that group
+        /// still commits must not be reported unrecorded (RB-P2: 16 stored, 4 never handed over).
+        #[tokio::test]
+        async fn test_011_05_aborted_group_does_not_report_committed_parts_unrecorded() {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join(".hoh/state.db");
+            let hooks = Arc::new(HoldSecondGroup {
+                job: Mutex::new(""),
+                groups: AtomicUsize::new(0),
+                hold: Mutex::new((false, false)),
+                cv: Condvar::new(),
+            });
+            let store = Store::open(
+                &path,
+                Options {
+                    wal_probe: Some(probe()),
+                    faults: hooks.clone(),
+                    ..Options::new(hoh_core::spawn::Direct::shared())
+                },
+            )
+            .expect("store opens");
+            hoh_core::persistence::debug_seed_public_attempt(&path).expect("seed");
+            let (publisher, mut receiver) = open_channel();
+            for i in 0..20 {
+                publisher
+                    .send(message(&format!("h{i:02}"), "body"))
+                    .await
+                    .expect("queued");
+            }
+            let loss = receiver.loss.clone();
+            let store = Arc::new(store);
+            let in_task = store.clone();
+            let task = tokio::spawn(async move {
+                drain_received(&in_task, &mut receiver, "a", 1, "p", "r").await
+            });
+            let wait = hooks.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut hold = wait.hold.lock().expect("hold");
+                while !hold.0 {
+                    let (next, timeout) = wait
+                        .cv
+                        .wait_timeout(hold, std::time::Duration::from_secs(20))
+                        .expect("wait");
+                    hold = next;
+                    assert!(
+                        !timeout.timed_out() || hold.0,
+                        "second group never reached COMMIT"
+                    );
+                }
+            })
+            .await
+            .expect("held");
+            let at_hold = loss.summary();
+            let visible_at_hold =
+                hoh_core::persistence::debug_count_native_parts(&path, "a").expect("count");
+            assert_eq!(
+                visible_at_hold, 8,
+                "only the first group is visible while the second waits at COMMIT"
+            );
+            assert_eq!(
+                at_hold.unrecorded, 12,
+                "8 held + 4 waiting are unsettled at the hold, at_hold={at_hold:?}"
+            );
+            let mut work = super::work(None);
+            work.attempt_id = "a".into();
+            let executor: Arc<dyn Executor> = Arc::new(super::Idle);
+            let drain = super::super::Drain {
+                task: Some(task),
+                loss: loss.clone(),
+                executor,
+                work,
+                shared: None,
+            };
+            let finish = tokio::spawn(async move { drain.finish().await });
+            tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+            {
+                let mut hold = hooks.hold.lock().expect("hold");
+                hold.1 = true;
+                hooks.cv.notify_all();
+            }
+            let started = std::time::Instant::now();
+            let mut stored_final = 0;
+            while started.elapsed() < std::time::Duration::from_secs(10) {
+                stored_final =
+                    hoh_core::persistence::debug_count_native_parts(&path, "a").expect("count");
+                if stored_final >= 16 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let gap = finish.await.expect("finish task");
+            let gap_unrecorded = gap.as_ref().map(|item| item.unrecorded_parts);
+            let summary_unrecorded = loss.summary().unrecorded;
+            drop(publisher);
+            assert_eq!(
+                stored_final, 16,
+                "the aborted drain's submitted group still commits, stored_final={stored_final}"
+            );
+            assert_eq!(
+                gap.as_ref().map(|item| item.reason.as_str()),
+                Some("public_storage_interrupted_at_process_end"),
+                "finish's budget aborted the drain, gap={gap:?}"
+            );
+            assert_eq!(
+                gap_unrecorded,
+                Some(4),
+                "committed parts of a group already handed to the writer are not unrecorded, gap_unrecorded={gap_unrecorded:?} summary_unrecorded={summary_unrecorded} stored_final={stored_final}"
+            );
+            assert_eq!(
+                summary_unrecorded, 4,
+                "the loss ledger matches the process-end gap, summary_unrecorded={summary_unrecorded}"
+            );
+        }
+
+        #[derive(Debug)]
+        struct DiagAfterRelease {
+            path: PathBuf,
+            started: AtomicUsize,
+            lock: Mutex<Option<hoh_core::persistence::DebugImmediateLock>>,
+            pressure: hoh_agents::public_stream::Backpressure,
+            diag_held: Mutex<Vec<bool>>,
+        }
+
+        impl FaultHooks for DiagAfterRelease {
+            fn before_job(&self, job: &'static str) {
+                if job == "Commit" {
+                    self.diag_held
+                        .lock()
+                        .expect("held")
+                        .push(self.pressure.snapshot().1);
+                }
+                if !matches!(job, "Public" | "PublicGroup") {
+                    return;
+                }
+                let n = self.started.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let held = hoh_core::persistence::DebugImmediateLock::hold(&self.path)
+                        .expect("write lock");
+                    *self.lock.lock().expect("lock") = Some(held);
+                } else if n == 1 {
+                    // The guard starts when the first Busy returns, so that wait is not in the
+                    // blocked total. Keep the lock through this retry long enough for the guard
+                    // to account at least 100ms, then let the retry commit.
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    self.lock.lock().expect("lock").take();
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn test_011_05_backpressure_guard_is_released_before_group_diagnostics() {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join(".hoh/state.db");
+            let (publisher, mut receiver) = open_channel();
+            let hooks = Arc::new(DiagAfterRelease {
+                path: path.clone(),
+                started: AtomicUsize::new(0),
+                lock: Mutex::new(None),
+                pressure: receiver.backpressure.clone(),
+                diag_held: Mutex::new(Vec::new()),
+            });
+            let store = Store::open(
+                &path,
+                Options {
+                    wal_probe: Some(probe()),
+                    busy_timeout: std::time::Duration::from_millis(300),
+                    faults: hooks.clone(),
+                    ..Options::new(hoh_core::spawn::Direct::shared())
+                },
+            )
+            .expect("store opens");
+            hoh_core::persistence::debug_seed_public_attempt(&path).expect("seed");
+            for i in 0..8 {
+                publisher
+                    .send(message(&format!("q{i}"), "body"))
+                    .await
+                    .expect("queued");
+            }
+            drop(publisher);
+            let loss = receiver.loss.clone();
+            let pressure = receiver.backpressure.clone();
+            let store = Arc::new(store);
+            let in_task = store.clone();
+            let task = tokio::spawn(async move {
+                drain_received(&in_task, &mut receiver, "a", 1, "p", "r").await
+            });
+            let started = std::time::Instant::now();
+            let mut blocked_seen = false;
+            while !task.is_finished() && started.elapsed() < std::time::Duration::from_secs(15) {
+                if pressure.snapshot().1 {
+                    blocked_seen = true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            task.await.expect("join").expect("drain");
+            let (total, holding) = pressure.snapshot();
+            let diag_held = hooks.diag_held.lock().expect("held").clone();
+            let diagnostics = store
+                .reader()
+                .expect("reader")
+                .events("r")
+                .expect("events")
+                .into_iter()
+                .filter(|(kind, payload)| {
+                    kind == "runner.diagnostic"
+                        && payload["reason"] == "public_storage_backpressure"
+                })
+                .count();
+            assert!(
+                blocked_seen,
+                "the Busy group holds the backpressure guard while it retries"
+            );
+            assert!(!holding, "the guard is released after the group");
+            assert!(
+                total >= std::time::Duration::from_millis(100),
+                "blocked time is accounted, total={total:?}"
+            );
+            assert_eq!(
+                diagnostics, 8,
+                "one backpressure diagnostic per blocked member, diagnostics={diagnostics}"
+            );
+            assert_eq!(
+                diag_held.len(),
+                8,
+                "one diagnostic commit per blocked member, diag_held={diag_held:?}"
+            );
+            assert!(
+                diag_held.iter().all(|held| !held),
+                "diagnostics run after the guard is released, diag_held={diag_held:?}"
+            );
+            assert_eq!(
+                loss.summary(),
+                hoh_agents::public_stream::LossSummary::default(),
+                "each member settled once, summary={:?}",
+                loss.summary()
+            );
+            assert_eq!(
+                hoh_core::persistence::debug_count_native_parts(&path, "a").expect("count"),
+                8
+            );
+        }
+
+        #[tokio::test]
+        async fn test_011_05_stashed_over_cap_part_keeps_channel_order() {
+            for n in [3usize, 4] {
+                let dir = tempfile::tempdir().expect("dir");
+                let hooks = Arc::new(PublicJobs::new());
+                let (store, _) = open_store(&dir, hooks);
+                let (publisher, mut receiver) = open_channel();
+                let ids: Vec<String> = (0..n).map(|i| format!("k{i}")).collect();
+                for id in &ids {
+                    publisher
+                        .send(message(id, "0123456789"))
+                        .await
+                        .expect("queued");
+                }
+                drop(publisher);
+                let loss = receiver.loss.clone();
+                drain_limited(&store, &mut receiver, "a", 1, "p", "r", 8, 25)
+                    .await
+                    .expect("drain");
+                let got: Vec<String> = store
+                    .reader()
+                    .expect("reader")
+                    .events("r")
+                    .expect("events")
+                    .iter()
+                    .filter(|(kind, _)| kind == "public.message")
+                    .map(|(_, payload)| {
+                        format!(
+                            "public.message:{}",
+                            payload["native_item_id"].as_str().unwrap_or("-")
+                        )
+                    })
+                    .collect();
+                let want: Vec<String> = ids
+                    .iter()
+                    .map(|id| format!("public.message:{id}"))
+                    .collect();
+                assert_eq!(
+                    got, want,
+                    "n={n}: a stashed over-cap part is stored next, in channel order"
+                );
+                assert_eq!(
+                    loss.summary(),
+                    hoh_agents::public_stream::LossSummary::default(),
+                    "n={n}: summary={:?}",
+                    loss.summary()
+                );
+            }
+        }
+
+        #[derive(Debug)]
+        struct IdleClock {
+            start: Mutex<Option<std::time::Instant>>,
+            elapsed: Mutex<Option<std::time::Duration>>,
+            commits: AtomicUsize,
+        }
+
+        impl FaultHooks for IdleClock {
+            fn before_job(&self, job: &'static str) {
+                if !matches!(job, "Public" | "PublicGroup") {
+                    return;
+                }
+                let start = *self.start.lock().expect("start");
+                let mut elapsed = self.elapsed.lock().expect("elapsed");
+                if elapsed.is_none()
+                    && let Some(start) = start
+                {
+                    *elapsed = Some(start.elapsed());
+                }
+            }
+            fn before_commit(&self) -> Result<(), PersistError> {
+                self.commits.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn test_011_05_idle_drain_reaches_the_writer_within_a_small_bound() {
+            let dir = tempfile::tempdir().expect("dir");
+            let hooks = Arc::new(IdleClock {
+                start: Mutex::new(None),
+                elapsed: Mutex::new(None),
+                commits: AtomicUsize::new(0),
+            });
+            let (store, _) = open_store(&dir, hooks.clone());
+            let (publisher, mut receiver) = open_channel();
+            let drain = tokio::spawn(async move {
+                drain_received(&store, &mut receiver, "a", 1, "p", "r")
+                    .await
+                    .expect("drain");
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let mut best = std::time::Duration::from_secs(60);
+            for i in 0..3 {
+                *hooks.elapsed.lock().expect("elapsed") = None;
+                *hooks.start.lock().expect("start") = Some(std::time::Instant::now());
+                publisher
+                    .send(message(&format!("idle{i}"), "body"))
+                    .await
+                    .expect("queued");
+                let started = std::time::Instant::now();
+                let mut saw = None;
+                while started.elapsed() < std::time::Duration::from_secs(5) {
+                    if let Some(elapsed) = *hooks.elapsed.lock().expect("elapsed") {
+                        saw = Some(elapsed);
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                let elapsed = saw.expect("the idle part reached the writer");
+                best = best.min(elapsed);
+                while hooks.commits.load(Ordering::SeqCst) <= i {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            drop(publisher);
+            drain.await.expect("drain task");
+            assert!(
+                best < std::time::Duration::from_millis(15),
+                "idle_reached_writer={best:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_011_05_over_bound_group_falls_back_to_single_commits() {
+            let dir = tempfile::tempdir().expect("dir");
+            let hooks = Arc::new(PublicJobs::new());
+            let (store, path) = open_store(&dir, hooks.clone());
+            let (publisher, mut receiver) = open_channel();
+            for i in 0..8 {
+                let mut item = message(&format!("wide{i}"), "x");
+                item.model = Some("M".repeat(160 * 1024));
+                publisher.send(item).await.expect("queued");
+            }
+            drop(publisher);
+            drain_received(&store, &mut receiver, "a", 1, "p", "r")
+                .await
+                .expect("drain");
+            let names = hooks.names.lock().expect("names").clone();
+            let stored =
+                hoh_core::persistence::debug_count_native_parts(&path, "a").expect("count");
+            assert_eq!(
+                stored, 8,
+                "each over-bound part is still stored, stored={stored}"
+            );
+            assert!(
+                names.contains(&"Public"),
+                "an over-bound group rolls back and the drain stores each part alone, names={names:?}"
+            );
         }
 
         struct Pace {
