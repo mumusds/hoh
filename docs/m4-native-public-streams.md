@@ -529,7 +529,9 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   自己的 `item/completed` 一经处理（发布、按判定替换、被守卫拒绝或未映射），无论原先是流式、扣留、已扣留到底还是其他类型，
   状态都成为终态 `Completed`；之后任何带该 id 的帧（item/started、增量、item/completed，agentMessage 或任何其他类型）都不发布，
   逐帧计入诊断 `final_answer_item_id_reused`（按帧类聚合，流结束时给出计数），并在它会写的块上记同名缺口（每块一次；id 不是
-  安全判别值时缺口记在接收位置）。另外三种也是复用：agentMessage 的帧落在作为其他类型打开的 id 上；其他类型的帧落在
+  安全判别值时缺口记在接收位置）。唯一的例外是重复帧（DC-S2BP-REUSE-DUP，CR-054 3.8 重复处理不变）：与已处理过的
+  `item/started` 或 `item/completed` 完全相同（方法与 params，`hold::Processed` 按帧记 SHA-256 摘要，定长）的帧照旧丢弃，
+  不发布、不诊断、不记缺口，最终文本不变；增量从不算重复，params 有任何成员不同的 item 帧仍是复用。另外三种也是复用：agentMessage 的帧落在作为其他类型打开的 id 上；其他类型的帧落在
   agentMessage 的 id 上（流式、扣留中或已扣留到底）；流式消息尚未完成时，同一 id 又以扣留相位的 `item/started` 开始
   （其后的增量可能是最终回答的；该 id 从此为终态）。被扣留的 id 被其他类型复用时仍保持扣留，直到它自己的
   `item/completed` 按判定发布。未完成 item 的重复 `item/started` 不发布也不诊断。按 id 记状态的位置逐一核对：规范化器的

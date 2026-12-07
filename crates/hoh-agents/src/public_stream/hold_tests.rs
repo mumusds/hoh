@@ -879,9 +879,10 @@ fn test_011_05_s2bp_no_other_frame_publishes_a_held_or_hidden_text() {
     parts.extend(n.flush());
     assert!(leaks(&parts).is_none(), "{parts:?}");
     assert_eq!(messages(&parts, "message/ans").len(), 1, "{parts:?}");
-    // The block's one registration is its item/started's. Fix 2 (DC-S2BP-REUSE): the decision makes the id terminal, so
-    // the replayed item/completed is a reuse (nothing published, diagnosed) and gives the block its one ID_REUSED gap;
-    // the later delta and turn/completed add none.
+    // The block's one registration is its item/started's. Fix 2 (DC-S2BP-REUSE): the decision makes the id terminal;
+    // the replayed item/completed is identical to the processed one, a duplicate (DC-S2BP-REUSE-DUP: nothing published,
+    // nothing diagnosed); the later delta is a reuse (nothing published, diagnosed) and gives the block its one
+    // ID_REUSED gap; turn/completed adds none.
     let registered: Vec<u64> = registrations(&parts, "message/ans")
         .iter()
         .map(|p| p.received_offset)

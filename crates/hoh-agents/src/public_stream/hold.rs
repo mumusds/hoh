@@ -59,7 +59,9 @@ pub enum Hold {
 pub enum Reuse {
     /// The reuse: nothing of the frame is published; it is diagnosed ([`ID_REUSED`]) and its blocks get that gap.
     Reused,
-    /// A repeated item/started of an item still open: nothing published, nothing diagnosed.
+    /// A repeated item/started of an item still open, or a duplicate under a terminal id (DC-S2BP-REUSE-DUP: an
+    /// item/started or item/completed identical to one processed, see [`Processed`]): nothing published, nothing
+    /// diagnosed.
     Repeated,
     /// The mapping decides (and an item/completed it processes makes the id terminal: [`Hold::Completed`]).
     Mapped,
@@ -72,8 +74,14 @@ pub enum Reuse {
 /// one stays held until its own completion, fix 1's review A probe e); an open streamed message whose id an item/started
 /// of a held class names again (review A3's R2: the deltas after it can be the answer's; the id is terminal from then
 /// on). An item of another type started under a new id is recorded as open ([`Hold::Other`]). Frames of other methods,
-/// or without the id, are [`Reuse::Mapped`].
-pub fn reuse(ids: &mut std::collections::BTreeMap<String, Hold>, frame: &Value) -> Reuse {
+/// or without the id, are [`Reuse::Mapped`]. DC-S2BP-REUSE-DUP (CR-054 section 3.8: duplicate handling unchanged): an
+/// item/started or item/completed identical to one this function let the mapping process (`processed`) is a duplicate,
+/// never a reuse, also under a terminal id; a delta is never a duplicate.
+pub fn reuse(
+    ids: &mut std::collections::BTreeMap<String, Hold>,
+    processed: &mut Processed,
+    frame: &Value,
+) -> Reuse {
     let method = frame["method"].as_str().unwrap_or("");
     let params = &frame["params"];
     let (id, kind) = match method {
@@ -89,7 +97,10 @@ pub fn reuse(ids: &mut std::collections::BTreeMap<String, Hold>, frame: &Value) 
     };
     let message = kind == "agentMessage";
     let started = method == "item/started";
-    match ids.get(id).copied() {
+    let item_frame = started || method == "item/completed";
+    let digest = item_frame.then(|| digest_of(frame));
+    let verdict = match ids.get(id).copied() {
+        Some(Hold::Completed) if digest.is_some_and(|d| processed.contains(&d)) => Reuse::Repeated,
         Some(Hold::Completed) => Reuse::Reused,
         Some(Hold::Other) if message => Reuse::Reused,
         Some(Hold::Other) if started => Reuse::Repeated,
@@ -110,7 +121,26 @@ pub fn reuse(ids: &mut std::collections::BTreeMap<String, Hold>, frame: &Value) 
             }
             Reuse::Mapped
         }
+    };
+    if let (Reuse::Mapped, Some(digest)) = (verdict, digest) {
+        processed.insert(digest);
     }
+    verdict
+}
+
+/// The digests of the item/started and item/completed frames [`reuse`] let the mapping process (DC-S2BP-REUSE-DUP):
+/// fixed size per frame, over the frame's method and params (`emittedAtMs` and other envelope members excluded).
+pub type Processed = std::collections::BTreeSet<[u8; 32]>;
+
+fn digest_of(frame: &Value) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(frame["method"].to_string().as_bytes());
+    hash.update(b"\n");
+    hash.update(frame["params"].to_string().as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hash.finalize());
+    out
 }
 
 /// The unknown decision's notice (section 3.4: unknown -> block, no category): what a turn's final text is when the
