@@ -156,6 +156,18 @@ impl Drop for Drain {
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+std::thread_local! {
+    /// The upper-bound lines this thread wrote on the host's stderr, for the tests (C5SSE-R-450).
+    static UPPER_BOUND_LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The upper-bound lines this thread wrote since the last call (the drain tests, which are debug-only).
+#[cfg(all(test, debug_assertions))]
+fn take_upper_bound_lines() -> Vec<String> {
+    UPPER_BOUND_LINES.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
+}
+
 /// Store each part the public channel delivers, in groups of at most `max_parts` and `max_bytes`.
 async fn drain_received(
     store: &hoh_core::persistence::Store,
@@ -1851,6 +1863,8 @@ mod tests {
                 }
                 sequences.push(shapes);
             }
+            // A native gap first: it writes no body, so the first object's preflight still comes first (C5SSE-R-401).
+            sequences.push(vec![Shape::Gap, Shape::Large, Shape::Inline]);
             let mut compared = 0;
             for (case, shapes) in sequences.iter().enumerate() {
                 let parts: Vec<_> = shapes
@@ -1906,7 +1920,39 @@ mod tests {
                     compared += 1;
                 }
             }
-            assert_eq!(compared, 54, "every sequence under every schedule");
+            assert_eq!(compared, 60, "every sequence under every schedule");
+        }
+
+        /// DC-C5SSE-SPACE keeps the streamed rule (CR-028 l.247): a body not sealed yet reserves at least one 1 MiB
+        /// segment. With free space between reserve + 20 KiB and reserve + 1 MiB, a 20 KiB body is refused and its
+        /// gap takes its place, on the single path and in a group alike; the inline part after it is stored
+        /// (C5SSE-R-401: mutant no-floor charges only the 20 KiB).
+        #[tokio::test]
+        async fn test_011_05_an_unsealed_body_reserves_one_segment() {
+            let reserve = hoh_core::space::DEFAULT_MIN_FREE_BYTES;
+            let parts = vec![shaped(0, Shape::Large), shaped(1, Shape::Inline)];
+            let schedule = (reserve + 20 * 1024 + 512 * 1024, None, 0);
+            for group in [1, 8] {
+                let (events, objects) = capacity_outcome(&parts, schedule, group).await;
+                let kinds: Vec<&str> = events
+                    .iter()
+                    .map(|line| line.split(' ').next().unwrap_or(""))
+                    .collect();
+                assert_eq!(
+                    kinds,
+                    ["public.gap", "public.message"],
+                    "group={group}: the unsealed body becomes a gap: {events:?}"
+                );
+                assert!(
+                    events[0].contains("reason=\"storage_low_space\"")
+                        && events[0].contains(&format!("required={}", reserve + (1 << 20))),
+                    "group={group}: refused for one 1 MiB segment over the reserve: {events:?}"
+                );
+                assert!(
+                    objects.is_empty(),
+                    "group={group}: no object written: {objects:?}"
+                );
+            }
         }
 
         #[derive(Debug, Default)]
@@ -1974,11 +2020,120 @@ mod tests {
             }
         }
 
+        /// The host wrote exactly one upper-bound line on its stderr since the test began, naming the count and why
+        /// (C5SSE-R-450).
+        fn assert_one_upper_bound_line(count: &str, why: &str) {
+            let lines = super::super::take_upper_bound_lines();
+            assert_eq!(lines.len(), 1, "one upper-bound line: {lines:?}");
+            assert!(
+                lines[0].starts_with("hoh host: ")
+                    && lines[0].contains(count)
+                    && lines[0].contains(&format!("unrecorded_upper_bound={why}")),
+                "the line names the count ({count}) and why ({why}): {lines:?}"
+            );
+        }
+
+        /// C5SSE-R-452: with no store to ask, the parts an aborted drain left queued stay unrecorded, and the end
+        /// gap says the count is only an upper bound because no reconciliation was possible (mutant n4 drops it).
+        #[tokio::test]
+        async fn test_011_05_finish_without_a_store_states_reconciliation_unavailable() {
+            super::super::take_upper_bound_lines();
+            let (publisher, receiver) = open_channel();
+            for i in 0..3 {
+                publisher
+                    .send(message(&format!("u{i}"), "body"))
+                    .await
+                    .expect("queued");
+            }
+            let loss = receiver.loss.clone();
+            let task = tokio::spawn(async move {
+                let _held = receiver;
+                std::future::pending::<()>().await;
+                Ok(())
+            });
+            let gap = drain_of(task, loss).finish(None).await;
+            std::mem::drop(publisher);
+            let gap = gap.expect("end gap");
+            assert_eq!(gap.reason, "public_storage_interrupted_at_process_end");
+            assert_eq!(
+                (gap.unrecorded_parts, gap.unrecorded_upper_bound.as_deref()),
+                (3, Some("reconciliation_unavailable")),
+                "gap={gap:?}"
+            );
+            assert_one_upper_bound_line("unrecorded_parts=3", "reconciliation_unavailable");
+        }
+
+        /// C5SSE-R-451: `finish()` with its own shares (the drain's 800 ms, then the reconciliation until the same
+        /// 1 s ends). The writer is held past the drain's share and freed before the budget ends, at 850 ms: the
+        /// group queued at the writer when the drain was aborted commits, and the reconciliation answers in time, so
+        /// the count is exact. Mutant n1 (a drain share that eats the budget) leaves the drain running instead.
+        #[tokio::test]
+        async fn test_011_05_finish_reconciles_within_its_own_budget() {
+            super::super::take_upper_bound_lines();
+            let dir = tempfile::tempdir().expect("dir");
+            let hooks = Arc::new(WriterGate::default());
+            let (store, path) = open_store(&dir, hooks.clone()).await;
+            let store = Arc::new(store);
+            let (publisher, mut receiver) = open_channel();
+            for i in 0..16 {
+                publisher
+                    .send(message(&format!("f{i}"), "body"))
+                    .await
+                    .expect("queued");
+            }
+            let loss = receiver.loss.clone();
+            let blocker_store = store.clone();
+            let blocker = tokio::spawn(async move {
+                blocker_store
+                    .committed_public_parts("a", Vec::new())
+                    .await
+                    .map(|_| ())
+            });
+            hooks.entered().await;
+            let in_task = store.clone();
+            let task = tokio::spawn(async move {
+                drain_received(&in_task, &mut receiver, "a", 1, "p", "r").await
+            });
+            let drain = drain_of(task, loss.clone());
+            let for_finish = store.clone();
+            let started = std::time::Instant::now();
+            let finish = tokio::spawn(async move { drain.finish(Some(&for_finish)).await });
+            tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+            hooks.open();
+            let gap = finish.await.expect("finish");
+            let elapsed = started.elapsed();
+            let _ = blocker.await;
+            let stored =
+                hoh_core::persistence::debug_count_native_parts(&path, "a").expect("count");
+            std::mem::drop(publisher);
+            let gap = gap.expect("end gap");
+            assert_eq!(
+                stored, 8,
+                "the group queued at the writer when the drain's share ended commits once the writer is free"
+            );
+            assert_eq!(
+                (gap.unrecorded_parts, gap.unrecorded_upper_bound.clone()),
+                (8, None),
+                "exact within finish's own budget: only the 8 parts the aborted drain never took are unrecorded, gap={gap:?}"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_millis(1300),
+                "finish keeps its 1 s budget, finish_elapsed_ms={}",
+                elapsed.as_millis()
+            );
+            let lines = super::super::take_upper_bound_lines();
+            assert!(
+                lines.is_empty(),
+                "an exact count writes no upper-bound line: {lines:?}"
+            );
+        }
+
         /// RB2-P1 (C5SSE-R-352): the drain is aborted while its group is still queued at the writer. The
         /// reconciliation query runs behind that group in the writer's FIFO, so the group's committed parts
         /// are not reported unrecorded (the urgent lane would answer before the group commits).
         #[tokio::test]
         async fn test_011_05_reconciliation_runs_behind_a_still_queued_group() {
+            super::super::take_upper_bound_lines();
             let dir = tempfile::tempdir().expect("dir");
             let hooks = Arc::new(WriterGate::default());
             let (store, path) = open_store(&dir, hooks.clone()).await;
@@ -2036,6 +2191,11 @@ mod tests {
                 Some((0, None)),
                 "the answered reconciliation is exact: committed parts of a queued group are not unrecorded, gap={gap:?}"
             );
+            let lines = super::super::take_upper_bound_lines();
+            assert!(
+                lines.is_empty(),
+                "an exact count writes no upper-bound line: {lines:?}"
+            );
         }
 
         /// RB2-P2 (C5SSE-R-351, R-203): another process holds the write lock and busy_timeout is 3 s. The
@@ -2043,6 +2203,7 @@ mod tests {
         /// upper bound and the end gap names why.
         #[tokio::test]
         async fn test_011_05_finish_keeps_its_budget_and_states_an_upper_bound() {
+            super::super::take_upper_bound_lines();
             let dir = tempfile::tempdir().expect("dir");
             let path = dir.path().join(".hoh/state.db");
             let store = Store::open(
@@ -2090,12 +2251,14 @@ mod tests {
                     .is_some_and(|why| why.contains("deadline")),
                 "an unanswered reconciliation states an upper bound and why, gap={gap:?}"
             );
+            assert_one_upper_bound_line("unrecorded_parts=8", "reconciliation_deadline_passed");
         }
 
         /// C5SSE-R-203: the reconciliation query fails (the writer's queue stays full: Busy). The failure is
         /// not ignored: the count is an upper bound and the end gap names the failure.
         #[tokio::test]
         async fn test_011_05_failed_reconciliation_is_never_silent() {
+            super::super::take_upper_bound_lines();
             let dir = tempfile::tempdir().expect("dir");
             let path = dir.path().join(".hoh/state.db");
             let hooks = Arc::new(WriterGate::default());
@@ -2148,9 +2311,10 @@ mod tests {
             assert!(
                 gap.unrecorded_upper_bound
                     .as_deref()
-                    .is_some_and(|why| !why.is_empty()),
-                "a failed reconciliation is stated, never ignored, gap={gap:?}"
+                    .is_some_and(|why| why.starts_with("reconciliation_failed: ")),
+                "a failed reconciliation is stated as failed, never ignored, gap={gap:?}"
             );
+            assert_one_upper_bound_line("unrecorded_parts=8", "reconciliation_failed: ");
             assert!(
                 elapsed < std::time::Duration::from_millis(1300),
                 "finish keeps its budget, finish_elapsed_ms={}",
