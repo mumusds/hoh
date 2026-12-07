@@ -170,6 +170,8 @@ async fn parked(
                      'spec_revision',1,'details',json_object('reasons',json_array(json_object('reason','spec_review',
                      'ids',json_array(),'detail','missing')),'paths',json_array('src/a'))),'2026-12-07T00:00:00Z');"
             )
+        } else if reason == "NEED_DECISION" {
+            question(&run, &ta)
         } else {
             String::new()
         },
@@ -185,8 +187,31 @@ async fn parked(
     Ok((run, ta, spec_id, host))
 }
 
-/// A planned developer task `task` of run `run` on revision `spec` (REQ-A), BLOCKED for `reason`.
+/// A planned developer task `task` of run `run` on revision `spec` (REQ-A), BLOCKED for `reason` (for NEED_DECISION
+/// with its question's `need_decision` anchor).
 fn blocked_task(run: &str, spec: &str, task: &str, seq: i64, reason: &str) -> String {
+    format!(
+        "{}{}",
+        blocked_plain(run, spec, task, seq, reason),
+        if reason == "NEED_DECISION" {
+            question(run, task)
+        } else {
+            String::new()
+        }
+    )
+}
+
+/// The `need_decision` anchor of task `task`'s open question (store invariant: a task BLOCKED(NEED_DECISION) has one).
+fn question(run: &str, task: &str) -> String {
+    format!(
+        "INSERT INTO events(project_id,run_id,event_id,kind,payload_json,created_at) VALUES
+           (:p,'{run}','question/{task}','need_decision',json_object('task_id','{task}','reason','retries_exhausted'),
+            '2026-12-07T00:00:00Z');"
+    )
+}
+
+/// [`blocked_task`] without a question anchor.
+fn blocked_plain(run: &str, spec: &str, task: &str, seq: i64, reason: &str) -> String {
     format!(
         "INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq,blocked_reason) VALUES
            ('{task}','{run}','{spec}','BLOCKED','developer',1,{seq},'{reason}');
