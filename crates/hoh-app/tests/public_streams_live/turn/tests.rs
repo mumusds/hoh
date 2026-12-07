@@ -325,3 +325,56 @@ fn fix2_any_staffing_refusal_returns_before_wait() {
         .is_none()
     );
 }
+
+/// S2C-R-400 (round 3 half A, Pi's OBS-RETRY probe R1/R2 asserted): every attempt row of a turn counts.
+#[test]
+fn fix3_every_attempt_row_counts_obs_retry_r400() {
+    // R1: attempt 1 FAILED with an untagged transient failure, attempt 2 SETTLED with every check holding, no fault
+    // cancel: a second attempt outside any fault cancel is row (a) (ADR-045 table row (a); decision 6 fixture).
+    let mut r1 = TurnFacts::new("codex", "codex", Family::CodexAppServer, Probe::LoggedIn);
+    r1.attempts = vec![
+        json!({"attempt_id":"A-rv-1","pid":11,"state":"FAILED","failure_reason":"TRANSIENT_EXTERNAL"}),
+        json!({"attempt_id":"A-rv-2","pid":12,"state":"SETTLED"}),
+    ];
+    r1.cancel = Some(Cancel::AfterEnd("the three turns SETTLED".into()));
+    r1.raw_log = true;
+    r1.raw_file = "app-server.stdout.jsonl".into();
+    r1.assertions = vec![Assertion::new(
+        "tool_pairs",
+        Class::NeedsAgentOutputAfterF,
+        Seen::Holds,
+    )];
+    let v = judge_turns(std::slice::from_ref(&r1));
+    assert_eq!(v[0].status, Status::Fail, "R1: {v:?}");
+    // R2: inside a fault cancel the first attempt ended PROTOCOL_* after its own quota frame: (c), never (e).
+    let quota = Fault {
+        family: Family::Claude,
+        rule: Rule {
+            id: "claude.assistant.rate_limit",
+            tag: Tag::Quota,
+        },
+        attempt: "A-dev-1".into(),
+        at: "stdout.jsonl:2@300".into(),
+    };
+    let mut r2 = TurnFacts::new("claude", "claude", Family::Claude, Probe::LoggedIn);
+    r2.attempts = vec![
+        json!({"attempt_id":"A-dev-1","pid":21,"state":"FAILED","failure_reason":"PROTOCOL_FRAME_TOO_LARGE"}),
+        json!({"attempt_id":"A-dev-2","pid":22,"state":"CANCELLED","cancel_requested":1}),
+    ];
+    r2.frames = vec![quota.clone()];
+    r2.cancel = Some(Cancel::Fault(quota));
+    r2.cancel_accepted = Some(true);
+    r2.raw_log = true;
+    r2.raw_file = "stdout.jsonl".into();
+    r2.assertions = vec![Assertion::new(
+        "tool_pairs",
+        Class::NeedsAgentOutputAfterF,
+        Seen::Fails("not sent".into()),
+    )];
+    let v = judge_turns(std::slice::from_ref(&r2));
+    assert_eq!(
+        (v[0].status, v[0].row),
+        (Status::Fail, verdict::Row::C),
+        "R2: {v:?}"
+    );
+}

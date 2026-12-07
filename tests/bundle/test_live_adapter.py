@@ -643,6 +643,63 @@ class AdapterLiveRows(unittest.TestCase):
                 self.assertTrue(detail.startswith(prefix),detail)
 
 
+def p8a_cascade():
+    """S2C-R-450 P8a (round 3 half B): claude's login missing, the other turns cascade from it."""
+    claude=['role_bindings: state="BLOCKED"; BLOCKED_AUTH; : login-status/claude.json MISSING']
+    return {'status':'BLOCKED','detail':'claude=BLOCKED; pi=BLOCKED; codex=BLOCKED; cancel=BLOCKED','sessions':[],
+            'fields':{'claude':{'status':'BLOCKED','row':'D','reasons':claude},
+                      'pi':{'status':'BLOCKED','row':'D','reasons':['not started: claude BLOCKED (d)']+claude},
+                      'codex':{'status':'BLOCKED','row':'D','reasons':['not started: claude BLOCKED (d)']+claude},
+                      'cancel':{'status':'BLOCKED','row':'D','reasons':claude}}}
+
+def p8b_sibling():
+    """S2C-R-450 P8b: pi's auth frame cancels the run; codex is its sibling (e)."""
+    cite='after auth frame pi.agent_end.401_403 (pi) of A2 at stdout.jsonl:2@50'
+    return {'status':'BLOCKED','detail':'claude=PASS; pi=BLOCKED; codex=BLOCKED; cancel=PASS',
+            'sessions':[session('claude','native-c1')],
+            'fields':{'claude':{'status':'PASS','row':'Pass','reasons':[]},
+                      'pi':{'status':'BLOCKED','row':'E','reasons':[cite,'markers']},
+                      'codex':{'status':'BLOCKED','row':'E','reasons':[cite,'markers']},
+                      'cancel':{'status':'PASS','row':'Pass','reasons':[]}}}
+
+class AdapterLiveRowsFix3(Harness):
+    """S2C-R-450 / R-453 (DC-S2C-ROWS rev 2): an auth conclusion contradicts only its own subject's success elsewhere,
+    and a field that is not one of the table's shapes fails closed."""
+    def rows(self):
+        sys.path.insert(0,str(ROOT/'scripts/product'))
+        import adapter_live
+        return adapter_live
+    def test_014_05_fix3_p8a_a_cascade_of_another_agents_missing_login_is_blocked(self):
+        status,detail=self.rows().publicstreams_row(p8a_cascade(),{'pi','codex'})
+        self.assertEqual(status,'BLOCKED',detail)
+        status,detail=self.rows().publicstreams_row(p8a_cascade(),{'claude'})
+        self.assertEqual(status,'FAIL',detail);self.assertIn('missing_contradicted',detail)
+    def test_014_05_fix3_p8a_end_to_end_one_missing_login_is_blocked_exit_3(self):
+        ok=lambda a:{'status':'PASS','detail':'fake','sessions':[session(a,f'native-{a}-1')]}
+        blocked={'status':'BLOCKED','detail':'claude missing','sessions':[]}
+        doctor,files=self.doctor(changes={('live','claude'):{'auth_check':'missing','live':{'state':'FAILED',
+            'failure_reason':'BLOCKED_AUTH','native_session_id':None,'stored':{'state':'FAILED'}}}},status='PASS',live_exit=3,
+            logs={'claude':claude_frames()})
+        p,results,_=self.run_script(verdicts={'claude':blocked,'codex':ok('codex'),'pi':ok('pi'),'doctor':doctor,'steer':blocked,
+                                              'qa':blocked,'commander':ok('codex'),'publicstreams':p8a_cascade()},
+                                    files=files,status={'claude':'echo \'{"loggedIn": false}\''})
+        self.assertEqual(results['TEST-014-05']['status'],'SKIPPED',results['TEST-014-05'])
+        self.assertEqual(p.returncode,3,p.stderr)
+    def test_014_05_fix3_p8b_a_siblings_e_after_another_agents_auth_frame_is_blocked(self):
+        status,detail=self.rows().publicstreams_row(p8b_sibling(),{'claude','codex'})
+        self.assertEqual(status,'BLOCKED',detail)
+        status,detail=self.rows().publicstreams_row(p8b_sibling(),{'pi'})
+        self.assertEqual(status,'FAIL',detail);self.assertIn('missing_contradicted',detail)
+    def test_014_05_fix3_p8c_untagged_e_and_illegal_blocked_rows_fail_closed(self):
+        for row,reasons,succeeded in [('E',['unlabelled reason'],{'claude'}),('G',['unknown_case'],set()),
+                                      ('A',['broken'],set()),(None,['no row'],set())]:
+            with self.subTest(row=row):
+                v=streams(claude='BLOCKED')
+                v['fields']['claude']={'status':'BLOCKED','row':row,'reasons':reasons}
+                status,detail=self.rows().publicstreams_row(v,succeeded)
+                self.assertEqual(status,'FAIL',detail);self.assertIn('(a) malformed field facts: claude',detail)
+
+
 def claude_frames(*kinds):
     """claude raw frames: its session, then `auth`, `quota` or `end` frames."""
     frames=[{'type':'system','subtype':'init','session_id':'native-doc-claude'}]
@@ -776,6 +833,13 @@ class AdapterLiveDoctor(Harness):
         self.assertIn('missing_on_quota_frame',row['detail'])
         self.assertNotIn('(f)',row['detail'])
 
+    def test_006_03_fix3_p8d_a_verified_agent_with_a_tagged_frame_is_not_pass(self):
+        # S2C-R-453 (3): verified with its own live turn's auth frame is auth evidence with its own success (b); a
+        # quota/service frame with SETTLED is outside the allowed table (c), as verdict.rs's PASS precondition says.
+        for kinds,why in [(('auth','end'),'(b) missing_contradicted'),(('quota','end'),'(c)'),(('service','end'),'(c)')]:
+            with self.subTest(kinds=kinds):
+                row,_=self.row(status='PASS',live_exit=0,logs={'claude':claude_frames(*kinds)})
+                self.assertEqual(row['status'],'FAIL',row);self.assertIn(why,row['detail'])
     def test_m2a_an_allowed_quota_terminal_does_not_support_missing(self):
         # Catcher for mutant M2a: missing + allowed quota terminal + probe not MISSING is FAIL missing_on_quota_frame.
         row,_=self.row(self.missing('is_error'),'FAIL',3,{'claude':claude_frames('quota')},claude_status='echo garbage')
