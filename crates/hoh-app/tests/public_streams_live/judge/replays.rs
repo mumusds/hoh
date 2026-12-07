@@ -449,3 +449,226 @@ fn fix2_tool_text_paths_are_specific_to_the_native_item_type() {
         );
     }
 }
+
+fn raw_of(frames: &[Value]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for f in frames {
+        raw.extend(serde_json::to_vec(f).expect("frame"));
+        raw.push(b'\n');
+    }
+    raw
+}
+
+/// S2C-R-451: an OUTPUT_UNAVAILABLE tool end is no native end of a complete result. The product writes it
+/// complete=false with a gap (public_stream.rs: an App Server commandExecution whose `aggregatedOutput` is absent or
+/// null, a Pi tool_execution_end with `result.details.fullOutputError`); the judge refuses the same part forged
+/// complete=true (P4e) and still accepts the product's own parts and every available output, an empty one included.
+#[test]
+fn fix3_output_unavailable_tool_ends_are_never_complete_r451() {
+    let pi_end = |details: Value| {
+        json!({"type":"tool_execution_end","toolCallId":"c","toolName":"bash","isError":false,
+            "result":{"content":[{"type":"text","text":"99999\n[Output truncated. Could not save the full output: ENOSPC]"}],
+            "details":details}})
+    };
+    let pi_start = json!({"type":"tool_execution_start","toolCallId":"c","toolName":"bash",
+        "args":{"command":"seq 1 100000"}});
+    let codex = |output: Option<Value>| {
+        let mut item = json!({"type":"commandExecution","id":"c","command":"ls","status":"completed","exitCode":0});
+        if let Some(output) = output {
+            item["aggregatedOutput"] = output;
+        }
+        json!({"method":"item/completed","params":{"item":item}})
+    };
+    let unavailable = [
+        (Mode::CodexAppServer, "0.174.0", raw_of(&[codex(None)])),
+        (
+            Mode::CodexAppServer,
+            "0.174.0",
+            raw_of(&[codex(Some(Value::Null))]),
+        ),
+        (
+            Mode::Pi,
+            "1.8.0",
+            raw_of(&[
+                pi_start.clone(),
+                pi_end(json!({"truncation":{"truncated":true},"fullOutputError":"ENOSPC"})),
+            ]),
+        ),
+    ];
+    for (mode, version, raw) in &unavailable {
+        let parts = replay(*mode, version, raw, true);
+        let label = format!("{mode:?} {}", String::from_utf8_lossy(raw));
+        let end = parts
+            .iter()
+            .find(|p| p.kind == "public.tool_completed")
+            .unwrap_or_else(|| panic!("{label}: the tool end stands: {parts:?}"));
+        assert!(!end.complete, "{label}: the product's end is incomplete");
+        assert!(
+            parts.iter().any(|p| p.kind == "public.gap"
+                && p.activity.as_deref() == Some("native_tool_output_unavailable")),
+            "{label}: {parts:?}"
+        );
+        assert_eq!(parts_locate_frames(&parts, raw), Ok(()), "{label}");
+        assert_eq!(
+            no_invented_complete(&parts, |p| native_end_after(&parts, p, raw)),
+            Ok(()),
+            "{label}"
+        );
+        let mut forged = end.clone();
+        forged.complete = true;
+        assert!(
+            no_invented_complete(std::slice::from_ref(&forged), |p| native_end_after(
+                &parts, p, raw
+            ))
+            .is_err(),
+            "{label}: an unavailable output forged complete was accepted"
+        );
+    }
+    let available = [
+        (
+            Mode::CodexAppServer,
+            "0.174.0",
+            raw_of(&[codex(Some(json!("")))]),
+        ),
+        (
+            Mode::CodexAppServer,
+            "0.174.0",
+            raw_of(&[codex(Some(json!("listing")))]),
+        ),
+        (
+            Mode::Pi,
+            "1.8.0",
+            raw_of(&[
+                pi_start.clone(),
+                pi_end(json!({"fullOutputPath":"/tmp/out.txt"})),
+            ]),
+        ),
+        (Mode::Pi, "1.8.0", raw_of(&[pi_start, pi_end(Value::Null)])),
+    ];
+    for (mode, version, raw) in &available {
+        let parts = replay(*mode, version, raw, true);
+        let label = format!("{mode:?} {}", String::from_utf8_lossy(raw));
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.kind == "public.tool_completed" && p.complete),
+            "{label}: {parts:?}"
+        );
+        assert_eq!(parts_locate_frames(&parts, raw), Ok(()), "{label}");
+        assert_eq!(
+            no_invented_complete(&parts, |p| native_end_after(&parts, p, raw)),
+            Ok(()),
+            "{label}"
+        );
+    }
+}
+
+/// S2C-R-452 (mutant M21): an end frame BEFORE the part's own frame does not complete it.
+#[test]
+fn fix3_an_end_before_the_parts_frame_does_not_complete_it_m21_r452() {
+    let raw = raw_of(&[
+        json!({"method":"item/completed","params":{"item":{"id":"m1","type":"agentMessage","text":"done"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"late"}}),
+    ]);
+    let late = raw.iter().position(|b| *b == b'\n').expect("line") as u64 + 1;
+    let part = |complete: bool| {
+        Part::of(
+            1,
+            "public.message",
+            &json!({"native_stream":"codex-app-server","native_item_id":format!("delta/m1/{late}"),
+                "received_offset":late,"complete":complete}),
+            "late".into(),
+        )
+    };
+    assert_eq!(parts_locate_frames(&[part(true)], &raw), Ok(()));
+    assert!(
+        no_invented_complete(&[part(true)], |p| native_end_after(&[], p, &raw)).is_err(),
+        "the item's end at offset 0 is before the part at {late}"
+    );
+    assert_eq!(
+        no_invented_complete(&[part(false)], |p| native_end_after(&[], p, &raw)),
+        Ok(())
+    );
+    // The same item's end at or after the part completes it.
+    let done = Part::of(
+        2,
+        "public.message",
+        &json!({"native_stream":"codex-app-server","native_item_id":"item/completed/m1",
+            "received_offset":0,"complete":true}),
+        "done".into(),
+    );
+    assert_eq!(
+        no_invented_complete(&[done], |p| native_end_after(&[], p, &raw)),
+        Ok(())
+    );
+}
+
+/// S2C-R-452 (mutant M31): every decimal component of a synthetic identity is canonical (`n.to_string() == s`).
+#[test]
+fn fix3_synthetic_identity_decimals_are_canonical_m31_r452() {
+    let delta = raw_of(&[
+        json!({"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"open"}}),
+    ]);
+    let unmapped = raw_of(&[json!({"method":"weird/unmapped"})]);
+    let part = |kind: &str, id: &str, activity: Option<&str>| {
+        let mut payload = json!({"native_stream":"codex-app-server","native_item_id":id,
+            "received_offset":0,"first_offset":0});
+        if let Some(a) = activity {
+            payload["activity"] = json!(a);
+        }
+        Part::of(1, kind, &payload, String::new())
+    };
+    let diag = "private_or_unmapped_native_frame";
+    let cases = [
+        ("public.message", "delta/m1/0/segment/1", None, &delta, true),
+        (
+            "public.message",
+            "delta/m1/0/segment/01",
+            None,
+            &delta,
+            false,
+        ),
+        (
+            "public.message",
+            "delta/m1/0/segment/00",
+            None,
+            &delta,
+            false,
+        ),
+        (
+            "public.message",
+            "delta/m1/0/segment/+1",
+            None,
+            &delta,
+            false,
+        ),
+        ("public.message", "tail/message/m1/0", None, &delta, true),
+        ("public.message", "tail/message/m1/00", None, &delta, false),
+        ("public.message", "tail/message/m1/+0", None, &delta, false),
+        (
+            "public.diagnostic",
+            "diagnostic/private_or_unmapped_native_frame/weird/unmapped/summary/2",
+            Some(diag),
+            &unmapped,
+            true,
+        ),
+        (
+            "public.diagnostic",
+            "diagnostic/private_or_unmapped_native_frame/weird/unmapped/summary/02",
+            Some(diag),
+            &unmapped,
+            false,
+        ),
+        (
+            "public.diagnostic",
+            "diagnostic/private_or_unmapped_native_frame/weird/unmapped/summary/+2",
+            Some(diag),
+            &unmapped,
+            false,
+        ),
+    ];
+    for (kind, id, activity, raw, accepted) in cases {
+        let got = parts_locate_frames(&[part(kind, id, activity)], raw);
+        assert_eq!(got.is_ok(), accepted, "{id}: {got:?}");
+    }
+}
