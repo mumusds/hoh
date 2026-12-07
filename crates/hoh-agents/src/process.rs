@@ -1019,12 +1019,12 @@ async fn drain_stderr<R: AsyncRead + Unpin>(
 
 /// The stdout reader over `bytes` with the public channel `public` (DC-S2BP-ONE-VERDICT, for unit tests elsewhere in
 /// the crate): every event it hands on with its verdict, in order, and every part `receiver` got, drained as the reader
-/// publishes.
+/// publishes. Without a receiver the channel's queue is closed from the start (its receiver dropped).
 #[cfg(test)]
 pub(crate) async fn read_stdout_for_test(
     bytes: &[u8],
     public: crate::public_stream::Publisher,
-    mut receiver: crate::public_stream::Receiver,
+    receiver: Option<crate::public_stream::Receiver>,
 ) -> (Vec<Judged>, Vec<hoh_core::public_output::PublicPart>) {
     use tokio::io::AsyncWriteExt as _;
     let (mut write, read) = tokio::io::duplex(1 << 16);
@@ -1041,6 +1041,9 @@ pub(crate) async fn read_stdout_for_test(
     let task = tokio::spawn(read_stdout(reader, events, abandoned, Some(public)));
     let drain = tokio::spawn(async move {
         let mut parts = Vec::new();
+        let Some(mut receiver) = receiver else {
+            return parts;
+        };
         while let Some(pending) = receiver.recv().await {
             receiver.loss.settled();
             parts.push(pending.part);
