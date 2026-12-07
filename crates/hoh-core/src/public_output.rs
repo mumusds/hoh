@@ -76,6 +76,16 @@ pub struct PublicDrop {
     pub details: serde_json::Map<String, serde_json::Value>,
 }
 /// The process-end gap of an attempt's public stream: why it ended early and what of it no gap of its own records
+/// A native part the store already committed (end-of-stream reconciliation, DC-C5SSE): its key, and whether what
+/// it committed is a gap event, i.e. its body was dropped with its own gap recorded (C5SSE-R-353).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedPart {
+    pub native_stream: String,
+    pub native_item_id: String,
+    pub part: u64,
+    pub gap: bool,
+}
+
 /// (M4T09R-301). The store builds its event, with the attempt's identity, in the attempt's end transaction
 /// (DC-M4T09c).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

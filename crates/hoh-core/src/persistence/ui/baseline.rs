@@ -292,9 +292,10 @@ pub(super) fn apply_change(
             insert_unsettled(conn, generation, run_id, seq, prev.saturating_sub(1))?;
         }
         Change::LastActivity { run_id, current } => {
-            stmt(conn, StmtId::RunLastActivityFactInsert)?
-                .execute(params![generation, run_id, current, seq])
-                .map_err(sqlite_error)?;
+            crate::persistence::writer::write_stmt(
+                &mut *stmt(conn, StmtId::RunLastActivityFactInsert)?,
+                params![generation, run_id, current, seq],
+            )?;
         }
         _ => {}
     }
@@ -373,8 +374,9 @@ fn save(
     run_id: &str,
     row: &Frontier,
 ) -> Result<(), PersistError> {
-    stmt(conn, StmtId::ProjectBaselineRunUpsert)?
-        .execute(params![
+    crate::persistence::writer::write_stmt(
+        &mut *stmt(conn, StmtId::ProjectBaselineRunUpsert)?,
+        params![
             generation,
             project_id,
             run_id,
@@ -383,8 +385,8 @@ fn save(
             row.git_commit,
             row.accepted_seq,
             row.candidate_state
-        ])
-        .map_err(sqlite_error)?;
+        ],
+    )?;
     Ok(())
 }
 
@@ -410,8 +412,9 @@ fn publish(
         ),
         None => (None, None, None, None),
     };
-    stmt(conn, StmtId::ProjectBaselineFactInsert)?
-        .execute(params![
+    crate::persistence::writer::write_stmt(
+        &mut *stmt(conn, StmtId::ProjectBaselineFactInsert)?,
+        params![
             generation,
             project_id,
             seq,
@@ -419,8 +422,8 @@ fn publish(
             candidate_id,
             git_commit,
             accepted_seq
-        ])
-        .map_err(sqlite_error)?;
+        ],
+    )?;
     Ok(())
 }
 
@@ -478,9 +481,10 @@ fn insert_unsettled(
     seq: i64,
     count: i64,
 ) -> Result<(), PersistError> {
-    stmt(conn, StmtId::RunBaselineProcessFactInsert)?
-        .execute(params![generation, run_id, seq, count])
-        .map_err(sqlite_error)?;
+    crate::persistence::writer::write_stmt(
+        &mut *stmt(conn, StmtId::RunBaselineProcessFactInsert)?,
+        params![generation, run_id, seq, count],
+    )?;
     Ok(())
 }
 

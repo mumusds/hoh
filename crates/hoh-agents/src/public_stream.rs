@@ -1958,6 +1958,8 @@ struct Queued {
     native_stream: String,
     native_item_id: String,
     part: u64,
+    /// The part is itself a native gap (a stream the agent left unfinished), not a body.
+    gap: bool,
     /// The part, when it is a held answer's registration (M4-T11 S2-b' fix 1).
     registration: Option<PublicPart>,
 }
@@ -2002,6 +2004,7 @@ impl Loss {
             native_stream: part.native_stream.clone(),
             native_item_id: part.native_item_id.clone(),
             part: part.part,
+            gap: part.kind == PublicKind::Gap,
             registration: part.is_withheld_registration().then(|| part.clone()),
         });
         Ticket {
@@ -2035,14 +2038,28 @@ impl Loss {
             .collect()
     }
 
-    /// Drop every queued entry whose native key committed. Do not count those parts lost.
-    pub fn settle_native(&self, keys: &[(String, String, u64)]) {
+    /// Drop every queued entry whose native key committed. Those parts are not lost; a body part whose committed row
+    /// is a gap was dropped with its own gap recorded, and counts as dropped (C5SSE-R-353).
+    pub fn settle_native(&self, committed: &[hoh_core::public_output::CommittedPart]) {
         let mut state = self.state();
+        let mut dropped = Vec::new();
         state.queued.retain(|item| {
-            !keys.iter().any(|(stream, id, part)| {
-                item.native_stream == *stream && item.native_item_id == *id && item.part == *part
-            })
+            let Some(row) = committed.iter().find(|row| {
+                item.native_stream == row.native_stream
+                    && item.native_item_id == row.native_item_id
+                    && item.part == row.part
+            }) else {
+                return true;
+            };
+            if row.gap && !item.gap {
+                dropped.push((item.offset, item.bytes));
+            }
+            false
         });
+        for (offset, bytes) in dropped {
+            state.summary.dropped += 1;
+            state.summary.note(offset, bytes);
+        }
     }
     /// The drain dropped a part's body; `gap_recorded` says whether its own gap was written.
     pub fn dropped(&self, part: &PublicPart, gap_recorded: bool) {

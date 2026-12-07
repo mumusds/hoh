@@ -189,13 +189,16 @@ pub(super) fn native(
     Ok(Some(seq))
 }
 
-/// Rows and serialized event bytes one public group may write (CR-028 §5.1).
+/// What one public group may write: CR-028 §5.1 (l.135, l.304) "单 writer 分批（每批≤500 行/1 MiB）", counted by
+/// [`writer::Meter`] while the group writes (DC-C5SSE-COUNT): every row a write statement changed, and every byte of
+/// every value bound to it (events, live index, native parts, object rows, segments, references alike).
 const GROUP_ROW_LIMIT: u64 = 500;
 const GROUP_BYTE_LIMIT: u64 = 1 << 20;
 
 /// Parts already waiting, in channel order, in one transaction (DC-C5SSE). An error rolls the group back.
-/// It commits when a part was written now: a prior-hit group does not fsync. Over the batch bound the group rolls
-/// back before COMMIT.
+/// After each part the group checks what it wrote so far; over the batch bound, or with a changed row no write
+/// statement counted, it rolls back before COMMIT with [`PersistError::BatchLimit`] and the parts take the single path.
+/// It commits when a part was written now: a prior-hit group does not fsync.
 pub(super) fn native_group(
     conn: &mut Connection,
     attempt: &str,
@@ -204,70 +207,63 @@ pub(super) fn native_group(
     ctx: &writer::Ctx<'_>,
 ) -> Result<Vec<Option<i64>>, PersistError> {
     let tx = writer::begin(conn, ctx)?;
-    let (rows_before, bytes_before) = group_usage(&tx)?;
+    let before = tx.total_changes();
+    let meter = writer::Meter::start();
     let mut stored_now = false;
     let mut seqs = Vec::with_capacity(parts.len());
     for part in parts {
-        let (seq, written) = native_in(&tx, attempt, epoch, part, ctx)?;
-        stored_now |= written;
+        let (seq, new) = native_in(&tx, attempt, epoch, part, ctx)?;
+        stored_now |= new;
         seqs.push(Some(seq));
+        let written = meter.written();
+        let unmetered_rows = tx
+            .total_changes()
+            .saturating_sub(before)
+            .saturating_sub(written.rows);
+        if written.rows > GROUP_ROW_LIMIT || written.bytes > GROUP_BYTE_LIMIT || unmetered_rows > 0
+        {
+            drop(tx);
+            return Err(PersistError::BatchLimit {
+                rows: written.rows,
+                bytes: written.bytes,
+                unmetered_rows,
+            });
+        }
     }
-    let (rows_after, bytes_after) = group_usage(&tx)?;
-    let rows = rows_after.saturating_sub(rows_before);
-    let bytes = bytes_after.saturating_sub(bytes_before);
-    if rows > GROUP_ROW_LIMIT || bytes > GROUP_BYTE_LIMIT {
-        drop(tx);
-        return Err(PersistError::BatchLimit { rows, bytes });
-    }
+    drop(meter);
     if stored_now {
         writer::commit(tx, ctx)?;
     }
     Ok(seqs)
 }
 
-/// Rows and serialized event bytes visible in this transaction, including its own uncommitted writes.
-fn group_usage(tx: &Transaction<'_>) -> Result<(u64, u64), PersistError> {
-    let rows: i64 = tx
-        .query_row(
-            "SELECT (SELECT count(*) FROM events)                + (SELECT count(*) FROM ui_event_index)                + (SELECT count(*) FROM public_native_parts)                + (SELECT count(*) FROM artifacts)                + (SELECT count(*) FROM public_segments)                + (SELECT count(*) FROM ui_object_metadata)                + (SELECT count(*) FROM ui_object_references)",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sqlite_error)?;
-    let bytes: i64 = tx
-        .query_row(
-            "SELECT coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM events",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sqlite_error)?;
-    Ok((
-        u64::try_from(rows).unwrap_or(u64::MAX),
-        u64::try_from(bytes).unwrap_or(u64::MAX),
-    ))
-}
-
-/// Which of `keys` already have a committed native-part row. No transaction: this runs on the writer
-/// connection after the group job that may have committed them.
+/// Which of `keys` already have a committed native-part row, and whether that row's event is a gap. No transaction:
+/// this runs on the writer connection after the group job that may have committed them.
 pub(super) fn committed_parts(
     conn: &Connection,
     attempt: &str,
     keys: &[(String, String, u64)],
-) -> Result<Vec<(String, String, u64)>, PersistError> {
+) -> Result<Vec<crate::public_output::CommittedPart>, PersistError> {
     let mut found = Vec::new();
     for (stream, item, part) in keys {
         let Ok(part_n) = i64::try_from(*part) else {
             continue;
         };
-        let hit: bool = conn
+        let kind: Option<String> = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM public_native_parts WHERE attempt_id=?1 AND native_stream=?2 AND native_item_id=?3 AND part=?4)",
+                "SELECT e.kind FROM public_native_parts p JOIN events e ON e.seq=p.created_seq WHERE p.attempt_id=?1 AND p.native_stream=?2 AND p.native_item_id=?3 AND p.part=?4",
                 params![attempt, stream, item, part_n],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(sqlite_error)?;
-        if hit {
-            found.push((stream.clone(), item.clone(), *part));
+        if let Some(kind) = kind {
+            found.push(crate::public_output::CommittedPart {
+                native_stream: stream.clone(),
+                native_item_id: item.clone(),
+                part: *part,
+                gap: crate::kinds::ProducedEventKind::is_public_gap(&kind),
+            });
         }
     }
     Ok(found)
@@ -309,7 +305,19 @@ fn native_in(
         let mut fields = place(part);
         fields.insert("activity".into(), json!(part.activity));
         let seq = writer::insert_event(tx, &gap(&id, attempt, &key, &block, reason, fields))?;
-        tx.execute("INSERT INTO public_native_parts(attempt_id,native_stream,native_item_id,part,block_id,received_offset,created_seq) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![attempt,part.native_stream,part.native_item_id,sql_number(part.part)?,block,sql_number(part.received_offset)?,seq]).map_err(sqlite_error)?;
+        writer::write_sql(
+            tx,
+            "INSERT INTO public_native_parts(attempt_id,native_stream,native_item_id,part,block_id,received_offset,created_seq) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                attempt,
+                part.native_stream,
+                part.native_item_id,
+                sql_number(part.part)?,
+                block,
+                sql_number(part.received_offset)?,
+                seq
+            ],
+        )?;
         return Ok((seq, true));
     }
     let Identity {
@@ -334,7 +342,8 @@ fn native_in(
             .optional()
             .map_err(sqlite_error)?;
         if let Some((block, seq)) = existing {
-            tx.execute(
+            writer::write_sql(
+                tx,
                 "INSERT INTO public_native_parts(attempt_id,native_stream,native_item_id,part,block_id,received_offset,created_seq) VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![
                     attempt,
@@ -345,8 +354,7 @@ fn native_in(
                     sql_number(part.received_offset)?,
                     seq
                 ],
-            )
-            .map_err(sqlite_error)?;
+            )?;
             return Ok((seq, true));
         }
         // Unverifiable echo: never impersonate a new accepted user submission; record its native source explicitly.
@@ -392,7 +400,8 @@ fn native_in(
                 payload,
             },
         )?;
-        tx.execute(
+        writer::write_sql(
+            tx,
             "INSERT INTO public_native_parts(attempt_id,native_stream,native_item_id,part,block_id,received_offset,created_seq) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![
                 attempt,
@@ -403,8 +412,7 @@ fn native_in(
                 sql_number(part.received_offset)?,
                 seq
             ],
-        )
-        .map_err(sqlite_error)?;
+        )?;
         return Ok((seq, true));
     }
     let mut payload = json!({"block_id":block,"attempt_id":attempt,"run_id":run,"task_id":task,"role":role,"role_epoch":epoch,"session_id":session,"config_revision":revision,"spec_id":spec,"native_stream":part.native_stream,"native_item_id":part.native_item_id,"received_offset":part.received_offset,"part":part.part,"stream":part.stream,"first_offset":part.first_offset,"speaker":part.speaker,"name":part.name,"activity":part.activity,"model":part.model,"usage":part.usage,"redacted":part.redacted,"complete":part.complete,"current":current,"sha256":digest(&part.text)});
@@ -438,7 +446,19 @@ fn native_in(
         part.first_offset,
         seq,
     )?;
-    tx.execute("INSERT INTO public_native_parts(attempt_id,native_stream,native_item_id,part,block_id,received_offset,created_seq) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![attempt,part.native_stream,part.native_item_id,sql_number(part.part)?,block,sql_number(part.received_offset)?,seq]).map_err(sqlite_error)?;
+    writer::write_sql(
+        tx,
+        "INSERT INTO public_native_parts(attempt_id,native_stream,native_item_id,part,block_id,received_offset,created_seq) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            attempt,
+            part.native_stream,
+            part.native_item_id,
+            sql_number(part.part)?,
+            block,
+            sql_number(part.received_offset)?,
+            seq
+        ],
+    )?;
     Ok((seq, true))
 }
 
@@ -505,23 +525,24 @@ fn body(
             PersistError::Storage("public object needs a file-backed project database".into())
         })?;
     let min_free = ctx.min_free_bytes();
-    // A segment the rolled-back group already sealed is not reserved again, and is not deleted.
+    // DC-C5SSE-SPACE: the preflight charges only the bytes written now (CR-028 l.247 refuses only a new object
+    // write). A segment already sealed, e.g. by a rolled-back group, is neither charged nor deleted; when every
+    // segment is sealed nothing new is written and min_free refuses nothing. A streamed body still reserves at
+    // least one 1 MiB segment.
     let write_bytes = if streaming {
         let missing = unsealed_segment_bytes(root, text);
-        if missing == 0 {
-            0
-        } else {
-            missing.max(SEGMENT as u64)
-        }
+        (missing > 0).then(|| missing.max(SEGMENT as u64))
     } else {
-        text.len() as u64
+        Some(text.len() as u64)
     };
-    if let Err(err) = crate::space::preflight_with(
-        &root.join(".hoh"),
-        Some(write_bytes),
-        min_free,
-        ctx.public_available_bytes(),
-    ) {
+    if let Some(write_bytes) = write_bytes
+        && let Err(err) = crate::space::preflight_with(
+            &root.join(".hoh"),
+            Some(write_bytes),
+            min_free,
+            ctx.public_available_bytes(),
+        )
+    {
         return Err(match err {
             crate::space::SpaceError::LowSpace(low) => PersistError::StorageLowSpace {
                 available_bytes: low.available_bytes,
@@ -555,7 +576,7 @@ fn body(
             crate::objects::PutError::Io(io) if crate::space::is_space_error(&io) => {
                 let low = crate::space::low_space_after_io(
                     &root.join(".hoh"),
-                    Some(write_bytes),
+                    Some(write_bytes.unwrap_or(bytes.len() as u64)),
                     min_free,
                 );
                 PersistError::StorageLowSpace {
@@ -578,7 +599,11 @@ fn body(
         };
         super::runner::register(tx, std::slice::from_ref(&row))?;
         let text_kind = if bytes.contains(&0) { "binary" } else { "text" };
-        tx.execute("INSERT OR REPLACE INTO ui_object_metadata(object_sha256,bytes,text_kind,validated_at) VALUES(?1,?2,?3,datetime('now'))",params![row.sha256,sql_number(row.bytes)?,text_kind]).map_err(sqlite_error)?;
+        writer::write_sql(
+            tx,
+            "INSERT OR REPLACE INTO ui_object_metadata(object_sha256,bytes,text_kind,validated_at) VALUES(?1,?2,?3,datetime('now'))",
+            params![row.sha256, sql_number(row.bytes)?, text_kind],
+        )?;
         segments.push(row);
         rest = &rest[end..];
     }
@@ -604,8 +629,26 @@ fn occurrences(
     let mut offset = first;
     for segment in segments {
         let artifact = super::runner::artifact_id(&segment.sha256, &segment.path);
-        tx.execute("INSERT INTO public_segments(artifact_id,attempt_id,input_id,block_id,stream,first_offset,bytes,sha256,sealed,created_seq) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9)",params![artifact,attempt,input,block,stream,sql_number(offset)?,sql_number(segment.bytes)?,segment.sha256,seq]).map_err(sqlite_error)?;
-        tx.execute("INSERT OR IGNORE INTO ui_object_references(owner_kind,owner_id,object_sha256,artifact_id) VALUES('public_block',?1,?2,?3)",params![block,segment.sha256,artifact]).map_err(sqlite_error)?;
+        writer::write_sql(
+            tx,
+            "INSERT INTO public_segments(artifact_id,attempt_id,input_id,block_id,stream,first_offset,bytes,sha256,sealed,created_seq) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9)",
+            params![
+                artifact,
+                attempt,
+                input,
+                block,
+                stream,
+                sql_number(offset)?,
+                sql_number(segment.bytes)?,
+                segment.sha256,
+                seq
+            ],
+        )?;
+        writer::write_sql(
+            tx,
+            "INSERT OR IGNORE INTO ui_object_references(owner_kind,owner_id,object_sha256,artifact_id) VALUES('public_block',?1,?2,?3)",
+            params![block, segment.sha256, artifact],
+        )?;
         offset += segment.bytes;
     }
     Ok(())
@@ -725,7 +768,18 @@ pub(super) fn withheld(
         fields.insert("activity".into(), json!(WITHHELD));
         let key = format!("public/withheld/{stream}/{native}");
         let seq = writer::insert_event(tx, &gap(&id, attempt, &key, &block, WITHHELD, fields))?;
-        tx.execute("INSERT INTO public_native_parts(attempt_id,native_stream,native_item_id,part,block_id,received_offset,created_seq) VALUES(?1,?2,?3,0,?4,?5,?6)",params![attempt,stream,item,block,registration["received_offset"].as_i64().unwrap_or(0),seq]).map_err(sqlite_error)?;
+        writer::write_sql(
+            tx,
+            "INSERT INTO public_native_parts(attempt_id,native_stream,native_item_id,part,block_id,received_offset,created_seq) VALUES(?1,?2,?3,0,?4,?5,?6)",
+            params![
+                attempt,
+                stream,
+                item,
+                block,
+                registration["received_offset"].as_i64().unwrap_or(0),
+                seq
+            ],
+        )?;
     }
     Ok(())
 }
@@ -753,19 +807,66 @@ pub(super) fn ended(
     Ok(gap(&id, attempt, "public/gap", &block, &end.reason, fields))
 }
 
-/// The running attempt the public-stream drain tests store into (debug builds only).
+/// The running attempt `a` the public-stream drain tests store into (debug builds only; C5SSE-LEAD-01). The rows
+/// above it (project, spec, run, leased task) are fixture rows; the attempt itself is created and moved to RUNNING
+/// by the product's attempt jobs, through the dispatch admission like every attempt.
 #[cfg(debug_assertions)]
-pub fn debug_seed_public_attempt(db: &std::path::Path) -> Result<(), PersistError> {
-    let conn = Connection::open(db).map_err(sqlite_error)?;
-    conn.execute_batch(
-        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now'); \
-         INSERT INTO specs VALUES('s','p',printf('%064d',1),1); \
-         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r','p','s','RUNNING','AUTO','now'); \
-         INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('t','r','s','RUNNING','developer',1); \
-         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a','t','RUNNING',1,1,1);",
-    )
-    .map_err(sqlite_error)?;
-    Ok(())
+impl super::Store {
+    pub async fn debug_seed_public_attempt(
+        &self,
+        db: &std::path::Path,
+    ) -> Result<(), PersistError> {
+        use crate::lifecycle::AttemptState;
+        {
+            let conn = Connection::open(db).map_err(sqlite_error)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(sqlite_error)?;
+            conn.execute_batch(
+                "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now'); \
+                 INSERT INTO specs VALUES('s','p',printf('%064d',1),1); \
+                 INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r','p','s','RUNNING','AUTO','now'); \
+                 INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('t','r','s','LEASED','developer',1);",
+            )
+            .map_err(sqlite_error)?;
+        }
+        self.create_attempt(super::NewAttempt {
+            attempt_id: "a".into(),
+            task_id: "t".into(),
+            session_id: None,
+            role_epoch: 1,
+            host_epoch: 1,
+            config_revision: 1,
+            agent: None,
+        })
+        .await?;
+        for (from, to, facts) in [
+            (
+                AttemptState::Prepared,
+                AttemptState::Starting,
+                super::AttemptFacts {
+                    started_at: Some("2026-12-07T00:00:00Z".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                AttemptState::Starting,
+                AttemptState::Running,
+                super::AttemptFacts {
+                    pid: Some(4242),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            self.move_attempt(super::AttemptMove {
+                attempt_id: "a".into(),
+                from,
+                to,
+                facts,
+            })
+            .await?;
+        }
+        Ok(())
+    }
 }
 
 /// Native parts of `attempt` visible to a connection that is not the writer (debug builds only).
@@ -797,7 +898,9 @@ impl DebugPartCount {
         Ok(Self { conn })
     }
 
-    pub fn count(&self, attempt: &str) -> Result<i64, PersistError> {
+    /// Named apart from any method of the read path: the CR-046 call-chain guard resolves an untyped `.count()`
+    /// by name (C5SSE-LEAD-01).
+    pub fn visible_native_parts(&self, attempt: &str) -> Result<i64, PersistError> {
         self.conn
             .query_row(
                 "SELECT count(*) FROM public_native_parts WHERE attempt_id=?1",

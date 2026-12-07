@@ -56,7 +56,7 @@ mod pages;
 mod plan;
 mod public;
 #[cfg(debug_assertions)]
-pub use public::{DebugPartCount, debug_count_native_parts, debug_seed_public_attempt};
+pub use public::{DebugPartCount, debug_count_native_parts};
 mod query_sql;
 pub mod questions;
 mod read_handle;
@@ -425,8 +425,13 @@ pub enum PersistError {
         required_bytes: u64,
         min_free_bytes: u64,
     },
-    /// A public group wrote more than CR-028 §5.1 allows. The group rolled back before COMMIT.
-    BatchLimit { rows: u64, bytes: u64 },
+    /// A public group wrote more than CR-028 §5.1 allows, counted while it wrote (DC-C5SSE-COUNT), or changed rows
+    /// (`unmetered_rows`) no write statement counted. The group rolled back before COMMIT.
+    BatchLimit {
+        rows: u64,
+        bytes: u64,
+        unmetered_rows: u64,
+    },
     /// The idempotency key was accepted before with another payload (`KEY_REUSE`); nothing was written.
     KeyReuse(String),
     /// A change or removal of a row of an append-only table (`acceptance_results`, `evidence`) was refused by the
@@ -615,10 +620,14 @@ impl std::fmt::Display for PersistError {
                 f,
                 "STORAGE_LOW_SPACE: available={available_bytes}, required={required_bytes}, reserve={min_free_bytes}"
             ),
-            PersistError::BatchLimit { rows, bytes } => {
+            PersistError::BatchLimit {
+                rows,
+                bytes,
+                unmetered_rows,
+            } => {
                 write!(
                     f,
-                    "public group exceeds the batch bound: rows={rows} bytes={bytes}"
+                    "public group exceeds the batch bound: rows={rows} bytes={bytes} unmetered_rows={unmetered_rows}"
                 )
             }
             PersistError::KeyReuse(key) => write!(
@@ -1389,12 +1398,13 @@ impl Store {
             .await
     }
 
-    /// Native parts of `attempt` that a committed group already stored (process-end gap).
+    /// Native parts of `attempt` that a committed group already stored, each with whether it committed a gap
+    /// (process-end gap).
     pub async fn committed_public_parts(
         &self,
         attempt: &str,
         keys: Vec<(String, String, u64)>,
-    ) -> Result<Vec<(String, String, u64)>, PersistError> {
+    ) -> Result<Vec<crate::public_output::CommittedPart>, PersistError> {
         self.writer
             .committed_public_parts(attempt.to_owned(), keys)
             .await
