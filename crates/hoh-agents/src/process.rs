@@ -971,6 +971,45 @@ async fn drain_stderr<R: AsyncRead + Unpin>(
     (report, tail)
 }
 
+/// The stdout reader over `bytes` with the public channel `public` (DC-S2BP-ONE-VERDICT, for unit tests elsewhere in
+/// the crate): every event it hands on, in order, and every part `receiver` got, drained as the reader publishes.
+#[cfg(test)]
+pub(crate) async fn read_stdout_for_test(
+    bytes: &[u8],
+    public: crate::public_stream::Publisher,
+    mut receiver: crate::public_stream::Receiver,
+) -> (Vec<Event>, Vec<hoh_core::public_output::PublicPart>) {
+    use tokio::io::AsyncWriteExt as _;
+    let (mut write, read) = tokio::io::duplex(1 << 16);
+    let reader = FrameReader::new(
+        Tee {
+            inner: read,
+            copy: None,
+        },
+        FRAME_LIMIT,
+        READ_CHUNK,
+    );
+    let (events, mut rx) = mpsc::channel(1 << 16);
+    let (_stop, abandoned) = watch::channel(false);
+    let task = tokio::spawn(read_stdout(reader, events, abandoned, Some(public)));
+    let drain = tokio::spawn(async move {
+        let mut parts = Vec::new();
+        while let Some(pending) = receiver.recv().await {
+            receiver.loss.settled();
+            parts.push(pending.part);
+        }
+        parts
+    });
+    write.write_all(bytes).await.expect("the reader reads");
+    drop(write);
+    let mut delivered = Vec::new();
+    while let Some(event) = rx.recv().await {
+        delivered.push(event);
+    }
+    task.await.expect("the reader ends");
+    (delivered, drain.await.expect("the drain ends"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
