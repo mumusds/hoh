@@ -12661,3 +12661,14 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
     runtime.block_on(host.shutdown());
     outcome
 }
+
+// M4-T08 S1 is a direct PTY scenario using T07's harness, not another matrix-path registration.
+#[test]
+fn test_016_03_keys_completion_focus_save_restart_restore() -> R {
+    keyboard::keybindings::test_016_03_keys_completion_focus_save_restart_restore()
+}
+
+#[test]
+fn test_016_03_mode_order_and_ui_saves_preserve_host_identity() -> R {
+    keyboard::keybindings::test_016_03_mode_order_and_ui_saves_preserve_host_identity()
+}

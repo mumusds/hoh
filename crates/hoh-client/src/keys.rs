@@ -136,9 +136,11 @@ impl KeySpec {
             KeyCode::Enter | KeyCode::Esc | KeyCode::Tab | KeyCode::Backspace => {
                 (modifiers == KeyModifiers::NONE).then_some(Self { code, modifiers })
             }
-            KeyCode::BackTab => {
-                (modifiers == KeyModifiers::SHIFT).then_some(Self { code, modifiers })
-            }
+            KeyCode::BackTab => matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+                .then_some(Self {
+                    code,
+                    modifiers: KeyModifiers::SHIFT,
+                }),
             KeyCode::Up
             | KeyCode::Down
             | KeyCode::Left

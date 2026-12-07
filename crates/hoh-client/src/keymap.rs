@@ -338,7 +338,8 @@ impl Keymap {
 
     /// Validate `overrides` over the schema defaults without mutating `self`.
     /// Suitable for passing into `ui_save`'s validation callback before the atomic commit completes;
-    /// callers should call [`Self::apply_overrides`] only after the save returns `Ok`.
+    /// callers apply the returned outcome after `Ok` or `CommittedDirSyncFailed` (already renamed),
+    /// then reload the client configuration. A pre-commit error leaves the live map unchanged.
     pub fn validate_overrides(
         &self,
         overrides: &[Keybinding],
@@ -908,14 +909,18 @@ mod tests {
         let schema = test_schema()?;
         let mut map = Keymap::from_schema(schema.clone());
 
-        // Valid rebind validates without mutating live map; apply overrides only after save returns Ok.
+        // Validate without mutating the live map; a post-rename warning also carries a committed outcome.
         let valid_overrides = vec![
             kb("list.copy", "list", "c"),
             kb("palette.open", "global", "Ctrl+O"),
         ];
-        let outcome = ui_save::update_keybindings(dir.path(), &valid_overrides, |kbs| {
+        let outcome = match ui_save::update_keybindings(dir.path(), &valid_overrides, |kbs| {
             map.validate_overrides(kbs).map(|_| ())
-        })?;
+        }) {
+            Ok(outcome) => outcome,
+            Err(ui_save::UiSaveError::CommittedDirSyncFailed { outcome, .. }) => *outcome,
+            Err(error) => return Err(error.into()),
+        };
         map.apply_overrides(&outcome.config.ui.keybindings)?;
         assert_eq!(outcome.config.ui.keybindings, valid_overrides);
         assert_eq!(
@@ -962,10 +967,14 @@ mod tests {
         assert_eq!(map, map_before_conflict);
 
         // Restore defaults clears only ui.keybindings, preserving mode_cycle/icons/comments;
-        // apply to live map only after restore returns Ok.
-        let restored = ui_save::restore_default_keybindings(dir.path(), |kbs| {
+        // apply to the live map after a committed outcome, including a directory-fsync warning.
+        let restored = match ui_save::restore_default_keybindings(dir.path(), |kbs| {
             map.validate_overrides(kbs).map(|_| ())
-        })?;
+        }) {
+            Ok(outcome) => outcome,
+            Err(ui_save::UiSaveError::CommittedDirSyncFailed { outcome, .. }) => *outcome,
+            Err(error) => return Err(error.into()),
+        };
         map.apply_overrides(&restored.config.ui.keybindings)?;
         assert!(restored.config.ui.keybindings.is_empty());
         assert_eq!(restored.config.ui.mode_cycle, vec!["PLAN", "AUTO"]);

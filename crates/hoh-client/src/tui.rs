@@ -612,7 +612,7 @@ pub fn run(project: &Path) -> u8 {
 
 fn open(state: &State, project: &Path) -> u8 {
     // Before the terminal changes and before any host (REQ-001 failure mode 4).
-    if let Err(e) = hoh_core::config::load(project) {
+    if let Err(e) = actions::load(project) {
         say!("hoh：配置无效，没有连接或启动 host：{e}");
         return code(ClientEvent::Config);
     }
@@ -647,11 +647,13 @@ fn run_with(mut app: App, state: &State, conn: &Conn, mut link: Option<Link>) ->
     state.mark_said();
     let (signal, resized) = (state.signal(), state.resized());
     terminal::restore_on_panic();
-    // Default mouse is on (CR-028). Bare `hoh` returns before this when the config file fails
-    // to load. `attach` and `pick` do not read it first: a failed read falls back to mouse=true.
-    let mouse = hoh_core::config::load(&conn.project)
-        .map(|cfg| cfg.ui.mouse)
-        .unwrap_or(true);
+    let mouse = match app.reload_ui() {
+        Ok(config) => config.ui.mouse,
+        Err(error) => {
+            say!("hoh：配置无效：{error}");
+            return code(ClientEvent::Config);
+        }
+    };
     let (guard, entered) = terminal::enter(mouse);
     let end = entered.and_then(|()| event_loop(&mut app, signal, resized, conn, &mut link));
     drop(link);

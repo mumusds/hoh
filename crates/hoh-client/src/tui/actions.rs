@@ -1,27 +1,17 @@
-//! The client's action registry (CR-028 §4, CTO Q13): one table of the actions a user can take
-//! on the client's own state. The Ctrl+P palette lists every implemented action from this table,
-//! in this order, and runs it by its variant, never by its label. Nothing here is posted.
-//!
-//! Later slices plug in here: M4-T08 binds keys to an [`Action`] (the palette shows the binding next
-//! to the label), and M4-T05 adds block actions as new variants of [`Scope::Block`]. A new variant
-//! fails to compile until [`Action::spec`] and the palette's `apply` name it.
+//! One client action registry: palette, defaults and dispatch share these Action identities.
+//! The first twelve rows retain T02 S5 order (ADR-041 decisions 62 and 79).
+use crate::keymap::{Keymap, KeymapError, KeymapSchema, Scope};
+use hoh_core::config::{Config, ConfigError, Keybinding};
+use std::path::Path;
 
-/// Where an action applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Scope {
-    /// Anywhere the palette opens.
-    Global,
-}
-
-/// What the palette shows of an action: its stable id, its label and its scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ActionSpec {
     pub id: &'static str,
     pub label: &'static str,
     pub scope: Scope,
+    pub defaults: &'static [(Scope, &'static str)],
 }
 
-/// Every implemented client action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Workspace,
@@ -29,24 +19,24 @@ pub(crate) enum Action {
     Focus,
     Split,
     Status,
-    /// Collapse or expand the Workspace's team summary (CTO Q14). Client state only.
     TeamSummary,
-    /// The current Run's `run_baseline` (M3 discovery, B0); the top bar keeps the project baseline.
     BaselineDetail,
-    /// The Run's tasks from the tasks route, with `ui.task` at getRun's H.
     TaskDrawer,
-    /// The Run's issues from the issues route.
     IssueDrawer,
-    /// The Run's evidence records from the evidence route.
     EvidenceDrawer,
-    /// Toggle reused-session Focus filter across Attempts (REQ-011 / AC-011-02).
     FocusSession,
-    /// Cycle statusline level minimal -> standard -> custom and persist atomically (REQ-014 / AC-014-03).
     StatuslineCycle,
+    PaletteOpen,
+    KeybindingsEdit,
+    KeybindingsReset,
+    ModeCycle,
+    HistorySearch,
+    AnchorNext,
+    ListSearch,
+    Help,
+    FocusNext,
 }
 
-/// The palette, in order. The first five keep the order of ADR-041 decision 2: users and tests
-/// reach them by position.
 pub(crate) const ACTIONS: &[Action] = &[
     Action::Workspace,
     Action::Team,
@@ -60,34 +50,165 @@ pub(crate) const ACTIONS: &[Action] = &[
     Action::EvidenceDrawer,
     Action::FocusSession,
     Action::StatuslineCycle,
+    Action::PaletteOpen,
+    Action::KeybindingsEdit,
+    Action::KeybindingsReset,
+    Action::ModeCycle,
+    Action::HistorySearch,
+    Action::AnchorNext,
+    Action::ListSearch,
+    Action::Help,
+    Action::FocusNext,
 ];
 
 impl Action {
-    /// The id, label and scope of this action. No wildcard arm: a new variant has to be named.
     pub(crate) const fn spec(self) -> ActionSpec {
-        let (id, label) = match self {
-            Action::Workspace => ("workspace", "工作区"),
-            Action::Team => ("team", "团队"),
-            Action::Focus => ("focus", "聚焦"),
-            Action::Split => ("split", "分屏"),
-            Action::Status => ("status", "状态"),
-            Action::TeamSummary => ("team.summary", "团队摘要 收起/展开"),
-            Action::BaselineDetail => ("baseline.detail", "基线详情"),
-            Action::TaskDrawer => ("drawer.task", "Task 清单"),
-            Action::IssueDrawer => ("drawer.issue", "Issue 清单"),
-            Action::EvidenceDrawer => ("drawer.evidence", "Evidence 清单"),
-            Action::FocusSession => ("focus.session", "聚焦 会话筛选"),
-            Action::StatuslineCycle => ("statusline.cycle", "状态行 切换档位"),
+        let (id, label, scope, defaults): (_, _, _, &[(Scope, &str)]) = match self {
+            Self::Workspace => ("workspace", "工作区", Scope::Global, &[]),
+            Self::Team => ("team", "团队", Scope::Global, &[]),
+            Self::Focus => ("focus", "聚焦", Scope::Global, &[]),
+            Self::Split => ("split", "分屏", Scope::Global, &[]),
+            Self::Status => ("status", "状态", Scope::Global, &[]),
+            Self::TeamSummary => ("team.summary", "团队摘要 收起/展开", Scope::Global, &[]),
+            Self::BaselineDetail => ("baseline.detail", "基线详情", Scope::Global, &[]),
+            Self::TaskDrawer => ("drawer.task", "Task 清单", Scope::Global, &[]),
+            Self::IssueDrawer => ("drawer.issue", "Issue 清单", Scope::Global, &[]),
+            Self::EvidenceDrawer => ("drawer.evidence", "Evidence 清单", Scope::Global, &[]),
+            Self::FocusSession => ("focus.session", "聚焦 会话筛选", Scope::Global, &[]),
+            Self::StatuslineCycle => ("statusline.cycle", "状态行 切换档位", Scope::Global, &[]),
+            Self::PaletteOpen => (
+                "palette.open",
+                "打开命令面板",
+                Scope::Global,
+                &[(Scope::Global, "Ctrl+P")],
+            ),
+            Self::KeybindingsEdit => ("keybindings.edit", "键位设置", Scope::Global, &[]),
+            Self::KeybindingsReset => ("keybindings.reset", "恢复默认键位", Scope::Global, &[]),
+            Self::ModeCycle => (
+                "mode.cycle",
+                "切换模式",
+                Scope::Global,
+                &[(Scope::Global, "Shift+Tab")],
+            ),
+            Self::HistorySearch => (
+                "history.search",
+                "历史搜索",
+                Scope::Editor,
+                &[(Scope::Editor, "Ctrl+R")],
+            ),
+            Self::AnchorNext => (
+                "anchor.next",
+                "下一个锚点",
+                Scope::Editor,
+                &[(Scope::Editor, "Ctrl+N")],
+            ),
+            Self::ListSearch => (
+                "list.search",
+                "列表搜索",
+                Scope::List,
+                &[(Scope::List, "/")],
+            ),
+            Self::Help => ("help", "帮助", Scope::List, &[(Scope::List, "?")]),
+            Self::FocusNext => (
+                "focus.next",
+                "切换焦点",
+                Scope::Editor,
+                &[
+                    (Scope::Editor, "Tab"),
+                    (Scope::List, "Tab"),
+                    (Scope::Dialog, "Tab"),
+                ],
+            ),
         };
         ActionSpec {
             id,
             label,
-            scope: Scope::Global,
+            scope,
+            defaults,
         }
+    }
+
+    pub(crate) fn named(id: &str) -> Option<Self> {
+        ACTIONS.iter().copied().find(|a| a.spec().id == id)
     }
 }
 
-/// The palette's rows: every action's label, in [`ACTIONS`] order.
-pub(crate) fn palette_labels() -> Vec<&'static str> {
-    ACTIONS.iter().map(|action| action.spec().label).collect()
+pub(crate) fn keymap(overrides: &[Keybinding]) -> Result<Keymap, KeymapError> {
+    let defaults: Vec<Keybinding> = ACTIONS
+        .iter()
+        .flat_map(|action| {
+            let spec = action.spec();
+            spec.defaults.iter().map(move |(scope, key)| Keybinding {
+                action: spec.id.to_owned(),
+                scope: scope.as_str().to_owned(),
+                key: (*key).to_owned(),
+            })
+        })
+        .collect();
+    let schema = KeymapSchema::new(
+        ACTIONS.iter().map(|a| a.spec().id),
+        Action::PaletteOpen.spec().id,
+        &defaults,
+    )?;
+    Keymap::from_schema_with_overrides(schema, overrides)
+}
+
+/// Semantic key validation belongs to the client which owns this registry (REQ-018).
+pub(crate) fn load(root: &Path) -> Result<(Config, Keymap), ConfigError> {
+    let config = hoh_core::config::load(root)?;
+    let map = keymap(&config.ui.keybindings).map_err(|error| {
+        let details = error.details_json();
+        let at = config.ui.keybindings.iter().position(|b| {
+            details["action"].as_str() == Some(b.action.as_str())
+                && details["key"].as_str() == Some(b.key.as_str())
+        });
+        let field = match error {
+            KeymapError::UnknownAction { .. } => "action",
+            KeymapError::UnknownScope { .. } => "scope",
+            _ => "key",
+        };
+        ConfigError {
+            file: Some(root.join(hoh_core::config::FILE)),
+            key: Some(at.map_or_else(
+                || "ui.keybindings".to_owned(),
+                |i| format!("ui.keybindings[{i}].{field}"),
+            )),
+            line: None,
+            column: None,
+            message: error.to_string(),
+        }
+    })?;
+    Ok((config, map))
+}
+
+pub(crate) fn palette_labels(map: &Keymap) -> Vec<String> {
+    ACTIONS
+        .iter()
+        .map(|action| {
+            let spec = action.spec();
+            let keys: Vec<String> = map
+                .effective_bindings()
+                .iter()
+                .filter(|b| b.action == spec.id)
+                .map(|b| format!("{} {}", b.scope, b.key.canonical_name()))
+                .collect();
+            format!(
+                "{}  [{}]",
+                spec.label,
+                if keys.is_empty() {
+                    format!("{} · 未绑定", spec.scope)
+                } else {
+                    keys.join(" · ")
+                }
+            )
+        })
+        .collect()
+}
+
+/// Only compile-time registry entries are involved; a programmer error is fatal, never a user-config fallback.
+pub(crate) fn default_keymap() -> Keymap {
+    match keymap(&[]) {
+        Ok(map) => map,
+        Err(error) => panic!("invalid built-in action registry: {error}"),
+    }
 }

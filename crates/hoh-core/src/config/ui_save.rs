@@ -19,7 +19,8 @@
 //! later rename wins. Stale own temp files left by a crash are ignored by git (`.hoh/.gitignore` holds `*`) and cleaned
 //! on the next save only when they are regular files matching this module's exact `<pid>-<16hex>-<seq>` naming whose
 //! embedded PID is no longer alive (`kill(pid, 0) == ESRCH`) and whose mtime is at least [`STALE_TEMP_MIN_AGE`] old;
-//! temps belonging to a live PID and unrelated files are never removed.
+//! temps belonging to a live PID and unrelated files are never removed. Cleanup assumes all writers share the same
+//! PID namespace. A `.hoh` directory shared between distinct PID namespaces is not supported by this liveness check.
 //!
 //! Because saving uses same-directory temp write + `rename(2)`:
 //! - A symlink at `.hoh` or `.hoh/config.toml` is refused with [`UiSaveError::SymlinkNotAllowed`] so neither the link
@@ -52,13 +53,42 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigSnapshot {
     /// Lowercase hex SHA-256 of the raw file bytes, or `None` if the file did not exist.
-    pub digest: Option<String>,
+    digest: Option<String>,
     /// Raw UTF-8 bytes of the file as read, or `None` if the file did not exist.
-    pub raw_bytes: Option<Vec<u8>>,
+    raw_bytes: Option<Vec<u8>>,
     /// Original Unix permission bits (`mode & 0o7777`), or `None` if the file did not exist.
-    pub mode: Option<u32>,
+    mode: Option<u32>,
     /// Parsed effective configuration at `d0`.
-    pub config: Config,
+    config: Config,
+}
+
+impl ConfigSnapshot {
+    /// Immutable parsed configuration captured with the private byte/digest precondition.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn verify<E>(&self) -> Result<(), UiSaveError<E>> {
+        let valid = match (&self.raw_bytes, &self.digest, self.mode) {
+            (None, None, None) => self.config == Config::default(),
+            (Some(bytes), Some(digest), Some(_)) => {
+                sha256_hex(bytes) == *digest
+                    && std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|s| parse(s).ok())
+                        .as_ref()
+                        == Some(&self.config)
+            }
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(UiSaveError::VerificationFailed(
+                "inconsistent config snapshot".into(),
+            ))
+        }
+    }
 }
 
 /// Result of a committed save or restore-defaults operation.
@@ -143,9 +173,7 @@ impl<E: fmt::Debug + fmt::Display> std::error::Error for UiSaveError<E> {}
 
 /// Returns true iff `file_name` matches the exact naming pattern of temp files created by this module.
 pub fn is_own_temp_name(file_name: &str) -> bool {
-    file_name.starts_with(TEMP_PREFIX)
-        && file_name.ends_with(TEMP_SUFFIX)
-        && file_name.len() > TEMP_PREFIX.len() + TEMP_SUFFIX.len()
+    parse_own_temp_pid(file_name).is_some()
 }
 
 /// Read `<project_root>/.hoh/config.toml`, compute its SHA-256 digest `d0`, and parse it with `config::parse`.
@@ -245,6 +273,7 @@ pub fn save_statusline_cas<E>(
     fields: Option<&[String]>,
 ) -> Result<SaveOutcome, UiSaveError<E>> {
     validate_statusline(statusline, fields).map_err(UiSaveError::VerificationFailed)?;
+    expected.verify()?;
     let raw_text = match &expected.raw_bytes {
         Some(bytes) => Some(
             std::str::from_utf8(bytes)
@@ -280,6 +309,7 @@ where
     F: FnOnce(&[Keybinding]) -> Result<(), E>,
     H: FnOnce(),
 {
+    expected.verify()?;
     let raw_text = match &expected.raw_bytes {
         Some(bytes) => Some(
             std::str::from_utf8(bytes)
@@ -308,6 +338,7 @@ where
     F: FnOnce(&[Keybinding]) -> Result<(), E>,
     H: FnOnce(),
 {
+    expected.verify()?;
     let Some(bytes) = &expected.raw_bytes else {
         // File was absent at d0: validate defaults, verify still absent, clean stale own temp files if .hoh exists.
         validate(&[]).map_err(UiSaveError::InvalidKeymap)?;
@@ -628,9 +659,10 @@ fn parse_own_temp_pid(file_name: &str) -> Option<u32> {
     if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let _seq: u64 = seq_str.parse().ok()?;
+    let seq: u64 = seq_str.parse().ok()?;
+    let rand = u64::from_str_radix(rand_str, 16).ok()?;
     let pid: u32 = pid_str.parse().ok()?;
-    if pid == 0 || pid > i32::MAX as u32 {
+    if pid == 0 || pid > i32::MAX as u32 || format!("{pid}-{rand:016x}-{seq}") != body {
         return None;
     }
     Some(pid)
@@ -646,7 +678,11 @@ fn is_pid_alive(pid: u32) -> bool {
     let Some(pid_t) = rustix::process::Pid::from_raw(raw_pid) else {
         return true;
     };
-    match rustix::process::test_kill_process(pid_t) {
+    pid_probe_is_alive(rustix::process::test_kill_process(pid_t))
+}
+
+fn pid_probe_is_alive(result: Result<(), rustix::io::Errno>) -> bool {
+    match result {
         Ok(()) | Err(rustix::io::Errno::PERM) => true,
         Err(rustix::io::Errno::SRCH) => false,
         Err(_) => true,
@@ -771,7 +807,20 @@ fn copy_decor(from: &toml_edit::Decor, to: &mut toml_edit::Decor) {
     }
 }
 
+fn refuse_mixed_endings(text: &str) -> Result<(), String> {
+    let crlf = text.as_bytes().windows(2).filter(|p| *p == b"\r\n").count();
+    let lf = text.bytes().filter(|b| *b == b'\n').count();
+    if crlf > 0 && lf > crlf {
+        Err("mixed LF/CRLF line endings cannot be edited without changing unrelated bytes".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn edit_set_keybindings(raw_text: Option<&str>, bindings: &[Keybinding]) -> Result<String, String> {
+    if let Some(text) = raw_text {
+        refuse_mixed_endings(text)?;
+    }
     let mut doc = match raw_text {
         Some(text) => text
             .parse::<toml_edit::DocumentMut>()
@@ -848,7 +897,22 @@ fn edit_set_keybindings(raw_text: Option<&str>, bindings: &[Keybinding]) -> Resu
                 copy_decor(&existing_decor, val.decor_mut());
                 *existing_val = val;
             } else {
-                inline.insert("keybindings", toml_edit::Value::Array(arr));
+                // Move the whitespace before `}` to the new last value, not before the comma.
+                let last = inline.iter().last().map(|(key, _)| key.to_owned());
+                let suffix = last
+                    .as_deref()
+                    .and_then(|k| inline.get(k))
+                    .and_then(|v| v.decor().suffix())
+                    .and_then(|s| s.as_str())
+                    .map(str::to_owned);
+                if let Some(value) = last.as_deref().and_then(|key| inline.get_mut(key)) {
+                    value.decor_mut().set_suffix("");
+                }
+                let mut value = toml_edit::Value::Array(arr);
+                if let Some(suffix) = suffix {
+                    value.decor_mut().set_suffix(suffix);
+                }
+                inline.insert("keybindings", value);
             }
         }
         None => {
@@ -1095,7 +1159,22 @@ fn edit_remove_keybindings(raw_text: &str) -> Result<String, String> {
             if !inline.contains_key("keybindings") {
                 return Ok(raw_text.to_owned());
             }
+            let last = inline
+                .iter()
+                .last()
+                .is_some_and(|(key, _)| key == "keybindings");
+            let suffix = inline
+                .get("keybindings")
+                .and_then(|v| v.decor().suffix())
+                .and_then(|s| s.as_str())
+                .map(str::to_owned);
             inline.remove("keybindings");
+            if last && let Some(suffix) = suffix {
+                let remaining = inline.iter().last().map(|(key, _)| key.to_owned());
+                if let Some(value) = remaining.as_deref().and_then(|key| inline.get_mut(key)) {
+                    value.decor_mut().set_suffix(suffix);
+                }
+            }
         }
         None => return Ok(raw_text.to_owned()),
         Some(_) => return Err("ui entry is not a table".to_owned()),
@@ -1112,6 +1191,7 @@ fn edit_remove_keybindings(raw_text: &str) -> Result<String, String> {
             doc.set_trailing(format!("{prefix}{cur}"));
         }
     }
+    refuse_mixed_endings(raw_text)?;
     Ok(apply_newline_and_eof_style(doc.to_string(), Some(raw_text)))
 }
 

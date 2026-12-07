@@ -1297,12 +1297,13 @@ async fn a_start_run_whose_configuration_file_is_overtaken_every_time_is_refused
     // M2T07R-351, -454 (docs/adr/ADR-022.md decision 6): when the team moves on before each of the three tries to make
     // the file's revision current, StartRun is refused 409 STALE_REVISION (retryable) and makes no run; it is not
     // taken as applied.
+    // Q6: seed a semantic change from builtin so the race hook has a real revision to overtake.
     let dir = tempfile::tempdir()?;
     std::fs::create_dir_all(dir.path().join(".hoh"))?;
     let file = dir.path().join(".hoh/config.toml");
     std::fs::write(
         &file,
-        "config_version = \"1.0\"\n[team.developer]\nagent = \"claude\"\n",
+        "config_version = \"1.0\"\n[team.developer]\nagent = \"codex\"\n",
     )?;
     let hooks = std::sync::Arc::new(MovesTheTeamOn {
         project: dir.path().to_path_buf(),
@@ -1314,7 +1315,7 @@ async fn a_start_run_whose_configuration_file_is_overtaken_every_time_is_refused
     let host = start_when_free(host_config).await?;
     std::fs::write(
         &file,
-        "config_version = \"1.0\"\n[team.developer]\nagent = \"codex\"\n",
+        "config_version = \"1.0\"\n[team.developer]\nagent = \"claude\"\n",
     )?;
     hooks.armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let (status, body) = exchange(&host, "POST", "/v1/commands", Some(&start_run("s1"))).await?;

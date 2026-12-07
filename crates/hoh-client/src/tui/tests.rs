@@ -9060,7 +9060,7 @@ fn s5_a_failure_refuses_the_submission_it_names() {
 
 /// The palette rows the S5 registry must give, in order, written from CR-028 §4 and CTO Q13/Q14
 /// (the first five keep ADR-041 decision 2's order), not read from the registry.
-const S5_PALETTE: [&str; 12] = [
+const S5_PALETTE: [&str; 21] = [
     "工作区",
     "团队",
     "聚焦",
@@ -9073,6 +9073,15 @@ const S5_PALETTE: [&str; 12] = [
     "Evidence 清单",
     "聚焦 会话筛选",
     "状态行 切换档位",
+    "打开命令面板",
+    "键位设置",
+    "恢复默认键位",
+    "切换模式",
+    "历史搜索",
+    "下一个锚点",
+    "列表搜索",
+    "帮助",
+    "切换焦点",
 ];
 
 /// The palette row of each action. No wildcard arm: a new `Action` fails to compile here until
@@ -9092,6 +9101,15 @@ fn s5_row_of(action: super::actions::Action) -> usize {
         Action::EvidenceDrawer => 9,
         Action::FocusSession => 10,
         Action::StatuslineCycle => 11,
+        Action::PaletteOpen => 12,
+        Action::KeybindingsEdit => 13,
+        Action::KeybindingsReset => 14,
+        Action::ModeCycle => 15,
+        Action::HistorySearch => 16,
+        Action::AnchorNext => 17,
+        Action::ListSearch => 18,
+        Action::Help => 19,
+        Action::FocusNext => 20,
     }
 }
 
@@ -9125,7 +9143,7 @@ fn s5_open_row(app: &mut App, row: usize) {
 }
 
 /// CR-028 §4 / CTO Q13: the palette lists every implemented action from the one registry, in
-/// order, and running any of them posts nothing.
+/// order. Local actions queue nothing; the added mode action queues exactly one CycleMode.
 #[test]
 fn s5_action_registry_palette_equals_every_implemented_action() {
     use super::actions::ACTIONS;
@@ -9160,7 +9178,7 @@ fn s5_action_registry_palette_equals_every_implemented_action() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut app = s5_attached(dir.path(), serde_json::Value::Null);
     app.key(ctrl('p'));
-    let shown = screen(&app, 120, 24);
+    let shown = screen(&app, 120, 50);
     let drawn: Vec<usize> = S5_PALETTE
         .iter()
         .map(|label| {
@@ -9178,7 +9196,13 @@ fn s5_action_registry_palette_equals_every_implemented_action() {
         s5_open_row(&mut app, row);
         app.key(key(KeyCode::Esc));
         let posted = app.take_requests();
-        if !posted.is_empty() {
+        if posted
+            != if row == 15 {
+                vec![Request::CycleMode]
+            } else {
+                vec![]
+            }
+        {
             failures.push(format!("row {row} queued {posted:?}"));
         }
     }

@@ -519,7 +519,7 @@ async fn team_revision(shared: &Arc<Shared>) -> Option<i64> {
 }
 
 /// The project's configuration file as a team revision (docs/adr/ADR-022.md decision 6), read at the host's start and at
-/// each StartRun: when the file (or, without one, the built-in defaults) differs from the latest revision made from it,
+/// each StartRun: when its parsed team+scheduler (or built-in defaults) differs from the last file team identity,
 /// its whole team becomes the next revision, through the same store path as a ConfigureTeam, its command
 /// `config-file/<sha256>/<base revision>`. An invalid file changes nothing: one `config.invalid` event per file content,
 /// and the error for StartRun to refuse with (REQ-018 failure mode 5).
@@ -580,10 +580,17 @@ pub(super) async fn sync_config(
             return Err(Unsynced::Invalid(error));
         }
     };
+    // Q6: file identity is parsed team+scheduler, never UI, prompt, comments or budget bytes.
+    let team_digest = |cfg: &hoh_core::config::Config| {
+        sha(json!({"team": cfg.team, "scheduler": cfg.scheduler})
+            .to_string()
+            .as_bytes())
+    };
+    let digest = team_digest(&config);
+    let builtin_digest = team_digest(&hoh_core::config::Config::default());
     let source = match &text {
-        Some(text) => {
-            json!({"kind": "file", "path": hoh_core::config::FILE, "sha256": sha(text.as_bytes())})
-        }
+        Some(_) => json!({"kind": "file", "path": hoh_core::config::FILE,
+            "identity": "team-scheduler-v1", "sha256": digest}),
         None => json!({"kind": "builtin"}),
     };
     // Another host life, or a StartRun at the same time, may have made it already: the command is then a replay. A
@@ -598,7 +605,14 @@ pub(super) async fn sync_config(
         })
         .await;
         let (made, base) = latest.map_err(Unsynced::Store)?;
-        if made.as_ref().unwrap_or(&json!({"kind": "builtin"})) == &source {
+        let previous_digest = match made.as_ref() {
+            None => Some(builtin_digest.as_str()),
+            Some(old) if old["kind"] == "builtin" => Some(builtin_digest.as_str()),
+            Some(old) if old["identity"] == "team-scheduler-v1" => old["sha256"].as_str(),
+            // Legacy raw-file identities migrate once through the existing revision transaction.
+            Some(_) => None,
+        };
+        if previous_digest == Some(digest.as_str()) {
             return Ok(config);
         }
         shared.hooks.before_file_revision();
