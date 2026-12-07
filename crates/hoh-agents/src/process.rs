@@ -193,6 +193,10 @@ pub enum Event {
     Exit(Box<ExitReport>),
 }
 
+/// An event as the stdout reader hands it on (DC-S2BP-ONE-VERDICT): with a frame, its public stream normaliser's
+/// verdict on it when the frame is a codex App Server agentMessage completion the normaliser judges.
+pub type Judged = (Event, Option<crate::public_stream::hold::Verdict>);
+
 /// Requests escalation from any task.
 #[derive(Debug, Clone)]
 pub struct Control {
@@ -236,7 +240,7 @@ pub struct Process {
 /// Where a [`Process`]'s events come from: its supervisor, or a unit test's stand-in.
 #[derive(Debug)]
 enum Events {
-    Supervised(mpsc::Receiver<Event>),
+    Supervised(mpsc::Receiver<Judged>),
     #[cfg(test)]
     Fake(Box<dyn FakeEvents>),
 }
@@ -408,10 +412,18 @@ impl Process {
 
     /// The next frame, then the exit report; `None` after that.
     pub async fn next(&mut self) -> Option<Event> {
+        self.next_judged().await.map(|(event, _)| event)
+    }
+
+    /// [`Process::next`] with the verdict of the turn's public stream normaliser on a frame it judges
+    /// (DC-S2BP-ONE-VERDICT): the stdout reader feeds every frame to the normaliser before it hands the frame on, so a
+    /// codex App Server agentMessage completion comes with what the stream decided of its item. A unit test's stand-in
+    /// has no normaliser.
+    pub async fn next_judged(&mut self) -> Option<Judged> {
         match &mut self.events {
             Events::Supervised(events) => events.recv().await,
             #[cfg(test)]
-            Events::Fake(events) => events.next().await,
+            Events::Fake(events) => events.next().await.map(|event| (event, None)),
         }
     }
 
@@ -513,7 +525,7 @@ struct Supervisor {
     sigchld: tokio::signal::unix::Signal,
     config: Config,
     started: tokio::time::Instant,
-    events: mpsc::Sender<Event>,
+    events: mpsc::Sender<Judged>,
     cancel: watch::Receiver<Option<Escalation>>,
     leader_signals: mpsc::UnboundedReceiver<Signal>,
     abandon: watch::Sender<bool>,
@@ -657,7 +669,7 @@ async fn supervise(mut s: Supervisor) {
         stderr,
         stderr_tail,
     };
-    let _ = s.events.send(Event::Exit(Box::new(report))).await;
+    let _ = s.events.send((Event::Exit(Box::new(report)), None)).await;
 }
 
 /// Wait until no process is left in group `pgid` (ESRCH), at most `grace`.
@@ -702,9 +714,66 @@ impl<R: AsyncRead + Unpin> AsyncRead for Tee<R> {
     }
 }
 
+/// One stdout frame through a turn's public stream normaliser as the stdout reader feeds it (DC-S2BP-ONE-VERDICT: the
+/// codex App Server driver's replay feeds its frames the same way): the frame's public parts, and the normaliser's
+/// verdict on it when the normaliser judges it (an agentMessage completion it judges; a frame it cannot read as one, not
+/// JSON, cut short, skipped or refused, gets its gap and a withheld verdict: the stream published nothing of it; a
+/// reduced frame's strings are cut short, so nothing of it is published whole). `settled` notes a frame that ends the
+/// turn.
+pub(crate) fn normalise(
+    normalizer: &mut crate::public_stream::Normalizer,
+    mode: crate::public_stream::Mode,
+    frame: &Frame,
+    offset: u64,
+    settled: &mut bool,
+) -> (
+    Vec<hoh_core::public_output::PublicPart>,
+    Option<crate::public_stream::hold::Verdict>,
+) {
+    let mut parts = Vec::new();
+    let mut verdict;
+    if let Frame::Line(bytes) | Frame::Reduced { line: bytes, .. } = frame {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            *settled |= value["type"] == "result"
+                || value["type"] == "turn.completed"
+                || value["method"] == "turn/completed"
+                || value["type"] == "agent_settled";
+            (parts, verdict) = normalizer.judge_at(&value, offset, Instant::now());
+        } else {
+            parts.extend(normalizer.flush_text());
+            parts.push(crate::public_stream::gap(
+                mode,
+                offset,
+                "invalid_native_frame",
+            ));
+            verdict = normalizer.unread("invalid_native_frame");
+        }
+    } else {
+        parts.extend(normalizer.flush_text());
+        parts.push(crate::public_stream::gap(
+            mode,
+            offset,
+            "native_frame_incomplete_or_skipped",
+        ));
+        verdict = normalizer.unread("native_frame_incomplete_or_skipped");
+    }
+    if matches!(frame, Frame::Reduced { .. }) {
+        parts.extend(normalizer.flush_text());
+        parts.push(crate::public_stream::gap(
+            mode,
+            offset,
+            "native_frame_reduced",
+        ));
+        if verdict == Some(crate::public_stream::hold::Verdict::Decided) {
+            verdict = normalizer.unread("native_frame_reduced");
+        }
+    }
+    (parts, verdict)
+}
+
 async fn read_stdout<R: AsyncRead + Unpin>(
     mut reader: FrameReader<Tee<R>>,
-    events: mpsc::Sender<Event>,
+    events: mpsc::Sender<Judged>,
     mut abandon: watch::Receiver<bool>,
     mut public: Option<crate::public_stream::Publisher>,
 ) -> StreamReport {
@@ -713,6 +782,8 @@ async fn read_stdout<R: AsyncRead + Unpin>(
     let mut normalizer = public
         .as_ref()
         .map(|p| crate::public_stream::Normalizer::admitted_coalescing(p.authorization()));
+    // Kept after the queue closes with the normaliser, which goes on judging every frame (DC-S2BP-ONE-VERDICT).
+    let mode = public.as_ref().map(|p| p.mode);
     // Kept after the queue closes, so what is no longer published is still counted (M4T09R-301).
     let loss = public.as_ref().map(crate::public_stream::Publisher::loss);
     let mut receive_offset = 0u64;
@@ -784,57 +855,32 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                 {
                     loss.frame_after_close(receive_offset);
                 }
-                if let (Some(sender), Some(normalizer)) = (&public, normalizer.as_mut()) {
-                    let mut parts = Vec::new();
-                    if let Frame::Line(bytes) | Frame::Reduced { line: bytes, .. } = &frame {
-                        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
-                            settled |= value["type"] == "result"
-                                || value["type"] == "turn.completed"
-                                || value["method"] == "turn/completed"
-                                || value["type"] == "agent_settled";
-                            parts = normalizer.feed(&value, receive_offset);
-                        } else {
-                            parts.extend(normalizer.flush_text());
-                            parts.push(crate::public_stream::gap(
-                                sender.mode,
-                                receive_offset,
-                                "invalid_native_frame",
-                            ));
-                        }
-                    } else {
-                        parts.extend(normalizer.flush_text());
-                        parts.push(crate::public_stream::gap(
-                            sender.mode,
-                            receive_offset,
-                            "native_frame_incomplete_or_skipped",
-                        ));
-                    }
-                    if matches!(frame, Frame::Reduced { .. }) {
-                        parts.extend(normalizer.flush_text());
-                        parts.push(crate::public_stream::gap(
-                            sender.mode,
-                            receive_offset,
-                            "native_frame_reduced",
-                        ));
-                    }
-                    match publish_batch(sender, parts, &mut abandon).await {
-                        PublishState::Abandoned => {
-                            was_abandoned = true;
-                            break;
-                        }
-                        PublishState::Sent => {
-                            receive_offset += 1;
-                        }
-                        PublishState::Closed => {
-                            if report.public_gap.is_none() {
-                                report.public_gap = Some(receive_offset);
+                // DC-S2BP-ONE-VERDICT: the normaliser sees every frame, also once its queue has closed (for its verdict
+                // only: what it would publish goes nowhere, counted above), and its verdict goes with the frame.
+                let mut verdict = None;
+                if let (Some(normalizer), Some(mode)) = (normalizer.as_mut(), mode) {
+                    let (parts, judged) =
+                        normalise(normalizer, mode, &frame, receive_offset, &mut settled);
+                    verdict = judged;
+                    if let Some(sender) = &public {
+                        match publish_batch(sender, parts, &mut abandon).await {
+                            PublishState::Abandoned => {
+                                was_abandoned = true;
+                                break;
                             }
-                            public = None;
+                            PublishState::Sent => {}
+                            PublishState::Closed => {
+                                if report.public_gap.is_none() {
+                                    report.public_gap = Some(receive_offset);
+                                }
+                                public = None;
+                            }
                         }
                     }
+                    receive_offset += 1;
                 }
                 // Waiting here for the consumer is the backpressure; it is never abandoned.
-                if events.send(Event::Frame(frame)).await.is_err() {
+                if events.send((Event::Frame(frame), verdict)).await.is_err() {
                     break;
                 }
             }
@@ -972,13 +1018,14 @@ async fn drain_stderr<R: AsyncRead + Unpin>(
 }
 
 /// The stdout reader over `bytes` with the public channel `public` (DC-S2BP-ONE-VERDICT, for unit tests elsewhere in
-/// the crate): every event it hands on, in order, and every part `receiver` got, drained as the reader publishes.
+/// the crate): every event it hands on with its verdict, in order, and every part `receiver` got, drained as the reader
+/// publishes.
 #[cfg(test)]
 pub(crate) async fn read_stdout_for_test(
     bytes: &[u8],
     public: crate::public_stream::Publisher,
     mut receiver: crate::public_stream::Receiver,
-) -> (Vec<Event>, Vec<hoh_core::public_output::PublicPart>) {
+) -> (Vec<Judged>, Vec<hoh_core::public_output::PublicPart>) {
     use tokio::io::AsyncWriteExt as _;
     let (mut write, read) = tokio::io::duplex(1 << 16);
     let reader = FrameReader::new(
@@ -1104,7 +1151,7 @@ mod tests {
         assert!(count <= 2, "abandon starved for {} drain reads", count - 1);
         assert!(matches!(
             rx.recv().await,
-            Some(Event::Frame(Frame::TooLarge(_)))
+            Some((Event::Frame(Frame::TooLarge(_)), _))
         ));
         assert_eq!(report.discarded, 2);
         assert_eq!(report.bytes, 4);
@@ -1453,7 +1500,7 @@ mod tests {
                 b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"m\",\"delta\":\"line\\npassword tail\"}}\n",
             )
             .await?;
-        assert!(matches!(rx.recv().await, Some(Event::Frame(_))));
+        assert!(matches!(rx.recv().await, Some((Event::Frame(_), _))));
         stop.send_replace(true);
         let report = task.await?;
         drop(write);
@@ -1543,7 +1590,7 @@ mod tests {
         drop(write);
         let mut seen = 0;
         while let Some(event) = rx.recv().await {
-            if matches!(event, Event::Frame(_)) {
+            if matches!(event, (Event::Frame(_), _)) {
                 seen += 1;
             }
         }
@@ -1619,7 +1666,9 @@ mod tests {
             .await?;
         // The consumer is behind: the reader waits forwarding the first frame, which is never abandoned.
         let (events, mut rx) = mpsc::channel(1);
-        events.send(Event::Frame(Frame::Line(Vec::new()))).await?;
+        events
+            .send((Event::Frame(Frame::Line(Vec::new())), None))
+            .await?;
         let (stop, abandoned) = watch::channel(false);
         let task = tokio::spawn(read_stdout(
             duplex_reader(read),
@@ -1699,7 +1748,7 @@ mod tests {
                 b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"m\",\"delta\":\"line\\npassword tail\"}}\n",
             )
             .await?;
-        assert!(matches!(rx.recv().await, Some(Event::Frame(_))));
+        assert!(matches!(rx.recv().await, Some((Event::Frame(_), _))));
         stop.send_replace(true);
         let report = tokio::time::timeout(Duration::from_secs(2), task)
             .await

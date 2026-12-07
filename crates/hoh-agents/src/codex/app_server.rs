@@ -22,11 +22,12 @@ use crate::adapter::{
 use crate::frame::{Frame, Skip};
 use crate::known;
 use crate::process::{Config, Event, Process};
+use crate::public_stream::hold::Verdict;
 use hoh_core::kinds::ProducedEventKind;
 use hoh_core::lifecycle::{AttemptState, InputState};
 use hoh_core::persistence::{AttemptFacts, CancelLatch, PersistError, Store};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::process::Command;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -63,8 +64,9 @@ enum Phase {
 /// A completed agentMessage's contribution to the turn's final text (input.applied.answer, supervision decision lines,
 /// verifiers' reports): its text only when its display decision lets the text be published whole (CR-054 section 3.4:
 /// `moderation` absent or null, moderated false, show), otherwise the notice HoH publishes in its place, never a piece
-/// of the text (M4-T11 S2-b' fix 1, review A probe b). A completion the public stream does not decide by its display
-/// decision (its guard rejects it, or its id is reused) never comes here ([`State::withheld_by_stream`], S2BP-R-301).
+/// of the text (M4-T11 S2-b' fix 1, review A probe b). On a judged channel only a completion the public stream
+/// decided by its display decision comes here ([`Verdict::Decided`], DC-S2BP-ONE-VERDICT); with no channel granted, its
+/// display decision alone decides.
 fn reply_of(item: &Value) -> Option<String> {
     match crate::public_stream::hold::decision(item.get("moderation")).notice() {
         None => item["text"].as_str().map(str::to_owned),
@@ -72,21 +74,52 @@ fn reply_of(item: &Value) -> Option<String> {
     }
 }
 
-/// The reviewed keys of `turn`'s granted App Server channel and whether its family holds final answers
-/// ([`State::withheld_by_stream`]).
-fn channel_of(turn: &Turn) -> Option<(std::sync::Arc<crate::compat::public::keys::Table>, bool)> {
+/// The why of a judged channel's agentMessage completion that reached the driver without the stream's verdict
+/// (DC-S2BP-ONE-VERDICT: no such path is known; it is withheld rather than decided by the driver).
+const NO_VERDICT: &str = "no_public_verdict";
+
+/// The normaliser `turn`'s App Server channel runs in the stdout reader (`crate::process`), built as the reader builds
+/// it: the one judge of its agentMessage completions (DC-S2BP-ONE-VERDICT). `None` without a channel.
+fn normaliser_of(turn: &Turn) -> Option<crate::public_stream::Normalizer> {
     let publisher = turn
         .public
         .as_ref()?
         .for_mode(crate::public_stream::Mode::CodexAppServer);
-    let grant = publisher.authorization().granted()?;
-    let keys = crate::compat::public::reviewed_keys(&grant.family_id).ok()?;
-    let holds = crate::compat::public::table().is_ok_and(|table| {
-        table
-            .family(&grant.family_id)
-            .is_some_and(|family| family.final_answer_hold.is_some())
-    });
-    Some((keys, holds))
+    Some(crate::public_stream::Normalizer::admitted_coalescing(
+        publisher.authorization(),
+    ))
+}
+
+/// A replay's stand-in for the stdout reader's normaliser (DC-S2BP-ONE-VERDICT): `turn`'s channel's normaliser, fed
+/// each line as the reader feeds a frame ([`crate::process::normalise`]), its verdict going with the line to the
+/// driver; what it would publish goes nowhere.
+struct Judge {
+    normalizer: Option<crate::public_stream::Normalizer>,
+    offset: u64,
+    settled: bool,
+}
+
+impl Judge {
+    fn of(turn: &Turn) -> Judge {
+        Judge {
+            normalizer: normaliser_of(turn),
+            offset: 0,
+            settled: false,
+        }
+    }
+
+    fn line(&mut self, line: &[u8]) -> Option<Verdict> {
+        let normalizer = self.normalizer.as_mut()?;
+        let (_, verdict) = crate::process::normalise(
+            normalizer,
+            crate::public_stream::Mode::CodexAppServer,
+            &Frame::Line(line.to_vec()),
+            self.offset,
+            &mut self.settled,
+        );
+        self.offset += 1;
+        verdict
+    }
 }
 
 /// Our side of the JSON-RPC connection: lines go to a writer task, so writing never holds up the loop.
@@ -224,19 +257,18 @@ struct State<'a> {
     sent: Vec<SentSteer>,
     /// User message item ids already looked at.
     seen_items: HashSet<String>,
-    /// The turn's granted public channel (`turn.public` on the App Server): its family's reviewed keys and whether the
-    /// family holds final answers (CR-054). The final text follows what that channel decides of the completion
-    /// (S2BP-R-301); none (no channel, not granted, keys unreadable): its display decision alone.
-    channel: Option<(std::sync::Arc<crate::compat::public::keys::Table>, bool)>,
-    /// Under a holding family, the state of each item id of the turn as the public stream keeps it (DC-S2BP-REUSE,
-    /// [`crate::public_stream::hold::reuse`]).
-    ids: BTreeMap<String, crate::public_stream::hold::Hold>,
-    /// The digests of the item frames the stream processed (DC-S2BP-REUSE-DUP), as the public stream keeps them.
-    processed: crate::public_stream::hold::Processed,
+    /// Whether the turn's App Server channel judges its agentMessage completions (`turn.public` granted, its reviewed
+    /// keys readable): then the final text follows the verdict the stdout reader hands on with each completion, the
+    /// public stream normaliser's own (DC-S2BP-ONE-VERDICT), and a completion that comes without one is withheld; with
+    /// no channel judging, the completion's display decision alone decides.
+    judged: bool,
+    /// The agentMessage items whose withheld final text was diagnosed (one diagnostic per item).
+    withheld: BTreeSet<String>,
     /// The prompt's own user message has been seen (it is matched before any steer).
     prompt_seen: bool,
-    /// Turn-scoped notifications of this thread that came before this turn's id was known, with their bytes.
-    early: Vec<(String, Value, Vec<u8>)>,
+    /// Turn-scoped notifications of this thread that came before this turn's id was known, with their bytes and the
+    /// public stream's verdict on them.
+    early: Vec<(String, Value, Vec<u8>, Option<Verdict>)>,
     /// The rate-limit windows codex reported during the turn.
     limits: RateLimits,
 }
@@ -471,61 +503,44 @@ impl State<'_> {
         .map(drop)
     }
 
-    /// Why the public stream does not decide `frame` (an agentMessage's item/completed) by its display decision, so the
-    /// final text is the unknown decision's notice (S2BP-R-301, CR-054 section 3.4: unknown -> block, diagnosed): its
-    /// id reused (DC-S2BP-REUSE: the stream publishes nothing of it), or its channel's reviewed keys reject it (the
-    /// stream publishes nothing of it either). `None`: its display decision decides ([`reply_of`]). Under a holding
-    /// family it also keeps the ids' states as the stream does: called for every item frame and delta of the turn.
-    fn withheld_by_stream(&mut self, method: &str, frame: &Value) -> Option<&'static str> {
-        use crate::public_stream::hold::{self, Hold, Reuse};
-        let (keys, holds) = self.channel.clone()?;
-        let mut reused = false;
-        if holds {
-            reused = hold::reuse(&mut self.ids, &mut self.processed, frame) == Reuse::Reused;
-            let item = &frame["params"]["item"];
-            match (
-                method,
-                frame["params"]["itemId"].as_str(),
-                item["id"].as_str(),
-            ) {
-                _ if reused => {}
-                ("item/started", _, Some(id)) if item["type"] == "agentMessage" => {
-                    self.ids
-                        .entry(id.to_owned())
-                        .or_insert_with(|| hold::class_of(item));
+    /// DC-S2BP-ONE-VERDICT: the turn's final text after the agentMessage completion of `item`, by the public stream
+    /// normaliser's verdict on it, taken as it is: [`Verdict::Decided`] -> what its display decision gives
+    /// ([`reply_of`]); [`Verdict::Withheld`] -> the unknown decision's notice (CR-054 3.4: unknown -> block), diagnosed
+    /// once per item; [`Verdict::Repeated`] (a duplicate) -> nothing changes. A judged channel's completion that came
+    /// without a verdict is withheld; with no channel judging, the display decision alone decides.
+    async fn final_text(
+        &mut self,
+        item: &Value,
+        verdict: Option<Verdict>,
+    ) -> Result<(), PersistError> {
+        let verdict = match verdict {
+            None if self.judged => Some(Verdict::Withheld(NO_VERDICT)),
+            verdict => verdict,
+        };
+        match verdict {
+            None | Some(Verdict::Decided) => self.reply = reply_of(item),
+            Some(Verdict::Repeated) => {}
+            Some(Verdict::Withheld(why)) => {
+                let id = item["id"].as_str().unwrap_or_default().to_owned();
+                if self.withheld.insert(id) {
+                    let reason = crate::public_stream::hold::FINAL_TEXT_WITHHELD;
+                    self.diagnostic(json!({"reason": reason, "why": why, "itemId": item["id"]}))
+                        .await?;
                 }
-                ("item/agentMessage/delta", Some(id), _) => {
-                    self.ids
-                        .entry(id.to_owned())
-                        .or_insert(Hold::Held("unstarted"));
-                }
-                ("item/completed", _, Some(id)) => {
-                    self.ids.insert(id.to_owned(), Hold::Completed);
-                }
-                _ => {}
+                self.reply = Some(crate::public_stream::hold::unknown_notice());
             }
         }
-        let completion =
-            method == "item/completed" && frame["params"]["item"]["type"] == "agentMessage";
-        if !completion {
-            None
-        } else if reused {
-            Some("item_id_reused")
-        } else if !keys.check(frame).is_empty() {
-            Some("unreviewed_native_shape")
-        } else {
-            None
-        }
+        Ok(())
     }
 
-    /// A notification of this thread and turn.
+    /// A notification of this thread and turn, with the public stream's verdict on it ([`Process::next_judged`]).
     async fn on_turn_notification(
         &mut self,
         method: &str,
         frame: &Value,
+        verdict: Option<Verdict>,
     ) -> Result<(), PersistError> {
         let params = &frame["params"];
-        let withheld = self.withheld_by_stream(method, frame);
         match method {
             "item/started" | "item/completed" => {
                 let n = self.next("item");
@@ -551,17 +566,7 @@ impl State<'_> {
                 .await?;
                 if method == "item/completed" && kind == "agentMessage" && self.phase < Phase::Done
                 {
-                    self.reply = match withheld {
-                        Some(why) => {
-                            let reason = crate::public_stream::hold::FINAL_TEXT_WITHHELD;
-                            self.diagnostic(
-                                json!({"reason": reason, "why": why, "itemId": item["id"]}),
-                            )
-                            .await?;
-                            Some(crate::public_stream::hold::unknown_notice())
-                        }
-                        None => reply_of(item),
-                    };
+                    self.final_text(item, verdict).await?;
                 }
                 if method == "item/started" && !is_text_item(kind) {
                     self.tool_started = true;
@@ -597,21 +602,22 @@ impl State<'_> {
         Ok(())
     }
 
-    /// A notification (not a request) from codex.
+    /// A notification (not a request) from codex, with the public stream's verdict on it.
     async fn on_notification(
         &mut self,
         method: &str,
         frame: &Value,
         line: &[u8],
+        verdict: Option<Verdict>,
     ) -> Result<(), PersistError> {
         let params = &frame["params"];
         if let Some((thread, turn)) = scope_of(method, params) {
             let this_thread = self.thread_id.is_some() && thread == self.thread_id;
             if this_thread && self.turn_id.is_none() && self.phase < Phase::Done {
                 self.early
-                    .push((method.to_owned(), frame.clone(), line.to_vec()));
+                    .push((method.to_owned(), frame.clone(), line.to_vec(), verdict));
             } else if this_thread && turn == self.turn_id {
-                self.on_turn_notification(method, frame).await?;
+                self.on_turn_notification(method, frame, verdict).await?;
             } else if method != "turn/started" {
                 self.diagnostic(
                     json!({"reason": "a notification of another thread or turn", "method": method,
@@ -822,8 +828,8 @@ impl State<'_> {
                     )
                     .await?;
                     // What came before this turn's id was known counts now, if it is this turn's.
-                    for (method, early, bytes) in std::mem::take(&mut self.early) {
-                        Box::pin(self.on_notification(&method, &early, &bytes)).await?;
+                    for (method, early, bytes, verdict) in std::mem::take(&mut self.early) {
+                        Box::pin(self.on_notification(&method, &early, &bytes, verdict)).await?;
                     }
                     for s in held.drain(..) {
                         if self.phase == Phase::Active {
@@ -938,9 +944,8 @@ impl<'a> State<'a> {
             counters: HashMap::new(),
             sent: Vec::new(),
             seen_items: HashSet::new(),
-            channel: channel_of(turn),
-            ids: BTreeMap::new(),
-            processed: crate::public_stream::hold::Processed::new(),
+            judged: normaliser_of(turn).is_some_and(|n| n.judges()),
+            withheld: BTreeSet::new(),
             prompt_seen: false,
             early: Vec::new(),
             limits: RateLimits::default(),
@@ -953,6 +958,7 @@ impl<'a> State<'a> {
         process: Option<&Process>,
         held: &mut Vec<Steer>,
         line: &[u8],
+        verdict: Option<Verdict>,
     ) -> Result<(), PersistError> {
         let Ok(frame) = serde_json::from_slice::<Value>(line) else {
             return self
@@ -964,7 +970,7 @@ impl<'a> State<'a> {
         };
         match (frame["method"].as_str(), frame.get("id").cloned()) {
             (Some(method), Some(id)) => self.on_request(method, id, &frame, line).await,
-            (Some(method), None) => self.on_notification(method, &frame, line).await,
+            (Some(method), None) => self.on_notification(method, &frame, line, verdict).await,
             (None, _) => self.on_response(process, held, &frame).await,
         }
     }
@@ -1038,8 +1044,8 @@ impl<'a> State<'a> {
             let early = std::mem::take(&mut self.early);
             let started: Vec<Value> = early
                 .iter()
-                .filter(|(m, _, _)| m == "item/started")
-                .map(|(_, f, _)| f["params"]["item"].clone())
+                .filter(|(m, _, _, _)| m == "item/started")
+                .map(|(_, f, _, _)| f["params"]["item"].clone())
                 .collect();
             if started
                 .iter()
@@ -1051,7 +1057,7 @@ impl<'a> State<'a> {
                 "unconfirmed-turn",
                 ProducedEventKind::AdapterDiagnostic,
                 json!({"reason": "notifications of this thread for a turn never confirmed",
-                       "methods": early.iter().map(|(m, _, _)| m.clone()).collect::<Vec<_>>(),
+                       "methods": early.iter().map(|(m, _, _, _)| m.clone()).collect::<Vec<_>>(),
                        "items_started": started.iter().map(|i| json!({"id": i["id"], "type": i["type"]})).collect::<Vec<_>>()}),
             )
             .await?;
@@ -1448,7 +1454,11 @@ pub(super) async fn drive(
                 }
                 continue;
             }
-            event = process.next() => event,
+            event = process.next_judged() => event,
+        };
+        let (event, verdict) = match event {
+            Some((event, verdict)) => (Some(event), verdict),
+            None => (None, None),
         };
         let line = match event {
             Some(Event::Frame(Frame::Line(bytes) | Frame::Partial(bytes))) => bytes,
@@ -1491,7 +1501,7 @@ pub(super) async fn drive(
             Some(Event::Exit(report)) => break Some(*report),
             None => break None,
         };
-        s.on_line(Some(process), held, &line).await?;
+        s.on_line(Some(process), held, &line, verdict).await?;
     };
     s.conn.close();
     // The process has exited: whatever is left to write goes nowhere, so the writer is not waited for.
@@ -1542,6 +1552,7 @@ pub(super) fn replay_facts(
     s.exclude_turns = observed.codex.as_ref().is_some_and(|c| c.exclude_turns);
     s.conn.request(Pending::Initialize, requests::initialize);
     let mut held = Vec::new();
+    let mut judge = Judge::of(turn);
     for step in crate::adapter::replay_steps(bytes) {
         match step {
             Replay::Cancel if !s.cancelled => {
@@ -1549,14 +1560,18 @@ pub(super) fn replay_facts(
                 s.begin_stop(None);
             }
             Replay::Cancel => {}
-            Replay::Frame(line) => match crate::adapter::at_once(s.on_line(None, &mut held, &line))
-            {
-                Some(Ok(())) => {}
-                Some(Err(e)) => return ReplayFacts::failed(format!("REPLAY_INCOMPLETE: {e}")),
-                None => {
-                    return ReplayFacts::failed("REPLAY_INCOMPLETE: the judging waited".to_owned());
+            Replay::Frame(line) => {
+                match crate::adapter::at_once(s.on_line(None, &mut held, &line, judge.line(&line)))
+                {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => return ReplayFacts::failed(format!("REPLAY_INCOMPLETE: {e}")),
+                    None => {
+                        return ReplayFacts::failed(
+                            "REPLAY_INCOMPLETE: the judging waited".to_owned(),
+                        );
+                    }
                 }
-            },
+            }
         }
     }
     let thread_result = s.thread_result.clone();
@@ -1596,6 +1611,17 @@ pub(super) fn replay_facts(
 /// `bytes` through this transport's own judging as the runner's mode drives `turn`, no process started: how the turn
 /// ended, or why it could not be judged.
 pub(super) fn drove(bytes: &[u8], turn: &Turn) -> Result<Drove, String> {
+    let mut judge = Judge::of(turn);
+    drove_judged(bytes, turn, |line| judge.line(line))
+}
+
+/// [`drove`] with each line's verdict from `verdict` (the replay's [`Judge`]; in a unit test, the stdout reader's own,
+/// DC-S2BP-ONE-VERDICT).
+pub(super) fn drove_judged(
+    bytes: &[u8],
+    turn: &Turn,
+    mut verdict: impl FnMut(&[u8]) -> Option<Verdict>,
+) -> Result<Drove, String> {
     let attempt = AttemptRef {
         attempt_id: "replay".to_owned(),
         session_id: "replay".to_owned(),
@@ -1614,7 +1640,8 @@ pub(super) fn drove(bytes: &[u8], turn: &Turn) -> Result<Drove, String> {
             }
             Replay::Cancel => {}
             Replay::Frame(line) => {
-                match crate::adapter::at_once(s.on_line(None, &mut held, &line)) {
+                let verdict = verdict(&line);
+                match crate::adapter::at_once(s.on_line(None, &mut held, &line, verdict)) {
                     Some(Ok(())) => {}
                     Some(Err(e)) => return Err(e.to_string()),
                     None => return Err("the judging waited".to_owned()),

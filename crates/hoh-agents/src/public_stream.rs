@@ -220,8 +220,9 @@ pub struct Normalizer {
     /// decisions 2 and 4); `None` only for the unguarded in-crate reference ([`gap`]).
     keys: Option<Arc<keys::Table>>,
     /// Blocks, or Pi message prefixes, a frame outside the review touched: nothing more of them is published and they
-    /// never complete; what they published before stays, a gap marks the rest.
-    tainted: BTreeSet<String>,
+    /// never complete; what they published before stays, a gap marks the rest. Each with its gap's reason (the why of a
+    /// completion it withholds, DC-S2BP-ONE-VERDICT).
+    tainted: BTreeMap<String, &'static str>,
     /// Whether the channel's family holds final answers until their item/completed (CR-054: codex-app-server-v2).
     hold: bool,
     /// Under [`Self::hold`], what is known of each item by its id (fixed size: no text, CR-054 section 3.3): an
@@ -231,6 +232,9 @@ pub struct Normalizer {
     /// Under [`Self::hold`], the digests of the item frames processed (DC-S2BP-REUSE-DUP: an identical one later is a
     /// duplicate, not a reuse).
     processed: hold::Processed,
+    /// DC-S2BP-ONE-VERDICT: the verdict on the frame being fed when it is an agentMessage completion this normaliser
+    /// judges ([`Self::judges`]), taken by [`Self::judge_at`].
+    verdict: Option<hold::Verdict>,
 }
 /// Whether `block` is `key` or lies under it (`key/…`).
 fn under(block: &str, key: &str) -> bool {
@@ -308,14 +312,43 @@ impl Normalizer {
             pending_text: None,
             unmapped: BTreeMap::new(),
             keys,
-            tainted: BTreeSet::new(),
+            tainted: BTreeMap::new(),
             hold: false,
             held: BTreeMap::new(),
             processed: hold::Processed::new(),
+            verdict: None,
         }
     }
     fn is_tainted(&self, block: &str) -> bool {
-        self.tainted.iter().any(|key| under(block, key))
+        self.taint_of(block).is_some()
+    }
+    /// The reason of the taint `block` lies under, if any.
+    fn taint_of(&self, block: &str) -> Option<&'static str> {
+        self.tainted
+            .iter()
+            .find(|(key, _)| under(block, key))
+            .map(|(_, reason)| *reason)
+    }
+    /// DC-S2BP-ONE-VERDICT: whether this normaliser judges codex App Server agentMessage completions (a mapping App
+    /// Server channel behind its reviewed keys), so that a turn's final text follows its verdict.
+    pub fn judges(&self) -> bool {
+        self.mode == Mode::CodexAppServer && self.unsupported.is_none() && self.keys.is_some()
+    }
+    /// The verdict on a frame this normaliser judges but was not fed (the reader could not read it as a frame:
+    /// `reason`): it published nothing of it. `None` when it judges nothing.
+    pub fn unread(&self, reason: &'static str) -> Option<hold::Verdict> {
+        self.judges().then_some(hold::Verdict::Withheld(reason))
+    }
+    /// Records what the frame being fed decided of its judged completion (nothing for any other frame).
+    fn decide(&mut self, verdict: hold::Verdict) {
+        if self.verdict.is_some() {
+            self.verdict = Some(verdict);
+        }
+    }
+    /// A judged completion's block published nothing of it: withheld for its taint's reason.
+    fn withheld_for(&mut self, block: &str) {
+        let why = self.taint_of(block).unwrap_or(hold::NOT_MAPPED);
+        self.decide(hold::Verdict::Withheld(why));
     }
     /// A gap on `block` at receive `offset` for `reason`, after what the block published.
     fn block_gap(&self, block: &str, offset: u64, reason: &str) -> PublicPart {
@@ -337,7 +370,7 @@ impl Normalizer {
         self.taint_for(key, offset, UNREVIEWED)
     }
     /// [`Self::taint`] with the gaps' `reason`.
-    fn taint_for(&mut self, key: &str, offset: u64, reason: &str) -> Vec<PublicPart> {
+    fn taint_for(&mut self, key: &str, offset: u64, reason: &'static str) -> Vec<PublicPart> {
         if self.is_tainted(key) {
             return Vec::new();
         }
@@ -359,7 +392,7 @@ impl Normalizer {
             .filter(|b| !self.is_tainted(b))
             .cloned()
             .collect();
-        self.tainted.insert(key.to_owned());
+        self.tainted.insert(key.to_owned(), reason);
         if existing.is_empty() {
             return vec![self.block_gap(key, offset, reason)];
         }
@@ -917,11 +950,27 @@ impl Normalizer {
     /// Any overdue coalesced text goes out first, so frames that publish nothing cannot starve the 50 ms flush
     /// (M4T09R-202).
     pub fn feed_at(&mut self, frame: &Value, offset: u64, now: Instant) -> Vec<PublicPart> {
+        self.judge_at(frame, offset, now).0
+    }
+    /// [`Self::feed_at`] with this normaliser's verdict on the frame when it is a codex App Server agentMessage
+    /// completion it judges ([`Self::judges`], DC-S2BP-ONE-VERDICT); `None` for every other frame. The verdict is the
+    /// normaliser's alone: what it published of the item, never whether the parts were delivered.
+    pub fn judge_at(
+        &mut self,
+        frame: &Value,
+        offset: u64,
+        now: Instant,
+    ) -> (Vec<PublicPart>, Option<hold::Verdict>) {
         let mut out = self.flush_due(now);
         out.extend(self.feed_frame(frame, offset, now));
-        out
+        (out, self.verdict.take())
     }
     fn feed_frame(&mut self, frame: &Value, offset: u64, now: Instant) -> Vec<PublicPart> {
+        // DC-S2BP-ONE-VERDICT: a judged agentMessage completion has published nothing until a path below decides it.
+        self.verdict = (self.judges()
+            && frame["method"] == "item/completed"
+            && frame["params"]["item"]["type"] == "agentMessage")
+            .then_some(hold::Verdict::Withheld(hold::NOT_MAPPED));
         if self.received.is_some_and(|last| offset <= last) {
             return Vec::new();
         }
@@ -949,6 +998,7 @@ impl Normalizer {
         // the (method, id) dedup never does (a final answer reusing a completed commentary's id was dropped as its
         // duplicate at item/started and streamed its deltas under the commentary's class, S2BP-R-300).
         if !self.hold && native_key.is_some_and(|key| !self.native_seen.insert(key)) {
+            self.decide(hold::Verdict::Repeated);
             return Vec::new();
         }
         if let Some(why) = self.unsupported.clone() {
@@ -956,8 +1006,14 @@ impl Normalizer {
         }
         if self.hold {
             match hold::reuse(&mut self.held, &mut self.processed, frame) {
-                hold::Reuse::Reused => return self.id_reused(frame, offset),
-                hold::Reuse::Repeated => return Vec::new(),
+                hold::Reuse::Reused => {
+                    self.decide(hold::Verdict::Withheld(hold::ID_REUSED));
+                    return self.id_reused(frame, offset);
+                }
+                hold::Reuse::Repeated => {
+                    self.decide(hold::Verdict::Repeated);
+                    return Vec::new();
+                }
                 hold::Reuse::Mapped => {}
             }
         }
@@ -1003,6 +1059,7 @@ impl Normalizer {
                 .iter()
                 .any(|f| !matches!(f, keys::Finding::Frame { .. }))
             {
+                self.decide(hold::Verdict::Withheld(UNREVIEWED));
                 return self.reject(&table, frame, offset, &findings);
             }
             if !findings.is_empty() {
@@ -1223,15 +1280,27 @@ impl Normalizer {
                         .copied()
                         .unwrap_or_else(|| hold::class_of(item))
                     {
-                        // Withheld, or (never here: [`hold::reuse`]) another type's or terminal: nothing.
-                        hold::Hold::Done | hold::Hold::Other | hold::Hold::Completed => {}
+                        // Withheld at the turn's or the stream's end: nothing.
+                        hold::Hold::Done => self.decide(hold::Verdict::Withheld(hold::WITHHELD)),
+                        // Never here ([`hold::reuse`]): another type's or terminal: nothing.
+                        hold::Hold::Other | hold::Hold::Completed => {
+                            self.decide(hold::Verdict::Withheld(hold::ID_REUSED));
+                        }
                         hold::Hold::Held(_) => {
                             self.held.insert(id.to_owned(), hold::Hold::Done);
                             if !self.is_tainted(&block) {
+                                self.decide(hold::Verdict::Decided);
                                 out.extend(self.publish_held(id, key, offset, item));
+                            } else {
+                                self.withheld_for(&block);
                             }
                         }
                         hold::Hold::Streamed => {
+                            if self.is_tainted(&block) {
+                                self.withheld_for(&block);
+                            } else {
+                                self.decide(hold::Verdict::Decided);
+                            }
                             if hold::decision(item.get("moderation")) == hold::Display::Full {
                                 self.finish_stream_text(
                                     StreamMeta {
@@ -1270,10 +1339,16 @@ impl Normalizer {
                 }
                 "agentMessage" | "agent_message" if done => {
                     *handled = true;
+                    let block = format!("message/{id}");
+                    if self.is_tainted(&block) {
+                        self.withheld_for(&block);
+                    } else {
+                        self.decide(hold::Verdict::Decided);
+                    }
                     self.finish_stream_text(
                         StreamMeta {
                             id: key,
-                            block: format!("message/{id}"),
+                            block,
                             offset,
                             part: 0,
                             model: None,
@@ -1887,7 +1962,8 @@ pub struct LossSummary {
     pub unrecorded: u64,
     /// Body bytes of all dropped and lost parts.
     pub bytes: u64,
-    /// Native frames not normalized because the public queue had closed.
+    /// Native frames whose parts were not published because the public queue had closed (the normaliser still judges
+    /// them, DC-S2BP-ONE-VERDICT).
     pub frames_after_close: u64,
 }
 impl LossSummary {

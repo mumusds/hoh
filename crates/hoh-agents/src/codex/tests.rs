@@ -1654,36 +1654,140 @@ fn one_verdict_sequences() -> Vec<OneVerdictSequence> {
     out
 }
 
+/// The final_text_withheld diagnostics among `recorded`.
+fn one_verdict_diagnosed(recorded: &[Recorded]) -> Vec<Value> {
+    recorded
+        .iter()
+        .filter_map(|r| match r {
+            Recorded::Event { payload, .. }
+                if payload["reason"] == crate::public_stream::hold::FINAL_TEXT_WITHHELD =>
+            {
+                Some(payload.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// What frame `k` published (`parts`) agrees with the verdict on it (DC-S2BP-ONE-VERDICT): every agentMessage
+/// completion a judging normaliser fed has one; decided by a Full display decision, a complete message part on its block
+/// and no gap there; decided otherwise, none of its text; withheld, no complete message part on its block and none of
+/// its text; a duplicate, nothing made at its offset.
+fn one_verdict_agrees(
+    name: &str,
+    frame: &Value,
+    k: usize,
+    judges: bool,
+    verdict: Option<crate::public_stream::hold::Verdict>,
+    parts: &[hoh_core::public_output::PublicPart],
+) {
+    use crate::public_stream::hold::{self, Verdict};
+    use hoh_core::public_output::PublicKind;
+    let item = &frame["params"]["item"];
+    let completion = frame["method"] == "item/completed" && item["type"] == "agentMessage";
+    assert_eq!(
+        verdict.is_some(),
+        judges && completion,
+        "{name}: frame {k} has a verdict exactly when it is a judged completion"
+    );
+    let block = format!("message/{}", item["id"].as_str().unwrap_or_default());
+    let text = item["text"].as_str().unwrap_or_default().trim();
+    let on: Vec<_> = parts.iter().filter(|p| p.block_key == block).collect();
+    let complete = on
+        .iter()
+        .any(|p| p.kind == PublicKind::Message && p.complete);
+    let leaks = !text.is_empty() && parts.iter().any(|p| p.text.contains(text));
+    match verdict {
+        None => {}
+        Some(Verdict::Decided) if hold::decision(item.get("moderation")) == hold::Display::Full => {
+            assert!(
+                complete && !on.iter().any(|p| p.kind == PublicKind::Gap),
+                "{name}: frame {k} decided whole"
+            );
+        }
+        Some(Verdict::Decided) => assert!(!leaks, "{name}: frame {k} decided by its notice"),
+        Some(Verdict::Withheld(why)) => {
+            assert!(!complete && !leaks, "{name}: frame {k} withheld ({why})");
+        }
+        Some(Verdict::Repeated) => assert!(
+            !parts.iter().any(|p| p.received_offset == k as u64),
+            "{name}: frame {k} a duplicate"
+        ),
+    }
+}
+
 #[tokio::test]
 async fn test_011_05_s2bp_fix3_one_verdict_equivalence_of_the_stdout_readers_stream_and_the_drivers_final_text()
  {
     // DC-S2BP-ONE-VERDICT, the equivalence: each sequence goes through the product's stdout reader (process.rs
     // read_stdout, with its normaliser and a public channel the sequence's family admits) and through the driver (the
-    // runner's mode replay of the same bytes on a turn with that channel). Per item: the driver's final text is the
-    // deciding item's text exactly when the reader's stream published that block's text whole, else a notice holding
-    // none of it.
+    // runner's mode replay of the same bytes on a turn with that channel). The reader hands every frame on with its
+    // normaliser's verdict, the same frame by frame as a normaliser of the channel gives it in either coalescing mode,
+    // and each verdict agrees with what its frame published; the driver on the reader's own verdicts and the replay on
+    // its judge's end with the same final text and diagnostics. Per item: the driver's final text is the deciding
+    // item's text exactly when the reader's stream published that block's text whole, else a notice holding none of
+    // it.
+    use crate::public_stream::hold::Verdict;
     for (name, admission, frames, answer) in one_verdict_sequences() {
         let bytes: String = frames.iter().map(|f| format!("{f}\n")).collect();
         let (publisher, receiver) =
             crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, &admission);
-        let (events, parts) =
+        let (delivered, parts) =
             crate::process::read_stdout_for_test(bytes.as_bytes(), publisher, receiver).await;
+        let verdicts: Vec<Option<Verdict>> = delivered
+            .iter()
+            .filter_map(|(event, verdict)| {
+                matches!(event, crate::process::Event::Frame(_)).then_some(*verdict)
+            })
+            .collect();
         assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e, crate::process::Event::Frame(_)))
-                .count(),
+            verdicts.len(),
             frames.len(),
             "{name}: the driver gets every frame"
         );
+        let grant = admission.grant(crate::compat::Transport::AppServer);
+        for coalescing in [false, true] {
+            let mut n = if coalescing {
+                crate::public_stream::Normalizer::admitted_coalescing(&grant)
+            } else {
+                crate::public_stream::Normalizer::admitted(&grant)
+            };
+            let mut settled = false;
+            for (k, frame) in frames.iter().enumerate() {
+                let (own, verdict) = crate::process::normalise(
+                    &mut n,
+                    crate::public_stream::Mode::CodexAppServer,
+                    &crate::frame::Frame::Line(frame.to_string().into_bytes()),
+                    k as u64,
+                    &mut settled,
+                );
+                assert_eq!(
+                    verdict, verdicts[k],
+                    "{name}: frame {k} (coalescing {coalescing})"
+                );
+                one_verdict_agrees(&name, frame, k, n.judges(), verdict, &own);
+            }
+        }
         let (publisher, _receiver) =
             crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, &admission);
         let mut turn = replay_turn();
         turn.public = Some(publisher);
+        let mut reader = verdicts.iter().copied();
+        let Ok(app_server::Drove::Ended(on_reader)) =
+            app_server::drove_judged(bytes.as_bytes(), &turn, |_| reader.next().flatten())
+        else {
+            panic!("{name}: the replay on the reader's verdicts ended");
+        };
         let Ok(app_server::Drove::Ended(driven)) = app_server::drove(bytes.as_bytes(), &turn)
         else {
             panic!("{name}: the replay ended");
         };
+        assert_eq!(on_reader.reply, driven.reply, "{name}");
+        assert_eq!(
+            one_verdict_diagnosed(&on_reader.recorded),
+            one_verdict_diagnosed(&driven.recorded),
+            "{name}"
+        );
         let Some((id, text)) = answer else {
             assert_eq!(driven.reply, None, "{name}");
             continue;

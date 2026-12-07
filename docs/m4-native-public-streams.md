@@ -538,15 +538,49 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   `native_seen`（扣留族下不再查询，其他族与 exec、Claude、Pi 照旧去重）、`held`（即上述状态）、`streams`、`tainted` 与
   `pending_text`（按块，块由 id 命名，复用时经 `taint_for` 清除尾部与待合并文本并记缺口）、`unmapped`（按帧类聚合诊断，
   不决定发布）、`pi_message`（只用于 Pi）；存储层按（attempt，原生流，原生部件 id，部件序号）去重（复用帧不产生部件，
-  不受影响）；驱动的 `seen_items`（只认 userMessage，用于输入回执）与最终文本（下一条）按同一 `hold::reuse` 记状态。
+  不受影响）；驱动的 `seen_items`（只认 userMessage，用于输入回执）。最终文本不再自己按 id 记状态（修复轮 3），
+  取公开流对该 item 的结论（下两条，DC-S2BP-ONE-VERDICT）。
 - 回合的最终文本（`final_text`，修复轮 1，审查 A (b)）：它是 `input.applied.answer`、监督决定行与验证报告的来源
   （`persistence/inputs.rs` 的 `finish`、`host/product.rs` 的 Observed 与监督决定行、`host/completion.rs` 的验证报告与规格
   审查报告），取最后一个在回合结束前完成的 agentMessage：判定允许整段发布时为其正文，否则为 HoH 代替它发布的通知
   （hide/block/无法识别），绝不含正文的任何部分；回合结束后才完成的 agentMessage 不是最终文本（3.6 不发布它）。修复轮 2
-  （S2BP-R-301）：最终文本跟随公开流对该完成帧的结论。回合的公开通道获准时，完成帧被受审键守卫拒绝（例如未受审成员加
-  `moderation: null`），或其 id 按上条是复用，公开流都不发布它，最终文本因此是无法识别判定的通知（CR-054 3.4：未知即按 block
-  处理），并记 `adapter.diagnostic`（`reason` 为 `final_text_withheld`，`why` 为 `unreviewed_native_shape` 或
-  `item_id_reused`），绝不取该 item 的正文。没有获准通道的回合（直连模式）仍只看判定。
+  （S2BP-R-301）让最终文本跟随公开流的结论，但驱动自己复算受审键守卫与 id 状态，与公开流有分歧（审查 A4 的探针 d1–d5、
+  审查 B3 的 3A/3B：重复帧、`item/started` 或增量上的未受审成员、其他回合的帧、信封成员、未开始即复用等）。
+- 一个结论（DC-S2BP-ONE-VERDICT，修复轮 3，S2BP-R-501、R-500/R-552，取代修复轮 2 驱动的复算）：一个 agentMessage
+  完成帧的正文能否成为最终文本只判定一次，就是公开流规范化器对该 item 的结论（`hold::Verdict`），驱动不再复算。结论涵盖
+  扣留类与展示判定、受审键守卫对该 item 每一帧的检查（任何一帧被拒绝，块即被污染：其上已有缺口）、id 复用、重复帧，以及
+  规范化器处理到的其他回合的帧。三种结论：
+  - `Decided`：公开流按展示判定发布了该块（流式消息为其已发布的正文加完成，扣留消息为整段或通知）。最终文本为
+    `reply_of`：判定允许整段发布时为正文，否则为对应的通知。
+  - `Withheld(原因)`：公开流没有按判定发布它。最终文本为无法识别判定的通知（CR-054 3.4：未知即按 block 处理），每个 item
+    记一条 `adapter.diagnostic`（`reason` 为 `final_text_withheld`，`why` 为公开流该块的缺口原因，如
+    `unreviewed_native_shape`、`final_answer_item_id_reused`、`final_answer_withheld`、`native_frame_not_mapped`，
+    读取器的 `invalid_native_frame`、`native_frame_incomplete_or_skipped`、`native_frame_reduced`），绝不取该 item 的
+    正文。修复轮 2 的 `why` 值 `item_id_reused` 由公开流的 `final_answer_item_id_reused` 取代。
+  - `Repeated`：重复帧（DC-S2BP-REUSE-DUP 及非扣留族的（方法，id）去重）。最终文本不变，不再诊断。
+
+  机制（方案 A）：stdout 读取器（`process::read_stdout`）对每一帧运行规范化器，把规范化器对这一帧的结论与帧放在同一条通道
+  消息里交给驱动（`process::Judged`，驱动经 `Process::next_judged` 读取），配对是结构性的。可解析的帧中只有 agentMessage
+  的 `item/completed` 带结论；规范化器在其模式为 App Server、未被判为 unsupported 且受审键可读时才给结论（`judges`）。通道投递
+  不计入结论：公开队列背压丢弃、队列关闭或登记丢失都不改变结论；队列关闭后规范化器仍逐帧判定（只为结论，其部件不再
+  发布，接收位置照常递增，计入 `frames_after_close`）。不完整、不可解析或被缩减的帧在读取器中记缺口，其结论为
+  `Withheld`（原因即该缺口）。完成帧到达驱动的路径与各自取得结论的方式：
+  1. 运行中的回合：读取器 → `Judged` → `drive` → `on_line` → `on_notification` → `on_turn_notification` → `final_text`，结论随帧。
+  2. 回合 id 确认之前到达的本线程帧：连同结论暂存于 `early`，回合 id 确认后经路径 1 的 `on_notification` 处理。
+  3. 回放（`replay_facts`，以及判定录制的 `drove`）：不经过进程。以读取器所用的同一构造函数（`Normalizer::admitted_coalescing`）
+     建立规范化器，经同一 `process::normalise` 逐行喂入，结论随行交给驱动（`Judge`）；所产部件丢弃。
+
+  获准通道判定时，一个完成帧若没有带结论到达驱动（目前没有已知路径），按 `Withheld` 处理（`why` 为 `no_public_verdict`），
+  不由驱动判定。没有获准通道的回合（直连模式、单元测试中的伪进程）没有结论，仍只看展示判定。驱动中删去的部分：
+  `withheld_by_stream`（受审键守卫的复算、按 id 的 `hold::reuse` 状态 `ids` 与重复摘要 `processed`、增量分支）与
+  `channel_of`。
+
+  等价测试：逐一取录制的 codex App Server 回合（0.166.0 的 `app-server-turn`、`app-server-resume`、`app-server-steer`、
+  `app-server-interrupt`；0.171.0 与 0.174.0 的 `app-server-read-file-success`）、三段摘录（`app-ro-new`、`app-ro-resumed`、
+  `app-control`，原样与 moderation 置 null）和上述探针形状：读取器逐帧的结论与两种合并模式下规范化器的结论相同；以读取器
+  结论驱动与以回放 `Judge` 驱动，最终文本与诊断相同；最终文本恰在公开流整段发布该块（有完整的消息部件、无缺口）时为
+  正文，否则为通知。已知余项：流式消息的完成快照与已收到的增量不一致时，公开流不补发（块为已发布的增量加完成），结论
+  仍为 `Decided`，最终文本取快照；规范化器不按线程与回合过滤（审查 A4 的既有积压）。
 - 客户端可读事件不带原始帧字节（修复轮 1，审查 A (a)）：`adapter.diagnostic` 的 `head`、`frame` 与 `adapter.unknown_event`
   的 `frame` 只留在存储的事件与 attempt 的原始审计（raw 日志、diagnostics.jsonl）中，发给客户端的协议事件（SSE，TUI 经由
   它读取）去掉这些字段并以 `raw_audit_only` 列出；长度、前缀/整帧摘要、原因、方法名保留（AC-027-02/03 要求的是诊断保存
@@ -562,7 +596,12 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   `display_decision_absent` 且记录为 PASS，例如 0.166.0），最终文本都是无法识别判定的通知，并记 `adapter.diagnostic`
   （`final_text_withheld`，`why` 为 `display_decision_absent_not_proven`）；Agent 照常运行、回合照常结束（CR-054 第 4 节）。
   没有公开通道的回合同样没有证明，取通知。0.166.0 的 exec 回合保留其正文。直连模式（`codex::run`，只供 doctor live 比对
-  令牌，不存储也不显示回答）不变。
+  令牌，不存储也不显示回答）不变。修复轮 3（S2BP-R-551）：证明还要求 transport 是该准入的合法分支，与授权
+  （`Admission::grant`）同一判断（`branch`）：主分支即探测的 transport，或 Codex 探测 App Server 时 exec 回合的补充分支；
+  且该 transport 公开组的 `family_selection` 记录为 PASS（不是 FAIL、NOT_RUN 或缺失）。因此 Claude、Pi 的记录即使带有
+  exec 用例，或 exec 组只有 `display_decision_absent` 而无族选择，都不是证明。修复轮 3（S2BP-R-550）：
+  `Admission::display_decision_absent` 与公开通道的 `Publisher::display_decision_absent` 有正反单元测试（NOT_RUN、缺失、空 exec
+  组、哨兵、重复、未知用例、错族、跨 transport、族不要求该用例、未核实/文件变化/旧用例集的清单），并以变异检验。
 
 **0.174.0 封闭子图的新成员（S1-c 方法，逐成员判定；分类写在 `codex-app-server-v2/schema-snapshot.json`）。**
 

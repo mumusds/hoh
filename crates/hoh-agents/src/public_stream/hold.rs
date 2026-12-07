@@ -16,9 +16,9 @@ pub const WITHHELD: &str = hoh_core::public_output::WITHHELD;
 /// of another item under an id the stream knows (completed, or open as another type, or a held answer's) publishes
 /// nothing (a gap on its blocks instead), so a hidden answer's text can never come out under another item's class.
 pub const ID_REUSED: &str = "final_answer_item_id_reused";
-/// The diagnostic of a turn's final text replaced by the unknown decision's notice (S2BP-R-301, S2BP-R-302): the
-/// completion's public verdict was not its text (the reviewed keys' guard rejected it, or its id was reused), or exec
-/// ran for an implementation whose display decision absence is not proven.
+/// The diagnostic of a turn's final text replaced by the unknown decision's notice (S2BP-R-301, S2BP-R-302,
+/// DC-S2BP-ONE-VERDICT): the public stream's verdict on the completion withheld it ([`Verdict::Withheld`], its why), or
+/// exec ran for an implementation whose display decision absence is not proven.
 pub const FINAL_TEXT_WITHHELD: &str = "final_text_withheld";
 /// The notice of a hidden answer (`hide`).
 pub const REPLACED: &str = "final_answer_replaced";
@@ -127,6 +127,29 @@ pub fn reuse(
     }
     verdict
 }
+
+/// DC-S2BP-ONE-VERDICT (S2BP-R-500, -501, -552): what the public stream normaliser decided of a codex App Server
+/// agentMessage completion it judged (a mapping channel's normaliser; every frame of the process, the guard on every
+/// frame of the item, id reuse and duplicates, other turns, as it processes them; never the channel's delivery). The
+/// one authority over whether the item's text may become the turn's final text: the stdout reader hands it on with the
+/// frame (`crate::process::Process::next_judged`), and the driver takes it as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The completion decided the item by its display decision: its text published whole ([`Display::Full`]), or the
+    /// decision's notice in its place (a streamed message the decision restricts: never completed, CR-054 3.7). The
+    /// final text is what that decision gives: the text only when it is [`Display::Full`].
+    Decided,
+    /// Nothing of the completion was published (why: the guard rejected it or an earlier frame of its block, its id
+    /// was reused, the answer was withheld at the turn's end, the frame was not normalised): the final text is the
+    /// unknown decision's notice, diagnosed once per item.
+    Withheld(&'static str),
+    /// A duplicate of an item frame the stream processed (DC-S2BP-REUSE-DUP; without the hold, the (method, id)
+    /// dedup): it changes nothing, not the final text, not a diagnostic.
+    Repeated,
+}
+
+/// A judged completion the normaliser processed no further than its first checks (its frame was not mapped).
+pub const NOT_MAPPED: &str = "native_frame_not_mapped";
 
 /// The digests of the item/started and item/completed frames [`reuse`] let the mapping process (DC-S2BP-REUSE-DUP):
 /// fixed size per frame, over the frame's method and params (`emittedAtMs` and other envelope members excluded).
