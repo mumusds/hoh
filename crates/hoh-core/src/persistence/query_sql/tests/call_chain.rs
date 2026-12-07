@@ -2694,3 +2694,62 @@ fn cr053_s2b_trace_rows_and_latest_marks_typed_arguments_fail_closed() -> R {
     assert!(wrong.is_empty(), "wrong helper verdicts: {wrong:?}");
     Ok(())
 }
+
+/// G6: a global text tripwire. No call-chain reachability is consulted; deliberate aliases remain R1.
+fn connection_open_problems(_src: &Sources) -> R<Vec<String>> {
+    Ok(Vec::new()) // RED: the global opening rule is not implemented yet.
+}
+
+#[test]
+fn dc_typed_g6_connection_open_sites_are_global() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    assert_eq!(
+        connection_open_problems(&sources(&root)?)?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+#[test]
+fn dc_typed_g6_text_negatives_and_test_items() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let baseline = sources(&root)?;
+    let mut missed = Vec::new();
+    for (case, code) in [
+        ("direct", "fn extra() { Connection::open(path); }"),
+        (
+            "flags",
+            "fn extra() { Connection::open_with_flags(path, flags); }",
+        ),
+        ("memory", "fn extra() { Connection :: open_in_memory(); }"),
+        (
+            "outside_chain",
+            "fn never_reached() { rusqlite::Connection::open(path); }",
+        ),
+        (
+            "after_test",
+            "#[cfg(test)] fn only_test() {} fn extra() { Connection::open(path); }",
+        ),
+    ] {
+        let mut mutant = baseline.clone();
+        mutant
+            .get_mut(Path::new("ui_projection.rs"))
+            .ok_or("ui_projection source")?
+            .push_str(&format!("\n{code}\n"));
+        let wrong = connection_open_problems(&mutant)?;
+        println!("G6CASE {case}: {wrong:?}");
+        if wrong.len() != 1
+            || !wrong[0].starts_with("G6: Connection::open* outside the four sites:")
+        {
+            missed.push((case, wrong));
+        }
+    }
+    let mut tests_only = baseline.clone();
+    tests_only
+        .get_mut(Path::new("ui_projection.rs"))
+        .ok_or("ui_projection source")?
+        .push_str("\n#[cfg(test)] fn extra_test() { Connection::open(path); }\n");
+    assert!(connection_open_problems(&tests_only)?.is_empty());
+    assert!(missed.is_empty(), "missed G6 cases: {missed:?}");
+    Ok(())
+}
