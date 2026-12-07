@@ -10299,6 +10299,12 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
             "historical 2/3 must remain only in history after C6 freeze:\n{status2}"
         );
 
+        // The answered retry has produced C6. Later retries after supersession must
+        // block without committing, or their verifiers inherit C6's closed gates.
+        world.setting(
+            &["developer", "tasks", "blk1", "on_retry_complete"],
+            json!(false),
+        )?;
         let c6_seq = hold.run_seq;
 
         // Spec r2: add REQ-104, remove REQ-103 -> 3 requirements, +1/-1, 0/3 accepted.
