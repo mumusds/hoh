@@ -884,6 +884,31 @@ class AdapterLiveDoctor(Harness):
             with self.subTest(kinds=kinds):
                 row,_=self.row(status='PASS',live_exit=0,logs={'claude':claude_frames(*kinds)})
                 self.assertEqual(row['status'],'FAIL',row);self.assertIn(why,row['detail'])
+    def test_006_03_fix3_p8d_g_a_verified_tagged_frame_the_allowed_table_admits_is_g_never_pass(self):
+        # DC-S2C-ROWS rev 2 (5) "else (g)": today's allowed table never admits SETTLED, so this branch is reached only
+        # with the table patched to admit it; the frame still keeps doctor from PASS (row (g), fail closed).
+        sys.path.insert(0,str(ROOT/'scripts/product'))
+        import adapter_live
+        from unittest import mock
+        verdict,files=self.doctor(logs={'claude':claude_frames('quota','end')})
+        scenario=self.root/'scenario'
+        for rel,text in files['doctor'].items():
+            (scenario/rel).parent.mkdir(parents=True,exist_ok=True);(scenario/rel).write_text(text)
+        snapshot={'agents':{a:{'launcher':self.agent(a),'implementation_sha256':'i-'+a,'version':'FAKE-1.0'}
+                            for a in ('claude','codex','pi')}}
+        logins={a:{'conclusion':'LOGGED_IN'} for a in ('claude','codex','pi')}
+        status,detail,_=adapter_live.doctor_row(scenario,verdict,snapshot,logins,set())
+        self.assertEqual(status,'FAIL',detail);self.assertTrue(detail.startswith('(c) '),detail)
+        allowed=adapter_live.live_faults.allowed
+        admits=lambda family,rule,failure,state='FAILED':state=='SETTLED' or allowed(family,rule,failure,state)
+        with mock.patch.object(adapter_live.live_faults,'allowed',admits):
+            status,detail,_=adapter_live.doctor_row(scenario,verdict,snapshot,logins,set())
+        self.assertEqual(status,'FAIL',detail);self.assertTrue(detail.startswith('(g) claude: claude.'),detail)
+        # Without a tagged frame the same observations are PASS.
+        verdict,files=self.doctor()
+        for rel,text in files['doctor'].items():(scenario/rel).write_text(text)
+        status,detail,_=adapter_live.doctor_row(scenario,verdict,snapshot,logins,set())
+        self.assertEqual(status,'PASS',detail)
     def test_m2a_an_allowed_quota_terminal_does_not_support_missing(self):
         # Catcher for mutant M2a: missing + allowed quota terminal + probe not MISSING is FAIL missing_on_quota_frame.
         row,_=self.row(self.missing('is_error'),'FAIL',3,{'claude':claude_frames('quota')},claude_status='echo garbage')
