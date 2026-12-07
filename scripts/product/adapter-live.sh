@@ -15,19 +15,21 @@
 # 0 = all PASS, 1 = any FAIL, 3 = otherwise BLOCKED or NOT_RUN.
 # The check runs on the registered agent snapshot C' only (docs/adr/ADR-045.md decisions 2, 3 and 5): adapter_live.py
 # bind takes it from the frozen environment's probes.agent_snapshot block (HOH_CANDIDATE_FILE; a development self-test
-# without a candidate names it in HOH_AGENT_SNAPSHOT), verifies it and binds the candidate to it, before
+# without a candidate names it in HOH_AGENT_SNAPSHOT). The script locates the snapshot (no verify), takes LOCK_SH
+# on fd 9, then bind verifies it and binds the candidate to it, before
 # HOH_CANDIDATE_FILE is unset. No snapshot: every live row BLOCKED, exit 3; a modified one or a candidate prepared on
-# another: every live row FAIL, exit 1. Bound, the script holds the snapshot's use lock (LOCK_SH on fd 9, never
-# inherited by a scenario) until its verify after the last scenario, records each agent's login status, and runs the
+# another: every live row FAIL, exit 1. The use lock (never
+# inherited by a scenario) is held from before the first verify until the verify after the last scenario. Then it records each agent's login status, and runs the
 # scenarios in E-live: PATH starts with <C'>/bin:<C'>/node/bin, the updaters switched off, the inherited PI_* (but
 # PI_CODING_AGENT_DIR), CODEX_MANAGED_*, NODE_PATH, NODE_OPTIONS and LD_* removed, TMPDIR a directory of its own.
 # adapter_live.py post then verifies the snapshot again (a change makes every live row FAIL), checks every session's
 # cli_version against the snapshot, recomputes the doctor row from its observations (decision 7) and writes
 # test-results.jsonl once, atomically, after the bytes it already had.
 # commander is the Commander's read-only profile on claude, codex and pi (CR-024, docs/adr/ADR-032.md decision 8): it
-# needs all three (its full-access controls run claude's YOLO profile, so not as root). It is v1 only: under
-# HOH_LIVE_PROFILE=v0.1 it is not run, recorded NOT_RUN ("v1 only"), and that NOT_RUN alone does not make the exit code
-# 3; every other BLOCKED or NOT_RUN still does. Under v1 it runs and counts like the others.
+# needs all three (its full-access controls run claude's YOLO profile, so not as root). commander and publicstreams
+# (TEST-014-05) are v1 only: under
+# HOH_LIVE_PROFILE=v0.1 neither is run, each is recorded NOT_RUN ("v1 only"), and those NOT_RUN rows do not make the exit code
+# 3; every other BLOCKED or NOT_RUN still does. Under v1 they run and count like the others.
 # qa is one candidate->QA loop through hoh with the default team (docs/adr/ADR-029.md, AC-053-05): Developer claude,
 # QA pi, Reviewer codex; claude in place of a missing pi or codex only under an explicit HOH_LIVE_PROFILE=v0.1. It is
 # BLOCKED without claude, as root, or without pi or codex otherwise; its PASS counts only with the native sessions of
@@ -46,7 +48,14 @@ unset AI_AGENT CLAUDECODE CLAUDE_PID CLAUDE_EFFORT CLAUDE_CODE_SESSION_ID CLAUDE
 
 # The snapshot C' and its binding to the candidate (decision 3), before any scenario and before HOH_CANDIDATE_FILE is
 # unset; agent-snapshot.json is written before PATH changes (decision 5).
+# Locate (no verify) and take LOCK_SH before bind's first verify (S2C-R-105).
 bound=0 snapshot="" lock="" removed="" livetmp=""
+if located_out="$(python3 scripts/product/adapter_live.py locate --out "$out")"; then
+  { read -r snapshot; read -r lock; } <<< "$located_out"
+  mkdir -p "$(dirname -- "$lock")"
+  exec 9>>"$lock"
+  python3 scripts/product/adapter_live.py lock --fd 9
+fi
 if binding="$(python3 scripts/product/adapter_live.py bind --out "$out")"; then
   # The third line (the names E-live removes) is empty when there are none: `read` then meets EOF.
   { read -r snapshot; read -r lock; read -r removed || removed=""; } <<< "$binding"
@@ -57,10 +66,7 @@ cleanup() {
 }
 trap cleanup EXIT
 if [[ "$bound" == 1 ]]; then
-  # The use lock from this verify to the one after the last scenario: fd 9, closed for every scenario (9>&-).
-  mkdir -p "$(dirname -- "$lock")"
-  exec 9>>"$lock"
-  python3 scripts/product/adapter_live.py lock --fd 9
+  # The use lock is already held (LOCK_SH on fd 9, taken before bind's verify) and closed for every scenario (9>&-).
   # E-live (decision 2): the snapshot first on PATH, its updaters off, the inherited names that would redirect it removed
   # (names only are recorded, in agent-snapshot.json), a TMPDIR of the check's own.
   for name in $removed; do unset "$name"; done
@@ -98,7 +104,8 @@ live() {
       [[ -n "$codex" ]] || missing+="codex "
     fi
   fi
-  if [[ "$agent" == commander && "${HOH_LIVE_PROFILE:-}" == v0.1 ]]; then
+  if [[ ("$agent" == commander || "$agent" == publicstreams) && "${HOH_LIVE_PROFILE:-}" == v0.1 ]]; then
+    # v1 only: recorded, not run, and not counted. No cargo, and not BLOCKED for a missing pi/codex.
     printf '{"status": "NOT_RUN", "detail": "v1 only", "sessions": []}\n' > "$verdict"
   elif [[ -z "$bin" && "$agent" == pi ]]; then
     printf '{"status": "NOT_RUN", "detail": "pi is not installed", "sessions": []}\n' > "$verdict"

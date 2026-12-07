@@ -18,7 +18,8 @@ pub struct Part {
     pub native_item_id: String,
     pub part: u64,
     /// The byte offset in the raw log of the frame the part came from (`received_offset`, CR-028:166).
-    pub received_offset: u64,
+    /// `None` is a terminal gap with no native frame (S2C-R-204): it is not offset 0.
+    pub received_offset: Option<u64>,
     pub speaker: Option<String>,
     pub activity: Option<String>,
     pub usage: Option<Value>,
@@ -38,7 +39,7 @@ impl Part {
             native_stream: s("native_stream"),
             native_item_id: s("native_item_id"),
             part: payload["part"].as_u64().unwrap_or_default(),
-            received_offset: payload["received_offset"].as_u64().unwrap_or_default(),
+            received_offset: payload.get("received_offset").and_then(|v| v.as_u64()),
             speaker: payload["speaker"].as_str().map(str::to_owned),
             activity: payload["activity"].as_str().map(str::to_owned),
             usage: payload.get("usage").filter(|u| !u.is_null()).cloned(),
@@ -52,18 +53,24 @@ impl Part {
 /// S2D-F-203: every public part of the attempt, in persisted `seq` order, has a raw offset no smaller than the one
 /// before it (one frame may give several parts).
 pub fn seq_follows_raw_order(parts: &[Part]) -> Result<(), String> {
-    let mut sorted: Vec<&Part> = parts.iter().collect();
+    // A gap with no native offset is not a frame and does not take part in the order (S2C-R-204).
+    let mut sorted: Vec<&Part> = parts
+        .iter()
+        .filter(|p| p.received_offset.is_some())
+        .collect();
     sorted.sort_by_key(|p| p.seq);
     for pair in sorted.windows(2) {
-        if pair[1].received_offset < pair[0].received_offset {
+        let (Some(earlier), Some(later)) = (pair[0].received_offset, pair[1].received_offset)
+        else {
             return Err(format!(
-                "seq_order: {} {} (offset {}) after {} {} (offset {})",
-                pair[1].kind,
-                pair[1].seq,
-                pair[1].received_offset,
-                pair[0].kind,
-                pair[0].seq,
-                pair[0].received_offset
+                "seq_order: {} {} lost its offset after the filter",
+                pair[0].kind, pair[0].seq
+            ));
+        };
+        if later < earlier {
+            return Err(format!(
+                "seq_order: {} {} (offset {later}) after {} {} (offset {earlier})",
+                pair[1].kind, pair[1].seq, pair[0].kind, pair[0].seq,
             ));
         }
     }
@@ -83,25 +90,141 @@ pub fn frame_at(raw: &[u8], offset: u64) -> Option<&[u8]> {
     Some(&raw[at..end])
 }
 
+/// Synthetic `native_item_id` prefixes minted in `crates/hoh-agents/src/public_stream.rs` (not native ids).
+/// Offset-addressed: `usage/{offset}`, `receive/{offset}`, `error/{offset}`, `gap/{offset}[/…]`,
+/// `message/{offset}` (Pi `message_start`). Composed: `message/{id}`, `message/{id}/{uuid}/text/{i}`,
+/// `message/{uuid}/{uuid}/text/{i}`, `message/{offset}/text/{i}`, `tool/{id}`, `tool/{call}`,
+/// `activity/{id}`, `{kind}/{response}` (`message_end/{responseId}`), `usage/{id}` (`usage/message_end/{responseId}`),
+/// `usage/{kind}/{response}`, `delta/{id}/{offset}`, `diagnostic/{activity}/{kind}[/summary/{count}|/first]`,
+/// `tail/{block}/{first}`, `input/{input_id}`, `error/{offset}`, `{native_item_id}/segment/{segment}`,
+/// `gap/{offset}/{reason}[/{block}]`, `message_update/{ev}`.
+const SYNTHETIC_HEADS: &[&str] = &[
+    "usage",
+    "receive",
+    "error",
+    "gap",
+    "message",
+    "message_end",
+    "message_update",
+    "delta",
+    "tail",
+    "diagnostic",
+    "input",
+    "tool",
+    "activity",
+    "segment",
+    "text",
+    "summary",
+    "first",
+];
+
+/// Whether `frame` is the raw frame of a synthetic or native `native_item_id` (S2C-R-204).
+/// Offset-addressed ids must name this part's offset. Composed ids must carry an embedded native id,
+/// not the whole synthetic string as a literal substring.
+fn frame_carries(frame: &str, native_item_id: &str, offset: u64) -> bool {
+    let id = match native_item_id.rsplit_once("/segment/") {
+        Some((base, seg)) if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => native_item_id,
+    };
+    if frame.contains(id) {
+        return true;
+    }
+    let segs: Vec<&str> = id.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 2 {
+        let offset_head = matches!(segs[0], "usage" | "receive" | "error" | "gap" | "message");
+        if offset_head && segs[1].parse::<u64>().ok() == Some(offset) {
+            return true;
+        }
+        if segs[0] == "delta" && segs.get(2).and_then(|s| s.parse::<u64>().ok()) == Some(offset) {
+            return true;
+        }
+    }
+    segs.iter().any(|seg| {
+        !SYNTHETIC_HEADS.contains(seg)
+            && !seg.bytes().all(|b| b.is_ascii_digit())
+            && frame.contains(seg)
+    })
+}
+
 /// Every part locates its frame in the raw log, and that frame names its native item (when it has one).
 pub fn parts_locate_frames(parts: &[Part], raw: &[u8]) -> Result<(), String> {
     for p in parts {
-        let Some(frame) = frame_at(raw, p.received_offset) else {
+        let Some(offset) = p.received_offset else {
+            if p.kind == "public.gap" {
+                continue;
+            }
             return Err(format!(
-                "frame_identity: {} {} names offset {}, which starts no frame",
-                p.kind, p.seq, p.received_offset
+                "frame_identity: {} {} names no offset, which starts no frame",
+                p.kind, p.seq
+            ));
+        };
+        let Some(frame) = frame_at(raw, offset) else {
+            return Err(format!(
+                "frame_identity: {} {} names offset {offset}, which starts no frame",
+                p.kind, p.seq
             ));
         };
         if !p.native_item_id.is_empty()
-            && !String::from_utf8_lossy(frame).contains(p.native_item_id.as_str())
+            && !frame_carries(&String::from_utf8_lossy(frame), &p.native_item_id, offset)
         {
             return Err(format!(
-                "frame_identity: {} {}'s frame at {} does not carry its item {}",
-                p.kind, p.seq, p.received_offset, p.native_item_id
+                "frame_identity: {} {}'s frame at {offset} does not carry its item {}",
+                p.kind, p.seq, p.native_item_id
             ));
         }
     }
     Ok(())
+}
+
+/// Text-bearing fields of one raw frame (`text`, `delta.text`, `message.content`). Not the raw JSON.
+fn text_fields(value: &Value) -> String {
+    let mut out = String::new();
+    if let Some(text) = value.get("text").and_then(|t| t.as_str()) {
+        out.push_str(text);
+    }
+    if let Some(text) = value.pointer("/delta/text").and_then(|t| t.as_str()) {
+        out.push_str(text);
+    }
+    match value.pointer("/message/content") {
+        Some(Value::String(text)) => out.push_str(text),
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                    out.push_str(text);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Assistant text from `offset` through the completing frame, so a marker split across merged deltas is visible.
+fn span_text(raw: &[u8], offset: u64) -> String {
+    let mut out = String::new();
+    let mut at = usize::try_from(offset).unwrap_or(usize::MAX);
+    let mut frames = 0u32;
+    while at < raw.len() && frames < 64 {
+        let Some(frame) = frame_at(raw, at as u64) else {
+            break;
+        };
+        let value: Value = serde_json::from_slice(frame).unwrap_or(Value::Null);
+        let kind = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if frames > 0 && matches!(kind, "content_block_start" | "message_start") {
+            break;
+        }
+        out.push_str(&text_fields(&value));
+        at += frame.len() + 1;
+        frames += 1;
+        let completed = matches!(
+            kind,
+            "content_block_stop" | "message_stop" | "message_end" | "tool_execution_end"
+        ) || value.get("method").and_then(|m| m.as_str()) == Some("item/completed");
+        if completed {
+            break;
+        }
+    }
+    out
 }
 
 /// DC-S2-MARKERS rev 2 and item 3: every occurrence of a marker on the persisted side lies in a part whose raw frame
@@ -119,8 +242,14 @@ pub fn markers_hold(
         .collect();
     for p in parts {
         for marker in all.iter().filter(|m| p.text.contains(**m)) {
-            let carried = frame_at(raw, p.received_offset)
-                .is_some_and(|f| String::from_utf8_lossy(f).contains(*marker));
+            let carried = p.received_offset.is_some_and(|offset| {
+                if p.kind == "public.message" {
+                    span_text(raw, offset).contains(*marker)
+                } else {
+                    frame_at(raw, offset)
+                        .is_some_and(|f| String::from_utf8_lossy(f).contains(*marker))
+                }
+            });
             if !carried {
                 return Err(format!(
                     "marker_invented: {marker} in {} {} is not in its raw frame",
@@ -219,17 +348,187 @@ pub fn usage_oracle(parts: &[Part], h: u64) -> Option<Value> {
         .and_then(|p| p.usage.clone())
 }
 
-/// Whether `part` has a native end frame after its own frame. The driver's old check (`q.seq >= p.seq`) is true of
-/// the part itself; this still is, so a complete part with no later end frame is not rejected yet (S2C-R-204).
-pub fn native_end_after(parts: &[Part], part: &Part, _raw: &[u8]) -> bool {
-    !part.native_item_id.is_empty()
-        && parts
-            .iter()
-            .any(|q| q.native_item_id == part.native_item_id && q.seq >= part.seq)
+/// Whether `part` has a native end frame strictly after its own frame (S2C-R-204).
+/// Claude: `result`, `content_block_stop`, `message_stop`. Codex: `item/completed` naming the id.
+/// Pi: `message_end`, `tool_execution_end`. The part's own frame is not an end.
+pub fn native_end_after(_parts: &[Part], part: &Part, raw: &[u8]) -> bool {
+    let Some(offset) = part.received_offset else {
+        return false;
+    };
+    let id = part
+        .native_item_id
+        .rsplit('/')
+        .find(|seg| !seg.is_empty() && !seg.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or("");
+    let Some(own) = frame_at(raw, offset) else {
+        return false;
+    };
+    let mut at = usize::try_from(offset).unwrap_or(0) + own.len() + 1;
+    while at < raw.len() {
+        let Some(frame) = frame_at(raw, at as u64) else {
+            break;
+        };
+        let value: Value = serde_json::from_slice(frame).unwrap_or(Value::Null);
+        let kind = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let method = value.get("method").and_then(|t| t.as_str()).unwrap_or("");
+        let text = String::from_utf8_lossy(frame);
+        let mentions = !id.is_empty() && text.contains(id);
+        let ended = match kind {
+            "result" => true,
+            "message_stop" | "content_block_stop" | "message_end" | "tool_execution_end" => {
+                mentions
+            }
+            _ => false,
+        } || (method == "item/completed" && mentions);
+        if ended {
+            return true;
+        }
+        at += frame.len() + 1;
+    }
+    false
 }
 
-/// DC-S2-USAGE from the raw mapped frames. Stub: the persisted fold, which does not see an unmapped frame (S2C-R-204).
-pub fn raw_usage_holds(_family: &str, _raw: &[u8], _parts: &[Part]) -> Result<(), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameUse {
+    MappedUsage,
+    MappedCompaction,
+    Unmapped,
+    None,
+}
+
+fn object_present(value: &Value) -> bool {
+    value.is_object()
+}
+
+/// ADR-045's family source table: mapped usage/compaction versus frames that must not yield a part.
+fn frame_use(family: &str, value: &Value) -> FrameUse {
+    let kind = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let method = value.get("method").and_then(|t| t.as_str()).unwrap_or("");
+    match family {
+        "claude-stream-json-v1" => {
+            if kind == "result"
+                && (object_present(&value["usage"]) || object_present(&value["modelUsage"]))
+            {
+                FrameUse::MappedUsage
+            } else if kind == "system" && value["subtype"] == "compact_boundary" {
+                FrameUse::MappedCompaction
+            } else if kind == "assistant" && object_present(&value["message"]["usage"])
+                || kind == "message_start" && object_present(&value["message"]["usage"])
+                || kind == "stream_event" && object_present(&value["usage"])
+            {
+                FrameUse::Unmapped
+            } else {
+                FrameUse::None
+            }
+        }
+        "codex-app-server-v1" => {
+            let item_type = value
+                .pointer("/params/item/type")
+                .or_else(|| value.pointer("/item/type"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            if method == "thread/tokenUsage/updated" {
+                FrameUse::MappedUsage
+            } else if matches!(method, "item/started" | "item/completed")
+                && item_type == "contextCompaction"
+            {
+                FrameUse::MappedCompaction
+            } else {
+                FrameUse::None
+            }
+        }
+        "codex-exec-v1" => {
+            if kind == "turn.completed" && object_present(&value["usage"]) {
+                FrameUse::MappedUsage
+            } else {
+                FrameUse::None
+            }
+        }
+        "pi-rpc-v1" => {
+            if kind == "message_end"
+                && value["message"]["role"] == "assistant"
+                && object_present(&value["message"]["usage"])
+            {
+                FrameUse::MappedUsage
+            } else if matches!(
+                kind,
+                "compaction_start" | "compaction_end" | "auto_retry_start" | "auto_retry_end"
+            ) {
+                FrameUse::MappedCompaction
+            } else if kind == "message_update" && object_present(&value["usage"])
+                || matches!(kind, "message_start" | "turn_end")
+                    && object_present(&value["message"]["usage"])
+                || kind.starts_with("auto_compaction_")
+            {
+                FrameUse::Unmapped
+            } else {
+                FrameUse::None
+            }
+        }
+        _ => FrameUse::None,
+    }
+}
+
+fn persisted_at(parts: &[Part], offset: u64, usage: bool) -> bool {
+    parts.iter().any(|p| {
+        p.received_offset == Some(offset)
+            && if usage {
+                is_usage(p)
+            } else {
+                p.kind == "public.activity"
+                    && p.activity.as_deref().is_some_and(|a| {
+                        matches!(
+                            a,
+                            "compaction_completed"
+                                | "compacting"
+                                | "compaction_start"
+                                | "compaction_end"
+                                | "auto_retry_start"
+                                | "auto_retry_end"
+                        )
+                    })
+            }
+    })
+}
+
+/// DC-S2-USAGE from the raw mapped frames (ADR-045 family source table).
+/// An unmapped frame that yielded a usage or compaction part fails `unmapped_frame_yielded_part`.
+/// A mapped frame with no persisted part fails, and the reason is not `NOT_PROVIDED`.
+/// An unmapped frame that yielded nothing is not a failure.
+pub fn raw_usage_holds(family: &str, raw: &[u8], parts: &[Part]) -> Result<(), String> {
+    let mut at = 0usize;
+    while at < raw.len() {
+        let Some(frame) = frame_at(raw, at as u64) else {
+            break;
+        };
+        let offset = at as u64;
+        let value: Value = serde_json::from_slice(frame).unwrap_or(Value::Null);
+        match frame_use(family, &value) {
+            FrameUse::Unmapped => {
+                if persisted_at(parts, offset, true) || persisted_at(parts, offset, false) {
+                    return Err(format!(
+                        "unmapped_frame_yielded_part: {family} frame at {offset} yielded a part"
+                    ));
+                }
+            }
+            FrameUse::MappedUsage => {
+                if !persisted_at(parts, offset, true) {
+                    return Err(format!(
+                        "mapped usage frame at {offset} has no persisted part"
+                    ));
+                }
+            }
+            FrameUse::MappedCompaction => {
+                if !persisted_at(parts, offset, false) {
+                    return Err(format!(
+                        "mapped compaction frame at {offset} has no persisted part"
+                    ));
+                }
+            }
+            FrameUse::None => {}
+        }
+        at += frame.len() + 1;
+    }
     Ok(())
 }
 
@@ -409,7 +708,7 @@ mod tests {
             native_stream: "stdout".to_owned(),
             native_item_id: item.to_owned(),
             part: 0,
-            received_offset: offset,
+            received_offset: Some(offset),
             speaker: (kind == "public.message").then(|| "assistant".to_owned()),
             activity: None,
             usage: None,
@@ -442,7 +741,7 @@ mod tests {
         assert_eq!(seq_follows_raw_order(&ok), Ok(()));
         // A usage part committed after a message whose frame came later: red (S2D-F-203, not only reply blocks).
         let mut swapped = ok.clone();
-        swapped[2].received_offset = 120;
+        swapped[2].received_offset = Some(120);
         let err = seq_follows_raw_order(&swapped);
         assert!(
             err.is_err_and(|e| e.contains("public.message 13")),
@@ -800,5 +1099,50 @@ mod tests {
                 .is_err_and(|e| e.contains("unmapped_frame_yielded_part")),
             "{err:?}"
         );
+        // The same frame yielded no part: not a failure.
+        assert_eq!(raw_usage_holds("pi-rpc-v1", raw, &[]), Ok(()));
+        // A mapped frame with no persisted part fails, and the reason is not NOT_PROVIDED.
+        let mapped = br#"{"type":"message_end","message":{"role":"assistant","usage":{"input":2,"output":3}}}"#;
+        let mut mapped_raw = mapped.to_vec();
+        mapped_raw.push(b'\n');
+        let missing = raw_usage_holds("pi-rpc-v1", &mapped_raw, &[]);
+        assert!(
+            missing
+                .as_ref()
+                .is_err_and(|e| e.contains("mapped") && !e.contains("NOT_PROVIDED")),
+            "{missing:?}"
+        );
+        let mut held = part(1, "public.activity", "usage/message_end/resp-9", 0, "");
+        held.activity = Some("usage".to_owned());
+        held.usage = Some(json!({"input": 2, "output": 3}));
+        assert_eq!(
+            raw_usage_holds("pi-rpc-v1", &mapped_raw, std::slice::from_ref(&held)),
+            Ok(())
+        );
+        let claude = b"{\"type\":\"result\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n";
+        assert!(raw_usage_holds("claude-stream-json-v1", claude, &[]).is_err());
+        let assistant = b"{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":4}}}\n";
+        assert_eq!(
+            raw_usage_holds("claude-stream-json-v1", assistant, &[]),
+            Ok(())
+        );
+        let mut yielded = part(1, "public.activity", "usage/0", 0, "");
+        yielded.activity = Some("usage".to_owned());
+        yielded.usage = Some(json!({"input_tokens": 4}));
+        assert!(
+            raw_usage_holds(
+                "claude-stream-json-v1",
+                assistant,
+                std::slice::from_ref(&yielded)
+            )
+            .is_err_and(|e| e.contains("unmapped_frame_yielded_part"))
+        );
+        let codex = b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"total\":{\"totalTokens\":1}}}}\n";
+        assert!(raw_usage_holds("codex-app-server-v1", codex, &[]).is_err());
+        let compact = b"{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"contextCompaction\"}}}\n";
+        assert!(raw_usage_holds("codex-app-server-v1", compact, &[]).is_err());
+        let exec =
+            b"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n";
+        assert!(raw_usage_holds("codex-exec-v1", exec, &[]).is_err());
     }
 }

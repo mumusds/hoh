@@ -232,8 +232,15 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         } => Some(end),
         _ => None,
     };
-    // Nothing to judge: PASS (the table decides only BLOCKED and FAIL).
-    if matches!(turn.outcome, Outcome::Started { .. })
+    // Nothing to judge: PASS only with a settled terminal and no cancel (S2C-R-100 / R-200).
+    // A LOOP-deadline cancel, a bare Cancelled, or no terminal is left for row (g).
+    if matches!(
+        turn.outcome,
+        Outcome::Started {
+            terminal: Some(End::Settled),
+            ..
+        }
+    ) && turn.cancel.is_none()
         && turn.assertions.iter().all(|a| a.seen == Seen::Holds)
         && turn.frames.is_empty()
         && turn.latch.is_none()
@@ -251,7 +258,8 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         .filter(|a| match (&a.seen, a.class) {
             (Seen::Holds, _) => false,
             (_, Class::ProductAction | Class::PreFFact) => true,
-            (Seen::Fails(_), Class::NeedsAgentOutputAfterF) => turn.cancel.is_none(),
+            // Row (a) keys this class on the fault, not on any cancel (P1 OTHER_CANCEL_FAILS).
+            (Seen::Fails(_), Class::NeedsAgentOutputAfterF) => fault.is_none(),
             (Seen::NotObserved(_), Class::NeedsAgentOutputAfterF) => false,
         })
         .map(|a| match &a.seen {
@@ -359,10 +367,17 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
     // (e) an assertion that needs the agent's output after a fault cancel, the frame's rule matched and the terminal
     // allowed; a turn the same fault cancel kept from starting with it (note ii, item (6)).
     if let Some(f) = fault {
+        // A sibling is judged by its own frames, never by the faulting agent's rule (P1).
+        // No frame of its own may only end Cancelled; one with frames uses those frames' rules.
         let terminal_allowed = match &turn.outcome {
-            Outcome::Started { terminal, .. } => terminal
-                .as_ref()
-                .is_some_and(|end| allowed(turn.family, f.rule, end.terminal())),
+            Outcome::Started { terminal, .. } => match terminal {
+                Some(end) if turn.frames.is_empty() => matches!(end, End::Cancelled),
+                Some(end) => turn
+                    .frames
+                    .iter()
+                    .any(|frame| allowed(frame.family, frame.rule, end.terminal())),
+                None => false,
+            },
             Outcome::NotStarted { .. } => true,
             Outcome::RefusedBeforeStart { .. } => false,
         };
@@ -384,12 +399,7 @@ pub fn verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
         (Outcome::NotStarted { upstream, cause }, _) => {
             format!("turn_not_started (upstream={upstream}, cause={cause})")
         }
-        (_, Some(Cancel::Other(why)))
-            if turn
-                .assertions
-                .iter()
-                .any(|a| matches!(a.seen, Seen::NotObserved(_))) =>
-        {
+        (Outcome::Started { .. }, Some(Cancel::Other(why))) => {
             format!("turn_not_observed: cancelled by the driver ({why})")
         }
         _ => "unknown_case".to_owned(),

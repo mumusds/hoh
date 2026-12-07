@@ -251,11 +251,24 @@ pub fn error_class(error: &str) -> &'static str {
     }
 }
 
-/// The class of a provider error after acceptance. Today this is [`error_class`] only: an `agent_end` that gave up
-/// (`willRetry: false`) whose last assistant `errorMessage` matches `^(401|403) \{` is still PERMANENT_EXTERNAL
-/// (S2C-01, red until the frame shape is classified BLOCKED_AUTH).
-pub fn provider_failure_class(_agent_end_gave_up: bool, error: &str) -> &'static str {
-    error_class(error)
+/// `^(401|403) \{` with no trim and no JSON parse (S2C-01). `402 {`, `401 Unauthorized` and a leading space do not match.
+fn status_envelope(error: &str) -> bool {
+    error
+        .strip_prefix("401 ")
+        .or_else(|| error.strip_prefix("403 "))
+        .is_some_and(|rest| rest.starts_with('{'))
+}
+
+/// The class of a provider error after acceptance. An `agent_end` that gave up (`willRetry: false`) whose last
+/// assistant `errorMessage` matches [`status_envelope`] is BLOCKED_AUTH; the body is not read. Anything else, including
+/// 402 and a gave-up that is not that envelope, stays on [`error_class`] (S2C-01). The prompt-refusal path does not
+/// call this.
+pub fn provider_failure_class(agent_end_gave_up: bool, error: &str) -> &'static str {
+    if agent_end_gave_up && status_envelope(error) {
+        "BLOCKED_AUTH"
+    } else {
+        error_class(error)
+    }
 }
 
 /// A turn to run.
@@ -869,6 +882,8 @@ struct Rpc<'a> {
     recheck: bool,
     ended_since_query: bool,
     provider_error: Option<String>,
+    /// The last `agent_end` had `willRetry: false`. A later `willRetry: true` clears it; an absent `willRetry` does not set it.
+    agent_end_gave_up: bool,
     /// stdin was closed since the driver last looked: Pi is given the term grace to exit.
     closed: bool,
     /// What the gate verified (the runner's mode): re-checked before the prompt, the first input (docs/adr/ADR-030.md
@@ -946,6 +961,7 @@ impl<'a> Rpc<'a> {
             recheck: false,
             ended_since_query: false,
             provider_error: None,
+            agent_end_gave_up: false,
             closed: false,
             expect: None,
             changed: None,
@@ -1256,6 +1272,21 @@ impl<'a> Rpc<'a> {
                 self.ended_since_query = true;
                 self.recheck = false;
                 self.check_idle();
+                // Only an error stopReason is the give-up's error (S2C-01). A later agent_end whose last
+                // assistant message is not an error must not erase the error message_end already recorded.
+                if let Some(last) = record["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.iter().rev().find(|m| m["role"] == "assistant"))
+                    && last["stopReason"] == "error"
+                {
+                    note_message(last, &mut self.reply, &mut self.provider_error);
+                }
+                // Last agent_end wins. Absent or null willRetry does not set the flag (`null != false`).
+                match record.get("willRetry") {
+                    Some(Value::Bool(false)) => self.agent_end_gave_up = true,
+                    Some(Value::Bool(true)) => self.agent_end_gave_up = false,
+                    _ => {}
+                }
             }
             // Ends of work after a run: a busy answer is checked again.
             "compaction_end" | "auto_retry_end" | "queue_update" | "turn_end" | "message_end"
@@ -1344,7 +1375,10 @@ impl<'a> Rpc<'a> {
             )
             .await?;
         }
-        let provider_class = self.provider_error.as_deref().map(error_class);
+        let provider_class = self
+            .provider_error
+            .as_deref()
+            .map(|error| provider_failure_class(self.agent_end_gave_up, error));
         let (state, failure) = verdict(&Ending {
             cancelled: self.cancelled,
             too_large: self.too_large,

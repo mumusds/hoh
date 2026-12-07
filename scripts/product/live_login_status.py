@@ -61,7 +61,12 @@ def conclude(agent: str, exit_code: int | None, stdout: str, stderr: str) -> tup
     raise ValueError(f'unknown agent {agent}')
 
 def pi_provider(env: dict) -> str | None:
-    """The `defaultProvider` setting pi's status command needs, or None."""
+    """Only a non-empty `defaultProvider` string from settings.json, or None.
+
+    Pi 1.8.0's installed schema allows additional properties, and its legacy
+    migration still reads `apiKeys` out of this file. Those values are dropped:
+    this function returns the one string and writes nothing.
+    """
     base = Path(env['PI_CODING_AGENT_DIR']) if env.get('PI_CODING_AGENT_DIR') else (
         Path(env['HOME']) / '.pi' / 'agent' if env.get('HOME') else None)
     if base is None:
@@ -70,8 +75,14 @@ def pi_provider(env: dict) -> str | None:
         settings = json.loads((base / 'settings.json').read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return None
-    provider = settings.get('defaultProvider') if isinstance(settings, dict) else None
-    return provider if isinstance(provider, str) and provider else None
+    if not isinstance(settings, dict):
+        return None
+    # Allow-list: copy the one string into a fresh map and drop every other key.
+    kept: dict[str, str] = {}
+    provider = settings.get('defaultProvider')
+    if isinstance(provider, str) and provider:
+        kept['defaultProvider'] = provider
+    return kept.get('defaultProvider')
 
 def argv_of(agent: str, launcher: Path, env: dict) -> list[str] | None:
     if agent == 'codex':

@@ -160,6 +160,26 @@ def running_as_root() -> bool:
     except (OSError, subprocess.SubprocessError):
         return os.geteuid() == 0
 
+def locate(env: dict) -> int:
+    """Print the snapshot path and its use-lock path. Does not verify (S2C-R-105: the lock is taken before verify)."""
+    path, _binding, _probes, why = chosen(env)
+    if path is None:
+        print(f'adapter-live: no agent snapshot for this check: {why}', file=sys.stderr)
+        return 3
+    snap = Path(os.path.realpath(path))
+    try:
+        reg = read_json(snap / 'snapshot.json')
+        snapshot_id = reg['snapshot_id']
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f'adapter-live: no agent snapshot for this check: {type(exc).__name__}', file=sys.stderr)
+        return 3
+    if not isinstance(snapshot_id, str) or not snapshot_id:
+        print('adapter-live: no agent snapshot for this check: snapshot.json has no snapshot_id', file=sys.stderr)
+        return 3
+    print(snap)
+    print(snap.parent / '.locks' / f'{snapshot_id}.lock')
+    return 0
+
 def bind(out: Path, env: dict) -> int:
     path, binding, probes, why = chosen(env)
     record = {'binding': binding, 'snapshot': None, 'user_path': {a: user_version(a, env.get('PATH', '')) for a in AGENTS},
@@ -240,8 +260,8 @@ def doctor_row(scenario: Path, verdict: dict, snapshot: dict, logins: dict, succ
     """TEST-006-03's status by DC-S2-VERDICT's table (decision 7 (e)): recomputed from the observations, plus (a)-(d)."""
     obs = verdict.get('observations')
     if not isinstance(obs, dict) or not isinstance(obs.get('default'), dict) or not isinstance(obs.get('live'), dict):
-        return verdict.get('status', 'FAIL') if verdict.get('status') in ('BLOCKED', 'NOT_RUN') and 'observations' not in verdict \
-            else 'FAIL', f"(a) no doctor observations to recompute: {verdict.get('detail', '')}", {}
+        # No observations to recompute from: FAIL. The product's own BLOCKED or NOT_RUN is not evidence (S2C-R-202).
+        return 'FAIL', f"(a) no doctor observations to recompute: {verdict.get('detail', '')}", {}
     native, default, live = obs.get('native_versions') or {}, obs['default'], obs['live']
     nonauth, auth_fail, missing = [], {}, []
     assert_record = {'agents': {}}
@@ -322,6 +342,14 @@ def doctor_row(scenario: Path, verdict: dict, snapshot: dict, logins: dict, succ
             reasons.append(f'(b) missing_contradicted: {agent} has a successful live session in this check')
         elif (logins.get(agent) or {}).get('conclusion') == 'LOGGED_IN' and not any(t[4] == 'auth' for t in frames[agent]):
             reasons.append(f'(b) missing_contradicted: {agent}: login-status/{agent}.json LOGGED_IN and no auth frame')
+    # Row (b) also pairs the probe with the live auth_check, whatever the product's own status says (S2C-R-202).
+    for agent in AGENTS:
+        probe = (logins.get(agent) or {}).get('conclusion')
+        check = ((live.get('agents') or {}).get(agent) or {}).get('auth_check')
+        if probe == 'MISSING' and check == 'unknown':
+            reasons.append(f'(b) auth_misclassified: {agent}: login-status/{agent}.json MISSING and auth_check unknown')
+        if probe == 'MISSING' and check == 'verified':
+            reasons.append(f'(b) missing_contradicted: {agent}: login-status/{agent}.json MISSING and auth_check verified')
     if reasons:
         return 'FAIL', '; '.join(reasons), assert_record
     # (c)
@@ -338,7 +366,10 @@ def doctor_row(scenario: Path, verdict: dict, snapshot: dict, logins: dict, succ
         if agent in missing:
             return (logins.get(agent) or {}).get('conclusion') == 'MISSING' or any(t[4] == 'auth' for t in frames[agent])
         return bool(frames[agent])
-    if verdict.get('status') == 'PASS' and not auth_fail and all(supported(a) for a in missing):
+    # PASS only when the recomputed observations have a verified login. The product's own PASS is not enough.
+    verified_n = sum(1 for agent in AGENTS
+                     if ((live.get('agents') or {}).get(agent) or {}).get('auth_check') == 'verified')
+    if verified_n > 0 and not auth_fail and all(supported(a) for a in missing):
         return 'PASS', verdict.get('detail', ''), assert_record
     if (auth_fail or missing) and all(supported(a) for a in list(auth_fail) + missing):
         return 'BLOCKED', '(f) ' + '; '.join(f'{a}: {cite(a)}; login-status/{a}.json {(logins.get(a) or {}).get("conclusion")}'
@@ -356,8 +387,8 @@ def doctor_row(scenario: Path, verdict: dict, snapshot: dict, logins: dict, succ
 
 def publicstreams_row(verdict: dict, succeeded: set | None = None) -> tuple[str, str]:
     """TEST-014-05: its four fields' row (any FAIL, else all PASS, else BLOCKED), and a PASS with the three agents'
-    native sessions only. `succeeded` is accepted and ignored (contradiction rule (5) across scenarios, S2C-R-201, red)."""
-    del succeeded
+    native sessions only. A BLOCKED auth field (row D, or reasons that name an auth conclusion) contradicted by
+    another scenario's success of the same agent is missing_contradicted (rule (5)). A quota row (E) is not."""
     fields = verdict.get('fields') if isinstance(verdict.get('fields'), dict) else {}
     statuses = [(fields.get(k) or {}).get('status') for k in ('claude', 'codex', 'pi', 'cancel')]
     if verdict.get('status') in ('BLOCKED', 'NOT_RUN') and not fields:
@@ -371,6 +402,21 @@ def publicstreams_row(verdict: dict, succeeded: set | None = None) -> tuple[str,
         ran = {s.get('agent') for s in verdict.get('sessions', []) if isinstance(s, dict) and s.get('session_id')}
         if not set(AGENTS) <= ran:
             return 'FAIL', f"PASS without the live sessions of the three agents: {verdict.get('detail', '')}"
+    # Contradiction rule (5) across scenarios. This row's own sessions are not in `succeeded`. Row (e) is a quota
+    # block and is not an auth conclusion.
+    contradicted = []
+    for agent in AGENTS:
+        field = fields.get(agent) or {}
+        if field.get('status') != 'BLOCKED' or field.get('row') == 'E' or agent not in (succeeded or ()):
+            continue
+        reasons = ' '.join(str(item) for item in (field.get('reasons') or []))
+        auth = field.get('row') == 'D' or any(
+            word in reasons for word in ('BLOCKED_AUTH', 'auth', 'Login', 'missing'))
+        if auth:
+            contradicted.append(agent)
+    if contradicted:
+        return 'FAIL', (f"{verdict.get('detail', '')}; missing_contradicted: "
+                        f"{', '.join(contradicted)} contradicted by another scenario")
     return row, verdict.get('detail', '')
 
 def post(out: Path, env: dict) -> int:
@@ -400,14 +446,16 @@ def post(out: Path, env: dict) -> int:
         except (OSError, ValueError) as exc:
             verdicts[agent] = {'status': 'FAIL', 'detail': f'no verdict ({type(exc).__name__}); see {agent}-live.log', 'sessions': []}
     rows, sessions, counted = [], [], []
-    succeeded = {s.get('agent') for a, v in verdicts.items() if a != 'doctor' and v.get('status') == 'PASS'
+    # publicstreams' own sessions do not contradict its own row; doctor is not a live agent success.
+    succeeded = {s.get('agent') for a, v in verdicts.items()
+                 if a not in ('doctor', 'publicstreams') and v.get('status') == 'PASS'
                  for s in v.get('sessions', []) if isinstance(s, dict) and s.get('session_id')}
     snap_text = f"snapshot={snapshot['snapshot_id'] if snapshot else 'none'}; user_path={user_path_text(bound.get('user_path') or {})}"
     doctor_assert = None
     for agent, test_id, name in CASES:
         v = verdicts[agent]
         status, detail = v.get('status'), v.get('detail', '')
-        not_counted = agent == 'commander' and v01
+        not_counted = agent in ('commander', 'publicstreams') and v01
         if not_counted:
             status, detail = 'NOT_RUN', 'v1 only'
         elif check['status'] != 'OK':
@@ -420,7 +468,7 @@ def post(out: Path, env: dict) -> int:
                         or not set(b.values()) <= {s.get('agent') for s in ran} or len({s['session_id'] for s in ran}) < 2):
                     status, detail = 'FAIL', f'PASS without the live sessions of its bindings {b}: {detail}'
             if agent == 'publicstreams':
-                status, detail = publicstreams_row(v)
+                status, detail = publicstreams_row(v, succeeded)
             if agent == 'doctor':
                 status, detail, doctor_assert = doctor_row(out / 'doctor', v, snapshot, logins, succeeded)
             for s in v.get('sessions', []):
@@ -464,12 +512,14 @@ def share_lock(fd: int) -> int:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('step', choices=['bind', 'post', 'lock'])
+    p.add_argument('step', choices=['locate', 'bind', 'post', 'lock'])
     p.add_argument('--out', type=Path)
     p.add_argument('--fd', type=int, default=9, help='lock: the inherited descriptor to take LOCK_SH on')
     a = p.parse_args(argv)
     if a.step == 'lock':
         return share_lock(a.fd)
+    if a.step == 'locate':
+        return locate(dict(os.environ))
     if a.out is None:
         p.error(f'{a.step} needs --out')
     return bind(a.out, dict(os.environ)) if a.step == 'bind' else post(a.out, dict(os.environ))
