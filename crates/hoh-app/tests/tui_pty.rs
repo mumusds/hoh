@@ -10299,6 +10299,8 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
             "historical 2/3 must remain only in history after C6 freeze:\n{status2}"
         );
 
+        let c6_seq = hold.run_seq;
+
         // Spec r2: add REQ-104, remove REQ-103 -> 3 requirements, +1/-1, 0/3 accepted.
         let spec_r2 = vec![
             spec_r1[0].clone(),
@@ -10315,6 +10317,7 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
             },
         ];
         let sha_r2 = s4_write_spec_revision(&world, &spec_r2)?;
+        let r2_head = world.git(&["rev-parse", "HEAD"])?;
         s4_run_command(
             &runtime,
             &host,
@@ -10332,9 +10335,96 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
         assert_eq!(snap3["projection"]["progress"]["scope_added"], 1);
         assert_eq!(snap3["projection"]["progress"]["scope_removed"], 1);
 
+        // FLAKE-23: superseding C6 reopens its sole source, blk1. If cancellation
+        // wins the race with r2's spec review, readiness blocks blk1 and the run
+        // parks before readiness can revisit it. Once the real review passes,
+        // answer blk2 to wake that branch too; blk2 still blocks without committing.
+        // Both schedules must exercise blk1's next attempt before the r2 UI hold.
+        let retry = format!("{run}-blk1/attempt-3");
+        world.wait(
+            &format!(
+                "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'spec_review.reported' \
+                 AND json_extract(payload_json, '$.spec_revision') = 2 \
+                 AND json_extract(payload_json, '$.state') = 'CURRENT' \
+                 AND json_extract(payload_json, '$.status') = 'PASS'"
+            ),
+            "1",
+            Duration::from_secs(60),
+        )?;
+        let retry_exists = format!("SELECT count(*) FROM attempts WHERE attempt_id = '{retry}'");
+        world.wait(
+            &format!(
+                "SELECT CASE WHEN ({retry_exists}) = 1 OR \
+                 ((SELECT state FROM runs WHERE run_id = '{run}') = 'BLOCKED' \
+                  AND (SELECT blocked_reason FROM tasks WHERE task_id = '{run}-blk1') = 'READINESS_NOT_MET') \
+                 THEN '1' ELSE '0' END"
+            ),
+            "1",
+            Duration::from_secs(60),
+        )?;
+        if world.query(&retry_exists)? == "0" {
+            s4_await_quiescent(&world, &run, None, 6, false)?;
+            let blk2_qid = snap1["projection"]["questions"]
+                .as_array()
+                .and_then(|questions| {
+                    questions.iter().find(|q| {
+                        q["task_id"]
+                            .as_str()
+                            .is_some_and(|id| id.ends_with("-blk2"))
+                    })
+                })
+                .and_then(|q| q["question_id"].as_str())
+                .ok_or("missing blk2 question for r2 readiness wake")?;
+            eprintln!("FLAKE23 r2: spec review passed; wake readiness-blocked blk1 via blk2");
+            s4_run_command(
+                &runtime,
+                &host,
+                &run,
+                "s4-01401-r2-readiness-wake",
+                "AnswerQuestion",
+                json!({"question_id": blk2_qid, "choice_id": "continue", "answer": "continue"}),
+            )?;
+        }
+        world.wait(
+            &format!("SELECT state FROM attempts WHERE attempt_id = '{retry}'"),
+            "SETTLED",
+            Duration::from_secs(60),
+        )?;
+        let attempts = world.rows(&format!(
+            "SELECT a.attempt_id, a.state, a.started_at, a.ended_at, t.state AS task_state \
+             FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+             WHERE t.task_id = '{run}-blk1' ORDER BY a.attempt_id"
+        ))?;
+        let events = world.rows(&format!(
+            "SELECT seq, created_at, kind, payload_json FROM events WHERE run_id = '{run}' \
+             AND seq > {c6_seq} AND (kind LIKE 'spec.%' OR kind LIKE 'spec_review.%' OR kind LIKE 'candidate.%' \
+                 OR kind LIKE 'task.%' OR kind LIKE 'attempt.%' OR kind LIKE 'verification.%') \
+             ORDER BY seq"
+        ))?;
+        eprintln!(
+            "FLAKE23 r2 settled: c6={c6} c6_seq={c6_seq} attempts={} events={}",
+            json!(attempts),
+            json!(events)
+        );
+        assert_eq!(
+            world.git(&["rev-parse", "HEAD"])?,
+            r2_head,
+            "r2 blk1 retry must block without committing on the unanswered question"
+        );
+        let rounds_after_c6 = format!(
+            "SELECT count(*) FROM events WHERE run_id = '{run}' AND seq > {c6_seq} \
+             AND kind = 'verification.round_opened'"
+        );
+        assert_eq!(
+            world.query(&rounds_after_c6)?,
+            "0",
+            "r2 must not open another verification round on C6's closed gates"
+        );
+
         // Spec cancellation and its supervision finish before the r2 UI assertions.
         // Resumption remains controlled by the unanswered question.
         s4_await_quiescent(&world, &run, None, 6, false)?;
+        assert_eq!(world.query(&rounds_after_c6)?, "0");
         let hold = S4Hold::capture(&world, &run)?;
         let screen3 = hold.screen_until(&pty, 32, 120, Duration::from_secs(20), |s| {
             s.contains("0/3 accepted") && s.contains("r2 +1/-1")
