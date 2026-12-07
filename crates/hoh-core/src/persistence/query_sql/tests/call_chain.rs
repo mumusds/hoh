@@ -2753,3 +2753,74 @@ fn dc_typed_g6_text_negatives_and_test_items() -> R {
     assert!(missed.is_empty(), "missed G6 cases: {missed:?}");
     Ok(())
 }
+
+/// D7 item 2: route's function-value argument remains a direct edge of the derived chain.
+#[test]
+fn cr053_s3_route_function_value_is_a_derived_edge() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let tree = tree(&sources(&root)?)?;
+    let start: Key = ("commands".into(), "run_projection".into(), None);
+    let entry: Key = (
+        "read_handle".into(),
+        "route".into(),
+        Some("GetRunTx".into()),
+    );
+    let route: Key = ("ui_projection".into(), "read_in_tx".into(), None);
+    let chain = tree.chain(&start);
+    let root_reach = chain.get(&start).ok_or("root missing")?;
+    assert!(
+        root_reach.callees.contains(&entry),
+        "GetRunTx::route entry missing"
+    );
+    assert!(
+        root_reach.callees.contains(&route),
+        "function-value argument is not an edge"
+    );
+    let entry_reach = chain.get(&entry).ok_or("route entry missing")?;
+    eprintln!(
+        "S3 route entry diagnostics before any exemption: {:?}",
+        entry_reach.wrong
+    );
+    eprintln!("S3 root function-value edge: {start:?} -> {route:?}");
+    assert!(
+        entry_reach.wrong.is_empty(),
+        "route pointer needs a scoped exemption: {:?}",
+        entry_reach.wrong
+    );
+    Ok(())
+}
+
+#[test]
+fn dc_typed_g6_open_count_cannot_hide_in_duplicate_or_nonfunction_items() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let baseline = sources(&root)?;
+    let mut failures = Vec::new();
+    for (case, text, expected) in [
+        (
+            "duplicate_allowed_function",
+            "fn open_reader() { Connection::open(path); }",
+            "G6: opening site changed:",
+        ),
+        (
+            "outside_function",
+            "const OPEN_EXTRA: fn() = || { Connection::open(path); };",
+            "G6: Connection::open* outside a recognised function",
+        ),
+    ] {
+        let mut source = baseline.clone();
+        source
+            .get_mut(Path::new("mod.rs"))
+            .ok_or("mod.rs source")?
+            .push_str(&format!("\n{text}\n"));
+        let wrong = connection_open_problems(&source)?;
+        println!("G6CASE {case}: {wrong:?}");
+        if wrong.len() != 1 || !wrong[0].starts_with(expected) {
+            failures.push((case, wrong));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "each G6 boundary case reports its own problem: {failures:?}"
+    );
+    Ok(())
+}

@@ -4,6 +4,7 @@ use super::StmtId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::persistence) enum ReadSql {
+    ActiveRoles,
     /// H: getRun's watermark, the first read of its transaction (commands::max_seq).
     H,
     SnapshotRunSpec,
@@ -121,7 +122,8 @@ pub(in crate::persistence) enum RouteSql {
 }
 
 impl ReadSql {
-    pub(in crate::persistence) const ALL: [ReadSql; 97] = [
+    pub(in crate::persistence) const ALL: [ReadSql; 98] = [
+        ReadSql::ActiveRoles,
         ReadSql::H,
         ReadSql::SnapshotRunSpec,
         ReadSql::SnapshotScope,
@@ -223,6 +225,11 @@ impl ReadSql {
 
     pub(in crate::persistence) const fn sql(self) -> &'static str {
         match self {
+            ReadSql::ActiveRoles => {
+                "SELECT DISTINCT t.role FROM tasks t JOIN attempts a ON a.task_id=t.task_id \
+             JOIN role_bindings b ON b.run_id=t.run_id AND b.role=t.role AND b.role_epoch=a.role_epoch \
+             WHERE t.run_id=?1 AND t.state='RUNNING' AND a.state='RUNNING' ORDER BY t.role"
+            }
             ReadSql::H => "SELECT coalesce(max(seq), 0) FROM events",
             ReadSql::SnapshotRunSpec => {
                 "SELECT r.spec_id, s.revision FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1"

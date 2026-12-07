@@ -58,15 +58,12 @@ pub struct UiProjection {
 /// Assemble `projection.ui` inside the caller's active read transaction at `watermark`.
 pub(super) fn read_in_tx(
     db: &dyn RouteReads,
-    run_id: &str,
-    project_id: &str,
-    watermark: i64,
-    team_revision: i64,
+    (run_id, project_id, watermark, team_revision): (String, String, i64, i64),
 ) -> Result<UiProjection, PersistError> {
     read_in_tx_counted(
         db,
-        run_id,
-        project_id,
+        &run_id,
+        &project_id,
         watermark,
         team_revision,
         &mut QueryStats::default(),
@@ -503,7 +500,7 @@ pub(super) fn debug_pause_ui_projection(run_id: &str, point: DebugUiProjectionRe
 }
 
 #[cfg(debug_assertions)]
-use debug_barrier::DebugAfterHArmed;
+pub(super) use debug_barrier::DebugAfterHArmed;
 
 /// DC-CR046e B-pre (see [`DebugUiProjectionReadPoint`]); the returned value disarms B-post.
 #[cfg(debug_assertions)]
