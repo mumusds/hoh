@@ -612,14 +612,45 @@ pub fn public_text(project: &Path, payload: &Value) -> R<String> {
     if let Some(text) = payload["text"].as_str() {
         return Ok(text.to_owned());
     }
+    // A part with no body (a gap, a tool's start) has neither.
+    let Some(refs) = payload["refs"].as_array() else {
+        return Ok(String::new());
+    };
     let mut joined = Vec::new();
-    for seg in payload["refs"].as_array().into_iter().flatten() {
-        let rel = seg["path"]
-            .as_str()
-            .ok_or("a public segment without its path")?;
-        joined.extend(std::fs::read(project.join(rel))?);
+    for seg in refs {
+        let (rel, sha) = (seg["path"].as_str(), seg["sha256"].as_str());
+        let (Some(rel), Some(sha)) = (rel, sha) else {
+            return Err(format!("a public segment without its path or sha256: {seg}").into());
+        };
+        // Only the object store's own file of the segment's digest (objects.rs `relative_path`, what public.rs
+        // `body` writes): no path outside it, no file whose bytes are not the ones the segment names.
+        if rel != hoh_core::objects::relative_path(sha) {
+            return Err(
+                format!("a public segment's path {rel} is not its object's ({sha})").into(),
+            );
+        }
+        let bytes = std::fs::read(hoh_core::objects::object_path(project, sha)?)?;
+        if hoh_core::specindex::digest(&bytes) != sha
+            || seg["bytes"].as_u64() != Some(bytes.len() as u64)
+        {
+            return Err(format!(
+                "a public segment's object {rel} is not the {} bytes of {sha}",
+                seg["bytes"]
+            )
+            .into());
+        }
+        joined.extend(bytes);
     }
-    Ok(String::from_utf8_lossy(&joined).into_owned())
+    let text = String::from_utf8(joined)
+        .map_err(|e| format!("a public body's segments are not UTF-8: {e}"))?;
+    if payload["sha256"].as_str() != Some(hoh_core::specindex::digest(text.as_bytes()).as_str()) {
+        return Err(format!(
+            "a public body's segments are not its text {}",
+            payload["sha256"]
+        )
+        .into());
+    }
+    Ok(text)
 }
 
 /// Everything the check observed, for the verdict file.
@@ -1213,6 +1244,16 @@ pub fn run_state(project: &Path, run_id: &str) -> R<(String, bool)> {
     ))
 }
 
+/// An attempt's cancel ladder: its escalation steps and its end (persistence/control.rs).
+const CANCEL_STEPS: [&str; 6] = [
+    "cancel.native_cancel",
+    "cancel.sigterm",
+    "cancel.sigkill",
+    "cancel.reaped",
+    "cancel.lost",
+    "cancel.unreaped",
+];
+
 #[derive(Debug)]
 pub struct CancelObserved {
     /// One TurnFacts per attempt row of the cancel task ([`turn::turn_attempts`]).
@@ -1330,12 +1371,22 @@ pub async fn cancel_turn(
             checks.push(("frame_identity", Class::PreFFact, judge::parts_locate_frames(&after, &bytes)));
             checks.push(("complete_with_native_end", Class::ProductAction,
                 judge::no_invented_complete(&after, |p| judge::native_end_after(&after, p, &bytes))));
-            checks.push(("raw_usage", Class::PreFFact, judge::raw_usage_holds(family_id(*family), &bytes, &after)));
+            // A pre-cancel fact (PreFFact): the frames the loop had read when it cancelled (its tail's position in this
+            // file; received_offset is the frame ordinal) and their parts. After the cancel the product publishes none
+            // of the agent's later frames, only the attempt's interrupted gap (persistence/public.rs `interrupted`).
+            let read = offsets.get(path).map_or(0, |o| usize::try_from(*o).unwrap_or(usize::MAX)).min(bytes.len());
+            let read_frames = bytes[..read].iter().filter(|b| **b == b'\n').count() as u64;
+            let read_parts: Vec<_> = after.iter().filter(|p| p.received_offset.is_some_and(|o| o < read_frames)).cloned().collect();
+            checks.push(("raw_usage", Class::PreFFact, judge::raw_usage_holds(family_id(*family), &bytes[..read], &read_parts)));
         }
-        let ladder = rows(project, &format!("SELECT seq, kind, created_at FROM events WHERE kind LIKE 'cancel.%' AND \
-            (json_extract(payload_json, '$.attempt_id') = {a} OR run_id = {r}) ORDER BY seq", a=quoted(&attempt), r=quoted(&run_id)))?;
+        let ladder = rows(project, &format!("SELECT seq, kind, created_at, json_extract(payload_json, '$.attempt_id') AS attempt_id \
+            FROM events WHERE kind LIKE 'cancel.%' AND (json_extract(payload_json, '$.attempt_id') = {a} OR run_id = {r}) ORDER BY seq",
+            a=quoted(&attempt), r=quoted(&run_id)))?;
         if facts.cancel.is_some() && pid.is_some() {
-            let kinds:Vec<_> = ladder.as_array().into_iter().flatten().filter_map(|e| e["kind"].as_str()).collect();
+            // The attempt's escalation steps and its end (persistence/control.rs: native_cancel, sigterm, sigkill, then
+            // reaped, lost or unreaped); its diagnostics and the run's cancel.workspace are no step of its ladder.
+            let kinds:Vec<_> = ladder.as_array().into_iter().flatten().filter(|e| e["attempt_id"] == attempt.as_str())
+                .filter_map(|e| e["kind"].as_str()).filter(|k| CANCEL_STEPS.contains(k)).collect();
             checks.push(("cancel_ladder", Class::ProductAction, if accepted && kinds.first() == Some(&"cancel.native_cancel") && kinds.last() == Some(&"cancel.reaped") { Ok(()) } else { Err(format!("accepted={accepted}; cancel ladder {kinds:?}")) }));
         }
         let prefix:Vec<_> = before.iter().map(|p| (p.seq,json!(p.text))).collect();
