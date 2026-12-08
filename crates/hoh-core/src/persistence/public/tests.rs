@@ -473,6 +473,26 @@ async fn test_011_05_every_public_gap_kind_is_indexed_with_its_attempts_session(
 /// assembled elsewhere (an inline, interrupted, unfinished, process-end or drain-lost gap alike).
 #[test]
 fn test_011_05_public_gap_events_have_one_builder() -> R {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("no crates dir")?;
+    let files = gap_sources(crates)?;
+    assert!(
+        files.len() > 50,
+        "the guard scans the workspace: {}",
+        files.len()
+    );
+    let (offenders, builder) = gap_offenders(crates, &files)?;
+    assert!(
+        offenders.is_empty(),
+        "public.gap built outside its builder: {offenders:?}"
+    );
+    assert_eq!(builder, 1, "one gap builder in persistence/public.rs");
+    Ok(())
+}
+
+/// The product `.rs` files of every crate under `crates` that [`test_011_05_public_gap_events_have_one_builder`] reads.
+fn gap_sources(crates: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
     fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
@@ -490,9 +510,6 @@ fn test_011_05_public_gap_events_have_one_builder() -> R {
         }
         Ok(())
     }
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or("no crates dir")?;
     let mut files = Vec::new();
     for entry in std::fs::read_dir(crates)? {
         let src = entry?.path().join("src");
@@ -500,14 +517,18 @@ fn test_011_05_public_gap_events_have_one_builder() -> R {
             sources(&src, &mut files)?;
         }
     }
-    assert!(
-        files.len() > 50,
-        "the guard scans the workspace: {}",
-        files.len()
-    );
+    Ok(files)
+}
+
+/// What [`test_011_05_public_gap_events_have_one_builder`] finds wrong in `files` (under `crates`), and how often
+/// persistence/public.rs builds the gap kind.
+fn gap_offenders(
+    crates: &std::path::Path,
+    files: &[std::path::PathBuf],
+) -> Result<(Vec<String>, usize), Box<dyn std::error::Error>> {
     let mut offenders = Vec::new();
     let mut builder = 0;
-    for file in &files {
+    for file in files {
         let text = std::fs::read_to_string(file)?;
         // An inline test module closes the file; its fixtures are not production payloads.
         let text = text
@@ -594,11 +615,30 @@ fn test_011_05_public_gap_events_have_one_builder() -> R {
             }
         }
     }
-    assert!(
-        offenders.is_empty(),
-        "public.gap built outside its builder: {offenders:?}"
-    );
-    assert_eq!(builder, 1, "one gap builder in persistence/public.rs");
+    Ok((offenders, builder))
+}
+
+/// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): the guard judges a file by how its parent declares it.
+/// The same file building a gap payload is an offender as a product module (`pub mod x;`) and not as a test module
+/// (`#[cfg(test)] mod x;`), whose file is compiled only into test builds.
+#[test]
+fn guard_testmod_public_gap_guard_leaves_a_test_module_file_out() -> R {
+    let text = "pub fn f() -> &'static str {\n    \"public.gap\"\n}\n";
+    for (declared, product) in [("pub mod", true), ("#[cfg(test)]\nmod", false)] {
+        let dir = tempfile::tempdir()?;
+        let crates = crate::source_tree::declared_tree(
+            dir.path(),
+            "hoh-core/src/persistence/x.rs",
+            declared,
+            text,
+        )?;
+        let (offenders, _) = gap_offenders(&crates, &gap_sources(&crates)?)?;
+        assert_eq!(
+            offenders.contains(&"hoh-core/src/persistence/x.rs: \"public.gap\" x1".to_owned()),
+            product,
+            "declared `{declared}`: {offenders:?}"
+        );
+    }
     Ok(())
 }
 

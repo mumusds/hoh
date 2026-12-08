@@ -400,7 +400,12 @@ async fn a_run_result_counts_requirements_accepted_under_the_runs_spec_not_crite
 
 /// The persistence module's product sources (test files and comments left out): (path, text).
 fn persistence_sources() -> R<Vec<(PathBuf, String)>> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    persistence_sources_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence"))
+}
+
+/// [`persistence_sources`] of the directory `dir` (a fixture tree in the guard's own test).
+fn persistence_sources_in(dir: &Path) -> R<Vec<(PathBuf, String)>> {
+    let dir = dir.to_path_buf();
     let mut found = Vec::new();
     let mut stack = vec![dir];
     while let Some(dir) = stack.pop() {
@@ -450,8 +455,18 @@ fn every_commit_of_the_writer_is_its_commit_function() -> R {
     // Decision 3, scan: `.commit()` appears in persistence's product code only in writer::commit (and its form for the
     // transactions that never were a fault point), each after `finish`, and in begin_host, which moves the host epoch
     // outside writer::begin (migrations commit with SQL of their own).
+    assert_eq!(
+        commit_violations(&persistence_sources()?),
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// The files of `sources` that call `.commit()` outside writer::commit, its unhooked form and begin_host, each as
+/// `path: count`.
+fn commit_violations(sources: &[(PathBuf, String)]) -> Vec<String> {
     let mut found = Vec::new();
-    for (path, text) in persistence_sources()? {
+    for (path, text) in sources {
         let mut rest = text.clone();
         for (file, function) in [
             ("writer.rs", "fn commit(tx: Transaction"),
@@ -459,7 +474,7 @@ fn every_commit_of_the_writer_is_its_commit_function() -> R {
             ("commands.rs", "fn begin_host("),
         ] {
             if path.ends_with(file)
-                && let Some(inside) = body(&text, function)
+                && let Some(inside) = body(text, function)
             {
                 assert_eq!(inside.matches(".commit()").count(), 1, "{function}");
                 assert!(
@@ -474,6 +489,31 @@ fn every_commit_of_the_writer_is_its_commit_function() -> R {
             found.push(format!("{}: {n}", path.display()));
         }
     }
-    assert_eq!(found, Vec::<String>::new());
+    found
+}
+
+/// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): the guard judges a file by how its parent declares it.
+/// The same file committing a transaction itself is found as a product module (`pub mod x;`) and not as a test module
+/// (`#[cfg(test)] mod x;`), whose file is compiled only into test builds.
+#[test]
+fn guard_testmod_commit_guard_leaves_a_test_module_file_out() -> R {
+    let text = "pub fn f(tx: Transaction) {\n    tx.commit().unwrap();\n}\n";
+    for (declared, product) in [("pub mod", true), ("#[cfg(test)]\nmod", false)] {
+        let dir = tempfile::tempdir()?;
+        let crates = crate::source_tree::declared_tree(
+            dir.path(),
+            "hoh-core/src/persistence/x.rs",
+            declared,
+            text,
+        )?;
+        let found = commit_violations(&persistence_sources_in(
+            &crates.join("hoh-core/src/persistence"),
+        )?);
+        assert_eq!(
+            found.iter().any(|v| v.ends_with("persistence/x.rs: 1")),
+            product,
+            "declared `{declared}`: {found:?}"
+        );
+    }
     Ok(())
 }

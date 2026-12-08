@@ -88,61 +88,68 @@ fn cr053_s1_item4_a_route_variant_references_its_statement() -> R {
     Ok(())
 }
 
-#[test]
-fn s5_impl5_703_every_stmtid_has_a_production_reference() -> R {
-    fn visit(dir: &std::path::Path, text: &mut String) -> std::io::Result<()> {
-        let owner = if dir.join("mod.rs").is_file() {
-            dir.join("mod.rs")
-        } else {
-            dir.with_extension("rs")
-        };
-        if !owner.is_file() {
-            return Ok(());
+/// The production text of the persistence sources under `dir` (`src/persistence`, or a fixture tree's in the guard's
+/// own test) that [`s5_impl5_703_every_stmtid_has_a_production_reference`] reads: every product file but query_sql's,
+/// in a directory whose module file exists, before its inline test module, comment lines left out.
+fn production_text(dir: &std::path::Path) -> R<String> {
+    let mut text = String::new();
+    visit(dir, &mut text)?;
+    Ok(text)
+}
+
+fn visit(dir: &std::path::Path, text: &mut String) -> std::io::Result<()> {
+    let owner = if dir.join("mod.rs").is_file() {
+        dir.join("mod.rs")
+    } else {
+        dir.with_extension("rs")
+    };
+    if !owner.is_file() {
+        return Ok(());
+    }
+    let source = std::fs::read_to_string(owner)?;
+    let test_modules = regex::Regex::new(
+        r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*);",
+    )
+    .unwrap();
+    let excluded: std::collections::BTreeSet<_> = test_modules
+        .captures_iter(&source)
+        .map(|c| c[1].to_owned())
+        .collect();
+    for e in std::fs::read_dir(dir)? {
+        let p = e?.path();
+        let name = p.file_name().unwrap().to_string_lossy();
+        if name == "query_sql"
+            || name == "query_sql.rs"
+            || name == "tests"
+            || name == "tests.rs"
+            || excluded.contains(p.file_stem().unwrap().to_string_lossy().as_ref())
+        {
+            continue;
         }
-        let source = std::fs::read_to_string(owner)?;
-        let test_modules = regex::Regex::new(
-            r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*);",
-        )
-        .unwrap();
-        let excluded: std::collections::BTreeSet<_> = test_modules
-            .captures_iter(&source)
-            .map(|c| c[1].to_owned())
-            .collect();
-        for e in std::fs::read_dir(dir)? {
-            let p = e?.path();
-            let name = p.file_name().unwrap().to_string_lossy();
-            if name == "query_sql"
-                || name == "query_sql.rs"
-                || name == "tests"
-                || name == "tests.rs"
-                || excluded.contains(p.file_stem().unwrap().to_string_lossy().as_ref())
+        if p.is_dir() {
+            visit(&p, text)?;
+        } else if p.extension().is_some_and(|e| e == "rs") {
+            let source = std::fs::read_to_string(&p)?;
+            for line in source
+                .split("#[cfg(test)]\nmod tests {")
+                .next()
+                .unwrap()
+                .lines()
             {
-                continue;
-            }
-            if p.is_dir() {
-                visit(&p, text)?;
-            } else if p.extension().is_some_and(|e| e == "rs") {
-                let source = std::fs::read_to_string(&p)?;
-                for line in source
-                    .split("#[cfg(test)]\nmod tests {")
-                    .next()
-                    .unwrap()
-                    .lines()
-                {
-                    if !line.trim_start().starts_with("//") {
-                        text.push_str(line);
-                        text.push('\n');
-                    }
+                if !line.trim_start().starts_with("//") {
+                    text.push_str(line);
+                    text.push('\n');
                 }
             }
         }
-        Ok(())
     }
-    let mut production = String::new();
-    visit(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence"),
-        &mut production,
-    )?;
+    Ok(())
+}
+
+#[test]
+fn s5_impl5_703_every_stmtid_has_a_production_reference() -> R {
+    let production =
+        production_text(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence"))?;
     let mut missing = Vec::new();
     let enum_source = include_str!("../../query_sql.rs")
         .split("enum StmtId {")
@@ -226,4 +233,37 @@ fn s5_impl5_800_recovery_statements_are_registered() {
         "register recovery event identity lookup"
     );
     assert!(body.contains("StmtId::SourceEventById"));
+}
+
+/// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): the guard judges a file by how its parent declares it.
+/// The same file referencing a statement is a production reference as a product module (`pub mod x;`) and not as a
+/// test module (`#[cfg(test)] mod x;`), whose file is compiled only into test builds.
+#[test]
+fn guard_testmod_stmtid_reference_guard_leaves_a_test_module_file_out() -> R {
+    let id = REGISTER.first().ok_or("a registered statement")?.id;
+    let text = format!("pub fn f() {{\n    let _ = StmtId::{id:?};\n}}\n");
+    // Its old exclusion was a text search: it missed a doc comment between the attribute and `mod`, and took an
+    // attribute in a comment for one.
+    for (declared, product) in [
+        ("pub mod", true),
+        ("#[cfg(test)]\nmod", false),
+        ("#[cfg(test)]\n/// Its tests.\nmod", false),
+        ("// #[cfg(test)] mod x;\npub mod", true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let crates = crate::source_tree::declared_tree(
+            dir.path(),
+            "hoh-core/src/persistence/x.rs",
+            declared,
+            &text,
+        )?;
+        let missing = unreferenced(&production_text(&crates.join("hoh-core/src/persistence"))?);
+        assert_eq!(
+            !missing.contains(&id),
+            product,
+            "declared `{declared}`: {id:?} missing {}",
+            missing.contains(&id)
+        );
+    }
+    Ok(())
 }

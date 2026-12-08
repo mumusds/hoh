@@ -1369,7 +1369,11 @@ fn hook_violations(source: &str) -> Vec<String> {
 
 /// Every product source file of the workspace, without unit-test files.
 fn product_sources() -> R<Vec<PathBuf>> {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    product_sources_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+}
+
+/// [`product_sources`] of the workspace whose `crates/` directory is `crates` (a fixture tree in the guard's own test).
+fn product_sources_in(crates: &Path) -> R<Vec<PathBuf>> {
     let mut found = Vec::new();
     let mut stack = vec![
         crates.join("hoh-core/src"),
@@ -1391,14 +1395,16 @@ fn product_sources() -> R<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// The product implements each fault hook only with its no-op type, which keeps the trait's no-op defaults: every
-/// implementation that makes a fault is in a test target (CR-006 F2, F4).
-#[test]
-fn only_the_no_op_fault_hooks_are_in_product_code() -> R {
+/// The hook rule's violations, each as `path: violation`, and how often each hook's product type is implemented with
+/// no body.
+type HookFindings = (Vec<String>, std::collections::BTreeMap<&'static str, usize>);
+
+/// [`HookFindings`] of the product source files `files`.
+fn hook_guard(files: &[PathBuf]) -> R<HookFindings> {
     let mut seen = std::collections::BTreeMap::new();
     let mut violations = Vec::new();
-    for path in product_sources()? {
-        let source = std::fs::read_to_string(&path)?;
+    for path in files {
+        let source = std::fs::read_to_string(path)?;
         for v in hook_violations(&source) {
             violations.push(format!("{}: {v}", path.display()));
         }
@@ -1408,6 +1414,39 @@ fn only_the_no_op_fault_hooks_are_in_product_code() -> R {
             }
         }
     }
+    Ok((violations, seen))
+}
+
+/// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): the guard judges a file by how its parent declares it.
+/// The same file implementing a fault hook with another type is a violation as a product module (`pub mod x;`) and not
+/// as a test module (`#[cfg(test)] mod x;`), whose file is compiled only into test builds.
+#[test]
+fn guard_testmod_hook_guard_leaves_a_test_module_file_out() -> R {
+    for (declared, product) in [("pub mod", true), ("#[cfg(test)]\nmod", false)] {
+        let dir = tempfile::tempdir()?;
+        let crates = common::source_tree::declared_tree(
+            dir.path(),
+            "hoh-app/src/host/x.rs",
+            declared,
+            "impl HostHooks for Sneaky {}\n",
+        )?;
+        let (violations, _) = hook_guard(&product_sources_in(&crates)?)?;
+        assert_eq!(
+            violations
+                .iter()
+                .any(|v| v.ends_with("host/x.rs: impl HostHooks for Sneaky")),
+            product,
+            "declared `{declared}`: {violations:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The product implements each fault hook only with its no-op type, which keeps the trait's no-op defaults: every
+/// implementation that makes a fault is in a test target (CR-006 F2, F4).
+#[test]
+fn only_the_no_op_fault_hooks_are_in_product_code() -> R {
+    let (violations, seen) = hook_guard(&product_sources()?)?;
     assert_eq!(violations, Vec::<String>::new());
     assert_eq!(
         seen,

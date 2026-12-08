@@ -2030,7 +2030,12 @@ fn global_problems(tree: &Tree, src: &Sources) -> Vec<String> {
 /// persistence cannot run SQL (lib.rs also forbids clippy's disallowed SQLite methods there). The
 /// clippy canary, compiled only under `--cfg hoh_clippy_canary` (AC-062-05), is the one exception.
 fn sql_outside_persistence() -> R<Vec<String>> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    sql_outside_persistence_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
+}
+
+/// [`sql_outside_persistence`] of the crate source directory `root` (a fixture tree in the guards' own test).
+fn sql_outside_persistence_in(root: &Path) -> R<Vec<String>> {
+    let root = root.to_path_buf();
     let mut files = Vec::new();
     rs_files(&root, &mut files)?;
     let mut out = Vec::new();
@@ -3431,4 +3436,44 @@ fn dc_typed_g6_p05_phantom_test_impl_is_not_the_part_count_observers_gate() -> R
         "#[cfg(debug_assertions)]\n#[cfg(test)]\nimpl ReviewBlank2 for u8 {}\n",
         "public::open::DebugPartCount",
     )
+}
+
+/// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): the guards that read [`rs_files`] judge a file by how
+/// its parent declares it. The same file is found as a product module (`pub mod x;`) and not as a test module
+/// (`#[cfg(test)] mod x;`), whose file is compiled only into test builds: a `macro_rules!` in persistence
+/// ([`global_problems`]), and rusqlite outside persistence ([`sql_outside_persistence`]).
+#[test]
+fn guard_testmod_call_chain_guards_leave_a_test_module_file_out() -> R {
+    for (declared, product) in [("pub mod", true), ("#[cfg(test)]\nmod", false)] {
+        let dir = tempfile::tempdir()?;
+        let crates = crate::source_tree::declared_tree(
+            dir.path(),
+            "hoh-core/src/persistence/x.rs",
+            declared,
+            "macro_rules! m {\n    () => {};\n}\npub fn f() {}\n",
+        )?;
+        let src = sources(&crates.join("hoh-core/src/persistence"))?;
+        let found = global_problems(&tree(&src)?, &src);
+        assert_eq!(
+            found.contains(&"x.rs: a macro_rules! in persistence".to_owned()),
+            product,
+            "declared `{declared}`: {found:?}"
+        );
+        let dir = tempfile::tempdir()?;
+        let crates = crate::source_tree::declared_tree(
+            dir.path(),
+            "hoh-core/src/x.rs",
+            declared,
+            "pub fn f(c: &rusqlite::Connection) {}\n",
+        )?;
+        let found = sql_outside_persistence_in(&crates.join("hoh-core/src"))?;
+        assert_eq!(
+            found
+                .iter()
+                .any(|v| v.ends_with("x.rs: rusqlite outside persistence")),
+            product,
+            "declared `{declared}`: {found:?}"
+        );
+    }
+    Ok(())
 }

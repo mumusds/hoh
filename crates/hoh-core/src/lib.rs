@@ -119,3 +119,12 @@ pub mod mode;
 
 #[forbid(clippy::disallowed_methods)]
 pub mod public_output;
+
+/// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): the source guards' one classifier of test code, and
+/// its tests; compiled only into test builds.
+#[cfg(test)]
+#[forbid(clippy::disallowed_methods)]
+mod source_tree;
+#[cfg(test)]
+#[forbid(clippy::disallowed_methods)]
+mod source_tree_tests;

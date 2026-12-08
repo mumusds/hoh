@@ -38,6 +38,10 @@ mod reconcile;
 mod runner;
 pub(crate) mod spec;
 mod suites;
+// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): the source guards' one classifier of test code, the
+// same bytes as hoh-core's `src/source_tree.rs`.
+#[cfg(test)]
+mod source_tree;
 #[cfg(test)]
 mod tests;
 mod watchdog;
