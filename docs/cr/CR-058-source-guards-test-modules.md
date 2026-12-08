@@ -1,0 +1,152 @@
+# CR-058 · 源码守卫的测试代码判定：一个分类器认出只在 cfg(test) 下编译的模块文件
+
+ID：CR-058
+状态：DRAFT
+批准人：待定。独立审查判定不放宽（无 critical/high）后，由 lead（CTO）依 CR-003 D1 批准；审查认定某处是放宽或拿不准时，交项目所有者批准（docs/21）
+日期：2026-12-08
+基线：起草于 `task/M4-guard-testmod`，分支起点 `main` `0f7fcaa9`。不改任何受锁文件，不 relock，不登记入锁（先例 CR-020、CR-034、CR-051、CR-053）。不改 `tests/check-plan.json`、release-policy、gate、阈值、`scripts/product/` 的扫描器与清单；不改任何守卫的允许清单、计数或失败消息。
+关联：REQ-062、REQ-015，CR-003 D1，CR-046（unchanged-source-guards、fixture-placement 两节），CIRF-53（同一实现、同字节两份文件的先例），M2T01R-67（persistence_scan 对模块文件的规则），lead 记录 `.hoh-dev/m4t08/s1-lead-decisions.md` 2026-12-08 16:55 与 17:55 两条。
+
+## 背景
+
+2026-12-08 T08-S2 的开发者 pre-pr（`64bf773d`）在 workspace 步骤失败：hoh-core `persistence::hold::tests::the_recovery_facts_are_named_only_by_their_module` 报 `crates/hoh-client/src/tui/style_tests.rs names candidate.stale`。`style_tests.rs` 是 `tui.rs` 以 `#[cfg(test)] mod style_tests;` 声明的测试模块，它的时间线夹具用真实事件类型 `candidate.stale` 显示 STALE 标记。
+
+根因（lead）：这个守卫和其他读“产品源码”的源码守卫，只凭两样东西排除测试代码：文件名 `tests.rs`，以及行内的 `#[cfg(test)]\nmod tests {`。用别的名字在外部文件中声明的测试模块（`#[cfg(test)] mod style_tests;`、`mouse_tests`、`keyboard_tests`、`capability_tests`、`hold_tests`、`ui/cr046.rs`、`ui/producers.rs` 等），以及测试模块目录下的文件（如 `config/ui_save/tests/s1.rs`），都被当作产品代码读入。测试一旦写出被守卫的字面量，守卫就误报。这是既有的误分类，与 T08-S2 的改动无关。
+
+## 变更
+
+### 1. 规则（每个源码遍历器都用这一条）
+
+一个 `.rs` 文件是测试代码、不计入产品源码，当且仅当它只在 `cfg(test)` 下编译：
+
+1. 文件名是 `tests.rs`（与今天相同）；
+2. 它是某个模块的文件，而该模块由父模块文件中的条目声明：属性中恰好有 `#[cfg(test)]`（或蕴含 test 的 `#[cfg(all(test, ...))]`），后面是 `mod <name>;`；或者是 `mod tests;`；或者声明位于一个本身是测试代码的行内模块里（如 `#[cfg(test)] mod tests { mod child; }`）。文件位置按 Rust 标准布局解析：父文件是 `lib.rs`、`main.rs`、`mod.rs`（在 `<dir>/`）时为 `<dir>/<name>.rs` 或 `<dir>/<name>/mod.rs`；父文件是 `a.rs` 时为 `a/<name>.rs` 或 `a/<name>/mod.rs`；行内模块的名字依次加入路径；
+3. 它位于上述测试模块的目录之下（该模块的全部子模块）。
+
+行内 `#[cfg(test)] mod tests {` 仍按各守卫今天的方式剥除，不变。
+
+不是测试代码：`#[cfg(any(test, ...))]`、`#[cfg(feature = ...)]`、`#[cfg(not(test))]`、`#[cfg(debug_assertions)]`（例如 `object_lifecycle.rs` 的 `#[cfg(debug_assertions)] mod fixtures;`、`persistence/mod.rs` 的 `#[cfg(debug_assertions)] mod get_run_trace;` 仍是产品代码），以及只出现在注释或字符串字面量里的属性或声明。声明按代码读取：分类器用守卫自己的词法函数 `skip_rust_literal_or_comment`（原在 `persistence/hold/tests.rs`，本 CR 把它移入分类器文件，hold 的守卫从那里引用同一个函数），不做原始文本搜索。`#[cfg(test)]` 与 `mod` 之间的文档注释、普通注释和其他属性不影响判定；两者之间若出现别的条目（如 `fn`、`const`），属性归那个条目。
+
+### 2. 失败即拒绝（fail closed）
+
+下列情形，分类器返回一个指名文件和行号的错误，守卫因此失败，绝不猜测：
+
+- 模块声明带 `path` 属性（`#[path = ...]`，或 `cfg_attr(..., path = ...)`）——不论这个模块是不是测试模块：`path` 可以把产品代码放到一个按名字会被判为测试代码的文件里；
+- 测试模块的文件不存在（两个候选位置都没有）；
+- 测试模块有两个候选文件（`<name>.rs` 与 `<name>/mod.rs` 同时存在）；
+- 测试模块在非模块块（函数体、`impl`、宏调用等）内以 `mod <name>;` 声明；
+- 括号不配对；
+- 遍历的目录不在某个 crate 的 `src/`（含 `lib.rs` 或 `main.rs` 的目录）之下，或不存在。
+
+在 `main` `0f7fcaa9` 的真实源码树上，四个 crate 都无错误地完成分类（测试 `guard_testmod_the_real_tree_classifies_and_its_moved_files_are_listed`）。
+
+### 3. 分类器放在哪里、各遍历器如何使用（设计）
+
+- 唯一实现：`crates/hoh-core/src/source_tree.rs`，由 `lib.rs` 以 `#[cfg(test)] #[forbid(clippy::disallowed_methods)] mod source_tree;` 声明，只编进测试构建。对外只有 `product_files(dir)`（`dir` 下按规则判为产品代码的 `.rs` 文件，排序；读整个 `src/` 树，因为父模块可能在 `dir` 之上）、词法函数 `skip_rust_literal_or_comment`，以及守卫测试用的夹具函数 `write_tree`、`declared_tree`。它的测试在 `crates/hoh-core/src/source_tree_tests.rs`（同样以 `#[cfg(test)]` 声明）。
+- 跨 crate 共享：hoh-app 的集成测试只能看到 hoh-core 的公开接口，而 persistence_scan（AC-062-05）拒绝 `#[path]` 与 `include!`。不新增产品代码就无法让两个 crate 共用一个文件，因此沿用 CIRF-53 的做法：同一实现、同样的字节，放在三处——`crates/hoh-core/src/source_tree.rs`（hoh-core 单元测试）、`crates/hoh-app/src/host/source_tree.rs`（hoh-app 单元测试，`host/mod.rs` 以 `#[cfg(test)] mod source_tree;` 声明）、`crates/hoh-app/tests/common/source_tree.rs`（hoh-app 集成测试，`common/mod.rs` 声明；`m3t10.rs` 为此加 `mod common;`）。hoh-core 的单元测试 `guard_testmod_the_classifier_copies_are_the_same_bytes` 逐字节比较三者，任何一份被单独改动即失败。不是第二份手写实现。
+- 每个遍历器改为调用 `product_files`，并拆成“读树”与“判定”两部分（`*_in(crates)` 与守卫自己的判定函数），以便守卫测试在夹具树上走同一条路径；真实树上的断言、允许清单、计数和消息不变。
+
+### 4. 遍历器清单（全部替换为同一个分类器）
+
+| 遍历器（`main` 上） | 守卫 | 旧的排除方式 | 现在 |
+|---|---|---|---|
+| `persistence/hold/tests.rs` `product_sources`（l.522） | `every_events_insert_is_the_insert_function`、`kind_registry_source_guard_rejects_bypasses`、`debug_fixture_seams_stay_out_of_the_production_call_graph`、`test_013_04_*` 两个（`scan_event_write_guard`、`scan_registry_guard`）；`kind_registry_completeness_derived_from_code`（`referenced_variants`）；`every_read_of_a_record_kind_by_run_goes_through_of_run`；`the_recovery_facts_are_named_only_by_their_module`；`s2_fix3_*`、`s2_fix4_*`（`scan_chain_facts_guard`） | 只排除 `tests.rs`；`tests/` 目录下的文件也读入 | `product_files`，四个 crate |
+| `persistence/need/tests.rs` `product_sources`（l.283） | `every_need_decision_is_written_here_and_read_only_where_listed` | 只排除 `tests.rs` | `product_files`，hoh-core 与 hoh-app |
+| `persistence/admission/tests.rs` `sources`（l.14） | `test_031_04_every_attempt_creating_path_goes_through_the_admission`、`test_028_03_the_dirty_file_hold_is_judged_in_the_admission_only` | `tests.rs` 与名为 `tests` 的目录 | `product_files`，`crates/*/src` |
+| `persistence/public/tests.rs` `test_011_05` 内的 `sources`（l.477） | `test_011_05_public_gap_events_have_one_builder` | `tests.rs` 与 `tests` 目录 | `gap_sources` 用 `product_files` |
+| `persistence/results/tests.rs` `persistence_sources`（l.402） | `every_commit_of_the_writer_is_its_commit_function` | 只排除 `tests.rs` | `product_files`，`src/persistence` |
+| `persistence/query_sql/tests/call_chain.rs` `rs_files`（l.127） | getRun 调用链诸测试（`text_guard`、`global_problems`）与 `sql_outside_persistence` | `tests.rs` 与 `tests` 目录 | `product_files` |
+| `persistence/query_sql/tests/completeness.rs` `visit`（l.93） | `s5_impl5_703_every_stmtid_has_a_production_reference` | `tests.rs`、`tests` 目录，以及对父文件做正则搜索 `#\[cfg\(test\)\]\s*…mod name;`（漏掉中间的文档注释与 `cfg(all(test, ..))`，又把注释里的属性当真） | `product_files`；保留它原有的“目录须有模块文件”“跳过 query_sql”两条 |
+| `crates/hoh-app/tests/host.rs` `product_sources`（l.1371） | `only_the_no_op_fault_hooks_are_in_product_code` | 只排除 `tests.rs` | `common::source_tree::product_files` |
+| `crates/hoh-app/tests/verification.rs` `cr044_201_*` 内的 `sources`（l.3174） | `cr044_201_acceptance_producer_closure_requires_review_for_new_callers` | `tests.rs` 与 `tests` 目录 | `acceptance_producers` 用 `product_files` |
+| `crates/hoh-app/tests/m3t10_fixes/budget_sites.rs` `sources`（l.3） | `test_023_01_dc_budget_call_sites_use_one_view`、`test_023_01_dc3_*`、`test_023_01_dc4_*` | `tests.rs` 与 `tests` 目录 | `product_files` |
+| `crates/hoh-app/src/host/begun.rs` `scan::sources`（l.594） | `every_spawn_the_host_runs_goes_through_begun_or_is_allowed_with_its_reason` | `tests.rs` 与 `tests` 目录 | `scanned` 用 `host::source_tree::product_files` |
+
+清点过、不属于本规则的遍历器（不改）：
+
+- `crates/hoh-client/src/width/embedded.rs` `collect_rs_files_recursive`：读 `width/` 下全部 `.rs`，测试文件也读（`width.rs` 以 `#[cfg(test)] mod acceptance_pure;` 声明的文件也在内），比本规则更严；改用本规则会让它少读 `acceptance_pure.rs`，本 CR 不做，留给 lead 决定。
+- `crates/hoh-app/src/host/processes.rs` 的非 dumpable 进程扫描、`crates/hoh-app/tests/world/mod.rs` 的 `collect_rs`：按设计扫描测试代码。
+- `crates/hoh-client/tests/ui_glyph_inventory.rs`：读 rustc 的 MIR，cfg 由编译器求值，不是文本遍历器。
+- `scripts/product/` 的 Python 扫描器：只有 `persistence_scan.py` 有测试代码判定；它的 check 4 按 M2T01R-67 有意把模块文件（连 `#[cfg(test)] mod tests;` 的文件在内）都当作产品代码，比本规则更严，是已记录的决定，不属于同一误分类，不改。`spawn_scan.py` 由 clippy 按类型解析找进程启动点，cfg 由编译器求值；`machine_path_scan.py` 不区分测试代码。
+
+## 不放宽
+
+- 这些守卫声明的范围本来就是产品代码：`tests.rs` 与行内测试模块今天已被排除。本 CR 只把同样只在 `cfg(test)` 下编译、却因名字不同而被读入的文件排除，规则只认蕴含 test 的 cfg（`any(test, ..)` 等不算），声明按代码读取（注释、字符串里的属性不算），说不清的情形一律报错。
+- 真实树上由产品变为测试代码的文件（`main` `0f7fcaa9`，相对旧规则“除 `tests.rs` 外全部”；声明行见下表）每个都只在 `cfg(test)` 下编译：
+
+
+| 文件（`crates/` 下） | 声明它的条目 | 依据 |
+|---|---|---|
+| `hoh-agents/src/frame/tests/responsiveness.rs` | `hoh-agents/src/frame.rs:612` `mod responsiveness;`，位于 `frame.rs:610-611` 的行内 `#[cfg(test)] mod tests {` 里 | 规则 2（声明在测试行内模块里） |
+| `hoh-agents/src/probe/capability_tests.rs` | `hoh-agents/src/probe.rs:3746-3747` `#[cfg(test)] mod capability_tests;` | 规则 2 |
+| `hoh-agents/src/probe/compat_tests.rs` | `hoh-agents/src/probe.rs:3749-3750` `#[cfg(test)] mod compat_tests;` | 规则 2 |
+| `hoh-agents/src/probe/sandbox_tests.rs` | `hoh-agents/src/probe.rs:3752-3753` `#[cfg(test)] mod sandbox_tests;` | 规则 2 |
+| `hoh-agents/src/public_stream/hold_tests.rs` | `hoh-agents/src/public_stream.rs:1894-1895` `#[cfg(test)] mod hold_tests;` | 规则 2 |
+| `hoh-app/src/gate/tests/output.rs` | `hoh-app/src/gate/tests.rs:92` `mod output;`；`tests.rs` 由 `gate.rs:595-596` `#[cfg(test)] mod tests;` 声明 | 规则 3 |
+| `hoh-client/src/block_export/tests/fix1.rs` | `hoh-client/src/block_export/tests.rs:18` `mod fix1;`；`block_export.rs:8-9` `#[cfg(test)] mod tests;` | 规则 3 |
+| `hoh-client/src/tui/app/input_store_tests.rs` | `hoh-client/src/tui/app.rs:6222-6223` `#[cfg(test)] mod input_store_tests;` | 规则 2 |
+| `hoh-client/src/tui/app/keyboard_tests.rs` | `hoh-client/src/tui/app.rs:6225-6226` `#[cfg(test)] mod keyboard_tests;` | 规则 2 |
+| `hoh-client/src/tui/app/wheel_tests.rs` | `hoh-client/src/tui/app.rs:6228-6229` `#[cfg(test)] mod wheel_tests;` | 规则 2 |
+| `hoh-client/src/tui/app/keybinding_tests.rs` | `hoh-client/src/tui/app.rs:6231-6232` `#[cfg(test)] mod keybinding_tests;` | 规则 2 |
+| `hoh-client/src/tui/mouse_tests.rs` | `hoh-client/src/tui.rs:17-18` `#[cfg(test)] mod mouse_tests;` | 规则 2 |
+| `hoh-client/src/width/acceptance_pure.rs` | `hoh-client/src/width.rs:21-22` `#[cfg(test)] mod acceptance_pure;` | 规则 2 |
+| `hoh-core/src/config/ui_save/tests/s1.rs` | `hoh-core/src/config/ui_save.rs:2923` `mod s1;`，位于 `ui_save.rs:1344-1345` 的行内 `#[cfg(test)] mod tests {` 里 | 规则 2（声明在测试行内模块里） |
+| `hoh-core/src/persistence/evidence_page/tests/cache.rs` | `evidence_page/tests.rs:1554` `mod cache;`；`evidence_page.rs:819-820` `#[cfg(test)] mod tests;` | 规则 3 |
+| `hoh-core/src/persistence/input_page/tests/cache.rs` | `input_page/tests.rs:724` `mod cache;`；`input_page.rs:764-765` `#[cfg(test)] mod tests;` | 规则 3 |
+| `hoh-core/src/persistence/query_sql/tests/admission.rs` | `query_sql/tests.rs:1256` `mod admission;`；`query_sql.rs:625-626` `#[cfg(test)] pub(super) mod tests;` | 规则 3 |
+| `hoh-core/src/persistence/query_sql/tests/call_chain.rs` | `query_sql/tests.rs:1257` `mod call_chain;`（同上） | 规则 3 |
+| `hoh-core/src/persistence/query_sql/tests/completeness.rs` | `query_sql/tests.rs:1258` `mod completeness;`（同上） | 规则 3 |
+| `hoh-core/src/persistence/query_sql/tests/typed.rs` | `query_sql/tests.rs:1259` `mod typed;`（同上） | 规则 3 |
+| `hoh-core/src/persistence/spec_review/open.rs` | `hoh-core/src/persistence/spec_review.rs:859-860` `#[cfg(test)] mod open;` | 规则 2 |
+| `hoh-core/src/persistence/timeline/tests/progress.rs` | `timeline/tests.rs:924` `mod progress;`；`timeline.rs:980-981` `#[cfg(test)] mod tests;` | 规则 3 |
+| `hoh-core/src/persistence/ui/audit.rs` | `hoh-core/src/persistence/ui.rs:10-11` `#[cfg(test)] pub(super) mod audit;` | 规则 2 |
+| `hoh-core/src/persistence/ui/cr046.rs` | `hoh-core/src/persistence/ui.rs:14-15` `#[cfg(test)] mod cr046;` | 规则 2 |
+| `hoh-core/src/persistence/ui/producers.rs` | `hoh-core/src/persistence/ui.rs:16-17` `#[cfg(test)] mod producers;` | 规则 2 |
+| `hoh-core/src/persistence/ui_task/tests/cache.rs` | `ui_task/tests.rs:604` `mod cache;`；`ui_task.rs:237-238` `#[cfg(test)] mod tests;` | 规则 3 |
+
+本 CR 新增的 `hoh-core/src/source_tree.rs`（`lib.rs` `#[cfg(test)] … mod source_tree;`）、`hoh-core/src/source_tree_tests.rs`（同上）、`hoh-app/src/host/source_tree.rs`（`host/mod.rs` `#[cfg(test)] mod source_tree;`）也按规则 2 判为测试代码。上表来自 `guard_testmod_the_real_tree_classifies_and_its_moved_files_are_listed` 在 `0f7fcaa9` 加本 CR 的树上打印的清单（新旧两个规则之差共 29 个文件，含本 CR 新增的 3 个；`.hoh-dev/self-tests/guard-testmod/iter-24.log`），声明行由人工逐个核对。该测试断言四个 crate 都能无错误地分类、根文件是产品代码、新规则判为产品的文件旧规则也判为产品（只会移出，不会移入）；它打印而不断言清单本身，以后新增测试模块文件不会让它失败。产品代码中按 cfg 声明、仍算产品的模块有 `#[cfg(debug_assertions)] mod get_run_trace;`、`#[cfg(debug_assertions)] mod fixtures;`、`#[cfg(hoh_clippy_canary)] mod clippy_canary;`，它们不蕴含 test，仍被各守卫读取。
+
+各守卫的旧过滤范围不同（见上节清单），因此对某一个守卫，实际“移出”的是上表中它的旧过滤没有排除的那部分：只排除 `tests.rs` 的守卫（hold、need、results、host.rs）移出全部适用的文件；还排除 `tests` 目录的守卫（admission、public、call_chain、completeness、verification、budget、begun）只移出不在 `tests/` 目录下的文件（`*_tests.rs`、`acceptance_pure.rs`、`spec_review/open.rs`、`ui/audit.rs`、`ui/cr046.rs`、`ui/producers.rs`）。
+
+- 没有任何允许清单、计数或消息被改；`main` 上每个守卫在新分类下仍以同样的清单通过（证据见“验证”）。completeness 守卫的方向相反（要求产品代码引用每个 `StmtId`）：测试代码不再算作产品引用，只会更严。
+- 新的失败路径（`path` 属性、缺文件、双候选、非模块块中的测试模块、括号不配对）只会让守卫多失败。
+
+## 影响
+
+- CR-046 的 unchanged-source-guards 一节的 `rg` 命令（模式 `fn product_sources|name != "tests.rs"|n != "tests.rs"|...`，范围 `admission/tests.rs` 与 `hold/tests.rs`）在 `main` `0f7fcaa9` 上命中 7 行（`admission/tests.rs:37` `name != "tests.rs"`、`:101`；`hold/tests.rs:523` `fn product_sources`、`:538` `n != "tests.rs"`、`:1210`、`:2118`、`:4010`）。本 CR 之后仍是 7 行，exit 0，但组成变了：两行 `!= "tests.rs"` 过滤随旧遍历器一起消失；新增 `hold/tests.rs:529` `fn product_sources_in`（被模式 `fn product_sources` 匹配）与 `:3926` 一行指向 `the_recovery_facts_are_named_only_by_their_module` 的文档注释；其余 5 行是同一批函数，只是行号移动（`admission/tests.rs:94`；`hold/tests.rs:524`、`:1106`、`:2014`、`:3914`）。日志 `.hoh-dev/self-tests/guard-testmod/cr046-rg-main.log`、`cr046-rg-green.log`。CR-046 已锁定，不改；该节记录的是 CR-046 当时“这些守卫未改”的事实，本 CR 有意改了这些守卫的遍历器（不改判定、清单与消息），行数相同不代表内容相同。
+- CR-046 fixture-placement 一节所说的 `ui/cr046.rs`、`ui/producers.rs` 是以 `#[cfg(test)] mod` 声明的测试模块文件，本 CR 之后它们按测试代码处理，与该节的意图一致。
+- 产品行为不变：只改测试代码、测试辅助代码与本 CR；新增的三个分类器文件与 `source_tree_tests.rs` 只在 `cfg(test)` 下编译（由本规则自己也判为测试代码）。
+
+## 验证
+
+所有日志在 `.hoh-dev/self-tests/guard-testmod/`（下称 `$L`）。红提交 `M4: GUARD-TESTMOD red: …`，绿提交 `M4: GUARD-TESTMOD green: …`（按提交标题引用）。
+
+### 1. 先红：夹具测试（不读、不写已提交的产品文件）
+
+- 分类器（`crates/hoh-core/src/source_tree_tests.rs`，每个测试在 `tempfile::tempdir()` 的临时目录里写出夹具树）：`guard_testmod_a_cfg_test_module_file_is_test_code_and_a_plain_module_is_product`（`x_tests`、普通 `helper`）、`guard_testmod_every_file_under_a_test_module_is_test_code`（`t/a.rs`、`t/b/c.rs`、`mod.rs` 形式、行内测试模块里的声明）、`guard_testmod_only_a_cfg_that_implies_test_makes_test_code`（`all(test, ..)` 是；`any(test, ..)`、`feature`、`not(test)`、`debug_assertions` 不是）、`guard_testmod_an_attribute_in_a_comment_or_a_string_is_text`、`guard_testmod_doc_comments_and_other_attributes_between_cfg_test_and_mod`、`guard_testmod_the_classifier_fails_closed`（`#[cfg(test)] #[path = "w.rs"] mod w;`、`cfg_attr` 里的 `path`、产品模块上的 `path`、缺文件、双候选、函数体内的测试模块、括号不配对七种情形，错误消息须以文件与行号开头）、`guard_testmod_tests_rs_is_test_code_and_a_directory_outside_src_is_refused`。
+- 每个守卫一个测试，走守卫自己的判定函数、在夹具树上：产品文件写出守卫的字面量仍失败；`#[cfg(test)] mod x_tests;` 的文件写出同样的字面量不再失败：`persistence::hold::tests::guard_testmod_hold_guards_leave_a_test_module_file_out`（events 插入、kind 注册、注册完整性、按 run 读记录、恢复事实、链上事实六个判定）、`persistence::need::tests::guard_testmod_need_guard_leaves_a_test_module_file_out`、`persistence::admission::tests::guard_testmod_admission_guards_leave_a_test_module_file_out`、`persistence::public::tests::guard_testmod_public_gap_guard_leaves_a_test_module_file_out`、`persistence::results::tests::guard_testmod_commit_guard_leaves_a_test_module_file_out`、`persistence::query_sql::tests::call_chain::guard_testmod_call_chain_guards_leave_a_test_module_file_out`、`persistence::query_sql::tests::completeness::guard_testmod_stmtid_reference_guard_leaves_a_test_module_file_out`、hoh-app 的 `host::begun::scan::guard_testmod_spawn_scan_leaves_a_test_module_file_out`、`host.rs` 的 `guard_testmod_hook_guard_leaves_a_test_module_file_out`、`verification.rs` 的 `guard_testmod_acceptance_producer_guard_leaves_a_test_module_file_out`、`m3t10_fixes::budget_sites::guard_testmod_budget_guards_leave_a_test_module_file_out`。
+- 红提交里分类器文件是旧规则（只排除 `tests.rs` 与 `tests/` 目录），守卫已拆成“读树 + 判定”；这些测试在红提交的二进制上运行，日志 `$L/slot*/red-*.log`。
+
+### 2. 真实树
+
+- `guard_testmod_the_real_tree_classifies_and_its_moved_files_are_listed`：四个 crate 无错误分类，打印移出清单（`$L/iter-24.log`，上表）。
+- 现有守卫在新分类下以同样的允许清单通过：hoh-core lib 全量、hoh-app `--lib`、`--test host`、`--test verification`、`--test m3t10 -- m3t10_fixes::`，以及分类器与守卫测试各 5 遍（`$L/slot*/rep*.log`）。
+- `guard_testmod_the_classifier_copies_are_the_same_bytes`：三份分类器同字节。
+
+### 3. 变异测试
+
+每个变异体是绿提交加一处改动后单独构建的 hoh-core lib 测试二进制（`$L/mutant-build/m*.diff`），对着点名的测试运行，测试失败即被杀死（`$L/slot*/m*.log`）：
+
+| 变异体 | 改动 | 杀死它的测试 |
+|---|---|---|
+| M1 | 忽略规则 2：`#[cfg(test)]` 不再让 `mod x;` 成为测试模块 | `source_tree_tests::guard_testmod_a_cfg_test_module_file_is_test_code_and_a_plain_module_is_product` |
+| M2 | 把 `cfg(any(test, ..))` 当作蕴含 test | `source_tree_tests::guard_testmod_only_a_cfg_that_implies_test_makes_test_code` |
+| M3 | 注释里的属性当作代码 | `source_tree_tests::guard_testmod_an_attribute_in_a_comment_or_a_string_is_text` |
+| M4 | 删去 `path` 属性的拒绝 | `source_tree_tests::guard_testmod_the_classifier_fails_closed` |
+| M5 | need 的遍历器保留旧过滤（红提交的 `need/tests.rs`） | `persistence::need::tests::guard_testmod_need_guard_leaves_a_test_module_file_out` |
+
+### 4. 命令
+
+- 构建与 clippy（不占测试槽）：`python3 scripts/product/m4measure shared -- cargo clippy --workspace --all-targets --locked -- -D warnings`（`$L/green-clippy.log`，exit 0）；`cargo fmt --all -- --check`；`bash scripts/product/static.sh`（`$L/green-static.log`，exit 0：persistence_scan PASS、machine-path-scan clean、spawn-scan 433 个文件各在一类）。
+- 测试与 bundle 在测试槽里：`flock /home/ai/dev/.hoh-test-slot.lock python3 scripts/product/m4measure shared -- timeout <秒> bash <会话脚本>`，每个单元的命令、退出码与时间在 `$L/slot*/cells.txt`；单个测试的迭代运行记录在 `$L/iterations.txt`。
+- `bash scripts/check.sh --bundle`（`$L/slot*/bundle*.log`）。
