@@ -36,7 +36,7 @@
 原生 session_id/threadId/turnId 由既有 adapter 校验；公开记录的 HoH session/role/epoch/config/spec 从持久 Attempt 取值，不直接把原生 session 字符串当 HoH 身份。
 
 这些白名单已接到 adapter → runner → Persistence；四种模式均由 integration 中的产品 runner fixture 驱动。
-Claude stream_event、Pi auto_compaction_*、各版本缺失的 wait 活动和表外字段保持 unsupported/unmapped，按 `(attempt, frame_kind)` 聚合计数并记录 `frame_kind` 与 `count`。
+Claude stream_event、Pi auto_compaction_*、各版本缺失的 wait 活动和表外字段保持 unsupported/unmapped，在 attempt 的每条原生流内按 `(activity, frame_kind)` 聚合计数（`activity` 为诊断类别，如 `private_or_unmapped_native_frame`、`public_stream_unsupported`），记录 `activity`、`frame_kind` 与 `count`。
 聚合诊断的 `count` 是累计最新值，不是增量：首条为 1，流结束时的汇总条给出该 `frame_kind` 的累计总数，两条不能相加。
 Pi auto_retry_start/end 采用版本化 known-frames.json 中的显式类型，只保留活动标记。
 自 M4-T11 S1-d（ADR-043 决定 1）起，是否输出原生公开块不再按版本字符串判断，原来的补丁号白名单已删除：只有当前实现经自身 compat 判定 Verified、清单项记录的 transport 等于本次探测的 transport，且实际运行 transport 自身的公开组唯一一族全 PASS 才授权；codex 清单为 App Server 而本 turn 走 exec 时另须同一实现的 exec 补充核心组（`supplemental/exec/request_conformance` 与六类 `supplemental/exec/replay/<class>`）全 PASS。其余情形（无清单、仅探测、旧套件摘要、同版本异 hash、跨 transport 证明、公开组未全 PASS 或族不唯一）一律为 `public_stream_unsupported`（同样按 `(attempt, frame_kind)` 聚合计数；首条正文写明版本、transport、族候选、实现 hash、套件摘要、核心判定与失败/NOT_RUN/缺失用例，结束汇总只给累计数），不推断兼容，不改变已有 compat 判定。上表的版本是映射的参考来源，不是准入白名单。exec 补充请求符合性要读被测实现的 `codex exec resume --help`，但 0.166.0 和 0.171.0 都还没有录制这份帮助。测试中的 fake codex 因此用一份手写的最小帮助 `tests/fixtures/synthetic/codex/exec-resume-help.synthetic.txt` 应答，不再借用录制的 `exec --help`。这份帮助的文件名和同目录的 `provenance.synthetic.json` 都标明它是 synthetic、未录制；它只声明产品续接 exec 回合时传入的 `--json`、`--dangerously-bypass-approvals-and-sandbox` 和 `-m, --model`。真实的 `exec resume --help` 在 M4-T11 S2 录制（只取帮助，不调用模型）；在此之前，补充分支在真实 0.171.0 上是否成立仍未验证。

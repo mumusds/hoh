@@ -169,7 +169,8 @@ fn s2c2_fix1_seq_holds_on_every_recordings_product_parts() {
 
 /// The exact rules stay exact: for EVERY summary of every recording (unmerged, its first active family) a summary at
 /// a non-last offset of its kind, a wrong count (one more, one less), a second summary of the same kind, a summary
-/// before its first-occurrence entry, one without that entry and one off its block are refused.
+/// before its first-occurrence entry, one without that entry, one off its block and one on its bare block key (the
+/// normaliser's, never the id the product persists) are refused.
 #[test]
 fn s2c2_fix1_seq_refuses_a_summary_that_is_not_the_products() {
     let all = every_recording();
@@ -214,7 +215,14 @@ fn s2c2_fix1_seq_refuses_a_summary_that_is_not_the_products() {
             );
             refused(
                 "off its block",
-                with(&|p| p.block_id = format!("{head}/other")),
+                with(&|p| {
+                    p.block_id =
+                        persisted_block(&p.attempt_id, &p.native_stream, &format!("{head}/other"))
+                }),
+            );
+            refused(
+                "on its bare block key, which the product never persists",
+                with(&|p| p.block_id = head.to_owned()),
             );
             let mut twice = r.parts.clone();
             let mut again = s.clone();
