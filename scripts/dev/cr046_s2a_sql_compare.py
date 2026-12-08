@@ -290,6 +290,8 @@ def compare_variants(values, used, rechecking):
 
 def compare_preparation(old, new, read, *, s3=False):
     for path in ('read_handle.rs', 'query_sql.rs', 'query_sql/identities.rs', 'query_sql/readers.rs'):
+        if s3 and path == 'read_handle.rs':
+            continue  # M5: G2 part 4 pins S3's intentional TCB change.
         assert read(old, path) == read(new, path), f'trusted preparation/register changed: {path}'
 
 
