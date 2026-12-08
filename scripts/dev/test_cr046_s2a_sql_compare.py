@@ -34,6 +34,20 @@ class PreparationPlacement(unittest.TestCase):
 
 
 class IntegratedBaseline(unittest.TestCase):
+    def test_s3_mode_skips_only_read_handle_equality(self):
+        paths = ('read_handle.rs', 'query_sql.rs', 'query_sql/identities.rs', 'query_sql/readers.rs')
+        for changed in paths:
+            def read(commit, path):
+                return 'changed' if commit == 'new' and path == changed else 'same'
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(AssertionError, changed.replace('.', r'\.')):
+                    compare.compare_preparation('old', 'new', read)
+                if changed == 'read_handle.rs':
+                    compare.compare_preparation('old', 'new', read, s3=True)
+                else:
+                    with self.assertRaisesRegex(AssertionError, changed.replace('.', r'\.')):
+                        compare.compare_preparation('old', 'new', read, s3=True)
+
     def test_s3_step0_covers_status_and_shared_budget_readers(self):
         self.assertEqual(s2b.SCOPE.get('status_projection'), (
             'load', 'blocked_tasks', 'run_times', 'budget_caps', 'budget_risks',

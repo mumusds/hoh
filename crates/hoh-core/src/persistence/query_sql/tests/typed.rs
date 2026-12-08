@@ -986,11 +986,16 @@ fn dc_typed_g2_part3_declaration_negatives() {
 
 /// read_handle.rs at its reviewed digest. A change is a TCB edit (two reviewers, docs/19); the shape below is
 /// checked again whenever an approved edit updates this digest.
-const READ_HANDLE_SHA256: &str = "0126cb9e2a04d18bdab3a856792cad162b539fb2398210aeff8405f44ce5fd2d";
+const READ_HANDLE_SHA256: &str = "4434dc2ffa4171d59975867d507b13bdabb073d8fb51f60c45dae0629a7b3809";
 const READ_HANDLE: &str = include_str!("../../read_handle.rs");
 
-/// The `fn` names of read_handle.rs (S1: no GetRunTx, RouteTx or route yet; ADR-044 D7 G2 part 4).
-const READ_HANDLE_FNS: [&str; 10] = [
+/// The `fn` names of read_handle.rs (S3: GetRunTx owns the transaction and route entry; ADR-044 D7 G2 part 4).
+const READ_HANDLE_FNS: [&str; 15] = [
+    "begin",
+    "finish",
+    "drop",
+    "route",
+    "debug_assert_can_open",
     "debug_address",
     "deref",
     "deref_mut",
@@ -1003,9 +1008,13 @@ const READ_HANDLE_FNS: [&str; 10] = [
     "statement",
 ];
 
-/// The `impl Trait for Type` pairs of read_handle.rs (S1): the seal and the two traits for Connection and
-/// Transaction only, Deref and DerefMut for ReadStatement only.
-const READ_HANDLE_IMPLS: [(&str, &str); 8] = [
+/// The `impl Trait for Type` pairs of read_handle.rs (S3): the seal and capabilities for exactly their permitted owners, Deref and DerefMut for ReadStatement only.
+const READ_HANDLE_IMPLS: [(&str, &str); 13] = [
+    ("Drop", "GetRunTx"),
+    ("Reads", "GetRunTx"),
+    ("RouteReads", "RouteTx"),
+    ("Sealed", "GetRunTx"),
+    ("Sealed", "RouteTx"),
     ("Deref", "ReadStatement"),
     ("DerefMut", "ReadStatement"),
     ("Reads", "Connection"),
@@ -1068,7 +1077,7 @@ fn digest(src: &str) -> String {
         .collect()
 }
 
-/// The digest, then the shape (ADR-044 D7 G2 part 4, the S1 form).
+/// The digest, then the shape (ADR-044 D7 G2 part 4, the S3 form).
 fn read_handle_problems(src: &str) -> Vec<String> {
     let mut out = Vec::new();
     let sha = digest(src);
@@ -1079,11 +1088,11 @@ fn read_handle_problems(src: &str) -> Vec<String> {
     }
     let t = lex(src);
     let count = |tok: Tok| t.iter().filter(|x| **x == tok).count();
-    // S1: no transaction at all yet (S3 adds GetRunTx's one BEGIN and one COMMIT); no other execution entry point.
+    // S3: exactly one BEGIN and one COMMIT; no other execution entry point.
     for (tok, want) in [
-        (Tok::Str("\"BEGIN\"".into()), 0),
-        (Tok::Str("\"COMMIT\"".into()), 0),
-        (Tok::Word("execute_batch".into()), 0),
+        (Tok::Str("\"BEGIN\"".into()), 1),
+        (Tok::Str("\"COMMIT\"".into()), 1),
+        (Tok::Word("execute_batch".into()), 2),
         (Tok::Word("execute".into()), 0),
         (Tok::Word("transaction".into()), 0),
         (Tok::Word("unchecked_transaction".into()), 0),
@@ -1110,6 +1119,7 @@ fn read_handle_problems(src: &str) -> Vec<String> {
     }
     // The impl pairs: `impl [<..>] Trait for Type`.
     let mut impls = BTreeSet::new();
+    let mut inherent_get_run = 0;
     for (i, tok) in t.iter().enumerate() {
         if *tok != Tok::Word("impl".into()) {
             continue;
@@ -1120,6 +1130,10 @@ fn read_handle_problems(src: &str) -> Vec<String> {
                 k += 1;
             }
             k += 1;
+        }
+        if t.get(k) == Some(&Tok::Word("GetRunTx".into())) {
+            inherent_get_run += 1;
+            continue; // The single inherent impl below is also checked by its exact signature.
         }
         let (Some(Tok::Word(tr)), Some(Tok::Word(f)), Some(Tok::Word(ty))) =
             (t.get(k), t.get(k + 1), t.get(k + 2))
@@ -1148,6 +1162,48 @@ fn read_handle_problems(src: &str) -> Vec<String> {
     let field = words("struct ReadStatement < 'c > ( Inner < 'c > ) ;");
     if find_seq(&t, &field).len() != 1 {
         out.push("read_handle.rs: ReadStatement is not `struct ReadStatement<'c>(Inner<'c>);` (a private field)".into());
+    }
+    // S3: transaction ownership, the private route carrier, and the only route entry (D1/D4).
+    for (name, shape) in [
+        (
+            "GetRunTx",
+            "struct GetRunTx<'c> { conn: &'c Connection, #[cfg(debug_assertions)] _hugging: super::ui_projection::DebugAfterHArmed, }",
+        ),
+        ("RouteTx", "struct RouteTx<'c> { conn: &'c Connection, }"),
+    ] {
+        if find_seq(&t, &words(shape)).len() != 1 {
+            out.push(format!(
+                "read_handle.rs: {name} fields must stay private and fixed"
+            ));
+        }
+    }
+    if inherent_get_run != 1 || find_seq(&t, &words("impl<'c> GetRunTx<'c>")).len() != 1 {
+        out.push("read_handle.rs: one inherent GetRunTx impl".into());
+    }
+    let route_signature = "pub(in crate::persistence) fn route<A: 'static, R>(&self, args: A, route: fn(&dyn RouteReads, A) -> R,) -> R";
+    if find_seq(&t, &words(route_signature)).len() != 1 {
+        out.push("read_handle.rs: route must take a function pointer and static arguments".into());
+    }
+    if find_seq(&t, &words("pub(in crate::persistence) fn finish(self)")).len() != 1 {
+        out.push("read_handle.rs: finish must consume the transaction handle".into());
+    }
+    if find_seq(&t, &words("RouteTx {")).len() != 1 {
+        out.push("read_handle.rs: RouteTx is constructed only once, in route".into());
+    }
+    for (name, expected, unique) in [
+        ("begin", "conn.execute_batch(\"BEGIN\")", true),
+        ("drop", "self.conn.execute_batch(\"COMMIT\")", true),
+        ("route", "RouteTx { conn: self.conn }", true),
+        ("finish", "{ drop(self); }", false),
+    ] {
+        let bodies = fn_bodies(&t, name);
+        if bodies.len() != 1
+            || find_seq(&t[bodies[0].clone()], &words(expected)).len() != 1
+            || (unique && find_seq(&t, &words(expected)).len() != 1)
+            || (name == "finish" && t[bodies[0].clone()] != words(expected))
+        {
+            out.push(format!("read_handle.rs: {name} owns exactly {expected}"));
+        }
     }
     // Each preparation has its execution gate, and builds the one kind of statement it may build.
     for (function, gate, built, other) in [
@@ -1607,8 +1663,39 @@ pub fn run_projection(&self, run_id: &str) -> Result<Option<RunProjection>, Pers
 }
 "#;
 
-fn reader_projection_problems(_source: &str) -> Vec<String> {
-    Vec::new() // RED: the token pin is not implemented yet.
+fn reader_projection_problems(source: &str) -> Vec<String> {
+    let t = lex(source);
+    let heads = find_seq(&t, &words("fn run_projection"));
+    let [head] = heads.as_slice() else {
+        return vec![format!(
+            "Reader::run_projection: {} definitions, expected one",
+            heads.len()
+        )];
+    };
+    let Some(start) = head.checked_sub(1) else {
+        return vec!["Reader::run_projection: missing pub".into()];
+    };
+    if t.get(start) != Some(&Tok::Word("pub".into())) {
+        return vec!["Reader::run_projection: missing pub".into()];
+    }
+    // Only documentation may precede the declaration, back to the preceding item's boundary.
+    let mut before = start;
+    while before > 0 && matches!(t[before - 1], Tok::Doc(_)) {
+        before -= 1;
+    }
+    if before > 0 && !matches!(t[before - 1], Tok::Punct('}' | ';' | '{')) {
+        return vec![
+            "Reader::run_projection: attribute or ordinary comment before function".into(),
+        ];
+    }
+    let bodies = fn_bodies(&t, "run_projection");
+    let [body] = bodies.as_slice() else {
+        return vec!["Reader::run_projection: missing body".into()];
+    };
+    if t[start..body.end] != words(READER_RUN_PROJECTION) {
+        return vec!["Reader::run_projection: token sequence changed".into()];
+    }
+    Vec::new()
 }
 
 #[test]
@@ -1706,10 +1793,10 @@ fn dc_typed_g2_part4_s3_transaction_and_route_shape_negatives() {
         ),
         (
             "public_raw_field",
-            b.replacen(
-                "    conn: &'c Connection,",
-                "    pub conn: &'c Connection,",
-                1,
+            mutate(
+                b,
+                "struct GetRunTx<'c> {\n    conn: &'c Connection,",
+                "struct GetRunTx<'c> {\n    pub conn: &'c Connection,",
             ),
         ),
         (
