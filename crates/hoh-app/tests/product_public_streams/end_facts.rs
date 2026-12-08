@@ -112,3 +112,85 @@ async fn test_011_05_flake25_cut_pi_keeps_native_gap_when_drain_budget_expires()
     }
     Ok(())
 }
+
+/// R-100: the unchanged drain gate holds a body ahead of its empty completion marker. Ending the attempt must
+/// leave both unrecorded, for streamed messages and empty tool ends alike; a block cannot become complete.
+async fn completion_behind_body(tool: bool) -> R {
+    // Cross the existing coalescing size, so the body is a separate queued part before completion.
+    let text = "answer line\n".repeat(hoh_agents::public_stream::COALESCE_BYTES / 12 + 1);
+    let frames = if tool {
+        vec![
+            json!({"type":"tool_execution_start","toolCallId":"fix1-tool","toolName":"bash","args":{"command":"true"}}),
+            json!({"type":"tool_execution_end","toolCallId":"fix1-tool","toolName":"bash","isError":false,"result":{"content":[]}}),
+        ]
+    } else {
+        vec![
+            json!({"type":"message_start","message":{"role":"assistant","responseId":"fix1-message","content":[]}}),
+            json!({"type":"message_update","message":{"role":"assistant","responseId":"fix1-message"},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":text}}),
+            json!({"type":"message_end","message":{"role":"assistant","responseId":"fix1-message","content":[{"type":"text","text":text}]}}),
+        ]
+    };
+    let world = World::new()?;
+    world.claude(None)?;
+    world.codex("gpt-6-astra")?;
+    world.pi()?;
+    let frames = frames
+        .into_iter()
+        .chain([json!({"hoh_exit":0})])
+        .map(|f| format!("{f}\n"))
+        .collect::<String>();
+    std::fs::write(world.bin().join("pi.d/frames.jsonl"), frames)?;
+    world.bind_installed()?;
+    let hooks = Arc::new(HeldDrain::default());
+    let mut config = world.config();
+    config.hooks = hooks.clone();
+    let host = start_when_free(config).await?;
+    let project = world.project();
+    let observed =
+        async {
+            let run = started(&host, &project, "fix1-completion").await?;
+            ready(&project, &run, &[("FLAKE25", "qa")])?;
+            until(&project,
+            "SELECT count(*) FROM attempts WHERE attempt_id='FLAKE25/attempt-1' AND state NOT IN ('PREPARED','STARTING','RUNNING')",
+            "1", Duration::from_secs(30)).await?;
+            chain::public_rows(&project, "FLAKE25/attempt-1")
+        }
+        .await;
+    host.shutdown().await;
+    world.stop_fakes()?;
+    let rows = observed?;
+    assert!(hooks.entered.load(Ordering::SeqCst));
+    let kind = if tool {
+        "public.tool_completed"
+    } else {
+        "public.message"
+    };
+    let complete: Vec<_> = rows
+        .iter()
+        .filter(|r| r["kind"] == kind && r["payload"]["complete"] == true)
+        .collect();
+    assert!(
+        complete.is_empty(),
+        "FLAKE25-R-100: a block reads complete with no stored body or block gap: {complete:?}"
+    );
+    let gap = rows
+        .iter()
+        .find(|r| r["payload"]["reason"] == "public_storage_interrupted_at_process_end")
+        .ok_or("end gap")?;
+    assert_eq!(
+        gap["payload"]["unrecorded_parts"], 2,
+        "R-100/F3-05: the unwritten body AND its completion marker stay counted: {rows:?}"
+    );
+    assert_eq!(gap["payload"]["unrecorded_upper_bound"], Value::Null);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_011_05_flake25_fix1_message_completion_waits_for_its_body() -> R {
+    completion_behind_body(false).await
+}
+
+#[tokio::test]
+async fn test_011_05_flake25_fix1_empty_tool_end_waits_for_its_body() -> R {
+    completion_behind_body(true).await
+}

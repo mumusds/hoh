@@ -2453,3 +2453,88 @@ fn test_011_05_flake25_end_snapshot_is_not_changed_by_later_keeps() {
         later
     );
 }
+
+/// R-100 / review A probe R1: a retained empty completion cannot make an unwritten block complete.
+/// Exercise the persistence entry point too, including a generated, nonempty completion notice.
+#[tokio::test]
+async fn test_011_05_flake25_fix1_end_never_completes_a_block_ahead_of_its_body() -> R {
+    use crate::persistence::{Ending, Observed};
+    use crate::public_output::PublicEndGap;
+    for (kind, notice) in [
+        (PublicKind::Message, false),
+        (PublicKind::ToolEnd, false),
+        (PublicKind::Message, true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(".hoh/state.db");
+        let store = Store::open(
+            &path,
+            Options {
+                wal_probe: Some(selftest::test_probe(None)),
+                ..Options::new(crate::spawn::Direct::shared())
+            },
+        )?;
+        Connection::open(&path)?.execute_batch(SESSION_WORLD)?;
+        let now = crate::time::parse_rfc3339("2026-11-07T00:00:00Z").ok_or("time")?;
+        let (attempt, epoch) = running_in_session(&store, now).await?;
+        let mut body = part("message/delta", 0, 0);
+        body.block_key = "message".into();
+        body.text = "answer line\n".into();
+        let mut marker = body.clone();
+        marker.native_item_id = "message/end".into();
+        marker.text = if notice {
+            "Answer blocked".into()
+        } else {
+            String::new()
+        };
+        marker.activity = notice.then(|| "final_answer_blocked".into());
+        marker.kind = kind;
+        marker.first_offset = body.text.len() as u64;
+        marker.complete = true;
+        let bytes = (body.text.len() + marker.text.len()) as u64;
+        assert!(!body.is_end_fact() && marker.is_end_fact());
+        store.keep_unwritten_public(&attempt, epoch, vec![body, marker]);
+        assert!(
+            store
+                .runner_finished(
+                    &attempt,
+                    Ending {
+                        success: false,
+                        detail: "PROTOCOL_INCOMPLETE".into(),
+                        class: crate::retry::FailureClass::Decision,
+                        at: now + std::time::Duration::from_secs(1),
+                        draw: 0,
+                        observed: Observed {
+                            public_end_gap: Some(PublicEndGap {
+                                reason: "public_storage_interrupted_at_process_end".into(),
+                                unrecorded_parts: 2,
+                                dropped_bytes: bytes,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        unknown_effect: false,
+                    }
+                )
+                .await?
+        );
+        let conn = Connection::open(&path)?;
+        let block = crate::ids::child_id(&attempt, "public/claude/message");
+        let (parts, complete, gaps, bytes_stored): (i64, i64, i64, i64) = conn.query_row(
+            "SELECT count(*), coalesce(sum(json_extract(e.payload_json,'$.complete')=1),0), coalesce(sum(json_extract(e.payload_json,'$.reason') IS NOT NULL),0), coalesce(sum(length(json_extract(e.payload_json,'$.text'))),0) FROM public_native_parts p JOIN events e ON e.seq=p.created_seq WHERE p.attempt_id=?1 AND p.block_id=?2",
+            rusqlite::params![attempt, block], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        assert_eq!(
+            (parts, complete, gaps, bytes_stored),
+            (0, 0, 0, 0),
+            "FLAKE25-R-100: block parts={parts} complete_parts={complete} block_gaps={gaps} stored_text_bytes={bytes_stored}; kind={kind:?}, notice={notice}"
+        );
+        let raw: String = conn.query_row("SELECT payload_json FROM events WHERE kind='public.gap' AND json_extract(payload_json,'$.reason')='public_storage_interrupted_at_process_end'", [], |r| r.get(0))?;
+        let gap: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_eq!(
+            gap["unrecorded_parts"], 2,
+            "the body AND marker remain unrecorded"
+        );
+        assert_eq!(gap["dropped_bytes"], bytes);
+    }
+    Ok(())
+}
