@@ -94,10 +94,12 @@ pub fn frame_at(raw: &[u8], offset: u64) -> Option<&[u8]> {
 
 /// Every part locates exactly a parsed native item or one of the product's generated identities.
 pub fn parts_locate_frames(parts: &[Part], raw: &[u8]) -> Result<(), String> {
-    parts_locate_frames_by(parts, |_| raw)
+    parts_locate_frames_by(parts, &[], |_| raw)
 }
+/// As [`parts_locate_frames`], each part judged under the family `granted` names for its native stream (DC-S2C-HELD).
 pub fn parts_locate_frames_by<'a>(
     parts: &[Part],
+    _granted: &[&str],
     raw: impl Fn(&Part) -> &'a [u8],
 ) -> Result<(), String> {
     for p in parts {
@@ -253,6 +255,10 @@ pub fn usage_oracle(parts: &[Part], h: u64) -> Option<Value> {
 
 /// The native end belongs to the located item and may be ON its own frame. A turn end never ends a tool.
 pub fn native_end_after(_parts: &[Part], part: &Part, raw: &[u8]) -> bool {
+    native_end_in(&[], part, raw)
+}
+/// As [`native_end_after`], the part judged under the family `granted` names for its native stream (DC-S2C-HELD).
+pub fn native_end_in(_granted: &[&str], part: &Part, raw: &[u8]) -> bool {
     native::Family::of(&part.native_stream)
         .is_some_and(|family| native::Log::new(family, raw).ended(part))
 }
@@ -962,5 +968,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod held;
 #[cfg(test)]
 mod replays;
