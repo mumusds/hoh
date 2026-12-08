@@ -12,6 +12,8 @@
 //! carries the product's own unsupported diagnostic (ADR-045 decision 6 item 5). What only a live turn can give (the process observation under the snapshot,
 //! a counted read while the turn runs, the developer's commit, two tool reads) is named with why, never passed.
 
+mod reach;
+
 use super::app_common::world::{self, World};
 use super::driver::{self, AttemptJudged, AttemptScope, CancelOrder, Followed, Snapshot, Watch};
 use super::faults::{Rule, Tag};
@@ -162,7 +164,9 @@ const HELD: &[Case] = &[Case {
 /// The cancel the live run makes once its turns settled (driver::cancel_trigger).
 const SETTLED: &str = "the three turns SETTLED";
 
-/// The checks a run of scripted agents cannot warrant, each with why (DC-S2C-E2E: named, never passed).
+/// The checks a recorded scripted turn does not warrant, each with why (DC-S2C-E2E: named, never passed). The first
+/// two hold where the run gives them (reach.rs: (f) a derived turn with two tool pairs, (g) a turn held open for the
+/// driver's counted read); `closure` only a live turn gives.
 const LIVE_ONLY: &[(&str, &str)] = &[
     (
         "tool_pairs",
@@ -170,7 +174,7 @@ const LIVE_ONLY: &[(&str, &str)] = &[
     ),
     (
         "prefix_before_end",
-        "a counted read while the turn runs (follow's before-read): a scripted turn ends before the driver's poll",
+        "a counted read while the turn runs (follow's before-read): a recorded turn ends before the driver's poll",
     ),
     (
         "closure",
@@ -328,6 +332,7 @@ async fn read_case(
     run: &str,
     whole: &RunRead,
     case: &'static Case,
+    before: Vec<driver::CountedRead>,
 ) -> R<Observed> {
     let id = format!("{}/attempt-1", case.task);
     let row = whole
@@ -385,6 +390,7 @@ async fn read_case(
         state: row["state"].as_str().unwrap_or_default().into(),
         failure: row["failure_reason"].as_str().map(str::to_owned),
         faults,
+        before,
         ..Default::default()
     };
     // getRun, the timeline and the event stream.
@@ -631,8 +637,11 @@ fn verdict_of(project: &Path, run: &str, read: Read) -> R {
     for (name, class, result) in judged.checks {
         match LIVE_ONLY.iter().find(|(n, _)| *n == name) {
             Some((_, why)) => {
+                // Reached when the run gives them (reach.rs (f) and (g)): then they hold.
                 let fits = match name {
+                    "tool_pairs" if case.tools >= 2 => result.is_ok(),
                     "tool_pairs" => result == Err(format!("{} tool pairs", case.tools)),
+                    "prefix_before_end" if !followed.before.is_empty() => result.is_ok(),
                     "prefix_before_end" => {
                         result == Err("prefix_before_end NOT_OBSERVED".to_owned())
                     }
@@ -855,6 +864,19 @@ async fn arbiter(
     cases: &'static [Case],
     versions: &[(&str, &str)],
 ) -> Vec<String> {
+    arbiter_with(host, world, run, cases, versions, BTreeMap::new()).await
+}
+
+/// [`arbiter`] with the counted before-reads the driver took of a case's attempt while it ran (driver::counted_read,
+/// by task): what follow's loop pushes into the attempt's `Followed::before`.
+async fn arbiter_with(
+    host: &Host,
+    world: &World,
+    run: &str,
+    cases: &'static [Case],
+    versions: &[(&str, &str)],
+    mut before: BTreeMap<&'static str, Vec<driver::CountedRead>>,
+) -> Vec<String> {
     let project = world.project();
     let mut problems = Vec::new();
     let snap = match snapshot_of(world, versions) {
@@ -868,7 +890,8 @@ async fn arbiter(
     problems.extend(whole.problems.iter().cloned());
     let mut seen = Vec::new();
     for case in cases {
-        match read_case(host, &project, run, &whole, case).await {
+        let reads = before.remove(case.task).unwrap_or_default();
+        match read_case(host, &project, run, &whole, case, reads).await {
             Ok(s) => seen.push(s),
             Err(e) => problems.push(format!("{} ({}): read: {e}", case.task, case.family)),
         }
