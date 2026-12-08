@@ -15,7 +15,7 @@ use super::actions::{ACTIONS, Action};
 use super::editor::{Editor, cells as grapheme_cells};
 use super::history::History;
 use super::icons::{Icon, IconSet};
-use super::style::{Look, Status};
+use super::style::{Look, Status, marked};
 use crate::input_model::guard::{self, Edit, Guard};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -109,27 +109,37 @@ impl Listed {
         crate::follow::TERMINAL.contains(&self.state.as_str())
     }
 
-    /// `<short id>  <label>  <blocked reason?>  <goal>`. The layout cuts it to the body width.
-    fn text(&self) -> String {
-        let mut line: String = self.run_id.chars().take(8).collect();
-        for part in [
-            Some(&self.label),
-            self.blocked_reason.as_ref(),
-            self.goal.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|p| !p.trim().is_empty())
-        {
-            line.push_str("  ");
-            line.extend(part.chars().map(|c| if c.is_control() { ' ' } else { c }));
+    /// `<short id>  <label>  <blocked reason?>  <goal>`, the label through the status presentation (`BLOCKED [#]`,
+    /// ADR-041 decisions 13 and 80). The layout cuts it to the body width.
+    fn spans(&self, look: Look) -> Line<'static> {
+        let mut spans = vec![Span::raw(self.run_id.chars().take(8).collect::<String>())];
+        for (part, label) in [
+            (Some(&self.label), true),
+            (self.blocked_reason.as_ref(), false),
+            (self.goal.as_ref(), false),
+        ] {
+            let Some(part) = part.filter(|p| !p.trim().is_empty()) else {
+                continue;
+            };
+            spans.push(Span::raw("  "));
+            let part: String = part
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            if label {
+                spans.extend(look.token(&part));
+            } else {
+                spans.push(Span::raw(part));
+            }
         }
-        line
+        Line::from(spans)
     }
 
-    /// [`Self::text`] cut to `width` cells. The run picker uses this; the body layout cuts its own copy.
-    fn line(&self, width: usize, icons: IconSet) -> String {
-        cut(&self.text(), width, icons)
+    /// [`Self::spans`] cut to `width` cells. The run picker uses this; the body layout cuts its own copy.
+    fn line(&self, width: usize, look: Look) -> Line<'static> {
+        let line = self.spans(look);
+        let shown = cut(&line.to_string(), width, look.icons);
+        clip(line, &shown)
     }
 }
 
@@ -141,8 +151,8 @@ enum BodyBlock {
     /// Rows kept at the very bottom, under the latest exchange: the neutral `提交中…` marker and
     /// a refused submission's reason (M4T02S4-202 item 5). Later notices cannot push them off.
     Pinned(String),
-    /// Run list, anchor, focus and drawer rows. The layout cuts each to one line.
-    Prefix(String),
+    /// Run list, anchor, focus and drawer rows. The layout cuts each to one line, keeping its spans' styles.
+    Prefix(Line<'static>),
     /// One live input-state fact. The layout cuts it to one line.
     Input(String),
     /// An event or an older message. The layout wraps it.
@@ -152,7 +162,8 @@ enum BodyBlock {
     Owned { id: String, text: String },
     /// Unanswered Plan questions and the selection hint. Reserved with the exchange so an
     /// event flood cannot push them off the frame (every size class that has a body row).
-    Questions(Vec<String>),
+    /// Each row wraps in its line's style: the selected choice in the look's selected style.
+    Questions(Vec<Line<'static>>),
     /// The latest exchange. It keeps its own text; nothing here is an index into `messages`.
     Exchange {
         user: String,
@@ -429,9 +440,10 @@ impl Laid {
         }
     }
 
-    /// One more row under the others, with the block it shows.
-    fn push(&mut self, text: String, owner: Owner) {
-        self.lines.push(Line::from(text));
+    /// One more row under the others, with the block it shows. The line keeps its spans; `owner` is
+    /// the hit-map id when the row shows an owned block (M4-T07 S3c).
+    fn push(&mut self, line: Line<'static>, owner: Owner) {
+        self.lines.push(line);
         self.owners.push(owner);
     }
 }
@@ -561,20 +573,26 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
             },
         );
         for row in rows[rows.len() - keep..].iter().cloned() {
-            laid.push(row, None);
+            laid.push(Line::from(row), None);
         }
         return laid;
     }
-    // Each row keeps the block it shows from here to the window (M4-T07 S3c).
-    let mut prefix: Vec<(String, Owner)> = Vec::new();
-    let mut inputs: Vec<(String, Owner)> = Vec::new();
+    // Each row keeps the block it shows (M4-T07 S3c). Prefix and input rows are styled lines (S2);
+    // an owned notice keeps its id on every row it wraps onto.
+    let mut prefix: Vec<(Line<'static>, Owner)> = Vec::new();
+    let mut inputs: Vec<(Line<'static>, Owner)> = Vec::new();
     let mut notices: Vec<(String, Owner)> = Vec::new();
-    let mut questions: Vec<String> = Vec::new();
+    let mut questions: Vec<Line<'static>> = Vec::new();
     let mut exchange: Option<HeldExchange> = None;
     for block in blocks {
         match block {
-            BodyBlock::Prefix(text) => prefix.push((cut(text, width, icons), None)),
-            BodyBlock::Input(text) => inputs.push((cut(text, width, icons), None)),
+            BodyBlock::Prefix(line) => {
+                prefix.push((
+                    clip(line.clone(), &cut(&line.to_string(), width, icons)),
+                    None,
+                ));
+            }
+            BodyBlock::Input(text) => inputs.push((Line::from(cut(text, width, icons)), None)),
             BodyBlock::Notice(text) => notices.push((text.clone(), None)),
             BodyBlock::Owned { id, text } => notices.push((text.clone(), Some(id.clone()))),
             BodyBlock::Questions(lines) => questions.clone_from(lines),
@@ -609,7 +627,14 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     // exists they leave it one row (M4T02P-002); the rest of a taller question scrolls
     // with PageUp, tail first so the choices and the hint stay in the follow view.
     // A 1×1 frame never reaches here (`height` is 0).
-    let question_rows = wrap_blocks(&questions, width);
+    let question_rows: Vec<Line<'static>> = questions
+        .iter()
+        .flat_map(|line| {
+            wrap_text(&line.to_string(), width)
+                .into_iter()
+                .map(|row| Line::from(row).style(line.style))
+        })
+        .collect();
     let exchange_present = exchange.is_some() && !exchange_wrapped.is_empty();
     let question_limit = if exchange_present {
         height.saturating_sub(1)
@@ -620,7 +645,8 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     let q_from_end = scroll_from_end.min(question_overflow);
     let q_end = question_rows.len().saturating_sub(q_from_end);
     let q_start = q_end.saturating_sub(question_limit);
-    let question_shown: Vec<String> = question_rows.get(q_start..q_end).unwrap_or(&[]).to_vec();
+    let question_shown: Vec<Line<'static>> =
+        question_rows.get(q_start..q_end).unwrap_or(&[]).to_vec();
     let body_height = height - question_shown.len();
     // A body of two or more rows keeps one for the scrollable document. An exchange that would
     // take every row is summarised instead (M4A-204).
@@ -674,7 +700,10 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     } else {
         0
     };
-    let notice_rows = wrap_owned(&notices, width);
+    let notice_rows: Vec<(Line<'static>, Owner)> = wrap_owned(&notices, width)
+        .into_iter()
+        .map(|(text, owner)| (Line::from(text), owner))
+        .collect();
     let mut scrollable = compose_body(
         &prefix,
         &inputs,
@@ -685,7 +714,12 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         cap_inputs,
     );
     if body_height == 0 {
-        scrollable.extend(exchange_wrapped.iter().cloned().map(|line| (line, None)));
+        scrollable.extend(
+            exchange_wrapped
+                .iter()
+                .cloned()
+                .map(|line| (Line::from(line), None)),
+        );
     } else if summarized {
         let at = if scrollable.len() > room {
             scrollable.len() - room
@@ -693,7 +727,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
             scrollable.len()
         };
         for (offset, line) in exchange_wrapped.iter().cloned().enumerate() {
-            scrollable.insert(at + offset, (line, None));
+            scrollable.insert(at + offset, (Line::from(line), None));
         }
     }
     let max_from_end = scrollable.len().saturating_sub(room);
@@ -717,15 +751,18 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         room.max(1),
         doc_len,
     );
-    for (text, owner) in scrollable
+    for (line, owner) in scrollable
         .into_iter()
         .skip(start)
         .take(end.saturating_sub(start))
     {
-        laid.push(text, owner);
+        laid.push(line, owner);
     }
-    for text in question_shown.into_iter().chain(reserved) {
-        laid.push(text, None);
+    for line in question_shown {
+        laid.push(line, None);
+    }
+    for text in reserved {
+        laid.push(Line::from(text), None);
     }
     laid
 }
@@ -1071,6 +1108,35 @@ fn cut(text: &str, width: usize, icons: IconSet) -> String {
     out
 }
 
+/// `line` as [`cut`] left its text (`shown`): its spans, with their styles, over the part of its text kept, then the
+/// rest of `shown` (the ellipsis) unstyled. The text drawn is `shown` exactly.
+fn clip(line: Line<'static>, shown: &str) -> Line<'static> {
+    let style = line.style;
+    let mut kept = 0usize;
+    let mut spans = Vec::new();
+    for span in line.spans {
+        let rest = &shown[kept..];
+        let common: usize = span
+            .content
+            .chars()
+            .zip(rest.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum();
+        if common > 0 {
+            spans.push(Span::styled(span.content[..common].to_owned(), span.style));
+            kept += common;
+        }
+        if common < span.content.len() {
+            break;
+        }
+    }
+    if kept < shown.len() {
+        spans.push(Span::raw(shown[kept..].to_owned()));
+    }
+    Line::from(spans).style(style)
+}
+
 /// The selector of the runs not ended (`/resume`, and `hoh attach` with several on a terminal).
 #[derive(Debug)]
 struct Picker {
@@ -1181,9 +1247,9 @@ impl DrawerRow {
     fn spans(&self, look: Look) -> Vec<Span<'static>> {
         match self.status {
             Some(status) => vec![
-                Span::styled(status.marker(), look.status(status)),
+                Span::styled(status.marker(), look.status_style(status)),
                 Span::raw(format!(" {}", self.before)),
-                Span::styled(self.state.clone(), look.status(status)),
+                Span::styled(self.state.clone(), look.status_style(status)),
                 Span::raw(self.after.clone()),
             ],
             None => vec![Span::raw(format!(
@@ -1272,10 +1338,11 @@ fn drawer_row(kind: DrawerKind, item: &Value, icons: IconSet) -> DrawerRow {
 fn activity_detail(kind: &str, payload: &Value, icons: IconSet) -> Option<String> {
     let text = |value: &Value| value.as_str().map(super::fold::visible);
     let arrow = Icon::Arrow.glyph(icons);
+    // Each state through the status presentation (`RUNNING→BLOCKED [#]`, ADR-041 decision 80).
     let moved = || match (text(&payload["from"]), text(&payload["to"])) {
-        (Some(from), Some(to)) => Some(format!("{from}{arrow}{to}")),
-        (None, Some(to)) => Some(format!("{arrow}{to}")),
-        _ => text(&payload["state"]),
+        (Some(from), Some(to)) => Some(format!("{}{arrow}{}", marked(&from), marked(&to))),
+        (None, Some(to)) => Some(format!("{arrow}{}", marked(&to))),
+        _ => text(&payload["state"]).map(|state| marked(&state)),
     };
     let parts: Vec<String> =
         if matches!(kind, "attempt.created" | "attempt.moved" | "attempt.ended") {
@@ -4639,7 +4706,7 @@ impl App {
                 let mut status = format!(
                     "Run {} {dot} 状态 {} {dot} 模式 {} {dot} revision {}",
                     run.run_id,
-                    run.snapshot["state"].as_str().unwrap_or(&run.label),
+                    marked(run.snapshot["state"].as_str().unwrap_or(&run.label)),
                     run.mode,
                     run.snapshot["revision"]
                 );
@@ -5457,9 +5524,10 @@ impl App {
     }
 
     /// Unanswered rows for [`BodyBlock::Questions`]. Same text the Plan choice used to draw in
-    /// the body: the question, each choice, then the key hint. An empty list leaves the exchange
+    /// the body: the question, each choice, then the key hint. The selected choice is drawn in the
+    /// look's selected style after its `>` (ADR-041 decision 80). An empty list leaves the exchange
     /// reservation unchanged.
-    fn question_lines(&self) -> Vec<String> {
+    fn question_lines(&self) -> Vec<Line<'static>> {
         let Some(run) = &self.run else {
             return Vec::new();
         };
@@ -5469,27 +5537,31 @@ impl App {
             .into_iter()
             .flatten()
         {
-            lines.push(format!(
+            lines.push(Line::from(format!(
                 "问题：{}",
                 question["text"].as_str().unwrap_or_default()
-            ));
+            )));
             for choice in question["choices"].as_array().into_iter().flatten() {
                 let selected = self.question_choice.as_ref().is_some_and(|(id, chosen)| {
                     question["question_id"] == *id && choice["choice_id"] == *chosen
                 });
-                lines.push(format!(
-                    "{} {}",
-                    if selected { ">" } else { " " },
-                    choice["label"].as_str().unwrap_or_default()
+                lines.push(selected_line(
+                    format!(
+                        "{} {}",
+                        if selected { ">" } else { " " },
+                        choice["label"].as_str().unwrap_or_default()
+                    ),
+                    selected,
+                    self.look,
                 ));
             }
         }
         if !lines.is_empty() {
             let (dot, ud) = (self.look.icon(Icon::Dot), self.look.icon(Icon::UpDown));
-            lines.push(format!(
+            lines.push(Line::from(format!(
                 "{} 选择答复 {dot} {ud} 选项 {dot} Enter 确认 {dot} Esc 返回输入",
                 self.key_hint(Action::FocusNext, crate::keymap::Scope::Dialog)
-            ));
+            )));
         }
         lines
     }
@@ -5522,18 +5594,26 @@ impl App {
         let mut blocks = Vec::new();
         if self.run.is_none() {
             if self.runs.is_empty() {
-                blocks.push(BodyBlock::Prefix(
-                    "还没有 Run：输入目标并回车新建一个。".to_owned(),
-                ));
+                blocks.push(BodyBlock::Prefix(Line::from(
+                    "还没有 Run：输入目标并回车新建一个。",
+                )));
             }
             // Drawers join this prefix. This slice has none.
-            blocks.extend(self.runs.iter().map(|run| BodyBlock::Prefix(run.text())));
+            blocks.extend(
+                self.runs
+                    .iter()
+                    .map(|run| BodyBlock::Prefix(run.spans(self.look))),
+            );
         }
         if let Some(anchor) = self.anchor_line() {
-            blocks.push(BodyBlock::Prefix(anchor));
+            blocks.push(BodyBlock::Prefix(Line::from(anchor)));
         }
         if with_focus {
-            blocks.extend(self.focus_lines().into_iter().map(BodyBlock::Prefix));
+            blocks.extend(
+                self.focus_lines()
+                    .into_iter()
+                    .map(|line| BodyBlock::Prefix(Line::from(line))),
+            );
         }
         blocks.extend(self.input_texts().into_iter().map(BodyBlock::Input));
         let questions = self.question_lines();
@@ -5835,27 +5915,36 @@ impl App {
             look.icon(Icon::Dot),
             look.icon(Icon::UpDown),
         );
-        let run = match &self.run {
-            Some(run) => format!("run {} {}", run.run_id, run.label),
-            None => "run 无".to_owned(),
-        };
-        let mut head = format!(
-            " HoH {sep} {} {sep} 模式 {} {sep} {run} {sep} baseline {} {sep} host 已连接 ",
-            self.project,
-            self.mode_label(),
-            self.baseline()
-        );
-        if planned.top.width >= 80 {
-            // Timeline is not a detail pane (main): only Team and Focus open one. The bar glyph
-            // comes from the icon set (S2), which is `│` for auto and `|` for ascii.
+        // Timeline is not a detail pane (main): only Team and Focus open one. The bar glyph comes
+        // from the icon set (S2). The Run label goes through the status presentation.
+        let layout = if planned.top.width >= 80 {
             let (label, _) = columns(
                 planned.top.width,
                 self.split,
                 matches!(self.view, View::Team | View::Focus),
             );
-            head = format!("布局 {label} {sep}{head}");
+            format!("布局 {label} {sep}")
+        } else {
+            String::new()
+        };
+        let mut head = vec![Span::raw(format!(
+            "{layout} HoH {sep} {} {sep} 模式 {} {sep} run ",
+            self.project,
+            self.mode_label()
+        ))];
+        // The Run's label through the status presentation (`run R BLOCKED [#]`, ADR-041 decision 80).
+        match &self.run {
+            Some(run) => {
+                head.push(Span::raw(format!("{} ", run.run_id)));
+                head.extend(look.token(&run.label));
+            }
+            None => head.push(Span::raw("无")),
         }
-        frame.render_widget(Paragraph::new(head).style(bar), planned.top);
+        head.push(Span::raw(format!(
+            " {sep} baseline {} {sep} host 已连接 ",
+            self.baseline()
+        )));
+        frame.render_widget(Paragraph::new(Line::from(head)).style(bar), planned.top);
         if planned.band.height > 0 {
             // One row per line, clipped at the band's width like the top bar: no second layout.
             let rows: Vec<Line> = planned
@@ -5903,30 +5992,34 @@ impl App {
                 if picker.leaves { "脱离" } else { "返回" }
             )),
             (None, Some(run)) => {
-                // The link's stale and the degraded tracking are the bar's own facts, drawn as their words in both
-                // style sets; the bar has no colour, only reverse video (ADR-041 decision 80). The hint is main's
-                // timeline-aware navigation_hint and ctrl_c_hint; a held proof stays a word (DC-FLAKE35).
-                let stale = if run.stale {
-                    format!(" {dot} stale")
-                } else {
-                    String::new()
-                };
-                let degraded = if run.degraded.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {dot} 跟踪降级 {}", run.degraded.len())
-                };
+                let mut spans = vec![Span::raw(format!(
+                    " {} {sep} 事件 {} {dot} #{}",
+                    self.mode(),
+                    run.events,
+                    run.last
+                ))];
+                // The link's stale and the degraded tracking are the bar's own facts of STALE and DEGRADED, drawn
+                // through the status presentation (`stale [~]`, `跟踪降级 1 [-]`, ADR-041 decision 80).
+                if run.stale {
+                    spans.push(Span::raw(format!(" {dot} ")));
+                    spans.extend(look.status(Status::Stale, "stale"));
+                }
+                if !run.degraded.is_empty() {
+                    spans.push(Span::raw(format!(" {dot} ")));
+                    spans.extend(look.status(
+                        Status::Degraded,
+                        &format!("跟踪降级 {}", run.degraded.len()),
+                    ));
+                }
                 // What holds its attempts' termination proofs (DC-FLAKE35).
                 let held = match run.held.values().sum::<usize>() {
                     0 => String::new(),
                     waiting => format!(" {dot} 证明等待 {waiting}"),
                 };
-                Line::from(format!(
-                    " {} {sep} 事件 {} {dot} #{}{stale}{degraded}{held} {sep} {navigation_hint} {dot} {ctrl_c_hint}",
-                    self.mode(),
-                    run.events,
-                    run.last,
-                ))
+                spans.push(Span::raw(format!(
+                    "{held} {sep} {navigation_hint} {dot} {ctrl_c_hint}"
+                )));
+                Line::from(spans)
             }
             (None, None) => Line::from(format!(
                 " {} {sep} host 已连接 {sep} {navigation_hint} {dot} {ctrl_c_hint}",
@@ -6690,15 +6783,9 @@ impl App {
             .skip(first)
             .take(height)
             .map(|(i, r)| {
-                selected_line(
-                    format!(
-                        "{} {}",
-                        if i == picker.selected { ">" } else { " " },
-                        r.line(width, look.icons)
-                    ),
-                    i == picker.selected,
-                    look,
-                )
+                let mut spans = vec![Span::raw(if i == picker.selected { "> " } else { "  " })];
+                spans.extend(r.line(width, look).spans);
+                selected_line(spans, i == picker.selected, look)
             })
             .collect();
         frame.render_widget(Clear, body);
@@ -6754,8 +6841,8 @@ impl App {
 
 /// A list row: the selected one (its `>` marker already in `text`) in the look's selected style, so the selection
 /// shows by the marker and a non-colour attribute in both style sets (ADR-041 decision 80).
-fn selected_line(text: String, selected: bool, look: Look) -> Line<'static> {
-    let line = Line::from(text);
+fn selected_line(text: impl Into<Line<'static>>, selected: bool, look: Look) -> Line<'static> {
+    let line = text.into();
     if selected {
         line.style(look.selected())
     } else {

@@ -387,60 +387,68 @@ impl App {
             Level::Iteration => "Iteration",
             Level::Agent => "Agent",
         };
+        // S2: Prefix is a line, and the chrome's dot is the icon set. Auto still draws `·`, which
+        // is the character main's Timeline tests pin.
+        let dot = self.look.icon(Icon::Dot);
         let detail_of = state.blocks.fullscreen_block();
+        let stale = if state.stale {
+            format!(" {dot} stale")
+        } else {
+            String::new()
+        };
         let mut blocks = vec![
-            BodyBlock::Prefix(format!(
-                "Timeline {level} · #{}{}",
+            BodyBlock::Prefix(Line::from(format!(
+                "Timeline {level} {dot} #{}{stale}",
                 state.fold.last_applied_seq().unwrap_or(0),
-                if state.stale { " · stale" } else { "" }
-            )),
-            BodyBlock::Prefix(
-                if detail_of.is_some() {
-                    "详情 · Esc 返回列表"
-                } else {
-                    "p Project · i Iteration · a Agent · r Run · [ ] 选择 · Enter 详情 · h/l 锚点 · R Retry"
-                }
-                .to_owned(),
-            ),
+            ))),
+            BodyBlock::Prefix(Line::from(if detail_of.is_some() {
+                format!("详情 {dot} Esc 返回列表")
+            } else {
+                format!(
+                    "p Project {dot} i Iteration {dot} a Agent {dot} r Run {dot} [ ] 选择 {dot} Enter 详情 {dot} h/l 锚点 {dot} R Retry"
+                )
+            })),
         ];
         if state.query.level != Level::Project {
-            blocks.push(BodyBlock::Prefix(format!(
+            blocks.push(BodyBlock::Prefix(Line::from(format!(
                 "Run {}",
                 state.query.run_id.as_deref().unwrap_or("无")
-            )));
+            ))));
         }
         match state.query.level {
-            Level::Iteration => blocks.push(BodyBlock::Prefix(format!(
+            Level::Iteration => blocks.push(BodyBlock::Prefix(Line::from(format!(
                 "Iteration {}",
                 state.query.iteration_id.as_deref().unwrap_or("无")
-            ))),
-            Level::Agent => blocks.push(BodyBlock::Prefix(format!(
+            )))),
+            Level::Agent => blocks.push(BodyBlock::Prefix(Line::from(format!(
                 "Agent {}",
                 state.query.attempt_id.as_deref().unwrap_or("无")
-            ))),
+            )))),
             Level::Project => {}
         }
         if let Some(anchor) = state.blocks.anchor() {
-            blocks.push(BodyBlock::Prefix(format!(
+            blocks.push(BodyBlock::Prefix(Line::from(format!(
                 "锚 {}/{}",
                 super::super::fold::visible(&anchor.block_id),
                 anchor.grapheme_offset
-            )));
+            ))));
         }
         if let Some(id) = detail_of {
             self.timeline_detail_blocks(id, &mut blocks);
         } else {
             if let Some(error) = &state.error {
-                blocks.push(BodyBlock::Prefix(super::super::fold::visible(error)));
+                blocks.push(BodyBlock::Prefix(Line::from(super::super::fold::visible(
+                    error,
+                ))));
             } else if state.fold.is_empty() {
-                blocks.push(BodyBlock::Prefix(
+                blocks.push(BodyBlock::Prefix(Line::from(
                     if state.reading.is_some() || state.pending {
                         "读取中"
                     } else {
                         "无匹配"
                     }
                     .to_owned(),
-                ));
+                )));
             }
             for block in state.fold.blocks() {
                 let marker = if state
@@ -476,22 +484,25 @@ impl App {
     fn timeline_detail_blocks(&self, id: &str, blocks: &mut Vec<BodyBlock>) {
         let state = &self.timeline;
         let visible = super::super::fold::visible;
+        let dot = self.look.icon(Icon::Dot);
         let Some(block) = state.fold.blocks().find(|block| block.block_id == id) else {
-            blocks.push(BodyBlock::Prefix("详情的块不在当前列表中".to_owned()));
+            blocks.push(BodyBlock::Prefix(Line::from(
+                "详情的块不在当前列表中".to_owned(),
+            )));
             return;
         };
-        blocks.push(BodyBlock::Prefix(format!(
-            "详情 #{} {} · Esc 返回",
+        blocks.push(BodyBlock::Prefix(Line::from(format!(
+            "详情 #{} {} {dot} Esc 返回",
             block.seq,
             visible(&block.kind)
-        )));
+        ))));
         let sources = block.run_id.as_ref().and_then(|run| state.sources.get(run));
         let entries = detail::entries(block, sources, &state.facts);
         if entries.is_empty() {
-            blocks.push(BodyBlock::Prefix("没有引用".to_owned()));
+            blocks.push(BodyBlock::Prefix(Line::from("没有引用".to_owned())));
         }
         for line in detail::lines(&entries) {
-            blocks.push(BodyBlock::Prefix(visible(&line)));
+            blocks.push(BodyBlock::Prefix(Line::from(visible(&line))));
         }
         let artifacts = block
             .refs
@@ -499,10 +510,12 @@ impl App {
             .filter(|r| r.ref_type == "artifact")
             .count();
         if artifacts > 0 {
-            blocks.push(BodyBlock::Prefix(format!("artifact 引用 {artifacts} 个")));
+            blocks.push(BodyBlock::Prefix(Line::from(format!(
+                "artifact 引用 {artifacts} 个"
+            ))));
         }
         if let Some(error) = &state.detail_error {
-            blocks.push(BodyBlock::Prefix(visible(error)));
+            blocks.push(BodyBlock::Prefix(Line::from(visible(error))));
         }
     }
 }
