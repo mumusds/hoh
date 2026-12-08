@@ -296,8 +296,30 @@ def diagnostics(log, spans):
     return errors
 
 
+def read_sql_absence(export, name):
+    """Conservatively prove absence from the enum's owning source, including associated items."""
+    rel = PERSISTENCE + 'query_sql/read_sql.rs'
+    source = (export / rel).read_bytes()
+    text = source.decode()
+    has_enum = bool(re.search(r'\benum\s+ReadSql\s*\{', text))
+    # Any occurrence fails closed, even in comments or a different item in this file.
+    # This also refuses an associated const/function with that name, not just a variant.
+    present = bool(re.search(r'\b' + re.escape(name) + r'\b', text))
+    return {'name': name, 'source': rel, 'source_sha256': hashlib.sha256(source).hexdigest(),
+            'method': 'ReadSql enum exists; identifier absent throughout its owning source',
+            'enum_found': has_enum, 'identifier_present': present, 'absent': has_enum and not present}
+
+
 def malformed(error):
     code = error['code']
+    if code == 'E0599' and error.get('form') == 'E11' and error['in_insertion']:
+        missing = re.fullmatch(
+            r'no (?:variant or associated item|variant, associated function, or constant) '
+            r'named `([A-Za-z_][A-Za-z0-9_]*)` found for enum `ReadSql` in the current scope',
+            error['message'])
+        checked = error.get('read_sql_absence') or {}
+        if missing and checked.get('name') == missing[1] and checked.get('absent') is True:
+            return False
     return code in ('E0412','E0425','E0432','E0433','E0364','E0365') or (
         code == 'E0599' and bool(re.search(r'no (?:variant|function or associated item|associated item)', error['message'])))
 
@@ -382,10 +404,13 @@ def main():
     parser.add_argument('--tree',choices=('s2','s3'),required=True)
     parser.add_argument('--commit',required=True)
     parser.add_argument('--temp-parent',type=Path,required=True)
+    parser.add_argument('--temp-prefix',default='typed-s3-',help='task/session prefix for owned mktemp exports')
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--r1-runtime',type=Path,help='candidate-bound raw R1 runtime and S3 G6 text observations from the slot run')
     parser.add_argument('--pairs',help='optional comma-separated form/site diagnostic subset')
-    args=parser.parse_args(); root=args.root.resolve(); out=args.out.resolve(); out.mkdir(parents=True,exist_ok=False)
+    args=parser.parse_args()
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+-', args.temp_prefix): parser.error('temp prefix must be a simple name ending in a hyphen')
+    root=args.root.resolve(); out=args.out.resolve(); out.mkdir(parents=True,exist_ok=False)
     script_source=Path(__file__).read_bytes(); (out/'script-source.py').write_bytes(script_source)
     rev=subprocess.check_output(['git','rev-parse',args.commit],cwd=root,text=True).strip()
     selected=set(args.pairs.split(',')) if args.pairs else None
@@ -399,7 +424,7 @@ def main():
         if selected and key not in selected: continue
         stamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
         slug=re.sub(r'[^A-Za-z0-9_.-]', '_', pair['form']+'-'+pair['site'])
-        export=Path(subprocess.check_output(['mktemp','-d','-p',str(args.temp_parent),f'typed-s3-{args.tree}-{slug}-XXXXXX'],text=True).strip())
+        export=Path(subprocess.check_output(['mktemp','-d','-p',str(args.temp_parent),args.temp_prefix+'XXXXXX'],text=True).strip())
         identity=(export.stat().st_dev,export.stat().st_ino)
         record=dict(pair,tree=args.tree,commit=rev,started_at=stamp,export=str(export),s2_text=snippet(pair,'s2'),s3_text=snippet(pair,'s3'))
         record['expected_rc']={t:0 if pair['expected'][t] in (0,'G2-part5') else 101 for t in ('s2','s3')}
@@ -411,6 +436,9 @@ def main():
             unpack=subprocess.run(['tar','-x','-C',str(export)],stdin=archive.stdout)
             archive.stdout.close()
             if archive.wait()!=0 or unpack.returncode!=0: raise RuntimeError('source export failed')
+            if pair['form'] == 'E11':
+                name = re.search(r'ReadSql::([A-Za-z_][A-Za-z0-9_]*)', record[args.tree+'_text'])[1]
+                record['read_sql_absence'] = dict(read_sql_absence(export, name), tree=args.tree, commit=rev)
             spans,patch=inject(export,pair,record[args.tree+'_text']); record['insertion_spans']=spans
             stem=slug; (out/(stem+'.patch')).write_text(patch)
             argv=['python3',str(root/'scripts/product/m4measure'),'shared','--','cargo','check','--locked','--offline','-p','hoh-core','--lib','--message-format=json']
@@ -420,6 +448,9 @@ def main():
             errors=diagnostics(log.read_text(),spans); expected=pair['expected'][args.tree]
             allowed=pair.get('allowed_refusals',{}).get(args.tree,[expected])
             for error in errors:
+                error['form'] = pair['form']
+                if pair['form'] == 'E11':
+                    error['read_sql_absence'] = record['read_sql_absence']
                 refusal=error['code'] in allowed or any(code == 'lifetime may not live long enough' and code in error['message'] for code in allowed)
                 error['classification']='MALFORMED' if malformed(error) else ('REFUSAL' if refusal else 'UNEXPECTED')
             record.update(rc=result.returncode,diagnostics=errors,match=matches(expected,result.returncode,errors,pair.get('allowed_refusals',{}).get(args.tree)),log=str(log),log_sha256=hashlib.sha256(log.read_bytes()).hexdigest())

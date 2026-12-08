@@ -50,6 +50,8 @@ The old and new forms keep the same read, parameters and replacement answer.
 ADR-044 S3: the root now holds GetRunTx. DCa-lower and NEW-H-gap join g1_forms and the typed compiler
 probe table. Root anchors use max_seq(tx) and tx.route; the R1 probes learn the same database path
 through Reads::project_root. OWN-cached-other still opens before begin and replaces the result after finish.
+The fixture's independent Reader::ui_task self-check also registers its own connection's path on its thread
+before the first named-read case; it need not have run the getRun root on that thread.
 
 usage:
   cr046_one_h_mutants.py g1 --commit REV --export FRESH_DIR --target-dir FRESH_TARGET_DIR
@@ -411,6 +413,10 @@ def inject(x: Export, export_marker: str) -> list[dict]:
     # Round 2 (fix4's red set).
     x.before('commands.rs', '    let watermark = max_seq(tx)?;\n',
              '    super::ui_projection::reviewer_note_path(tx);\n')
+    # same_h_self_check calls this entry on the fixture thread, before that thread has run getRun.
+    # Refresh from this reader on every call; another thread's or fixture's path must never be reused.
+    x.after('mod.rs', '    pub fn ui_task(&self, run_id: &str, watermark: i64) -> Result<Option<UiTask>, PersistError> {\n',
+            '        ui_projection::reviewer_note_path(&self.conn);\n')
     x.after('commands.rs', '    let watermark = max_seq(tx)?;\n', '''        let reviewer_team_conn = if super::ui_projection::reviewer_mutant("confirm-team-other") {
             let other = super::ui_projection::reviewer_other_at()?;
             other.execute_batch("BEGIN").map_err(sqlite_error)?;
