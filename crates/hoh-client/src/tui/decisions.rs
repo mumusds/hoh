@@ -15,6 +15,7 @@
 //!   is invented and an unknown never counts as shown.
 
 use super::icons::{Icon, IconSet};
+use super::style::marked;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -257,8 +258,8 @@ pub fn rows_in<'a>(
                         format!(
                             "Task {} {}{arrow}{}",
                             text(&task["task_id"]),
-                            text(&task["from"]),
-                            text(&task["to"])
+                            marked(&text(&task["from"])),
+                            marked(&text(&task["to"]))
                         ),
                     );
                 }
@@ -278,7 +279,11 @@ pub fn rows_in<'a>(
                 if let Some(run) = p["run"].as_object() {
                     add(
                         id,
-                        format!("Run {}{arrow}{}", text(&run["from"]), text(&run["to"])),
+                        format!(
+                            "Run {}{arrow}{}",
+                            marked(&text(&run["from"])),
+                            marked(&text(&run["to"]))
+                        ),
                     );
                 }
             }

@@ -452,27 +452,37 @@ impl App {
         }
     }
 
+    /// The key settings: the focused control, the input or Save, after its `>` in the look's selected style so the
+    /// focus keeps a non-colour attribute under NO_COLOR too (ADR-041 decision 80).
     pub(super) fn draw_bindings(&self, frame: &mut Frame, body: Rect) {
         if let Some(dialog) = &self.binding_dialog {
             let mut lines = vec![
-                "action scope key（global / editor / list / dialog）".into(),
-                "例如 palette.open global Ctrl+O；每次保存替换该 action 的覆盖".into(),
-                format!(
-                    "{} 输入：{}",
-                    if dialog.save_focus { " " } else { ">" },
-                    super::super::fold::visible(dialog.input.text())
+                Line::from("action scope key（global / editor / list / dialog）"),
+                Line::from("例如 palette.open global Ctrl+O；每次保存替换该 action 的覆盖"),
+                selected_line(
+                    format!(
+                        "{} 输入：{}",
+                        if dialog.save_focus { " " } else { ">" },
+                        super::super::fold::visible(dialog.input.text())
+                    ),
+                    !dialog.save_focus,
+                    self.look,
                 ),
-                format!(
-                    "{} 保存 {dot} Enter 保存 {dot} {} 移焦 {dot} Esc 返回",
-                    if dialog.save_focus { ">" } else { " " },
-                    self.key_hint(Action::FocusNext, Scope::Dialog),
-                    dot = self.look.icon(Icon::Dot),
+                selected_line(
+                    format!(
+                        "{} 保存 {dot} Enter 保存 {dot} {} 移焦 {dot} Esc 返回",
+                        if dialog.save_focus { ">" } else { " " },
+                        self.key_hint(Action::FocusNext, Scope::Dialog),
+                        dot = self.look.icon(Icon::Dot),
+                    ),
+                    dialog.save_focus,
+                    self.look,
                 ),
             ];
             if let Some(error) = &dialog.error {
-                lines.push(super::super::fold::visible(error));
+                lines.push(Line::from(super::super::fold::visible(error)));
             }
-            Self::draw_page(frame, body, " 键位设置 ", &lines, 0);
+            Self::draw_lines_page(frame, body, " 键位设置 ", lines, 0);
         }
     }
 

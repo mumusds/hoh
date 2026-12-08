@@ -1353,7 +1353,8 @@ fn the_top_bar_shows_the_baseline_of_the_candidate_accepted_last_among_completed
 #[test]
 fn the_workspace_lists_the_runs_not_ended_first_and_the_newest_first_one_line_each() {
     // Decision 13: `<short id>  <label>  <blocked reason?>  <goal cut short>`, the short id the run id's first 8
-    // characters; the runs not in a terminal state first, each group newest first; a goal of several lines on one.
+    // characters, the label through the status presentation (decision 80: `BLOCKED [#]`, other words as they are);
+    // the runs not in a terminal state first, each group newest first; a goal of several lines on one.
     let dir = tempfile::tempdir().expect("tempdir");
     let mut app = app_in(dir.path());
     let mut paused = listed("aaaaaaaa-1", "PAUSED", "2026-11-01T00:00:00Z");
@@ -1378,7 +1379,7 @@ fn the_workspace_lists_the_runs_not_ended_first_and_the_newest_first_one_line_ea
     );
     assert_eq!(
         rows[1].trim_end(),
-        "bbbbbbbb  BLOCKED  NEED_DECISION  一行 两行"
+        "bbbbbbbb  BLOCKED [#]  NEED_DECISION  一行 两行"
     );
     assert_eq!(rows[3].trim_end(), "aaaaaaaa  PAUSED  暂停的目标");
     assert_eq!(rows[4].trim_end(), "eeeeeeee  CANCELLING");
@@ -1518,7 +1519,7 @@ fn the_attached_runs_status_shows_its_attempts_tracked_degraded_and_says_which_a
     );
     app.tracking(&serde_json::json!([{"attempt_id": "T1/attempt-1", "reason": "the host has no delegated cgroup"}]));
     assert!(
-        status(&app, 10).contains("事件 0 · #0 · 跟踪降级 1 │"),
+        status(&app, 10).contains("事件 0 · #0 · 跟踪降级 1 [-] │"),
         "{:?}",
         status(&app, 10)
     );
@@ -1533,7 +1534,7 @@ fn the_attached_runs_status_shows_its_attempts_tracked_degraded_and_says_which_a
         );
     }
     assert!(
-        status(&app, 10).contains("事件 3 · #3 · 跟踪降级 2 │"),
+        status(&app, 10).contains("事件 3 · #3 · 跟踪降级 2 [-] │"),
         "{:?}",
         status(&app, 10)
     );

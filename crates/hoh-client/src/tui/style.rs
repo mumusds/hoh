@@ -7,6 +7,7 @@
 
 use super::icons::{Icon, IconSet};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
 
 /// A status the TUI marks wherever it draws one (AC-016-04's seven).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +65,12 @@ impl Status {
             .find(|status| status.word() == token)
     }
 
+    /// The status drawn inline with every style stripped: `word` (the host's token, or the surface's own words for
+    /// the fact: `stale`, `跟踪降级 1`), a space and the status's marker. [`Look::status`] draws the same text.
+    pub fn text(self, word: &str) -> String {
+        format!("{word} {}", self.marker())
+    }
+
     const fn color(self) -> Color {
         match self {
             Status::Pass => Color::Green,
@@ -74,6 +81,16 @@ impl Status {
             Status::Degraded => Color::Cyan,
             Status::Reopened => Color::LightRed,
         }
+    }
+}
+
+/// `token` as every surface draws it: through [`Status::text`] when it names one of the seven, else as it is (the
+/// surfaces drawn as plain text: the body's events, decisions and answers, the factual status rows, the Status page
+/// and the 1×1 diagnosis).
+pub fn marked(token: &str) -> String {
+    match Status::of(token) {
+        Some(status) => status.text(token),
+        None => token.to_owned(),
     }
 }
 
@@ -122,8 +139,27 @@ impl Look {
         }
     }
 
+    /// The one status presentation (ADR-041 decision 80): [`Status::text`]'s word and marker, each in the status's
+    /// style, for the surfaces drawn as spans (the top bar, the status bar, the Run list and the Run picker).
+    pub fn status(&self, status: Status, word: &str) -> Vec<Span<'static>> {
+        let style = self.status_style(status);
+        vec![
+            Span::styled(word.to_owned(), style),
+            Span::raw(" "),
+            Span::styled(status.marker(), style),
+        ]
+    }
+
+    /// `token` through [`Self::status`] when it names one of the seven, else as it is.
+    pub fn token(&self, token: &str) -> Vec<Span<'static>> {
+        match Status::of(token) {
+            Some(status) => self.status(status, token),
+            None => vec![Span::raw(token.to_owned())],
+        }
+    }
+
     /// A status's marker and word: bold in both sets, the status's colour only in the colour set.
-    pub fn status(&self, status: Status) -> Style {
+    pub fn status_style(&self, status: Status) -> Style {
         let style = Style::new().add_modifier(Modifier::BOLD);
         if self.color {
             style.fg(status.color())
@@ -154,5 +190,34 @@ mod tests {
         }
         assert_eq!(Status::of("pass"), None);
         assert_eq!(Status::of("OPEN"), None);
+    }
+
+    #[test]
+    fn the_spans_and_the_text_are_one_presentation() {
+        for look in [
+            Look::default(),
+            Look {
+                color: false,
+                icons: IconSet::Ascii,
+            },
+        ] {
+            for status in Status::ALL {
+                let drawn: String = look
+                    .status(status, "跟踪降级 1")
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                assert_eq!(drawn, status.text("跟踪降级 1"));
+                let token: String = look
+                    .token(status.word())
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                assert_eq!(token, marked(status.word()));
+                assert_eq!(token, format!("{} {}", status.word(), status.marker()));
+            }
+            assert_eq!(marked("RUNNING"), "RUNNING");
+            assert_eq!(look.token("RUNNING").len(), 1);
+        }
     }
 }

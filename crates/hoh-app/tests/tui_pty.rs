@@ -11021,13 +11021,35 @@ fn s4_known_phase(name: &str) -> bool {
     )
 }
 
-/// `phase/task-id` from one status-line segment. The task id itself contains slashes.
+/// A phase as the TUI draws it: one of AC-016-04's seven statuses with its ASCII marker after it (ADR-041 decision
+/// 80: the Run's state BLOCKED is `BLOCKED [#]`), any other phase as it is.
+fn s4_drawn_phase(phase: &str) -> String {
+    let marker = match phase {
+        "PASS" => "[+]",
+        "FAIL" => "[x]",
+        "BLOCKED" => "[#]",
+        "UNKNOWN" => "[?]",
+        "STALE" => "[~]",
+        "DEGRADED" => "[-]",
+        "REOPENED" => "[!]",
+        _ => return phase.to_owned(),
+    };
+    format!("{phase} {marker}")
+}
+
+/// `phase/task-id` from one status-line segment, the phase as drawn (a known phase, alone or with its status
+/// marker). The task id itself contains slashes.
 fn s4_phase_token(tok: &str) -> Option<(String, String)> {
-    if tok.contains(' ') || tok.contains('│') || tok.contains("accepted") {
+    if tok.contains('│') || tok.contains("accepted") {
         return None;
     }
     let (phase, task) = tok.split_once('/')?;
-    if !s4_known_phase(phase) || task.is_empty() {
+    let word = phase.split(' ').next()?;
+    if !s4_known_phase(word)
+        || (phase != word && phase != s4_drawn_phase(word))
+        || task.is_empty()
+        || task.contains(' ')
+    {
         return None;
     }
     Some((phase.to_owned(), task.to_owned()))
@@ -11118,8 +11140,13 @@ fn s4_shown(screen: &str) -> R<S4Shown> {
         }
         if let Some(rest) = trimmed.strip_prefix("phase ") {
             let phase = rest.trim();
+            // One word, or a status with its marker (`BLOCKED [#]`), not a sentence.
+            let drawn = phase
+                .split(' ')
+                .next()
+                .is_some_and(|word| phase == s4_drawn_phase(word));
             if !phase.is_empty()
-                && !phase.contains(' ')
+                && (!phase.contains(' ') || drawn)
                 && !s4_note_text(&mut shown.page_phase, phase)
             {
                 conflict = true;
@@ -11449,8 +11476,8 @@ impl S4PhaseOracle {
         let trace = self.trace_at(h, &task_id, &state_at);
         if task_id.is_empty() {
             return Ok(S4PhaseExpect {
-                line: format!("{run_state}/无"),
-                page_phase: run_state.clone(),
+                line: format!("{}/无", s4_drawn_phase(&run_state)),
+                page_phase: s4_drawn_phase(&run_state),
                 page_task: "unknown".to_owned(),
                 run_state,
                 trace,
@@ -11482,8 +11509,8 @@ impl S4PhaseOracle {
             .to_owned()
         };
         Ok(S4PhaseExpect {
-            line: format!("{phase}/{task_id}"),
-            page_phase: phase,
+            line: format!("{}/{task_id}", s4_drawn_phase(&phase)),
+            page_phase: s4_drawn_phase(&phase),
             page_task: task_id,
             run_state,
             trace,
@@ -11593,7 +11620,7 @@ fn s4_judge_frame(index: usize, screen: &str, facts: &S4HFacts, phase: &S4PhaseE
             return Err(fail("phase/task", format!("重建中 and {:?}", shown.phase_tasks)).into());
         }
         if let Some(page_phase) = &shown.page_phase
-            && page_phase != &phase.run_state
+            && page_phase != &s4_drawn_phase(&phase.run_state)
         {
             return Err(fail("phase/task", format!("phase {page_phase}")).into());
         }

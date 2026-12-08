@@ -6,6 +6,7 @@
 //! Run-level `blocked_reason` into the unique `BLOCKED` task count.
 
 use super::icons::{Icon, IconSet};
+use super::style::marked;
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -272,13 +273,12 @@ fn phase_task_token(snap: &Value, fallback_label: Option<&str>) -> String {
         .or_else(|| snap["state"].as_str())
         .or(fallback_label)
         .unwrap_or("unknown");
+    // The phase is R's state when there is no current task: one of the seven is drawn through the status
+    // presentation (`BLOCKED [#]/无`, ADR-041 decision 80).
+    let phase = marked(&super::fold::visible(phase));
     match task_id {
-        Some(tid) => format!(
-            "{}/{}",
-            super::fold::visible(phase),
-            super::fold::visible(tid)
-        ),
-        None => format!("{}/无", super::fold::visible(phase)),
+        Some(tid) => format!("{phase}/{}", super::fold::visible(tid)),
+        None => format!("{phase}/无"),
     }
 }
 
@@ -616,7 +616,7 @@ pub(super) fn status_page_facts(input: &StatusInput<'_>, omitted: &[String]) -> 
     let Some(snap) = input.snapshot else {
         return vec![
             format!("mode {}", input.mode_label),
-            format!("phase {phase}"),
+            format!("phase {}", marked(phase)),
             format!("task {task}"),
             "requirements unknown".to_owned(),
             "blocked unknown".to_owned(),
@@ -657,7 +657,7 @@ pub(super) fn status_page_facts(input: &StatusInput<'_>, omitted: &[String]) -> 
     };
     let mut facts = vec![
         format!("mode {}", input.mode_label),
-        format!("phase {phase}"),
+        format!("phase {}", marked(phase)),
         format!("task {task}"),
         req_line,
         blocked_line,
@@ -877,7 +877,7 @@ pub(super) fn diagnosis_line(input: &StatusInput<'_>) -> String {
     format!(
         "small terminal/input/Ctrl+C exit mode={} phase={} task={} requirements={} blocked={} open={} reopened={}",
         ascii_token(input.mode_plain),
-        ascii_token(phase),
+        ascii_token(&marked(phase)),
         ascii_token(task),
         ascii_token(&req),
         ascii_token(&blocked),
