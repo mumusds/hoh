@@ -695,11 +695,8 @@ mod scan {
         assert_eq!(router, [1, 0, 0, 0]);
     }
 
-    #[test]
-    fn every_spawn_the_host_runs_goes_through_begun_or_is_allowed_with_its_reason() {
-        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("the crates directory");
+    /// The production source files of the trees the scan reads under `crates`, sorted.
+    fn scanned(crates: &Path) -> Vec<PathBuf> {
         let mut files = Vec::new();
         for tree in [
             "hoh-app/src/host",
@@ -710,11 +707,15 @@ mod scan {
             sources(&crates.join(tree), &mut files);
         }
         files.sort();
-        assert!(files.len() > 40, "the scan lost its files: {files:?}");
+        files
+    }
+
+    /// [`unrouted`] over `files` (under `crates`): the spawns found, and the uses of [`ALLOWED`] and [`ROUTER`].
+    fn scan(crates: &Path, files: &[PathBuf]) -> (Vec<String>, Vec<usize>, [usize; ROUTER.len()]) {
         let mut used = vec![0usize; ALLOWED.len()];
         let mut router = [0usize; ROUTER.len()];
         let mut found = Vec::new();
-        for file in &files {
+        for file in files {
             let name = file
                 .strip_prefix(crates)
                 .expect("under crates")
@@ -723,7 +724,49 @@ mod scan {
             let source = std::fs::read_to_string(file).expect("a source file");
             found.extend(unrouted(&name, &source, &mut used, &mut router));
         }
-        let unrouted = found;
+        (found, used, router)
+    }
+
+    /// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): the scan judges a file by how its parent declares
+    /// it. The same file starting a thread is found as a product module (`pub mod x;`) and not as a test module
+    /// (`#[cfg(test)] mod x;`), whose file is compiled only into test builds.
+    #[test]
+    fn guard_testmod_spawn_scan_leaves_a_test_module_file_out() {
+        for (declared, product) in [("pub mod", true), ("#[cfg(test)]\nmod", false)] {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let crates = crate::host::source_tree::declared_tree(
+                dir.path(),
+                "hoh-app/src/host/x.rs",
+                declared,
+                "pub fn f() {\n    std::thread::spawn(|| ());\n}\n",
+            )
+            .expect("a fixture tree");
+            // The scan reads `hoh-app/src/verify` too.
+            std::fs::create_dir_all(crates.join("hoh-app/src/verify")).expect("the verify tree");
+            let classified = crate::host::source_tree::product_files(&crates.join("hoh-app/src"))
+                .expect("a classified tree");
+            assert_eq!(
+                classified.iter().any(|p| p.ends_with("host/x.rs")),
+                product,
+                "the classifier, declared `{declared}`: {classified:?}"
+            );
+            let (found, _, _) = scan(&crates, &scanned(&crates));
+            assert_eq!(
+                found.contains(&"hoh-app/src/host/x.rs:2: std::thread::spawn(|| ());".to_owned()),
+                product,
+                "declared `{declared}`: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_spawn_the_host_runs_goes_through_begun_or_is_allowed_with_its_reason() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the crates directory");
+        let files = scanned(crates);
+        assert!(files.len() > 40, "the scan lost its files: {files:?}");
+        let (unrouted, used, router) = scan(crates, &files);
         let mut stale: Vec<String> = ALLOWED
             .iter()
             .zip(&used)

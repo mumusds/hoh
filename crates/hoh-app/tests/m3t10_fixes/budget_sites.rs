@@ -1,7 +1,12 @@
 //! DC-T10 call-site inventory, checked against all product persistence sources.
 use super::*;
 fn sources() -> R<Vec<(String, String)>> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoh-core/src/persistence");
+    sources_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoh-core/src/persistence"))
+}
+
+/// [`sources`] of the persistence directory `root` (a fixture tree in the guards' own test).
+fn sources_in(root: &Path) -> R<Vec<(String, String)>> {
+    let root = root.to_path_buf();
     let mut stack = vec![root.clone()];
     let mut sources = Vec::new();
     while let Some(dir) = stack.pop() {
@@ -734,5 +739,46 @@ fn test_023_01_cr056_pins_registry_count() -> R {
 fn source_extra_registry_use(all: &mut [(String, String)]) -> R {
     cr056_source(all, "query_sql/read_sql.rs")?
         .push_str("\nconst EXTRA: ReadSql = ReadSql::BudgetAmounts;\n");
+    Ok(())
+}
+
+/// The panic message of `guard` over `sources`, if it panics.
+fn refusal(guard: fn(&[(String, String)]) -> R, sources: &[(String, String)]) -> Option<String> {
+    let error = std::panic::catch_unwind(|| guard(sources)).err()?;
+    error
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| error.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+}
+
+/// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): both guards that read [`sources`] judge a file by how
+/// its parent declares it. The same file reading a budget or writing a Task's state is refused as a product module
+/// (`pub mod x;`) and not as a test module (`#[cfg(test)] mod x;`), whose file is compiled only into test builds (the
+/// fixture lacks the real files, so a guard may still refuse it for them, never naming x.rs).
+#[test]
+fn guard_testmod_budget_guards_leave_a_test_module_file_out() -> R {
+    let text = "pub fn f(tx: &Tx) {\n    let _ = \"SELECT used_value FROM budgets\";\n    tx.execute(\"UPDATE tasks SET state=?1 WHERE task_id=?2\", []);\n}\n";
+    for (declared, product) in [("pub mod", true), ("#[cfg(test)]\nmod", false)] {
+        let dir = tempfile::tempdir()?;
+        let crates = crate::common::source_tree::declared_tree(
+            dir.path(),
+            "hoh-core/src/persistence/x.rs",
+            declared,
+            text,
+        )?;
+        let sources = sources_in(&crates.join("hoh-core/src/persistence"))?;
+        let audit = refusal(audit, &sources).unwrap_or_default();
+        assert_eq!(
+            audit.contains("private budget access in x.rs"),
+            product,
+            "declared `{declared}`: {audit}"
+        );
+        let writers = refusal(consult_writers, &sources).unwrap_or_default();
+        assert_eq!(
+            writers.contains("(\"x.rs\""),
+            product,
+            "declared `{declared}`: {writers}"
+        );
+    }
     Ok(())
 }

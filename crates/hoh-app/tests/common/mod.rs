@@ -60,6 +60,9 @@ pub mod world;
 pub use output::output_within;
 
 pub mod quiescent;
+// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): the source guards' one classifier of test code, the
+// same bytes as hoh-core's `src/source_tree.rs`.
+pub mod source_tree;
 
 /// Ends, however the test leaves, every process the records at `.0` name by its pid and start time: `proc <pid>
 /// <start>` (written by a fixture's process at its fork, or for a member as soon as it started), `established <pid>

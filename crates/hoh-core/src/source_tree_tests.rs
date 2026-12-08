@@ -1,0 +1,334 @@
+//! The source guards' classifier of test code (GUARD-TESTMOD, docs/cr/CR-058-source-guards-test-modules.md), over
+//! fixture trees written into a temporary directory and over the real tree; and its copies' bytes.
+
+use crate::source_tree::{product_files, write_tree};
+use std::path::{Path, PathBuf};
+
+type R = Result<(), Box<dyn std::error::Error>>;
+
+/// The product files of the fixture crate `hoh-core` written from `files`, relative to its `src/` and sorted, but its root
+/// `lib.rs`, which must be one (a literal `lib.rs` in this file would name hoh-core's own root for the persistence
+/// scan).
+fn product(files: &[(&str, &str)]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let crates = write_tree(dir.path(), files)?;
+    let src = crates.join("hoh-core/src");
+    let root = src.join("lib").with_extension("rs");
+    let found = product_files(&src)?;
+    if !found.contains(&root) {
+        return Err("the crate root is no product file".into());
+    }
+    let mut names: Vec<String> = found
+        .iter()
+        .filter(|p| **p != root)
+        .map(|p| relative(&src, p))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// The classifier's error for the fixture crate `hoh-core` written from `files`, with the temporary root cut off.
+fn refusal(files: &[(&str, &str)]) -> Result<String, Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let crates = write_tree(dir.path(), files)?;
+    match product_files(&crates.join("hoh-core/src")) {
+        Ok(found) => Err(format!("classified without an error: {found:?}").into()),
+        Err(e) => Ok(e.replace(&format!("{}/", crates.display()), "")),
+    }
+}
+
+fn relative(base: &Path, path: &Path) -> String {
+    path.strip_prefix(base)
+        .map_or_else(|_| path.display().to_string(), |p| p.display().to_string())
+}
+
+/// A file naming a guarded literal, as a fixture of a guard would.
+const NAMES: &str = "pub const K: &str = \"candidate.stale\";\n";
+
+#[test]
+fn guard_testmod_a_cfg_test_module_file_is_test_code_and_a_plain_module_is_product() -> R {
+    assert_eq!(
+        product(&[
+            (
+                "hoh-core/src/lib.rs",
+                "pub mod helper;\n#[cfg(test)]\nmod x_tests;\n"
+            ),
+            ("hoh-core/src/helper.rs", NAMES),
+            ("hoh-core/src/x_tests.rs", NAMES),
+        ])?,
+        ["helper.rs"]
+    );
+    // A parent `a.rs` puts its modules under `a/`; a parent `mod.rs` beside itself.
+    assert_eq!(
+        product(&[
+            ("hoh-core/src/lib.rs", "pub mod a;\npub mod m;\n"),
+            (
+                "hoh-core/src/a.rs",
+                "pub mod plain;\n#[cfg(test)] mod a_tests;\n"
+            ),
+            ("hoh-core/src/a/plain.rs", NAMES),
+            ("hoh-core/src/a/a_tests.rs", NAMES),
+            ("hoh-core/src/m/mod.rs", "#[cfg(test)]\nmod m_tests;\n"),
+            ("hoh-core/src/m/m_tests.rs", NAMES),
+        ])?,
+        ["a.rs", "a/plain.rs", "m/mod.rs"]
+    );
+    Ok(())
+}
+
+#[test]
+fn guard_testmod_every_file_under_a_test_module_is_test_code() -> R {
+    assert_eq!(
+        product(&[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(test)]\nmod t;\n#[cfg(test)]\nmod u;\npub mod keep;\n"
+            ),
+            ("hoh-core/src/t.rs", "mod a;\nmod b;\n"),
+            ("hoh-core/src/t/a.rs", NAMES),
+            ("hoh-core/src/t/b.rs", "mod c;\n"),
+            ("hoh-core/src/t/b/c.rs", NAMES),
+            ("hoh-core/src/u/mod.rs", "mod d;\n"),
+            ("hoh-core/src/u/d.rs", NAMES),
+            ("hoh-core/src/keep.rs", "#[cfg(test)]\nmod tests;\n"),
+            ("hoh-core/src/keep/tests.rs", "mod deep;\n"),
+            ("hoh-core/src/keep/tests/deep.rs", NAMES),
+        ])?,
+        ["keep.rs"]
+    );
+    // An inline test module's out-of-line children, and a test module inside an inline product module.
+    assert_eq!(
+        product(&[
+            (
+                "hoh-core/src/lib.rs",
+                "pub mod inner {\n    pub mod p;\n    #[cfg(test)]\n    mod q;\n}\n#[cfg(test)]\nmod tests {\n    mod child;\n}\n"
+            ),
+            ("hoh-core/src/inner/p.rs", NAMES),
+            ("hoh-core/src/inner/q.rs", NAMES),
+            ("hoh-core/src/tests/child.rs", NAMES),
+        ])?,
+        ["inner/p.rs"]
+    );
+    Ok(())
+}
+
+#[test]
+fn guard_testmod_only_a_cfg_that_implies_test_makes_test_code() -> R {
+    assert_eq!(
+        product(&[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(any(test, feature = \"f\"))]\nmod u;\n#[cfg(feature = \"f\")]\nmod f;\n\
+                 #[cfg(not(test))]\nmod n;\n#[cfg(debug_assertions)]\nmod d;\n#[cfg_attr(test, allow(dead_code))]\nmod c;\n\
+                 #[cfg(all(test, unix))]\nmod at;\n#[cfg( test )]\nmod spaced;\n#[cfg(all(unix, all(test, target_os = \"linux\")))]\nmod nested;\n"
+            ),
+            ("hoh-core/src/u.rs", NAMES),
+            ("hoh-core/src/f.rs", NAMES),
+            ("hoh-core/src/n.rs", NAMES),
+            ("hoh-core/src/d.rs", NAMES),
+            ("hoh-core/src/c.rs", NAMES),
+            ("hoh-core/src/at.rs", NAMES),
+            ("hoh-core/src/spaced.rs", NAMES),
+            ("hoh-core/src/nested.rs", NAMES),
+        ])?,
+        ["c.rs", "d.rs", "f.rs", "n.rs", "u.rs"]
+    );
+    Ok(())
+}
+
+#[test]
+fn guard_testmod_an_attribute_in_a_comment_or_a_string_is_text() -> R {
+    assert_eq!(
+        product(&[
+            (
+                "hoh-core/src/lib.rs",
+                "// #[cfg(test)]\nmod v;\n/* #[cfg(test)] */ mod v2;\nconst S: &str = \"#[cfg(test)]\";\nmod v3;\n\
+                 const T: &str = r#\"#[cfg(test)]\"#;\nmod v4;\nconst M: &str = \"#[cfg(test)] mod v5;\";\nconst C: char = '#';\nmod v6;\n"
+            ),
+            ("hoh-core/src/v.rs", NAMES),
+            ("hoh-core/src/v2.rs", NAMES),
+            ("hoh-core/src/v3.rs", NAMES),
+            ("hoh-core/src/v4.rs", NAMES),
+            ("hoh-core/src/v5.rs", NAMES),
+            ("hoh-core/src/v6.rs", NAMES),
+        ])?,
+        ["v.rs", "v2.rs", "v3.rs", "v4.rs", "v5.rs", "v6.rs"]
+    );
+    Ok(())
+}
+
+#[test]
+fn guard_testmod_doc_comments_and_other_attributes_between_cfg_test_and_mod() -> R {
+    assert_eq!(
+        product(&[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(test)]\n/// Its tests.\n#[allow(dead_code)]\npub(crate) mod w;\n\
+                 #[cfg(test)] // why\n#[rustfmt::skip]\n/** more */\n#[doc = \"x\"]\npub(in crate) mod w2;\n\
+                 #[allow(dead_code)]\n#[cfg(test)]\nmod w3;\npub mod keep;\n"
+            ),
+            ("hoh-core/src/w.rs", NAMES),
+            ("hoh-core/src/w2.rs", NAMES),
+            ("hoh-core/src/w3.rs", NAMES),
+            ("hoh-core/src/keep.rs", NAMES),
+        ])?,
+        ["keep.rs"]
+    );
+    // An item between the attribute and the module takes the attribute.
+    assert_eq!(
+        product(&[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(test)]\nfn f() {}\nmod after;\n#[cfg(test)]\nconst X: u8 = 1;\nmod also;\n"
+            ),
+            ("hoh-core/src/after.rs", NAMES),
+            ("hoh-core/src/also.rs", NAMES),
+        ])?,
+        ["after.rs", "also.rs"]
+    );
+    Ok(())
+}
+
+#[test]
+fn guard_testmod_the_classifier_fails_closed() -> R {
+    for (what, lib, files, says) in [
+        (
+            "a path attribute on a test module",
+            "#[cfg(test)]\n#[path = \"w.rs\"]\nmod w;\n",
+            &[("hoh-core/src/w.rs", NAMES)][..],
+            "hoh-core/src/lib.rs:3: `mod w` has a path attribute",
+        ),
+        (
+            "a path attribute inside cfg_attr",
+            "#[cfg_attr(test, path = \"y.rs\")]\nmod y;\n",
+            &[("hoh-core/src/y.rs", NAMES)][..],
+            "hoh-core/src/lib.rs:2: `mod y` has a path attribute",
+        ),
+        (
+            "a path attribute on a product module",
+            "#[path = \"elsewhere/tests.rs\"]\npub mod p;\n",
+            &[("hoh-core/src/elsewhere/tests.rs", NAMES)][..],
+            "hoh-core/src/lib.rs:2: `mod p` has a path attribute",
+        ),
+        (
+            "a missing file",
+            "#[cfg(test)]\nmod missing;\n",
+            &[][..],
+            "hoh-core/src/lib.rs:2: test module `missing` has no file",
+        ),
+        (
+            "two candidate files",
+            "#[cfg(test)]\nmod both;\n",
+            &[
+                ("hoh-core/src/both.rs", NAMES),
+                ("hoh-core/src/both/mod.rs", NAMES),
+            ][..],
+            "hoh-core/src/lib.rs:2: test module `both` has two candidate files",
+        ),
+        (
+            "a test module out of line in a function",
+            "fn f() {\n    #[cfg(test)]\n    mod inside;\n}\n",
+            &[("hoh-core/src/inside.rs", NAMES)][..],
+            "hoh-core/src/lib.rs:3: test module `inside` declared out of line inside a block",
+        ),
+        (
+            "an unbalanced bracket",
+            "fn f() { (]\n",
+            &[][..],
+            "hoh-core/src/lib.rs:1: an unbalanced `]`",
+        ),
+    ] {
+        let mut all = vec![("hoh-core/src/lib.rs", lib)];
+        all.extend_from_slice(files);
+        let error = refusal(&all)?;
+        assert!(error.starts_with(says), "{what}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn guard_testmod_tests_rs_is_test_code_and_a_directory_outside_src_is_refused() -> R {
+    assert_eq!(
+        product(&[
+            ("hoh-core/src/lib.rs", "pub mod a;\n"),
+            ("hoh-core/src/a.rs", "#[cfg(test)]\nmod tests;\n"),
+            ("hoh-core/src/a/tests.rs", NAMES),
+            ("hoh-core/src/b/tests.rs", NAMES),
+        ])?,
+        ["a.rs"]
+    );
+    let dir = tempfile::tempdir()?;
+    let crates = write_tree(dir.path(), &[("hoh-core/other/x.rs", NAMES)])?;
+    for not_src in [crates.join("hoh-core/other"), crates.join("hoh-core/none")] {
+        assert!(product_files(&not_src).is_err(), "{}", not_src.display());
+    }
+    Ok(())
+}
+
+/// The workspace's crate source directories.
+fn crate_sources() -> Vec<PathBuf> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    ["hoh-agents", "hoh-app", "hoh-client", "hoh-core"]
+        .iter()
+        .map(|c| crates.join(c).join("src"))
+        .collect()
+}
+
+#[test]
+fn guard_testmod_the_real_tree_classifies_and_its_moved_files_are_listed() -> R {
+    // Every crate's tree classifies without an error (no path attribute, no missing or doubled test module file); the
+    // files that were product under the old rule (every `.rs` but `tests.rs`) and are test code now are printed.
+    for src in crate_sources() {
+        let product = product_files(&src)?;
+        assert!(
+            product.iter().any(|p| p.parent() == Some(&src)
+                && p.file_stem().is_some_and(|n| n == "lib" || n == "main")),
+            "{}: its root is product code",
+            src.display()
+        );
+        let mut old = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && path.file_name().is_some_and(|n| n != "tests.rs")
+                {
+                    old.push(path);
+                }
+            }
+        }
+        old.sort();
+        for file in &product {
+            assert!(old.contains(file), "{} is product only now", file.display());
+        }
+        let name = src.parent().and_then(Path::file_name).unwrap_or_default();
+        for moved in old.iter().filter(|f| !product.contains(f)) {
+            eprintln!(
+                "moved to test code: {}/src/{}",
+                name.display(),
+                relative(&src, moved)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn guard_testmod_the_classifier_copies_are_the_same_bytes() -> R {
+    // One implementation in three files (CIRF-53's form); see the file's header for why there are three.
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let here = std::fs::read_to_string(crates.join("hoh-core/src/source_tree.rs"))?;
+    for copy in [
+        "hoh-app/src/host/source_tree.rs",
+        "hoh-app/tests/common/source_tree.rs",
+    ] {
+        assert!(
+            std::fs::read_to_string(crates.join(copy))? == here,
+            "{copy} is not the same bytes as hoh-core/src/source_tree.rs"
+        );
+    }
+    Ok(())
+}

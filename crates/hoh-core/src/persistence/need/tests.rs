@@ -281,7 +281,11 @@ fn a_verifiers_local_repair_is_refused_and_its_refusals_are_typed_by_its_task() 
 /// The workspace's product sources (hoh-core and hoh-app), test files and inline test modules left out, comments
 /// dropped: (path, text).
 fn product_sources() -> R<Vec<(PathBuf, String)>> {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    product_sources_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+}
+
+/// [`product_sources`] of the workspace whose `crates/` directory is `crates` (a fixture tree in the guard's own test).
+fn product_sources_in(crates: &Path) -> R<Vec<(PathBuf, String)>> {
     let mut found = Vec::new();
     let mut stack = vec![crates.join("hoh-core/src"), crates.join("hoh-app/src")];
     while let Some(dir) = stack.pop() {
@@ -335,13 +339,38 @@ fn every_need_decision_is_written_here_and_read_only_where_listed() -> R {
         // `enum BlockedReason`'s variant declaration (not an event kind).
         ("hoh-core/src/protocol.rs", 1),
     ];
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let (mut found_literals, mut found_typed) = need_decision_names(&crates, &product_sources()?);
+    let mut want_literals: Vec<(String, usize)> = allowed_literals
+        .iter()
+        .map(|(p, n)| ((*p).to_owned(), *n))
+        .collect();
+    want_literals.sort();
+    found_literals.sort();
+    assert_eq!(found_literals, want_literals);
+
+    let mut want_typed: Vec<(String, usize)> = allowed_typed
+        .iter()
+        .map(|(p, n)| ((*p).to_owned(), *n))
+        .collect();
+    want_typed.sort();
+    found_typed.sort();
+    assert_eq!(found_typed, want_typed);
+    Ok(())
+}
+
+/// Files (relative to `crates/`) with a count.
+type Names = Vec<(String, usize)>;
+
+/// The files of `sources` (relative to `crates`) that name the event kind `need_decision`, with how often: as the
+/// Rust literal, and typed (`NeedDecision`, but `BlockedReason::NeedDecision` and longer names).
+fn need_decision_names(crates: &Path, sources: &[(PathBuf, String)]) -> (Names, Names) {
     let mut found_literals = Vec::new();
     let mut found_typed = Vec::new();
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    for (path, text) in product_sources()? {
+    for (path, text) in sources {
         let name = path
-            .strip_prefix(&crates)
-            .unwrap_or(&path)
+            .strip_prefix(crates)
+            .unwrap_or(path)
             .display()
             .to_string();
         let n = text.matches("\"need_decision\"").count();
@@ -368,20 +397,34 @@ fn every_need_decision_is_written_here_and_read_only_where_listed() -> R {
             found_typed.push((name, m));
         }
     }
-    let mut want_literals: Vec<(String, usize)> = allowed_literals
-        .iter()
-        .map(|(p, n)| ((*p).to_owned(), *n))
-        .collect();
-    want_literals.sort();
-    found_literals.sort();
-    assert_eq!(found_literals, want_literals);
+    (found_literals, found_typed)
+}
 
-    let mut want_typed: Vec<(String, usize)> = allowed_typed
-        .iter()
-        .map(|(p, n)| ((*p).to_owned(), *n))
-        .collect();
-    want_typed.sort();
-    found_typed.sort();
-    assert_eq!(found_typed, want_typed);
+/// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): the guard judges a file by how its parent declares it.
+/// The same file naming the kind is counted as a product module (`pub mod x;`) and not as a test module
+/// (`#[cfg(test)] mod x;`), whose file is compiled only into test builds.
+#[test]
+fn guard_testmod_need_guard_leaves_a_test_module_file_out() -> R {
+    let text = "pub const K: &str = \"need_decision\";\npub const T: ProducedEventKind = ProducedEventKind::NeedDecision;\n";
+    for (declared, product) in [("pub mod", true), ("#[cfg(test)]\nmod", false)] {
+        let dir = tempfile::tempdir()?;
+        let crates = crate::source_tree::declared_tree(
+            dir.path(),
+            "hoh-core/src/persistence/x.rs",
+            declared,
+            text,
+        )?;
+        let (literals, typed) = need_decision_names(&crates, &product_sources_in(&crates)?);
+        let x = |found: &Names| {
+            found
+                .iter()
+                .any(|(p, n)| p == "hoh-core/src/persistence/x.rs" && *n == 1)
+        };
+        assert_eq!(
+            (x(&literals), x(&typed)),
+            (product, product),
+            "declared `{declared}`: {literals:?} {typed:?}"
+        );
+    }
     Ok(())
 }

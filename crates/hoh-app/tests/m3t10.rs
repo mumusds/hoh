@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): `common::source_tree`, the source guards' classifier.
+mod common;
 mod m3t10_fixes;
 mod pty;
 mod world;

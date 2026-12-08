@@ -12,12 +12,17 @@ type R = Result<(), Box<dyn std::error::Error>>;
 /// Every production `.rs` file of the workspace's crates (test files and test directories left out), relative to
 /// `crates/`, with its text.
 fn sources() -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or("no crates directory")?
-        .to_path_buf();
+    sources_in(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .ok_or("no crates directory")?,
+    )
+}
+
+/// [`sources`] of the workspace whose `crates/` directory is `crates` (a fixture tree in the guards' own test).
+fn sources_in(crates: &Path) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     let mut found = Vec::new();
-    let mut stack: Vec<PathBuf> = std::fs::read_dir(&crates)?
+    let mut stack: Vec<PathBuf> = std::fs::read_dir(crates)?
         .map(|e| e.map(|e| e.path().join("src")))
         .collect::<Result<_, _>>()?;
     while let Some(dir) = stack.pop() {
@@ -35,7 +40,7 @@ fn sources() -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
                     stack.push(path);
                 }
             } else if path.extension().is_some_and(|e| e == "rs") && name != "tests.rs" {
-                let relative = path.strip_prefix(&crates)?.to_string_lossy().into_owned();
+                let relative = path.strip_prefix(crates)?.to_string_lossy().into_owned();
                 found.push((relative, std::fs::read_to_string(&path)?));
             }
         }
@@ -713,6 +718,33 @@ fn admit_refuses_stale_spec_task_for_every_caller() -> R {
             ),
             "{by:?} foreign run: {foreign:?}"
         );
+    }
+    Ok(())
+}
+
+/// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): both guards that read [`sources`] judge a file by how
+/// its parent declares it. The same file is counted as a product module (`pub mod x;`) and not as a test module
+/// (`#[cfg(test)] mod x;`), whose file is compiled only into test builds.
+#[test]
+fn guard_testmod_admission_guards_leave_a_test_module_file_out() -> R {
+    let text = "pub fn f(tx: &Tx) {\n    tx.execute(\"INSERT INTO attempts(id) VALUES (1)\", []);\n    baseline::uncommitted(tx);\n}\n";
+    for (declared, product) in [("pub mod", true), ("#[cfg(test)]\nmod", false)] {
+        let dir = tempfile::tempdir()?;
+        let crates = crate::source_tree::declared_tree(
+            dir.path(),
+            "hoh-core/src/persistence/x.rs",
+            declared,
+            text,
+        )?;
+        let sources = sources_in(&crates)?;
+        let x = "hoh-core/src/persistence/x.rs";
+        for (needle, sql) in [("into attempts", true), ("baseline::uncommitted(", false)] {
+            assert_eq!(
+                occurrences(&sources, needle, sql).get(x),
+                product.then_some(&1),
+                "{needle}, declared `{declared}`"
+            );
+        }
     }
     Ok(())
 }

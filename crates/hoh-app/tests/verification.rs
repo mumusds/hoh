@@ -3169,8 +3169,12 @@ async fn cr044_201_same_bytes_revision_preserves_all_246_acceptance_rows() -> R 
     Ok(())
 }
 
-#[test]
-fn cr044_201_acceptance_producer_closure_requires_review_for_new_callers() -> R {
+/// Product files (relative to `crates/`) with a count.
+type Counts = Vec<(String, usize)>;
+
+/// The product files of the four crates under `crates` that call `.record_evidence(` (outside hoh-core) and that
+/// insert into acceptance_results, each with its count, sorted.
+fn acceptance_producers(crates: &Path) -> R<(Counts, Counts)> {
     fn sources(path: &Path, out: &mut Vec<PathBuf>) -> R {
         for entry in std::fs::read_dir(path)? {
             let path = entry?.path();
@@ -3188,9 +3192,6 @@ fn cr044_201_acceptance_producer_closure_requires_review_for_new_callers() -> R 
         }
         Ok(())
     }
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or("crates")?;
     let mut callers = Vec::new();
     let mut publishers = Vec::new();
     for name in ["hoh-app", "hoh-agents", "hoh-client", "hoh-core"] {
@@ -3215,6 +3216,41 @@ fn cr044_201_acceptance_producer_closure_requires_review_for_new_callers() -> R 
     }
     callers.sort();
     publishers.sort();
+    Ok((callers, publishers))
+}
+
+/// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): the guard judges a file by how its parent declares it.
+/// The same file calling `record_evidence` and inserting into acceptance_results is a caller and a publisher as a
+/// product module (`pub mod x;`) and neither as a test module (`#[cfg(test)] mod x;`), whose file is compiled only
+/// into test builds.
+#[test]
+fn guard_testmod_acceptance_producer_guard_leaves_a_test_module_file_out() -> R {
+    let text = "pub fn f(s: &S) {\n    s.record_evidence(1);\n    let _ = \"INSERT INTO acceptance_results(id) VALUES (1)\";\n}\n";
+    for (declared, product) in [("pub mod", true), ("#[cfg(test)]\nmod", false)] {
+        let dir = tempfile::tempdir()?;
+        let crates = common::source_tree::declared_tree(
+            dir.path(),
+            "hoh-app/src/verify/x.rs",
+            declared,
+            text,
+        )?;
+        let (callers, publishers) = acceptance_producers(&crates)?;
+        let x = |found: &Counts| found.contains(&("hoh-app/src/verify/x.rs".to_owned(), 1));
+        assert_eq!(
+            (x(&callers), x(&publishers)),
+            (product, product),
+            "declared `{declared}`: {callers:?} {publishers:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cr044_201_acceptance_producer_closure_requires_review_for_new_callers() -> R {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("crates")?;
+    let (callers, publishers) = acceptance_producers(crates)?;
     assert_eq!(
         callers,
         [("hoh-app/src/verify/check.rs".into(), 3)],

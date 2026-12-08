@@ -518,10 +518,14 @@ async fn raw_sql_around_the_insert_function_meets_the_backstop_trigger() -> R {
     Ok(())
 }
 
-/// The workspace's product sources (hoh-core and hoh-app), test files and inline test modules left out: (path, text).
-/// Fails when a source holds a character no Rust token holds ([`unknown_characters`]).
+/// The workspace's product sources (hoh-core, hoh-app, hoh-agents and hoh-client), test files and inline test modules
+/// left out: (path, text). Fails when a source holds a character no Rust token holds ([`unknown_characters`]).
 fn product_sources() -> R<Vec<(PathBuf, String)>> {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    product_sources_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+}
+
+/// [`product_sources`] of the workspace whose `crates/` directory is `crates` (a fixture tree in the guards' own tests).
+fn product_sources_in(crates: &Path) -> R<Vec<(PathBuf, String)>> {
     let mut found = Vec::new();
     let mut stack = vec![
         crates.join("hoh-core/src"),
@@ -2727,20 +2731,28 @@ fn record_reads_by_run(text: &str) -> Vec<String> {
     found
 }
 
+/// The by-run reads of a Record kind in persistence's `sources`, each as `path: hit` ([`record_reads_by_run`]).
+fn record_read_violations(sources: &[(PathBuf, String)]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (path, text) in sources {
+        if !path.to_string_lossy().contains("persistence") {
+            continue;
+        }
+        for hit in record_reads_by_run(text) {
+            found.push(format!("{}: {hit}", path.display()));
+        }
+    }
+    found
+}
+
 #[test]
 fn every_read_of_a_record_kind_by_run_goes_through_of_run() -> R {
     // (1), scan: in persistence, an SQL literal naming a Record kind and selecting it by `run_id =` reads only the
     // run's own rows and misses its project-scoped Records: such reads go through `hold::of_run`.
-    let mut found = Vec::new();
-    for (path, text) in product_sources()? {
-        if !path.to_string_lossy().contains("persistence") {
-            continue;
-        }
-        for hit in record_reads_by_run(&text) {
-            found.push(format!("{}: {hit}", path.display()));
-        }
-    }
-    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(
+        record_read_violations(&product_sources()?),
+        Vec::<String>::new()
+    );
     // The scan itself: a read by run, by alias, and the ones it lets be.
     assert_eq!(
         record_reads_by_run(
@@ -4012,50 +4024,56 @@ fn the_recovery_facts_are_named_only_by_their_module() -> R {
     // in kinds.rs) — so every read of them is one of its reads by the product's ids and every write takes its ids from
     // it (a read by a scan of the history, or a write under another id, would have to name a kind) — and its list of
     // them is used only by hold.rs's list of the kinds written as Records.
+    assert_eq!(
+        recovery_fact_violations(&product_sources()?),
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// What [`the_recovery_facts_are_named_only_by_their_module`] finds wrong in `sources`.
+fn recovery_fact_violations(sources: &[(PathBuf, String)]) -> Vec<String> {
     let module = |path: &Path| path.ends_with("hoh-core/src/persistence/recovery.rs");
     let registry = |path: &Path| path.ends_with("hoh-core/src/kinds.rs");
     let kinds = super::super::recovery::KINDS;
-    let sources = product_sources()?;
-    assert!(
-        sources.iter().any(|(path, code)| module(path)
-            && kinds.iter().all(|kind| code.contains(&format!("{kind:?}")))),
-        "the scan reads the module that names them"
-    );
-    assert!(
-        sources.iter().any(|(path, code)| registry(path)
+    let mut found = Vec::new();
+    if !sources.iter().any(|(path, code)| {
+        module(path) && kinds.iter().all(|kind| code.contains(&format!("{kind:?}")))
+    }) {
+        found.push("the scan reads the module that names them".to_owned());
+    }
+    if !sources.iter().any(|(path, code)| {
+        registry(path)
             && kinds
                 .iter()
-                .all(|kind| code.contains(&format!("\"{}\"", kind.as_str())))),
-        "the scan reads the registry that maps their wire names"
-    );
-    for (path, code) in &sources {
+                .all(|kind| code.contains(&format!("\"{}\"", kind.as_str())))
+    }) {
+        found.push("the scan reads the registry that maps their wire names".to_owned());
+    }
+    for (path, code) in sources {
         if module(path) || registry(path) {
             continue;
         }
         for kind in kinds {
-            assert!(
-                !code.contains(kind.as_str()),
-                "{} names {}",
-                path.display(),
-                kind.as_str()
-            );
-            assert!(
-                !code.contains(&format!("ProducedEventKind::{kind:?}")),
-                "{} names ProducedEventKind::{kind:?}",
-                path.display()
-            );
+            if code.contains(kind.as_str()) {
+                found.push(format!("{} names {}", path.display(), kind.as_str()));
+            }
+            if code.contains(&format!("ProducedEventKind::{kind:?}")) {
+                found.push(format!(
+                    "{} names ProducedEventKind::{kind:?}",
+                    path.display()
+                ));
+            }
         }
-        if !path.ends_with("hoh-core/src/persistence/hold.rs") {
-            assert!(
-                !code
-                    .lines()
-                    .any(|line| line.contains("recovery::") && line.contains("KINDS")),
-                "{} uses recovery's KINDS",
-                path.display()
-            );
+        if !path.ends_with("hoh-core/src/persistence/hold.rs")
+            && code
+                .lines()
+                .any(|line| line.contains("recovery::") && line.contains("KINDS"))
+        {
+            found.push(format!("{} uses recovery's KINDS", path.display()));
         }
     }
-    Ok(())
+    found
 }
 
 /// `trace/facts.rs` as compiled: the module that holds ChainFacts and everything that builds one (DC-T06S2d item 1).
@@ -4814,5 +4832,84 @@ fn s2_fix5_the_r3_spellings_are_rejected() -> R {
         )?,
         "`macro_rules`",
     );
+    Ok(())
+}
+
+/// GUARD-TESTMOD (docs/cr/CR-058-source-guards-test-modules.md): every guard that reads [`product_sources`] judges a
+/// file by how its parent declares it. The same file naming the guarded text fails the guard as a product module
+/// (`pub mod x;`) and does not as a test module (`#[cfg(test)] mod x;`), whose file is compiled only into test builds.
+#[test]
+fn guard_testmod_hold_guards_leave_a_test_module_file_out() -> R {
+    type Check<'a> = &'a dyn Fn(&[(PathBuf, String)]) -> Vec<String>;
+    let insert = "pub fn f() -> &'static str {\n    \"INSERT INTO events(kind) VALUES ('x')\"\n}\n";
+    let unregistered =
+        "pub fn f() -> ProducedEventKind {\n    ProducedEventKind::OnlyInAFixture\n}\n";
+    let record_read = "pub const Q: &str =\n    \"SELECT 1 FROM events WHERE run_id = ?1 AND kind = 'candidate.stale'\";\n";
+    let recovery = "pub const K: &str = \"candidate.stale\";\n";
+    let variants = |sources: &[(PathBuf, String)]| -> Vec<String> {
+        referenced_variants(sources).into_iter().collect()
+    };
+    let chain_facts = "pub fn f() -> &'static str {\n    \"PASS\"\n}\n";
+    let cases: [(&str, &str, &str, Check<'_>, &str); 6] = [
+        (
+            "the events insert guard",
+            "persistence/x.rs",
+            insert,
+            &scan_event_write_guard,
+            "persistence/x.rs: 1 bypass INSERT INTO events",
+        ),
+        (
+            "the registry guard",
+            "persistence/x.rs",
+            unregistered,
+            &scan_registry_guard,
+            "unregistered ProducedEventKind::OnlyInAFixture",
+        ),
+        (
+            "the registry's completeness",
+            "persistence/x.rs",
+            unregistered,
+            &variants,
+            "OnlyInAFixture",
+        ),
+        (
+            "the record-kind read guard",
+            "persistence/x.rs",
+            record_read,
+            &record_read_violations,
+            "persistence/x.rs: ",
+        ),
+        (
+            "the recovery facts guard",
+            "persistence/x.rs",
+            recovery,
+            &recovery_fact_violations,
+            "persistence/x.rs names candidate.stale",
+        ),
+        (
+            "the chain facts guard",
+            "trace.rs",
+            chain_facts,
+            &scan_chain_facts_guard,
+            "hoh-core/src/trace.rs: \"PASS\" outside trace/facts.rs",
+        ),
+    ];
+    for (what, file, text, check, says) in cases {
+        for (declared, product) in [("pub mod", true), ("#[cfg(test)]\nmod", false)] {
+            let dir = tempfile::tempdir()?;
+            let crates = crate::source_tree::declared_tree(
+                dir.path(),
+                &format!("hoh-core/src/{file}"),
+                declared,
+                text,
+            )?;
+            let found = check(&product_sources_in(&crates)?);
+            assert_eq!(
+                found.iter().any(|v| v.contains(says)),
+                product,
+                "{what}, {file} declared `{declared}`: {found:?}"
+            );
+        }
+    }
     Ok(())
 }
