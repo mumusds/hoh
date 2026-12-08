@@ -56,13 +56,46 @@ impl Part {
     }
 }
 
-/// S2D-F-203: every public part of the attempt, in persisted `seq` order, has a raw offset no smaller than the one
-/// before it (one frame may give several parts).
+/// S2D-F-203 on parts that carry no raw frames (no end-time part among them): [`seq_follows_raw_order_by`].
 pub fn seq_follows_raw_order(parts: &[Part]) -> Result<(), String> {
-    // A gap with no native offset is not a frame and does not take part in the order (S2C-R-204).
+    seq_follows_raw_order_by(parts, &[], |_| &[][..])
+}
+
+/// DC-S2C-SEQ: an aggregated diagnostic's summary `diagnostic/<activity>/<kind>/summary/<count>` (written at the
+/// stream's end, docs/m4-native-public-streams.md l.39-40) as (activity, kind, count); `None` for every other part.
+fn summary_of(p: &Part) -> Option<(&str, &str, u64)> {
+    if p.kind != "public.diagnostic" {
+        return None;
+    }
+    let (activity, rest) = p
+        .native_item_id
+        .strip_prefix("diagnostic/")?
+        .split_once('/')?;
+    let (kind, count) = rest.rsplit_once("/summary/")?;
+    Some((activity, kind, native::decimal(count)?))
+}
+
+/// DC-S2C-SEQ: a held answer's end gap (written at the attempt's end with its registration's identity and offset,
+/// docs/m4-native-public-streams.md l.513-515).
+fn withheld_gap(p: &Part) -> bool {
+    p.kind == "public.gap" && p.native_item_id.starts_with("withheld/")
+}
+
+/// S2D-F-203 as DC-S2C-SEQ (ADR-045) refines it. Every FRAME-TIME part of the attempt (written when its frame is
+/// read), in persisted `seq` order, has a raw offset no smaller than the one before it on its native stream (one frame
+/// may give several parts; a gap with no native offset is no frame, S2C-R-204). The END-TIME facts the stream doc
+/// defines are checked by their own exact rules instead: an aggregated diagnostic's summary ([`summaries_hold`]) and a
+/// held answer's end gap ([`held_answers_end`]: exactly one per uncompleted registration, after it). Nothing else is
+/// exempt from the order.
+pub fn seq_follows_raw_order_by<'a>(
+    parts: &[Part],
+    granted: &[&str],
+    raw: impl Fn(&Part) -> &'a [u8],
+) -> Result<(), String> {
     let mut sorted: Vec<&Part> = parts
         .iter()
         .filter(|p| p.received_offset.is_some())
+        .filter(|p| summary_of(p).is_none() && !withheld_gap(p))
         .collect();
     sorted.sort_by_key(|p| p.seq);
     let mut previous = std::collections::BTreeMap::new();
@@ -79,16 +112,75 @@ pub fn seq_follows_raw_order(parts: &[Part]) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    summaries_hold(parts, granted, &raw)?;
+    held_answers_end(parts)
 }
 
-/// S2C2 fix 1 red: the order check with the attempt's families and raw frames, today [`seq_follows_raw_order`]'s.
-pub fn seq_follows_raw_order_by<'a>(
+/// DC-S2C-SEQ: each summary of an aggregated diagnostic (activity A, frame kind K, count N) is on its block
+/// `diagnostic/A/K`, at most one per (native stream, A, K); its seq follows its first-occurrence entry's
+/// (`diagnostic/A/K/first` on the same stream); its offset is the LAST frame of kind K the product counts under A in the
+/// raw stream and N is the number of those frames (`native::Log::counted`, under the family `granted` names).
+fn summaries_hold<'a>(
     parts: &[Part],
-    _granted: &[&str],
-    _raw: impl Fn(&Part) -> &'a [u8],
+    granted: &[&str],
+    raw: &impl Fn(&Part) -> &'a [u8],
 ) -> Result<(), String> {
-    seq_follows_raw_order(parts)
+    let mut seen = std::collections::BTreeSet::new();
+    for s in parts {
+        let Some((activity, kind, count)) = summary_of(s) else {
+            continue;
+        };
+        let block = format!("diagnostic/{activity}/{kind}");
+        let why = |rule: String| {
+            Err(format!(
+                "summary: {} (seq {}, offset {:?}) {rule}",
+                s.native_item_id, s.seq, s.received_offset
+            ))
+        };
+        if s.block_id != block {
+            return why(format!("is not on its block {block}"));
+        }
+        if !seen.insert((s.native_stream.as_str(), block.clone())) {
+            return why("is a second summary of its frame kind".into());
+        }
+        let first = format!("{block}/first");
+        if !parts.iter().any(|f| {
+            f.kind == "public.diagnostic"
+                && f.native_stream == s.native_stream
+                && f.native_item_id == first
+                && f.seq < s.seq
+        }) {
+            return why(format!("has no first-occurrence entry {first} before it"));
+        }
+        let family_id = judged_family(&s.native_stream, granted);
+        let Some(family) = native::Family::of(family_id) else {
+            return why("is on an unknown native family".into());
+        };
+        let stream: Vec<&Part> = parts
+            .iter()
+            .filter(|p| p.native_stream == s.native_stream)
+            .collect();
+        // Every frame is unsupported without a grant: no guard ran.
+        let guard = if activity == "public_stream_unsupported" {
+            Default::default()
+        } else {
+            match native::guard_of(family_id, raw(s)) {
+                Ok(guard) => guard,
+                Err(e) => return why(e),
+            }
+        };
+        let counted = native::Log::new(family, raw(s)).counted(activity, kind, &stream, &guard);
+        if counted.last().copied() != s.received_offset {
+            return why(format!(
+                "is not at the last counted frame of its kind ({:?})",
+                counted.last()
+            ));
+        }
+        if counted.len() as u64 != count {
+            return why(format!("counts {count}, the raw stream {}", counted.len()));
+        }
+    }
+    Ok(())
 }
 
 /// The raw frame a part names: the line of `raw` starting at `offset` (item 2: one frame per identity).
@@ -139,7 +231,48 @@ pub fn parts_locate_frames_by<'a>(
             ));
         }
     }
-    held_answers_end(parts)
+    held_answers_end(parts)?;
+    unrecognised_pairs(parts)
+}
+
+/// DC-S2C-HELD's extension (S2C2-F-UNRECOGNISED): an unrecognised decision's diagnostic (its identity located by
+/// `native::Log`) comes only together with the same message's uncategorised `final_answer_blocked` notice (the
+/// complete message part at the same completion frame, no `name`), and at most once per message: one per completion
+/// frame, and one per identity when the id is shown.
+fn unrecognised_pairs(parts: &[Part]) -> Result<(), String> {
+    let diagnostic = |p: &Part| {
+        p.kind == "public.diagnostic" && p.activity.as_deref() == Some(native::UNRECOGNISED)
+    };
+    for d in parts.iter().filter(|p| diagnostic(p)) {
+        let at = |p: &&Part| {
+            p.native_stream == d.native_stream && p.received_offset == d.received_offset
+        };
+        let notices = parts
+            .iter()
+            .filter(at)
+            .filter(|n| {
+                n.kind == "public.message"
+                    && n.activity.as_deref() == Some("final_answer_blocked")
+                    && n.name.is_none()
+                    && n.complete
+            })
+            .count();
+        let here = parts.iter().filter(at).filter(|p| diagnostic(p)).count();
+        let same = parts
+            .iter()
+            .filter(|p| diagnostic(p) && p.native_stream == d.native_stream)
+            .filter(|p| p.native_item_id == d.native_item_id)
+            .count();
+        let shown = !d.native_item_id.ends_with("/(id not shown)");
+        if notices != 1 || here != 1 || (shown && same != 1) {
+            return Err(format!(
+                "unrecognised: {} (seq {}) has {notices} uncategorised block notice(s) at its frame and {here} \
+                 diagnostic(s) there, {same} with its identity",
+                d.native_item_id, d.seq
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// DC-S2C-HELD (6): every held answer (its registration, already located) ends as the doc says: completed, its whole

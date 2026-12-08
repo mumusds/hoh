@@ -11,18 +11,20 @@ use hoh_agents::compat;
 use hoh_agents::public_stream::Mode;
 use serde_json::json;
 
-/// One recording replayed: its path, raw bytes, the family granted (`None`: the transport's first active one), the
-/// coalescing mode and the product's parts.
+/// One recording replayed: its path, raw bytes, the family asked for (`None`: the transport's first active one), the
+/// family that grant resolved to (what the product's manifest selection hands the live judge), the coalescing mode and
+/// the product's parts.
 struct Replayed {
     name: String,
     raw: Vec<u8>,
     family: Option<String>,
+    resolved: String,
     coalesce: bool,
     parts: Vec<Part>,
 }
 impl Replayed {
     fn granted(&self) -> Vec<&str> {
-        self.family.iter().map(String::as_str).collect()
+        vec![self.resolved.as_str()]
     }
     fn order(&self, parts: &[Part]) -> Result<(), String> {
         seq_follows_raw_order_by(parts, &self.granted(), |_| &self.raw)
@@ -87,6 +89,15 @@ fn every_recording() -> Vec<Replayed> {
                         .map(|f| Some(f.id.clone())),
                 );
                 for family in families {
+                    let resolved = match &family {
+                        Some(id) => id.clone(),
+                        None => table
+                            .of(mode.transport())
+                            .find(|f| f.active)
+                            .expect("active family")
+                            .id
+                            .clone(),
+                    };
                     for coalesce in [false, true] {
                         let parts =
                             replay_with(granted(mode, family.as_deref(), &v, coalesce), &raw);
@@ -94,6 +105,7 @@ fn every_recording() -> Vec<Replayed> {
                             name: name.clone(),
                             raw: raw.clone(),
                             family: family.clone(),
+                            resolved: resolved.clone(),
                             coalesce,
                             parts,
                         });
