@@ -52,10 +52,34 @@ def reads(src, module, name):
     return base.statements(src, name, base.functions(src, SCOPE[module]), HELPERS.get(module, ()))
 
 
-def compare(old, new, modules):
+def s3_root_read(src):
+    """The one S3 addition: compare the old inline prepare with ActiveRoles, fail closed."""
+    _, ts = base.functions(src, ('run_projection',))['run_projection']
+    reads, controls = [], []
+    loops = base.loop_contexts(ts)
+    for i, token in enumerate(ts[:-3]):
+        if token.text not in ('conn', 'tx') or ts[i + 1].text != '.' or ts[i + 3].text != '(':
+            continue
+        method = ts[i + 2].text
+        args = base.arguments(ts, i + 3)
+        if method in ('prepare', 'statement'):
+            assert len(args) == 1, 'S3 root: preparation arguments changed'
+            context = tuple(name for start, end, name in loops if start < i < end)
+            reads.append(base.Statement(base.compact(args[0]), 'prepare', method, context))
+        elif method == 'execute_batch':
+            controls.append(base.compact(args[0]))
+        elif method == 'route':
+            assert len(args) == 2 and base.compact(args[1]) == 'super::ui_projection::read_in_tx', 'S3 root: route entry changed'
+        else:
+            raise AssertionError(f'S3 root: unmodelled handle method {method}')
+    assert len(reads) == 1, 'S3 root: expected exactly the ActiveRoles read'
+    assert controls == (['"BEGIN"', '"COMMIT"'] if reads[0].via == 'prepare' else []), 'S3 root: transaction controls changed'
+    return reads[0]
+
+
+def compare(old, new, modules, *, s3=False):
     registries = [source(c, 'query_sql/read_sql.rs') for c in (old, new)]
-    for path in ('read_handle.rs', 'query_sql.rs', 'query_sql/identities.rs', 'query_sql/readers.rs'):
-        assert source(old, path) == source(new, path), f'trusted preparation/register changed: {path}'
+    base.compare_preparation(old, new, source, s3=s3)
     for part in ('enum RouteSql', 'impl RouteSql'):
         pieces = []
         for registry in registries:
@@ -94,6 +118,20 @@ def compare(old, new, modules):
                 prepared.append((f'{module}::{name}[{index}]', a, b, keys))
             if not before:
                 print(f'PASS {module}::{name}: no direct SQL; &dyn Reads forwarding')
+    if s3 and 'commands' in modules:
+        # Keep added <= used below: S3's additional variant is compared, never exempted.
+        roots = [source(c, 'commands.rs') for c in (old, new)]
+        a, b = [s3_root_read(src) for src in roots]
+        assert a.preparation == b.preparation and a.loops == b.loops, 'S3 root: preparation/loop placement changed'
+        assert b.expr == 'ReadSql::ActiveRoles', 'S3 root: ActiveRoles mapping changed'
+        keys = []
+        for side, statement in enumerate((a, b)):
+            if statement.expr.startswith('ReadSql::'):
+                keys.append('variant:' + statement.expr.removeprefix('ReadSql::'))
+            else:
+                keys.append(f'expr:{len(expressions[side])}')
+                expressions[side].append(base.literal(roots[side], statement.expr))
+        prepared.append(('commands::run_projection/ActiveRoles', a, b, keys))
     common = Path(subprocess.check_output(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], cwd=base.ROOT, text=True).strip())
     temp = Path(subprocess.check_output(['mktemp', '-d', '-p', str(common.parent.parent), 'typed-s2b-sql-XXXXXXXX'], text=True).strip())
     print(f'temporary directory (created/removed by this invocation): {temp}')
@@ -125,11 +163,12 @@ def main():
     parser.add_argument('old_commit')
     parser.add_argument('new_commit')
     parser.add_argument('--module', choices=SCOPE)
+    parser.add_argument('--s3', action='store_true', help='S3 comparison: skip only read_handle.rs whole-file equality (G2 part 4 pins it)')
     args = parser.parse_args()
     commits = [subprocess.check_output(['git', 'rev-parse', '--verify', c + '^{commit}'], cwd=base.ROOT, text=True).strip() if c != 'WORKTREE' else c for c in (args.old_commit, args.new_commit)]
     assert commits[0] != 'WORKTREE', 'the baseline must be a commit'
     print(f'old={commits[0]} new={commits[1]}')
-    compare(*commits, [args.module] if args.module else list(SCOPE))
+    compare(*commits, [args.module] if args.module else list(SCOPE), s3=args.s3)
 
 
 if __name__ == '__main__':

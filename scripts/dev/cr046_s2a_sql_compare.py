@@ -288,11 +288,15 @@ def compare_variants(values, used, rechecking):
     return added
 
 
-def compare(old, new):
+def compare_preparation(old, new, read, *, s3=False):
+    for path in ('read_handle.rs', 'query_sql.rs', 'query_sql/identities.rs', 'query_sql/readers.rs'):
+        assert read(old, path) == read(new, path), f'trusted preparation/register changed: {path}'
+
+
+def compare(old, new, *, s3=False):
     registries = [show(c, 'query_sql/read_sql.rs') for c in (old, new)]
     # No RouteSql conversions in this family; the Registered path and its source stay identical.
-    for path in ('read_handle.rs', 'query_sql.rs', 'query_sql/identities.rs', 'query_sql/readers.rs'):
-        assert show(old, path) == show(new, path), f'trusted preparation/register changed: {path}'
+    compare_preparation(old, new, show, s3=s3)
     for part in ('enum RouteSql', 'impl RouteSql'):
         slices = []
         for reg in registries:
@@ -362,10 +366,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('old_commit')
     parser.add_argument('new_commit')
+    parser.add_argument('--s3', action='store_true', help='S3 comparison: skip only read_handle.rs whole-file equality (G2 part 4 pins it)')
     args = parser.parse_args()
     commits = [subprocess.check_output(['git', 'rev-parse', '--verify', c + '^{commit}'], cwd=ROOT, text=True).strip() for c in (args.old_commit, args.new_commit)]
     print(f'old={commits[0]} new={commits[1]}')
-    compare(*commits)
+    compare(*commits, s3=args.s3)
 
 
 if __name__ == '__main__':

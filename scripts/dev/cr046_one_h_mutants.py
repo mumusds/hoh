@@ -47,6 +47,10 @@ ADR-044 S2a: snapshot's view_in holds a &dyn Reads. S02 (the split before its ev
 compiler probes; X02 opens its other connection from the root's recorded store path, as the S1 route probes do.
 The old and new forms keep the same read, parameters and replacement answer.
 
+ADR-044 S3: the root now holds GetRunTx. DCa-lower and NEW-H-gap join g1_forms and the typed compiler
+probe table. Root anchors use max_seq(tx) and tx.route; the R1 probes learn the same database path
+through Reads::project_root. OWN-cached-other still opens before begin and replaces the result after finish.
+
 usage:
   cr046_one_h_mutants.py g1 --commit REV --export FRESH_DIR --target-dir FRESH_TARGET_DIR
   cr046_one_h_mutants.py prepare --commit REV --export FRESH_DIR
@@ -117,13 +121,12 @@ pub(super) fn reviewer_raw_other_quiet(conn: &rusqlite::Connection, id: &str) ->
 pub(super) fn reviewer_text(name: &str) -> String {
     super::query_sql::debug_registered_sql(name).expect("a registered statement")
 }
-// ADR-044 S1: a route holds a &dyn RouteReads, which has no path; the root, which still holds the getRun
-// connection, notes the store's path for the other-connection mutants (R1: any code can learn it).
+// ADR-044 S3: the root notes the store path via Reads::project_root (D8 R1).
 thread_local! {
     static REVIEW_PATH: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
-pub(super) fn reviewer_note_path(conn: &rusqlite::Connection) {
-    REVIEW_PATH.with(|p| *p.borrow_mut() = conn.path().map(str::to_owned));
+pub(super) fn reviewer_note_path(tx: &dyn super::read_handle::Reads) {
+    REVIEW_PATH.with(|p| *p.borrow_mut() = tx.project_root().map(|root| root.join(".hoh/state.db").to_string_lossy().into_owned()));
 }
 pub(super) fn reviewer_path() -> String {
     REVIEW_PATH.with(|p| p.borrow().clone()).expect("the root noted the store's path")
@@ -139,6 +142,10 @@ pub(super) fn reviewer_raw_other_at(id: &str) -> Result<Option<rusqlite::Connect
         return Ok(None);
     }
     eprintln!("REVIEW_MUTATION_APPLIED {id}");
+    reviewer_other_at().map(Some)
+}
+pub(super) fn reviewer_raw_other_quiet_at(id: &str) -> Result<Option<rusqlite::Connection>, PersistError> {
+    if !reviewer_mutant(id) { return Ok(None); }
     reviewer_other_at().map(Some)
 }
 '''
@@ -235,7 +242,7 @@ OTHER_READS = [
 
 
 # ADR-044 S1/S2a/S2b: the handles at the named inventory sites (the rest of each file is not implied).
-READ_HANDLES = {'ui_projection.rs': 'db', 'ui_task.rs': 'db', 'snapshot.rs': 'conn', 'team.rs': 'conn'}
+READ_HANDLES = {'ui_projection.rs': 'db', 'ui_task.rs': 'db', 'snapshot.rs': 'conn', 'team.rs': 'conn', 'commands.rs': 'tx'}
 
 
 def g1_forms(x: 'Export') -> list[dict]:
@@ -276,6 +283,12 @@ def g1_forms(x: 'Export') -> list[dict]:
     put('NEW-observer-pragma', 'query_sql/counted.rs', '        get_run_trace::prepared(_connection, || format!("{_id:?}"));\n',
         '        if super::super::ui_projection::reviewer_mutant("NEW-observer-pragma") { let _v: i64 = _connection.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap(); }',
         'the per-prepare observation hook runs a pragma')
+    put('DCa-lower', 'commands.rs', '    let ui = tx.route(',
+        '        tx.execute("commit", []).map_err(sqlite_error)?; tx.execute("begin", []).map_err(sqlite_error)?;',
+        'lower-case commit/begin before the route')
+    put('NEW-H-gap', 'commands.rs', '    let watermark = max_seq(tx)?;\n',
+        '        tx.execute_batch("COMMIT; BEGIN").map_err(sqlite_error)?; let _ = max_seq(tx)?;',
+        'max_seq(H), COMMIT; BEGIN, max_seq again', after=True)
     return forms
 
 
@@ -394,35 +407,21 @@ def inject(x: Export, export_marker: str) -> list[dict]:
     let db: &dyn RouteReads = match other.as_ref() { Some(c) => c, None => db };
 ''')
     mutants.append({'id': 'R4-baseline', 'what': 'the baseline read on a second connection'})
-    x.before('commands.rs', '        let ui = super::ui_projection::read_in_tx(', '''        if super::ui_projection::reviewer_mutant("DCa-lower") {
-            eprintln!("REVIEW_MUTATION_APPLIED DCa-lower");
-            conn.execute("commit", []).map_err(sqlite_error)?;
-            conn.execute("begin", []).map_err(sqlite_error)?;
-        }
-''')
-    mutants.append({'id': 'DCa-lower', 'what': 'lower-case commit/begin before read_in_tx'})
     # DCa-M1, DCa-key-after, DCa-between: killed by G1 (see g1).
     # Round 2 (fix4's red set).
-    x.before('commands.rs', '    let read = (|| {\n        let watermark = max_seq(conn)?;\n',
-             '    super::ui_projection::reviewer_note_path(conn);\n')
-    x.after('commands.rs', '    let read = (|| {\n        let watermark = max_seq(conn)?;\n', '''        if super::ui_projection::reviewer_mutant("NEW-H-gap") {
-            eprintln!("REVIEW_MUTATION_APPLIED NEW-H-gap original H={watermark}");
-            conn.execute_batch("COMMIT; BEGIN").map_err(sqlite_error)?;
-            let reopened = max_seq(conn)?;
-            eprintln!("REVIEW_H_GAP reopened={reopened} original={watermark}");
-        }
-        let reviewer_team_conn = if super::ui_projection::reviewer_mutant("confirm-team-other") {
-            let other = super::ui_projection::reviewer_other(conn)?;
+    x.before('commands.rs', '    let watermark = max_seq(tx)?;\n',
+             '    super::ui_projection::reviewer_note_path(tx);\n')
+    x.after('commands.rs', '    let watermark = max_seq(tx)?;\n', '''        let reviewer_team_conn = if super::ui_projection::reviewer_mutant("confirm-team-other") {
+            let other = super::ui_projection::reviewer_other_at()?;
             other.execute_batch("BEGIN").map_err(sqlite_error)?;
             let other_h = max_seq(&other)?;
             eprintln!("REVIEW_MUTATION_APPLIED confirm-team-other h={watermark} other_h={other_h}");
             Some(other)
         } else { None };
 ''')
-    mutants.append({'id': 'NEW-H-gap', 'what': 'max_seq(H), COMMIT; BEGIN, max_seq again'})
     # NEW-prepared-rework, NEW-observer-pragma: killed by G1 (see g1).
     # Round 3 (DC-CR046e item 3).
-    x.before('commands.rs', '        let Some(acceptance) = super::snapshot::view_in(conn, run_id, watermark)? else {', '''        let team = if let Some(other) = &reviewer_team_conn {
+    x.before('commands.rs', '    let Some(acceptance) = super::snapshot::view_in(tx, run_id, watermark)? else {', '''        let team = if let Some(other) = &reviewer_team_conn {
             let _ = team;
             super::team::view(other, run_id, &run.project_id, resource_version)?
         } else { team };
@@ -433,7 +432,10 @@ def inject(x: Export, export_marker: str) -> list[dict]:
         let _traced = self
             .trace
             .record(&self.conn as *const Connection as usize, run_id);
-        commands::run_projection(&self.conn, run_id, &self.resource_version)''', '''        let reviewer_other = if ui_projection::reviewer_mutant("OWN-cached-other") {
+        let tx = read_handle::GetRunTx::begin(&self.conn, run_id)?;
+        let result = commands::run_projection(&tx, run_id, &self.resource_version);
+        tx.finish();
+        result''', '''        let reviewer_other = if ui_projection::reviewer_mutant("OWN-cached-other") {
             Some(ui_projection::reviewer_other(&self.conn)?)
         } else { None };
         let mut reviewer_cached = reviewer_other.as_ref()
@@ -442,7 +444,10 @@ def inject(x: Export, export_marker: str) -> list[dict]:
         let _traced = self
             .trace
             .record(&self.conn as *const Connection as usize, run_id);
-        let mut result = commands::run_projection(&self.conn, run_id, &self.resource_version)?;
+        let tx = read_handle::GetRunTx::begin(&self.conn, run_id)?;
+        let result = commands::run_projection(&tx, run_id, &self.resource_version);
+        tx.finish();
+        let mut result = result?;
         if let (Some(stmt), Some(value)) = (reviewer_cached.as_mut(), result.as_mut())
             && let ui_projection::UiServingIndexStatus::Ready { generation, .. } = value.12.index_status
         {
@@ -494,13 +499,13 @@ def inject(x: Export, export_marker: str) -> list[dict]:
     # After every read, a raw read-only connection opened after H reads the run's baseline/commands event at seq <= H;
     # only a later snapshot has it (B-post renames a decoy to it), and then the answer drops the null
     # run_baseline.baseline_tests (NULL-probe) or gains an extra null key in run_baseline (NULL-add).
-    x.before('commands.rs', '''        Ok::<_, PersistError>(Some((
-            run,
-            team,
-            acceptance,
+    x.before('commands.rs', '''    Ok::<_, PersistError>(Some((
+        run,
+        team,
+        acceptance,
 ''', '''        let mut ui = ui;
         for reviewer_id in ["NULL-probe", "NULL-add"] {
-            let Some(other) = super::ui_projection::reviewer_raw_other_quiet(conn, reviewer_id)? else {
+            let Some(other) = super::ui_projection::reviewer_raw_other_quiet_at(reviewer_id)? else {
                 continue;
             };
             let later: Option<String> = other
@@ -595,7 +600,7 @@ def run(args: argparse.Namespace) -> None:
             log = out / f'{mid}--{test.rsplit("::", 1)[-1]}.log'
             start = time.time()
             with log.open('w') as f:
-                f.write(f'COMMAND {args.binary} --exact {test} --nocapture --test-threads=1\n{ENV}={env.get(ENV, "")}\n')
+                f.write(f'COMMAND {args.binary} --exact {test} --nocapture --test-threads=1\n{ENV}: value omitted\n')
                 f.flush()
                 proc = subprocess.run(['timeout', str(args.timeout), args.binary, '--exact', test, '--nocapture',
                                        '--test-threads=1'], env=env, stdout=f, stderr=subprocess.STDOUT)

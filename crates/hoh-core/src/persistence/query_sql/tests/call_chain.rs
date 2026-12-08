@@ -548,6 +548,22 @@ enum Arg {
 /// compared (any other SQL argument is checked as everywhere); a function that runs a parameter's
 /// SQL and is not here fails at its own call.
 const SQL_HELPERS: &[Helper] = &[
+    Helper(
+        "read_handle",
+        "statement",
+        Some("GetRunTx"),
+        0,
+        Arg::ReadSql,
+        &["sql"],
+    ),
+    Helper(
+        "read_handle",
+        "registered",
+        Some("RouteTx"),
+        0,
+        Arg::RouteSql,
+        &["sql"],
+    ),
     Helper("query_sql", "stmt", None, 1, Arg::StmtId, &["path.sql"]),
     Helper(
         "pages",
@@ -576,7 +592,7 @@ const SQL_HELPERS: &[Helper] = &[
     ),
     Helper("results", "ids", None, 1, Arg::ReadSql, &["sql"]),
     // ADR-044 D7 item 1 (CR-053 §3.1, S1): the read handles' two preparations, entered through `Reads::statement`
-    // and `RouteReads::registered` of Connection and Transaction (S3 adds GetRunTx and RouteTx), each passing on its
+    // and `RouteReads::registered` of Connection, Transaction, GetRunTx and RouteTx, each passing on its
     // own statement argument; `QueryStats::read_row*` pass theirs to `registered`.
     Helper(
         "read_handle",
@@ -1789,38 +1805,6 @@ fn unescape(body: &str) -> String {
     out
 }
 
-/// The string literals of `raw` (located in its `code_only` twin `code`): byte offset and value.
-fn literals(code: &str, raw: &str) -> Vec<(usize, String)> {
-    let quoted = regex::Regex::new(r#""[s\n]*""#).expect("literal regex");
-    quoted
-        .find_iter(code)
-        .map(|found| {
-            let (open, close) = (found.start(), found.end() - 1);
-            let body = &raw[open + 1..close];
-            let is_raw = open > 0 && matches!(code.as_bytes()[open - 1], b'r' | b'#');
-            (
-                open,
-                if is_raw {
-                    body.to_owned()
-                } else {
-                    unescape(body)
-                },
-            )
-        })
-        .collect()
-}
-
-fn first_word(text: &str) -> String {
-    text.split(|c: char| !c.is_ascii_alphabetic())
-        .find(|word| !word.is_empty())
-        .unwrap_or("")
-        .to_ascii_uppercase()
-}
-
-fn is_statement(text: &str) -> bool {
-    matches!(first_word(text).as_str(), "SELECT" | "WITH")
-}
-
 /// ADR-044 D7 item 1 (CR-053 §3.1): the text a `ReadSql::Name` or `RouteSql::Name` argument runs, evaluated in
 /// process: `ReadSql::sql()`, or the REGISTER text of `RouteSql::id()` trimmed as `registered_sql` trims it. Any
 /// other form (a variable, `ALL[i]`, a name outside `ALL`) fails, as a non-`StmtId` argument does.
@@ -1869,51 +1853,22 @@ fn registered_sql(name: &str) -> Option<String> {
         .map(|path| path.sql.clone())
 }
 
-/// The union DC-CR046e amendment (a) compares with: CR-046's named inventory, `OUTSIDE_INVENTORY`
-/// and `CONDITIONAL_READS` of the getRun state matrix (`crates/hoh-app/tests/ui_queries/s3_one_h.rs`),
-/// each statement by the exact text the matrix compares with the statement trace.
+/// S3: G3 proves both registers equal the variant inventories and independent snapshot.
 pub(super) fn listed_texts() -> R<BTreeSet<String>> {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoh-app/tests/ui_queries/s3_one_h.rs");
-    let source = std::fs::read_to_string(&path)?;
-    let block = |name: &str| -> R<&str> {
-        let from = source
-            .find(&format!("const {name}: "))
-            .ok_or(format!("{name} is not in {}", path.display()))?;
-        let rest = &source[from..];
-        Ok(&rest[..rest.find("\n];").ok_or(format!("{name} has no end"))?])
-    };
-    let mut out = BTreeSet::new();
-    for name in ["OUTSIDE_INVENTORY", "CONDITIONAL_READS"] {
-        let text = block(name)?;
-        out.extend(
-            literals(&code_only(text), text)
-                .into_iter()
-                .map(|(_, sql)| sql)
-                .filter(|sql| is_statement(sql)),
-        );
-    }
-    // The named inventory as s3_one_h.rs `inventory_sql` resolves it: its inline reads by their
-    // constants there, the others registered statements, trimmed.
-    let constant = |name: &str| -> R<String> {
-        let found = regex::Regex::new(&format!(r#"const {name}: &str = "((?:[^"\\]|\\.)*)";"#))?
-            .captures(&source)
-            .ok_or(format!("{name} is not in {}", path.display()))?;
-        Ok(unescape(&found[1]))
-    };
-    let stmt = regex::Regex::new(r#"stmt: "([^"]+)""#)?;
-    for found in stmt.captures_iter(block("INVENTORY")?) {
-        out.insert(match &found[1] {
-            "max_seq" => constant("H_SQL")?,
-            "team::view inline SQL" => constant("TEAM_REVISION_SQL")?,
-            "snapshot::evidence_links inline SQL" => constant("EVIDENCE_LINKS_SQL")?,
-            name => registered_sql(name)
-                .ok_or(format!("{name}: not a registered statement"))?
+    use crate::persistence::query_sql::read_sql::{ReadSql, RouteSql};
+    let mut texts: BTreeSet<String> = ReadSql::ALL
+        .iter()
+        .map(|sql| sql.sql().to_owned())
+        .collect();
+    for sql in RouteSql::ALL {
+        texts.insert(
+            sql.text()
+                .ok_or(format!("{sql:?}: no registered text"))?
                 .trim()
                 .to_owned(),
-        });
+        );
     }
-    Ok(out)
+    Ok(texts)
 }
 
 /// DC-CR046e amendments (a) and 2 (M4-T06 S3 fix2, fix3): every SQL text getRun's read path runs is
@@ -1971,12 +1926,6 @@ fn text_guard(src: &Sources, listed: &BTreeSet<String>) -> R<Vec<String>> {
             wrong.push(format!("{shown}: {why}"));
         }
         for (how, sql) in &reach.texts {
-            if (module, name) == (&start.0, &start.1)
-                && how == "literal"
-                && READ_TRANSACTION.contains(&sql.as_str())
-            {
-                continue;
-            }
             holders.insert(key.clone());
             if !listed.contains(sql) {
                 wrong.push(format!("{shown}: {how} in no list: {sql:?}"));
@@ -2003,11 +1952,6 @@ fn text_guard(src: &Sources, listed: &BTreeSet<String>) -> R<Vec<String>> {
     }
     Ok(wrong)
 }
-
-/// The bounds of getRun's one read transaction, run by the chain's start only (the state matrix
-/// checks them as the first and last statement of each trace, `one_read_transaction`; no other
-/// chain function may run transaction control: `split_in`).
-const READ_TRANSACTION: &[&str] = &["BEGIN", "COMMIT"];
 
 /// Trait methods Rust calls without their name in the caller's text.
 const IMPLICIT: &[&str] = &[
@@ -2053,6 +1997,13 @@ fn global_problems(tree: &Tree, src: &Sources) -> Vec<String> {
     }
     for (name, items) in &tree.fns {
         for item in items {
+            // D7 item 1: only this exact function owns COMMIT; G2 pins its file and shape.
+            if item.module == "read_handle"
+                && name == "drop"
+                && item.owner.as_deref() == Some("GetRunTx")
+            {
+                continue;
+            }
             if item.owner.is_some()
                 && IMPLICIT.contains(&name.as_str())
                 && executes.is_match(&item.code)
@@ -2696,8 +2647,54 @@ fn cr053_s2b_trace_rows_and_latest_marks_typed_arguments_fail_closed() -> R {
 }
 
 /// G6: a global text tripwire. No call-chain reachability is consulted; deliberate aliases remain R1.
-fn connection_open_problems(_src: &Sources) -> R<Vec<String>> {
-    Ok(Vec::new()) // RED: the global opening rule is not implemented yet.
+fn connection_open_problems(src: &Sources) -> R<Vec<String>> {
+    let parsed = tree(src)?;
+    let open = regex::Regex::new(r"\bConnection\s*::\s*open\w*\b")?;
+    let allowed = [
+        ("", "open_reader", None),
+        ("", "open_checked", Some("Store")),
+        ("selftest", "steps", None),
+        ("selftest", "probe_main", None),
+    ];
+    let mut problems = Vec::new();
+    let mut found = BTreeMap::new();
+    let mut counted = 0;
+    for (name, items) in &parsed.fns {
+        for item in items {
+            let count = open.find_iter(&item.code).count();
+            if count == 0 {
+                continue;
+            }
+            counted += count;
+            let key = (item.module.as_str(), name.as_str(), item.owner.as_deref());
+            if allowed.contains(&key) {
+                *found.entry(key).or_insert(0) += count;
+            } else {
+                problems.push(format!(
+                    "G6: Connection::open* outside the four sites: {}::{name}::{}",
+                    item.module,
+                    item.owner.as_deref().unwrap_or("")
+                ));
+            }
+        }
+    }
+    // An opening outside a function cannot hide from the all-source count.
+    let total: usize = src
+        .values()
+        .map(|source| {
+            open.find_iter(&without_test_items(&code_only(source)))
+                .count()
+        })
+        .sum();
+    if total != counted {
+        problems.push("G6: Connection::open* outside a recognised function".into());
+    }
+    for key in allowed {
+        if found.get(&key) != Some(&1) {
+            problems.push(format!("G6: opening site changed: {key:?}"));
+        }
+    }
+    Ok(problems)
 }
 
 #[test]
@@ -2821,6 +2818,51 @@ fn dc_typed_g6_open_count_cannot_hide_in_duplicate_or_nonfunction_items() -> R {
     assert!(
         failures.is_empty(),
         "each G6 boundary case reports its own problem: {failures:?}"
+    );
+    Ok(())
+}
+
+/// M4: test modules are absent from the production scan, including separate source files.
+#[test]
+fn dc_typed_g6_filters_inline_and_out_of_line_test_modules() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let baseline = sources(&root)?;
+    for (case, attr) in [
+        ("test", "#[cfg(test)]"),
+        ("all", "#[cfg(all(test, debug_assertions))]"),
+    ] {
+        let mut source = baseline.clone();
+        source.get_mut(Path::new("mod.rs")).ok_or("root source")?.push_str(&format!(
+            "\n{attr} mod only_inline {{ fn ignored() {{ Connection::open(path); }} }}\n{attr} mod only_external;\nmod production_parent {{ {attr} mod external_child; }}\n"
+        ));
+        source.insert(
+            PathBuf::from("only_external.rs"),
+            "fn ignored() { Connection::open(path); }".into(),
+        );
+        source.insert(
+            PathBuf::from("only_external/child.rs"),
+            "fn ignored() { Connection::open(path); }".into(),
+        );
+        source.insert(
+            PathBuf::from("production_parent/external_child/mod.rs"),
+            "fn ignored() { Connection::open(path); }".into(),
+        );
+        let wrong = connection_open_problems(&source)?;
+        println!("G6FILTER {case}: {wrong:?}");
+        assert!(
+            wrong.is_empty(),
+            "test-only modules entered production: {wrong:?}"
+        );
+    }
+    // A cfg which also permits production must still be scanned.
+    let mut source = baseline;
+    source.get_mut(Path::new("mod.rs")).ok_or("root source")?.push_str(
+        "\n#[cfg(any(test, debug_assertions))] mod also_production { fn extra() { Connection::open(path); } }\n"
+    );
+    let wrong = connection_open_problems(&source)?;
+    assert_eq!(
+        wrong,
+        ["G6: Connection::open* outside the four sites: also_production::extra::"]
     );
     Ok(())
 }

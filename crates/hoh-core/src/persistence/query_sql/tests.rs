@@ -950,98 +950,123 @@ fn cr044_305_duplicate_publication_and_winner_abort_the_component_transaction() 
 
 fn ui_projection_tx_violation(
     ui_projection_prod: &str,
-    run_projection_body: &str,
+    run_projection_source: &str,
+    reader_projection_source: &str,
 ) -> Option<String> {
-    let code: String = ui_projection_prod
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    for forbidden in [
-        "execute_batch",
-        "unchecked_transaction",
-        ".transaction(",
-        "BEGIN",
-        "COMMIT",
-        "ROLLBACK",
-    ] {
-        if code.contains(forbidden) {
-            return Some(format!(
-                "ui_projection.rs must stay inside the caller's read transaction; found {forbidden}"
-            ));
-        }
-    }
     let string_lit = regex::Regex::new(r#""(?:[^"\\\n]|\\.)*""#).unwrap();
     let tx_word = regex::Regex::new(r"(?i)\b(BEGIN|COMMIT|ROLLBACK)\b").unwrap();
-    for m in string_lit.find_iter(&code) {
-        if tx_word.is_match(m.as_str()) {
-            return Some(format!(
-                "ui_projection.rs contains transaction SQL literal: {}",
-                m.as_str()
-            ));
+    let product = |src: &str| {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // Keep ui_projection's complete prohibition; the root now has the same one.
+    for (name, src) in [
+        ("ui_projection.rs", ui_projection_prod),
+        ("run_projection", run_projection_source),
+    ] {
+        let code = product(src);
+        for forbidden in [
+            "execute_batch",
+            "unchecked_transaction",
+            ".transaction(",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+        ] {
+            if code.contains(forbidden) {
+                return Some(format!(
+                    "{name} must stay inside the caller's read transaction; found {forbidden}"
+                ));
+            }
+        }
+        for m in string_lit.find_iter(&code) {
+            if tx_word.is_match(m.as_str()) {
+                return Some(format!(
+                    "{name} contains transaction SQL literal: {}",
+                    m.as_str()
+                ));
+            }
         }
     }
-
-    let rp_code: String = run_projection_body
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    // Secondary defence only: the named-barrier test proves snapshot behaviour. Inspect every
-    // SQL execution entry point, including prepared statements, with SQL's case-insensitive words.
-    let sql_call = regex::Regex::new(
-        r#"(?s)\.\s*(?:execute|execute_batch|prepare)\s*\(\s*"((?:[^"\\]|\\.)*)""#,
-    )
-    .unwrap();
-    let controls: Vec<_> = sql_call
-        .captures_iter(&rp_code)
-        .filter(|call| tx_word.is_match(&call[1]))
-        .map(|call| call[1].trim().to_ascii_uppercase())
+    let rp: String = product(run_projection_source)
+        .chars()
+        .filter(|c| !c.is_whitespace())
         .collect();
-    if controls != ["BEGIN", "COMMIT"] {
-        return Some(format!(
-            "run_projection transaction SQL must be exactly BEGIN then COMMIT: {controls:?}"
-        ));
-    }
-    let rp_compact: String = rp_code.chars().filter(|c| !c.is_whitespace()).collect();
-    let begin_token = "execute_batch(\"BEGIN\")";
-    let commit_token = "execute_batch(\"COMMIT\")";
-    let wm_token = "max_seq(conn)";
-    let read_token = "super::ui_projection::read_in_tx(";
-    let Some(begin_pos) = rp_compact.find(begin_token) else {
-        return Some("run_projection missing execute_batch(\"BEGIN\")".into());
-    };
-    let Some(wm_pos) = rp_compact.find(wm_token) else {
-        return Some("run_projection missing max_seq(conn)".into());
-    };
-    let Some(read_pos) = rp_compact.find(read_token) else {
-        return Some("run_projection missing super::ui_projection::read_in_tx(".into());
-    };
-    let Some(commit_pos) = rp_compact.rfind(commit_token) else {
-        return Some("run_projection missing execute_batch(\"COMMIT\")".into());
-    };
-    if rp_compact.matches("execute_batch(").count() != 2 {
+    let header = rp.split('{').next().unwrap_or("");
+    if !header.contains("&GetRunTx<'_>")
+        || header.contains("Connection")
+        || header.contains("Transaction")
+    {
         return Some(
-            "run_projection must have exactly two execute_batch calls (BEGIN/COMMIT)".into(),
+            "run_projection must take &GetRunTx<'_>, never Connection or Transaction".into(),
         );
     }
-    if rp_compact.to_ascii_uppercase().contains("ROLLBACK")
-        || rp_compact.contains("unchecked_transaction")
-        || rp_compact.contains(".transaction(")
-    {
-        return Some("run_projection must not split its single read transaction".into());
+    let Some(wm) = rp.find("max_seq(tx)") else {
+        return Some("run_projection missing max_seq(tx)".into());
+    };
+    let Some(route) = rp.find("tx.route(") else {
+        return Some("run_projection missing tx.route(".into());
+    };
+    if wm >= route {
+        return Some("run_projection must read max_seq(tx) before tx.route(".into());
     }
-    if !(begin_pos < wm_pos && wm_pos < read_pos && read_pos < commit_pos) {
+    // Parentheses in the owned arguments may nest; the route must be the final function-value argument.
+    let open = route + "tx.route".len();
+    let mut depth = 0;
+    let mut close = None;
+    for (offset, c) in rp[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return Some("run_projection has an unclosed tx.route call".into());
+    };
+    let args = rp[open + 1..close].trim_end_matches(',');
+    if !args.ends_with(",super::ui_projection::read_in_tx")
+        && !args.ends_with(",ui_projection::read_in_tx")
+    {
         return Some(
-            "run_projection must call max_seq(conn) and ui_projection::read_in_tx inside BEGIN..COMMIT"
+            "run_projection route must receive ui_projection::read_in_tx as a function value"
                 .into(),
         );
     }
-    let inside = rp_compact[begin_pos + begin_token.len()..commit_pos].to_ascii_uppercase();
-    if inside.contains("BEGIN") || inside.contains("COMMIT") || inside.contains("ROLLBACK") {
-        return Some(
-            "run_projection contains nested/split transaction control inside BEGIN..COMMIT".into(),
-        );
+    let reader: String = product(reader_projection_source)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let entries = [
+        "GetRunTx::begin(",
+        "commands::run_projection(&tx",
+        "tx.finish()",
+    ];
+    let mut positions = Vec::new();
+    for entry in entries {
+        if reader.matches(entry).count() != 1 {
+            return Some(format!(
+                "Reader::run_projection must contain exactly one {entry}"
+            ));
+        }
+        positions.push(reader.find(entry).unwrap());
+    }
+    if !(positions[0] < positions[1] && positions[1] < positions[2]) {
+        return Some("Reader::run_projection must begin, project, then finish".into());
+    }
+    if reader.matches("&self.conn").count() != 2
+        || !reader.contains("GetRunTx::begin(&self.conn,run_id)")
+        || !reader.contains("#[cfg(debug_assertions)]let_traced=self.trace.record(&self.connas*constConnectionasusize,run_id)")
+    {
+        return Some("Reader::run_projection uses &self.conn only for begin and the debug trace address".into());
     }
     None
 }
@@ -1081,7 +1106,11 @@ fn cr044_all_four_reader_routes_and_transitive_helpers_are_registered() {
         .next()
         .expect("run_projection end");
     assert_eq!(
-        ui_projection_tx_violation(ui_projection_prod, run_projection_body),
+        ui_projection_tx_violation(
+            ui_projection_prod,
+            run_projection_body,
+            reader_projection_source()
+        ),
         None,
         "M4T02S3-100: one-H read transaction invariant violated"
     );
@@ -1119,21 +1148,28 @@ fn cr044_guard_refuses_external_connection_helpers_and_transaction_sql_bypass() 
     }
     // M4T02S3-100 negative canaries: reviewer mutation M1 (COMMIT, read, BEGIN) and moving
     // read_in_tx outside run_projection's read transaction must both be rejected.
-    let valid_rp = "conn.execute_batch(\"BEGIN\")?; let watermark = max_seq(conn)?; let ui = super::ui_projection::read_in_tx(conn, run_id, p, watermark, r)?; let _ = conn.execute_batch(\"COMMIT\");";
-    assert_eq!(ui_projection_tx_violation("fn ok() {}", valid_rp), None);
+    let valid_rp = TYPED_ROOT_EXAMPLE;
+    assert_eq!(
+        ui_projection_tx_violation("fn ok() {}", valid_rp, reader_projection_source()),
+        None
+    );
     for bad_ui in [
         "conn.execute_batch(\"COMMIT\")?; let spec = read_spec(conn, run_id, &mut stats)?; conn.execute_batch(\"BEGIN\")?;",
         "conn.execute_batch(\"ROLLBACK\")?;",
         "let _tx = conn.unchecked_transaction()?;",
     ] {
         assert!(
-            ui_projection_tx_violation(bad_ui, valid_rp).is_some(),
+            ui_projection_tx_violation(bad_ui, valid_rp, reader_projection_source()).is_some(),
             "M4T02S3-100 guard missed ui_projection bypass: {bad_ui}"
         );
     }
-    let outside_rp = "conn.execute_batch(\"BEGIN\")?; let watermark = max_seq(conn)?; let _ = conn.execute_batch(\"COMMIT\"); let ui = super::ui_projection::read_in_tx(conn, run_id, p, watermark, r)?;";
+    let outside_rp = TYPED_ROOT_EXAMPLE;
+    let outside_reader = reader_projection_source()
+        .replace("tx.finish();", "")
+        .replace("let result =", "tx.finish(); let result =");
     assert!(
-        ui_projection_tx_violation("fn ok() {}", outside_rp).is_some(),
+        ui_projection_tx_violation("fn ok() {}", outside_rp, &outside_reader)
+            .is_some_and(|why| why == "Reader::run_projection must begin, project, then finish"),
         "M4T02S3-100 guard missed read_in_tx outside COMMIT"
     );
 }
@@ -1278,7 +1314,7 @@ pub(in crate::persistence) fn configured_copy(
 
 #[test]
 fn s3_m4t02s3_200_guard_rejects_all_transaction_entry_points_and_case() {
-    let valid = "conn.execute_batch(\"BEGIN\")?; let watermark = max_seq(conn)?; let ui = super::ui_projection::read_in_tx(conn, run_id, p, watermark, r)?; let _ = conn.execute_batch(\"COMMIT\");";
+    let valid = TYPED_ROOT_EXAMPLE;
     for call in [
         "conn.execute(\"commit\", [])?; conn.execute(\"begin\", [])?;",
         "conn.execute_batch(\"cOmMiT; BeGiN\")?;",
@@ -1286,11 +1322,11 @@ fn s3_m4t02s3_200_guard_rejects_all_transaction_entry_points_and_case() {
     ] {
         let bad = valid.replace("let ui =", &format!("{call} let ui ="));
         assert!(
-            ui_projection_tx_violation("fn ok() {}", &bad).is_some(),
+            ui_projection_tx_violation("fn ok() {}", &bad, reader_projection_source()).is_some(),
             "missed caller: {call}"
         );
         assert!(
-            ui_projection_tx_violation(call, valid).is_some(),
+            ui_projection_tx_violation(call, valid, reader_projection_source()).is_some(),
             "missed callee: {call}"
         );
     }
@@ -1455,14 +1491,21 @@ pub fn run_projection(&self, run_id: &str) {
 }
 "#;
 
-fn typed_projection_tx_violation(ui: &str, root: &str, _reader: &str) -> Option<String> {
-    ui_projection_tx_violation(ui, root)
+fn reader_projection_source() -> &'static str {
+    let source = include_str!("../mod.rs");
+    let start = source
+        .find("pub fn run_projection(")
+        .expect("Reader::run_projection");
+    let end = source[start..]
+        .find("\n    /// Debug builds only (DCF35-INT-1)")
+        .expect("next method");
+    &source[start..start + end]
 }
 
 #[test]
 fn cr053_s3_transaction_shape_accepts_typed_entry() {
     assert_eq!(
-        typed_projection_tx_violation("fn ok() {}", TYPED_ROOT_EXAMPLE, TYPED_READER_EXAMPLE),
+        ui_projection_tx_violation("fn ok() {}", TYPED_ROOT_EXAMPLE, TYPED_READER_EXAMPLE),
         None
     );
 }
@@ -1543,7 +1586,7 @@ fn cr053_s3_transaction_shape_negatives_each_have_their_own_reason() {
     ));
     let mut wrong = Vec::new();
     for (case, root, reader, expected) in cases {
-        let refusal = typed_projection_tx_violation("fn ok() {}", &root, &reader);
+        let refusal = ui_projection_tx_violation("fn ok() {}", &root, &reader);
         println!("M4T02S3-100 {case}: {refusal:?}");
         if !refusal.as_deref().is_some_and(|s| s.starts_with(expected)) {
             wrong.push((case, refusal, expected));
