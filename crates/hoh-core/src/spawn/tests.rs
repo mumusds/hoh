@@ -479,13 +479,51 @@ fn every_start_is_registered_until_the_wait_that_consumes_its_status() -> R {
     assert_eq!(child.wait()?.code(), Some(3));
     assert!(registered(pid).is_none());
     // A start that fails registers nothing.
+    assert!(
+        failed_start_registers_nothing(&mut Command::new("/nonexistent/dcf35"), || Ok(None))?,
+        "a failed start registered"
+    );
+    Ok(())
+}
+
+/// Whether a start of `command`, which must fail, registered nothing. `meanwhile` runs between the failed start and
+/// the check, as another test's start on a parallel thread can; what it starts stays registered until the check is
+/// done and is then waited for.
+fn failed_start_registers_nothing(
+    command: &mut Command,
+    meanwhile: impl FnOnce() -> R<Option<Owned>>,
+) -> R<bool> {
     let before = registrations().len();
     assert!(
-        Direct::plain()
-            .child(&mut Command::new("/nonexistent/dcf35"))
-            .is_err()
+        Direct::plain().child(command).is_err(),
+        "the start did not fail"
     );
-    assert!(registrations().len() <= before);
+    let other = meanwhile()?;
+    let nothing = registrations().len() <= before;
+    if let Some(mut other) = other {
+        other.wait()?;
+    }
+    Ok(nothing)
+}
+
+#[test]
+fn a_failed_start_is_judged_by_its_own_registrations_while_another_start_registers() -> R {
+    // FLAKE-30: the tests of this binary start children on parallel threads, so a start of another test can register
+    // while a failed start is checked; that registration is not the failed start's.
+    let nothing =
+        failed_start_registers_nothing(&mut Command::new("/nonexistent/flake30"), || {
+            Ok(Some(
+                Direct::plain().child(
+                    Command::new("sh")
+                        .args(["-c", "exit 0"])
+                        .env(OWNER_ENV, "p/FLAKE30-another-test"),
+                )?,
+            ))
+        })?;
+    assert!(
+        nothing,
+        "another test's start was taken for the failed start's registration"
+    );
     Ok(())
 }
 
