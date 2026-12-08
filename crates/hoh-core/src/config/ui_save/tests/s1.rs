@@ -594,6 +594,31 @@ fn lock_path(root: &Path) -> PathBuf {
     root.join(".hoh/config.toml.lock")
 }
 
+/// How many descriptors of this process refer to `path` (FLAKE-28).
+fn own_fds_on(path: &Path) -> Result<usize, std::io::Error> {
+    let want = std::fs::canonicalize(path)?;
+    let mut count = 0;
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        if std::fs::read_link(entry?.path()).is_ok_and(|target| target == want) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// The probe's word once the lock is free, or the last word after `bound`: a descriptor the save leaked would hold
+/// the lock for ever, a forked child's copy only until its exec (FLAKE-28).
+fn free_within(path: &Path, bound: std::time::Duration) -> &'static str {
+    let until = std::time::Instant::now() + bound;
+    loop {
+        let word = probe_word(path);
+        if word != "wouldblock" || std::time::Instant::now() >= until {
+            return word;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn probe_word(path: &Path) -> &'static str {
     match try_exclusive(path) {
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => "wouldblock",
@@ -646,8 +671,16 @@ fn test_016_03_writers_lock_is_held_exclusively_at_rename() -> R {
             seam, "wouldblock",
             "{mode}: the lock must be held at the rename seam"
         );
+        // FLAKE-28: "free once the save returns" is about the save's own descriptors. flock belongs to the open file
+        // description, and a test thread that forks while the save holds the lock gives its child a copy of that
+        // description until the child's exec closes it (O_CLOEXEC), so an immediate probe can still see it held.
         assert_eq!(
-            probe_word(&lock),
+            own_fds_on(&lock)?,
+            0,
+            "{mode}: the save keeps no descriptor of the lock once it returns"
+        );
+        assert_eq!(
+            free_within(&lock, std::time::Duration::from_secs(2)),
             "acquired",
             "{mode}: the lock must be free once the save returns"
         );
