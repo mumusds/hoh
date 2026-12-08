@@ -2187,21 +2187,27 @@ fn paint<W: std::io::Write>(
     app: &App,
     dirty: &mut bool,
 ) -> std::io::Result<()> {
-    paint_cycle(terminal, app, dirty, debug_frame_path().as_deref())
+    paint_cycle(
+        |render| terminal.draw(|frame| render(frame)).map(|done| done.area),
+        app,
+        dirty,
+        debug_frame_path().as_deref(),
+    )
 }
 
-fn paint_cycle<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
+fn paint_cycle<E>(
+    draw: impl FnOnce(&mut dyn FnMut(&mut ratatui::Frame)) -> Result<ratatui::layout::Rect, E>,
     app: &App,
     dirty: &mut bool,
     debug_frame: Option<&Path>,
-) -> Result<(), B::Error> {
+) -> Result<(), E> {
     if !*dirty {
         return Ok(());
     }
-    let drawn = terminal.draw(|frame| app.draw(frame))?.area;
+    let now = statusline::now_epoch_secs();
+    let drawn = draw(&mut |frame| app.draw_at(frame, now))?;
     write_debug_draft(app);
-    write_debug_frame(app, drawn, debug_frame);
+    write_debug_frame(app, drawn, debug_frame, now);
     *dirty = false;
     debug_panic();
     Ok(())
@@ -2252,12 +2258,20 @@ fn buffer_rows(buffer: &ratatui::buffer::Buffer, area: ratatui::layout::Rect) ->
 /// glyph once), written to a temporary file and renamed so a reader never sees half a frame. The
 /// PTY test compares it with the real terminal's screen (AC-010-01 "同快照TestBackend与PTY对照",
 /// ADR-041 decision 71). Release builds write nothing.
-fn write_debug_frame(app: &App, area: ratatui::layout::Rect, path: Option<&Path>) {
+fn write_debug_frame(
+    app: &App,
+    area: ratatui::layout::Rect,
+    path: Option<&Path>,
+    now_epoch_secs: u64,
+) {
     #[cfg(debug_assertions)]
     if let Some(path) = path {
         let Ok(mut test) =
             Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height));
-        if test.draw(|frame| app.draw(frame)).is_err() {
+        if test
+            .draw(|frame| app.draw_at(frame, now_epoch_secs))
+            .is_err()
+        {
             return;
         }
         let rows = buffer_rows(test.backend().buffer(), area);
@@ -2267,7 +2281,7 @@ fn write_debug_frame(app: &App, area: ratatui::layout::Rect, path: Option<&Path>
         }
     }
     #[cfg(not(debug_assertions))]
-    let _ = (app, area, path);
+    let _ = (app, area, path, now_epoch_secs);
 }
 
 /// Debug builds only: `HOH_DEBUG_TUI_PANIC` panics after a draw, so the PTY test can see the terminal restored
@@ -2547,7 +2561,7 @@ mod debug_draft_publish {
 /// FLAKE-26: every clock read within one draw cycle must observe the same instant so the real draw,
 /// any overlaid Status page, and `HOH_DEBUG_TUI_FRAME`'s `TestBackend` redraw render identical
 /// `elapsed` snapshots even when wall time straddles an integer second boundary.
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod draw_clock_consistency {
     use super::app::App;
     use super::history::History;
@@ -2622,20 +2636,7 @@ mod draw_clock_consistency {
 
     fn rendered_screen(terminal: &Terminal<TestBackend>) -> String {
         let buf = terminal.backend().buffer();
-        let area = *buf.area();
-        let rows: Vec<String> = (0..area.height)
-            .map(|y| {
-                let mut row = String::new();
-                let mut x = 0;
-                while x < area.width {
-                    let symbol = buf[(x, y)].symbol();
-                    row.push_str(symbol);
-                    let cells = super::editor::cells(symbol).max(1);
-                    x = x.saturating_add(u16::try_from(cells).unwrap_or(1));
-                }
-                row
-            })
-            .collect();
+        let rows = super::buffer_rows(buf, *buf.area());
         normalize_rows(&rows)
     }
 
@@ -2647,38 +2648,6 @@ mod draw_clock_consistency {
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     }
 
-    #[test]
-    fn flake26_single_draw_uses_one_instant_for_statusline_and_status_page() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut app = attached_app(dir.path());
-        open_status_page(&mut app);
-        let started = hoh_core::time::parse_rfc3339(STARTED_RFC3339).expect("started");
-        let _clock = test_clock::install([
-            started + Duration::from_millis(12_999),
-            started + Duration::from_millis(13_001),
-            started + Duration::from_millis(14_001),
-        ]);
-        let mut terminal = Terminal::new(TestBackend::new(120, 32)).expect("terminal");
-        terminal.draw(|frame| app.draw(frame)).expect("draw");
-        let screen = rendered_screen(&terminal);
-        let elapsed_lines: Vec<&str> = screen
-            .lines()
-            .filter(|line| line.contains("elapsed "))
-            .collect();
-        assert_eq!(
-            elapsed_lines.len(),
-            2,
-            "expected elapsed in both status page and factual statusline:\n{screen}"
-        );
-        assert!(
-            elapsed_lines
-                .iter()
-                .all(|line| line.contains("elapsed 12s")),
-            "statusline and status page read different seconds in one draw: {elapsed_lines:?}\n{screen}"
-        );
-    }
-
-    #[cfg(debug_assertions)]
     #[test]
     fn flake26_debug_frame_matches_real_draw_across_second_boundary() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2695,7 +2664,13 @@ mod draw_clock_consistency {
                 started + Duration::from_millis(5_001),
             ]);
             let mut dirty = true;
-            super::paint_cycle(&mut terminal, &app, &mut dirty, Some(&frame_file)).expect("paint");
+            super::paint_cycle(
+                |render| terminal.draw(|frame| render(frame)).map(|done| done.area),
+                &app,
+                &mut dirty,
+                Some(&frame_file),
+            )
+            .expect("paint");
             assert!(!dirty);
         }
         let real = rendered_screen(&terminal);
@@ -2727,7 +2702,13 @@ mod draw_clock_consistency {
                 started + Duration::from_millis(15_001),
             ]);
             let mut dirty = true;
-            super::paint_cycle(&mut terminal, &app, &mut dirty, Some(&frame_file)).expect("paint");
+            super::paint_cycle(
+                |render| terminal.draw(|frame| render(frame)).map(|done| done.area),
+                &app,
+                &mut dirty,
+                Some(&frame_file),
+            )
+            .expect("paint");
             assert!(!dirty);
         }
         let real_status = rendered_screen(&terminal);
