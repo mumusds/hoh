@@ -511,6 +511,7 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   第一帧就是增量（没有 `item/started`）的消息相位未知，同样扣留（标签 `unstarted`）。被扣留消息的第一帧产出其块的登记
   （见下文 3.6），因此该 `item/started` 不再得到 `private_or_unmapped_native_frame` 诊断；流式消息的 `item/started`
   仍只得该诊断（与 v1 相同）。
+  登记的 `<起始相位>` 是 `hold::class_of` 给第一帧的标签，封闭集合：`final_answer`、`phase_missing`（无 `phase` 键）、`phase_null`（`phase: null`）、`phase_unknown`（枚举外的值）、`unstarted`（第一帧是增量）。
 - 发布走既有路径（3.4）：完成帧之前的待合并文本先按原样冲出，然后在完成帧的接收位置产出一条消息部件（块
   `message/<id>`，即登记的同一块，`first_offset` 0，`complete=true`），与其他部件一样经同一队列、同一分段规则（超过 16 KiB 的正文外置为段）
   写入。判定表：moderation 缺失或 null、`moderated=false` 且无 display、`show`（有无 annotation）→ 正文整段；`hide` → 只发布
@@ -518,6 +519,7 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   被拦截”通知，写明原因类别 `protection`/`cyber`，不含 `protectionType`、`trustedAccess`（活动 `final_answer_blocked`）；
   `moderated=true` 而无 display、未知 mode/version/变体、成员或类型不符、不可解析 → 无类别的拦截通知加诊断
   `final_answer_display_unrecognised`（写明族、修订、消息 id 与路径/类型原因，不写任何值）。通知永不为空。
+  该诊断的身份为 `diagnostic/final_answer_display_unrecognised/<id>`（块同名），位于完成帧的接收位置，`<id>` 为该帧的 item id（不是安全判别值时为字面量 `(id not shown)`），完整、带正文，只与同一消息的无类别 `final_answer_blocked` 通知同在，每条消息至多一条。
 - 判定由严格读取器读取：受审表把 `moderation` 登记为决定成员（`decisions`），守卫不检查其内部，交给读取器按 0.174.0 schema
   逐成员判定；这样未知判定得到 3.4 要求的拦截通知与诊断，而不是守卫的缺口。其余成员仍由守卫检查（如完成帧多出未受审键，
   守卫拒绝，该块除登记外只有守卫的一个缺口，结束时不再补）。

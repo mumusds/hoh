@@ -24,6 +24,8 @@ pub struct Part {
     pub first_offset: u64,
     pub speaker: Option<String>,
     pub activity: Option<String>,
+    /// The payload's `name` (persistence/public.rs): a notice's category (DC-S2C-HELD (4)); `None` when uncategorised.
+    pub name: Option<String>,
     pub usage: Option<Value>,
     pub complete: bool,
     pub current: bool,
@@ -45,6 +47,7 @@ impl Part {
             first_offset: payload["first_offset"].as_u64().unwrap_or_default(),
             speaker: payload["speaker"].as_str().map(str::to_owned),
             activity: payload["activity"].as_str().map(str::to_owned),
+            name: payload["name"].as_str().map(str::to_owned),
             usage: payload.get("usage").filter(|u| !u.is_null()).cloned(),
             complete: payload["complete"] == Value::Bool(true),
             current: payload["current"] != Value::Bool(false),
@@ -77,6 +80,15 @@ pub fn seq_follows_raw_order(parts: &[Part]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// S2C2 fix 1 red: the order check with the attempt's families and raw frames, today [`seq_follows_raw_order`]'s.
+pub fn seq_follows_raw_order_by<'a>(
+    parts: &[Part],
+    _granted: &[&str],
+    _raw: impl Fn(&Part) -> &'a [u8],
+) -> Result<(), String> {
+    seq_follows_raw_order(parts)
 }
 
 /// The raw frame a part names: the line of `raw` starting at `offset` (item 2: one frame per identity).
@@ -568,6 +580,7 @@ mod tests {
             first_offset: offset,
             speaker: (kind == "public.message").then(|| "assistant".to_owned()),
             activity: None,
+            name: None,
             usage: None,
             complete: true,
             current: true,
@@ -1036,3 +1049,5 @@ mod tests {
 mod held;
 #[cfg(test)]
 mod replays;
+#[cfg(test)]
+mod seq;

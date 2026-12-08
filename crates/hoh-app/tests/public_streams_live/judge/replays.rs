@@ -111,6 +111,7 @@ pub(super) fn replay_with(mut normalizer: Normalizer, raw: &[u8]) -> Vec<Part> {
             first_offset: p.first_offset,
             speaker: p.speaker,
             activity: p.activity,
+            name: p.name,
             usage: p.usage.map(|u| serde_json::to_value(u).expect("usage")),
             complete: p.complete,
             current: true,

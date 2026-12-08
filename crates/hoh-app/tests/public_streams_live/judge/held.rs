@@ -489,7 +489,7 @@ fn s2c2_judge_a_held_answer_is_published_once_or_has_exactly_one_gap() {
 /// (`final_answer_replaced`), a blocked one's (`final_answer_blocked`), a streamed message restricted at its completion
 /// (`streamed_answer_display_restricted`, its gap) and an item id reused by a tool (`final_answer_item_id_reused`, its
 /// gaps) are accepted under v2; each notice or activity is refused under v1, and a message part with any other
-/// activity is refused. An unrecognised decision's notice is accepted; its diagnostic is the stopped item above.
+/// activity is refused. An unrecognised decision's notice and diagnostic: `s2c2_fix1_*unrecognised*` below.
 #[test]
 fn s2c2_judge_reads_the_held_familys_notices_and_diagnostics_by_a_closed_table() {
     let block = json!({"moderated": true, "display": {"mode": "block", "version": 1,
@@ -554,20 +554,234 @@ fn s2c2_judge_reads_the_held_familys_notices_and_diagnostics_by_a_closed_table()
             }
         }
     }
-    let raw = raw_of(&answer("ans", Some(json!({"moderated": true}))));
-    let parts = v2(&raw, false);
-    let failures = judged(&parts, &raw, &[V2]);
-    assert!(
-        parts
-            .iter()
-            .any(|p| p.activity.as_deref() == Some("final_answer_blocked") && p.complete),
-        "{parts:#?}"
-    );
-    assert!(
-        !failures.is_empty()
-            && failures
+}
+
+/// An agentMessage item/started of message `id` whose `phase` member is `phase` (`None`: no `phase` key), in 0.174.0's
+/// reviewed shape.
+fn started_with(id: &str, phase: Option<Value>) -> Value {
+    let mut item = message(id, "", None, Value::Null);
+    if let Some(phase) = phase {
+        item["phase"] = phase;
+    }
+    started(item)
+}
+
+/// S2C2-F-PHASE (lead ruling; dc-s2c-held.md erratum): the registration's `<起始相位>` is the label the product's
+/// `hold::class_of` gives the message's first frame, the closed set final_answer, phase_missing (no `phase` key),
+/// phase_null (`phase: null`), phase_unknown (a string outside the enum) and unstarted (a delta first). From frames of each shape through the product normaliser under v2: the registration names that label and is
+/// accepted, the answer published whole at its completion and, never completed, with its one end gap; the same
+/// registration naming any other label of the set (or one outside it) is refused.
+#[test]
+fn s2c2_fix1_judge_reads_each_phase_label_by_class_ofs_rule() {
+    const LABELS: [&str; 5] = [
+        "final_answer",
+        "phase_missing",
+        "phase_null",
+        "phase_unknown",
+        "unstarted",
+    ];
+    let shapes: Vec<(&str, Option<Value>)> = vec![
+        ("final_answer", Some(json!("final_answer"))),
+        ("phase_missing", None),
+        ("phase_null", Some(Value::Null)),
+        ("phase_unknown", Some(json!("S2C2_PHASE"))),
+    ];
+    let mut cases: Vec<(String, &str, Vec<Value>)> = Vec::new();
+    for (label, phase) in shapes {
+        let mut frames = vec![started_with("ans", phase.clone())];
+        frames.extend(HELD.iter().map(|line| delta("ans", line)));
+        cases.push((
+            format!("{label} {phase:?} never completed"),
+            label,
+            frames.clone(),
+        ));
+        let mut done = message("ans", &HELD.concat(), None, Value::Null);
+        if let Some(phase) = phase.clone() {
+            done["phase"] = phase;
+        }
+        frames.push(completed(done));
+        cases.push((format!("{label} {phase:?} completed"), label, frames));
+    }
+    cases.push((
+        "unstarted never completed".into(),
+        "unstarted",
+        HELD.iter().map(|line| delta("ans", line)).collect(),
+    ));
+    for (case, label, frames) in cases {
+        let raw = raw_of(&frames);
+        for coalesce in [false, true] {
+            let case = format!("{case} coalesce={coalesce}");
+            let parts = v2(&raw, coalesce);
+            let r = registration(&parts);
+            assert_eq!(
+                r.native_item_id,
+                format!("withheld/0/{label}/message/ans"),
+                "{case}: {parts:#?}"
+            );
+            let mut ended = parts.clone();
+            if !parts.iter().any(|p| p.complete && p.block_id == r.block_id) {
+                ended.push(end_gap(&r, 1000));
+            }
+            assert_eq!(judged(&ended, &raw, &[V2]), Vec::<String>::new(), "{case}");
+            for other in LABELS.iter().chain(&["commentary", "S2C2_PHASE"]) {
+                if *other == label {
+                    continue;
+                }
+                let forged: Vec<Part> = ended
+                    .iter()
+                    .cloned()
+                    .map(|mut p| {
+                        if p.native_item_id == r.native_item_id {
+                            p.native_item_id = format!("withheld/0/{other}/message/ans");
+                        }
+                        p
+                    })
+                    .collect();
+                assert!(
+                    refused(&forged, &raw, &[V2]),
+                    "{case}: the label {other} accepted on a {label} frame"
+                );
+            }
+        }
+    }
+}
+
+/// A held answer `ans` (phase final_answer) completed with the display decision `moderation`, which the product does
+/// not recognise.
+fn unrecognised(moderation: Value) -> Vec<Value> {
+    answer("ans", Some(moderation))
+}
+
+/// S2C2-F-UNRECOGNISED (lead ruling; dc-s2c-held.md extension): through the product's real normaliser under v2, a
+/// 0.174.0-shaped completion whose display decision the product does not recognise (moderated without a display, an
+/// unreviewed mode, a block of an unreviewed reason) publishes the uncategorised block notice and
+/// `diagnostic/final_answer_display_unrecognised/ans` at the completion frame; the judge accepts both. Refused: the
+/// diagnostic without its notice, with a categorised notice, a second one, one whose body carries a member value of the
+/// decision, one under another family, at another frame, naming another id, incomplete, without a body, or whose body
+/// does not name the family.
+#[test]
+fn s2c2_fix1_judge_reads_the_unrecognised_decisions_diagnostic_by_its_rules() {
+    const ID: &str = "diagnostic/final_answer_display_unrecognised/ans";
+    for (case, moderation, value) in [
+        (
+            "moderated without a display",
+            json!({"moderated": true}),
+            None,
+        ),
+        (
+            "an unreviewed mode",
+            json!({"moderated": true, "display": {"mode": "S2C2_MODE", "version": 1}}),
+            Some("S2C2_MODE"),
+        ),
+        (
+            "a block of an unreviewed reason",
+            json!({"moderated": true, "display": {"mode": "block", "version": 1,
+                "reason": {"kind": "S2C2_KIND"}}}),
+            Some("S2C2_KIND"),
+        ),
+    ] {
+        let raw = raw_of(&unrecognised(moderation));
+        for coalesce in [false, true] {
+            let case = format!("{case} coalesce={coalesce}");
+            let parts = v2(&raw, coalesce);
+            let d = parts
                 .iter()
-                .all(|f| f.contains("diagnostic/final_answer_display_unrecognised/ans")),
-        "only the stopped diagnostic: {failures:#?}"
-    );
+                .find(|p| p.native_item_id == ID)
+                .unwrap_or_else(|| panic!("{case}: the product's diagnostic: {parts:#?}"))
+                .clone();
+            let notice = parts
+                .iter()
+                .find(|p| {
+                    p.kind == "public.message"
+                        && p.activity.as_deref() == Some("final_answer_blocked")
+                })
+                .expect("the notice")
+                .clone();
+            assert_eq!(
+                (
+                    d.received_offset,
+                    notice.name.as_deref(),
+                    d.complete,
+                    d.block_id.as_str()
+                ),
+                (notice.received_offset, None, true, ID),
+                "{case}"
+            );
+            assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new(), "{case}");
+            let refuse = |what: &str, parts: Vec<Part>, granted: &[&str]| {
+                assert!(refused(&parts, &raw, granted), "{case}: {what} accepted");
+            };
+            let change = |target: u64, edit: &dyn Fn(&mut Part)| -> Vec<Part> {
+                parts
+                    .iter()
+                    .cloned()
+                    .map(|mut p| {
+                        if p.seq == target {
+                            edit(&mut p);
+                        }
+                        p
+                    })
+                    .collect()
+            };
+            refuse(
+                "no notice",
+                parts
+                    .iter()
+                    .filter(|p| p.seq != notice.seq)
+                    .cloned()
+                    .collect(),
+                &[V2],
+            );
+            refuse(
+                "a categorised notice",
+                change(notice.seq, &|p| p.name = Some("protection".into())),
+                &[V2],
+            );
+            let mut twice = parts.clone();
+            let mut again = d.clone();
+            again.seq = 1000;
+            twice.push(again);
+            refuse("a second one", twice, &[V2]);
+            if let Some(value) = value {
+                refuse(
+                    "a body carrying a member value",
+                    change(d.seq, &|p| p.text.push_str(value)),
+                    &[V2],
+                );
+            }
+            for granted in [&[][..], &[V1][..], &["codex-exec-v1"][..]] {
+                refuse("another family", parts.clone(), granted);
+            }
+            refuse(
+                "at another frame",
+                change(d.seq, &|p| p.received_offset = r_offset(&parts)),
+                &[V2],
+            );
+            for other in [
+                "diagnostic/final_answer_display_unrecognised/other",
+                "diagnostic/final_answer_display_unrecognised/(id not shown)",
+            ] {
+                refuse(
+                    other,
+                    change(d.seq, &|p| {
+                        p.native_item_id = other.into();
+                        p.block_id = other.into();
+                    }),
+                    &[V2],
+                );
+            }
+            refuse("incomplete", change(d.seq, &|p| p.complete = false), &[V2]);
+            refuse("without a body", change(d.seq, &|p| p.text.clear()), &[V2]);
+            refuse(
+                "a body without the family",
+                change(d.seq, &|p| p.text = p.text.replace(V2, "codex")),
+                &[V2],
+            );
+        }
+    }
+}
+
+/// The offset of the held answer's registration (its item/started), a frame that is not its completion.
+fn r_offset(parts: &[Part]) -> Option<u64> {
+    registration(parts).received_offset
 }
