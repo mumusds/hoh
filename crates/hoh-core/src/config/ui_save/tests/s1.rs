@@ -606,19 +606,6 @@ fn own_fds_on(path: &Path) -> Result<usize, std::io::Error> {
     Ok(count)
 }
 
-/// The probe's word once the lock is free, or the last word after `bound`: a descriptor the save leaked would hold
-/// the lock for ever, a forked child's copy only until its exec (FLAKE-28).
-fn free_within(path: &Path, bound: std::time::Duration) -> &'static str {
-    let until = std::time::Instant::now() + bound;
-    loop {
-        let word = probe_word(path);
-        if word != "wouldblock" || std::time::Instant::now() >= until {
-            return word;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
 fn probe_word(path: &Path) -> &'static str {
     match try_exclusive(path) {
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => "wouldblock",
@@ -671,16 +658,16 @@ fn test_016_03_writers_lock_is_held_exclusively_at_rename() -> R {
             seam, "wouldblock",
             "{mode}: the lock must be held at the rename seam"
         );
-        // FLAKE-28: "free once the save returns" is about the save's own descriptors. flock belongs to the open file
-        // description, and a test thread that forks while the save holds the lock gives its child a copy of that
-        // description until the child's exec closes it (O_CLOEXEC), so an immediate probe can still see it held.
+        // FLAKE-28: the save keeps no descriptor of the lock. FLAKE-29: and the lock is free at once, even while a
+        // child another test thread forked during the save still holds a copy of the descriptor until its exec: the
+        // guard unlocks explicitly (test_016_03_writers_lock_is_free_once_dropped_while_a_copy_of_its_descriptor_is_open).
         assert_eq!(
             own_fds_on(&lock)?,
             0,
             "{mode}: the save keeps no descriptor of the lock once it returns"
         );
         assert_eq!(
-            free_within(&lock, std::time::Duration::from_secs(2)),
+            probe_word(&lock),
             "acquired",
             "{mode}: the lock must be free once the save returns"
         );
