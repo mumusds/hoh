@@ -1,8 +1,8 @@
 # CR-057 · integration 检查的 `--test '*'` 与 `required-features`：正式矩阵测试改用 crate 级 cfg
 
 ID：CR-057
-状态：PROPOSED（只收紧，不放宽任何门禁，不改受锁文件）
-批准人：未批准。独立审查判定 PASS、且确认本 CR 不放宽任何检查后，由 lead（CTO）依 CR-003 D1 批准；审查认定某处是放宽或拿不准时，交项目所有者批准（docs/21）
+状态：APPROVED（只收紧，不放宽任何门禁，不改受锁文件）
+批准人：lead（CTO）依 CR-003 D1 于 2026-12-08 批准。独立审查（Grok，INTEGSEL-R-001..099）判定 PASS，并确认本 CR 只收紧、不放宽任何检查（docs/21 D1）；记录见 `reports/reviews/M4-INTEG-SEL.md`
 日期：2026-12-08
 基线：起草于 `task/M4-integ-sel`，分支起点 `main` `0f7fcaa9`。不改受锁文件，不改 `tests/check-plan.json`，不 relock，不登记入锁（先例 CR-020、CR-034、CR-051、CR-053）。
 
@@ -26,4 +26,5 @@ M4-T07 S3b（`M4-T07: S3b four-path keyboard matrix (REQ-015)`）按 CR-045 的�
 
 - 门禁只收紧：static 扫描多出一类命中，不再放过上述 target。其他检查的命令、阈值与范围都不变。
 - `docs/22-tooling.md`、`persistence_scan.py` 的模块文档与函数文档、`static.sh` 的注释，以及 `tui_matrix.rs` 的模块文档，都改成上面的写法。
+- CR-045 第 33 行与第 53 行把 `hoh-app` 上 kind 恰为 `["test"]`、`required-features` 恰为 `["tui-acceptance"]` 的 target 写成唯一允许的登记方式。该句由本 CR 取代：扫描不再有这个例外，矩阵改用 crate 级 cfg。CR-045 是受锁文件，原文不改（INTEGSEL-R-001）。
 - 验证要求：红测试先证明扫描放过了 `["tui-acceptance"]` 的 `hoh-app` 测试 target；改动后，真实树上的 static 命中数为 0，`cargo test --workspace --locked --test '*' --no-run` 能够解析并构建，`cargo-tests.sh integration` 不带包装器运行时有测试通过，矩阵带特性运行时测试数与 main 相同。
