@@ -22,8 +22,8 @@ logs="$(mktemp -d)"; trap 'rm -rf "$logs"' EXIT
 # cfg(not(debug_assertions)) is compiled in the release profile only (M2T01R-32, -35, -39).
 cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee "$logs/clippy.log"
 cargo clippy --workspace --all-targets --release --locked -- -D warnings 2>&1 | tee -a "$logs/clippy.log"
-# CR-045: lint hoh-app with tui-acceptance (its tests, and a test target whose required-features is exactly
-# ["tui-acceptance"]) in dev, then release. The workspace runs above stay without the feature.
+# CR-045: lint hoh-app with tui-acceptance (its tests, the matrix crate gated by its crate-level cfg included, CR-057)
+# in dev, then release. The workspace runs above stay without the feature.
 cargo clippy -p hoh-app --all-targets --locked --features tui-acceptance -- -D warnings 2>&1 | tee -a "$logs/clippy.log"
 cargo clippy -p hoh-app --all-targets --release --locked --features tui-acceptance -- -D warnings 2>&1 | tee -a "$logs/clippy.log"
 # An entry that does not resolve is only a warning of clippy's configuration, so it fails here.

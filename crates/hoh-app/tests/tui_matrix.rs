@@ -1,5 +1,7 @@
-//! Four-path keyboard matrix for AC-015-02 (M4-T07 S3b). Registered with
-//! `required-features = ["tui-acceptance"]`. The first act of every test that opens a fixture is
+//! Four-path keyboard matrix for AC-015-02 (M4-T07 S3b). Gated by the crate-level
+//! `#![cfg(feature = "tui-acceptance")]` (CR-057): without the feature this test crate is empty, so
+//! no TEST id exists and the integration check's `--test '*'` still resolves (cargo refuses that glob
+//! for a target with `required-features`). The first act of every test that opens a fixture is
 //! the platform gate (`enforce`), which panics unless `HOH_CHECK_ID=tui-pty` and this machine's
 //! manifest lists all four paths. It never returns ok and never skips.
 //!
@@ -9,6 +11,7 @@
 //! `HOH_TUI_MATRIX_RECORD`; the tui-pty script requires each name to have run and every variant to
 //! be recorded (scripts/product/tui_matrix_gate.py).
 
+#![cfg(feature = "tui-acceptance")]
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 

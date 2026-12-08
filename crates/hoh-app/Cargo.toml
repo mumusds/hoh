@@ -54,8 +54,3 @@ tempfile = "3.27.0"
 unicode-width = "0.2.3"
 vt100 = "=0.18.1"
 hoh-terminal-width = { path = "../../tools/terminal-width" }
-
-# CR-045: the formal four-path matrix. Default `cargo test` does not build it.
-[[test]]
-name = "tui_matrix"
-required-features = ["tui-acceptance"]
