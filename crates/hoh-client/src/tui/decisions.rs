@@ -14,6 +14,7 @@
 //!   `supervisor.retrigger` show `unknown` with a factual note sourced to their own event. Nothing
 //!   is invented and an unknown never counts as shown.
 
+use super::icons::{Icon, IconSet};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -145,8 +146,18 @@ fn text(value: &Value) -> String {
         .unwrap_or_else(|| super::fold::visible(&value.to_string()))
 }
 
-/// Every decision row, in the order its first event was committed.
+/// [`rows_in`] with the auto icons, as the decision tests read them.
+#[cfg(test)]
 pub fn rows<'a>(facts: impl Iterator<Item = (i64, &'a DecisionFact)> + Clone) -> Vec<DecisionRow> {
+    rows_in(facts, IconSet::Auto)
+}
+
+/// Every decision row, in the order its first event was committed; transitions drawn with the `icons` arrow.
+pub fn rows_in<'a>(
+    facts: impl Iterator<Item = (i64, &'a DecisionFact)> + Clone,
+    icons: IconSet,
+) -> Vec<DecisionRow> {
+    let arrow = Icon::Arrow.glyph(icons);
     let mut rows: Vec<DecisionRow> = Vec::new();
     let mut at: BTreeMap<String, usize> = BTreeMap::new();
     // Pass 1: the rows, their status and basis.
@@ -244,7 +255,7 @@ pub fn rows<'a>(facts: impl Iterator<Item = (i64, &'a DecisionFact)> + Clone) ->
                     add(
                         id,
                         format!(
-                            "Task {} {}→{}",
+                            "Task {} {}{arrow}{}",
                             text(&task["task_id"]),
                             text(&task["from"]),
                             text(&task["to"])
@@ -267,7 +278,7 @@ pub fn rows<'a>(facts: impl Iterator<Item = (i64, &'a DecisionFact)> + Clone) ->
                 if let Some(run) = p["run"].as_object() {
                     add(
                         id,
-                        format!("Run {}→{}", text(&run["from"]), text(&run["to"])),
+                        format!("Run {}{arrow}{}", text(&run["from"]), text(&run["to"])),
                     );
                 }
             }
@@ -325,7 +336,15 @@ pub fn rows<'a>(facts: impl Iterator<Item = (i64, &'a DecisionFact)> + Clone) ->
 
 /// The Workspace lines of `row`: its head, its basis and its effects, each with its source, or
 /// `unknown`.
+/// [`lines_in`] with the auto icons, as the decision tests read them.
+#[cfg(test)]
 pub fn lines(row: &DecisionRow) -> Vec<String> {
+    lines_in(row, IconSet::Auto)
+}
+
+/// The Workspace lines of `row` with the `icons` separator.
+pub fn lines_in(row: &DecisionRow, icons: IconSet) -> Vec<String> {
+    let dot = Icon::Dot.glyph(icons);
     let status = match &row.status {
         Status::Pending => "待答复".to_owned(),
         Status::Applied => "已应用".to_owned(),
@@ -333,7 +352,7 @@ pub fn lines(row: &DecisionRow) -> Vec<String> {
     };
     let cite = |s: &Source| format!("[#{} {}]", s.seq, super::fold::visible(&s.event_id));
     let mut out = vec![format!(
-        "决策 {} · {} · {status}",
+        "决策 {} {dot} {} {dot} {status}",
         super::fold::visible(&row.decision_id),
         row.kind
     )];

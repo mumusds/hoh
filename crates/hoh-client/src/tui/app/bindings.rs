@@ -70,7 +70,11 @@ impl App {
     /// overlays carry it in their titles because they cover the body's marker (T08S1-R-105).
     pub(super) fn focus_mark(&self) -> String {
         if self.focus_visible {
-            format!("> 焦点 {} · ", self.active_scope())
+            format!(
+                "> 焦点 {} {} ",
+                self.active_scope(),
+                self.look.icon(Icon::Dot)
+            )
         } else {
             String::new()
         }
@@ -459,9 +463,10 @@ impl App {
                     super::super::fold::visible(dialog.input.text())
                 ),
                 format!(
-                    "{} 保存 · Enter 保存 · {} 移焦 · Esc 返回",
+                    "{} 保存 {dot} Enter 保存 {dot} {} 移焦 {dot} Esc 返回",
                     if dialog.save_focus { ">" } else { " " },
-                    self.key_hint(Action::FocusNext, Scope::Dialog)
+                    self.key_hint(Action::FocusNext, Scope::Dialog),
+                    dot = self.look.icon(Icon::Dot),
                 ),
             ];
             if let Some(error) = &dialog.error {
@@ -475,7 +480,10 @@ impl App {
         let rows = if self.drawer.is_some() {
             self.drawer_lines()
         } else if self.view == View::Team {
-            self.members().iter().map(Self::member_line).collect()
+            self.members()
+                .iter()
+                .map(|m| Self::member_line(m, self.look.icons))
+                .collect()
         } else {
             self.frame_body
                 .borrow()
@@ -525,15 +533,17 @@ impl App {
             if rows.is_empty() {
                 rows.push("无匹配".into());
             }
+            let dot = self.look.icon(Icon::Dot);
             Self::draw_options(
                 frame,
                 body,
                 &format!(
-                    " 列表搜索 · 当前已加载行 · {} · Esc 返回 ",
+                    " 列表搜索 {dot} 当前已加载行 {dot} {} {dot} Esc 返回 ",
                     super::super::fold::visible(filter.input.text())
                 ),
                 &rows,
                 filter.selected,
+                self.look,
             );
         }
     }

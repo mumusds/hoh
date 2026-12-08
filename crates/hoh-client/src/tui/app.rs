@@ -14,11 +14,12 @@ mod timeline_view;
 use super::actions::{ACTIONS, Action};
 use super::editor::{Editor, cells as grapheme_cells};
 use super::history::History;
+use super::icons::{Icon, IconSet};
+use super::style::{Look, Status};
 use crate::input_model::guard::{self, Edit, Guard};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use serde_json::Value;
@@ -127,8 +128,8 @@ impl Listed {
     }
 
     /// [`Self::text`] cut to `width` cells. The run picker uses this; the body layout cuts its own copy.
-    fn line(&self, width: usize) -> String {
-        cut(&self.text(), width)
+    fn line(&self, width: usize, icons: IconSet) -> String {
+        cut(&self.text(), width, icons)
     }
 }
 
@@ -190,13 +191,13 @@ const LATE_QUOTE_GRAPHEMES: usize = 24;
 
 /// A result that arrived after its exchange left the reserved block. The quote is a short
 /// summary so the line still names the submission (M4A-253).
-fn attribute_late(user: &str, line: &str) -> String {
+fn attribute_late(user: &str, line: &str, icons: IconSet) -> String {
     let quote = user.strip_prefix("你：").unwrap_or(user);
-    format!("答复「{}」：{line}", summarize_quote(quote))
+    format!("答复「{}」：{line}", summarize_quote(quote, icons))
 }
 
 /// At most [`LATE_QUOTE_GRAPHEMES`] graphemes, then `…` when the submission is longer.
-fn summarize_quote(quote: &str) -> String {
+fn summarize_quote(quote: &str, icons: IconSet) -> String {
     let mut end = quote.len();
     for (count, (index, _)) in quote.grapheme_indices(true).enumerate() {
         if count == LATE_QUOTE_GRAPHEMES {
@@ -207,7 +208,7 @@ fn summarize_quote(quote: &str) -> String {
     if end == quote.len() {
         quote.to_owned()
     } else {
-        format!("{}…", &quote[..end])
+        format!("{}{}", &quote[..end], Icon::Ellipsis.glyph(icons))
     }
 }
 
@@ -397,6 +398,7 @@ struct BodyWindow {
     height: usize,
     scroll_from_end: usize,
     scroll_doc: usize,
+    icons: IconSet,
 }
 
 /// Visible lines, how far that document can scroll, and how many rows one page moves.
@@ -525,6 +527,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         height,
         scroll_from_end,
         scroll_doc,
+        icons,
     } = window;
     if width == 0 || height == 0 {
         return Laid::empty(0, 1, 0);
@@ -554,6 +557,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
                 height: height - keep,
                 scroll_from_end,
                 scroll_doc,
+                icons,
             },
         );
         for row in rows[rows.len() - keep..].iter().cloned() {
@@ -569,8 +573,8 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     let mut exchange: Option<HeldExchange> = None;
     for block in blocks {
         match block {
-            BodyBlock::Prefix(text) => prefix.push((cut(text, width), None)),
-            BodyBlock::Input(text) => inputs.push((cut(text, width), None)),
+            BodyBlock::Prefix(text) => prefix.push((cut(text, width, icons), None)),
+            BodyBlock::Input(text) => inputs.push((cut(text, width, icons), None)),
             BodyBlock::Notice(text) => notices.push((text.clone(), None)),
             BodyBlock::Owned { id, text } => notices.push((text.clone(), Some(id.clone()))),
             BodyBlock::Questions(lines) => questions.clone_from(lines),
@@ -632,6 +636,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
             held.answer.as_deref(),
             held.error_title.as_deref(),
             width,
+            icons,
         )]
     } else {
         exchange_wrapped.clone()
@@ -737,11 +742,18 @@ fn text_width(text: &str) -> usize {
 
 /// One summary line. Order is the error title, the answer, then the user text. The user text
 /// yields first. The title keeps one cell while anything of it remains.
-fn exchange_summary(user: &str, answer: Option<&str>, title: Option<&str>, width: usize) -> String {
+fn exchange_summary(
+    user: &str,
+    answer: Option<&str>,
+    title: Option<&str>,
+    width: usize,
+    icons: IconSet,
+) -> String {
     if width == 0 {
         return String::new();
     }
-    let sep = text_width(" · ");
+    let separator = format!(" {} ", Icon::Dot.glyph(icons));
+    let sep = text_width(&separator);
     // Shrink rank 0 yields first. The title's floor is one cell.
     let mut items: Vec<(&str, usize, u8)> = Vec::new();
     if let Some(title) = title.filter(|text| !text.is_empty()) {
@@ -792,12 +804,12 @@ fn exchange_summary(user: &str, answer: Option<&str>, title: Option<&str>, width
             if budget[index] == 0 {
                 None
             } else {
-                let part = cut(text, budget[index]);
+                let part = cut(text, budget[index], icons);
                 if part.is_empty() { None } else { Some(part) }
             }
         })
         .collect();
-    shown.join(" · ")
+    shown.join(&separator)
 }
 
 /// Wrapped rows of the newest notice and the one before it.
@@ -1036,22 +1048,25 @@ fn break_line(lines: &mut Vec<String>, line: &mut String, used: &mut usize) {
     *used = 0;
 }
 
-/// `text` within `width` cells: whole graphemes, then "…" when some had to go.
-fn cut(text: &str, width: usize) -> String {
+/// `text` within `width` cells: whole graphemes, then the ellipsis icon when some had to go (cut further when the
+/// icon's ASCII form is wider than the room left).
+fn cut(text: &str, width: usize, icons: IconSet) -> String {
     if text.graphemes(true).map(cells).sum::<usize>() <= width {
         return text.to_owned();
     }
+    let ellipsis = Icon::Ellipsis.glyph(icons);
+    let mark = text_width(ellipsis);
     let mut out = String::new();
     let mut used = 0;
     for g in text.graphemes(true) {
-        if used + cells(g) + 1 > width {
+        if used + cells(g) + mark > width {
             break;
         }
         used += cells(g);
         out.push_str(g);
     }
-    if width > 0 {
-        out.push('…');
+    if width >= used + mark {
+        out.push_str(ellipsis);
     }
     out
 }
@@ -1136,50 +1151,130 @@ struct Drawer {
     scroll: usize,
 }
 
+/// One drawer item row: the host's id, state and evidence reference of `item`, as the route gave it, in three parts
+/// around its state (Task, Issue) or outcome (Evidence) so the status can be drawn in its style.
+#[derive(Debug, Clone)]
+struct DrawerRow {
+    before: String,
+    state: String,
+    after: String,
+    /// The status the state names, when it is one the client marks (ADR-041 decision 80).
+    status: Option<Status>,
+}
+
+impl DrawerRow {
+    /// The row as text: the status marker column first when the state is a marked status, then the fields.
+    fn text(&self) -> String {
+        match self.status {
+            Some(status) => format!(
+                "{} {}{}{}",
+                status.marker(),
+                self.before,
+                self.state,
+                self.after
+            ),
+            None => format!("{}{}{}", self.before, self.state, self.after),
+        }
+    }
+
+    /// The row's spans: the marker and the state in the status's style, the rest as is.
+    fn spans(&self, look: Look) -> Vec<Span<'static>> {
+        match self.status {
+            Some(status) => vec![
+                Span::styled(status.marker(), look.status(status)),
+                Span::raw(format!(" {}", self.before)),
+                Span::styled(self.state.clone(), look.status(status)),
+                Span::raw(self.after.clone()),
+            ],
+            None => vec![Span::raw(format!(
+                "{}{}{}",
+                self.before, self.state, self.after
+            ))],
+        }
+    }
+}
+
+/// One line of a drawer page: a heading of the page, or an item row.
+#[derive(Debug, Clone)]
+enum DrawerLine {
+    Text(String),
+    Item(DrawerRow),
+}
+
+impl DrawerLine {
+    fn text(&self) -> String {
+        match self {
+            DrawerLine::Text(text) => text.clone(),
+            DrawerLine::Item(row) => row.text(),
+        }
+    }
+}
+
 /// One drawer row: the host's id, state and evidence reference of `item`, as the route gave it.
 /// A missing field is `无`; host text goes through [`super::fold::visible`].
-fn drawer_row(kind: DrawerKind, item: &Value) -> String {
+fn drawer_row(kind: DrawerKind, item: &Value, icons: IconSet) -> DrawerRow {
     let text = |value: &Value| {
         value
             .as_str()
             .map(super::fold::visible)
             .unwrap_or_else(|| "无".to_owned())
     };
-    match kind {
-        DrawerKind::Task => format!(
-            "{} · {} · {} · lease {}",
-            text(&item["task_id"]),
+    let dot = Icon::Dot.glyph(icons);
+    let (before, state, after) = match kind {
+        DrawerKind::Task => (
+            format!("{} {dot} ", text(&item["task_id"])),
             text(&item["state"]),
-            text(&item["role"]),
-            text(&item["lease_holder"])
+            format!(
+                " {dot} {} {dot} lease {}",
+                text(&item["role"]),
+                text(&item["lease_holder"])
+            ),
         ),
-        DrawerKind::Issue => format!(
-            "{} · {} · {} · 报告 {} · finding {}",
-            text(&item["issue_id"]),
-            text(&item["severity"]),
+        DrawerKind::Issue => (
+            format!(
+                "{} {dot} {} {dot} ",
+                text(&item["issue_id"]),
+                text(&item["severity"])
+            ),
             text(&item["state"]),
-            text(&item["report_id"]),
-            text(&item["finding_id"])
+            format!(
+                " {dot} 报告 {} {dot} finding {}",
+                text(&item["report_id"]),
+                text(&item["finding_id"])
+            ),
         ),
-        DrawerKind::Evidence => format!(
-            "{} · {} · {} · {} · 产物 {} {}",
-            text(&item["evidence_id"]),
-            text(&item["candidate_id"]),
-            text(&item["check_id"]),
+        DrawerKind::Evidence => (
+            format!(
+                "{} {dot} {} {dot} {} {dot} ",
+                text(&item["evidence_id"]),
+                text(&item["candidate_id"]),
+                text(&item["check_id"])
+            ),
             text(&item["outcome"]),
-            text(&item["artifact"]["sha256"]),
-            text(&item["artifact"]["path"])
+            format!(
+                " {dot} 产物 {} {}",
+                text(&item["artifact"]["sha256"]),
+                text(&item["artifact"]["path"])
+            ),
         ),
+    };
+    let status = Status::of(&state);
+    DrawerRow {
+        before,
+        state,
+        after,
+        status,
     }
 }
 
 /// What a task, attempt, candidate, plan or public activity event says beyond its kind: the ids
 /// it names and the state it moves to, as committed. `None` for other kinds.
-fn activity_detail(kind: &str, payload: &Value) -> Option<String> {
+fn activity_detail(kind: &str, payload: &Value, icons: IconSet) -> Option<String> {
     let text = |value: &Value| value.as_str().map(super::fold::visible);
+    let arrow = Icon::Arrow.glyph(icons);
     let moved = || match (text(&payload["from"]), text(&payload["to"])) {
-        (Some(from), Some(to)) => Some(format!("{from}→{to}")),
-        (None, Some(to)) => Some(format!("→{to}")),
+        (Some(from), Some(to)) => Some(format!("{from}{arrow}{to}")),
+        (None, Some(to)) => Some(format!("{arrow}{to}")),
         _ => text(&payload["state"]),
     };
     let parts: Vec<String> =
@@ -1824,7 +1919,9 @@ impl App {
             .as_ref()
             .and_then(|run| run.pending_mode.as_deref())
         {
-            Some(pending) if pending != mode => format!("{mode} · 待 {pending}"),
+            Some(pending) if pending != mode => {
+                format!("{mode} {} 待 {pending}", self.look.icon(Icon::Dot))
+            }
             _ => mode.to_owned(),
         }
     }
@@ -2385,6 +2482,7 @@ impl App {
             return;
         };
         let latest = self.latest_id.clone();
+        let dot = self.look.icon(Icon::Dot);
         let exchange = &mut self.exchanges[index];
         let line = if let Some(title) = outcome.error_title {
             exchange.error_title = Some(title);
@@ -2394,7 +2492,7 @@ impl App {
             return;
         } else if let Some(existing) = exchange.answer.clone() {
             let line = outcome.text;
-            exchange.answer = Some(format!("{existing} · {line}"));
+            exchange.answer = Some(format!("{existing} {dot} {line}"));
             line
         } else {
             exchange.answer = Some(outcome.text.clone());
@@ -2404,7 +2502,7 @@ impl App {
         let settled = self.exchanges[index].settled;
         let user = self.exchanges[index].user.clone();
         if announce && (latest.as_deref() != Some(id.as_str()) || settled) {
-            self.note(attribute_late(&user, &line));
+            self.note(attribute_late(&user, &line, self.look.icons));
         }
     }
 
@@ -2526,14 +2624,15 @@ impl App {
                 // A: an assistant's public message names its role before its event row.
                 match payload["speaker"].as_str() {
                     Some("assistant") => format!(
-                        "助手 {} · #{seq} {kind} {summary}",
+                        "助手 {} {} #{seq} {kind} {summary}",
                         payload["role"]
                             .as_str()
-                            .map_or_else(|| "无".to_owned(), super::fold::visible)
+                            .map_or_else(|| "无".to_owned(), super::fold::visible),
+                        self.look.icon(Icon::Dot)
                     ),
                     _ => format!("#{seq} {kind} {summary}"),
                 }
-            } else if let Some(detail) = activity_detail(kind, payload) {
+            } else if let Some(detail) = activity_detail(kind, payload, self.look.icons) {
                 format!("#{seq} {kind} {detail}")
             } else if let Some(attempt) = payload["attempt_id"].as_str()
                 && kind == "attempt.tracking"
@@ -2835,7 +2934,14 @@ impl App {
         let already = self.exchanges[index]
             .answer
             .as_deref()
-            .is_some_and(|answer| answer.split(" · ").any(|part| part == "已接受"));
+            .is_some_and(|answer| {
+                // Either form of the separator: the answer may predate a change of ui.icons.
+                [Icon::Dot.auto(), Icon::Dot.ascii()].iter().any(|dot| {
+                    answer
+                        .split(&format!(" {dot} "))
+                        .any(|part| part == "已接受")
+                })
+            });
         if !already {
             // Settled receipts stay on the exchange. Announcing would quote the user text again.
             self.record_outcome(id, Outcome::answer("已接受"), false);
@@ -3116,7 +3222,9 @@ impl App {
             answer: match (&submission.answer, bound) {
                 (answer, false) => answer.clone(),
                 (None, true) => Some("已接受".to_owned()),
-                (Some(answer), true) => Some(format!("{answer} · 已接受")),
+                (Some(answer), true) => {
+                    Some(format!("{answer} {} 已接受", self.look.icon(Icon::Dot)))
+                }
             },
             error_title: None,
             error: None,
@@ -4449,14 +4557,15 @@ impl App {
         // The body stays in the editor and the command. `→ role` is drawn with the accepted
         // exchange, not before the 202 (M4T02S4-202).
         self.input_target = Some(role.clone());
+        let arrow = self.look.icon(Icon::Arrow);
         if let Some(submission) = self
             .submissions
             .iter_mut()
             .find(|submission| submission.exchange_id == exchange_id)
         {
-            submission.answer = Some(format!("→ {role}"));
+            submission.answer = Some(format!("{arrow} {role}"));
         } else {
-            self.outcome(exchange_id, Outcome::answer(format!("→ {role}")));
+            self.outcome(exchange_id, Outcome::answer(format!("{arrow} {role}")));
         }
         self.push_request(exchange_id.to_owned(), Request::InputTo { role, text });
     }
@@ -4513,9 +4622,14 @@ impl App {
 
     fn information(&mut self, exchange_id: &str, command: &str) {
         let mode = self.mode().to_owned();
+        let (dot, ud, arrow) = (
+            self.look.icon(Icon::Dot),
+            self.look.icon(Icon::UpDown),
+            self.look.icon(Icon::Arrow),
+        );
         let text = if command == "/help" {
             format!(
-                "键位：Enter 发送 · {} 切换模式 · ↑↓ 选择/历史 · PgUp/PgDn 翻阅正文 · Esc 返回 · {} 搜索 · Ctrl+C 清空/退出 命令：{}；/agent <role> <text> 显式转发；@role 正文指定职位",
+                "键位：Enter 发送 {dot} {} 切换模式 {dot} {ud} 选择/历史 {dot} PgUp/PgDn 翻阅正文 {dot} Esc 返回 {dot} {} 搜索 {dot} Ctrl+C 清空/退出 命令：{}；/agent <role> <text> 显式转发；@role 正文指定职位",
                 self.key_hint(Action::ModeCycle, crate::keymap::Scope::Editor),
                 self.key_hint(Action::HistorySearch, crate::keymap::Scope::Editor),
                 COMMANDS.join(" ")
@@ -4523,14 +4637,16 @@ impl App {
         } else if let Some(run) = &self.run {
             if command == "/status" {
                 let mut status = format!(
-                    "Run {} · 状态 {} · 模式 {} · revision {}",
+                    "Run {} {dot} 状态 {} {dot} 模式 {} {dot} revision {}",
                     run.run_id,
                     run.snapshot["state"].as_str().unwrap_or(&run.label),
                     run.mode,
                     run.snapshot["revision"]
                 );
-                if let Some(line) = trace_summary(&run.snapshot["projection"]["trace"]) {
-                    status.push_str(" · ");
+                if let Some(line) =
+                    trace_summary_in(&run.snapshot["projection"]["trace"], self.look.icons)
+                {
+                    status.push_str(&format!(" {dot} "));
                     status.push_str(&line);
                 }
                 status
@@ -4541,7 +4657,7 @@ impl App {
                     .flatten()
                     .map(|m| {
                         format!(
-                            "{} → {} · model {}{}",
+                            "{} {arrow} {} {dot} model {}{}",
                             m["role"].as_str().unwrap_or("?"),
                             m["agent"].as_str().unwrap_or("未绑定"),
                             m["model"].as_str().unwrap_or("底座默认"),
@@ -4557,7 +4673,7 @@ impl App {
                     "以上为当前 Run 的职位绑定与模型；项目团队/模型设置在 checkpoint 生效。TUI 编辑属后续任务。"
                         .to_owned(),
                 );
-                lines.join(" · ")
+                lines.join(&format!(" {dot} "))
             }
         } else {
             format!("当前没有附着的 Run；下次启动模式 {mode}。")
@@ -4657,9 +4773,10 @@ impl App {
             .collect()
     }
 
-    fn member_line(member: &Member) -> String {
+    fn member_line(member: &Member, icons: IconSet) -> String {
+        let dot = Icon::Dot.glyph(icons);
         format!(
-            "{} · {} · epoch {} · session {}{}",
+            "{} {dot} {} {dot} epoch {} {dot} session {}{}",
             member.role,
             member.agent,
             member.epoch,
@@ -4671,14 +4788,17 @@ impl App {
     /// Pending rebind/remove line for a Team card, shown right beneath the role's primary row
     /// when a checkpoint change is waiting (AC-011-02). Keeps the in-flight attempt id and the
     /// pending target visible without clipping the primary row at 120 columns.
-    fn member_pending_line(member: &Member) -> Option<String> {
+    fn member_pending_line(member: &Member, icons: IconSet) -> Option<String> {
         let pending = member.pending.as_ref()?;
         let target = match pending {
             Some(agent) => format!("待换绑 {agent}"),
             None => "待移除".to_owned(),
         };
         match &member.active_attempt {
-            Some(attempt) => Some(format!("在途 {attempt} · {target}")),
+            Some(attempt) => Some(format!(
+                "在途 {attempt} {} {target}",
+                Icon::Dot.glyph(icons)
+            )),
             None => Some(target),
         }
     }
@@ -4772,25 +4892,29 @@ impl App {
             .as_ref()
             .filter(|_| self.focus_at.is_none())
         else {
-            return vec!["聚焦内容为空".to_owned(), "选择聚焦 · 未选择".to_owned()];
+            return vec![
+                "聚焦内容为空".to_owned(),
+                format!("选择聚焦 {} 未选择", self.look.icon(Icon::Dot)),
+            ];
         };
         let current = self.members().into_iter().find(|m| m.role == target.role);
         let historical = current.as_ref().is_some_and(|cur| {
             cur.epoch != target.epoch || cur.agent != target.agent || cur.session != target.session
         });
+        let dot = self.look.icon(Icon::Dot);
         let mut title = format!("聚焦 {}", target.role);
         if historical {
-            title.push_str(" · 历史");
+            title.push_str(&format!(" {dot} 历史"));
         }
         if target.session_filter {
-            title.push_str(" · 会话筛选");
+            title.push_str(&format!(" {dot} 会话筛选"));
         }
         // The session and attempt ids each keep their own line so a 56-column detail pane shows
         // them unbroken.
         let mut lines = vec![
             title,
             target.session.clone(),
-            format!("epoch {} · {}", target.epoch, target.agent),
+            format!("epoch {} {dot} {}", target.epoch, target.agent),
         ];
         if !target.session_filter
             && let Some(aid) = &target.attempt_id
@@ -5307,7 +5431,7 @@ impl App {
         ids.sort_by_key(|id| (run.folded.inputs[*id].last_seq, *id));
         let mut lines: Vec<String> = ids
             .into_iter()
-            .map(|id| run.folded.inputs[id].line(id))
+            .map(|id| run.folded.inputs[id].line_in(id, self.look.icons))
             .collect();
         let has_more = run.input_paging.next_cursor.is_some() || run.input_paging.in_flight;
         let evicted = run.folded.evicted_inputs;
@@ -5361,8 +5485,9 @@ impl App {
             }
         }
         if !lines.is_empty() {
+            let (dot, ud) = (self.look.icon(Icon::Dot), self.look.icon(Icon::UpDown));
             lines.push(format!(
-                "{} 选择答复 · ↑↓ 选项 · Enter 确认 · Esc 返回输入",
+                "{} 选择答复 {dot} {ud} 选项 {dot} Enter 确认 {dot} Esc 返回输入",
                 self.key_hint(Action::FocusNext, crate::keymap::Scope::Dialog)
             ));
         }
@@ -5375,14 +5500,16 @@ impl App {
         let Some(run) = &self.run else {
             return Vec::new();
         };
-        super::decisions::rows(
+        let icons = self.look.icons;
+        super::decisions::rows_in(
             run.folded
                 .seqs
                 .iter()
                 .filter_map(|(seq, view)| view.decision.as_ref().map(|fact| (*seq, fact))),
+            icons,
         )
         .iter()
-        .flat_map(super::decisions::lines)
+        .flat_map(|row| super::decisions::lines_in(row, icons))
         .collect()
     }
 
@@ -5432,7 +5559,10 @@ impl App {
         }
         // Not a user block: the pending submission has no `你：` before its 202 (M4T02S4-202).
         if self.submit_is_in_flight() {
-            blocks.push(BodyBlock::Pinned("提交中…".to_owned()));
+            blocks.push(BodyBlock::Pinned(format!(
+                "提交中{}",
+                self.look.icon(Icon::Ellipsis)
+            )));
         }
         if let Some(refusal) = self.refusal.as_ref().or(self.input_hint.as_ref()) {
             blocks.push(BodyBlock::Pinned(refusal.clone()));
@@ -5452,6 +5582,7 @@ impl App {
                 height,
                 scroll_from_end: self.body_scroll,
                 scroll_doc: self.scroll_doc,
+                icons: self.look.icons,
             },
         )
     }
@@ -5615,6 +5746,7 @@ impl App {
                     height: usize::from(detail.height),
                     scroll_from_end: 0,
                     scroll_doc: 0,
+                    icons: self.look.icons,
                 },
             );
             extras.push((detail, detail_lines.lines));
@@ -5628,6 +5760,7 @@ impl App {
                     height: usize::from(third.height),
                     scroll_from_end: 0,
                     scroll_doc: 0,
+                    icons: self.look.icons,
                 },
             );
             extras.push((third, third_lines.lines));
@@ -5695,24 +5828,32 @@ impl App {
 
     fn paint_standard(&self, frame: &mut Frame) {
         let planned = self.frame_body.borrow().clone();
-        let bar = Style::new().add_modifier(Modifier::REVERSED);
+        let look = self.look;
+        let bar = look.bar();
+        let (sep, dot, ud) = (
+            look.icon(Icon::Bar),
+            look.icon(Icon::Dot),
+            look.icon(Icon::UpDown),
+        );
         let run = match &self.run {
             Some(run) => format!("run {} {}", run.run_id, run.label),
             None => "run 无".to_owned(),
         };
         let mut head = format!(
-            " HoH │ {} │ 模式 {} │ {run} │ baseline {} │ host 已连接 ",
+            " HoH {sep} {} {sep} 模式 {} {sep} {run} {sep} baseline {} {sep} host 已连接 ",
             self.project,
             self.mode_label(),
             self.baseline()
         );
         if planned.top.width >= 80 {
+            // Timeline is not a detail pane (main): only Team and Focus open one. The bar glyph
+            // comes from the icon set (S2), which is `│` for auto and `|` for ascii.
             let (label, _) = columns(
                 planned.top.width,
                 self.split,
                 matches!(self.view, View::Team | View::Focus),
             );
-            head = format!("布局 {label} │{head}");
+            head = format!("布局 {label} {sep}{head}");
         }
         frame.render_widget(Paragraph::new(head).style(bar), planned.top);
         if planned.band.height > 0 {
@@ -5738,14 +5879,16 @@ impl App {
             Paragraph::new(Line::from(vec![Span::raw(prompt), Span::raw(visible)])),
             planned.editor,
         );
+        // Main's timeline-aware words; the ↑↓ and · glyphs go through the icon set (S2), so auto
+        // still draws the same characters and ascii draws `Up/Down` and `-`.
         let navigation_hint = if self.timeline_active() {
             format!(
-                "↑↓ 选择 · Esc 工作区 · {} 命令面板",
+                "{ud} 选择 {dot} Esc 工作区 {dot} {} 命令面板",
                 self.key_hint(Action::PaletteOpen, crate::keymap::Scope::List)
             )
         } else {
             format!(
-                "Enter 发送 · ↑↓ 历史 · {} 搜索",
+                "Enter 发送 {dot} {ud} 历史 {dot} {} 搜索",
                 self.key_hint(Action::HistorySearch, crate::keymap::Scope::Editor)
             )
         };
@@ -5755,33 +5898,50 @@ impl App {
             "Ctrl+C 清空/退出"
         };
         let line = match (&self.picker, &self.run) {
-            (Some(picker), _) => format!(
-                " 选择 Run │ ↑↓ 选择 · Enter 附着 · Esc {}",
+            (Some(picker), _) => Line::from(format!(
+                " 选择 Run {sep} {ud} 选择 {dot} Enter 附着 {dot} Esc {}",
                 if picker.leaves { "脱离" } else { "返回" }
-            ),
+            )),
             (None, Some(run)) => {
-                let stale = if run.stale { " · stale" } else { "" };
-                let degraded = if run.degraded.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · 跟踪降级 {}", run.degraded.len())
-                };
-                // What holds its attempts' termination proofs (DC-FLAKE35).
-                let held = match run.held.values().sum::<usize>() {
-                    0 => String::new(),
-                    waiting => format!(" · 证明等待 {waiting}"),
-                };
-                format!(
-                    " {} │ 事件 {} · #{}{stale}{degraded}{held} │ {navigation_hint} · {ctrl_c_hint}",
+                // The link's stale and the degraded tracking are statuses: each its word (or fact) and marker, in
+                // the status's style (ADR-041 decision 80). Separators are the icon set. The hint is main's
+                // timeline-aware navigation_hint and ctrl_c_hint, and a held proof stays a word (DC-FLAKE35).
+                let mut spans = vec![Span::raw(format!(
+                    " {} {sep} 事件 {} {dot} #{}",
                     self.mode(),
                     run.events,
-                    run.last,
-                )
+                    run.last
+                ))];
+                if run.stale {
+                    spans.push(Span::raw(format!(" {dot} stale ")));
+                    spans.push(Span::styled(
+                        Status::Stale.marker(),
+                        look.status(Status::Stale),
+                    ));
+                }
+                if !run.degraded.is_empty() {
+                    spans.push(Span::raw(format!(
+                        " {dot} 跟踪降级 {} ",
+                        run.degraded.len()
+                    )));
+                    spans.push(Span::styled(
+                        Status::Degraded.marker(),
+                        look.status(Status::Degraded),
+                    ));
+                }
+                // What holds its attempts' termination proofs (DC-FLAKE35).
+                if let waiting @ 1.. = run.held.values().sum::<usize>() {
+                    spans.push(Span::raw(format!(" {dot} 证明等待 {waiting}")));
+                }
+                spans.push(Span::raw(format!(
+                    " {sep} {navigation_hint} {dot} {ctrl_c_hint}"
+                )));
+                Line::from(spans)
             }
-            (None, None) => format!(
-                " {} │ host 已连接 │ {navigation_hint} · {ctrl_c_hint}",
+            (None, None) => Line::from(format!(
+                " {} {sep} host 已连接 {sep} {navigation_hint} {dot} {ctrl_c_hint}",
                 self.mode(),
-            ),
+            )),
         };
         if planned.status_bar.height > 0 {
             let fact_rows: Vec<Line> = planned
@@ -5902,8 +6062,9 @@ impl App {
         if rect.width == 0 || rect.height == 0 {
             return;
         }
+        let (sep, dot) = (self.look.icon(Icon::Bar), self.look.icon(Icon::Dot));
         let line = format!(
-            " 反向搜索：{}{} │ Enter 选定 · Esc 取消 · {} 更早",
+            " 反向搜索：{}{} {sep} Enter 选定 {dot} Esc 取消 {dot} {} 更早",
             search.query,
             if search.found.is_none() && !search.query.is_empty() {
                 "（无匹配）"
@@ -5918,6 +6079,8 @@ impl App {
     /// Popups over `body`, bottom to top. [`Self::dispatch_top`] reads keys from the same stack. The top-most layer
     /// painted over `body` is the frame's `covered_by`: the hit map gives it every click inside `body` (M4-T07 S3c).
     fn cover(&self, frame: &mut Frame, body: Rect) {
+        let look = self.look;
+        let (dot, ud) = (look.icon(Icon::Dot), look.icon(Icon::UpDown));
         let mut covered_by = None;
         for layer in &self.stack {
             // Drawing side of DC-T06S5-RO I3 (T06S5-R-200, R-204): while the read-only Timeline is
@@ -5939,29 +6102,36 @@ impl App {
                 }
                 Layer::RunPicker => {
                     if let Some(picker) = &self.picker {
-                        Self::draw_picker(frame, body, picker);
+                        Self::draw_picker(frame, body, picker, look);
                     }
                     self.picker.is_some()
                 }
                 Layer::Team => {
                     let members = self.members();
                     let title = format!(
-                        " {}团队 · ↑↓ 选择 · Enter 聚焦 · Esc 工作区 ",
+                        " {}团队 {dot} {ud} 选择 {dot} Enter 聚焦 {dot} Esc 工作区 ",
                         self.focus_mark()
                     );
-                    Self::draw_team(frame, body, &title, &members, self.team_at);
+                    Self::draw_team(frame, body, &title, &members, self.team_at, look);
                     true
                 }
                 Layer::Focus => {
                     if let Some(selected) = self.focus_at {
-                        let options: Vec<String> =
-                            self.focus_members().iter().map(Self::member_line).collect();
+                        let options: Vec<String> = self
+                            .focus_members()
+                            .iter()
+                            .map(|m| Self::member_line(m, self.look.icons))
+                            .collect();
                         Self::draw_options(
                             frame,
                             body,
-                            &format!(" {}聚焦内容为空 · 选择聚焦 · 未选择 ", self.focus_mark()),
+                            &format!(
+                                " {}聚焦内容为空 {dot} 选择聚焦 {dot} 未选择 ",
+                                self.focus_mark()
+                            ),
                             &options,
                             selected,
+                            look,
                         );
                     }
                     self.focus_at.is_some()
@@ -5971,9 +6141,10 @@ impl App {
                         Self::draw_options(
                             frame,
                             body,
-                            " 命令面板 · ↑↓ 选择 · Enter 执行 · Esc 返回 ",
-                            &super::actions::palette_labels(&self.keymap),
+                            &format!(" 命令面板 {dot} {ud} 选择 {dot} Enter 执行 {dot} Esc 返回 "),
+                            &super::actions::palette_labels(&self.keymap, look.icons),
                             selected,
+                            look,
                         );
                     }
                     self.palette.is_some()
@@ -5982,7 +6153,7 @@ impl App {
                     Self::draw_page(
                         frame,
                         body,
-                        " 基线详情 · ↑↓ 滚动 · Esc 返回 ",
+                        &format!(" 基线详情 {dot} {ud} 滚动 {dot} Esc 返回 "),
                         &self.baseline_lines(),
                         self.baseline_scroll,
                     );
@@ -5990,11 +6161,14 @@ impl App {
                 }
                 Layer::Drawer => {
                     if let Some(drawer) = &self.drawer {
-                        Self::draw_page(
+                        Self::draw_lines_page(
                             frame,
                             body,
-                            &format!(" {} · ↑↓ 滚动 · Esc 返回 ", drawer.read.kind.title()),
-                            &self.drawer_lines(),
+                            &format!(
+                                " {} {dot} {ud} 滚动 {dot} Esc 返回 ",
+                                drawer.read.kind.title()
+                            ),
+                            self.drawer_view(drawer.scroll),
                             drawer.scroll,
                         );
                     }
@@ -6014,9 +6188,12 @@ impl App {
                         Self::draw_options(
                             frame,
                             body,
-                            " 选择目标职位 · ↑↓ 选择 · Enter 发送 · Esc 返回 ",
+                            &format!(
+                                " 选择目标职位 {dot} {ud} 选择 {dot} Enter 发送 {dot} Esc 返回 "
+                            ),
                             &picker.roles,
                             picker.selected,
+                            look,
                         );
                     }
                     self.target_picker.is_some()
@@ -6026,16 +6203,19 @@ impl App {
                         Self::draw_options(
                             frame,
                             body,
-                            " 命令 · 输入筛选 · ↑↓ 选择 · Enter 执行 · Esc 返回 ",
+                            &format!(
+                                " 命令 {dot} 输入筛选 {dot} {ud} 选择 {dot} Enter 执行 {dot} Esc 返回 "
+                            ),
                             &self.slash_items(),
                             selected,
+                            look,
                         );
                     }
                     self.slash.is_some()
                 }
                 Layer::Settings => {
                     if let Some(settings) = &self.settings {
-                        settings.draw(frame, body);
+                        settings.draw(frame, body, look.icons);
                     }
                     self.settings.is_some()
                 }
@@ -6101,15 +6281,27 @@ impl App {
             return Vec::new();
         }
         if self.team_collapsed {
-            return vec![format!("团队 {} 个职位 · 已收起", members.len())];
+            return vec![format!(
+                "团队 {} 个职位 {} 已收起",
+                members.len(),
+                self.look.icon(Icon::Dot)
+            )];
         }
         if members.len() <= 3 {
-            return members.iter().map(Self::member_line).collect();
+            return members
+                .iter()
+                .map(|m| Self::member_line(m, self.look.icons))
+                .collect();
         }
-        let mut rows: Vec<String> = members.iter().take(2).map(Self::member_line).collect();
+        let mut rows: Vec<String> = members
+            .iter()
+            .take(2)
+            .map(|m| Self::member_line(m, self.look.icons))
+            .collect();
         rows.push(format!(
-            "另 {} 个职位 · 团队视图查看全部",
-            members.len() - 2
+            "另 {} 个职位 {} 团队视图查看全部",
+            members.len() - 2,
+            self.look.icon(Icon::Dot)
         ));
         rows
     }
@@ -6138,8 +6330,9 @@ impl App {
                 .unwrap_or_else(|| "无".to_owned())
         };
         let mut lines = vec![format!(
-            "项目基线（顶部）：{} · 来源 {}",
+            "项目基线（顶部）：{} {} 来源 {}",
             text(&ui["baseline"]["commit"]),
+            self.look.icon(Icon::Dot),
             text(&ui["baseline"]["source"])
         )];
         match ui["run_baseline"].as_object() {
@@ -6163,9 +6356,41 @@ impl App {
     /// Task), then the page the route gave, each item with its host id, state and evidence
     /// reference. A failed read says why; nothing is invented.
     fn drawer_lines(&self) -> Vec<String> {
+        self.drawer_content().iter().map(DrawerLine::text).collect()
+    }
+
+    /// The open drawer's lines as drawn: each with the focus column (`> ` on the reading position, the line `scroll`
+    /// the page starts at, which ↑↓ and Tab move; two spaces elsewhere), the selected line in the selected style, an
+    /// item's status marker and state in the status's style (ADR-041 decision 80).
+    fn drawer_view(&self, scroll: usize) -> Vec<Line<'static>> {
+        let look = self.look;
+        let content = self.drawer_content();
+        let at = scroll.min(content.len().saturating_sub(1));
+        content
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let selected = i == at;
+                let mut spans = vec![Span::raw(if selected { "> " } else { "  " })];
+                match line {
+                    DrawerLine::Text(text) => spans.push(Span::raw(text)),
+                    DrawerLine::Item(row) => spans.extend(row.spans(look)),
+                }
+                let line = Line::from(spans);
+                if selected {
+                    line.style(look.selected())
+                } else {
+                    line
+                }
+            })
+            .collect()
+    }
+
+    fn drawer_content(&self) -> Vec<DrawerLine> {
         let Some(drawer) = &self.drawer else {
             return Vec::new();
         };
+        let icons = self.look.icons;
         let mut lines = Vec::new();
         if drawer.read.kind == DrawerKind::Task
             && let Some(run) = &self.run
@@ -6178,8 +6403,9 @@ impl App {
                 "重建中".to_owned()
             } else if let Some(task) = ui["task"]["task_id"].as_str() {
                 format!(
-                    "{} · {}",
+                    "{} {} {}",
                     super::fold::visible(task),
+                    Icon::Dot.glyph(icons),
                     ui["task"]["phase"]
                         .as_str()
                         .map_or_else(|| "无".to_owned(), super::fold::visible)
@@ -6189,22 +6415,34 @@ impl App {
             } else {
                 "unknown".to_owned()
             };
-            lines.push(format!("当前 Task（ui.task @H{watermark}）：{current}"));
+            lines.push(DrawerLine::Text(format!(
+                "当前 Task（ui.task @H{watermark}）：{current}"
+            )));
         }
         match &drawer.page {
-            None => lines.push("读取中…".to_owned()),
-            Some(Err(why)) => lines.push(format!("未能读取：{}", super::fold::visible(why))),
+            None => lines.push(DrawerLine::Text(format!(
+                "读取中{}",
+                Icon::Ellipsis.glyph(icons)
+            ))),
+            Some(Err(why)) => lines.push(DrawerLine::Text(format!(
+                "未能读取：{}",
+                super::fold::visible(why)
+            ))),
             Some(Ok(page)) => {
                 let items = page["items"].as_array().cloned().unwrap_or_default();
-                lines.push(format!(
+                lines.push(DrawerLine::Text(format!(
                     "{} {} 条 @H{}",
                     drawer.read.kind.title(),
                     items.len(),
                     page["watermark"]
-                ));
-                lines.extend(items.iter().map(|item| drawer_row(drawer.read.kind, item)));
+                )));
+                lines.extend(
+                    items
+                        .iter()
+                        .map(|item| DrawerLine::Item(drawer_row(drawer.read.kind, item, icons))),
+                );
                 if page["next_cursor"].is_string() {
-                    lines.push("更多条目未显示".to_owned());
+                    lines.push(DrawerLine::Text("更多条目未显示".to_owned()));
                 }
             }
         }
@@ -6216,14 +6454,25 @@ impl App {
     /// all on the screen at 120 columns, never cut at the border. Rows past the block's height are
     /// clipped by the Paragraph; ↑↓ moves by line, so every line can be brought to the top.
     fn draw_page(frame: &mut Frame, body: Rect, title: &str, lines: &[String], scroll: usize) {
+        let lines = lines.iter().map(|line| Line::from(line.clone())).collect();
+        Self::draw_lines_page(frame, body, title, lines, scroll);
+    }
+
+    /// [`Self::draw_page`] of lines already styled.
+    fn draw_lines_page(
+        frame: &mut Frame,
+        body: Rect,
+        title: &str,
+        lines: Vec<Line<'static>>,
+        scroll: usize,
+    ) {
         let block = Block::new().borders(Borders::ALL).title(title);
         let inner = block.inner(body);
         let first = scroll.min(lines.len().saturating_sub(1));
         let shown: Vec<Line> = lines
-            .iter()
+            .into_iter()
             .skip(first)
             .take(usize::from(inner.height))
-            .map(|line| Line::from(line.clone()))
             .collect();
         frame.render_widget(Clear, body);
         frame.render_widget(
@@ -6286,6 +6535,7 @@ impl App {
                     historical: *h,
                 }),
             now_epoch_secs: self.draw_now.get(),
+            icons: self.look.icons,
         };
         super::statusline::render_factual_lines(&input, width)
     }
@@ -6313,6 +6563,7 @@ impl App {
                     historical: *h,
                 }),
             now_epoch_secs: self.draw_now.get(),
+            icons: self.look.icons,
         };
         super::statusline::status_page_facts(&input, &omitted)
     }
@@ -6338,11 +6589,19 @@ impl App {
                     historical: *h,
                 }),
             now_epoch_secs: self.draw_now.get(),
+            icons: self.look.icons,
         };
         super::statusline::diagnosis_line(&input)
     }
 
-    fn draw_team(frame: &mut Frame, body: Rect, title: &str, members: &[Member], selected: usize) {
+    fn draw_team(
+        frame: &mut Frame,
+        body: Rect,
+        title: &str,
+        members: &[Member],
+        selected: usize,
+        look: Look,
+    ) {
         let block = Block::new().borders(Borders::ALL).title(title);
         let inner = block.inner(body);
         let mut rows: Vec<(usize, String)> = Vec::new();
@@ -6356,10 +6615,10 @@ impl App {
                 format!(
                     "{} {}",
                     if i == selected { ">" } else { " " },
-                    Self::member_line(member)
+                    Self::member_line(member, look.icons)
                 ),
             ));
-            if let Some(detail) = Self::member_pending_line(member) {
+            if let Some(detail) = Self::member_pending_line(member, look.icons) {
                 rows.push((i, format!("    {detail}")));
             }
         }
@@ -6368,7 +6627,7 @@ impl App {
             .iter()
             .skip(first)
             .take(usize::from(inner.height))
-            .map(|(_, text)| Line::from(text.clone()))
+            .map(|(i, text)| selected_line(text.clone(), *i == selected, look))
             .collect();
         frame.render_widget(Clear, body);
         frame.render_widget(Paragraph::new(lines).block(block), body);
@@ -6387,6 +6646,7 @@ impl App {
         title: &str,
         options: &[impl AsRef<str>],
         selected: usize,
+        look: Look,
     ) {
         let block = Block::new().borders(Borders::ALL).title(title);
         let inner = block.inner(body);
@@ -6397,11 +6657,15 @@ impl App {
             .skip(first)
             .take(usize::from(inner.height))
             .map(|(i, option)| {
-                Line::from(format!(
-                    "{} {}",
-                    if i == selected { ">" } else { " " },
-                    option.as_ref()
-                ))
+                selected_line(
+                    format!(
+                        "{} {}",
+                        if i == selected { ">" } else { " " },
+                        option.as_ref()
+                    ),
+                    i == selected,
+                    look,
+                )
             })
             .collect();
         frame.render_widget(Clear, body);
@@ -6416,12 +6680,13 @@ impl App {
     }
 
     /// The selector over the whole body, the cursor on the run chosen (every frame sets one, M1T08R-10).
-    fn draw_picker(frame: &mut Frame, body: Rect, picker: &Picker) {
-        let block = Block::new().borders(Borders::ALL).title(if picker.leaves {
-            " 选择 Run · Enter 附着 · Esc 脱离 "
-        } else {
-            " 选择 Run · Enter 附着 · Esc 返回 "
-        });
+    fn draw_picker(frame: &mut Frame, body: Rect, picker: &Picker, look: Look) {
+        let dot = look.icon(Icon::Dot);
+        let title = format!(
+            " 选择 Run {dot} Enter 附着 {dot} Esc {} ",
+            if picker.leaves { "脱离" } else { "返回" }
+        );
+        let block = Block::new().borders(Borders::ALL).title(title);
         let inner = block.inner(body);
         let (height, width) = (
             usize::from(inner.height).max(1),
@@ -6435,11 +6700,15 @@ impl App {
             .skip(first)
             .take(height)
             .map(|(i, r)| {
-                Line::from(format!(
-                    "{} {}",
-                    if i == picker.selected { ">" } else { " " },
-                    r.line(width)
-                ))
+                selected_line(
+                    format!(
+                        "{} {}",
+                        if i == picker.selected { ">" } else { " " },
+                        r.line(width, look.icons)
+                    ),
+                    i == picker.selected,
+                    look,
+                )
             })
             .collect();
         frame.render_widget(Clear, body);
@@ -6467,7 +6736,11 @@ impl App {
             .iter()
             .enumerate()
             .map(|(i, (label, _))| {
-                Line::from(format!("{} {label}", if i == selected { ">" } else { " " }))
+                selected_line(
+                    format!("{} {label}", if i == selected { ">" } else { " " }),
+                    i == selected,
+                    self.look,
+                )
             })
             .collect();
         // The cursor on the selected choice: every frame sets one, so ratatui never hides the cursor (M1T08R-10).
@@ -6480,23 +6753,41 @@ impl App {
         ));
         frame.render_widget(Clear, area);
         frame.render_widget(
-            Paragraph::new(items).block(
-                Block::new()
-                    .borders(Borders::ALL)
-                    .title(" Enter 选择 · Esc 返回 "),
-            ),
+            Paragraph::new(items).block(Block::new().borders(Borders::ALL).title(format!(
+                " Enter 选择 {} Esc 返回 ",
+                self.look.icon(Icon::Dot)
+            ))),
             area,
         );
     }
 }
 
+/// A list row: the selected one (its `>` marker already in `text`) in the look's selected style, so the selection
+/// shows by the marker and a non-colour attribute in both style sets (ADR-041 decision 80).
+fn selected_line(text: String, selected: bool, look: Look) -> Line<'static> {
+    let line = Line::from(text);
+    if selected {
+        line.style(look.selected())
+    } else {
+        line
+    }
+}
+
 /// The `/status` line of a run's requirement trace (REQ-032 decision 2, docs/adr/ADR-039.md decision 2): the host's
 /// `projection.trace` counted, never computed here. None without one.
+/// [`trace_summary_in`] with the auto icons, as the trace test reads it.
+#[cfg(test)]
 pub(crate) fn trace_summary(trace: &Value) -> Option<String> {
+    trace_summary_in(trace, IconSet::Auto)
+}
+
+/// The `/status` trace line with the `icons` separator.
+pub(crate) fn trace_summary_in(trace: &Value, icons: IconSet) -> Option<String> {
     let count = |key: &str| trace[key].as_array().map_or(0, Vec::len);
     trace.as_object()?;
+    let dot = Icon::Dot.glyph(icons);
     Some(format!(
-        "追踪 · 规格修订 {} · broken {} · orphan {} · stale {}",
+        "追踪 {dot} 规格修订 {} {dot} broken {} {dot} orphan {} {dot} stale {}",
         trace["spec_revision"]
             .as_i64()
             .map_or("无".to_owned(), |r| r.to_string()),

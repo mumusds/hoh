@@ -5,6 +5,7 @@
 //! for `resolved_model`, never renders `0`/`$0`/`0%` for unknown usage/cost, and never adds
 //! Run-level `blocked_reason` into the unique `BLOCKED` task count.
 
+use super::icons::{Icon, IconSet};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -29,6 +30,8 @@ pub(super) struct StatusInput<'a> {
     pub last_applied_seq: Option<i64>,
     pub focused: Option<FocusId<'a>>,
     pub now_epoch_secs: Option<u64>,
+    /// `ui.icons`: the separators and the ellipsis of the rows (ADR-041 decision 80).
+    pub icons: IconSet,
 }
 
 const STANDARD_FIELDS: [&str; 4] = ["git", "candidate", "elapsed", "budget"];
@@ -512,6 +515,7 @@ pub(super) fn render_factual_lines(
     width: usize,
 ) -> (Vec<String>, Vec<String>) {
     let width = width.max(1);
+    let sep = format!(" {} ", Icon::Bar.glyph(input.icons));
     let Some(snap) = input.snapshot else {
         let mandatory = vec![
             input.mode_label.to_owned(),
@@ -519,7 +523,7 @@ pub(super) fn render_factual_lines(
             "n/m=未知".to_owned(),
             "阻塞/issue=未知".to_owned(),
         ];
-        return (pack_mandatory(&mandatory, width), Vec::new());
+        return (pack_mandatory(&mandatory, width, &sep), Vec::new());
     };
     let mut mandatory = vec![
         input.mode_label.to_owned(),
@@ -530,7 +534,7 @@ pub(super) fn render_factual_lines(
     if let Some(h) = snap["watermark"].as_i64() {
         mandatory.push(format!("H{h}"));
     }
-    let mut lines = pack_mandatory(&mandatory, width);
+    let mut lines = pack_mandatory(&mandatory, width, &sep);
     let max_lines = lines.len().max(MAX_FACT_LINES);
     let field_names: Vec<&str> = match input.level {
         "minimal" => Vec::new(),
@@ -542,7 +546,7 @@ pub(super) fn render_factual_lines(
         let Some(token) = optional_token(name, input, snap) else {
             continue;
         };
-        let sep = " │ ";
+        let sep = sep.as_str();
         let current = lines.last().map(String::as_str).unwrap_or("");
         let current_w = text_width(current);
         let token_w = text_width(&token);
@@ -569,16 +573,15 @@ pub(super) fn render_factual_lines(
     if !omitted.is_empty()
         && let Some(last) = lines.last_mut()
     {
-        let hint = " │ … 状态页";
-        if text_width(last) + text_width(hint) <= width {
-            last.push_str(hint);
+        let hint = format!("{sep}{} 状态页", Icon::Ellipsis.glyph(input.icons));
+        if text_width(last) + text_width(&hint) <= width {
+            last.push_str(&hint);
         }
     }
     (lines, omitted)
 }
 
-fn pack_mandatory(tokens: &[String], width: usize) -> Vec<String> {
-    let sep = " │ ";
+fn pack_mandatory(tokens: &[String], width: usize, sep: &str) -> Vec<String> {
     let sep_w = text_width(sep);
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -679,7 +682,10 @@ pub(super) fn status_page_facts(input: &StatusInput<'_>, omitted: &[String]) -> 
         let last = input
             .last_applied_seq
             .map_or_else(|| "无".to_owned(), |s| s.to_string());
-        facts.push(format!("snapshot_h {h} · last_applied_seq {last}"));
+        facts.push(format!(
+            "snapshot_h {h} {} last_applied_seq {last}",
+            Icon::Dot.glyph(input.icons)
+        ));
     }
     facts.push(format!(
         "statusline {}{}",
@@ -820,11 +826,12 @@ pub(super) fn status_page_facts(input: &StatusInput<'_>, omitted: &[String]) -> 
                     .unwrap_or_else(|| "未知".to_owned());
                 let model = resolved_model_label(Some(b), role, agent, unavail);
                 let ctx = context_label(Some(b), role, agent, unavail);
+                let dot = Icon::Dot.glyph(input.icons);
                 let mut line = format!(
-                    "活动 {role} epoch {epoch} {agent}: {st} · 最近活动 {at} · 模型 {model} · 上下文 {ctx}"
+                    "活动 {role} epoch {epoch} {agent}: {st} {dot} 最近活动 {at} {dot} 模型 {model} {dot} 上下文 {ctx}"
                 );
                 if let Some(analysis) = b["analysis"].as_str().filter(|s| !s.is_empty()) {
-                    line.push_str(&format!(" · 分析：{}", super::fold::visible(analysis)));
+                    line.push_str(&format!(" {dot} 分析：{}", super::fold::visible(analysis)));
                 }
                 facts.push(line);
             }

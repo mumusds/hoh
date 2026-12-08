@@ -201,7 +201,8 @@ pub(crate) fn load(root: &Path) -> Result<(Config, Keymap), ConfigError> {
     Ok((config, map))
 }
 
-pub(crate) fn palette_labels(map: &Keymap) -> Vec<String> {
+pub(crate) fn palette_labels(map: &Keymap, icons: super::icons::IconSet) -> Vec<String> {
+    let dot = super::icons::Icon::Dot.glyph(icons);
     ACTIONS
         .iter()
         .map(|action| {
@@ -216,9 +217,9 @@ pub(crate) fn palette_labels(map: &Keymap) -> Vec<String> {
                 "{}  [{}]",
                 spec.label,
                 if keys.is_empty() {
-                    format!("{} · 未绑定", spec.scope)
+                    format!("{} {dot} 未绑定", spec.scope)
                 } else {
-                    keys.join(" · ")
+                    keys.join(&format!(" {dot} "))
                 }
             )
         })
