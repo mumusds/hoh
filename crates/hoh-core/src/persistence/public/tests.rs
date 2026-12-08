@@ -1102,6 +1102,220 @@ async fn test_011_05_s2bp_fix1_c_f_the_attempt_end_gives_each_never_completed_he
     Ok(())
 }
 
+/// FLAKE-25 / F3-05: the interrupted drain counted a body and a held registration as unrecorded. The end
+/// transaction writes the registration, so only the body remains unrecorded. Run both exact and upper-bound
+/// counts: an unanswered reconciliation must remain explicit while a body could have committed behind the drain.
+#[tokio::test]
+async fn test_011_05_flake25_end_count_excludes_the_registration_it_writes() -> R {
+    use crate::persistence::{Ending, Observed};
+    use crate::public_output::PublicEndGap;
+    for upper_bound in [None, Some("reconciliation_deadline_passed".to_owned())] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(".hoh/state.db");
+        let store = Store::open(
+            &path,
+            Options {
+                wal_probe: Some(selftest::test_probe(None)),
+                ..Options::new(crate::spawn::Direct::shared())
+            },
+        )?;
+        Connection::open(&path)?.execute_batch(SESSION_WORLD)?;
+        let now = crate::time::parse_rfc3339("2026-11-07T00:00:00Z").ok_or("time")?;
+        let (attempt, epoch) = running_in_session(&store, now).await?;
+        store.keep_unwritten_public(&attempt, epoch, vec![registration("queued", 9)]);
+        store
+            .runner_finished(
+                &attempt,
+                Ending {
+                    success: false,
+                    detail: "PROTOCOL_INCOMPLETE".into(),
+                    class: crate::retry::FailureClass::Decision,
+                    at: now + std::time::Duration::from_secs(1),
+                    draw: 0,
+                    observed: Observed {
+                        public_end_gap: Some(PublicEndGap {
+                            reason: "public_storage_interrupted_at_process_end".into(),
+                            unrecorded_parts: 2,
+                            dropped_bytes: 4,
+                            first_dropped_offset: Some(8),
+                            unrecorded_upper_bound: upper_bound.clone(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    unknown_effect: false,
+                },
+            )
+            .await?;
+        let conn = Connection::open(&path)?;
+        let count: i64 = conn.query_row(
+            "SELECT count(*) FROM public_native_parts WHERE native_item_id LIKE 'withheld/%'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            count, 2,
+            "the end wrote the registration and its withheld gap"
+        );
+        let raw: String = conn.query_row("SELECT payload_json FROM events WHERE kind='public.gap' AND json_extract(payload_json,'$.reason')='public_storage_interrupted_at_process_end'", [], |r| r.get(0))?;
+        let end: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_eq!(
+            end["unrecorded_parts"], 1,
+            "F3-05: the end transaction wrote the queued registration; only the unwritten body remains unrecorded"
+        );
+        assert_eq!(end["dropped_bytes"], 4);
+        assert_eq!(
+            end["unrecorded_upper_bound"],
+            serde_json::json!(upper_bound)
+        );
+    }
+    Ok(())
+}
+
+/// FLAKE-25: a drain commit whose reply was lost and an unwritten gap both reach the end. Every retained fact
+/// uses its original identity; a withheld-answer notice prevents a spurious withheld gap. Bodies stay unwritten.
+#[tokio::test]
+async fn test_011_05_flake25_end_facts_keep_native_identity_and_leave_bodies_unwritten() -> R {
+    use crate::persistence::{Ending, Observed};
+    use crate::public_output::PublicEndGap;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".hoh/state.db");
+    let options = || Options {
+        wal_probe: Some(selftest::test_probe(None)),
+        ..Options::new(crate::spawn::Direct::shared())
+    };
+    let store = Store::open(&path, options())?;
+    Connection::open(&path)?.execute_batch(SESSION_WORLD)?;
+    let now = crate::time::parse_rfc3339("2026-11-07T00:00:00Z").ok_or("time")?;
+    let (attempt, epoch) = running_in_session(&store, now).await?;
+    let mut first = part("gap/first", 0, 1);
+    first.text.clear();
+    first.kind = PublicKind::Gap;
+    first.activity = Some("native_stream_unfinished".into());
+    let mut second = first.clone();
+    second.native_item_id = "gap/second".into();
+    second.received_offset = 2;
+    let registered = registration("held", 3);
+    let mut notice = registered.clone();
+    notice.native_item_id = "notice/held".into();
+    notice.kind = PublicKind::Message;
+    notice.activity = Some("final_answer_blocked".into());
+    notice.complete = true;
+    notice.text = "Answer blocked".into();
+    let mut activity = first.clone();
+    activity.kind = PublicKind::Activity;
+    activity.native_item_id = "retry/4".into();
+    activity.activity = Some("auto_retry_end".into());
+    let mut diagnostic = activity.clone();
+    diagnostic.kind = PublicKind::Diagnostic;
+    diagnostic.native_item_id = "diagnostic/summary/5".into();
+    diagnostic.activity = Some("private_or_unmapped_native_frame".into());
+    diagnostic.frame_kind = Some("agent_end".into());
+    diagnostic.count = Some(3);
+    let facts = vec![
+        first.clone(),
+        second,
+        registered,
+        notice,
+        activity,
+        diagnostic,
+    ];
+    // A real drain write won the race, but its loss ledger still lists this identity at abort.
+    let original_seq = store.record_public(&attempt, epoch, first.clone()).await?;
+    let mut body = part("unwritten-body", 0, 6);
+    body.text = "body".into();
+    let mut kept = facts.clone();
+    kept.push(body);
+    store.keep_unwritten_public(&attempt, epoch, kept);
+    store
+        .runner_finished(
+            &attempt,
+            Ending {
+                success: false,
+                detail: "PROTOCOL_INCOMPLETE".into(),
+                class: crate::retry::FailureClass::Decision,
+                at: now + std::time::Duration::from_secs(1),
+                draw: 0,
+                observed: Observed {
+                    public_end_gap: Some(PublicEndGap {
+                        reason: "public_storage_interrupted_at_process_end".into(),
+                        unrecorded_parts: 7,
+                        dropped_bytes: 4 + "Answer blocked".len() as u64,
+                        unrecorded_upper_bound: Some("reconciliation_deadline_passed".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                unknown_effect: false,
+            },
+        )
+        .await?;
+    let conn = Connection::open(&path)?;
+    let native: i64 = conn.query_row(
+        "SELECT count(*) FROM public_native_parts WHERE attempt_id=?1",
+        [&attempt],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        native, 6,
+        "FLAKE-25: every end fact once at its original native identity, no body and no extra withheld gap"
+    );
+    let body_count: i64 = conn.query_row(
+        "SELECT count(*) FROM public_native_parts WHERE native_item_id='unwritten-body'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(body_count, 0);
+    for fact in &facts {
+        let (event_id, raw): (String, String) = conn.query_row(
+            "SELECT e.event_id,e.payload_json FROM public_native_parts p JOIN events e ON e.seq=p.created_seq WHERE p.attempt_id=?1 AND p.native_stream=?2 AND p.native_item_id=?3 AND p.part=?4",
+            rusqlite::params![attempt, fact.native_stream, fact.native_item_id, i64::try_from(fact.part)?], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        assert_eq!(
+            event_id,
+            crate::ids::child_id(
+                &attempt,
+                &format!(
+                    "public-part/{}/{}/{}",
+                    fact.native_stream, fact.native_item_id, fact.part
+                )
+            )
+        );
+        let payload: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_eq!(payload["activity"], serde_json::json!(fact.activity));
+        if fact.kind == PublicKind::Diagnostic && fact.count.is_some() {
+            assert_eq!(payload["count"], 3);
+        }
+    }
+    let raw: String = conn.query_row("SELECT payload_json FROM events WHERE kind='public.gap' AND json_extract(payload_json,'$.reason')='public_storage_interrupted_at_process_end'", [], |r| r.get(0))?;
+    let end: serde_json::Value = serde_json::from_str(&raw)?;
+    assert_eq!(
+        end["unrecorded_parts"], 1,
+        "only the body remains unrecorded"
+    );
+    assert_eq!(end["dropped_bytes"], 4);
+    assert_eq!(
+        end["unrecorded_upper_bound"],
+        "reconciliation_deadline_passed"
+    );
+    let before: i64 = conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
+    drop((conn, store));
+    let store = Store::open(&path, options())?;
+    assert_eq!(
+        store.record_public(&attempt, epoch, first).await?,
+        original_seq
+    );
+    for fact in facts {
+        store.record_public(&attempt, epoch, fact).await?;
+    }
+    assert_eq!(
+        Connection::open(&path)?
+            .query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))?,
+        before,
+        "reopening and replaying every original identity adds no events"
+    );
+    Ok(())
+}
+
 /// Fails every write commit while armed (the attempt end's transaction rolls back).
 #[derive(Debug, Default)]
 struct FailCommits(std::sync::atomic::AtomicBool);

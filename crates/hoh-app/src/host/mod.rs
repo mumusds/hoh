@@ -238,6 +238,12 @@ fn commander_base() -> Option<PathBuf> {
 /// implementation, [`NoHostFaults`], does nothing; implementations that make faults are test code, passed in process
 /// through [`HostConfig::hooks`].
 pub trait HostHooks: Send + Sync + std::fmt::Debug {
+    /// Before an attempt's public drain receives anything. Tests can hold only that drain while the native
+    /// process and its end transaction continue; the product does not install a gate.
+    fn public_drain_gate(&self, _attempt_id: &str) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
+
     /// After a command committed, before its response is sent (AC-041-04: a test's implementation drops the
     /// connection here).
     fn after_commit(&self) {}

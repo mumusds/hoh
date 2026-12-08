@@ -1079,6 +1079,46 @@ mod tests {
     use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
     use std::os::fd::AsFd as _;
 
+    /// FLAKE25-R-002: the lifecycle queue holds its one frame, so the supervisor cannot deliver Exit yet.
+    /// Public EOF belongs to the finished stdout reader and must not wait for that unrelated delivery.
+    #[tokio::test]
+    async fn test_011_05_flake25_public_close_does_not_wait_for_exit_delivery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (publisher, mut receiver) = crate::public_stream::channel(
+            crate::public_stream::Mode::Pi,
+            &crate::compat::admission::testing::admitted(crate::compat::Transport::Rpc),
+        );
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "printf '%s\\n' '{\"type\":\"agent_settled\"}'"]);
+        let mut process = Process::spawn(
+            command,
+            Config {
+                queue: 1,
+                public: Some(publisher),
+                ..Config::default()
+            },
+            &hoh_core::spawn::Direct::plain(),
+        )?;
+        let closed = tokio::time::timeout(Duration::from_secs(1), async {
+            while receiver.recv().await.is_some() {}
+        })
+        .await
+        .is_ok();
+        // Reap before asserting, including on red: only the process this test created is touched.
+        while let Some(event) =
+            tokio::time::timeout(Duration::from_secs(10), process.next()).await?
+        {
+            if matches!(event, Event::Exit(_)) {
+                break;
+            }
+        }
+        assert!(
+            closed,
+            "FLAKE25-R-002: an unused supervisor Publisher kept the public channel open after stdout EOF"
+        );
+        Ok(())
+    }
+
     // An always-ready synthetic pipe with the same cooperative debit as Tokio pipes. The finite
     // fuse makes the broken loop end with an assertion, never a timer-dependent test timeout.
     struct CooperativePipe {
