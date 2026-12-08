@@ -2170,18 +2170,38 @@ fn stdin_ready(stdin: &Stdin) -> bool {
     matches!(wait(stdin, Duration::ZERO), Ok(Wait::Input))
 }
 
+fn debug_frame_path() -> Option<std::path::PathBuf> {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var_os("HOH_DEBUG_TUI_FRAME").map(std::path::PathBuf::from)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
+}
+
 /// Draw when `dirty`. One place so a key is painted before the next event batch and before poll.
 fn paint<W: std::io::Write>(
     terminal: &mut Terminal<CrosstermBackend<terminal::Output<'_, W>>>,
     app: &App,
     dirty: &mut bool,
 ) -> std::io::Result<()> {
+    paint_cycle(terminal, app, dirty, debug_frame_path().as_deref())
+}
+
+fn paint_cycle<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    app: &App,
+    dirty: &mut bool,
+    debug_frame: Option<&Path>,
+) -> Result<(), B::Error> {
     if !*dirty {
         return Ok(());
     }
     let drawn = terminal.draw(|frame| app.draw(frame))?.area;
     write_debug_draft(app);
-    write_debug_frame(app, drawn);
+    write_debug_frame(app, drawn, debug_frame);
     *dirty = false;
     debug_panic();
     Ok(())
@@ -2210,41 +2230,44 @@ fn write_debug_draft_at(app: &App, path: &Path) {
     crate::debug_hold::publish(path, body.to_string().as_bytes());
 }
 
+#[cfg(debug_assertions)]
+fn buffer_rows(buffer: &ratatui::buffer::Buffer, area: ratatui::layout::Rect) -> Vec<String> {
+    (0..area.height)
+        .map(|y| {
+            let mut row = String::new();
+            let mut x = 0;
+            while x < area.width {
+                let symbol = buffer[(x, y)].symbol();
+                row.push_str(symbol);
+                let cells = editor::cells(symbol).max(1);
+                x = x.saturating_add(u16::try_from(cells).unwrap_or(1));
+            }
+            row
+        })
+        .collect()
+}
+
 /// Debug builds only: `HOH_DEBUG_TUI_FRAME=<path>` gets, after each draw, the same App state drawn
 /// on a ratatui `TestBackend` of the terminal's size, one string per row (`{"rows": [...]}`, a wide
 /// glyph once), written to a temporary file and renamed so a reader never sees half a frame. The
 /// PTY test compares it with the real terminal's screen (AC-010-01 "同快照TestBackend与PTY对照",
 /// ADR-041 decision 71). Release builds write nothing.
-fn write_debug_frame(app: &App, area: ratatui::layout::Rect) {
+fn write_debug_frame(app: &App, area: ratatui::layout::Rect, path: Option<&Path>) {
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_FRAME") {
+    if let Some(path) = path {
         let Ok(mut test) =
             Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height));
         if test.draw(|frame| app.draw(frame)).is_err() {
             return;
         }
-        let buffer = test.backend().buffer();
-        let rows: Vec<String> = (0..area.height)
-            .map(|y| {
-                let mut row = String::new();
-                let mut x = 0;
-                while x < area.width {
-                    let symbol = buffer[(x, y)].symbol();
-                    row.push_str(symbol);
-                    let cells = editor::cells(symbol).max(1);
-                    x = x.saturating_add(u16::try_from(cells).unwrap_or(1));
-                }
-                row
-            })
-            .collect();
-        let path = std::path::PathBuf::from(path);
+        let rows = buffer_rows(test.backend().buffer(), area);
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, json!({ "rows": rows }).to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            let _ = std::fs::rename(&tmp, path);
         }
     }
     #[cfg(not(debug_assertions))]
-    let _ = (app, area);
+    let _ = (app, area, path);
 }
 
 /// Debug builds only: `HOH_DEBUG_TUI_PANIC` panics after a draw, so the PTY test can see the terminal restored
@@ -2518,5 +2541,212 @@ mod debug_draft_publish {
         };
         let head = String::from_utf8_lossy(&got[..got.len().min(64)]);
         format!("{kind} len={} head={head:?}", got.len())
+    }
+}
+
+/// FLAKE-26: every clock read within one draw cycle must observe the same instant so the real draw,
+/// any overlaid Status page, and `HOH_DEBUG_TUI_FRAME`'s `TestBackend` redraw render identical
+/// `elapsed` snapshots even when wall time straddles an integer second boundary.
+#[cfg(test)]
+mod draw_clock_consistency {
+    use super::app::App;
+    use super::history::History;
+    use super::statusline::test_clock;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+    use std::time::Duration;
+
+    const STARTED_RFC3339: &str = "2026-12-07T00:00:00Z";
+
+    fn attached_app(dir: &std::path::Path) -> App {
+        let mut app = App::new("flake26".to_owned(), History::load(dir));
+        app.attach("run-flake26", "RUNNING");
+        app.projection(&json!({
+            "state": "RUNNING",
+            "revision": 2,
+            "watermark": 46,
+            "projection": {
+                "mode": "BUILD",
+                "blocked_reason": null,
+                "active_roles": ["developer"],
+                "team": [
+                    {"role": "commander", "agent": "codex", "model": null, "role_epoch": 1, "session_id": "s-cmd"},
+                    {"role": "developer", "agent": "claude", "model": null, "role_epoch": 1, "session_id": "s-dev"}
+                ],
+                "ui": {
+                    "baseline": {"commit": null, "source": null},
+                    "run_baseline": {"head": "abcdef1234567890", "baseline_complete": true, "dirty": []},
+                    "task": {"task_id": "T-1", "phase": "implement"},
+                    "index_status": {"state": "ready", "generation": 1, "indexed_through": 46}
+                },
+                "progress": {
+                    "spec_id": "spec-1",
+                    "spec_revision": 1,
+                    "candidate_id": null,
+                    "requirements_total": 1,
+                    "requirements_accepted": 0,
+                    "requirements_degraded": 0,
+                    "issues_open": 0,
+                    "issues_reopened": 0,
+                    "scope_added": 0,
+                    "scope_removed": 0
+                },
+                "status": {
+                    "blocked_tasks": 0,
+                    "started_at": STARTED_RFC3339,
+                    "git_branch": "master",
+                    "budget": {
+                        "deadline_at": null,
+                        "caps": [{"kind": "iterations", "limit": 100.0, "used": 0.0, "reserved": 0.0, "price_known": true}],
+                        "risks": []
+                    }
+                }
+            }
+        }));
+        app
+    }
+
+    fn normalize_rows(rows: &[String]) -> String {
+        let mut out = rows
+            .iter()
+            .map(|r| r.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n");
+        while out.ends_with('\n') {
+            out.pop();
+        }
+        out
+    }
+
+    fn rendered_screen(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let area = *buf.area();
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < area.width {
+                    let symbol = buf[(x, y)].symbol();
+                    row.push_str(symbol);
+                    let cells = super::editor::cells(symbol).max(1);
+                    x = x.saturating_add(u16::try_from(cells).unwrap_or(1));
+                }
+                row
+            })
+            .collect();
+        normalize_rows(&rows)
+    }
+
+    fn open_status_page(app: &mut App) {
+        app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        for _ in 0..4 {
+            app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn flake26_single_draw_uses_one_instant_for_statusline_and_status_page() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = attached_app(dir.path());
+        open_status_page(&mut app);
+        let started = hoh_core::time::parse_rfc3339(STARTED_RFC3339).expect("started");
+        let _clock = test_clock::install([
+            started + Duration::from_millis(12_999),
+            started + Duration::from_millis(13_001),
+            started + Duration::from_millis(14_001),
+        ]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        let screen = rendered_screen(&terminal);
+        let elapsed_lines: Vec<&str> = screen
+            .lines()
+            .filter(|line| line.contains("elapsed "))
+            .collect();
+        assert_eq!(
+            elapsed_lines.len(),
+            2,
+            "expected elapsed in both status page and factual statusline:\n{screen}"
+        );
+        assert!(
+            elapsed_lines
+                .iter()
+                .all(|line| line.contains("elapsed 12s")),
+            "statusline and status page read different seconds in one draw: {elapsed_lines:?}\n{screen}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn flake26_debug_frame_matches_real_draw_across_second_boundary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let frame_file = dir.path().join("flake26-debug-frame.json");
+        let mut app = attached_app(dir.path());
+        let started = hoh_core::time::parse_rfc3339(STARTED_RFC3339).expect("started");
+
+        // Workspace frame: the real draw and write_debug_frame would straddle the 4s boundary.
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).expect("terminal");
+        {
+            let _clock = test_clock::install([
+                started + Duration::from_millis(3_999),
+                started + Duration::from_millis(4_001),
+                started + Duration::from_millis(5_001),
+            ]);
+            let mut dirty = true;
+            super::paint_cycle(&mut terminal, &app, &mut dirty, Some(&frame_file)).expect("paint");
+            assert!(!dirty);
+        }
+        let real = rendered_screen(&terminal);
+        let raw = std::fs::read_to_string(&frame_file).expect("debug frame written");
+        let backend_rows: Vec<String> = serde_json::from_str::<serde_json::Value>(&raw)
+            .expect("debug frame json")["rows"]
+            .as_array()
+            .expect("rows array")
+            .iter()
+            .map(|r| r.as_str().unwrap_or("").to_owned())
+            .collect();
+        let backend = normalize_rows(&backend_rows);
+        assert!(
+            real.contains("elapsed 3s"),
+            "real draw must still render elapsed 3s:\n{real}"
+        );
+        assert_eq!(
+            backend, real,
+            "workspace: TestBackend and PTY differ:\n{backend}\n---\n{real}"
+        );
+
+        // Status page overlay: statusline, status page, and debug frame all share one instant.
+        open_status_page(&mut app);
+        {
+            let _clock = test_clock::install([
+                started + Duration::from_millis(12_999),
+                started + Duration::from_millis(13_001),
+                started + Duration::from_millis(14_001),
+                started + Duration::from_millis(15_001),
+            ]);
+            let mut dirty = true;
+            super::paint_cycle(&mut terminal, &app, &mut dirty, Some(&frame_file)).expect("paint");
+            assert!(!dirty);
+        }
+        let real_status = rendered_screen(&terminal);
+        let raw_status = std::fs::read_to_string(&frame_file).expect("status debug frame");
+        let backend_status_rows: Vec<String> =
+            serde_json::from_str::<serde_json::Value>(&raw_status).expect("status json")["rows"]
+                .as_array()
+                .expect("rows array")
+                .iter()
+                .map(|r| r.as_str().unwrap_or("").to_owned())
+                .collect();
+        let backend_status = normalize_rows(&backend_status_rows);
+        assert!(
+            real_status.contains("elapsed 12s") && !real_status.contains("elapsed 13s"),
+            "status draw must keep elapsed 12s everywhere:\n{real_status}"
+        );
+        assert_eq!(
+            backend_status, real_status,
+            "status page: TestBackend and PTY differ:\n{backend_status}\n---\n{real_status}"
+        );
     }
 }
