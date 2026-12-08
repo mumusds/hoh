@@ -101,25 +101,14 @@ fn install_fixtures_with(world: &World, frames: &dyn Fn(&str) -> R<String>) -> R
     )?;
     let exec = world.bin().join("codex.d/public-exec.jsonl");
     std::fs::write(&exec, frames("codex-exec")?)?;
-    // An exec turn of an App Server entry is admitted by the same implementation's exec groups (docs/adr/ADR-043.md
-    // decision 1), whose request conformance reads `exec resume --help`: the fake answers with the help recorded from
-    // the agent snapshot's codex 0.174.0 copy (ADR-045 S2-b, provenance beside it), in the synthetic one's role (T11S1D-106).
-    let resume_help = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/protocol/_snapshot-probes/codex/0.174.0/exec-resume-help.txt");
-    assert!(resume_help.is_file(), "{}", resume_help.display());
-    let resume = "[ \"$2\" = resume ] && exit 2";
     let script = std::fs::read_to_string(world.bin().join("codex"))?;
-    assert!(script.contains(resume), "the fake's exec resume refusal");
-    let codex = script
-        .replace("$f/exec/stdout.jsonl", "$d/public-exec.jsonl")
-        .replace(
-            resume,
-            &format!(
-                "[ \"$2\" = resume ] && [ \"$3\" = --help ] && {{ cat '{}'; exit 0; }}\n [ \"$2\" = resume ] && exit 2",
-                resume_help.display()
-            ),
-        );
-    std::fs::write(world.bin().join("codex"), codex)?;
+    std::fs::write(
+        world.bin().join("codex"),
+        script.replace("$f/exec/stdout.jsonl", "$d/public-exec.jsonl"),
+    )?;
+    // An exec turn of an App Server entry is admitted by the same implementation's exec groups (docs/adr/ADR-043.md
+    // decision 1): the fake answers `exec resume --help` (common::world).
+    world.answer_exec_resume_help()?;
     std::fs::write(world.bin().join("pi.d/frames.jsonl"), frames("pi")?)?;
     std::fs::write(
         world.bin().join("pi.d/commands.json"),
