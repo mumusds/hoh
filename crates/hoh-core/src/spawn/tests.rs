@@ -486,20 +486,26 @@ fn every_start_is_registered_until_the_wait_that_consumes_its_status() -> R {
     Ok(())
 }
 
+/// The owner a failed start is given: no other start of this binary has it.
+const FAILED_START_OWNER: &str = "p/FLAKE30-failed-start";
+
 /// Whether a start of `command`, which must fail, registered nothing. `meanwhile` runs between the failed start and
 /// the check, as another test's start on a parallel thread can; what it starts stays registered until the check is
-/// done and is then waited for.
+/// done and is then waited for. The start is told apart by an owner of its own, never by the number of
+/// registrations, which other tests' starts change (FLAKE-30).
 fn failed_start_registers_nothing(
     command: &mut Command,
     meanwhile: impl FnOnce() -> R<Option<Owned>>,
 ) -> R<bool> {
-    let before = registrations().len();
+    command.env(OWNER_ENV, FAILED_START_OWNER);
     assert!(
         Direct::plain().child(command).is_err(),
         "the start did not fail"
     );
     let other = meanwhile()?;
-    let nothing = registrations().len() <= before;
+    let nothing = registrations()
+        .iter()
+        .all(|r| r.owner.as_deref() != Some(FAILED_START_OWNER));
     if let Some(mut other) = other {
         other.wait()?;
     }
