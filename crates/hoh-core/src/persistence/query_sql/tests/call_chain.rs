@@ -2936,3 +2936,66 @@ fn dc_typed_g6_filters_inline_and_out_of_line_test_modules() -> R {
     );
     Ok(())
 }
+
+/// TS3-R-200: nested `test` is not a top-level requirement of `all`.
+#[test]
+fn dc_typed_g6_nested_any_keeps_production_open_sites() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let baseline = sources(&root)?;
+    let attr = "#[cfg(all(any(not(test), test, debug_assertions)))]";
+    let mut missed = Vec::new();
+    for (case, declaration, external, expected) in [
+        (
+            "review_b_bypass3_fn",
+            format!(
+                "{attr}\n#[allow(dead_code)]\nfn reviewer_g6_m4_bypass_open() {{ let _ = rusqlite::Connection::open_in_memory(); }}"
+            ),
+            None,
+            "ui_projection::reviewer_g6_m4_bypass_open::",
+        ),
+        (
+            "inline_mod",
+            format!("{attr} mod also_production {{ fn extra() {{ Connection::open(path); }} }}"),
+            None,
+            "ui_projection::also_production::extra::",
+        ),
+        (
+            "external_mod",
+            format!("{attr} mod also_production;"),
+            Some("ui_projection/also_production.rs"),
+            "ui_projection::also_production::extra::",
+        ),
+        (
+            "external_mod_descendant",
+            format!("{attr} mod also_production;"),
+            Some("ui_projection/also_production/child.rs"),
+            "ui_projection::also_production::child::extra::",
+        ),
+    ] {
+        let mut source = baseline.clone();
+        source
+            .get_mut(Path::new("ui_projection.rs"))
+            .ok_or("source")?
+            .push_str(&format!("\n{declaration}\n"));
+        if let Some(path) = external {
+            source.insert(
+                PathBuf::from(path),
+                "fn extra() { Connection::open(path); }".into(),
+            );
+        }
+        let wrong = connection_open_problems(&source)?;
+        println!("G6FILTER {case}: {wrong:?}");
+        if wrong
+            != [format!(
+                "G6: Connection::open* outside the four sites: {expected}"
+            )]
+        {
+            missed.push((case, wrong));
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "production open sites were filtered: {missed:?}"
+    );
+    Ok(())
+}

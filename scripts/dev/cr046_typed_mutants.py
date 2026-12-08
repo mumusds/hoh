@@ -334,6 +334,12 @@ def matches(expected, rc, errors, allowed=None):
     return rc == 101 and bool(errors) and expected_present and all(refusal(e) for e in errors)
 
 
+def classification(error, allowed):
+    """The per-diagnostic label, shared by the runner and its regression tests."""
+    refusal = error['code'] in allowed or any(code == 'lifetime may not live long enough' and code in error['message'] for code in allowed)
+    return 'MALFORMED' if malformed(error) else ('REFUSAL' if refusal else 'UNEXPECTED')
+
+
 def prepare_guard(export, wrapper):
     source=(export/'crates/hoh-core/src/persistence/query_sql/tests/typed.rs').read_text()
     start=source.index('#[derive(Debug, Clone, PartialEq, Eq)]\npub(super) enum Tok')
@@ -451,8 +457,7 @@ def main():
                 error['form'] = pair['form']
                 if pair['form'] == 'E11':
                     error['read_sql_absence'] = record['read_sql_absence']
-                refusal=error['code'] in allowed or any(code == 'lifetime may not live long enough' and code in error['message'] for code in allowed)
-                error['classification']='MALFORMED' if malformed(error) else ('REFUSAL' if refusal else 'UNEXPECTED')
+                error['classification'] = classification(error, allowed)
             record.update(rc=result.returncode,diagnostics=errors,match=matches(expected,result.returncode,errors,pair.get('allowed_refusals',{}).get(args.tree)),log=str(log),log_sha256=hashlib.sha256(log.read_bytes()).hexdigest())
             if pair['form']=='R1':
                 record['runtime_verdict']='NOT_RUN'
