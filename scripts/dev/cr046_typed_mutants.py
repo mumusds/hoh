@@ -292,7 +292,10 @@ def diagnostics(log, spans):
         if not isinstance(obj,dict) or obj.get('reason')!='compiler-message' or obj['message']['level']!='error': continue
         message=obj['message']; primary=[s for s in message['spans'] if s['is_primary']]
         inside=bool(primary) and all(any(s['file_name']==region['file'] and region['first']<=s['line_start'] and s['line_end']<=region['last'] for region in spans) for s in primary)
-        errors.append({'code':(message.get('code') or {}).get('code'),'message':message['message'],'primary_spans':primary,'in_insertion':inside})
+        errors.append({'code':(message.get('code') or {}).get('code'),'message':message['message'],
+                       'primary_spans':primary,'in_insertion':inside,
+                       'span_labels':[s['label'] for s in message['spans'] if s.get('label')],
+                       'notes':[child['message'] for child in message.get('children', [])]})
     return errors
 
 
@@ -310,18 +313,122 @@ def read_sql_absence(export, name):
             'enum_found': has_enum, 'identifier_present': present, 'absent': has_enum and not present}
 
 
+def refusal_text(error):
+    """Match the access in FORMS/ENTRY_TEXTS (ADR-044 section 7), not just its code.
+
+    E0308's headline is only 'mismatched types': the expected/found types are in
+    primary labels and rustc's notes. Source snippets are deliberately not evidence
+    of what the compiler refused. Unknown forms or missing detail fail closed.
+    """
+    form, code, message = error.get('form'), error['code'], error['message']
+    site, tree = error.get('site'), error.get('tree')
+    handles = {'root': '&Connection' if tree == 's2' else "&GetRunTx<'_>",
+               'degraded': '&dyn Reads', 'questions': '&dyn Reads',
+               'route': '&dyn RouteReads', 'counted': 'usize'}
+    handle = handles.get(site) if tree in ('s2', 's3') else None
+    if form and form.startswith('ONEH-') and site and tree in ('s2', 's3'):
+        file = site.split(':', 1)[0]
+        handle = {'team.rs': '&dyn Reads', 'snapshot.rs': '&dyn Reads',
+                  'ui_projection.rs': '&dyn RouteReads', 'ui_task.rs': '&dyn RouteReads',
+                  'ui.rs': '&dyn RouteReads', 'pages.rs': '&dyn RouteReads',
+                  'query_sql/counted.rs': 'usize'}.get(file)
+    labels = [span.get('label') for span in error.get('primary_spans', [])]
+    notes = error.get('notes', [])
+
+    def method(name, receiver):
+        kind = 'reference' if receiver and receiver.startswith('&') else 'type'
+        return (code == 'E0599' and receiver is not None and
+                message == f'no method named `{name}` found for {kind} `{receiver}` in the current scope')
+
+    def mismatch(label):
+        return code == 'E0308' and message == 'mismatched types' and label in labels
+
+    methods = {'C1': 'query_row', 'M2': 'query_row', 'M6': 'query_row',
+               'C2': 'prepare', 'E1': 'prepare', 'E2': 'prepare',
+               'DCa-lower': 'execute', 'NEW-H-gap': 'execute_batch',
+               'C450-c': 'statement', 'ATK1-f': 'route',
+               'ONEH-DCa-M1': 'execute_batch', 'ONEH-DCa-key-after': 'execute_batch',
+               'ONEH-NEW-observer-pragma': 'pragma_query_value'}
+    if form in methods:
+        return method(methods[form], handle)
+    if form == 'M4b':
+        return method('query_row', '&D')
+    connection_forms = {'M1', 'M3', 'M4', 'M5', 'M8', 'M9', 'E3', 'ATK4-a',
+                        'ONEH-O4-status', 'ONEH-task-inner', 'ONEH-DCa-between',
+                        'ONEH-NEW-prepared-rework'} | {f'ONEH-S{i:02}' for i in range(1, 20)}
+    if form in connection_forms:
+        return handle is not None and mismatch(f'expected `&Connection`, found `{handle}`')
+    if form in ('E4', 'E5'):
+        return (code == 'E0614' and handle is not None and
+                message == f'type `{handle.removeprefix("&")}` cannot be dereferenced')
+    if form in ('E6', 'E8'):
+        private = code == 'E0616' and message == 'field `conn` of struct `GetRunTx` is private'
+        if form == 'E8':
+            return private or method('raw', handle)
+        return private or (code == 'E0609' and handle is not None and
+                           message == f'no field `conn` on type `{handle}`')
+    if form == 'E7':
+        if code == 'unsafe_code':
+            return message == 'usage of an `unsafe` block'
+        return (code == 'E0512' and
+                message == 'cannot transmute between types of different sizes, or dependently-sized types' and
+                any(re.fullmatch(r'source type: `&dyn Reads` \([0-9]+ bits\)', n) for n in notes) and
+                any(re.fullmatch(r'target type: `&rusqlite::Connection` \([0-9]+ bits\)', n) for n in notes))
+    if form == 'E9':
+        if code == 'E0605':
+            return message == "non-primitive cast: `&dyn Reads` as `&(dyn std::any::Any + 'static)`"
+        return (code is None and message == 'lifetime may not live long enough' and
+                any(re.fullmatch(r"cast requires that `'[^`]+` must outlive `'static`", label or '') for label in labels) and
+                any(re.fullmatch(r"has type `&GetRunTx<'[^>]+>`", label) for label in error.get('span_labels', [])))
+    if form == 'E10':
+        return code == 'E0277' and message == 'the trait bound `&str: rusqlite::Params` is not satisfied'
+    if form in ('N3b', 'C450-i'):
+        return code == 'E0277' and message == "the trait bound `Wrapper<'_>: read_handle::Sealed` is not satisfied"
+    if form == 'N3b-seal':
+        return code == 'E0603' and message == 'trait `Sealed` is private'
+    if form in ('C450-a', 'C450-b', 'C450-e'):
+        return mismatch('expected trait `Reads`, found trait `RouteReads`')
+    if form in ('C450-h', 'ATK2-a'):
+        return mismatch('expected trait `RouteReads`, found trait `Reads`')
+    if form in ('C450-d', 'C451-a'):
+        return mismatch('expected `RouteSql`, found `ReadSql`')
+    if form in ('C451-b', 'C451-c'):
+        return mismatch('expected `RouteSql`, found `StmtId`')
+    if form == 'C450-f':
+        return code == 'E0605' and message == 'non-primitive cast: `&dyn RouteReads` as `&dyn Reads`'
+    if form == 'C450-g':
+        return code == 'E0277' and message == 'the trait bound `dyn RouteReads: Reads` is not satisfied'
+    if form in ('ATK1-a', 'ATK1-b'):
+        binding = 'tx' if form == 'ATK1-a' else 'db'
+        return (code == 'E0521' and message == 'borrowed data escapes outside of function' and
+                f'`{binding}` escapes the function body here' in labels and
+                any(re.fullmatch(r"argument requires that `'[^`]+` must outlive `'static`", label or '') for label in labels))
+    if form == 'ATK1-c':
+        return (mismatch('expected fn pointer, found closure') and
+                any('expected fn pointer ' in note and 'dyn RouteReads' in note and 'found closure ' in note for note in notes) and
+                'closures can only be coerced to `fn` types if they do not capture any variables' in notes)
+    if form == 'ATK1-d':
+        return code == 'E0277' and message == "the trait bound `GetRunTx<'_>: RouteReads` is not satisfied"
+    if form == 'ATK1-e':
+        return (mismatch('one type is more general than the other') and
+                any(re.fullmatch(r"expected fn pointer `for<'a> fn\(&'a _, \(\)\) -> _`\s+found fn item `for<'a> fn\(&'a _, \(\)\) -> &'a \(dyn RouteReads \+ 'a\) \{typed_s3_return_handle\}`", note) for note in notes))
+    if form == 'ATK4-b':
+        return code == 'E0616' and message == 'field `conn` of struct `Statement` is private'
+    return False
+
+
 def malformed(error):
-    code = error['code']
-    if code == 'E0599' and error.get('form') == 'E11' and error['in_insertion']:
+    # E11 is the sole missing-name exception. Every other E0599 for this form is
+    # malformed, including method/trait-bound errors: never fall through.
+    if error.get('form') == 'E11':
         missing = re.fullmatch(
             r'no (?:variant or associated item|variant, associated function, or constant) '
             r'named `([A-Za-z_][A-Za-z0-9_]*)` found for enum `ReadSql` in the current scope',
             error['message'])
         checked = error.get('read_sql_absence') or {}
-        if missing and checked.get('name') == missing[1] and checked.get('absent') is True:
-            return False
-    return code in ('E0412','E0425','E0432','E0433','E0364','E0365') or (
-        code == 'E0599' and bool(re.search(r'no (?:variant|function or associated item|associated item)', error['message'])))
+        return not (error['code'] == 'E0599' and error['in_insertion'] and missing and
+                    checked.get('name') == missing[1] and checked.get('absent') is True)
+    return not refusal_text(error)
 
 
 def matches(expected, rc, errors, allowed=None):
@@ -336,7 +443,7 @@ def matches(expected, rc, errors, allowed=None):
 
 def classification(error, allowed):
     """The per-diagnostic label, shared by the runner and its regression tests."""
-    refusal = error['code'] in allowed or any(code == 'lifetime may not live long enough' and code in error['message'] for code in allowed)
+    refusal = error['in_insertion'] and (error['code'] in allowed or any(code == 'lifetime may not live long enough' and code in error['message'] for code in allowed))
     return 'MALFORMED' if malformed(error) else ('REFUSAL' if refusal else 'UNEXPECTED')
 
 
@@ -454,7 +561,7 @@ def main():
             errors=diagnostics(log.read_text(),spans); expected=pair['expected'][args.tree]
             allowed=pair.get('allowed_refusals',{}).get(args.tree,[expected])
             for error in errors:
-                error['form'] = pair['form']
+                error.update(form=pair['form'], site=pair['site'], tree=args.tree)
                 if pair['form'] == 'E11':
                     error['read_sql_absence'] = record['read_sql_absence']
                 error['classification'] = classification(error, allowed)

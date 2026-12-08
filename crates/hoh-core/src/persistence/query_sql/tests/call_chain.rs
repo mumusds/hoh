@@ -2674,7 +2674,18 @@ fn g6_production_sources(src: &Sources) -> R<Sources> {
                 || condition
                     .strip_prefix("all(")
                     .and_then(|s| s.strip_suffix(')'))
-                    .is_some_and(|s| s.split(',').any(|term| term == "test"));
+                    .is_some_and(|s| {
+                        let mut depth = 0_usize;
+                        s.split(|ch| {
+                            match ch {
+                                '(' => depth += 1,
+                                ')' => depth = depth.saturating_sub(1),
+                                _ => {}
+                            }
+                            ch == ',' && depth == 0
+                        })
+                        .any(|term| term == "test")
+                    });
             if !test_only {
                 continue;
             }
@@ -2957,19 +2968,19 @@ fn dc_typed_g6_nested_any_keeps_production_open_sites() -> R {
             "inline_mod",
             format!("{attr} mod also_production {{ fn extra() {{ Connection::open(path); }} }}"),
             None,
-            "ui_projection::also_production::extra::",
+            "ui_projection/also_production::extra::",
         ),
         (
             "external_mod",
             format!("{attr} mod also_production;"),
             Some("ui_projection/also_production.rs"),
-            "ui_projection::also_production::extra::",
+            "ui_projection/also_production::extra::",
         ),
         (
             "external_mod_descendant",
             format!("{attr} mod also_production;"),
             Some("ui_projection/also_production/child.rs"),
-            "ui_projection::also_production::child::extra::",
+            "ui_projection/also_production/child::extra::",
         ),
     ] {
         let mut source = baseline.clone();
