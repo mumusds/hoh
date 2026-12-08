@@ -242,7 +242,7 @@ fn inside(row: &str) -> &str {
 
 /// TEST-016-04 (a): with every style stripped, each status's text (marker and word) is the one the status table
 /// gives it, the seven are pairwise distinct, and so are the seven markers alone; the bar's own stale and degraded
-/// facts carry their markers. Checked in both looks at every width.
+/// facts are drawn as their words. Checked in both looks at every width.
 #[test]
 fn test_016_04_a_each_status_stays_distinct_without_styles() {
     let frames = frames();
@@ -292,11 +292,14 @@ fn test_016_04_a_each_status_stays_distinct_without_styles() {
                     }
                 }
             }
-            // The bar's own facts: the link's stale and the degraded tracking, each with its status's marker.
+            // The bar's own facts: the link's stale and the degraded tracking, each drawn as its words (their
+            // format is fixed by the existing status-bar tests: `#105 · stale`, `跟踪降级 1 │`).
             for frame in &mine {
                 let text = frame.joined();
-                let stale = format!("stale {}", Status::Stale.marker());
-                let degraded = format!("跟踪降级 1 {}", Status::Degraded.marker());
+                let dot = Icon::Dot.glyph(look.icons);
+                let bar = Icon::Bar.glyph(look.icons);
+                let stale = format!(" {dot} stale {dot} ");
+                let degraded = format!(" {dot} 跟踪降级 1 {bar} ");
                 for want in [&stale, &degraded] {
                     if !text.contains(want.as_str()) {
                         failures.push(format!("{}: the status bar lacks {want:?}", frame.what()));
