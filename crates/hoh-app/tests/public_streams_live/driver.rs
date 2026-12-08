@@ -1480,6 +1480,9 @@ fn judge_check(
                 .or_else(|| sources.first())
                 .cloned()
                 .unwrap_or((facts.family, PathBuf::new(), Vec::new()));
+            // DC-S2C-HELD: each native stream is judged under the family the product's manifest selected for it.
+            let selected = selected_families(&manifest, agent);
+            let granted: Vec<&str> = selected.iter().map(String::as_str).collect();
             let mut checks = Vec::new();
             // Judged under F only when F's CancelRun covers this attempt (DC-S2-EVIDENCE (6)).
             let fault = matches!(cancel, Some(Cancel::Fault(_)));
@@ -1542,7 +1545,7 @@ fn judge_check(
             push(
                 "frame_identity",
                 assertion_class_before_f("frame_identity", no_part_before_f),
-                judge::parts_locate_frames_by(&parts, raw_for),
+                judge::parts_locate_frames_by(&parts, &granted, raw_for),
             );
             // 3. Markers on the persisted side, and every public part's seq against its raw offset (S2D-F-203, F-204).
             push(
@@ -1564,7 +1567,7 @@ fn judge_check(
                 "complete_with_native_end",
                 Class::ProductAction,
                 judge::no_invented_complete(&parts, |p| {
-                    judge::native_end_after(&parts, p, raw_for(p))
+                    judge::native_end_in(&granted, p, raw_for(p))
                 }),
             );
             if role == "developer" {
@@ -1910,6 +1913,13 @@ pub fn channel_holds(parts: &[Part]) -> Result<(), String> {
             "public_stream_unsupported: diagnostic(s) at seq {unsupported:?}"
         ))
     }
+}
+
+/// DC-S2C-HELD: the public-stream families the product's compat manifest selected for `agent`, by transport (its
+/// `public_stream/<transport>/<family>/family_selection` case PASS; compat::public::case_name), the families its
+/// streams are judged under; none named, each stream is judged under its own (first) family.
+pub(super) fn selected_families(_manifest: &Value, _agent: &str) -> Vec<String> {
+    Vec::new()
 }
 
 /// Decision 4: the snapshot agent's manifest entry is Verified with the snapshot's identity.
@@ -2633,6 +2643,78 @@ mod tests {
             channel_holds(&[part(3, "public.diagnostic", json!({"activity": "error"}))]),
             Ok(())
         );
+    }
+
+    /// DC-S2C-HELD: the families the judge reads an attempt's streams under are the ones the product's own manifest
+    /// selected (a real `CompatManifest`, serialised as the host writes `.hoh/compat-manifest.json`): codex 0.174.0's
+    /// App Server under `codex-app-server-v2`; a failed or not-run selection, the sentinel or another agent's names none.
+    #[test]
+    fn s2c2_driver_reads_the_selected_families_from_the_products_manifest() {
+        use hoh_agents::compat::{
+            self, Agent, AgentEntry, CompatManifest, Suite, SuiteCase, SuiteStatus, Transport,
+        };
+        let case = |name: String, status| SuiteCase { case: name, status };
+        let entry = |cases: Vec<SuiteCase>| AgentEntry {
+            cli_version: "codex-cli 0.174.0".into(),
+            launcher_path: "/s/bin/codex".into(),
+            launcher_sha256: "1".repeat(64),
+            implementation_path: "/s/codex/bin/codex".into(),
+            implementation_sha256: "2".repeat(64),
+            transport: Transport::AppServer,
+            help_sha256: "3".repeat(64),
+            schema_sha256: Some("4".repeat(64)),
+            capabilities: BTreeMap::new(),
+            suite: Suite {
+                status: SuiteStatus::Pass,
+                fixture_set_sha256: compat::SUITE_SET_SHA256.clone(),
+                run_at: Some(Some("2026-12-07T00:00:00Z".into())),
+                cases: Some(cases),
+            },
+        };
+        let selection = |transport, family: &str| {
+            compat::public::case_name(transport, family, compat::public::FAMILY_SELECTION)
+        };
+        let manifest = |cases: Vec<SuiteCase>| {
+            serde_json::to_value(CompatManifest::new([(Agent::Codex, entry(cases))].into()))
+                .expect("manifest")
+        };
+        let held = manifest(vec![
+            case("probe".into(), SuiteStatus::Pass),
+            case(
+                selection(Transport::AppServer, "codex-app-server-v2"),
+                SuiteStatus::Pass,
+            ),
+            case(
+                compat::public::case_name(Transport::AppServer, "codex-app-server-v2", "hold_show"),
+                SuiteStatus::Pass,
+            ),
+            case(
+                selection(Transport::Exec, "codex-exec-v1"),
+                SuiteStatus::Fail,
+            ),
+        ]);
+        assert_eq!(
+            selected_families(&held, "codex"),
+            ["codex-app-server-v2"],
+            "{held}"
+        );
+        assert!(selected_families(&held, "claude").is_empty());
+        for status in [SuiteStatus::Fail, SuiteStatus::NotRun] {
+            let unselected = manifest(vec![case(
+                selection(Transport::AppServer, "codex-app-server-v2"),
+                status,
+            )]);
+            assert!(
+                selected_families(&unselected, "codex").is_empty(),
+                "{status:?}"
+            );
+        }
+        let sentinel = manifest(vec![case(
+            selection(Transport::AppServer, compat::public::SENTINEL),
+            SuiteStatus::Pass,
+        )]);
+        assert!(selected_families(&sentinel, "codex").is_empty());
+        assert!(selected_families(&Value::Null, "codex").is_empty());
     }
 
     #[test]

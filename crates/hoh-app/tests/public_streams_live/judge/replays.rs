@@ -7,6 +7,17 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 fn normalizer(mode: Mode, version: &str, coalesce: bool) -> Normalizer {
+    granted(mode, None, version, coalesce)
+}
+
+/// The product normaliser of `mode` under the real admission of an entry whose suite passed every case of `family`
+/// (`None`: the transport's first active family, as for every recording above), coalescing or not (DC-S2C-HELD).
+pub(super) fn granted(
+    mode: Mode,
+    family: Option<&str>,
+    version: &str,
+    coalesce: bool,
+) -> Normalizer {
     let transport = mode.transport();
     let agent = match mode {
         Mode::Claude => Agent::Claude,
@@ -14,10 +25,13 @@ fn normalizer(mode: Mode, version: &str, coalesce: bool) -> Normalizer {
         _ => Agent::Codex,
     };
     let table = compat::public::table().expect("family table");
-    let family = table
-        .of(transport)
-        .find(|f| f.active)
-        .expect("active family");
+    let family = match family {
+        Some(id) => table.family(id).expect("this build's family"),
+        None => table
+            .of(transport)
+            .find(|f| f.active)
+            .expect("active family"),
+    };
     let mut cases: Vec<_> = std::iter::once("probe")
         .chain(compat::fixtures::CASES)
         .chain(["read_only"])
@@ -68,7 +82,11 @@ fn normalizer(mode: Mode, version: &str, coalesce: bool) -> Normalizer {
 }
 
 fn replay(mode: Mode, version: &str, raw: &[u8], coalesce: bool) -> Vec<Part> {
-    let mut normalizer = normalizer(mode, version, coalesce);
+    replay_with(normalizer(mode, version, coalesce), raw)
+}
+
+/// Every parsed line of `raw` through `normalizer` at its byte offset, then its flush: the parts it publishes.
+pub(super) fn replay_with(mut normalizer: Normalizer, raw: &[u8]) -> Vec<Part> {
     let mut native = Vec::new();
     let mut at = 0;
     let now = Instant::now();
@@ -101,7 +119,7 @@ fn replay(mode: Mode, version: &str, raw: &[u8], coalesce: bool) -> Vec<Part> {
         .collect()
 }
 
-fn recording(path: &str) -> Vec<u8> {
+pub(super) fn recording(path: &str) -> Vec<u8> {
     std::fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/protocol")
@@ -450,7 +468,7 @@ fn fix2_tool_text_paths_are_specific_to_the_native_item_type() {
     }
 }
 
-fn raw_of(frames: &[Value]) -> Vec<u8> {
+pub(super) fn raw_of(frames: &[Value]) -> Vec<u8> {
     let mut raw = Vec::new();
     for f in frames {
         raw.extend(serde_json::to_vec(f).expect("frame"));
