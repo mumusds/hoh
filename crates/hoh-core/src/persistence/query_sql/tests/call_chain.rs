@@ -2646,15 +2646,85 @@ fn cr053_s2b_trace_rows_and_latest_marks_typed_arguments_fail_closed() -> R {
     Ok(())
 }
 
+/// M4: G6 alone excludes test-only module trees. D7 item 2's parser is unchanged.
+fn g6_production_sources(src: &Sources) -> R<Sources> {
+    let attr = regex::Regex::new(r"#\s*\[\s*cfg\s*\(([^\]]*)\)\s*\]")?;
+    let module = regex::Regex::new(r"\bmod\s+([a-z_]\w*)\s*([;{])")?;
+    let mut excluded = BTreeSet::new();
+    let mut filtered = Sources::new();
+    for (path, raw) in src {
+        let code = code_only(raw);
+        let mut base = path.with_extension("");
+        if base.file_name().is_some_and(|name| name == "mod") {
+            base.pop();
+        }
+        let inline: Vec<_> = module
+            .captures_iter(&code)
+            .filter(|c| &c[2] == "{")
+            .map(|c| {
+                let start = c.get(0).expect("module match").end() - 1;
+                (start, block_end(&code, start), c[1].to_owned())
+            })
+            .collect();
+        let mut bytes = raw.as_bytes().to_vec();
+        for found in attr.captures_iter(&code) {
+            // Only conjunctions requiring test are excluded; any(test, ...) can be production.
+            let condition: String = found[1].chars().filter(|c| !c.is_whitespace()).collect();
+            let test_only = condition == "test"
+                || condition
+                    .strip_prefix("all(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .is_some_and(|s| s.split(',').any(|term| term == "test"));
+            if !test_only {
+                continue;
+            }
+            let whole = found.get(0).expect("cfg match");
+            let after = whole.end();
+            let semi = code[after..].find(';').map(|n| after + n);
+            let brace = code[after..].find('{').map(|n| after + n);
+            let end = match (semi, brace) {
+                (Some(s), Some(b)) if s < b => s + 1,
+                (_, Some(b)) => block_end(&code, b),
+                (Some(s), None) => s + 1,
+                (None, None) => code.len(),
+            };
+            if let Some(decl) = module.captures(&code[after..end]) {
+                let mut child = base.clone();
+                for (from, to, name) in &inline {
+                    if *from < whole.start() && whole.start() < *to {
+                        child.push(name);
+                    }
+                }
+                child.push(&decl[1]);
+                excluded.insert(child);
+            }
+            for byte in &mut bytes[whole.start()..end] {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+        }
+        filtered.insert(path.clone(), String::from_utf8(bytes)?);
+    }
+    filtered.retain(|path, _| {
+        !excluded
+            .iter()
+            .any(|module| path == &module.with_extension("rs") || path.starts_with(module))
+    });
+    Ok(filtered)
+}
+
 /// G6: a global text tripwire. No call-chain reachability is consulted; deliberate aliases remain R1.
 fn connection_open_problems(src: &Sources) -> R<Vec<String>> {
-    let parsed = tree(src)?;
+    let src = g6_production_sources(src)?;
+    let parsed = tree(&src)?;
     let open = regex::Regex::new(r"\bConnection\s*::\s*open\w*\b")?;
     let allowed = [
         ("", "open_reader", None),
         ("", "open_checked", Some("Store")),
         ("selftest", "steps", None),
-        ("selftest", "probe_main", None),
+        // M3: CR-053 labels this fourth physical open "probe_main" (selftest.rs:613).
+        ("selftest", "open", Some("ProbeBehaviour")),
     ];
     let mut problems = Vec::new();
     let mut found = BTreeMap::new();

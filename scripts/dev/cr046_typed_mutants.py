@@ -83,7 +83,7 @@ fn registered(&self, s: '''+ROUTE_SQL+''') -> Result<crate::persistence::read_ha
 fn is_autocommit(&self)->bool { false }
 } let _=Wrapper(@H@);'''),
     'C451-a': ('E0308', 'read_row requires RouteSql, not ReadSql', 'let _: Result<i64,_> = stats.read_row(@H@, '+READ_SQL+'::H, [], |r| r.get(0));'),
-    'C451-b': ('E0308', 'read_row requires RouteSql, not a bare StmtId', 'let _: Result<i64,_> = stats.read_row(@H@, crate::persistence::query_sql::StmtId::TimelinePage, [], |r| r.get(0));'),
+    'C451-b': ('E0308', 'read_row requires RouteSql, not a bare StmtId', 'let _: Result<i64,_> = stats.read_row(@H@, crate::persistence::query_sql::StmtId::TimelineProject, [], |r| r.get(0));'),
     'C451-c': ('E0308', 'registered requires RouteSql, not a bare StmtId', 'let _ = @H@.registered(crate::persistence::query_sql::StmtId::UiRunSpec);'),
     'ATK1-a': ('E0521', 'route arguments must be static', '''struct Aux<'a>(Option<&'a dyn '''+READS+'''>); let _ = @H@.route(Aux(Some(@H@)), |_, a| { let _ = a.0.unwrap().statement('''+READ_SQL+'''::H); });'''),
     'ATK1-b': ('E0521', 'thread_local requires static even before the switch', 'thread_local! { static SLOT: std::cell::RefCell<Option<&\'static dyn '+READS+'>> = const { std::cell::RefCell::new(None) }; } SLOT.with(|s| *s.borrow_mut()=Some(@H@));'),
@@ -91,7 +91,7 @@ fn is_autocommit(&self)->bool { false }
     'ATK1-d': ('E0277', 'GetRunTx does not implement RouteReads', 'fn route(_: &dyn '+ROUTES+', _: &mut crate::persistence::pages::QueryStats) {} route(@H@, &mut Default::default());'),
     'ATK1-e': ('E0308', 'the higher-ranked route lifetime cannot escape', 'let _ = @H@.route((), |db, ()| db);'),
     'ATK1-f': ('E0599', 'Reads has no route method', 'let _ = @H@.route((), |_: &dyn '+ROUTES+', ()| ());'),
-    'ATK2-a': ('E0308', 'the renamed Reads parameter is not RouteReads', 'mod late { pub use '+READS+' as Rr; impl dyn Rr + \'_ { pub fn registered(&self, _: '+ROUTE_SQL+') -> Result<crate::persistence::read_handle::ReadStatement<\'_>, crate::persistence::PersistError> { self.statement('+READ_SQL+'::H) } } } use late::Rr as RouteReads; fn renamed(db:&dyn RouteReads,():()) { let _=db.registered('+ROUTE_SQL+'::UiRunSpec); } let _ = @H@.route((), renamed);'),
+    'ATK2-a': ('E0308', 'the renamed Reads parameter is not RouteReads', 'mod late { pub(in crate::persistence) use '+READS+' as Rr; impl dyn Rr + \'_ { pub fn registered(&self, _: '+ROUTE_SQL+') -> Result<crate::persistence::read_handle::ReadStatement<\'_>, crate::persistence::PersistError> { self.statement('+READ_SQL+'::H) } } } use late::Rr as RouteReads; fn renamed(db:&dyn RouteReads,():()) { let _=db.registered('+ROUTE_SQL+'::UiRunSpec); } let _ = @H@.route((), renamed);'),
     'ATK4-a': ('E0308', 'counted only receives an integer address', 'let _: rusqlite::Result<i64> = rusqlite::Connection::query_row(@H@, "SELECT count(*) FROM questions", [], |r| r.get(0));'),
     'ATK4-b': ('E0616', 'the Statement connection field is private in rusqlite', 'let _ = inner.conn;'),
     'CTL': (0, 'a Plain helper can call max_seq on both trees', 'fn plain(db:&dyn '+READS+') { let _=crate::persistence::commands::max_seq(db); } let _ = plain;'),
@@ -132,7 +132,7 @@ pub(super) fn typed_s3_return_handle(db: &dyn crate::persistence::read_handle::R
     'ATK2-a': '''
 pub(super) mod typed_s3_alias {
     pub mod late {
-        pub use crate::persistence::read_handle::Reads as Rr;
+        pub(in crate::persistence) use crate::persistence::read_handle::Reads as Rr;
         impl dyn Rr + '_ {
             pub fn registered(&self, _: crate::persistence::query_sql::read_sql::RouteSql) -> Result<crate::persistence::read_handle::ReadStatement<'_>, crate::persistence::PersistError> {
                 self.statement(crate::persistence::query_sql::read_sql::ReadSql::H)
@@ -166,7 +166,10 @@ ENTRY_TEXTS = {
 
 ACQUISITIONS = {
     'E4': '&**@H@', 'E5': '&**tx', 'E6': 'tx.conn',
-    'E8': '{ trait Leak { fn raw(&self)->&rusqlite::Connection; } impl Leak for '+GET_TX+'<\'_> { fn raw(&self)->&rusqlite::Connection { self.conn } } tx.raw() }',
+    'E8': {
+        's2': '{ trait Leak { fn raw(&self)->&rusqlite::Connection; } impl Leak for rusqlite::Connection { fn raw(&self)->&rusqlite::Connection { self } } tx.raw() }',
+        's3': '{ trait Leak { fn raw(&self)->&rusqlite::Connection; } impl Leak for '+GET_TX+'<\'_> { fn raw(&self)->&rusqlite::Connection { self.conn } } tx.raw() }',
+    },
     'E9': '(@H@ as &dyn std::any::Any).downcast_ref::<rusqlite::Connection>().unwrap()',
 }
 DEFERRED = [{'form': 'N9', 'site': 'hoh-app get_run', 'reason': 'ADR-044 section 7 explicitly adds this port-consumption case in S5, outside S3.'}]
@@ -191,7 +194,20 @@ for form,site in PAIR_SITES:
     PAIRS.append({'form':form,'site':site,'group':group,
                   'reason':f'{mechanism}; S2 {types[0]}, S3 {types[1]}.',
                   'expected':{'s2':0 if group == 'SWITCH' else code,'s3':code}})
-    if form=='R1': PAIRS[-1]['runtime_expected']={'s2':False,'s3':True}
+    if form=='R1':
+        PAIRS[-1]['runtime_expected']={'s2':False,'s3':False}
+        PAIRS[-1]['text_expected']={'s2':False,'s3':True}
+        PAIRS[-1]['reason'] += ' M2: raw open is caught by G6 text, not by the open_reader runtime assertion.'
+    if site in ('degraded','questions','route') and form in ('E6','E9'):
+        refusal = 'E0609' if form=='E6' else 'E0605'
+        PAIRS[-1]['expected'] = {'s2':refusal,'s3':refusal}
+        PAIRS[-1]['reason'] += ' M1: the trait object has no field (E6) and cannot be cast to Any (E9).'
+    PAIRS[-1]['allowed_refusals'] = {t: [PAIRS[-1]['expected'][t]] for t in ('s2','s3')}
+    if form=='E7':
+        PAIRS[-1]['allowed_refusals'] = {t:['unsafe_code','E0512'] for t in ('s2','s3')}
+    if form=='E8' and site in ('degraded','questions'):
+        PAIRS[-1]['expected']['s2']='E0599'
+        PAIRS[-1]['allowed_refusals']={'s2':['E0599'],'s3':['E0616','E0599']}
     if form in AUXILIARY and site=='root':
         PAIRS[-1]['auxiliary_site']='ui_projection.rs (appended carrier/function)'
         PAIRS[-1]['auxiliary_text']=AUXILIARY[form]
@@ -211,6 +227,7 @@ def snippet(pair, tree):
     text = FORMS[form][2]
     if '@ACQUIRE@' in text:
         acquisition = handle if tree == 's2' and pair['group']=='SWITCH' else ACQUISITIONS[form]
+        if isinstance(acquisition, dict): acquisition = acquisition[tree]
         text = text.replace('@ACQUIRE@', acquisition)
     # S3-only entry expressions use the S2 root's own handle, retaining their read payload.
     if tree == 's2' and site=='root':
@@ -274,17 +291,25 @@ def diagnostics(log, spans):
         except json.JSONDecodeError: continue
         if not isinstance(obj,dict) or obj.get('reason')!='compiler-message' or obj['message']['level']!='error': continue
         message=obj['message']; primary=[s for s in message['spans'] if s['is_primary']]
-        inside=any(s['file_name']==region['file'] and region['first']<=s['line_start'] and s['line_end']<=region['last'] for s in primary for region in spans)
+        inside=bool(primary) and all(any(s['file_name']==region['file'] and region['first']<=s['line_start'] and s['line_end']<=region['last'] for region in spans) for s in primary)
         errors.append({'code':(message.get('code') or {}).get('code'),'message':message['message'],'primary_spans':primary,'in_insertion':inside})
     return errors
 
 
-def matches(expected, rc, errors, allowed_refusals=None):
-    if expected==0: return rc==0 and not errors
-    def expected_error(error):
-        code=error['code']
-        return error['in_insertion'] and (code==expected or (expected=='unsafe_code' and code=='E0512') or (expected=='lifetime may not live long enough' and expected in error['message']))
-    return rc==101 and bool(errors) and all(expected_error(e) for e in errors) and (expected!='unsafe_code' or any(e['code']=='unsafe_code' for e in errors))
+def malformed(error):
+    code = error['code']
+    return code in ('E0412','E0425','E0432','E0433','E0364','E0365') or (
+        code == 'E0599' and bool(re.search(r'no (?:variant|function or associated item|associated item)', error['message'])))
+
+
+def matches(expected, rc, errors, allowed=None):
+    if expected == 0: return rc == 0 and not errors
+    allowed = allowed or [expected]
+    def refusal(error):
+        return (error['in_insertion'] and not malformed(error) and
+                (error['code'] in allowed or any(code == 'lifetime may not live long enough' and code in error['message'] for code in allowed)))
+    expected_present = any(e['code'] == expected or (expected == 'lifetime may not live long enough' and expected in e['message']) for e in errors)
+    return rc == 101 and bool(errors) and expected_present and all(refusal(e) for e in errors)
 
 
 def prepare_guard(export, wrapper):
@@ -358,7 +383,7 @@ def main():
     parser.add_argument('--commit',required=True)
     parser.add_argument('--temp-parent',type=Path,required=True)
     parser.add_argument('--out',type=Path,required=True)
-    parser.add_argument('--r1-runtime',type=Path,help='candidate-bound R1 runtime observations from the slot run')
+    parser.add_argument('--r1-runtime',type=Path,help='candidate-bound raw R1 runtime and S3 G6 text observations from the slot run')
     parser.add_argument('--pairs',help='optional comma-separated form/site diagnostic subset')
     args=parser.parse_args(); root=args.root.resolve(); out=args.out.resolve(); out.mkdir(parents=True,exist_ok=False)
     script_source=Path(__file__).read_bytes(); (out/'script-source.py').write_bytes(script_source)
@@ -377,6 +402,7 @@ def main():
         export=Path(subprocess.check_output(['mktemp','-d','-p',str(args.temp_parent),f'typed-s3-{args.tree}-{slug}-XXXXXX'],text=True).strip())
         identity=(export.stat().st_dev,export.stat().st_ino)
         record=dict(pair,tree=args.tree,commit=rev,started_at=stamp,export=str(export),s2_text=snippet(pair,'s2'),s3_text=snippet(pair,'s3'))
+        record['expected_rc']={t:0 if pair['expected'][t] in (0,'G2-part5') else 101 for t in ('s2','s3')}
         record['text_diff']=''.join(difflib.unified_diff(record['s2_text'].splitlines(True),record['s3_text'].splitlines(True),fromfile='S2',tofile='S3'))
         # Registration happens before exporting or running a process. Only this exact directory is cleaned.
         with (out/'owned-directories.jsonl').open('a') as f: f.write(json.dumps(record)+'\n')
@@ -392,7 +418,11 @@ def main():
             with log.open('x') as f:
                 result=subprocess.run(argv,cwd=export,env=dict(os.environ,CARGO_TARGET_DIR=str(export/'target'),PYTHONDONTWRITEBYTECODE='1'),stdout=f,stderr=subprocess.STDOUT,timeout=180)
             errors=diagnostics(log.read_text(),spans); expected=pair['expected'][args.tree]
-            record.update(rc=result.returncode,diagnostics=errors,match=matches(expected,result.returncode,errors),log=str(log),log_sha256=hashlib.sha256(log.read_bytes()).hexdigest())
+            allowed=pair.get('allowed_refusals',{}).get(args.tree,[expected])
+            for error in errors:
+                refusal=error['code'] in allowed or any(code == 'lifetime may not live long enough' and code in error['message'] for code in allowed)
+                error['classification']='MALFORMED' if malformed(error) else ('REFUSAL' if refusal else 'UNEXPECTED')
+            record.update(rc=result.returncode,diagnostics=errors,match=matches(expected,result.returncode,errors,pair.get('allowed_refusals',{}).get(args.tree)),log=str(log),log_sha256=hashlib.sha256(log.read_bytes()).hexdigest())
             if pair['form']=='R1':
                 record['runtime_verdict']='NOT_RUN'
                 record['compile_match']=record['match']
@@ -410,6 +440,16 @@ def main():
                     runtime_match=caught==pair['runtime_expected'][args.tree]
                     record.update(runtime_observed=site,runtime_record=str(args.r1_runtime),runtime_log=observed['log'],runtime_verdict='MATCH' if runtime_match else 'MISMATCH')
                     record['match'] &= runtime_match
+                    if args.tree == 's3':
+                        text_site = observed['text_sites'][pair['site']]
+                        text_log = root / text_site['log']
+                        if hashlib.sha256(text_log.read_bytes()).hexdigest() != text_site['log_sha256']:
+                            raise ValueError('R1 text log digest differs')
+                        module, function = ('questions', 'open') if pair['site']=='questions' else ('commands', 'run_projection' if pair['site']=='root' else 'degraded_tracking')
+                        expected_problem = f'G6: Connection::open* outside the four sites: {module}::{function}::'
+                        text_match = text_site['rc']==101 and text_site['problems']==[expected_problem] and text_site['baseline_rc']==0
+                        record.update(text_observed=text_site, text_verdict='MATCH' if text_match else 'MISMATCH')
+                        record['match'] &= text_match
                 except (OSError,ValueError,KeyError) as error:
                     record.update(match=False,runtime_error=str(error))
             if pair['site']=='register':
