@@ -70,12 +70,19 @@ impl InputView {
         }
     }
 
-    /// `输入 {id} {QUEUED→…} role=… epoch=… boundary=…` and ` reason=` when one was recorded.
+    /// [`Self::line_in`] with the auto icons, as the fold tests read it.
+    #[cfg(test)]
     pub fn line(&self, id: &str) -> String {
+        self.line_in(id, super::icons::IconSet::Auto)
+    }
+
+    /// `输入 {id} {QUEUED→…} role=… epoch=… boundary=…` and ` reason=` when one was recorded; the transitions
+    /// joined by the `icons` arrow.
+    pub fn line_in(&self, id: &str, icons: super::icons::IconSet) -> String {
         let path = if self.path.is_empty() {
             "无".to_owned()
         } else {
-            self.path.join("→")
+            self.path.join(super::icons::Icon::Arrow.glyph(icons))
         };
         let epoch = self
             .role_epoch

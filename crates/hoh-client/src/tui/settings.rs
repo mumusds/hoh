@@ -1,4 +1,5 @@
 //! Local prompt settings (ADR-034). The host reads overrides again for the next Attempt.
+use super::icons::{Icon, IconSet};
 use hoh_core::{config, prompt, prompt_files};
 use ratatui::{
     Frame,
@@ -15,7 +16,10 @@ pub(super) struct Settings {
     global_root: Option<PathBuf>,
     diff: String,
     scroll: u16,
-    notice: String,
+    /// The result of a restore; before one, the browse hint drawn with the look's icons.
+    notice: Option<String>,
+    /// The override drifted: the browse hint says where the three-way view is.
+    drifted: bool,
     /// The host bundle the diff is measured against. The TUI binary uses `Bundle::current` (M3G-54).
     bundle: hoh_core::resource_bundle::Bundle,
 }
@@ -69,19 +73,13 @@ impl Settings {
             diff,
             scroll: 0,
             bundle: bundle.clone(),
-            notice: format!(
-                "{}↑↓ / PgUp PgDn 浏览 · r 恢复默认（删除 project 覆盖）· Esc 返回",
-                if reports.is_empty() {
-                    ""
-                } else {
-                    "覆盖漂移；三方对照见 diff 末尾。"
-                }
-            ),
+            notice: None,
+            drifted: !reports.is_empty(),
         })
     }
 
     pub fn restore(&mut self, root: &Path) {
-        self.notice =
+        self.notice = Some(
             match prompt_files::restore_project(root, &self.role, self.configured.as_deref()) {
                 // Ok(false) is the idempotent path: the conventional file was already absent (M3G-01).
                 Ok(false) => match self.reload_diff(root) {
@@ -96,7 +94,23 @@ impl Settings {
                     Err(e) => format!("恢复失败：{e}"),
                 },
                 Err(e) => format!("恢复失败：{e}"),
-            };
+            },
+        );
+    }
+
+    /// The hint shown until a restore: its keys with the `icons` forms of ↑↓ and the separator.
+    fn browse_notice(&self, icons: IconSet) -> String {
+        format!(
+            "{}{} / PgUp PgDn 浏览 {} r 恢复默认（删除 project 覆盖）{} Esc 返回",
+            if self.drifted {
+                "覆盖漂移；三方对照见 diff 末尾。"
+            } else {
+                ""
+            },
+            Icon::UpDown.glyph(icons),
+            Icon::Dot.glyph(icons),
+            Icon::Dot.glyph(icons),
+        )
     }
 
     /// Rebuild the diff from the files on disk. A successful restore otherwise keeps the deleted override on screen.
@@ -147,7 +161,7 @@ impl Settings {
         );
     }
 
-    pub fn draw(&self, frame: &mut Frame, area: Rect) {
+    pub fn draw(&self, frame: &mut Frame, area: Rect, icons: IconSet) {
         frame.render_widget(Clear, area);
         let block = Block::new()
             .borders(Borders::ALL)
@@ -159,7 +173,11 @@ impl Settings {
             ratatui::layout::Constraint::Min(0),
         ])
         .areas(inside);
-        frame.render_widget(Paragraph::new(self.notice.as_str()), notice);
+        let text = self
+            .notice
+            .clone()
+            .unwrap_or_else(|| self.browse_notice(icons));
+        frame.render_widget(Paragraph::new(text), notice);
         frame.render_widget(
             Paragraph::new(self.diff.as_str()).scroll((self.scroll, 0)),
             body,

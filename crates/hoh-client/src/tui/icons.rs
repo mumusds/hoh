@@ -42,6 +42,7 @@ pub enum Icon {
 
 impl Icon {
     /// Every icon, for the tests that check both forms of each.
+    #[cfg(test)]
     pub const ALL: [Icon; 5] = [
         Icon::UpDown,
         Icon::Arrow,

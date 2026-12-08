@@ -671,6 +671,11 @@ fn terminal_mouse(app: &mut App) -> Result<bool, u8> {
 fn run_with(mut app: App, state: &State, conn: &Conn, mut link: Option<Link>) -> u8 {
     // The shell only restores the terminal: nothing else says a signal (the design correction, rule 2).
     state.mark_said();
+    // NO_COLOR is read once, here, and passed down as the style set; drawing never reads the environment
+    // (ADR-041 decision 80).
+    app.set_color(style::Look::color_from(
+        std::env::var_os("NO_COLOR").as_deref(),
+    ));
     let (signal, resized) = (state.signal(), state.resized());
     terminal::restore_on_panic();
     let mouse = match terminal_mouse(&mut app) {
