@@ -795,8 +795,8 @@ def dependency_checks(metadata: dict, hits: list, feature_allow: dict | None = N
     # A feature can compile code clippy never sees (`cfg(not(feature = …))` against an all-features lint, or the
     # reverse) and can switch on dependency APIs (M2T01R-35). CR-045 allows one empty feature; `--all-features` above
     # still enables it, so a non-empty value shows up in the dependency feature checks. A member can also turn that
-    # feature on for every workspace build by listing it on a dependency of hoh-app, or drop a target out of the
-    # default build with required-features (CR-045).
+    # feature on for every workspace build by listing it on a dependency of hoh-app; any non-empty required-features
+    # is a hit (CR-057: cargo refuses the integration check's `--test '*'` for such a target).
     record_member_features(packages, members, feature_allow, hits)
     record_hoh_app_dependency_features(packages, members, hits)
     record_required_features(packages, members, hits)
