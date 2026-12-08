@@ -397,10 +397,21 @@ impl Unwritten {
     fn lock(&self) -> std::sync::MutexGuard<'_, UnwrittenParts> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Keeps the end facts in `parts` of `attempt`; native bodies are never retained (FLAKE-25).
+    /// Keeps eligible end facts in queue order; native bodies are never retained (FLAKE-25). When the caller
+    /// supplies bodies too, their later completions must stay unrecorded with them (R-100), not enter the end
+    /// transaction's write/count snapshot. The drain also applies this rule before handing over its facts.
     pub(super) fn keep(&self, attempt: &str, epoch: i64, parts: Vec<PublicPart>) {
         let mut kept = self.lock();
-        for part in parts.into_iter().filter(PublicPart::is_end_fact) {
+        let mut bodies = std::collections::BTreeSet::new();
+        for part in parts {
+            let block = (part.native_stream.clone(), part.block_key.clone());
+            if !part.is_end_fact() {
+                bodies.insert(block);
+                continue;
+            }
+            if part.complete && bodies.contains(&block) {
+                continue;
+            }
             if !kept
                 .parts
                 .iter()

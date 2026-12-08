@@ -1947,7 +1947,7 @@ struct LossState {
     /// Parts handed to the queue and not yet settled by the drain, in queue order.
     queued: std::collections::VecDeque<Queued>,
     /// End facts lost before the drain could store them (FLAKE-25).
-    lost_facts: Vec<PublicPart>,
+    lost_facts: Vec<(u64, PublicPart)>,
     next: u64,
 }
 #[derive(Debug)]
@@ -1958,6 +1958,8 @@ struct Queued {
     native_stream: String,
     native_item_id: String,
     part: u64,
+    /// The persisted block within this attempt and native stream; delta and completion occurrence IDs may differ.
+    block_key: String,
     /// The part is itself a native gap (a stream the agent left unfinished), not a body.
     gap: bool,
     /// The part, when its fact must survive an interrupted drain (FLAKE-25).
@@ -2004,6 +2006,7 @@ impl Loss {
             native_stream: part.native_stream.clone(),
             native_item_id: part.native_item_id.clone(),
             part: part.part,
+            block_key: part.block_key.clone(),
             gap: part.kind == PublicKind::Gap,
             fact: part.is_end_fact().then(|| part.clone()),
         });
@@ -2069,15 +2072,31 @@ impl Loss {
         } else {
             s.summary.unrecorded += 1;
             if part.is_end_fact() {
-                s.lost_facts.push(part.clone());
+                let queued_id = s
+                    .queued
+                    .iter()
+                    .find(|item| {
+                        item.native_stream == part.native_stream
+                            && item.native_item_id == part.native_item_id
+                            && item.part == part.part
+                    })
+                    .map(|item| item.id);
+                let id = queued_id.unwrap_or_else(|| {
+                    let id = s.next;
+                    s.next += 1;
+                    id
+                });
+                s.lost_facts.push((id, part.clone()));
             }
         }
         s.summary.note(part.received_offset, part.text.len() as u64);
     }
     fn lost(&self, part: &PublicPart) {
         let mut s = self.state();
+        let id = s.next;
+        s.next += 1;
         if part.is_end_fact() {
-            s.lost_facts.push(part.clone());
+            s.lost_facts.push((id, part.clone()));
         }
         s.summary.unrecorded += 1;
         s.summary.note(part.received_offset, part.text.len() as u64);
@@ -2099,13 +2118,30 @@ impl Loss {
     }
     /// End facts not stored: lost before the drain had them, or still queued (the drain is gone when this is read).
     /// The host keeps them for the attempt's end (FLAKE-25, extending CR-054 section 3.6)
-    /// (`Store::keep_unwritten_public`); one the writer stored after all is stored once.
+    /// (`Store::keep_unwritten_public`); one the writer stored after all is stored once. A completion, empty or
+    /// generated text, cannot overtake an unsettled body of its block (R-100). Keep the queue order of lost facts
+    /// too: a cancelled send may have removed the completion from `queued`. Exclusion never settles either part;
+    /// both remain in the end gap's count, and no body text is retained here.
     pub fn unsettled_facts(&self) -> Vec<PublicPart> {
         let s = self.state();
         s.lost_facts
             .iter()
-            .cloned()
-            .chain(s.queued.iter().filter_map(|item| item.fact.clone()))
+            .map(|(id, part)| (*id, part))
+            .chain(
+                s.queued
+                    .iter()
+                    .filter_map(|item| item.fact.as_ref().map(|part| (item.id, part))),
+            )
+            .filter(|(id, part)| {
+                !part.complete
+                    || !s.queued.iter().any(|body| {
+                        body.id < *id
+                            && body.fact.is_none()
+                            && body.native_stream == part.native_stream
+                            && body.block_key == part.block_key
+                    })
+            })
+            .map(|(_, part)| part.clone())
             .collect()
     }
 }
@@ -2124,7 +2160,7 @@ impl Drop for Ticket<'_> {
             {
                 s.summary.unrecorded += 1;
                 s.summary.note(item.offset, item.bytes);
-                s.lost_facts.extend(item.fact);
+                s.lost_facts.extend(item.fact.map(|part| (item.id, part)));
             }
         }
     }

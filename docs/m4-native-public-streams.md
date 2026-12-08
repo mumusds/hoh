@@ -89,7 +89,11 @@ attempt、run、task、role、role_epoch、session、config_revision、spec 与 
 只有 inactivity 暂停 `DB_BUSY` 本地阻塞时间，已累计的 quiet 时间保留；进程结束、取消、期限和预算继续推进。
 进程结束后最多等待公开队列一秒，未完成则在原结束事务中写 gap，并附上排队未写的部分；恢复也保留已提交正文并写 gap。
 FLAKE-25：排队未写的 gap 是无正文事实，结束事务以排水原本使用的同一原生部件身份补写；排水先提交过就不重复。
-同样接管登记、生成的诊断/帧计数、空工具边界、空活动及生成的 `final_answer_replaced` / `final_answer_blocked` 通知；
+同样接管登记、生成的诊断/帧计数、所有空部件（含空消息、完成标记、工具边界和活动）及生成的
+`final_answer_replaced` / `final_answer_blocked` 通知；空部件只带元数据或边界，不带原生正文。
+FLAKE25-R-100：若同一 Attempt、原生流、块（`block_key`，增量与完成帧的 `native_item_id` 可以不同）前面仍有
+排队未写的正文，则该块的 `complete=true` 部件无论是否为空都不移交结束事务补写；正文和完成部件都继续计入
+`unrecorded_parts`，完成部件也不进入 F3-05 的已写扣减快照。其它无正文事实照常接管。
 普通正文（包括原生错误文本）仍不在结束事务补写，继续计入结束 gap。结束 gap 的 `unrecorded_parts` 和 `dropped_bytes` 扣除该事务实际
 确认已写的保留部件（F3-05），错误 epoch 或未写部件不扣除。使用本事务读取的保留快照，后续保留或淘汰不会改变该计数。
 这一秒里排水用前 800 ms，余下时间向写者核对排队的部分哪些已经提交（DC-C5SSE-END）；核对在一秒内得到回答时计数精确，
