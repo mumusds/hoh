@@ -1133,9 +1133,12 @@ fn test_016_04_f_ascii_icons_draw_no_glyph_outside_ascii_but_borders_and_text() 
 /// TEST-016-04 (g): rows actually cut keep to the frame and, with `ui.icons = "ascii"`, draw nothing outside
 /// printable ASCII but the Chinese UI text and box borders: the BLOCKED Run's row (its goal wider than every frame)
 /// in the workspace and in the Run picker, R's input row (its rejection reason wider than every frame) and R's factual
-/// status rows (the branch too wide for them, left to the Status page). Each cut row ends in the ellipsis of its look
-/// (`...` in ascii, `…` in auto, so the check is not vacuous) and loses its tail; widths by the committed table, one
-/// grapheme at a time.
+/// status rows. Each cut row ends in the ellipsis of its look (`...` in ascii, `…` in auto, so the check is not
+/// vacuous) and loses its tail. The status rows never cut a field: the branch, wider than every frame, is left out
+/// and named on the Status page, and the rows end in `<ellipsis> 状态页` where that hint fits (it does not at 120,
+/// where the rows are full: `render_factual_lines` adds it only when it fits), so they must never draw the branch,
+/// must end in the hint where they draw it, and must draw it at some width in each look. Widths by the committed
+/// table, one grapheme at a time.
 #[test]
 fn test_016_04_g_cut_rows_keep_to_the_frame_and_to_ascii() {
     let table = crate::width::Intersection::embedded().expect("embedded width tables");
@@ -1150,38 +1153,68 @@ fn test_016_04_g_cut_rows_keep_to_the_frame_and_to_ascii() {
             .into_iter()
             .filter(|s| s.what == "timeline"),
     );
+    let mut hinted = Vec::new();
     for shot in &shots {
         let ellipsis = Icon::Ellipsis.glyph(shot.look.icons);
         let grid: Vec<Vec<(u16, String)>> = (0..HEIGHT).map(|y| shot.cells(y)).collect();
         let bounds = border(&grid);
         let cut: Vec<(u16, String)> = (0..HEIGHT)
             .map(|y| (y, shot.row(y)))
-            .filter(|(_, row)| {
-                row.contains("R-000000") || row.contains("输入 in-1") || row.contains("状态页")
-            })
+            .filter(|(_, row)| row.contains("R-000000") || row.contains("输入 in-1"))
             .collect();
-        let wanted = if shot.what == "timeline" { 2 } else { 1 };
-        if cut.len() != wanted {
+        if cut.len() != 1 {
             failures.push(format!(
-                "{}: {} cut rows, not {wanted}:\n{}",
+                "{}: {} cut rows, not 1:\n{}",
                 shot.name(),
                 cut.len(),
                 shot.joined()
             ));
         }
-        for (y, row) in &cut {
+        // The factual status rows: from the one holding R's phase down to the row above the editor.
+        let status: Vec<(u16, String)> = if shot.what == "timeline" {
+            match (0..HEIGHT).find(|y| shot.row(*y).contains("BLOCKED [#]/无")) {
+                Some(first) => (first..HEIGHT - 2).map(|y| (y, shot.row(y))).collect(),
+                None => {
+                    failures.push(format!(
+                        "{}: no status row:\n{}",
+                        shot.name(),
+                        shot.joined()
+                    ));
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let mut rows: Vec<(u16, String, bool)> =
+            cut.into_iter().map(|(y, row)| (y, row, true)).collect();
+        rows.extend(status.into_iter().map(|(y, row)| (y, row, false)));
+        for (y, row, is_cut) in &rows {
             let text = row.trim_end().trim_end_matches('│').trim_end();
-            let tail = if row.contains("状态页") {
-                // The status rows' omitted-field hint: the ellipsis names what the Status page lists.
-                format!("{ellipsis} 状态页")
+            if *is_cut {
+                if !text.ends_with(ellipsis) || text.contains("-END") {
+                    failures.push(format!(
+                        "{}: row {y} is not cut with {ellipsis:?}: {row:?}",
+                        shot.name()
+                    ));
+                }
             } else {
-                ellipsis.to_owned()
-            };
-            if !text.ends_with(&tail) || text.contains("-END") {
-                failures.push(format!(
-                    "{}: row {y} is not cut with {tail:?}: {row:?}",
-                    shot.name()
-                ));
+                let hint = format!("{ellipsis} 状态页");
+                if text.contains("branch-") || text.contains("-END") {
+                    failures.push(format!(
+                        "{}: status row {y} draws the branch: {row:?}",
+                        shot.name()
+                    ));
+                }
+                if text.contains("状态页") {
+                    hinted.push(shot.look);
+                    if !text.ends_with(&hint) {
+                        failures.push(format!(
+                            "{}: status row {y} does not end in {hint:?}: {row:?}",
+                            shot.name()
+                        ));
+                    }
+                }
             }
             let used: usize = grid[usize::from(*y)]
                 .iter()
@@ -1199,6 +1232,13 @@ fn test_016_04_g_cut_rows_keep_to_the_frame_and_to_ascii() {
                     failures.push(format!("{}: ({x},{y}) draws {g:?}: {row:?}", shot.name()));
                 }
             }
+        }
+    }
+    for look in LOOKS {
+        if !hinted.contains(&look) {
+            failures.push(format!(
+                "{look:?}: no status row ends in the Status page hint at any width"
+            ));
         }
     }
     failures.truncate(60);
