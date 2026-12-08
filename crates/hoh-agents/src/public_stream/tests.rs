@@ -2417,3 +2417,68 @@ async fn test_011_05_flake25_closed_and_cancelled_sends_keep_their_end_facts() {
         );
     }
 }
+
+/// R-100: handover observes queue order and persisted block identity, for empty and generated completion facts.
+/// A missing body suppresses only its own later completion; settling that body releases the same original fact.
+#[tokio::test]
+async fn test_011_05_flake25_fix1_handover_keeps_completion_order_and_block_identity() {
+    for generated in [false, true] {
+        for same_stream in [false, true] {
+            for same_block in [false, true] {
+                for body_first in [false, true] {
+                    let (publisher, _receiver) =
+                        channel(Mode::Pi, &testing::admitted(Transport::Rpc));
+                    let loss = publisher.loss();
+                    let mut body = gap(Mode::Pi, 0, "unused");
+                    body.kind = PublicKind::Message;
+                    body.activity = None;
+                    body.text = "body".into();
+                    body.native_item_id = "message/delta".into();
+                    body.block_key = "message".into();
+                    let mut fact = body.clone();
+                    fact.native_item_id = "message/end".into();
+                    fact.complete = true;
+                    fact.text = if generated {
+                        "Answer blocked".into()
+                    } else {
+                        String::new()
+                    };
+                    fact.activity = generated.then(|| "final_answer_blocked".into());
+                    if !same_stream {
+                        fact.native_stream = "other-stream".into();
+                    }
+                    if !same_block {
+                        fact.block_key = "other-block".into();
+                    }
+                    assert!(!body.is_end_fact() && fact.is_end_fact());
+                    for part in if body_first {
+                        [body.clone(), fact.clone()]
+                    } else {
+                        [fact.clone(), body.clone()]
+                    } {
+                        publisher.send(part).await.expect("queued");
+                    }
+                    let blocked = body_first && same_stream && same_block;
+                    assert_eq!(
+                        loss.unsettled_facts(),
+                        if blocked { vec![] } else { vec![fact.clone()] },
+                        "completion handover: generated={generated}, stream={same_stream}, block={same_block}, body_first={body_first}"
+                    );
+                    assert_eq!(
+                        loss.summary().unrecorded,
+                        2,
+                        "filtering never settles a part"
+                    );
+                    loss.settle_native(&[hoh_core::public_output::CommittedPart {
+                        native_stream: body.native_stream,
+                        native_item_id: body.native_item_id,
+                        part: body.part,
+                        gap: false,
+                    }]);
+                    assert_eq!(loss.unsettled_facts(), vec![fact]);
+                    assert_eq!(loss.summary().unrecorded, 1);
+                }
+            }
+        }
+    }
+}

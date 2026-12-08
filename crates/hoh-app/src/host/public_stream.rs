@@ -2096,6 +2096,142 @@ mod tests {
             }
         }
 
+        /// A real host store for the handover path: `shared: None` would hide premature retention (R-151).
+        fn shared_store(store: Store, root: PathBuf) -> Arc<super::super::Shared> {
+            use super::super::super::{NoHostFaults, artifact_search, artifacts, http, processes};
+            Arc::new(super::super::Shared {
+                store,
+                artifact_cache: artifacts::Cache::default(),
+                readers: Mutex::new(Vec::new()),
+                project_id: "p".into(),
+                token: String::new(),
+                port: 0,
+                hooks: Arc::new(NoHostFaults),
+                stop: tokio::sync::watch::channel(false).1,
+                subscribers: AtomicUsize::new(0),
+                opened: AtomicUsize::new(0),
+                commands_posted: AtomicUsize::new(0),
+                cgroups: None,
+                root,
+                me: None,
+                held: Arc::new(processes::HeldBook::default()),
+                search_cache: artifact_search::SearchValidationCache::new(),
+                sse_stats: http::SseHostStats::default(),
+                collect_in_artifact_search: Mutex::new(None),
+                before_artifact_search_file_open: Mutex::new(None),
+                input_file_before_verify: Mutex::new(None),
+            })
+        }
+
+        /// R-151 / F3-05: finish has begun while both parts are queued. Its drain then commits one fact, with
+        /// either its reply settled normally or lost until settle_native. A held body still exhausts the budget.
+        /// The already-settled fact must never enter Unwritten and be subtracted again by the end transaction.
+        #[tokio::test]
+        async fn test_011_05_flake25_fix1_settled_fact_is_not_handed_over_or_subtracted_twice() {
+            for settle_reply in [true, false] {
+                let dir = tempfile::tempdir().expect("dir");
+                let (store, _) = open_store(&dir, Arc::new(PublicJobs::new())).await;
+                let shared = shared_store(store, dir.path().to_path_buf());
+                let (publisher, mut receiver) = open_channel();
+                let mut fact = message("fact", "");
+                fact.kind = PublicKind::Activity;
+                fact.activity = Some("auto_retry_end".into());
+                publisher.send(fact.clone()).await.expect("fact queued");
+                publisher
+                    .send(message("body", "body"))
+                    .await
+                    .expect("body queued");
+                drop(publisher);
+                let loss = receiver.loss.clone();
+                let gate = Arc::new(tokio::sync::Notify::new());
+                let in_gate = gate.clone();
+                let in_shared = shared.clone();
+                let task = tokio::spawn(async move {
+                    in_gate.notified().await;
+                    let pending = receiver.recv().await.expect("fact received");
+                    in_shared
+                        .store
+                        .record_public("a", 1, pending.part.clone())
+                        .await
+                        .expect("fact commits");
+                    if settle_reply {
+                        receiver.loss.settled();
+                    }
+                    // Hold the remaining body, so only finish's actual drain budget can stop this task.
+                    let _held = receiver;
+                    std::future::pending::<()>().await;
+                    Ok(())
+                });
+                let mut drain = drain_of(task, loss.clone());
+                drain.shared = Some(shared.clone());
+                let finish = drain.finish(Some(&shared.store));
+                tokio::pin!(finish);
+                tokio::select! {
+                    biased;
+                    _ = &mut finish => panic!("the gated drain cannot finish"),
+                    () = std::future::ready(()) => {}
+                }
+                gate.notify_one();
+                let gap = finish.await.expect("body remains unwritten");
+                assert_eq!(
+                    gap.unrecorded_parts, 1,
+                    "only the body, settle_reply={settle_reply}"
+                );
+                assert_eq!(gap.unrecorded_upper_bound, None);
+                assert!(loss.unsettled_facts().is_empty(), "the fact was settled");
+                assert_eq!(
+                    shared.store.debug_unwritten_public_count("a"),
+                    0,
+                    "FLAKE25-R-151: an already-settled fact must not remain in Unwritten, settle_reply={settle_reply}"
+                );
+                shared
+                    .store
+                    .runner_finished(
+                        "a",
+                        hoh_core::persistence::Ending {
+                            success: false,
+                            detail: "PROTOCOL_INCOMPLETE".into(),
+                            class: hoh_core::retry::FailureClass::Decision,
+                            at: hoh_core::time::parse_rfc3339("2026-12-07T00:00:01Z")
+                                .expect("time"),
+                            draw: 0,
+                            observed: hoh_core::persistence::Observed {
+                                public_end_gap: Some(gap),
+                                ..Default::default()
+                            },
+                            unknown_effect: false,
+                        },
+                    )
+                    .await
+                    .expect("attempt ends");
+                let events = shared
+                    .store
+                    .reader()
+                    .expect("reader")
+                    .events("r")
+                    .expect("events");
+                let end = events
+                    .iter()
+                    .find(|(kind, p)| {
+                        kind == "public.gap" && p["reason"] == super::super::INTERRUPTED
+                    })
+                    .expect("end gap");
+                assert_eq!(
+                    end.1["unrecorded_parts"], 1,
+                    "FLAKE25-R-151: a settled fact retained in Unwritten is subtracted twice, settle_reply={settle_reply}"
+                );
+                assert_eq!(end.1["dropped_bytes"], 4);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|(_, p)| p["native_item_id"] == "fact")
+                        .count(),
+                    1
+                );
+                assert!(!events.iter().any(|(_, p)| p["native_item_id"] == "body"));
+            }
+        }
+
         /// The host wrote exactly one upper-bound line on its stderr since the test began, naming the count and why
         /// (C5SSE-R-450).
         fn assert_one_upper_bound_line(count: &str, why: &str) {

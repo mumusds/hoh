@@ -1462,6 +1462,17 @@ impl Writer {
         self.unwritten.keep(attempt, epoch, parts);
     }
 
+    /// Debug-only observation of the real handover store (FLAKE25-R-151).
+    #[cfg(debug_assertions)]
+    pub(super) fn unwritten_count(&self, attempt: &str) -> usize {
+        self.unwritten
+            .lock()
+            .parts
+            .iter()
+            .filter(|(_, a, _, _)| a == attempt)
+            .count()
+    }
+
     /// What [`Unwritten`] keeps for `attempt` (tests).
     #[cfg(test)]
     pub(super) fn unwritten_of(&self, attempt: &str) -> Vec<(i64, PublicPart)> {

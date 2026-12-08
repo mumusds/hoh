@@ -849,6 +849,11 @@ pub(super) fn ended(
 /// by the product's attempt jobs, through the dispatch admission like every attempt.
 #[cfg(debug_assertions)]
 impl super::Store {
+    /// Number of facts retained for the attempt's end, for real-store drain handover tests (R-151).
+    pub fn debug_unwritten_public_count(&self, attempt: &str) -> usize {
+        self.writer.unwritten_count(attempt)
+    }
+
     pub async fn debug_seed_public_attempt(
         &self,
         db: &std::path::Path,
