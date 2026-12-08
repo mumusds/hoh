@@ -2231,7 +2231,9 @@ class ProcessLifecycle(unittest.TestCase):
     def test_termination_kills_stubborn_grandchild(self):
         with tempfile.TemporaryDirectory() as d:
             r=Path(d);pidfile=r/'pid'
-            child='import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); open('+repr(str(pidfile))+',"w").write(str(os.getpid())); time.sleep(60)'
+            # The pid file appears whole or not at all (written under another name, then renamed): open(...,"w") alone
+            # creates it empty before the write, and a reader polling exists() could read '' (FLAKE-27).
+            child='import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); open('+repr(str(pidfile)+'.tmp')+',"w").write(str(os.getpid())); os.replace('+repr(str(pidfile)+'.tmp')+','+repr(str(pidfile))+'); time.sleep(60)'
             parent='import subprocess,sys,time; subprocess.Popen([sys.executable,"-c",'+repr(child)+']);time.sleep(60)'
             proc=subprocess.Popen([sys.executable,'-c',parent],cwd=r,start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             try:
