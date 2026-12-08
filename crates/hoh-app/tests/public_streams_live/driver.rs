@@ -2670,7 +2670,7 @@ mod tests {
     #[test]
     fn s2c2_driver_reads_the_selected_families_from_the_products_manifest() {
         use hoh_agents::compat::{
-            self, Agent, AgentEntry, CompatManifest, Suite, SuiteCase, SuiteStatus, Transport,
+            self, Agent, AgentEntry, Suite, SuiteCase, SuiteStatus, Transport,
         };
         let case = |name: String, status| SuiteCase { case: name, status };
         let entry = |cases: Vec<SuiteCase>| AgentEntry {
@@ -2693,10 +2693,7 @@ mod tests {
         let selection = |transport, family: &str| {
             compat::public::case_name(transport, family, compat::public::FAMILY_SELECTION)
         };
-        let manifest = |cases: Vec<SuiteCase>| {
-            serde_json::to_value(CompatManifest::new([(Agent::Codex, entry(cases))].into()))
-                .expect("manifest")
-        };
+        let manifest = |cases: Vec<SuiteCase>| written(Agent::Codex, &entry(cases));
         let held = manifest(vec![
             case("probe".into(), SuiteStatus::Pass),
             case(
@@ -2736,24 +2733,102 @@ mod tests {
         assert!(selected_families(&Value::Null, "codex").is_empty());
     }
 
+    /// The manifest the product writes for `agent`'s `entry`, as `.hoh/compat-manifest.json` holds it: hoh-core
+    /// `compat_manifest::replaced` (the host's register and suite publication, hoh-app compat.rs:58-64) over the entry
+    /// serialised by its own type, written by `serde_json::to_vec_pretty` and read back as the driver reads the file.
+    fn written(agent: hoh_agents::compat::Agent, entry: &hoh_agents::compat::AgentEntry) -> Value {
+        let manifest = hoh_core::compat_manifest::replaced(
+            None,
+            agent.as_str(),
+            &serde_json::to_value(entry).expect("entry"),
+            "2026-12-08T00:00:00Z",
+        )
+        .expect("the product writes a schema-valid manifest");
+        serde_json::from_slice(&serde_json::to_vec_pretty(&manifest).expect("bytes")).expect("json")
+    }
+
+    /// S2C2-F-COMPAT: decision 4 reads the manifest the PRODUCT writes (`agents.<agent>`, not a hand-made `entries`
+    /// list): an entry at the snapshot's paths with its hashes and version line whose suite the product calls Verified
+    /// holds; a moved implementation, another hash or version, a suite the product calls Failed, Undecided or Pending
+    /// (FAIL, NOT_RUN that ran, NOT_RUN never run) or recorded under another suite set, no entry for the agent, the
+    /// old hand-made shape and no manifest are `compat_pending`.
     #[test]
-    fn driver_compat_entry_must_carry_the_snapshots_identity() {
+    fn s2c2_fix1_driver_compat_reads_the_manifest_the_product_writes() {
+        use hoh_agents::compat::{self, Agent, AgentEntry, Suite, SuiteStatus, Transport};
         let snap = Snapshot {
             root: PathBuf::from("/s/snap-1"),
-            registration: json!({"agents": {"pi": {"launcher_relpath": "bin/pi", "implementation_relpath": "pi/cli.js",
-                "launcher_sha256": "l", "implementation_sha256": "i", "version_line": "1.8.0"}}}),
+            registration: json!({"agents": {"pi": {"launcher_relpath": "bin/pi",
+                "implementation_relpath": "pi/cli.js", "launcher_sha256": "a".repeat(64),
+                "implementation_sha256": "b".repeat(64), "version_line": "1.8.0"}}}),
         };
-        let entry = json!({"agent": "pi", "launcher_path": "/s/snap-1/bin/pi", "implementation_path": "/s/snap-1/pi/cli.js",
-                           "launcher_sha256": "l", "implementation_sha256": "i", "cli_version": "1.8.0"});
-        assert_eq!(
-            compat_holds(&json!({"entries": [entry.clone()]}), &snap, "pi"),
-            Ok(())
+        let entry = AgentEntry {
+            cli_version: "1.8.0".into(),
+            launcher_path: "/s/snap-1/bin/pi".into(),
+            launcher_sha256: "a".repeat(64),
+            implementation_path: "/s/snap-1/pi/cli.js".into(),
+            implementation_sha256: "b".repeat(64),
+            transport: Transport::Rpc,
+            help_sha256: "c".repeat(64),
+            schema_sha256: None,
+            capabilities: BTreeMap::new(),
+            suite: Suite {
+                status: SuiteStatus::Pass,
+                fixture_set_sha256: compat::SUITE_SET_SHA256.clone(),
+                run_at: Some(Some("2026-12-08T00:00:00Z".into())),
+                cases: Some(Vec::new()),
+            },
+        };
+        let holds = |e: &AgentEntry| compat_holds(&written(Agent::Pi, e), &snap, "pi");
+        assert_eq!(holds(&entry), Ok(()), "{}", written(Agent::Pi, &entry));
+        let pending = |label: &str, e: AgentEntry| {
+            let got = holds(&e);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|why| why.starts_with("compat_pending")),
+                "{label}: {got:?}"
+            );
+        };
+        let with = |change: &dyn Fn(&mut AgentEntry)| {
+            let mut e = entry.clone();
+            change(&mut e);
+            e
+        };
+        pending(
+            "moved",
+            with(&|e| e.implementation_path = "/u/.pi/agent/install/cli.js".into()),
         );
-        let mut moved = entry;
-        moved["implementation_path"] = json!("/u/.pi/agent/install/cli.js");
+        pending(
+            "launcher hash",
+            with(&|e| e.launcher_sha256 = "d".repeat(64)),
+        );
+        pending("version", with(&|e| e.cli_version = "1.8.1".into()));
+        pending("suite FAIL", with(&|e| e.suite.status = SuiteStatus::Fail));
+        pending(
+            "suite NOT_RUN that ran",
+            with(&|e| e.suite.status = SuiteStatus::NotRun),
+        );
+        pending(
+            "suite NOT_RUN never run",
+            with(&|e| {
+                e.suite.status = SuiteStatus::NotRun;
+                e.suite.run_at = None;
+            }),
+        );
+        pending(
+            "another suite set",
+            with(&|e| e.suite.fixture_set_sha256 = "e".repeat(64)),
+        );
         assert!(
-            compat_holds(&json!({"entries": [moved]}), &snap, "pi")
-                .is_err_and(|e| e.starts_with("compat_pending"))
+            compat_holds(&written(Agent::Codex, &entry), &snap, "pi")
+                .is_err_and(|why| why.starts_with("compat_pending")),
+            "no entry for pi"
+        );
+        let hand = json!({"entries": [{"agent": "pi", "launcher_path": "/s/snap-1/bin/pi",
+            "implementation_path": "/s/snap-1/pi/cli.js", "launcher_sha256": "a".repeat(64),
+            "implementation_sha256": "b".repeat(64), "cli_version": "1.8.0"}]});
+        assert!(
+            compat_holds(&hand, &snap, "pi").is_err(),
+            "the hand-made shape"
         );
         assert!(compat_holds(&Value::Null, &snap, "pi").is_err());
     }
