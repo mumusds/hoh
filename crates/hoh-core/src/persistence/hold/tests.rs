@@ -9,6 +9,7 @@ use crate::persistence::{
     SubmitCommand, selftest,
 };
 use crate::protocol::RunState;
+use crate::source_tree::skip_rust_literal_or_comment;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -527,29 +528,18 @@ fn product_sources() -> R<Vec<(PathBuf, String)>> {
 /// [`product_sources`] of the workspace whose `crates/` directory is `crates` (a fixture tree in the guards' own tests).
 fn product_sources_in(crates: &Path) -> R<Vec<(PathBuf, String)>> {
     let mut found = Vec::new();
-    let mut stack = vec![
-        crates.join("hoh-core/src"),
-        crates.join("hoh-app/src"),
-        crates.join("hoh-agents/src"),
-        crates.join("hoh-client/src"),
-    ];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs")
-                && path.file_name().is_some_and(|n| n != "tests.rs")
-            {
-                let text = std::fs::read_to_string(&path)?;
-                // The guards read no source with a character no Rust token holds (M4T06S2-500): they refuse it.
-                let unknown =
-                    unknown_characters(&path.display().to_string(), &text, &rust_tokens(&text));
-                if !unknown.is_empty() {
-                    return Err(unknown.join("\n").into());
-                }
-                found.push((path, product_view(&text)));
+    for krate in ["hoh-core", "hoh-app", "hoh-agents", "hoh-client"] {
+        // Test code is left out by the guards' one classifier (CR-058): `tests.rs`, the files of the modules declared
+        // under `#[cfg(test)]` and everything under their directories.
+        for path in crate::source_tree::product_files(&crates.join(krate).join("src"))? {
+            let text = std::fs::read_to_string(&path)?;
+            // The guards read no source with a character no Rust token holds (M4T06S2-500): they refuse it.
+            let unknown =
+                unknown_characters(&path.display().to_string(), &text, &rust_tokens(&text));
+            if !unknown.is_empty() {
+                return Err(unknown.join("\n").into());
             }
+            found.push((path, product_view(&text)));
         }
     }
     found.sort();
@@ -608,104 +598,6 @@ fn code_find(text: &str, needle: &str) -> Option<usize> {
             return Some(i);
         }
         i += text[i..].chars().next().map_or(1, char::len_utf8);
-    }
-    None
-}
-
-/// Skip a Rust string, raw string, char literal, or comment starting at `i` in `text`.
-fn skip_rust_literal_or_comment(text: &str, i: usize) -> Option<usize> {
-    let b = text.as_bytes();
-    let n = b.len();
-    if i >= n {
-        return None;
-    }
-    // Line comment `// ... \n`.
-    if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
-        let mut j = i + 2;
-        while j < n && b[j] != b'\n' {
-            j += 1;
-        }
-        return Some(j);
-    }
-    // Nested block comment `/* ... */`.
-    if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
-        let mut j = i + 2;
-        let mut depth = 1usize;
-        while j + 1 < n && depth > 0 {
-            if b[j] == b'/' && b[j + 1] == b'*' {
-                depth += 1;
-                j += 2;
-            } else if b[j] == b'*' && b[j + 1] == b'/' {
-                depth -= 1;
-                j += 2;
-            } else {
-                j += 1;
-            }
-        }
-        return Some(j);
-    }
-    // Raw string `r#"..."#` or `br#"..."#` (only at identifier start).
-    let prev_ident = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-    if !prev_ident && (b[i] == b'r' || (b[i] == b'b' && i + 1 < n && b[i + 1] == b'r')) {
-        let mut j = if b[i] == b'b' { i + 2 } else { i + 1 };
-        let mut hashes = 0usize;
-        while j < n && b[j] == b'#' {
-            hashes += 1;
-            j += 1;
-        }
-        if j < n && b[j] == b'"' {
-            j += 1;
-            while j < n {
-                if b[j] == b'"' {
-                    let mut k = j + 1;
-                    let mut got = 0usize;
-                    while got < hashes && k < n && b[k] == b'#' {
-                        got += 1;
-                        k += 1;
-                    }
-                    if got == hashes {
-                        return Some(k);
-                    }
-                }
-                j += 1;
-            }
-            return Some(n);
-        }
-    }
-    // Normal or byte string `"..."` / `b"..."`.
-    if b[i] == b'"' || (!prev_ident && b[i] == b'b' && i + 1 < n && b[i + 1] == b'"') {
-        let mut j = if b[i] == b'b' { i + 2 } else { i + 1 };
-        while j < n {
-            if b[j] == b'\\' {
-                j += 2;
-            } else if b[j] == b'"' {
-                return Some(j + 1);
-            } else {
-                j += 1;
-            }
-        }
-        return Some(n);
-    }
-    // Char literal `'a'`, `'\n'`, `'\''`, `'\u{...}'` (never lifetimes like `'a`).
-    if b[i] == b'\'' && i + 2 < n {
-        if b[i + 1] == b'\\' {
-            let mut j = i + 2;
-            let limit = (i + 16).min(n);
-            if j < limit {
-                j += 1;
-            }
-            while j < limit {
-                if b[j] == b'\'' {
-                    return Some(j + 1);
-                }
-                j += 1;
-            }
-        } else if let Some(ch) = text[i + 1..].chars().next() {
-            let end = i + 1 + ch.len_utf8();
-            if end < n && b[end] == b'\'' {
-                return Some(end + 1);
-            }
-        }
     }
     None
 }

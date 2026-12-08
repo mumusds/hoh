@@ -590,19 +590,9 @@ mod scan {
                 .any(|(at, _)| !code[at + ".spawn(".len()..].starts_with(')'))
     }
 
-    /// The production source files of `dir`: no `tests.rs`, nothing under a `tests` directory.
+    /// The production source files of `dir`: test code is left out by the source guards' one classifier (CR-058).
     fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).expect("a scanned tree").flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if path.is_dir() {
-                if name != "tests" {
-                    sources(&path, out);
-                }
-            } else if name.ends_with(".rs") && name != "tests.rs" {
-                out.push(path);
-            }
-        }
+        out.extend(crate::host::source_tree::product_files(dir).expect("a classified tree"));
     }
 
     /// The lines of `source`, each inline test module's (a `#[cfg(test)]` line, then `mod <name> {`, to its closing

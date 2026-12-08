@@ -287,27 +287,20 @@ fn product_sources() -> R<Vec<(PathBuf, String)>> {
 /// [`product_sources`] of the workspace whose `crates/` directory is `crates` (a fixture tree in the guard's own test).
 fn product_sources_in(crates: &Path) -> R<Vec<(PathBuf, String)>> {
     let mut found = Vec::new();
-    let mut stack = vec![crates.join("hoh-core/src"), crates.join("hoh-app/src")];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs")
-                && path.file_name().is_some_and(|n| n != "tests.rs")
-            {
-                let text = std::fs::read_to_string(&path)?;
-                let product = match text.find("#[cfg(test)]\nmod tests {") {
-                    Some(at) => &text[..at],
-                    None => &text,
-                };
-                let product = product
-                    .lines()
-                    .filter(|line| !line.trim_start().starts_with("//"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                found.push((path, product));
-            }
+    for krate in ["hoh-core", "hoh-app"] {
+        // Test code is left out by the guards' one classifier (CR-058).
+        for path in crate::source_tree::product_files(&crates.join(krate).join("src"))? {
+            let text = std::fs::read_to_string(&path)?;
+            let product = match text.find("#[cfg(test)]\nmod tests {") {
+                Some(at) => &text[..at],
+                None => &text,
+            };
+            let product = product
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            found.push((path, product));
         }
     }
     found.sort();

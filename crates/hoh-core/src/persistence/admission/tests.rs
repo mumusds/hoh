@@ -5,7 +5,7 @@
 //! `spec_review/open/tests.rs` (`test_031_04_every_attempt_creating_path_refuses_*`).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 type R = Result<(), Box<dyn std::error::Error>>;
 
@@ -22,27 +22,15 @@ fn sources() -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
 /// [`sources`] of the workspace whose `crates/` directory is `crates` (a fixture tree in the guards' own test).
 fn sources_in(crates: &Path) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     let mut found = Vec::new();
-    let mut stack: Vec<PathBuf> = std::fs::read_dir(crates)?
-        .map(|e| e.map(|e| e.path().join("src")))
-        .collect::<Result<_, _>>()?;
-    while let Some(dir) = stack.pop() {
-        if !dir.is_dir() {
+    for entry in std::fs::read_dir(crates)? {
+        let src = entry?.path().join("src");
+        if !src.is_dir() {
             continue;
         }
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if path.is_dir() {
-                if name != "tests" {
-                    stack.push(path);
-                }
-            } else if path.extension().is_some_and(|e| e == "rs") && name != "tests.rs" {
-                let relative = path.strip_prefix(crates)?.to_string_lossy().into_owned();
-                found.push((relative, std::fs::read_to_string(&path)?));
-            }
+        // Test code is left out by the guards' one classifier (CR-058).
+        for path in crate::source_tree::product_files(&src)? {
+            let relative = path.strip_prefix(crates)?.to_string_lossy().into_owned();
+            found.push((relative, std::fs::read_to_string(&path)?));
         }
     }
     found.sort();

@@ -6,25 +6,13 @@ fn sources() -> R<Vec<(String, String)>> {
 
 /// [`sources`] of the persistence directory `root` (a fixture tree in the guards' own test).
 fn sources_in(root: &Path) -> R<Vec<(String, String)>> {
-    let root = root.to_path_buf();
-    let mut stack = vec![root.clone()];
     let mut sources = Vec::new();
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                if path.file_name().is_some_and(|n| n != "tests") {
-                    stack.push(path);
-                }
-            } else if path.extension().is_some_and(|e| e == "rs")
-                && path.file_name().is_some_and(|n| n != "tests.rs")
-            {
-                sources.push((
-                    path.strip_prefix(&root)?.to_string_lossy().into_owned(),
-                    std::fs::read_to_string(path)?,
-                ));
-            }
-        }
+    // Test code is left out by the guards' one classifier (CR-058).
+    for path in crate::common::source_tree::product_files(root)? {
+        sources.push((
+            path.strip_prefix(root)?.to_string_lossy().into_owned(),
+            std::fs::read_to_string(path)?,
+        ));
     }
     Ok(sources)
 }
