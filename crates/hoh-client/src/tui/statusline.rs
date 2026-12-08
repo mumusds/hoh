@@ -350,6 +350,16 @@ fn candidate_value(snap: &Value) -> String {
         .unwrap_or_else(|| "无".to_owned())
 }
 
+/// Current wall-clock instant. Under `#[cfg(test)]`, tests may install a deterministic sequence
+/// via [`test_clock::install`] so clock-boundary regressions reproduce without sleeping on wall time.
+pub(super) fn wall_now() -> std::time::SystemTime {
+    #[cfg(test)]
+    if let Some(instant) = test_clock::next() {
+        return instant;
+    }
+    std::time::SystemTime::now()
+}
+
 fn elapsed_value(snap: &Value, now_epoch_secs: Option<u64>) -> String {
     let Some(started_str) = snap["projection"]["status"]["started_at"].as_str() else {
         return "未知".to_owned();
@@ -359,7 +369,7 @@ fn elapsed_value(snap: &Value, now_epoch_secs: Option<u64>) -> String {
     };
     let now = now_epoch_secs
         .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
-        .unwrap_or_else(std::time::SystemTime::now);
+        .unwrap_or_else(wall_now);
     let secs = now.duration_since(started).unwrap_or_default().as_secs();
     if secs >= 3600 {
         format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
@@ -859,4 +869,47 @@ pub(super) fn diagnosis_line(input: &StatusInput<'_>) -> String {
         ascii_token(&open),
         ascii_token(&reopened),
     )
+}
+
+#[cfg(test)]
+pub(super) mod test_clock {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::time::SystemTime;
+
+    thread_local! {
+        static READS: RefCell<Option<VecDeque<SystemTime>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct ClockGuard {
+        previous: Option<VecDeque<SystemTime>>,
+    }
+
+    impl Drop for ClockGuard {
+        fn drop(&mut self) {
+            let prev = self.previous.take();
+            READS.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+
+    /// Install a deterministic sequence of instants for `wall_now()` on the current thread.
+    /// Once exhausted, the last instant repeats so tests never fall back to real wall time.
+    pub(crate) fn install(instants: impl IntoIterator<Item = SystemTime>) -> ClockGuard {
+        let queue: VecDeque<SystemTime> = instants.into_iter().collect();
+        assert!(!queue.is_empty(), "test clock needs at least one instant");
+        let previous = READS.with(|slot| slot.borrow_mut().replace(queue));
+        ClockGuard { previous }
+    }
+
+    pub(super) fn next() -> Option<SystemTime> {
+        READS.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let queue = guard.as_mut()?;
+            if queue.len() > 1 {
+                queue.pop_front()
+            } else {
+                queue.front().copied()
+            }
+        })
+    }
 }
