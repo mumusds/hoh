@@ -85,16 +85,42 @@ fn replay(mode: Mode, version: &str, raw: &[u8], coalesce: bool) -> Vec<Part> {
     replay_with(normalizer(mode, version, coalesce), raw)
 }
 
-/// Every parsed line of `raw` through `normalizer` at its byte offset, then its flush: the parts it publishes.
+/// The frames of `raw` as the product's frame reader yields them (hoh_agents::frame::FrameReader under the runner's
+/// limits), each with the received offset the product's stdout reader gives it (process.rs `read_stdout`: from 0, one
+/// more per frame yielded): the product's own numbering, never re-derived from byte positions (DC-S2C-E2E).
+pub(super) fn product_frames(raw: &[u8]) -> Vec<(u64, hoh_agents::frame::Frame)> {
+    use hoh_agents::frame::{FRAME_LIMIT, FrameReader, READ_CHUNK};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime for the frame reader");
+    runtime.block_on(async {
+        let mut reader = FrameReader::new(raw, FRAME_LIMIT, READ_CHUNK);
+        let mut frames = Vec::new();
+        let mut receive_offset = 0u64;
+        while let Some(frame) = reader.next().await.expect("the frame reader") {
+            frames.push((receive_offset, frame));
+            receive_offset += 1;
+        }
+        frames
+    })
+}
+
+/// The attempt a replay's parts belong to: the parent of the block ids they carry ([`replay_with`]).
+pub(super) const REPLAY_ATTEMPT: &str = "REPLAY/attempt-1";
+
+/// Every frame of `raw` through `normalizer` at its received offset ([`product_frames`]), then its flush: the parts it
+/// publishes, each with the block id the product persists for its block key under [`REPLAY_ATTEMPT`]
+/// ([`persisted_block`]). The recordings' frames are JSON lines; any other frame is refused here, not replayed by a
+/// model of the product's handling of it.
 pub(super) fn replay_with(mut normalizer: Normalizer, raw: &[u8]) -> Vec<Part> {
     let mut native = Vec::new();
-    let mut at = 0;
     let now = Instant::now();
-    for line in raw.split_inclusive(|b| *b == b'\n') {
-        if let Ok(frame) = serde_json::from_slice::<Value>(line) {
-            native.extend(normalizer.feed_at(&frame, at, now));
-        }
-        at += line.len() as u64;
+    for (at, frame) in product_frames(raw) {
+        let hoh_agents::frame::Frame::Line(line) = frame else {
+            panic!("the replays drive JSON lines only: {frame:?} at {at}");
+        };
+        let frame: Value = serde_json::from_slice(&line).expect("a JSON frame");
+        native.extend(normalizer.feed_at(&frame, at, now));
     }
     native.extend(normalizer.flush());
     native
@@ -103,7 +129,8 @@ pub(super) fn replay_with(mut normalizer: Normalizer, raw: &[u8]) -> Vec<Part> {
         .map(|(seq, p)| Part {
             seq: seq as u64 + 1,
             kind: p.kind.event_kind().into(),
-            block_id: p.block_key,
+            block_id: persisted_block(REPLAY_ATTEMPT, &p.native_stream, &p.block_key),
+            attempt_id: REPLAY_ATTEMPT.to_owned(),
             native_stream: p.native_stream,
             native_item_id: p.native_item_id,
             part: p.part,
@@ -264,15 +291,15 @@ fn fix2_judge_refuses_wrong_codex_id_and_pi_call_p4bc() {
     ] {
         let raw = recording(path);
         let _ = version;
-        // This checkout's guard may keep newer command fields private. Forge at the real tool-end frame,
-        // independently of whether that positive product run published a tool or a gap there.
-        let mut offset = 0u64;
-        let at = raw
-            .split_inclusive(|b| *b == b'\n')
-            .find_map(|line| {
-                let here = offset;
-                offset += line.len() as u64;
-                let value: Value = serde_json::from_slice(line).ok()?;
+        // This checkout's guard may keep newer command fields private. Forge at the real tool-end frame (its received
+        // offset), independently of whether that positive product run published a tool or a gap there.
+        let at = product_frames(&raw)
+            .into_iter()
+            .find_map(|(here, frame)| {
+                let hoh_agents::frame::Frame::Line(line) = frame else {
+                    return None;
+                };
+                let value: Value = serde_json::from_slice(&line).ok()?;
                 let end = match mode {
                     Mode::CodexAppServer => {
                         value["method"] == "item/completed"
@@ -589,7 +616,8 @@ fn fix3_an_end_before_the_parts_frame_does_not_complete_it_m21_r452() {
         json!({"method":"item/completed","params":{"item":{"id":"m1","type":"agentMessage","text":"done"}}}),
         json!({"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"late"}}),
     ]);
-    let late = raw.iter().position(|b| *b == b'\n').expect("line") as u64 + 1;
+    // The delta's received offset: the second frame.
+    let late = 1u64;
     let part = |complete: bool| {
         Part::of(
             1,

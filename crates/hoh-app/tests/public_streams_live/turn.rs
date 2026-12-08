@@ -322,7 +322,7 @@ pub fn fault_action(
     super::driver::fault_cancels_now(cancel.is_some(), stopped, cancel_requested)
 }
 
-/// F's byte offset is in ONE file. For a sibling (or a fallback transport), only absence of any part is known.
+/// F's received offset is in ONE file. For a sibling (or a fallback transport), only absence of any part is known.
 pub fn no_part_before_fault(
     attempt: &str,
     log: &Path,
@@ -340,17 +340,21 @@ pub fn no_part_before_fault(
     if fault.attempt != attempt || !same_file {
         return parts.is_empty();
     }
-    // A second transport has its own byte space. Its presence prevents proving this turn had no pre-F part.
+    // A second transport has its own offsets. Its presence prevents proving this turn had no pre-F part.
     if parts.iter().any(|p| {
         p.received_offset.is_some() && p.native_stream != super::driver::native_stream(fault.family)
     }) {
         return false;
     }
+    // F's received offset: its frame's ordinal in its file, the line number `<file>:<line>@<byte>` cites less one
+    // (observed_faults numbers every complete line, as the product's reader does; S2C2-FIX1-H-OFFSET), never the byte
+    // position.
     fault
         .at
-        .rsplit('@')
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
+        .rsplit_once('@')
+        .and_then(|(head, _)| head.rsplit_once(':'))
+        .and_then(|(_, line)| line.parse::<u64>().ok())
+        .and_then(|line| line.checked_sub(1))
         .is_some_and(|off| {
             !parts
                 .iter()

@@ -76,8 +76,9 @@ pub enum Guard {
     Unreviewed,
     Unprojected,
 }
-/// [`Guard`] of every parsed line of `raw`, by byte offset, under the reviewed keys of the family `family_id` (the
-/// product's embedded table, hoh_agents::compat::public::reviewed_keys, the one the runtime guard reads).
+/// [`Guard`] of every parsed frame of `raw`, by its received offset ([`frames`]), under the reviewed keys of the family
+/// `family_id` (the product's embedded table, hoh_agents::compat::public::reviewed_keys, the one the runtime guard
+/// reads).
 pub fn guard_of(
     family_id: &str,
     raw: &[u8],
@@ -86,8 +87,7 @@ pub fn guard_of(
     let table = reviewed_keys(family_id)
         .map_err(|e| format!("no reviewed keys of family {family_id}: {e}"))?;
     let mut out = std::collections::BTreeMap::new();
-    let mut offset = 0u64;
-    for line in raw.split_inclusive(|b| *b == b'\n') {
+    for (offset, line) in frames(raw) {
         if let Ok(v) = serde_json::from_slice::<Value>(line) {
             let findings = table.check(&v);
             let verdict = if findings.iter().any(|f| !matches!(f, Finding::Frame { .. })) {
@@ -99,9 +99,32 @@ pub fn guard_of(
             };
             out.insert(offset, verdict);
         }
-        offset += line.len() as u64;
     }
     Ok(out)
+}
+
+/// The frames of a raw log with the received offset the product gives each (S2C2-FIX1-H-OFFSET, ADR-045
+/// DC-S2C-E2E). The raw log is the stdout bytes as read (process.rs `Tee`); the stdout reader (process.rs
+/// `read_stdout`) starts at `let mut receive_offset = 0u64;`, normalises every frame its `FrameReader` yields at it
+/// (`normalise(normalizer, mode, &frame, receive_offset, &mut settled)`) and then counts it (`receive_offset += 1;`):
+/// the offset is the frame's ordinal from 0, not a byte position. The reader (frame.rs) yields one frame per LF, the
+/// content before it with one CR right before the LF dropped (`Frame::Line`: a blank line and a line that is no JSON
+/// are frames too, which the normaliser gives a gap), and the bytes after the last LF when the stream ends, if any
+/// (`Frame::Partial`, a trailing CR its content). A line over the frame limit is one frame as well (skipped or
+/// reduced, CR-040/041); one the reader refuses (`Frame::TooLarge`) is the last frame the reader yields, so no part
+/// names a later offset.
+pub fn frames(raw: &[u8]) -> Vec<(u64, &[u8])> {
+    let mut out = Vec::new();
+    let mut lines = raw.split(|b| *b == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        let offset = out.len() as u64;
+        if lines.peek().is_some() {
+            out.push((offset, line.strip_suffix(b"\r").unwrap_or(line)));
+        } else if !line.is_empty() {
+            out.push((offset, line));
+        }
+    }
+    out
 }
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -116,6 +139,7 @@ pub struct Item {
 }
 #[derive(Debug)]
 pub struct Frame {
+    /// Its received offset: its ordinal in the raw log ([`frames`]).
     pub offset: u64,
     pub suppressed: bool,
     pub dedup_key: Option<String>,
@@ -190,13 +214,13 @@ fn item(id: &str, key: String, kind: &'static str, text: String, end: bool, inde
 }
 
 impl Log {
+    /// The table of `raw`'s parsed frames, each at its received offset ([`frames`]).
     pub fn new(family: Family, raw: &[u8]) -> Self {
-        let mut frames = Vec::new();
-        let mut offset = 0;
+        let mut mapped_frames = Vec::new();
         let mut pi_message = None;
         let mut seen = BTreeSet::new();
         let mut named = BTreeSet::new();
-        for line in raw.split_inclusive(|b| *b == b'\n') {
+        for (offset, line) in frames(raw) {
             if let Ok(v) = serde_json::from_slice::<Value>(line) {
                 let previous_pi = pi_message.clone();
                 let mut mapped = frame(family, &v, offset, &mut pi_message);
@@ -221,11 +245,13 @@ impl Log {
                 {
                     mapped.opens = None;
                 }
-                frames.push(mapped);
+                mapped_frames.push(mapped);
             }
-            offset += line.len() as u64;
         }
-        Self { family, frames }
+        Self {
+            family,
+            frames: mapped_frames,
+        }
     }
     pub fn at(&self, offset: u64) -> Option<&Frame> {
         self.frames.iter().find(|f| f.offset == offset)
@@ -362,7 +388,8 @@ impl Log {
             })
     }
     /// DC-S2C-HELD's extension (S2C2-F-UNRECOGNISED): the diagnostic of a display decision the product does not
-    /// recognise, holding family only: `diagnostic/final_answer_display_unrecognised/<id>` on its own block, located at
+    /// recognise, holding family only: `diagnostic/final_answer_display_unrecognised/<id>` on its own block (the id the
+    /// product persists for that block key, judge.rs `persisted_block`), located at
     /// an agentMessage's `item/completed` (the completion frame), `<id>` that frame's item id or, when the id is no safe
     /// discriminant, the product's literal `(id not shown)`; complete, one part, with a body that names the family, a
     /// revision (`rev <decimal>`) and `<id>`, and contains no string value of the frame's `moderation` member other than
@@ -387,7 +414,7 @@ impl Log {
             && !f.suppressed
             && f.native_kind == "item/completed/agentMessage"
             && p.native_item_id == id
-            && p.block_id == id
+            && p.block_id == super::persisted_block(&p.attempt_id, &p.native_stream, &id)
             && p.part == 0
             && p.complete
             && !p.text.is_empty()

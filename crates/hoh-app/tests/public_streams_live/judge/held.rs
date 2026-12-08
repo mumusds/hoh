@@ -3,7 +3,7 @@
 //! them, and nothing else. The parts come from the product's own normaliser under the real admission of a
 //! `codex-app-server-v2` grant (merged and unmerged), from the 0.174.0 recording and from frames in 0.174.0's reviewed
 //! shapes (the product's hold tests' shapes); the attempt end's gap is built as hoh-core `public::withheld` writes it.
-use super::replays::{granted, raw_of, recording, replay_with};
+use super::replays::{REPLAY_ATTEMPT, granted, raw_of, recording, replay_with};
 use super::*;
 use hoh_agents::public_stream::Mode;
 use serde_json::json;
@@ -11,7 +11,8 @@ use serde_json::json;
 const V2: &str = "codex-app-server-v2";
 const V1: &str = "codex-app-server-v1";
 const RECORDING: &str = "codex/0.174.0/app-server-read-file-success/stdout.jsonl";
-/// The recording's final answer (phase final_answer, item/started at 12232) and its commentary (6356).
+/// The recording's final answer (phase final_answer, its item/started the frame at received offset 29) and its
+/// commentary (14).
 const ANSWER: &str = "msg_0b342725a91024dd016b146af13e8887d2b2789d0efe9cdc09";
 const COMMENTARY: &str = "msg_0b342725a91024dd016b146aee8b3087d29ff0204a65afc24b";
 const WITHHELD: &str = "final_answer_withheld";
@@ -147,8 +148,8 @@ fn s2c2_judge_accepts_the_recorded_0174_held_final_answer_under_its_v2_grant() {
             ),
             (
                 "public.diagnostic",
-                format!("withheld/12232/final_answer/message/{ANSWER}").as_str(),
-                Some(12232),
+                format!("withheld/29/final_answer/message/{ANSWER}").as_str(),
+                Some(29),
                 Some(WITHHELD),
                 "",
                 false
@@ -165,12 +166,12 @@ fn s2c2_judge_accepts_the_recorded_0174_held_final_answer_under_its_v2_grant() {
             [
                 (
                     "diagnostic/final_answer_held/item/agentMessage/delta/first",
-                    Some(12671),
+                    Some(30),
                     false
                 ),
                 (
                     "diagnostic/final_answer_held/item/agentMessage/delta/summary/30",
-                    Some(19989),
+                    Some(59),
                     true
                 )
             ],
@@ -178,7 +179,15 @@ fn s2c2_judge_accepts_the_recorded_0174_held_final_answer_under_its_v2_grant() {
         );
         let whole: Vec<&Part> = parts
             .iter()
-            .filter(|p| p.block_id == format!("message/{ANSWER}") && p.complete)
+            .filter(|p| {
+                p.block_id
+                    == persisted_block(
+                        REPLAY_ATTEMPT,
+                        &p.native_stream,
+                        &format!("message/{ANSWER}"),
+                    )
+                    && p.complete
+            })
             .collect();
         assert_eq!(whole.len(), 1, "published once: {whole:#?}");
         assert_eq!(whole[0].native_item_id, format!("item/completed/{ANSWER}"));
@@ -293,80 +302,62 @@ fn s2c2_judge_refuses_a_held_registration_that_is_not_the_docs() {
         // The offset component is not the located frame's (another frame of the same message).
         (
             "wrong offset",
-            with(
-                &format!("withheld/12671/final_answer/message/{ANSWER}"),
-                12232,
-            ),
+            with(&format!("withheld/30/final_answer/message/{ANSWER}"), 29),
         ),
         (
             "wrong offset, the frame's own",
-            with(
-                &format!("withheld/12232/final_answer/message/{ANSWER}"),
-                12671,
-            ),
+            with(&format!("withheld/29/final_answer/message/{ANSWER}"), 30),
         ),
         (
             "non-canonical decimal 0",
-            with(
-                &format!("withheld/012232/final_answer/message/{ANSWER}"),
-                12232,
-            ),
+            with(&format!("withheld/029/final_answer/message/{ANSWER}"), 29),
         ),
         (
             "non-canonical decimal +",
-            with(
-                &format!("withheld/+12232/final_answer/message/{ANSWER}"),
-                12232,
-            ),
+            with(&format!("withheld/+29/final_answer/message/{ANSWER}"), 29),
         ),
         (
             "not the frame's item id",
             with(
-                &format!("withheld/12232/final_answer/message/{COMMENTARY}"),
-                12232,
+                &format!("withheld/29/final_answer/message/{COMMENTARY}"),
+                29,
             ),
         ),
         (
             "not the frame's item id (prefix)",
             with(
-                &format!("withheld/12232/final_answer/message/{}", &ANSWER[..20]),
-                12232,
+                &format!("withheld/29/final_answer/message/{}", &ANSWER[..20]),
+                29,
             ),
         ),
         (
             "phase not the frame's",
-            with(&format!("withheld/12232/unstarted/message/{ANSWER}"), 12232),
+            with(&format!("withheld/29/unstarted/message/{ANSWER}"), 29),
         ),
         (
             "phase not the frame's (commentary)",
-            with(
-                &format!("withheld/12232/commentary/message/{ANSWER}"),
-                12232,
-            ),
+            with(&format!("withheld/29/commentary/message/{ANSWER}"), 29),
         ),
         // A delta that is not the message's first frame starts nothing.
         (
             "not the message's first frame",
-            with(&format!("withheld/12671/unstarted/message/{ANSWER}"), 12671),
+            with(&format!("withheld/30/unstarted/message/{ANSWER}"), 30),
         ),
         // A streamed message (commentary) is never registered.
         (
             "a streamed message",
-            with(
-                &format!("withheld/6356/commentary/message/{COMMENTARY}"),
-                6356,
-            ),
+            with(&format!("withheld/14/commentary/message/{COMMENTARY}"), 14),
         ),
         (
             "a segment suffix",
             with(
-                &format!("withheld/12232/final_answer/message/{ANSWER}/segment/0"),
-                12232,
+                &format!("withheld/29/final_answer/message/{ANSWER}/segment/0"),
+                29,
             ),
         ),
         (
             "no message component",
-            with(&format!("withheld/12232/final_answer/{ANSWER}"), 12232),
+            with(&format!("withheld/29/final_answer/{ANSWER}"), 29),
         ),
     ];
     let mut body = real.clone();
@@ -419,9 +410,13 @@ fn s2c2_judge_refuses_a_held_diagnostic_activity_not_in_the_table() {
     // Stopped (S2C2-F-UNRECOGNISED): built as public_stream.rs `publish_held` builds it.
     let mut unrecognised = first;
     unrecognised.native_item_id = format!("diagnostic/final_answer_display_unrecognised/{ANSWER}");
-    unrecognised.block_id = unrecognised.native_item_id.clone();
+    unrecognised.block_id = persisted_block(
+        &unrecognised.attempt_id,
+        &unrecognised.native_stream,
+        &unrecognised.native_item_id,
+    );
     unrecognised.activity = Some("final_answer_display_unrecognised".into());
-    unrecognised.received_offset = Some(20241);
+    unrecognised.received_offset = Some(60);
     unrecognised.complete = true;
     assert!(refused(std::slice::from_ref(&unrecognised), &raw, &[V2]));
 }
@@ -704,7 +699,12 @@ fn s2c2_fix1_judge_reads_the_unrecognised_decisions_diagnostic_by_its_rules() {
                     d.complete,
                     d.block_id.as_str()
                 ),
-                (notice.received_offset, None, true, ID),
+                (
+                    notice.received_offset,
+                    None,
+                    true,
+                    persisted_block(REPLAY_ATTEMPT, &d.native_stream, ID).as_str()
+                ),
                 "{case}"
             );
             assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new(), "{case}");
@@ -765,7 +765,7 @@ fn s2c2_fix1_judge_reads_the_unrecognised_decisions_diagnostic_by_its_rules() {
                     other,
                     change(d.seq, &|p| {
                         p.native_item_id = other.into();
-                        p.block_id = other.into();
+                        p.block_id = persisted_block(&p.attempt_id, &p.native_stream, other);
                     }),
                     &[V2],
                 );

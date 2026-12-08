@@ -14,11 +14,16 @@ pub struct Part {
     pub seq: u64,
     /// `public.message`, `public.tool_started`, `public.tool_completed`, `public.activity`, `public.gap`, ...
     pub kind: String,
+    /// The block id the product persists ([`persisted_block`]), never the normaliser's block key.
     pub block_id: String,
+    /// The payload's `attempt_id` (persistence/public.rs), the parent of the part's block id.
+    pub attempt_id: String,
     pub native_stream: String,
     pub native_item_id: String,
     pub part: u64,
-    /// The byte offset in the raw log of the frame the part came from (`received_offset`, CR-028:166).
+    /// The received offset of the frame the part came from (`received_offset`, CR-028:166, "一次已持久的接收 offset"):
+    /// the frame's ordinal from 0 in its native stream's raw log, as the product's stdout reader counts the frames it
+    /// reads (process.rs `read_stdout`; [`native::frames`]), never a byte position (S2C2-FIX1-H-OFFSET).
     /// `None` is a terminal gap with no native frame (S2C-R-204): it is not offset 0.
     pub received_offset: Option<u64>,
     pub first_offset: u64,
@@ -40,6 +45,7 @@ impl Part {
             seq,
             kind: kind.to_owned(),
             block_id: s("block_id"),
+            attempt_id: s("attempt_id"),
             native_stream: s("native_stream"),
             native_item_id: s("native_item_id"),
             part: payload["part"].as_u64().unwrap_or_default(),
@@ -59,6 +65,15 @@ impl Part {
 /// S2D-F-203 on parts that carry no raw frames (no end-time part among them): [`seq_follows_raw_order_by`].
 pub fn seq_follows_raw_order(parts: &[Part]) -> Result<(), String> {
     seq_follows_raw_order_by(parts, &[], |_| &[][..])
+}
+
+/// The block id the product persists for a part of `attempt` on `native_stream` whose normaliser block key is `key`
+/// (crates/hoh-core/src/persistence/public.rs l.294-297, and l.490-493 for a dropped part's gap: `child_id(attempt,
+/// &format!("public/{}/{}", part.native_stream, part.block_key))`), through the product's own `child_id`
+/// (hoh_core::ids, which shortens an id past its bound): a reader comparing a part's `block_id` with a block key
+/// compares it with this (DC-S2C-E2E; S2C2-FIX2-BLOCK-ID).
+pub fn persisted_block(attempt: &str, native_stream: &str, key: &str) -> String {
+    hoh_core::ids::child_id(attempt, &format!("public/{native_stream}/{key}"))
 }
 
 /// DC-S2C-SEQ: an aggregated diagnostic's summary `diagnostic/<activity>/<kind>/summary/<count>` (written at the
@@ -117,7 +132,8 @@ pub fn seq_follows_raw_order_by<'a>(
 }
 
 /// DC-S2C-SEQ: each summary of an aggregated diagnostic (activity A, frame kind K, count N) is on its block
-/// `diagnostic/A/K`, at most one per (native stream, A, K); its seq follows its first-occurrence entry's
+/// `diagnostic/A/K` (the block id the product persists for that key, [`persisted_block`]), at most one per (native
+/// stream, A, K); its seq follows its first-occurrence entry's
 /// (`diagnostic/A/K/first` on the same stream); its offset is the LAST frame of kind K the product counts under A in the
 /// raw stream and N is the number of those frames (`native::Log::counted`, under the family `granted` names).
 fn summaries_hold<'a>(
@@ -130,7 +146,11 @@ fn summaries_hold<'a>(
         let Some((activity, kind, count)) = summary_of(s) else {
             continue;
         };
-        let block = format!("diagnostic/{activity}/{kind}");
+        let block = persisted_block(
+            &s.attempt_id,
+            &s.native_stream,
+            &format!("diagnostic/{activity}/{kind}"),
+        );
         let why = |rule: String| {
             Err(format!(
                 "summary: {} (seq {}, offset {:?}) {rule}",
@@ -143,7 +163,7 @@ fn summaries_hold<'a>(
         if !seen.insert((s.native_stream.as_str(), block.clone())) {
             return why("is a second summary of its frame kind".into());
         }
-        let first = format!("{block}/first");
+        let first = format!("diagnostic/{activity}/{kind}/first");
         if !parts.iter().any(|f| {
             f.kind == "public.diagnostic"
                 && f.native_stream == s.native_stream
@@ -183,17 +203,13 @@ fn summaries_hold<'a>(
     Ok(())
 }
 
-/// The raw frame a part names: the line of `raw` starting at `offset` (item 2: one frame per identity).
+/// The raw frame a part names: the frame of `raw` at the received offset `offset`, its ordinal ([`native::frames`];
+/// item 2: one frame per identity).
 pub fn frame_at(raw: &[u8], offset: u64) -> Option<&[u8]> {
-    let at = usize::try_from(offset).ok()?;
-    if at >= raw.len() || (at > 0 && raw[at - 1] != b'\n') {
-        return None;
-    }
-    let end = raw[at..]
-        .iter()
-        .position(|b| *b == b'\n')
-        .map_or(raw.len(), |n| at + n);
-    Some(&raw[at..end])
+    native::frames(raw)
+        .into_iter()
+        .find(|(at, _)| *at == offset)
+        .map(|(_, line)| line)
 }
 
 /// Every part locates exactly a parsed native item or one of the product's generated identities.
@@ -706,6 +722,7 @@ mod tests {
             seq,
             kind: kind.to_owned(),
             block_id: format!("B-{item}"),
+            attempt_id: "A".to_owned(),
             native_stream: "claude".to_owned(),
             native_item_id: format!("{item}@{offset}"),
             part: 0,
@@ -721,12 +738,12 @@ mod tests {
         }
     }
 
-    /// A raw log of three frames, each naming its item and carrying its text.
+    /// A raw log of three frames, each naming its item and carrying its text, and their received offsets.
     fn raw(frames: &[(&str, &str)]) -> (Vec<u8>, Vec<u64>) {
         let mut out = Vec::new();
         let mut offsets = Vec::new();
         for (item, text) in frames {
-            offsets.push(out.len() as u64);
+            offsets.push(offsets.len() as u64);
             let frame = if text.starts_with("read ") {
                 json!({"type":"assistant","uuid":format!("{item}@{}", offsets.last().unwrap_or(&0)),"message":{"id":item,"content":[{"type":"tool_use","id":item,"input":{"command":text}}]}})
             } else if item.starts_with('s') || item.starts_with('t') {
@@ -762,14 +779,22 @@ mod tests {
     #[test]
     fn judge_a_part_locates_exactly_its_frame() {
         let (log, at) = raw(&[("t1", "read a"), ("t1", "MARK-A")]);
+        let second = log.iter().position(|b| *b == b'\n').expect("a frame") + 1;
+        assert_eq!(at, [0, 1], "received offsets are frame ordinals");
         assert_eq!(
-            frame_at(&log, at[1]).map(<[u8]>::len),
-            Some(log.len() - at[1] as usize - 1)
+            frame_at(&log, at[1]),
+            Some(&log[second..log.len() - 1]),
+            "the second frame"
         );
         assert_eq!(
             frame_at(&log, at[1] + 1),
             None,
-            "an offset inside a frame starts none"
+            "an ordinal past the last frame names none"
+        );
+        assert_eq!(
+            frame_at(&log, second as u64),
+            None,
+            "a byte position is no received offset"
         );
         let parts = [part(1, "public.tool_completed", "t1", at[1], "MARK-A")];
         assert_eq!(parts_locate_frames(&parts, &log), Ok(()));
@@ -995,8 +1020,9 @@ mod tests {
         );
     }
 
+    /// Append `text` as a frame of `bytes`: its received offset.
     fn line(bytes: &mut Vec<u8>, text: &str) -> u64 {
-        let at = bytes.len() as u64;
+        let at = bytes.iter().filter(|b| **b == b'\n').count() as u64;
         bytes.extend(text.as_bytes());
         bytes.push(b'\n');
         at

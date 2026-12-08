@@ -408,7 +408,7 @@ impl Live {
         let (end, ended) = tokio::sync::oneshot::channel();
         let raw_log_path = format!(
             ".hoh/attempts/{}/raw.jsonl",
-            work.attempt_id.replace('/', "%2F")
+            hoh_core::layout::component(&work.attempt_id)
         );
         std::thread::spawn(move || {
             let status = child.wait();
@@ -442,11 +442,10 @@ impl Live {
     }
 }
 
-/// An attempt's raw log files by family (layout.rs:22-24 and the adapters' names).
+/// An attempt's raw log files by family: in the product's own attempt directory (hoh_core::layout::attempt_logs, which
+/// escapes `%` and `/` in the attempt id) under the adapters' names.
 pub fn raw_logs(project: &Path, attempt: &str, agent: &str) -> Vec<(Family, PathBuf)> {
-    let dir = project
-        .join(".hoh/attempts")
-        .join(attempt.replace('/', "%2F"));
+    let dir = hoh_core::layout::attempt_logs(project, attempt);
     let names: &[&str] = match agent {
         "codex" => &["app-server.stdout.jsonl", "exec.stdout.jsonl"],
         _ => &["stdout.jsonl"],
@@ -2081,24 +2080,34 @@ pub fn fields_json(
 }
 
 /// Decision 6 item 5: the turn's public channel was supported. A `public_stream_unsupported` diagnostic (codex's App
-/// Server before S2-b' admits its version) is the candidate's gap, a FAIL with the diagnostic named; a channel whose
-/// final answer is held until `item/completed` (S2-b') is supported like any other.
+/// Server before S2-b' admits its version, an exec turn of an App Server entry whose exec supplemental group is not
+/// all PASS: ADR-043 decision 1) is the candidate's gap, a FAIL whose detail names the diagnostic and carries the
+/// product's own reason, its first entry's body (hoh_agents::compat::admission `Unverified::text`: the version, the
+/// transport, the core verdict and the FAIL, NOT_RUN and missing cases); a channel whose final answer is held until
+/// `item/completed` (S2-b') is supported like any other.
 pub fn channel_holds(parts: &[Part]) -> Result<(), String> {
-    let unsupported: Vec<u64> = parts
+    let unsupported: Vec<&Part> = parts
         .iter()
         .filter(|p| {
             p.kind == "public.diagnostic"
                 && p.activity.as_deref() == Some("public_stream_unsupported")
         })
-        .map(|p| p.seq)
         .collect();
     if unsupported.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "public_stream_unsupported: diagnostic(s) at seq {unsupported:?}"
-        ))
+        return Ok(());
     }
+    let seqs: Vec<u64> = unsupported.iter().map(|p| p.seq).collect();
+    // Each frame kind's first entry carries the reason (public_stream.rs `record_unmapped`): each text once.
+    let mut reasons: Vec<&str> = Vec::new();
+    for text in unsupported.iter().map(|p| p.text.as_str()) {
+        if !text.is_empty() && !reasons.contains(&text) {
+            reasons.push(text);
+        }
+    }
+    Err(format!(
+        "public_stream_unsupported: diagnostic(s) at seq {seqs:?}: {}",
+        reasons.join(" | ")
+    ))
 }
 
 /// DC-S2C-HELD: the public-stream families the product's compat manifest selected for `agent`, by transport (its
