@@ -58,11 +58,14 @@ pub struct PublicPart {
     pub input_id: Option<String>,
 }
 impl PublicPart {
-    /// Facts an interrupted drain hands to the attempt's end transaction (FLAKE-25). Generated diagnostics include
-    /// held-answer registrations, frame counts and notices; native error text remains a body. Empty tool boundaries
-    /// and activities carry facts too. The two final-answer notices never contain the withheld native body.
-    /// All other text stays in the
-    /// bounded public drain and, if unwritten, in the end gap's loss count.
+    /// Parts eligible for an interrupted drain's end handover (FLAKE-25). Every empty part is a fact, regardless of
+    /// kind/activity: messages (including completion markers), tool boundaries, activities, gaps and diagnostics
+    /// carry metadata or boundaries without native body text. Generated diagnostics include held registrations,
+    /// frame counts and notices; nonempty native error text remains a body. The two final-answer notices contain
+    /// generated text, never the withheld native body. Eligibility alone does not permit completion: a complete
+    /// part, empty or not, is withheld from handover while an earlier body of its block remains queued (R-100).
+    /// That completion and the unwritten body both remain in the end gap's loss count; other body text stays in
+    /// the bounded public drain.
     pub fn is_end_fact(&self) -> bool {
         self.kind == PublicKind::Gap
             || (self.kind == PublicKind::Diagnostic && self.activity.as_deref() != Some("error"))

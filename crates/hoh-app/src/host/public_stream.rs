@@ -141,7 +141,7 @@ impl Drain {
     }
 }
 impl Drop for Drain {
-    /// Aborts the drain and hands every unwritten end fact to the attempt's end transaction, with the same
+    /// Aborts the drain and hands eligible unwritten end facts to the attempt's end transaction, with the same
     /// native identity the drain uses. A queued writer job that commits first makes that end write a no-op
     /// (FLAKE-25, extending CR-054 section 3.6). Bodies remain counted in the end gap.
     fn drop(&mut self) {

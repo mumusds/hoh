@@ -1364,8 +1364,10 @@ impl Store {
             .await
     }
 
-    /// Keeps `attempt`'s unwritten end facts: gaps, empty parts, generated diagnostics (including held-answer registrations), and
-    /// generated final-answer notices. The end transaction writes them with their original native identities
+    /// Keeps `attempt`'s eligible unwritten end facts: gaps, empty parts, generated diagnostics (including held-answer
+    /// registrations), and generated final-answer notices. A completion must not overtake a queued body of its block;
+    /// the drain filters its handover accordingly, and this method also filters bodies supplied in the same batch.
+    /// The end transaction writes eligible facts with their original native identities
     /// (FLAKE-25, extending CR-054 section 3.6); native bodies remain counted in the end gap.
     pub fn keep_unwritten_public(
         &self,
