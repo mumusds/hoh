@@ -1553,6 +1553,21 @@ pub struct App {
     statusline: String,
     /// Custom statusline fields (0-8 distinct items), loaded from `.hoh/config.toml`.
     statusline_fields: Vec<String>,
+    /// Epoch-second instant pinned for the active draw cycle so the real draw, any overlaid Status
+    /// page, and `HOH_DEBUG_TUI_FRAME`'s `TestBackend` redraw render the same `elapsed` snapshot
+    /// (FLAKE-26). `None` outside a draw.
+    draw_now: std::cell::Cell<Option<u64>>,
+}
+
+struct DrawNowGuard<'a> {
+    slot: &'a std::cell::Cell<Option<u64>>,
+    previous: Option<u64>,
+}
+
+impl Drop for DrawNowGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.set(self.previous);
+    }
 }
 
 /// `/agent`, `@role`, plain input and a new-run goal stay in the editor until 202.
@@ -1645,6 +1660,7 @@ impl App {
             pending_drawer_read: None,
             statusline: hoh_core::config::Config::default().ui.statusline,
             statusline_fields: hoh_core::config::Config::default().ui.statusline_fields,
+            draw_now: std::cell::Cell::new(None),
         }
     }
 
@@ -5441,12 +5457,32 @@ impl App {
         }
     }
 
+    fn pin_draw_now(&self, explicit: Option<u64>) -> DrawNowGuard<'_> {
+        let previous = self.draw_now.get();
+        let pinned = explicit
+            .or(previous)
+            .unwrap_or_else(super::statusline::now_epoch_secs);
+        self.draw_now.set(Some(pinned));
+        DrawNowGuard {
+            slot: &self.draw_now,
+            previous,
+        }
+    }
+
+    /// Render one frame with the caller-captured draw instant so the real draw and
+    /// `HOH_DEBUG_TUI_FRAME`'s `TestBackend` redraw cannot straddle a second boundary (FLAKE-26).
+    pub(super) fn draw_at(&self, frame: &mut Frame, now_epoch_secs: u64) {
+        let _pin = self.pin_draw_now(Some(now_epoch_secs));
+        self.draw(frame);
+    }
+
     pub fn draw(&self, frame: &mut Frame) {
         self.layout(frame);
     }
 
     /// Classify the frame, lay the body out once, then paint that result.
     fn layout(&self, frame: &mut Frame) {
+        let _pin = self.pin_draw_now(None);
         let area = frame.area();
         self.drawn.set((area.width, area.height));
         let planned = self.plan_frame(area);
@@ -5998,7 +6034,7 @@ impl App {
                     epoch: *e,
                     historical: *h,
                 }),
-            now_epoch_secs: None,
+            now_epoch_secs: self.draw_now.get(),
         };
         super::statusline::render_factual_lines(&input, width)
     }
@@ -6025,7 +6061,7 @@ impl App {
                     epoch: *e,
                     historical: *h,
                 }),
-            now_epoch_secs: None,
+            now_epoch_secs: self.draw_now.get(),
         };
         super::statusline::status_page_facts(&input, &omitted)
     }
@@ -6050,7 +6086,7 @@ impl App {
                     epoch: *e,
                     historical: *h,
                 }),
-            now_epoch_secs: None,
+            now_epoch_secs: self.draw_now.get(),
         };
         super::statusline::diagnosis_line(&input)
     }

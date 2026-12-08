@@ -10254,3 +10254,79 @@ fn s1_114_attach_and_pick_exit_with_the_config_code_on_an_invalid_file() {
     .unwrap();
     assert_eq!(super::terminal_mouse(&mut app), Err(78));
 }
+
+/// FLAKE-26: within a single `App::draw` with `Layer::Status` open, `render_statusline_rows`,
+/// `draw_status_page`, and `draw_status_overflow` all use the same captured draw instant even when
+/// successive wall-clock reads would straddle an integer second boundary.
+#[test]
+fn flake26_single_draw_uses_one_instant_for_statusline_and_status_page() {
+    const STARTED: &str = "2026-12-07T00:00:00Z";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = App::new("flake26".to_owned(), History::load(dir.path()));
+    app.attach("run-flake26", "RUNNING");
+    app.projection(&serde_json::json!({
+        "state": "RUNNING",
+        "revision": 2,
+        "watermark": 46,
+        "projection": {
+            "mode": "BUILD",
+            "blocked_reason": null,
+            "active_roles": ["developer"],
+            "team": [
+                {"role": "commander", "agent": "codex", "model": null, "role_epoch": 1, "session_id": "s-cmd"},
+                {"role": "developer", "agent": "claude", "model": null, "role_epoch": 1, "session_id": "s-dev"}
+            ],
+            "ui": {
+                "baseline": {"commit": null, "source": null},
+                "run_baseline": {"head": "abcdef1234567890", "baseline_complete": true, "dirty": []},
+                "task": {"task_id": "T-1", "phase": "implement"},
+                "index_status": {"state": "ready", "generation": 1, "indexed_through": 46}
+            },
+            "progress": {
+                "spec_id": "spec-1",
+                "spec_revision": 1,
+                "candidate_id": null,
+                "requirements_total": 1,
+                "requirements_accepted": 0,
+                "requirements_degraded": 0,
+                "issues_open": 0,
+                "issues_reopened": 0,
+                "scope_added": 0,
+                "scope_removed": 0
+            },
+            "status": {
+                "blocked_tasks": 0,
+                "started_at": STARTED,
+                "git_branch": "master",
+                "budget": {
+                    "deadline_at": null,
+                    "caps": [{"kind": "iterations", "limit": 100.0, "used": 0.0, "reserved": 0.0, "price_known": true}],
+                    "risks": []
+                }
+            }
+        }
+    }));
+    s5_open_row(&mut app, s5_row_of(super::actions::Action::Status));
+    let started = hoh_core::time::parse_rfc3339(STARTED).expect("started");
+    let _clock = super::statusline::test_clock::install([
+        started + std::time::Duration::from_millis(12_999),
+        started + std::time::Duration::from_millis(13_001),
+        started + std::time::Duration::from_millis(14_001),
+    ]);
+    let shown = screen(&app, 120, 32).join("\n");
+    let elapsed_lines: Vec<&str> = shown
+        .lines()
+        .filter(|line| line.contains("elapsed "))
+        .collect();
+    assert_eq!(
+        elapsed_lines.len(),
+        2,
+        "expected elapsed in both status page and factual statusline:\n{shown}"
+    );
+    assert!(
+        elapsed_lines
+            .iter()
+            .all(|line| line.contains("elapsed 12s")),
+        "statusline and status page read different seconds in one draw: {elapsed_lines:?}\n{shown}"
+    );
+}

@@ -360,6 +360,14 @@ pub(super) fn wall_now() -> std::time::SystemTime {
     std::time::SystemTime::now()
 }
 
+/// Current wall-clock time in whole seconds since `UNIX_EPOCH`, captured once per draw cycle.
+pub(super) fn now_epoch_secs() -> u64 {
+    wall_now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 fn elapsed_value(snap: &Value, now_epoch_secs: Option<u64>) -> String {
     let Some(started_str) = snap["projection"]["status"]["started_at"].as_str() else {
         return "未知".to_owned();
