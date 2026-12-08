@@ -30,8 +30,9 @@ The boundary is enforced by the compiler, and this scan checks that nothing swit
    `default`, enabling nothing). `cargo metadata --format-version 1 --locked --all-features` still enables it for these
    dependency checks (M2T01R-32/-35). A member dependency entry (normal, dev or build; `packages[].dependencies[]`)
    that names hoh-app with a non-empty `features` list is a `features` hit, and so is `required-features` on any target
-   of any member, except a hoh-app target of kind `test` whose `required-features` is exactly `["tui-acceptance"]`
-   (how a formal matrix test target is registered). Source text is fail-closed on the identifier: after `split_rust`
+   of any member (CR-057: the integration check's `cargo test --workspace --test '*'` is refused by cargo when a test
+   target has `required-features`; a formal matrix test crate is gated by its crate-level
+   `#![cfg(feature = "tui-acceptance")]` instead). Source text is fail-closed on the identifier: after `split_rust`
    (comments and literals removed; a raw identifier read as its plain name), every `feature` token in a `.rs` file
    outside `crates/hoh-app/tests/` is a `tui-acceptance-cfg` hit. No other feature exists, so a `feature` cfg anywhere
    else is dead or this feature written another way. Inside that tests directory every `feature` token must lie in an
@@ -404,9 +405,10 @@ def record_hoh_app_dependency_features(packages: dict, members, hits: list) -> N
 
 
 def record_required_features(packages: dict, members, hits: list) -> None:
-    """CR-045. `required-features` on any target of any member is a features hit, except a hoh-app target of kind
-    `test` whose list is exactly ["tui-acceptance"]. That exception is how a formal matrix test target is registered:
-    cargo omits it from the default build, and the feature clippy is what lints it."""
+    """CR-045, CR-057. `required-features` on any target of any member is a features hit. CR-045's exception (a hoh-app
+    target of kind `test` whose list is exactly ["tui-acceptance"]) is gone: cargo refuses the integration check's
+    `--test '*'` when any test target has required-features. A formal matrix test crate is gated by its crate-level
+    `#![cfg(feature = "tui-acceptance")]` (empty without the feature), and the feature clippy is what lints it."""
     for member in members:
         package = packages[member]
         for target in package.get('targets') or []:
@@ -414,8 +416,6 @@ def record_required_features(packages: dict, members, hits: list) -> None:
             if isinstance(required, list) and not required:
                 continue
             kinds = list(target.get('kind') or [])
-            if package.get('name') == 'hoh-app' and kinds == ['test'] and list(required) == ['tui-acceptance']:
-                continue
             shown = list(required) if isinstance(required, list) else required
             hits.append({'path': package['manifest_path'], 'kind': 'features',
                          'match': (f"{package['name']} target {target.get('name')} kind {kinds} "
