@@ -1553,10 +1553,12 @@ impl Seek for ReadEventPayload<'_> {
                                 {'name':'tokio','kind':None,'features':['rt']}]}
             rc,res=self.run_scan(files,member_features=declared,whitelist=False,dependencies=deps,members=members)
             self.assertEqual((rc,res['status'],res['hits']),(0,'PASS',[]),res)
-    def test_required_features_are_hits_except_hoh_app_matrix_test_target(self):
+    def test_required_features_are_hits_on_every_target(self):
         # CR045-004. required-features on the hoh bin, and on an extra [[bin]], were scan PASS on 81fefd78.
-        # A hoh-app target of kind test whose required-features is exactly ["tui-acceptance"] is the allowed way
-        # to register a formal matrix test target.
+        # CR-057: no exception remains. The integration check runs `cargo test --workspace --test '*'` (CR-028
+        # CR28D-205), and cargo refuses that glob when any test target has required-features ("target `tui_matrix` in
+        # package `hoh-app` requires the features: `tui-acceptance`", C5 attempt 10). A formal matrix test target is
+        # registered by its crate-level `#![cfg(feature = "tui-acceptance")]`, an empty test crate without the feature.
         allow=self.tui_acceptance_allow()
         F='#![forbid(clippy::disallowed_methods)]\n#![forbid(unsafe_code)]\n'
         declared={'hoh-app':{'tui-acceptance':[]}}
@@ -1575,9 +1577,15 @@ impl Seek for ReadEventPayload<'_> {
             hits=[h for h in res['hits'] if h['kind']=='features' and 'required-features' in h['match']]
             self.assertEqual(len(hits),1,res)
             self.assertIn('extra',hits[0]['match'])
-        with self.subTest(case='hoh-app test target is allowed'):
+        with self.subTest(case='hoh-app test target with exactly tui-acceptance (CR-057)'):
             rc,res=scan({'crates/hoh-app/tests/matrix.rs':F+'#[cfg(feature = "tui-acceptance")]\nfn formal() {}\n'},
                         {'hoh-app':[('test','crates/hoh-app/tests/matrix.rs',['tui-acceptance'])]})
+            self.assertEqual(rc,1,res)
+            self.assertEqual([h['match'] for h in res['hits']],
+                             ["hoh-app target matrix kind ['test'] required-features ['tui-acceptance']"],res)
+        with self.subTest(case='hoh-app test crate gated by its crate-level cfg passes'):
+            rc,res=scan({'crates/hoh-app/tests/matrix.rs':'#![cfg(feature = "tui-acceptance")]\n'+F+'fn formal() {}\n'},
+                        {'hoh-app':[('test','crates/hoh-app/tests/matrix.rs')]})
             self.assertEqual((rc,res['status'],res['hits']),(0,'PASS',[]),res)
         with self.subTest(case='hoh-app test target with another feature'):
             rc,res=scan({'crates/hoh-app/tests/matrix.rs':F+'fn formal() {}\n'},
