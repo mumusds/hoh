@@ -13,11 +13,15 @@ mod decisions;
 mod editor;
 mod fold;
 mod history;
+mod icons;
 mod input;
 #[cfg(test)]
 mod mouse_tests;
 mod settings;
 mod statusline;
+mod style;
+#[cfg(test)]
+mod style_tests;
 mod terminal;
 #[cfg(test)]
 mod tests;
