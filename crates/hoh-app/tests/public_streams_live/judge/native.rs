@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 pub enum Family {
     Claude,
     Codex,
+    /// DC-S2C-HELD: the Codex App Server family that holds final answers (`codex-app-server-v2`, S2-b', CR-054).
+    CodexHeld,
     Exec,
     Pi,
 }
@@ -16,12 +18,39 @@ impl Family {
         match name {
             "claude" | "claude-stream-json-v1" => Some(Self::Claude),
             "codex-app-server" | "codex-app-server-v1" => Some(Self::Codex),
+            "codex-app-server-v2" => Some(Self::CodexHeld),
             "codex-exec" | "codex-exec-v1" => Some(Self::Exec),
             "pi" | "pi-rpc-v1" => Some(Self::Pi),
             _ => None,
         }
     }
+    /// The native stream the product names the family's parts by (public_stream.rs `Mode::name`): both App Server
+    /// families name theirs `codex-app-server`.
+    pub fn stream(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex | Self::CodexHeld => "codex-app-server",
+            Self::Exec => "codex-exec",
+            Self::Pi => "pi",
+        }
+    }
 }
+/// The aggregated diagnostics' activities (`diagnostic/{activity}/{frame_kind}/first|summary/{count}`, ADR-045).
+const DIAGNOSTICS: [&str; 3] = [
+    "private_or_unmapped_native_frame",
+    "unreviewed_native_shape",
+    "public_stream_unsupported",
+];
+/// DC-S2C-HELD (3): the holding family's further aggregated diagnostics (docs/m4-native-public-streams.md S2-b').
+const HELD_DIAGNOSTICS: [&str; 3] = [
+    "final_answer_held",
+    "final_answer_item_id_reused",
+    "streamed_answer_display_restricted",
+];
+/// DC-S2C-HELD (4): the holding family's notices, a message part's only activities.
+const NOTICES: [&str; 2] = ["final_answer_replaced", "final_answer_blocked"];
+/// DC-S2C-HELD (1), (2): a held answer's registration and its end-of-attempt gap.
+const WITHHELD: &str = "final_answer_withheld";
 #[derive(Debug, Clone)]
 pub struct Item {
     pub id: String,
@@ -45,9 +74,15 @@ pub struct Frame {
     pub activity: Option<String>,
     /// Unmapped usage fields do not make the other, mapped text/tool fields unmapped.
     pub unmapped_activity: bool,
+    /// The item id an App Server item frame or agentMessage delta names (whose state the hold keeps).
+    pub names: Option<String>,
+    /// DC-S2C-HELD (1): the message this frame is the first frame of and the starting phase the doc gives it: an
+    /// agentMessage item/started with phase `final_answer` (`final_answer`), an agentMessage delta (`unstarted`).
+    pub opens: Option<(String, &'static str)>,
 }
 #[derive(Debug)]
 pub struct Log {
+    pub family: Family,
     pub frames: Vec<Frame>,
 }
 
@@ -104,6 +139,7 @@ impl Log {
         let mut offset = 0;
         let mut pi_message = None;
         let mut seen = BTreeSet::new();
+        let mut named = BTreeSet::new();
         for line in raw.split_inclusive(|b| *b == b'\n') {
             if let Ok(v) = serde_json::from_slice::<Value>(line) {
                 let previous_pi = pi_message.clone();
@@ -120,11 +156,20 @@ impl Log {
                     mapped.activity = None;
                     mapped.unmapped_activity = true;
                 }
+                // DC-S2C-HELD (1): only the first frame naming a message's id starts it.
+                if mapped
+                    .names
+                    .as_ref()
+                    .is_some_and(|id| !named.insert(id.clone()))
+                    || mapped.suppressed
+                {
+                    mapped.opens = None;
+                }
                 frames.push(mapped);
             }
             offset += line.len() as u64;
         }
-        Self { frames }
+        Self { family, frames }
     }
     pub fn at(&self, offset: u64) -> Option<&Frame> {
         self.frames.iter().find(|f| f.offset == offset)
@@ -183,8 +228,21 @@ impl Log {
         let Some(f) = p.received_offset.and_then(|at| self.at(at)) else {
             return false;
         };
-        if !self.located(p).is_empty() {
-            return true;
+        if p.native_item_id.starts_with("withheld/") {
+            return self.withheld_holds(p, f);
+        }
+        let located = self.located(p);
+        if !located.is_empty() {
+            // DC-S2C-HELD (4): a message part carries an activity only as the holding family's notice, at an
+            // agentMessage's completion.
+            return p.kind != "public.message"
+                || p.activity.as_deref().is_none_or(|activity| {
+                    self.family == Family::CodexHeld
+                        && NOTICES.contains(&activity)
+                        && located
+                            .iter()
+                            .any(|i| i.end && i.key.starts_with("message/"))
+                });
         }
         let id = base_id(&p.native_item_id);
         if p.kind == "public.diagnostic" {
@@ -194,12 +252,8 @@ impl Log {
             let Some(activity) = p.activity.as_deref() else {
                 return false;
             };
-            if ![
-                "private_or_unmapped_native_frame",
-                "unreviewed_native_shape",
-                "public_stream_unsupported",
-            ]
-            .contains(&activity)
+            if !DIAGNOSTICS.contains(&activity)
+                && !(self.family == Family::CodexHeld && HELD_DIAGNOSTICS.contains(&activity))
             {
                 return false;
             }
@@ -228,6 +282,25 @@ impl Log {
                 });
         }
         false
+    }
+    /// DC-S2C-HELD (1), (2): the holding family's registration of a held answer (a diagnostic with no body, never
+    /// complete) or the gap the attempt's end writes with its identity (`current` false, never complete), both
+    /// `withheld/<offset>/<phase>/message/<id>` at the message's first frame: its offset, its item id, its phase.
+    fn withheld_holds(&self, p: &Part, f: &Frame) -> bool {
+        let shape = match p.kind.as_str() {
+            "public.diagnostic" => !p.complete && p.text.is_empty(),
+            "public.gap" => !p.complete && !p.current && p.text.is_empty(),
+            _ => false,
+        };
+        self.family == Family::CodexHeld
+            && shape
+            && p.activity.as_deref() == Some(WITHHELD)
+            && withheld(&p.native_item_id).is_some_and(|(offset, phase, id)| {
+                Some(offset) == p.received_offset
+                    && f.opens
+                        .as_ref()
+                        .is_some_and(|(opened, start)| opened == id && *start == phase)
+            })
     }
     pub fn ended(&self, p: &Part) -> bool {
         if !self.identity_holds(p) {
@@ -277,6 +350,12 @@ fn decimal(s: &str) -> Option<u64> {
     let n = s.parse::<u64>().ok()?;
     (n.to_string() == s).then_some(n)
 }
+/// DC-S2C-HELD: `withheld/<offset>/<phase>/message/<id>` as (offset, phase, id), the offset in canonical decimal.
+fn withheld(id: &str) -> Option<(u64, &str, &str)> {
+    let (offset, rest) = id.strip_prefix("withheld/")?.split_once('/')?;
+    let (phase, item) = rest.split_once('/')?;
+    Some((decimal(offset)?, phase, item.strip_prefix("message/")?))
+}
 fn base_id(id: &str) -> &str {
     match id.rsplit_once("/segment/") {
         Some((base, n)) if decimal(n).is_some() => base,
@@ -287,7 +366,7 @@ fn base_id(id: &str) -> &str {
 /// The ONE closed table: (family, parsed native frame type) -> identity paths, text paths, native ends,
 /// usage values and mapped activity. Unknown rows yield only a diagnostic; no substring match on JSON bytes.
 fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>) -> Frame {
-    let kind = tag(&v[if family == Family::Codex {
+    let kind = tag(&v[if matches!(family, Family::Codex | Family::CodexHeld) {
         "method"
     } else {
         "type"
@@ -295,6 +374,12 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
     .unwrap_or("unknown");
     // Deduplication is a column of this same native table; consumers do not parse native paths again.
     let dedup_key = match (family, kind) {
+        // DC-S2C-HELD (5), DC-S2BP-REUSE-DUP: under the hold only an item frame identical in method and params
+        // repeats one; the (method, id) dedup decides nothing.
+        (Family::CodexHeld, "item/started" | "item/completed") => {
+            Some(format!("{kind}\n{}", v["params"]))
+        }
+        (Family::CodexHeld, _) => None,
         (Family::Claude, _) => v["uuid"].as_str().map(str::to_owned),
         (Family::Codex, _) => v["params"]["item"]["id"]
             .as_str()
@@ -306,6 +391,12 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
             .or(v["toolCallId"].as_str())
             .map(|id| format!("{kind}/{id}")),
     };
+    // DC-S2C-HELD: both App Server families read the same native frames; what the holding one publishes differs.
+    let family = if family == Family::CodexHeld {
+        Family::Codex
+    } else {
+        family
+    };
     let mut out = Frame {
         offset,
         suppressed: false,
@@ -316,6 +407,8 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
         usage: None,
         activity: None,
         unmapped_activity: true,
+        names: None,
+        opens: None,
     };
     let receive = format!("receive/{offset}");
     match (family, kind) {
@@ -452,6 +545,15 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
             if let Some(native) = it["id"].as_str() {
                 let id = format!("{kind}/{native}");
                 let done = matches!(kind, "item/completed" | "item.completed");
+                if app {
+                    out.names = Some(native.into());
+                    if kind == "item/started"
+                        && ty == "agentMessage"
+                        && it["phase"] == "final_answer"
+                    {
+                        out.opens = Some((native.into(), "final_answer"));
+                    }
+                }
                 if matches!(ty, "agentMessage" | "agent_message") {
                     out.blocks.push(format!("message/{native}"));
                 }
@@ -547,6 +649,8 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
         }
         (Family::Codex, "item/agentMessage/delta") => {
             if let Some(id) = v["params"]["itemId"].as_str() {
+                out.names = Some(id.into());
+                out.opens = Some((id.into(), "unstarted"));
                 let mut i = item(
                     &format!("delta/{id}/{offset}"),
                     format!("message/{id}"),

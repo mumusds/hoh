@@ -96,10 +96,21 @@ pub fn frame_at(raw: &[u8], offset: u64) -> Option<&[u8]> {
 pub fn parts_locate_frames(parts: &[Part], raw: &[u8]) -> Result<(), String> {
     parts_locate_frames_by(parts, &[], |_| raw)
 }
+/// DC-S2C-HELD: the family id a native stream (or a family id) is judged under: the family `granted` names for that
+/// stream (the product's manifest selection, `codex-app-server-v2` for a held-answer App Server), else its own.
+pub fn judged_family<'a>(stream: &'a str, granted: &'a [&'a str]) -> &'a str {
+    let own = native::Family::of(stream).map(native::Family::stream);
+    granted
+        .iter()
+        .copied()
+        .find(|g| own.is_some() && native::Family::of(g).map(native::Family::stream) == own)
+        .unwrap_or(stream)
+}
+
 /// As [`parts_locate_frames`], each part judged under the family `granted` names for its native stream (DC-S2C-HELD).
 pub fn parts_locate_frames_by<'a>(
     parts: &[Part],
-    _granted: &[&str],
+    granted: &[&str],
     raw: impl Fn(&Part) -> &'a [u8],
 ) -> Result<(), String> {
     for p in parts {
@@ -107,12 +118,65 @@ pub fn parts_locate_frames_by<'a>(
         if p.received_offset.is_none() && p.kind == "public.gap" {
             continue;
         }
-        let located = native::Family::of(&p.native_stream)
+        let located = native::Family::of(judged_family(&p.native_stream, granted))
             .is_some_and(|family| native::Log::new(family, raw(p)).identity_holds(p));
         if !located {
             return Err(format!(
                 "frame_identity: {} {} item {} at {:?} has no matching parsed native identity",
                 p.kind, p.seq, p.native_item_id, p.received_offset
+            ));
+        }
+    }
+    held_answers_end(parts)
+}
+
+/// DC-S2C-HELD (6): every held answer (its registration, already located) ends as the doc says: completed, its whole
+/// message published once (one complete part on its block) and no withheld gap; never completed, exactly one gap on
+/// its block and nothing complete. Each withheld gap repeats an earlier registration's identity on its block.
+fn held_answers_end(parts: &[Part]) -> Result<(), String> {
+    let withheld = |p: &&Part| p.native_item_id.starts_with("withheld/");
+    for r in parts
+        .iter()
+        .filter(|p| p.kind == "public.diagnostic")
+        .filter(withheld)
+    {
+        let on_block = || parts.iter().filter(move |p| p.block_id == r.block_id);
+        let complete = on_block().filter(|p| p.complete).count();
+        let gaps: Vec<&Part> = on_block().filter(|p| p.kind == "public.gap").collect();
+        let own = gaps
+            .iter()
+            .filter(|g| g.native_item_id == r.native_item_id)
+            .count();
+        let ends = match complete {
+            0 => gaps.len() == 1,
+            1 => own == 0,
+            _ => false,
+        };
+        if !ends {
+            return Err(format!(
+                "held_answer: {} (seq {}) has {complete} complete part(s) and {} gap(s) on its block, {own} its \
+                 withheld gap",
+                r.native_item_id,
+                r.seq,
+                gaps.len()
+            ));
+        }
+    }
+    for g in parts
+        .iter()
+        .filter(|p| p.kind == "public.gap")
+        .filter(withheld)
+    {
+        let registered = parts.iter().any(|r| {
+            r.kind == "public.diagnostic"
+                && r.native_item_id == g.native_item_id
+                && r.block_id == g.block_id
+                && r.seq < g.seq
+        });
+        if !registered {
+            return Err(format!(
+                "held_answer: the withheld gap {} (seq {}) has no registration before it",
+                g.native_item_id, g.seq
             ));
         }
     }
@@ -258,8 +322,8 @@ pub fn native_end_after(_parts: &[Part], part: &Part, raw: &[u8]) -> bool {
     native_end_in(&[], part, raw)
 }
 /// As [`native_end_after`], the part judged under the family `granted` names for its native stream (DC-S2C-HELD).
-pub fn native_end_in(_granted: &[&str], part: &Part, raw: &[u8]) -> bool {
-    native::Family::of(&part.native_stream)
+pub fn native_end_in(granted: &[&str], part: &Part, raw: &[u8]) -> bool {
+    native::Family::of(judged_family(&part.native_stream, granted))
         .is_some_and(|family| native::Log::new(family, raw).ended(part))
 }
 
@@ -272,7 +336,7 @@ pub fn raw_usage_holds(family: &str, raw: &[u8], parts: &[Part]) -> Result<(), S
         .iter()
         .filter(|p| p.kind == "public.activity" || is_usage(p) || p.usage.is_some())
     {
-        if native::Family::of(&p.native_stream) != Some(family)
+        if native::Family::of(&p.native_stream).map(native::Family::stream) != Some(family.stream())
             || p.received_offset.and_then(|at| log.at(at)).is_none()
         {
             return Err(format!(

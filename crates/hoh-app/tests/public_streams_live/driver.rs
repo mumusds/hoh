@@ -1715,7 +1715,11 @@ fn judge_check(
                         .filter(|p| p.native_stream == native_stream(*family))
                         .cloned()
                         .collect();
-                    judge::raw_usage_holds(family_id(*family), bytes, &own)
+                    judge::raw_usage_holds(
+                        judge::judged_family(family_id(*family), &granted),
+                        bytes,
+                        &own,
+                    )
                 }),
             );
             if watch.fault_cancel.is_some() {
@@ -1918,8 +1922,23 @@ pub fn channel_holds(parts: &[Part]) -> Result<(), String> {
 /// DC-S2C-HELD: the public-stream families the product's compat manifest selected for `agent`, by transport (its
 /// `public_stream/<transport>/<family>/family_selection` case PASS; compat::public::case_name), the families its
 /// streams are judged under; none named, each stream is judged under its own (first) family.
-pub(super) fn selected_families(_manifest: &Value, _agent: &str) -> Vec<String> {
-    Vec::new()
+pub(super) fn selected_families(manifest: &Value, agent: &str) -> Vec<String> {
+    use hoh_agents::compat::public::{FAMILY_SELECTION, PREFIX, SENTINEL};
+    manifest["agents"][agent]["suite"]["cases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|case| case["status"] == "PASS")
+        .filter_map(|case| {
+            let (_, family) = case["case"]
+                .as_str()?
+                .strip_prefix(PREFIX)?
+                .strip_suffix(FAMILY_SELECTION)?
+                .strip_suffix('/')?
+                .split_once('/')?;
+            (family != SENTINEL && !family.contains('/')).then(|| family.to_owned())
+        })
+        .collect()
 }
 
 /// Decision 4: the snapshot agent's manifest entry is Verified with the snapshot's identity.
