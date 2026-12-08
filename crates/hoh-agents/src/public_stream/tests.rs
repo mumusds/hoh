@@ -2371,3 +2371,49 @@ fn test_011_05_a_rejected_frame_names_no_block_by_an_unsafe_id() {
     assert_eq!(gaps[0].block_key, "gap/0", "{parts:?}");
     assert!(!gaps[0].native_item_id.contains("xxxx"), "{parts:?}");
 }
+
+/// FLAKE-25: a fact lost at channel close, or while its send is cancelled against a full channel, is handed
+/// to the end transaction just like a fact still queued. No timer or wall-time sleep controls these cuts.
+#[tokio::test]
+async fn test_011_05_flake25_closed_and_cancelled_sends_keep_their_end_facts() {
+    let mut fact = gap(Mode::Pi, 65, "native_stream_unfinished");
+    fact.kind = PublicKind::ToolEnd;
+    fact.native_item_id = "empty-tool/end".into();
+    fact.name = Some("empty-tool".into());
+    fact.complete = true;
+    for full in [false, true] {
+        let (publisher, receiver) = channel(Mode::Pi, &testing::admitted(Transport::Rpc));
+        let loss = publisher.loss();
+        if full {
+            for offset in 0..64 {
+                publisher
+                    .send(gap(Mode::Pi, offset, "filler"))
+                    .await
+                    .expect("fits");
+            }
+            {
+                let send = publisher.send(fact.clone());
+                tokio::pin!(send);
+                tokio::select! {
+                    biased;
+                    result = &mut send => panic!("a full channel cannot accept the send: {result:?}"),
+                    () = std::future::ready(()) => {}
+                }
+                // Cancels the already-polled send, including its queue ticket.
+            }
+            assert_eq!(loss.summary().unrecorded, 65);
+        } else {
+            drop(receiver);
+            assert!(publisher.send(fact.clone()).await.is_err());
+            assert_eq!(loss.summary().unrecorded, 1);
+        }
+        let facts = loss.unsettled_facts();
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|p| p.native_item_id == fact.native_item_id)
+                .collect::<Vec<_>>(),
+            vec![&fact]
+        );
+    }
+}

@@ -746,7 +746,9 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
     let (open, opened) = tokio::sync::oneshot::channel::<()>();
     let cancel = Arc::new(tokio::sync::Notify::new());
     let native = cancel.clone();
-    let (attempt, turn) = (attempt.clone(), turn.clone());
+    let (attempt, mut turn) = (attempt.clone(), turn.clone());
+    // Process owns the stdout publisher now; drive needs no sender (FLAKE25-R-002).
+    turn.public = None;
     let raw_log_path = turn.logs.to_string_lossy().into_owned();
     let gate = gate.clone();
     let ended = tokio::spawn(async move {

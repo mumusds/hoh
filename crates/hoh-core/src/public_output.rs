@@ -58,6 +58,23 @@ pub struct PublicPart {
     pub input_id: Option<String>,
 }
 impl PublicPart {
+    /// Facts an interrupted drain hands to the attempt's end transaction (FLAKE-25). Generated diagnostics include
+    /// held-answer registrations, frame counts and notices; native error text remains a body. Empty tool boundaries
+    /// and activities carry facts too. The two final-answer notices never contain the withheld native body.
+    /// All other text stays in the
+    /// bounded public drain and, if unwritten, in the end gap's loss count.
+    pub fn is_end_fact(&self) -> bool {
+        self.kind == PublicKind::Gap
+            || (self.kind == PublicKind::Diagnostic && self.activity.as_deref() != Some("error"))
+            || self.text.is_empty()
+            || (self.kind == PublicKind::Message
+                && self.complete
+                && matches!(
+                    self.activity.as_deref(),
+                    Some("final_answer_replaced" | "final_answer_blocked")
+                ))
+    }
+
     /// Whether this is a held final answer's registration ([`WITHHELD`]): a diagnostic with no body, never complete.
     pub fn is_withheld_registration(&self) -> bool {
         self.kind == PublicKind::Diagnostic

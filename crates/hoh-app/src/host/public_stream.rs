@@ -10,7 +10,7 @@ pub(super) struct Drain {
     loss: hoh_agents::public_stream::Loss,
     executor: Arc<dyn Executor>,
     work: Work,
-    /// Where the held answers' registrations it could not store are kept for the attempt's end ([`Drain::drop`]).
+    /// Where facts it could not store are kept for the attempt's end ([`Drain::drop`]).
     shared: Option<Arc<Shared>>,
 }
 /// What the process-end gap says: why the public stream ended early, and what of it was lost (M4T09R-301). The store
@@ -141,21 +141,21 @@ impl Drain {
     }
 }
 impl Drop for Drain {
-    /// Aborts the drain (a cancel aborts the runner, [`Drain::finish`] one that outlasts its wait) and keeps the held
-    /// answers' registrations it had not stored for the attempt's end, which writes each with its gap in that end's
-    /// transaction (CR-054 section 3.6; M4-T11 S2-b' fix 1, review A probe c: a cancel while public storage is busy).
+    /// Aborts the drain and hands every unwritten end fact to the attempt's end transaction, with the same
+    /// native identity the drain uses. A queued writer job that commits first makes that end write a no-op
+    /// (FLAKE-25, extending CR-054 section 3.6). Bodies remain counted in the end gap.
     fn drop(&mut self) {
         if let Some(task) = &self.task {
             task.abort();
         }
-        let registrations = self.loss.unsettled_registrations();
+        let facts = self.loss.unsettled_facts();
         if let Some(shared) = &self.shared
-            && !registrations.is_empty()
+            && !facts.is_empty()
         {
             shared.store.keep_unwritten_public(
                 &self.work.attempt_id,
                 self.work.assignment.role_epoch,
-                registrations,
+                facts,
             );
         }
         self.executor.release_public_stream(&self.work);
@@ -382,6 +382,15 @@ async fn store_one(
             // the agent. Its gap takes the body's place (DC-M4T09a, M4T09R-300).
             Err(err) => {
                 drop(blocked.take());
+                if part.is_end_fact() {
+                    // A fact has no native body to replace with a storage-error gap. Keep its meaning for the
+                    // end transaction; a replacement at its native identity would prevent that write.
+                    eprintln!(
+                        "unwritten public fact for {attempt} retained for attempt end: {err}"
+                    );
+                    receiver.loss.dropped(part, false);
+                    break;
+                }
                 let (reason, details) = match &err {
                     PersistError::StorageLowSpace {
                         available_bytes,
@@ -1159,6 +1168,53 @@ mod tests {
                 .collect();
             assert_eq!(messages, vec!["left".to_owned(), "right".to_owned()]);
             assert_eq!(gaps, vec!["big".to_owned()]);
+        }
+
+        #[derive(Debug, Default)]
+        struct EndFactFailure {
+            job: Mutex<&'static str>,
+            replacement_gaps: AtomicUsize,
+        }
+
+        impl FaultHooks for EndFactFailure {
+            fn before_job(&self, job: &'static str) {
+                *self.job.lock().expect("job") = job;
+                if job == "PublicGap" {
+                    self.replacement_gaps.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            fn before_commit(&self) -> Result<(), PersistError> {
+                if matches!(*self.job.lock().expect("job"), "Public" | "PublicGroup") {
+                    return Err(PersistError::Full("injected end-fact write failure".into()));
+                }
+                Ok(())
+            }
+        }
+
+        /// FLAKE-25: a failed fact write must not occupy its identity with a generic storage gap. That would
+        /// make the end transaction's original fact a no-op and erase native_stream_unfinished again.
+        #[tokio::test]
+        async fn test_011_05_flake25_storage_failure_keeps_the_original_gap_fact() {
+            let dir = tempfile::tempdir().expect("dir");
+            let hooks = Arc::new(EndFactFailure::default());
+            let (store, path) = open_store(&dir, hooks.clone()).await;
+            let (publisher, mut receiver) = open_channel();
+            let mut fact = message("native-cut", "");
+            fact.kind = PublicKind::Gap;
+            fact.activity = Some("native_stream_unfinished".into());
+            publisher.send(fact.clone()).await.expect("queued");
+            drop(publisher);
+            drain_received(&store, &mut receiver, "a", 1, "p", "r")
+                .await
+                .expect("drain continues after the storage error");
+            assert_eq!(receiver.loss.unsettled_facts(), vec![fact]);
+            assert_eq!(receiver.loss.summary().unrecorded, 1);
+            assert_eq!(hooks.replacement_gaps.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                hoh_core::persistence::debug_count_native_parts(&path, "a").expect("count"),
+                0,
+                "the original native identity remains available to the end transaction"
+            );
         }
 
         /// Available bytes drop only after the first object is sealed (Codex low-space probe).

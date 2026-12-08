@@ -286,7 +286,7 @@ impl Process {
     /// As `spawn`, with caller-owned stdin (e.g. a private gate socket). Only piped stdin is returned by `take_stdin`.
     pub fn spawn_with_stdin(
         mut command: Command,
-        config: Config,
+        mut config: Config,
         spawner: &dyn hoh_core::spawn::Spawner,
         stdin: Stdio,
     ) -> io::Result<Process> {
@@ -342,7 +342,7 @@ impl Process {
             },
             events_tx.clone(),
             abandon.clone(),
-            config.public.clone(),
+            config.public.take(),
         ));
         let err = tokio::spawn(drain_stderr(
             stderr,

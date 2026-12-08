@@ -1946,8 +1946,8 @@ struct LossState {
     summary: LossSummary,
     /// Parts handed to the queue and not yet settled by the drain, in queue order.
     queued: std::collections::VecDeque<Queued>,
-    /// Held answers' registrations lost before the drain had them (M4-T11 S2-b' fix 1).
-    lost_registrations: Vec<PublicPart>,
+    /// End facts lost before the drain could store them (FLAKE-25).
+    lost_facts: Vec<PublicPart>,
     next: u64,
 }
 #[derive(Debug)]
@@ -1960,8 +1960,8 @@ struct Queued {
     part: u64,
     /// The part is itself a native gap (a stream the agent left unfinished), not a body.
     gap: bool,
-    /// The part, when it is a held answer's registration (M4-T11 S2-b' fix 1).
-    registration: Option<PublicPart>,
+    /// The part, when its fact must survive an interrupted drain (FLAKE-25).
+    fact: Option<PublicPart>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2005,7 +2005,7 @@ impl Loss {
             native_item_id: part.native_item_id.clone(),
             part: part.part,
             gap: part.kind == PublicKind::Gap,
-            registration: part.is_withheld_registration().then(|| part.clone()),
+            fact: part.is_end_fact().then(|| part.clone()),
         });
         Ticket {
             loss: self,
@@ -2068,16 +2068,16 @@ impl Loss {
             s.summary.dropped += 1;
         } else {
             s.summary.unrecorded += 1;
-            if part.is_withheld_registration() {
-                s.lost_registrations.push(part.clone());
+            if part.is_end_fact() {
+                s.lost_facts.push(part.clone());
             }
         }
         s.summary.note(part.received_offset, part.text.len() as u64);
     }
     fn lost(&self, part: &PublicPart) {
         let mut s = self.state();
-        if part.is_withheld_registration() {
-            s.lost_registrations.push(part.clone());
+        if part.is_end_fact() {
+            s.lost_facts.push(part.clone());
         }
         s.summary.unrecorded += 1;
         s.summary.note(part.received_offset, part.text.len() as u64);
@@ -2097,15 +2097,15 @@ impl Loss {
         }
         summary
     }
-    /// The held answers' registrations (CR-054 section 3.6) not stored: lost before the drain had them, or still queued
-    /// (the drain is gone when this is read, M4-T11 S2-b' fix 1). The host keeps them for the attempt's end
+    /// End facts not stored: lost before the drain had them, or still queued (the drain is gone when this is read).
+    /// The host keeps them for the attempt's end (FLAKE-25, extending CR-054 section 3.6)
     /// (`Store::keep_unwritten_public`); one the writer stored after all is stored once.
-    pub fn unsettled_registrations(&self) -> Vec<PublicPart> {
+    pub fn unsettled_facts(&self) -> Vec<PublicPart> {
         let s = self.state();
-        s.lost_registrations
+        s.lost_facts
             .iter()
             .cloned()
-            .chain(s.queued.iter().filter_map(|item| item.registration.clone()))
+            .chain(s.queued.iter().filter_map(|item| item.fact.clone()))
             .collect()
     }
 }
@@ -2124,7 +2124,7 @@ impl Drop for Ticket<'_> {
             {
                 s.summary.unrecorded += 1;
                 s.summary.note(item.offset, item.bytes);
-                s.lost_registrations.extend(item.registration);
+                s.lost_facts.extend(item.fact);
             }
         }
     }

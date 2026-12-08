@@ -1809,7 +1809,7 @@ fn finish_in(
     if let Some(end) = &ending.observed.public_end_gap {
         commit
             .events
-            .push(super::public::ended(tx, attempt_id, end)?);
+            .push(super::public::ended(tx, attempt_id, end, ctx)?);
     }
     // The effects it left STARTED are UNKNOWN, in its ending's transaction, and named for whoever settles them, as the
     // cancel's own pass and a reconcile record them (ADR-021 decision 8e; ADR-022 decision 12 v3, M2T07R-301, -451).

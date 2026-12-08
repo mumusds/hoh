@@ -1364,9 +1364,9 @@ impl Store {
             .await
     }
 
-    /// Keeps the held final answers' registrations (CR-054 section 3.6) that `attempt`'s public drain held unstored
-    /// when it was aborted (a cancel while public storage was busy): the attempt's end writes each with its gap in that
-    /// end's transaction (M4-T11 S2-b' fix 1). Parts other than registrations are not kept.
+    /// Keeps `attempt`'s unwritten end facts: gaps, empty parts, generated diagnostics (including held-answer registrations), and
+    /// generated final-answer notices. The end transaction writes them with their original native identities
+    /// (FLAKE-25, extending CR-054 section 3.6); native bodies remain counted in the end gap.
     pub fn keep_unwritten_public(
         &self,
         attempt: &str,
@@ -1376,7 +1376,7 @@ impl Store {
         self.writer.keep_unwritten(attempt, epoch, parts);
     }
 
-    /// The registrations kept for `attempt`'s end ([`Store::keep_unwritten_public`]) not yet written by it (tests).
+    /// The facts kept for `attempt`'s end ([`Store::keep_unwritten_public`]) not yet written by it (tests).
     #[cfg(test)]
     pub(crate) fn unwritten_public(&self, attempt: &str) -> Vec<crate::public_output::PublicPart> {
         self.writer

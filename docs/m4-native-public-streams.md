@@ -88,11 +88,16 @@ attempt、run、task、role、role_epoch、session、config_revision、spec 与 
 诊断失败不终止排水，排水消失时原生 stdout 读取与取消继续可达，此后未发布的帧数同样计入结束 gap。
 只有 inactivity 暂停 `DB_BUSY` 本地阻塞时间，已累计的 quiet 时间保留；进程结束、取消、期限和预算继续推进。
 进程结束后最多等待公开队列一秒，未完成则在原结束事务中写 gap，并附上排队未写的部分；恢复也保留已提交正文并写 gap。
+FLAKE-25：排队未写的 gap 是无正文事实，结束事务以排水原本使用的同一原生部件身份补写；排水先提交过就不重复。
+同样接管登记、生成的诊断/帧计数、空工具边界、空活动及生成的 `final_answer_replaced` / `final_answer_blocked` 通知；
+普通正文（包括原生错误文本）仍不在结束事务补写，继续计入结束 gap。结束 gap 的 `unrecorded_parts` 和 `dropped_bytes` 扣除该事务实际
+确认已写的保留部件（F3-05），错误 epoch 或未写部件不扣除。使用本事务读取的保留快照，后续保留或淘汰不会改变该计数。
 这一秒里排水用前 800 ms，余下时间向写者核对排队的部分哪些已经提交（DC-C5SSE-END）；核对在一秒内得到回答时计数精确，
 结束 gap 与以前相同。没有得到精确回答时，结束 gap 另带 `unrecorded_upper_bound`，值写明原因（`reconciliation_deadline_passed`、
 `reconciliation_failed: …` 或 `reconciliation_unavailable`），表示 `unrecorded_parts` 只是上界；host 同时在 stderr
 （`.hoh/host.log`）写一行 `hoh host: the public stream of <attempt> ended with unrecorded_parts=<n> as an upper bound:
-unrecorded_upper_bound=<原因>`。
+unrecorded_upper_bound=<原因>`。结束事务补写事实后，剩余计数若仍非零，保留这个上界原因；若全部已写、剩余为零，
+持久化的结束 gap 不再带上界标记。host 的这行诊断描述补写之前的排水核对结果。
 读取被放弃时不再等待：已合并和被保留的文本（按上述规则去敏）与 `native_stream_unfinished` gap 以不阻塞方式送入队列，
 放不下的部分计入结束 gap；放弃时尚未送入队列就被取消的一批（M4T09R-501）同样计入。丢失账本依赖单一发布者：
 每个队列只有 stdout 读取任务发布、只有一个排水任务按队列顺序结算（M4T09R-504）。
@@ -524,8 +529,9 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   不完整）。**登记时机：在第一帧登记，缺口在结束时由存储层补。** 取消时宿主中止该 attempt 的 runner
   （`crates/hoh-app/src/host/control.rs` 的 `cancel` 对在途任务 `task.abort()` 并等待其结束，然后才写取消事务），读取器的
   `flush` 与其后的部件不会再落库；登记若仍在公开写入队列中（例如存储忙、drain 在重试 DB_BUSY，审查 A (c)），drain 被丢弃
-  时把未落库的登记交给存储（`Loss::unsettled_registrations` → `Store::keep_unwritten_public`，只收登记，按 attempt 保存，
-  上限 4096 条，超出时按存入顺序丢最旧的，修复轮 2 S2BP-R-304），取消事务先写这些登记、再写其缺口，该事务提交后这些登记
+  时把未落库的事实交给存储（`Loss::unsettled_facts` → `Store::keep_unwritten_public`；FLAKE-25 从登记扩展到上述无正文
+  事实和生成的通知，按 attempt 保存，上限仍为 4096 条，超出时按存入顺序丢最旧的，修复轮 2 S2BP-R-304），取消事务先写
+  这些事实、再为仍未完成的登记写缺口，该事务提交后其读取的事实
   才从保存处移除（回滚则留给下一次结束）；executor 丢失回合（`executor_lost`）时 runner 也先结束 drain、交出登记，再写结束事务
   （S2BP-R-303）；写入线程稍后若仍处理到同一登记，按原生部件去重，不重复。登记用诊断
   而不是空消息：空消息部件会被读成“空回答”，CR 禁止以空块充当替换。判定到达时（show/hide/block/无法识别）在同一块上

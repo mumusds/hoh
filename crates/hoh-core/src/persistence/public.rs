@@ -690,9 +690,9 @@ pub(super) fn interrupted(
     Ok(())
 }
 
-/// CR-054 section 3.6 at an attempt's end, in that end's transaction (M4-T11 S2-b' fix 1): first the held answers'
-/// registrations its aborted drain could not store ([`writer::Unwritten`], a cancel while public storage was busy or an
-/// executor that lost its turn; they go once this transaction commits, S2BP-R-304),
+/// At an attempt's end, in that end's transaction: first every retained fact its drain could not store
+/// ([`writer::Unwritten`], FLAKE-25, extending CR-054 section 3.6). Original native identities make a previously
+/// committed drain write a no-op; retained facts go only once this transaction commits (S2BP-R-304),
 /// then one gap on each registered block that nothing complete and no gap came on: the held block's own gap, with its
 /// registration's identity (native item id naming the phase and the message, receive offset), history (`current`
 /// false). A block published whole (or as its notice) reads complete, with no gap; one never completed never does.
@@ -790,6 +790,7 @@ pub(super) fn ended(
     tx: &Transaction<'_>,
     attempt: &str,
     end: &PublicEndGap,
+    ctx: &writer::Ctx<'_>,
 ) -> Result<writer::NewEvent, PersistError> {
     let mut id = identity(tx, attempt)?
         .ok_or_else(|| PersistError::IntegrityViolation("public end gap has no attempt".into()))?;
@@ -800,12 +801,43 @@ pub(super) fn ended(
         json!(end.first_dropped_offset),
     );
     fields.insert("dropped_parts".into(), json!(end.dropped_parts));
-    fields.insert("unrecorded_parts".into(), json!(end.unrecorded_parts));
-    fields.insert("dropped_bytes".into(), json!(end.dropped_bytes));
+    // The terminal transition wrote the retained facts before this gap (withheld). Count only facts whose
+    // original native identity is now durable in this transaction, including a drain job that committed first.
+    // An evicted entry or a refused epoch stays unrecorded. No new identity, query outside the writer, or wait.
+    let mut recorded = 0u64;
+    let mut recorded_bytes = 0u64;
+    for (epoch, part) in ctx
+        .unwritten
+        .map(|u| u.read_snapshot(attempt))
+        .unwrap_or_default()
+    {
+        if id.epoch != Some(epoch) {
+            continue;
+        }
+        let Ok(number) = i64::try_from(part.part) else {
+            continue;
+        };
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM public_native_parts WHERE attempt_id=?1 AND native_stream=?2 AND native_item_id=?3 AND part=?4)",
+            params![attempt, part.native_stream, part.native_item_id, number], |r| r.get(0),
+        ).map_err(sqlite_error)?;
+        if exists {
+            recorded += 1;
+            recorded_bytes += part.text.len() as u64;
+        }
+    }
+    let unrecorded = end.unrecorded_parts.saturating_sub(recorded);
+    fields.insert("unrecorded_parts".into(), json!(unrecorded));
+    fields.insert(
+        "dropped_bytes".into(),
+        json!(end.dropped_bytes.saturating_sub(recorded_bytes)),
+    );
     fields.insert("frames_after_close".into(), json!(end.frames_after_close));
     // DC-C5SSE-END (C5SSE-R-450): a count the end-of-stream reconciliation could not make exact says so in the
     // committed event, and why; an exact count's event is unchanged.
-    if let Some(why) = &end.unrecorded_upper_bound {
+    if unrecorded > 0
+        && let Some(why) = &end.unrecorded_upper_bound
+    {
         fields.insert("unrecorded_upper_bound".into(), json!(why));
     }
     let block = child_id(attempt, "public/end");
