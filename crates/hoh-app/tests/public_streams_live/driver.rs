@@ -45,7 +45,7 @@ pub const VERDICT: &str = "publicstreams-live-verdict.json";
 pub const RAW: &str = "publicstreams-live";
 /// The developer task of the normal run and of the cancel run.
 const TASK: &str = "T-T01405";
-const CANCEL_TASK: &str = "T-T01405-CANCEL";
+pub const CANCEL_TASK: &str = "T-T01405-CANCEL";
 /// The roles of the normal run and their agents (decision 6: the default team).
 pub const ROLES: [(&str, &str); 3] = [("developer", "claude"), ("qa", "pi"), ("reviewer", "codex")];
 
@@ -290,7 +290,7 @@ pub fn fixture(project: &Path, markers: &Markers) -> R<(String, BTreeMap<String,
 }
 
 /// The approved specification and its passed review (verification_live.rs's approve, for REQ-091).
-fn approve(project: &Path, spec_sha: &str, criterion: &str) -> R {
+pub fn approve(project: &Path, spec_sha: &str, criterion: &str) -> R {
     host_io::exec(
         project,
         &format!(
@@ -309,7 +309,7 @@ fn approve(project: &Path, spec_sha: &str, criterion: &str) -> R {
 }
 
 /// Run `run_id` RUNNING on the adopted specification with one READY developer task `task` titled `title`.
-fn seed(project: &Path, run_id: &str, task: &str, title: &str) -> R {
+pub fn seed(project: &Path, run_id: &str, task: &str, title: &str) -> R {
     let run = quoted(run_id);
     let plan = json!({"run_id": run_id, "tasks": [{"task_id": task, "title": title}]}).to_string();
     host_io::exec(
@@ -595,19 +595,7 @@ pub fn public_parts(project: &Path, attempt: &str) -> R<Vec<Part>> {
             .as_str()
             .and_then(|p| serde_json::from_str(p).ok())
             .unwrap_or(Value::Null);
-        let text = match payload["text"].as_str() {
-            Some(t) => t.to_owned(),
-            None => {
-                let mut joined = Vec::new();
-                for seg in payload["refs"].as_array().into_iter().flatten() {
-                    let rel = seg["path"]
-                        .as_str()
-                        .ok_or("a public segment without its path")?;
-                    joined.extend(std::fs::read(project.join(rel))?);
-                }
-                String::from_utf8_lossy(&joined).into_owned()
-            }
-        };
+        let text = public_text(project, &payload)?;
         parts.push(Part::of(
             r["seq"].as_u64().unwrap_or_default(),
             r["kind"].as_str().unwrap_or_default(),
@@ -616,6 +604,22 @@ pub fn public_parts(project: &Path, attempt: &str) -> R<Vec<Part>> {
         ));
     }
     Ok(parts)
+}
+
+/// A committed public payload's body text ([`public_parts`]): its inline `text`, else its `refs` segments read from
+/// the project's objects (persistence/public.rs `body`: a body over 16 KiB).
+pub fn public_text(project: &Path, payload: &Value) -> R<String> {
+    if let Some(text) = payload["text"].as_str() {
+        return Ok(text.to_owned());
+    }
+    let mut joined = Vec::new();
+    for seg in payload["refs"].as_array().into_iter().flatten() {
+        let rel = seg["path"]
+            .as_str()
+            .ok_or("a public segment without its path")?;
+        joined.extend(std::fs::read(project.join(rel))?);
+    }
+    Ok(String::from_utf8_lossy(&joined).into_owned())
 }
 
 /// Everything the check observed, for the verdict file.
@@ -943,6 +947,42 @@ pub fn observed_faults(
     found
 }
 
+/// A counted before-read: `(H_before, run snapshot, timeline items)` ([`Followed::before`]).
+pub type CountedRead = (i64, Value, Vec<Value>);
+
+/// A counted before-read (decision 6, "结束前后读") of `attempt`, running as `pid` (started at `start`): getRun's
+/// watermark H_before, then the run's timeline up to it; counted only when the attempt is still RUNNING as that live
+/// process after both reads.
+pub async fn counted_read(
+    host: &Host,
+    project: &Path,
+    run_id: &str,
+    attempt: &str,
+    pid: u32,
+    start: u64,
+) -> R<Option<CountedRead>> {
+    let (_, run) = exchange(host, "GET", &format!("/v1/runs/{run_id}"), None).await?;
+    let h = run["watermark"].as_i64().unwrap_or(0);
+    let items = {
+        let (port, token, run_id) = (host.port, host.token.clone(), run_id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            host_io::timeline_blocking(port, &token, &run_id, 0, h).map_err(|e| e.to_string())
+        })
+        .await??
+    };
+    let still = rows(
+        project,
+        &format!(
+            "SELECT state, pid FROM attempts WHERE attempt_id = {}",
+            quoted(attempt)
+        ),
+    )?;
+    Ok((still[0]["state"] == "RUNNING"
+        && still[0]["pid"].as_u64() == Some(u64::from(pid))
+        && observe::alive(pid, start))
+    .then_some((h, run, items)))
+}
+
 /// Follow the normal run until the cancel trigger (or a fault frame) and cancel it: every attempt sampled, its raw log
 /// tailed against the rule table, its counted before-reads taken, its reconnect observed once.
 async fn follow(
@@ -1029,28 +1069,10 @@ async fn follow(
                 && let (Some(pid), Some(start)) = (f.pid, f.start)
                 && observe::alive(pid, start)
             {
-                let (_, run) = exchange(host, "GET", &format!("/v1/runs/{run_id}"), None).await?;
-                let h = run["watermark"].as_i64().unwrap_or(0);
-                let items = {
-                    let (port, token, run_id) = (host.port, host.token.clone(), run_id.to_owned());
-                    tokio::task::spawn_blocking(move || {
-                        host_io::timeline_blocking(port, &token, &run_id, 0, h)
-                            .map_err(|e| e.to_string())
-                    })
-                    .await??
-                };
-                let still = rows(
-                    project,
-                    &format!(
-                        "SELECT state, pid FROM attempts WHERE attempt_id = {}",
-                        quoted(&attempt)
-                    ),
-                )?;
-                if still[0]["state"] == "RUNNING"
-                    && still[0]["pid"].as_u64() == Some(u64::from(pid))
-                    && observe::alive(pid, start)
+                if let Some(read) =
+                    counted_read(host, project, run_id, &attempt, pid, start).await?
                 {
-                    f.before.push((h, run, items));
+                    f.before.push(read);
                 }
                 // The reconnect, once per attempt, when the attempt has a committed public part.
                 if !reconnects.contains_key(&attempt)
@@ -1192,16 +1214,16 @@ pub fn run_state(project: &Path, run_id: &str) -> R<(String, bool)> {
 }
 
 #[derive(Debug)]
-struct CancelObserved {
+pub struct CancelObserved {
     /// One TurnFacts per attempt row of the cancel task ([`turn::turn_attempts`]).
-    facts: Vec<turn::TurnFacts>,
-    record: Value,
+    pub facts: Vec<turn::TurnFacts>,
+    pub record: Value,
 }
 
 /// The controlled run uses the same TurnFacts and assertion composition as normal and faulted turns.
 /// Refusal is read before every wait; a fault is cancelled at the frame, with its actual family and offset.
 #[allow(clippy::too_many_arguments)]
-async fn cancel_turn(
+pub async fn cancel_turn(
     host: &Host,
     info: &hoh_client::HostInfo,
     project: &Path,
