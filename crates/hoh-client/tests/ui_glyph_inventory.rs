@@ -327,6 +327,16 @@ const RATATUI: &[Entry] = &[
         Draws::Nothing,
         &["ratatui-core-0.1.2/src/style.rs"],
     ),
+    // A style's foreground or background colour (ADR-041 decision 80): a cell attribute the backend writes as SGR,
+    // never a symbol (its non-ASCII text is in its tests only).
+    (
+        &[
+            &["ratatui", "style", "Color"],
+            &["ratatui", "prelude", "Color"],
+        ],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/style/color.rs"],
+    ),
     (
         &[
             &["ratatui", "text", "Line"],
@@ -3460,6 +3470,7 @@ fn the_paths_of_one_ratatui_item_name_one_item() {
     let _: fn(ratatui::prelude::Layout) -> ratatui::layout::Layout = same;
     let _: fn(ratatui::prelude::Style) -> ratatui::style::Style = same;
     let _: fn(ratatui::prelude::Modifier) -> ratatui::style::Modifier = same;
+    let _: fn(ratatui::prelude::Color) -> ratatui::style::Color = same;
     let _: fn(ratatui::prelude::Buffer) -> ratatui::buffer::Buffer = same;
     let _: fn(
         ratatui::prelude::CrosstermBackend<std::io::Stdout>,
