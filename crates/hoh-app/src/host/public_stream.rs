@@ -50,6 +50,9 @@ impl Drain {
             let project = work.project_id.clone();
             let run = work.run_id.clone();
             super::begun::spawn(async move {
+                if let Some(gate) = shared.hooks.public_drain_gate(&attempt) {
+                    gate.notified().await;
+                }
                 drain_received(
                     &shared.store,
                     &mut receiver,
