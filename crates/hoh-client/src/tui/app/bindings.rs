@@ -38,8 +38,21 @@ impl App {
         self.mode_cycle = config.ui.mode_cycle.clone();
         self.statusline = config.ui.statusline.clone();
         self.statusline_fields = config.ui.statusline_fields.clone();
+        self.look.icons = super::super::icons::IconSet::of(&config.ui.icons);
         self.configuration_error = None;
         Ok(config)
+    }
+
+    /// The style set the client started with: colour unless NO_COLOR was present and not empty when it started
+    /// (read once by the caller, never while drawing; ADR-041 decision 80).
+    pub(crate) fn set_color(&mut self, color: bool) {
+        self.look.color = color;
+    }
+
+    /// The whole look at once, for frames drawn without a project configuration (TestBackend).
+    #[cfg(test)]
+    pub(crate) fn set_look(&mut self, look: super::super::style::Look) {
+        self.look = look;
     }
 
     pub(super) fn active_scope(&self) -> Scope {

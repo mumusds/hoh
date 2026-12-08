@@ -1509,6 +1509,8 @@ struct Search {
 
 #[derive(Debug)]
 pub struct App {
+    /// The style set (NO_COLOR, read once at client start) and `ui.icons` (ADR-041 decision 80).
+    look: super::style::Look,
     keymap: crate::keymap::Keymap,
     configuration_error: Option<hoh_core::config::ConfigError>,
     binding_dialog: Option<bindings::BindingDialog>,
@@ -1674,6 +1676,7 @@ impl App {
             .into_iter()
             .collect();
         App {
+            look: super::style::Look::default(),
             keymap: super::actions::default_keymap(),
             configuration_error: None,
             binding_dialog: None,
