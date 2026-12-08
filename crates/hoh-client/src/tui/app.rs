@@ -5903,40 +5903,30 @@ impl App {
                 if picker.leaves { "脱离" } else { "返回" }
             )),
             (None, Some(run)) => {
-                // The link's stale and the degraded tracking are statuses: each its word (or fact) and marker, in
-                // the status's style (ADR-041 decision 80). Separators are the icon set. The hint is main's
-                // timeline-aware navigation_hint and ctrl_c_hint, and a held proof stays a word (DC-FLAKE35).
-                let mut spans = vec![Span::raw(format!(
-                    " {} {sep} 事件 {} {dot} #{}",
+                // The link's stale and the degraded tracking are the bar's own facts, drawn as their words in both
+                // style sets; the bar has no colour, only reverse video (ADR-041 decision 80). The hint is main's
+                // timeline-aware navigation_hint and ctrl_c_hint; a held proof stays a word (DC-FLAKE35).
+                let stale = if run.stale {
+                    format!(" {dot} stale")
+                } else {
+                    String::new()
+                };
+                let degraded = if run.degraded.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {dot} 跟踪降级 {}", run.degraded.len())
+                };
+                // What holds its attempts' termination proofs (DC-FLAKE35).
+                let held = match run.held.values().sum::<usize>() {
+                    0 => String::new(),
+                    waiting => format!(" {dot} 证明等待 {waiting}"),
+                };
+                Line::from(format!(
+                    " {} {sep} 事件 {} {dot} #{}{stale}{degraded}{held} {sep} {navigation_hint} {dot} {ctrl_c_hint}",
                     self.mode(),
                     run.events,
-                    run.last
-                ))];
-                if run.stale {
-                    spans.push(Span::raw(format!(" {dot} stale ")));
-                    spans.push(Span::styled(
-                        Status::Stale.marker(),
-                        look.status(Status::Stale),
-                    ));
-                }
-                if !run.degraded.is_empty() {
-                    spans.push(Span::raw(format!(
-                        " {dot} 跟踪降级 {} ",
-                        run.degraded.len()
-                    )));
-                    spans.push(Span::styled(
-                        Status::Degraded.marker(),
-                        look.status(Status::Degraded),
-                    ));
-                }
-                // What holds its attempts' termination proofs (DC-FLAKE35).
-                if let waiting @ 1.. = run.held.values().sum::<usize>() {
-                    spans.push(Span::raw(format!(" {dot} 证明等待 {waiting}")));
-                }
-                spans.push(Span::raw(format!(
-                    " {sep} {navigation_hint} {dot} {ctrl_c_hint}"
-                )));
-                Line::from(spans)
+                    run.last,
+                ))
             }
             (None, None) => Line::from(format!(
                 " {} {sep} host 已连接 {sep} {navigation_hint} {dot} {ctrl_c_hint}",
