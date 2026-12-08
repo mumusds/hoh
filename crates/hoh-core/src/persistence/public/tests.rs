@@ -2307,3 +2307,149 @@ fn test_064_05_meter_counts_bound_bytes_once_per_changed_row() -> R {
     );
     Ok(())
 }
+
+/// FLAKE-25: empty tool boundaries are facts too. A failed end commit retains all facts for retry; a wrong
+/// epoch is not written and must not be subtracted from the end gap's count.
+#[tokio::test]
+async fn test_011_05_flake25_empty_facts_survive_rollback_and_fence_epochs() -> R {
+    use crate::persistence::{Ending, Observed};
+    use crate::public_output::PublicEndGap;
+    use std::sync::{Arc, atomic::Ordering};
+    for stale in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(".hoh/state.db");
+        let faults = Arc::new(FailCommits::default());
+        let store = Store::open(
+            &path,
+            Options {
+                wal_probe: Some(selftest::test_probe(None)),
+                faults: faults.clone(),
+                ..Options::new(crate::spawn::Direct::shared())
+            },
+        )?;
+        Connection::open(&path)?.execute_batch(SESSION_WORLD)?;
+        let now = crate::time::parse_rfc3339("2026-11-07T00:00:00Z").ok_or("time")?;
+        let (attempt, epoch) = running_in_session(&store, now).await?;
+        let mut start = part("tool/start", 0, 0);
+        start.kind = PublicKind::ToolStart;
+        start.text.clear();
+        start.name = Some("empty-tool".into());
+        let mut end = start.clone();
+        end.native_item_id = "tool/end".into();
+        end.kind = PublicKind::ToolEnd;
+        end.complete = true;
+        let mut gap = start.clone();
+        gap.native_item_id = "gap/unfinished".into();
+        gap.kind = PublicKind::Gap;
+        gap.activity = Some("native_stream_unfinished".into());
+        let mut diagnostic = start.clone();
+        diagnostic.kind = PublicKind::Diagnostic;
+        diagnostic.native_item_id = "diagnostic/notice".into();
+        diagnostic.activity = Some("final_answer_display_unrecognised".into());
+        diagnostic.text = "Generated diagnostic, not native body".into();
+        let diagnostic_bytes = diagnostic.text.len() as u64;
+        let mut native_error = diagnostic.clone();
+        native_error.native_item_id = "error/body".into();
+        native_error.activity = Some("error".into());
+        assert!(
+            !native_error.is_end_fact(),
+            "native error text is still a body"
+        );
+        store.keep_unwritten_public(&attempt, epoch, vec![start, end, gap, diagnostic]);
+        if stale {
+            store.keep_unwritten_public(&attempt, epoch + 1, vec![registration("stale", 5)]);
+        }
+        let ending = || Ending {
+            success: false,
+            detail: "PROTOCOL_INCOMPLETE".into(),
+            class: crate::retry::FailureClass::Decision,
+            at: now + std::time::Duration::from_secs(1),
+            draw: 0,
+            observed: Observed {
+                public_end_gap: Some(PublicEndGap {
+                    reason: "public_storage_interrupted_at_process_end".into(),
+                    unrecorded_parts: 4 + u64::from(stale),
+                    dropped_bytes: diagnostic_bytes,
+                    unrecorded_upper_bound: Some("reconciliation_deadline_passed".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            unknown_effect: false,
+        };
+        faults.0.store(true, Ordering::SeqCst);
+        assert!(store.runner_finished(&attempt, ending()).await.is_err());
+        assert_eq!(
+            store.unwritten_public(&attempt).len(),
+            4 + usize::from(stale),
+            "rollback keeps the facts"
+        );
+        let conn = Connection::open(&path)?;
+        let state: String = conn.query_row(
+            "SELECT state FROM attempts WHERE attempt_id=?1",
+            [&attempt],
+            |r| r.get(0),
+        )?;
+        assert_eq!(state, "RUNNING");
+        let before: i64 = conn.query_row(
+            "SELECT count(*) FROM public_native_parts WHERE attempt_id=?1",
+            [&attempt],
+            |r| r.get(0),
+        )?;
+        assert_eq!(before, 0, "no part of the failed transaction is visible");
+        faults.0.store(false, Ordering::SeqCst);
+        assert!(store.runner_finished(&attempt, ending()).await?);
+        assert!(store.unwritten_public(&attempt).is_empty());
+        let after: i64 = conn.query_row(
+            "SELECT count(*) FROM public_native_parts WHERE attempt_id=?1",
+            [&attempt],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            after, 4,
+            "the valid empty facts, never the stale registration"
+        );
+        let raw: String = conn.query_row("SELECT payload_json FROM events WHERE kind='public.gap' AND json_extract(payload_json,'$.reason')='public_storage_interrupted_at_process_end'", [], |r| r.get(0))?;
+        let recorded: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_eq!(
+            recorded["dropped_bytes"], 0,
+            "generated diagnostic text was written"
+        );
+        assert_eq!(
+            recorded["unrecorded_parts"],
+            u64::from(stale),
+            "a refused epoch is not counted as written"
+        );
+        assert_eq!(
+            recorded["unrecorded_upper_bound"],
+            if stale {
+                serde_json::json!("reconciliation_deadline_passed")
+            } else {
+                serde_json::Value::Null
+            }
+        );
+    }
+    Ok(())
+}
+
+/// A later keep may evict an entry while the end transaction runs. Counting uses its read snapshot, and
+/// committing removes only what that transaction read, never the newly kept facts.
+#[test]
+fn test_011_05_flake25_end_snapshot_is_not_changed_by_later_keeps() {
+    let kept = super::super::writer::Unwritten::default();
+    let first = registration("first", 1);
+    kept.keep("a", 1, vec![first.clone()]);
+    assert_eq!(kept.read("a"), vec![(1, first.clone())]);
+    let later: Vec<_> = (0..super::super::writer::UNWRITTEN_MAX)
+        .map(|i| registration(&format!("later-{i}"), i as u64))
+        .collect();
+    kept.keep("b", 1, later.clone());
+    assert!(kept.of("a").is_empty(), "the old kept entry was evicted");
+    assert_eq!(kept.read_snapshot("a"), vec![(1, first)]);
+    kept.committed();
+    assert!(kept.read_snapshot("a").is_empty());
+    assert_eq!(
+        kept.of("b").into_iter().map(|(_, p)| p).collect::<Vec<_>>(),
+        later
+    );
+}

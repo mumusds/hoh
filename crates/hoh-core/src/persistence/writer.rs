@@ -363,14 +363,15 @@ pub(super) struct Ctx<'a> {
     /// Debug builds only: the job as every line of the `HOH_DEBUG_WRITER_WAIT` probe names it ([`Job::probe_name`]).
     #[cfg(debug_assertions)]
     probe: &'a str,
-    /// The held answers' registrations an aborted public drain could not store ([`Unwritten`]); none outside the
+    /// The end facts an aborted public drain could not store ([`Unwritten`]); none outside the
     /// writer loop.
     pub(super) unwritten: Option<&'a Unwritten>,
 }
 
-/// A held final answer's registration (CR-054 section 3.6) that a public drain held when it was aborted (a cancel
-/// while public storage was busy, an executor that lost its turn): with its attempt and role epoch, until the attempt's
-/// end writes it with its gap in that end's transaction (M4-T11 S2-b' fix 1, review A probe c). Kept as given (a part
+/// An end fact (FLAKE-25), including a held final answer's registration (CR-054 section 3.6), that a public drain
+/// held when it was aborted (a cancel while public storage was busy, an executor that lost its turn): with its
+/// attempt and role epoch, until that attempt's end transaction writes it. Registrations still receive their own
+/// gap if left incomplete (M4-T11 S2-b' fix 1, review A probe c). Kept as given (a part
 /// the writer already stored is stored once: `public_native_parts`), in insertion order, at most [`UNWRITTEN_MAX`]
 /// parts: past it the oldest kept goes first, whatever its attempt (S2BP-R-304). An entry goes once the transaction
 /// that read it for its attempt's end ([`Unwritten::read`]) commits ([`Unwritten::committed`]); a transaction that
@@ -384,24 +385,22 @@ struct UnwrittenParts {
     parts: std::collections::VecDeque<(u64, String, i64, PublicPart)>,
     /// The next insertion number.
     next: u64,
-    /// The insertion numbers the current transaction read: what its commit removes.
-    read: Vec<u64>,
+    /// The current transaction's snapshot: its commit removes these insertion numbers. The end gap can
+    /// reconcile precisely this snapshot even if another attempt's keep evicts an entry meanwhile (FLAKE-25).
+    read: Vec<(u64, String, i64, PublicPart)>,
 }
 
-/// The most registrations [`Unwritten`] keeps.
+/// The most end facts [`Unwritten`] keeps; the existing S2BP-R-304 bound is unchanged.
 pub(super) const UNWRITTEN_MAX: usize = 4096;
 
 impl Unwritten {
     fn lock(&self) -> std::sync::MutexGuard<'_, UnwrittenParts> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Keeps `parts` of `attempt` (registrations only).
+    /// Keeps the end facts in `parts` of `attempt`; native bodies are never retained (FLAKE-25).
     pub(super) fn keep(&self, attempt: &str, epoch: i64, parts: Vec<PublicPart>) {
         let mut kept = self.lock();
-        for part in parts
-            .into_iter()
-            .filter(PublicPart::is_withheld_registration)
-        {
+        for part in parts.into_iter().filter(PublicPart::is_end_fact) {
             if !kept
                 .parts
                 .iter()
@@ -429,21 +428,35 @@ impl Unwritten {
     /// [`Unwritten::of`] for the transaction that writes them: its commit removes them ([`Unwritten::committed`]).
     pub(super) fn read(&self, attempt: &str) -> Vec<(i64, PublicPart)> {
         let mut kept = self.lock();
-        let (numbers, out): (Vec<u64>, Vec<(i64, PublicPart)>) = kept
+        let read: Vec<_> = kept
             .parts
             .iter()
             .filter(|(_, a, _, _)| a == attempt)
-            .map(|(n, _, epoch, part)| (*n, (*epoch, part.clone())))
-            .unzip();
-        kept.read.extend(numbers);
+            .cloned()
+            .collect();
+        let out = read
+            .iter()
+            .map(|(_, _, epoch, part)| (*epoch, part.clone()))
+            .collect();
+        kept.read.extend(read);
         out
+    }
+    /// Only the snapshot the current end transaction tried to write, not facts kept after that read.
+    pub(super) fn read_snapshot(&self, attempt: &str) -> Vec<(i64, PublicPart)> {
+        self.lock()
+            .read
+            .iter()
+            .filter(|(_, a, _, _)| a == attempt)
+            .map(|(_, _, epoch, part)| (*epoch, part.clone()))
+            .collect()
     }
     /// The transaction that read entries committed: they go.
     pub(super) fn committed(&self) {
         let mut kept = self.lock();
         let read = std::mem::take(&mut kept.read);
         if !read.is_empty() {
-            kept.parts.retain(|(n, _, _, _)| !read.contains(n));
+            kept.parts
+                .retain(|(n, _, _, _)| !read.iter().any(|(r, _, _, _)| r == n));
         }
     }
     /// A transaction begins (or the writer takes its next request): what an earlier one read and did not commit stays.
