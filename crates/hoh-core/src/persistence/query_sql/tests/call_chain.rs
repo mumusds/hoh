@@ -125,18 +125,8 @@ fn without_test_items(code: &str) -> String {
 }
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> R {
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            if path.file_name().is_some_and(|n| n != "tests") {
-                rs_files(&path, out)?;
-            }
-        } else if path.extension().is_some_and(|e| e == "rs")
-            && path.file_name().is_some_and(|n| n != "tests.rs")
-        {
-            out.push(path);
-        }
-    }
+    // Test code is left out by the guards' one classifier (CR-058).
+    out.extend(crate::source_tree::product_files(dir)?);
     Ok(())
 }
 

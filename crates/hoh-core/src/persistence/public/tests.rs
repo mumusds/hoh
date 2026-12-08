@@ -492,29 +492,13 @@ fn test_011_05_public_gap_events_have_one_builder() -> R {
 }
 
 /// The product `.rs` files of every crate under `crates` that [`test_011_05_public_gap_events_have_one_builder`] reads.
-fn gap_sources(crates: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
-    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if path.is_dir() {
-                if name != "tests" {
-                    sources(&path, out)?;
-                }
-            } else if name.ends_with(".rs") && name != "tests.rs" {
-                out.push(path);
-            }
-        }
-        Ok(())
-    }
+fn gap_sources(crates: &std::path::Path) -> R<Vec<std::path::PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(crates)? {
         let src = entry?.path().join("src");
         if src.is_dir() {
-            sources(&src, &mut files)?;
+            // Test code is left out by the guards' one classifier (CR-058).
+            files.extend(crate::source_tree::product_files(&src)?);
         }
     }
     Ok(files)

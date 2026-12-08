@@ -3175,29 +3175,11 @@ type Counts = Vec<(String, usize)>;
 /// The product files of the four crates under `crates` that call `.record_evidence(` (outside hoh-core) and that
 /// insert into acceptance_results, each with its count, sorted.
 fn acceptance_producers(crates: &Path) -> R<(Counts, Counts)> {
-    fn sources(path: &Path, out: &mut Vec<PathBuf>) -> R {
-        for entry in std::fs::read_dir(path)? {
-            let path = entry?.path();
-            if path
-                .file_name()
-                .is_some_and(|n| n == "tests" || n == "tests.rs")
-            {
-                continue;
-            }
-            if path.is_dir() {
-                sources(&path, out)?;
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-        Ok(())
-    }
     let mut callers = Vec::new();
     let mut publishers = Vec::new();
     for name in ["hoh-app", "hoh-agents", "hoh-client", "hoh-core"] {
-        let mut files = Vec::new();
-        sources(&crates.join(name).join("src"), &mut files)?;
-        for path in files {
+        // Test code is left out by the guards' one classifier (CR-058).
+        for path in common::source_tree::product_files(&crates.join(name).join("src"))? {
             let raw = std::fs::read_to_string(&path)?;
             let production = raw.split("#[cfg(test)]").next().ok_or("source")?;
             let compact: String = production.chars().filter(|c| !c.is_whitespace()).collect();

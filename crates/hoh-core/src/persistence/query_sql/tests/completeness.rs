@@ -92,12 +92,20 @@ fn cr053_s1_item4_a_route_variant_references_its_statement() -> R {
 /// own test) that [`s5_impl5_703_every_stmtid_has_a_production_reference`] reads: every product file but query_sql's,
 /// in a directory whose module file exists, before its inline test module, comment lines left out.
 fn production_text(dir: &std::path::Path) -> R<String> {
+    // Test code is left out by the guards' one classifier (CR-058).
+    let product: std::collections::BTreeSet<_> = crate::source_tree::product_files(dir)?
+        .into_iter()
+        .collect();
     let mut text = String::new();
-    visit(dir, &mut text)?;
+    visit(dir, &product, &mut text)?;
     Ok(text)
 }
 
-fn visit(dir: &std::path::Path, text: &mut String) -> std::io::Result<()> {
+fn visit(
+    dir: &std::path::Path,
+    product: &std::collections::BTreeSet<std::path::PathBuf>,
+    text: &mut String,
+) -> std::io::Result<()> {
     let owner = if dir.join("mod.rs").is_file() {
         dir.join("mod.rs")
     } else {
@@ -106,29 +114,15 @@ fn visit(dir: &std::path::Path, text: &mut String) -> std::io::Result<()> {
     if !owner.is_file() {
         return Ok(());
     }
-    let source = std::fs::read_to_string(owner)?;
-    let test_modules = regex::Regex::new(
-        r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*);",
-    )
-    .unwrap();
-    let excluded: std::collections::BTreeSet<_> = test_modules
-        .captures_iter(&source)
-        .map(|c| c[1].to_owned())
-        .collect();
     for e in std::fs::read_dir(dir)? {
         let p = e?.path();
         let name = p.file_name().unwrap().to_string_lossy();
-        if name == "query_sql"
-            || name == "query_sql.rs"
-            || name == "tests"
-            || name == "tests.rs"
-            || excluded.contains(p.file_stem().unwrap().to_string_lossy().as_ref())
-        {
+        if name == "query_sql" || name == "query_sql.rs" {
             continue;
         }
         if p.is_dir() {
-            visit(&p, text)?;
-        } else if p.extension().is_some_and(|e| e == "rs") {
+            visit(&p, product, text)?;
+        } else if product.contains(&p) {
             let source = std::fs::read_to_string(&p)?;
             for line in source
                 .split("#[cfg(test)]\nmod tests {")

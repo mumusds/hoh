@@ -405,26 +405,16 @@ fn persistence_sources() -> R<Vec<(PathBuf, String)>> {
 
 /// [`persistence_sources`] of the directory `dir` (a fixture tree in the guard's own test).
 fn persistence_sources_in(dir: &Path) -> R<Vec<(PathBuf, String)>> {
-    let dir = dir.to_path_buf();
     let mut found = Vec::new();
-    let mut stack = vec![dir];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs")
-                && path.file_name().is_some_and(|n| n != "tests.rs")
-            {
-                let text = std::fs::read_to_string(&path)?;
-                let code = text
-                    .lines()
-                    .filter(|line| !line.trim_start().starts_with("//"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                found.push((path, code));
-            }
-        }
+    // Test code is left out by the guards' one classifier (CR-058).
+    for path in crate::source_tree::product_files(dir)? {
+        let text = std::fs::read_to_string(&path)?;
+        let code = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        found.push((path, code));
     }
     found.sort();
     Ok(found)
