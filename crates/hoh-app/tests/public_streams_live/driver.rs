@@ -443,7 +443,7 @@ impl Live {
 }
 
 /// An attempt's raw log files by family (layout.rs:22-24 and the adapters' names).
-fn raw_logs(project: &Path, attempt: &str, agent: &str) -> Vec<(Family, PathBuf)> {
+pub fn raw_logs(project: &Path, attempt: &str, agent: &str) -> Vec<(Family, PathBuf)> {
     let dir = project
         .join(".hoh/attempts")
         .join(attempt.replace('/', "%2F"));
@@ -480,7 +480,7 @@ pub struct Followed {
 }
 
 /// The first frames of `path` not yet read (complete lines only), with their byte offsets.
-fn tail(path: &Path, from: &mut u64) -> Vec<(u64, Value)> {
+pub fn tail(path: &Path, from: &mut u64) -> Vec<(u64, Value)> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
@@ -565,7 +565,7 @@ pub fn reconnect(info: &hoh_client::HostInfo, port: u16, run_id: &str, attempt: 
 }
 
 /// The run's attempts of the normal roles (not the Commander's).
-fn attempts(project: &Path, run_id: &str) -> R<Vec<Value>> {
+pub fn attempts(project: &Path, run_id: &str) -> R<Vec<Value>> {
     let found = rows(
         project,
         &format!(
@@ -581,7 +581,7 @@ fn attempts(project: &Path, run_id: &str) -> R<Vec<Value>> {
 /// The committed public events of `attempt` (seq, kind, payload) and their body texts: the payload's inline `text`,
 /// else its `refs` segments read from the project's objects (persistence/public.rs `body`); test code, read after the
 /// stop as product_public_streams/mod.rs:195 does.
-fn public_parts(project: &Path, attempt: &str) -> R<Vec<Part>> {
+pub fn public_parts(project: &Path, attempt: &str) -> R<Vec<Part>> {
     let found = rows(
         project,
         &format!(
@@ -716,21 +716,7 @@ pub async fn run(
         // After reads: the turns ended and their pids gone.
         let mut after = BTreeMap::new();
         for (attempt, f) in &watch.followed {
-            let gone = f
-                .pid
-                .zip(f.start)
-                .is_none_or(|(p, s)| !observe::alive(p, s));
-            let (_, run) = exchange(&host, "GET", &format!("/v1/runs/{run_id}"), None).await?;
-            let h = run["watermark"].as_i64().unwrap_or(0);
-            let items = {
-                let (port, token, run_id) = (host.port, host.token.clone(), run_id.clone());
-                tokio::task::spawn_blocking(move || {
-                    host_io::timeline_blocking(port, &token, &run_id, 0, h)
-                        .map_err(|e| e.to_string())
-                })
-                .await??
-            };
-            after.insert(attempt.clone(), (gone, h, run, items));
+            after.insert(attempt.clone(), after_read(&host, &run_id, f).await?);
         }
         let cancel_turn = cancel_turn(
             &host,
@@ -751,10 +737,8 @@ pub async fn run(
     }
     .await;
     let sessions = host_io::native_sessions(&project).unwrap_or_default();
-    let project_id = rows(&project, "SELECT project_id FROM projects")
-        .ok()
-        .and_then(|r| r[0]["project_id"].as_str().map(str::to_owned));
-    let manifest = std::fs::read(project.join(".hoh/compat-manifest.json")).ok();
+    let project_id = project_id(&project);
+    let manifest = read_manifest(&project);
     let stopped = host.shutdown().await;
     let killed = project_id
         .as_deref()
@@ -817,8 +801,50 @@ pub async fn run(
     Ok((verdict, cleared, stopped))
 }
 
+/// An after-read of a followed attempt (decision 6, "结束前后读"): whether its pid is gone, the run's watermark H by
+/// getRun, the getRun body and the run's timeline items in (0, H].
+pub async fn after_read(
+    host: &Host,
+    run_id: &str,
+    f: &Followed,
+) -> R<(bool, i64, Value, Vec<Value>)> {
+    let gone = f
+        .pid
+        .zip(f.start)
+        .is_none_or(|(p, s)| !observe::alive(p, s));
+    let (_, run) = exchange(host, "GET", &format!("/v1/runs/{run_id}"), None).await?;
+    let h = run["watermark"].as_i64().unwrap_or(0);
+    let items = {
+        let (port, token, run_id) = (host.port, host.token.clone(), run_id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            host_io::timeline_blocking(port, &token, &run_id, 0, h).map_err(|e| e.to_string())
+        })
+        .await??
+    };
+    Ok((gone, h, run, items))
+}
+
+/// The project's id (its `projects` row), the prefix of its turns' attempt marker.
+pub fn project_id(project: &Path) -> Option<String> {
+    rows(project, "SELECT project_id FROM projects")
+        .ok()
+        .and_then(|r| r[0]["project_id"].as_str().map(str::to_owned))
+}
+
+/// The compat manifest the product wrote in the project (`.hoh/compat-manifest.json`), its bytes.
+pub fn read_manifest(project: &Path) -> Option<Vec<u8>> {
+    std::fs::read(project.join(".hoh/compat-manifest.json")).ok()
+}
+
+/// The manifest's bytes as the judge reads them: JSON, else `null`.
+pub fn manifest_value(manifest: Option<&[u8]>) -> Value {
+    manifest
+        .and_then(|m| serde_json::from_slice(m).ok())
+        .unwrap_or(Value::Null)
+}
+
 /// Processes carrying the project's attempt marker (name and project id compared only).
-fn marked(project_id: &str) -> Vec<u32> {
+pub fn marked(project_id: &str) -> Vec<u32> {
     let marker = format!("{}={project_id}/", hoh_app::host::ATTEMPT_ENV);
     std::fs::read_dir("/proc")
         .map(|entries| {
@@ -838,7 +864,7 @@ fn marked(project_id: &str) -> Vec<u32> {
 }
 
 /// The turns' raw logs copied into `into/<attempt>/`: each one's name, size and sha256.
-fn keep_logs(project: &Path, into: &Path) -> R<Value> {
+pub fn keep_logs(project: &Path, into: &Path) -> R<Value> {
     let mut kept = Vec::new();
     let Ok(attempts) = std::fs::read_dir(project.join(".hoh/attempts")) else {
         return Ok(json!([]));
@@ -860,7 +886,7 @@ fn keep_logs(project: &Path, into: &Path) -> R<Value> {
 }
 
 /// Wait, at most [`CLEANUP`], until none of the project's attempts is left unended: those left.
-async fn drained(project: &Path) -> Value {
+pub async fn drained(project: &Path) -> Value {
     let until = Instant::now() + CLEANUP;
     loop {
         let left = rows(
@@ -875,14 +901,24 @@ async fn drained(project: &Path) -> Value {
     }
 }
 
-fn staffing_binding(project: &Path, run: &str, role: &str) -> R<Option<Value>> {
+pub fn staffing_binding(project: &Path, run: &str, role: &str) -> R<Option<Value>> {
     Ok(rows(project, &format!("SELECT state, blocked_reason, missing_json FROM role_bindings WHERE run_id = {} AND role = {}", quoted(run), quoted(role)))?
         .as_array().and_then(|rows| rows.first().cloned()))
 }
-fn native_cancel_seen(project: &Path, attempt: &str) -> R<bool> {
+pub fn native_cancel_seen(project: &Path, attempt: &str) -> R<bool> {
     Ok(rows(project, &format!("SELECT count(*) AS n FROM events WHERE kind = 'cancel.native_cancel' AND json_extract(payload_json, '$.attempt_id') = {}", quoted(attempt)))?[0]["n"].as_u64().unwrap_or(0) > 0)
 }
-fn observed_faults(
+/// A fault frame's place as [`Fault::at`] cites it: `<file>:<line>@<byte offset>`, `<line>` the frame's number among
+/// the log's complete lines counted from 1 ([`tail`]'s index plus one, the product's received offset plus one).
+pub fn fault_at(log: &Path, index: usize, offset: u64) -> String {
+    format!(
+        "{}:{}@{offset}",
+        log.file_name().unwrap_or_default().to_string_lossy(),
+        index + 1
+    )
+}
+
+pub fn observed_faults(
     project: &Path,
     attempt: &str,
     agent: &str,
@@ -900,11 +936,7 @@ fn observed_faults(
                     family,
                     rule,
                     attempt: attempt.into(),
-                    at: format!(
-                        "{}:{}@{offset}",
-                        log.file_name().unwrap_or_default().to_string_lossy(),
-                        i + 1
-                    ),
+                    at: fault_at(&log, i, offset),
                 });
             }
         }
@@ -1063,16 +1095,8 @@ async fn follow(
             watch.other_cancel = Some("staffing refusal before wait".into());
             break;
         }
-        let run_now = rows(
-            project,
-            &format!(
-                "SELECT state, (SELECT count(*) FROM events WHERE run_id = {r} AND kind = 'verification.round_closed') \
-                 AS closed FROM runs WHERE run_id = {r}",
-                r = quoted(run_id)
-            ),
-        )?;
-        watch.run_state = run_now[0]["state"].as_str().unwrap_or_default().to_owned();
-        let closed = run_now[0]["closed"].as_i64().unwrap_or(0) > 0;
+        let (run_state, closed) = run_state(project, run_id)?;
+        watch.run_state = run_state;
         if watch.fault_cancel.is_some() {
             break;
         }
@@ -1149,6 +1173,23 @@ async fn follow(
         }
     }
     Ok(watch)
+}
+
+/// The run's state and whether its first verification round closed (a `verification.round_closed` event of the run):
+/// the cancel trigger's inputs.
+pub fn run_state(project: &Path, run_id: &str) -> R<(String, bool)> {
+    let run_now = rows(
+        project,
+        &format!(
+            "SELECT state, (SELECT count(*) FROM events WHERE run_id = {r} AND kind = 'verification.round_closed') \
+             AS closed FROM runs WHERE run_id = {r}",
+            r = quoted(run_id)
+        ),
+    )?;
+    Ok((
+        run_now[0]["state"].as_str().unwrap_or_default().to_owned(),
+        run_now[0]["closed"].as_i64().unwrap_or(0) > 0,
+    ))
 }
 
 #[derive(Debug)]
@@ -1356,36 +1397,10 @@ fn judge_check(
     sessions: &[Value],
     mut observations: Value,
 ) -> R<Value> {
-    let manifest: Value = manifest
-        .and_then(|m| serde_json::from_slice(m).ok())
-        .unwrap_or(Value::Null);
+    let manifest = manifest_value(manifest);
     let final_attempts = attempts(project, run_id)?;
     // The run's activity facts as the projection counts them (ui/baseline.rs:133-138), for the 455 rule.
-    let activities: Vec<judge::Activity> = rows(
-        project,
-        &format!(
-            "SELECT seq, payload_json FROM events WHERE run_id = {} \
-        AND kind IN ('public.activity', 'public.usage') ORDER BY seq",
-            quoted(run_id)
-        ),
-    )?
-    .as_array()
-    .into_iter()
-    .flatten()
-    .map(|r| {
-        let p: Value = r["payload_json"]
-            .as_str()
-            .and_then(|p| serde_json::from_str(p).ok())
-            .unwrap_or(Value::Null);
-        judge::Activity {
-            seq: r["seq"].as_u64().unwrap_or_default(),
-            attempt: p["attempt_id"].as_str().unwrap_or_default().to_owned(),
-            activity: p["activity"].as_str().map(str::to_owned),
-            usage: p.get("usage").filter(|u| !u.is_null()).cloned(),
-            current: p["current"] != Value::Bool(false),
-        }
-    })
-    .collect();
+    let activities = run_activities(project, run_id)?;
     let mut turns = Vec::new();
     let mut turn_obs = serde_json::Map::new();
     // DC-S2-EVIDENCE (6): F covers the attempts its CancelRun cancelled, ordered by the product's own events.
@@ -1397,22 +1412,7 @@ fn judge_check(
     let mut scope_notes = Vec::new();
     for (role, agent) in ROLES {
         let probe = logins.get(agent).map_or(Probe::Unknown, |r| r.probe);
-        let mut template = turn::TurnFacts::new(
-            agent,
-            agent,
-            match agent {
-                "codex" => Family::CodexAppServer,
-                "pi" => Family::Pi,
-                _ => Family::Claude,
-            },
-            probe,
-        );
-        template.staffing =
-            staffing_binding(project, run_id, role)?.or_else(|| watch.bindings.get(role).cloned());
-        template.upstream = upstream_agent(role).into();
-        template.cause = format!("no {role} attempt; run {}", watch.run_state);
-        template.cancel =
-            template_cancel(watch.fault_cancel.as_ref(), watch.other_cancel.as_deref());
+        let template = turn_template(project, run_id, role, agent, probe, watch)?;
         // S2C-R-400: one TurnFacts per attempt row of the role, each with its own parts, raw file, frames, terminal.
         let mut attempts = Vec::new();
         let mut observed = Vec::new();
@@ -1454,312 +1454,57 @@ fn judge_check(
             } else {
                 format!("-{}", k + 1)
             };
-            let mut facts = template.clone();
-            facts.attempt = Some(row.clone());
-            let parts = public_parts(project, &f.attempt)?;
-            let sources: Vec<_> = raw_logs(project, &f.attempt, agent)
-                .into_iter()
-                .filter_map(|(family, path)| {
-                    std::fs::read(&path).ok().map(|bytes| (family, path, bytes))
-                })
-                .collect();
-            let raw_for = |p: &Part| {
-                sources
-                    .iter()
-                    .find(|(family, _, _)| native_stream(*family) == p.native_stream)
-                    .map_or(&[][..], |(_, _, bytes)| bytes.as_slice())
-            };
-            let (family, log, raw_bytes) = sources
-                .iter()
-                .find(|(family, _, _)| {
-                    parts.iter().any(|p| {
-                        p.speaker.as_deref() == Some("assistant")
-                            && p.native_stream == native_stream(*family)
-                    })
-                })
-                .or_else(|| sources.first())
-                .cloned()
-                .unwrap_or((facts.family, PathBuf::new(), Vec::new()));
-            // DC-S2C-HELD: each native stream is judged under the family the product's manifest selected for it.
-            let selected = selected_families(&manifest, agent);
-            let granted: Vec<&str> = selected.iter().map(String::as_str).collect();
-            let mut checks = Vec::new();
-            // Judged under F only when F's CancelRun covers this attempt (DC-S2-EVIDENCE (6)).
-            let fault = matches!(cancel, Some(Cancel::Fault(_)));
-            let other_cancel = watch.other_cancel.is_some();
-            let no_part_before_f = turn::no_part_before_fault(
-                &f.attempt,
-                &log,
-                &parts,
-                watch.fault_cancel.as_ref().filter(|_| fault),
-            );
-            let unsettled = f.state != "SETTLED" && f.state != "FAILED";
-            let output = if fault || (other_cancel && unsettled) {
-                Class::NeedsAgentOutputAfterF
-            } else {
-                Class::PreFFact
-            };
-            let mut push = |name: &'static str, class: Class, result: Result<(), String>| {
-                checks.push((name, class, result));
-            };
-            // 1. The native session id from the raw frames equals the sessions row.
-            let native = rows(
-                project,
-                &format!(
-                    "SELECT s.native_id FROM sessions s JOIN attempts a ON a.session_id = s.session_id \
-                WHERE a.attempt_id = {}",
-                    quoted(&f.attempt)
-                ),
-            )?;
-            let native_id = native[0]["native_id"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            push(
-                "native_session",
-                assertion_class_before_f("native_session", no_part_before_f),
-                if !native_id.is_empty() && String::from_utf8_lossy(&raw_bytes).contains(&native_id)
-                {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "native session {native_id:?} is not in {}",
-                        log.display()
-                    ))
-                },
-            );
-            // 2. Tool pairs with both files, and each part's identity at its frame.
-            let files: Vec<(&str, &str)> = markers.files[role]
-                .iter()
-                .map(|(n, m)| (n.as_str(), m.as_str()))
-                .collect();
-            push(
-                "tool_pairs",
-                output,
-                if judge::tool_pairs(&parts) >= 2 {
-                    Ok(())
-                } else {
-                    Err(format!("{} tool pairs", judge::tool_pairs(&parts)))
-                },
-            );
-            push(
-                "frame_identity",
-                assertion_class_before_f("frame_identity", no_part_before_f),
-                judge::parts_locate_frames_by(&parts, &granted, raw_for),
-            );
-            // 3. Markers on the persisted side, and every public part's seq against its raw offset (S2D-F-203, F-204).
-            push(
-                "marker_origins",
-                Class::PreFFact,
-                judge::marker_origins_hold_by(&parts, raw_for, &markers.reply[role], &files),
-            );
-            push(
-                "markers",
-                output,
-                judge::markers_hold_by(&parts, raw_for, &markers.reply[role], &files),
-            );
-            push(
-                "seq_order",
-                Class::PreFFact,
-                judge::seq_follows_raw_order_by(&parts, &granted, raw_for),
-            );
-            push(
-                "complete_with_native_end",
-                Class::ProductAction,
-                judge::no_invented_complete(&parts, |p| {
-                    judge::native_end_in(&granted, p, raw_for(p))
-                }),
-            );
-            if role == "developer" {
+            let default_family = template.family;
+            let result_file = (role == "developer").then(|| {
                 let [(_, ma), (_, mb)] = &markers.files["developer"];
                 let shown = git(project, &["log", "--all", "-p", "--", "t014-05-result.md"])
                     .unwrap_or_default();
                 let (ia, ib) = (shown.find(ma.as_str()), shown.find(mb.as_str()));
-                push(
-                    "result_file",
-                    output,
-                    if ia.is_some() && ib.is_some() {
-                        Ok(())
-                    } else {
-                        Err("t014-05-result.md lacks a marker".to_owned())
-                    },
-                );
-            }
-            // 4. The counted before-reads (H_before below the attempt's terminal `attempt.moved`), the usage oracle and
-            // the 455 rule at each, claude's usage only from its `result`; the prefix before the end.
-            let counted: Vec<&(i64, Value, Vec<Value>)> = f
-                .before
+                if ia.is_some() && ib.is_some() {
+                    Ok(())
+                } else {
+                    Err("t014-05-result.md lacks a marker".to_owned())
+                }
+            });
+            let files: Vec<(&str, &str)> = markers.files[role]
                 .iter()
-                .filter(|(h, _, _)| order.terminal_seq.is_none_or(|t| *h < t))
+                .map(|(n, m)| (n.as_str(), m.as_str()))
                 .collect();
-            push(
-                "prefix_before_end",
-                assertion_class_before_f("prefix_before_end", no_part_before_f),
-                if counted.iter().any(|(h, _, _)| {
-                    parts
-                        .iter()
-                        .any(|p| p.seq <= u64::try_from(*h).unwrap_or_default())
-                }) {
-                    Ok(())
-                } else {
-                    Err("prefix_before_end NOT_OBSERVED".to_owned())
-                },
-            );
-            let result_seq = parts
-                .iter()
-                .filter(|p| {
-                    p.received_offset
-                        .and_then(|offset| judge::frame_at(&raw_bytes, offset))
-                        .and_then(|f| serde_json::from_slice::<Value>(f).ok())
-                        .is_some_and(|f| f["type"] == "result")
-                })
-                .map(|p| p.seq)
-                .min();
-            if family == Family::Claude {
-                push(
-                    "claude_usage_after_result",
-                    Class::PreFFact,
-                    judge::claude_usage_only_after_result(&parts, result_seq),
-                );
-            }
-            let mut usage_problems = Vec::new();
-            for (h, run, _) in &counted {
-                let h = u64::try_from(*h).unwrap_or_default();
-                if let Err(e) = judge::last_activity_holds(
-                    &activities,
-                    h,
-                    &run["projection"]["ui"]["last_activity"],
-                ) {
-                    usage_problems.push(e);
-                }
-                if family == Family::Claude
-                    && result_seq.is_none_or(|r| r > h)
-                    && judge::usage_oracle(&parts, h).is_some()
-                {
-                    usage_problems.push(format!("claude usage before its result at H {h}"));
-                }
-            }
-            push(
-                "usage_at_before_reads",
-                Class::ProductAction,
-                if usage_problems.is_empty() {
-                    Ok(())
-                } else {
-                    Err(usage_problems.join("; "))
-                },
-            );
-            if let Some((gone, _, _, items)) = after.get(&id) {
-                let befores: Vec<Vec<Value>> =
-                    f.before.iter().map(|(_, _, items)| items.clone()).collect();
-                let before: Vec<(u64, Value)> = prefix_items(&befores)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .map(|x| (x["seq"].as_u64().unwrap_or_default(), x.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let whole: Vec<(u64, Value)> = items
-                    .iter()
-                    .map(|x| (x["seq"].as_u64().unwrap_or_default(), x.clone()))
-                    .collect();
-                push(
-                    "before_prefix_of_after",
-                    Class::ProductAction,
-                    judge::before_is_prefix(&before, &whole),
-                );
-                push(
-                    "pid_gone_after_end",
-                    Class::ProductAction,
-                    if *gone {
-                        Ok(())
-                    } else {
-                        Err("the attempt's pid is alive after its end".to_owned())
-                    },
-                );
-            }
-            // 5. The public channel: an unsupported one is the candidate's gap (FAIL, never BLOCKED).
-            push(
-                "public_channel",
-                Class::ProductAction,
-                channel_holds(&parts),
-            );
-            // 6. The compat manifest entry Verified and inside C'.
-            push(
-                "compat",
-                Class::ProductAction,
-                compat_holds(&manifest, snap, agent),
-            );
-            // 7. Neutralisation and closure.
-            let problems = f.observation.problems(
-                agent,
-                &snap.root,
-                &snap.implementation(agent),
-                &snap.node(),
-            );
-            push(
-                "closure",
-                Class::ProductAction,
-                if problems.is_empty() {
-                    Ok(())
-                } else {
-                    Err(problems.join("; "))
-                },
-            );
-            push(
-                "raw_usage",
-                Class::PreFFact,
-                sources.iter().try_for_each(|(family, _, bytes)| {
-                    let own: Vec<_> = parts
-                        .iter()
-                        .filter(|p| p.native_stream == native_stream(*family))
-                        .cloned()
-                        .collect();
-                    judge::raw_usage_holds(
-                        judge::judged_family(family_id(*family), &granted),
-                        bytes,
-                        &own,
-                    )
-                }),
-            );
-            if watch.fault_cancel.is_some() {
-                let state = rows(
-                    project,
-                    &format!("SELECT state FROM runs WHERE run_id = {}", quoted(run_id)),
-                )?;
-                push(
-                    "run_terminal",
-                    Class::ProductAction,
-                    if state[0]["state"] == "CANCELLED" {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "fault-cancelled run terminal is {}",
-                            state[0]["state"]
-                        ))
-                    },
-                );
-            }
-            drop(push);
-            facts.cancel = cancel;
-            facts.cancel_accepted = watch.cancel_accepted;
-            facts.family = family;
-            facts.raw_file = log
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            // S2C-R-500: any own raw log with content, as for an unfollowed row.
-            let wrote = sources.iter().any(|(_, _, bytes)| !bytes.is_empty());
-            facts.raw_log = wrote;
-            facts.frames = f.faults.clone();
-            facts.assertions = turn::turn_assertions(
-                turn::started(f.pid, facts.raw_log),
-                facts.cancel.as_ref(),
+            let AttemptJudged {
+                parts,
+                sources,
+                family,
+                log,
                 checks,
-                f.reconnect.as_ref(),
-                f.cleanup,
+            } = attempt_checks(
+                project,
+                &manifest,
+                snap,
+                &activities,
+                f,
+                after.get(&id),
+                &AttemptScope {
+                    run_id,
+                    agent,
+                    default_family,
+                    reply: &markers.reply[role],
+                    files: &files,
+                    result_file,
+                    cancel: cancel.as_ref(),
+                    order,
+                    fault_cancel: watch.fault_cancel.as_ref(),
+                    other_cancel: watch.other_cancel.is_some(),
+                },
+            )?;
+            let facts = followed_facts(
+                &template,
+                row,
+                f,
+                (family, &log, &sources, checks),
+                cancel,
+                watch.cancel_accepted,
             );
+            let wrote = facts.raw_log;
             attempts.push(facts);
             observed.push(json!({"attempt": f.attempt, "role": role, "state": f.state, "failure": f.failure,
                 "fault_scope": scope, "raw_log": wrote,
@@ -1841,6 +1586,443 @@ fn judge_check(
         sessions,
         observations,
     ))
+}
+
+/// The family a turn of `agent` is judged by when it wrote no part (its first transport's).
+pub fn family_of(agent: &str) -> Family {
+    match agent {
+        "codex" => Family::CodexAppServer,
+        "pi" => Family::Pi,
+        _ => Family::Claude,
+    }
+}
+
+/// The turn template of `role` on `agent` (judge_check's): its family by agent, the login probe, the role's binding
+/// (the store's row, else the one followed), its upstream agent, the cause of a turn with no attempt, and the run's
+/// cancel.
+pub fn turn_template(
+    project: &Path,
+    run_id: &str,
+    role: &str,
+    agent: &str,
+    probe: Probe,
+    watch: &Watch,
+) -> R<turn::TurnFacts> {
+    let mut template = turn::TurnFacts::new(agent, agent, family_of(agent), probe);
+    template.staffing =
+        staffing_binding(project, run_id, role)?.or_else(|| watch.bindings.get(role).cloned());
+    template.upstream = upstream_agent(role).into();
+    template.cause = format!("no {role} attempt; run {}", watch.run_state);
+    template.cancel = template_cancel(watch.fault_cancel.as_ref(), watch.other_cancel.as_deref());
+    Ok(template)
+}
+
+/// A followed attempt's facts for the verdict table (judge_check's): the template with the attempt's row, its cancel,
+/// the family and raw log [`attempt_checks`] judged it by (`(family, log, sources, checks)`), whether any own raw log
+/// has content (S2C-R-500, as for an unfollowed row), its fault frames and its assertions.
+pub fn followed_facts(
+    template: &turn::TurnFacts,
+    row: &Value,
+    f: &Followed,
+    (family, log, sources, checks): (Family, &Path, &[Source], Checks),
+    cancel: Option<Cancel>,
+    cancel_accepted: Option<bool>,
+) -> turn::TurnFacts {
+    let mut facts = template.clone();
+    facts.attempt = Some(row.clone());
+    facts.cancel = cancel;
+    facts.cancel_accepted = cancel_accepted;
+    facts.family = family;
+    facts.raw_file = log
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    facts.raw_log = sources.iter().any(|(_, _, bytes)| !bytes.is_empty());
+    facts.frames = f.faults.clone();
+    facts.assertions = turn::turn_assertions(
+        turn::started(f.pid, facts.raw_log),
+        facts.cancel.as_ref(),
+        checks,
+        f.reconnect.as_ref(),
+        f.cleanup,
+    );
+    facts
+}
+
+/// The run's activity facts as the projection counts them (ui/baseline.rs:133-138), for the 455 rule: its
+/// `public.activity` and `public.usage` payloads in seq order.
+pub fn run_activities(project: &Path, run_id: &str) -> R<Vec<judge::Activity>> {
+    Ok(rows(
+        project,
+        &format!(
+            "SELECT seq, payload_json FROM events WHERE run_id = {} \
+        AND kind IN ('public.activity', 'public.usage') ORDER BY seq",
+            quoted(run_id)
+        ),
+    )?
+    .as_array()
+    .into_iter()
+    .flatten()
+    .map(|r| {
+        let p: Value = r["payload_json"]
+            .as_str()
+            .and_then(|p| serde_json::from_str(p).ok())
+            .unwrap_or(Value::Null);
+        judge::Activity {
+            seq: r["seq"].as_u64().unwrap_or_default(),
+            attempt: p["attempt_id"].as_str().unwrap_or_default().to_owned(),
+            activity: p["activity"].as_str().map(str::to_owned),
+            usage: p.get("usage").filter(|u| !u.is_null()).cloned(),
+            current: p["current"] != Value::Bool(false),
+        }
+    })
+    .collect())
+}
+
+/// What [`attempt_checks`] judges one followed attempt by, beside the store: its run and agent, the family its turn
+/// falls back to, the role's markers, the developer's result-file check (`None` for another role), the attempt's cancel
+/// and its order against F's CancelRun (DC-S2-EVIDENCE (6)), F itself and whether another cancel stopped the run.
+pub struct AttemptScope<'a> {
+    pub run_id: &'a str,
+    pub agent: &'a str,
+    pub default_family: Family,
+    pub reply: &'a str,
+    pub files: &'a [(&'a str, &'a str)],
+    pub result_file: Option<Result<(), String>>,
+    pub cancel: Option<&'a Cancel>,
+    pub order: CancelOrder,
+    pub fault_cancel: Option<&'a Fault>,
+    pub other_cancel: bool,
+}
+
+/// One followed attempt as [`attempt_checks`] read and judged it: its committed public parts, its raw logs (family,
+/// path, bytes), the family and raw log its turn is judged by, and its assertions (items 1-7) with their classes.
+pub struct AttemptJudged {
+    pub parts: Vec<Part>,
+    pub sources: Vec<Source>,
+    pub family: Family,
+    pub log: PathBuf,
+    pub checks: Checks,
+}
+
+/// One raw log of an attempt: its family, path and bytes.
+pub type Source = (Family, PathBuf, Vec<u8>);
+/// A turn's assertions as judged: name, class, result.
+pub type Checks = Vec<(&'static str, Class, Result<(), String>)>;
+
+/// Decision 6 items 1-7 of one followed attempt `f` from the store, the raw logs and the compat manifest the product
+/// wrote (judge_check's reads, the ones DC-S2C-E2E's end-to-end test makes on a product-written instance): `after` is
+/// its after-read (pid gone, H, getRun, timeline items), `activities` the run's ([`run_activities`]).
+pub fn attempt_checks(
+    project: &Path,
+    manifest: &Value,
+    snap: &Snapshot,
+    activities: &[judge::Activity],
+    f: &Followed,
+    after: Option<&(bool, i64, Value, Vec<Value>)>,
+    scope: &AttemptScope,
+) -> R<AttemptJudged> {
+    let parts = public_parts(project, &f.attempt)?;
+    let sources = raw_sources(project, &f.attempt, scope.agent);
+    judge_attempt(
+        project,
+        manifest,
+        snap,
+        activities,
+        f,
+        after,
+        scope,
+        (parts, sources),
+    )
+}
+
+/// An attempt's raw logs that exist, with their bytes: `(family, path, bytes)` ([`raw_logs`]).
+pub fn raw_sources(project: &Path, attempt: &str, agent: &str) -> Vec<Source> {
+    raw_logs(project, attempt, agent)
+        .into_iter()
+        .filter_map(|(family, path)| std::fs::read(&path).ok().map(|bytes| (family, path, bytes)))
+        .collect()
+}
+
+/// [`attempt_checks`]' judgement of the parts and raw logs it read (`(parts, sources)`): the same assertions on any
+/// such pair, the product's or one forged from it (DC-S2C-E2E: a forgery on the product-written instance is refused).
+#[allow(clippy::too_many_arguments)]
+pub fn judge_attempt(
+    project: &Path,
+    manifest: &Value,
+    snap: &Snapshot,
+    activities: &[judge::Activity],
+    f: &Followed,
+    after: Option<&(bool, i64, Value, Vec<Value>)>,
+    scope: &AttemptScope,
+    (parts, sources): (Vec<Part>, Vec<Source>),
+) -> R<AttemptJudged> {
+    let agent = scope.agent;
+    let raw_for = |p: &Part| {
+        sources
+            .iter()
+            .find(|(family, _, _)| native_stream(*family) == p.native_stream)
+            .map_or(&[][..], |(_, _, bytes)| bytes.as_slice())
+    };
+    let (family, log, raw_bytes) = sources
+        .iter()
+        .find(|(family, _, _)| {
+            parts.iter().any(|p| {
+                p.speaker.as_deref() == Some("assistant")
+                    && p.native_stream == native_stream(*family)
+            })
+        })
+        .or_else(|| sources.first())
+        .cloned()
+        .unwrap_or((scope.default_family, PathBuf::new(), Vec::new()));
+    // DC-S2C-HELD: each native stream is judged under the family the product's manifest selected for it.
+    let selected = selected_families(manifest, agent);
+    let granted: Vec<&str> = selected.iter().map(String::as_str).collect();
+    let mut checks = Vec::new();
+    // Judged under F only when F's CancelRun covers this attempt (DC-S2-EVIDENCE (6)).
+    let fault = matches!(scope.cancel, Some(Cancel::Fault(_)));
+    let other_cancel = scope.other_cancel;
+    let no_part_before_f = turn::no_part_before_fault(
+        &f.attempt,
+        &log,
+        &parts,
+        scope.fault_cancel.filter(|_| fault),
+    );
+    let unsettled = f.state != "SETTLED" && f.state != "FAILED";
+    let output = if fault || (other_cancel && unsettled) {
+        Class::NeedsAgentOutputAfterF
+    } else {
+        Class::PreFFact
+    };
+    let mut push = |name: &'static str, class: Class, result: Result<(), String>| {
+        checks.push((name, class, result));
+    };
+    // 1. The native session id from the raw frames equals the sessions row.
+    let native = rows(
+        project,
+        &format!(
+            "SELECT s.native_id FROM sessions s JOIN attempts a ON a.session_id = s.session_id \
+        WHERE a.attempt_id = {}",
+            quoted(&f.attempt)
+        ),
+    )?;
+    let native_id = native[0]["native_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    push(
+        "native_session",
+        assertion_class_before_f("native_session", no_part_before_f),
+        if !native_id.is_empty() && String::from_utf8_lossy(&raw_bytes).contains(&native_id) {
+            Ok(())
+        } else {
+            Err(format!(
+                "native session {native_id:?} is not in {}",
+                log.display()
+            ))
+        },
+    );
+    // 2. Tool pairs with both files, and each part's identity at its frame.
+    let files = scope.files;
+    push(
+        "tool_pairs",
+        output,
+        if judge::tool_pairs(&parts) >= 2 {
+            Ok(())
+        } else {
+            Err(format!("{} tool pairs", judge::tool_pairs(&parts)))
+        },
+    );
+    push(
+        "frame_identity",
+        assertion_class_before_f("frame_identity", no_part_before_f),
+        judge::parts_locate_frames_by(&parts, &granted, raw_for),
+    );
+    // 3. Markers on the persisted side, and every public part's seq against its raw offset (S2D-F-203, F-204).
+    push(
+        "marker_origins",
+        Class::PreFFact,
+        judge::marker_origins_hold_by(&parts, raw_for, scope.reply, files),
+    );
+    push(
+        "markers",
+        output,
+        judge::markers_hold_by(&parts, raw_for, scope.reply, files),
+    );
+    push(
+        "seq_order",
+        Class::PreFFact,
+        judge::seq_follows_raw_order_by(&parts, &granted, raw_for),
+    );
+    push(
+        "complete_with_native_end",
+        Class::ProductAction,
+        judge::no_invented_complete(&parts, |p| judge::native_end_in(&granted, p, raw_for(p))),
+    );
+    if let Some(result) = scope.result_file.clone() {
+        push("result_file", output, result);
+    }
+    // 4. The counted before-reads (H_before below the attempt's terminal `attempt.moved`), the usage oracle and
+    // the 455 rule at each, claude's usage only from its `result`; the prefix before the end.
+    let counted: Vec<&(i64, Value, Vec<Value>)> = f
+        .before
+        .iter()
+        .filter(|(h, _, _)| scope.order.terminal_seq.is_none_or(|t| *h < t))
+        .collect();
+    push(
+        "prefix_before_end",
+        assertion_class_before_f("prefix_before_end", no_part_before_f),
+        if counted.iter().any(|(h, _, _)| {
+            parts
+                .iter()
+                .any(|p| p.seq <= u64::try_from(*h).unwrap_or_default())
+        }) {
+            Ok(())
+        } else {
+            Err("prefix_before_end NOT_OBSERVED".to_owned())
+        },
+    );
+    let result_seq = parts
+        .iter()
+        .filter(|p| {
+            p.received_offset
+                .and_then(|offset| judge::frame_at(&raw_bytes, offset))
+                .and_then(|f| serde_json::from_slice::<Value>(f).ok())
+                .is_some_and(|f| f["type"] == "result")
+        })
+        .map(|p| p.seq)
+        .min();
+    if family == Family::Claude {
+        push(
+            "claude_usage_after_result",
+            Class::PreFFact,
+            judge::claude_usage_only_after_result(&parts, result_seq),
+        );
+    }
+    let mut usage_problems = Vec::new();
+    for (h, run, _) in &counted {
+        let h = u64::try_from(*h).unwrap_or_default();
+        if let Err(e) =
+            judge::last_activity_holds(activities, h, &run["projection"]["ui"]["last_activity"])
+        {
+            usage_problems.push(e);
+        }
+        if family == Family::Claude
+            && result_seq.is_none_or(|r| r > h)
+            && judge::usage_oracle(&parts, h).is_some()
+        {
+            usage_problems.push(format!("claude usage before its result at H {h}"));
+        }
+    }
+    push(
+        "usage_at_before_reads",
+        Class::ProductAction,
+        if usage_problems.is_empty() {
+            Ok(())
+        } else {
+            Err(usage_problems.join("; "))
+        },
+    );
+    if let Some((gone, _, _, items)) = after {
+        let befores: Vec<Vec<Value>> = f.before.iter().map(|(_, _, items)| items.clone()).collect();
+        let before: Vec<(u64, Value)> = prefix_items(&befores)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|x| (x["seq"].as_u64().unwrap_or_default(), x.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let whole: Vec<(u64, Value)> = items
+            .iter()
+            .map(|x| (x["seq"].as_u64().unwrap_or_default(), x.clone()))
+            .collect();
+        push(
+            "before_prefix_of_after",
+            Class::ProductAction,
+            judge::before_is_prefix(&before, &whole),
+        );
+        push(
+            "pid_gone_after_end",
+            Class::ProductAction,
+            if *gone {
+                Ok(())
+            } else {
+                Err("the attempt's pid is alive after its end".to_owned())
+            },
+        );
+    }
+    // 5. The public channel: an unsupported one is the candidate's gap (FAIL, never BLOCKED).
+    push(
+        "public_channel",
+        Class::ProductAction,
+        channel_holds(&parts),
+    );
+    // 6. The compat manifest entry Verified and inside C'.
+    push(
+        "compat",
+        Class::ProductAction,
+        compat_holds(manifest, snap, agent),
+    );
+    // 7. Neutralisation and closure.
+    let problems =
+        f.observation
+            .problems(agent, &snap.root, &snap.implementation(agent), &snap.node());
+    push(
+        "closure",
+        Class::ProductAction,
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        },
+    );
+    push(
+        "raw_usage",
+        Class::PreFFact,
+        sources.iter().try_for_each(|(family, _, bytes)| {
+            let own: Vec<_> = parts
+                .iter()
+                .filter(|p| p.native_stream == native_stream(*family))
+                .cloned()
+                .collect();
+            judge::raw_usage_holds(
+                judge::judged_family(family_id(*family), &granted),
+                bytes,
+                &own,
+            )
+        }),
+    );
+    if scope.fault_cancel.is_some() {
+        let state = rows(
+            project,
+            &format!(
+                "SELECT state FROM runs WHERE run_id = {}",
+                quoted(scope.run_id)
+            ),
+        )?;
+        push(
+            "run_terminal",
+            Class::ProductAction,
+            if state[0]["state"] == "CANCELLED" {
+                Ok(())
+            } else {
+                Err(format!(
+                    "fault-cancelled run terminal is {}",
+                    state[0]["state"]
+                ))
+            },
+        );
+    }
+    drop(push);
+    Ok(AttemptJudged {
+        parts,
+        sources,
+        family,
+        log,
+        checks,
+    })
 }
 
 /// The verdict file (publicstreams-live-verdict.json) from [`fields_json`]'s triple: what adapter_live.py reads.
@@ -1948,7 +2130,7 @@ pub(super) fn selected_families(manifest: &Value, agent: &str) -> Vec<String> {
 /// with its hashes, `cli_version` its version line. Verified is the product's own predicate `compat::verdict` asked of
 /// that recorded entry (compat.rs: under this build's suite set `SUITE_SET_SHA256`, `(SuiteStatus::Pass, _) =>
 /// Compat::Verified`; FAIL is Failed, a NOT_RUN that ran Undecided, one never run Pending).
-fn compat_holds(manifest: &Value, snap: &Snapshot, agent: &str) -> Result<(), String> {
+pub fn compat_holds(manifest: &Value, snap: &Snapshot, agent: &str) -> Result<(), String> {
     use hoh_agents::compat::{self, Agent, CompatManifest};
     use hoh_core::staffing::Compat;
     let pending = |why: String| Err(format!("compat_pending: {why}"));
@@ -2203,7 +2385,7 @@ pub fn attempt_cancel(
 }
 
 /// The seq of an attempt's terminal `attempt.moved` (to SETTLED, FAILED or CANCELLED), if any.
-fn terminal_seq(project: &Path, attempt: &str) -> R<Option<i64>> {
+pub fn terminal_seq(project: &Path, attempt: &str) -> R<Option<i64>> {
     Ok(rows(
         project,
         &format!(
@@ -2218,7 +2400,7 @@ fn terminal_seq(project: &Path, attempt: &str) -> R<Option<i64>> {
 
 /// The seq of the run's `run.cancel_requested` event committed by the driver's fault CancelRun (host_io::cancel's
 /// command ids `c-t01405-fault-<n>`, named in the event's payload), if any.
-fn fault_cancel_seq(project: &Path, run_id: &str) -> R<Option<i64>> {
+pub fn fault_cancel_seq(project: &Path, run_id: &str) -> R<Option<i64>> {
     Ok(rows(
         project,
         &format!(
@@ -2232,7 +2414,7 @@ fn fault_cancel_seq(project: &Path, run_id: &str) -> R<Option<i64>> {
 
 /// Whether an attempt's own raw log has content, and the name of the first file that has (the facts
 /// [`turn::started`] decides by, read for rows the driver never followed as for followed ones; S2C-R-500).
-fn own_raw_log(project: &Path, attempt: &str, agent: &str) -> (String, bool) {
+pub fn own_raw_log(project: &Path, attempt: &str, agent: &str) -> (String, bool) {
     raw_logs(project, attempt, agent)
         .into_iter()
         .find(|(_, path)| std::fs::metadata(path).is_ok_and(|m| m.len() > 0))

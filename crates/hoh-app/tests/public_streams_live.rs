@@ -29,6 +29,7 @@ mod public_streams_live {
     use super::common as app_common;
 
     pub mod driver;
+    pub mod e2e;
     pub mod faults;
     pub mod host_io;
     pub mod judge;

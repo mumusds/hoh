@@ -216,61 +216,6 @@ fn turn(d: &Path, task: &str, end: End, moderation: &Value) -> R<String> {
     Ok(frames.iter().map(|f| format!("{f}\n")).collect())
 }
 
-/// The codex role of a variant's task: its own (`s2bp_show`, ...), so its attempt starts its own thread (one role's
-/// attempts resume the role's session, which no recorded turn answers).
-fn role(task: &str) -> String {
-    task.to_lowercase().replace('-', "_")
-}
-
-/// A world whose codex is 0.174.0 as recorded (helps, App Server schema), its App Server turns for an attempt of task
-/// `S2BP-*` the test's `codex.d/<task>.jsonl`, run with `codex.d/<task>.opt`'s options; the project's team has a codex
-/// role of each of `tasks` ([`role`], the reviewer's contract).
-fn world_174(tasks: &[&str]) -> R<World> {
-    let world = World::new()?;
-    let project = world.project();
-    std::fs::create_dir_all(project.join(".hoh"))?;
-    let team: String = tasks
-        .iter()
-        .map(|task| {
-            format!(
-                "[team.{}]\nagent = \"codex\"\nprompt = \"builtin:reviewer\"\n",
-                role(task)
-            )
-        })
-        .collect();
-    std::fs::write(
-        project.join(".hoh/config.toml"),
-        format!("config_version = \"1.0\"\n{team}"),
-    )?;
-    world.claude(None)?;
-    world.pi()?;
-    let body = world
-        .codex_body("gpt-6-astra", "A")?
-        .replace(
-            &format!("{PROTOCOL}/codex/0.166.0'"),
-            &format!("{PROTOCOL}/codex/0.174.0'"),
-        )
-        .replace("echo 'codex-cli 0.166.0'", "echo 'codex-cli 0.174.0'");
-    assert_eq!(body.matches("0.174.0").count(), 2, "{body}");
-    // Its exec turns (a turn degraded to exec) print 0.174.0's recorded exec turn.
-    let exec = "cat \"$f/exec/stdout.jsonl\"";
-    assert_eq!(body.matches(exec).count(), 1, "{body}");
-    let body = body.replace(exec, "cat \"$f/exec-read-file-success/stdout.jsonl\"");
-    // The test's branch first: before the world's own (`*HUGE*` would take S2BP-HUGE). The marker is
-    // `<project>/<task>/attempt-<n>`: the task is the part before `/attempt-`, after the project's id.
-    let cases = "case \"$HOH_ATTEMPT_ID\" in\n";
-    assert_eq!(body.matches(cases).count(), 1, "{body}");
-    let body = body.replace(
-        cases,
-        &format!(
-            "{cases}                    *S2BP-*) n=\"${{HOH_ATTEMPT_ID%/attempt-*}}\"; n=\"${{n##*/}}\"; frames=\"$d/$n.jsonl\"; opt=$(cat \"$d/$n.opt\");;\n"
-        ),
-    );
-    world.script("codex", &body)?;
-    world.bind_installed()?;
-    Ok(world)
-}
-
 fn write_turn(world: &World, task: &str, end: End, moderation: &Value) -> R {
     let d = world.bin().join("codex.d");
     std::fs::write(
