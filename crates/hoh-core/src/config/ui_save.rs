@@ -637,8 +637,16 @@ const LOCK_FILE_NAME: &str = "config.toml.lock";
 
 /// The writers' exclusive advisory `flock` on `.hoh/<LOCK_FILE_NAME>`, held until this is dropped. Each step that must
 /// run under the lock takes `&WritersLock`, so releasing the lock before such a step does not compile (T08S1-R-350).
+/// Dropping it unlocks explicitly: the lock belongs to the open file description, which a child another thread forked
+/// holds a copy of until it execs, so closing this descriptor alone could leave the lock held meanwhile (FLAKE-29).
 struct WritersLock {
     _file: std::fs::File,
+}
+
+impl Drop for WritersLock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self._file, rustix::fs::FlockOperation::Unlock);
+    }
 }
 
 /// Takes the exclusive advisory `flock` on `.hoh/<LOCK_FILE_NAME>` (created `0o600`, never through a symlink); the
