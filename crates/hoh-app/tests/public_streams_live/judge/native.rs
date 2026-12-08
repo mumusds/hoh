@@ -51,6 +51,58 @@ const HELD_DIAGNOSTICS: [&str; 3] = [
 const NOTICES: [&str; 2] = ["final_answer_replaced", "final_answer_blocked"];
 /// DC-S2C-HELD (1), (2): a held answer's registration and its end-of-attempt gap.
 const WITHHELD: &str = "final_answer_withheld";
+/// DC-S2C-HELD's extension (S2C2-F-UNRECOGNISED): the diagnostic beside the uncategorised block notice of a display
+/// decision the product does not recognise, `diagnostic/final_answer_display_unrecognised/<id>` at the completion frame.
+pub const UNRECOGNISED: &str = "final_answer_display_unrecognised";
+/// The id the product names a message by in that diagnostic when its item id is no safe discriminant.
+const ID_NOT_SHOWN: &str = "(id not shown)";
+/// The holding family's id, which the unrecognised decision's diagnostic names in its body.
+const HELD_FAMILY: &str = "codex-app-server-v2";
+/// DC-S2C-SEQ: the aggregated diagnostics of the product's exceptional paths that write a gap with the same activity
+/// on the frames they count (reject's, `id_reused`'s, the restricted stream's `taint_for`; a block already tainted
+/// gets none, which is why the guard's own verdict, [`guard_of`], decides `unreviewed_native_shape`).
+const GAPPED: [&str; 3] = [
+    "unreviewed_native_shape",
+    "final_answer_item_id_reused",
+    "streamed_answer_display_restricted",
+];
+const UNREVIEWED: &str = "unreviewed_native_shape";
+/// The product guard's verdict on a frame (docs/adr/ADR-043.md decision 4; public_stream.rs `feed_mapped`): the
+/// granted family's reviewed keys report a key or type finding (`unreviewed_native_shape`), only a frame finding (a
+/// frame the family does not review: `private_or_unmapped_native_frame`), or nothing (the mode's mapping decides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guard {
+    Clean,
+    Unreviewed,
+    Unprojected,
+}
+/// [`Guard`] of every parsed line of `raw`, by byte offset, under the reviewed keys of the family `family_id` (the
+/// product's embedded table, hoh_agents::compat::public::reviewed_keys, the one the runtime guard reads).
+pub fn guard_of(
+    family_id: &str,
+    raw: &[u8],
+) -> Result<std::collections::BTreeMap<u64, Guard>, String> {
+    use hoh_agents::compat::public::{keys::Finding, reviewed_keys};
+    let table = reviewed_keys(family_id)
+        .map_err(|e| format!("no reviewed keys of family {family_id}: {e}"))?;
+    let mut out = std::collections::BTreeMap::new();
+    let mut offset = 0u64;
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        if let Ok(v) = serde_json::from_slice::<Value>(line) {
+            let findings = table.check(&v);
+            let verdict = if findings.iter().any(|f| !matches!(f, Finding::Frame { .. })) {
+                Guard::Unreviewed
+            } else if findings.is_empty() {
+                Guard::Clean
+            } else {
+                Guard::Unprojected
+            };
+            out.insert(offset, verdict);
+        }
+        offset += line.len() as u64;
+    }
+    Ok(out)
+}
 #[derive(Debug, Clone)]
 pub struct Item {
     pub id: String,
@@ -76,9 +128,13 @@ pub struct Frame {
     pub unmapped_activity: bool,
     /// The item id an App Server item frame or agentMessage delta names (whose state the hold keeps).
     pub names: Option<String>,
-    /// DC-S2C-HELD (1): the message this frame is the first frame of and the starting phase the doc gives it: an
-    /// agentMessage item/started with phase `final_answer` (`final_answer`), an agentMessage delta (`unstarted`).
+    /// DC-S2C-HELD (1) and its erratum (S2C2-F-PHASE): the message this frame is the first frame of and the starting
+    /// phase label the product's `hold::class_of` gives it: an agentMessage item/started by its `phase` ([`phase_label`]),
+    /// an agentMessage delta (`unstarted`). A streamed (commentary, partial_answer) message opens nothing.
     pub opens: Option<(String, &'static str)>,
+    /// DC-S2C-HELD's extension: every string value inside an agentMessage completion's `moderation` member, which the
+    /// unrecognised decision's diagnostic must not carry.
+    pub moderation_values: Vec<String>,
 }
 #[derive(Debug)]
 pub struct Log {
@@ -231,6 +287,9 @@ impl Log {
         if p.native_item_id.starts_with("withheld/") {
             return self.withheld_holds(p, f);
         }
+        if p.kind == "public.diagnostic" && p.activity.as_deref() == Some(UNRECOGNISED) {
+            return self.unrecognised_holds(p, f);
+        }
         let located = self.located(p);
         if !located.is_empty() {
             // DC-S2C-HELD (4): a message part carries an activity only as the holding family's notice, at an
@@ -302,9 +361,130 @@ impl Log {
                         .is_some_and(|(opened, start)| opened == id && *start == phase)
             })
     }
+    /// DC-S2C-HELD's extension (S2C2-F-UNRECOGNISED): the diagnostic of a display decision the product does not
+    /// recognise, holding family only: `diagnostic/final_answer_display_unrecognised/<id>` on its own block, located at
+    /// an agentMessage's `item/completed` (the completion frame), `<id>` that frame's item id or, when the id is no safe
+    /// discriminant, the product's literal `(id not shown)`; complete, one part, with a body that names the family, a
+    /// revision (`rev <decimal>`) and `<id>`, and contains no string value of the frame's `moderation` member other than
+    /// `block` (HoH's own treatment of an unrecognised decision, which the body names: the doc's 无类别拦截通知). That it
+    /// comes with the same message's uncategorised `final_answer_blocked` notice, once, is judged over the attempt's parts
+    /// (judge.rs `unrecognised_pairs`).
+    fn unrecognised_holds(&self, p: &Part, f: &Frame) -> bool {
+        let Some(item) = f.names.as_deref() else {
+            return false;
+        };
+        let named = Value::String(item.to_owned());
+        let shown = tag(&named).unwrap_or(ID_NOT_SHOWN);
+        let id = format!("diagnostic/{UNRECOGNISED}/{shown}");
+        let revision = p.text.split("rev ").skip(1).any(|after| {
+            after
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(decimal)
+                .is_some()
+        });
+        self.family == Family::CodexHeld
+            && !f.suppressed
+            && f.native_kind == "item/completed/agentMessage"
+            && p.native_item_id == id
+            && p.block_id == id
+            && p.part == 0
+            && p.complete
+            && !p.text.is_empty()
+            && p.text.contains(HELD_FAMILY)
+            && revision
+            && p.text.contains(shown)
+            && !f
+                .moderation_values
+                .iter()
+                .any(|v| !v.is_empty() && v != "block" && p.text.contains(v.as_str()))
+    }
+    /// DC-S2C-SEQ: the offsets, in raw order, of the frames of kind `kind` the product counts in the aggregated
+    /// diagnostic `activity` (`diagnostic/<activity>/<kind>/first|summary/<count>`), by this table and the attempt's
+    /// parts on the same stream: never a frame the dedup column suppresses; `public_stream_unsupported` every frame;
+    /// `final_answer_held` (holding family) every agentMessage delta of a held message (one whose first frame opens it)
+    /// before that message's own agentMessage `item/completed` that the guard passes; `unreviewed_native_shape` every
+    /// frame the guard rejects (`guard`: [`guard_of`] the granted family) that carries no gap of a reused id (that check
+    /// comes first); `private_or_unmapped_native_frame` every frame the guard reports only as unreviewed by its family,
+    /// and every frame it passes that the table maps to nothing (no item, usage or activity), that registers no held
+    /// message, and that carries no gap of an exceptional path; the other exceptional paths' activities ([`GAPPED`])
+    /// the frames carrying their gap and their first entry's.
+    pub fn counted(
+        &self,
+        activity: &str,
+        kind: &str,
+        parts: &[&Part],
+        guard: &std::collections::BTreeMap<u64, Guard>,
+    ) -> Vec<u64> {
+        let verdict = |offset: u64| guard.get(&offset).copied();
+        let gap_at = |offset: u64, reason: &str| {
+            parts.iter().any(|g| {
+                g.kind == "public.gap"
+                    && g.received_offset == Some(offset)
+                    && g.activity.as_deref() == Some(reason)
+            })
+        };
+        let first = format!("diagnostic/{activity}/{kind}/first");
+        let first_at = parts
+            .iter()
+            .find(|p| p.kind == "public.diagnostic" && p.native_item_id == first)
+            .and_then(|p| p.received_offset);
+        let held = self.family == Family::CodexHeld;
+        let opened: BTreeSet<&str> = self
+            .frames
+            .iter()
+            .filter_map(|f| f.opens.as_ref().map(|(id, _)| id.as_str()))
+            .collect();
+        let completed_at = |id: &str| {
+            self.frames
+                .iter()
+                .find(|f| {
+                    f.native_kind == "item/completed/agentMessage" && f.names.as_deref() == Some(id)
+                })
+                .map(|f| f.offset)
+        };
+        self.frames
+            .iter()
+            .filter(|f| !f.suppressed && f.native_kind == kind)
+            .filter(|f| match activity {
+                "public_stream_unsupported" => true,
+                "final_answer_held" => {
+                    held && kind == "item/agentMessage/delta"
+                        && verdict(f.offset) == Some(Guard::Clean)
+                        && f.names.as_deref().is_some_and(|id| {
+                            opened.contains(id) && completed_at(id).is_none_or(|end| f.offset < end)
+                        })
+                }
+                "private_or_unmapped_native_frame" => match verdict(f.offset) {
+                    Some(Guard::Unprojected) => true,
+                    Some(Guard::Unreviewed) | None => false,
+                    Some(Guard::Clean) => {
+                        f.items.is_empty()
+                            && f.usage.is_none()
+                            && f.activity.is_none()
+                            && !(held && f.opens.is_some())
+                            && !GAPPED.iter().any(|reason| gap_at(f.offset, reason))
+                    }
+                },
+                UNREVIEWED => {
+                    verdict(f.offset) == Some(Guard::Unreviewed)
+                        && !gap_at(f.offset, "final_answer_item_id_reused")
+                }
+                gapped if GAPPED.contains(&gapped) => {
+                    Some(f.offset) == first_at || gap_at(f.offset, gapped)
+                }
+                _ => false,
+            })
+            .map(|f| f.offset)
+            .collect()
+    }
     pub fn ended(&self, p: &Part) -> bool {
         if !self.identity_holds(p) {
             return false;
+        }
+        // The unrecognised decision's diagnostic is located at its message's completion: its native end.
+        if p.kind == "public.diagnostic" && p.activity.as_deref() == Some(UNRECOGNISED) {
+            return true;
         }
         // Aggregated diagnostics are complete as an observation of that frame kind, not a native tool result.
         if p.kind == "public.diagnostic" && base_id(&p.native_item_id).starts_with("diagnostic/") {
@@ -346,7 +526,29 @@ impl Log {
         })
     }
 }
-fn decimal(s: &str) -> Option<u64> {
+/// S2C2-F-PHASE: the starting phase label of a message whose first frame is its agentMessage item/started, by the rule
+/// of the product's reviewed `hold::class_of` (docs/m4-native-public-streams.md, the five labels): `commentary` and
+/// `partial_answer` stream (no label); `final_answer`; no `phase` key `phase_missing`; `phase: null` `phase_null`; any
+/// other value (a string outside the schema's enum, or another JSON type) `phase_unknown`.
+fn phase_label(item: &Value) -> Option<&'static str> {
+    match item.get("phase") {
+        Some(Value::String(p)) if p == "commentary" || p == "partial_answer" => None,
+        Some(Value::String(p)) if p == "final_answer" => Some("final_answer"),
+        None => Some("phase_missing"),
+        Some(Value::Null) => Some("phase_null"),
+        Some(_) => Some("phase_unknown"),
+    }
+}
+/// Every string value at any depth of `v`.
+fn string_values(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|i| string_values(i, out)),
+        Value::Object(members) => members.values().for_each(|m| string_values(m, out)),
+        _ => {}
+    }
+}
+pub fn decimal(s: &str) -> Option<u64> {
     let n = s.parse::<u64>().ok()?;
     (n.to_string() == s).then_some(n)
 }
@@ -409,6 +611,7 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
         unmapped_activity: true,
         names: None,
         opens: None,
+        moderation_values: Vec::new(),
     };
     let receive = format!("receive/{offset}");
     match (family, kind) {
@@ -547,11 +750,11 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
                 let done = matches!(kind, "item/completed" | "item.completed");
                 if app {
                     out.names = Some(native.into());
-                    if kind == "item/started"
-                        && ty == "agentMessage"
-                        && it["phase"] == "final_answer"
-                    {
-                        out.opens = Some((native.into(), "final_answer"));
+                    if kind == "item/started" && ty == "agentMessage" {
+                        out.opens = phase_label(it).map(|label| (native.into(), label));
+                    }
+                    if done && ty == "agentMessage" {
+                        string_values(&it["moderation"], &mut out.moderation_values);
                     }
                 }
                 if matches!(ty, "agentMessage" | "agent_message") {

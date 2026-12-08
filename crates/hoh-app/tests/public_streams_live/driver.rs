@@ -1561,7 +1561,7 @@ fn judge_check(
             push(
                 "seq_order",
                 Class::PreFFact,
-                judge::seq_follows_raw_order(&parts),
+                judge::seq_follows_raw_order_by(&parts, &granted, raw_for),
             );
             push(
                 "complete_with_native_end",
@@ -1941,34 +1941,48 @@ pub(super) fn selected_families(manifest: &Value, agent: &str) -> Vec<String> {
         .collect()
 }
 
-/// Decision 4: the snapshot agent's manifest entry is Verified with the snapshot's identity.
+/// Decision 4 (S2C2-F-COMPAT): the snapshot agent's manifest entry carries the snapshot's identity and the product
+/// calls it Verified. The manifest is read as the product's own type (`hoh_agents::compat::CompatManifest`: the
+/// `{schema_version, generated_at, agents: {<agent>: AgentEntry}}` that hoh-core `compat_manifest::replaced` writes and
+/// contracts/compat-manifest.schema.json locks). The identity: launcher and implementation at the snapshot's paths
+/// with its hashes, `cli_version` its version line. Verified is the product's own predicate `compat::verdict` asked of
+/// that recorded entry (compat.rs: under this build's suite set `SUITE_SET_SHA256`, `(SuiteStatus::Pass, _) =>
+/// Compat::Verified`; FAIL is Failed, a NOT_RUN that ran Undecided, one never run Pending).
 fn compat_holds(manifest: &Value, snap: &Snapshot, agent: &str) -> Result<(), String> {
-    let entries: Vec<&Value> = manifest["entries"]
-        .as_array()
-        .or_else(|| manifest.as_array())
-        .into_iter()
-        .flatten()
-        .filter(|e| e["agent"] == agent)
-        .collect();
+    use hoh_agents::compat::{self, Agent, CompatManifest};
+    use hoh_core::staffing::Compat;
+    let pending = |why: String| Err(format!("compat_pending: {why}"));
+    let parsed = match serde_json::from_value::<CompatManifest>(manifest.clone()) {
+        Ok(parsed) => parsed,
+        Err(e) => return pending(format!("the manifest is no CompatManifest: {e}")),
+    };
+    let Some(entry) = Agent::named(agent).and_then(|a| parsed.agents.get(&a)) else {
+        return pending(format!("the manifest has no entry of {agent}"));
+    };
     let reg = snap.agent(agent);
-    let ok = entries.iter().any(|e| {
-        let inside = |key: &str, rel: &str| {
-            e[key].as_str().is_some_and(|p| {
-                Path::new(p) == snap.root.join(reg[rel].as_str().unwrap_or_default())
-            })
-        };
-        inside("launcher_path", "launcher_relpath")
-            && inside("implementation_path", "implementation_relpath")
-            && e["launcher_sha256"] == reg["launcher_sha256"]
-            && e["implementation_sha256"] == reg["implementation_sha256"]
-            && e["cli_version"] == reg["version_line"]
-    });
-    if ok {
-        Ok(())
-    } else {
-        Err(format!(
-            "compat_pending: no Verified manifest entry of {agent} with the snapshot's identity"
-        ))
+    let inside = |path: &str, rel: &str| {
+        Path::new(path) == snap.root.join(reg[rel].as_str().unwrap_or_default())
+    };
+    let identity = inside(&entry.launcher_path, "launcher_relpath")
+        && inside(&entry.implementation_path, "implementation_relpath")
+        && reg["launcher_sha256"] == entry.launcher_sha256.as_str()
+        && reg["implementation_sha256"] == entry.implementation_sha256.as_str()
+        && reg["version_line"] == entry.cli_version.as_str();
+    if !identity {
+        return pending(format!(
+            "the manifest entry of {agent} does not carry the snapshot's identity"
+        ));
+    }
+    match compat::verdict(
+        Some(&parsed),
+        agent,
+        entry,
+        compat::SUITE_SET_SHA256.as_str(),
+    ) {
+        Compat::Verified => Ok(()),
+        other => pending(format!(
+            "the product's verdict on the entry of {agent} is {other:?}, not Verified"
+        )),
     }
 }
 
