@@ -702,6 +702,28 @@ fn test_016_03_writers_lock_is_held_exclusively_at_rename() -> R {
     Ok(())
 }
 
+/// FLAKE-29 (FLAKE26-R-001). The writers' lock is free once its guard drops, even while a copy of the guard's
+/// descriptor is still open: a child another test thread forks while a save holds the lock keeps such a copy (the same
+/// open file description) until its exec. The `try_clone` copy stands in for that child so the window is walked every
+/// time (ADR-022 decision 10, the rule for tests that depend on a lock being released).
+#[test]
+fn test_016_03_writers_lock_is_free_once_dropped_while_a_copy_of_its_descriptor_is_open() -> R {
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir_all(dir.path().join(".hoh"))?;
+    let lock = lock_path(dir.path());
+    let guard = lock_writers::<String>(&dir.path().join(".hoh"))?;
+    let copy = guard._file.try_clone()?;
+    assert_eq!(probe_word(&lock), "wouldblock", "the guard holds the lock");
+    drop(guard);
+    assert_eq!(
+        probe_word(&lock),
+        "acquired",
+        "the lock must be free once the guard drops, whatever copies of its descriptor are still open"
+    );
+    drop(copy);
+    Ok(())
+}
+
 fn thread_tid() -> Result<String, Box<dyn std::error::Error>> {
     let link = std::fs::read_link("/proc/thread-self")?;
     Ok(link
