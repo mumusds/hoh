@@ -678,7 +678,8 @@ def turn(prompt):
     return final, failure
 
 
-# The frame kind of every native frame this process wrote, in order (FLAKE-32).
+# The shape of every native frame this process wrote, in order (FLAKE-32). A park record's `kinds`
+# is each shape's kind; `frames` is the content the hold's silent-repeat predicate reads (R-300).
 EMITTED = []
 
 
@@ -720,24 +721,40 @@ def frame_kind(frame):
     return 'message_update/' + ev if kind == 'message_update' and ev else kind
 
 
+def frame_shape(frame):
+    """Kind plus the content the silent-repeat predicate needs (R-300): top-level keys, `success` when the frame has
+    it, and whether `error` is a string. Not the whole frame: a Pi get_state `data` object is ignored by the key
+    table and is not what the predicate reads."""
+    kind = frame_kind(frame)
+    if not isinstance(frame, dict):
+        return {'kind': kind, 'keys': []}
+    shape = {'kind': kind, 'keys': sorted(frame)}
+    if 'success' in frame:
+        shape['success'] = frame['success']
+    if 'error' in frame:
+        shape['error_is_string'] = isinstance(frame['error'], str)
+    return shape
+
+
 def park(attempt, name):
     """Wait for the test's gate file `name` in the world's directory. Before blocking, append the park to
-    `parked.jsonl` with the kind of every native frame this process wrote so far (FLAKE-32): a test that holds the
-    attempt proves from this record and the store that nothing it wrote before the gate is still to be committed.
-    Once through, append the `left` record before anything else: the park is over even if the test removes the gate
-    file again (R-102)."""
+    `parked.jsonl` with the kind and the recorded shape of every native frame this process wrote so far (FLAKE-32):
+    a test that holds the attempt proves from this record and the store that nothing it wrote before the gate is
+    still to be committed. Once through, append the `left` record before anything else: the park is over even if the
+    test removes the gate file again (R-102)."""
     gate = os.path.join(WORLD, name)
     if os.path.exists(gate):
         return
+    shapes = list(EMITTED)
     append('parked.jsonl', {'agent': AGENT, 'pid': os.getpid(), 'attempt_id': attempt, 'gate': name,
-                            'kinds': list(EMITTED)})
+                            'kinds': [shape['kind'] for shape in shapes], 'frames': shapes})
     while not os.path.exists(gate):
         time.sleep(0.05)
     append('parked.jsonl', {'agent': AGENT, 'pid': os.getpid(), 'attempt_id': attempt, 'gate': name, 'left': True})
 
 
 def emit(frame):
-    EMITTED.append(frame_kind(frame))
+    EMITTED.append(frame_shape(frame))
     sys.stdout.write(json.dumps(frame, ensure_ascii=False) + '\n')
     sys.stdout.flush()
 

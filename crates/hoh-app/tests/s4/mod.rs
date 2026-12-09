@@ -15,18 +15,47 @@ const PENDING_SESSION_STARTS: &str = "FROM outbox o JOIN runs r ON r.run_id = o.
        AND o.state <> 'ACKED' AND json_extract(o.payload_json, '$.notice') = 'runtime' \
        AND json_extract(o.payload_json, '$.kind') = 'session.start'";
 
-/// Pre-gate frame kinds, per scripted agent, that the product's normaliser never publishes after
-/// the kind's first frame in an attempt (FLAKE-32, R-100/R-201). Each entry names the hoh-agents
-/// `public_stream.rs` lines that prove it and the conditions those lines need.
-const SILENT_REPEATS: &[(&str, &str)] = &[
-    // Pi `response`: `pi` (public_stream.rs:1546) maps none, so a response the reviewed keys admit
-    // ends in `record_unmapped` (:1067 or :1116), which publishes the kind's first diagnostic only
-    // (:927) and nothing for any later frame of it (:943-945). The lines need a response that is
-    // no failure (`success: false` publishes its error each time, :1093) and has no unreviewed key
-    // (`reject` publishes a gap each time, :1063 -> :634); the scripted pi writes only the
-    // recording's two success responses (get_state and prompt).
-    ("pi", "response"),
-];
+/// Whether a repeat of this pre-gate frame publishes nothing (FLAKE-32, R-100/R-201, R-300).
+///
+/// The only accepted shape is a Pi `response` the normaliser publishes nothing for on repeat.
+/// `frame` is the shape the scripted agent recorded (`kind`, top-level `keys`, `success` when
+/// present, `error_is_string` when `error` is present). Proof, `crates/hoh-agents/src/public_stream.rs`:
+/// - `success` is boolean true, so the error part at :1093-1113 is not published;
+/// - every top-level key is reviewed (`type` / `success` / `error` mapped, `command` / `data` / `id`
+///   ignored; pi-rpc-v1 `reviewed-keys.json` `response`) and `error`, when present, is a string, so
+///   the key check has no non-frame finding and :1063's `reject` does not publish the gap at :634
+///   (`blocks` names nothing for a response, so the gap is unnamed);
+/// - `pi` (:1546) maps no `response`, so the frame reaches `record_unmapped` at :1115-1116, and a
+///   later frame of that kind returns nothing (:943-945).
+///
+/// A `success: false` response is not this shape: with a non-empty error it publishes that error
+/// every time (:1093-1113). A response with an unreviewed key publishes a gap every time
+/// (:1063 -> :634). The scripted pi's get_state and prompt responses are this shape.
+fn silent_repeat(agent: &str, frame: &serde_json::Value) -> bool {
+    if agent != "pi" || frame["kind"] != "response" {
+        return false;
+    }
+    let Some(keys) = frame["keys"].as_array() else {
+        return false;
+    };
+    // Reviewed top-level keys of a Pi response. Any other key is `Finding::Unreviewed`.
+    const REVIEWED: &[&str] = &["command", "data", "error", "id", "success", "type"];
+    if keys
+        .iter()
+        .any(|key| key.as_str().is_none_or(|key| !REVIEWED.contains(&key)))
+    {
+        return false;
+    }
+    // Boolean true. Absent, non-bool, or false is not the shape :1115-1116 proves silent.
+    if frame["success"].as_bool() != Some(true) {
+        return false;
+    }
+    // A non-string `error` is `Finding::Type` and :1063 rejects it on every frame.
+    !matches!(
+        frame.get("error_is_string"),
+        Some(serde_json::Value::Bool(false))
+    )
+}
 
 /// DC-T06S4-HOLD start facts (FLAKE-32): which in-flight attempts of the World (PREPARED,
 /// STARTING, RUNNING) are held. An attempt is held only when
@@ -36,7 +65,7 @@ const SILENT_REPEATS: &[(&str, &str)] = &[
 ///     not exist, and it has not left that gate (R-102: its `left` record, written before
 ///     anything after the gate, ends the park even when the test removes the file again);
 /// (c) with L the receive offset of its last pre-gate frame of a kind new to the attempt, every
-///     later pre-gate frame (its tail) is of a kind [`SILENT_REPEATS`] lists for its agent, and
+///     later pre-gate frame (its tail) is one [`silent_repeat`] accepts for its agent, and
 ///     its committed parts reach L.
 /// Proven then, for the scripted claude and pi (no S4 hold parks another agent): every part its
 /// pre-gate frames publish is committed. A part at offset >= L is the L frame's own (the tail
@@ -48,9 +77,10 @@ const SILENT_REPEATS: &[(&str, &str)] = &[
 /// offset proves it written. An L frame that publishes nothing yet keeps (c) waiting, never admits.
 /// Outside this rule: stderr (no event), lease renewals (an `UPDATE leases`, no snapshot column),
 /// the `public_storage_backpressure` diagnostic a retried SQLITE_BUSY writes after its part row is
-/// visible (host/public_stream.rs:351; R-103, low, deferred), and an agent that saw its gate file
-/// before the test removed it and has not written its `left` line yet (it writes nothing else
-/// first, so its next write follows that line and breaks the hold where `S4Hold::check` reads).
+/// visible (host/public_stream.rs:351; R-103, low, deferred), and the window after `park` sees the
+/// gate file and before it writes the `left` line (R-301). `S4Hold::check` does not read
+/// `parked.jsonl`, so that line itself is not seen there. A capture in the window can satisfy (b);
+/// the hold then breaks only at the next product event.
 /// Returns (held, unwritten).
 fn start_facts(world: &world::World) -> R<(Vec<serde_json::Value>, Vec<serde_json::Value>)> {
     let parks = parked(world)?;
@@ -71,16 +101,19 @@ fn start_facts(world: &world::World) -> R<(Vec<serde_json::Value>, Vec<serde_jso
             .and_then(|p| p["kinds"].as_array())
             .cloned()
             .unwrap_or_default();
+        let frames = park
+            .and_then(|p| p["frames"].as_array())
+            .cloned()
+            .unwrap_or_default();
         let last_new_kind = (0..kinds.len())
             .rev()
             .find(|&at| !kinds[..at].contains(&kinds[at]))
             .map(|at| at as i64);
-        // The first tail frame no entry proves silent.
+        // The first tail frame the predicate does not prove silent. A missing shape is not silent.
         let tail = last_new_kind.and_then(|last| {
-            (last as usize + 1..kinds.len()).find(|&at| {
-                !SILENT_REPEATS
-                    .iter()
-                    .any(|(silent_agent, kind)| *silent_agent == agent && kinds[at] == *kind)
+            (last as usize + 1..kinds.len()).find(|&at| match frames.get(at) {
+                Some(frame) => !silent_repeat(agent, frame),
+                None => true,
             })
         });
         let reason = if row["state"] != "RUNNING" {
