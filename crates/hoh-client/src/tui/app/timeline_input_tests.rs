@@ -55,6 +55,15 @@ fn timeline_app(dir: &std::path::Path, armed: bool) -> App {
         app.key(k);
     }
     assert!(app.timeline_active(), "the palette row opens the Timeline");
+    load_one_timeline_block(&mut app);
+    assert!(app.take_requests().is_empty(), "the setup posts nothing");
+    assert_eq!(app.stack, vec![Layer::Body], "the Timeline's own stack");
+    assert_eq!(app.editor.text(), "hi");
+    app.closed_sinks.borrow_mut().clear();
+    app
+}
+
+fn load_one_timeline_block(app: &mut App) {
     let query = app
         .take_pending_timeline_read()
         .expect("the Timeline reads on entry");
@@ -68,11 +77,6 @@ fn timeline_app(dir: &std::path::Path, armed: bool) -> App {
     .expect("timeline page");
     let fold = TimelineFold::from_snapshot(&[page]).expect("fold");
     app.apply_timeline_read(&query, Ok(fold));
-    assert!(app.take_requests().is_empty(), "the setup posts nothing");
-    assert_eq!(app.stack, vec![Layer::Body], "the Timeline's own stack");
-    assert_eq!(app.editor.text(), "hi");
-    app.closed_sinks.borrow_mut().clear();
-    app
 }
 
 /// Layers that may sit above the Timeline's Body: each takes its own text or none, never the editor's (I3).
@@ -503,4 +507,288 @@ fn t06s5_fix2_a_timeline_that_lost_its_body_gets_it_back_at_the_next_input() {
     app.key(key(KeyCode::Esc)); // the Enter opened the block's detail
     app.key(key(KeyCode::Esc));
     assert_eq!(app.view, View::Workspace, "Esc still leaves the Timeline");
+}
+
+/// T06S5-R-200: an in-flight `ResolveTarget` landing on the Timeline pushes `Layer::Target` onto a non-empty stack.
+/// `cover()` never draws it over the Timeline (before or after re-seating), the next input re-seats `Layer::Body` on
+/// top (killing `M7-rv3-seat-only-empty`) so Enter opens the detail instead of POSTing `InputTo`, and leaving the
+/// Timeline restores the intact Workspace target picker.
+#[test]
+fn t06s5_fix3_target_picker_on_timeline_reseats_body_and_never_draws() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = timeline_app(dir.path(), true);
+    app.projection(&serde_json::json!({
+        "state": "RUNNING", "revision": 8, "watermark": 41,
+        "projection": {"mode": "BUILD", "active_roles": [], "team": [
+            {"role": "commander", "agent": "codex", "role_epoch": 3, "session_id": "s-commander"},
+            {"role": "reviewer", "agent": "codex", "role_epoch": 2, "session_id": "s-reviewer"}
+        ]}
+    }));
+    app.target("local-99", "codex", "secret", "@codex secret", false);
+    assert_eq!(
+        app.stack,
+        vec![Layer::Body, Layer::Target],
+        "ResolveTarget pushes Target onto the non-empty Timeline stack"
+    );
+    assert!(app.target_picker.is_some());
+
+    let before_input = super::super::tests::screen(&app, 120, 32).join("\n");
+    assert!(
+        before_input.contains("Timeline Project") && !before_input.contains("选择目标职位"),
+        "Target overlay must not be drawn over the Timeline before input:\n{before_input}"
+    );
+
+    // Non-empty stack with Layer::Target on top: seat_timeline_body() must re-seat Body on top.
+    app.key(key(KeyCode::Enter));
+    assert!(
+        app.take_requests().is_empty(),
+        "Enter with Target on top in the Timeline must not POST InputTo"
+    );
+    assert_eq!(
+        app.stack,
+        vec![Layer::Target, Layer::Body],
+        "seat_timeline_body() puts Body back on top of the non-empty stack"
+    );
+    assert_eq!(app.editor.text(), "hi", "hidden draft stays untouched");
+    assert_eq!(
+        app.closed_sinks.borrow().as_slice(),
+        &[] as &[&str],
+        "no editor sink is entered"
+    );
+    let after_seat = super::super::tests::screen(&app, 120, 32).join("\n");
+    assert!(
+        after_seat.contains("Timeline Project")
+            && after_seat.contains("详情 · Esc 返回列表")
+            && !after_seat.contains("选择目标职位"),
+        "Enter opened the Timeline detail and Target lying below Body must not be drawn over the Timeline:\n{after_seat}"
+    );
+
+    app.key(key(KeyCode::Esc)); // close detail
+    app.key(key(KeyCode::Esc)); // leave Timeline -> Workspace
+    assert_eq!(app.view, View::Workspace);
+    assert_eq!(app.stack, vec![Layer::Target]);
+    let workspace = super::super::tests::screen(&app, 120, 32).join("\n");
+    assert!(
+        workspace.contains("选择目标职位"),
+        "returning to the Workspace preserves the intact Target picker:\n{workspace}"
+    );
+}
+
+/// T06S5-R-200 & T06S5-R-204: Search (`Ctrl+R`) opened in the Workspace before entering the Timeline via `Ctrl+P`
+/// stays below Body and must never draw its reverse-search bar over the Timeline; if `Layer::Search` sits on top of
+/// the non-empty Timeline stack, `seat_timeline_body()` puts Body back on top so input never reaches `search_dispatch`
+/// (killing `M7-rv3-seat-only-empty`).
+#[test]
+fn t06s5_fix3_search_on_timeline_reseats_body_and_never_draws() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let mut history = History::load(dir.path());
+    history.append("earlier entry").expect("history entry");
+    let mut app = App::new("demo".to_owned(), history).with_global_root(None);
+    app.attach("R", "RUNNING");
+    for c in "hi".chars() {
+        app.key(key(KeyCode::Char(c)));
+    }
+    app.key(with(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert_eq!(app.stack, vec![Layer::Search]);
+    for k in palette_keys(Action::Timeline) {
+        app.key(k);
+    }
+    assert!(app.timeline_active());
+    load_one_timeline_block(&mut app);
+    app.closed_sinks.borrow_mut().clear();
+    assert_eq!(app.stack, vec![Layer::Search, Layer::Body]);
+
+    let search_screen = super::super::tests::screen(&app, 120, 32).join("\n");
+    assert!(
+        search_screen.contains("Timeline Project") && !search_screen.contains("反向搜索"),
+        "Search lying below Body must not draw over the Timeline:\n{search_screen}"
+    );
+
+    // Non-empty stack with Layer::Search on top: seat_timeline_body() must re-seat Body.
+    app.push_layer(Layer::Search);
+    assert_eq!(app.stack, vec![Layer::Body, Layer::Search]);
+    app.key(key(KeyCode::Char('e')));
+    app.key(key(KeyCode::Enter));
+    assert_eq!(
+        app.editor.text(),
+        "hi",
+        "Search on top of non-empty Timeline stack must not preview or accept into the hidden draft"
+    );
+    assert_eq!(app.stack, vec![Layer::Search, Layer::Body]);
+    assert!(app.closed_sinks.borrow().is_empty());
+    assert!(app.take_requests().is_empty());
+    let search_after = super::super::tests::screen(&app, 120, 32).join("\n");
+    assert!(
+        !search_after.contains("反向搜索"),
+        "Search still stays hidden while Timeline is active:\n{search_after}"
+    );
+
+    app.key(key(KeyCode::Esc)); // close detail
+    app.key(key(KeyCode::Esc)); // leave Timeline -> Workspace
+    assert_eq!(app.view, View::Workspace);
+    assert_eq!(app.stack, vec![Layer::Search]);
+    let search_ws = super::super::tests::screen(&app, 120, 32).join("\n");
+    assert!(
+        search_ws.contains("反向搜索"),
+        "Search reappears cleanly back in the Workspace:\n{search_ws}"
+    );
+}
+
+/// T06S5-R-200 & T06S5-R-204: Slash (`/`) opened in the Workspace before entering the Timeline via `Ctrl+P` stays
+/// below Body and must never draw its command popup over the Timeline; if `Layer::Slash` sits on top of the non-empty
+/// Timeline stack, `seat_timeline_body()` puts Body back on top so input never reaches `slash_dispatch` (killing
+/// `M7-rv3-seat-only-empty`).
+#[test]
+fn t06s5_fix3_slash_on_timeline_reseats_body_and_never_draws() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let mut app2 = App::new("demo".to_owned(), History::load(dir.path())).with_global_root(None);
+    app2.attach("R", "RUNNING");
+    app2.key(key(KeyCode::Char('/')));
+    assert_eq!(app2.stack, vec![Layer::Slash]);
+    assert_eq!(app2.editor.text(), "/");
+    for k in palette_keys(Action::Timeline) {
+        app2.key(k);
+    }
+    assert!(app2.timeline_active());
+    load_one_timeline_block(&mut app2);
+    app2.closed_sinks.borrow_mut().clear();
+    assert_eq!(app2.stack, vec![Layer::Slash, Layer::Body]);
+
+    let slash_screen = super::super::tests::screen(&app2, 120, 32).join("\n");
+    assert!(
+        slash_screen.contains("Timeline Project") && !slash_screen.contains("命令 · 输入筛选"),
+        "Slash lying below Body must not draw over the Timeline:\n{slash_screen}"
+    );
+
+    // Non-empty stack with Layer::Slash on top: seat_timeline_body() must re-seat Body.
+    app2.push_layer(Layer::Slash);
+    assert_eq!(app2.stack, vec![Layer::Body, Layer::Slash]);
+    app2.key(key(KeyCode::Enter));
+    assert_eq!(
+        app2.editor.text(),
+        "/",
+        "Slash on top of non-empty Timeline stack must not replace draft or submit"
+    );
+    assert_eq!(app2.stack, vec![Layer::Slash, Layer::Body]);
+    assert!(app2.closed_sinks.borrow().is_empty());
+    assert!(app2.take_requests().is_empty());
+    let slash_after = super::super::tests::screen(&app2, 120, 32).join("\n");
+    assert!(
+        slash_after.contains("Timeline Project") && !slash_after.contains("命令 · 输入筛选"),
+        "Slash still stays hidden while Timeline is active:\n{slash_after}"
+    );
+
+    app2.key(key(KeyCode::Esc)); // close detail
+    app2.key(key(KeyCode::Esc)); // leave Timeline -> Workspace
+    assert_eq!(app2.view, View::Workspace);
+    assert_eq!(app2.stack, vec![Layer::Slash]);
+    let slash_ws = super::super::tests::screen(&app2, 120, 32).join("\n");
+    assert!(
+        slash_ws.contains("命令 · 输入筛选"),
+        "Slash reappears cleanly back in the Workspace:\n{slash_ws}"
+    );
+}
+
+/// T06S5-R-201: the Timeline renders `input_hint` (such as `NO_HISTORY_SEARCH` after choosing history search from the
+/// palette), both in the list view and while viewing a block detail.
+#[test]
+fn t06s5_fix3_timeline_renders_input_hint() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = timeline_app(dir.path(), false);
+    for k in palette_keys(Action::HistorySearch) {
+        app.key(k);
+    }
+    let list_screen = super::super::tests::screen(&app, 120, 32).join("\n");
+    assert!(
+        list_screen.contains(timeline_view::NO_HISTORY_SEARCH),
+        "Timeline list must render input_hint ({}):\n{list_screen}",
+        timeline_view::NO_HISTORY_SEARCH
+    );
+
+    app.key(key(KeyCode::Enter));
+    let detail_screen = super::super::tests::screen(&app, 120, 32).join("\n");
+    assert!(
+        detail_screen.contains("详情 · Esc 返回列表"),
+        "Enter opened the Timeline detail:\n{detail_screen}"
+    );
+    assert!(
+        detail_screen.contains(timeline_view::NO_HISTORY_SEARCH),
+        "Timeline detail must also render input_hint ({}):\n{detail_screen}",
+        timeline_view::NO_HISTORY_SEARCH
+    );
+}
+
+/// T06S5-R-202: while `timeline_active()`, the status bar names what Ctrl+C does there (opens the detach menu, no
+/// clear) instead of `Ctrl+C 清空/退出`, both attached and detached; Workspace keeps `Ctrl+C 清空/退出`.
+#[test]
+fn t06s5_fix3_timeline_status_bar_names_ctrl_c_detach_without_clear() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Attached run in Timeline.
+    let mut app = timeline_app(dir.path(), false);
+    let rows = super::super::tests::screen(&app, 120, 32);
+    let status = rows.last().expect("status row");
+    assert!(
+        status.contains("Ctrl+C 脱离/退出") && !status.contains("Ctrl+C 清空/退出"),
+        "attached Timeline status bar must not claim Ctrl+C clears: {status:?}"
+    );
+
+    // Returning to Workspace keeps Ctrl+C 清空/退出.
+    app.key(key(KeyCode::Esc));
+    assert_eq!(app.view, View::Workspace);
+    let ws_rows = super::super::tests::screen(&app, 120, 32);
+    let ws_status = ws_rows.last().expect("workspace status row");
+    assert!(
+        ws_status.contains("Ctrl+C 清空/退出"),
+        "Workspace status bar keeps Ctrl+C 清空/退出: {ws_status:?}"
+    );
+
+    // Unattached Timeline (no active run).
+    let mut detached =
+        App::new("demo".to_owned(), History::load(dir.path())).with_global_root(None);
+    for k in palette_keys(Action::Timeline) {
+        detached.key(k);
+    }
+    assert!(detached.timeline_active());
+    let detached_rows = super::super::tests::screen(&detached, 120, 32);
+    let detached_status = detached_rows.last().expect("detached status row");
+    assert!(
+        detached_status.contains("Ctrl+C 脱离/退出")
+            && !detached_status.contains("Ctrl+C 清空/退出"),
+        "detached Timeline status bar must not claim Ctrl+C clears: {detached_status:?}"
+    );
+}
+
+/// T06S5-R-203(a): direct sink test starting from an ARMED submit guard; calling `guard_step(Enter)` and `submit()`
+/// while the Timeline is active produces no `Output::Submit` and no POST (kills `M9-rv3-guard-allows-enter`).
+#[test]
+fn t06s5_fix3_armed_guard_and_submit_sinks_post_nothing_in_timeline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = timeline_app(dir.path(), true);
+    let revision = app.editor.revision();
+    assert!(app.submit_guard.armed(), "precondition: guard is armed");
+
+    let sent = app.guard_step(guard::Input::Enter { draft_empty: false });
+    assert_eq!(
+        sent,
+        guard::Output::Nothing,
+        "armed guard_step(Enter) must return Nothing in the Timeline"
+    );
+    app.submit();
+    assert!(
+        app.take_requests().is_empty(),
+        "direct submit() from an armed guard must POST nothing in the Timeline"
+    );
+    assert_eq!(
+        (
+            app.editor.text(),
+            app.editor.revision(),
+            app.submit_guard.armed()
+        ),
+        ("hi", revision, true),
+        "hidden draft and armed guard state stay intact"
+    );
+    assert_eq!(app.stack, vec![Layer::Body]);
 }
