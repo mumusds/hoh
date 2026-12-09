@@ -2589,6 +2589,79 @@ fn test_007_01_mode_marker_precedes_store_commit() -> R {
     mode_switch_shape(true)
 }
 
+/// The marker only fences terminal input. Observe both committed facts in one store snapshot,
+/// within the test's WAIT. An extra command is a failure, never a successful catch-up.
+fn wait_setmode_effect(
+    world: &world::World,
+    run: &str,
+    expected_count: usize,
+    expected_mode: &str,
+) -> R {
+    let sql = format!(
+        "SELECT (SELECT count(*) FROM commands WHERE kind = 'SetMode') AS command_count, \
+         mode FROM runs WHERE run_id = '{run}'"
+    );
+    let end = std::time::Instant::now() + WAIT;
+    loop {
+        let facts = world.rows(&sql)?;
+        let facts = facts.first().ok_or("SetMode run disappeared")?;
+        let count = usize::try_from(facts["command_count"].as_u64().ok_or("SetMode count")?)?;
+        let mode = facts["mode"].as_str().ok_or("SetMode mode")?;
+        if count == expected_count && mode == expected_mode {
+            return Ok(());
+        }
+        if count > expected_count || std::time::Instant::now() >= end {
+            return Err(format!(
+                "expected exactly {expected_count} SetMode commands and mode {expected_mode} \
+                 within {WAIT:?}; got {count} and {mode}"
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// FLAKE-31 M1 killer: a real second SetMode must not satisfy the first command's wait,
+/// even when it leaves the run in the expected mode. No agent is involved.
+#[test]
+fn test_007_01_mode_effect_wait_rejects_a_second_setmode() -> R {
+    let world = world::World::named("mode-extra")?;
+    world.configure(&[], "")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_plain_host(None))?;
+    let outcome = (|| -> R {
+        let run = runtime.block_on(world::start_run(&host, "start-extra", "mode"))?;
+        for i in 0..2 {
+            let revision: i64 = world.query("SELECT revision FROM runs")?.parse()?;
+            let body = serde_json::json!({
+                "schema_version":"1.0", "command_id":format!("extra-{i}"),
+                "idempotency_key":format!("extra-{i}"), "expected_revision":revision,
+                "kind":"SetMode", "run_id":run, "payload":{"mode":"PLAN"}
+            });
+            let (status, reply) =
+                runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+            assert_eq!(status, 202, "{reply}");
+        }
+        assert_eq!(
+            world.query("SELECT count(*) FROM commands WHERE kind = 'SetMode'")?,
+            "2"
+        );
+        assert_eq!(world.query("SELECT mode FROM runs")?, "PLAN");
+        let err = wait_setmode_effect(&world, &run, 1, "PLAN")
+            .expect_err("two stored SetMode commands must not satisfy an exact count of one");
+        assert!(
+            err.to_string().contains("expected exactly 1 SetMode"),
+            "{err}"
+        );
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
 fn mode_switch_shape(hold_store: bool) -> R {
     use serde_json::json;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2641,13 +2714,19 @@ fn mode_switch_shape(hold_store: bool) -> R {
             let screen = pty::screen_until(&pty, rows, cols, WAIT, |s| {
                 s.lines().any(|line| line == format!("> {marker}"))
             })?;
-            let count = world.query("SELECT count(*) FROM commands WHERE kind = 'SetMode'")?;
-            let mode = world.query("SELECT mode FROM runs")?;
             if let Some(lock) = lock {
+                // Prove the forced window for every /plan and Shift+Tab: the marker is drawn,
+                // but this command has not committed. Release before the writer's busy timeout.
+                let count = world.query("SELECT count(*) FROM commands WHERE kind = 'SetMode'")?;
                 lock.release()?;
+                assert_eq!(
+                    count,
+                    i.to_string(),
+                    "the hold missed the window:\n{screen}"
+                );
             }
-            assert_eq!(count, (i + 1).to_string(), "{screen}");
-            assert_eq!(mode, *want, "{screen}");
+            wait_setmode_effect(&world, run, i + 1, want)
+                .map_err(|e| format!("{e}; marker screen:\n{screen}"))?;
             let screen = pty::screen_until(&pty, rows, cols, WAIT, |s| {
                 s.lines()
                     .next()
