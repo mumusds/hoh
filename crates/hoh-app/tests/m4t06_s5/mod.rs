@@ -464,6 +464,234 @@ fn test_013_01_reconnect_keeps_filter_anchor_and_all_f13_members() -> R {
     }
 }
 
+/// The detail lines one typed ref must show, in this order (field `unknown` when the source has none).
+#[cfg(debug_assertions)]
+fn detail_lines(kind: &str, id: &str, fields: [Option<String>; 3], source: &str) -> Vec<String> {
+    let [spec, candidate, hash] = fields;
+    let shown = |v: Option<String>| v.unwrap_or_else(|| "unknown".to_owned());
+    vec![
+        format!("{kind} {id}"),
+        format!("  spec {}", shown(spec)),
+        format!("  candidate {}", shown(candidate)),
+        format!("  hash {}", shown(hash)),
+        format!("  来源 {source}"),
+    ]
+}
+
+/// Whether `want` appears as consecutive whole lines of `screen`.
+#[cfg(debug_assertions)]
+fn has_lines(screen: &str, want: &[String]) -> bool {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    lines
+        .windows(want.len())
+        .any(|window| window.iter().zip(want).all(|(a, b)| *a == b.as_str()))
+}
+
+/// Open the selected block's detail with Enter, wait for every expected section, then return
+/// with Esc and require the same filter and `(block_id, grapheme_offset)` anchor as before.
+#[cfg(debug_assertions)]
+fn open_and_return(
+    session: &mut Session,
+    seq: i64,
+    sections: &[(&str, Vec<String>)],
+    name: &str,
+) -> R {
+    let before = select_seq(session, seq)?;
+    session.pty.send(b"ll")?;
+    let before = pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+        anchor_line(s).ends_with("/2") && s != before
+    })?;
+    let (anchor, filter) = (anchor_line(&before), filter_rows(&before));
+    session.pty.send(b"\r")?;
+    let detail = pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+        s.contains(&format!("详情 #{seq} ")) && sections.iter().all(|(_, want)| has_lines(s, want))
+    })
+    .map_err(|error| {
+        let names: Vec<&str> = sections.iter().map(|(what, _)| *what).collect();
+        format!("{names:?} detail must equal its host source (#{seq}): {error}")
+    })?;
+    capture(&format!("detail-{name}"), session)?;
+    assert!(
+        timeline_rows(&detail).is_empty(),
+        "the detail replaces the list:\n{detail}"
+    );
+    session.pty.send(b"\x1b")?;
+    let back = pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+        !s.contains("详情 #") && !timeline_rows(s).is_empty()
+    })?;
+    capture(&format!("detail-{name}-return"), session)?;
+    assert_eq!(
+        anchor_line(&back),
+        anchor,
+        "returning from a detail must keep the (block_id, grapheme_offset) anchor"
+    );
+    assert_eq!(
+        filter_rows(&back),
+        filter,
+        "returning from a detail must keep the Timeline filter"
+    );
+    Ok(())
+}
+
+/// REQ, evidence, issue and decision details at 120x32: each field equals the source read here
+/// from the host's committed rows/events and producer values, never from the TUI; returning keeps
+/// the filter and anchor. Commit has no existing read route (see the S5 details table).
+#[cfg(debug_assertions)]
+#[test]
+fn test_013_01_ref_details_match_sources_and_return_anchor() -> R {
+    let project = shared(f13::Project::new())?;
+    let index = shared(project.commit(
+        &f13::requirement("901", &[("result 1", "unit")]),
+        &serde_json::json!({"unit": f13::check_passing("TEST-901-01")}),
+        "pub fn f13() {}\n",
+    ))?;
+    let home = project.root().join("home");
+    std::fs::create_dir_all(&home)?;
+    std::fs::write(project.root().join(".gitignore"), ".hoh/\nhome/\n")?;
+    shared(project.commit_tree("isolated test home"))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = shared(runtime.block_on(f13::start_host(&project.root())))?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R {
+        let mut fixture =
+            shared(runtime.block_on(f13::F13::through_eight(&host, &project, &index)))?;
+        shared(runtime.block_on(fixture.through_twelve(&host)))?;
+        capture_f13_facts(&host, &fixture, "details-f13-through-twelve")?;
+        let r1 = fixture.r1.clone();
+        // The sources, read from the host's committed rows and events (not from the TUI).
+        let reader = host.store().reader()?;
+        let evidence_page = reader
+            .evidence_page(&r1, None, None, 100, None)
+            .map_err(|error| format!("evidence page: {error:?}"))?;
+        let evidence = evidence_page
+            .items
+            .iter()
+            .find(|item| item.evidence_id == fixture.evidence)
+            .ok_or("the F13 evidence row")?;
+        let artifact = evidence.artifact.as_ref().ok_or("the evidence artifact")?;
+        let events = reader.events_after(fixture.after, 100)?;
+        let event = |n: usize| {
+            events
+                .iter()
+                .find(|event| event.seq == fixture.seqs[n])
+                .ok_or(format!("F13 event {}", n + 1))
+        };
+        let (issue, decision) = (event(6)?, event(7)?);
+        let issue_id = issue.payload["issue_id"].as_str().ok_or("issue_id")?;
+        let issue_rows = reader.issues_page(&r1, 100, None)?.ok_or("R1 issues")?;
+        assert!(
+            issue_rows.items.iter().all(|row| row.issue_id != issue_id),
+            "F13 writes issue.opened through its payload function only: no issues row"
+        );
+        let decision_id = decision.payload["decision_id"]
+            .as_str()
+            .ok_or("decision_id")?;
+        // REQ-901 is the approved spec's one requirement: id, revision 1 and sha256 are the
+        // approval's own inputs; getRun must agree before the TUI is compared with them.
+        let run =
+            shared(shared(runtime.block_on(f13::get(&host, &format!("/v1/runs/{r1}"))))?.json())?;
+        let ui_spec = &run["projection"]["ui"]["spec"];
+        assert_eq!(ui_spec["id"], fixture.spec_id.as_str());
+        assert_eq!(ui_spec["sha256"], index.sha256().as_str());
+        assert_eq!(
+            run["projection"]["trace"]["acceptance"][0]["requirement_id"],
+            "REQ-901"
+        );
+        let spec_revision = ui_spec["revision"].as_i64().ok_or("spec revision")?;
+        assert_eq!(
+            run["projection"]["trace"]["candidate_id"],
+            fixture.candidate.as_str()
+        );
+        let spec = format!("{}@{spec_revision}", fixture.spec_id);
+        let evidence_lines = detail_lines(
+            "evidence",
+            &fixture.evidence,
+            [
+                evidence
+                    .spec_id
+                    .as_ref()
+                    .zip(evidence.spec_revision)
+                    .map(|(id, revision)| format!("{id}@{revision}")),
+                Some(evidence.candidate_id.clone()),
+                Some(artifact.sha256.clone()),
+            ],
+            &format!("GET /v1/runs/{r1}/evidence"),
+        );
+        let requirement_lines = detail_lines(
+            "requirement",
+            "REQ-901",
+            [
+                Some(spec.clone()),
+                Some(fixture.candidate.clone()),
+                Some(index.sha256()),
+            ],
+            &format!("GET /v1/runs/{r1} trace + ui.spec"),
+        );
+        let mut issue_lines = detail_lines(
+            "issue",
+            issue_id,
+            [
+                None,
+                issue.payload["candidate_id"].as_str().map(str::to_owned),
+                issue.payload["fingerprint"].as_str().map(str::to_owned),
+            ],
+            &format!("已提交事件 #{} issue.opened", issue.seq),
+        );
+        issue_lines.push("  issues 接口 无该行".to_owned());
+        let decision_lines = detail_lines(
+            "decision",
+            decision_id,
+            [None, None, None],
+            &format!("已提交事件 #{} decision.applied", decision.seq),
+        );
+        std::fs::write(
+            project.root().join(".hoh/config.toml"),
+            "config_version = \"1.0\"\n[ui]\nview = \"timeline\"\n",
+        )?;
+        let before = host.commands_posted();
+        let mut session = open_timeline(&project.root(), &home, &r1, &[])?;
+        session.pty.drained(WAIT)?;
+        session.pty.send(b"i")?;
+        expect_f13(&session, &fixture, &[2, 5, 6, 7, 8, 9])?;
+        open_and_return(
+            &mut session,
+            fixture.seqs[5],
+            &[
+                ("evidence", evidence_lines.clone()),
+                ("requirement", requirement_lines),
+            ],
+            "evidence",
+        )?;
+        open_and_return(
+            &mut session,
+            fixture.seqs[6],
+            &[("issue", issue_lines), ("evidence", evidence_lines)],
+            "issue",
+        )?;
+        open_and_return(
+            &mut session,
+            fixture.seqs[7],
+            &[("decision", decision_lines)],
+            "decision",
+        )?;
+        expect_f13(&session, &fixture, &[2, 5, 6, 7, 8, 9])?;
+        assert_eq!(
+            host.commands_posted(),
+            before,
+            "details are read-only: no POST"
+        );
+        assert_eq!(session.detach()?, Some(0));
+        Ok(())
+    }));
+    assert!(runtime.block_on(host.shutdown()));
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 #[test]
 fn test_013_01_configured_timeline_and_palette_entry_are_read_only() -> R {
     let (project, home) = Project::with_home()?;
