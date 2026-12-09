@@ -81,6 +81,12 @@ impl App {
         self.view == View::Timeline
     }
 
+    /// Test builds: the Timeline's block selection, expansion and detail state (M4-T07 S3c).
+    #[cfg(test)]
+    pub(super) fn timeline_block_state(&self) -> &BlockState {
+        &self.timeline.blocks
+    }
+
     /// Router gate (DC-T06S5-RO I1, I3), at the input entry: while the Timeline is the view its Body owns every input
     /// no Timeline overlay above it takes. An empty stack or a layer of the editor on top (one a stack-clearing or an
     /// asynchronous path left there) gets the Body put back on top, so the input reaches the Timeline, never the

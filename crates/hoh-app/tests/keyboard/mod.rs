@@ -1,6 +1,9 @@
 //! M4-T07 S1: the direct PTY keyboard clauses of AC-015-02. No TEST-015-02 name:
 //! the mouse and four-path matrix belong to S3. Product client/host, scripted Team, not live agents.
 
+#[allow(dead_code)]
+// tui_pty runs these through direct_names; tui_matrix compiles the keyboard tree without them
+pub(crate) mod click;
 pub(super) mod keybindings;
 pub(crate) mod paste;
 pub(crate) mod sgr;

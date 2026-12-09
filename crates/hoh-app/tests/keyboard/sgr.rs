@@ -42,7 +42,7 @@ impl Client {
     }
 
     /// The client switched mouse reporting on (ui.mouse = true) before any report is injected.
-    fn mouse_enabled(&self) -> R {
+    pub(super) fn mouse_enabled(&self) -> R {
         let out = self.pty.output();
         for mode in [&b"\x1b[?1000h"[..], b"\x1b[?1002h", b"\x1b[?1006h"] {
             assert!(
