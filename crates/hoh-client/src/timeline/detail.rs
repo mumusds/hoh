@@ -5,8 +5,9 @@
 //! - evidence: its row in `GET /v1/runs/{run_id}/evidence`.
 //! - requirement: the evidence row's acceptance results, mapped by AC through getRun's
 //!   `projection.trace.acceptance`; shown with `projection.ui.spec` and `trace.candidate_id`.
-//! - issue and decision: the committed event the existing S4 reader delivered (`/v1/events`); an
-//!   issue also shows whether `GET /v1/runs/{run_id}/issues` keeps a row for it.
+//! - issue: its row in `GET /v1/runs/{run_id}/issues` (candidate, fingerprint, state); without
+//!   one, the committed `issue.opened` the existing S4 reader delivered (`/v1/events`).
+//! - decision: the committed event the existing S4 reader delivered.
 //! - commit: the block's own committed `candidate.frozen` (the S4 reader's `/v1/events`), whose
 //!   payload carries its candidates row's `git_commit`, `git_tree` and `spec_sha256` (S5D-001); an
 //!   older event without them shows them `unknown`. A commit ref of another kind names no candidate.
@@ -188,7 +189,7 @@ pub fn entries(
                 found
             }
             "requirement" => vec![requirement(run, &r.id, sources)],
-            "issue" => vec![issue(&r.id, sources, facts)],
+            "issue" => vec![issue(run, &r.id, sources, facts)],
             "decision" => vec![decision(&r.id, facts)],
             "commit" => vec![commit(block, &r.id, facts)],
             _ => Vec::new(),
@@ -288,9 +289,20 @@ fn requirement(run: &str, id: &str, sources: Option<&DetailSources>) -> DetailEn
     }
 }
 
-fn issue(id: &str, sources: Option<&DetailSources>, facts: &Facts) -> DetailEntry {
-    let mut entry = match facts.issues.get(id) {
-        Some(fact) => DetailEntry {
+/// Issue `id`: its issues row when the route has one, else its committed `issue.opened`.
+fn issue(run: &str, id: &str, sources: Option<&DetailSources>, facts: &Facts) -> DetailEntry {
+    let row = sources.and_then(|sources| sources.issues.iter().find(|row| row["issue_id"] == id));
+    let mut entry = match (row, facts.issues.get(id)) {
+        (Some(row), _) => DetailEntry {
+            ref_type: "issue".to_owned(),
+            id: id.to_owned(),
+            spec: text(&row["spec_id"]),
+            candidate: text(&row["candidate_id"]),
+            hash: text(&row["fingerprint"]),
+            source: format!("GET /v1/runs/{run}/issues"),
+            extra: Vec::new(),
+        },
+        (None, Some(fact)) => DetailEntry {
             ref_type: "issue".to_owned(),
             id: id.to_owned(),
             spec: text(&fact.payload["spec_id"]),
@@ -299,16 +311,16 @@ fn issue(id: &str, sources: Option<&DetailSources>, facts: &Facts) -> DetailEntr
             source: format!("已提交事件 #{} {}", fact.seq, fact.kind),
             extra: Vec::new(),
         },
-        None => DetailEntry::unresolved("issue", id, "未收到该 Issue 的已提交事件".to_owned()),
+        (None, None) => {
+            DetailEntry::unresolved("issue", id, "未收到该 Issue 的已提交事件".to_owned())
+        }
     };
-    let row = match sources {
-        None => "读取中".to_owned(),
-        Some(sources) => match sources.issues.iter().find(|row| row["issue_id"] == id) {
-            Some(row) => text(&row["state"]).unwrap_or_else(|| "unknown".to_owned()),
-            None => "无该行".to_owned(),
-        },
+    let state = match (sources, row) {
+        (None, _) => "读取中".to_owned(),
+        (Some(_), Some(row)) => text(&row["state"]).unwrap_or_else(|| "unknown".to_owned()),
+        (Some(_), None) => "无该行".to_owned(),
     };
-    entry.extra.push(format!("  issues 接口 {row}"));
+    entry.extra.push(format!("  issues 接口 {state}"));
     entry
 }
 
