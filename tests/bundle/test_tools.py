@@ -3058,6 +3058,12 @@ class PrePr(unittest.TestCase):
         # Every cargo step (static, build, the four under the slot, deny) goes through the shared measurement lock
         # wrapper, a recorded no-op here (C1, Q4; M4T03A-002).
         self.assertEqual(p.stderr.count('not a measurement host'),7,p.stderr)
+    def test_prepr_nff_the_workspace_step_runs_every_test_binary_past_a_failure(self):
+        # PREPR-NFF: without --no-fail-fast cargo stops at the first failing test binary, so a flake there hid a real
+        # failure of a later binary for a whole pre-pr cycle (typed S3, 2026-12-09). The workspace step reports all.
+        p=self.pre_pr('--no-deployment');self.assertEqual(p.returncode,0,p.stdout+p.stderr)
+        workspace=[c for c in self.recorded() if c.startswith('cargo test --workspace') and '--no-run' not in c]
+        self.assertEqual(workspace,['cargo test --workspace --locked --no-fail-fast CI=unset'],self.recorded())
     def test_the_fixture_lock_seam_needs_a_test_slot_of_its_own(self):
         # M4T03A-010: HOH_M4_FIXTURE_LOCKS with the default (or no) HOH_TEST_SLOT is refused before any step.
         subprocess.run(['git','init','-q',str(self.root)],check=True)
