@@ -15,11 +15,12 @@ use crate::client::HostInfo;
 use hoh_agents::probe::{ProbeEnv, find_on_path, run_status};
 use hoh_core::spawn::{Helper, HelperStderr, Spawner, WaitOnly};
 use rustix::fs::{
-    AtFlags, MemfdFlags, Mode, OFlags, RenameFlags, fstat, fsync, memfd_create, mkdirat, open,
-    openat, renameat_with, statat, unlinkat,
+    AtFlags, FileType, MemfdFlags, Mode, OFlags, RawDir, RenameFlags, fstat, fsync, memfd_create,
+    mkdirat, open, openat, renameat_with, statat, unlinkat,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
@@ -98,19 +99,28 @@ pub struct ExportReceipt {
 
 /// Read-only storage accounting for `.hoh/exports/` (never deletes or GCs user exports).
 ///
-/// Every directory entry is either a published export (`file_count`, `total_bytes`: a regular
-/// file whose name does not start with `.`) or a leftover temporary file of an interrupted export
-/// (`temp_files`, `temp_bytes`: a regular file named `.export-<pid>-<seq>.tmp`), listed on its
-/// own so that a crash's leftovers are seen next to the user's exports. Directories and symbolic
-/// links inside `exports` are not measured. Nothing is followed: entries are read with `lstat`,
-/// and a `.hoh` or `.hoh/exports` that is itself a symbolic link is an error, as it is for the
-/// export (M4T05S4-109).
+/// Every regular entry is either a published export (`file_count`, `total_bytes`: its name does
+/// not start with `.`) or counted as a temporary file (`temp_files`, `temp_bytes`: its name
+/// starts with `.export-`). The latter is a match on the name's shape (`.export-<pid>-<seq>.tmp`),
+/// not a knowledge of who wrote the file: the leftover of an interrupted export, the temporary
+/// file of an export in flight, and a file a user gave that shape are all counted, so that a
+/// crash's leftovers are seen next to the user's exports. Directories and symbolic links inside
+/// `exports` are not measured.
+///
+/// Nothing is followed (M4T05S4-109): the project directory, `.hoh` and `exports` are opened
+/// without following a symbolic link at any of the three levels, as the export opens them, and a
+/// link at one of them is an error. The entries are listed and then stat'ed (`fstatat` with
+/// `AT_SYMLINK_NOFOLLOW`) on the `exports` descriptor this call holds. The listing is the
+/// snapshot: an entry that is gone when its stat comes (a concurrent export's temporary file,
+/// renamed to its final name) is counted neither way, and any other stat error is the call's
+/// error (LOW7-R-100).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportsUsage {
     pub dir: PathBuf,
     pub file_count: usize,
     pub total_bytes: u64,
-    /// Leftover temporary files (`.export-<pid>-<seq>.tmp`) of interrupted exports.
+    /// Regular entries named `.export-*`: leftovers of interrupted exports, temporary files of
+    /// exports in flight, and any regular file of that shape.
     pub temp_files: usize,
     pub temp_bytes: u64,
 }
@@ -142,7 +152,10 @@ pub enum ExportError {
     },
     /// The export file is published under its final name, but the directory sync after the
     /// rename failed, so the name is not known to be durable. The bytes are at `path`; a retry
-    /// finds them there and returns the same receipt (M4T05S4-108).
+    /// finds them there, syncs the directory for them and returns the same receipt (M4T05S4-108,
+    /// LOW7-R-101). The path is reported only after it was verified that `path` still holds this
+    /// export's file in the project's exports directory; otherwise the identity error is
+    /// returned (LOW7-R-102).
     PublishedUnsynced {
         path: PathBuf,
         message: String,
@@ -175,7 +188,7 @@ impl std::fmt::Display for ExportError {
             Self::PublishedUnsynced { path, message } => write!(
                 f,
                 "{}: the export file is published, but the exports directory could not be \
-                 synced ({message}); a retry confirms the file",
+                 synced ({message}); a retry syncs it and confirms the file",
                 path.display()
             ),
         }
@@ -191,34 +204,60 @@ fn io_err(path: &Path, err: impl std::fmt::Display) -> ExportError {
     }
 }
 
-/// Why an `O_DIRECTORY | O_NOFOLLOW` open of a directory component failed (M4T05S4-303). A
-/// symbolic link is named as one (Linux reports it as `ENOTDIR` here, because `O_DIRECTORY` is
-/// checked before `O_NOFOLLOW`; the entry itself tells it from a regular file), and anything else
-/// that is not a directory is named as that. Other errors keep the OS text.
-fn dir_open_err(path: &Path, errno: rustix::io::Errno) -> ExportError {
-    let io = std::io::Error::from(errno);
-    let symlink = match errno {
-        rustix::io::Errno::LOOP => true,
-        rustix::io::Errno::NOTDIR => {
-            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+const SYMLINK_REFUSAL: &str = "it is a symbolic link; refusing to export through it";
+const NOT_DIRECTORY_REFUSAL: &str = "it is not a directory; refusing to export through it";
+
+/// A level of the export's directory chain that was not opened (M4T05S4-303).
+#[derive(Debug)]
+struct DirOpenError {
+    /// The level as the caller names it (the project path, `<project>/.hoh`, `<project>/.hoh/exports`).
+    path: PathBuf,
+    refusal: DirRefusal,
+}
+
+#[derive(Debug)]
+enum DirRefusal {
+    /// A symbolic link sits at that level: the kernel's `ELOOP` for `O_NOFOLLOW`.
+    Symlink,
+    /// The level was opened and the descriptor is not a directory.
+    NotDirectory,
+    /// There is no entry of that name.
+    NotFound,
+    /// Any other answer of the open or of the `fstat`.
+    Os(rustix::io::Errno),
+}
+
+impl DirOpenError {
+    fn is_not_found(&self) -> bool {
+        matches!(self.refusal, DirRefusal::NotFound)
+    }
+
+    /// The same refusal as [`exports_usage`] reports it: the symbolic link is named, everything
+    /// else keeps the OS text.
+    fn into_usage_error(self) -> std::io::Error {
+        match self.refusal {
+            DirRefusal::Symlink => std::io::Error::other(format!(
+                "{} is a symbolic link; exports usage is not read through it",
+                self.path.display()
+            )),
+            DirRefusal::NotFound => std::io::Error::from(rustix::io::Errno::NOENT),
+            DirRefusal::NotDirectory => std::io::Error::from(rustix::io::Errno::NOTDIR),
+            DirRefusal::Os(errno) => std::io::Error::from(errno),
         }
-        _ => false,
-    };
-    let reason = match (symlink, errno) {
-        (true, _) => "it is a symbolic link; refusing to export through it",
-        (false, rustix::io::Errno::NOTDIR) => {
-            "it is not a directory; refusing to export through it"
-        }
-        (false, _) => "",
-    };
-    let message = if reason.is_empty() {
-        io.to_string()
-    } else {
-        format!("{reason}: {io}")
-    };
-    ExportError::Io {
-        path: path.to_path_buf(),
-        message,
+    }
+}
+
+impl From<DirOpenError> for ExportError {
+    fn from(DirOpenError { path, refusal }: DirOpenError) -> Self {
+        let message = match refusal {
+            // The reason is the whole message: an OS text saying "Not a directory" after "it is
+            // a symbolic link" contradicted it (LOW7-R-104).
+            DirRefusal::Symlink => SYMLINK_REFUSAL.to_owned(),
+            DirRefusal::NotDirectory => NOT_DIRECTORY_REFUSAL.to_owned(),
+            DirRefusal::NotFound => std::io::Error::from(rustix::io::Errno::NOENT).to_string(),
+            DirRefusal::Os(errno) => std::io::Error::from(errno).to_string(),
+        };
+        ExportError::Io { path, message }
     }
 }
 
@@ -500,10 +539,12 @@ impl Drop for TempExportGuard<'_> {
         //
         // Residual window (M4T05S4-302): between that statat and the unlinkat below, another
         // process of the same user could rename a different file onto the temporary name, and
-        // that file would then be unlinked. It needs a rename onto our private, unpredictable
-        // name within microseconds; no fault point of the pipeline can widen it, and an
-        // O_TMPFILE + linkat replacement is left for a file-system decision. The check is a
-        // guard, not an absolute guarantee.
+        // that file would then be unlinked. It takes a rename by such a process onto this
+        // export's exact temporary name within microseconds. That name is this process's id and
+        // a counter (`.export-<pid>-<seq>.tmp`): private to this export while it runs, but not
+        // unpredictable, and listed by anyone who can read the directory. No fault point of the
+        // pipeline can widen it, and an O_TMPFILE + linkat replacement is left for a file-system
+        // decision. The check is a guard, not an absolute guarantee.
         if self.renamed {
             return;
         }
@@ -513,28 +554,68 @@ impl Drop for TempExportGuard<'_> {
     }
 }
 
-fn directory_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+/// Opens one level of the chain and holds it: the project directory itself (`parent` is `None`
+/// and `path` is opened) or the entry `name` of the held directory `parent`. A symbolic link at
+/// the level opened is never followed (M4T05S4-303); the parent directories of the project path
+/// are followed, by design: what the export writes through is pinned, not where the user stands.
+///
+/// The open carries no `O_DIRECTORY` on purpose (LOW7-R-104). With it the kernel answers `ENOTDIR`
+/// for a symbolic link and for every other non-directory alike, and telling them apart took a
+/// second look at the path, which an exchange going on at that moment could turn into the wrong
+/// kind. Without it a symbolic link is `ELOOP` from the open itself, and everything else is what
+/// `fstat` says of the descriptor this process holds: one look, nothing read again. `O_NONBLOCK`
+/// keeps a FIFO in that place from waiting for a writer.
+fn open_directory(
+    parent: Option<&OwnedFd>,
+    path: &Path,
+    name: &str,
+) -> Result<OwnedFd, DirOpenError> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let opened = match parent {
+        None => open(path, flags, Mode::empty()),
+        Some(parent) => openat(parent, name, flags, Mode::empty()),
+    };
+    let refusal = |errno: rustix::io::Errno| match errno {
+        rustix::io::Errno::LOOP => DirRefusal::Symlink,
+        rustix::io::Errno::NOENT => DirRefusal::NotFound,
+        errno => DirRefusal::Os(errno),
+    };
+    let fd = match opened {
+        Ok(fd) => fd,
+        Err(errno) => {
+            return Err(DirOpenError {
+                path: path.to_path_buf(),
+                refusal: refusal(errno),
+            });
+        }
+    };
+    match fstat(&fd) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode).is_dir() => Ok(fd),
+        Ok(_) => Err(DirOpenError {
+            path: path.to_path_buf(),
+            refusal: DirRefusal::NotDirectory,
+        }),
+        Err(errno) => Err(DirOpenError {
+            path: path.to_path_buf(),
+            refusal: refusal(errno),
+        }),
+    }
 }
 
-fn open_hoh_dir(project: &Path) -> Result<OwnedFd, ExportError> {
-    let project_fd =
-        open(project, directory_flags(), Mode::empty()).map_err(|e| dir_open_err(project, e))?;
-    // `.hoh` belongs to state_dir::ensure. Do not create it or follow a symlink at any level.
-    openat(&project_fd, ".hoh", directory_flags(), Mode::empty())
-        .map_err(|e| dir_open_err(&project.join(".hoh"), e))
+fn open_hoh_dir(project: &Path) -> Result<OwnedFd, DirOpenError> {
+    let project_fd = open_directory(None, project, "")?;
+    // `.hoh` belongs to state_dir::ensure. Do not create it, and follow no symlink at any level.
+    open_directory(Some(&project_fd), &project.join(".hoh"), ".hoh")
 }
 
 fn open_exports_dir(project: &Path) -> Result<(PathBuf, OwnedFd), ExportError> {
     let hoh_fd = open_hoh_dir(project)?;
-    let hoh_dir = project.join(".hoh");
-    let exports_dir = hoh_dir.join("exports");
+    let exports_dir = project.join(".hoh").join("exports");
     match mkdirat(&hoh_fd, "exports", Mode::RUSR | Mode::WUSR | Mode::XUSR) {
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(e) => return Err(io_err(&exports_dir, std::io::Error::from(e))),
     }
-    let fd = openat(&hoh_fd, "exports", directory_flags(), Mode::empty())
-        .map_err(|e| dir_open_err(&exports_dir, e))?;
+    let fd = open_directory(Some(&hoh_fd), &exports_dir, "exports")?;
     Ok((exports_dir, fd))
 }
 
@@ -641,6 +722,18 @@ fn unsynced(target: &Path, exports_dir: &Path, err: impl std::fmt::Display) -> E
     }
 }
 
+/// The directory sync that makes a published name durable: the fault point, then the `fsync` of
+/// the held exports directory. The attempt that renamed the file goes through here, and so does
+/// a retry that finds the file already published (LOW7-R-101): the retry cannot know whether the
+/// attempt that published it got this far.
+fn sync_exports_dir(
+    dir_fd: &OwnedFd,
+    fault: &dyn Fn(ExportStep) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    fault(ExportStep::SyncDir)?;
+    fsync(dir_fd).map_err(std::io::Error::from)
+}
+
 /// Single-threaded streaming write -> fsync -> `RENAME_NOREPLACE` export pipeline.
 fn export_stream_with_fault<F>(
     project: &Path,
@@ -718,11 +811,13 @@ where
             guard.renamed = true;
             // From here on the export file is published: a failure is not "export failed"
             // (M4T05S4-108).
-            fault(ExportStep::SyncDir).map_err(|e| unsynced(&target_path, &exports_dir, e))?;
-            fsync(&dir_fd)
-                .map_err(|e| unsynced(&target_path, &exports_dir, std::io::Error::from(e)))?;
+            let synced = sync_exports_dir(&dir_fd, fault);
+            // Whatever is reported about "the published file", a receipt or PublishedUnsynced,
+            // is said only once `target_name` still holds this export's file in the project's
+            // exports directory (LOW7-R-102); a failed sync does not skip that check.
             guard.verify_identity(&target_name, &target_path)?;
             verify_exports_dir(project, &exports_dir, &dir_fd)?;
+            synced.map_err(|e| unsynced(&target_path, &exports_dir, e))?;
             Ok(ExportReceipt {
                 path: target_path,
                 sha256,
@@ -733,6 +828,11 @@ where
             // `guard.renamed` stays false so Drop unlinks ONLY our unrenamed temp file; the
             // existing user file at `target_name` is never overwritten or unlinked.
             if existing_target_matches(&dir_fd, &target_name, &sha256, total_bytes) {
+                // The file was published by an earlier attempt whose directory sync may be the
+                // step that failed: the retry completes it before it confirms the file
+                // (LOW7-R-101), and reports a failed sync the same way.
+                sync_exports_dir(&dir_fd, fault)
+                    .map_err(|e| unsynced(&target_path, &exports_dir, e))?;
                 verify_exports_dir(project, &exports_dir, &dir_fd)?;
                 Ok(ExportReceipt {
                     path: target_path,
@@ -743,6 +843,9 @@ where
                 Err(ExportError::TargetExists { path: target_path })
             }
         }
+        // Any other failure of the rename itself (for one, `EINVAL` where the filesystem does
+        // not support `RENAME_NOREPLACE`): an error at the target path; nothing was published,
+        // `renamed` stays false and Drop removes this export's temporary file.
         Err(err) => Err(io_err(&target_path, std::io::Error::from(err))),
     }
 }
@@ -840,81 +943,96 @@ pub fn export_segments(
     })
 }
 
-/// Count published exports and leftover temporary files under `.hoh/exports/` without modifying
+/// Lists the entries of the held directory descriptor (`getdents64` on that descriptor, so it
+/// is the directory this process holds, whatever stands at its path by now). `.` and `..` are
+/// left out.
+fn list_directory(fd: &OwnedFd) -> std::io::Result<Vec<CString>> {
+    let mut buffer: Vec<u8> = Vec::with_capacity(8192);
+    loop {
+        let mut names = Vec::new();
+        let mut grow = false;
+        let mut entries = RawDir::new(fd, buffer.spare_capacity_mut());
+        while let Some(entry) = entries.next() {
+            let entry = match entry {
+                // The buffer cannot hold even one entry: a name longer than it.
+                Err(rustix::io::Errno::INVAL) => {
+                    grow = true;
+                    break;
+                }
+                Err(errno) => return Err(errno.into()),
+                Ok(entry) => entry,
+            };
+            let name = entry.file_name();
+            if name.is_empty() || name.to_bytes() == b"." || name.to_bytes() == b".." {
+                continue;
+            }
+            names.push(name.to_owned());
+        }
+        if grow {
+            buffer.reserve(buffer.capacity() * 2);
+            continue;
+        }
+        return Ok(names);
+    }
+}
+
+/// Count published exports and temporary-shaped files under `.hoh/exports/` without modifying
 /// or deleting anything; see [`ExportsUsage`].
 pub fn exports_usage(project: &Path) -> std::io::Result<ExportsUsage> {
-    let hoh = project.join(".hoh");
-    let dir = hoh.join("exports");
-    for component in [&hoh, &dir] {
-        match std::fs::symlink_metadata(component) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(std::io::Error::other(format!(
-                    "{} is a symbolic link; exports usage is not read through it",
-                    component.display()
-                )));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ExportsUsage {
-                    dir: dir.clone(),
-                    file_count: 0,
-                    total_bytes: 0,
-                    temp_files: 0,
-                    temp_bytes: 0,
-                });
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ExportsUsage {
-                dir,
-                file_count: 0,
-                total_bytes: 0,
-                temp_files: 0,
-                temp_bytes: 0,
-            });
-        }
-        Err(e) => return Err(e),
+    let dir = project.join(".hoh").join("exports");
+    let empty = ExportsUsage {
+        dir: dir.clone(),
+        file_count: 0,
+        total_bytes: 0,
+        temp_files: 0,
+        temp_bytes: 0,
     };
-    let mut file_count = 0usize;
-    let mut total_bytes = 0u64;
-    let mut temp_files = 0usize;
-    let mut temp_bytes = 0u64;
-    let mut listed = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        listed.push((entry.path(), entry.file_name()));
-    }
+    let hoh_fd = match open_hoh_dir(project) {
+        Ok(fd) => fd,
+        Err(err) if err.is_not_found() => return Ok(empty),
+        Err(err) => return Err(err.into_usage_error()),
+    };
+    let fd = match open_directory(Some(&hoh_fd), &dir, "exports") {
+        Ok(fd) => fd,
+        Err(err) if err.is_not_found() => return Ok(empty),
+        Err(err) => return Err(err.into_usage_error()),
+    };
+    let listed = list_directory(&fd)?;
     #[cfg(test)]
     USAGE_LISTED.with(|slot| {
         if let Some(hook) = slot.borrow_mut().take() {
             hook(&dir);
         }
     });
-    for (path, file_name) in listed {
-        let name = file_name.to_string_lossy();
-        let meta = std::fs::symlink_metadata(path)?;
-        if !meta.file_type().is_file() {
+    let mut usage = ExportsUsage {
+        dir,
+        file_count: 0,
+        total_bytes: 0,
+        temp_files: 0,
+        temp_bytes: 0,
+    };
+    for name in listed {
+        // An entry gone since the listing belongs to neither count: a concurrent export's
+        // temporary file renamed to its final name, or a file removed meanwhile (LOW7-R-100).
+        // Any other stat error is the call's error.
+        let meta = match statat(&fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(meta) => meta,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(errno) => return Err(errno.into()),
+        };
+        if !FileType::from_raw_mode(meta.st_mode).is_file() {
             continue;
         }
+        let name = name.to_string_lossy();
         if name.starts_with(EXPORT_TEMP_PREFIX) {
-            temp_files += 1;
-            temp_bytes = temp_bytes.saturating_add(meta.len());
+            usage.temp_files += 1;
+            usage.temp_bytes = usage.temp_bytes.saturating_add(meta.st_size as u64);
         } else if !name.starts_with('.') {
-            file_count += 1;
-            total_bytes = total_bytes.saturating_add(meta.len());
+            usage.file_count += 1;
+            usage.total_bytes = usage.total_bytes.saturating_add(meta.st_size as u64);
         }
     }
-    Ok(ExportsUsage {
-        dir,
-        file_count,
-        total_bytes,
-        temp_files,
-        temp_bytes,
-    })
+    Ok(usage)
 }
 
 #[cfg(test)]

@@ -921,14 +921,13 @@ fn s4low7_fix1_303_symlinked_project_path_is_refused_by_name() -> R {
     assert_eq!(
         usage.to_string(),
         format!(
-            "{}: it is a symbolic link; exports usage is not read through it",
+            "{} is a symbolic link; exports usage is not read through it",
             link.display()
         )
     );
-    assert_eq!(
-        std::fs::read_dir(real.join(".hoh/exports"))?.count(),
-        0,
-        "nothing was written through the link"
+    assert!(
+        !real.join(".hoh/exports").exists(),
+        "nothing was created through the link"
     );
     assert!(git_status_porcelain(&real)?.is_empty());
     Ok(())
