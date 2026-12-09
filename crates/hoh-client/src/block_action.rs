@@ -41,6 +41,14 @@
 //!   match's stable position. Only when no match starts there any more does the single rule apply:
 //!   nearest following match, else nearest preceding match, else no current match (the search stays
 //!   open). Without a current match the window restarts at the first match of the text.
+//! - Work that still reads a prefix once per call, bounded and measured by work counters in the
+//!   tests rather than by a wall clock (M4T05S0-F3-R1): a backward wrap numbers the last window of
+//!   the text from its start (one `is_ascii` pass for ASCII text without CR, otherwise one
+//!   grapheme pass), and relocating to a stable position walks grapheme indices up to that offset.
+//!   A host-side search with forward-only cursors needs its own backward-window design.
+//! - [`SearchState`] keeps its fields private and exposes them through accessors; a later slice
+//!   reads the match position through [`SearchMatch::byte_in_grapheme"] and the accessors
+//!   (M4T05S0-F2-R1).
 //!
 //! Version and replay precondition (M4T05S0-004):
 //! - Every [`BlockAction::UpsertBlock`] carries the block's committed event sequence number
@@ -58,10 +66,18 @@
 //!   tombstone, so replaying that committed event or an older one (a repeated event, a history
 //!   page fetched again) never brings the block back. A strictly newer `seq` is a new committed
 //!   fact: it is inserted and clears the tombstone.
-//! - At most [`MAX_UNRECOVERABLE_TOMBSTONES`] (1000, the descriptor bound) tombstones are kept;
-//!   marking one more forgets the earliest-marked. A replay of a forgotten block's event inserts
-//!   it again with its body not loaded; loading it fails again and the caller marks it again
-//!   (with a fresh notice when it is anchored).
+//! - At most [`MAX_UNRECOVERABLE_TOMBSTONES`] (1000) tombstones are kept; marking one more
+//!   forgets the earliest-marked. A replay of a forgotten block's event inserts it again with the
+//!   body that event carries: a committed public body comes back [`BlockBody::Loaded`], a
+//!   reference body comes back [`BlockBody::NotLoaded`]. The state machine does not know that the
+//!   block was reclaimed, so the caller loads it again, that load fails again, and the caller marks
+//!   it again; an anchored block then gets a fresh notice and its tombstone re-enters at the tail,
+//!   which forgets the next-earliest (M4T05S1-001).
+//! - With more than 1000 reclaimed blocks and a periodic full replay of the history (the S5
+//!   wiring's history pages), every replay round brings the forgotten ones back until the caller
+//!   marks each of them again: their rows reappear for that round and vanish again. This flicker is
+//!   the cost of the bound and is not prevented here; the wiring decides whether a reclaimed
+//!   non-anchored block keeps a placeholder (M4T05S1-004, M4T05S1-003).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::iter::Peekable;
@@ -108,8 +124,10 @@ pub const MAX_SEARCH_MATCHES: usize = 100;
 /// CR-028 §2 maximum search query length in UTF-8 bytes.
 pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
 /// Most reclaimed blocks remembered so a replayed older or equal committed event cannot bring
-/// them back (S1); the earliest-marked is forgotten first. Equal to the descriptor bound.
-pub const MAX_UNRECOVERABLE_TOMBSTONES: usize = MAX_CACHED_DESCRIPTORS;
+/// them back (S1); the earliest-marked is forgotten first. A bound of its own, equal to the
+/// descriptor bound today: the two bounds are set separately so that changing one never moves the
+/// other (M4T05S1-005).
+pub const MAX_UNRECOVERABLE_TOMBSTONES: usize = 1_000;
 
 /// The eight public content block kinds (docs/03-ux.md, REQ-012).
 /// `public.gap` and `public.diagnostic` remain event lines rather than a ninth kind.
@@ -190,7 +208,10 @@ pub enum BlockBody {
     NotLoaded,
     /// Body was previously loaded and then evicted by a bounded cache.
     Evicted,
-    /// Plain text is currently loaded (no borders, ANSI escapes, or hidden fields).
+    /// Plain text is currently loaded (no borders, ANSI escapes, or hidden fields): always the
+    /// whole body of the block's version. The type carries no range or completeness marker, so a
+    /// body is handed to the state only once every page has arrived (`block_cache::BlockList`);
+    /// a partial Range page is never a `Loaded` body (M4T05S0-F2-R3).
     Loaded(String),
 }
 

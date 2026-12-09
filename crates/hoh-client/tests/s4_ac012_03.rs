@@ -358,13 +358,10 @@ impl Running {
         Ok((id, sha.to_string(), project.join(rel)))
     }
 
+    // `self` by value: the host is consumed by `shutdown`, and what remains of `self` (the
+    // runtime, then the directory) drops in field order at the end of this call.
     fn shutdown(self) {
-        let Self {
-            host,
-            runtime,
-            dir: _,
-        } = self;
-        assert!(runtime.block_on(host.shutdown()));
+        assert!(self.runtime.block_on(self.host.shutdown()));
     }
 }
 
