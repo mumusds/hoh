@@ -1240,16 +1240,17 @@ SH_CLOSERS={'fi','done','esac'}
 SH_PREFIXES={'then','do','else','elif','!','time'}
 
 def _sh_unquoted(code):
-    """code with the text inside single and double quotes blanked (the quote characters kept)."""
+    """code with the text inside single and double quotes blanked (the quote characters kept). A backslash escapes the
+    next character outside quotes and inside double quotes (`"\\\\"` is closed, `"\\""` is not), never inside single ones."""
     out,quote,i=[],None,0
     while i<len(code):
         c=code[i]
-        if quote is None and c=='\\' and i+1<len(code):
+        if quote!="'" and c=='\\' and i+1<len(code):
             out.append('  ');i+=2;continue
         if quote is None:
             quote=c if c in '\'"' else None
             out.append(c)
-        elif c==quote and not (quote=='"' and code[i-1]=='\\'):
+        elif c==quote:
             quote=None;out.append(c)
         else:
             out.append(' ')
@@ -1264,10 +1265,11 @@ def static_sh_executed_commands(text):
     in command position (`exit`, `exit;`, `exit 0;`, `test -f x || exit 1`, inside a body too). Bounds: quotes and line
     continuations are honoured; other shell grammar is not read (aliases, eval, sourced files, `$(...)` nesting in an
     unquoted word, arithmetic `(( ))`, which counts as an opener and so stops counting until its line closes)."""
-    commands,depth,heredoc,pending=[],0,None,''
+    commands,depth,heredoc,heredoc_tabs,pending=[],0,None,False,''
     for raw in text.splitlines():
         if heredoc is not None:
-            if raw.strip()==heredoc:
+            # `<<WORD` ends at a line that is WORD exactly, `<<-WORD` at one that is WORD after its leading tabs.
+            if (raw.lstrip('\t') if heredoc_tabs else raw)==heredoc:
                 heredoc=None
             continue
         if re.search(r'(?<!\\)(?:\\\\)*\\$',raw):
@@ -1280,16 +1282,17 @@ def static_sh_executed_commands(text):
         code=stripped.split(' #',1)[0].rstrip()
         if not code:
             continue
-        if m:=re.search(r'(?<!<)<<(?!<)-?\s*([\'"]?)([A-Za-z_]\w*)\1',code):
-            heredoc=m.group(2)
+        if m:=re.search(r'(?<!<)<<(?!<)(-?)\s*([\'"]?)([A-Za-z_]\w*)\2',code):
+            heredoc,heredoc_tabs=m.group(3),m.group(1)=='-'
         bare=_sh_unquoted(code)
         opens=closes=0;header=leaves=False
         for part in re.split(r'\|\||&&|[;&|]',bare):
             tokens=part.split()
             if not tokens:
                 continue
-            if re.match(r'(?:function\s+\S+|[\w:.-]+\s*\(\s*\))',part.strip()):
-                header=True;opens+=int('{' in tokens)
+            # A function head; its body opens on this line when `{` or `(` follows the head (`f(){`, `f() (`).
+            if head:=re.match(r'(?:function\s+[^\s(){}]+(?:\s*\(\s*\))?|[\w:.-]+\s*\(\s*\))\s*',part.strip()):
+                header=True;opens+=int(part.strip()[head.end():].startswith(('{','(')))
                 continue
             k=0
             while k<len(tokens) and tokens[k] in SH_PREFIXES:

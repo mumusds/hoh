@@ -3,8 +3,9 @@
 
 A test covers TEST-NNN-MM when its name contains a `test_NNN_MM` segment, e.g.
 `cli::tests::test_004_01_exit_code_table` -> TEST-004-01. Tests without such a
-segment are ordinary tests: they still run and count, but are not AC evidence. The failure report of a block (its
-captured output of failing tests) gives no row (M4L3-203, CR-059).
+segment are ordinary tests: they still run and count, but are not AC evidence. In the failure report of a block (its
+captured output of failing tests) an ok or ignored line gives no row; a FAILED line gives its row wherever it stands
+(M4L3-203, LOW6-R-100, CR-059).
 Writes nothing but the output file; the exit code is 0 unless the log is unreadable.
 """
 from __future__ import annotations
@@ -152,35 +153,69 @@ def failing_log(log: str) -> bool:
     return failed or sum(bool(RUNNING.match(line)) for line in lines) > sum(bool(SUMMARY.match(line)) for line in lines)
 
 
-def results(log: str) -> list[dict]:
-    """The AC-mapped result rows of a libtest log. A block's failure report (from its `failures:` line, after a FAILED
-    result line of the block, to its own summary: the first `test result:` line whose passed, failed and ignored
-    counts are the block's result lines) gives no row: the captured output of a failing test is its own text, a
-    nested run it printed included (M4L3-203, CR-059). A nested summary whose counts happen to equal the block's
-    ends the report early (a residual of reading one stream)."""
-    out = []
+CARGO_BINARY = re.compile(r'^\s+(?:Running|Doc-tests) \S')
+TEST_MODE = re.compile(r' - (?:should panic|compile fail|compile)$')
+
+
+def in_failure_report(lines: list[str]) -> list[bool]:
+    """Per line, whether it lies in a block's failure report (M4L3-203, LOW6-R-100, CR-059 rule 7). The report begins at
+    a `failures:` line after a FAILED result line of the block and ends at the first of: the block's own summary (a
+    `test result:` line whose passed, failed and ignored counts are the block's result lines before the report), the
+    end of the block's failure-name list (a `failures:` line whose indented names include every FAILED test of the
+    block, its ` - should panic` kind of mode removed), or cargo's header of the next test binary (`Running`,
+    `Doc-tests`: only in a log that holds cargo's stderr too). A nested run's summary, running header or failure-name
+    list in the captured output ends nothing; the blocks after the report are read as before."""
+    flags = []
     counts = {'ok': 0, 'FAILED': 0, 'ignored': 0}
+    failed: set[str] = set()
     in_report = False
-    for line in log.splitlines():
-        s = SUMMARY.match(line.strip())
-        if s:
-            if not in_report or (int(s['passed']), int(s['failed']), int(s['ignored'])) == (
-                    counts['ok'], counts['FAILED'], counts['ignored']):
-                counts = {'ok': 0, 'FAILED': 0, 'ignored': 0}
-                in_report = False
-            continue
+    listed: set[str] | None = None
+    for raw in lines:
+        text = raw.strip()
+        if listed is not None:
+            if raw.startswith('    ') and text:
+                listed.add(text)
+                flags.append(True)
+                continue
+            if failed <= listed:
+                in_report, counts, failed = False, {'ok': 0, 'FAILED': 0, 'ignored': 0}, set()
+            listed = None
         if in_report:
+            s = SUMMARY.match(text)
+            if (s and (int(s['passed']), int(s['failed']), int(s['ignored'])) == (
+                    counts['ok'], counts['FAILED'], counts['ignored'])) or CARGO_BINARY.match(raw):
+                in_report, counts, failed = False, {'ok': 0, 'FAILED': 0, 'ignored': 0}, set()
+                flags.append(False)
+                continue
+            if text == 'failures:':
+                listed = set()
+            flags.append(True)
             continue
-        if line.strip() == 'failures:' and counts['FAILED'] > 0:
-            in_report = True
+        if SUMMARY.match(text) or RUNNING.match(text) or CARGO_BINARY.match(raw):
+            counts, failed = {'ok': 0, 'FAILED': 0, 'ignored': 0}, set()
+        elif text == 'failures:' and counts['FAILED'] > 0:
+            in_report, listed = True, set()
+            flags.append(True)
             continue
-        if RUNNING.match(line.strip()):
-            counts = {'ok': 0, 'FAILED': 0, 'ignored': 0}
-            continue
+        elif m := LINE.match(text):
+            counts[m['result']] += 1
+            if m['result'] == 'FAILED':
+                failed.add(TEST_MODE.sub('', m['name']).strip())
+        flags.append(False)
+    return flags
+
+
+def results(log: str) -> list[dict]:
+    """The AC-mapped result rows of a libtest log: one per TEST id in the name of each result line. A FAILED result line
+    gives its FAIL rows wherever it stands; an ok or ignored line inside a block's failure report (`in_failure_report`)
+    gives no row, as the captured output of a failing test is its own text, a nested run it printed included. So the
+    FAIL rows are those of every result line, and the others a subset of them (M4L3-203, LOW6-R-100, CR-059 rule 7)."""
+    out = []
+    lines = log.splitlines()
+    for line, inside in zip(lines, in_failure_report(lines)):
         m = LINE.match(line.strip())
-        if not m:
+        if not m or (inside and m['result'] != 'FAILED'):
             continue
-        counts[m['result']] += 1
         name = m['name']
         for req, num in sorted(set(TEST_ID.findall(name))):
             row = {'schema_version': '1.0', 'test_id': f'TEST-{req}-{num}', 'name': name, 'status': STATUS[m['result']]}

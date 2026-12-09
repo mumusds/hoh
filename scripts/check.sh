@@ -7,7 +7,11 @@ export PYTHONDONTWRITEBYTECODE=1
 case "${1:---bundle}" in
  --bundle|--reports)
   # The bundle steps need jsonschema (requirements-dev.txt): say so before anything runs, not in a traceback after the
-  # shared lock (CHECK-JSONSCHEMA).
+  # shared lock (CHECK-JSONSCHEMA); with no python3 at all, say that (LOW6-R-103).
+  if ! command -v python3 >/dev/null; then
+    echo "check.sh: no python3 on PATH; install Python 3.11 or later with requirements-dev.txt (README) and run again" >&2
+    exit 3
+  fi
   if ! python3 -c 'import jsonschema' 2>/dev/null; then
     echo "check.sh: $(command -v python3) ($(python3 -V 2>&1)) cannot import jsonschema; install requirements-dev.txt into its environment (README) and run again" >&2
     exit 3
