@@ -7,7 +7,9 @@
 //!   `projection.trace.acceptance`; shown with `projection.ui.spec` and `trace.candidate_id`.
 //! - issue and decision: the committed event the existing S4 reader delivered (`/v1/events`); an
 //!   issue also shows whether `GET /v1/runs/{run_id}/issues` keeps a row for it.
-//! - commit: no existing route gives a candidate's commit, so it is named as unresolved.
+//! - commit: the block's own committed `candidate.frozen` (the S4 reader's `/v1/events`), whose
+//!   payload carries its candidates row's `git_commit`, `git_tree` and `spec_sha256` (S5D-001); an
+//!   older event without them shows them `unknown`. A commit ref of another kind names no candidate.
 //!
 //! A field its source lacks is `unknown`; a ref whose source cannot be read says so.
 
@@ -80,17 +82,33 @@ struct Fact {
 }
 
 /// The committed `issue.opened` and `decision.applied`/`decision.rejected` events the S4 reader
-/// delivered, one per id (the first committed one names the identity).
+/// delivered, one per id (the first committed one names the identity), and its `candidate.frozen`
+/// events by seq (a candidate's block is its own event).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Facts {
     issues: BTreeMap<String, Fact>,
     decisions: BTreeMap<String, Fact>,
+    frozen: BTreeMap<i64, Fact>,
 }
 
 impl Facts {
-    /// Keep `event` (an SSE event object) when it is an issue's opening or a decision's result.
+    /// Keep `event` (an SSE event object) when it is an issue's opening, a decision's result or a
+    /// candidate's freeze.
     pub fn record(&mut self, event: &Value) {
         let kind = event["kind"].as_str().unwrap_or_default();
+        if kind == "candidate.frozen" {
+            if let Some(seq) = event["seq"].as_i64() {
+                self.frozen.insert(
+                    seq,
+                    Fact {
+                        seq,
+                        kind: kind.to_owned(),
+                        payload: event["payload"].clone(),
+                    },
+                );
+            }
+            return;
+        }
         let (facts, key) = match kind {
             "issue.opened" => (&mut self.issues, "issue_id"),
             "decision.applied" | "decision.rejected" => (&mut self.decisions, "decision_id"),
@@ -172,11 +190,7 @@ pub fn entries(
             "requirement" => vec![requirement(run, &r.id, sources)],
             "issue" => vec![issue(&r.id, sources, facts)],
             "decision" => vec![decision(&r.id, facts)],
-            "commit" => vec![DetailEntry::unresolved(
-                "commit",
-                &r.id,
-                "现有接口不给出候选的 commit".to_owned(),
-            )],
+            "commit" => vec![commit(block, &r.id, facts)],
             _ => Vec::new(),
         };
         for entry in found {
@@ -187,6 +201,11 @@ pub fn entries(
                 out.push(entry);
             }
         }
+    }
+    // A freeze committed before its payload named the commit has no commit ref: its detail still
+    // says the commit is unknown rather than leaving it out.
+    if block.kind == "candidate.frozen" && !out.iter().any(|entry| entry.ref_type == "commit") {
+        out.push(commit(block, "unknown", facts));
     }
     out
 }
@@ -305,6 +324,40 @@ fn decision(id: &str, facts: &Facts) -> DetailEntry {
             extra: Vec::new(),
         },
         None => DetailEntry::unresolved("decision", id, "未收到该决定的已提交事件".to_owned()),
+    }
+}
+
+/// Commit `id` of `block`: its own committed `candidate.frozen`. ID, candidate, tree (hash) and
+/// spec digest are that event's; the product's freeze names no spec id, so the spec reads
+/// `unknown sha256 <spec_sha256>`. Nothing missing is taken from the list row or another event.
+fn commit(block: &BlockDescriptor, id: &str, facts: &Facts) -> DetailEntry {
+    if block.kind != "candidate.frozen" {
+        return DetailEntry::unresolved(
+            "commit",
+            id,
+            "只有 candidate.frozen 给出候选的 commit".to_owned(),
+        );
+    }
+    let Some(fact) = facts.frozen.get(&block.seq) else {
+        return DetailEntry::unresolved("commit", id, "未收到该候选的已提交事件".to_owned());
+    };
+    let payload = &fact.payload;
+    let spec = match (text(&payload["spec_id"]), text(&payload["spec_sha256"])) {
+        (None, None) => None,
+        (spec_id, sha256) => Some(format!(
+            "{} sha256 {}",
+            spec_id.as_deref().unwrap_or("unknown"),
+            sha256.as_deref().unwrap_or("unknown")
+        )),
+    };
+    DetailEntry {
+        ref_type: "commit".to_owned(),
+        id: text(&payload["git_commit"]).unwrap_or_else(|| "unknown".to_owned()),
+        spec,
+        candidate: text(&payload["candidate_id"]),
+        hash: text(&payload["git_tree"]),
+        source: format!("已提交事件 #{} {}", fact.seq, fact.kind),
+        extra: Vec::new(),
     }
 }
 

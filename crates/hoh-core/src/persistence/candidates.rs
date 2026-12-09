@@ -237,7 +237,10 @@ pub(super) fn freeze_in(tx: &Transaction<'_>, job: &Freeze) -> Result<Frozen, Pe
             event_id: crate::ids::child_id(id, "frozen"),
             run_id: Some(job.run_id.clone()),
             kind: crate::kinds::ProducedEventKind::CandidateFrozen,
-            payload: json!({"candidate_id": id, "superseded": superseded, "source_path": job.export.path}),
+            // The commit, tree and spec digest are this row's, inserted above: the Timeline's typed commit ref and its
+            // detail read them from this committed event (M4-T06 S5D-001).
+            payload: json!({"candidate_id": id, "superseded": superseded, "source_path": job.export.path,
+                "git_commit": m.git_commit, "git_tree": m.git_tree, "spec_sha256": m.spec.sha256}),
             intent: super::writer::Intent::Progress,
         },
     )?;
