@@ -416,9 +416,7 @@ def commander(text, wake, cfg):
     # the process staying in flight is what keeps the next supervision turn from being allocated.
     held_print = fingerprint.group(1) if fingerprint else ''
     if c.get('hold_gate') and any(held_print.startswith(p) for p in (c.get('hold_fingerprints') or [])):
-        gate = os.path.join(WORLD, c['hold_gate'])
-        while not os.path.exists(gate):
-            time.sleep(0.05)
+        park(wake.get('attempt_id'), c['hold_gate'])
     assumption = {'kind': 'record_assumption', 'statement': c.get('statement', 'fixture'),
                   'basis': c.get('basis', 'assumptions.world')}
     payloads = []
@@ -511,9 +509,7 @@ def developer(ident, cfg):
     if d.get('shell'):
         subprocess.run(['sh', '-c', d['shell']], check=True)
     if d.get('hold_gate'):
-        gate = os.path.join(WORLD, d['hold_gate'])
-        while not os.path.exists(gate):
-            time.sleep(0.05)
+        park(ident.get('attempt_id'), d['hold_gate'])
     time.sleep(float(d.get('seconds', 0)))
     is_retry = not (ident.get('attempt_id') or '').endswith('/attempt-1')
     commit = d.get('commit', True)
@@ -564,13 +560,11 @@ def role_behaviour(cfg, ident):
     return behaviour(cfg, ident)
 
 
-def run_stream_steps(steps, emit_fn):
+def run_stream_steps(steps, emit_fn, attempt):
     for step in steps or []:
         gate = step.get('gate')
         if gate:
-            path = os.path.join(WORLD, gate)
-            while not os.path.exists(path):
-                time.sleep(0.05)
+            park(attempt, gate)
         for frame in step.get('frames') or []:
             emit_fn(json.loads(json.dumps(frame)))
         done = step.get('done')
@@ -588,9 +582,7 @@ def verifier(role, ident, text, cfg):
     # FLAKE-17: wait before the check and the report. A passable join, and the supervision it wakes, stays unwritten
     # until the test creates this file under the world's fakes.
     if v.get('hold_gate'):
-        gate = os.path.join(WORLD, v['hold_gate'])
-        while not os.path.exists(gate):
-            time.sleep(0.05)
+        park(ident.get('attempt_id'), v['hold_gate'])
     for check in v.get('checks', []):
         done = subprocess.run([os.environ['HOH_RUN_CHECK'], check], stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT)
@@ -674,9 +666,7 @@ def turn(prompt):
             and (ident.get('attempt_id') or '').endswith('/attempt-1'):
         # The task's first attempt waits for the test's gate file, then ends with no TaskResult and no final
         # message: a failed turn (the agent process exits 1).
-        gate = os.path.join(WORLD, behaviour(cfg, ident)['fail_gate'])
-        while not os.path.exists(gate):
-            time.sleep(0.05)
+        park(ident.get('attempt_id'), behaviour(cfg, ident)['fail_gate'])
         failure = 'crash'
     elif role == 'cto' and behaviour(cfg, ident).get('work_as_developer'):
         final = developer(ident, cfg)
@@ -688,7 +678,63 @@ def turn(prompt):
     return final, failure
 
 
+# The frame kind of every native frame this process wrote, in order (FLAKE-32).
+EMITTED = []
+
+
+def safe_discriminant(value):
+    return value if isinstance(value, str) and 0 < len(value) <= 128 \
+        and not any(ord(c) < 0x20 or 0x7f <= ord(c) < 0xa0 for c in value) else None
+
+
+def frame_kind(frame):
+    """The kind the product's public normaliser counts the frame by (hoh-agents public_stream `frame_kind`): within
+    one attempt, the first frame of each kind publishes at least one part."""
+    if not isinstance(frame, dict):
+        return 'unknown'
+    if AGENT == 'codex-app-server':
+        method = safe_discriminant(frame.get('method'))
+        if method:
+            params = frame.get('params') if isinstance(frame.get('params'), dict) else {}
+            item = params.get('item') if isinstance(params.get('item'), dict) else {}
+            item_type = safe_discriminant(item.get('type'))
+            if method in ('item/started', 'item/completed') and item_type:
+                return method + '/' + item_type
+            return method
+        return 'jsonrpc_response' if frame.get('id') is not None else 'unknown'
+    kind = safe_discriminant(frame.get('type')) or 'unknown'
+    if AGENT == 'claude':
+        if kind == 'system':
+            sub = safe_discriminant(frame.get('subtype'))
+            return 'system/' + sub if sub else kind
+        content = (frame.get('message') or {}).get('content') if isinstance(frame.get('message'), dict) else None
+        first = content[0] if isinstance(content, list) and content and isinstance(content[0], dict) else {}
+        first_type = safe_discriminant(first.get('type'))
+        return kind + '/' + first_type if kind in ('assistant', 'user') and first_type else kind
+    if AGENT == 'codex-exec':
+        item = frame.get('item') if isinstance(frame.get('item'), dict) else {}
+        item_type = safe_discriminant(item.get('type'))
+        return kind + '/' + item_type if kind in ('item.started', 'item.completed') and item_type else kind
+    event = frame.get('assistantMessageEvent') if isinstance(frame.get('assistantMessageEvent'), dict) else {}
+    ev = safe_discriminant(event.get('type'))
+    return 'message_update/' + ev if kind == 'message_update' and ev else kind
+
+
+def park(attempt, name):
+    """Wait for the test's gate file `name` in the world's directory. Before blocking, append the park to
+    `parked.jsonl` with the kind of every native frame this process wrote so far (FLAKE-32): a test that holds the
+    attempt proves from this record and the store that nothing it wrote before the gate is still to be committed."""
+    gate = os.path.join(WORLD, name)
+    if os.path.exists(gate):
+        return
+    append('parked.jsonl', {'agent': AGENT, 'pid': os.getpid(), 'attempt_id': attempt, 'gate': name,
+                            'kinds': list(EMITTED)})
+    while not os.path.exists(gate):
+        time.sleep(0.05)
+
+
 def emit(frame):
+    EMITTED.append(frame_kind(frame))
     sys.stdout.write(json.dumps(frame, ensure_ascii=False) + '\n')
     sys.stdout.flush()
 
@@ -722,7 +768,7 @@ def claude():
         for frame in recorded[1:]:
             if frame.get('type') != 'result':
                 out(frame)
-    run_stream_steps(b.get('stream_steps'), out)
+    run_stream_steps(b.get('stream_steps'), out, ident.get('attempt_id'))
     final, failure = turn(prompt)
     if failure == 'crash':
         return 1
@@ -950,7 +996,7 @@ def pi():
             prompt_msg = m.get('message', '')
             ident = section(texts(prompt_msg), '#### 本次 Attempt')
             b = role_behaviour(settings(), ident)
-            run_stream_steps(b.get('stream_steps'), emit)
+            run_stream_steps(b.get('stream_steps'), emit, ident.get('attempt_id'))
             final, failure = turn(prompt_msg)
             first_delta = True
             for frame in recorded[2:]:
