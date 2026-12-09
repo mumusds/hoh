@@ -1,0 +1,34 @@
+# Review record: serde, serde_core and serde_derive 1.0.229 yanked upstream
+
+Why: `serde`, `serde_core` and `serde_derive` 1.0.229 were yanked upstream on 2026-12-08, so `cargo deny` advisories
+(`deny.toml` `yanked = "deny"`) failed on main and on every open branch (first seen on PR #208's CI, product-static).
+As for PR #170 (reports/reviews/M4-deny-yank.md), the lead moved only these three crates to 1.0.230 with
+`cargo update -p serde -p serde_core -p serde_derive` and refreshed the compat suite's Cargo.lock digest
+(`crates/hoh-agents/src/compat/definition/cargo-lock.sha256`), as `compat/definition.rs` says. The lock-digest test
+`the_lock_digest_is_the_workspace_lock` was red with the old digest, then green; full `cargo deny`, static, the
+hoh-agents tests and bundle passed before the commit, and pre-pr before the push. Lead evidence:
+.hoh-dev/deny-yank-serde/lead/.
+
+| Round | Reviewer, session | Verdict |
+|---|---|---|
+| 1 | Claude, attempt `a84e3850`, YANK2-R-001..099 (read-only content review of the two files before the commit) | PASS; lows 001, 002 |
+
+What the review checked:
+- The Cargo.lock diff is these three packages (version and checksum), with no other package, dependency edge or
+  feature changed; the three new checksums equal the sha256 of the cached `.crate` files; the digest file is the new
+  lock's sha256 plus a newline, the format the test asserts.
+- 1.0.230 is the newest release and not yanked (local index cache). Between 1.0.229 and 1.0.230: serde_derive drops
+  `#[automatically_derived]` only on the inherent impl generated for `#[serde(remote = ...)]`; serde and serde_core
+  declare rust-version 1.71 instead of 1.56 and remove cfgs needed only by compilers older than 1.71 (no behaviour
+  change on 1.99), with formatting-only edits elsewhere (error texts unchanged). The workspace's 228 derives use no
+  `remote`, so no derive output we rely on changes.
+- MSRV (1.71) stays below the workspace's 1.99; the license stays `MIT OR Apache-2.0`.
+
+Lead decisions:
+- Round 1 has no critical, high or medium finding: passed.
+- YANK2-R-001 (the manifests keep `serde = "1.0.229"` as the floor): kept. A fresh resolve of `^1.0.229` cannot pick
+  a yanked version, builds are `--locked`, the workspace is `publish = false`, and a floor below the locked version is
+  existing practice (serde_json); raising it would touch five manifests, one of them a compat definition file, for no
+  observable gain.
+- YANK2-R-002: the upstream reason for the yank is not verified (no changelog shipped); the reviewer's inference (an
+  understated rust-version) is recorded as an inference only. It does not change the choice of 1.0.230.
