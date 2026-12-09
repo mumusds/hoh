@@ -533,9 +533,9 @@ fn open_and_return(
     Ok(())
 }
 
-/// REQ, evidence, issue and decision details at 120x32: each field equals the source read here
-/// from the host's committed rows/events and producer values, never from the TUI; returning keeps
-/// the filter and anchor. Commit has no existing read route (see the S5 details table).
+/// REQ, evidence, issue, decision and commit details at 120x32: each field equals the source read
+/// here from the host's committed rows/events and producer values, never from the TUI; returning
+/// keeps the filter and anchor. The commit's oracle is the candidates row (S5D-001).
 #[cfg(debug_assertions)]
 #[test]
 fn test_013_01_ref_details_match_sources_and_return_anchor() -> R {
@@ -646,6 +646,32 @@ fn test_013_01_ref_details_match_sources_and_return_anchor() -> R {
             [None, None, None],
             &format!("已提交事件 #{} decision.applied", decision.seq),
         );
+        // The commit's oracle: the candidates row of the candidate the product froze (its id from
+        // the freeze's own result), read through the host's database, not from the committed
+        // event and not from the TUI; the checkout's git agrees with the row.
+        let row = reader
+            .candidate(&fixture.candidate)?
+            .ok_or("the F13 candidates row")?;
+        assert_eq!(
+            [row.git_commit.as_str(), row.git_tree.as_str()],
+            [
+                shared(project.git(&["rev-parse", "HEAD"]))?.trim(),
+                shared(project.git(&["rev-parse", "HEAD^{tree}"]))?.trim(),
+            ],
+            "the F13 candidate is frozen from the checkout's HEAD"
+        );
+        assert_eq!(row.spec_sha256, index.sha256());
+        let commit_lines = detail_lines(
+            "commit",
+            &row.git_commit,
+            [
+                // The candidates row has no spec id and the product's freeze names none.
+                Some(format!("unknown sha256 {}", row.spec_sha256)),
+                Some(row.candidate_id.clone()),
+                Some(row.git_tree.clone()),
+            ],
+            &format!("已提交事件 #{} candidate.frozen", fixture.seqs[4]),
+        );
         std::fs::write(
             project.root().join(".hoh/config.toml"),
             "config_version = \"1.0\"\n[ui]\nview = \"timeline\"\n",
@@ -655,6 +681,12 @@ fn test_013_01_ref_details_match_sources_and_return_anchor() -> R {
         session.pty.drained(WAIT)?;
         session.pty.send(b"i")?;
         expect_f13(&session, &fixture, &[2, 5, 6, 7, 8, 9])?;
+        open_and_return(
+            &mut session,
+            fixture.seqs[4],
+            &[("commit", commit_lines)],
+            "commit",
+        )?;
         open_and_return(
             &mut session,
             fixture.seqs[5],
