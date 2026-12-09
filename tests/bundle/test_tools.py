@@ -3134,6 +3134,8 @@ class MachinePathScan(unittest.TestCase):
         # directories too; the scan knew /home/<user> only.
         var,users='/var/'+'home/','/'+'Users/'
         cases=[('var_home_shell','scripts/dev/example.sh',f'DIR={var}ai/dev\n'),
+               # The former other-directory negative case of the bare-home branch, a finding now.
+               ('var_home_shell_default','scripts/dev/example.sh','x=${HOH_X:-%sx}\n'%var),
                ('var_home_json','tests/cfg.json',f'{{"dir": "{var}eve"}}\n'),
                ('users_rust','crates/a/src/lib.rs',f'const D: &str = "{users}alice/work";\n'),
                ('users_python','tests/bundle/x.py',f'P = "{users}bob"\n'),
@@ -3219,8 +3221,9 @@ class MachinePathScan(unittest.TestCase):
         self.assertNotIn('/'+'home/','\n'.join(l for l in (ROOT/'scripts/dev/pre-pr.sh').read_text().splitlines()))
     def test_a_home_word_that_is_no_path_is_not_a_finding(self):
         # The bare-home branch needs the directory itself: a longer word or a default of another directory passes.
+        # /var/home/<user> is a home directory itself since M4L3-205 (CR-059 rule 6), so the other directory is /srv/home.
         h='/'+'home'
-        for label,text in [('longer_word','x=${HOH_X:-%sless}\n'),('other_dir','x=${HOH_X:-/var%s/x}\n'),
+        for label,text in [('longer_word','x=${HOH_X:-%sless}\n'),('other_dir','x=${HOH_X:-/srv%s/x}\n'),
                            ('plain_home_word','home=$HOME\n')]:
             with self.subTest(case=label):
                 r=self.run_scan({'scripts/dev/example.sh':text%h if '%s' in text else text})
