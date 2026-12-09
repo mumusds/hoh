@@ -25,6 +25,8 @@ ID：CR-058
 
 fix 1（GTM-R-100、GTM-R-101）。不带 test cfg 的行外声明把该模块的文件和目录标成产品代码：`mod tests;`、`#[cfg(not(test))] mod tests;`，以及不带 `cfg(test)` 的行内 `mod tests { ... }`，在普通构建里会编译，其目录和子模块文件是产品代码。同一父文件里一个模块可以声明两次，一次带 test cfg、一次不带（`#[cfg(test)] mod foo;` 与 `#[cfg(not(test))] mod foo;`；`#[cfg(all(test, feature = "f"))]` 与 `#[cfg(not(feature = "f"))]`；`#[cfg(test)]` 与 `#[cfg(feature = "f")]`；行外 `#[cfg(test)] mod tests;` 旁边另有不带 test cfg 的行内 `mod tests { mod x; }`）。凡是能从任一产品声明到达的文件或目录都不是测试代码，即使另一个声明也指向它。嵌在该产品模块里的 `#[cfg(test)]` 子模块仍然是测试代码。文件名恰好是 `tests.rs` 的规则 1 不变：即使产品声明指向它，这个文件本身仍排除，但分类器仍读取它，使其中的 `#[cfg(test)]` 子模块保持为测试代码，其余子模块按各自的声明判定。缺文件的产品模块不报错；`path` 属性无论产品还是测试都仍然报错。
 
+fix 2（DC-GTM-1，GTM-R-200）。不变量：一个 `.rs` 文件是测试代码，仅当分类器已经看到每一条能让 rustc 在普通构建里编译它的声明，并且每一条都只在 test 下成立。分类器从不丢弃一条声明。它无法放在模块层的行外 `mod <name>;`——写在非模块块里，例如 `macro_rules!` 的宏体、宏调用的参数，或函数、`const`、`impl`、`trait` 的块——无论有没有 test cfg，都是一个指名文件与行号的错误。代码里的 `include!(...)` 同样是这样的错误。注释和字符串字面量仍是文本。规则 1（文件名叫 `tests.rs` 就是测试代码）与 main 上完全一致，这次不放宽它，记为已知限制（GTM-R-202）。过程宏属性生成的模块读不到（分类器只读源文本），记为限制；真实树上没有。实现前核对过：Pi 的严格探针在四个 crate 上都没有这种行外声明，产品文件数与 fix 1 相同（hoh-core 162、hoh-app 43、hoh-agents 31、hoh-client 48，见审查证据 `strict-block-real-tree.txt` 与 `product-r2-*.txt`）；`crates/*/src` 里的 `include!(` 只出现在 `hoh-core/src/trace.rs` 的文档注释中（第 265、291、307、326、341、357 行）。
+
 行内 `#[cfg(test)] mod tests {` 仍按各守卫今天的方式剥除，不变。
 
 不是测试代码：`#[cfg(any(test, ...))]`、`#[cfg(feature = ...)]`、`#[cfg(not(test))]`、`#[cfg(debug_assertions)]`（例如 `object_lifecycle.rs` 的 `#[cfg(debug_assertions)] mod fixtures;`、`persistence/mod.rs` 的 `#[cfg(debug_assertions)] mod get_run_trace;` 仍是产品代码），以及只出现在注释或字符串字面量里的属性或声明。声明按代码读取：分类器用守卫自己的词法函数 `skip_rust_literal_or_comment`（原在 `persistence/hold/tests.rs`，本 CR 把它移入分类器文件，hold 的守卫从那里引用同一个函数），不做原始文本搜索。`#[cfg(test)]` 与 `mod` 之间的文档注释、普通注释和其他属性不影响判定；两者之间若出现别的条目（如 `fn`、`const`），属性归那个条目。
@@ -36,9 +38,12 @@ fix 1（GTM-R-100、GTM-R-101）。不带 test cfg 的行外声明把该模块�
 - 模块声明带 `path` 属性（`#[path = ...]`，或 `cfg_attr(..., path = ...)`）——不论这个模块是不是测试模块：`path` 可以把产品代码放到一个按名字会被判为测试代码的文件里；
 - 测试模块的文件不存在（两个候选位置都没有）；
 - 测试模块有两个候选文件（`<name>.rs` 与 `<name>/mod.rs` 同时存在）；
-- 测试模块在非模块块（函数体、`impl`、宏调用等）内以 `mod <name>;` 声明；
+- 行外 `mod <name>;` 位于非模块块内（函数体、`const` 块、`impl`、`trait`、`macro_rules!` 宏体、宏调用的参数），无论是否带 test cfg；
+- 代码中的 `include!(...)`（注释与字符串字面量里的不算）；
 - 括号不配对；
 - 遍历的目录不在某个 crate 的 `src/`（含 `lib.rs` 或 `main.rs` 的目录）之下，或不存在。
+
+产品模块有两个候选文件（`<name>.rs` 与 `<name>/mod.rs` 同时存在）时，分类器两个都读，比猜测哪一个更严；rustc 自己以 E0761 拒绝这棵树（GTM-R-206）。分类器这里不返回错误：守卫不会少读。
 
 在 `main` `0f7fcaa9` 的真实源码树上，四个 crate 都无错误地完成分类（测试 `guard_testmod_the_real_tree_classifies_and_its_moved_files_are_listed`）。
 
@@ -74,6 +79,7 @@ fix 1（GTM-R-100、GTM-R-101）。不带 test cfg 的行外声明把该模块�
 ## 不放宽
 
 - 这些守卫声明的范围本来就是产品代码：`tests.rs` 与行内测试模块今天已被排除。本 CR 只把同样只在 `cfg(test)` 下编译、却因名字不同而被读入的文件排除，规则只认蕴含 test 的 cfg（`any(test, ..)` 等不算），声明按代码读取（注释、字符串里的属性不算），说不清的情形一律报错。
+- 规则 1（文件名恰好是 `tests.rs` 即测试代码）与 `main` 上相同，本 CR 不放宽（GTM-R-202）。`mod tests;`、`#[cfg(not(test))] mod tests;` 让 rustc 在普通构建里编译 `tests.rs`，分类器与各守卫仍按规则 1 排除这个文件本身；它的子模块按各自的声明判定。这是已知限制。过程宏属性展开出的模块不在可达范围内，真实树没有，也记为限制。
 - 真实树上由产品变为测试代码的文件（`main` `0f7fcaa9`，相对旧规则“除 `tests.rs` 外全部”；声明行见下表）每个都只在 `cfg(test)` 下编译：
 
 
@@ -111,7 +117,7 @@ fix 1（GTM-R-100、GTM-R-101）。不带 test cfg 的行外声明把该模块�
 各守卫的旧过滤范围不同（见上节清单），因此对某一个守卫，实际“移出”的是上表中它的旧过滤没有排除的那部分：只排除 `tests.rs` 的守卫（hold、need、results、host.rs）移出全部适用的文件；还排除 `tests` 目录的守卫（admission、public、call_chain、completeness、verification、budget、begun）只移出不在 `tests/` 目录下的文件（`*_tests.rs`、`acceptance_pure.rs`、`spec_review/open.rs`、`ui/audit.rs`、`ui/cr046.rs`、`ui/producers.rs`）。
 
 - 没有任何允许清单、计数或消息被改；`main` 上每个守卫在新分类下仍以同样的清单通过（证据见“验证”）。completeness 守卫的方向相反（要求产品代码引用每个 `StmtId`）：测试代码不再算作产品引用，只会更严。
-- 新的失败路径（`path` 属性、缺文件、双候选、非模块块中的测试模块、括号不配对）只会让守卫多失败。
+- 新的失败路径（`path` 属性、缺文件、测试模块的双候选、非模块块里的行外 `mod`、代码中的 `include!`、括号不配对）只会让守卫多失败。产品模块有两个候选文件时两个都读，不会少读。
 
 ## 影响
 
@@ -160,6 +166,21 @@ fix 1（GTM-R-100、GTM-R-101）。不带 test cfg 的行外声明把该模块�
 - R-100：`source_tree_tests::guard_testmod_a_module_declared_without_a_test_cfg_is_product_whatever_else_names_it`。红（`$F/red-r100.log`，exit 101）：C23、C24、C52、C53、C51 都是 `found []`，期望分别是 `foo.rs` 与 `foo/child.rs`、`foo.rs`、`style_tests.rs`、`helper.rs`、`tests/x.rs`。其中 `foo/t.rs` 仍是测试代码。
 - R-101：`source_tree_tests::guard_testmod_a_tests_module_without_a_test_cfg_keeps_its_directory_product`。红（`$F/red-r101.log`，exit 101）：C25、C26 期望 `tests/sub.rs`，C28 期望 `tests/x.rs`，当时都是 `found []`。`#[cfg(test)] mod tests;` 仍隐藏其目录，红里该项已通过。`tests.rs` 本身仍按规则 1 排除。
 - R-102：11 个遍历器各一个测试，名字带 `guard_testmod_` 且以 `_returns_the_classifier_error_and_reads_its_product_files` 结尾（hold、need、admission、public、results、call_chain、completeness、begun 的 scan、host、verification、budget）。夹具 `#[cfg(test)] #[path = "w.rs"] mod w;` 必须返回分类器的错误，错误文本含文件行 `lib.rs:3:`、`path attribute` 与 `mod w`（begun 的 `expect` 以该错误 panic），不能是空集或部分集。真实树上遍历器的文件集等于分类器对它自己的根调用 `product_files` 的结果。results 另用 `declared_tree` 放一件产品文件 `persistence/w_tests.rs`，断言它仍在集合里。
+- GTM-R-205a：这 11 个遍历器测试在 fix 1 的红提交上已经通过（Pi 的 `red-core-all`：23 passed、2 failed，失败的只有 R-100 与 R-101 两个分类器测试）。它们是回归固定。红灯证据是绿实现上的变异体，不是红提交上的失败。
 - 变异（绿实现上改一处再测，测完恢复）：R4 把 results 的 `product_files` 错误换成 `unwrap_or_default`，R5 让 results 自行排除词干以 `_tests` 结尾的文件，两者都被 results 的遍历器测试杀死。M-A 丢掉“产品声明优先”（测试文件或测试目录一律是测试代码），被 R-100 杀死。M-B 恢复“模块名叫 `tests` 即测试代码”，被 R-101 杀死。
 - 真实树移出清单与 Pi 的 `review-pi-evidence/moved-files.txt` 逐行相同（`$F/moved-files.txt`，29 行，`diff` 为空）。三份分类器同字节（`guard_testmod_the_classifier_copies_are_the_same_bytes`）。
 - 本轮不做，留给后续：GTM-R-103（断言移出清单）、GTM-R-104（typed S3 的 G6 改到共享分类器，两边都合并之后）、GTM-R-105（lead 补本 CR 的提交引用与批准行）。
+
+### 6. fix 2（DC-GTM-1，GTM-R-200、GTM-R-201、GTM-R-202、GTM-R-205a、GTM-R-206）
+
+红提交标题 `M4: GUARD-TESTMOD fix2 red: an unplaced mod or an include! must name file:line, and the fixpoint fixtures are pinned (REQ-062, REQ-015)`。绿提交标题 `M4: GUARD-TESTMOD fix2 green: an out-of-line mod the classifier cannot place, and an include! in code, are errors (REQ-062, REQ-015)`。提交哈希与批准行仍由 lead 补（GTM-R-105），本轮不改批准行，不标已批准。日志在 `.hoh-dev/self-tests/guard-testmod/fix2/`（下称 `$G`）。
+
+实现前核对（`$G/verify-before.txt`）：Pi 的严格探针在四个 crate 上都没有非模块块里的行外声明，产品文件数与 fix 1 相同（hoh-core 162、hoh-app 43、hoh-agents 31、hoh-client 48）。`crates/*/src` 里的 `include!(` 只出现在 `hoh-core/src/trace.rs` 的文档注释（第 265、291、307、326、341、357 行）。规则 1 与过程宏限制见上文「不放宽」，本轮不放宽（GTM-R-202）。
+
+- GTM-R-200：`source_tree_tests::guard_testmod_an_unplaced_mod_or_an_include_in_code_is_an_error`。红（`$G/slot-red/red-r200.log`，exit 101）：注释与字符串里的 `include!` / `mod` 已通过；其余八项都是 `classified without an error`。R230（`macro_rules!` 体内 `#[cfg(not(test))] mod foo;` 旁边还有 `#[cfg(test)] mod foo;`）只剩 `lib.rs`，`foo.rs` 被当成测试代码。R231（宏体里只有产品 `mod foo;`）、宏参数 `m!(mod foo;)`、函数体、`const` 块、`impl`、`trait` 都把 `foo.rs` 收进产品集。代码里的 `include!("x.rs")` 没有报错，还把 `x.rs` 收进产品集。绿实现：上述每一处都返回指名 `文件:行号` 的错误；带 test cfg 的措辞与 fix 1 的失败关闭测试相同，产品声明的措辞是 `` `mod {name}` declared out of line inside a block that is not a module ``，`include!` 的措辞是 `` `include!` in code ``。三份分类器同字节。同一类的新变异体 `cls-drop-unplaced`（非模块块里只拒绝 test cfg，产品声明再次被丢掉）应由这个测试杀死。槽内记录在 `$G/slot-green/cells.txt`。
+- GTM-R-201：R216、R217 加在 R-100 的测试里（不动点第二、第三遍：嵌套的两次声明），R212 也加在 R-100（两次声明的模块目录下未声明的兄弟文件仍是产品），R220 加在 R-101（`tests.rs` 对同一模块既有产品声明又有 test 声明）。这四项在红分类器上已经通过（`$G/slot-red/red-r100.log`、`red-r101.log`，exit 0）：行为本就正确，红灯证据是变异体，与 GTM-R-205a 同一类。`cls-single-pass` 应由 R216 与 R217 杀死，`cls-tests-rs-unread` 应由 R220 杀死，`cls-equal-dirs-test` 应由 R212 杀死。Pi 的其余 round-2 变异体在同一绿槽重跑；`hold-R5`（私有排除词干以 `_tests` 结尾的文件）按设计可以存活，真实树没有产品 `_tests.rs`，不为此改判定。
+- GTM-R-205a 的记录在第 5 节：11 个遍历器测试在 fix 1 的红提交上已经通过，是回归固定。
+- GTM-R-206：产品模块的两个候选文件（`<name>.rs` 与 `<name>/mod.rs`）两个都读，分类器不为此返回错误；rustc 自己以 E0761 拒绝。见上文失败关闭清单。现有失败关闭测试仍覆盖双候选，期望未改。
+- 真实树：迭代运行里移出清单 29 行，与 Pi 的 `review-pi-evidence/moved-files.txt` 和 fix 1 的清单 `diff` 为空（`$G/moved-files.txt`）。绿槽再对一次，结果以 `$G/slot-green/moved-files.txt` 与 `moved-vs-pi.diff` 为准。产品集若变化（移出清单变长，或「原先是产品才留在产品集」的断言失败）即停止，不把该树当绿提交。
+- 点名测试的迭代运行（`$G/iterations.txt` 第 4–9 行，exit 0）只是诊断，不是槽内证据。整库、守卫、变异体与 bundle 以 `$G/slot-green/` 为准。
+- 本轮仍不做：GTM-R-103、GTM-R-104、GTM-R-105。
