@@ -5653,6 +5653,11 @@ impl App {
                 self.key_hint(Action::HistorySearch, crate::keymap::Scope::Editor)
             )
         };
+        let ctrl_c_hint = if self.timeline_active() {
+            "Ctrl+C 脱离/退出"
+        } else {
+            "Ctrl+C 清空/退出"
+        };
         let line = match (&self.picker, &self.run) {
             (Some(picker), _) => format!(
                 " 选择 Run │ ↑↓ 选择 · Enter 附着 · Esc {}",
@@ -5671,14 +5676,14 @@ impl App {
                     waiting => format!(" · 证明等待 {waiting}"),
                 };
                 format!(
-                    " {} │ 事件 {} · #{}{stale}{degraded}{held} │ {navigation_hint} · Ctrl+C 清空/退出",
+                    " {} │ 事件 {} · #{}{stale}{degraded}{held} │ {navigation_hint} · {ctrl_c_hint}",
                     self.mode(),
                     run.events,
                     run.last,
                 )
             }
             (None, None) => format!(
-                " {} │ host 已连接 │ {navigation_hint} · Ctrl+C 清空/退出",
+                " {} │ host 已连接 │ {navigation_hint} · {ctrl_c_hint}",
                 self.mode(),
             ),
         };
@@ -5817,6 +5822,13 @@ impl App {
     /// Popups over `body`, bottom to top. [`Self::dispatch_top`] reads keys from the same stack.
     fn cover(&self, frame: &mut Frame, body: Rect) {
         for layer in &self.stack {
+            // Drawing side of DC-T06S5-RO I3 (T06S5-R-200, R-204): while the read-only Timeline is
+            // the view, skip editor and other-view layers (`!over_timeline`) rather than drawing
+            // them over the Timeline; keeping them in the stack preserves Workspace draft and
+            // in-flight target-picker state when Esc returns there.
+            if self.timeline_active() && !timeline_view::over_timeline(*layer) {
+                continue;
+            }
             match layer {
                 Layer::Body => {}
                 Layer::Keybindings => self.draw_bindings(frame, body),

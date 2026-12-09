@@ -32,7 +32,7 @@ pub(super) struct State {
 pub(super) const NO_HISTORY_SEARCH: &str = "Timeline 只读：历史搜索不可用，Esc 返回工作区后使用";
 
 /// Layers that may sit above the Timeline's Body: each takes its own text or none, never the editor's.
-fn over_timeline(layer: Layer) -> bool {
+pub(super) fn over_timeline(layer: Layer) -> bool {
     matches!(
         layer,
         Layer::Body
@@ -402,36 +402,39 @@ impl App {
         }
         if let Some(id) = detail_of {
             self.timeline_detail_blocks(id, &mut blocks);
-            return blocks;
-        }
-        if let Some(error) = &state.error {
-            blocks.push(BodyBlock::Prefix(super::super::fold::visible(error)));
-        } else if state.fold.is_empty() {
-            blocks.push(BodyBlock::Prefix(
-                if state.reading.is_some() || state.pending {
-                    "读取中"
+        } else {
+            if let Some(error) = &state.error {
+                blocks.push(BodyBlock::Prefix(super::super::fold::visible(error)));
+            } else if state.fold.is_empty() {
+                blocks.push(BodyBlock::Prefix(
+                    if state.reading.is_some() || state.pending {
+                        "读取中"
+                    } else {
+                        "无匹配"
+                    }
+                    .to_owned(),
+                ));
+            }
+            for block in state.fold.blocks() {
+                let marker = if state
+                    .blocks
+                    .anchor()
+                    .is_some_and(|a| a.block_id == block.block_id)
+                {
+                    ">"
                 } else {
-                    "无匹配"
-                }
-                .to_owned(),
-            ));
+                    " "
+                };
+                blocks.push(BodyBlock::Notice(format!(
+                    "{marker} #{} {} {}",
+                    block.seq,
+                    super::super::fold::visible(&block.kind),
+                    super::super::fold::visible(&block.summary)
+                )));
+            }
         }
-        for block in state.fold.blocks() {
-            let marker = if state
-                .blocks
-                .anchor()
-                .is_some_and(|a| a.block_id == block.block_id)
-            {
-                ">"
-            } else {
-                " "
-            };
-            blocks.push(BodyBlock::Notice(format!(
-                "{marker} #{} {} {}",
-                block.seq,
-                super::super::fold::visible(&block.kind),
-                super::super::fold::visible(&block.summary)
-            )));
+        if let Some(hint) = &self.input_hint {
+            blocks.push(BodyBlock::Pinned(hint.clone()));
         }
         blocks
     }

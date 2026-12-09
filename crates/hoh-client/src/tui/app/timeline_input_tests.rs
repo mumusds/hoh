@@ -79,24 +79,6 @@ fn load_one_timeline_block(app: &mut App) {
     app.apply_timeline_read(&query, Ok(fold));
 }
 
-/// Layers that may sit above the Timeline's Body: each takes its own text or none, never the editor's (I3).
-fn over_timeline(layer: Layer) -> bool {
-    matches!(
-        layer,
-        Layer::Body
-            | Layer::Palette
-            | Layer::Detach
-            | Layer::Status
-            | Layer::Baseline
-            | Layer::Drawer
-            | Layer::ListSearch
-            | Layer::Keybindings
-            | Layer::Settings
-            | Layer::Diagnosis
-            | Layer::RunPicker
-    )
-}
-
 #[derive(Debug, Clone)]
 enum Step {
     Key(KeyEvent),
@@ -247,7 +229,10 @@ fn check(app: &mut App, step: &Step, what: &str, failures: &mut Failures) {
     }
     if app.timeline_active()
         && (app.stack.first() != Some(&Layer::Body)
-            || !app.stack.iter().all(|layer| over_timeline(*layer)))
+            || !app
+                .stack
+                .iter()
+                .all(|layer| timeline_view::over_timeline(*layer)))
     {
         failures.push(step, &format!("I3 left the stack {:?}", app.stack), what);
     }
