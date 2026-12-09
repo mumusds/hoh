@@ -3914,6 +3914,9 @@ impl App {
             return;
         };
         match layer {
+            // The read-only Timeline takes no text: the paste is dropped as in the other non-text
+            // layers below, and the Timeline keeps the keyboard (T06S5-R-001).
+            Layer::Body if self.timeline_active() => {}
             // A paste is text for the editor: list focus gives focus back to it first (T08S1-R-108).
             Layer::Body => {
                 self.leave_body_focus();

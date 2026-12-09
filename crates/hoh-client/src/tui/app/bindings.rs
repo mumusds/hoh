@@ -204,6 +204,9 @@ impl App {
             Some(Layer::Detach) => {
                 self.menu = Some((self.menu.unwrap_or(0) + 1) % self.choices().len().max(1))
             }
+            // The read-only Timeline keeps the keyboard until Esc returns to the Workspace: giving
+            // it to the editor would let typing and Enter submit from a view with no editor (T06S5-R-001).
+            Some(Layer::Body) if self.timeline_active() => {}
             Some(Layer::Body) => self.leave_body_focus(),
             Some(Layer::Team | Layer::Focus) => self.enter_body_focus(),
             Some(Layer::Drawer) => {
