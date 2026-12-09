@@ -12,7 +12,9 @@
 //!     turn still open: the driver's own cancel turn ([`driver::cancel_turn`]) and its judging (turn::judge_turns on
 //!     the rows it feeds), its ladder rule ([`driver::cancel_ladder`]) also on forgeries of the product's ladder rows
 //!     (S2C3-R-101); in a variant, a part the product commits from a frame written after the driver's last tail and
-//!     before its CancelRun is judged by the cancel turn's raw_usage ([`driver::cancel_raw_usage`], S2C3-R-100);
+//!     before its CancelRun is judged by the cancel turn's raw_usage ([`driver::cancel_raw_usage`], S2C3-R-100), that
+//!     window reached by construction (DC-S2C4-WINDOW: the stand-in's gate, made by a step the cancel turn runs between
+//!     its last tail and its CancelRun, [`driver::BeforeCancel`]);
 //! (c) `verification.round_closed` (crates/hoh-core/src/persistence/verification.rs), written when the verification
 //!     flow the product implements closes a round: a writer's completion, then the QA's and the Reviewer's reports;
 //!     the driver's reader ([`driver::run_state`]) and its cancel trigger, and the same reader while the round is open
@@ -589,17 +591,20 @@ fn classes_of(world: &World) -> R<Classes> {
     })
 }
 
-/// (b') S2C3-R-100's scripted claude turn, S2-c4 fix2 red: the CI condition of PR #215 made deterministic. Two of the
-/// recording's later frames, its `result` (a usage activity) at ordinal [`LATE`] and its tool result after it, are
-/// written WITH its first ones; its tool (`sleep 120`, what the driver's controlled cancel waits for besides the
-/// committed `public.tool_started`) starts only once the raw log the product keeps (`argv[3]`) holds all six and has
-/// been opened after that (inotify `IN_OPEN`: during the turn only the driver's tail opens it, the product writes
-/// through the copy it created before the child), so the tail of the driver's deciding round read all six; on SIGINT
-/// the rest. Each step is noted in `claude.d/late-stand-in.log`; a step not reached within 60 s ends the turn (exit 3).
+/// (b') S2C3-R-100's scripted claude turn (DC-S2C4-WINDOW: its window reached by construction, never by timing): the
+/// committed `sigint-cancel` recording's first [`LATE`] frames; its tool (`sleep 120`, what the driver's controlled
+/// cancel waits for besides the committed `public.tool_started`) started only once the raw log the product keeps
+/// (`argv[3]`) holds them and has been opened after that (inotify `IN_OPEN`: during the turn only the driver's tail
+/// opens it, the product writes through the copy it made before the child), so the tail of the driver's deciding round
+/// read all of them; then two of the recording's later frames, its `result` (a usage activity) at ordinal [`LATE`] and
+/// its tool result after it, only once the gate `argv[4]` exists, which only (b')'s step makes ([`late_window`], after
+/// the driver's last tail; a SIGINT or SIGTERM pending before that skips them); on SIGINT the rest. Each step is noted
+/// in `claude.d/late-stand-in.log`; a step not reached within 60 s ends the turn (exit 3).
 const LATE_STAND_IN: &str = r#"import ctypes, os, signal, struct, subprocess, sys, time
-d, frames, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+d, frames, raw, gate = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 lines = [l.rstrip(b"\n") + b"\n" for l in open(frames, "rb").readlines()]
-signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT, signal.SIGTERM])
+signals = {signal.SIGINT, signal.SIGTERM}
+signal.pthread_sigmask(signal.SIG_BLOCK, signals)
 def note(what):
     with open(os.path.join(d, "late-stand-in.log"), "a") as f:
         f.write(what + "\n")
@@ -631,7 +636,7 @@ def opens():
             _, mask, _, size = struct.unpack_from("iIII", buf, at)
             n += bool(mask & 0x20)
             at += 16 + size
-first = b"".join(lines[:4]) + lines[7] + lines[5]
+first = b"".join(lines[:4])
 sys.stdout.buffer.write(first)
 sys.stdout.buffer.flush()
 until(lambda: os.path.getsize(raw) >= len(first), "its first frames in the raw log")
@@ -639,7 +644,14 @@ opens()
 until(lambda: opens() > 0, "the raw log opened after its first frames")
 tool = subprocess.Popen(["sleep", "120"])
 note("tool started")
-got = signal.sigwait([signal.SIGINT, signal.SIGTERM])
+until(lambda: os.path.exists(gate) or signals & signal.sigpending(), "the gate open or a signal", tool)
+if os.path.exists(gate):
+    sys.stdout.buffer.write(lines[7] + lines[5])
+    sys.stdout.buffer.flush()
+    note("late frames written")
+else:
+    note("a signal before the gate: no late frames")
+got = signal.sigwait(signals)
 with open(os.path.join(d, "sigint-signals"), "a") as f:
     f.write(signal.Signals(got).name + "\n")
 tool.kill()
@@ -649,14 +661,88 @@ if got == signal.SIGTERM:
 sys.stdout.buffer.write(lines[4] + lines[6])
 sys.stdout.buffer.flush()
 "#;
-/// The ordinal of (b')'s first late frame (the frames before it are the ones written first).
+/// The ordinal of (b')'s first late frame: [`LATE_STAND_IN`] writes the frames before it first.
 const LATE: u64 = 4;
 
-/// (b)'s run: the world's claude CANCEL branch replaced by `stand_in` on the committed `sigint-cancel` recording, the
-/// driver's cancel turn on it (under a 100 s bound), then `then` on the project and what the cancel turn observed.
+/// What (b') records beside the cancel turn (DC-S2C4-WINDOW): the stand-in's notes, whether the window's gate exists
+/// once the cancel turn is over, and the seqs of the late frames' parts the step saw committed before it returned.
+#[derive(Debug, Default)]
+struct Window {
+    notes: String,
+    gate_open: bool,
+    late: Option<(u64, u64)>,
+}
+
+/// The positions in `parts` of the late frames' parts: the usage activity of frame [`LATE`] (the recording's `result`)
+/// and the tool result of frame `LATE + 1`.
+fn late_parts(parts: &[judge::Part]) -> (Option<usize>, Option<usize>) {
+    (
+        parts.iter().position(|p| {
+            p.received_offset == Some(LATE)
+                && p.kind == "public.activity"
+                && p.activity.as_deref() == Some("usage")
+        }),
+        parts
+            .iter()
+            .position(|p| p.received_offset == Some(LATE + 1) && p.kind == "public.tool_completed"),
+    )
+}
+
+/// (b')'s step between the driver's last tail and its CancelRun (DC-S2C4-WINDOW): the gate not yet there and the raw
+/// log the product keeps holding exactly the [`LATE`] frames the stand-in writes before it (the product's frame reader,
+/// DC-S2C-FRAMES); then the gate made, and a wait (60 s at most, on the product's committed parts only) until both late
+/// frames' parts ([`late_parts`]) are committed (the drain settles in queue order, M4T09R-504, so the earlier frame's
+/// other parts are committed by then): their seqs.
+async fn late_window(gate: &Path, project: &Path, attempt: &str) -> R<(u64, u64)> {
+    ensure!(!gate.exists(), "the window's gate was open before the step");
+    let raw = hoh_core::layout::attempt_logs(project, attempt).join("stdout.jsonl");
+    let held = judge::frame_count("claude-stream-json-v1", &std::fs::read(&raw)?);
+    ensure!(
+        held == LATE,
+        "before the step opened the gate the raw log held {held} frames, not the {LATE} the stand-in writes before it"
+    );
+    std::fs::write(gate, "")?;
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let parts = driver::public_parts(project, attempt)?;
+        if let (Some(usage), Some(tool)) = late_parts(&parts) {
+            return Ok((parts[usage].seq, parts[tool].seq));
+        }
+        ensure!(
+            std::time::Instant::now() < until,
+            "the product did not commit the late frames' parts within 60 s of the gate: {:?}",
+            parts
+                .iter()
+                .map(|p| format!("{}:{}:{:?}", p.seq, p.kind, p.received_offset))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// (b')'s step as the cancel turn takes it ([`driver::BeforeCancel`]): [`late_window`] on `gate`, the seqs it saw put
+/// in `seen`.
+fn window_step<'a>(
+    gate: &'a Path,
+    seen: &'a std::cell::Cell<Option<(u64, u64)>>,
+) -> driver::BeforeCancel<'a> {
+    Box::new(move |project: PathBuf, attempt: String| {
+        Box::pin(async move {
+            seen.set(Some(late_window(gate, &project, &attempt).await?));
+            R::Ok(())
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = R> + 'a>>
+    })
+}
+
+/// (b)'s run: the world's claude CANCEL branch replaced by `stand_in` on the committed `sigint-cancel` recording (its
+/// arguments: `claude.d`, the recording, the raw log the product keeps for the cancel turn's attempt and the window's
+/// gate in the world's directory), the driver's cancel turn on it (under a 100 s bound) with (b')'s step
+/// ([`window_step`]) when `window`, else none (as every formal and live path), then `then` on the project, what the
+/// cancel turn observed and the [`Window`].
 async fn cancel_run<T>(
     stand_in: &str,
-    then: impl FnOnce(&Path, driver::CancelObserved) -> R<T>,
+    window: bool,
+    then: impl FnOnce(&Path, driver::CancelObserved, Window) -> R<T>,
 ) -> R<T> {
     let world = World::new()?;
     world.claude(None)?;
@@ -677,14 +763,19 @@ async fn cancel_run<T>(
         &format!("{}/attempt-1", driver::CANCEL_TASK),
     )
     .join("stdout.jsonl");
-    let raw = raw.display().to_string();
-    ensure!(!raw.contains('\''), "a raw log path without a quote: {raw}");
+    let gate = world.dir.path().join("late-gate");
+    let (raw_arg, gate_arg) = (raw.display().to_string(), gate.display().to_string());
+    ensure!(
+        !raw_arg.contains('\'') && !gate_arg.contains('\''),
+        "paths without a quote: {raw_arg} {gate_arg}"
+    );
     world.script(
         "claude",
         &body.replace(
             &branch,
             &format!(
-                "*CANCEL*) exec python3 \"$d/sigint-cancel.py\" \"$d\" \"$f/sigint-cancel/stdout.jsonl\" '{raw}';;"
+                "*CANCEL*) exec python3 \"$d/sigint-cancel.py\" \"$d\" \"$f/sigint-cancel/stdout.jsonl\" '{raw_arg}' \
+                 '{gate_arg}';;"
             ),
         ),
     )?;
@@ -692,6 +783,7 @@ async fn cancel_run<T>(
     world.pi()?;
     let (host, _) = live_fixture(&world).await?;
     let project = world.project();
+    let seen = std::cell::Cell::new(None);
     let outcome = async {
         let snap = snapshot_of(&world, &[CLAUDE])?;
         let info = hoh_client::HostInfo {
@@ -699,7 +791,7 @@ async fn cancel_run<T>(
             socket: host.socket.clone(),
             token: host.token.clone(),
         };
-        let gate = std::fs::canonicalize(env!("CARGO_BIN_EXE_hoh"))?;
+        let image = std::fs::canonicalize(env!("CARGO_BIN_EXE_hoh"))?;
         let observed = tokio::time::timeout(
             Duration::from_secs(100),
             driver::cancel_turn(
@@ -708,14 +800,25 @@ async fn cancel_run<T>(
                 &project,
                 &snap,
                 &classes_of(&world)?,
-                &gate,
+                &image,
                 Probe::LoggedIn,
                 Vec::new(),
+                window.then(|| window_step(&gate, &seen)),
             ),
         )
         .await
         .map_err(|_| "the cancel turn did not end within 100 s")?;
-        then(&project, observed)
+        let notes = std::fs::read_to_string(world.bin().join("claude.d/late-stand-in.log"))
+            .unwrap_or_default();
+        then(
+            &project,
+            observed,
+            Window {
+                notes,
+                gate_open: gate.exists(),
+                late: seen.get(),
+            },
+        )
     }
     .await;
     host.shutdown().await;
@@ -726,42 +829,38 @@ async fn cancel_run<T>(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s2c3_e2e_b_a_cancel_of_an_open_turn_writes_the_native_cancel_the_cancel_turn_judges() -> R
 {
-    cancel_run(SIGINT_STAND_IN, cancel_judged).await
+    cancel_run(SIGINT_STAND_IN, false, |project, observed, window| {
+        // DC-S2C4-WINDOW: with no step, as on every formal and live path, nothing makes the window's gate.
+        ensure!(
+            !window.gate_open,
+            "(b) passes no step, yet the window's gate was made"
+        );
+        cancel_judged(project, observed)
+    })
+    .await
 }
 
-/// S2C3-R-100 (b'): a frame the agent writes after the driver's last tail and before its CancelRun, whose part the
-/// product commits before the cancel, is judged by the cancel turn's raw_usage: the product's rows hold (the cancel
-/// turn's PASS, as (b)), the late usage part's values forged or the part dropped are refused. The window is a matter of
-/// timing ([`LATE_STAND_IN`]'s 1 s against the driver's poll and its reconnect): a run that did not reach it (the tail
-/// read the late frames, or the product had not committed their parts before the cancel) is run again, at most three
-/// runs, and is never taken for the judgement.
+/// S2C3-R-100 (b'), DC-S2C4-WINDOW: a frame the agent writes after the driver's last tail and before its CancelRun,
+/// whose part the product commits before the cancel, is judged by the cancel turn's raw_usage: the product's rows hold
+/// (the cancel turn's PASS, as (b)), the late usage part's values forged or the part dropped are refused. The window is
+/// reached by construction, never by timing: [`LATE_STAND_IN`] starts its tool only after the driver's tail has read
+/// its first [`LATE`] frames and writes the late ones only once the step ([`late_window`], between the driver's last
+/// tail and its CancelRun) makes its gate; the step returns once the product committed their parts, and the driver
+/// sends its CancelRun without tailing again. One run: a run that misses a fact fails, naming it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s2c4_fix1_e2e_b_a_part_committed_from_a_frame_after_the_drivers_last_tail_is_judged_at_the_cancel()
 -> R {
-    let mut missed = Vec::new();
-    for _ in 0..3 {
-        match cancel_run(LATE_STAND_IN, late_judged).await? {
-            None => return Ok(()),
-            Some(why) => missed.push(why),
-        }
-    }
-    Err(format!(
-        "the window between the driver's last tail and its CancelRun was not reached in 3 runs: {missed:#?}"
-    )
-    .into())
+    cancel_run(LATE_STAND_IN, true, late_judged).await
 }
 
-/// (b')'s judging: `None` once the window was reached and the cancel turn's judging holds on it; `Some(why)` when the
-/// run did not reach it; an error when it was reached and the judging does not hold.
-fn late_judged(project: &Path, observed: driver::CancelObserved) -> R<Option<String>> {
+/// (b')'s judging, each missing fact an error naming it: the cancel turn reached its CancelRun (a step that missed a
+/// fact stops it before, with the fact); the driver's last tail had read exactly the [`LATE`] frames before the gate;
+/// the product committed both late frames' parts ([`late_parts`]) before the cancel, and they are the ones the step saw
+/// committed before it returned; then the cancel turn holds on what the product wrote ((b)'s judging), and the late
+/// usage part's values forged, or the part dropped, are refused.
+fn late_judged(project: &Path, observed: driver::CancelObserved, window: Window) -> R {
     let rows = observed.rows.clone();
-    let read = judge::frame_count(
-        "claude-stream-json-v1",
-        &rows.raw[..rows.read.min(rows.raw.len())],
-    );
-    let cancel = rows
-        .cancel_seq
-        .ok_or("no run.cancel_requested of the cancel turn's CancelRun")?;
+    let notes = &window.notes;
     let parts: Vec<String> = rows
         .parts
         .iter()
@@ -772,31 +871,40 @@ fn late_judged(project: &Path, observed: driver::CancelObserved) -> R<Option<Str
             )
         })
         .collect();
-    if read != LATE {
-        return Ok(Some(format!(
-            "the driver's tail had read {read} frames when it cancelled, not the {LATE} before the late ones \
-             (cancel at seq {cancel}; parts {parts:?})"
-        )));
-    }
-    let usage = rows.parts.iter().position(|p| {
-        p.received_offset == Some(LATE)
-            && p.kind == "public.activity"
-            && p.activity.as_deref() == Some("usage")
-    });
-    let tool = rows
-        .parts
-        .iter()
-        .position(|p| p.received_offset == Some(LATE + 1) && p.kind == "public.tool_completed");
-    let (Some(usage), Some(tool)) = (usage, tool) else {
-        return Ok(Some(format!(
-            "the product did not commit the late frames' parts (cancel at seq {cancel}; parts {parts:?})"
-        )));
+    ensure!(
+        observed.record["detail"].is_null(),
+        "the cancel turn stopped before its CancelRun: {}; the stand-in: {notes:?}",
+        observed.record["detail"]
+    );
+    let read = judge::frame_count(
+        "claude-stream-json-v1",
+        &rows.raw[..rows.read.min(rows.raw.len())],
+    );
+    let cancel = rows.cancel_seq.ok_or_else(|| {
+        format!("no run.cancel_requested of the cancel turn's CancelRun; the stand-in: {notes:?}")
+    })?;
+    ensure!(
+        read == LATE,
+        "the driver's tail had read {read} frames when it cancelled, not the {LATE} before the gate (cancel at seq \
+         {cancel}; parts {parts:?}; the stand-in: {notes:?})"
+    );
+    let (Some(usage), Some(tool)) = late_parts(&rows.parts) else {
+        return Err(format!(
+            "the product did not commit the late frames' parts (cancel at seq {cancel}; parts {parts:?}; the \
+             stand-in: {notes:?})"
+        )
+        .into());
     };
-    if rows.parts[usage].seq >= cancel || rows.parts[tool].seq >= cancel {
-        return Ok(Some(format!(
-            "the late frames' parts were committed after the cancel at seq {cancel} (parts {parts:?})"
-        )));
-    }
+    let late = (rows.parts[usage].seq, rows.parts[tool].seq);
+    ensure!(
+        late.0 < cancel && late.1 < cancel,
+        "the late frames' parts were committed after the cancel at seq {cancel} (parts {parts:?})"
+    );
+    ensure!(
+        window.late == Some(late),
+        "the step did not see the late frames' parts {late:?} committed before it returned: it saw {:?}",
+        window.late
+    );
     // The window reached: the cancel turn holds on what the product wrote ((b)'s judging) ...
     cancel_judged(project, observed)?;
     ensure!(
@@ -820,7 +928,11 @@ fn late_judged(project: &Path, observed: driver::CancelObserved) -> R<Option<Str
         driver::cancel_raw_usage(&dropped).is_err(),
         "the late usage part dropped: not refused"
     );
-    Ok(None)
+    eprintln!(
+        "(b') the window reached: the tail read {read} frames, the late parts {late:?} committed before the cancel \
+         at seq {cancel}; the stand-in: {notes:?}"
+    );
+    Ok(())
 }
 
 /// A forgery applied to the cancel turn's rows.
@@ -939,6 +1051,11 @@ fn cancel_judged(project: &Path, observed: driver::CancelObserved) -> R {
         record,
         rows,
     } = observed;
+    ensure!(
+        record["detail"].is_null(),
+        "the cancel turn stopped before its CancelRun: {}",
+        record["detail"]
+    );
     ladder_forgeries(&rows)?;
     let summary = json!({"run_id": record["run_id"], "attempt": record["attempt"], "cancel": record["cancel"],
         "accepted": record["accepted"], "ladder": record["ladder"], "attempt_rows": record["attempt_rows"],

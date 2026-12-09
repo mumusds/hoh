@@ -765,6 +765,7 @@ pub async fn run(
                 .values()
                 .flat_map(|f| f.faults.clone())
                 .collect(),
+            None,
         )
         .await;
         Ok::<_, Box<dyn std::error::Error>>((run_id, watch, drained, after, cancel_turn))
@@ -1353,6 +1354,15 @@ pub fn cancel_ladder(rows: &CancelRows) -> Result<(), String> {
     }
 }
 
+/// A step the cancel turn runs on its controlled cancel between its last tail and its CancelRun, given the project and
+/// the followed attempt (DC-S2C4-WINDOW: the E2E's (b') opens its stand-in's gate there and waits for the product's
+/// parts of the frames behind it); an error stops the cancel turn before its CancelRun. Every formal and live path
+/// passes `None`: nothing runs, the CancelRun follows the detach/reconnect as it always did.
+pub type BeforeCancel<'a> = Box<
+    dyn FnOnce(PathBuf, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = R> + 'a>>
+        + 'a,
+>;
+
 /// The controlled run uses the same TurnFacts and assertion composition as normal and faulted turns.
 /// Refusal is read before every wait; a fault is cancelled at the frame, with its actual family and offset.
 #[allow(clippy::too_many_arguments)]
@@ -1365,6 +1375,7 @@ pub async fn cancel_turn(
     gate: &Path,
     probe: Probe,
     prior_frames: Vec<Fault>,
+    mut before_cancel: Option<BeforeCancel<'_>>,
 ) -> CancelObserved {
     let mut facts = turn::TurnFacts::new("cancel", "claude", Family::Claude, probe);
     facts.prior_frames = prior_frames;
@@ -1428,6 +1439,10 @@ pub async fn cancel_turn(
                         reconnected = Some(tokio::task::spawn_blocking(move || reconnect(&i, port, &r, &a)).await?);
                         before = public_parts(project, &attempt)?;
                         facts.cancel = Some(Cancel::Controlled("tool and sleep observed; detach/reconnect completed".into()));
+                        // DC-S2C4-WINDOW: no tail after this point; `None` on every formal and live path.
+                        if let Some(step) = before_cancel.take() {
+                            step(project.to_path_buf(), attempt.clone()).await?;
+                        }
                         cancel_at = Some(Instant::now());
                         (accepted, answers) = host_io::cancel(host, project, &run_id, "t01405-cancel-turn", "TEST-014-05: the controlled cancel").await;
                         break;
