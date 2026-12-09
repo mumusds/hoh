@@ -20,8 +20,10 @@ ID：CR-058
 一个 `.rs` 文件是测试代码、不计入产品源码，当且仅当它只在 `cfg(test)` 下编译：
 
 1. 文件名是 `tests.rs`（与今天相同）；
-2. 它是某个模块的文件，而该模块由父模块文件中的条目声明：属性中恰好有 `#[cfg(test)]`（或蕴含 test 的 `#[cfg(all(test, ...))]`），后面是 `mod <name>;`；或者是 `mod tests;`；或者声明位于一个本身是测试代码的行内模块里（如 `#[cfg(test)] mod tests { mod child; }`）。文件位置按 Rust 标准布局解析：父文件是 `lib.rs`、`main.rs`、`mod.rs`（在 `<dir>/`）时为 `<dir>/<name>.rs` 或 `<dir>/<name>/mod.rs`；父文件是 `a.rs` 时为 `a/<name>.rs` 或 `a/<name>/mod.rs`；行内模块的名字依次加入路径；
+2. 它是某个模块的文件，而该模块由父模块文件中的条目声明：属性中恰好有 `#[cfg(test)]`（或蕴含 test 的 `#[cfg(all(test, ...))]`），后面是 `mod <name>;`；或者声明位于一个本身是测试代码的行内模块里（如 `#[cfg(test)] mod tests { mod child; }`）。模块名叫 `tests` 本身不算测试代码。文件位置按 Rust 标准布局解析：父文件是 `lib.rs`、`main.rs`、`mod.rs`（在 `<dir>/`）时为 `<dir>/<name>.rs` 或 `<dir>/<name>/mod.rs`；父文件是 `a.rs` 时为 `a/<name>.rs` 或 `a/<name>/mod.rs`；行内模块的名字依次加入路径；
 3. 它位于上述测试模块的目录之下（该模块的全部子模块）。
+
+fix 1（GTM-R-100、GTM-R-101）。不带 test cfg 的行外声明把该模块的文件和目录标成产品代码：`mod tests;`、`#[cfg(not(test))] mod tests;`，以及不带 `cfg(test)` 的行内 `mod tests { ... }`，在普通构建里会编译，其目录和子模块文件是产品代码。同一父文件里一个模块可以声明两次，一次带 test cfg、一次不带（`#[cfg(test)] mod foo;` 与 `#[cfg(not(test))] mod foo;`；`#[cfg(all(test, feature = "f"))]` 与 `#[cfg(not(feature = "f"))]`；`#[cfg(test)]` 与 `#[cfg(feature = "f")]`；行外 `#[cfg(test)] mod tests;` 旁边另有不带 test cfg 的行内 `mod tests { mod x; }`）。凡是能从任一产品声明到达的文件或目录都不是测试代码，即使另一个声明也指向它。嵌在该产品模块里的 `#[cfg(test)]` 子模块仍然是测试代码。文件名恰好是 `tests.rs` 的规则 1 不变：即使产品声明指向它，这个文件本身仍排除，但分类器仍读取它，使其中的 `#[cfg(test)]` 子模块保持为测试代码，其余子模块按各自的声明判定。缺文件的产品模块不报错；`path` 属性无论产品还是测试都仍然报错。
 
 行内 `#[cfg(test)] mod tests {` 仍按各守卫今天的方式剥除，不变。
 
@@ -150,3 +152,14 @@ ID：CR-058
 - 构建与 clippy（不占测试槽）：`python3 scripts/product/m4measure shared -- cargo clippy --workspace --all-targets --locked -- -D warnings`（`$L/green-clippy.log`，exit 0）；`cargo fmt --all -- --check`；`bash scripts/product/static.sh`（`$L/green-static.log`，exit 0：persistence_scan PASS、machine-path-scan clean、spawn-scan 433 个文件各在一类）。
 - 测试与 bundle 在测试槽里：`flock /home/ai/dev/.hoh-test-slot.lock python3 scripts/product/m4measure shared -- timeout <秒> bash <会话脚本>`，每个单元的命令、退出码与时间在 `$L/slot*/cells.txt`；单个测试的迭代运行记录在 `$L/iterations.txt`。
 - `bash scripts/check.sh --bundle`（`$L/slot*/bundle*.log`）。
+
+### 5. fix 1（GTM-R-100、GTM-R-101、GTM-R-102）
+
+红提交标题 `M4: GUARD-TESTMOD fix1 red: … (REQ-062, REQ-015)`，绿提交标题 `M4: GUARD-TESTMOD fix1 green: … (REQ-062, REQ-015)`。提交哈希与批准行由 lead 补（GTM-R-105），本轮不改。日志在 `.hoh-dev/self-tests/guard-testmod/fix1/`（下称 `$F`）。
+
+- R-100：`source_tree_tests::guard_testmod_a_module_declared_without_a_test_cfg_is_product_whatever_else_names_it`。红（`$F/red-r100.log`，exit 101）：C23、C24、C52、C53、C51 都是 `found []`，期望分别是 `foo.rs` 与 `foo/child.rs`、`foo.rs`、`style_tests.rs`、`helper.rs`、`tests/x.rs`。其中 `foo/t.rs` 仍是测试代码。
+- R-101：`source_tree_tests::guard_testmod_a_tests_module_without_a_test_cfg_keeps_its_directory_product`。红（`$F/red-r101.log`，exit 101）：C25、C26 期望 `tests/sub.rs`，C28 期望 `tests/x.rs`，当时都是 `found []`。`#[cfg(test)] mod tests;` 仍隐藏其目录，红里该项已通过。`tests.rs` 本身仍按规则 1 排除。
+- R-102：11 个遍历器各一个测试，名字带 `guard_testmod_` 且以 `_returns_the_classifier_error_and_reads_its_product_files` 结尾（hold、need、admission、public、results、call_chain、completeness、begun 的 scan、host、verification、budget）。夹具 `#[cfg(test)] #[path = "w.rs"] mod w;` 必须返回分类器的错误，错误文本含文件行 `lib.rs:3:`、`path attribute` 与 `mod w`（begun 的 `expect` 以该错误 panic），不能是空集或部分集。真实树上遍历器的文件集等于分类器对它自己的根调用 `product_files` 的结果。results 另用 `declared_tree` 放一件产品文件 `persistence/w_tests.rs`，断言它仍在集合里。
+- 变异（绿实现上改一处再测，测完恢复）：R4 把 results 的 `product_files` 错误换成 `unwrap_or_default`，R5 让 results 自行排除词干以 `_tests` 结尾的文件，两者都被 results 的遍历器测试杀死。M-A 丢掉“产品声明优先”（测试文件或测试目录一律是测试代码），被 R-100 杀死。M-B 恢复“模块名叫 `tests` 即测试代码”，被 R-101 杀死。
+- 真实树移出清单与 Pi 的 `review-pi-evidence/moved-files.txt` 逐行相同（`$F/moved-files.txt`，29 行，`diff` 为空）。三份分类器同字节（`guard_testmod_the_classifier_copies_are_the_same_bytes`）。
+- 本轮不做，留给后续：GTM-R-103（断言移出清单）、GTM-R-104（typed S3 的 G6 改到共享分类器，两边都合并之后）、GTM-R-105（lead 补本 CR 的提交引用与批准行）。

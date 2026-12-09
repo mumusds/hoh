@@ -1,19 +1,25 @@
 //! Which `.rs` files of a crate's `src/` tree are product code: the one classifier of the source guards that read the
 //! product sources (GUARD-TESTMOD, docs/cr/CR-058-source-guards-test-modules.md). A file is test code, left out of the
 //! product sources, exactly when it is compiled only under `cfg(test)`:
-//! 1. it is named `tests.rs`;
+//! 1. it is named `tests.rs` (this by-name rule alone: a module named `tests` is not test code unless a cfg says so);
 //! 2. it is the file of a module its parent's file declares by `mod <name>;` under exactly `#[cfg(test)]` (or
-//!    `#[cfg(all(test, ...))]`, which implies test), by `mod tests;`, or inside an inline module that is test code,
-//!    found where Rust's standard layout puts it (a parent `lib.rs`, `main.rs` or `mod.rs` in `<dir>/`: `<dir>/<name>.rs`
-//!    or `<dir>/<name>/mod.rs`; a parent `a.rs`: `a/<name>.rs` or `a/<name>/mod.rs`);
+//!    `#[cfg(all(test, ...))]`, which implies test), or inside an inline module that is test code, found where Rust's
+//!    standard layout puts it (a parent `lib.rs`, `main.rs` or `mod.rs` in `<dir>/`: `<dir>/<name>.rs` or
+//!    `<dir>/<name>/mod.rs`; a parent `a.rs`: `a/<name>.rs` or `a/<name>/mod.rs`);
 //! 3. it lies under the directory of such a module (all its submodules).
+//!
+//! An out-of-line declaration without a test cfg marks that module's file and directory as product code. A file or a
+//! directory reachable through any such declaration is never test code, even when another declaration of the same
+//! module is under `cfg(test)`. A `#[cfg(test)]` module nested inside that product module stays test code. `tests.rs`
+//! stays test code by rule 1; when a product declaration names it, the file is still read, so its `#[cfg(test)]`
+//! children stay test code and its other children follow their own declarations.
 //!
 //! `#[cfg(any(test, ...))]`, `#[cfg(feature = ...)]` or `#[cfg(not(test))]` do not make a module test code. The
 //! declarations are read as code through the guards' lexer ([`skip_rust_literal_or_comment`]): an attribute or a
 //! declaration inside a comment or a string literal is text. The classifier fails closed: a module declaration with a
 //! `path` attribute (also inside `cfg_attr`), a test module whose file is missing or has two candidate files, a test
 //! module declared out of line inside a block that is not a module, and an unbalanced bracket are an error naming the
-//! file and line, never a guess.
+//! file and line, never a guess. A product module whose file is missing is not an error: there is nothing to read.
 //!
 //! The same bytes are in three files: `crates/hoh-core/src/source_tree.rs` for hoh-core's unit tests,
 //! `crates/hoh-app/src/host/source_tree.rs` for hoh-app's unit tests and `crates/hoh-app/tests/common/source_tree.rs`
@@ -42,25 +48,51 @@ pub(crate) fn product_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut all = Vec::new();
     rs_files(src, &mut all)?;
     all.sort();
-    let mut test_files = BTreeSet::new();
-    let mut test_dirs = Vec::new();
+    let mut parsed = Vec::with_capacity(all.len());
     for file in &all {
-        if file.file_stem().is_some_and(|n| n == "tests") {
-            test_files.insert(file.clone());
-        }
         let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        for (module, module_dir) in test_modules(file, &text)? {
-            test_files.insert(module);
-            test_dirs.push(module_dir);
+        parsed.push((file.clone(), module_decls(file, &text)?));
+    }
+    let mut sets = Sets::default();
+    for (file, decls) in &parsed {
+        if file.file_stem().is_some_and(|n| n == "tests") {
+            sets.test_files.insert(file.clone());
+        }
+        for decl in decls {
+            if decl.test {
+                sets.test_files.insert(decl.file.clone());
+                sets.test_dirs.insert(decl.dir.clone());
+            }
+        }
+    }
+    // A declaration is product code only in a file a normal build compiles: not test code, or `tests.rs` named by a
+    // product declaration (rule 1 still leaves that file out of the result). The set only grows.
+    let mut applied = BTreeSet::new();
+    loop {
+        let mut grew = false;
+        for (file, decls) in &parsed {
+            if applied.contains(file) {
+                continue;
+            }
+            if sets.is_test_code(file) && !sets.product_files.contains(file) {
+                continue;
+            }
+            applied.insert(file.clone());
+            for decl in decls {
+                if decl.test {
+                    continue;
+                }
+                grew |= sets.product_files.insert(decl.file.clone());
+                grew |= sets.product_dirs.insert(decl.dir.clone());
+            }
+        }
+        if !grew {
+            break;
         }
     }
     Ok(all
         .into_iter()
-        .filter(|f| {
-            f.starts_with(dir)
-                && !test_files.contains(f)
-                && !test_dirs.iter().any(|d| f.starts_with(d))
-        })
+        .filter(|f| f.starts_with(dir) && !sets.is_test_code(f))
         .collect())
 }
 
@@ -78,6 +110,55 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+/// The modules a normal build compiles and the modules only `cfg(test)` compiles.
+#[derive(Default)]
+struct Sets {
+    test_files: BTreeSet<PathBuf>,
+    test_dirs: BTreeSet<PathBuf>,
+    product_files: BTreeSet<PathBuf>,
+    product_dirs: BTreeSet<PathBuf>,
+}
+
+impl Sets {
+    /// Whether `file` is test code. Rule 1 (`tests.rs`) wins outright. Any other file a product declaration reaches
+    /// is product code, including one a test declaration also names. A `#[cfg(test)]` module nested inside that
+    /// product module stays test code.
+    fn is_test_code(&self, file: &Path) -> bool {
+        if file.file_stem().is_some_and(|n| n == "tests") {
+            return true;
+        }
+        let in_test_file = self.test_files.contains(file);
+        let in_test_dir = self.test_dirs.iter().any(|d| file.starts_with(d));
+        if !in_test_file && !in_test_dir {
+            return false;
+        }
+        if self.product_files.contains(file) {
+            return false;
+        }
+        if !self.product_dirs.iter().any(|d| file.starts_with(d)) {
+            return true;
+        }
+        if in_test_file {
+            return true;
+        }
+        self.test_dirs.iter().any(|td| {
+            file.starts_with(td)
+                && self
+                    .product_dirs
+                    .iter()
+                    .any(|pd| td != pd && td.starts_with(pd))
+        })
+    }
+}
+
+/// One out-of-line module declared at module level: a file that exists for it, the directory of its submodules, and
+/// whether the declaration is test code.
+struct Decl {
+    file: PathBuf,
+    dir: PathBuf,
+    test: bool,
+}
+
 /// A block the scan of one file is inside: an inline module (its name, and whether it is test code), or any other
 /// bracketed group (its closing byte).
 enum Block {
@@ -85,9 +166,10 @@ enum Block {
     Other(u8),
 }
 
-/// The test modules `file` (`text`) declares out of line: each one's file and the directory of its submodules
-/// (rule 2 above), or the error that refuses to guess.
-fn test_modules(file: &Path, text: &str) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+/// The out-of-line modules `file` (`text`) declares at module level, or the error that refuses to guess. A test
+/// module with no file or with two candidate files is an error. A product module with no file is omitted; one with
+/// two candidate files records both (the guards then read both, which is stricter than guessing).
+fn module_decls(file: &Path, text: &str) -> Result<Vec<Decl>, String> {
     let at = |i: usize| format!("{}:{}", file.display(), text[..i].matches('\n').count() + 1);
     let b = text.as_bytes();
     let mut blocks: Vec<Block> = Vec::new();
@@ -196,21 +278,21 @@ fn test_modules(file: &Path, text: &str) -> Result<Vec<(PathBuf, PathBuf)>, Stri
                 at(i)
             ));
         }
-        let test = name == "tests"
-            || attrs.iter().any(|a| implies_test(a))
+        let test = attrs.iter().any(|a| implies_test(a))
             || blocks
                 .iter()
                 .any(|block| matches!(block, Block::Module(_, true)));
         attrs.clear();
         if inline {
             blocks.push(Block::Module(name, test));
-        } else if test {
-            if blocks.iter().any(|block| matches!(block, Block::Other(_))) {
+        } else if blocks.iter().any(|block| matches!(block, Block::Other(_))) {
+            if test {
                 return Err(format!(
                     "{}: test module `{name}` declared out of line inside a block that is not a module",
                     at(i)
                 ));
             }
+        } else {
             let mut dir = module_dir(file);
             for block in &blocks {
                 if let Block::Module(inline_name, _) = block {
@@ -223,23 +305,37 @@ fn test_modules(file: &Path, text: &str) -> Result<Vec<(PathBuf, PathBuf)>, Stri
                 dir.join("mod").with_extension("rs"),
             ];
             let present: Vec<&PathBuf> = candidates.iter().filter(|c| c.is_file()).collect();
-            match present[..] {
-                [one] => found.push((one.clone(), dir)),
-                [] => {
-                    return Err(format!(
-                        "{}: test module `{name}` has no file ({} or {})",
-                        at(i),
-                        candidates[0].display(),
-                        candidates[1].display()
-                    ));
+            if test {
+                match present[..] {
+                    [one] => found.push(Decl {
+                        file: one.clone(),
+                        dir,
+                        test: true,
+                    }),
+                    [] => {
+                        return Err(format!(
+                            "{}: test module `{name}` has no file ({} or {})",
+                            at(i),
+                            candidates[0].display(),
+                            candidates[1].display()
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{}: test module `{name}` has two candidate files ({} and {})",
+                            at(i),
+                            candidates[0].display(),
+                            candidates[1].display()
+                        ));
+                    }
                 }
-                _ => {
-                    return Err(format!(
-                        "{}: test module `{name}` has two candidate files ({} and {})",
-                        at(i),
-                        candidates[0].display(),
-                        candidates[1].display()
-                    ));
+            } else {
+                for one in present {
+                    found.push(Decl {
+                        file: one.clone(),
+                        dir: dir.clone(),
+                        test: false,
+                    });
                 }
             }
         }
