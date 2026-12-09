@@ -1,4 +1,4 @@
-import contextlib,fcntl,io,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
+import contextlib,fcntl,io,json,os,re,shutil,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT,init_repository,install_m4_stand_in,load_json,json_file
@@ -1066,19 +1066,78 @@ def scan_metadata(root,graph,dirs=None,features=None,targets=None,member_feature
 BASE_GRAPH={'hoh-core':[('rusqlite','rusqlite',None)],'rusqlite':[('libsqlite3_sys','libsqlite3-sys',None)],
             'hoh-agents':[('hoh_core','hoh-core',None)],'hoh-app':[('hoh_core','hoh-core',None),('hoh_agents','hoh-agents',None)]}
 
+SH_OPENERS={'if','while','until','for','case','select','{'}
+SH_CLOSERS={'fi','done','esac'}
+SH_PREFIXES={'then','do','else','elif','!','time'}
+
+def _sh_unquoted(code):
+    """code with the text inside single and double quotes blanked (the quote characters kept)."""
+    out,quote,i=[],None,0
+    while i<len(code):
+        c=code[i]
+        if quote is None and c=='\\' and i+1<len(code):
+            out.append('  ');i+=2;continue
+        if quote is None:
+            quote=c if c in '\'"' else None
+            out.append(c)
+        elif c==quote and not (quote=='"' and code[i-1]=='\\'):
+            quote=None;out.append(c)
+        else:
+            out.append(' ')
+        i+=1
+    return ''.join(out)
+
 def static_sh_executed_commands(text):
-    """Command lines that run: not blank, not a comment, and before the first `exit` command. A trailing comment is
-    not part of the command. A commented-out line, or a line after `exit 0`, does not run."""
-    commands=[]
+    """Command lines that run (CR045-102): top-level simple commands or pipelines, one per line, before the first exit.
+    Not counted: blank lines and comments (a trailing ` #` comment is not part of the command); a line inside a compound
+    command or a function body (if/while/until/for/case/select, `{ }`, `( )`) or a here-document; a one-line compound;
+    a line holding `||` or `&&` outside quotes, whose command may not run. Counting ends after the first line with `exit`
+    in command position (`exit`, `exit;`, `exit 0;`, `test -f x || exit 1`, inside a body too). Bounds: quotes and line
+    continuations are honoured; other shell grammar is not read (aliases, eval, sourced files, `$(...)` nesting in an
+    unquoted word, arithmetic `(( ))`, which counts as an opener and so stops counting until its line closes)."""
+    commands,depth,heredoc,pending=[],0,None,''
     for raw in text.splitlines():
-        stripped=raw.strip()
+        if heredoc is not None:
+            if raw.strip()==heredoc:
+                heredoc=None
+            continue
+        if re.search(r'(?<!\\)(?:\\\\)*\\$',raw):
+            pending+=raw[:-1]+' '
+            continue
+        line,pending=pending+raw,''
+        stripped=line.strip()
         if not stripped or stripped.startswith('#'):
             continue
         code=stripped.split(' #',1)[0].rstrip()
         if not code:
             continue
-        commands.append(code)
-        if code=='exit' or code.startswith('exit '):
+        if m:=re.search(r'(?<!<)<<(?!<)-?\s*([\'"]?)([A-Za-z_]\w*)\1',code):
+            heredoc=m.group(2)
+        bare=_sh_unquoted(code)
+        opens=closes=0;header=leaves=False
+        for part in re.split(r'\|\||&&|[;&|]',bare):
+            tokens=part.split()
+            if not tokens:
+                continue
+            if re.match(r'(?:function\s+\S+|[\w:.-]+\s*\(\s*\))',part.strip()):
+                header=True;opens+=int('{' in tokens)
+                continue
+            k=0
+            while k<len(tokens) and tokens[k] in SH_PREFIXES:
+                k+=1
+            if k==len(tokens):
+                continue
+            word=tokens[k]
+            if word in SH_OPENERS or word.startswith('('):
+                opens+=1
+            elif word in SH_CLOSERS or word.startswith(('}',')')):
+                closes+=1
+            elif word=='exit':
+                leaves=True
+        if depth==0 and not opens and not closes and not header and not re.search(r'\|\||&&',bare):
+            commands.append(code)
+        depth=max(0,depth+opens-closes)
+        if leaves:
             break
     return commands
 
@@ -3093,7 +3152,6 @@ class MachinePathScan(unittest.TestCase):
                                                'const V: &str = "/var/lib/x";\n'})
         self.assertEqual(r.returncode,0,r.stderr)
         # The scan's own canaries hold both shapes, so a scan that misses them fails before it reads any source.
-        import re
         sys.path.insert(0,str(ROOT/'scripts/product'))
         import machine_path_scan
         texts=[text for _,text in machine_path_scan.canaries()]
