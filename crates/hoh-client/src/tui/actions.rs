@@ -35,6 +35,7 @@ pub(crate) enum Action {
     ListSearch,
     Help,
     FocusNext,
+    Timeline,
 }
 
 pub(crate) const ACTIONS: &[Action] = &[
@@ -59,11 +60,13 @@ pub(crate) const ACTIONS: &[Action] = &[
     Action::ListSearch,
     Action::Help,
     Action::FocusNext,
+    Action::Timeline,
 ];
 
 impl Action {
     pub(crate) const fn spec(self) -> ActionSpec {
         let (id, label, scope, defaults): (_, _, _, &[(Scope, &str)]) = match self {
+            Self::Timeline => ("timeline", "Timeline 时间线", Scope::Global, &[]),
             Self::Workspace => ("workspace", "工作区", Scope::Global, &[]),
             Self::Team => ("team", "团队", Scope::Global, &[]),
             Self::Focus => ("focus", "聚焦", Scope::Global, &[]),

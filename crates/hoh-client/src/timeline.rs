@@ -316,3 +316,70 @@ pub fn trace_label(facts: hoh_core::trace::ChainFacts) -> hoh_core::trace::Trace
 
 #[cfg(test)]
 mod tests;
+
+/// Read-only selection for the three-level Timeline. Project is deliberately not Run-filtered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineQuery {
+    pub level: hoh_core::kinds::Layer,
+    pub run_id: Option<String>,
+    pub iteration_id: Option<String>,
+    pub attempt_id: Option<String>,
+}
+
+impl Default for TimelineQuery {
+    fn default() -> Self {
+        Self {
+            level: hoh_core::kinds::Layer::Project,
+            run_id: None,
+            iteration_id: None,
+            attempt_id: None,
+        }
+    }
+}
+
+impl TimelineQuery {
+    pub fn path(&self, watermark: Option<i64>, cursor: Option<&str>) -> String {
+        use crate::client::encode;
+        use hoh_core::kinds::Layer;
+        let mut path = format!("/v1/timeline?level={}&limit=100", self.level.as_str());
+        if self.level != Layer::Project {
+            if let Some(run) = &self.run_id {
+                path.push_str(&format!("&run_id={}", encode(run)));
+            }
+            match self.level {
+                Layer::Iteration => {
+                    if let Some(id) = &self.iteration_id {
+                        path.push_str(&format!("&iteration_id={}", encode(id)));
+                    }
+                }
+                Layer::Agent => {
+                    if let Some(id) = &self.attempt_id {
+                        path.push_str(&format!("&attempt_id={}", encode(id)));
+                    }
+                }
+                Layer::Project => {}
+            }
+        }
+        if let Some(h) = watermark {
+            path.push_str(&format!("&watermark={h}"));
+        }
+        if let Some(cursor) = cursor {
+            path.push_str(&format!("&cursor={}", encode(cursor)));
+        }
+        path
+    }
+}
+
+/// The T02 S4 worker calls this; no new reader, thread or POST is created here.
+pub fn load_timeline(
+    host: &crate::client::HostInfo,
+    query: &TimelineQuery,
+) -> Result<TimelineFold, crate::focus::FocusError> {
+    let pages = crate::focus::read_pages(host, None, |h, c| query.path(h, c))?;
+    TimelineFold::from_snapshot(&pages).map_err(|error| crate::focus::FocusError {
+        status: None,
+        code: "FOLD_CONFLICT".into(),
+        message: error.to_string(),
+        snapshot_watermark: None,
+    })
+}

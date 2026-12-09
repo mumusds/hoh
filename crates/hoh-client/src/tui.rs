@@ -148,6 +148,11 @@ impl Conn {
     /// as [`Got::Caught`]: stale ends there, never against getRun's project-wide watermark
     /// (ADR-041 S4, decision 31).
     fn link(&self, run_id: &str) -> Link {
+        self.link_scope(run_id, false)
+    }
+
+    /// Reuse this reader and its Down/Caught/backfill path for a project Timeline.
+    fn link_scope(&self, run_id: &str, project_events: bool) -> Link {
         let (send, events) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         {
@@ -163,29 +168,32 @@ impl Conn {
                 let mut trace = received_trace();
                 while !stop.load(Ordering::SeqCst) {
                     let after = if last > 0 { last.saturating_sub(1) } else { 0 };
-                    let mut stream =
-                        match crate::client::Events::open(&current(&host), &run_id, after) {
-                            Ok(stream) => stream,
-                            Err(error)
-                                if error.status == 409
-                                    || error.status == 410
-                                    || error.code == "CONFLICT"
-                                    || error.code == "CURSOR_EXPIRED" =>
-                            {
-                                let _ = send.send(Got::Conflict(format_stream_open(&error)));
-                                return;
+                    let mut stream = match crate::client::Events::open_scope(
+                        &current(&host),
+                        (!project_events).then_some(run_id.as_str()),
+                        after,
+                    ) {
+                        Ok(stream) => stream,
+                        Err(error)
+                            if error.status == 409
+                                || error.status == 410
+                                || error.code == "CONFLICT"
+                                || error.code == "CURSOR_EXPIRED" =>
+                        {
+                            let _ = send.send(Got::Conflict(format_stream_open(&error)));
+                            return;
+                        }
+                        Err(_) => {
+                            // A failure before the stream has been up is the existing retry, not stale.
+                            if up {
+                                up = false;
+                                let _ = send.send(Got::Down);
                             }
-                            Err(_) => {
-                                // A failure before the stream has been up is the existing retry, not stale.
-                                if up {
-                                    up = false;
-                                    let _ = send.send(Got::Down);
-                                }
-                                std::thread::sleep(Duration::from_millis(500));
-                                let _ = again(&project, &host);
-                                continue;
-                            }
-                        };
+                            std::thread::sleep(Duration::from_millis(500));
+                            let _ = again(&project, &host);
+                            continue;
+                        }
+                    };
                     up = true;
                     if send.send(Got::Up).is_err() {
                         return;
@@ -246,6 +254,7 @@ impl Conn {
             run_id: run_id.to_owned(),
             events,
             stop,
+            project_events,
         }
     }
 }
@@ -327,6 +336,7 @@ pub struct Link {
     project: PathBuf,
     run_id: String,
     events: std::sync::mpsc::Receiver<Got>,
+    project_events: bool,
     /// Ends the reader thread (it looks between reads, at least every 200 ms).
     stop: Arc<AtomicBool>,
 }
@@ -574,7 +584,7 @@ pub fn attach(project: &Path, host: HostInfo, run: &Value, state: &State) -> u8 
     };
     let mut app = App::open(project);
     app.list(&runs);
-    let link = conn.link(&run_id);
+    let link = conn.link_scope(&run_id, app.timeline_active());
     app.attach(&run_id, &label);
     app.projection(run);
     load_inputs_history(&mut app, &conn, run);
@@ -742,14 +752,23 @@ fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -
         any = true;
         match got {
             Got::Up => app.mark_stream_up(),
-            Got::Caught(upto) => app.stream_caught_up(upto),
-            Got::Down => app.mark_stale(),
+            Got::Caught(upto) => {
+                app.stream_caught_up(upto);
+                app.timeline_caught_up(upto);
+            }
+            Got::Down => {
+                app.mark_stale();
+                app.timeline_disconnected();
+            }
             Got::Conflict(text) => app.say(text),
             Got::Unreadable(why) => {
                 app.say(format!("{why}；之后的事件不再跟随（脱离后重新附着可再试）"));
             }
             Got::Event(event) => {
-                if app.event(&event) {
+                app.timeline_changed();
+                if (!link.project_events || event["run_id"].as_str() == Some(link.run_id.as_str()))
+                    && app.event(&event)
+                {
                     app.defer_snapshot_refresh();
                 }
             }
@@ -1227,6 +1246,10 @@ fn execute(job: worker::Job) -> worker::Effect {
         run_id: job.endpoint.run_id.clone(),
     };
     let done = match &job.work {
+        worker::Work::Timeline(query) => worker::Done::Timeline(
+            crate::timeline::load_timeline(&current(&job.endpoint.host), query)
+                .map_err(|error| error.to_string()),
+        ),
         worker::Work::Control(kind) => worker::Done::Control {
             kind: kind.clone(),
             line: control_line(&port, &job.endpoint.run_id, kind),
@@ -1477,6 +1500,9 @@ fn apply_effect(app: &mut App, conn: &Conn, link: &mut Option<Link>, effect: wor
         // Whether the POST reached the host is unknown: no acceptance is claimed (M4T02S4-105).
         let line = format!("结果未知：命令线程出错（{why}），未确认受理");
         match effect.work {
+            worker::Work::Timeline(query) => {
+                app.apply_timeline_read(&query, Err(format!("Timeline: {why}")))
+            }
             worker::Work::Control(kind) => control(app, &kind, format!("{kind} 未能确认：{line}")),
             worker::Work::Bound(
                 Request::Input(_) | Request::InputTo { .. } | Request::Start { .. },
@@ -1493,6 +1519,13 @@ fn apply_effect(app: &mut App, conn: &Conn, link: &mut Option<Link>, effect: wor
         return;
     }
     match effect.work {
+        worker::Work::Timeline(query) => {
+            let result = match effect.done {
+                worker::Done::Timeline(result) => result,
+                _ => Err("Timeline: unexpected worker result".to_owned()),
+            };
+            app.apply_timeline_read(&query, result);
+        }
         worker::Work::Control(_) => {
             let worker::Done::Control { kind, line } = effect.done else {
                 return;
@@ -1691,6 +1724,23 @@ fn event_loop(
             }
             return Ok(End::Signal(sig));
         }
+        // Changing scope replaces the same S4 reader just as attaching another Run does.
+        // Drop its stop owner before starting the replacement; there is no Timeline reader loop.
+        let project_events = app.timeline_active();
+        if link
+            .as_ref()
+            .is_some_and(|link| link.project_events != project_events)
+            || (project_events && link.is_none())
+        {
+            let run_id = link
+                .as_ref()
+                .map(|link| link.run_id.clone())
+                .unwrap_or_default();
+            drop(link.take());
+            if project_events || !run_id.is_empty() {
+                *link = Some(conn.link_scope(&run_id, project_events));
+            }
+        }
         if let Some(link) = link.as_ref()
             && take_events_until(app, link, || stdin_ready(&stdin))
         {
@@ -1699,7 +1749,9 @@ fn event_loop(
         loop {
             match effects.try_recv() {
                 Ok(effect) => {
-                    in_flight = in_flight.saturating_sub(1);
+                    if !matches!(effect.work, worker::Work::Timeline(_)) {
+                        in_flight = in_flight.saturating_sub(1);
+                    }
                     apply_effect(app, conn, link, effect);
                     dirty = true;
                 }
@@ -1801,6 +1853,21 @@ fn event_loop(
             load_drawer(app, conn, &read);
             dirty = true;
             paint(&mut terminal, app, &mut dirty)?;
+        }
+        if let Some(query) = app.take_pending_timeline_read() {
+            let work = worker::Work::Timeline(query.clone());
+            if jobs
+                .send(worker::Job {
+                    exchange_id: "timeline-read".to_owned(),
+                    endpoint: endpoint_of_conn(conn),
+                    work,
+                    command_id: None,
+                })
+                .is_err()
+            {
+                app.apply_timeline_read(&query, Err("Timeline: worker unavailable".to_owned()));
+                dirty = true;
+            }
         }
         // Focus reads its pinned slice from `GET /v1/runs/{run_id}/timeline?level=agent&...`
         // (read-only GET, never a command or spawn; AC-011-02 / AC-011-03).

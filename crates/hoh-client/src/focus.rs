@@ -274,8 +274,12 @@ pub fn fetch_page(
     watermark: Option<i64>,
     cursor: Option<&str>,
 ) -> Result<TimelinePage, FocusError> {
-    let path = query.path(watermark, cursor);
-    let reply = call(host, "GET", &path, None).map_err(|e| FocusError {
+    fetch_path(host, &query.path(watermark, cursor))
+}
+
+/// Shared read-only Timeline transport; Focus and the three-level Timeline use the same parser.
+pub(crate) fn fetch_path(host: &HostInfo, path: &str) -> Result<TimelinePage, FocusError> {
+    let reply = call(host, "GET", path, None).map_err(|e| FocusError {
         status: None,
         code: "UNREACHABLE".to_owned(),
         message: format!("the host did not answer: {e}"),
@@ -301,25 +305,33 @@ pub fn fetch_page(
 /// Fetch all pages of `query` at one watermark `H` and fold them through [`TimelineFold`].
 /// A `next_cursor` already followed ends the pages, so a host repeating cursors never loops the client (M4T02S6-101).
 pub fn load_focus(host: &HostInfo, query: &FocusQuery) -> Result<FocusView, FocusError> {
+    let pages = read_pages(host, query.watermark, |h, cursor| query.path(h, cursor))?;
+    fold_focus_pages(&pages, query.attempt_id.as_deref())
+}
+
+/// Pin H on the first page, follow each cursor once, and share the exact path with Focus.
+pub(crate) fn read_pages(
+    host: &HostInfo,
+    watermark: Option<i64>,
+    path: impl Fn(Option<i64>, Option<&str>) -> String,
+) -> Result<Vec<TimelinePage>, FocusError> {
     let mut pages = Vec::new();
     let mut cursor: Option<String> = None;
     let mut followed = std::collections::BTreeSet::new();
-    let mut pinned_watermark = query.watermark;
+    let mut pinned_watermark = watermark;
     loop {
-        let page = fetch_page(host, query, pinned_watermark, cursor.as_deref())?;
+        let page = fetch_path(host, &path(pinned_watermark, cursor.as_deref()))?;
         if pinned_watermark.is_none() {
             pinned_watermark = Some(page.watermark);
         }
         let next = page.next_cursor.clone();
         pages.push(page);
         match next {
-            Some(c) if followed.insert(c.clone()) => {
-                cursor = Some(c);
-            }
+            Some(c) if followed.insert(c.clone()) => cursor = Some(c),
             _ => break,
         }
     }
-    fold_focus_pages(&pages, query.attempt_id.as_deref())
+    Ok(pages)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

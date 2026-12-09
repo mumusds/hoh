@@ -1357,11 +1357,23 @@ pub struct Events {
 impl Events {
     /// Subscribe to `run_id`'s events after `after`.
     pub fn open(host: &HostInfo, run_id: &str, after: i64) -> Result<Events, StreamOpenError> {
+        Self::open_scope(host, Some(run_id), after)
+    }
+
+    /// The existing reader can subscribe to the project without adding another SSE loop.
+    pub(crate) fn open_scope(
+        host: &HostInfo,
+        run_id: Option<&str>,
+        after: i64,
+    ) -> Result<Events, StreamOpenError> {
         let mut stream = connect(host, Duration::from_secs(1)).map_err(StreamOpenError::io)?;
         stream
             .set_read_timeout(Some(Duration::from_millis(200)))
             .map_err(StreamOpenError::io)?;
-        let path = format!("/v1/events?run_id={}&after={after}", encode(run_id));
+        let path = match run_id {
+            Some(run_id) => format!("/v1/events?run_id={}&after={after}", encode(run_id)),
+            None => format!("/v1/events?after={after}"),
+        };
         stream
             .write_all(&request(
                 host,
