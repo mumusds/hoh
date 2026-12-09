@@ -32,3 +32,19 @@ Lead decisions:
   observable gain.
 - YANK2-R-002: the upstream reason for the yank is not verified (no changelog shipped); the reviewer's inference (an
   understated rust-version) is recorded as an inference only. It does not change the choice of 1.0.230.
+
+## Amendment 2026-12-09 (after the merge)
+
+- Round 2 (independent): the fix and this record were written by the lead (Claude) and round 1 was a Claude session; by
+  the owner's rule of 2026-12-09 (a change is never reviewed by the agent that wrote it) agy reviewed the commit.
+
+| Round | Reviewer, session | Verdict |
+|---|---|---|
+| 2 | agy, attempt `2f54db1c`, YANK2-R-100..199 (the committed fix and record, frozen copy) | PASS; medium 100, low 101 |
+
+- YANK2-R-100 (medium): line 9 said "and pre-pr before the push" in the past tense when the commit was made, before
+  pre-pr had run. The branch was pushed only after that pre-pr finished: `bash scripts/dev/pre-pr.sh` on the fix commit
+  exited 0 ("== pre-pr: all ok": deny, static, build, workspace 2197 s, both fault matrices, deployment, bundle;
+  .hoh-dev/deny-yank-serde/lead/pre-pr.log). Records state only checks that have finished.
+- YANK2-R-101 (low): the commit subject tags REQ-062; the requirement this change serves is REQ-027 (the compat suite's
+  lock digest), as in #170. The merged commit is not rewritten; this amendment names the right tag.
