@@ -55,6 +55,19 @@ class ExcerptStructure(unittest.TestCase):
                          ('<redacted>','<redacted>','<W>',0,3))
         self.assertTrue(r['id'].startswith('<uuid-'))
 
+    def test_low6_excerpt_nargs_runs_may_follow_an_option(self):
+        # EXCERPT-NARGS: `excerpt.py RUN --out DIR RUN` (an option between the runs) was "unrecognized arguments" on
+        # every Python: argparse's nargs='+' takes the positionals before the first option only. The script parses
+        # intermixed arguments. Empty run directories: nothing is excerpted, nothing written outside --out.
+        import subprocess,sys
+        with tempfile.TemporaryDirectory() as d:
+            d=Path(d);(d/'run-1').mkdir();(d/'run-2').mkdir();out=d/'out'
+            for argv in ([str(d/'run-1'),'--out',str(out),str(d/'run-2')],['--out',str(out),str(d/'run-1'),str(d/'run-2')]):
+                with self.subTest(argv=argv[1:3]):
+                    r=subprocess.run([sys.executable,str(FIXTURES/'excerpt.py'),*argv],capture_output=True,text=True,timeout=60)
+                    self.assertEqual((r.returncode,r.stdout.strip()),(0,'wrote 0 files under '+str(out)),r.stderr)
+            self.assertFalse(out.exists())
+
 class Judge(unittest.TestCase):
     """judge_check.py, the evidence table's rules executed (design correction 4), gives the committed verdicts."""
     @classmethod
