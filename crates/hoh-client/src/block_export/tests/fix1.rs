@@ -567,6 +567,9 @@ fn unwritable_error_view() -> R<(String, PathBuf)> {
 
 #[test]
 fn s4fix1_mr3_error_view_keeps_path() -> R {
+    if skip_mode_clause_as_root("M4T05S4-110: a 0o500 exports directory still admits root") {
+        return Ok(());
+    }
     let (view, path) = unwritable_error_view()?;
     assert!(view.contains(&path.display().to_string()), "{view}");
     Ok(())
@@ -574,6 +577,9 @@ fn s4fix1_mr3_error_view_keeps_path() -> R {
 
 #[test]
 fn s4fix1_mr3_error_view_keeps_reason() -> R {
+    if skip_mode_clause_as_root("M4T05S4-110: a 0o500 exports directory still admits root") {
+        return Ok(());
+    }
     let (view, _) = unwritable_error_view()?;
     assert!(view.contains("Permission denied"), "{view}");
     Ok(())

@@ -1017,9 +1017,13 @@ fn s4_export_65kib_over_real_host_unwritable_dir_and_removed_ignore_rule() -> R 
     assert!(git_status_porcelain(project)?.is_empty());
     assert_eq!(list.state().anchor().cloned(), anchor_before);
 
-    // 2. Unwritable exports directory fails with no success message.
+    // 2. Unwritable exports directory fails with no success message. The 0o500 mode does not bind
+    //    root (M4T05S4-110, LOW7-R-106): under euid 0 this clause is skipped with that reason.
     let exports_dir = project.join(".hoh/exports");
-    {
+    let exports_dir_skipped_as_root = rustix::process::geteuid().is_root();
+    if exports_dir_skipped_as_root {
+        eprintln!("skipped (M4T05S4-110: a 0o500 exports directory still admits root): euid is 0");
+    } else {
         let _restore = RestoreMode {
             path: exports_dir.clone(),
             mode: 0o700,
@@ -1034,6 +1038,7 @@ fn s4_export_65kib_over_real_host_unwritable_dir_and_removed_ignore_rule() -> R 
         assert!(!view.contains("copied to file"), "{view}");
         assert!(!view.contains("PASS"), "{view}");
     }
+    let _ = exports_dir_skipped_as_root;
     assert_eq!(list.state().anchor().cloned(), anchor_before);
 
     // 3. Remove the exports ignore rule -> export is refused and leaves no untracked file.
