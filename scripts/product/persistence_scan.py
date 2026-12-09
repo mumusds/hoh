@@ -37,7 +37,8 @@ The boundary is enforced by the compiler, and this scan checks that nothing swit
    (comments and literals removed; a raw identifier read as its plain name), every `feature` token in a `.rs` file
    outside `crates/hoh-app/tests/` is a `tui-acceptance-cfg` hit. No other feature exists, so a `feature` cfg anywhere
    else is dead or this feature written another way. Inside that tests directory every `feature` token must lie in an
-   attribute whose text, with whitespace removed, is exactly `#[cfg(feature="tui-acceptance")]` or
+   attribute whose text, with the whitespace outside its string literal removed (CR045-103), is exactly
+   `#[cfg(feature="tui-acceptance")]` or
    `#![cfg(feature="tui-acceptance")]` (a plain string literal only). `cfg_attr`, `cfg!`, `any`/`all`/`not`, escapes,
    raw strings and macro arguments are hits. This is complete for source text because the cfg grammar reads `feature`
    as an identifier token (ConfigurationOption's IDENTIFIER). A proc macro of a dependency that emits a cfg is out of
@@ -1511,7 +1512,8 @@ def cfg_predicates(code: str) -> list[str]:
     return out
 
 
-# CR-045. The only attribute texts allowed under crates/hoh-app/tests/, after whitespace is removed.
+# CR-045. The only attribute texts allowed under crates/hoh-app/tests/, after the whitespace outside the string literal
+# is removed (CR045-103, CR-059).
 EXACT_TUI_CFG = frozenset({
     '#[cfg(feature="tui-acceptance")]',
     '#![cfg(feature="tui-acceptance")]',
@@ -1522,18 +1524,19 @@ def tui_acceptance_cfg_problems(rel: str, text: str) -> list[str]:
     """CR-045. Fail closed on the identifier token `feature` (raw `r#feature` read as plain, via `identifier_tokens`
     on `split_rust` output: comments and literals are already blank). Outside `crates/hoh-app/tests/` every such token
     is a hit: no other Cargo feature exists, so a `feature` cfg anywhere else is dead or this feature written another
-    way. Inside that directory the token must lie in an attribute whose original text, with whitespace removed, is
-    exactly `#[cfg(feature="tui-acceptance")]` or `#![cfg(feature="tui-acceptance")]` (a plain literal only).
+    way. Inside that directory the token must lie in an attribute whose original text, with the whitespace outside
+    its string literal removed (the literal as written, CR045-103), is exactly `#[cfg(feature="tui-acceptance")]` or
+    `#![cfg(feature="tui-acceptance")]` (a plain literal only).
     `cfg_attr`, `cfg!`, `any`/`all`/`not`, escapes, raw strings and macro arguments are hits. Complete for source text
     because the cfg grammar's ConfigurationOption reads `feature` as an IDENTIFIER; a proc macro of a dependency that
     emits the attribute is out of reach (M2T01R-53). The three labels below are the diagnostic strings the existing
     tests name; they do not decide the hit."""
-    code, _literals = split_rust(text)
+    code, literals = split_rust(text)
     allowed: list[tuple[int, int]] = []
     if rel.startswith(TUI_ACCEPTANCE_TESTS):
         for start, end in attribute_spans(code):
             end = min(end, len(text))
-            if ''.join(text[start:end].split()) in EXACT_TUI_CFG:
+            if squeezed_outside_literals(text, start, end, literals) in EXACT_TUI_CFG:
                 allowed.append((start, end))
     problems = []
     for start, end, name in identifier_tokens(code):
@@ -1543,6 +1546,20 @@ def tui_acceptance_cfg_problems(rel: str, text: str) -> list[str]:
             continue
         problems.append(_tui_cfg_label(text, start))
     return problems
+
+
+def squeezed_outside_literals(text: str, start: int, end: int, literals: list[tuple[int, int, str]]) -> str:
+    """text[start:end] with the whitespace outside its string literals removed; each literal inside keeps its source
+    text, quotes included (CR045-103, CR-059: `"tui - acceptance"` is not `"tui-acceptance"`)."""
+    out, i = [], start
+    for a, b, _value in literals:
+        if a < start or b > end:
+            continue
+        out.append(''.join(text[i:a].split()))
+        out.append(text[a:b])
+        i = b
+    out.append(''.join(text[i:end].split()))
+    return ''.join(out)
 
 
 def _tui_cfg_label(text: str, start: int) -> str:
