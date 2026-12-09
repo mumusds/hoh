@@ -1,12 +1,16 @@
 """M4-T10 S0: shared judgement functions for the T05/T07/T10 release sub-cases (CR-028 §5.1; ADR-042 decisions 2, 5, §9).
 
 Pure functions over recorded observations: no file, process or clock access. The caller verifies each raw file
-(collect.checked_file) and passes its parsed records. Every judgement returns derive.result(): PASS only when the
-records prove every obligation; a missing, malformed or short record is FAIL with its reason, never a PASS on fewer
-samples. Limits and minimum counts are constants taken verbatim from the AC text, not parameters, so a driver cannot
-lower them. Nothing here registers an obligation: derive.REQUIRED still lists TEST-012-01, TEST-015-03, TEST-015-05,
-TEST-064-01 and TEST-064-02 as not delivered, so no row built here can become a release PASS until a later slice
-adds its sub-case to REQUIRED.
+(collect.checked_file) and passes its parsed records. terminal_p95, rss_bounds and coalesce_windows return
+derive.result(): PASS only when the records prove every obligation; a missing, malformed or short record is FAIL with
+its reason, never a PASS on fewer samples. p95_rank and p95 return an integer; measured_row returns a release row;
+descriptors returns sample descriptors. Limits the AC states (100 ms, 500 ms, 1000 samples, 150 MiB, 256 MiB, 50 ms,
+16 KiB) are module constants, not parameters, so a driver cannot lower them. RSS coverage is not one of those
+sentences: it is derived from CR-028's table "活动60s、idle10s，100ms采样" (lead ruling 2026-12-09). Span must reach
+duration - interval, every adjacent gap must be <= two intervals (a wider gap leaves a peak unobserved), and the mean
+interval must be <= 1.05 intervals. Nothing here registers an obligation: derive.REQUIRED still lists TEST-012-01,
+TEST-015-03, TEST-015-05, TEST-064-01 and TEST-064-02 as not delivered, so no row built here can become a release PASS
+until a later slice adds its sub-case to REQUIRED.
 """
 from __future__ import annotations
 import re
@@ -21,7 +25,8 @@ P95_LIMIT_NS = {'input': 100_000_000, 'event': 500_000_000}
 OUTER_CLOCK = 'outer_pty'   # AC-015-05 "非renderer独立计时"; ADR-042 §9 "外层PTY时钟", "不能只量renderer"
 
 # AC-064-02 "idle host+TUI总RSS≤150MiB且分别记录/各≤150MiB，活动各≤256MiB"; CR-028 §5.1: VmRSS of /proc/<pid>/status,
-# "不能把memory.current冒称RSS"; its table: "活动60s、idle10s，100ms采样". VmRSS is reported in kB (KiB).
+# "不能把memory.current冒称RSS"; its table: "活动60s、idle10s，100ms采样" (the coverage rule is derived from this table,
+# lead ruling 2026-12-09: span, gap <= 2 intervals, mean <= 1.05 intervals; not a tick-count gate). VmRSS is in kB (KiB).
 RSS_SOURCE = 'proc_status_vmrss'
 RSS_IDLE_TOTAL_KIB = 150 * 1024
 RSS_ACTIVE_EACH_KIB = 256 * 1024
@@ -64,25 +69,34 @@ def p95(values) -> int:
     return ordered[p95_rank(len(ordered)) - 1]
 
 
-def terminal_p95(kind: str, samples: list[dict], renderer: dict) -> dict:
+def terminal_p95(kind: str, samples: list[dict], renderer: dict, sent: dict | None = None,
+                 timer: dict | None = None) -> dict:
     """Input (<= 100 ms) or event (<= 500 ms) p95 per terminal size from outer-terminal clock samples.
 
     A sample is {kind, size, id, start_mono_ns, visible_mono_ns, latency_ns, clock, timer: {pid, start_time}}. Its
-    visible time must come from the outer terminal (clock == outer_pty) read by a process other than the renderer
-    (`renderer` is the TUI's {pid, start_time}). Both sizes need >= 1000 distinct samples. The start clock's identity
-    across processes (boot_id, time namespace) stays with the caller, as in derive.evaluate's CLOCK_IDENTITY."""
+    visible time must come from the outer terminal (clock == outer_pty). `renderer` is the TUI's {pid, start_time}.
+    `timer` is the outer timer's {pid, start_time}: every sample's timer equals it, else CLOCK_SOURCE (R-106). `sent`
+    is the ids the load sent, per size, for this kind: seen != sent is SAMPLE_LOST (R-103). Both sizes need >= 1000
+    distinct sent ids and >= 1000 distinct seen ids, including event (AC-015-05 Given, R-104). The start clock's
+    boot_id and time namespace stay with the caller, as in derive.evaluate's CLOCK_IDENTITY. Omitting sent or timer
+    is OBSERVATION_INVALID, not a pass."""
     try:
-        return _terminal_p95(kind, samples, renderer)
+        return _terminal_p95(kind, samples, renderer, sent, timer)
     except _INVALID as exc:
         return result('FAIL', 'OBSERVATION_INVALID', error=str(exc)[:500])
 
 
-def _terminal_p95(kind, samples, renderer):
+def _terminal_p95(kind, samples, renderer, sent, outer_timer):
     if kind not in P95_LIMIT_NS:
         return result('FAIL', 'KIND_UNKNOWN', kind=str(kind)[:80])
     own = _identity(renderer)
     if own is None:
         return result('FAIL', 'OBSERVATION_INVALID', error='renderer identity {pid, start_time} missing')
+    outer = _identity(outer_timer)
+    if outer is None:
+        return result('FAIL', 'OBSERVATION_INVALID', error='outer timer identity {pid, start_time} missing')
+    if not isinstance(sent, dict) or any(size not in sent for size in TERMINAL_SIZES):
+        return result('FAIL', 'OBSERVATION_INVALID', error='sent ids per size missing')
     latencies = {size: [] for size in TERMINAL_SIZES}
     ids = {size: set() for size in TERMINAL_SIZES}
     for index, s in enumerate(samples):
@@ -95,6 +109,8 @@ def _terminal_p95(kind, samples, renderer):
         timer = _identity(s.get('timer'))
         if timer is None or timer == own:
             return result('FAIL', 'RENDERER_CLOCK', why='identity', sample=index)
+        if timer != outer:
+            return result('FAIL', 'CLOCK_SOURCE', sample=index)
         if s['visible_mono_ns'] < s['start_mono_ns']:
             return result('FAIL', 'CLOCK_ORDER', sample=index)
         if s['latency_ns'] != s['visible_mono_ns'] - s['start_mono_ns']:
@@ -103,6 +119,17 @@ def _terminal_p95(kind, samples, renderer):
             return result('FAIL', 'DUPLICATE_SAMPLE', size=s['size'], sample=index)
         ids[s['size']].add(s['id'])
         latencies[s['size']].append(s['latency_ns'])
+    sent_ids = {}
+    for size in TERMINAL_SIZES:
+        values = sent[size]
+        if not isinstance(values, list) or any(not (_int(v) or isinstance(v, str)) for v in values) \
+                or len(set(values)) != len(values):
+            return result('FAIL', 'OBSERVATION_INVALID', error='sent ids must be unique int or str values')
+        sent_ids[size] = set(values)
+    for size in TERMINAL_SIZES:
+        if sent_ids[size] != ids[size]:
+            return result('FAIL', 'SAMPLE_LOST', kind=kind, size=size, missing=len(sent_ids[size] - ids[size]),
+                          unknown=len(ids[size] - sent_ids[size]))
     counts = {size: len(v) for size, v in latencies.items()}
     if any(n < MIN_SAMPLES_PER_SIZE for n in counts.values()):
         return result('FAIL', 'SAMPLE_COUNT', kind=kind, counts=counts, minimum=MIN_SAMPLES_PER_SIZE)
@@ -114,11 +141,13 @@ def _terminal_p95(kind, samples, renderer):
 
 
 def rss_bounds(ticks: list[dict]) -> dict:
-    """AC-064-02 RSS from 100 ms VmRSS ticks {phase: idle|active, t_mono_ns, source, host: {pid, start_time,
-    vm_rss_kib}, tui: {...}}. Idle: every tick's host+TUI <= 150 MiB (each <= 150 MiB follows: RSS > 0 is enforced).
-    Active: every tick's host and TUI each <= 256 MiB. Coverage per phase: at least duration/interval ticks spanning at
-    least duration - interval (idle 100 over 9.9 s, active 600 over 59.9 s); the largest gap is recorded, not judged
-    (the spec gives no tolerance). A host restart is a new (pid, start_time) identity, listed per role."""
+    """AC-064-02 RSS from VmRSS ticks {phase: idle|active, t_mono_ns, source, host: {pid, start_time, vm_rss_kib},
+    tui: {...}}. Idle: every tick's host+TUI <= 150 MiB (each <= 150 MiB follows: RSS > 0 is enforced). Active: every
+    tick's host and TUI each <= 256 MiB. Coverage per phase is derived from CR-028's "活动60s、idle10s，100ms采样" (lead
+    ruling R-101/R-102), not a tick count: span >= duration - interval (9.9 s idle, 59.9 s active); every adjacent gap
+    <= 2 x 100 ms (a wider gap leaves a peak unobserved); mean interval <= 1.05 x 100 ms, i.e.
+    (count - 1) * 21 * interval >= span * 20. RSS_COVERAGE names the failed part: span, gap or rate. A host restart is
+    a new (pid, start_time) identity, listed per role."""
     try:
         return _rss_bounds(ticks)
     except _INVALID as exc:
@@ -149,11 +178,19 @@ def _rss_bounds(ticks):
     detail = {}
     for phase, seen in phases.items():
         times = [t['t_mono_ns'] for t in seen]
-        span = times[-1] - times[0] if times else 0
-        gap = max((b - a for a, b in zip(times, times[1:])), default=0)
-        need = RSS_PHASE_NS[phase] // RSS_INTERVAL_NS
-        if len(seen) < need or span < RSS_PHASE_NS[phase] - RSS_INTERVAL_NS:
-            return result('FAIL', 'RSS_COVERAGE', phase=phase, count=len(seen), minimum=need, span_ns=span)
+        span = times[-1] - times[0] if len(times) >= 2 else 0
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        gap = max(gaps, default=0)
+        # Derived: duration - interval; 2 x interval; 1.05 x interval via (count-1)*21*interval >= span*20.
+        minimum_span = RSS_PHASE_NS[phase] - RSS_INTERVAL_NS
+        if span < minimum_span:
+            return result('FAIL', 'RSS_COVERAGE', part='span', phase=phase, count=len(seen), span_ns=span,
+                          minimum_span_ns=minimum_span, max_gap_ns=gap)
+        if any(g > 2 * RSS_INTERVAL_NS for g in gaps):
+            return result('FAIL', 'RSS_COVERAGE', part='gap', phase=phase, count=len(seen), span_ns=span,
+                          max_gap_ns=gap, limit_gap_ns=2 * RSS_INTERVAL_NS)
+        if (len(seen) - 1) * 21 * RSS_INTERVAL_NS < span * 20:
+            return result('FAIL', 'RSS_COVERAGE', part='rate', phase=phase, count=len(seen), span_ns=span, max_gap_ns=gap)
         detail[phase] = {'count': len(seen), 'span_ns': span, 'max_gap_ns': gap}
     idle_total = max(t['host']['vm_rss_kib'] + t['tui']['vm_rss_kib'] for t in phases['idle'])
     detail['idle'].update(max_total_kib=idle_total, **{f'max_{role}_kib': max(t[role]['vm_rss_kib'] for t in phases['idle'])
@@ -172,7 +209,8 @@ def coalesce_windows(windows: list[dict], facts: dict) -> dict:
     """AC-015-05 coalescing windows {opened_mono_ns, closed_mono_ns, bytes, key_events: {tool, decision, acceptance}},
     in order and not overlapping. Each window lasts <= 50 ms and holds <= 16 KiB. `facts`: key_events (the load's
     committed boundary events per kind, each >= 1), keys_sent/keys_seen and submits_sent/submits_committed (ids):
-    every key seen exactly once, every submit committed exactly once."""
+    every key seen exactly once, every submit committed exactly once. submits_sent empty is SUBMITS_MISSING (R-105):
+    the load submits at least once, so 'no duplicate submit' is observed rather than vacuous."""
     try:
         return _coalesce_windows(windows, facts)
     except _INVALID as exc:
@@ -219,6 +257,8 @@ def _coalesce_windows(windows, facts):
     for kind in KEY_EVENTS:
         if expected[kind] < 1 or seen[kind] != expected[kind]:
             return result('FAIL', 'KEY_EVENT_COUNT', kind=kind, expected=expected[kind], seen=seen[kind])
+    if not submits_sent:
+        return result('FAIL', 'SUBMITS_MISSING')
     for sent, got, (lost, duplicate, unexpected) in (
             (keys_sent, keys_seen, ('KEY_LOST', 'KEY_DUPLICATE', 'KEY_UNEXPECTED')),
             (submits_sent, committed, ('SUBMIT_LOST', 'DUPLICATE_SUBMIT', 'SUBMIT_UNEXPECTED'))):
@@ -237,14 +277,15 @@ def _ref_ok(ref) -> bool:
         return False
     path = ref['path']
     return isinstance(path, str) and bool(path) and not path.startswith('/') and '..' not in path.split('/') \
-        and isinstance(ref['sha256'], str) and bool(SHA256.match(ref['sha256'])) and _int(ref['lines']) and ref['lines'] >= 0
+        and isinstance(ref['sha256'], str) and SHA256.fullmatch(ref['sha256']) is not None and _int(ref['lines']) and ref['lines'] >= 0
 
 
 def measured_row(test_id: str, subscenario: str, path: str, decision: dict, files: list[dict]) -> dict:
     """One evaluated release row in collect.release_data's shape, dict(decision, test_id, subscenario, path), plus
     `samples`: the evidence-relative path, sha256 and line count of each raw sample file it was judged from (refs the
     caller verified with collect.checked_file). A PASS without sample digests is FAIL SAMPLE_DIGEST_MISSING; a
-    malformed ref is FAIL SAMPLE_REF_INVALID (a FAIL's own reason kept as `cause`). A caller error (foreign TEST id,
+    malformed ref is FAIL SAMPLE_REF_INVALID (sha256 via fullmatch; a trailing newline fails). A FAIL decision's reason
+    is kept as `failed_reason` and does not overwrite a `cause` the decision already carries (R-108). A caller error (foreign TEST id,
     bad token, a decision that is not PASS or FAIL with reason iff FAIL) raises ValueError."""
     if test_id not in OWNED:
         raise ValueError(f'{test_id!r} is not one of {OWNED}')
@@ -257,9 +298,11 @@ def measured_row(test_id: str, subscenario: str, path: str, decision: dict, file
         raise ValueError(f'not a PASS/FAIL decision of derive.result: {decision!r}'[:300])
     row = dict(decision, test_id=test_id, subscenario=subscenario, path=path)
     if not isinstance(files, list) or not all(_ref_ok(f) for f in files):
-        cause = {'cause': decision['reason']} if decision.get('reason') else {}
         row = {k: v for k, v in row.items() if k != 'reason'}
-        return dict(row, status='FAIL', reason='SAMPLE_REF_INVALID', samples=[], **cause)
+        row.update(status='FAIL', reason='SAMPLE_REF_INVALID', samples=[])
+        if decision.get('reason'):
+            row['failed_reason'] = decision['reason']
+        return row
     row['samples'] = [dict(f) for f in files]
     if row['status'] == 'PASS' and not files:
         row.update(status='FAIL', reason='SAMPLE_DIGEST_MISSING')
