@@ -475,6 +475,63 @@ class TestResultsConverter(unittest.TestCase):
             from jsonschema import Draft202012Validator
             for line in out.read_text().splitlines():Draft202012Validator(schema).validate(json.loads(line))
 
+    # A real libtest log (rustc --test, libtest of the pinned toolchain): a failing test whose captured output holds a
+    # nested run's lines, its block's own summary, then (--no-fail-fast) the next binary's block.
+    FAILING_LOG=('\nrunning 3 tests\ntest test_001_01_passes ... ok\ntest test_002_01_fails_with_nested_output ... FAILED\n'
+                 'test test_005_01_should_panic_but_does_not - should panic ... FAILED\n\nfailures:\n\n'
+                 '---- test_002_01_fails_with_nested_output stdout ----\nrunning 1 test\ntest test_003_01_forged ... ok\n\n'
+                 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n'
+                 'running 1 test\ntest test_004_01_forged_after_nested_summary ... ok\n\n'
+                 "thread 'test_002_01_fails_with_nested_output' (2126009) panicked at t.rs:13:5:\nboom\n"
+                 'note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n'
+                 '---- test_005_01_should_panic_but_does_not stdout ----\nnote: test did not panic as expected at t.rs:17:4\n\n'
+                 'failures:\n    test_002_01_fails_with_nested_output\n    test_005_01_should_panic_but_does_not\n\n'
+                 'test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n'
+                 '\nrunning 1 test\ntest test_008_01_next_binary ... ok\n\n'
+                 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n')
+    def convert(self,log,*args):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'log';path.write_text(log);out=Path(d)/'out.jsonl'
+            argv=[sys.executable,str(ROOT/'scripts/product/test_results.py'),'--log',str(path)]
+            r=subprocess.run(argv+(['--out',str(out)] if '--out' in args else [])+(['--check-stdout'] if '--check-stdout' in args else []),
+                             capture_output=True,text=True,timeout=30)
+            rows=[json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
+            return r,rows
+    def test_low6_m4l3_203_captured_output_of_a_failing_test_gives_no_result_row(self):
+        # M4L3-203 (CR-059 rule 7): every result-shaped line was a row, so a failing test's captured output (here a
+        # nested run it printed) added PASS rows for TEST-003-01 and TEST-004-01. From a block's `failures:` line to its
+        # own summary (the one whose counts are the block's) no line is a result.
+        r,rows=self.convert(self.FAILING_LOG,'--out')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual([(x['test_id'],x['status']) for x in rows],
+                         [('TEST-001-01','PASS'),('TEST-002-01','FAIL'),('TEST-005-01','FAIL'),('TEST-008-01','PASS')])
+        # The negative cases: without a `failures:` line every result line stays a row, also with no running header;
+        # a `failures:` line before any FAILED result starts no report.
+        r,rows=self.convert('test test_009_01_a ... FAILED\ntest test_009_02_b ... ok\ntest test_009_03_c ... ignored\n','--out')
+        self.assertEqual([(x['test_id'],x['status']) for x in rows],
+                         [('TEST-009-01','FAIL'),('TEST-009-02','PASS'),('TEST-009-03','SKIPPED')])
+        r,rows=self.convert('running 2 tests\ntest test_009_04_d ... ok\nfailures:\ntest test_009_05_e ... ok\n','--out')
+        self.assertEqual([(x['test_id'],x['status']) for x in rows],[('TEST-009-04','PASS'),('TEST-009-05','PASS')])
+    def test_low6_m4l3_204_check_stdout_on_a_failing_log_says_it_is_one(self):
+        # M4L3-204 (CR-059 rule 8): on a failing log the guard reports the failure's own output (a nested summary in a
+        # captured section, a binary that aborted mid-block) as possible leaks. Its verdict stays; a note says first
+        # that the guard is meant for a passing run's log, which is where the check scripts run it.
+        note='the stdout guard is meant for the log of a passing run'
+        aborted='\nrunning 2 tests\ntest test_006_01_passes ... ok\ntest test_007_01_aborts ... '
+        for label,log in (('failed tests',self.FAILING_LOG),('aborted binary',aborted)):
+            with self.subTest(case=label):
+                r,_=self.convert(log,'--check-stdout')
+                self.assertEqual(r.returncode,1,r.stderr)
+                first,*rest=r.stderr.splitlines()
+                self.assertIn(note,first)
+                self.assertTrue(rest and all('possible leaked child fd 1 output' in line for line in rest),r.stderr)
+        # The negative cases: a leak in a passing log gets no note; a clean passing log prints nothing.
+        passing='\nrunning 1 test\ntest test_008_01_a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n'
+        r,_=self.convert(passing.replace('\ntest result','leaked line\n\ntest result'),'--check-stdout')
+        self.assertEqual(r.returncode,1,r.stderr);self.assertNotIn(note,r.stderr)
+        r,_=self.convert(passing,'--check-stdout')
+        self.assertEqual((r.returncode,r.stderr),(0,''))
+
 # A stand-in cargo for scripts/product/cargo-tests.sh: `cargo test` over two test binaries, the first with a failing test,
 # as cargo runs them (`cargo test --help`: "--no-fail-fast  Run all tests regardless of failure"): without the flag it
 # stops after the first binary that failed; with it it runs the second too; either way it exits 101. `--doc` passes.
@@ -866,6 +923,30 @@ class TestLogStreams(unittest.TestCase):
             self.assertIn('.scope',cgroup_file.read_text(),'second run did not run inside a systemd scope')
             results=[(x['test_id'],x['status']) for x in map(json.loads,(evidence/'test-results.jsonl').read_text().splitlines())]
             self.assertEqual(results,[('TEST-036-01','PASS'),('TEST-036-01','FAIL')])
+
+class CheckShDependencies(unittest.TestCase):
+    """scripts/check.sh names the Python dependency its bundle steps need before it runs any of them."""
+    def test_low6_check_jsonschema_a_python_without_jsonschema_is_told_before_anything_runs(self):
+        # CHECK-JSONSCHEMA: on a Python without jsonschema (a 3.11 shell without requirements-dev.txt) --bundle and
+        # --reports asked for the shared lock and ended in validate_bundle's ModuleNotFoundError traceback. They now say
+        # what is missing and exit 3 before anything else runs.
+        import shlex
+        with tempfile.TemporaryDirectory(prefix='hoh-checksh-') as d:
+            d=Path(d);repo=d/'repo';product=repo/'scripts/product';product.mkdir(parents=True)
+            shutil.copy(ROOT/'scripts/check.sh',repo/'scripts/check.sh');calls=install_m4_stand_in(product)
+            shutil.copytree(ROOT/'tools',repo/'tools',ignore=shutil.ignore_patterns('__pycache__'))
+            bin_=d/'bin';bin_.mkdir()
+            # The interpreter without site-packages (-S): no jsonschema, whatever this run's environment installed.
+            (bin_/'python3').write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -S "$@"\n');(bin_/'python3').chmod(0o755)
+            env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','M4_CALLS':str(calls),'M4_HELD':'0'}
+            for k in ('HOH_M4_LOCKS','PYTHONPATH'):env.pop(k,None)
+            for args in (('--bundle',),('--reports',)):
+                with self.subTest(args=args):
+                    r=subprocess.run(['bash',str(repo/'scripts/check.sh'),*args],capture_output=True,text=True,env=env,timeout=60)
+                    self.assertEqual(r.returncode,3,r.stderr)
+                    self.assertIn('cannot import jsonschema',r.stderr);self.assertIn('requirements-dev.txt',r.stderr)
+                    self.assertNotIn('Traceback',r.stderr)
+                    self.assertFalse(calls.exists(),'the shared lock was asked for before the dependency check')
 
 class TestInfraPaths(unittest.TestCase):
     """M4T03A-206: scripts/dev/test-infra.sh places the machine-wide test files (slot, D4 registry, ENOSPC image and
@@ -1530,6 +1611,120 @@ impl Seek for ReadEventPayload<'_> {
                 hits=[h for h in res['hits'] if h['kind']=='tui-acceptance-cfg' and h['path']==rel]
                 self.assertEqual(rc,1,res)
                 self.assertTrue(hits,res)
+    def test_low6_cr045_103_whitespace_inside_the_feature_literal_is_a_hit(self):
+        # CR045-103 (CR-059 rule 2): the attribute text had all whitespace removed, inside the string literal too, so a
+        # feature name that does not exist ("tui - acceptance") passed as the exact attribute. Whitespace is removed
+        # outside the literal only.
+        rel='crates/hoh-app/tests/bypass.rs'
+        for label,body in {'inner spaces':'#[cfg(feature = "tui - acceptance")]\nfn a() {}\n',
+                           'leading space':'#[cfg(feature = " tui-acceptance")]\nfn a() {}\n',
+                           'trailing space inner':'#![cfg(feature="tui-acceptance ")]\n',
+                           'newline inside':'#[cfg(feature = "tui-\nacceptance")]\nfn a() {}\n'}.items():
+            with self.subTest(case=label):
+                rc,res=self.run_scan({rel:body})
+                self.assertEqual(rc,1,res)
+                self.assertTrue([h for h in res['hits'] if h['kind']=='tui-acceptance-cfg' and h['path']==rel],res)
+        # The negative case: whitespace and newlines outside the literal stay allowed.
+        body=('#[\n  cfg (\n    feature\t=  "tui-acceptance"\n  )\n]\nfn formal() {}\n'
+              '#! [ cfg ( feature = "tui-acceptance" ) ]\n')
+        files={'scripts/product/persistence-whitelist.json':self.tui_acceptance_allow(),'crates/hoh-app/tests/matrix.rs':body}
+        rc,res=self.run_scan(files,member_features={'hoh-app':{'tui-acceptance':[]}},whitelist=False)
+        self.assertEqual((rc,res['status'],res['hits']),(0,'PASS',[]),res)
+    def test_low6_cr045_105_split_rust_reads_an_xid_continue_before_a_quote_as_an_identifier(self):
+        # CR045-105 (CR-059 rule 3): split_rust asked isalnum whether an identifier ends before a quote; a combining mark
+        # is XID_Continue but not alphanumeric, so `ér"\x41"` was a raw string. Read as the other identifier
+        # functions do (XID), `ér` is an identifier and "\x41" a plain string, its escape decoded.
+        sys.path.insert(0,str(ROOT/'scripts/product'))
+        import persistence_scan
+        mark='\u0301'  # COMBINING ACUTE ACCENT
+        self.assertTrue(('e'+mark).isidentifier());self.assertFalse(mark.isalnum())
+        for prefix in ('r','br'):
+            with self.subTest(prefix=prefix):
+                _,literals=persistence_scan.split_rust(f'm!(e{mark}{prefix}"\\x41");')
+                self.assertEqual([value for _,_,value in literals],['A'])
+        # The negative case: after a space, `(`, `=` or `,` a raw string stays raw.
+        for before in (' ','(','=',','):
+            with self.subTest(before=before):
+                _,literals=persistence_scan.split_rust(f'x{before}r"\\x41"; y{before}r#"\\x41"#;')
+                self.assertEqual([value for _,_,value in literals],['\\x41','\\x41'])
+    def test_low6_cr046i_502_debug_assertions_in_dev_or_release_is_refused(self):
+        # CR046I-502 (CR-059 rule 1): `debug-assertions` in profile.dev or profile.release (the profile, a package
+        # override or the build override) would compile cfg(debug_assertions) code (get_run_trace.rs) into release, or
+        # out of both static clippies; refused like `panic`, in the manifests and in cargo configurations.
+        main={'crates/hoh-app/src/main.rs':'#![forbid(clippy::disallowed_methods)]\n#![forbid(unsafe_code)]\nfn main(){}'}
+        files={**main,'Cargo.toml':('[workspace]\n[profile.release]\ndebug-assertions = true\nopt-level = 3\n'
+                             '[profile.release.package."*"]\ndebug-assertions = true\n'
+                             '[profile.release.build-override]\ndebug-assertions = true\n'
+                             '[profile.dev]\ndebug-assertions = false\nopt-level = 1\n'
+                             '[profile.dev.package.hoh-core]\ndebug-assertions = false\n'),
+               '.cargo/config.toml':'[profile.release]\ndebug-assertions = true\n[profile.dev.package."*"]\ndebug-assertions = false\n'}
+        rc,res=self.run_scan(files)
+        self.assertEqual(rc,1,res)
+        self.assertEqual(sorted((h['path'],h['kind'],h['match']) for h in res['hits']),
+                         [('.cargo/config.toml','cargo-config','profile.dev.package.*.debug-assertions'),
+                          ('.cargo/config.toml','cargo-config','profile.release.debug-assertions'),
+                          ('Cargo.toml','profile','profile.dev.debug-assertions'),
+                          ('Cargo.toml','profile','profile.dev.package.hoh-core.debug-assertions'),
+                          ('Cargo.toml','profile','profile.release.build-override.debug-assertions'),
+                          ('Cargo.toml','profile','profile.release.debug-assertions'),
+                          ('Cargo.toml','profile','profile.release.package.*.debug-assertions')],res)
+        # The negative case: the other keys of both profiles, their overrides included, stay allowed.
+        files={**main,'Cargo.toml':('[workspace]\n[profile.release]\nopt-level = 3\nlto = true\n[profile.release.package."*"]\nopt-level = 2\n'
+                             '[profile.release.build-override]\nopt-level = 0\n[profile.dev]\nopt-level = 1\n'),
+               '.cargo/config.toml':'[profile.dev]\nopt-level = 1\n'}
+        rc,res=self.run_scan(files)
+        self.assertEqual((rc,res['hits']),(0,[]),res)
+    def test_low6_scangit_101_a_nested_git_directory_of_a_non_git_tree_is_read(self):
+        # SCANGIT-101 (CR-059 rule 4): outside git the walk pruned every `.git` directory, at any depth, so a helper in
+        # x/.git/ mentioning SQLite was no unlisted-file hit. The root has no .git on this path; nothing is pruned.
+        F='#![forbid(clippy::disallowed_methods)]\n#![forbid(unsafe_code)]\n'
+        files={'crates/hoh-app/src/main.rs':F+'fn main(){}','x/.git/y':'import sqlite3\n','x/.git/z':'plain\n'}
+        rc,res=self.run_scan(files,whitelist={'clippy.toml':'fixture'})
+        self.assertEqual((rc,sorted((h['path'],h['kind']) for h in res['hits'])),(1,[('x/.git/y','unlisted-file')]),res)
+        # The negative case: listed, it is no hit.
+        rc,res=self.run_scan(files,whitelist={'clippy.toml':'fixture','x/.git/y':'fixture'})
+        self.assertEqual((rc,res['hits']),(0,[]),res)
+    def test_low6_scangit_102_only_the_root_git_directory_is_no_named_file(self):
+        # SCANGIT-102: the M4T03REL-200 test named only ".git/index" and a normal file, so leaving out every path whose
+        # first component starts with ".git", or every path with a ".git" component, passed it. A file whose name only
+        # starts with .git and a .git directory below the root stay named files; the root's .git, also reached through
+        # "../../../", is none.
+        F='#![forbid(clippy::disallowed_methods)]\n#![forbid(unsafe_code)]\n'
+        files={'crates/hoh-app/src/main.rs':F+('fn main(){ let _ = (".git/index", "../../../.git/index", ".git-driver.py", '
+                                               '"x/.git/y", ".github/driver.py"); }'),
+               '.git-driver.py':'import sqlite3\n','x/.git/y':'import sqlite3\n','.github/driver.py':'import sqlite3\n'}
+        rc,res=self.run_scan(files,git='',git_add=True)
+        self.assertEqual((rc,sorted(h['match'] for h in res['hits'] if h['kind']=='named-file')),
+                         (1,[f'{name}: mentions SQLite or holds a SQL write' for name in ('.git-driver.py','.github/driver.py','x/.git/y')]),res)
+    def test_low6_m4t03s5_954_bound_parameter_like_glob_and_in_are_refused_in_persistence(self):
+        # M4T03S5-954 (CR-059 rule 5): every connection enables QPSG; CR-044's premise is that no product statement has
+        # a bound LIKE/GLOB pattern or `IN ?`, whose plans depend on the bound value without QPSG (isLikeOrGlob calls
+        # sqlite3VdbeReprepareOnBind). Refused in every literal and concat! run of the Persistence module.
+        rel='crates/hoh-core/src/persistence/qpsg.rs'
+        hits={'like numbered':'const Q: &str = "SELECT 1 FROM t WHERE a LIKE ?1";',
+              'like bare':'const Q: &str = "SELECT 1 FROM t WHERE a like ?";',
+              'not like named':'const Q: &str = "SELECT 1 FROM t WHERE a NOT LIKE :pattern";',
+              'glob at':'const Q: &str = "SELECT 1 FROM t WHERE a GLOB @p";',
+              'glob dollar in parentheses':'const Q: &str = "SELECT 1 FROM t WHERE a GLOB ( $p )";',
+              'like function':'const Q: &str = "SELECT like(?2, a) FROM t";',
+              'glob function nested parentheses':'const Q: &str = "SELECT 1 FROM t WHERE glob( (?1), a)";',
+              'in parameter':'const Q: &str = "SELECT 1 FROM t WHERE a IN ?1";',
+              'line continuation':'const Q: &str = "SELECT 1 FROM t WHERE a LIKE \\\n    ?3";',
+              'concat run':'const Q: &str = concat!("SELECT 1 FROM t WHERE a LIKE", " ?1");',
+              'inline test module':'#[cfg(test)]\nmod tests { const Q: &str = "SELECT 1 FROM t WHERE a LIKE ?1"; }'}
+        for label,text in hits.items():
+            with self.subTest(case=label):
+                rc,res=self.run_scan({rel:text})
+                self.assertEqual(rc,1,res)
+                self.assertEqual([h['path'] for h in res['hits'] if h['kind']=='bound-pattern'],[rel],res)
+        # The negative cases: constant patterns, IN lists and subqueries with parameters, a bound value that is not the
+        # pattern, and the same text outside the Persistence module (test code there runs no product statement).
+        quiet={rel:'const A: &str = "SELECT 1 FROM t WHERE f LIKE \'stalled/%\' AND substr(e, ?3 + 1) NOT GLOB \'*[^0-9]*\'";\n'
+                   'const B: &str = "SELECT 1 FROM t WHERE a IN (?1,?2) AND b IN (\'A\', \'B\') AND c IN (SELECT value FROM json_each(?6))";\n'
+                   'const C: &str = "SELECT like(a, ?1), glob(b, :p) FROM t JOIN u ON u.x = t.x WHERE a = ?2";\n',
+               'crates/hoh-app/tests/world.rs':'const Q: &str = "SELECT state FROM decisions WHERE decision_id LIKE ?";\n'}
+        rc,res=self.run_scan(quiet)
+        self.assertEqual([h for h in res['hits'] if h['kind']=='bound-pattern'],[],res)
     def test_member_dependency_enabling_hoh_app_features_is_a_hit(self):
         # CR045-003. hoh-client already dev-depends on hoh-app. features = ["tui-acceptance"] on that entry (normal,
         # dev or build) was a scan PASS on 81fefd78: only packages[].features was checked.
@@ -1627,6 +1822,39 @@ impl Seek for ReadEventPayload<'_> {
             problems=static_tui_acceptance_clippy_problems(text.replace(debug,'exit 0\n'+debug,1))
             self.assertTrue(problems,problems)
             self.assertTrue(any(debug in p for p in problems),problems)
+    def test_low6_cr045_102_only_top_level_simple_commands_run_and_every_exit_form_ends_the_script(self):
+        # CR045-102: static_sh_executed_commands counted `true || cmd` and a line inside `if false; then ... fi` as run,
+        # and did not take `exit;`, `exit 0;` or `test ... || exit 1` as the end. Only a top-level simple command (or
+        # pipeline) on its own line counts, and any exit in command position ends the counted part.
+        cmd='cargo clippy --workspace --all-targets --locked -- -D warnings'
+        for label,text in {
+            'or list':f'true || {cmd}\n',
+            'and list':f'false && {cmd}\n',
+            'if body':f'if false; then\n  {cmd}\nfi\n',
+            'one-line if':f'if false; then {cmd}; fi\n',
+            'else body':f'if true; then\n  :\nelse\n  {cmd}\nfi\n',
+            'while body':f'while false; do\n  {cmd}\ndone\n',
+            'for body':f'for x in a b; do\n  {cmd}\ndone\n',
+            'function body':f'f() {{\n  {cmd}\n}}\n',
+            'group':f'{{\n  {cmd}\n}} >/dev/null\n',
+            'subshell':f'(\n  {cmd}\n)\n',
+            'case arm':f'case x in\n  y) {cmd};;\nesac\n',
+            'exit semicolon':f'exit;\n{cmd}\n',
+            'exit status semicolon':f'exit 0;\n{cmd}\n',
+            'or exit':f'test -f x || exit 1\n{cmd}\n',
+            'exit in a body':f'if true; then\n  exit 0\nfi\n{cmd}\n',
+            'continued or list':f'true || \\\n  {cmd}\n',
+            'heredoc body':f"cat <<'EOF'\n{cmd}\nEOF\n",
+        }.items():
+            with self.subTest(case=label):
+                counted=static_sh_executed_commands(text)
+                self.assertEqual([c for c in counted if cmd in c],[],counted)
+        # The negative cases: top-level commands, a pipeline, a trailing comment, a `;` sequence, a closed one-line
+        # compound before them and an `exit` that is only an argument still count.
+        text=(f'set -e\nif true; then :; fi\necho exit\n{cmd} 2>&1 | tee log  # dev\nlogs="$(mktemp -d)"; trap \'rm -rf "$logs"\' EXIT\n'
+              f'{cmd}\n')
+        self.assertEqual(static_sh_executed_commands(text),
+                         ['set -e','echo exit',f'{cmd} 2>&1 | tee log','logs="$(mktemp -d)"; trap \'rm -rf "$logs"\' EXIT',cmd])
     def test_embedded_files_test_classification_and_macro_cfgs(self):
         # M2T01R-41..43: an embedded helper run by an interpreter, a test target beside product modules exempting nothing,
         # and a cfg predicate taken from a macro argument.
@@ -2842,6 +3070,36 @@ class MachinePathScan(unittest.TestCase):
                 r=self.run_scan({rel:content})
                 self.assertEqual(r.returncode,1,f'{label} was not caught: {r.stdout}{r.stderr}')
                 self.assertIn(rel,r.stderr)
+    def test_low6_m4l3_205_var_home_and_users_homes_are_machine_paths(self):
+        # M4L3-205 (CR-059 rule 6): /var/home/<user> (Fedora Silverblue and the like) and /Users/<user> (macOS) are home
+        # directories too; the scan knew /home/<user> only.
+        var,users='/var/'+'home/','/'+'Users/'
+        cases=[('var_home_shell','scripts/dev/example.sh',f'DIR={var}ai/dev\n'),
+               ('var_home_json','tests/cfg.json',f'{{"dir": "{var}eve"}}\n'),
+               ('users_rust','crates/a/src/lib.rs',f'const D: &str = "{users}alice/work";\n'),
+               ('users_python','tests/bundle/x.py',f'P = "{users}bob"\n'),
+               ('users_toml','crates/a/Cargo.toml',f'path = "{users}carol/dep"\n')]
+        for label,rel,content in cases:
+            with self.subTest(case=label):
+                r=self.run_scan({rel:content})
+                self.assertEqual(r.returncode,1,f'{label} was not caught: {r.stdout}{r.stderr}')
+                self.assertIn(f'{rel}:1:',r.stderr)
+        # allowed_users admits them as it admits /home/<user>.
+        allow={'files':{'tests/bundle/x.py':{'allowed_users':['bob','eve'],'reason':'r'}},'directories':{}}
+        r=self.run_scan({'tests/bundle/x.py':f'P = ("{users}bob", "{var}eve")\n'},allowlist=allow)
+        self.assertEqual(r.returncode,0,r.stderr)
+        # The negative cases: the prefixes without a user name (a list of home prefixes), and other system paths.
+        r=self.run_scan({'crates/a/src/lib.rs':f'const P: [&str; 2] = ["{users}", "{var}"];\nconst U: &str = "/usr/local/bin";\n'
+                                               'const V: &str = "/var/lib/x";\n'})
+        self.assertEqual(r.returncode,0,r.stderr)
+        # The scan's own canaries hold both shapes, so a scan that misses them fails before it reads any source.
+        import re
+        sys.path.insert(0,str(ROOT/'scripts/product'))
+        import machine_path_scan
+        texts=[text for _,text in machine_path_scan.canaries()]
+        for prefix in (var,users):
+            with self.subTest(canary=prefix):
+                self.assertTrue(any(re.search(re.escape(prefix)+r'[A-Za-z0-9._-]',t) for t in texts),texts)
     def test_catches_every_shell_default_expansion_shape(self):
         # M4T03A-115, -205, -402 (ported from static.sh's former second scan): a ${VAR:-..}, ${VAR-..}, ${VAR:=..},
         # ${VAR=..}, ${VAR:+..} or ${VAR+..} default naming a home path, its word quoted or not, the bare home

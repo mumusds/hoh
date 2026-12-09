@@ -245,6 +245,14 @@ class SetupAndLedger(unittest.TestCase):
         self.assertEqual(self.ledger('set','M0-T01','done','--owner','dev','--note','TEST fixture only'),0)
         self.assertEqual(self.ledger('claim','M0-T02','--owner','dev'),0)
         state=load_json(self.root/'.hoh-dev/task-state.json');self.assertEqual(len(state['history']),3);self.assertEqual(self.state('M0-T02')['owner'],'dev')
+    def test_low6_taskboard_set_an_option_between_the_positionals(self):
+        # TASKBOARD-SET: `set T --owner o done` (an option between the positionals) was "unrecognized arguments: done" on
+        # Python 3.11, whose argparse took both optional positionals before the option (3.12+ accept it): CI's
+        # bundle (3.11) and a 3.11 shell. The ledger parses intermixed arguments on every supported Python.
+        self.assertEqual(self.ledger('claim','--owner','dev','M0-T01'),0)
+        self.assertEqual(self.ledger('set','M0-T01','--owner','dev','done','--note','TEST fixture only'),0)
+        self.assertEqual((self.state('M0-T01')['status'],self.state('M0-T01')['note']),('done','TEST fixture only'))
+        self.refused('set','M0-T01','--note','x','running')  # the transition rules still apply to the parsed status
     def refused_with(self,text,*args):
         err=io.StringIO()
         with patch.object(taskboard,'ROOT',self.root),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(err),self.assertRaises(SystemExit):taskboard.main(list(args))
