@@ -732,8 +732,9 @@ def append_only_checks(rel: str, code: str, literals: list[tuple[int, int, str]]
 # Check 9 (M4T03S5-954, CR-059): every connection enables QPSG, whose premise (CR-044) is that no statement's plan
 # depends on a bound value. A LIKE or GLOB pattern that is a bound parameter (the operator's right operand, or the
 # first argument of like()/glob()) and `IN` followed directly by one are such statements: SQLite's isLikeOrGlob marks
-# the parameter for reprepare-on-bind. Bound parameters: ?, ?NNN, :name, @name, $name.
-BOUND_PARAMETER = r'(?:\?\d*|[:@$][A-Za-z_]\w*)'
+# the parameter for reprepare-on-bind. Bound parameters: ?, ?NNN, and :name, @name, $name whose name is any run of
+# identifier characters, a leading digit included (`:1`, `$1`: sqlite3GetToken's CC_VARALPHA/CC_DOLLAR, LOW6-R-102).
+BOUND_PARAMETER = r'(?:\?\d*|[:@$]\w+)'
 BOUND_PATTERN = re.compile(r'\b(?:LIKE|GLOB)\s*(?:\(\s*)*' + BOUND_PARAMETER + r'|\bIN\s*' + BOUND_PARAMETER, re.IGNORECASE)
 
 
