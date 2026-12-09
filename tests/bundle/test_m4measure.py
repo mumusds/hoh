@@ -4206,9 +4206,11 @@ class TerminalLatencyJudgement(unittest.TestCase):
                 s.update(over);out.append(s)
         return out
 
-    def judge(self,kind,samples,renderer=RENDERER):
+    def judge(self,kind,samples,renderer=RENDERER,sent=None,timer=None):
         import judge
-        return judge.terminal_p95(kind,samples,renderer)
+        if timer is None:timer=self.TIMER
+        if sent is None:sent=self.sent_of(samples if isinstance(samples,list) else [])
+        return judge.terminal_p95(kind,samples,renderer,sent,timer)
 
     def test_p95_rank_is_nearest_rank_ceil(self):
         import judge,math

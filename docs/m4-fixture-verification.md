@@ -86,19 +86,20 @@ phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::p
 ## 判定函数（M4-T10 S0，`judge.py`）
 
 `scripts/product/m4measure/judge.py` 为 T05/T07/T10 之后的 release 子例提供纯判定函数：只读调用方已核验
-（`collect.checked_file`）并解析的记录，不访问文件、进程或时钟，均返回 `derive.result()`。缺失、格式不符或样本不足一律 FAIL
-并带原因，不会以更少的样本 PASS。阈值与最少样本数是取自 AC 原文的模块常量，不是参数，驱动不能调低。S0 不登记义务：
+（`collect.checked_file`）并解析的记录，不访问文件、进程或时钟。`terminal_p95`、`rss_bounds`、`coalesce_windows` 返回
+`derive.result()`。`p95_rank` 与 `p95` 返回整数。`measured_row` 返回 release 行（引用不合法，或 PASS 没有摘要时，把该行改成
+FAIL）。`descriptors` 返回样本描述列表。缺失、格式不符或样本不足一律 FAIL 并带原因，不会以更少的样本 PASS。AC 原文写明的阈值
+（输入 100 ms、事件 500 ms、每尺寸 1000 样本、150 MiB、256 MiB、50 ms、16 KiB）是模块常量，不是参数，驱动不能调低。RSS 覆盖用的
+数字不是 AC 原文，是由 CR-028 §5.1 测量表「活动60s、idle10s，100ms采样」推导的，下表每一处都标「推导」。S0 不登记义务：
 `derive.REQUIRED` 中 TEST-012-01、TEST-015-03、TEST-015-05、TEST-064-01、TEST-064-02 的 release 仍为 `None`（`NOT_DELIVERED`），
 这里构造的行在后续切片把子例写入 `REQUIRED` 之前不会成为 release PASS。组件自测不是任何 AC 的验收。
 
 | 函数 | 判定 | 规格来源 |
 | --- | --- | --- |
-| `p95_rank(n)`、`p95(values)` | 升序第 ceil(0.95×N) 项（从 1 计），全部样本参与，冷启动与慢样本都保留 | CR-028 §5.1 末段；ADR-042 决定 2；与 `derive.py` 的 `sse_fast` 同一定义 |
-| `terminal_p95(kind, samples, renderer)` | 80×24 与 180×40 各 ≥1000 个不重复样本（按 kind 与尺寸分别计）；`input` p95 ≤100 ms，`event` p95 ≤500 ms；可见时刻须来自外层终端（`clock=outer_pty`），计时进程的 (pid, start_time) 不能是 renderer 的。原因：`SAMPLE_COUNT`、`DUPLICATE_SAMPLE`、`RENDERER_CLOCK`、`CLOCK_ORDER`、`LATENCY_INVALID`、`LATENCY` | AC-015-05、AC-064-02；ADR-042 §9 |
-| `rss_bounds(ticks)` | 只收 `/proc/<pid>/status` 的 VmRSS（`memory.current` 为 `RSS_SOURCE`）；每个 tick 同时有 host 与 TUI（否则 `RSS_SAMPLE_MISSING`）；idle 每个 tick host+TUI ≤150 MiB（`RSS_IDLE`），active 每个 tick host、TUI 各 ≤256 MiB（`RSS_ACTIVE`）；idle ≥100 个 tick 且跨度 ≥9.9 s，active ≥600 个且跨度 ≥59.9 s（`RSS_COVERAGE`）；host 重启的新 (pid, start_time) 按角色列出 | AC-064-02；CR-028 §5.1 观测与计数及测量表（活动 60 s、idle 10 s、100 ms 采样） |
-| `coalesce_windows(windows, facts)` | 窗口有序、不重叠；每个 ≤50 ms（`WINDOW_TIME`）且 ≤16 KiB（`WINDOW_BYTES`）；tool/decision/acceptance 各 ≥1 且窗口合计等于已提交数（`KEY_EVENT_COUNT`）；每个键恰好出现一次、每次提交恰好提交一次（`KEY_LOST`、`KEY_DUPLICATE`、`KEY_UNEXPECTED`、`SUBMIT_LOST`、`DUPLICATE_SUBMIT`、`SUBMIT_UNEXPECTED`） | AC-015-05；CR-028 §5.1 测量表 |
-| `measured_row(test_id, subscenario, path, decision, files)`、`descriptors(row)` | `collect.release_data` 的 release 行形状加 `samples`（每个原始样本文件的证据目录相对路径、sha256、行数）；无摘要的 PASS 为 FAIL `SAMPLE_DIGEST_MISSING`，引用不合法为 FAIL `SAMPLE_REF_INVALID`；`descriptors` 给出 m4-measurements.json 的 `samples` 项 | ADR-042 决定 5 |
+| `p95_rank(n)`、`p95(values)` | 升序第 ceil(0.95×N) 项（从 1 计），全部样本参与，冷启动与慢样本都保留。返回整数，不是 `derive.result()` | CR-028 §5.1 末段；ADR-042 决定 2；与 `derive.py` 的 `sse_fast` 同一定义 |
+| `terminal_p95(kind, samples, renderer, sent, timer)` | 调用方传入该 kind 每个尺寸已发送的 id（`sent`）和外层计时器的 (pid, start_time)（`timer`）。80×24 与 180×40 各 ≥1000 个不重复样本，**input 与 event 都按尺寸分别计**（AC-015-05 Given「80×24与180×40各≥1000样本」；event 不并成一笔总数，最严读法，只会多判 FAIL）。已见集合不等于已发集合为 `SAMPLE_LOST`（丢掉最慢样本，或多出一个未知 id）；发送数与已见数的 1000 下限都保留。`input` p95 ≤100 ms，`event` p95 ≤500 ms。可见时刻须来自外层终端（`clock=outer_pty`），计时进程不能是 renderer；每个样本的 timer 必须等于调用方传入的外层计时器，否则 `CLOCK_SOURCE`。未传入 `sent` 或 `timer` 为 `OBSERVATION_INVALID`。其余原因：`SAMPLE_COUNT`、`DUPLICATE_SAMPLE`、`RENDERER_CLOCK`、`CLOCK_ORDER`、`LATENCY_INVALID`、`LATENCY`、`KIND_UNKNOWN`、`SAMPLE_INVALID` | AC-015-05 Given/Then、AC-064-02；ADR-042 §9；lead 裁定 2026-12-09（R-103、R-104、R-106） |
+| `rss_bounds(ticks)` | 只收 `/proc/<pid>/status` 的 VmRSS（`memory.current` 为 `RSS_SOURCE`）；每个 tick 同时有 host 与 TUI（否则 `RSS_SAMPLE_MISSING`）；格式不符为 `SAMPLE_INVALID`，读数异常为 `OBSERVATION_INVALID`。idle 每个 tick host+TUI ≤150 MiB（`RSS_IDLE`），active 每个 tick host、TUI 各 ≤256 MiB（`RSS_ACTIVE`）。覆盖按阶段判定，三条都是推导，不再用 tick 数下限（旧推导 idle 100、active 600 不是门槛）：跨度 ≥ 阶段时长 − 采样间隔（推导：idle 9.9 s、active 59.9 s）；相邻间隔均 ≤ 2×采样间隔（推导：200 ms；大于两个间隔的缺口观测不到其间的 RSS 峰值）；平均间隔 ≤ 1.05×采样间隔（推导：1.05×100 ms，即 count−1 ≥ span / (1.05×interval)，整数式 (count−1)×21×interval ≥ span×20）。任一条失败为 `RSS_COVERAGE`，并标明失败部分是 span、gap 还是 rate。host 重启的新 (pid, start_time) 按角色列出 | AC-064-02 的 150/256 MiB；覆盖数字推导自 CR-028 §5.1 测量表「活动60s、idle10s，100ms采样」（lead 裁定 2026-12-09，R-101、R-102） |
+| `coalesce_windows(windows, facts)` | 窗口有序、不重叠；每个 ≤50 ms（`WINDOW_TIME`）且 ≤16 KiB（`WINDOW_BYTES`）；没有窗口为 `WINDOWS_MISSING`，窗口记录不合法为 `WINDOW_INVALID`。tool/decision/acceptance 各 ≥1 且窗口合计等于已提交数（`KEY_EVENT_COUNT`）；每个键恰好出现一次（`KEY_LOST`、`KEY_DUPLICATE`、`KEY_UNEXPECTED`）。`submits_sent` 为空为 `SUBMITS_MISSING`（S3 负载至少提交一次，「无重复提交」必须被观测到，不能空过）；否则每次提交恰好提交一次（`SUBMIT_LOST`、`DUPLICATE_SUBMIT`、`SUBMIT_UNEXPECTED`） | AC-015-05；CR-028 §5.1 测量表；空提交为 lead 裁定 2026-12-09（R-105） |
+| `measured_row(test_id, subscenario, path, decision, files)`、`descriptors(row)` | 不是 `derive.result()`：`measured_row` 是 `collect.release_data` 的 release 行形状加 `samples`（每个原始样本文件的证据目录相对路径、sha256、行数），`descriptors` 是 m4-measurements.json 的 `samples` 项。无摘要的 PASS 为 FAIL `SAMPLE_DIGEST_MISSING`。sha256 用 `fullmatch`（64 位十六进制后再跟换行是 `SAMPLE_REF_INVALID`；`collect.NAME` 的 `$` 不在本切片，记入待办）。引用不合法时，原 FAIL 原因放在 `failed_reason`，不覆盖决策里已有的 `cause` | ADR-042 决定 5；lead 裁定 2026-12-09（R-107、R-108） |
 
-尚未判定、留给后续切片：RSS 相邻 tick 的最大间隔只记录（`max_gap_ns`），规格未给容差；“含后台索引完成后的稳态”需要 S2 驱动在
-tick 中记录索引状态；`event` 样本起点在另一个进程的时钟上，boot_id 与时间命名空间的核对仍由调用方做（同 `derive.evaluate` 的
-`CLOCK_IDENTITY`）。
+尚未判定、留给后续切片：「含后台索引完成后的稳态」需要 S2 驱动在 tick 中记录索引状态；`event` 样本起点在另一个进程的时钟上，boot_id 与时间命名空间的核对仍由调用方做（同 `derive.evaluate` 的 `CLOCK_IDENTITY`）。外层计时器读 `start_mono_ns` 的身份由调用方传入（上面的 `timer`），S2/S3 驱动须让读数进程就是这个身份，而不是 renderer 自报起点。`collect.NAME` 仍用 `$`，末尾换行的 token 不在本切片修改。
