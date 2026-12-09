@@ -1,5 +1,6 @@
 //! Shared S4 synchronization. Gates or unanswered questions hold producers; quiescence drains
-//! their preceding writes; S4Hold then rejects the first write during every dependent UI wait.
+//! their preceding writes (for a gated attempt: what its agent wrote before parking, FLAKE-32);
+//! S4Hold then rejects the first write during every dependent UI wait.
 
 use crate::{
     pty::{self, Pty, R},
@@ -14,10 +15,88 @@ const PENDING_SESSION_STARTS: &str = "FROM outbox o JOIN runs r ON r.run_id = o.
        AND o.state <> 'ACKED' AND json_extract(o.payload_json, '$.notice') = 'runtime' \
        AND json_extract(o.payload_json, '$.kind') = 'session.start'";
 
+/// DC-T06S4-HOLD start facts (FLAKE-32): every in-flight attempt of the World that can still
+/// commit a fact. An attempt is held only when it is RUNNING, its scripted agent has parked at a
+/// test gate that is still closed (the agent's own `parked.jsonl` record, written before it
+/// blocks), and the store has committed the public facts of what it wrote before that gate: its
+/// committed parts reach the receive offset of its last pre-gate frame of a kind new to the
+/// attempt (such a frame always publishes, and its drain commits in receive order). The attempt is
+/// RUNNING before its first frame (the start gate opens after the RUNNING commit), so RUNNING
+/// alone proves nothing. Returns (held, unwritten); no unwritten: no in-flight attempt can commit
+/// before the test opens its gate.
+fn start_facts(world: &world::World) -> R<(Vec<serde_json::Value>, Vec<serde_json::Value>)> {
+    let parks = parked(world)?;
+    let inflight = world.rows(
+        "SELECT a.attempt_id, a.state, (SELECT max(p.received_offset) FROM public_native_parts p \
+                                       WHERE p.attempt_id = a.attempt_id) AS committed_offset \
+         FROM attempts a WHERE a.state IN ('PREPARED', 'STARTING', 'RUNNING') ORDER BY a.attempt_id",
+    )?;
+    let (mut held, mut unwritten) = (Vec::new(), Vec::new());
+    for row in inflight {
+        let attempt = row["attempt_id"].as_str().ok_or("in-flight attempt id")?;
+        let committed = row["committed_offset"].as_i64();
+        let park = parks.get(attempt);
+        let gate = park.and_then(|p| p["gate"].as_str());
+        let kinds = park
+            .and_then(|p| p["kinds"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let last_new_kind = (0..kinds.len())
+            .rev()
+            .find(|&at| !kinds[..at].contains(&kinds[at]))
+            .map(|at| at as i64);
+        let reason = if row["state"] != "RUNNING" {
+            Some("not running")
+        } else if park.is_none() {
+            Some("not parked at a test gate")
+        } else if gate.is_none_or(|gate| world.fakes().join(gate).exists()) {
+            Some("its gate is open")
+        } else if last_new_kind.is_some_and(|last| committed.is_none_or(|got| got < last)) {
+            Some("pre-gate public facts not committed")
+        } else {
+            None
+        };
+        let fact = serde_json::json!({
+            "attempt_id": attempt, "state": row["state"], "gate": gate,
+            "pre_gate_kinds": kinds, "last_new_kind_offset": last_new_kind,
+            "committed_offset": committed,
+        });
+        match reason {
+            Some(reason) => unwritten.push(serde_json::json!({"reason": reason, "attempt": fact})),
+            None => held.push(fact),
+        }
+    }
+    Ok((held, unwritten))
+}
+
+/// The last park of each attempt in the scripted agents' `parked.jsonl`. A last line without its
+/// newline is still being appended and is not a record yet; any complete line must parse.
+fn parked(world: &world::World) -> R<std::collections::BTreeMap<String, serde_json::Value>> {
+    let text = match std::fs::read_to_string(world.fakes().join("parked.jsonl")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let mut parks = std::collections::BTreeMap::new();
+    for line in text
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+    {
+        let park: serde_json::Value = serde_json::from_str(line)?;
+        let attempt = park["attempt_id"]
+            .as_str()
+            .ok_or_else(|| format!("park without attempt_id: {line}"))?
+            .to_owned();
+        parks.insert(attempt, park);
+    }
+    Ok(parks)
+}
+
 /// Wait until Commander supervision has settled for `run` (FLAKE-17 / T06S4-105 pattern):
 /// at least `min_iterations` `iteration.completed` events committed, zero PENDING supervisor triggers,
 /// zero open commander tasks, zero in-flight attempts except an optional `held_task` parked on its
-/// gate, `supervisor_cursor.last_handled_seq >= max(seq)` for the run, and zero undisposed
+/// gate with its pre-gate public facts committed ([`start_facts`]),
+/// `supervisor_cursor.last_handled_seq >= max(seq)` for the run, and zero undisposed
 /// `supervisor.output` events. When `expect_end_triggers` is true (all work tasks accepted), also
 /// requires `iteration.completed`, `milestone_ready`, and `release_request` triggers to be HANDLED
 /// with SETTLED commander turns. Every other run must be BLOCKED on its test-controlled
@@ -40,8 +119,8 @@ pub(super) fn s4_await_quiescent(
 }
 
 /// FLAKE-32 probe only: [`s4_await_quiescent_tasks`] for held attempts whose public drains the
-/// probe itself holds. The probe must then show that [`S4Hold::capture`] refuses; nothing else
-/// may use this wait.
+/// probe itself holds, so their start facts cannot be committed and are not waited for. The probe
+/// must then show that [`S4Hold::capture`] refuses; nothing else may use this wait.
 #[allow(dead_code)] // Used by the tui_pty probe, not by m4t06_s4.
 pub(super) fn s4_await_quiescent_tasks_drains_held(
     world: &world::World,
@@ -50,15 +129,42 @@ pub(super) fn s4_await_quiescent_tasks_drains_held(
     min_iterations: i64,
     expect_end_triggers: bool,
 ) -> R {
-    s4_await_quiescent_tasks(world, run, held_tasks, min_iterations, expect_end_triggers)
+    await_quiescent(
+        world,
+        run,
+        held_tasks,
+        min_iterations,
+        expect_end_triggers,
+        false,
+    )
 }
 
+/// [`s4_await_quiescent`] for several held tasks. Also waits until no in-flight attempt of the
+/// World has an unwritten start fact ([`start_facts`]).
 pub(super) fn s4_await_quiescent_tasks(
     world: &world::World,
     run: &str,
     held_tasks: &[&str],
     min_iterations: i64,
     expect_end_triggers: bool,
+) -> R {
+    await_quiescent(
+        world,
+        run,
+        held_tasks,
+        min_iterations,
+        expect_end_triggers,
+        true,
+    )
+}
+
+fn await_quiescent(
+    world: &world::World,
+    run: &str,
+    held_tasks: &[&str],
+    min_iterations: i64,
+    expect_end_triggers: bool,
+    require_start_facts: bool,
 ) -> R {
     let end_clause = if expect_end_triggers {
         format!(
@@ -130,7 +236,14 @@ pub(super) fn s4_await_quiescent_tasks(
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        if world.query(&quiet)? == "1" {
+        // Start facts first: once proven, the held attempts cannot commit before their gates open,
+        // so the quiet read that follows also covers whatever their drains committed.
+        let unwritten = if require_start_facts {
+            start_facts(world)?.1
+        } else {
+            Vec::new()
+        };
+        if unwritten.is_empty() && world.query(&quiet)? == "1" {
             return Ok(());
         }
         if std::time::Instant::now() > deadline {
@@ -154,7 +267,9 @@ pub(super) fn s4_await_quiescent_tasks(
                 world.rows("SELECT run_id, state, config_revision FROM runs ORDER BY run_id")?;
             return Err(format!(
                 "s4 run {run} not quiescent within 60s: pending_triggers={pending} \
-                 inflight={inflight} cursor={cursor} max_seq={max_seq}; runs={runs:?}; pending session.start={pending_starts:?}"
+                 inflight={inflight} cursor={cursor} max_seq={max_seq}; runs={runs:?}; pending session.start={pending_starts:?}; \
+                 unwritten start facts={}",
+                serde_json::to_string(&unwritten)?
             )
             .into());
         }
@@ -174,6 +289,16 @@ pub(super) struct S4Hold<'a> {
 
 impl<'a> S4Hold<'a> {
     pub(super) fn capture(world: &'a world::World, run: &str) -> R<Self> {
+        // Before the snapshot: proven start facts cannot move it; facts committed after the
+        // snapshot but before this check would.
+        let (held_facts, unwritten) = start_facts(world)?;
+        if !unwritten.is_empty() {
+            return Err(format!(
+                "cannot enter S4 hold: unwritten start facts {}",
+                serde_json::to_string(&unwritten)?
+            )
+            .into());
+        }
         let held = Self::read(world, run)?;
         if !held.pending_session_starts.is_empty() {
             return Err(format!(
@@ -183,8 +308,12 @@ impl<'a> S4Hold<'a> {
             .into());
         }
         eprintln!(
-            "S4 hold: run={} max_seq={} run_seq={} pending_session_starts=[] attempts={}",
-            held.run, held.max_seq, held.run_seq, held.attempts
+            "S4 hold: run={} max_seq={} run_seq={} pending_session_starts=[] attempts={} held_start_facts={}",
+            held.run,
+            held.max_seq,
+            held.run_seq,
+            held.attempts,
+            serde_json::to_string(&held_facts)?
         );
         Ok(held)
     }
