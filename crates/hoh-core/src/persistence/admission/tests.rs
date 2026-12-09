@@ -736,3 +736,49 @@ fn guard_testmod_admission_guards_leave_a_test_module_file_out() -> R {
     }
     Ok(())
 }
+
+/// GUARD-TESTMOD fix 1 (CR-058, GTM-R-102): [`sources_in`] returns the classifier's error, naming the file, when a
+/// module declaration carries a `path` attribute, and on the real tree its file set is the classifier's product files
+/// over every crate `src/` under `crates`.
+#[test]
+fn guard_testmod_admission_walker_returns_the_classifier_error_and_reads_its_product_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let fixture = crate::source_tree::write_tree(
+        dir.path(),
+        &[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(test)]\n#[path = \"w.rs\"]\nmod w;\n",
+            ),
+            ("hoh-core/src/w.rs", "pub fn f() {}\n"),
+        ],
+    )?;
+    let err = sources_in(&fixture).unwrap_err().to_string();
+    assert!(
+        err.contains("hoh-core/src/lib.rs:3:")
+            && err.contains("path attribute")
+            && err.contains("mod w"),
+        "{err}"
+    );
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("no crates directory")?;
+    let got: Vec<_> = sources_in(crates)?.into_iter().map(|(p, _)| p).collect();
+    let mut expect = Vec::new();
+    for entry in std::fs::read_dir(crates)? {
+        let src = entry?.path().join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        for path in crate::source_tree::product_files(&src)? {
+            expect.push(path.strip_prefix(crates)?.to_string_lossy().into_owned());
+        }
+    }
+    expect.sort();
+    assert_eq!(
+        got, expect,
+        "admission reads a different set than the classifier"
+    );
+    Ok(())
+}

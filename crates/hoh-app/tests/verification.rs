@@ -3172,28 +3172,38 @@ async fn cr044_201_same_bytes_revision_preserves_all_246_acceptance_rows() -> R 
 /// Product files (relative to `crates/`) with a count.
 type Counts = Vec<(String, usize)>;
 
+/// The product files of the four crates under `crates` that [`acceptance_producers`] reads. Test code is left out by
+/// the guards' one classifier (CR-058).
+fn acceptance_source_files(crates: &Path) -> R<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for name in ["hoh-app", "hoh-agents", "hoh-client", "hoh-core"] {
+        files.extend(common::source_tree::product_files(
+            &crates.join(name).join("src"),
+        )?);
+    }
+    Ok(files)
+}
+
 /// The product files of the four crates under `crates` that call `.record_evidence(` (outside hoh-core) and that
 /// insert into acceptance_results, each with its count, sorted.
 fn acceptance_producers(crates: &Path) -> R<(Counts, Counts)> {
     let mut callers = Vec::new();
     let mut publishers = Vec::new();
-    for name in ["hoh-app", "hoh-agents", "hoh-client", "hoh-core"] {
-        // Test code is left out by the guards' one classifier (CR-058).
-        for path in common::source_tree::product_files(&crates.join(name).join("src"))? {
-            let raw = std::fs::read_to_string(&path)?;
-            let production = raw.split("#[cfg(test)]").next().ok_or("source")?;
-            let compact: String = production.chars().filter(|c| !c.is_whitespace()).collect();
-            let relative = path.strip_prefix(crates)?.to_string_lossy().into_owned();
-            if name != "hoh-core" {
-                let count = compact.matches(".record_evidence(").count();
-                if count > 0 {
-                    callers.push((relative.clone(), count));
-                }
-            }
-            let count = compact.matches("INTOacceptance_results(").count();
+    for path in acceptance_source_files(crates)? {
+        let raw = std::fs::read_to_string(&path)?;
+        let production = raw.split("#[cfg(test)]").next().ok_or("source")?;
+        let compact: String = production.chars().filter(|c| !c.is_whitespace()).collect();
+        let relative = path.strip_prefix(crates)?.to_string_lossy().into_owned();
+        // hoh-core's own `.record_evidence(` calls are the definition, not a new caller (the guard's old loop).
+        if !relative.starts_with("hoh-core/") {
+            let count = compact.matches(".record_evidence(").count();
             if count > 0 {
-                publishers.push((relative, count));
+                callers.push((relative.clone(), count));
             }
+        }
+        let count = compact.matches("INTOacceptance_results(").count();
+        if count > 0 {
+            publishers.push((relative, count));
         }
     }
     callers.sort();
@@ -3224,6 +3234,48 @@ fn guard_testmod_acceptance_producer_guard_leaves_a_test_module_file_out() -> R 
             "declared `{declared}`: {callers:?} {publishers:?}"
         );
     }
+    Ok(())
+}
+
+/// GUARD-TESTMOD fix 1 (CR-058, GTM-R-102): [`acceptance_source_files`] returns the classifier's error, naming the file,
+/// when a module declaration carries a `path` attribute, and on the real tree its file set is the classifier's product
+/// files over the four crates this walker reads.
+#[test]
+fn guard_testmod_acceptance_walker_returns_the_classifier_error_and_reads_its_product_files() -> R {
+    let dir = tempfile::tempdir()?;
+    let crates = common::source_tree::write_tree(
+        dir.path(),
+        &[
+            (
+                "hoh-app/src/lib.rs",
+                "#[cfg(test)]\n#[path = \"w.rs\"]\nmod w;\n",
+            ),
+            ("hoh-app/src/w.rs", "pub fn f() {}\n"),
+        ],
+    )?;
+    let err = acceptance_source_files(&crates).unwrap_err().to_string();
+    assert!(
+        err.contains("hoh-app/src/lib.rs:3:")
+            && err.contains("path attribute")
+            && err.contains("mod w"),
+        "{err}"
+    );
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("crates")?;
+    let mut got = acceptance_source_files(crates)?;
+    got.sort();
+    let mut expect = Vec::new();
+    for name in ["hoh-app", "hoh-agents", "hoh-client", "hoh-core"] {
+        expect.extend(common::source_tree::product_files(
+            &crates.join(name).join("src"),
+        )?);
+    }
+    expect.sort();
+    assert_eq!(
+        got, expect,
+        "the acceptance walker reads a different set than the classifier"
+    );
     Ok(())
 }
 

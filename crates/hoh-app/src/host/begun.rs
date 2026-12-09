@@ -749,6 +749,61 @@ mod scan {
         }
     }
 
+    /// GUARD-TESTMOD fix 1 (CR-058, GTM-R-102): [`scanned`] panics with the classifier's error, naming the file, when a
+    /// module declaration carries a `path` attribute (`sources` expects a classified tree). It never returns an empty
+    /// or partial set. On the real tree its file set is the classifier's product files over this walker's roots.
+    #[test]
+    fn guard_testmod_spawn_walker_returns_the_classifier_error_and_reads_its_product_files() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let crates = crate::host::source_tree::write_tree(
+            dir.path(),
+            &[
+                (
+                    "hoh-app/src/lib.rs",
+                    "#[cfg(test)]\n#[path = \"w.rs\"]\nmod w;\n",
+                ),
+                ("hoh-app/src/w.rs", "pub fn f() {}\n"),
+                ("hoh-app/src/host/mod.rs", ""),
+            ],
+        )
+        .expect("a fixture tree");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scanned(&crates)));
+        let payload =
+            panicked.expect_err("the scan returned a set instead of the classifier's error");
+        let msg = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default();
+        assert!(
+            msg.contains("hoh-app/src/lib.rs:3:")
+                && msg.contains("path attribute")
+                && msg.contains("mod w"),
+            "{msg}"
+        );
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the crates directory");
+        let got = scanned(crates);
+        let mut expect = Vec::new();
+        for tree in [
+            "hoh-app/src/host",
+            "hoh-app/src/verify",
+            "hoh-agents/src",
+            "hoh-core/src",
+        ] {
+            expect.extend(
+                crate::host::source_tree::product_files(&crates.join(tree))
+                    .expect("a classified tree"),
+            );
+        }
+        expect.sort();
+        assert_eq!(
+            got, expect,
+            "the spawn scan reads a different set than the classifier"
+        );
+    }
+
     #[test]
     fn every_spawn_the_host_runs_goes_through_begun_or_is_allowed_with_its_reason() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR"))

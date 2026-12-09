@@ -421,3 +421,45 @@ fn guard_testmod_need_guard_leaves_a_test_module_file_out() -> R {
     }
     Ok(())
 }
+
+/// GUARD-TESTMOD fix 1 (CR-058, GTM-R-102): [`product_sources_in`] returns the classifier's error, naming the file, when
+/// a module declaration carries a `path` attribute, and on the real tree its file set is the classifier's product
+/// files over this walker's roots (hoh-core and hoh-app).
+#[test]
+fn guard_testmod_need_walker_returns_the_classifier_error_and_reads_its_product_files() -> R {
+    let dir = tempfile::tempdir()?;
+    let crates = crate::source_tree::write_tree(
+        dir.path(),
+        &[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(test)]\n#[path = \"w.rs\"]\nmod w;\n",
+            ),
+            ("hoh-core/src/w.rs", "pub fn f() {}\n"),
+        ],
+    )?;
+    let err = product_sources_in(&crates).unwrap_err().to_string();
+    assert!(
+        err.contains("hoh-core/src/lib.rs:3:")
+            && err.contains("path attribute")
+            && err.contains("mod w"),
+        "{err}"
+    );
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let got: Vec<_> = product_sources_in(&crates)?
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    let mut expect = Vec::new();
+    for krate in ["hoh-core", "hoh-app"] {
+        expect.extend(crate::source_tree::product_files(
+            &crates.join(krate).join("src"),
+        )?);
+    }
+    expect.sort();
+    assert_eq!(
+        got, expect,
+        "need reads a different set than the classifier"
+    );
+    Ok(())
+}

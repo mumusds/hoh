@@ -626,6 +626,49 @@ fn guard_testmod_public_gap_guard_leaves_a_test_module_file_out() -> R {
     Ok(())
 }
 
+/// GUARD-TESTMOD fix 1 (CR-058, GTM-R-102): [`gap_sources`] returns the classifier's error, naming the file, when a
+/// module declaration carries a `path` attribute, and on the real tree its file set is the classifier's product files
+/// over every crate `src/` under `crates`.
+#[test]
+fn guard_testmod_public_gap_walker_returns_the_classifier_error_and_reads_its_product_files() -> R {
+    let dir = tempfile::tempdir()?;
+    let fixture = crate::source_tree::write_tree(
+        dir.path(),
+        &[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(test)]\n#[path = \"w.rs\"]\nmod w;\n",
+            ),
+            ("hoh-core/src/w.rs", "pub fn f() {}\n"),
+        ],
+    )?;
+    let err = gap_sources(&fixture).unwrap_err().to_string();
+    assert!(
+        err.contains("hoh-core/src/lib.rs:3:")
+            && err.contains("path attribute")
+            && err.contains("mod w"),
+        "{err}"
+    );
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("no crates dir")?;
+    let mut got = gap_sources(crates)?;
+    got.sort();
+    let mut expect = Vec::new();
+    for entry in std::fs::read_dir(crates)? {
+        let src = entry?.path().join("src");
+        if src.is_dir() {
+            expect.extend(crate::source_tree::product_files(&src)?);
+        }
+    }
+    expect.sort();
+    assert_eq!(
+        got, expect,
+        "the gap walker reads a different set than the classifier"
+    );
+    Ok(())
+}
+
 // Uses the debug-only object fixtures (artifact registration without roots, the reference index), like slice 4's
 // TEST-064-03 component tests; the release profile compiles without them.
 #[cfg(debug_assertions)]

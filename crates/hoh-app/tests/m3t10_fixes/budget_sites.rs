@@ -770,3 +770,50 @@ fn guard_testmod_budget_guards_leave_a_test_module_file_out() -> R {
     }
     Ok(())
 }
+
+/// GUARD-TESTMOD fix 1 (CR-058, GTM-R-102): [`sources_in`] returns the classifier's error, naming the file, when a
+/// module declaration carries a `path` attribute, and on the real tree its file set is the classifier's product files
+/// of `src/persistence`.
+#[test]
+fn guard_testmod_budget_walker_returns_the_classifier_error_and_reads_its_product_files() -> R {
+    let dir = tempfile::tempdir()?;
+    let crates = crate::common::source_tree::write_tree(
+        dir.path(),
+        &[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(test)]\n#[path = \"w.rs\"]\nmod w;\n",
+            ),
+            ("hoh-core/src/w.rs", "pub fn f() {}\n"),
+            ("hoh-core/src/persistence/mod.rs", ""),
+        ],
+    )?;
+    let err = sources_in(&crates.join("hoh-core/src/persistence"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("hoh-core/src/lib.rs:3:")
+            && err.contains("path attribute")
+            && err.contains("mod w"),
+        "{err}"
+    );
+    let persistence = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoh-core/src/persistence");
+    let got: Vec<_> = sources_in(&persistence)?
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    let expect: Vec<_> = crate::common::source_tree::product_files(&persistence)?
+        .into_iter()
+        .map(|p| {
+            p.strip_prefix(&persistence)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        got, expect,
+        "the budget walker reads a different set than the classifier"
+    );
+    Ok(())
+}

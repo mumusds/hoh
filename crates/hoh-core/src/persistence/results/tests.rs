@@ -507,3 +507,57 @@ fn guard_testmod_commit_guard_leaves_a_test_module_file_out() -> R {
     }
     Ok(())
 }
+
+/// GUARD-TESTMOD fix 1 (CR-058, GTM-R-102): [`persistence_sources_in`] returns the classifier's error, naming the file,
+/// when a module declaration carries a `path` attribute. On the real tree its file set is the classifier's product
+/// files of `src/persistence`. A product module whose name ends in `_tests` stays in that set: a private exclusion of
+/// `*_tests.rs` would drop it (the real tree has no such product file, so the equality alone would not).
+#[test]
+fn guard_testmod_results_walker_returns_the_classifier_error_and_reads_its_product_files() -> R {
+    let dir = tempfile::tempdir()?;
+    let crates = crate::source_tree::write_tree(
+        dir.path(),
+        &[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(test)]\n#[path = \"w.rs\"]\nmod w;\n",
+            ),
+            ("hoh-core/src/w.rs", "pub fn f() {}\n"),
+            ("hoh-core/src/persistence/mod.rs", ""),
+        ],
+    )?;
+    let err = persistence_sources_in(&crates.join("hoh-core/src/persistence"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("hoh-core/src/lib.rs:3:")
+            && err.contains("path attribute")
+            && err.contains("mod w"),
+        "{err}"
+    );
+    let dir = tempfile::tempdir()?;
+    let crates = crate::source_tree::declared_tree(
+        dir.path(),
+        "hoh-core/src/persistence/w_tests.rs",
+        "pub mod",
+        "pub fn f() {}\n",
+    )?;
+    let found = persistence_sources_in(&crates.join("hoh-core/src/persistence"))?;
+    assert!(
+        found
+            .iter()
+            .any(|(p, _)| p.ends_with("persistence/w_tests.rs")),
+        "a product w_tests.rs was excluded: {found:?}"
+    );
+    let persistence = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let got: Vec<_> = persistence_sources_in(&persistence)?
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(
+        got,
+        crate::source_tree::product_files(&persistence)?,
+        "results reads a different set than the classifier"
+    );
+    Ok(())
+}
