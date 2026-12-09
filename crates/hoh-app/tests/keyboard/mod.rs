@@ -2,6 +2,7 @@
 //! the mouse and four-path matrix belong to S3. Product client/host, scripted Team, not live agents.
 
 pub(super) mod keybindings;
+pub(crate) mod paste;
 pub(crate) mod sgr;
 pub(crate) mod tmux;
 pub(crate) mod transport;
