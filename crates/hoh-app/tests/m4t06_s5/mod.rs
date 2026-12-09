@@ -863,3 +863,96 @@ fn test_013_01_configured_timeline_and_palette_entry_are_read_only() -> R {
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
+
+/// T06S5-R-100 (DC-T06S5-RO): in the read-only Timeline, Alt+Enter in one write, and Esc then Enter 10 ms apart (the
+/// decoder's Alt+Enter, CR-028 §4), keep the Timeline: the characters and the Enter after them reach no editor and
+/// nothing is POSTed; Esc still leaves the Timeline.
+#[test]
+fn t06s5_fix2_timeline_alt_enter_or_fast_esc_enter_posts_nothing() -> R {
+    let (project, home) = Project::with_home()?;
+    std::fs::create_dir_all(project.path().join(".hoh"))?;
+    std::fs::write(
+        project.path().join(".hoh/config.toml"),
+        "config_version = \"1.0\"\n[ui]\nview = \"timeline\"\n",
+    )?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(hoh_app::host::Host::start(in_process(project.path())))?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R {
+        let terminal = Pty::new(32, 120)?;
+        let baseline = terminal.stty()?;
+        let child = spawn_in(&terminal, project.path(), &home, &[], &[])?;
+        let mut session = Session {
+            child,
+            pty: terminal,
+            baseline,
+        };
+        pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+            s.contains("host 已连接") && s.contains("Timeline Project")
+        })?;
+        session.pty.drained(WAIT)?;
+        let before = host.commands_posted();
+        let variants: [(&str, &[&[u8]]); 2] = [
+            ("alt-enter", &[b"\x1b\r"]),
+            ("esc-enter-10ms", &[b"\x1b", b"\r"]),
+        ];
+        for (index, (name, writes)) in variants.into_iter().enumerate() {
+            if index > 0 {
+                // Back into the Timeline from the palette's last row.
+                session.pty.send(b"\x10")?;
+                for _ in 0..30 {
+                    session.pty.send(b"\x1b[B")?;
+                }
+                session.pty.send(b"\r")?;
+                pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+                    s.contains("Timeline Project") && !s.contains("命令面板 · ↑↓ 选择")
+                })?;
+                session.pty.drained(WAIT)?;
+            }
+            for (at, write) in writes.iter().enumerate() {
+                if at > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                session.pty.send(write)?;
+            }
+            session.pty.send(b"zz")?;
+            session.pty.send(b"\r")?;
+            session.pty.drained(WAIT)?;
+            let screen = pty::snapshot(&session.pty.output(), 32, 120)?;
+            capture(&format!("fix2-{name}"), &session)?;
+            assert_eq!(
+                host.commands_posted(),
+                before,
+                "{name}: characters and Enter after it must POST nothing:\n{screen}"
+            );
+            assert!(
+                screen.contains("Timeline Project") && !screen.contains("> zz"),
+                "{name}: the Timeline keeps its Body and no editor takes the characters:\n{screen}"
+            );
+            // The Enter opened the anchored block's detail when the host's own events are listed: Esc returns to
+            // the list first.
+            if screen.contains("详情 · Esc 返回列表") {
+                session.pty.send(b"\x1b")?;
+                pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+                    s.contains("Timeline Project") && !s.contains("详情 · Esc 返回列表")
+                })?;
+                session.pty.drained(WAIT)?;
+            }
+            session.pty.send(b"\x1b")?;
+            pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+                s.contains("host 已连接") && !s.contains("Timeline")
+            })
+            .map_err(|error| format!("{name}: Esc must still leave the Timeline: {error}"))?;
+        }
+        assert_eq!(host.commands_posted(), before, "nothing is POSTed");
+        assert_eq!(session.detach()?, Some(0));
+        Ok(())
+    }));
+    assert!(runtime.block_on(host.shutdown()));
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}

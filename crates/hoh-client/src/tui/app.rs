@@ -1560,6 +1560,9 @@ pub struct App {
     /// page, and `HOH_DEBUG_TUI_FRAME`'s `TestBackend` redraw render the same `elapsed` snapshot
     /// (FLAKE-26). `None` outside a draw.
     draw_now: std::cell::Cell<Option<u64>>,
+    /// Test builds: the editor sinks entered while the read-only Timeline is the view (DC-T06S5-RO I1).
+    #[cfg(test)]
+    closed_sinks: std::cell::RefCell<Vec<&'static str>>,
 }
 
 struct DrawNowGuard<'a> {
@@ -1665,6 +1668,8 @@ impl App {
             statusline: hoh_core::config::Config::default().ui.statusline,
             statusline_fields: hoh_core::config::Config::default().ui.statusline_fields,
             draw_now: std::cell::Cell::new(None),
+            #[cfg(test)]
+            closed_sinks: std::cell::RefCell::default(),
         }
     }
 
@@ -3208,14 +3213,14 @@ impl App {
             Input::Key(key)
                 if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::ALT) =>
             {
-                self.submit_guard.step(guard::Input::AltEnter);
+                self.guard_step(guard::Input::AltEnter);
                 self.not_sent();
                 None
             }
             Input::Key(key)
                 if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SHIFT) =>
             {
-                self.submit_guard.step(guard::Input::ShiftEnter);
+                self.guard_step(guard::Input::ShiftEnter);
                 None
             }
             Input::Key(key) => self.dispatch_top(key),
@@ -3233,11 +3238,11 @@ impl App {
             }
         };
         if escape {
-            self.submit_guard.step(guard::Input::Esc {
+            self.guard_step(guard::Input::Esc {
                 layer: layer.is_some(),
             });
         } else if cancelled {
-            self.submit_guard.step(guard::Input::LayerCancelled);
+            self.guard_step(guard::Input::LayerCancelled);
         } else if let Some(kind) = edit
             && self.search.is_none()
         {
@@ -3249,8 +3254,29 @@ impl App {
         exit
     }
 
+    /// Every step of the submit guard goes through here.
+    fn guard_step(&mut self, input: guard::Input) -> guard::Output {
+        #[cfg(test)]
+        if matches!(
+            input,
+            guard::Input::Enter { .. } | guard::Input::Edit { .. } | guard::Input::CtrlC { .. }
+        ) {
+            self.probe_sink("guard");
+        }
+        self.submit_guard.step(input)
+    }
+
+    /// Test builds: record that an editor sink was entered while the read-only Timeline is the view. The router must
+    /// never let an input get here (DC-T06S5-RO I1).
+    #[cfg(test)]
+    fn probe_sink(&self, sink: &'static str) {
+        if self.timeline_active() {
+            self.closed_sinks.borrow_mut().push(sink);
+        }
+    }
+
     fn confirm_edit(&mut self, kind: Edit, before: u64) {
-        self.submit_guard.step(guard::Input::Edit {
+        self.guard_step(guard::Input::Edit {
             kind,
             changed: self.editor.revision() != before,
         });
@@ -3259,6 +3285,8 @@ impl App {
     /// A refused Enter returns keyboard ownership to the editor without changing its text.
     /// Closing an overlay here is local UI state: no action or control command is invoked.
     fn not_sent(&mut self) {
+        #[cfg(test)]
+        self.probe_sink("not_sent");
         self.withdraw_target_picker();
         self.stack.clear();
         self.search = None;
@@ -3709,6 +3737,8 @@ impl App {
 
     /// Keys of the editor, the bottom layer. PageUp and PageDown scroll the body.
     fn editor_key(&mut self, key: KeyEvent) -> Option<Exit> {
+        #[cfg(test)]
+        self.probe_sink("editor_key");
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let plain = !ctrl && !key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
@@ -3846,9 +3876,10 @@ impl App {
                 return true;
             }
             KeyCode::Enter => {
-                self.submit_guard.step(guard::Input::Edit {
+                let changed = search.found.is_some() && self.editor.text() != search.draft;
+                self.guard_step(guard::Input::Edit {
                     kind: Edit::HistoryAccept,
-                    changed: search.found.is_some() && self.editor.text() != search.draft,
+                    changed,
                 });
                 self.search = None;
                 return true;
@@ -3943,6 +3974,8 @@ impl App {
     }
 
     fn paste_into_editor(&mut self, text: &str) {
+        #[cfg(test)]
+        self.probe_sink("paste_into_editor");
         self.browsing = None;
         self.editor.insert(text);
         self.update_slash();
@@ -3996,7 +4029,7 @@ impl App {
     }
 
     fn submit(&mut self) {
-        match self.submit_guard.step(guard::Input::Enter {
+        match self.guard_step(guard::Input::Enter {
             draft_empty: self.editor.text().trim().is_empty(),
         }) {
             guard::Output::Submit => (),
@@ -5021,7 +5054,7 @@ impl App {
     }
 
     fn ctrl_c(&mut self) {
-        self.submit_guard.step(guard::Input::CtrlC {
+        self.guard_step(guard::Input::CtrlC {
             draft_empty: self.editor.is_empty(),
         });
         if self.editor.is_empty() {
@@ -6311,3 +6344,6 @@ mod wheel_tests;
 
 #[cfg(test)]
 mod keybinding_tests;
+
+#[cfg(test)]
+mod timeline_input_tests;
