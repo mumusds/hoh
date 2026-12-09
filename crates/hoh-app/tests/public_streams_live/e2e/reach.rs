@@ -10,10 +10,13 @@
 //!     product's object store, or a ref whose bytes differ, is refused;
 //! (b) `cancel.native_cancel` (crates/hoh-core/src/cancel.rs, kinds.rs), written when a CancelRun reaches a scripted
 //!     turn still open: the driver's own cancel turn ([`driver::cancel_turn`]) and its judging (turn::judge_turns on
-//!     the rows it feeds);
+//!     the rows it feeds), its ladder rule ([`driver::cancel_ladder`]) also on forgeries of the product's ladder rows
+//!     (S2C3-R-101); in a variant, a part the product commits from a frame written after the driver's last tail and
+//!     before its CancelRun is judged by the cancel turn's raw_usage ([`driver::cancel_raw_usage`], S2C3-R-100);
 //! (c) `verification.round_closed` (crates/hoh-core/src/persistence/verification.rs), written when the verification
 //!     flow the product implements closes a round: a writer's completion, then the QA's and the Reviewer's reports;
-//!     the driver's reader ([`driver::run_state`]) and its cancel trigger;
+//!     the driver's reader ([`driver::run_state`]) and its cancel trigger, and the same reader while the round is open
+//!     (`verification.round_opened`, the verifiers held: no closed round, S2C3-R-102);
 //! (d) a timeline of more than one page at the driver's page size (`next_cursor`, persistence/timeline.rs): the
 //!     driver's after-read pages through all of it, its watermark and last activity the product's getRun's;
 //! (e) a held final answer completed with a display decision the product's normaliser does not recognise
@@ -586,9 +589,40 @@ fn classes_of(world: &World) -> R<Classes> {
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s2c3_e2e_b_a_cancel_of_an_open_turn_writes_the_native_cancel_the_cancel_turn_judges() -> R
-{
+/// (b') S2C3-R-100's scripted claude turn: [`SIGINT_STAND_IN`] with two of the recording's later frames written 1 s
+/// after its first ones, while the driver, its tail having read those, does its detach/reconnect
+/// (driver::reconnect: 2 s and more) before its CancelRun: the recording's `result` (a usage activity) at ordinal
+/// [`LATE`] and its tool result after it (so a frame of the window lies before the last part the product commits before
+/// the cancel); on SIGINT the rest.
+const LATE_STAND_IN: &str = "import os, signal, subprocess, sys, time
+d, frames = sys.argv[1], sys.argv[2]
+lines = [l.rstrip(chr(10)) + chr(10) for l in open(frames).readlines()]
+tool = subprocess.Popen(['sleep', '120'])
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT, signal.SIGTERM])
+sys.stdout.write(''.join(lines[:4]))
+sys.stdout.flush()
+time.sleep(1.0)
+sys.stdout.write(lines[7] + lines[5])
+sys.stdout.flush()
+got = signal.sigwait([signal.SIGINT, signal.SIGTERM])
+with open(os.path.join(d, 'sigint-signals'), 'a') as f:
+    f.write(signal.Signals(got).name + chr(10))
+tool.kill()
+tool.wait()
+if got == signal.SIGTERM:
+    sys.exit(143)
+sys.stdout.write(lines[4] + lines[6])
+sys.stdout.flush()
+";
+/// The ordinal of (b')'s first late frame (the frames before it are the ones written first).
+const LATE: u64 = 4;
+
+/// (b)'s run: the world's claude CANCEL branch replaced by `stand_in` on the committed `sigint-cancel` recording, the
+/// driver's cancel turn on it (under a 100 s bound), then `then` on the project and what the cancel turn observed.
+async fn cancel_run<T>(
+    stand_in: &str,
+    then: impl FnOnce(&Path, driver::CancelObserved) -> R<T>,
+) -> R<T> {
     let world = World::new()?;
     world.claude(None)?;
     let body = world.claude_body(None)?;
@@ -601,10 +635,7 @@ async fn s2c3_e2e_b_a_cancel_of_an_open_turn_writes_the_native_cancel_the_cancel
         body.matches(&branch).count() == 1,
         "the fake's cancel branch"
     );
-    std::fs::write(
-        world.bin().join("claude.d/sigint-cancel.py"),
-        SIGINT_STAND_IN,
-    )?;
+    std::fs::write(world.bin().join("claude.d/sigint-cancel.py"), stand_in)?;
     world.script(
         "claude",
         &body.replace(
@@ -639,12 +670,201 @@ async fn s2c3_e2e_b_a_cancel_of_an_open_turn_writes_the_native_cancel_the_cancel
         )
         .await
         .map_err(|_| "the cancel turn did not end within 100 s")?;
-        cancel_judged(&project, observed)
+        then(&project, observed)
     }
     .await;
     host.shutdown().await;
     world.stop_fakes()?;
     outcome
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s2c3_e2e_b_a_cancel_of_an_open_turn_writes_the_native_cancel_the_cancel_turn_judges() -> R
+{
+    cancel_run(SIGINT_STAND_IN, cancel_judged).await
+}
+
+/// S2C3-R-100 (b'): a frame the agent writes after the driver's last tail and before its CancelRun, whose part the
+/// product commits before the cancel, is judged by the cancel turn's raw_usage: the product's rows hold (the cancel
+/// turn's PASS, as (b)), the late usage part's values forged or the part dropped are refused. The window is a matter of
+/// timing ([`LATE_STAND_IN`]'s 1 s against the driver's poll and its reconnect): a run that did not reach it (the tail
+/// read the late frames, or the product had not committed their parts before the cancel) is run again, at most three
+/// runs, and is never taken for the judgement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s2c4_fix1_e2e_b_a_part_committed_from_a_frame_after_the_drivers_last_tail_is_judged_at_the_cancel()
+-> R {
+    let mut missed = Vec::new();
+    for _ in 0..3 {
+        match cancel_run(LATE_STAND_IN, late_judged).await? {
+            None => return Ok(()),
+            Some(why) => missed.push(why),
+        }
+    }
+    Err(format!(
+        "the window between the driver's last tail and its CancelRun was not reached in 3 runs: {missed:#?}"
+    )
+    .into())
+}
+
+/// (b')'s judging: `None` once the window was reached and the cancel turn's judging holds on it; `Some(why)` when the
+/// run did not reach it; an error when it was reached and the judging does not hold.
+fn late_judged(project: &Path, observed: driver::CancelObserved) -> R<Option<String>> {
+    let rows = observed.rows.clone();
+    let read = judge::frame_count(
+        "claude-stream-json-v1",
+        &rows.raw[..rows.read.min(rows.raw.len())],
+    );
+    let cancel = rows
+        .cancel_seq
+        .ok_or("no run.cancel_requested of the cancel turn's CancelRun")?;
+    let parts: Vec<String> = rows
+        .parts
+        .iter()
+        .map(|p| {
+            format!(
+                "{}:{}:{:?}:{:?}",
+                p.seq, p.kind, p.received_offset, p.activity
+            )
+        })
+        .collect();
+    if read != LATE {
+        return Ok(Some(format!(
+            "the driver's tail had read {read} frames when it cancelled, not the {LATE} before the late ones \
+             (cancel at seq {cancel}; parts {parts:?})"
+        )));
+    }
+    let usage = rows.parts.iter().position(|p| {
+        p.received_offset == Some(LATE)
+            && p.kind == "public.activity"
+            && p.activity.as_deref() == Some("usage")
+    });
+    let tool = rows
+        .parts
+        .iter()
+        .position(|p| p.received_offset == Some(LATE + 1) && p.kind == "public.tool_completed");
+    let (Some(usage), Some(tool)) = (usage, tool) else {
+        return Ok(Some(format!(
+            "the product did not commit the late frames' parts (cancel at seq {cancel}; parts {parts:?})"
+        )));
+    };
+    if rows.parts[usage].seq >= cancel || rows.parts[tool].seq >= cancel {
+        return Ok(Some(format!(
+            "the late frames' parts were committed after the cancel at seq {cancel} (parts {parts:?})"
+        )));
+    }
+    // The window reached: the cancel turn holds on what the product wrote ((b)'s judging) ...
+    cancel_judged(project, observed)?;
+    ensure!(
+        driver::cancel_raw_usage(&rows).is_ok(),
+        "the product's rows: {:?}",
+        driver::cancel_raw_usage(&rows)
+    );
+    // ... and judges the part from the window: its values forged, or the part dropped, are refused.
+    let mut forged = rows.clone();
+    let mut values = forged.parts[usage].usage.clone().unwrap_or(Value::Null);
+    values["output_tokens"] = json!(values["output_tokens"].as_u64().unwrap_or_default() + 1);
+    forged.parts[usage].usage = Some(values);
+    ensure!(
+        driver::cancel_raw_usage(&forged).is_err(),
+        "the late usage part's values forged ({:?}): not refused",
+        forged.parts[usage].usage
+    );
+    let mut dropped = rows.clone();
+    dropped.parts.remove(usage);
+    ensure!(
+        driver::cancel_raw_usage(&dropped).is_err(),
+        "the late usage part dropped: not refused"
+    );
+    Ok(None)
+}
+
+/// A forgery applied to the cancel turn's rows.
+type Forgery<'a> = dyn Fn(&mut driver::CancelRows) + 'a;
+
+/// S2C3-R-101: the cancel ladder rule ([`driver::cancel_ladder`]) on the product's rows of the cancel turn, and on
+/// forgeries of them: another attempt's step taken for the attempt's own, the attempt's native cancel removed, its end
+/// turned to lost or a lost after its reaped, the CancelRun refused are refused; another attempt's steps mixed in
+/// change nothing.
+fn ladder_forgeries(rows: &driver::CancelRows) -> R {
+    ensure!(
+        driver::cancel_ladder(rows).is_ok(),
+        "the product's ladder: {:?}",
+        rows.ladder
+    );
+    let other = rows.attempt.replace("/attempt-1", "/attempt-2");
+    ensure!(other != rows.attempt, "another attempt of {}", rows.attempt);
+    let own = |e: &Value, kind: &str| e["attempt_id"] == rows.attempt.as_str() && e["kind"] == kind;
+    let native = rows
+        .ladder
+        .iter()
+        .position(|e| own(e, "cancel.native_cancel"))
+        .ok_or("no native cancel step")?;
+    let reaped = rows
+        .ladder
+        .iter()
+        .position(|e| own(e, "cancel.reaped"))
+        .ok_or("no reaped step")?;
+    let last = rows
+        .ladder
+        .iter()
+        .filter_map(|e| e["seq"].as_u64())
+        .max()
+        .unwrap_or_default();
+    let step = |kind: &str, attempt: &str, seq: u64| json!({"seq": seq, "kind": kind, "created_at": "2026-12-09T00:00:00Z", "attempt_id": attempt});
+    let first = rows
+        .ladder
+        .first()
+        .and_then(|e| e["seq"].as_u64())
+        .unwrap_or_default();
+    let forged = |f: &Forgery<'_>| {
+        let mut forged = rows.clone();
+        f(&mut forged);
+        driver::cancel_ladder(&forged)
+    };
+    let refused: [(&str, &Forgery<'_>); 7] = [
+        ("its reaped another attempt's", &|r| {
+            r.ladder[reaped]["attempt_id"] = json!(other)
+        }),
+        ("its end lost, another attempt reaped after it", &|r| {
+            r.ladder[reaped]["kind"] = json!("cancel.lost");
+            r.ladder.push(step("cancel.reaped", &other, last + 1));
+        }),
+        ("no native cancel", &|r| {
+            r.ladder.remove(native);
+        }),
+        (
+            "no native cancel of its own, another attempt's first",
+            &|r| {
+                r.ladder.remove(native);
+                r.ladder.insert(
+                    0,
+                    step("cancel.native_cancel", &other, first.saturating_sub(1)),
+                );
+            },
+        ),
+        ("its end lost", &|r| {
+            r.ladder[reaped]["kind"] = json!("cancel.lost")
+        }),
+        ("its reaped followed by its lost", &|r| {
+            r.ladder.push(step("cancel.lost", &rows.attempt, last + 1));
+        }),
+        ("the CancelRun refused", &|r| r.accepted = false),
+    ];
+    for (what, f) in refused {
+        ensure!(
+            forged(f).is_err(),
+            "the ladder forged ({what}): not refused"
+        );
+    }
+    let mixed = forged(&|r| {
+        r.ladder.insert(
+            0,
+            step("cancel.native_cancel", &other, first.saturating_sub(1)),
+        );
+        r.ladder.push(step("cancel.lost", &other, last + 1));
+    });
+    ensure!(mixed.is_ok(), "another attempt's steps mixed in: {mixed:?}");
+    Ok(())
 }
 
 /// The attempt's raw log directory as the product wrote it (hoh_core::layout::attempt_logs), for a failure's message:
@@ -669,7 +889,12 @@ fn raw_logs_of(project: &Path, attempt: &str) -> Value {
 /// (driver::native_cancel_seen) first on its ladder; every assertion the run warrants holds and the live-only closure
 /// (a scripted agent is no snapshot) is what a scripted turn gives; turn::judge_turns on the rows it feeds: PASS.
 fn cancel_judged(project: &Path, observed: driver::CancelObserved) -> R {
-    let driver::CancelObserved { mut facts, record } = observed;
+    let driver::CancelObserved {
+        mut facts,
+        record,
+        rows,
+    } = observed;
+    ladder_forgeries(&rows)?;
     let summary = json!({"run_id": record["run_id"], "attempt": record["attempt"], "cancel": record["cancel"],
         "accepted": record["accepted"], "ladder": record["ladder"], "attempt_rows": record["attempt_rows"],
         "detail": record["detail"], "raw_logs": raw_logs_of(project, record["attempt"].as_str().unwrap_or_default()),
@@ -735,10 +960,11 @@ fn cancel_judged(project: &Path, observed: driver::CancelObserved) -> R {
 }
 
 /// (c)'s scripted claude turn (every turn of its world): from its prompt's identity header (the fields RESULT_FAKE
-/// reads), a developer, QA or Reviewer turn appends its COMPLETED TaskResult to the bridge file the header names; a QA or
+/// reads), a developer, QA or Reviewer turn appends its COMPLETED TaskResult to the bridge file the header names (a QA
+/// or Reviewer turn only once `claude.d/verify-release` exists, at most 60 s: the round stays open meanwhile); a QA or
 /// Reviewer turn's final message is its verdict, a ```hoh-report block (hoh-core verification/report.rs `block`) of
 /// status PASS; then the committed `success` turn is replayed with that final message, in a native session of its own.
-const VERIFY_TURN: &str = r#"import json, os, re, sys, uuid
+const VERIFY_TURN: &str = r#"import json, os, re, sys, time, uuid
 d, stdin, recorded = sys.argv[1], sys.argv[2], sys.argv[3]
 raw = open(stdin, encoding="utf-8").read()
 texts = [raw]
@@ -764,6 +990,11 @@ bridge = re.search("- 输出文件（[^）]*）：(.+)", text)
 with open(os.path.join(d, "verify-turns"), "a") as f:
     f.write(str(role) + " " + str(field("task_id")) + chr(10))
 verifier = role in ("qa", "reviewer")
+# S2C3-R-102: a verifier is held (its round open) until the test has read the open round (claude.d/verify-release).
+for _ in range(1200 if verifier else 0):
+    if os.path.exists(os.path.join(d, "verify-release")):
+        break
+    time.sleep(0.05)
 if bridge and (verifier or role == "developer"):
     result = {"schema_version": "1.0", "run_id": field("run_id"), "task_id": field("task_id"),
               "attempt_id": field("attempt_id"), "role": role, "role_epoch": int(field("role_epoch")),
@@ -839,6 +1070,21 @@ async fn s2c3_e2e_c_a_verification_round_closed_by_the_qa_and_reviewer_reports_i
         driver::approve(&project, &spec_sha, &markers.criterion())?;
         let run = host_io::started(&host, "e2e-verify", "TEST-014-05 e2e verification").await?;
         driver::seed(&project, &run, VERIFY_TASK, &markers.task())?;
+        // S2C3-R-102: the round opened, its verifiers held: the driver's reader sees no closed round.
+        let opened = world::until(
+            &project,
+            &format!(
+                "SELECT count(*) FROM events WHERE run_id = {} AND kind = 'verification.round_opened'",
+                host_io::quoted(&run)
+            ),
+            "1",
+            Duration::from_secs(90),
+        )
+        .await;
+        let open = open_round_reads(&project, &run).await;
+        std::fs::write(world.bin().join("claude.d/verify-release"), "")?;
+        ensure!(opened.is_ok(), "no verification.round_opened: {opened:?}");
+        open?;
         let closed = world::until(
             &project,
             &format!(
@@ -901,6 +1147,42 @@ async fn s2c3_e2e_c_a_verification_round_closed_by_the_qa_and_reviewer_reports_i
     host.shutdown().await;
     world.stop_fakes()?;
     outcome
+}
+
+/// S2C3-R-102: the driver's reader of the run ([`driver::run_state`]) polled while the run's round is open (its
+/// `verification.round_opened` committed, no `verification.round_closed` before and after the read): no closed round
+/// at any such read, and at least one such read.
+async fn open_round_reads(project: &Path, run: &str) -> R {
+    let count = |kind: &str| -> R<u64> {
+        Ok(host_io::rows(
+            project,
+            &format!(
+                "SELECT count(*) AS n FROM events WHERE run_id = {} AND kind = {}",
+                host_io::quoted(run),
+                host_io::quoted(kind)
+            ),
+        )?[0]["n"]
+            .as_u64()
+            .unwrap_or_default())
+    };
+    let open = || -> R<bool> {
+        Ok(count("verification.round_opened")? == 1 && count("verification.round_closed")? == 0)
+    };
+    let mut reads = 0;
+    for _ in 0..5 {
+        let before = open()?;
+        let (state, closed) = driver::run_state(project, run)?;
+        if before && open()? {
+            reads += 1;
+            ensure!(
+                !closed,
+                "run_state reads the open round as closed (run {state})"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    ensure!(reads > 0, "no read of run_state while the round was open");
+    Ok(())
 }
 
 /// The claude turn of (f): `tool-success` with a second tool pair ([`two_tools`]); each tool's command names its seed

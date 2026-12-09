@@ -1259,6 +1259,87 @@ pub struct CancelObserved {
     /// One TurnFacts per attempt row of the cancel task ([`turn::turn_attempts`]).
     pub facts: Vec<turn::TurnFacts>,
     pub record: Value,
+    /// What the loop's judging read of the product's rows after its cancel ([`cancel_raw_usage`], [`cancel_ladder`]).
+    pub rows: CancelRows,
+}
+
+/// The product's rows of the cancel turn's followed attempt as the loop read them after its cancel (S2C3-R-100, R-101):
+/// the rules [`cancel_raw_usage`] and [`cancel_ladder`] judge them, pure functions over these rows (the E2E applies its
+/// forgeries to them).
+#[derive(Debug, Clone, Default)]
+pub struct CancelRows {
+    /// The attempt the loop followed.
+    pub attempt: String,
+    /// Its raw log's family (`None`: it wrote none) and bytes.
+    pub family: Option<Family>,
+    pub raw: Vec<u8>,
+    /// The bytes of the raw log the loop's tail had read when it cancelled (its position in that file).
+    pub read: usize,
+    /// The attempt's public parts as committed ([`public_parts`]).
+    pub parts: Vec<Part>,
+    /// The seq of the run's `run.cancel_requested` event the driver's CancelRun committed ([`cancel_requested_seq`]).
+    pub cancel_seq: Option<u64>,
+    /// The cancel events of the attempt and of the run, by seq (`seq`, `kind`, `created_at`, `attempt_id`).
+    pub ladder: Vec<Value>,
+    /// Whether the driver's CancelRun was accepted.
+    pub accepted: bool,
+}
+
+/// The seq of the run's first `run.cancel_requested` event committed by the cancel turn's CancelRun (host_io::cancel's
+/// command ids `c-t01405-cancel-<reason>-<n>`, named in the event's payload), if any.
+pub fn cancel_requested_seq(project: &Path, run_id: &str) -> R<Option<u64>> {
+    Ok(rows(
+        project,
+        &format!(
+            "SELECT min(seq) AS s FROM events WHERE run_id = {} AND kind = 'run.cancel_requested' \
+        AND json_extract(payload_json, '$.command_id') LIKE 'c-t01405-cancel-%'",
+            quoted(run_id)
+        ),
+    )?[0]["s"]
+        .as_u64())
+}
+
+/// The cancel turn's raw_usage on its rows (a pre-cancel fact, PreFFact): the frames the loop had read when it
+/// cancelled (its tail's position in this file; received_offset is the frame ordinal) and their parts. After the cancel
+/// the product publishes none of the agent's later frames, only the attempt's interrupted gap (persistence/public.rs
+/// `interrupted`).
+pub fn cancel_raw_usage(rows: &CancelRows) -> Result<(), String> {
+    let Some(family) = rows.family else {
+        return Err("no raw log".into());
+    };
+    let (bytes, after) = (&rows.raw, &rows.parts);
+    let read = rows.read.min(bytes.len());
+    // DC-S2C-FRAMES: the frames the product's reader gives of the bytes read (the tail stops at a line's end).
+    let read_frames = judge::frame_count(family_id(family), &bytes[..read]);
+    let read_parts: Vec<_> = after
+        .iter()
+        .filter(|p| p.received_offset.is_some_and(|o| o < read_frames))
+        .cloned()
+        .collect();
+    judge::raw_usage_holds(family_id(family), &bytes[..read], &read_parts)
+}
+
+/// The cancel turn's ladder on its rows (S2C3-R-101, a product action): the CancelRun accepted, and the attempt's own
+/// escalation steps and end (persistence/control.rs: native_cancel, sigterm, sigkill, then reaped, lost or unreaped)
+/// start with its native cancel and end in reaped; its diagnostics, the run's cancel.workspace and another attempt's
+/// steps are no step of its ladder.
+pub fn cancel_ladder(rows: &CancelRows) -> Result<(), String> {
+    let (attempt, accepted) = (&rows.attempt, rows.accepted);
+    let kinds: Vec<_> = rows
+        .ladder
+        .iter()
+        .filter(|e| e["attempt_id"] == attempt.as_str())
+        .filter_map(|e| e["kind"].as_str())
+        .filter(|k| CANCEL_STEPS.contains(k))
+        .collect();
+    if accepted
+        && kinds.first() == Some(&"cancel.native_cancel")
+        && kinds.last() == Some(&"cancel.reaped")
+    {
+        Ok(())
+    } else {
+        Err(format!("accepted={accepted}; cancel ladder {kinds:?}"))
+    }
 }
 
 /// The controlled run uses the same TurnFacts and assertion composition as normal and faulted turns.
@@ -1280,6 +1361,7 @@ pub async fn cancel_turn(
     // The cancel task's attempt rows, and the one the loop followed (its observations are `facts`').
     let mut attempt_rows: Vec<Value> = Vec::new();
     let mut followed = String::new();
+    let mut judged = CancelRows::default();
     let result = async {
         let run_id = host_io::started(host, "t01405-cancel", "TEST-014-05 cancel").await?;
         seed(project, &run_id, CANCEL_TASK, CANCEL_PROMPT)?;
@@ -1363,6 +1445,8 @@ pub async fn cancel_turn(
         attempt_rows = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
         let after = public_parts(project, &attempt)?;
         let logs = raw_logs(project, &attempt, "claude");
+        judged = CancelRows { attempt: attempt.clone(), parts: after.clone(), accepted,
+            cancel_seq: cancel_requested_seq(project, &run_id)?, ..CancelRows::default() };
         if let Some((family, path)) = logs.iter().find(|(_, p)| p.is_file()) {
             facts.family = *family;
             facts.raw_file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1371,24 +1455,17 @@ pub async fn cancel_turn(
             checks.push(("frame_identity", Class::PreFFact, judge::parts_locate_frames(&after, &bytes)));
             checks.push(("complete_with_native_end", Class::ProductAction,
                 judge::no_invented_complete(&after, |p| judge::native_end_after(&after, p, &bytes))));
-            // A pre-cancel fact (PreFFact): the frames the loop had read when it cancelled (its tail's position in this
-            // file; received_offset is the frame ordinal) and their parts. After the cancel the product publishes none
-            // of the agent's later frames, only the attempt's interrupted gap (persistence/public.rs `interrupted`).
-            let read = offsets.get(path).map_or(0, |o| usize::try_from(*o).unwrap_or(usize::MAX)).min(bytes.len());
-            // DC-S2C-FRAMES: the frames the product's reader gives of the bytes read (the tail stops at a line's end).
-            let read_frames = judge::frame_count(family_id(*family), &bytes[..read]);
-            let read_parts: Vec<_> = after.iter().filter(|p| p.received_offset.is_some_and(|o| o < read_frames)).cloned().collect();
-            checks.push(("raw_usage", Class::PreFFact, judge::raw_usage_holds(family_id(*family), &bytes[..read], &read_parts)));
+            judged.read = offsets.get(path).map_or(0, |o| usize::try_from(*o).unwrap_or(usize::MAX)).min(bytes.len());
+            judged.family = Some(*family);
+            judged.raw = bytes;
+            checks.push(("raw_usage", Class::PreFFact, cancel_raw_usage(&judged)));
         }
         let ladder = rows(project, &format!("SELECT seq, kind, created_at, json_extract(payload_json, '$.attempt_id') AS attempt_id \
             FROM events WHERE kind LIKE 'cancel.%' AND (json_extract(payload_json, '$.attempt_id') = {a} OR run_id = {r}) ORDER BY seq",
             a=quoted(&attempt), r=quoted(&run_id)))?;
+        judged.ladder = ladder.as_array().cloned().unwrap_or_default();
         if facts.cancel.is_some() && pid.is_some() {
-            // The attempt's escalation steps and its end (persistence/control.rs: native_cancel, sigterm, sigkill, then
-            // reaped, lost or unreaped); its diagnostics and the run's cancel.workspace are no step of its ladder.
-            let kinds:Vec<_> = ladder.as_array().into_iter().flatten().filter(|e| e["attempt_id"] == attempt.as_str())
-                .filter_map(|e| e["kind"].as_str()).filter(|k| CANCEL_STEPS.contains(k)).collect();
-            checks.push(("cancel_ladder", Class::ProductAction, if accepted && kinds.first() == Some(&"cancel.native_cancel") && kinds.last() == Some(&"cancel.reaped") { Ok(()) } else { Err(format!("accepted={accepted}; cancel ladder {kinds:?}")) }));
+            checks.push(("cancel_ladder", Class::ProductAction, cancel_ladder(&judged)));
         }
         let prefix:Vec<_> = before.iter().map(|p| (p.seq,json!(p.text))).collect();
         let whole:Vec<_> = after.iter().map(|p| (p.seq,json!(p.text))).collect();
@@ -1408,6 +1485,7 @@ pub async fn cancel_turn(
         facts.assertions = turn::turn_assertions(turn::started(pid, facts.raw_log), facts.cancel.as_ref(), std::mem::take(&mut checks), reconnected.as_ref(), cleanup);
         Ok(json!({"run_id":run_id,"attempt":attempt,"attempt_rows":attempt_rows,"role_binding":facts.staffing,
             "pid":pid,"start":start,"accepted":accepted,"answers":answers,"cancel":format!("{:?}",facts.cancel),
+            "cancel_seq":judged.cancel_seq,"read_at_cancel":judged.read,
             "raw_file":facts.raw_file,"raw_log":facts.raw_log,"gone_after_ms":cleanup.and_then(|c| c.gone_after).map(|d|d.as_millis()),
             "ladder":ladder,"reconnect":reconnected,"open_tool_had_gap":open_tool && gap,"observation":observation.json()}))
     }.await;
@@ -1442,6 +1520,7 @@ pub async fn cancel_turn(
     CancelObserved {
         facts: turn::turn_attempts(template, per_row),
         record,
+        rows: judged,
     }
 }
 

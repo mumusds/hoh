@@ -11,9 +11,10 @@
 //!
 //! Two more frames of the oversized one's kind follow it (claude's internal `user` text, the App Server's diff
 //! notifications): the product counts only the frames its reader yielded as JSON, so a judge that reads the skipped
-//! frame as JSON counts one more (S2C2-R-101). codex exec gets the empty, non-JSON and CRLF lines only: its reader's
-//! reduction rule (codex/exec.rs `REDUCE`) is not reachable through the product's public API (codex.rs `mod exec;`),
-//! so an oversized exec frame waits for the lead's ruling on its exposure (S2-c4 report).
+//! frame as JSON counts one more (S2C2-R-101). codex exec gets the empty, non-JSON and CRLF lines and a
+//! `command_execution` item completed over the frame limit (from the committed 0.171.0 `exec-read-file-success`, its
+//! output padded): exec's reader reduces it (codex/exec.rs `REDUCE`, exposed as `codex::EXEC_REDUCE`, S2C4-EXEC-REDUCE)
+//! and the product writes `gap/<ordinal>/native_frame_reduced` beside the reduced item's tool part.
 
 use super::super::app_common::world::{self, World};
 use super::super::host_io::{self, R};
@@ -27,6 +28,7 @@ const OVERSIZED: usize = (1 << 20) + (64 << 10);
 const NOT_JSON: &str = "s2c4: a stdout line that is not JSON";
 const INVALID: &str = "invalid_native_frame";
 const SKIPPED: &str = "native_frame_incomplete_or_skipped";
+const REDUCED: &str = "native_frame_reduced";
 
 /// The claude, pi and App Server v1 turns of one team run (the main E2E's TEAM), each on its derived recording.
 const TEAM: &[Case] = &[
@@ -68,7 +70,11 @@ const TEAM: &[Case] = &[
     },
 ];
 
-/// The admitted exec turn (the main E2E's EXEC) on its derived recording.
+/// The admitted exec turn (the main E2E's EXEC) on its derived recording. Its derived `command_execution` item makes no
+/// tool pair: the product reads its reduced completion (the output a `{"truncated": true, ...}` object,
+/// frame/reduce.rs) as an unreviewed shape of the family's reviewed keys (codex-exec-v1 `aggregated_output: string`)
+/// and ends the tool with that gap (`gap/<ordinal>/unreviewed_native_shape/tool/<id>`) beside the reduced frame's own,
+/// never complete.
 const EXEC: &[Case] = &[Case {
     family: "codex-exec-v1",
     task: "T-S2C4-EXEC",
@@ -81,6 +87,9 @@ const EXEC: &[Case] = &[Case {
     tools: 0,
     fails: &[],
 }];
+
+/// The committed exec recording with a `command_execution` item (its `item.started` and `item.completed`).
+const EXEC_TOOL: &str = "codex/0.171.0/exec-read-file-success";
 
 /// The held App Server v2 turn (the main E2E's HELD) on its derived recording.
 const HELD: &[Case] = &[Case {
@@ -233,19 +242,47 @@ fn app_server_derived(lines: &[String], after: usize, crlf: usize) -> R<(Vec<Str
     ))
 }
 
-/// codex exec's recording with an empty line, its `turn.started` ended by CRLF and a non-JSON line.
+/// codex exec's recording with an empty line, its `turn.started` ended by CRLF, a non-JSON line, then [`EXEC_TOOL`]'s
+/// `command_execution` item started and completed, its completion's output padded over the frame limit (reduced:
+/// codex/exec.rs `REDUCE` knows `{"type":"item.completed","item":{"id":"<id>","type":"command_execution",`), and the
+/// same item again under another id: two reduced frames of one kind, so the product's aggregated diagnostic of their
+/// shape counts both (its first entry and its summary, judged by the arbiter's seq_order: S2C4-R-100).
 fn exec_derived(world: &World) -> R<(PathBuf, Expected)> {
     let l = lines(EXEC[0].recording)?;
+    let tool = lines(EXEC_TOOL)?;
+    let started = tool
+        .iter()
+        .find(|f| f.starts_with("{\"type\":\"item.started\",\"item\":{\"id\":\"item_3\",\"type\":\"command_execution\","))
+        .ok_or("no command_execution item.started")?;
+    let completed = tool
+        .iter()
+        .find(|f| f.starts_with("{\"type\":\"item.completed\",\"item\":{\"id\":\"item_3\",\"type\":\"command_execution\","))
+        .ok_or("no command_execution item.completed")?;
+    // The output's value replaced in place (key order kept: the reduction rule reads the frame's start).
+    let output = "\"aggregated_output\":\"";
+    let at = completed.find(output).ok_or("no aggregated_output")? + output.len();
+    let end = at
+        + completed[at..]
+            .find('"')
+            .ok_or("an unended aggregated_output")?;
+    let oversized = format!("{}{}{}", &completed[..at], padding(), &completed[end..]);
     let frames = vec![
         (l[0].clone(), "\n"),
         (String::new(), "\n"),
         (l[1].clone(), "\r\n"),
         (NOT_JSON.to_owned(), "\n"),
+        (started.clone(), "\n"),
+        (oversized.clone(), "\n"),
+        (started.replace("\"item_3\"", "\"item_5\""), "\n"),
+        (oversized.replace("\"item_3\"", "\"item_5\""), "\n"),
         (l[2].clone(), "\n"),
         (l[3].clone(), "\n"),
     ];
     let path = derived_file(world, "exec-frames.jsonl", &printed(&frames))?;
-    Ok((path, vec![(1, INVALID), (3, INVALID)]))
+    Ok((
+        path,
+        vec![(1, INVALID), (3, INVALID), (5, REDUCED), (7, REDUCED)],
+    ))
 }
 
 /// `bytes` in the test's own directory `<world>/derived/<name>`: its path.
