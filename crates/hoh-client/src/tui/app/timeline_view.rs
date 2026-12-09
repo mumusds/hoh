@@ -28,14 +28,39 @@ pub(super) struct State {
     detail_error: Option<String>,
 }
 
+/// Why the history search row does nothing here (T06S5-R-102).
+pub(super) const NO_HISTORY_SEARCH: &str = "Timeline 只读：历史搜索不可用，Esc 返回工作区后使用";
+
+/// Layers that may sit above the Timeline's Body: each takes its own text or none, never the editor's.
+fn over_timeline(layer: Layer) -> bool {
+    matches!(
+        layer,
+        Layer::Body
+            | Layer::Palette
+            | Layer::Detach
+            | Layer::Status
+            | Layer::Baseline
+            | Layer::Drawer
+            | Layer::ListSearch
+            | Layer::Keybindings
+            | Layer::Settings
+            | Layer::Diagnosis
+            | Layer::RunPicker
+    )
+}
+
 impl App {
     pub(super) fn enter_timeline(&mut self) {
+        // Choosing the Timeline again keeps its Body the base below the overlays (DC-T06S5-RO I3).
+        let again = self.timeline_active() && self.stack.contains(&Layer::Body);
         self.view = View::Timeline;
         self.split = false;
         self.pop_layer(Layer::Team);
         self.pop_layer(Layer::Focus);
         self.pop_layer(Layer::Question);
-        self.push_layer(Layer::Body);
+        if !again {
+            self.push_layer(Layer::Body);
+        }
         if self.timeline.query.run_id.is_none() {
             self.timeline.query.run_id = self.run.as_ref().map(|run| run.run_id.clone());
         }
@@ -54,6 +79,16 @@ impl App {
 
     pub fn timeline_active(&self) -> bool {
         self.view == View::Timeline
+    }
+
+    /// Router gate (DC-T06S5-RO I1, I3), at the input entry: while the Timeline is the view its Body owns every input
+    /// no Timeline overlay above it takes. An empty stack or a layer of the editor on top (one a stack-clearing or an
+    /// asynchronous path left there) gets the Body put back on top, so the input reaches the Timeline, never the
+    /// editor.
+    pub(super) fn seat_timeline_body(&mut self) {
+        if self.timeline_active() && !self.stack.last().copied().is_some_and(over_timeline) {
+            self.push_layer(Layer::Body);
+        }
     }
 
     pub fn timeline_changed(&mut self) {
