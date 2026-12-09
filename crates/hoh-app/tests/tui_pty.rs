@@ -20,8 +20,10 @@
 #![forbid(unsafe_code)]
 
 mod direct_names;
+mod f13;
 mod keyboard;
 mod lifecycle;
+mod m4t06_s5;
 mod prerequisites;
 mod pty;
 mod s3b_checks;
