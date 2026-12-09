@@ -1648,8 +1648,26 @@ class GuardianHello(unittest.TestCase):
         old=signal.getsignal(signal.SIGTERM);self.addCleanup(signal.signal,signal.SIGTERM,old)
         self.assertEqual(g.serve(),1);self.assertFalse((d/'sock').exists())
 
+def environment_limits_problem(path):
+    """None, or why an environment file's phase limits are not acceptable. Before C5 nothing is prefilled (CR-028 C5: no
+    guessed numbers); after C5, ADR-042 decision 7 merges the five measured limits only together with the whole frozen
+    reference (fixture identity, old_schema_producer, declared_cgroups, wrapper_reserve_seconds, hard_match)."""
+    import reference
+    if not path.exists():return None
+    ref=json.loads(path.read_text()).get('m4_reference') or {}
+    if 'phase_limits' not in ref:return None
+    try:phases.load_limits(path);phases.load_declared(path)
+    except phases.LimitsError as exc:return str(exc)
+    missing=reference.fixture_missing(ref)
+    if missing:return 'phase_limits without the frozen reference: '+', '.join(missing)
+    reserve=ref.get('wrapper_reserve_seconds')
+    if isinstance(reserve,bool) or not isinstance(reserve,int) or not 0<reserve<300:return 'wrapper_reserve_seconds'
+    if not isinstance(ref.get('hard_match'),dict) or not ref['hard_match']:return 'hard_match'
+    return None
+
 class Limits(unittest.TestCase):
-    """C5: five positive integer limits, sum <= 3000, fixture_verify/backfill <= 600; nothing prefilled."""
+    """C5: five positive integer limits, sum <= 3000, fixture_verify/backfill <= 600; before C5 nothing is prefilled,
+    after it the limits stand only with the whole frozen reference."""
     ok={'debug_integration':900,'release_build':600,'fixture_verify':600,'backfill':600,'measure':300}
     def test_valid_limits(self):self.assertEqual(phases.validate(dict(self.ok)),self.ok)
     def test_missing_extra_and_bad_values(self):
@@ -1657,11 +1675,25 @@ class Limits(unittest.TestCase):
                     {**self.ok,'measure':0},{**self.ok,'measure':True},{**self.ok,'measure':1.5},
                     {**self.ok,'backfill':601},{**self.ok,'fixture_verify':601},{**self.ok,'debug_integration':901}):
             with self.assertRaises(phases.LimitsError,msg=bad):phases.validate(bad)
-    def test_the_repository_environment_has_no_prefilled_limits(self):
-        env=ROOT/'.hoh-dev/environment.json'
-        if env.exists():
-            ref=json.loads(env.read_text()).get('m4_reference') or {}
-            self.assertNotIn('phase_limits',ref)
+    def test_the_repository_environment_limits_are_absent_or_frozen_whole(self):
+        self.assertIsNone(environment_limits_problem(ROOT/'.hoh-dev/environment.json'))
+    def test_limits_without_the_whole_frozen_reference_are_refused(self):
+        import reference
+        d=tmpdir(self)
+        whole={'phase_limits':dict(self.ok),'declared_cgroups':[],'wrapper_reserve_seconds':30,'hard_match':{'cpu_model':'1'},
+               'old_schema_producer':reference.pin_values(),'fixture':'0'*64,'fixture_root':str(d)}
+        cases={'none':({},None),'whole':(whole,None)}
+        for drop in ('declared_cgroups','wrapper_reserve_seconds','hard_match','old_schema_producer','fixture','fixture_root'):
+            cases['without '+drop]=({k:v for k,v in whole.items() if k!=drop},drop)
+        cases['guessed limits only']=({'phase_limits':dict(self.ok)},'')
+        cases['a sixth phase']=({**whole,'phase_limits':{**self.ok,'extra':1}},'')
+        cases['reserve 300']=({**whole,'wrapper_reserve_seconds':300},'wrapper_reserve_seconds')
+        for name,(ref,expected) in cases.items():
+            with self.subTest(name):
+                env=d/'environment.json';env.write_text(json.dumps({'m4_reference':ref}))
+                problem=environment_limits_problem(env)
+                if expected is None:self.assertIsNone(problem)
+                else:self.assertIsNotNone(problem);self.assertIn(expected,problem)
     def test_a_phase_outside_a_wrapper_is_lock_coverage_noise(self):
         d=tmpdir(self);env=dict(os.environ,HOH_EVIDENCE_DIR=str(d));env.pop('HOH_M4_LOCKS',None)
         r=subprocess.run(CLI+['phase','measure','--','true'],capture_output=True,text=True,env=env)
