@@ -1,8 +1,8 @@
 # CR-059 · 静态扫描与证据解析的精度：只收紧
 
 ID：CR-059
-状态：DRAFT（只收紧，不放宽任何门禁，不改受锁文件）
-批准人：待定（lead 在独立审查之后依 CR-003 D1 批准）
+状态：APPROVED（只收紧，不放宽任何门禁，不改受锁文件）
+批准人：lead（CTO）依 CR-003 D1 于 2026-12-09 批准。独立审查两轮（agy，LOW6-R-100..199 与修复轮 LOW6-R-200..299）均判定 PASS；第 1 轮的 high LOW6-R-100（第 7 条可能丢掉 FAIL 行）经修复轮 1 重新设计为单调规则后关闭；本 CR 只收紧、不放宽任何检查（docs/21 D1）；SCANGIT-100 作为明示限制保留（见“不改”）。记录见 `reports/reviews/M4-low6.md`
 日期：2026-12-09
 基线：起草于 `task/M4-low6`，分支起点 `main` `908d812b`。不改受锁文件，不改 `tests/check-plan.json`，不 relock，不登记入锁（先例 CR-057）。
 
@@ -25,7 +25,7 @@ M4 low 包 6 的 P-A9 与 P-A8b 中，有八项改动 static 检查的规则（`
 
 1. **profile 的 `debug-assertions`（CR046I-502，`persistence_scan.py` 检查 3 与 6）。** 改动前：`profile.dev` 与 `profile.release` 只拒绝 `panic`。改动后：在 Cargo 清单（根与成员）和适用的 cargo 配置里，`profile.dev`、`profile.release` 中出现键 `debug-assertions` 即为命中，取值无论 `true` 还是 `false`；这两个 profile 的 `package.<spec>`（含 `"*"`）和 `build-override` 子表里出现该键，同样命中。命中文本分别为 `profile.<p>.debug-assertions`、`profile.<p>.package.<spec>.debug-assertions`、`profile.<p>.build-override.debug-assertions`，清单里的 kind 为 `profile`，配置里的 kind 为 `cargo-config`。两个 profile 都保持 cargo 的默认值：dev 开启，release 关闭。负例：`[profile.release] opt-level = 3`、`lto = true` 与 `[profile.dev] opt-level = 1` 都不是命中。
 2. **cfg 属性的空白只在字面量外去掉（CR045-103，检查 3）。** 改动前：整段属性原文去掉全部空白后与 `#[cfg(feature="tui-acceptance")]`、`#![cfg(feature="tui-acceptance")]` 比较。改动后：只去掉字符串字面量之外的空白，字面量按源码原文（含引号）保留，再做同样的比较。`"tui - acceptance"`、`" tui-acceptance"`、`"tui-acceptance "` 以及字面量里含换行的写法都成为 `tui-acceptance-cfg` 命中。负例：`#[cfg( feature = "tui-acceptance" )]`，以及在 `#`、`[`、`cfg`、`(`、`=` 之间换行或缩进的写法，仍然放行。
-3. **`split_rust` 的“前面是标识符”按 XID 判断（CR045-105）。** 改动前：`text[i-1].isalnum() or text[i-1] == '_'`。改动后：与 `identifier_before`、`identifier_tokens` 一样按 `('a' + c).isidentifier()` 判断。组合附加符号后的 `r"…"`、`b"…"`、`c"…"` 读作“标识符加普通字符串”，这是 2015/2018 版本的读法（2021 及以后的版本在编译时拒绝）。本仓库的成员都是 2024 版本，能编译的源码里不会出现这种前缀，扫描结论不变。对不参与编译的文本（成员目录下任何 `.rs` 文件都被读取，编不编译都一样），这条改动不是单调的：两种读法可能互有多少。例如 `ér"\" ; const S: &str = "sqlite3";` 之后跟一行 `#[allow(clippy::disallowed_methods)]`：旧读法得到字面量 `sqlite3` 和一处放行属性；新读法把两者都读进同一个普通字符串，于是都看不到。而 `²r"…"` 的情形相反：`²` 是 alnum 但不是 XID，旧读法读作普通字符串，新读法读作 raw 字符串。这类文本 rustc 在任何版本下都拒绝编译（审查探针已验证 2024 版本），不进入任何构建产物。负例：空格、`(`、`=`、`,` 之后的 `r"…"`、`r#"…"#` 仍读作 raw 字符串。
+3. **`split_rust` 的“前面是标识符”按 XID 判断（CR045-105）。** 改动前：`text[i-1].isalnum() or text[i-1] == '_'`。改动后：与 `identifier_before`、`identifier_tokens` 一样按 `('a' + c).isidentifier()` 判断。组合附加符号后的 `r"…"`、`b"…"`、`c"…"` 读作“标识符加普通字符串”，这是 2015/2018 版本的读法（2021 及以后的版本在编译时拒绝）。本仓库的成员都是 2024 版本，能编译的源码里不会出现这种前缀，扫描结论不变。对不参与编译的文本（成员目录下任何 `.rs` 文件都被读取，编不编译都一样），这条改动不是单调的：两种读法可能互有多少。例如字母 `e` 加组合尖音符 U+0301（分解形式；U+0301 是 XID_Continue 但不是 alnum，预组合的 U+00E9 两种读法相同）之后紧跟 `r"\" ; const S: &str = "sqlite3";`，再跟一行 `#[allow(clippy::disallowed_methods)]`：旧读法得到字面量 `sqlite3` 和一处放行属性；新读法把两者都读进同一个普通字符串，于是都看不到。而 `²r"…"` 的情形相反：`²` 是 alnum 但不是 XID，旧读法读作普通字符串，新读法读作 raw 字符串。这类文本 rustc 在任何版本下都拒绝编译（审查探针已验证 2024 版本），不进入任何构建产物。负例：空格、`(`、`=`、`,` 之后的 `r"…"`、`r#"…"#` 仍读作 raw 字符串。
 4. **非 git 目录树不再剪掉嵌套的 `.git`（SCANGIT-101，检查 6）。** 改动前：`os.walk` 在每一层剪掉名为 `.git` 的目录。改动后：不再剪枝。进入这个分支的条件是根目录下没有 `.git`，所以根之下名为 `.git` 的目录都是普通目录，其中的文件照常读取，提及 SQLite 而未列入白名单即为 `unlisted-file` 命中。负例：git 工作树仍由 `git ls-files` 决定候选文件，不受影响；非 git 树中不提 SQLite 的嵌套 `.git` 文件不是命中。
 5. **绑定参数的 `LIKE`/`GLOB`/`IN`（M4T03S5-954，新检查，kind `bound-pattern`）。** 改动前：不检查。改动后：Persistence 模块（`crates/hoh-core/src/persistence/` 下的每个 `.rs` 文件，测试代码也在内）的每个运行期字符串字面量及 `concat!` 拼接段中，下列形状都是命中（不分大小写）：`LIKE` 或 `GLOB`（含 `NOT LIKE`、`NOT GLOB`）运算符，其右操作数以绑定参数开头（`?`、`?NNN`、`:name`、`@name`、`$name`，前面可以有左括号）；名字是任意一串标识符字符，可以以数字开头（`:1`、`@1`、`$1`），这与 SQLite 分词器 `sqlite3GetToken` 的 `CC_VARALPHA`/`CC_DOLLAR` 分支一致：它按 `IdChar` 读取名字，数字也算（LOW6-R-102）；函数写法 `like(…)`、`glob(…)`，其第一个参数（即模式）以绑定参数开头；`IN` 后面直接跟绑定参数。依据是本仓库锁定的 SQLite 3.54.1（libsqlite3-sys 0.39.1）源码：`isLikeOrGlob` 在模式为变量时调用 `sqlite3VdbeReprepareOnBind`，QPSG 关闭时，绑定的值就会改变计划。“运行期字面量”与检查 7 相同（`runtime_literals`）：doc 属性 `#[doc = …]`（即 `///` 写出的内容）的值是文档，不检查；宏调用之内的同形写法照常检查。负例：`LIKE 'stalled/%'`、`LIKE ':1%'`、`NOT GLOB '*[^0-9]*'`、`IN (?1,?2)`、`IN (:1, $2)`、`IN ('A','B')`、`IN (SELECT value FROM json_each(?6))` 都不是命中。真实树上的命中数为 0。
 6. **机器路径前缀 `/var/home/<user>` 与 `/Users/<user>`（M4L3-205，`machine_path_scan.py`）。** 改动前：第一种形状只匹配 `/home/<user>`。改动后：同一形状也匹配 `/var/home/<user>` 与 `/Users/<user>`，用户名组和允许列表的 `allowed_users` 照旧适用。内置金丝雀加上这两种形状，任何一个漏检，扫描即失败。负例：只有前缀而没有用户名的 `/Users/`、`/var/home/`（例如 `compat/fixtures.rs` 的前缀列表）不是命中；`/usr/local/x` 不是命中。真实树上唯一的新匹配是 `compat/tests.rs` 中的 `/Users/x/repo`，允许列表已按用户 `x` 收录该文件。原有测试 `test_a_home_word_that_is_no_path_is_not_a_finding` 的 `other_dir` 负例 `${HOH_X:-/var/home/x}` 按本条成为命中：该负例改用 `/srv/home/x`，仍然测“裸 home 分支只认目录本身”；原输入改为 M4L3-205 测试的正例。
@@ -61,11 +61,11 @@ M4 low 包 6 的 P-A9 与 P-A8b 中，有八项改动 static 检查的规则（`
 - 第 1 条只读文件。环境变量 `CARGO_PROFILE_<P>_DEBUG_ASSERTIONS` 由 static.sh 清除，但不会在 static 以外的构建里被检查。
 - 第 5 条只看字面量。运行时拼出的 SQL（`format!` 的片段）看不到，这与检查 4 的界限相同。STAT4 探值（产品构建开启了 `SQLITE_ENABLE_STAT4`，只要运行过 `ANALYZE`）、部分索引匹配（`exprCompareVariable`）和 `LIMIT ?` 也属于 reprepare-on-bind，本条不检查。读连接上的 `ANALYZE`、`PRAGMA optimize` 由读准入拒绝，已登记语句的计划在 QPSG 开与关两种模式下都有断言（CR-044）。
 - 第 7 条不会少取 FAIL 行，也不会多取任何行；它的不精确只在 PASS 与 SKIPPED 行上，而且只在含 FAILED 结果行的日志上出现。
-  - 报告区可能提前结束，此时捕获输出里余下的 ok/ignored 行照改动前产出。触发条件有三种：嵌套总结行的计数恰好等于外层块；嵌套失败名单恰好列全了该块的 FAILED 测试（例如测试以自身名字重新执行自己）；捕获输出里出现 cargo 形状的二进制头行。
+  - 报告区可能提前结束，此时捕获输出里余下的 ok/ignored 行照改动前产出。触发条件有三种：嵌套总结行的计数恰好等于外层块；嵌套失败名单恰好列全了该块的 FAILED 测试（例如测试以自身名字重新执行自己）；捕获输出里出现缩进后以 `Running ` 或 `Doc-tests ` 开头的行（实现的正则是 `^\s+(?:Running|Doc-tests) \S`，比 cargo 实际的二进制头行宽，例如 `  Running migration 1` 也算，LOW6-R-200）。另有两种边界：泄漏到 `failures:` 之后的部分名单若恰好列全该块的 FAILED 测试，报告区提前结束；`failures:` 之前泄漏的总结行若使计数归零，该块不进入报告区，其捕获输出照改动前产出（LOW6-R-202）。
   - 报告区也可能结束得晚，直到日志末尾：块的 FAILED 测试名不全出现在任何名单里（泄漏的输出伪造了一行 FAILED，或者打断了名单），总结行计数又对不上，而且日志里没有 cargo 头行。这时后面块的 PASS 与 SKIPPED 行不产出，FAIL 行照常产出。
   - `--show-output` 写出的 `successes:` 段与 `failures (time limit exceeded):` 段不属于报告区，那里的捕获输出照改动前产出。检查脚本不用这两个选项。
   - 去掉 PASS 与 SKIPPED 行，对门禁只有一处影响。
     - 被去掉的行都在含 FAILED 结果行的日志里。这样的日志要么来自退出码非 0 的运行（cargo 以非零退出，用本解析器的四个脚本都设了 `pipefail`），要么在退出码为 0 之后被 `--check-stdout` 判为失败。
-    - 这类记录的 `outcome()` 不是 PASS，也不是 DEGRADED：用本解析器的四个检查（cargo-tests、recovery、deployment、tui-pty）都不可降级。所以 `conclude()` 对它们只给出 FAIL 或无结论，与 PASS/SKIPPED 行无关。
+    - 这类记录的 `outcome()` 不是 PASS，也不是 DEGRADED：用本解析器的四个脚本对应的五个检查（unit、integration、recovery、deployment、tui-pty）都不可降级。所以 `conclude()` 对它们只给出 FAIL 或无结论，与 PASS/SKIPPED 行无关。
     - 剩下的一处是 `report()` 的 named：若某个无效成员只经由一行被去掉的行提及某个 TEST，该 TEST 不再因这个成员记为 INVALID。这些行在失败报告区里，通常是失败用例的捕获输出，不是该 TEST 的执行。
 - 第 8 条不改变守卫对失败日志的判定。失败日志里的泄漏仍然可能被失败本身的输出掩盖。
