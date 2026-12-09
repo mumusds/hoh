@@ -307,7 +307,9 @@ def main() -> int:
     ap.add_argument('runs', nargs='+')
     ap.add_argument('--out', type=Path, default=HERE / 'excerpts')
     ap.add_argument('--live', action='store_true', help='the arguments are <label>=<TEST-021-07 segment dir>')
-    args = ap.parse_args()
+    # Intermixed: with nargs='+' parse_args takes only the runs before the first option, so `RUN --out DIR RUN` was
+    # refused on every Python (EXCERPT-NARGS).
+    args = ap.parse_intermixed_args()
     staged: dict[Path, str] = {}
     if args.live:
         for spec in args.runs:
