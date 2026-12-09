@@ -358,6 +358,58 @@ fn guard_testmod_a_module_declared_without_a_test_cfg_is_product_whatever_else_n
             ],
             expect: &["tests/x.rs"],
         },
+        // GTM-R-201. R216 and R217 are the fixpoint's second and third pass: a single pass never applies the
+        // product declaration inside `foo.rs` (and then inside `foo/child.rs`), so `foo/child.rs` and
+        // `foo/child/grand.rs` come back missing. That is the assertion that kills cls-single-pass.
+        Fixture {
+            name: "R216 the fixpoint's second pass: child declared twice inside a twice-declared module",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod foo;\n#[cfg(not(test))]\nmod foo;\n",
+                ),
+                (
+                    "hoh-core/src/foo.rs",
+                    "#[cfg(test)]\nmod child;\n#[cfg(not(test))]\nmod child;\n",
+                ),
+                ("hoh-core/src/foo/child.rs", NAMES),
+            ],
+            expect: &["foo.rs", "foo/child.rs"],
+        },
+        Fixture {
+            name: "R217 the fixpoint's third pass: grand declared twice inside that child",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod foo;\n#[cfg(not(test))]\nmod foo;\n",
+                ),
+                (
+                    "hoh-core/src/foo.rs",
+                    "#[cfg(test)]\nmod child;\n#[cfg(not(test))]\nmod child;\n",
+                ),
+                (
+                    "hoh-core/src/foo/child.rs",
+                    "#[cfg(test)]\nmod grand;\n#[cfg(not(test))]\nmod grand;\n",
+                ),
+                ("hoh-core/src/foo/child/grand.rs", NAMES),
+            ],
+            expect: &["foo.rs", "foo/child.rs", "foo/child/grand.rs"],
+        },
+        // R212: the directory is both a test dir and a product dir (`td == pd`). An undeclared sibling stays product.
+        // Dropping the `td != pd` check (cls-equal-dirs-test) makes `foo/junk.rs` and `foo/junk/deeper.rs` test code.
+        Fixture {
+            name: "R212 an undeclared sibling under a directory declared both test and product",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod foo;\n#[cfg(not(test))]\nmod foo;\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+                ("hoh-core/src/foo/junk.rs", NAMES),
+                ("hoh-core/src/foo/junk/deeper.rs", NAMES),
+            ],
+            expect: &["foo.rs", "foo/junk.rs", "foo/junk/deeper.rs"],
+        },
     ];
     let wrong = mismatched(&cases)?;
     assert!(
@@ -417,11 +469,138 @@ fn guard_testmod_a_tests_module_without_a_test_cfg_keeps_its_directory_product()
             ],
             expect: &[],
         },
+        // GTM-R-201. `tests.rs` is test code by rule 1 and is still read, because a product declaration names it.
+        // Skipping that read (cls-tests-rs-unread) drops the product `mod sub` and leaves the `#[cfg(test)]` one,
+        // so `tests/sub.rs` comes back missing. C25 does not kill that mutant: its `sub` has no test declaration,
+        // and an unread file is then an orphan, which stays product.
+        Fixture {
+            name: "R220 tests.rs declares sub twice, once without a test cfg",
+            files: &[
+                ("hoh-core/src/lib.rs", "mod tests;\n"),
+                (
+                    "hoh-core/src/tests.rs",
+                    "mod sub;\n#[cfg(test)]\nmod sub;\n",
+                ),
+                ("hoh-core/src/tests/sub.rs", NAMES),
+            ],
+            expect: &["tests/sub.rs"],
+        },
     ];
     let wrong = mismatched(&cases)?;
     assert!(
         wrong.is_empty(),
         "mod tests without a test cfg is product code, and tests.rs stays test code: {wrong:#?}"
+    );
+    Ok(())
+}
+
+/// One declaration the classifier must refuse: its name, `lib.rs`, the other files, and the line the error names.
+struct Refusal {
+    name: &'static str,
+    lib: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    line: usize,
+}
+
+/// GUARD-TESTMOD fix 2 (CR-058, DC-GTM-1, GTM-R-200): an out-of-line `mod` inside a block that is not a module, and
+/// an `include!` in code, are an error naming the file and the line. The classifier has not seen that declaration, so
+/// it must not decide the file is test code. A comment or a string stays text.
+#[test]
+fn guard_testmod_an_unplaced_mod_or_an_include_in_code_is_an_error() -> R {
+    // Pi's R230 and R231, then the same rule on a macro argument and on `fn` / `const` / `impl` / `trait` blocks.
+    let cases = [
+        Refusal {
+            name: "R230 a macro_rules body declares cfg(not(test)) mod foo beside cfg(test) mod foo",
+            lib: "macro_rules! m {\n    () => {\n        #[cfg(not(test))]\n        mod foo;\n    };\n}\n\
+                  m!();\n#[cfg(test)]\nmod foo;\n",
+            files: &[
+                ("hoh-core/src/foo.rs", "pub mod child;\n"),
+                ("hoh-core/src/foo/child.rs", NAMES),
+            ],
+            line: 4,
+        },
+        Refusal {
+            name: "R231 a macro_rules body declares a product mod and nothing else names it",
+            lib: "macro_rules! m {\n    () => {\n        mod foo;\n    };\n}\nm!();\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 3,
+        },
+        Refusal {
+            name: "a macro invocation's argument is mod foo",
+            lib: "m!(mod foo;);\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 1,
+        },
+        Refusal {
+            name: "include! in code",
+            lib: "include!(\"x.rs\");\npub mod keep;\n",
+            files: &[
+                ("hoh-core/src/x.rs", NAMES),
+                ("hoh-core/src/keep.rs", NAMES),
+            ],
+            line: 1,
+        },
+        Refusal {
+            name: "a product mod inside a function",
+            lib: "fn f() {\n    mod foo;\n}\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 2,
+        },
+        Refusal {
+            name: "a product mod inside a const block",
+            lib: "pub fn g() {\n    const {\n        mod foo;\n    }\n}\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 3,
+        },
+        Refusal {
+            name: "a product mod inside an impl",
+            lib: "struct Foo;\nimpl Foo {\n    mod foo;\n}\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 3,
+        },
+        Refusal {
+            name: "a product mod inside a trait",
+            lib: "trait Foo {\n    mod foo;\n}\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 2,
+        },
+    ];
+    // The same tokens inside a comment or a string are text: no error, and the real module stays product.
+    // This already holds; the error cases below are what the fix adds.
+    assert_eq!(
+        product(&[
+            (
+                "hoh-core/src/lib.rs",
+                "// include!(\"ghost.rs\");\n// mod ghost;\n/// include!(\"ghost.rs\");\n\
+                 const S: &str = \"include!(\\\"ghost.rs\\\"); mod ghost;\";\n\
+                 const R: &str = r#\"include!(\"ghost.rs\"); mod ghost;\"#;\n\
+                 /* include!(\"ghost.rs\");\nmod ghost; */\n\
+                 pub mod keep;\n"
+            ),
+            ("hoh-core/src/keep.rs", NAMES),
+        ])?,
+        ["keep.rs"]
+    );
+    let mut wrong = Vec::new();
+    for case in cases {
+        let mut files = vec![("hoh-core/src/lib.rs", case.lib)];
+        files.extend_from_slice(case.files);
+        let needle = format!("lib.rs:{}:", case.line);
+        match refusal(&files) {
+            Ok(error) => {
+                if !error.contains(&needle) {
+                    wrong.push(format!(
+                        "{}: the error must name {needle}, got {error}",
+                        case.name
+                    ));
+                }
+            }
+            Err(miss) => wrong.push(format!("{}: {miss}", case.name)),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "an unplaced declaration or an include! in code must be an error naming file:line: {wrong:#?}"
     );
     Ok(())
 }
