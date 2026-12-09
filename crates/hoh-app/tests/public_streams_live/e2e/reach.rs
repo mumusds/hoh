@@ -589,31 +589,66 @@ fn classes_of(world: &World) -> R<Classes> {
     })
 }
 
-/// (b') S2C3-R-100's scripted claude turn: [`SIGINT_STAND_IN`] with two of the recording's later frames written 1 s
-/// after its first ones, while the driver, its tail having read those, does its detach/reconnect
-/// (driver::reconnect: 2 s and more) before its CancelRun: the recording's `result` (a usage activity) at ordinal
-/// [`LATE`] and its tool result after it (so a frame of the window lies before the last part the product commits before
-/// the cancel); on SIGINT the rest.
-const LATE_STAND_IN: &str = "import os, signal, subprocess, sys, time
-d, frames = sys.argv[1], sys.argv[2]
-lines = [l.rstrip(chr(10)) + chr(10) for l in open(frames).readlines()]
-tool = subprocess.Popen(['sleep', '120'])
+/// (b') S2C3-R-100's scripted claude turn, S2-c4 fix2 red: the CI condition of PR #215 made deterministic. Two of the
+/// recording's later frames, its `result` (a usage activity) at ordinal [`LATE`] and its tool result after it, are
+/// written WITH its first ones; its tool (`sleep 120`, what the driver's controlled cancel waits for besides the
+/// committed `public.tool_started`) starts only once the raw log the product keeps (`argv[3]`) holds all six and has
+/// been opened after that (inotify `IN_OPEN`: during the turn only the driver's tail opens it, the product writes
+/// through the copy it created before the child), so the tail of the driver's deciding round read all six; on SIGINT
+/// the rest. Each step is noted in `claude.d/late-stand-in.log`; a step not reached within 60 s ends the turn (exit 3).
+const LATE_STAND_IN: &str = r#"import ctypes, os, signal, struct, subprocess, sys, time
+d, frames, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = [l.rstrip(b"\n") + b"\n" for l in open(frames, "rb").readlines()]
 signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT, signal.SIGTERM])
-sys.stdout.write(''.join(lines[:4]))
-sys.stdout.flush()
-time.sleep(1.0)
-sys.stdout.write(lines[7] + lines[5])
-sys.stdout.flush()
+def note(what):
+    with open(os.path.join(d, "late-stand-in.log"), "a") as f:
+        f.write(what + "\n")
+def until(cond, what, tool=None):
+    end = time.monotonic() + 60
+    while not cond():
+        if time.monotonic() > end:
+            note("not reached within 60 s: " + what)
+            if tool:
+                tool.kill()
+                tool.wait()
+            sys.exit(3)
+        time.sleep(0.01)
+    note(what)
+libc = ctypes.CDLL(None, use_errno=True)
+ino = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+if ino < 0 or libc.inotify_add_watch(ino, os.fsencode(raw), 0x20) < 0:
+    note("no inotify watch on the raw log: errno " + str(ctypes.get_errno()))
+    sys.exit(3)
+def opens():
+    n = 0
+    while True:
+        try:
+            buf = os.read(ino, 4096)
+        except BlockingIOError:
+            return n
+        at = 0
+        while at < len(buf):
+            _, mask, _, size = struct.unpack_from("iIII", buf, at)
+            n += bool(mask & 0x20)
+            at += 16 + size
+first = b"".join(lines[:4]) + lines[7] + lines[5]
+sys.stdout.buffer.write(first)
+sys.stdout.buffer.flush()
+until(lambda: os.path.getsize(raw) >= len(first), "its first frames in the raw log")
+opens()
+until(lambda: opens() > 0, "the raw log opened after its first frames")
+tool = subprocess.Popen(["sleep", "120"])
+note("tool started")
 got = signal.sigwait([signal.SIGINT, signal.SIGTERM])
-with open(os.path.join(d, 'sigint-signals'), 'a') as f:
-    f.write(signal.Signals(got).name + chr(10))
+with open(os.path.join(d, "sigint-signals"), "a") as f:
+    f.write(signal.Signals(got).name + "\n")
 tool.kill()
 tool.wait()
 if got == signal.SIGTERM:
     sys.exit(143)
-sys.stdout.write(lines[4] + lines[6])
-sys.stdout.flush()
-";
+sys.stdout.buffer.write(lines[4] + lines[6])
+sys.stdout.buffer.flush()
+"#;
 /// The ordinal of (b')'s first late frame (the frames before it are the ones written first).
 const LATE: u64 = 4;
 
@@ -636,11 +671,21 @@ async fn cancel_run<T>(
         "the fake's cancel branch"
     );
     std::fs::write(world.bin().join("claude.d/sigint-cancel.py"), stand_in)?;
+    // The raw log the product keeps for the cancel turn's attempt (its copy of the turn's stdout, layout.rs).
+    let raw = hoh_core::layout::attempt_logs(
+        &world.project(),
+        &format!("{}/attempt-1", driver::CANCEL_TASK),
+    )
+    .join("stdout.jsonl");
+    let raw = raw.display().to_string();
+    ensure!(!raw.contains('\''), "a raw log path without a quote: {raw}");
     world.script(
         "claude",
         &body.replace(
             &branch,
-            "*CANCEL*) exec python3 \"$d/sigint-cancel.py\" \"$d\" \"$f/sigint-cancel/stdout.jsonl\";;",
+            &format!(
+                "*CANCEL*) exec python3 \"$d/sigint-cancel.py\" \"$d\" \"$f/sigint-cancel/stdout.jsonl\" '{raw}';;"
+            ),
         ),
     )?;
     world.codex("gpt-6-astra")?;
