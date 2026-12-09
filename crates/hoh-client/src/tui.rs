@@ -765,6 +765,7 @@ fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -
                 app.say(format!("{why}；之后的事件不再跟随（脱离后重新附着可再试）"));
             }
             Got::Event(event) => {
+                app.timeline_fact(&event);
                 app.timeline_changed();
                 if (!link.project_events || event["run_id"].as_str() == Some(link.run_id.as_str()))
                     && app.event(&event)
@@ -1250,6 +1251,9 @@ fn execute(job: worker::Job) -> worker::Effect {
             crate::timeline::load_timeline(&current(&job.endpoint.host), query)
                 .map_err(|error| error.to_string()),
         ),
+        worker::Work::TimelineDetail(query) => worker::Done::TimelineDetail(
+            crate::timeline::detail::load_detail(&current(&job.endpoint.host), query),
+        ),
         worker::Work::Control(kind) => worker::Done::Control {
             kind: kind.clone(),
             line: control_line(&port, &job.endpoint.run_id, kind),
@@ -1503,6 +1507,9 @@ fn apply_effect(app: &mut App, conn: &Conn, link: &mut Option<Link>, effect: wor
             worker::Work::Timeline(query) => {
                 app.apply_timeline_read(&query, Err(format!("Timeline: {why}")))
             }
+            worker::Work::TimelineDetail(query) => {
+                app.apply_timeline_detail(&query, Err(format!("Timeline 详情: {why}")))
+            }
             worker::Work::Control(kind) => control(app, &kind, format!("{kind} 未能确认：{line}")),
             worker::Work::Bound(
                 Request::Input(_) | Request::InputTo { .. } | Request::Start { .. },
@@ -1525,6 +1532,13 @@ fn apply_effect(app: &mut App, conn: &Conn, link: &mut Option<Link>, effect: wor
                 _ => Err("Timeline: unexpected worker result".to_owned()),
             };
             app.apply_timeline_read(&query, result);
+        }
+        worker::Work::TimelineDetail(query) => {
+            let result = match effect.done {
+                worker::Done::TimelineDetail(result) => result,
+                _ => Err("Timeline 详情: unexpected worker result".to_owned()),
+            };
+            app.apply_timeline_detail(&query, result);
         }
         worker::Work::Control(_) => {
             let worker::Done::Control { kind, line } = effect.done else {
@@ -1749,7 +1763,10 @@ fn event_loop(
         loop {
             match effects.try_recv() {
                 Ok(effect) => {
-                    if !matches!(effect.work, worker::Work::Timeline(_)) {
+                    if !matches!(
+                        effect.work,
+                        worker::Work::Timeline(_) | worker::Work::TimelineDetail(_)
+                    ) {
                         in_flight = in_flight.saturating_sub(1);
                     }
                     apply_effect(app, conn, link, effect);
@@ -1853,6 +1870,24 @@ fn event_loop(
             load_drawer(app, conn, &read);
             dirty = true;
             paint(&mut terminal, app, &mut dirty)?;
+        }
+        if let Some(query) = app.take_pending_timeline_detail() {
+            let work = worker::Work::TimelineDetail(query.clone());
+            if jobs
+                .send(worker::Job {
+                    exchange_id: "timeline-detail".to_owned(),
+                    endpoint: endpoint_of_conn(conn),
+                    work,
+                    command_id: None,
+                })
+                .is_err()
+            {
+                app.apply_timeline_detail(
+                    &query,
+                    Err("Timeline 详情: worker unavailable".to_owned()),
+                );
+                dirty = true;
+            }
         }
         if let Some(query) = app.take_pending_timeline_read() {
             let work = worker::Work::Timeline(query.clone());

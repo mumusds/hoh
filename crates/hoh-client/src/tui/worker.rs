@@ -27,6 +27,8 @@ pub(super) enum Work {
     Control(String),
     /// A read-only Timeline snapshot on the existing worker.
     Timeline(crate::timeline::TimelineQuery),
+    /// The read-only sources of a Timeline detail, on the same worker.
+    TimelineDetail(crate::timeline::detail::DetailQuery),
 }
 
 /// One command submission, named by the exchange its effect answers.
@@ -50,6 +52,7 @@ pub(super) struct Effect {
 /// The HTTP result, with no `App` and no terminal handle.
 pub(super) enum Done {
     Timeline(Result<crate::timeline::TimelineFold, String>),
+    TimelineDetail(Result<crate::timeline::detail::DetailSources, String>),
     Start(Result<String, Failure>),
     SetMode {
         mode: String,

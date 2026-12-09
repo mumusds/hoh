@@ -1,6 +1,7 @@
 //! Timeline selection and presentation on the shared App body layout (REQ-013).
 use super::*;
 use crate::block_action::{BlockAction, BlockBody, BlockDescriptor, BlockKind, BlockState};
+use crate::timeline::detail::{self, DetailQuery, DetailSources, Facts};
 use crate::timeline::{TimelineFold, TimelineQuery};
 use hoh_core::kinds::Layer as Level;
 
@@ -18,6 +19,13 @@ pub(super) struct State {
     stale: bool,
     replaying: bool,
     replay_watermark: Option<i64>,
+    /// Committed issue/decision events from the S4 reader: detail sources, never list rows.
+    facts: Facts,
+    /// Each Run's detail sources from the latest worker read.
+    sources: std::collections::BTreeMap<String, DetailSources>,
+    detail_pending: Option<DetailQuery>,
+    detail_reading: Option<DetailQuery>,
+    detail_error: Option<String>,
 }
 
 impl App {
@@ -65,6 +73,61 @@ impl App {
         self.timeline.replaying = false;
         self.timeline.replay_watermark = Some(upto);
         self.timeline_changed();
+    }
+
+    /// Keep a committed event the reader delivered when it is a detail source.
+    pub fn timeline_fact(&mut self, event: &serde_json::Value) {
+        self.timeline.facts.record(event);
+    }
+
+    /// Open the anchored block's detail on T05's Fullscreen layer; its sources are read on
+    /// the worker. The Timeline query is untouched.
+    fn open_detail(&mut self) {
+        self.timeline.blocks.apply(BlockAction::Fullscreen);
+        let Some(id) = self.timeline.blocks.fullscreen_block() else {
+            return;
+        };
+        self.timeline.detail_error = None;
+        if let Some(run_id) = self
+            .timeline
+            .fold
+            .blocks()
+            .find(|block| block.block_id == id)
+            .and_then(|block| block.run_id.clone())
+        {
+            self.timeline.detail_pending = Some(DetailQuery { run_id });
+        }
+    }
+
+    /// Leave the detail through T05's Return: the saved `(block_id, grapheme_offset)` comes back.
+    fn close_detail(&mut self) {
+        self.timeline.blocks.apply(BlockAction::Return);
+    }
+
+    pub fn take_pending_timeline_detail(&mut self) -> Option<DetailQuery> {
+        if !self.timeline_active() || self.timeline.detail_reading.is_some() {
+            return None;
+        }
+        let query = self.timeline.detail_pending.take()?;
+        self.timeline.detail_reading = Some(query.clone());
+        Some(query)
+    }
+
+    pub fn apply_timeline_detail(
+        &mut self,
+        query: &DetailQuery,
+        result: Result<DetailSources, String>,
+    ) {
+        if self.timeline.detail_reading.as_ref() == Some(query) {
+            self.timeline.detail_reading = None;
+        }
+        match result {
+            Ok(sources) => {
+                self.timeline.detail_error = None;
+                self.timeline.sources.insert(query.run_id.clone(), sources);
+            }
+            Err(error) => self.timeline.detail_error = Some(error),
+        }
     }
 
     pub fn take_pending_timeline_read(&mut self) -> Option<TimelineQuery> {
@@ -162,7 +225,17 @@ impl App {
             }
             return;
         }
+        if self.timeline.blocks.fullscreen_block().is_some() {
+            match key.code {
+                KeyCode::Esc => self.close_detail(),
+                KeyCode::PageUp => self.scroll_body(true),
+                KeyCode::PageDown => self.scroll_body(false),
+                _ => {}
+            }
+            return;
+        }
         match key.code {
+            KeyCode::Enter => self.open_detail(),
             KeyCode::Char('R') => self.timeline.pending = true,
             KeyCode::Char('p') => self.timeline_level(Level::Project),
             KeyCode::Char('i') => self.timeline_level(Level::Iteration),
@@ -252,6 +325,7 @@ impl App {
             Level::Iteration => "Iteration",
             Level::Agent => "Agent",
         };
+        let detail_of = state.blocks.fullscreen_block();
         let mut blocks = vec![
             BodyBlock::Prefix(format!(
                 "Timeline {level} · #{}{}",
@@ -259,8 +333,12 @@ impl App {
                 if state.stale { " · stale" } else { "" }
             )),
             BodyBlock::Prefix(
-                "p Project · i Iteration · a Agent · r Run · [ ] 选择 · h/l 锚点 · R Retry"
-                    .to_owned(),
+                if detail_of.is_some() {
+                    "详情 · Esc 返回列表"
+                } else {
+                    "p Project · i Iteration · a Agent · r Run · [ ] 选择 · Enter 详情 · h/l 锚点 · R Retry"
+                }
+                .to_owned(),
             ),
         ];
         if state.query.level != Level::Project {
@@ -286,6 +364,10 @@ impl App {
                 super::super::fold::visible(&anchor.block_id),
                 anchor.grapheme_offset
             )));
+        }
+        if let Some(id) = detail_of {
+            self.timeline_detail_blocks(id, &mut blocks);
+            return blocks;
         }
         if let Some(error) = &state.error {
             blocks.push(BodyBlock::Prefix(super::super::fold::visible(error)));
@@ -317,6 +399,42 @@ impl App {
             )));
         }
         blocks
+    }
+}
+
+impl App {
+    /// The open detail: each typed ref's source fields, one row each (cut, never wrapped).
+    fn timeline_detail_blocks(&self, id: &str, blocks: &mut Vec<BodyBlock>) {
+        let state = &self.timeline;
+        let visible = super::super::fold::visible;
+        let Some(block) = state.fold.blocks().find(|block| block.block_id == id) else {
+            blocks.push(BodyBlock::Prefix("详情的块不在当前列表中".to_owned()));
+            return;
+        };
+        blocks.push(BodyBlock::Prefix(format!(
+            "详情 #{} {} · Esc 返回",
+            block.seq,
+            visible(&block.kind)
+        )));
+        let sources = block.run_id.as_ref().and_then(|run| state.sources.get(run));
+        let entries = detail::entries(block, sources, &state.facts);
+        if entries.is_empty() {
+            blocks.push(BodyBlock::Prefix("没有引用".to_owned()));
+        }
+        for line in detail::lines(&entries) {
+            blocks.push(BodyBlock::Prefix(visible(&line)));
+        }
+        let artifacts = block
+            .refs
+            .iter()
+            .filter(|r| r.ref_type == "artifact")
+            .count();
+        if artifacts > 0 {
+            blocks.push(BodyBlock::Prefix(format!("artifact 引用 {artifacts} 个")));
+        }
+        if let Some(error) = &state.detail_error {
+            blocks.push(BodyBlock::Prefix(visible(error)));
+        }
     }
 }
 

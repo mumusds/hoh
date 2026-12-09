@@ -317,6 +317,8 @@ pub fn trace_label(facts: hoh_core::trace::ChainFacts) -> hoh_core::trace::Trace
 #[cfg(test)]
 mod tests;
 
+pub mod detail;
+
 /// Read-only selection for the three-level Timeline. Project is deliberately not Run-filtered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineQuery {
