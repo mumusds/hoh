@@ -398,3 +398,54 @@ fn s2c2_fix1_seq_reads_a_held_answers_end_gap_by_its_own_rule() {
         );
     }
 }
+
+/// S2C2-R-103: the order exempts a summary by its exact form (`summary_of`: a diagnostic
+/// `diagnostic/<activity>/<kind>/summary/<decimal>`), never by an id that merely contains `/summary/`: a frame-time
+/// part out of order whose id names `/summary/` (a message, a first-occurrence entry, a summary whose count is no
+/// decimal) fails `seq_order`.
+#[test]
+fn s2c4_seq_refuses_an_out_of_order_part_whose_id_merely_names_summary() {
+    let all = every_recording();
+    let mut tried = 0;
+    for r in all.iter().filter(|r| r.family.is_none() && !r.coalesce) {
+        let later = |p: &Part| {
+            r.parts
+                .iter()
+                .filter(|q| {
+                    q.native_stream == p.native_stream && q.received_offset > p.received_offset
+                })
+                .map(|q| q.seq)
+                .max()
+        };
+        // A message with `/summary/<decimal>` after its id; a first-occurrence entry whose `first` reads
+        // `summary/first` (no decimal count).
+        let candidates = [
+            r.parts
+                .iter()
+                .find(|p| p.kind == "public.message" && p.received_offset.is_some())
+                .map(|p| (p, format!("{}/summary/2", p.native_item_id))),
+            r.parts
+                .iter()
+                .find(|p| p.kind == "public.diagnostic" && p.native_item_id.ends_with("/first"))
+                .map(|p| (p, p.native_item_id.replace("/first", "/summary/first"))),
+        ];
+        for (p, id) in candidates.into_iter().flatten() {
+            let Some(after) = later(p) else {
+                continue;
+            };
+            let mut renamed = r.parts.clone();
+            for q in renamed.iter_mut().filter(|q| q.seq == p.seq) {
+                q.native_item_id = id.clone();
+            }
+            tried += 1;
+            let parts = moved(&renamed, p.seq, after);
+            let got = r.order(&parts);
+            assert!(
+                got.as_ref().is_err_and(|e| e.starts_with("seq_order:")),
+                "{}: {id} out of order: {got:?}",
+                r.label()
+            );
+        }
+    }
+    assert!(tried > 0);
+}

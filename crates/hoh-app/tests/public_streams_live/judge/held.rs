@@ -785,3 +785,74 @@ fn s2c2_fix1_judge_reads_the_unrecognised_decisions_diagnostic_by_its_rules() {
 fn r_offset(parts: &[Part]) -> Option<u64> {
     registration(parts).received_offset
 }
+
+/// S2C2-R-102: a registration marked complete is refused by its own shape (DC-S2C-HELD (1): never complete), also when
+/// it is alone: no other complete part on its block and no gap, where the end rule's count sees one complete part and
+/// lets it pass. The same registration not complete, with its end gap, is accepted.
+#[test]
+fn s2c4_judge_refuses_a_lone_complete_registration_by_its_shape() {
+    let raw = raw_of(&answer("ans", None));
+    let real = registration(&v2(&raw, false));
+    assert_eq!(
+        judged(&[real.clone(), end_gap(&real, 1000)], &raw, &[V2]),
+        Vec::<String>::new(),
+        "the registration with its end gap"
+    );
+    let mut lone = real;
+    lone.complete = true;
+    assert_eq!(
+        held_answers_end(std::slice::from_ref(&lone)),
+        Ok(()),
+        "the end rule alone lets a lone complete registration pass"
+    );
+    assert!(
+        refused(std::slice::from_ref(&lone), &raw, &[V2]),
+        "a lone complete registration accepted"
+    );
+}
+
+/// R-GAP-ID (S2-c2 review): each withheld gap repeats its OWN registration's identity on that registration's block.
+/// Two held answers, `ans-a` never completed and `ans-b` published whole: `ans-a`'s block with its own end gap is
+/// accepted; with a gap that names `ans-b`'s registration instead (its identity holds: located at `ans-b`'s first
+/// frame), the block has one gap and nothing complete, so only the identity of gap and registration refuses it.
+#[test]
+fn s2c4_judge_refuses_a_withheld_gap_that_names_another_registration() {
+    let mut frames = answer("ans-a", None);
+    frames.extend(answer("ans-b", Some(Value::Null)));
+    let raw = raw_of(&frames);
+    for coalesce in [false, true] {
+        let parts = v2(&raw, coalesce);
+        let registrations: Vec<Part> = parts
+            .iter()
+            .filter(|p| p.native_item_id.starts_with("withheld/"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            registrations
+                .iter()
+                .map(|r| r.native_item_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "withheld/0/final_answer/message/ans-a",
+                "withheld/3/final_answer/message/ans-b"
+            ],
+            "coalesce={coalesce}"
+        );
+        let (a, b) = (&registrations[0], &registrations[1]);
+        let mut ended = parts.clone();
+        ended.push(end_gap(a, 1000));
+        assert_eq!(
+            judged(&ended, &raw, &[V2]),
+            Vec::<String>::new(),
+            "coalesce={coalesce}: ans-a's own end gap"
+        );
+        let mut forged = parts.clone();
+        let mut other = end_gap(b, 1000);
+        other.block_id = a.block_id.clone();
+        forged.push(other);
+        assert!(
+            refused(&forged, &raw, &[V2]),
+            "coalesce={coalesce}: a gap on ans-a's block naming ans-b's registration accepted"
+        );
+    }
+}

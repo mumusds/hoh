@@ -12,6 +12,7 @@
 //! carries the product's own unsupported diagnostic (ADR-045 decision 6 item 5). What only a live turn can give (the process observation under the snapshot,
 //! a counted read while the turn runs, the developer's commit, two tool reads) is named with why, never passed.
 
+mod frames;
 mod reach;
 
 use super::app_common::world::{self, World};
@@ -166,7 +167,9 @@ const SETTLED: &str = "the three turns SETTLED";
 
 /// The checks a recorded scripted turn does not warrant, each with why (DC-S2C-E2E: named, never passed). The first
 /// two hold where the run gives them (reach.rs: (f) a derived turn with two tool pairs, (g) a turn held open for the
-/// driver's counted read); `closure` only a live turn gives.
+/// driver's counted read); `closure` and `result_file` only a live turn gives (S2C2-R-104: reach.rs (c)'s writer turns
+/// write their TaskResult to the bridge and commit nothing, and [`scope`] gives no result file, so the check is never
+/// judged here).
 const LIVE_ONLY: &[(&str, &str)] = &[
     (
         "tool_pairs",
@@ -179,6 +182,11 @@ const LIVE_ONLY: &[(&str, &str)] = &[
     (
         "closure",
         "the process observation of a live turn under the snapshot (observe::sample): a scripted agent is no snapshot",
+    ),
+    (
+        "result_file",
+        "the developer's commit of t014-05-result.md with its two seed-file markers (driver::judge_check fills it from \
+         the live project's git log, developer only): a scripted turn commits no such file",
     ),
 ];
 
@@ -982,9 +990,21 @@ async fn start(host: &Host, project: &Path, key: &str) -> R<String> {
 /// exec case of `cases`: its exec turn `admitted` as the product's own exec admission test admits it (the fake answers
 /// `exec resume --help`, [`World::answer_exec_resume_help`]) or not (the fake refuses it, as the world's codex does).
 async fn exec_run(cases: &'static [Case], admitted: bool) -> R<Vec<String>> {
+    exec_run_with(cases, admitted, |_| Ok(()), |_, ()| Vec::new()).await
+}
+
+/// [`exec_run`] with `derive` run on the world once its codex is there (S2-c4: a derived exec turn), and `then`'s
+/// problems on the settled run (its host still up) with what `derive` gave.
+async fn exec_run_with<T>(
+    cases: &'static [Case],
+    admitted: bool,
+    derive: impl FnOnce(&World) -> R<T>,
+    then: impl FnOnce(&Path, T) -> Vec<String>,
+) -> R<Vec<String>> {
     let world = World::new()?;
     world.claude(None)?;
     world.codex("gpt-6-astra")?;
+    let derived = derive(&world)?;
     if admitted {
         world.answer_exec_resume_help()?;
     }
@@ -1010,7 +1030,7 @@ async fn exec_run(cases: &'static [Case], admitted: bool) -> R<Vec<String>> {
     .await?;
     let run = start(&host, &project, "e2e-exec").await?;
     world::ready(&project, &run, &[(cases[0].task, cases[0].role)])?;
-    let problems = arbiter(
+    let mut problems = arbiter(
         &host,
         &world,
         &run,
@@ -1018,6 +1038,7 @@ async fn exec_run(cases: &'static [Case], admitted: bool) -> R<Vec<String>> {
         &[("codex", "codex-cli 0.166.0")],
     )
     .await;
+    problems.extend(then(&project, derived));
     host.shutdown().await;
     world.stop_fakes()?;
     Ok(problems)
