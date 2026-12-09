@@ -4194,6 +4194,7 @@ class TerminalLatencyJudgement(unittest.TestCase):
     release measurement."""
     MS=1_000_000
     RENDERER={'pid':4242,'start_time':777}
+    TIMER={'pid':5151,'start_time':888}
 
     def samples(self,kind='input',latencies=None,sizes=('80x24','180x40'),**over):
         latencies=[self.MS]*1000 if latencies is None else latencies
@@ -4237,6 +4238,10 @@ class TerminalLatencyJudgement(unittest.TestCase):
         self.assertEqual((decision['reason'],decision['counts']),('SAMPLE_COUNT',{'80x24':999,'180x40':999}))
         one_size=self.samples(sizes=('80x24',),latencies=[self.MS]*2000)
         self.assertEqual(self.judge('input',one_size)['counts'],{'80x24':2000,'180x40':0})
+        # AC-015-05 Given: both sizes, each >= 1000, for event as well as input (R-104). One size does not cover the other.
+        one_event=self.samples('event',sizes=('80x24',),latencies=[self.MS]*1500)
+        self.assertEqual((self.judge('event',one_event)['reason'],self.judge('event',one_event)['counts']),
+                         ('SAMPLE_COUNT',{'80x24':1500,'180x40':0}))
         self.assertEqual(self.judge('event',[])['reason'],'SAMPLE_COUNT')
         dup=[dict(s,id='80x24/0') if s['id']=='80x24/1' else s for s in ok]
         decision=self.judge('input',dup)
@@ -4251,8 +4256,10 @@ class TerminalLatencyJudgement(unittest.TestCase):
                 self.assertEqual((decision['status'],decision['reason'],decision['why']),('FAIL','RENDERER_CLOCK',why))
         samples=self.samples();del samples[3]['clock']
         self.assertEqual(self.judge('input',samples)['reason'],'RENDERER_CLOCK')
-        # The renderer's pid number with another start time is another process (pid reuse), not the renderer.
-        self.assertEqual(self.judge('input',self.samples(timer={'pid':4242,'start_time':778}))['status'],'PASS')
+        # R-106: a timer that is not the outer timer is CLOCK_SOURCE. Pid reuse of the renderer (same pid, other
+        # start_time) is another process; it passes only when that identity is the outer timer the caller passed.
+        decision=self.judge('input',self.samples(timer={'pid':4242,'start_time':778}))
+        self.assertEqual((decision.get('status'),decision.get('reason')),('FAIL','CLOCK_SOURCE'))
         for renderer in (None,{},{'pid':4242},{'pid':True,'start_time':777}):
             with self.subTest(renderer=renderer):
                 self.assertEqual(self.judge('input',self.samples(),renderer)['reason'],'OBSERVATION_INVALID')
@@ -4288,11 +4295,84 @@ class TerminalLatencyJudgement(unittest.TestCase):
         self.assertEqual(self.judge('input',self.samples()+['x'])['reason'],'SAMPLE_INVALID')
         self.assertEqual(self.judge('input',None)['reason'],'OBSERVATION_INVALID')
 
+    def sent_of(self,samples):
+        sent={size:[] for size in ('80x24','180x40')}
+        if not isinstance(samples,list):return sent
+        for s in samples:
+            if isinstance(s,dict) and s.get('size') in sent and s.get('id') not in sent[s['size']]:
+                sent[s['size']].append(s['id'])
+        return sent
+
+    def test_sent_ids_must_match_seen_and_both_floors_hold(self):
+        """R-103: sent ids per size that differ from the seen ids are SAMPLE_LOST (lost slowest sample, extra unknown
+        id). The 1000 floor holds on sent and on seen, per size, for event as well as input (R-104, AC-015-05 Given)."""
+        import judge
+        def decide(kind,samples,sent):
+            try:
+                return judge.terminal_p95(kind,samples,self.RENDERER,sent,self.TIMER)
+            except TypeError as exc:
+                self.fail('expected FAIL SAMPLE_LOST or SAMPLE_COUNT from sent ids per size; '
+                          'terminal_p95 does not take sent ids (%s)'%exc)
+        with self.subTest('lost slowest'):
+            fast=self.samples(latencies=[self.MS]*1000)
+            sent={size:self.sent_of(fast)[size]+['%s/slow'%size] for size in ('80x24','180x40')}
+            decision=decide('input',fast,sent)
+            self.assertEqual((decision.get('status'),decision.get('reason')),('FAIL','SAMPLE_LOST'),decision)
+            self.assertGreater(decision.get('missing',0),0)
+        with self.subTest('unknown id'):
+            extra=self.samples()
+            extra.append(dict(extra[0],id='80x24/extra',start_mono_ns=10**15,visible_mono_ns=10**15+self.MS,latency_ns=self.MS))
+            decision=decide('input',extra,self.sent_of(self.samples()))
+            self.assertEqual((decision.get('status'),decision.get('reason'),decision.get('unknown')),
+                             ('FAIL','SAMPLE_LOST',1),decision)
+        with self.subTest('floor on both'):
+            short=self.samples(latencies=[self.MS]*999)
+            decision=decide('input',short,self.sent_of(short))
+            self.assertEqual((decision.get('reason'),decision.get('counts')),
+                             ('SAMPLE_COUNT',{'80x24':999,'180x40':999}),decision)
+        with self.subTest('event floor per size'):
+            one=self.samples('event',sizes=('80x24',),latencies=[self.MS]*1000)
+            decision=decide('event',one,self.sent_of(one))
+            self.assertEqual(decision.get('reason'),'SAMPLE_COUNT',decision)
+            self.assertEqual(decision.get('counts'),{'80x24':1000,'180x40':0})
+
+    def test_every_sample_timer_equals_the_outer_timer(self):
+        """R-106: the caller passes the outer timer's (pid, start_time). Every sample's timer equals it, else
+        CLOCK_SOURCE: a per-sample changing timer, or any other process. Renderer identity is still RENDERER_CLOCK."""
+        import judge
+        def decide(samples,timer):
+            try:
+                return judge.terminal_p95('input',samples,self.RENDERER,self.sent_of(samples),timer)
+            except TypeError as exc:
+                self.fail('expected FAIL CLOCK_SOURCE unless every sample timer equals the outer timer; '
+                          'terminal_p95 does not take that identity (%s)'%exc)
+        with self.subTest('changing timer'):
+            changing=self.samples()
+            changing[0]['timer']={'pid':9999,'start_time':1}
+            changing[1]['timer']={'pid':9998,'start_time':2}
+            decision=decide(changing,self.TIMER)
+            self.assertEqual((decision.get('status'),decision.get('reason')),('FAIL','CLOCK_SOURCE'),decision)
+        with self.subTest('another process'):
+            other=self.samples(timer={'pid':8888,'start_time':8})
+            decision=decide(other,self.TIMER)
+            self.assertEqual((decision.get('reason'),decision.get('sample')),('CLOCK_SOURCE',0),decision)
+        with self.subTest('pid reuse is the outer timer'):
+            reused={'pid':4242,'start_time':778}
+            samples=self.samples(timer=reused)
+            decision=decide(samples,reused)
+            self.assertEqual(decision.get('status'),'PASS',decision)
+        with self.subTest('renderer is not clock source'):
+            samples=self.samples()
+            samples[4]['timer']=dict(self.RENDERER)
+            decision=decide(samples,self.TIMER)
+            self.assertEqual((decision.get('reason'),decision.get('why')),('RENDERER_CLOCK','identity'),decision)
+
 
 class RssJudgement(unittest.TestCase):
     """M4-T10 S0 (b): AC-064-02 RSS bounds from recorded VmRSS ticks (CR-028 §5.1 观测与计数: host and TUI recorded
     separately, idle host+TUI <= 150 MiB, active each <= 256 MiB, VmRSS from /proc/<pid>/status and never
-    memory.current; table: 活动60s、idle10s，100ms采样). Synthetic records."""
+    memory.current). Coverage per phase is derived from the table 活动60s、idle10s，100ms采样 (lead ruling R-101/R-102):
+    span >= duration - interval, every adjacent gap <= 2 intervals, mean interval <= 1.05 intervals. Synthetic records."""
     MIB=1024  # KiB per MiB: /proc/<pid>/status reports VmRSS in kB
     STEP=100_000_000
 
@@ -4355,16 +4435,84 @@ class RssJudgement(unittest.TestCase):
         self.assertEqual(self.judge(None)['reason'],'OBSERVATION_INVALID')
 
     def test_coverage_follows_the_sampling_plan(self):
-        decision=self.judge(self.ticks(n_idle=99,idle_step=102_000_000))  # 99 ticks over 9.996 s
-        self.assertEqual((decision['reason'],decision['phase'],decision['count']),('RSS_COVERAGE','idle',99))
-        decision=self.judge(self.ticks(idle_step=50_000_000))  # 100 ticks over 4.95 s
-        self.assertEqual((decision['reason'],decision['phase'],decision['span_ns']),('RSS_COVERAGE','idle',4_950_000_000))
+        # R-101: the tick-count minimum is retired. 99 idle ticks at 102 ms (span 9.996 s) and 599 active ticks at
+        # 102 ms (span 60.996 s) meet span, gap and rate.
+        decision=self.judge(self.ticks(n_idle=99,idle_step=102_000_000))
+        self.assertEqual((decision.get('status'),(decision.get('idle') or {}).get('count'),
+                          (decision.get('idle') or {}).get('span_ns')),('PASS',99,9_996_000_000),decision)
         decision=self.judge(self.ticks(n_active=599,active_step=102_000_000))
-        self.assertEqual((decision['reason'],decision['phase'],decision['count']),('RSS_COVERAGE','active',599))
+        self.assertEqual((decision.get('status'),(decision.get('active') or {}).get('count'),
+                          (decision.get('active') or {}).get('span_ns')),('PASS',599,60_996_000_000),decision)
+        decision=self.judge(self.ticks(idle_step=50_000_000))  # 100 ticks over 4.95 s: span fails
+        self.assertEqual((decision['reason'],decision['phase'],decision.get('part'),decision['span_ns']),
+                         ('RSS_COVERAGE','idle','span',4_950_000_000))
         decision=self.judge(self.ticks(active_step=99_000_000))  # 600 ticks over 59.301 s
-        self.assertEqual((decision['reason'],decision['phase']),('RSS_COVERAGE','active'))
-        self.assertEqual(self.judge(self.ticks(n_active=0))['reason'],'RSS_COVERAGE')
-        self.assertEqual(self.judge(self.ticks(n_idle=0))['reason'],'RSS_COVERAGE')
+        self.assertEqual((decision['reason'],decision['phase'],decision.get('part')),('RSS_COVERAGE','active','span'))
+        missing=self.judge(self.ticks(n_active=0))
+        self.assertEqual((missing['reason'],missing.get('part'),missing.get('phase')),('RSS_COVERAGE','span','active'))
+        self.assertEqual(self.judge(self.ticks(n_idle=0)).get('part'),'span')
+
+    def _rows(self,phase,times,rss):
+        host,tui=rss
+        return [{'phase':phase,'t_mono_ns':t,'source':'proc_status_vmrss',
+                 'host':{'pid':300,'start_time':30,'vm_rss_kib':host},
+                 'tui':{'pid':400,'start_time':40,'vm_rss_kib':tui}} for t in times]
+
+    def _pair(self,idle_times,active_times):
+        return self._rows('idle',idle_times,(70*self.MIB,70*self.MIB))+self._rows('active',active_times,(200*self.MIB,200*self.MIB))
+
+    def test_full_phase_sampler_at_100_5ms_active_and_102ms_idle_passes(self):
+        """Reviewer P8 after R-101: a sampler that runs the whole phase at 102 ms idle and 100.5 ms active passes.
+        The retired tick-count gate (idle >= 100, active >= 600) rejected both."""
+        def elapsed(interval,duration):
+            return [k*interval for k in range(100000) if k*interval<duration]
+        idle,active=elapsed(102_000_000,10_000_000_000),elapsed(100_500_000,60_000_000_000)
+        self.assertEqual((len(idle),len(active)),(99,598))
+        decision=self.judge(self._pair(idle,[20_000_000_000+t for t in active]))
+        self.assertEqual((decision.get('status'),(decision.get('idle') or {}).get('count'),
+                          (decision.get('active') or {}).get('count')),('PASS',99,598),decision)
+
+    def test_sampling_hole_is_coverage_gap(self):
+        """Reviewer P3 after R-102: a 9.9 s idle hole and a 59.9 s active hole are RSS_COVERAGE part=gap.
+        Count and span still hold, which is why the old gate passed them."""
+        hole_idle=list(range(0,98))+[9_900_000_000,9_900_000_001]
+        steady_active=[10**15+i*self.STEP for i in range(600)]
+        decision=self.judge(self._pair(hole_idle,steady_active))
+        self.assertEqual((decision.get('status'),decision.get('reason'),decision.get('part'),decision.get('phase')),
+                         ('FAIL','RSS_COVERAGE','gap','idle'),decision)
+        self.assertGreater(decision.get('max_gap_ns') or 0,2*self.STEP)
+        hole_active=list(range(20_000_000_000,20_000_000_000+598))+[79_900_000_000,79_900_000_001]
+        steady_idle=[i*self.STEP for i in range(100)]
+        decision=self.judge(self._pair(steady_idle,hole_active))
+        self.assertEqual((decision.get('status'),decision.get('reason'),decision.get('part'),decision.get('phase')),
+                         ('FAIL','RSS_COVERAGE','gap','active'),decision)
+        self.assertGreater(decision.get('max_gap_ns') or 0,2*self.STEP)
+
+    def test_gap_limit_is_two_intervals_both_sides(self):
+        """Every adjacent gap <= 2 x 100 ms. Exactly 200 ms passes; 200 ms + 1 ns is RSS_COVERAGE part=gap."""
+        def times(extra):
+            out=[0]
+            for i in range(99):
+                out.append(out[-1]+(200_000_000+extra if i==40 else 100_000_000))
+            return out
+        active=[10**15+i*self.STEP for i in range(600)]
+        exact=self.judge(self._pair(times(0),active))
+        self.assertEqual(exact.get('status'),'PASS',exact)
+        over=self.judge(self._pair(times(1),active))
+        self.assertEqual((over.get('status'),over.get('reason'),over.get('part'),over.get('phase')),
+                         ('FAIL','RSS_COVERAGE','gap','idle'),over)
+
+    def test_rate_limit_is_one_point_zero_five_intervals_both_sides(self):
+        """Mean interval <= 1.05 x 100 ms, i.e. (count-1)*21*interval >= span*20. Equality passes; +1 ns is part=rate."""
+        step=105_000_000
+        exact_times=[i*step for i in range(100)]
+        over_times=exact_times[:-1]+[exact_times[-1]+1]
+        active=[10**15+i*self.STEP for i in range(600)]
+        exact=self.judge(self._pair(exact_times,active))
+        self.assertEqual(exact.get('status'),'PASS',exact)
+        over=self.judge(self._pair(over_times,active))
+        self.assertEqual((over.get('status'),over.get('reason'),over.get('part'),over.get('phase')),
+                         ('FAIL','RSS_COVERAGE','rate','idle'),over)
 
     def test_host_restart_is_a_new_identity(self):
         ticks=self.ticks()
@@ -4452,8 +4600,11 @@ class CoalesceJudgement(unittest.TestCase):
         for over,reason in cases:
             with self.subTest(over=over):
                 self.assertEqual(self.judge(self.windows(),self.facts(**over))['reason'],reason)
+        # R-105: the S3 load submits at least once. Empty submits_sent is SUBMITS_MISSING, not a vacuous pass.
         decision=self.judge(self.windows(),self.facts(submits_sent=[],submits_committed=[]))
-        self.assertEqual((decision['status'],decision['submits']),('PASS',0))
+        self.assertEqual((decision.get('status'),decision.get('reason')),('FAIL','SUBMITS_MISSING'))
+        decision=self.judge(self.windows(),self.facts(submits_sent=[],submits_committed=['s0']))
+        self.assertEqual(decision.get('reason'),'SUBMITS_MISSING')
 
 
 class MeasuredRowShape(unittest.TestCase):
@@ -4488,8 +4639,23 @@ class MeasuredRowShape(unittest.TestCase):
             with self.subTest(ref=ref):
                 row=judge.measured_row('TEST-015-05','input_p95','80x24',derive.result('PASS'),[self.REF,ref])
                 self.assertEqual((row['status'],row['reason']),('FAIL','SAMPLE_REF_INVALID'))
-        row=judge.measured_row('TEST-015-05','input_p95','80x24',derive.result('FAIL','LATENCY'),[bad[0]])
-        self.assertEqual((row['status'],row['reason'],row['cause']),('FAIL','SAMPLE_REF_INVALID','LATENCY'))
+        with self.subTest('failed reason kept off the cause key'):
+            row=judge.measured_row('TEST-015-05','input_p95','80x24',derive.result('FAIL','LATENCY'),[bad[0]])
+            self.assertEqual((row['status'],row['reason'],row.get('failed_reason')),('FAIL','SAMPLE_REF_INVALID','LATENCY'))
+            self.assertNotIn('cause',row)
+        with self.subTest('original cause survives'):
+            # R-108: a FAIL decision's own cause stays; the judgement reason is kept under failed_reason.
+            kept=judge.measured_row('TEST-064-02','rss','idle',
+                                    derive.result('FAIL','RSS_IDLE',cause='original-cause',max_total_kib=1),[bad[0]])
+            self.assertEqual((kept['status'],kept['reason'],kept.get('cause'),kept.get('failed_reason')),
+                             ('FAIL','SAMPLE_REF_INVALID','original-cause','RSS_IDLE'))
+        with self.subTest('trailing newline sha256'):
+            # R-107: fullmatch rejects a trailing newline; SHA256.match would accept it.
+            newline=dict(self.REF,sha256='a'*64+'\n')
+            row=judge.measured_row('TEST-015-05','input_p95','80x24',derive.result('PASS'),[newline])
+            self.assertEqual((row.get('status'),row.get('reason')),('FAIL','SAMPLE_REF_INVALID'))
+            self.assertIsNone(judge.SHA256.fullmatch('a'*64+'\n'))
+            self.assertTrue(judge.SHA256.match('a'*64+'\n'))
 
     def test_row_refuses_foreign_ids_tokens_and_statuses(self):
         import derive,judge
@@ -4563,6 +4729,13 @@ class S0DeriveUnchanged(unittest.TestCase):
                 self.assertEqual(rows,derive.derive(debug,release,**kw))
                 self.assertEqual([r for r in rows[0] if r['test_id'] in self.NOT_DELIVERED
                                   and r['name'].startswith('m4_measure::') and r['status']=='PASS'],[])
+
+    def test_owned_is_required_undelivered_without_064_05(self):
+        """R-110: OWNED is {t for t, q in derive.REQUIRED.items() if q['release'] is None} minus TEST-064-05."""
+        import derive,judge
+        bound={t for t,q in derive.REQUIRED.items() if q['release'] is None}-{'TEST-064-05'}
+        self.assertEqual(set(judge.OWNED),bound)
+        self.assertNotIn('TEST-064-05',judge.OWNED)
 
 class FixtureVerification(unittest.TestCase):
     """F2 independent constants and entry contracts; component inputs, never release acceptance."""
