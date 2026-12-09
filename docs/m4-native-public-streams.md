@@ -96,6 +96,7 @@ FLAKE25-R-100：若同一 Attempt、原生流、块（`block_key`，增量与完
 `unrecorded_parts`，完成部件也不进入 F3-05 的已写扣减快照。其它无正文事实照常接管。
 普通正文（包括原生错误文本）仍不在结束事务补写，继续计入结束 gap。结束 gap 的 `unrecorded_parts` 和 `dropped_bytes` 扣除该事务实际
 确认已写的保留部件（F3-05），错误 epoch 或未写部件不扣除。使用本事务读取的保留快照，后续保留或淘汰不会改变该计数。
+取消不走这一秒：宿主中止该 attempt 的 runner（`crates/hoh-app/src/host/control.rs` 的 `cancel` 对在途任务 `task.abort()`），公开写入的 drain 随之被丢弃（`crates/hoh-app/src/host/public_stream.rs` 的 `Drain` 的 `drop`），所以中止之后智能体的帧既不落库也不计数；该 attempt 的 `interrupted` 缺口（`reason` 为结束状态 `CANCELLED`，hoh-core `persistence/public.rs` 的 `interrupted`）不带 `unrecorded_parts` 等任何未记录计数。
 这一秒里排水用前 800 ms，余下时间向写者核对排队的部分哪些已经提交（DC-C5SSE-END）；核对在一秒内得到回答时计数精确，
 结束 gap 与以前相同。没有得到精确回答时，结束 gap 另带 `unrecorded_upper_bound`，值写明原因（`reconciliation_deadline_passed`、
 `reconciliation_failed: …` 或 `reconciliation_unavailable`），表示 `unrecorded_parts` 只是上界；host 同时在 stderr

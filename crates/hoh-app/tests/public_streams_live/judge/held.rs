@@ -19,6 +19,7 @@ const WITHHELD: &str = "final_answer_withheld";
 
 fn v2(raw: &[u8], coalesce: bool) -> Vec<Part> {
     replay_with(
+        Mode::CodexAppServer,
         granted(
             Mode::CodexAppServer,
             Some(V2),

@@ -1,6 +1,7 @@
 //! DC-S2C-JUDGE: the independent, closed native frame table. Only parsed JSON fields are read here.
 //! A native frame can locate several items (Claude content); the end belongs to those items, never every open tool.
 use super::Part;
+use hoh_agents::frame::Frame as Read;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -76,7 +77,7 @@ pub enum Guard {
     Unreviewed,
     Unprojected,
 }
-/// [`Guard`] of every parsed frame of `raw`, by its received offset ([`frames`]), under the reviewed keys of the family
+/// [`Guard`] of every frame of `raw` the normaliser judges, by its received offset ([`frames`]), under the reviewed keys of the family
 /// `family_id` (the product's embedded table, hoh_agents::compat::public::reviewed_keys, the one the runtime guard
 /// reads).
 pub fn guard_of(
@@ -86,8 +87,13 @@ pub fn guard_of(
     use hoh_agents::compat::public::{keys::Finding, reviewed_keys};
     let table = reviewed_keys(family_id)
         .map_err(|e| format!("no reviewed keys of family {family_id}: {e}"))?;
+    let family = Family::of(family_id).ok_or_else(|| format!("no family {family_id}"))?;
     let mut out = std::collections::BTreeMap::new();
-    for (offset, line) in frames(raw) {
+    // The guard judges what the normaliser is fed: a JSON line, reduced or not (process.rs `normalise`).
+    for (offset, read) in frames(family, raw) {
+        let (Read::Line(line) | Read::Reduced { line, .. }) = &read else {
+            continue;
+        };
         if let Ok(v) = serde_json::from_slice::<Value>(line) {
             let findings = table.check(&v);
             let verdict = if findings.iter().any(|f| !matches!(f, Finding::Frame { .. })) {
@@ -103,29 +109,59 @@ pub fn guard_of(
     Ok(out)
 }
 
-/// The frames of a raw log with the received offset the product gives each (S2C2-FIX1-H-OFFSET, ADR-045
-/// DC-S2C-E2E). The raw log is the stdout bytes as read (process.rs `Tee`); the stdout reader (process.rs
-/// `read_stdout`) starts at `let mut receive_offset = 0u64;`, normalises every frame its `FrameReader` yields at it
-/// (`normalise(normalizer, mode, &frame, receive_offset, &mut settled)`) and then counts it (`receive_offset += 1;`):
-/// the offset is the frame's ordinal from 0, not a byte position. The reader (frame.rs) yields one frame per LF, the
-/// content before it with one CR right before the LF dropped (`Frame::Line`: a blank line and a line that is no JSON
-/// are frames too, which the normaliser gives a gap), and the bytes after the last LF when the stream ends, if any
-/// (`Frame::Partial`, a trailing CR its content). A line over the frame limit is one frame as well (skipped or
-/// reduced, CR-040/041); one the reader refuses (`Frame::TooLarge`) is the last frame the reader yields, so no part
-/// names a later offset.
-pub fn frames(raw: &[u8]) -> Vec<(u64, &[u8])> {
+/// DC-S2C-FRAMES (ADR-045): the frames of a native log of `family` as the PRODUCT's frame reader yields them, each with
+/// the received offset the product gives it. The reader is hoh_agents::frame::FrameReader configured as the live host
+/// configures it for the family's transport: the frame limit and read chunk of process.rs `Config::default`, then the
+/// family's rules as process.rs `Process::spawn` installs them (`reducing`, then `skipping`) from the adapter's
+/// `config`: claude.rs `SKIP`; pi.rs `SKIP` (both of pi's configs); app_server.rs `SKIP` and `REDUCE` for both App
+/// Server families; codex/exec.rs `REDUCE` for exec, which the product does not expose (codex.rs `mod exec;`: S2-c4
+/// asks the lead for it), so exec's reader here reduces nothing and an exec frame over the limit reads as refused. The
+/// offset is the product's stdout reader's (process.rs `read_stdout`: `receive_offset` from 0, one more per frame the
+/// reader yields), never re-derived here: no line splitter of the judge's own (S2C2-R-100, -101).
+pub fn frames(family: Family, raw: &[u8]) -> Vec<(u64, Read)> {
+    use hoh_agents::codex::app_server;
+    use hoh_agents::frame::{FRAME_LIMIT, FrameReader, READ_CHUNK};
+    let reader = FrameReader::new(raw, FRAME_LIMIT, READ_CHUNK);
+    let mut reader = match family {
+        Family::Claude => reader.skipping(hoh_agents::claude::SKIP),
+        Family::Pi => reader.skipping(hoh_agents::pi::SKIP),
+        Family::Codex | Family::CodexHeld => reader
+            .reducing(app_server::REDUCE)
+            .skipping(app_server::SKIP),
+        Family::Exec => reader,
+    };
     let mut out = Vec::new();
-    let mut lines = raw.split(|b| *b == b'\n').peekable();
-    while let Some(line) = lines.next() {
-        let offset = out.len() as u64;
-        if lines.peek().is_some() {
-            out.push((offset, line.strip_suffix(b"\r").unwrap_or(line)));
-        } else if !line.is_empty() {
-            out.push((offset, line));
-        }
+    let mut receive_offset = 0u64;
+    // The reader ends at the stream's end or after a refused frame (`TooLarge`), as the product's does.
+    while let Ok(Some(frame)) = ready(reader.next()) {
+        out.push((receive_offset, frame));
+        receive_offset += 1;
     }
     out
 }
+
+/// `future` polled to its end on this thread: the frame reader over bytes in memory never waits for input (its
+/// cooperative yields are ready at the next poll), and the judge also runs inside the end-to-end test's runtime, where
+/// no runtime of its own may block.
+fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return out;
+        }
+    }
+}
+
+/// The reasons of the gaps the product writes for what its reader made of a frame (process.rs `normalise`): a line
+/// that is no JSON; a frame cut short at the stream's end, skipped or refused; a reduced one.
+pub const INVALID: &str = "invalid_native_frame";
+pub const UNREAD: &str = "native_frame_incomplete_or_skipped";
+pub const REDUCED: &str = "native_frame_reduced";
+/// The reason of the gap the product writes at the stream's end, its received offset the number of frames read
+/// (process.rs `read_stdout`: unsettled, refused or abandoned).
+pub const UNFINISHED: &str = "native_stream_unfinished";
+
 #[derive(Debug, Clone)]
 pub struct Item {
     pub id: String,
@@ -141,6 +177,11 @@ pub struct Item {
 pub struct Frame {
     /// Its received offset: its ordinal in the raw log ([`frames`]).
     pub offset: u64,
+    /// DC-S2C-FRAMES: a frame the product's reader gave that the normaliser was not fed as JSON, with the reason of the
+    /// gap the product writes at it ([`INVALID`], [`UNREAD`]); such a frame has no item, usage or activity.
+    pub unread: Option<&'static str>,
+    /// A frame the reader reduced (CR-041): mapped as reduced, with the product's [`REDUCED`] gap at it.
+    pub reduced: bool,
     pub suppressed: bool,
     pub dedup_key: Option<String>,
     pub native_kind: String,
@@ -159,6 +200,27 @@ pub struct Frame {
     /// DC-S2C-HELD's extension: every string value inside an agentMessage completion's `moderation` member, which the
     /// unrecognised decision's diagnostic must not carry.
     pub moderation_values: Vec<String>,
+}
+impl Frame {
+    /// DC-S2C-FRAMES: a frame of the reader's the normaliser was not fed as JSON, the product's gap at it for `reason`.
+    fn unread(offset: u64, reason: &'static str, reduced: bool) -> Self {
+        Self {
+            offset,
+            unread: Some(reason),
+            reduced,
+            suppressed: false,
+            dedup_key: None,
+            native_kind: String::new(),
+            items: Vec::new(),
+            blocks: Vec::new(),
+            usage: None,
+            activity: None,
+            unmapped_activity: false,
+            names: None,
+            opens: None,
+            moderation_values: Vec::new(),
+        }
+    }
 }
 #[derive(Debug)]
 pub struct Log {
@@ -214,14 +276,28 @@ fn item(id: &str, key: String, kind: &'static str, text: String, end: bool, inde
 }
 
 impl Log {
-    /// The table of `raw`'s parsed frames, each at its received offset ([`frames`]).
+    /// The table of every frame of `raw` the product's reader gives ([`frames`]), each at its received offset: the
+    /// frames the normaliser is fed (a JSON line, reduced or not) mapped by the table, the others unread with the
+    /// reason of the product's gap.
     pub fn new(family: Family, raw: &[u8]) -> Self {
         let mut mapped_frames = Vec::new();
         let mut pi_message = None;
         let mut seen = BTreeSet::new();
         let mut named = BTreeSet::new();
-        for (offset, line) in frames(raw) {
-            if let Ok(v) = serde_json::from_slice::<Value>(line) {
+        for (offset, read) in frames(family, raw) {
+            let (line, reduced) = match &read {
+                Read::Line(line) => (line, false),
+                Read::Reduced { line, .. } => (line, true),
+                Read::Partial(_) | Read::Skipped(_) | Read::TooLarge(_) => {
+                    mapped_frames.push(Frame::unread(offset, UNREAD, false));
+                    continue;
+                }
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                mapped_frames.push(Frame::unread(offset, INVALID, reduced));
+                continue;
+            };
+            {
                 let previous_pi = pi_message.clone();
                 let mut mapped = frame(family, &v, offset, &mut pi_message);
                 if mapped
@@ -245,6 +321,7 @@ impl Log {
                 {
                     mapped.opens = None;
                 }
+                mapped.reduced = reduced;
                 mapped_frames.push(mapped);
             }
         }
@@ -252,6 +329,11 @@ impl Log {
             family,
             frames: mapped_frames,
         }
+    }
+    /// The last frame the normaliser judged (fed as JSON): the one the product flushes held text on at the stream's
+    /// end (public_stream.rs `flush_held_tails`, at the last received offset it was fed).
+    fn last_judged(&self) -> Option<&Frame> {
+        self.frames.iter().rev().find(|f| f.unread.is_none())
     }
     pub fn at(&self, offset: u64) -> Option<&Frame> {
         self.frames.iter().find(|f| f.offset == offset)
@@ -280,7 +362,7 @@ impl Log {
         }
         if p.kind == "public.message"
             && !p.complete
-            && self.frames.last().is_some_and(|f| f.offset == at)
+            && self.last_judged().is_some_and(|f| f.offset == at)
         {
             // The product flushes held text on the final received frame, with its raw block key and text offset.
             if let Some(tail) = id.strip_prefix("tail/")
@@ -307,9 +389,31 @@ impl Log {
         if p.received_offset.is_none() {
             return p.kind == "public.gap";
         }
+        let gap = |p: &Part, at: u64, reason: &str| {
+            p.kind == "public.gap"
+                && p.activity.as_deref() == Some(reason)
+                && p.native_item_id == format!("gap/{at}/{reason}")
+        };
+        // DC-S2C-FRAMES: the stream's end gap, at the number of frames the product had read, which is at most the
+        // number its reader gives of the raw log.
+        if p.activity.as_deref() == Some(UNFINISHED) {
+            return p
+                .received_offset
+                .is_some_and(|at| at <= self.frames.len() as u64 && gap(p, at, UNFINISHED));
+        }
         let Some(f) = p.received_offset.and_then(|at| self.at(at)) else {
             return false;
         };
+        // A frame the normaliser was not fed locates only the product's gap for it (and a reduced one's).
+        if let Some(reason) = f.unread {
+            return gap(p, f.offset, reason) || (f.reduced && gap(p, f.offset, REDUCED));
+        }
+        // The reader's reasons are located only on their own kind of frame.
+        if p.kind == "public.gap"
+            && matches!(p.activity.as_deref(), Some(INVALID | UNREAD | REDUCED))
+        {
+            return f.reduced && gap(p, f.offset, REDUCED);
+        }
         if p.native_item_id.starts_with("withheld/") {
             return self.withheld_holds(p, f);
         }
@@ -628,6 +732,8 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
     };
     let mut out = Frame {
         offset,
+        unread: None,
+        reduced: false,
         suppressed: false,
         dedup_key,
         native_kind: kind.into(),
