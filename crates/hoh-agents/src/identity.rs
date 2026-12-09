@@ -49,7 +49,12 @@ pub fn after_command_name(stat: &[u8]) -> Option<&str> {
 /// The start time of process `pid`, `None` when /proc has no entry for it (which alone proves nothing: /proc can hide
 /// a live process, M2T06R-800).
 pub fn start_id(pid: u32) -> io::Result<Option<String>> {
-    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+    start_id_from(std::fs::read(format!("/proc/{pid}/stat")), pid)
+}
+
+/// [`start_id`] of one read of `/proc/<pid>/stat`.
+fn start_id_from(read: io::Result<Vec<u8>>, pid: u32) -> io::Result<Option<String>> {
+    let stat = match read {
         Ok(stat) => stat,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -199,7 +204,12 @@ pub fn signal_if_same(pid: u32, start: &str, signal: Signal) -> io::Result<bool>
 /// other reason than the entry's absence is an error, never "reaped" (ADR-022 decision 10, convention v2; CIR-003). A
 /// number taken again reads as not reaped, which can only fail a test, never pass it.
 pub fn reaped(pid: u32) -> io::Result<bool> {
-    match std::fs::symlink_metadata(format!("/proc/{pid}")) {
+    reaped_from(std::fs::symlink_metadata(format!("/proc/{pid}")))
+}
+
+/// [`reaped`] of one look at `/proc/<pid>`.
+fn reaped_from(look: io::Result<std::fs::Metadata>) -> io::Result<bool> {
+    match look {
         Ok(_) => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(e) => Err(e),
@@ -1523,6 +1533,117 @@ mod tests {
         );
         assert_eq!(ended?.err(), Some(Gone::NoProcess));
         Ok(())
+    }
+
+    #[test]
+    fn a_stat_read_racing_a_reap_is_no_entry_and_the_pidfd_decides() -> io::Result<()> {
+        // FLAKE-33 (REQ-041 b3): a read of /proc/<pid>/stat gives ESRCH, not ENOENT, when its lookup found the process
+        // and the kernel released it before the read (proc_pid_getattr, proc_single_show: no task of that pid any
+        // more) while its dentry lived: a reap racing the read, as when doctor's stop kills an orphan it adopted and
+        // init reaps it as doctor ends. start_id took that for an inspection error. It is no entry (which proves
+        // nothing alone, M2T06R-800), and the pidfd decides: its process still alive, the same read is an error (the
+        // record cannot be confirmed); its process reaped, NoProcess.
+        let mut child = std::process::Command::new("sleep").arg("60").spawn()?;
+        let pid = child.id();
+        let me = of(pid)?.ok_or_else(|| io::Error::other("it is not running"))?;
+        fn open(pid: Pid) -> rustix::io::Result<OwnedFd> {
+            pidfd_open(pid, PidfdFlags::empty())
+        }
+        let esrch = |_: u32| -> io::Result<Option<String>> {
+            Err(io::Error::from_raw_os_error(
+                rustix::io::Errno::SRCH.raw_os_error(),
+            ))
+        };
+        let alive = find_with_open(
+            Some(i64::from(pid)),
+            Some(&me.boot_id),
+            Some(&me.start_id),
+            esrch,
+            open,
+        );
+        // The pidfd is opened on the live child; the child is killed and reaped inside the read, which then tells
+        // ESRCH as the kernel's read does once its task is released: the same order as the racing read.
+        let reaped_read = find_with_open(
+            Some(i64::from(pid)),
+            Some(&me.boot_id),
+            Some(&me.start_id),
+            |_| {
+                child.kill()?;
+                child.wait()?;
+                esrch(pid)
+            },
+            open,
+        );
+        assert!(
+            reaped_read.is_ok(),
+            "a reaped process read as an inspection error: {reaped_read:?}"
+        );
+        assert!(
+            alive.is_err(),
+            "a live process read as gone: {:?}",
+            alive.map(|f| f.map(|f| f.identity))
+        );
+        assert_eq!(reaped_read?.err(), Some(Gone::NoProcess));
+        Ok(())
+    }
+
+    #[test]
+    fn an_esrch_from_a_stat_read_is_no_entry_and_no_other_failure_is() {
+        // FLAKE-33: start_id's mapping of one read on its own. ESRCH (the process released between its lookup and
+        // the read) and ENOENT are no entry; any other failed read is that error, never "no entry"; a stat read is
+        // its start time, and one without it an error.
+        let raw = |e: rustix::io::Errno| Err(io::Error::from_raw_os_error(e.raw_os_error()));
+        assert_eq!(
+            start_id_from(raw(rustix::io::Errno::SRCH), 7).unwrap(),
+            None,
+            "ESRCH: the process was released before the read"
+        );
+        assert_eq!(
+            start_id_from(raw(rustix::io::Errno::NOENT), 7).unwrap(),
+            None
+        );
+        for e in [
+            rustix::io::Errno::PERM,
+            rustix::io::Errno::ACCESS,
+            rustix::io::Errno::MFILE,
+            rustix::io::Errno::NOMEM,
+            rustix::io::Errno::INTR,
+            rustix::io::Errno::IO,
+        ] {
+            let error = start_id_from(raw(e), 7).expect_err("a failed read is an error");
+            assert_eq!(error.raw_os_error(), Some(e.raw_os_error()), "{e:?}");
+        }
+        let stat = b"7 (a b) c) S 1 7 7 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 500 0".to_vec();
+        assert_eq!(start_id_from(Ok(stat), 7).unwrap(), Some("500".to_owned()));
+        for stat in [&b"7 (sleep"[..], b"7 (sleep) S 1", b"7 (x) \xff\xfe 1 7 7"] {
+            assert!(start_id_from(Ok(stat.to_vec()), 7).is_err(), "{stat:?}");
+        }
+    }
+
+    #[test]
+    fn an_esrch_from_a_look_at_procs_entry_says_reaped_as_no_entry_does() {
+        // FLAKE-33, the same race through the entry's own attributes (proc_pid_getattr answers ESRCH once its lookup
+        // found the process and the kernel released it before the look): reaped, as no entry is. Any other failed look
+        // is an error, never "reaped" (CIR-003); an entry that is there, not reaped.
+        let raw = |e: rustix::io::Errno| Err(io::Error::from_raw_os_error(e.raw_os_error()));
+        assert!(
+            reaped_from(raw(rustix::io::Errno::SRCH)).unwrap(),
+            "ESRCH: the process was released before the look"
+        );
+        assert!(reaped_from(raw(rustix::io::Errno::NOENT)).unwrap());
+        for e in [
+            rustix::io::Errno::PERM,
+            rustix::io::Errno::ACCESS,
+            rustix::io::Errno::MFILE,
+            rustix::io::Errno::NOMEM,
+            rustix::io::Errno::INTR,
+            rustix::io::Errno::IO,
+        ] {
+            let error = reaped_from(raw(e)).expect_err("a failed look is an error");
+            assert_eq!(error.raw_os_error(), Some(e.raw_os_error()), "{e:?}");
+        }
+        let here = std::fs::symlink_metadata("/proc/self").expect("this process's entry");
+        assert!(!reaped_from(Ok(here)).unwrap());
     }
 
     #[test]
