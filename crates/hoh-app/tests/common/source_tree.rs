@@ -20,7 +20,12 @@
 //! `mod <name>;` it cannot place at module level -- inside a non-module block such as a `macro_rules!` body, a macro
 //! invocation's arguments, or a `fn`, `const`, `impl` or `trait` block -- is an error naming the file and the line,
 //! whether or not that declaration carries a test cfg. An `include!(...)` in code is the same kind of error: the file
-//! it compiles is not one the classifier read. A comment or a string literal stays text. A proc-macro attribute that
+//! it compiles is not one the classifier read. A comment or a string literal stays text. The tokeniser follows
+//! the Rust 2024 lexical grammar for every token that can hide text, and fails closed where it would otherwise
+//! guess (DC-GTM-2): an identifier glued to `"`, `'` or `#` must be a literal prefix of the edition (`b`, `r`,
+//! `br`, `c`, `cr`, raw forms, `r#name`), a `#"` or `##` outside a comment or a literal is a reserved guarded
+//! string, and an unterminated string, char, raw string or block comment is an error naming the line it opens.
+//! `r#include` is the identifier `include`. A proc-macro attribute that
 //! generates a module is out of reach; the real tree has none.
 //!
 //! `#[cfg(any(test, ...))]`, `#[cfg(feature = ...)]` or `#[cfg(not(test))]` do not make a module test code. The
@@ -77,10 +82,14 @@ pub(crate) fn product_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     // A declaration is product code only in a file a normal build compiles: not test code, or `tests.rs` named by a
-    // product declaration (rule 1 still leaves that file out of the result). The set only grows.
+    // product declaration (rule 1 still leaves that file out of the result). The set only grows. Marks from one
+    // pass become visible on the next, so a module file that sorts after the declaration (`zoo.rs` after `lib.rs`)
+    // is still unseen for the rest of this pass (GTM-R-302). One pass is not enough in either name order.
     let mut applied = BTreeSet::new();
     loop {
         let mut grew = false;
+        let mut add_files = Vec::new();
+        let mut add_dirs = Vec::new();
         for (file, decls) in &parsed {
             if applied.contains(file) {
                 continue;
@@ -93,9 +102,15 @@ pub(crate) fn product_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
                 if decl.test {
                     continue;
                 }
-                grew |= sets.product_files.insert(decl.file.clone());
-                grew |= sets.product_dirs.insert(decl.dir.clone());
+                add_files.push(decl.file.clone());
+                add_dirs.push(decl.dir.clone());
             }
+        }
+        for file in add_files {
+            grew |= sets.product_files.insert(file);
+        }
+        for dir in add_dirs {
+            grew |= sets.product_dirs.insert(dir);
         }
         if !grew {
             break;
@@ -190,13 +205,17 @@ fn module_decls(file: &Path, text: &str) -> Result<Vec<Decl>, String> {
     let mut i = 0;
     while i < b.len() {
         // A comment (a doc comment too) or a literal is no code; a comment between an attribute and its item keeps
-        // the attribute.
-        if let Some(next) = skip_rust_literal_or_comment(text, i) {
-            if !text[i..].starts_with("//") && !text[i..].starts_with("/*") {
-                attrs.clear();
+        // the attribute. A lexical fault names this file and the opening line (DC-GTM-2).
+        match lex_skip(text, i) {
+            Ok(Some(next)) => {
+                if !text[i..].starts_with("//") && !text[i..].starts_with("/*") {
+                    attrs.clear();
+                }
+                i = next;
+                continue;
             }
-            i = next;
-            continue;
+            Ok(None) => {}
+            Err(fault) => return Err(fault_line(file, text, fault)),
         }
         let c = b[i];
         if c.is_ascii_whitespace() {
@@ -211,8 +230,11 @@ fn module_decls(file: &Path, text: &str) -> Result<Vec<Decl>, String> {
                 (false, open)
             };
             if b.get(open) == Some(&b'[') {
-                let close = group_end(text, open)
-                    .ok_or_else(|| format!("{}: an unclosed attribute", at(i)))?;
+                let close = match group_end(text, open) {
+                    Ok(Some(close)) => close,
+                    Ok(None) => return Err(format!("{}: an unclosed attribute", at(i))),
+                    Err(fault) => return Err(fault_line(file, text, fault)),
+                };
                 if !inner {
                     attrs.push(text[open + 1..close].split_whitespace().collect());
                 }
@@ -250,6 +272,10 @@ fn module_decls(file: &Path, text: &str) -> Result<Vec<Decl>, String> {
             i += text[i..].chars().next().map_or(1, char::len_utf8);
             continue;
         };
+        // `r#include` is the identifier `include` (DC-GTM-2). rustc does not treat `r#mod` or `r#pub` as the
+        // keyword, so the `r#` is stripped only for this comparison.
+        let bare = word.strip_prefix("r#").unwrap_or(word);
+        let word = if bare == "include" { bare } else { word };
         // `include!(...)` splices a file this scan never reads. A comment or a string was skipped above.
         // `include != ...` is not that macro: the `!` must open a macro delimiter.
         if word == "include" {
@@ -268,9 +294,11 @@ fn module_decls(file: &Path, text: &str) -> Result<Vec<Decl>, String> {
             // A visibility keeps the attributes ahead: `pub`, `pub(crate)`, `pub(in path)`.
             let after = trivia_end(text, end);
             i = if b.get(after) == Some(&b'(') {
-                group_end(text, after)
-                    .ok_or_else(|| format!("{}: an unclosed visibility", at(i)))?
-                    + 1
+                match group_end(text, after) {
+                    Ok(Some(close)) => close + 1,
+                    Ok(None) => return Err(format!("{}: an unclosed visibility", at(i))),
+                    Err(fault) => return Err(fault_line(file, text, fault)),
+                }
             } else {
                 end
             };
@@ -401,30 +429,38 @@ fn closing(open: u8) -> u8 {
 }
 
 /// The byte offset of the bracket that closes the one at `open`, nested brackets, literals and comments skipped.
-fn group_end(text: &str, open: usize) -> Option<usize> {
+/// `Ok(None)` is an unclosed group. A lexical fault is its own error.
+fn group_end(text: &str, open: usize) -> Result<Option<usize>, LexFault> {
     let b = text.as_bytes();
-    let mut stack = vec![closing(*b.get(open)?)];
+    let Some(open_byte) = b.get(open) else {
+        return Ok(None);
+    };
+    let mut stack = vec![closing(*open_byte)];
     let mut i = open + 1;
     while i < b.len() {
-        if let Some(next) = skip_rust_literal_or_comment(text, i) {
-            i = next;
-            continue;
+        match lex_skip(text, i) {
+            Ok(Some(next)) => {
+                i = next;
+                continue;
+            }
+            Ok(None) => {}
+            Err(fault) => return Err(fault),
         }
         match b[i] {
             c @ (b'(' | b'[' | b'{') => stack.push(closing(c)),
             c @ (b')' | b']' | b'}') => {
                 if stack.pop() != Some(c) {
-                    return None;
+                    return Ok(None);
                 }
                 if stack.is_empty() {
-                    return Some(i);
+                    return Ok(Some(i));
                 }
             }
             _ => {}
         }
         i += 1;
     }
-    None
+    Ok(None)
 }
 
 /// The first offset from `i` on that is neither whitespace nor a comment.
@@ -511,22 +547,42 @@ fn names_path(attr: &str) -> bool {
         || (attr.starts_with("cfg_attr(") && (attr.contains(",path=") || attr.contains("(path=")))
 }
 
-/// Skip a Rust string, raw string, char literal, or comment starting at `i` in `text`.
+/// A place the tokeniser will not guess (DC-GTM-2). `at` is the byte offset of the opening token.
+struct LexFault {
+    at: usize,
+    kind: &'static str,
+}
+
+fn fault_line(file: &Path, text: &str, fault: LexFault) -> String {
+    let line = text[..fault.at].matches('\n').count() + 1;
+    format!("{}:{}: {}", file.display(), line, fault.kind)
+}
+
+/// Skip a Rust comment or literal starting at `i`, or `None` when `i` is ordinary code.
+/// A fault (reserved prefix, guarded string, unterminated literal or block comment) is not a skip:
+/// the classifier reports it, and a scanner that only asks "is this a literal" does not swallow the
+/// rest of the file.
 pub(crate) fn skip_rust_literal_or_comment(text: &str, i: usize) -> Option<usize> {
+    // A fault is not a skip. `Option`'s default is `None`, so the error is not turned into "read to the end".
+    lex_skip(text, i).unwrap_or_default()
+}
+
+/// The next token if it can hide text, in the Rust 2024 lexical grammar. `Ok(None)` is not such a token.
+fn lex_skip(text: &str, i: usize) -> Result<Option<usize>, LexFault> {
+    if i >= text.len() || !text.is_char_boundary(i) {
+        return Ok(None);
+    }
     let b = text.as_bytes();
     let n = b.len();
-    if i >= n {
-        return None;
-    }
-    // Line comment `// ... \n`.
+    // Line comment `// ...` up to but not past the newline. No newline at EOF is a finished comment.
     if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
         let mut j = i + 2;
         while j < n && b[j] != b'\n' {
             j += 1;
         }
-        return Some(j);
+        return Ok(Some(j));
     }
-    // Nested block comment `/* ... */`.
+    // Nested block comment. Unterminated is an error, never a skip to the end of the file.
     if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
         let mut j = i + 2;
         let mut depth = 1usize;
@@ -541,72 +597,253 @@ pub(crate) fn skip_rust_literal_or_comment(text: &str, i: usize) -> Option<usize
                 j += 1;
             }
         }
-        return Some(j);
+        if depth > 0 {
+            return Err(LexFault {
+                at: i,
+                kind: "unterminated block comment",
+            });
+        }
+        return Ok(Some(j));
     }
-    // Raw string `r#"..."#` or `br#"..."#` (only at identifier start).
-    let prev_ident = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-    if !prev_ident && (b[i] == b'r' || (b[i] == b'b' && i + 1 < n && b[i + 1] == b'r')) {
-        let mut j = if b[i] == b'b' { i + 2 } else { i + 1 };
-        let mut hashes = 0usize;
-        while j < n && b[j] == b'#' {
-            hashes += 1;
+    // Edition 2024: `#"` is a guarded string, and `##` (two or more hashes) is a reserved token.
+    if b[i] == b'#' && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'#') {
+        return Err(LexFault {
+            at: i,
+            kind: "reserved guarded string",
+        });
+    }
+    if b[i] == b'"' {
+        return cooked_string(text, i).map(Some);
+    }
+    if b[i] == b'\'' {
+        return char_or_raw_lifetime(text, i);
+    }
+    if let Some(end) = ident_end_at(text, i)
+        && end < n
+        && matches!(b[end], b'"' | b'\'' | b'#')
+    {
+        return prefix_literal(text, i, end);
+    }
+    Ok(None)
+}
+
+/// The end of the identifier that starts at `i`, or `None` when `i` is not an identifier start.
+fn ident_end_at(text: &str, i: usize) -> Option<usize> {
+    let ch = text[i..].chars().next()?;
+    if !(ch == '_' || ch.is_alphabetic()) {
+        return None;
+    }
+    if i > 0
+        && text[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c == '_' || c.is_alphanumeric())
+    {
+        return None;
+    }
+    let mut j = i + ch.len_utf8();
+    while let Some(c) = text[j..].chars().next() {
+        if c == '_' || c.is_alphanumeric() {
+            j += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(j)
+}
+
+/// A literal introduced by the identifier `text[start..end]`, or a reserved prefix.
+fn prefix_literal(text: &str, start: usize, end: usize) -> Result<Option<usize>, LexFault> {
+    let word = &text[start..end];
+    let reserved = LexFault {
+        at: start,
+        kind: "reserved prefix",
+    };
+    match (word, text.as_bytes()[end]) {
+        ("b", b'\'') => byte_char(text, start, end),
+        ("b" | "c", b'"') => cooked_string(text, end).map(Some),
+        ("r" | "br" | "cr", b'"') => raw_body(text, start, end + 1, 0).map(Some),
+        ("r" | "br" | "cr", b'#') => raw_hash(text, start, end, word),
+        _ => Err(reserved),
+    }
+}
+
+/// `r#` / `br#` / `cr#`: a raw string, a raw identifier (`r#name` only), or a reserved prefix.
+fn raw_hash(text: &str, start: usize, end: usize, word: &str) -> Result<Option<usize>, LexFault> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut j = end;
+    let mut hashes = 0usize;
+    while j < n && b[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j < n && b[j] == b'"' {
+        return raw_body(text, start, j + 1, hashes).map(Some);
+    }
+    // A raw identifier is exactly one `#` and then an identifier. `br#` and `cr#` are not that.
+    if word == "r" && hashes == 1 && ident_end_at(text, j).is_some() {
+        return Ok(None);
+    }
+    Err(LexFault {
+        at: start,
+        kind: "reserved prefix",
+    })
+}
+
+/// The offset after a raw string whose body starts at `body` and whose closer is `"` then `hashes` `#`.
+fn raw_body(text: &str, at: usize, mut j: usize, hashes: usize) -> Result<usize, LexFault> {
+    let b = text.as_bytes();
+    let n = b.len();
+    while j < n {
+        if b[j] == b'"' {
+            let mut k = j + 1;
+            let mut got = 0usize;
+            while got < hashes && k < n && b[k] == b'#' {
+                got += 1;
+                k += 1;
+            }
+            if got == hashes {
+                return Ok(k);
+            }
+        }
+        j += 1;
+    }
+    Err(LexFault {
+        at,
+        kind: "unterminated raw string",
+    })
+}
+
+/// The offset after the cooked string whose opening quote is at `quote`.
+fn cooked_string(text: &str, quote: usize) -> Result<usize, LexFault> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut j = quote + 1;
+    while j < n {
+        if b[j] == b'\\' {
+            if j + 1 >= n {
+                break;
+            }
+            j += 2;
+        } else if b[j] == b'"' {
+            return Ok(j + 1);
+        } else {
             j += 1;
         }
-        if j < n && b[j] == b'"' {
-            j += 1;
-            while j < n {
-                if b[j] == b'"' {
-                    let mut k = j + 1;
-                    let mut got = 0usize;
-                    while got < hashes && k < n && b[k] == b'#' {
-                        got += 1;
-                        k += 1;
-                    }
-                    if got == hashes {
-                        return Some(k);
-                    }
+    }
+    Err(LexFault {
+        at: quote,
+        kind: "unterminated string",
+    })
+}
+
+/// A char literal, including `'"'` and `'\''`, or a raw lifetime `'r#name` (consumed so its `#` is not a
+/// token). A normal lifetime `'a` is left for the caller: it hides nothing.
+fn char_or_raw_lifetime(text: &str, i: usize) -> Result<Option<usize>, LexFault> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let fault = LexFault {
+        at: i,
+        kind: "unterminated char",
+    };
+    if i + 1 >= n {
+        return Err(fault);
+    }
+    if b[i + 1] == b'\\' {
+        let Some(end) = escape_end(text, i + 1) else {
+            return Err(fault);
+        };
+        return if end < n && b[end] == b'\'' {
+            Ok(Some(end + 1))
+        } else {
+            Err(fault)
+        };
+    }
+    let Some(ch) = text[i + 1..].chars().next() else {
+        return Err(fault);
+    };
+    if matches!(ch, '\n' | '\r' | '\t') {
+        return Err(fault);
+    }
+    let after = i + 1 + ch.len_utf8();
+    if after < n && b[after] == b'\'' {
+        return Ok(Some(after + 1));
+    }
+    if ch == 'r'
+        && after < n
+        && b[after] == b'#'
+        && let Some(end) = ident_end_at(text, after + 1)
+    {
+        // `'r#name` is a raw lifetime. Consume it so the name is not an identifier on its own.
+        return Ok(Some(end));
+    }
+    if ch == '_' || ch.is_alphabetic() {
+        return Ok(None);
+    }
+    Err(fault)
+}
+
+/// A byte char `b'…'` whose quote is at `quote`. `at` is the `b`, for the error's line.
+fn byte_char(text: &str, at: usize, quote: usize) -> Result<Option<usize>, LexFault> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let fault = LexFault {
+        at,
+        kind: "unterminated char",
+    };
+    if quote + 1 >= n {
+        return Err(fault);
+    }
+    if b[quote + 1] == b'\\' {
+        let Some(end) = escape_end(text, quote + 1) else {
+            return Err(fault);
+        };
+        return if end < n && b[end] == b'\'' {
+            Ok(Some(end + 1))
+        } else {
+            Err(fault)
+        };
+    }
+    let ch = b[quote + 1];
+    if ch.is_ascii()
+        && !matches!(ch, b'\'' | b'\\' | b'\n' | b'\r' | b'\t')
+        && quote + 2 < n
+        && b[quote + 2] == b'\''
+    {
+        return Ok(Some(quote + 3));
+    }
+    Err(fault)
+}
+
+/// The index after the escape that starts at `i` (`\n`, `\xHH`, `\u{...}`, or one escaped byte).
+fn escape_end(text: &str, i: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let n = b.len();
+    if i + 1 >= n {
+        return None;
+    }
+    match b[i + 1] {
+        b'x' => (i + 4 <= n && b[i + 2].is_ascii_hexdigit() && b[i + 3].is_ascii_hexdigit())
+            .then_some(i + 4),
+        b'u' => {
+            if i + 2 >= n || b[i + 2] != b'{' {
+                return None;
+            }
+            let mut j = i + 3;
+            if j >= n || b[j] == b'}' {
+                return None;
+            }
+            while j < n && b[j] != b'}' {
+                if b[j] != b'_' && !b[j].is_ascii_hexdigit() {
+                    return None;
                 }
                 j += 1;
             }
-            return Some(n);
+            (j < n && b[j] == b'}').then_some(j + 1)
         }
+        _ => Some(i + 2),
     }
-    // Normal or byte string `"..."` / `b"..."`.
-    if b[i] == b'"' || (!prev_ident && b[i] == b'b' && i + 1 < n && b[i + 1] == b'"') {
-        let mut j = if b[i] == b'b' { i + 2 } else { i + 1 };
-        while j < n {
-            if b[j] == b'\\' {
-                j += 2;
-            } else if b[j] == b'"' {
-                return Some(j + 1);
-            } else {
-                j += 1;
-            }
-        }
-        return Some(n);
-    }
-    // Char literal `'a'`, `'\n'`, `'\''`, `'\u{...}'` (never lifetimes like `'a`).
-    if b[i] == b'\'' && i + 2 < n {
-        if b[i + 1] == b'\\' {
-            let mut j = i + 2;
-            let limit = (i + 16).min(n);
-            if j < limit {
-                j += 1;
-            }
-            while j < limit {
-                if b[j] == b'\'' {
-                    return Some(j + 1);
-                }
-                j += 1;
-            }
-        } else if let Some(ch) = text[i + 1..].chars().next() {
-            let end = i + 1 + ch.len_utf8();
-            if end < n && b[end] == b'\'' {
-                return Some(end + 1);
-            }
-        }
-    }
-    None
 }
 
 /// Write a source tree for the guards' own tests: under `root`, `crates/<crate>/src/lib.rs` (empty) for each crate of

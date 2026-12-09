@@ -25,7 +25,9 @@ ID：CR-058
 
 fix 1（GTM-R-100、GTM-R-101）。不带 test cfg 的行外声明把该模块的文件和目录标成产品代码：`mod tests;`、`#[cfg(not(test))] mod tests;`，以及不带 `cfg(test)` 的行内 `mod tests { ... }`，在普通构建里会编译，其目录和子模块文件是产品代码。同一父文件里一个模块可以声明两次，一次带 test cfg、一次不带（`#[cfg(test)] mod foo;` 与 `#[cfg(not(test))] mod foo;`；`#[cfg(all(test, feature = "f"))]` 与 `#[cfg(not(feature = "f"))]`；`#[cfg(test)]` 与 `#[cfg(feature = "f")]`；行外 `#[cfg(test)] mod tests;` 旁边另有不带 test cfg 的行内 `mod tests { mod x; }`）。凡是能从任一产品声明到达的文件或目录都不是测试代码，即使另一个声明也指向它。嵌在该产品模块里的 `#[cfg(test)]` 子模块仍然是测试代码。文件名恰好是 `tests.rs` 的规则 1 不变：即使产品声明指向它，这个文件本身仍排除，但分类器仍读取它，使其中的 `#[cfg(test)]` 子模块保持为测试代码，其余子模块按各自的声明判定。缺文件的产品模块不报错；`path` 属性无论产品还是测试都仍然报错。
 
-fix 2（DC-GTM-1，GTM-R-200）。不变量：一个 `.rs` 文件是测试代码，仅当分类器已经看到每一条能让 rustc 在普通构建里编译它的声明，并且每一条都只在 test 下成立。分类器从不丢弃一条声明。它无法放在模块层的行外 `mod <name>;`——写在非模块块里，例如 `macro_rules!` 的宏体、宏调用的参数，或函数、`const`、`impl`、`trait` 的块——无论有没有 test cfg，都是一个指名文件与行号的错误。代码里的 `include!(...)` 同样是这样的错误。注释和字符串字面量仍是文本。规则 1（文件名叫 `tests.rs` 就是测试代码）与 main 上完全一致，这次不放宽它，记为已知限制（GTM-R-202）。过程宏属性生成的模块读不到（分类器只读源文本），记为限制；真实树上没有。实现前核对过：Pi 的严格探针在四个 crate 上都没有这种行外声明，产品文件数与 fix 1 相同（hoh-core 162、hoh-app 43、hoh-agents 31、hoh-client 48，见审查证据 `strict-block-real-tree.txt` 与 `product-r2-*.txt`）；`crates/*/src` 里的 `include!(` 只出现在 `hoh-core/src/trace.rs` 的文档注释中（第 265、291、307、326、341、357 行）。
+fix 2（DC-GTM-1，GTM-R-200）。不变量：一个 `.rs` 文件是测试代码，仅当分类器已经看到每一条能让 rustc 在普通构建里编译它的声明，并且每一条都只在 test 下成立。分类器从不丢弃一条声明。它无法放在模块层的行外 `mod <name>;`——写在非模块块里，例如 `macro_rules!` 的宏体、宏调用的参数，或函数、`const`、`impl`、`trait` 的块——无论有没有 test cfg，都是一个指名文件与行号的错误。代码里的 `include!(...)` 同样是这样的错误。注释和字符串字面量仍是文本。规则 1（文件名叫 `tests.rs` 就是测试代码）与 main 上完全一致，这次不放宽它，记为已知限制（GTM-R-202）。过程宏属性生成的模块读不到（分类器只读源文本），记为限制；真实树上没有。实现前核对过：Pi 的严格探针在四个 crate 上都没有这种行外声明，产品文件数与 fix 1 相同（hoh-core 162、hoh-app 43、hoh-agents 31、hoh-client 48，见审查证据 `strict-block-real-tree.txt` 与 `product-r2-*.txt`）。产品源码里的 `include!(` 只作为文档注释出现在 `crates/hoh-core/src/trace.rs` 第 265、291、307、326、341、357 行（每行以 `///` 开头）。代码里没有 `include!(`。同一段文字还出现在三份分类器的注释里（`source_tree.rs` 第 22 行与第 279 行：`crates/hoh-core/src`、`crates/hoh-app/src/host`、`crates/hoh-app/tests/common`）以及 `crates/hoh-core/src/source_tree_tests.rs` 的夹具字符串里（第 576、614–617、804 行），都不是代码。
+
+fix 3（DC-GTM-2，GTM-R-300、GTM-R-301、GTM-R-302、GTM-R-305）。不变量：分类器的词法分析器对一切能藏住文本的记号遵循 Rust 2024 词法——注释，字符串、字符、字节、字节串、C 字符串字面量的全部前缀与原始形式，以及原始标识符——并且在否则就要猜测的地方失败关闭。(1) 标识符紧接着 `"`、`'` 或 `#`（中间没有空白）时，该标识符必须是本版的字面量前缀（`b`、`r`、`br`、`c`、`cr`；任意个 `#` 的原始形式；`r#name` 原始标识符），按该字面量自己的规则跳过；任何其他前缀都是错误，指名文件与行号（保留前缀，rustc 自 edition 2021 起拒绝）。(2) 注释和字面量之外的 `#"` 与 `##` 是错误（edition 2024 保留的 guarded string）。(3) 未结束的字符串、字符、原始字符串或块注释是一个指名其起始行的错误，绝不跳到文件末尾。(4) 字符字面量、字节字符和生命周期（含 `'"'`、`b'"'`、`'\''`、原始生命周期 `'r#a`）按词法区分，引号字符绝不开启一个字符串。(5) 标识符比较时去掉 `r#`，因此 `r#include!(...)` 就是 `include!`；遮蔽内建的 `macro_rules! include` 仍然拒绝（失败关闭）。`r#mod` 与 `r#pub` 不是关键字，只在和 `include` 比较时去掉 `r#`。每一条语法主张都用临时 crate 的 `cargo check`（非测试目标）对 rustc 1.99.1 核对过，不凭记忆；实现前在四个 crate 的 `src` 上确认没有保留前缀、没有 `#"` / `##`、没有未结束的字面量（`.hoh-dev/self-tests/guard-testmod/fix3/verify-before.txt`）。同一遍里的产品标记要到这一遍结束才可见，因此模块名排在 `lib.rs` 前或后，一遍都不够（GTM-R-302）；不动点的结果不变。
 
 行内 `#[cfg(test)] mod tests {` 仍按各守卫今天的方式剥除，不变。
 
@@ -39,7 +41,10 @@ fix 2（DC-GTM-1，GTM-R-200）。不变量：一个 `.rs` 文件是测试代码
 - 测试模块的文件不存在（两个候选位置都没有）；
 - 测试模块有两个候选文件（`<name>.rs` 与 `<name>/mod.rs` 同时存在）；
 - 行外 `mod <name>;` 位于非模块块内（函数体、`const` 块、`impl`、`trait`、`macro_rules!` 宏体、宏调用的参数），无论是否带 test cfg；
-- 代码中的 `include!(...)`（注释与字符串字面量里的不算）；
+- 代码中的 `include!(...)`（注释与字符串字面量里的不算），三个分隔符 `(`、`{`、`[` 都算，并且必须有 `!`；`r#include!` 与 `include!` 是同一条；
+- 标识符紧贴 `"`、`'` 或 `#`，但不是本版的字面量前缀（保留前缀）；
+- 注释和字面量之外出现 `#"` 或 `##`（edition 2024 保留的 guarded string）；
+- 字符串、字符、原始字符串或块注释没有结束：错误指向它开始的那一行；
 - 括号不配对；
 - 遍历的目录不在某个 crate 的 `src/`（含 `lib.rs` 或 `main.rs` 的目录）之下，或不存在。
 
@@ -80,6 +85,7 @@ fix 2（DC-GTM-1，GTM-R-200）。不变量：一个 `.rs` 文件是测试代码
 
 - 这些守卫声明的范围本来就是产品代码：`tests.rs` 与行内测试模块今天已被排除。本 CR 只把同样只在 `cfg(test)` 下编译、却因名字不同而被读入的文件排除，规则只认蕴含 test 的 cfg（`any(test, ..)` 等不算），声明按代码读取（注释、字符串里的属性不算），说不清的情形一律报错。
 - 规则 1（文件名恰好是 `tests.rs` 即测试代码）与 `main` 上相同，本 CR 不放宽（GTM-R-202）。`mod tests;`、`#[cfg(not(test))] mod tests;` 让 rustc 在普通构建里编译 `tests.rs`，分类器与各守卫仍按规则 1 排除这个文件本身；它的子模块按各自的声明判定。这是已知限制。过程宏属性展开出的模块不在可达范围内，真实树没有，也记为限制。
+- 自身已经是测试代码的文件里的 `include!` 仍然拒绝（GTM-R-304）。`#[cfg(test)] mod tests { include!("t/x.rs"); }` 里，rustc 只在 test 下编译被包含的文件，分类器没有例外：改用 `mod` 声明。这是与 GTM-R-202 并列的记名失败关闭限制，本轮不放宽，也不改代码。
 - 真实树上由产品变为测试代码的文件（`main` `0f7fcaa9`，相对旧规则“除 `tests.rs` 外全部”；声明行见下表）每个都只在 `cfg(test)` 下编译：
 
 
@@ -175,7 +181,7 @@ fix 2（DC-GTM-1，GTM-R-200）。不变量：一个 `.rs` 文件是测试代码
 
 红提交标题 `M4: GUARD-TESTMOD fix2 red: an unplaced mod or an include! must name file:line, and the fixpoint fixtures are pinned (REQ-062, REQ-015)`。绿提交标题 `M4: GUARD-TESTMOD fix2 green: an out-of-line mod the classifier cannot place, and an include! in code, are errors (REQ-062, REQ-015)`。提交哈希与批准行仍由 lead 补（GTM-R-105），本轮不改批准行，不标已批准。日志在 `.hoh-dev/self-tests/guard-testmod/fix2/`（下称 `$G`）。
 
-实现前核对（`$G/verify-before.txt`）：Pi 的严格探针在四个 crate 上都没有非模块块里的行外声明，产品文件数与 fix 1 相同（hoh-core 162、hoh-app 43、hoh-agents 31、hoh-client 48）。`crates/*/src` 里的 `include!(` 只出现在 `hoh-core/src/trace.rs` 的文档注释（第 265、291、307、326、341、357 行）。规则 1 与过程宏限制见上文「不放宽」，本轮不放宽（GTM-R-202）。
+实现前核对（`$G/verify-before.txt`）：Pi 的严格探针在四个 crate 上都没有非模块块里的行外声明，产品文件数与 fix 1 相同（hoh-core 162、hoh-app 43、hoh-agents 31、hoh-client 48）。产品源码里的 `include!(` 只作为文档注释出现在 `crates/hoh-core/src/trace.rs` 第 265、291、307、326、341、357 行（每行以 `///` 开头）。代码里没有 `include!(`。同一段文字还出现在三份分类器的注释里以及 `source_tree_tests.rs` 的夹具字符串里，都不是代码。规则 1 与过程宏限制见上文「不放宽」，本轮不放宽（GTM-R-202）。
 
 - GTM-R-200：`source_tree_tests::guard_testmod_an_unplaced_mod_or_an_include_in_code_is_an_error`。红（`$G/slot-red/red-r200.log`，exit 101）：注释与字符串里的 `include!` / `mod` 已通过；其余八项都是 `classified without an error`。R230（`macro_rules!` 体内 `#[cfg(not(test))] mod foo;` 旁边还有 `#[cfg(test)] mod foo;`）只剩 `lib.rs`，`foo.rs` 被当成测试代码。R231（宏体里只有产品 `mod foo;`）、宏参数 `m!(mod foo;)`、函数体、`const` 块、`impl`、`trait` 都把 `foo.rs` 收进产品集。代码里的 `include!("x.rs")` 没有报错，还把 `x.rs` 收进产品集。绿实现：上述每一处都返回指名 `文件:行号` 的错误；带 test cfg 的措辞与 fix 1 的失败关闭测试相同，产品声明的措辞是 `` `mod {name}` declared out of line inside a block that is not a module ``，`include!` 的措辞是 `` `include!` in code ``。三份分类器同字节。同一类的新变异体 `cls-drop-unplaced`（非模块块里只拒绝 test cfg，产品声明再次被丢掉）应由这个测试杀死。槽内记录在 `$G/slot-green/cells.txt`。
 - GTM-R-201：R216、R217 加在 R-100 的测试里（不动点第二、第三遍：嵌套的两次声明），R212 也加在 R-100（两次声明的模块目录下未声明的兄弟文件仍是产品），R220 加在 R-101（`tests.rs` 对同一模块既有产品声明又有 test 声明）。这四项在红分类器上已经通过（`$G/slot-red/red-r100.log`、`red-r101.log`，exit 0）：行为本就正确，红灯证据是变异体，与 GTM-R-205a 同一类。`cls-single-pass` 应由 R216 与 R217 杀死，`cls-tests-rs-unread` 应由 R220 杀死，`cls-equal-dirs-test` 应由 R212 杀死。Pi 的其余 round-2 变异体在同一绿槽重跑；`hold-R5`（私有排除词干以 `_tests` 结尾的文件）按设计可以存活，真实树没有产品 `_tests.rs`，不为此改判定。
@@ -183,4 +189,19 @@ fix 2（DC-GTM-1，GTM-R-200）。不变量：一个 `.rs` 文件是测试代码
 - GTM-R-206：产品模块的两个候选文件（`<name>.rs` 与 `<name>/mod.rs`）两个都读，分类器不为此返回错误；rustc 自己以 E0761 拒绝。见上文失败关闭清单。现有失败关闭测试仍覆盖双候选，期望未改。
 - 真实树：迭代运行里移出清单 29 行，与 Pi 的 `review-pi-evidence/moved-files.txt` 和 fix 1 的清单 `diff` 为空（`$G/moved-files.txt`）。绿槽再对一次，结果以 `$G/slot-green/moved-files.txt` 与 `moved-vs-pi.diff` 为准。产品集若变化（移出清单变长，或「原先是产品才留在产品集」的断言失败）即停止，不把该树当绿提交。
 - 点名测试的迭代运行（`$G/iterations.txt` 第 4–9 行，exit 0）只是诊断，不是槽内证据。整库、守卫、变异体与 bundle 以 `$G/slot-green/` 为准。
+- 本轮仍不做：GTM-R-103、GTM-R-104、GTM-R-105。
+
+### 7. fix 3（DC-GTM-2，GTM-R-300、GTM-R-301、GTM-R-302、GTM-R-303、GTM-R-304、GTM-R-305）
+
+红提交标题 `M4: GUARD-TESTMOD fix3 red: a literal the lexer does not know must name file:line, and both module orders are pinned (REQ-062, REQ-015)`。绿提交标题 `M4: GUARD-TESTMOD fix3 green: the lexer follows the Rust 2024 grammar or fails closed, and one pass is not enough in either name order (REQ-062, REQ-015)`。提交哈希与批准行仍由 lead 补（GTM-R-105），本轮不改批准行，不标已批准。日志在 `.hoh-dev/self-tests/guard-testmod/fix3/`（下称 `$H`）。
+
+实现前核对（`$H/verify-before.txt`，探针在 `$H/probes/`）：rustc 1.99.1。本版接受的前缀是 `b`、`r`、`br`、`c`、`cr` 及其原始形式（任意个 `#`），`r#name` 是原始标识符；`r#mod` 与 `r#pub` 不是关键字。`#"` 与 `##` 被拒绝（guarded string / reserved multi-hash）。未结束的字符串、原始字符串、块注释、字符、字节字符分别是 E0765、E0748、E0758、E0762、E0763。`'"'`、`b'"'`、`'\''`、`'r#a` 都不把后面的文本收进字符串。`include!{}`、`include![]`、`r#include!` 都会展开文件；`include (true)` 是函数调用。`fn f<'r#include>` 被接受，那个名字不是 `include!`。四个 crate 的 `src` 共 433 个 `.rs` 文件，保留前缀、`#"` / `##`、未结束字面量的扫描命中 0。`c"."` 与 `c".."` 在 `hoh-agents/src/probe.rs`。没有 `cr#"`，没有 `'r#`。
+
+- GTM-R-300、GTM-R-301、GTM-R-305：`source_tree_tests::guard_testmod_a_literal_the_lexer_does_not_know_is_refused_or_is_text`。红（迭代 `$H/iter-red-lexer.log`，exit 101；槽内红灯以 `$H/slot-red/` 为准）：R340 的 `cr#"a " b"#` 与 `cr##"..."##` 得到 `found []`，期望 `foo.rs`；未知前缀 `zz"..."`, `#"x"#`、`##`、未结束的字符串、原始字符串、块注释、未结束的引号字符、`r#include!("x.rs")` 都是 `classified without an error`。同一测试里当时已经通过的是：`c"a \" b"`、字符 `'"'`、字节字符 `b'"'`、原始生命周期 `'r#include`、没有 `!` 的 `include (true)`、`include!{...}` 与 `include![...]`。这几项是特征固定，红灯证据是其余失败项，以及绿实现上的变异体。绿实现：能通过 rustc 的字面量被跳过，后面的产品模块仍被分类；保留形式与未结束形式返回 `文件:行号`。`include!{` 与 `include![` 拒绝；`include (true)` 不拒绝。`r#include!` 按 `include!` 拒绝，即使前面有 `macro_rules! include`。
+- GTM-R-302：R216 与 R217 的 `zoo` 夹具加在 R-100 的测试里（模块名排在 `lib.rs` 之后）。红分类器上这两项已经通过（迭代 `$H/iter-red-r302b.log`，exit 0）：立即可见的产品标记让排在后面的 `zoo.rs` 在同一遍被读到。绿实现把一遍里的产品标记推迟到这一遍结束才并入，不动点不变，因此 `foo`（排在前）和 `zoo`（排在后）都会让 `cls-single-pass` 在一遍之后丢掉子模块。`if !grew { break; }` 这一截保持原样，变异体仍能套上。
+- GTM-R-303：上文「规则」与第 6 节里关于 `include!(` 的句子改成与 `$G/verify-before.txt` 相同的说法，并写明分类器注释和夹具字符串里的出现，使句子字面为真。
+- GTM-R-304：见上文「不放宽」。不改代码。
+- 变异（绿实现上改一处再测，测完恢复）：DC-GTM-2 的五条各一个——`cls-reserved-prefix`（未知前缀当成字符串跳过）、`cls-guarded-skip`（`#"` / `##` 不报错）、`cls-unterminated-eof`（未结束的字符串跳到文件末尾）、`cls-char-quote`（`'"'` 不作为字符字面量）、`cls-raw-include`（比较时保留 `r#`）。Pi 的 `cls-include-paren-only` 与 `cls-include-no-bang` 仍套在原来的 `include!` 块上。fix 2 的 30 个变异体照旧重跑；`hold-R5` 按设计可以存活。槽内记录在 `$H/slot-green/cells.txt`。
+- 真实树：迭代运行里移出清单 29 行，去掉测试打印的前缀后与 fix 2 的 `$G/slot-green/moved-files.txt` 逐行相同（`$H/moved-files-iter.txt`）。绿槽再对一次，结果以 `$H/slot-green/moved-files.txt` 为准。产品集若变化即停止，不把该树当绿提交。
+- 点名测试的迭代运行（`$H/iterations.txt`）只是诊断，不是槽内证据，也不是验收。整库、守卫、变异体与 bundle 以 `$H/slot-red/` 与 `$H/slot-green/` 为准。自测，非验收。
 - 本轮仍不做：GTM-R-103、GTM-R-104、GTM-R-105。
