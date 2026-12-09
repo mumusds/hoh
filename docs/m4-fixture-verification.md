@@ -82,3 +82,23 @@ unit 的 cgroup 中，或 `NRestarts` 在首次 ready 时不为 0、kill 之后�
 客户端 service（`<安装的 hoh> attach <已结束 Run> --output json --project <p>`），host unit 在每次新的 invocation 时登记进
 release 组。阶段总是写 `m4/backfill/phase.json`（status、reason、各克隆记录的路径与 sha256）与 `m4/backfill/private.json`，
 phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::phase_backfill` 行的 `cause`。
+
+## 判定函数（M4-T10 S0，`judge.py`）
+
+`scripts/product/m4measure/judge.py` 为 T05/T07/T10 之后的 release 子例提供纯判定函数：只读调用方已核验
+（`collect.checked_file`）并解析的记录，不访问文件、进程或时钟，均返回 `derive.result()`。缺失、格式不符或样本不足一律 FAIL
+并带原因，不会以更少的样本 PASS。阈值与最少样本数是取自 AC 原文的模块常量，不是参数，驱动不能调低。S0 不登记义务：
+`derive.REQUIRED` 中 TEST-012-01、TEST-015-03、TEST-015-05、TEST-064-01、TEST-064-02 的 release 仍为 `None`（`NOT_DELIVERED`），
+这里构造的行在后续切片把子例写入 `REQUIRED` 之前不会成为 release PASS。组件自测不是任何 AC 的验收。
+
+| 函数 | 判定 | 规格来源 |
+| --- | --- | --- |
+| `p95_rank(n)`、`p95(values)` | 升序第 ceil(0.95×N) 项（从 1 计），全部样本参与，冷启动与慢样本都保留 | CR-028 §5.1 末段；ADR-042 决定 2；与 `derive.py` 的 `sse_fast` 同一定义 |
+| `terminal_p95(kind, samples, renderer)` | 80×24 与 180×40 各 ≥1000 个不重复样本（按 kind 与尺寸分别计）；`input` p95 ≤100 ms，`event` p95 ≤500 ms；可见时刻须来自外层终端（`clock=outer_pty`），计时进程的 (pid, start_time) 不能是 renderer 的。原因：`SAMPLE_COUNT`、`DUPLICATE_SAMPLE`、`RENDERER_CLOCK`、`CLOCK_ORDER`、`LATENCY_INVALID`、`LATENCY` | AC-015-05、AC-064-02；ADR-042 §9 |
+| `rss_bounds(ticks)` | 只收 `/proc/<pid>/status` 的 VmRSS（`memory.current` 为 `RSS_SOURCE`）；每个 tick 同时有 host 与 TUI（否则 `RSS_SAMPLE_MISSING`）；idle 每个 tick host+TUI ≤150 MiB（`RSS_IDLE`），active 每个 tick host、TUI 各 ≤256 MiB（`RSS_ACTIVE`）；idle ≥100 个 tick 且跨度 ≥9.9 s，active ≥600 个且跨度 ≥59.9 s（`RSS_COVERAGE`）；host 重启的新 (pid, start_time) 按角色列出 | AC-064-02；CR-028 §5.1 观测与计数及测量表（活动 60 s、idle 10 s、100 ms 采样） |
+| `coalesce_windows(windows, facts)` | 窗口有序、不重叠；每个 ≤50 ms（`WINDOW_TIME`）且 ≤16 KiB（`WINDOW_BYTES`）；tool/decision/acceptance 各 ≥1 且窗口合计等于已提交数（`KEY_EVENT_COUNT`）；每个键恰好出现一次、每次提交恰好提交一次（`KEY_LOST`、`KEY_DUPLICATE`、`KEY_UNEXPECTED`、`SUBMIT_LOST`、`DUPLICATE_SUBMIT`、`SUBMIT_UNEXPECTED`） | AC-015-05；CR-028 §5.1 测量表 |
+| `measured_row(test_id, subscenario, path, decision, files)`、`descriptors(row)` | `collect.release_data` 的 release 行形状加 `samples`（每个原始样本文件的证据目录相对路径、sha256、行数）；无摘要的 PASS 为 FAIL `SAMPLE_DIGEST_MISSING`，引用不合法为 FAIL `SAMPLE_REF_INVALID`；`descriptors` 给出 m4-measurements.json 的 `samples` 项 | ADR-042 决定 5 |
+
+尚未判定、留给后续切片：RSS 相邻 tick 的最大间隔只记录（`max_gap_ns`），规格未给容差；“含后台索引完成后的稳态”需要 S2 驱动在
+tick 中记录索引状态；`event` 样本起点在另一个进程的时钟上，boot_id 与时间命名空间的核对仍由调用方做（同 `derive.evaluate` 的
+`CLOCK_IDENTITY`）。
