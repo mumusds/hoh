@@ -883,11 +883,20 @@ pub fn exports_usage(project: &Path) -> std::io::Result<ExportsUsage> {
     let mut total_bytes = 0u64;
     let mut temp_files = 0usize;
     let mut temp_bytes = 0u64;
+    let mut listed = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let meta = std::fs::symlink_metadata(entry.path())?;
+        listed.push((entry.path(), entry.file_name()));
+    }
+    #[cfg(test)]
+    USAGE_LISTED.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook(&dir);
+        }
+    });
+    for (path, file_name) in listed {
+        let name = file_name.to_string_lossy();
+        let meta = std::fs::symlink_metadata(path)?;
         if !meta.file_type().is_file() {
             continue;
         }
@@ -906,6 +915,30 @@ pub fn exports_usage(project: &Path) -> std::io::Result<ExportsUsage> {
         temp_files,
         temp_bytes,
     })
+}
+
+#[cfg(test)]
+type UsageListedHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static USAGE_LISTED: std::cell::RefCell<Option<UsageListedHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test seam of this module's tests, between the listing of `.hoh/exports` and the stat of its
+/// entries in [`exports_usage`] (LOW7-R-100): the hook runs once, in the thread that calls
+/// `exports_usage`, and is forgotten afterwards; the guard clears it if the test ends first.
+#[cfg(test)]
+fn after_usage_listing(hook: impl FnOnce(&Path) + 'static) -> impl Drop {
+    USAGE_LISTED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            USAGE_LISTED.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    Clear
 }
 
 fn sanitize_line(text: &str) -> String {
