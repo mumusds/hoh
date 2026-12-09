@@ -3178,6 +3178,7 @@ impl App {
     /// The only input entry. Keys, pastes and mouse events all arrive here.
     fn dispatch(&mut self, input: Input) -> Option<Exit> {
         self.sync_question_layer();
+        self.seat_timeline_body();
         let layer = self.stack.last().copied();
         let before = self.editor.revision();
         // History previews are not edits of the accepted draft. Its Enter below explicitly
@@ -3214,7 +3215,11 @@ impl App {
                 if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 self.guard_step(guard::Input::AltEnter);
-                self.not_sent();
+                // Router gate (DC-T06S5-RO): the read-only Timeline has no editor to return to. Alt+Enter only
+                // disarms there (CR-028 §4) and its Body stays (T06S5-R-100).
+                if !self.timeline_active() {
+                    self.not_sent();
+                }
                 None
             }
             Input::Key(key)
@@ -3245,7 +3250,9 @@ impl App {
             self.guard_step(guard::Input::LayerCancelled);
         } else if let Some(kind) = edit
             && self.search.is_none()
+            && !self.timeline_active()
         {
+            // The read-only Timeline takes no edit of the draft (router gate, DC-T06S5-RO I1).
             self.confirm_edit(kind, before);
         }
         if let Some(error) = self.editor.take_error() {
@@ -3254,14 +3261,20 @@ impl App {
         exit
     }
 
-    /// Every step of the submit guard goes through here.
+    /// Every step of the submit guard goes through here. Sink gate (DC-T06S5-RO I1): while the read-only Timeline is
+    /// the view the guard takes only CR-028 §4's unconditional disarms (a standalone Esc, Alt+Enter, a cancelled
+    /// layer) and its no-ops; an Enter, an edit or a Ctrl+C step could arm or send, and has no effect there.
     fn guard_step(&mut self, input: guard::Input) -> guard::Output {
-        #[cfg(test)]
-        if matches!(
+        let arms_or_sends = matches!(
             input,
             guard::Input::Enter { .. } | guard::Input::Edit { .. } | guard::Input::CtrlC { .. }
-        ) {
+        );
+        #[cfg(test)]
+        if arms_or_sends {
             self.probe_sink("guard");
+        }
+        if arms_or_sends && self.timeline_active() {
+            return guard::Output::Nothing;
         }
         self.submit_guard.step(input)
     }
@@ -3287,6 +3300,10 @@ impl App {
     fn not_sent(&mut self) {
         #[cfg(test)]
         self.probe_sink("not_sent");
+        // Sink gate (DC-T06S5-RO I3): the read-only Timeline has no editor to return to, and keeps its Body.
+        if self.timeline_active() {
+            return;
+        }
         self.withdraw_target_picker();
         self.stack.clear();
         self.search = None;
@@ -3739,6 +3756,10 @@ impl App {
     fn editor_key(&mut self, key: KeyEvent) -> Option<Exit> {
         #[cfg(test)]
         self.probe_sink("editor_key");
+        // Sink gate (DC-T06S5-RO I1): the read-only Timeline's hidden editor takes no key.
+        if self.timeline_active() {
+            return None;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let plain = !ctrl && !key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
@@ -3976,6 +3997,10 @@ impl App {
     fn paste_into_editor(&mut self, text: &str) {
         #[cfg(test)]
         self.probe_sink("paste_into_editor");
+        // Sink gate (DC-T06S5-RO I1): the read-only Timeline's hidden editor takes no text.
+        if self.timeline_active() {
+            return;
+        }
         self.browsing = None;
         self.editor.insert(text);
         self.update_slash();
@@ -4854,6 +4879,11 @@ impl App {
             Action::KeybindingsEdit => self.open_keybindings(),
             Action::KeybindingsReset => self.reset_keybindings(),
             Action::ModeCycle => self.cycle_mode(),
+            // The history search edits the draft: unavailable in the read-only Timeline, whose row says why
+            // (T06S5-R-102).
+            Action::HistorySearch if self.timeline_active() => {
+                self.input_notice(timeline_view::NO_HISTORY_SEARCH)
+            }
             Action::HistorySearch => self.history_search(),
             Action::AnchorNext => self.bump_anchor(),
             Action::ListSearch => self.open_list_search(),
@@ -5054,6 +5084,13 @@ impl App {
     }
 
     fn ctrl_c(&mut self) {
+        // The read-only Timeline's Ctrl+C only offers to leave, as with an empty draft: the hidden draft and the guard
+        // stay (DC-T06S5-RO I1, T06S5-R-102).
+        if self.timeline_active() {
+            self.menu = Some(0);
+            self.push_layer(Layer::Detach);
+            return;
+        }
         self.guard_step(guard::Input::CtrlC {
             draft_empty: self.editor.is_empty(),
         });
