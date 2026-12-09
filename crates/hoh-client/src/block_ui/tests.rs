@@ -442,4 +442,9 @@ fn s4fix1_202_db_busy_without_details_shows_exact_host_message() {
     let view = block_error_view("block-1", None, &LoadError::Reader(error.reader()));
     assert!(view.contains("busy"), "{view}");
     assert_no_leaked_controls(view.as_bytes());
+    // `assert_no_leaked_controls` lets LF through by design (one per view line), so the injected
+    // `\nline` must be caught here: the detail stays one line and the view keeps its five lines
+    // (M4T05S4-401).
+    assert!(!view.contains("\nline"), "{view}");
+    assert_eq!(view.lines().count(), 5, "{view}");
 }

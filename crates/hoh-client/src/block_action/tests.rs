@@ -764,8 +764,13 @@ fn assert_invariants(state: &BlockState) {
         }
     }
 
-    // 5. Reclaimed blocks are remembered within the bound and none is present again.
+    // 5. Reclaimed blocks are remembered within the bound, each id at most once (a block is
+    // either live or tombstoned, never both), and none is present again.
     assert!(state.tombstones.len() <= MAX_UNRECOVERABLE_TOMBSTONES);
+    let mut tombstoned = std::collections::BTreeSet::new();
+    for (id, _) in &state.tombstones {
+        assert!(tombstoned.insert(id.as_str()), "duplicate tombstone {id}");
+    }
     for (id, _) in &state.tombstones {
         assert!(
             state.descriptor(id).is_none(),
@@ -807,6 +812,7 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
     let mut total_fallbacks = 0usize;
     let mut total_evictions = 0usize;
     let mut total_stale_replays = 0usize;
+    let mut total_reclaimed_replays = 0usize;
 
     for seed in 1..=200u64 {
         let mut rng = Rng(seed);
@@ -873,14 +879,21 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
                     }
                 }
                 3 => {
-                    // Replaying an older or equal committed event for a live block is a strict no-op.
+                    // Replaying an older or equal committed event is a strict no-op, for a live
+                    // block (the version barrier) and for a reclaimed one (its tombstone) alike
+                    // (M4T05S1-002: a vanished block's event is replayed here too, so removing the
+                    // tombstone check turns this test red).
                     if !history.is_empty() {
                         let idx = rng.usize(history.len());
                         let (desc, body) = history[idx].clone();
-                        if state
+                        let live = state
                             .descriptor(&desc.block_id)
-                            .is_some_and(|cur| desc.seq <= cur.seq)
-                        {
+                            .is_some_and(|cur| desc.seq <= cur.seq);
+                        let reclaimed = state
+                            .tombstones
+                            .iter()
+                            .any(|(id, seq)| *id == desc.block_id && desc.seq <= *seq);
+                        if live || reclaimed {
                             let before = state.clone();
                             let out = state.apply(BlockAction::UpsertBlock {
                                 descriptor: desc,
@@ -888,7 +901,11 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
                             });
                             assert!(out.notices.is_empty());
                             assert_eq!(state, before);
-                            total_stale_replays += 1;
+                            if live {
+                                total_stale_replays += 1;
+                            } else {
+                                total_reclaimed_replays += 1;
+                            }
                         }
                     }
                 }
@@ -1091,6 +1108,10 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
     assert!(
         total_stale_replays > 10,
         "property test must exercise historical/duplicate replays"
+    );
+    assert!(
+        total_reclaimed_replays > 10,
+        "property test must exercise replays of reclaimed blocks ({total_reclaimed_replays})"
     );
 }
 
@@ -2361,6 +2382,125 @@ fn unrecoverable_tombstones_keep_at_most_1000_and_forget_the_earliest_first() {
             grapheme_offset: 0,
         })
     );
+}
+
+// M4T05S1-001: once the bound forgets a block's tombstone, a replay of its event inserts the
+// block again with the body that event carries (a committed public body comes back Loaded, a
+// reference body comes back NotLoaded); the module doc used to promise "not loaded". Loading it
+// fails again and the caller marks it again: a fresh notice when it is anchored, its tombstone
+// re-enters at the tail and the next-earliest is forgotten.
+#[test]
+fn forgotten_tombstone_replay_comes_back_with_the_events_body_and_is_marked_again() {
+    let mut state = BlockState::new();
+    state.apply(mk_upsert(
+        "keep",
+        BlockKind::Message,
+        Some("R1"),
+        5000,
+        "锚点",
+    ));
+    state.apply(BlockAction::Select("keep".to_owned()));
+    for i in 0..1002u64 {
+        let id = format!("t-{i:04}");
+        state.apply(mk_upsert(&id, BlockKind::Tool, Some("R1"), i + 1, "正文"));
+        state.apply(BlockAction::MarkUnrecoverable(id));
+    }
+    // t-0000 and t-0001 are forgotten; t-0002..t-1001 are remembered, the earliest first.
+    assert_eq!(state.tombstones.len(), MAX_UNRECOVERABLE_TOMBSTONES);
+    assert_eq!(
+        state.tombstones.front().map(|(id, _)| id.as_str()),
+        Some("t-0002")
+    );
+    assert_eq!(
+        state.tombstones.back().map(|(id, _)| id.as_str()),
+        Some("t-1001")
+    );
+
+    // A replay of a forgotten event inserts the block with the body the event carries.
+    let out = state.apply(mk_upsert(
+        "t-0000",
+        BlockKind::Tool,
+        Some("R1"),
+        1,
+        "提交的公开正文",
+    ));
+    assert!(out.notices.is_empty());
+    assert_eq!(state.descriptor("t-0000").map(|d| d.seq), Some(1));
+    assert_eq!(
+        state.body("t-0000"),
+        Some(&BlockBody::Loaded("提交的公开正文".to_owned()))
+    );
+    let out = state.apply(BlockAction::UpsertBlock {
+        descriptor: mk_desc("t-0001", BlockKind::Tool, Some("R1"), 2),
+        body: BlockBody::NotLoaded,
+    });
+    assert!(out.notices.is_empty());
+    assert_eq!(state.body("t-0001"), Some(&BlockBody::NotLoaded));
+    assert!(!state.is_expanded("t-0000"));
+    // A replay of a remembered event is still a strict no-op.
+    let snapshot = state.clone();
+    state.apply(mk_upsert("t-0002", BlockKind::Tool, Some("R1"), 3, "正文"));
+    assert_eq!(state, snapshot);
+
+    // The caller loads the returned block again, that fails again, and it marks the block again:
+    // a fresh notice (the fallback is the nearest same-Run successor), its tombstone re-enters at
+    // the tail and the next-earliest tombstone is forgotten.
+    state.apply(BlockAction::Select("t-0000".to_owned()));
+    state.apply(BlockAction::SetGraphemeOffset(3));
+    let out = state.apply(BlockAction::MarkUnrecoverable("t-0000".to_owned()));
+    assert_eq!(
+        out.notices,
+        vec![Notice::AnchorUnrecoverable {
+            lost_block_id: "t-0000".to_owned(),
+            lost_run_id: Some("R1".to_owned()),
+            fallback_block_id: Some("t-0001".to_owned()),
+        }]
+    );
+    assert_eq!(state.descriptor("t-0000"), None);
+    assert_eq!(state.tombstones.len(), MAX_UNRECOVERABLE_TOMBSTONES);
+    assert_eq!(
+        state.tombstones.front().map(|(id, _)| id.as_str()),
+        Some("t-0003"),
+        "marking again forgets the next-earliest tombstone"
+    );
+    assert_eq!(
+        state.tombstones.back().map(|(id, seq)| (id.as_str(), *seq)),
+        Some(("t-0000", 1)),
+        "the re-marked block re-enters at the tail"
+    );
+    // The block whose tombstone was just forgotten returns on its replay in turn.
+    state.apply(mk_upsert("t-0002", BlockKind::Tool, Some("R1"), 3, "正文"));
+    assert_eq!(state.descriptor("t-0002").map(|d| d.seq), Some(3));
+    assert_eq!(
+        state
+            .tombstones
+            .iter()
+            .filter(|(id, _)| id == "t-0002")
+            .count(),
+        0
+    );
+
+    // Same cycle for the block that came back with a reference body (NotLoaded).
+    state.apply(BlockAction::Select("t-0001".to_owned()));
+    let out = state.apply(BlockAction::MarkUnrecoverable("t-0001".to_owned()));
+    assert_eq!(
+        out.notices,
+        vec![Notice::AnchorUnrecoverable {
+            lost_block_id: "t-0001".to_owned(),
+            lost_run_id: Some("R1".to_owned()),
+            fallback_block_id: Some("t-0002".to_owned()),
+        }]
+    );
+    assert_eq!(state.tombstones.len(), MAX_UNRECOVERABLE_TOMBSTONES);
+    assert_eq!(
+        state.tombstones.front().map(|(id, _)| id.as_str()),
+        Some("t-0004")
+    );
+    assert_eq!(
+        state.tombstones.back().map(|(id, seq)| (id.as_str(), *seq)),
+        Some(("t-0001", 2))
+    );
+    assert_invariants(&state);
 }
 
 fn anchor_at(block_id: &str, grapheme_offset: usize) -> Option<Anchor> {

@@ -308,10 +308,15 @@ fn seed_sql(db: &Path, sql: &str) -> R {
     Ok(())
 }
 
+/// One started host with its project directory.
+///
+/// Field order is drop order (M4T05S4-110): on a panic the host stops first, then its runtime
+/// ends, and only then is the project directory removed, so the directory is never deleted from
+/// under a running host (which would unlink its database while it still writes).
 struct Running {
-    dir: tempfile::TempDir,
-    runtime: tokio::runtime::Runtime,
     host: hoh_app::host::Host,
+    runtime: tokio::runtime::Runtime,
+    dir: tempfile::TempDir,
 }
 
 impl Running {
@@ -322,7 +327,7 @@ impl Running {
         }
         let runtime = runtime()?;
         let host = runtime.block_on(start_when_free(host_config(dir.path(), busy_timeout)?))?;
-        Ok(Self { dir, runtime, host })
+        Ok(Self { host, runtime, dir })
     }
 
     fn info(&self) -> HostInfo {
@@ -354,7 +359,12 @@ impl Running {
     }
 
     fn shutdown(self) {
-        assert!(self.runtime.block_on(self.host.shutdown()));
+        let Self {
+            host,
+            runtime,
+            dir: _,
+        } = self;
+        assert!(runtime.block_on(host.shutdown()));
     }
 }
 
@@ -1050,6 +1060,45 @@ fn s4_export_65kib_over_real_host_unwritable_dir_and_removed_ignore_rule() -> R 
     Ok(())
 }
 
+/// A child this test started: waited for with a bound, and stopped by its own handle when the
+/// test fails or the bound passes (never by name; M4T05S4-110).
+struct ChildOnLeash {
+    child: std::process::Child,
+    bound: Duration,
+}
+
+impl ChildOnLeash {
+    /// The child's exit status once it has exited, or an error naming the bound and the pid.
+    fn wait_within(&mut self) -> R<std::process::ExitStatus> {
+        let end = Instant::now() + self.bound;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= end {
+                return Err(format!(
+                    "child pid {} did not exit within {:?}",
+                    self.child.id(),
+                    self.bound
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ChildOnLeash {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let pid = self.child.id();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            eprintln!("stopped child pid {pid} on drop");
+        }
+    }
+}
+
 #[test]
 fn s4_hoh_pty_refuses_osc52_config_with_zero_osc_or_dcs() -> R {
     use rustix::fs::{Mode, OFlags};
@@ -1090,7 +1139,7 @@ fn s4_hoh_pty_refuses_osc52_config_with_zero_osc_or_dcs() -> R {
     let slave_out = slave_in.try_clone()?;
     let slave_err = slave_in.try_clone()?;
 
-    let mut child = Command::new(std::env::current_exe()?)
+    let child = Command::new(std::env::current_exe()?)
         .args([
             "s4_osc52_pty_helper",
             "--exact",
@@ -1103,6 +1152,10 @@ fn s4_hoh_pty_refuses_osc52_config_with_zero_osc_or_dcs() -> R {
         .stdout(Stdio::from(std::fs::File::from(slave_out)))
         .stderr(Stdio::from(std::fs::File::from(slave_err)))
         .spawn()?;
+    let mut child = ChildOnLeash {
+        child,
+        bound: Duration::from_secs(60),
+    };
 
     let mut master = std::fs::File::from(master);
     let mut captured = Vec::new();
@@ -1119,7 +1172,7 @@ fn s4_hoh_pty_refuses_osc52_config_with_zero_osc_or_dcs() -> R {
         captured
     });
 
-    let status = child.wait()?;
+    let status = child.wait_within()?;
     let captured = reader.join().expect("pty reader");
     assert_eq!(
         status.code(),

@@ -1,6 +1,6 @@
 //! S4 round-1 reviewer reproductions. Real git/filesystem; hook spawners change one boundary.
 use super::*;
-use crate::block_export::{EXPORT_TEMP_SEQ, create_temp_export_file, open_exports_dir};
+use crate::block_export::{create_temp_export_file, open_exports_dir};
 use hoh_core::spawn::{Helper, HelperStderr, Spawner, WaitOnly};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -486,31 +486,49 @@ fn s4fix1_mr2_exports_symlink_refused_by_open_chain() -> R {
     symlink_refused(".hoh/exports")
 }
 
+// M4T05S4-400: each collision is made through the `before_create` hook for the exact proposed
+// name, so the test does not depend on the process-wide `EXPORT_TEMP_SEQ` standing still between
+// its read and the call (a parallel test advancing the counter by 1000 let the old version skip
+// every pre-built file). Every proposal but the last meets an existing file: O_EXCL skips each
+// without truncating it, and the last proposal opens a new, empty file of its own.
 #[test]
 fn s4fix1_mr5_exclusive_temp_creation_preserves_colliding_files() -> R {
     let dir = project(false)?;
     let (path, fd) = open_exports_dir(dir.path())?;
-    let start = EXPORT_TEMP_SEQ.load(Ordering::Relaxed);
-    let mut owned = Vec::new();
-    // Cover every retry, including concurrent exports advancing the global name counter.
-    for seq in start..start + 1000 {
-        let p = path.join(format!(".export-{}-{seq}.tmp", std::process::id()));
-        std::fs::write(&p, b"already owned; never truncate")?;
-        owned.push((p.clone(), std::fs::metadata(p)?.ino()));
-    }
-    let result = create_temp_export_file(&path, &fd, &|_| Ok(()));
-    for (p, ino) in owned {
+    let created = Mutex::new(Vec::new());
+    let result = create_temp_export_file(&path, &fd, &|name| {
+        if created.lock().unwrap().len() < 999 {
+            let entry = path.join(name);
+            std::fs::write(&entry, b"already owned; never truncate")
+                .map_err(|e| super::super::io_err(&entry, e))?;
+            let ino = std::fs::metadata(&entry)
+                .map_err(|e| super::super::io_err(&entry, e))?
+                .ino();
+            created.lock().unwrap().push((entry, ino));
+        }
+        Ok(())
+    });
+    let (name, file) = result.expect("the 1000th proposal meets no file");
+    let created = created.into_inner().unwrap();
+    assert_eq!(created.len(), 999, "every earlier proposal collided");
+    for (entry, ino) in created.iter() {
         assert_eq!(
-            std::fs::read(&p)?,
+            std::fs::read(entry)?,
             b"already owned; never truncate",
             "{}",
-            p.display()
+            entry.display()
         );
-        assert_eq!(std::fs::metadata(p)?.ino(), ino);
+        assert_eq!(std::fs::metadata(entry)?.ino(), *ino);
     }
-    if let Ok((name, _)) = result {
-        assert!(!name.is_empty());
-    }
+    assert!(name.starts_with(".export-"), "{name}");
+    assert!(
+        created
+            .iter()
+            .all(|(entry, _)| entry.file_name() != Some(std::ffi::OsStr::new(&name))),
+        "the opened name {name} must be a proposal of its own"
+    );
+    assert_eq!(file.metadata()?.len(), 0, "a fresh exclusive file is empty");
+    assert_eq!(std::fs::read_dir(&path)?.count(), 1000);
     Ok(())
 }
 
