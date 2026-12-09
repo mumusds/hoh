@@ -3467,3 +3467,50 @@ fn guard_testmod_call_chain_guards_leave_a_test_module_file_out() -> R {
     }
     Ok(())
 }
+
+/// GUARD-TESTMOD fix 1 (CR-058, GTM-R-102): [`rs_files`] returns the classifier's error, naming the file, when a module
+/// declaration carries a `path` attribute, and on the real tree the file set of each root this walker reads (the
+/// persistence tree, and the whole hoh-core `src/` of [`sql_outside_persistence_in`]) is the classifier's product files.
+#[test]
+fn guard_testmod_call_chain_walker_returns_the_classifier_error_and_reads_its_product_files() -> R {
+    let dir = tempfile::tempdir()?;
+    let crates = crate::source_tree::write_tree(
+        dir.path(),
+        &[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(test)]\n#[path = \"w.rs\"]\nmod w;\n",
+            ),
+            ("hoh-core/src/w.rs", "pub fn f() {}\n"),
+            ("hoh-core/src/persistence/mod.rs", ""),
+        ],
+    )?;
+    let mut got = Vec::new();
+    let err = rs_files(&crates.join("hoh-core/src/persistence"), &mut got)
+        .unwrap_err()
+        .to_string();
+    assert!(got.is_empty(), "a partial set: {got:?}");
+    assert!(
+        err.contains("hoh-core/src/lib.rs:3:")
+            && err.contains("path attribute")
+            && err.contains("mod w"),
+        "{err}"
+    );
+    let persistence = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let mut got = Vec::new();
+    rs_files(&persistence, &mut got)?;
+    assert_eq!(
+        got,
+        crate::source_tree::product_files(&persistence)?,
+        "call_chain reads a different persistence set than the classifier"
+    );
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut got = Vec::new();
+    rs_files(&src, &mut got)?;
+    assert_eq!(
+        got,
+        crate::source_tree::product_files(&src)?,
+        "call_chain reads a different crate set than the classifier"
+    );
+    Ok(())
+}

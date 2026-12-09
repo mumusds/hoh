@@ -92,19 +92,40 @@ fn cr053_s1_item4_a_route_variant_references_its_statement() -> R {
 /// own test) that [`s5_impl5_703_every_stmtid_has_a_production_reference`] reads: every product file but query_sql's,
 /// in a directory whose module file exists, before its inline test module, comment lines left out.
 fn production_text(dir: &std::path::Path) -> R<String> {
+    let mut text = String::new();
+    for path in production_files(dir)? {
+        let source = std::fs::read_to_string(&path)?;
+        for line in source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap()
+            .lines()
+        {
+            if !line.trim_start().starts_with("//") {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+    Ok(text)
+}
+
+/// The files [`production_text`] reads, in the same order: the classifier's product files, except query_sql's and
+/// except a directory that has no module file of its own (CR-058 keeps both of those filters).
+fn production_files(dir: &std::path::Path) -> R<Vec<std::path::PathBuf>> {
     // Test code is left out by the guards' one classifier (CR-058).
     let product: std::collections::BTreeSet<_> = crate::source_tree::product_files(dir)?
         .into_iter()
         .collect();
-    let mut text = String::new();
-    visit(dir, &product, &mut text)?;
-    Ok(text)
+    let mut files = Vec::new();
+    visit_files(dir, &product, &mut files)?;
+    Ok(files)
 }
 
-fn visit(
+fn visit_files(
     dir: &std::path::Path,
     product: &std::collections::BTreeSet<std::path::PathBuf>,
-    text: &mut String,
+    files: &mut Vec<std::path::PathBuf>,
 ) -> std::io::Result<()> {
     let owner = if dir.join("mod.rs").is_file() {
         dir.join("mod.rs")
@@ -121,20 +142,9 @@ fn visit(
             continue;
         }
         if p.is_dir() {
-            visit(&p, product, text)?;
+            visit_files(&p, product, files)?;
         } else if product.contains(&p) {
-            let source = std::fs::read_to_string(&p)?;
-            for line in source
-                .split("#[cfg(test)]\nmod tests {")
-                .next()
-                .unwrap()
-                .lines()
-            {
-                if !line.trim_start().starts_with("//") {
-                    text.push_str(line);
-                    text.push('\n');
-                }
-            }
+            files.push(p);
         }
     }
     Ok(())
@@ -258,6 +268,79 @@ fn guard_testmod_stmtid_reference_guard_leaves_a_test_module_file_out() -> R {
             "declared `{declared}`: {id:?} missing {}",
             missing.contains(&id)
         );
+    }
+    Ok(())
+}
+
+/// GUARD-TESTMOD fix 1 (CR-058, GTM-R-102): [`production_files`] returns the classifier's error, naming the file, when
+/// a module declaration carries a `path` attribute. On the real tree its file set is the classifier's product files
+/// of `src/persistence`, minus the two filters this walker already had: query_sql, and a directory with no module file.
+#[test]
+fn guard_testmod_completeness_walker_returns_the_classifier_error_and_reads_its_product_files() -> R
+{
+    let dir = tempfile::tempdir()?;
+    let crates = crate::source_tree::write_tree(
+        dir.path(),
+        &[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(test)]\n#[path = \"w.rs\"]\nmod w;\n",
+            ),
+            ("hoh-core/src/w.rs", "pub fn f() {}\n"),
+            ("hoh-core/src/persistence/mod.rs", ""),
+        ],
+    )?;
+    let err = production_files(&crates.join("hoh-core/src/persistence"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("hoh-core/src/lib.rs:3:")
+            && err.contains("path attribute")
+            && err.contains("mod w"),
+        "{err}"
+    );
+    let persistence = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let mut got = production_files(&persistence)?;
+    got.sort();
+    let product: std::collections::BTreeSet<_> = crate::source_tree::product_files(&persistence)?
+        .into_iter()
+        .collect();
+    let mut expect = Vec::new();
+    classified_except_query_sql(&persistence, &product, &mut expect)?;
+    expect.sort();
+    assert_eq!(
+        got, expect,
+        "completeness reads a different set than the classifier"
+    );
+    Ok(())
+}
+
+/// The classifier's product files under `dir` except query_sql and except a directory with no module file: the set
+/// [`production_files`] is specified to read, computed here without calling it.
+fn classified_except_query_sql(
+    dir: &std::path::Path,
+    product: &std::collections::BTreeSet<std::path::PathBuf>,
+    files: &mut Vec<std::path::PathBuf>,
+) -> std::io::Result<()> {
+    let owner = if dir.join("mod.rs").is_file() {
+        dir.join("mod.rs")
+    } else {
+        dir.with_extension("rs")
+    };
+    if !owner.is_file() {
+        return Ok(());
+    }
+    for e in std::fs::read_dir(dir)? {
+        let p = e?.path();
+        let name = p.file_name().unwrap().to_string_lossy();
+        if name == "query_sql" || name == "query_sql.rs" {
+            continue;
+        }
+        if p.is_dir() {
+            classified_except_query_sql(&p, product, files)?;
+        } else if product.contains(&p) {
+            files.push(p);
+        }
     }
     Ok(())
 }

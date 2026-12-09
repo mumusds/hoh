@@ -265,6 +265,167 @@ fn guard_testmod_tests_rs_is_test_code_and_a_directory_outside_src_is_refused() 
     Ok(())
 }
 
+/// One classifier fixture: its name, the tree, and the product files relative to `src/` (`lib.rs` omitted).
+struct Fixture {
+    name: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    expect: &'static [&'static str],
+}
+
+/// The fixtures in `cases` whose product files are not `expect`, each named.
+fn mismatched(cases: &[Fixture]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut wrong = Vec::new();
+    for case in cases {
+        let found = product(case.files)?;
+        let expect: Vec<String> = case.expect.iter().map(|s| (*s).to_owned()).collect();
+        if found != expect {
+            wrong.push(format!(
+                "{}: found {found:?}, expected {expect:?}",
+                case.name
+            ));
+        }
+    }
+    Ok(wrong)
+}
+
+/// GUARD-TESTMOD fix 1 (CR-058, GTM-R-100): a module declared twice in one parent, once under a test cfg and once
+/// without, is compiled in a normal build through the declaration without a test cfg. Its file and its directory are
+/// product code, whatever the test declaration also names. A test module nested inside that product declaration stays
+/// test code.
+#[test]
+fn guard_testmod_a_module_declared_without_a_test_cfg_is_product_whatever_else_names_it() -> R {
+    // Each name is the fixture Pi checked with rustc.
+    let cases = [
+        Fixture {
+            name: "C23 cfg(test) beside cfg(not(test)), and the product module's directory",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod foo;\n#[cfg(not(test))]\nmod foo;\n",
+                ),
+                (
+                    "hoh-core/src/foo.rs",
+                    "pub mod child;\n#[cfg(test)]\nmod t;\n",
+                ),
+                ("hoh-core/src/foo/child.rs", NAMES),
+                ("hoh-core/src/foo/t.rs", NAMES),
+            ],
+            expect: &["foo.rs", "foo/child.rs"],
+        },
+        Fixture {
+            name: "C24 cfg(all(test, feature)) beside cfg(not(feature))",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(all(test, feature = \"f\"))]\nmod foo;\n#[cfg(not(feature = \"f\"))]\nmod foo;\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+            ],
+            expect: &["foo.rs"],
+        },
+        Fixture {
+            name: "C52 style_tests declared under cfg(test) and under cfg(not(test))",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod style_tests;\n#[cfg(not(test))]\nmod style_tests;\n",
+                ),
+                ("hoh-core/src/style_tests.rs", NAMES),
+            ],
+            expect: &["style_tests.rs"],
+        },
+        Fixture {
+            name: "C53 cfg(test) beside cfg(feature)",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod helper;\n#[cfg(feature = \"f\")]\nmod helper;\n",
+                ),
+                ("hoh-core/src/helper.rs", NAMES),
+            ],
+            expect: &["helper.rs"],
+        },
+        Fixture {
+            name: "C51 an out-of-line cfg(test) mod tests beside an inline product mod tests { mod x; }",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod tests;\n#[cfg(not(test))]\npub mod tests {\n    mod x;\n}\n",
+                ),
+                ("hoh-core/src/tests.rs", "mod only;\n"),
+                ("hoh-core/src/tests/only.rs", NAMES),
+                ("hoh-core/src/tests/x.rs", NAMES),
+            ],
+            expect: &["tests/x.rs"],
+        },
+    ];
+    let wrong = mismatched(&cases)?;
+    assert!(
+        wrong.is_empty(),
+        "a product declaration must keep its file and directory: {wrong:#?}"
+    );
+    Ok(())
+}
+
+/// GUARD-TESTMOD fix 1 (CR-058, GTM-R-101): a module named `tests` declared without a test cfg is compiled in a normal
+/// build. Its directory and its submodule files are product code. A file literally named `tests.rs` stays test code
+/// (rule 1, the same by-name rule as on main). A `#[cfg(test)] mod tests;` still hides its directory.
+#[test]
+fn guard_testmod_a_tests_module_without_a_test_cfg_keeps_its_directory_product() -> R {
+    let cases = [
+        Fixture {
+            name: "C25 mod tests without a cfg",
+            files: &[
+                ("hoh-core/src/lib.rs", "mod tests;\n"),
+                (
+                    "hoh-core/src/tests.rs",
+                    "mod sub;\n#[cfg(test)]\nmod hidden;\n",
+                ),
+                ("hoh-core/src/tests/sub.rs", NAMES),
+                ("hoh-core/src/tests/hidden.rs", NAMES),
+            ],
+            expect: &["tests/sub.rs"],
+        },
+        Fixture {
+            name: "C26 cfg(not(test)) mod tests",
+            files: &[
+                ("hoh-core/src/lib.rs", "#[cfg(not(test))]\nmod tests;\n"),
+                ("hoh-core/src/tests.rs", "mod sub;\n"),
+                ("hoh-core/src/tests/sub.rs", NAMES),
+            ],
+            expect: &["tests/sub.rs"],
+        },
+        Fixture {
+            name: "C28 an inline mod tests without a cfg",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "mod tests {\n    mod x;\n    #[cfg(test)]\n    mod hidden;\n}\n",
+                ),
+                ("hoh-core/src/tests.rs", NAMES),
+                ("hoh-core/src/tests/x.rs", NAMES),
+                ("hoh-core/src/tests/hidden.rs", NAMES),
+            ],
+            expect: &["tests/x.rs"],
+        },
+        Fixture {
+            name: "a cfg(test) mod tests still hides its directory",
+            files: &[
+                ("hoh-core/src/lib.rs", "#[cfg(test)]\nmod tests;\n"),
+                ("hoh-core/src/tests.rs", "mod sub;\n"),
+                ("hoh-core/src/tests/sub.rs", NAMES),
+            ],
+            expect: &[],
+        },
+    ];
+    let wrong = mismatched(&cases)?;
+    assert!(
+        wrong.is_empty(),
+        "mod tests without a test cfg is product code, and tests.rs stays test code: {wrong:#?}"
+    );
+    Ok(())
+}
+
 /// The workspace's crate source directories.
 fn crate_sources() -> Vec<PathBuf> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");

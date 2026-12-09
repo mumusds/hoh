@@ -1431,6 +1431,46 @@ fn guard_testmod_hook_guard_leaves_a_test_module_file_out() -> R {
     Ok(())
 }
 
+/// GUARD-TESTMOD fix 1 (CR-058, GTM-R-102): [`product_sources_in`] returns the classifier's error, naming the file, when
+/// a module declaration carries a `path` attribute, and on the real tree its file set is the classifier's product
+/// files over this walker's roots (hoh-core, hoh-agents, hoh-app).
+#[test]
+fn guard_testmod_hook_walker_returns_the_classifier_error_and_reads_its_product_files() -> R {
+    let dir = tempfile::tempdir()?;
+    let crates = common::source_tree::write_tree(
+        dir.path(),
+        &[
+            (
+                "hoh-core/src/lib.rs",
+                "#[cfg(test)]\n#[path = \"w.rs\"]\nmod w;\n",
+            ),
+            ("hoh-core/src/w.rs", "pub fn f() {}\n"),
+        ],
+    )?;
+    let err = product_sources_in(&crates).unwrap_err().to_string();
+    assert!(
+        err.contains("hoh-core/src/lib.rs:3:")
+            && err.contains("path attribute")
+            && err.contains("mod w"),
+        "{err}"
+    );
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut got = product_sources_in(&crates)?;
+    got.sort();
+    let mut expect = Vec::new();
+    for krate in ["hoh-core", "hoh-agents", "hoh-app"] {
+        expect.extend(common::source_tree::product_files(
+            &crates.join(krate).join("src"),
+        )?);
+    }
+    expect.sort();
+    assert_eq!(
+        got, expect,
+        "the hook walker reads a different set than the classifier"
+    );
+    Ok(())
+}
+
 /// The product implements each fault hook only with its no-op type, which keeps the trait's no-op defaults: every
 /// implementation that makes a fault is in a test target (CR-006 F2, F4).
 #[test]
