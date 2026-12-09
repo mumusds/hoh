@@ -361,6 +361,9 @@ fn guard_testmod_a_module_declared_without_a_test_cfg_is_product_whatever_else_n
         // GTM-R-201. R216 and R217 are the fixpoint's second and third pass: a single pass never applies the
         // product declaration inside `foo.rs` (and then inside `foo/child.rs`), so `foo/child.rs` and
         // `foo/child/grand.rs` come back missing. That is the assertion that kills cls-single-pass.
+        // `foo` sorts before `lib.rs`, so one pass meets the child before the declaration that marks it
+        // product. GTM-R-302 adds `zoo`, which sorts after `lib.rs`. Product marks from a pass are applied
+        // only after that pass, so one pass misses `zoo`'s child too. Either name kills cls-single-pass.
         Fixture {
             name: "R216 the fixpoint's second pass: child declared twice inside a twice-declared module",
             files: &[
@@ -394,6 +397,43 @@ fn guard_testmod_a_module_declared_without_a_test_cfg_is_product_whatever_else_n
                 ("hoh-core/src/foo/child/grand.rs", NAMES),
             ],
             expect: &["foo.rs", "foo/child.rs", "foo/child/grand.rs"],
+        },
+        // GTM-R-302. `zoo` sorts after `lib.rs`. With product marks visible only on the next pass, one pass
+        // reads `lib.rs`, marks `zoo.rs` product, and stops before reading `zoo.rs`, so the child is missing.
+        // The correct fixpoint reads `zoo.rs` on the next pass. `foo` above is the order that sorts first.
+        Fixture {
+            name: "R216 zoo sorts after lib.rs: one pass must not be enough for its child",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod zoo;\n#[cfg(not(test))]\nmod zoo;\n",
+                ),
+                (
+                    "hoh-core/src/zoo.rs",
+                    "#[cfg(test)]\nmod child;\n#[cfg(not(test))]\nmod child;\n",
+                ),
+                ("hoh-core/src/zoo/child.rs", NAMES),
+            ],
+            expect: &["zoo.rs", "zoo/child.rs"],
+        },
+        Fixture {
+            name: "R217 zoo's grandchild when the module name sorts after lib.rs",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod zoo;\n#[cfg(not(test))]\nmod zoo;\n",
+                ),
+                (
+                    "hoh-core/src/zoo.rs",
+                    "#[cfg(test)]\nmod child;\n#[cfg(not(test))]\nmod child;\n",
+                ),
+                (
+                    "hoh-core/src/zoo/child.rs",
+                    "#[cfg(test)]\nmod grand;\n#[cfg(not(test))]\nmod grand;\n",
+                ),
+                ("hoh-core/src/zoo/child/grand.rs", NAMES),
+            ],
+            expect: &["zoo.rs", "zoo/child.rs", "zoo/child/grand.rs"],
         },
         // R212: the directory is both a test dir and a product dir (`td == pd`). An undeclared sibling stays product.
         // Dropping the `td != pd` check (cls-equal-dirs-test) makes `foo/junk.rs` and `foo/junk/deeper.rs` test code.
@@ -601,6 +641,193 @@ fn guard_testmod_an_unplaced_mod_or_an_include_in_code_is_an_error() -> R {
     assert!(
         wrong.is_empty(),
         "an unplaced declaration or an include! in code must be an error naming file:line: {wrong:#?}"
+    );
+    Ok(())
+}
+
+/// GUARD-TESTMOD fix 3 (CR-058, DC-GTM-2, GTM-R-300, GTM-R-301, GTM-R-305): a literal or comment the hand-written
+/// lexer does not read must not hide a declaration. A form the edition reserves is an error naming the file and the
+/// line. A form the edition accepts is text, and the declaration after it is classified. `include!` is the macro only
+/// when a `!` and a delimiter follow, in any of the three delimiters; `r#include` is that same macro.
+#[test]
+fn guard_testmod_a_literal_the_lexer_does_not_know_is_refused_or_is_text() -> R {
+    // Pi's R340, then the same shape for the other prefixes: the product declaration after the literal stays.
+    let seen = [
+        Fixture {
+            name: "R340 a raw C string with a quote does not hide the product mod",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod foo;\nconst S: &core::ffi::CStr = cr#\"a \" b\"#;\n\
+                     #[cfg(not(test))]\nmod foo;\nconst T: &str = \"end\";\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+            ],
+            expect: &["foo.rs"],
+        },
+        Fixture {
+            name: "a raw C string with two hashes does not hide the product mod",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod foo;\nconst S: &core::ffi::CStr = cr##\"a \"# b\"##;\n\
+                     #[cfg(not(test))]\nmod foo;\nconst T: &str = \"end\";\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+            ],
+            expect: &["foo.rs"],
+        },
+        Fixture {
+            name: "a C string with an escaped quote does not hide the product mod",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "#[cfg(test)]\nmod foo;\nconst S: &core::ffi::CStr = c\"a \\\" b\";\n\
+                     #[cfg(not(test))]\nmod foo;\nconst T: &str = \"end\";\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+            ],
+            expect: &["foo.rs"],
+        },
+        Fixture {
+            name: "a char literal of a quote does not open a string",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "const C: char = '\"';\n#[cfg(not(test))]\nmod foo;\nconst END: &str = \"end\";\n\
+                     #[cfg(test)]\nmod foo;\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+            ],
+            expect: &["foo.rs"],
+        },
+        Fixture {
+            name: "a byte char of a quote does not open a string",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "const C: u8 = b'\"';\n#[cfg(not(test))]\nmod foo;\nconst END: &str = \"end\";\n\
+                     #[cfg(test)]\nmod foo;\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+            ],
+            expect: &["foo.rs"],
+        },
+        Fixture {
+            name: "a char of a quote and a raw lifetime are not a string and not include",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "fn f<'r#include>(_: &'r#include char) -> char { '\"' }\n#[cfg(not(test))]\nmod foo;\n\
+                     const END: &str = \"end\";\n#[cfg(test)]\nmod foo;\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+            ],
+            expect: &["foo.rs"],
+        },
+        Fixture {
+            name: "include without a bang is a call, and the module stays product",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "fn include(x: bool) -> bool { x }\nconst T: bool = include (true);\npub mod keep;\n",
+                ),
+                ("hoh-core/src/keep.rs", NAMES),
+            ],
+            expect: &["keep.rs"],
+        },
+    ];
+    let mut wrong = mismatched(&seen)?;
+    let refused = [
+        Refusal {
+            name: "an unknown prefix zz is reserved",
+            lib: "zz\"#[cfg(not(test))]\\nmod foo;\";\n#[cfg(test)]\nmod foo;\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 1,
+        },
+        Refusal {
+            name: "a guarded string #\"x\"# is reserved",
+            lib: "#\"x\"#;\n#[cfg(not(test))]\nmod foo;\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 1,
+        },
+        Refusal {
+            name: "a multi-hash ## is reserved",
+            lib: "##\n#[cfg(not(test))]\nmod foo;\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 1,
+        },
+        Refusal {
+            name: "an unterminated string names its opening line",
+            lib: "#[cfg(test)]\nmod foo;\nconst S: &str = \"\n#[cfg(not(test))]\nmod foo;\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 3,
+        },
+        Refusal {
+            name: "an unterminated raw string names its opening line",
+            lib: "#[cfg(test)]\nmod foo;\nconst S: &str = r#\"\n#[cfg(not(test))]\nmod foo;\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 3,
+        },
+        Refusal {
+            name: "an unterminated block comment names its opening line",
+            lib: "#[cfg(test)]\nmod foo;\n/*\n#[cfg(not(test))]\nmod foo;\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 3,
+        },
+        Refusal {
+            name: "an unterminated char of a quote does not open a string",
+            lib: "const C: char = '\"\n#[cfg(not(test))]\nmod foo;\n#[cfg(test)]\nmod foo;\n",
+            files: &[("hoh-core/src/foo.rs", NAMES)],
+            line: 1,
+        },
+        Refusal {
+            name: "include! with braces is include in code",
+            lib: "include!{\"x.rs\"}\npub mod keep;\n",
+            files: &[
+                ("hoh-core/src/x.rs", NAMES),
+                ("hoh-core/src/keep.rs", NAMES),
+            ],
+            line: 1,
+        },
+        Refusal {
+            name: "include! with brackets is include in code",
+            lib: "include![\"x.rs\"]\npub mod keep;\n",
+            files: &[
+                ("hoh-core/src/x.rs", NAMES),
+                ("hoh-core/src/keep.rs", NAMES),
+            ],
+            line: 1,
+        },
+        Refusal {
+            name: "r#include! is include in code, even when a macro shadows the name",
+            lib: "macro_rules! include {\n    () => {};\n}\nr#include!(\"x.rs\");\npub mod keep;\n",
+            files: &[
+                ("hoh-core/src/x.rs", NAMES),
+                ("hoh-core/src/keep.rs", NAMES),
+            ],
+            line: 4,
+        },
+    ];
+    for case in refused {
+        let mut files = vec![("hoh-core/src/lib.rs", case.lib)];
+        files.extend_from_slice(case.files);
+        let needle = format!("lib.rs:{}:", case.line);
+        match refusal(&files) {
+            Ok(error) => {
+                if !error.contains(&needle) {
+                    wrong.push(format!(
+                        "{}: the error must name {needle}, got {error}",
+                        case.name
+                    ));
+                }
+            }
+            Err(miss) => wrong.push(format!("{}: {miss}", case.name)),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a literal the lexer does not know must be an error naming file:line, or text: {wrong:#?}"
     );
     Ok(())
 }
