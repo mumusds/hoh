@@ -487,7 +487,8 @@ def split_rust(text: str, docs: list | None = None) -> tuple[str, list[tuple[int
                 docs.append((start, i, text[start + 3:i - 2]))
             blank(start, i)
             continue
-        ident_before = i > 0 and (text[i - 1].isalnum() or text[i - 1] == '_')
+        # XID, as `identifier_before` and `identifier_tokens` read identifiers: a combining mark ends one too (CR045-105).
+        ident_before = i > 0 and ('a' + text[i - 1]).isidentifier()
         raw = None if ident_before else re.match(r'(?:b|c)?r(#*)"', text[i:])
         if raw:
             close = '"' + raw.group(1)
