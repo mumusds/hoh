@@ -730,7 +730,7 @@ fn guard_testmod_a_literal_the_lexer_does_not_know_is_refused_or_is_text() -> R 
             files: &[
                 (
                     "hoh-core/src/lib.rs",
-                    "fn include(x: bool) -> bool { x }\nconst T: bool = include (true);\npub mod keep;\n",
+                    "const fn include(x: bool) -> bool { x }\nconst T: bool = include (true);\npub mod keep;\n",
                 ),
                 ("hoh-core/src/keep.rs", NAMES),
             ],
@@ -801,7 +801,7 @@ fn guard_testmod_a_literal_the_lexer_does_not_know_is_refused_or_is_text() -> R 
         },
         Refusal {
             name: "r#include! is include in code, even when a macro shadows the name",
-            lib: "macro_rules! include {\n    () => {};\n}\nr#include!(\"x.rs\");\npub mod keep;\n",
+            lib: "macro_rules! include {\n    ($f:literal) => {};\n}\nr#include!(\"x.rs\");\npub mod keep;\n",
             files: &[
                 ("hoh-core/src/x.rs", NAMES),
                 ("hoh-core/src/keep.rs", NAMES),
@@ -825,6 +825,55 @@ fn guard_testmod_a_literal_the_lexer_does_not_know_is_refused_or_is_text() -> R 
             Err(miss) => wrong.push(format!("{}: {miss}", case.name)),
         }
     }
+    // GTM-R-405: one seen fixture each, before the twice-declared module. A mutant that
+    // mis-reads a multi-byte char or a byte string fails here, not only on the real tree.
+    let seen_more = [
+        Fixture {
+            name: "a multi-byte char literal does not hide the product mod",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "const C: char = '字';\n#[cfg(not(test))]\nmod foo;\n#[cfg(test)]\nmod foo;\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+            ],
+            expect: &["foo.rs"],
+        },
+        Fixture {
+            name: "a byte string does not hide the product mod",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "const S: &[u8] = b\"mod foo;\";\n#[cfg(not(test))]\nmod foo;\n#[cfg(test)]\nmod foo;\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+            ],
+            expect: &["foo.rs"],
+        },
+        Fixture {
+            name: "a raw byte string does not hide the product mod",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "const S: &[u8] = br\"mod foo;\";\n#[cfg(not(test))]\nmod foo;\n#[cfg(test)]\nmod foo;\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+            ],
+            expect: &["foo.rs"],
+        },
+        Fixture {
+            name: "a raw byte string with a hash does not hide the product mod",
+            files: &[
+                (
+                    "hoh-core/src/lib.rs",
+                    "const S: &[u8] = br#\"mod \" foo;\"#;\n#[cfg(not(test))]\nmod foo;\n#[cfg(test)]\nmod foo;\n",
+                ),
+                ("hoh-core/src/foo.rs", NAMES),
+            ],
+            expect: &["foo.rs"],
+        },
+    ];
+    wrong.extend(mismatched(&seen_more)?);
     assert!(
         wrong.is_empty(),
         "a literal the lexer does not know must be an error naming file:line, or text: {wrong:#?}"
@@ -897,5 +946,269 @@ fn guard_testmod_the_classifier_copies_are_the_same_bytes() -> R {
             "{copy} is not the same bytes as hoh-core/src/source_tree.rs"
         );
     }
+    Ok(())
+}
+
+/// The product files of `lib` plus `extra`, or the mismatch with `expect` (`lib.rs` omitted).
+fn product_is(name: &str, lib: &str, extra: &[(&str, &str)], expect: &[&str]) -> String {
+    let mut files = vec![("hoh-core/src/lib.rs", lib)];
+    files.extend_from_slice(extra);
+    let expect: Vec<String> = expect.iter().map(|s| (*s).to_owned()).collect();
+    match product(&files) {
+        Ok(found) if found == expect => String::new(),
+        Ok(found) => format!("{name}: found {found:?}, expected {expect:?}"),
+        Err(e) => format!("{name}: {e}, expected {expect:?}"),
+    }
+}
+
+/// The classifier's error for `lib` plus `extra` must name `needle`.
+fn error_names(name: &str, lib: &str, extra: &[(&str, &str)], needle: &str) -> String {
+    let mut files = vec![("hoh-core/src/lib.rs", lib)];
+    files.extend_from_slice(extra);
+    match refusal(&files) {
+        Ok(error) if error.contains(needle) => String::new(),
+        Ok(error) => format!("{name}: error {error}, expected {needle}"),
+        Err(miss) => format!("{name}: {miss}"),
+    }
+}
+
+/// GUARD-TESTMOD fix 4 (CR-058, DC-GTM-3, GTM-R-400..R-406). One front end: the Reference's input format and
+/// pattern whitespace, one token stream, attributes read as tokens, and every `mod` followed by an identifier and
+/// `;` or `{`. Each name is a case from Pi's round-4 battery. A hole is product code the old classifier called test
+/// code; a false error is an error on a file rustc accepts. The designed refusals (`include!`, a `path` attribute,
+/// a `mod` that is not an identifier) stay errors and name the file and the line.
+#[test]
+fn guard_testmod_one_front_end_reads_the_reference_input() -> R {
+    let foo = &[("hoh-core/src/foo.rs", NAMES)][..];
+    let x = &[("hoh-core/src/x.rs", NAMES)][..];
+    let helper = &[
+        ("hoh-core/src/tests.rs", NAMES),
+        ("hoh-core/src/tests/helper.rs", NAMES),
+    ][..];
+    let twice = "#[cfg(not(test))]\nmod foo;\n#[cfg(test)]\nmod foo;\n";
+    let mut wrong = Vec::new();
+    // R-400. A shebang is not code. `#!"` must not open a string; `#!'` must not be an unterminated char.
+    // `#![` is an inner attribute, not a shebang.
+    wrong.push(product_is(
+        "R510 shebang quote hides the product mod",
+        "#!\"\n#[cfg(not(test))]\nmod foo;\nconst A: &str = \"\\\"\";\n#[cfg(test)]\nmod foo;\n",
+        foo,
+        &["foo.rs"],
+    ));
+    wrong.push(product_is(
+        "R506 shebang apostrophe is not an unterminated char",
+        "#!'\nmod foo;\n",
+        foo,
+        &["foo.rs"],
+    ));
+    wrong.push(product_is(
+        "R513 shebang quote in a module file hides the child",
+        "mod foo;\n",
+        &[
+            (
+                "hoh-core/src/foo.rs",
+                "#!\"\n#[cfg(not(test))]\nmod child;\nconst A: &str = \"\\\"\";\n#[cfg(test)]\nmod child;\n",
+            ),
+            ("hoh-core/src/foo/child.rs", NAMES),
+        ],
+        &["foo.rs", "foo/child.rs"],
+    ));
+    wrong.push(product_is(
+        "R502 a benign shebang leaves the product mod",
+        &format!("#!/usr/bin/env run-cargo\n{twice}"),
+        foo,
+        &["foo.rs"],
+    ));
+    wrong.push(product_is(
+        "R504 an inner attribute is not a shebang",
+        &format!("#![allow(dead_code)]\n{twice}"),
+        foo,
+        &["foo.rs"],
+    ));
+    wrong.push(product_is(
+        "R505 a space before the bracket is still an inner attribute",
+        &format!("#! [allow(dead_code)]\n{twice}"),
+        foo,
+        &["foo.rs"],
+    ));
+    wrong.push(product_is(
+        "R500 a byte order mark at the start is not code",
+        &format!("\u{feff}{twice}"),
+        foo,
+        &["foo.rs"],
+    ));
+    wrong.push(product_is(
+        "R507 a shebang whose quote closes on the line leaves the product mod",
+        &format!("#!/usr/bin/env -S \"x\"\n{twice}"),
+        foo,
+        &["foo.rs"],
+    ));
+    // R-401. Pattern_White_Space between the tokens of a declaration, an include, or an attribute.
+    let pattern = [
+        ('\u{0085}', "NEL"),
+        ('\u{200e}', "LRM"),
+        ('\u{2028}', "LS"),
+        ('\u{2029}', "PS"),
+        ('\u{000b}', "VT"),
+        ('\u{200f}', "RLM"),
+    ];
+    for (ws, tag) in pattern {
+        wrong.push(product_is(
+            &format!("R530 {tag} between mod and the name"),
+            &format!("#[cfg(not(test))]\nmod{ws}foo;\n#[cfg(test)]\nmod foo;\n"),
+            foo,
+            &["foo.rs"],
+        ));
+        wrong.push(product_is(
+            &format!("R531 {tag} before the semicolon"),
+            &format!("#[cfg(not(test))]\nmod foo{ws};\n#[cfg(test)]\nmod foo;\n"),
+            foo,
+            &["foo.rs"],
+        ));
+        wrong.push(error_names(
+            &format!("R532 {tag} between include and the bang"),
+            &format!("include{ws}!(\"x.rs\");\n#[cfg(test)]\nmod x;\n"),
+            x,
+            "lib.rs:1:",
+        ));
+        wrong.push(error_names(
+            &format!("R533 {tag} between hash and the path attribute"),
+            &format!("#[cfg(test)]\nmod tests;\n#{ws}[path = \"tests/helper.rs\"]\nmod helper;\n"),
+            helper,
+            "lib.rs:4:",
+        ));
+        wrong.push(product_is(
+            &format!("R534 {tag} between cfg(test) and mod is test code"),
+            &format!("#[cfg(test)]{ws}mod foo;\n"),
+            foo,
+            &[],
+        ));
+    }
+    wrong.push(product_is(
+        "R539 line separator between mod and a raw name",
+        "#[cfg(not(test))]\nmod\u{2028}r#foo;\n#[cfg(test)]\nmod r#foo;\n",
+        foo,
+        &["foo.rs"],
+    ));
+    wrong.push(product_is(
+        "R54A right-to-left mark between mod and the name",
+        "#[cfg(not(test))]\nmod\u{200f}foo;\n#[cfg(test)]\nmod foo;\n",
+        foo,
+        &["foo.rs"],
+    ));
+    wrong.push(product_is(
+        "R54E vertical tab between mod and the name",
+        "#[cfg(not(test))]\nmod\u{000b}foo;\n#[cfg(test)]\nmod foo;\n",
+        foo,
+        &["foo.rs"],
+    ));
+    wrong.push(error_names(
+        "R538 line separator between the bang and the delimiter",
+        "include!\u{2028}(\"x.rs\");\n#[cfg(test)]\nmod x;\n",
+        x,
+        "lib.rs:1:",
+    ));
+    wrong.push(error_names(
+        "R54F vertical tab between include and the bang",
+        "include\u{000b}!(\"x.rs\");\n#[cfg(test)]\nmod x;\n",
+        x,
+        "lib.rs:1:",
+    ));
+    wrong.push(error_names(
+        "R54G vertical tab between hash and the path attribute",
+        "#[cfg(test)]\nmod tests;\n#\u{000b}[path = \"tests/helper.rs\"]\nmod helper;\n",
+        helper,
+        "lib.rs:4:",
+    ));
+    wrong.push(product_is(
+        "R54C vertical tab and form feed between tokens keep cfg(test)",
+        "#[cfg(test)]\u{000b}mod\u{000c}foo;\n",
+        foo,
+        &[],
+    ));
+    // A character that is not pattern whitespace and not a token is an error (rustc rejects it too).
+    wrong.push(error_names(
+        "R530 NBSP between mod and the name is not a token",
+        "#[cfg(not(test))]\nmod\u{00a0}foo;\n#[cfg(test)]\nmod foo;\n",
+        foo,
+        "lib.rs:2:",
+    ));
+    // R-402. `mod` not followed by an identifier is an error, in a macro body too.
+    wrong.push(error_names(
+        "R520 mod dollar in a macro body beside a test mod",
+        "macro_rules! m {\n    ($n:ident) => {\n        mod $n;\n    };\n}\n#[cfg(not(test))]\nm!(foo);\n#[cfg(test)]\nmod foo;\n",
+        foo,
+        "lib.rs:3:",
+    ));
+    wrong.push(error_names(
+        "R521 mod dollar in a macro body alone",
+        "macro_rules! m {\n    ($n:ident) => {\n        mod $n;\n    };\n}\nm!(foo);\n",
+        foo,
+        "lib.rs:3:",
+    ));
+    wrong.push(error_names(
+        "R522 mod dollar repeated beside a test mod",
+        "macro_rules! m {\n    ($($n:ident)*) => {\n        $(mod $n;)*\n    };\n}\nm!(foo bar);\n#[cfg(test)]\nmod foo;\n",
+        &[
+            ("hoh-core/src/foo.rs", NAMES),
+            ("hoh-core/src/bar.rs", NAMES),
+        ],
+        "lib.rs:3:",
+    ));
+    // R-403. A path attribute is tokens: a comment is trivia, `r#path` is `path`. Seeing it fails closed.
+    wrong.push(error_names(
+        "R550 path with a block comment inside",
+        "#[cfg(test)]\nmod tests;\n#[path /* c */ = \"tests/helper.rs\"]\nmod helper;\n",
+        helper,
+        "lib.rs:4:",
+    ));
+    wrong.push(error_names(
+        "R552 path with a line comment inside",
+        "#[cfg(test)]\nmod tests;\n#[path // why\n = \"tests/helper.rs\"]\nmod helper;\n",
+        helper,
+        "lib.rs:5:",
+    ));
+    wrong.push(error_names(
+        "R553 cfg_attr path with a comment inside",
+        "#[cfg(test)]\nmod tests;\n#[cfg_attr(not(test), path /* c */ = \"tests/helper.rs\")]\nmod helper;\n",
+        helper,
+        "lib.rs:4:",
+    ));
+    wrong.push(error_names(
+        "R554 raw identifier path",
+        "#[cfg(test)]\nmod tests;\n#[r#path = \"tests/helper.rs\"]\nmod helper;\n",
+        helper,
+        "lib.rs:4:",
+    ));
+    wrong.push(error_names(
+        "R555 raw identifier cfg_attr path",
+        "#[cfg(test)]\nmod tests;\n#[r#cfg_attr(not(test), path = \"tests/helper.rs\")]\nmod helper;\n",
+        helper,
+        "lib.rs:4:",
+    ));
+    // Designed refusals the round-4 summary calls false errors: `include!` with trivia between the tokens.
+    wrong.push(error_names(
+        "R540 include with a comment before the bang",
+        "include/**/!(\"x.rs\");\n#[cfg(test)]\nmod x;\n",
+        x,
+        "lib.rs:1:",
+    ));
+    wrong.push(error_names(
+        "R541 include with whitespace before the bang",
+        "include \t ! ( \"x.rs\" );\n#[cfg(test)]\nmod x;\n",
+        x,
+        "lib.rs:1:",
+    ));
+    wrong.push(error_names(
+        "R545 raw include with a comment before the bang",
+        "r#include/**/!(\"x.rs\");\n#[cfg(test)]\nmod x;\n",
+        x,
+        "lib.rs:1:",
+    ));
+    wrong.retain(|s| !s.is_empty());
+    assert!(
+        wrong.is_empty(),
+        "the front end must follow the reference, or fail closed naming file:line: {wrong:#?}"
+    );
     Ok(())
 }
