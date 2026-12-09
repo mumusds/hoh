@@ -31,7 +31,9 @@ mod s4;
 mod s5;
 mod world;
 
-use s4::{S4Hold, s4_await_quiescent, s4_await_quiescent_tasks};
+use s4::{
+    S4Hold, s4_await_quiescent, s4_await_quiescent_tasks, s4_await_quiescent_tasks_drains_held,
+};
 
 use pty::{
     Hoh, Pty, R, exit_within, find, in_poll, in_write, signal, spawn_in, spawn_without_ctty_in,
@@ -12018,10 +12020,192 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
     s4_statusline_scenario(S4HoldProbe::None)
 }
 
+/// FLAKE-32: a held verifier's first native frame (the scripted claude's `system/init`, a
+/// `public.diagnostic`) is committed by its public drain after the attempt is RUNNING. The product's
+/// own drain hook holds both verifiers' drains across the candidate hold boundary: S4Hold must refuse
+/// the unwritten start facts. Without that guard the released drain breaks the admitted hold with the
+/// very error CI reported. No sleep, no fabricated event, no product switch.
+#[test]
+fn test_014_03_hold_refuses_unwritten_verifier_start_facts() -> R {
+    s4_statusline_scenario(S4HoldProbe::VerifierStartFacts)
+}
+
 enum S4HoldProbe {
     None,
     Developer,
     OtherRun,
+    VerifierStartFacts,
+}
+
+/// FLAKE-32: once armed, hold the public drain of every verifier-round attempt started after that,
+/// before it receives anything, until the test releases it. The deadline only bounds the test.
+#[derive(Debug, Default)]
+struct S4HeldDrains {
+    state: std::sync::Mutex<S4HeldDrainState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Debug, Default)]
+struct S4HeldDrainState {
+    armed: bool,
+    held: Vec<(String, std::sync::Arc<tokio::sync::Notify>)>,
+}
+
+impl S4HeldDrains {
+    fn lock(&self) -> std::sync::MutexGuard<'_, S4HeldDrainState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn arm(&self) {
+        self.lock().armed = true;
+    }
+
+    fn wait_held(&self, attempts: &[&str]) -> R {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut state = self.lock();
+        loop {
+            let held: Vec<&str> = state.held.iter().map(|(id, _)| id.as_str()).collect();
+            if attempts.iter().all(|a| held.contains(a)) {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("drains not held: want {attempts:?}, held {held:?}").into());
+            }
+            state = self
+                .changed
+                .wait_timeout(state, remaining)
+                .map_err(|_| "held drain state poisoned")?
+                .0;
+        }
+    }
+
+    /// Opens every held drain and holds no later one.
+    fn release(&self) {
+        let mut state = self.lock();
+        state.armed = false;
+        for (_, gate) in &state.held {
+            gate.notify_one();
+        }
+    }
+}
+
+impl hoh_app::host::HostHooks for S4HeldDrains {
+    fn public_drain_gate(&self, attempt: &str) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        let mut state = self.lock();
+        let verifier = attempt.contains("/round/")
+            && (attempt.ends_with("/task/qa/attempt-1")
+                || attempt.ends_with("/task/reviewer/attempt-1"));
+        if !state.armed || !verifier {
+            return None;
+        }
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        state.held.push((attempt.to_owned(), gate.clone()));
+        self.changed.notify_all();
+        Some(gate)
+    }
+}
+
+/// FLAKE-32 probe from the global H1 hold: release d2, let its candidate's verifier round start with
+/// both public drains held, and enter the candidate hold the way the scenario does.
+fn s4_probe_unwritten_start_facts(world: &world::World, run: &str, drains: &S4HeldDrains) -> R {
+    let cand_before = world.query(&format!(
+        "SELECT candidate_id FROM candidates WHERE run_id = '{run}' ORDER BY rowid DESC LIMIT 1"
+    ))?;
+    drains.arm();
+    std::fs::write(world.fakes().join("release-h2-d2.gate"), "go\n")?;
+    let cand = s4_wait_query(
+        world,
+        &format!(
+            "SELECT coalesce(json_extract(payload_json, '$.candidate_id'), '') FROM events \
+             WHERE run_id = '{run}' AND kind = 'candidate.frozen' ORDER BY seq DESC LIMIT 1"
+        ),
+        |id| !id.is_empty() && id != cand_before,
+        "new candidate.frozen with the verifier drains held",
+    )?;
+    assert!(
+        cand.starts_with("CAND-") && cand.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        "refusing to interpolate candidate id {cand:?}"
+    );
+    let held_qa = format!("{cand}/round/1/task/qa");
+    let held_reviewer = format!("{cand}/round/1/task/reviewer");
+    let attempts = [
+        format!("{held_qa}/attempt-1"),
+        format!("{held_reviewer}/attempt-1"),
+    ];
+    drains.wait_held(&[&attempts[0], &attempts[1]])?;
+    s4_await_quiescent_tasks_drains_held(world, run, &[&held_qa, &held_reviewer], 1, false)?;
+    let committed = |above: i64| {
+        world.query(&format!(
+            "SELECT coalesce(min(p.created_seq), 0) FROM public_native_parts p \
+             WHERE p.attempt_id IN ('{}', '{}') AND p.created_seq > {above}",
+            attempts[0], attempts[1]
+        ))
+    };
+    match S4Hold::capture(world, run) {
+        Ok(hold) => {
+            // The red witness: the real drains commit the real first frames inside the admitted hold.
+            drains.release();
+            let first = s4_wait_query(
+                world,
+                &format!(
+                    "SELECT coalesce(min(p.created_seq), 0) FROM public_native_parts p \
+                     WHERE p.attempt_id IN ('{}', '{}') AND p.created_seq > {}",
+                    attempts[0], attempts[1], hold.max_seq
+                ),
+                |seq| seq != "0",
+                "released verifier drains must commit their first frames",
+            )?;
+            eprintln!(
+                "FLAKE-32 first start fact above H{}: {:?}",
+                hold.max_seq,
+                world.rows(&format!(
+                    "SELECT e.seq, e.kind, p.attempt_id, p.received_offset, \
+                     json_extract(e.payload_json, '$.activity') AS activity, \
+                     json_extract(e.payload_json, '$.frame_kind') AS frame_kind \
+                     FROM public_native_parts p JOIN events e ON e.seq = p.created_seq \
+                     WHERE e.seq >= {first} ORDER BY e.seq"
+                ))?
+            );
+            hold.check()?;
+            Err(format!(
+                "unwritten verifier start facts (first #{first}) entered the hold at H{} undetected",
+                hold.max_seq
+            )
+            .into())
+        }
+        Err(error) => {
+            let error = error.to_string();
+            assert!(
+                error.contains("cannot enter S4 hold: unwritten start facts")
+                    && attempts.iter().all(|a| error.contains(a.as_str())),
+                "{error}"
+            );
+            assert_eq!(committed(0)?, "0", "the held drains committed: {error}");
+            eprintln!("refused unwritten start facts: {error}");
+            drains.release();
+            s4_await_quiescent_tasks(world, run, &[&held_qa, &held_reviewer], 1, false)?;
+            let hold = S4Hold::capture(world, run)?;
+            for attempt in &attempts {
+                let below: i64 = world
+                    .query(&format!(
+                        "SELECT count(*) FROM public_native_parts WHERE attempt_id = '{attempt}' \
+                         AND created_seq <= {}",
+                        hold.max_seq
+                    ))?
+                    .parse()?;
+                assert!(
+                    below >= 1,
+                    "{attempt} has no start fact below H{}",
+                    hold.max_seq
+                );
+            }
+            assert_eq!(committed(hold.max_seq)?, "0");
+            hold.check()
+        }
+    }
 }
 
 fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
@@ -12099,7 +12283,14 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let host = runtime.block_on(world.start_host())?;
+    let drains = std::sync::Arc::new(S4HeldDrains::default());
+    let host = if matches!(probe, S4HoldProbe::VerifierStartFacts) {
+        let mut config = world.host_config()?;
+        config.hooks = drains.clone();
+        runtime.block_on(world.start_host_with(config))?
+    } else {
+        runtime.block_on(world.start_host())?
+    };
     let outcome = (|| -> R {
         let run = s4_approve_first_and_start_run(&runtime, &host, "s4-01403", "BUILD", &sha)?;
         let d2_task = format!("{run}-d2");
@@ -12136,6 +12327,9 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
             "reviewer turns before H1 must be 2 so the third call holds: {rev_n:?}"
         );
         let h1_hold = S4Hold::capture(&world, &run)?;
+        if matches!(probe, S4HoldProbe::VerifierStartFacts) {
+            return s4_probe_unwritten_start_facts(&world, &run, &drains);
+        }
         if matches!(probe, S4HoldProbe::OtherRun) {
             let other = s4_start_run(&runtime, &host, "s4-01403-break-global", "PLAN")?;
             let first = world.query(&format!(
@@ -12792,6 +12986,7 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
     let _ = std::fs::write(world.fakes().join("release-h2-d2.gate"), "go\n");
     let _ = std::fs::write(world.fakes().join("release-h2-reviewer.gate"), "go\n");
     let _ = std::fs::write(world.fakes().join("release-h2-qa.gate"), "go\n");
+    drains.release();
     runtime.block_on(host.shutdown());
     outcome
 }

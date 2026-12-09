@@ -39,6 +39,20 @@ pub(super) fn s4_await_quiescent(
     )
 }
 
+/// FLAKE-32 probe only: [`s4_await_quiescent_tasks`] for held attempts whose public drains the
+/// probe itself holds. The probe must then show that [`S4Hold::capture`] refuses; nothing else
+/// may use this wait.
+#[allow(dead_code)] // Used by the tui_pty probe, not by m4t06_s4.
+pub(super) fn s4_await_quiescent_tasks_drains_held(
+    world: &world::World,
+    run: &str,
+    held_tasks: &[&str],
+    min_iterations: i64,
+    expect_end_triggers: bool,
+) -> R {
+    s4_await_quiescent_tasks(world, run, held_tasks, min_iterations, expect_end_triggers)
+}
+
 pub(super) fn s4_await_quiescent_tasks(
     world: &world::World,
     run: &str,
