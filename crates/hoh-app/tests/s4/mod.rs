@@ -92,6 +92,52 @@ fn parked(world: &world::World) -> R<std::collections::BTreeMap<String, serde_js
     Ok(parks)
 }
 
+/// FLAKE-32 probes: wait, by the scripted agents' own `parked.jsonl` and not by time, until each
+/// named attempt's last record parks it at the named gate. The 60 s bound only ends the test.
+#[allow(dead_code)] // Used by the tui_pty probes, not by m4t06_s4.
+pub(super) fn s4_await_parked(world: &world::World, parks: &[(&str, &str)]) -> R {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let last = parked(world)?;
+        let missing: Vec<&(&str, &str)> = parks
+            .iter()
+            .filter(|(attempt, gate)| {
+                last.get(*attempt)
+                    .is_none_or(|park| park["gate"] != *gate || park["left"] == true)
+            })
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(
+                format!("not parked within 60s: {missing:?}; last records {last:?}").into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// FLAKE-32 probes: what [`S4Hold::capture`]'s start-fact refusal `error` names, per refused
+/// attempt (`{reason, attempt: <its fact>}`). Any other error is no refusal.
+#[allow(dead_code)] // Used by the tui_pty probes, not by m4t06_s4.
+pub(super) fn s4_refusals(error: &str) -> R<std::collections::BTreeMap<String, serde_json::Value>> {
+    let facts = error
+        .strip_prefix("cannot enter S4 hold: unwritten start facts ")
+        .ok_or_else(|| format!("not a start-fact refusal: {error}"))?;
+    let facts: Vec<serde_json::Value> = serde_json::from_str(facts)?;
+    facts
+        .into_iter()
+        .map(|refusal| {
+            let attempt = refusal["attempt"]["attempt_id"]
+                .as_str()
+                .ok_or_else(|| format!("refusal without attempt id: {refusal}"))?
+                .to_owned();
+            Ok((attempt, refusal))
+        })
+        .collect()
+}
+
 /// Wait until Commander supervision has settled for `run` (FLAKE-17 / T06S4-105 pattern):
 /// at least `min_iterations` `iteration.completed` events committed, zero PENDING supervisor triggers,
 /// zero open commander tasks, zero in-flight attempts except an optional `held_task` parked on its
@@ -118,9 +164,10 @@ pub(super) fn s4_await_quiescent(
     )
 }
 
-/// FLAKE-32 probe only: [`s4_await_quiescent_tasks`] for held attempts whose public drains the
-/// probe itself holds, so their start facts cannot be committed and are not waited for. The probe
-/// must then show that [`S4Hold::capture`] refuses; nothing else may use this wait.
+/// FLAKE-32 probes only: [`s4_await_quiescent_tasks`] for held attempts the probe itself keeps
+/// from proving their start facts (their public drains held, or their agents kept off a closed
+/// gate), so those are not waited for. The probe must then show that [`S4Hold::capture`] refuses;
+/// nothing else may use this wait.
 #[allow(dead_code)] // Used by the tui_pty probe, not by m4t06_s4.
 pub(super) fn s4_await_quiescent_tasks_drains_held(
     world: &world::World,

@@ -30,7 +30,8 @@ mod s5;
 mod world;
 
 use s4::{
-    S4Hold, s4_await_quiescent, s4_await_quiescent_tasks, s4_await_quiescent_tasks_drains_held,
+    S4Hold, s4_await_parked, s4_await_quiescent, s4_await_quiescent_tasks,
+    s4_await_quiescent_tasks_drains_held, s4_refusals,
 };
 
 use pty::{
@@ -12134,6 +12135,15 @@ fn s4_probe_unwritten_start_facts(world: &world::World, run: &str, drains: &S4He
         format!("{held_reviewer}/attempt-1"),
     ];
     drains.wait_held(&[&attempts[0], &attempts[1]])?;
+    // Both agents parked (R-101, R-200): rule (b) holds for both, so only the unwritten start
+    // facts (c) can refuse the capture.
+    s4_await_parked(
+        world,
+        &[
+            (&attempts[0], "release-h2-qa.gate"),
+            (&attempts[1], "release-h2-reviewer.gate"),
+        ],
+    )?;
     s4_await_quiescent_tasks_drains_held(world, run, &[&held_qa, &held_reviewer], 1, false)?;
     let committed = |above: i64| {
         world.query(&format!(
@@ -12176,10 +12186,19 @@ fn s4_probe_unwritten_start_facts(world: &world::World, run: &str, drains: &S4He
         }
         Err(error) => {
             let error = error.to_string();
-            assert!(
-                error.contains("cannot enter S4 hold: unwritten start facts")
-                    && attempts.iter().all(|a| error.contains(a.as_str())),
-                "{error}"
+            let reasons: std::collections::BTreeMap<String, String> = s4_refusals(&error)?
+                .into_iter()
+                .map(|(attempt, refusal)| {
+                    (attempt, refusal["reason"].as_str().unwrap_or("").to_owned())
+                })
+                .collect();
+            let want: std::collections::BTreeMap<String, String> = attempts
+                .iter()
+                .map(|a| (a.clone(), "pre-gate public facts not committed".to_owned()))
+                .collect();
+            assert_eq!(
+                reasons, want,
+                "both parked verifiers, refused by (c): {error}"
             );
             assert_eq!(committed(0)?, "0", "the held drains committed: {error}");
             eprintln!("refused unwritten start facts: {error}");
@@ -12204,6 +12223,188 @@ fn s4_probe_unwritten_start_facts(world: &world::World, run: &str, drains: &S4He
             hold.check()
         }
     }
+}
+
+/// FLAKE-32 (R-101, R-100/R-201): a RUNNING developer that has not parked yet is refused as unparked.
+/// Once it parks behind two assistant texts (a repeated mapped kind: each publishes its own part,
+/// hoh-agents public_stream.rs:1133), the capture is refused for that tail even with both parts
+/// committed, since nothing proves that a repeat of a mapped kind is already written. Each state is
+/// reached by the agent's own marker or park record, never by time.
+#[test]
+fn test_014_03_hold_refuses_unparked_attempt_and_repeated_mapped_tail() -> R {
+    s4_start_facts_scenario(S4StartFactsCase::UnparkedThenRepeatedTail)
+}
+
+/// FLAKE-32 (R-101, R-102): a developer parked at its stream-step gate is held (the positive
+/// control). Once it has left that gate, the capture is refused while the gate file exists (its
+/// gate is open) and after the test removed the file again (its park is over all the same).
+#[test]
+fn test_014_03_hold_refuses_open_and_left_gate() -> R {
+    s4_start_facts_scenario(S4StartFactsCase::OpenThenLeftGate)
+}
+
+enum S4StartFactsCase {
+    UnparkedThenRepeatedTail,
+    OpenThenLeftGate,
+}
+
+fn s4_claude_text(uuid: &str, text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "assistant",
+        "message": {
+            "model": "claude-f32",
+            "id": format!("msg_{uuid}"),
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}]
+        },
+        "parent_tool_use_id": null,
+        "uuid": uuid
+    })
+}
+
+fn s4_wait_file(path: &std::path::Path, what: &str) -> R {
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while !path.exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("{what}: {} still missing", path.display()).into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// One developer attempt of a fresh run (`d1`, scripted claude). Its shell step is a wait that is
+/// no park: it first writes the in-shell marker, so the test knows the agent is past everything
+/// before it.
+fn s4_start_facts_scenario(case: S4StartFactsCase) -> R {
+    use serde_json::json;
+    let tail = matches!(case, S4StartFactsCase::UnparkedThenRepeatedTail);
+    let world = world::World::named(if tail {
+        "f32-01403-tail"
+    } else {
+        "f32-01403-gate"
+    })?;
+    let sha = world.commit_project(&world::fixture_spec())?;
+    world.configure(&world::TEAM, "[budget]\nmax_iterations = 5\n")?;
+    world.setting(
+        &["commander", "plan"],
+        json!([{"suffix": "d1", "requirement_ids": ["REQ-901"]}]),
+    )?;
+    let in_shell = world.fakes().join("f32-in-shell.marker");
+    let shell_gate = world.fakes().join("f32-shell.gate");
+    let shell = format!(
+        ": > '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
+        in_shell.display(),
+        shell_gate.display()
+    );
+    let (step_gate, hold_gate) = ("f32-step.gate", "f32-hold.gate");
+    let d1 = if tail {
+        json!({
+            "stream_steps": [{"frames": [
+                s4_claude_text("u-f32-a", "第一条"),
+                s4_claude_text("u-f32-b", "第二条")
+            ]}],
+            "shell": shell,
+            "hold_gate": hold_gate
+        })
+    } else {
+        json!({"stream_steps": [{"gate": step_gate}], "shell": shell})
+    };
+    world.setting(&["developer"], json!({"tasks": {"d1": d1}}))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_host())?;
+    let outcome = (|| -> R {
+        let run = s4_approve_first_and_start_run(&runtime, &host, "f32-01403", "BUILD", &sha)?;
+        let task = format!("{run}-d1");
+        let attempt = s4_wait_query(
+            &world,
+            &format!(
+                "SELECT coalesce((SELECT a.attempt_id FROM attempts a WHERE a.task_id = '{task}' \
+                 AND a.state = 'RUNNING'), '')"
+            ),
+            |id| !id.is_empty(),
+            "d1 RUNNING",
+        )?;
+        // The capture after the quiet facts, except the start facts the case keeps unproven.
+        let refusal = |what: &str| -> R<serde_json::Value> {
+            s4_await_quiescent_tasks_drains_held(&world, &run, &[&task], 0, false)?;
+            match S4Hold::capture(&world, &run) {
+                Ok(hold) => Err(format!(
+                    "{what}: S4Hold admitted {attempt} at H{} (held start facts above)",
+                    hold.max_seq
+                )
+                .into()),
+                Err(error) => {
+                    let error = error.to_string();
+                    eprintln!("{what}: {error}");
+                    let mut refusals = s4_refusals(&error)?;
+                    refusals
+                        .remove(&attempt)
+                        .ok_or_else(|| format!("{what}: {attempt} not refused: {error}").into())
+                }
+            }
+        };
+        match case {
+            S4StartFactsCase::UnparkedThenRepeatedTail => {
+                s4_wait_file(&in_shell, "d1 in its shell step")?;
+                let unparked = refusal("RUNNING, not parked")?;
+                assert_eq!(
+                    unparked["reason"], "not parked at a test gate",
+                    "{unparked}"
+                );
+                std::fs::write(&shell_gate, "go\n")?;
+                s4_await_parked(&world, &[(&attempt, hold_gate)])?;
+                // Both texts committed (receive offsets 1 and 2 after system/init at 0): without the
+                // tail rule (c) holds, so only the tail can refuse.
+                s4_wait_query(
+                    &world,
+                    &format!(
+                        "SELECT coalesce(max(received_offset), -1) FROM public_native_parts \
+                         WHERE attempt_id = '{attempt}'"
+                    ),
+                    |offset| offset == "2",
+                    "both pre-gate assistant texts committed",
+                )?;
+                let tail = refusal("parked behind a repeated mapped kind")?;
+                assert_eq!(tail["reason"], "pre-gate tail may still publish", "{tail}");
+                assert_eq!(
+                    (
+                        &tail["attempt"]["pre_gate_kinds"],
+                        &tail["attempt"]["tail_kind"],
+                        &tail["attempt"]["tail_offset"]
+                    ),
+                    (
+                        &json!(["system/init", "assistant/text", "assistant/text"]),
+                        &json!("assistant/text"),
+                        &json!(2)
+                    ),
+                    "{tail}"
+                );
+            }
+            S4StartFactsCase::OpenThenLeftGate => {
+                s4_await_parked(&world, &[(&attempt, step_gate)])?;
+                s4_await_quiescent_tasks(&world, &run, &[&task], 0, false)?;
+                S4Hold::capture(&world, &run)?.check()?;
+                std::fs::write(world.fakes().join(step_gate), "go\n")?;
+                s4_wait_file(&in_shell, "d1 past its step gate, in its shell step")?;
+                let open = refusal("left its step gate, gate file present")?;
+                assert_eq!(open["reason"], "its gate is open", "{open}");
+                std::fs::remove_file(world.fakes().join(step_gate))?;
+                let left = refusal("left its step gate, gate file removed")?;
+                assert_eq!(left["reason"], "left its gate", "{left}");
+            }
+        }
+        Ok(())
+    })();
+    let _ = std::fs::write(&shell_gate, "go\n");
+    let _ = std::fs::write(world.fakes().join(step_gate), "go\n");
+    let _ = std::fs::write(world.fakes().join(hold_gate), "go\n");
+    runtime.block_on(host.shutdown());
+    outcome
 }
 
 fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
