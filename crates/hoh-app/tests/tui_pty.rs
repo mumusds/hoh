@@ -2523,8 +2523,73 @@ fn test_047_02_tui_diff_and_restore_default() -> R {
     outcome
 }
 
+/// FLAKE-31: hold the real store while the draw thread consumes a command and marker.
+/// The holder releases on stdin EOF, including unwinding, and exits after at most two seconds
+/// held: below the writer's five-second busy_timeout and the client's ten-second POST timeout.
+struct MarkerWriteLock(Option<std::process::Child>);
+
+impl MarkerWriteLock {
+    fn take(world: &world::World) -> R<Self> {
+        use std::io::BufRead as _;
+        let child = std::process::Command::new(world.tools().join("python3"))
+            .args([
+                "-c",
+                "import select,sqlite3,sys\n\
+                 c=sqlite3.connect(sys.argv[1], timeout=2, isolation_level=None)\n\
+                 c.execute('BEGIN IMMEDIATE')\n\
+                 print('held', flush=True)\n\
+                 released=bool(select.select([sys.stdin], [], [], 2)[0])\n\
+                 c.execute('ROLLBACK')\n\
+                 c.close()\n\
+                 sys.exit(0 if released else 1)\n",
+            ])
+            .arg(world.db())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let mut lock = Self(Some(child));
+        let stdout = lock.0.as_mut().ok_or("lock holder")?.stdout.take();
+        let mut line = String::new();
+        std::io::BufReader::new(stdout.ok_or("lock stdout")?).read_line(&mut line)?;
+        if line.trim() != "held" {
+            return Err("FLAKE-31: write lock was not acquired".into());
+        }
+        Ok(lock)
+    }
+
+    fn release(mut self) -> R {
+        let mut child = self.0.take().ok_or("lock holder")?;
+        drop(child.stdin.take());
+        let out = child.wait_with_output()?;
+        assert!(
+            out.status.success(),
+            "FLAKE-31: write lock exceeded its two-second hold budget"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for MarkerWriteLock {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            drop(child.stdin.take());
+            let _ = child.wait();
+        }
+    }
+}
+
 #[test]
 fn test_007_01_slash_and_shift_tab_submit_one_setmode_shape() -> R {
+    mode_switch_shape(false)
+}
+
+#[test]
+fn test_007_01_mode_marker_precedes_store_commit() -> R {
+    mode_switch_shape(true)
+}
+
+fn mode_switch_shape(hold_store: bool) -> R {
     use serde_json::json;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2563,6 +2628,9 @@ fn test_007_01_slash_and_shift_tab_submit_one_setmode_shape() -> R {
             "{screen}"
         );
         for (i, want) in expected.iter().enumerate() {
+            let lock = hold_store
+                .then(|| MarkerWriteLock::take(&world))
+                .transpose()?;
             pty.send(if cycle.is_none() && i == 0 {
                 b"/plan\r"
             } else {
@@ -2573,12 +2641,13 @@ fn test_007_01_slash_and_shift_tab_submit_one_setmode_shape() -> R {
             let screen = pty::screen_until(&pty, rows, cols, WAIT, |s| {
                 s.lines().any(|line| line == format!("> {marker}"))
             })?;
-            assert_eq!(
-                world.query("SELECT count(*) FROM commands WHERE kind = 'SetMode'")?,
-                (i + 1).to_string(),
-                "{screen}"
-            );
-            assert_eq!(world.query("SELECT mode FROM runs")?, *want, "{screen}");
+            let count = world.query("SELECT count(*) FROM commands WHERE kind = 'SetMode'")?;
+            let mode = world.query("SELECT mode FROM runs")?;
+            if let Some(lock) = lock {
+                lock.release()?;
+            }
+            assert_eq!(count, (i + 1).to_string(), "{screen}");
+            assert_eq!(mode, *want, "{screen}");
             let screen = pty::screen_until(&pty, rows, cols, WAIT, |s| {
                 s.lines()
                     .next()
