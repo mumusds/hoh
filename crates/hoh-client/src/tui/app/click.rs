@@ -106,6 +106,13 @@ impl App {
     /// The routing table of ADR-014 decision 5. Every row not listed here does nothing.
     fn route(&mut self, target: &Target, click: Click) {
         match (target, click) {
+            // A row of the read-only Timeline's list, its Body on top: a click is the Select of Up/Down, a double
+            // click then Enter's detail (lead ruling Q2 = b).
+            (Target::Block(id), _)
+                if self.timeline_active() && self.stack.last() == Some(&Layer::Body) =>
+            {
+                self.timeline_click(id, click == Click::Double);
+            }
             // T05 S5a adds the Workspace and Focus body rows here: a click its Select, a double click its Expand.
             (
                 Target::Block(_) | Target::Layer(_) | Target::Nothing,

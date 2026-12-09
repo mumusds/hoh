@@ -146,6 +146,9 @@ enum BodyBlock {
     Input(String),
     /// An event or an older message. The layout wraps it.
     Notice(String),
+    /// A block with an identity on screen, wrapped like a notice; every row it is laid on carries `id`, so the frame's
+    /// hit map can name it (M4-T07 S3c). The Timeline list rows; T05 S5a adds the Workspace and Focus blocks.
+    Owned { id: String, text: String },
     /// Unanswered Plan questions and the selection hint. Reserved with the exchange so an
     /// event flood cannot push them off the frame (every size class that has a body row).
     Questions(Vec<String>),
@@ -401,10 +404,34 @@ struct BodyWindow {
 /// latest exchange keeps.
 struct Laid {
     lines: Vec<Line<'static>>,
+    /// The block each of `lines` shows, index for index (M4-T07 S3c). Only [`Laid::push`] fills the two, so they
+    /// cannot drift apart.
+    owners: Vec<Owner>,
     scroll_max: usize,
     page: usize,
     /// Rows in the scrollable document. The next page step shares this length.
     doc_len: usize,
+}
+
+/// The block a laid row shows when that block has an identity on screen ([`BodyBlock::Owned`]).
+type Owner = Option<String>;
+
+impl Laid {
+    fn empty(scroll_max: usize, page: usize, doc_len: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            owners: Vec::new(),
+            scroll_max,
+            page,
+            doc_len,
+        }
+    }
+
+    /// One more row under the others, with the block it shows.
+    fn push(&mut self, text: String, owner: Owner) {
+        self.lines.push(Line::from(text));
+        self.owners.push(owner);
+    }
 }
 
 /// Which size class [`App::plan_frame`] chose. Painting does not decide again.
@@ -500,12 +527,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         scroll_doc,
     } = window;
     if width == 0 || height == 0 {
-        return Laid {
-            lines: Vec::new(),
-            scroll_max: 0,
-            page: 1,
-            doc_len: 0,
-        };
+        return Laid::empty(0, 1, 0);
     }
     // Pinned rows take the bottom first and leave the rest one row when there are two or more.
     let pinned: Vec<String> = blocks
@@ -534,20 +556,23 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
                 scroll_doc,
             },
         );
-        laid.lines
-            .extend(rows[rows.len() - keep..].iter().cloned().map(Line::from));
+        for row in rows[rows.len() - keep..].iter().cloned() {
+            laid.push(row, None);
+        }
         return laid;
     }
-    let mut prefix = Vec::new();
-    let mut inputs = Vec::new();
-    let mut notices = Vec::new();
+    // Each row keeps the block it shows from here to the window (M4-T07 S3c).
+    let mut prefix: Vec<(String, Owner)> = Vec::new();
+    let mut inputs: Vec<(String, Owner)> = Vec::new();
+    let mut notices: Vec<(String, Owner)> = Vec::new();
     let mut questions: Vec<String> = Vec::new();
     let mut exchange: Option<HeldExchange> = None;
     for block in blocks {
         match block {
-            BodyBlock::Prefix(text) => prefix.push(cut(text, width)),
-            BodyBlock::Input(text) => inputs.push(cut(text, width)),
-            BodyBlock::Notice(text) => notices.push(text.clone()),
+            BodyBlock::Prefix(text) => prefix.push((cut(text, width), None)),
+            BodyBlock::Input(text) => inputs.push((cut(text, width), None)),
+            BodyBlock::Notice(text) => notices.push((text.clone(), None)),
+            BodyBlock::Owned { id, text } => notices.push((text.clone(), Some(id.clone()))),
             BodyBlock::Questions(lines) => questions.clone_from(lines),
             BodyBlock::Pinned(_) => {}
             BodyBlock::Exchange {
@@ -629,7 +654,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         let window = room.saturating_mul(2);
         let mut seen = 0usize;
         let mut longest = 0usize;
-        for text in notices.iter().rev() {
+        for (text, _) in notices.iter().rev() {
             if window == 0 || seen >= window {
                 break;
             }
@@ -644,7 +669,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     } else {
         0
     };
-    let notice_rows = wrap_blocks(&notices, width);
+    let notice_rows = wrap_owned(&notices, width);
     let mut scrollable = compose_body(
         &prefix,
         &inputs,
@@ -655,7 +680,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         cap_inputs,
     );
     if body_height == 0 {
-        scrollable.extend(exchange_wrapped.iter().cloned());
+        scrollable.extend(exchange_wrapped.iter().cloned().map(|line| (line, None)));
     } else if summarized {
         let at = if scrollable.len() > room {
             scrollable.len() - room
@@ -663,7 +688,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
             scrollable.len()
         };
         for (offset, line) in exchange_wrapped.iter().cloned().enumerate() {
-            scrollable.insert(at + offset, line);
+            scrollable.insert(at + offset, (line, None));
         }
     }
     let max_from_end = scrollable.len().saturating_sub(room);
@@ -680,21 +705,24 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     let from_end = doc_scroll.saturating_add(growth).min(max_from_end);
     let end = scrollable.len().saturating_sub(from_end);
     let start = end.saturating_sub(room);
-    let mut visible: Vec<String> = scrollable
+    let mut laid = Laid::empty(
+        max_from_end.saturating_add(question_overflow),
+        // The exchange stays on screen, so a page is only the rows above it. A longer step
+        // would skip lines between pages (M4A-150, the wrapped head).
+        room.max(1),
+        doc_len,
+    );
+    for (text, owner) in scrollable
         .into_iter()
         .skip(start)
         .take(end.saturating_sub(start))
-        .collect();
-    visible.extend(question_shown);
-    visible.extend(reserved);
-    Laid {
-        lines: visible.into_iter().map(Line::from).collect(),
-        scroll_max: max_from_end.saturating_add(question_overflow),
-        // The exchange stays on screen, so a page is only the rows above it. A longer step
-        // would skip lines between pages (M4A-150, the wrapped head).
-        page: room.max(1),
-        doc_len,
+    {
+        laid.push(text, owner);
     }
+    for text in question_shown.into_iter().chain(reserved) {
+        laid.push(text, None);
+    }
+    laid
 }
 
 /// Display width of one grapheme, shared with the editor. Wrapping and cutting both call this.
@@ -773,13 +801,13 @@ fn exchange_summary(user: &str, answer: Option<&str>, title: Option<&str>, width
 }
 
 /// Wrapped rows of the newest notice and the one before it.
-fn protected_tail_rows(notices: &[String], width: usize) -> usize {
+fn protected_tail_rows(notices: &[(String, Owner)], width: usize) -> usize {
     if width == 0 || notices.is_empty() {
         return 0;
     }
-    let mut rows = wrap_text(&notices[notices.len() - 1], width).len();
+    let mut rows = wrap_text(&notices[notices.len() - 1].0, width).len();
     if notices.len() >= 2 {
-        rows += wrap_text(&notices[notices.len() - 2], width).len();
+        rows += wrap_text(&notices[notices.len() - 2].0, width).len();
     }
     rows
 }
@@ -795,17 +823,29 @@ fn wrap_blocks(blocks: &[String], width: usize) -> Vec<String> {
         .collect()
 }
 
+/// [`wrap_blocks`] keeping each block's owner on every row it wraps to (M4-T07 S3c).
+fn wrap_owned(blocks: &[(String, Owner)], width: usize) -> Vec<(String, Owner)> {
+    blocks
+        .iter()
+        .flat_map(|(text, owner)| {
+            wrap_blocks(std::slice::from_ref(text), width)
+                .into_iter()
+                .map(move |row| (row, owner.clone()))
+        })
+        .collect()
+}
+
 /// Document order, oldest first. The last `height` rows are the follow-tail view. Rows that do
 /// not fit sit above it, so PageUp reaches them.
-fn compose_body(
-    prefix: &[String],
-    inputs: &[String],
-    dialogue: &[String],
+fn compose_body<T: Clone>(
+    prefix: &[T],
+    inputs: &[T],
+    dialogue: &[T],
     height: usize,
     protected: usize,
     newest_rows: usize,
     cap_inputs: bool,
-) -> Vec<String> {
+) -> Vec<T> {
     let (p_show, i_show, d_show) = viewport_shares(
         prefix.len(),
         inputs.len(),
@@ -828,7 +868,7 @@ fn compose_body(
     rows
 }
 
-fn split_tail(rows: &[String], show: usize) -> (&[String], &[String]) {
+fn split_tail<T>(rows: &[T], show: usize) -> (&[T], &[T]) {
     let show = show.min(rows.len());
     let at = rows.len() - show;
     (&rows[..at], &rows[at..])
@@ -1237,6 +1277,29 @@ enum Input {
     PasteRefused(crate::input_model::multiline::InputTooLarge),
     /// A mouse event and when the decoder delivered it: the double-click rule reads that instant (M4-T07 S3c).
     Mouse(MouseEvent, std::time::Instant),
+}
+
+/// The hit map of one painted body (M4-T07 S3c): both painters draw line i of `main`'s lines on row `main.y + i`
+/// across `main`, so each line that shows an owned block hits that row; a line below `main` is not painted and hits
+/// nothing.
+fn hit_rows(main: Rect, owners: &[Owner]) -> Vec<(Rect, String)> {
+    owners
+        .iter()
+        .enumerate()
+        .filter_map(|(i, owner)| {
+            let id = owner.clone()?;
+            let y = main.y.checked_add(u16::try_from(i).ok()?)?;
+            (y < main.bottom()).then_some((
+                Rect {
+                    x: main.x,
+                    y,
+                    width: main.width,
+                    height: 1,
+                },
+                id,
+            ))
+        })
+        .collect()
 }
 
 /// `单区` below 100 columns, `主区+详情` for 100–159 when a detail is open, `三列` at 160 or more
@@ -5399,6 +5462,7 @@ impl App {
                 scroll_max: laid.scroll_max,
                 doc_len: laid.doc_len,
                 page: laid.page,
+                // paint_tiny paints no body row.
                 hits: Vec::new(),
                 covered_by: None,
                 search_row: None,
@@ -5466,7 +5530,7 @@ impl App {
                 scroll_max: laid.scroll_max,
                 doc_len: laid.doc_len,
                 page: laid.page,
-                hits: Vec::new(),
+                hits: hit_rows(body, &laid.owners),
                 covered_by: None,
                 search_row: (editor.height > 0).then_some(editor),
                 top,
@@ -5569,7 +5633,7 @@ impl App {
             scroll_max: laid.scroll_max,
             doc_len: laid.doc_len,
             page: laid.page,
-            hits: Vec::new(),
+            hits: hit_rows(main, &laid.owners),
             covered_by: None,
             search_row: Some(status),
             top,
@@ -5843,8 +5907,10 @@ impl App {
         frame.render_widget(Paragraph::new(line), rect);
     }
 
-    /// Popups over `body`, bottom to top. [`Self::dispatch_top`] reads keys from the same stack.
+    /// Popups over `body`, bottom to top. [`Self::dispatch_top`] reads keys from the same stack. The top-most layer
+    /// painted over `body` is the frame's `covered_by`: the hit map gives it every click inside `body` (M4-T07 S3c).
     fn cover(&self, frame: &mut Frame, body: Rect) {
+        let mut covered_by = None;
         for layer in &self.stack {
             // Drawing side of DC-T06S5-RO I3 (T06S5-R-200, R-204): while the read-only Timeline is
             // the view, skip editor and other-view layers (`!over_timeline`) rather than drawing
@@ -5853,14 +5919,21 @@ impl App {
             if self.timeline_active() && !timeline_view::over_timeline(*layer) {
                 continue;
             }
-            match layer {
-                Layer::Body => {}
-                Layer::Keybindings => self.draw_bindings(frame, body),
-                Layer::ListSearch => self.draw_list_search(frame, body),
+            let painted = match layer {
+                Layer::Body => false,
+                Layer::Keybindings => {
+                    self.draw_bindings(frame, body);
+                    self.binding_dialog.is_some()
+                }
+                Layer::ListSearch => {
+                    self.draw_list_search(frame, body);
+                    self.list_filter.is_some()
+                }
                 Layer::RunPicker => {
                     if let Some(picker) = &self.picker {
                         Self::draw_picker(frame, body, picker);
                     }
+                    self.picker.is_some()
                 }
                 Layer::Team => {
                     let members = self.members();
@@ -5869,6 +5942,7 @@ impl App {
                         self.focus_mark()
                     );
                     Self::draw_team(frame, body, &title, &members, self.team_at);
+                    true
                 }
                 Layer::Focus => {
                     if let Some(selected) = self.focus_at {
@@ -5882,6 +5956,7 @@ impl App {
                             selected,
                         );
                     }
+                    self.focus_at.is_some()
                 }
                 Layer::Palette => {
                     if let Some(selected) = self.palette {
@@ -5893,6 +5968,7 @@ impl App {
                             selected,
                         );
                     }
+                    self.palette.is_some()
                 }
                 Layer::Baseline => {
                     Self::draw_page(
@@ -5902,6 +5978,7 @@ impl App {
                         &self.baseline_lines(),
                         self.baseline_scroll,
                     );
+                    true
                 }
                 Layer::Drawer => {
                     if let Some(drawer) = &self.drawer {
@@ -5913,6 +5990,7 @@ impl App {
                             drawer.scroll,
                         );
                     }
+                    self.drawer.is_some()
                 }
                 Layer::Status => {
                     if self.status_page {
@@ -5921,6 +5999,7 @@ impl App {
                         // continues on the status row. The editor row stays clear (M4A-205).
                         self.draw_status_overflow(frame, body);
                     }
+                    self.status_page
                 }
                 Layer::Target => {
                     if let Some(picker) = &self.target_picker {
@@ -5932,6 +6011,7 @@ impl App {
                             picker.selected,
                         );
                     }
+                    self.target_picker.is_some()
                 }
                 Layer::Slash => {
                     if let Some(selected) = self.slash {
@@ -5943,14 +6023,20 @@ impl App {
                             selected,
                         );
                     }
+                    self.slash.is_some()
                 }
                 Layer::Settings => {
                     if let Some(settings) = &self.settings {
                         settings.draw(frame, body);
                     }
+                    self.settings.is_some()
                 }
-                Layer::Search => self.draw_search(frame),
-                Layer::Question | Layer::RejectNote => {}
+                // The search row is outside `body`.
+                Layer::Search => {
+                    self.draw_search(frame);
+                    false
+                }
+                Layer::Question | Layer::RejectNote => false,
                 Layer::Diagnosis => {
                     let text = self.diagnosis();
                     let start = self.diag_scroll.min(text.chars().count().saturating_sub(1));
@@ -5959,14 +6045,20 @@ impl App {
                     frame.render_widget(Paragraph::new(visible), body);
                     frame
                         .set_cursor_position((body.x, body.y.min(body.bottom().saturating_sub(1))));
+                    true
                 }
                 Layer::Detach => {
                     if let Some(selected) = self.menu {
                         self.draw_menu(frame, body, selected);
                     }
+                    self.menu.is_some()
                 }
+            };
+            if painted {
+                covered_by = Some(*layer);
             }
         }
+        self.frame_body.borrow_mut().covered_by = covered_by;
     }
 
     /// Facts that did not fit in `covered`, drawn on the status row when that row is outside it.
