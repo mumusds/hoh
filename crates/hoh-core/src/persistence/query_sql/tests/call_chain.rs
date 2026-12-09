@@ -153,6 +153,9 @@ struct Item {
     params: String,
     code: String,
     raw: String,
+    /// Where its `fn` keyword starts in its file's code (G6 reads its own gate there); 0 when it
+    /// is no function of a source file.
+    at: usize,
 }
 
 /// One `use` binding of a module: the name it binds (`None` for a glob, `_` for `as _`) and the
@@ -493,6 +496,7 @@ fn tree(src: &Sources) -> R<Tree> {
                 params: params.to_owned(),
                 code: code[open..end].to_owned(),
                 raw: raw[open..end].to_owned(),
+                at: whole.start(),
             });
         }
     }
@@ -1314,6 +1318,7 @@ impl Tree {
                             params: String::new(),
                             code,
                             raw,
+                            at: 0,
                         };
                         let found = self.reach_in(&pseudo, "", depth + 1);
                         out.callees.extend(found.callees);
@@ -1675,6 +1680,7 @@ fn cr044_m4t02s3_300_call_chain_guard_refuses_callee_splits() {
             params: String::new(),
             code,
             raw: body.to_owned(),
+            at: 0,
         };
         assert!(split_in(&item).is_some(), "canary passed: {body}");
     }
@@ -1687,6 +1693,7 @@ fn cr044_m4t02s3_300_call_chain_guard_refuses_callee_splits() {
         params: String::new(),
         code: code_only(clean),
         raw: clean.to_owned(),
+        at: 0,
     };
     assert_eq!(split_in(&item), None);
 }
@@ -2725,18 +2732,145 @@ fn g6_production_sources(src: &Sources) -> R<Sources> {
     Ok(filtered)
 }
 
+type G6Site = (&'static str, &'static str, Option<&'static str>);
+
+/// G6: release builds open connections at these four sites only (ADR-044 D7, D8 R1).
+const G6_PRODUCTION_SITES: [G6Site; 4] = [
+    ("", "open_reader", None),
+    ("", "open_checked", Some("Store")),
+    ("selftest", "steps", None),
+    // M3: CR-053 labels this fourth physical open "probe_main" (selftest.rs:613).
+    ("selftest", "open", Some("ProbeBehaviour")),
+];
+
+/// DC-TS3-G6DEBUG: the debug-only test observation helpers outside getRun (ADR-044 D8 R1), each
+/// allowed only under its own `#[cfg(debug_assertions)]`. A new one is added here by review.
+const G6_DEBUG_OBSERVERS: [G6Site; 3] = [
+    ("public", "debug_seed_public_attempt", None),
+    ("public", "debug_count_native_parts", None),
+    ("public", "open", Some("DebugPartCount")),
+];
+
+/// Where the bracket that `close` (the last byte of `text`) closes opens.
+fn g6_opening(text: &str, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate().rev() {
+        if byte == close {
+            depth += 1;
+        } else if byte == open {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+/// DC-TS3-G6DEBUG: the `cfg` conditions, whitespace removed, of the outer attributes of the item
+/// whose keyword (`fn`, `impl`) starts at `at` in `code` (code only). Read backwards over its
+/// qualifiers and visibility, then its attributes, up to the previous item, block or file start:
+/// an attribute of another item is never read.
+fn g6_own_cfgs(code: &str, at: usize) -> R<Vec<String>> {
+    let cfg = regex::Regex::new(r"(?s)^#\s*\[\s*cfg\s*\((.*)\)\s*\]$")?;
+    let mut cfgs = Vec::new();
+    let mut end = at;
+    loop {
+        let before = code[..end].trim_end();
+        let word = before
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or_default();
+        if matches!(word, "pub" | "async" | "const" | "unsafe" | "extern") {
+            end = before.len() - word.len();
+        } else if before.ends_with(')') {
+            // `pub(crate)`, `pub(super)`, `pub(in path)`.
+            let Some(open) = g6_opening(before, b'(', b')') else {
+                break;
+            };
+            let vis = code[..open].trim_end();
+            if vis
+                .strip_suffix("pub")
+                .is_none_or(|rest| rest.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+            {
+                break;
+            }
+            end = vis.len() - "pub".len();
+        } else if let Some(literal) = before.strip_suffix('"') {
+            // `extern "C"`: code_only keeps the quotes.
+            let Some(open) = literal.rfind('"') else {
+                break;
+            };
+            if !before[..open].trim_end().ends_with("extern") {
+                break;
+            }
+            end = open;
+        } else if before.ends_with(']') {
+            let Some(open) = g6_opening(before, b'[', b']') else {
+                break;
+            };
+            // `#![..]` is the enclosing module's inner attribute, not the item's.
+            let Some(start) = before[..open].trim_end().strip_suffix('#').map(str::len) else {
+                break;
+            };
+            if let Some(found) = cfg.captures(&before[start..]) {
+                cfgs.push(found[1].chars().filter(|c| !c.is_whitespace()).collect());
+            }
+            end = start;
+        } else {
+            break;
+        }
+    }
+    Ok(cfgs)
+}
+
+/// DC-TS3-G6DEBUG: where the keyword of the innermost `impl` block around `at` in `code` (code
+/// only) starts; any `impl` item counts (`impl super::Store` included), `impl Trait` in a type
+/// does not.
+fn g6_enclosing_impl(code: &str, at: usize) -> R<Option<usize>> {
+    let keyword = regex::Regex::new(r"\bimpl\b")?;
+    Ok(keyword
+        .find_iter(code)
+        .map(|found| found.start())
+        .filter(|&start| {
+            let before = code[..start].trim_end();
+            let before = before.strip_suffix("unsafe").map_or(before, str::trim_end);
+            before.is_empty() || before.ends_with([';', '{', '}', ']'])
+        })
+        .filter_map(|start| {
+            let open = start + code[start..].find('{')?;
+            (start < at && at < block_end(code, open)).then_some(start)
+        })
+        .max())
+}
+
+/// DC-TS3-G6DEBUG: the function whose `fn` keyword starts at `at` in `code` is compiled in debug
+/// builds only: its own gate, or its enclosing impl's, is exactly `#[cfg(debug_assertions)]`.
+fn g6_debug_only(code: &str, at: usize) -> R<bool> {
+    let mut gates = g6_own_cfgs(code, at)?;
+    if let Some(start) = g6_enclosing_impl(code, at)? {
+        gates.extend(g6_own_cfgs(code, start)?);
+    }
+    Ok(gates.iter().any(|gate| gate == "debug_assertions"))
+}
+
 /// G6: a global text tripwire. No call-chain reachability is consulted; deliberate aliases remain R1.
+/// DC-TS3-G6DEBUG: the listed debug observers are allowed beside the four production sites, each
+/// only under its own `#[cfg(debug_assertions)]`, so release builds keep the four.
 fn connection_open_problems(src: &Sources) -> R<Vec<String>> {
     let src = g6_production_sources(src)?;
     let parsed = tree(&src)?;
     let open = regex::Regex::new(r"\bConnection\s*::\s*open\w*\b")?;
-    let allowed = [
-        ("", "open_reader", None),
-        ("", "open_checked", Some("Store")),
-        ("selftest", "steps", None),
-        // M3: CR-053 labels this fourth physical open "probe_main" (selftest.rs:613).
-        ("selftest", "open", Some("ProbeBehaviour")),
-    ];
+    // Each file's code as tree() read it: an item's `at` is an offset in it.
+    let codes: BTreeMap<String, String> = src
+        .iter()
+        .map(|(path, raw)| {
+            (
+                path.to_string_lossy().into_owned(),
+                without_test_items(&code_only(raw)),
+            )
+        })
+        .collect();
     let mut problems = Vec::new();
     let mut found = BTreeMap::new();
     let mut counted = 0;
@@ -2748,13 +2882,22 @@ fn connection_open_problems(src: &Sources) -> R<Vec<String>> {
             }
             counted += count;
             let key = (item.module.as_str(), name.as_str(), item.owner.as_deref());
-            if allowed.contains(&key) {
+            let site = format!(
+                "{}::{name}::{}",
+                item.module,
+                item.owner.as_deref().unwrap_or("")
+            );
+            let observer = G6_DEBUG_OBSERVERS.contains(&key);
+            if observer || G6_PRODUCTION_SITES.contains(&key) {
                 *found.entry(key).or_insert(0) += count;
             } else {
                 problems.push(format!(
-                    "G6: Connection::open* outside the four sites: {}::{name}::{}",
-                    item.module,
-                    item.owner.as_deref().unwrap_or("")
+                    "G6: Connection::open* outside the four production sites and the listed debug observers: {site}"
+                ));
+            }
+            if observer && !g6_debug_only(codes.get(&item.file).ok_or("item file")?, item.at)? {
+                problems.push(format!(
+                    "G6: Connection::open* in a listed debug observer not gated by cfg(debug_assertions): {site}"
                 ));
             }
         }
@@ -2770,7 +2913,7 @@ fn connection_open_problems(src: &Sources) -> R<Vec<String>> {
     if total != counted {
         problems.push("G6: Connection::open* outside a recognised function".into());
     }
-    for key in allowed {
+    for key in G6_PRODUCTION_SITES.into_iter().chain(G6_DEBUG_OBSERVERS) {
         if found.get(&key) != Some(&1) {
             problems.push(format!("G6: opening site changed: {key:?}"));
         }
@@ -2817,7 +2960,7 @@ fn dc_typed_g6_text_negatives_and_test_items() -> R {
         let wrong = connection_open_problems(&mutant)?;
         println!("G6CASE {case}: {wrong:?}");
         if wrong.len() != 1
-            || !wrong[0].starts_with("G6: Connection::open* outside the four sites:")
+            || !wrong[0].starts_with("G6: Connection::open* outside the four production sites and the listed debug observers:")
         {
             missed.push((case, wrong));
         }
@@ -2943,7 +3086,9 @@ fn dc_typed_g6_filters_inline_and_out_of_line_test_modules() -> R {
     let wrong = connection_open_problems(&source)?;
     assert_eq!(
         wrong,
-        ["G6: Connection::open* outside the four sites: also_production::extra::"]
+        [
+            "G6: Connection::open* outside the four production sites and the listed debug observers: also_production::extra::"
+        ]
     );
     Ok(())
 }
@@ -2998,7 +3143,7 @@ fn dc_typed_g6_nested_any_keeps_production_open_sites() -> R {
         println!("G6FILTER {case}: {wrong:?}");
         if wrong
             != [format!(
-                "G6: Connection::open* outside the four sites: {expected}"
+                "G6: Connection::open* outside the four production sites and the listed debug observers: {expected}"
             )]
         {
             missed.push((case, wrong));
