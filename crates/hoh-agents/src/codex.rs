@@ -39,6 +39,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub mod app_server;
 mod exec;
+pub use exec::REDUCE as EXEC_REDUCE;
 
 /// exec's YOLO flag; used only when `codex exec --help` offers it.
 pub const YOLO_FLAG: &str = "--dangerously-bypass-approvals-and-sandbox";

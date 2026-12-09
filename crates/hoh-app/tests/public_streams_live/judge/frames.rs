@@ -22,6 +22,15 @@ const UNFINISHED: &str = "native_stream_unfinished";
 /// Over the product's frame limit (hoh_agents::frame::FRAME_LIMIT).
 const OVERSIZED: usize = (1 << 20) + 4096;
 
+/// codex exec's `command_execution` item completed with `output` (codex/exec.rs `REDUCE` knows its start; frame.rs
+/// `valid_item`: an `item.completed` of that type with an id).
+fn exec_command(output: &str) -> String {
+    format!(
+        "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_s2c4\",\"type\":\"command_execution\",\
+         \"command\":\"cat big\",\"aggregated_output\":\"{output}\",\"exit_code\":0,\"status\":\"completed\"}}}}"
+    )
+}
+
 /// One family the judge reads: its family id (the grant it is judged under), its native stream, a committed recording's
 /// two first JSON lines.
 struct Fam {
@@ -141,9 +150,9 @@ fn s2c4_judge_locates_the_readers_gaps_at_the_readers_ordinals_in_every_family()
 /// S2C2-R-101: an oversized frame is what the FAMILY's reader makes of it. claude's reader skips its `user` record
 /// (claude.rs `SKIP`) and refuses an App Server diff notification; the App Server's reader skips the diff notification
 /// (app_server.rs `SKIP`) and refuses claude's `user` record; pi's skips its `agent_end` (pi.rs `SKIP`); exec's skips
-/// nothing. A skipped frame is the reader's frame with its gap and no item of its own, the frames after it are read; a
-/// refused one is the last frame, its gap located, the end gap at most at the next ordinal, and no part of a later frame
-/// is.
+/// nothing and reduces its `command_execution` item (codex/exec.rs `REDUCE`, S2C4-EXEC-REDUCE). A skipped frame is the
+/// reader's frame with its gap and no item of its own, the frames after it are read; a refused one is the last frame,
+/// its gap located, the end gap at most at the next ordinal, and no part of a later frame is.
 #[test]
 fn s2c4_judge_reads_an_oversized_frame_as_the_familys_reader_does() {
     let pad = "x".repeat(OVERSIZED);
@@ -237,6 +246,31 @@ fn s2c4_judge_reads_an_oversized_frame_as_the_familys_reader_does() {
         located(&gap(fam.stream, 2, "unreviewed_native_shape"), fam.id, &raw),
         "the frame after a reduced one"
     );
+    // exec's reader reduces its own command item over the limit (codex/exec.rs `REDUCE`); the App Server's refuses it.
+    let exec = exec_command(&pad);
+    let fam = &FAMILIES[4];
+    let l = lines(fam.recording);
+    let raw = format!("{}\n{exec}\n{}\n", l[0], l[1]).into_bytes();
+    assert!(
+        located(&gap(fam.stream, 1, REDUCED), fam.id, &raw),
+        "exec: reduced"
+    );
+    assert!(
+        !located(&gap(fam.stream, 1, SKIPPED), fam.id, &raw),
+        "exec: reduced, not refused"
+    );
+    assert!(
+        located(&gap(fam.stream, 2, "unreviewed_native_shape"), fam.id, &raw),
+        "exec: the frame after a reduced one"
+    );
+    let fam = &FAMILIES[2];
+    let l = lines(fam.recording);
+    let raw = format!("{}\n{exec}\n{}\n", l[0], l[1]).into_bytes();
+    assert!(
+        located(&gap(fam.stream, 1, SKIPPED), fam.id, &raw)
+            && !located(&gap(fam.stream, 1, REDUCED), fam.id, &raw),
+        "App Server: exec's item refused"
+    );
     // The same frame under claude's reader (no reduction): refused, the last frame.
     let fam = &FAMILIES[0];
     let l = lines(fam.recording);
@@ -285,8 +319,8 @@ fn s2c4_frames_are_the_product_readers_from_zero_without_the_cr() {
 
 /// DC-S2C-FRAMES: each family's reader carries the rules the live host installs (claude.rs, pi.rs, app_server.rs
 /// `config`): an oversized frame the family knows is skipped and framing goes on; one it does not know is refused and
-/// nothing more is read; the App Server's reader reduces a known item (CR-041); exec's reduces nothing here (its rule
-/// is private to the product, ADR-045 DC-S2C-FRAMES).
+/// nothing more is read; the App Server's reader reduces its known item (CR-041), exec's its own (codex/exec.rs
+/// `REDUCE`, exposed as `codex::EXEC_REDUCE`, S2C4-EXEC-REDUCE), neither the other's.
 #[test]
 fn s2c4_frames_carry_each_familys_rules() {
     use hoh_agents::frame::Frame as Read;
@@ -299,12 +333,18 @@ fn s2c4_frames_carry_each_familys_rules() {
         "{{\"method\":\"item/completed\",\"params\":{{\"item\":{{\"type\":\"commandExecution\",\"id\":\"c\",\
          \"aggregatedOutput\":\"{pad}\"}},\"threadId\":\"t\",\"turnId\":\"u\"}}}}"
     );
+    let exec = exec_command(&pad);
     use native::Family::{Claude, Codex, CodexHeld, Exec, Pi};
     // (family, the oversized frame, what the reader makes of it)
     let cases = [
         (Claude, &user, "skipped"),
         (Claude, &diff, "refused"),
         (Claude, &command, "refused"),
+        (Claude, &exec, "refused"),
+        (Pi, &exec, "refused"),
+        (Codex, &exec, "refused"),
+        (CodexHeld, &exec, "refused"),
+        (Exec, &exec, "reduced"),
         (Pi, &end, "skipped"),
         (Pi, &user, "refused"),
         (Codex, &diff, "skipped"),
@@ -450,6 +490,11 @@ fn s2c4_replays_read_frames_with_the_familys_reader() {
     assert_eq!(kind(Mode::CodexAppServer, &command), "reduced");
     assert_eq!(kind(Mode::CodexAppServer, &end), "refused");
     assert_eq!(kind(Mode::CodexExec, &diff), "refused");
+    let exec = exec_command(&pad);
+    assert_eq!(kind(Mode::CodexExec, &exec), "reduced");
+    assert_eq!(kind(Mode::CodexExec, &command), "refused");
+    assert_eq!(kind(Mode::CodexAppServer, &exec), "refused");
+    assert_eq!(kind(Mode::Claude, &exec), "refused");
 }
 
 /// DC-S2C-FRAMES: bytes the stream ends before their LF are a frame cut short even when they are whole JSON; the
@@ -480,4 +525,220 @@ fn s2c4_a_whole_json_frame_without_its_lf_is_cut_short() {
         Ok(())
     );
     assert!(parts_locate_frames(&[gap("codex-app-server", 0, SKIPPED)], &whole).is_err());
+}
+
+/// S2C3-R-100 at the rule's own level (driver::cancel_raw_usage; the end-to-end (b') is the arbiter on what the product
+/// writes): the parts the product's normaliser gives of a committed recording (replays.rs `replay`), cut by a cancel
+/// at a seq. Parts -> frames covers every part, committed before the cancel or after it; frames -> parts only the
+/// frames before the greatest received offset among the parts committed before the cancel, and only among those parts;
+/// that frame itself is not required; without a cancel, the whole log both ways. The loop's tail position plays no
+/// part.
+#[test]
+fn s2c4_fix1_cancel_raw_usage_splits_its_directions_at_the_cancel() {
+    use super::super::driver::{CancelRows, cancel_raw_usage};
+    use super::super::faults::Family;
+    let recorded = recording("codex/0.174.0/app-server-read-file-success/stdout.jsonl");
+    let parts = replay(Mode::CodexAppServer, "0.174.0", &recorded, true);
+    let activity = |p: &Part| p.kind == "public.activity" || p.usage.is_some();
+    let rows = |parts: Vec<Part>, cancel: Option<u64>| CancelRows {
+        attempt: "T/attempt-1".into(),
+        family: Some(Family::CodexAppServer),
+        raw: recorded.clone(),
+        read: 0,
+        parts,
+        cancel_seq: cancel,
+        ladder: Vec::new(),
+        accepted: true,
+    };
+    let summary: Vec<String> = parts
+        .iter()
+        .map(|p| {
+            format!(
+                "{}:{}:{:?}:{:?}",
+                p.seq, p.kind, p.received_offset, p.activity
+            )
+        })
+        .collect();
+    // Two activity parts at two frames, a part of another frame committed between them.
+    let acts: Vec<usize> = (0..parts.len()).filter(|i| activity(&parts[*i])).collect();
+    let (first, second) = acts
+        .iter()
+        .flat_map(|a| acts.iter().map(move |b| (*a, *b)))
+        .find(|(a, b)| {
+            parts[*a].received_offset < parts[*b].received_offset
+                && parts.iter().any(|p| {
+                    p.seq > parts[*a].seq
+                        && p.seq < parts[*b].seq
+                        && p.received_offset > parts[*a].received_offset
+                        && p.received_offset < parts[*b].received_offset
+                })
+        })
+        .unwrap_or_else(|| panic!("two activity parts with a part between: {summary:?}"));
+    let drop = |i: usize| {
+        let mut less = parts.clone();
+        less.remove(i);
+        less
+    };
+    // No cancel: the whole log, both ways.
+    assert_eq!(
+        cancel_raw_usage(&rows(parts.clone(), None)),
+        Ok(()),
+        "{summary:?}"
+    );
+    assert!(
+        cancel_raw_usage(&rows(drop(second), None)).is_err(),
+        "no cancel: the last activity part dropped"
+    );
+    // The cancel at the second activity part: it is committed after the cancel.
+    let cancel = Some(parts[second].seq);
+    assert_eq!(
+        cancel_raw_usage(&rows(parts.clone(), cancel)),
+        Ok(()),
+        "{summary:?}"
+    );
+    // Parts -> frames: a part committed after the cancel is judged on its frame.
+    let mut forged = parts.clone();
+    let mut values = forged[second].usage.clone().unwrap_or(Value::Null);
+    values["s2c4_forged"] = json!(1);
+    forged[second].usage = Some(values);
+    if forged[second].activity.is_none() {
+        forged[second].activity = Some("forged".into());
+    }
+    assert!(
+        cancel_raw_usage(&rows(forged, cancel)).is_err(),
+        "a part after the cancel forged"
+    );
+    // Frames -> parts: the first activity frame lies before a part committed before the cancel.
+    assert!(
+        cancel_raw_usage(&rows(drop(first), cancel)).is_err(),
+        "an activity part before the bound dropped"
+    );
+    let mut late = parts.clone();
+    late[first].seq = parts[second].seq + 1000;
+    assert!(
+        cancel_raw_usage(&rows(late, cancel)).is_err(),
+        "an activity part before the bound committed only after the cancel"
+    );
+    // ... the second's frame is not before it: its part after the cancel may be missing.
+    assert_eq!(
+        cancel_raw_usage(&rows(drop(second), cancel)),
+        Ok(()),
+        "after the bound"
+    );
+    // The bound's own frame is not required: a part of the first activity frame committed before the cancel (here a
+    // gap the product locates there), its activity part not.
+    let cancel = Some(parts[first].seq + 1);
+    let mut own = drop(first);
+    let mut gap_at_first = gap(
+        &parts[first].native_stream,
+        parts[first].received_offset.unwrap_or_default(),
+        "unreviewed_native_shape",
+    );
+    gap_at_first.seq = parts[first].seq;
+    own.push(gap_at_first);
+    let bound = own
+        .iter()
+        .filter(|p| p.seq < parts[first].seq + 1)
+        .filter_map(|p| p.received_offset)
+        .max();
+    assert_eq!(bound, parts[first].received_offset, "{summary:?}");
+    assert_eq!(
+        cancel_raw_usage(&rows(own, cancel)),
+        Ok(()),
+        "the bound's own frame"
+    );
+}
+
+/// S2C4-R-100 (the S2-c4 review): a reduced frame is its reduced line to every reader of what the normaliser is fed
+/// (process.rs `normalise` feeds the reduced line): the frame table maps it as that line, read and flagged reduced
+/// (`Log::new`), and the guard judges it as that line (`guard_of`). The App Server's `commandExecution` item
+/// (app_server.rs `REDUCE`) and exec's `command_execution` item (codex/exec.rs `REDUCE`), each over the frame limit
+/// between two frames of its family's recording. (The aggregated diagnostics' count over reduced frames is judged on
+/// what the product wrote: e2e/frames.rs's exec recording, two reduced items of one kind.)
+#[test]
+fn s2c4_fix1_a_reduced_frame_is_its_reduced_line_to_the_mapping_and_the_guard() {
+    use hoh_agents::frame::Frame as Read;
+    let pad = "x".repeat(OVERSIZED);
+    let command = format!(
+        "{{\"method\":\"item/completed\",\"params\":{{\"item\":{{\"type\":\"commandExecution\",\"id\":\"cmd-s2c4\",\
+         \"command\":\"cat big\",\"aggregatedOutput\":\"{pad}\",\"status\":\"completed\"}},\"threadId\":\"t\",\
+         \"turnId\":\"r\"}}}}"
+    );
+    for (fam, big) in [(&FAMILIES[2], command), (&FAMILIES[4], exec_command(&pad))] {
+        let family = native::Family::of(fam.id).expect("family");
+        let l = lines(fam.recording);
+        let raw = format!("{}\n{big}\n{}\n", l[0], l[1]).into_bytes();
+        let Some((1, Read::Reduced { line, .. })) = native::frames(family, &raw).into_iter().nth(1)
+        else {
+            panic!("{}: the reader does not reduce the item", fam.id);
+        };
+        // The reduced line read whole, alone: what the normaliser and the guard are fed at that frame.
+        let alone = [line.as_slice(), b"\n"].concat();
+        // The mapping (RV-FRAMES-4: a reduced frame taken for an unread one).
+        let log = native::Log::new(family, &raw);
+        let mapped = log.at(1).expect("frame 1");
+        let whole = native::Log::new(family, &alone);
+        let expected = whole.at(0).expect("the line alone");
+        assert!(
+            mapped.unread.is_none() && mapped.reduced,
+            "{}: the frame table does not read the reduced frame ({:?})",
+            fam.id,
+            mapped.unread
+        );
+        assert_eq!(
+            (
+                &mapped.native_kind,
+                mapped
+                    .items
+                    .iter()
+                    .map(|i| (&i.key, i.kind))
+                    .collect::<Vec<_>>()
+            ),
+            (
+                &expected.native_kind,
+                expected
+                    .items
+                    .iter()
+                    .map(|i| (&i.key, i.kind))
+                    .collect::<Vec<_>>()
+            ),
+            "{}: the reduced frame is not mapped as its reduced line",
+            fam.id
+        );
+        assert!(!mapped.native_kind.is_empty(), "{}: no kind", fam.id);
+        // The guard (RV-FRAMES-1: a reduced frame left unjudged).
+        let guard = native::guard_of(fam.id, &raw).expect("guard");
+        let guard_alone = native::guard_of(fam.id, &alone).expect("guard");
+        assert!(
+            guard.contains_key(&1) && guard.get(&1) == guard_alone.get(&0),
+            "{}: the guard does not judge the reduced line ({:?}, alone {:?})",
+            fam.id,
+            guard.get(&1),
+            guard_alone.get(&0)
+        );
+    }
+}
+
+/// S2C4-R-101 (the S2-c4 review): `frame_count` counts the frames the family's reader gives, not lines: a refused frame
+/// is the last one (the lines after it are no frames of the product's), and bytes after the last LF are one frame cut
+/// short.
+#[test]
+fn s2c4_fix1_frame_count_is_the_readers_frames_not_the_lines() {
+    let pad = "x".repeat(OVERSIZED);
+    let refused = format!("{{}}\n{{\"s2c4\":\"{pad}\"}}\n{{}}\n{{}}\n{{}}\n").into_bytes();
+    let cut = b"{}\n{}\n{\"cut\":1}".to_vec();
+    for fam in &FAMILIES {
+        assert_eq!(
+            frame_count(fam.id, &refused),
+            2,
+            "{}: a refused frame is the last",
+            fam.id
+        );
+        assert_eq!(
+            frame_count(fam.id, &cut),
+            3,
+            "{}: a frame cut short is a frame",
+            fam.id
+        );
+    }
 }
