@@ -5,6 +5,15 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # Before m4shared.sh, whose `m4measure shared` imports the package: no .pyc in the checkout (C5FIX3-R-352).
 export PYTHONDONTWRITEBYTECODE=1
 case "${1:---bundle}" in
+ --bundle|--reports)
+  # The bundle steps need jsonschema (requirements-dev.txt): say so before anything runs, not in a traceback after the
+  # shared lock (CHECK-JSONSCHEMA).
+  if ! python3 -c 'import jsonschema' 2>/dev/null; then
+    echo "check.sh: $(command -v python3) ($(python3 -V 2>&1)) cannot import jsonschema; install requirements-dev.txt into its environment (README) and run again" >&2
+    exit 3
+  fi;;
+esac
+case "${1:---bundle}" in
  --bundle|--reports|--product)
   # The bundle suite (--bundle, and --reports which runs it) starts real systemd units (guardians, work and recorder
   # scopes), --product runs cargo (M4T03A-405): like every cargo entry point each waits for an exclusive M4 measurement
