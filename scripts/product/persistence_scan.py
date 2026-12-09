@@ -25,7 +25,8 @@ The boundary is enforced by the compiler, and this scan checks that nothing swit
    give its crate another clippy configuration through `cargo:rustc-env`), no target root lies outside the member
    directories (M2T01R-40) and no product root outside its member's src/ (M2T01R-46), no path dependency is outside
    the workspace (M2T01R-48), static.sh lints the dev and the release profile (`cfg(debug_assertions)`, M2T01R-39)
-   and no other profile or `panic` setting exists (M2T01R-44), persistence/ defines no macros (M2T01R-49),
+   and no other profile or `panic` setting exists (M2T01R-44), nor `debug-assertions` in either profile, a package
+   override or the build override (CR046I-502, CR-059), persistence/ defines no macros (M2T01R-49),
    the members declare no Cargo features except the one CR-045 entry (hoh-app's empty `tui-acceptance`, absent from
    `default`, enabling nothing). `cargo metadata --format-version 1 --locked --all-features` still enables it for these
    dependency checks (M2T01R-32/-35). A member dependency entry (normal, dev or build; `packages[].dependencies[]`)
@@ -1010,13 +1011,8 @@ def lint_configuration_checks(root: Path, metadata: dict, hits: list) -> None:
             data = tomllib.loads(manifest.read_text(encoding='utf-8'))
         except (OSError, tomllib.TOMLDecodeError):
             continue
-        for name, profile in (data.get('profile') or {}).items():
-            # static.sh lints dev and release; another profile, or `panic`, would compile code it never sees
-            # (`cfg(panic = "abort")`, M2T01R-44).
-            if name not in ('dev', 'release'):
-                hits.append({'path': rel_to(manifest, root), 'kind': 'profile', 'match': f'profile.{name}'})
-            elif isinstance(profile, dict) and 'panic' in profile:
-                hits.append({'path': rel_to(manifest, root), 'kind': 'profile', 'match': f'profile.{name}.panic'})
+        for problem in profile_problems(data):
+            hits.append({'path': rel_to(manifest, root), 'kind': 'profile', 'match': problem})
         for table in (data.get('lints') or {}, (data.get('workspace') or {}).get('lints') or {}):
             for tool, lints in table.items():
                 for lint, level in (lints.items() if isinstance(lints, dict) else []):
@@ -1055,11 +1051,33 @@ def forbidden_cargo_keys(cfg: Path) -> list[str]:
     # An included configuration would apply without being read here (M2T01R-62).
     found += ['include' for _ in [1] if 'include' in data]
     # The profile rule of the manifests holds for configurations too (M2T01R-50).
+    found += profile_problems(data)
+    return found
+
+
+def profile_problems(data: dict) -> list[str]:
+    """The profile rule of a manifest or a cargo configuration. static.sh lints dev and release; another profile, or
+    `panic`, would compile code it never sees (`cfg(panic = "abort")`, M2T01R-44). `debug-assertions` in either, in
+    one of its package overrides or in its build override, would compile `cfg(debug_assertions)` code (the getRun
+    statement observer) into release builds, or out of both clippies; both keep cargo's defaults (CR046I-502, CR-059)."""
+    found = []
     for name, profile in (data.get('profile') or {}).items():
         if name not in ('dev', 'release'):
             found.append(f'profile.{name}')
-        elif isinstance(profile, dict) and 'panic' in profile:
+            continue
+        if not isinstance(profile, dict):
+            continue
+        if 'panic' in profile:
             found.append(f'profile.{name}.panic')
+        if 'debug-assertions' in profile:
+            found.append(f'profile.{name}.debug-assertions')
+        packages = profile.get('package')
+        for spec, override in (packages.items() if isinstance(packages, dict) else []):
+            if isinstance(override, dict) and 'debug-assertions' in override:
+                found.append(f'profile.{name}.package.{spec}.debug-assertions')
+        build = profile.get('build-override')
+        if isinstance(build, dict) and 'debug-assertions' in build:
+            found.append(f'profile.{name}.build-override.debug-assertions')
     return found
 
 
