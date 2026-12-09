@@ -47,7 +47,10 @@ pub fn after_command_name(stat: &[u8]) -> Option<&str> {
 }
 
 /// The start time of process `pid`, `None` when /proc has no entry for it (which alone proves nothing: /proc can hide
-/// a live process, M2T06R-800).
+/// a live process, M2T06R-800): no entry by the lookup (`ENOENT`), or none by the read (`ESRCH`: the lookup found the
+/// process, then the kernel released it, reaped, before the read, its dentry still there, so `proc_pid_getattr` and
+/// `proc_single_show` find no task of that pid: a read racing a reap, FLAKE-33). What `None` proves is the kernel's to
+/// say, never this read's: [`find_with_open`] asks the pidfd it holds ([`unread_start`]).
 pub fn start_id(pid: u32) -> io::Result<Option<String>> {
     start_id_from(std::fs::read(format!("/proc/{pid}/stat")), pid)
 }
@@ -56,7 +59,7 @@ pub fn start_id(pid: u32) -> io::Result<Option<String>> {
 fn start_id_from(read: io::Result<Vec<u8>>, pid: u32) -> io::Result<Option<String>> {
     let stat = match read {
         Ok(stat) => stat,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if no_entry(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
     // After the parenthesised command name the fields start at field 3 (state); the start time is field 22.
@@ -66,6 +69,14 @@ fn start_id_from(read: io::Result<Vec<u8>>, pid: u32) -> io::Result<Option<Strin
         .nth(19)
         .map(|field| Some(field.to_owned()))
         .ok_or_else(|| io::Error::other(format!("/proc/{pid}/stat has no start time")))
+}
+
+/// Whether a failed read of `/proc/<pid>/stat` says the process has no entry there: `ENOENT`, or `ESRCH`, the read's
+/// answer once its lookup found the process and the kernel released it before the read (FLAKE-33). Any other failure
+/// says nothing and stays an error.
+fn no_entry(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound
+        || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
 }
 
 /// Whether process `pid` has ended as a whole, judged from outside: a process that is no child of this one, or a child
@@ -201,8 +212,10 @@ pub fn signal_if_same(pid: u32, start: &str, signal: Signal) -> io::Result<bool>
 }
 
 /// Whether process `pid` is reaped: /proc has no entry for it (a zombie still has one). A look that fails for any
-/// other reason than the entry's absence is an error, never "reaped" (ADR-022 decision 10, convention v2; CIR-003). A
-/// number taken again reads as not reaped, which can only fail a test, never pass it.
+/// other reason than the entry's absence is an error, never "reaped" (ADR-022 decision 10, convention v2; CIR-003).
+/// The entry's absence is `ENOENT`, or `ESRCH` from the look at the entry itself once its lookup found the process and
+/// the kernel released it before the look (`proc_pid_getattr`: the same race as a stat read's, FLAKE-33). A number
+/// taken again reads as not reaped, which can only fail a test, never pass it.
 pub fn reaped(pid: u32) -> io::Result<bool> {
     reaped_from(std::fs::symlink_metadata(format!("/proc/{pid}")))
 }
@@ -211,7 +224,12 @@ pub fn reaped(pid: u32) -> io::Result<bool> {
 fn reaped_from(look: io::Result<std::fs::Metadata>) -> io::Result<bool> {
     match look {
         Ok(_) => Ok(false),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            Ok(true)
+        }
         Err(e) => Err(e),
     }
 }
@@ -481,9 +499,9 @@ pub enum Group {
     Lost,
 }
 
-/// What a process `pid` whose pidfd opened but whose start time cannot be read is: gone only when its pidfd says it was
-/// reaped; alive, a zombie, or nothing told (an fdinfo that cannot be read, another pid namespace's view), it cannot be
-/// confirmed (M2T06R-800, -951).
+/// What a process `pid` whose pidfd opened but whose start time cannot be read is (no /proc entry, or a stat read that
+/// found the process released since, FLAKE-33): gone only when its pidfd says it was reaped; alive, a zombie, or nothing
+/// told (an fdinfo that cannot be read, another pid namespace's view), it cannot be confirmed (M2T06R-800, -951).
 fn unread_start(leader: Leader, pid: u32) -> io::Result<Gone> {
     match leader {
         Leader::Reaped => Ok(Gone::NoProcess),
@@ -578,8 +596,9 @@ fn find_with_open(
     // known to be the attempt's is taken before the read, never after it (M2T05R-401).
     let seen = Instant::now();
     let Some(now) = read_start(pid)? else {
-        // No /proc entry is no proof: /proc can hide a live process (hidepid, a mount over it). Only the kernel's
-        // answer through the pidfd tells it is gone (reaped); alive or a zombie, it cannot be confirmed (M2T06R-800).
+        // No /proc entry is no proof, nor a read that found the process released since (ESRCH, FLAKE-33): /proc can
+        // hide a live process (hidepid, a mount over it). Only the kernel's answer through the pidfd tells it is gone
+        // (reaped); alive or a zombie, it cannot be confirmed (M2T06R-800).
         return unread_start(pidfd_leader(&pidfd, pid), pid).map(Err);
     };
     if start != Some(now.as_str()) {
@@ -1542,17 +1561,21 @@ mod tests {
         // more) while its dentry lived: a reap racing the read, as when doctor's stop kills an orphan it adopted and
         // init reaps it as doctor ends. start_id took that for an inspection error. It is no entry (which proves
         // nothing alone, M2T06R-800), and the pidfd decides: its process still alive, the same read is an error (the
-        // record cannot be confirmed); its process reaped, NoProcess.
+        // record cannot be confirmed); its process reaped, NoProcess. The raw error goes through start_id's own
+        // mapping at the seam where `find` reads the start time (read_start is start_id there).
         let mut child = std::process::Command::new("sleep").arg("60").spawn()?;
         let pid = child.id();
         let me = of(pid)?.ok_or_else(|| io::Error::other("it is not running"))?;
         fn open(pid: Pid) -> rustix::io::Result<OwnedFd> {
             pidfd_open(pid, PidfdFlags::empty())
         }
-        let esrch = |_: u32| -> io::Result<Option<String>> {
-            Err(io::Error::from_raw_os_error(
-                rustix::io::Errno::SRCH.raw_os_error(),
-            ))
+        let esrch = |pid: u32| {
+            start_id_from(
+                Err(io::Error::from_raw_os_error(
+                    rustix::io::Errno::SRCH.raw_os_error(),
+                )),
+                pid,
+            )
         };
         let alive = find_with_open(
             Some(i64::from(pid)),
