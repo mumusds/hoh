@@ -19,7 +19,7 @@ pub(super) struct State {
     stale: bool,
     replaying: bool,
     replay_watermark: Option<i64>,
-    /// Committed issue/decision events from the S4 reader: detail sources, never list rows.
+    /// Committed issue/decision/candidate.frozen events from the S4 reader: detail sources, never list rows.
     facts: Facts,
     /// Each Run's detail sources from the latest worker read.
     sources: std::collections::BTreeMap<String, DetailSources>,
