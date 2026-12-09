@@ -35,6 +35,13 @@ class BundleContracts(unittest.TestCase):
         self.assertEqual({x['id'] for x in r if x['release_class']=='degradable'},{'REQ-048','REQ-049','REQ-050'})
         self.assertTrue(all('v1' in x['release_targets'] for x in r))
         self.assertTrue(all(x['spec_maturity']=='detailed' for x in r if x['milestone'] in ('M1','M2')))
+    def test_splan_integration_artifacts_name_the_m4_files(self):
+        # ADR-042 §8 (S-plan, after C5): the integration check also collects the three files the EXIT collector writes
+        # (scripts/product/m4measure/collect.py); argv, mode and timeout stay as they were.
+        entry=load_json(ROOT/'tests/check-plan.json')['checks']['integration']
+        self.assertEqual(entry['artifacts'],['test-results.jsonl','m4-measurements.json','m4-environment.json','m4-samples.jsonl'])
+        self.assertEqual((entry['mode'],entry['argv'],entry['timeout_seconds']),
+                         ('product',['bash','scripts/product/cargo-tests.sh','integration'],3600))
     def test_unimplemented_checks_fail(self):
         plan=load_json(ROOT/'tests/check-plan.json')
         for cid,entry in plan['checks'].items():
