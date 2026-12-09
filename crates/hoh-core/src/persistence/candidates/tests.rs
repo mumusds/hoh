@@ -157,7 +157,9 @@ async fn a_new_candidate_is_one_frozen_row_that_stales_its_runs_current_ones_and
     registered.sort();
     expected.sort();
     assert_eq!(registered, expected);
-    // One candidate.frozen event naming it and what it superseded.
+    // One candidate.frozen event naming it, what it superseded, and its own row's commit, tree and spec digest (the
+    // Timeline's commit ref and detail read them from the event, S5D-001). The superseded rows' commits (0..01, 0..02)
+    // and this tree ('b') differ from this commit ('a'), so another candidate's commit or the tree is told apart.
     let events = texts(
         &path,
         "SELECT json_array(event_id, run_id, kind, json(payload_json)) FROM events WHERE kind = 'candidate.frozen'",
@@ -165,10 +167,28 @@ async fn a_new_candidate_is_one_frozen_row_that_stales_its_runs_current_ones_and
     assert_eq!(events.len(), 1);
     let event: Value = serde_json::from_str(&events[0])?;
     assert_eq!(event[1], "R");
+    let row = store
+        .reader()?
+        .candidate(&id)?
+        .ok_or("its candidates row")?;
+    assert_eq!(
+        [
+            &event[3]["git_commit"],
+            &event[3]["git_tree"],
+            &event[3]["spec_sha256"]
+        ],
+        [
+            &json!(row.git_commit),
+            &json!(row.git_tree),
+            &json!(row.spec_sha256)
+        ],
+        "candidate.frozen must carry its own candidates row's git_commit, git_tree and spec_sha256"
+    );
     assert_eq!(
         event[3],
         json!({"candidate_id": id, "superseded": ["CAND-old-accepted", "CAND-old-verifying"],
-               "source_path": job.export.path})
+               "source_path": job.export.path, "git_commit": m.git_commit, "git_tree": m.git_tree,
+               "spec_sha256": m.spec.sha256})
     );
     Ok(())
 }

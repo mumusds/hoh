@@ -156,7 +156,7 @@ fn unread_or_missing_sources_are_named_and_never_filled_from_the_row() {
                 "commit",
                 "B",
                 [None, None, None],
-                "现有接口不给出候选的 commit"
+                "只有 candidate.frozen 给出候选的 commit"
             ),
         ]
     );
@@ -178,5 +178,119 @@ fn unread_or_missing_sources_are_named_and_never_filled_from_the_row() {
             "  hash unknown",
             "  来源 GET /v1/runs/R1/evidence 读取中",
         ]
+    );
+}
+
+/// A `candidate.frozen` block at `seq` with the list row's identity and `refs`.
+fn frozen_block(seq: i64, refs: &[(&str, &str, Option<&str>)]) -> BlockDescriptor {
+    BlockDescriptor {
+        block_id: format!("event:P:{seq}:0"),
+        seq,
+        kind: "candidate.frozen".into(),
+        ..block(Some("R1"), refs)
+    }
+}
+
+fn frozen(seq: i64, payload: serde_json::Value) -> serde_json::Value {
+    json!({"seq": seq, "kind": "candidate.frozen", "payload": payload})
+}
+
+#[test]
+fn commit_detail_comes_from_the_blocks_own_committed_candidate_frozen_event() {
+    let mut facts = Facts::default();
+    for event in [
+        frozen(
+            5,
+            json!({"candidate_id": "C", "superseded": [], "source_path": "/c", "git_commit": "COMMIT",
+                "git_tree": "TREE", "spec_sha256": "SPEC-SHA"}),
+        ),
+        // Another candidate's later freeze: never the source of block 5's detail.
+        frozen(
+            9,
+            json!({"candidate_id": "C2", "superseded": ["C"], "source_path": "/c2", "git_commit": "COMMIT-2",
+                "git_tree": "TREE-2", "spec_sha256": "SPEC-SHA-2"}),
+        ),
+    ] {
+        facts.record(&event);
+    }
+    let row = frozen_block(5, &[("commit", "COMMIT", None)]);
+    assert_eq!(
+        entries(&row, Some(&sources()), &facts),
+        vec![entry(
+            "commit",
+            "COMMIT",
+            [Some("unknown sha256 SPEC-SHA"), Some("C"), Some("TREE")],
+            "已提交事件 #5 candidate.frozen"
+        )],
+        "the commit detail must equal its own committed candidate.frozen event, not the list row"
+    );
+    // Not received yet: named, the ref's id kept, nothing else filled.
+    assert_eq!(
+        entries(&row, Some(&sources()), &Facts::default()),
+        vec![entry(
+            "commit",
+            "COMMIT",
+            [None, None, None],
+            "未收到该候选的已提交事件"
+        )]
+    );
+}
+
+#[test]
+fn an_old_candidate_frozen_event_shows_its_commit_tree_and_spec_unknown() {
+    let mut facts = Facts::default();
+    for event in [
+        // Frozen before the payload named its row's commit (S5D-001): no commit ref, nothing to show.
+        frozen(
+            5,
+            json!({"candidate_id": "C-old", "superseded": [], "source_path": "/c"}),
+        ),
+        // A commit without tree or spec digest: only what the event names.
+        frozen(
+            7,
+            json!({"candidate_id": "C-mid", "git_commit": "COMMIT-MID"}),
+        ),
+        frozen(
+            9,
+            json!({"candidate_id": "C-new", "superseded": ["C-old"], "source_path": "/c2",
+                "git_commit": "COMMIT-NEW", "git_tree": "TREE-NEW", "spec_sha256": "SPEC-NEW"}),
+        ),
+    ] {
+        facts.record(&event);
+    }
+    let old = entries(&frozen_block(5, &[]), Some(&sources()), &facts);
+    assert_eq!(
+        old,
+        vec![entry(
+            "commit",
+            "unknown",
+            [None, Some("C-old"), None],
+            "已提交事件 #5 candidate.frozen"
+        )],
+        "an old event's commit must show unknown, never guessed or filled"
+    );
+    assert_eq!(
+        lines(&old),
+        [
+            "commit unknown",
+            "  spec unknown",
+            "  candidate C-old",
+            "  hash unknown",
+            "  来源 已提交事件 #5 candidate.frozen",
+        ]
+    );
+    assert_eq!(
+        entries(
+            &frozen_block(7, &[("commit", "COMMIT-MID", None)]),
+            Some(&sources()),
+            &facts
+        ),
+        vec![entry(
+            "commit",
+            "COMMIT-MID",
+            [None, Some("C-mid"), None],
+            "已提交事件 #7 candidate.frozen"
+        )],
+        "a field the event lacks must show unknown, never guessed or filled"
     );
 }
