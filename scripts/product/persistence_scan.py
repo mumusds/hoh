@@ -116,6 +116,10 @@ The boundary is enforced by the compiler, and this scan checks that nothing swit
    for the other source rules: a rusqlite dependency renamed in Cargo.toml, and a path to the trace module built
    from renamed nested imports inside persistence (deliberate circumvention; outside persistence clippy resolves
    every call).
+9. Bound patterns (M4T03S5-954, CR-059): every connection enables QPSG, whose premise (CR-044) is that no statement's
+   plan depends on a bound value. In every literal and concat! run of the Persistence module (its test code included), a
+   LIKE or GLOB whose pattern is a bound parameter (the operator's right operand, or the first argument of like() or
+   glob(), parentheses allowed) and `IN` followed directly by one are `bound-pattern` hits.
 Out of reach of any of this (docs/22-tooling.md): a program, script or SQL that exists only at run time (a name or
 text assembled from pieces, read from the environment or a file outside the candidate), conditional compilation
 produced by a macro (M2T01R-53/54), and product code that uses a whitelisted development file (a kit test or tool)
@@ -725,6 +729,26 @@ def append_only_checks(rel: str, code: str, literals: list[tuple[int, int, str]]
                 hits.append({'path': rel, 'kind': 'append-only', 'match': f'{function}: {statement}'})
 
 
+# Check 9 (M4T03S5-954, CR-059): every connection enables QPSG, whose premise (CR-044) is that no statement's plan
+# depends on a bound value. A LIKE or GLOB pattern that is a bound parameter (the operator's right operand, or the
+# first argument of like()/glob()) and `IN` followed directly by one are such statements: SQLite's isLikeOrGlob marks
+# the parameter for reprepare-on-bind. Bound parameters: ?, ?NNN, :name, @name, $name.
+BOUND_PARAMETER = r'(?:\?\d*|[:@$][A-Za-z_]\w*)'
+BOUND_PATTERN = re.compile(r'\b(?:LIKE|GLOB)\s*(?:\(\s*)*' + BOUND_PARAMETER + r'|\bIN\s*' + BOUND_PARAMETER, re.IGNORECASE)
+
+
+def bound_pattern_checks(rel: str, code: str, literals: list[tuple[int, int, str]], hits: list) -> None:
+    """Check 9: a bound-parameter LIKE/GLOB pattern or `IN ?` in a literal (or a concat! run) of the Persistence
+    module, its test code included, is a `bound-pattern` hit (one per distinct match in a file)."""
+    seen = set()
+    for _start, value in literal_runs(code, literals):
+        for m in BOUND_PATTERN.finditer(value):
+            match = ' '.join(m.group(0).split())
+            if match not in seen:
+                seen.add(match)
+                hits.append({'path': rel, 'kind': 'bound-pattern', 'match': match})
+
+
 def runtime_literals(code: str, literals: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
     """The literals but those of documentation (`documentation_spans`)."""
     docs = documentation_spans(code)
@@ -1244,6 +1268,7 @@ def scan(root: Path, metadata: dict) -> dict:
             hits.append({'path': rel, 'kind': 'path-or-include', 'match': '#[path] (also in cfg_attr) or include!'})
         append_only_checks(rel, code, runtime_literals(code, literals), allow, used_allow, hits)
         if rel.startswith(PERSISTENCE):
+            bound_pattern_checks(rel, code, runtime_literals(code, literals), hits)
             if re.search(r'\bmacro_rules\s*!', code):
                 # A macro made in persistence could carry its allowance or a cfg into other code (M2T01R-49).
                 hits.append({'path': rel, 'kind': 'persistence-macro', 'match': 'macro_rules! in persistence'})
