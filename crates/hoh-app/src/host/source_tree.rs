@@ -12,14 +12,25 @@
 //! directory reachable through any such declaration is never test code, even when another declaration of the same
 //! module is under `cfg(test)`. A `#[cfg(test)]` module nested inside that product module stays test code. `tests.rs`
 //! stays test code by rule 1; when a product declaration names it, the file is still read, so its `#[cfg(test)]`
-//! children stay test code and its other children follow their own declarations.
+//! children stay test code and its other children follow their own declarations. Rule 1 is the same by-name rule as
+//! on main, a known limit this change does not relax.
+//!
+//! A `.rs` file is test code only when every declaration that can make rustc compile it in a normal build has been
+//! seen, and each of them is test-only (DC-GTM-1). The classifier never drops a declaration. An out-of-line
+//! `mod <name>;` it cannot place at module level -- inside a non-module block such as a `macro_rules!` body, a macro
+//! invocation's arguments, or a `fn`, `const`, `impl` or `trait` block -- is an error naming the file and the line,
+//! whether or not that declaration carries a test cfg. An `include!(...)` in code is the same kind of error: the file
+//! it compiles is not one the classifier read. A comment or a string literal stays text. A proc-macro attribute that
+//! generates a module is out of reach; the real tree has none.
 //!
 //! `#[cfg(any(test, ...))]`, `#[cfg(feature = ...)]` or `#[cfg(not(test))]` do not make a module test code. The
 //! declarations are read as code through the guards' lexer ([`skip_rust_literal_or_comment`]): an attribute or a
 //! declaration inside a comment or a string literal is text. The classifier fails closed: a module declaration with a
-//! `path` attribute (also inside `cfg_attr`), a test module whose file is missing or has two candidate files, a test
-//! module declared out of line inside a block that is not a module, and an unbalanced bracket are an error naming the
-//! file and line, never a guess. A product module whose file is missing is not an error: there is nothing to read.
+//! `path` attribute (also inside `cfg_attr`), a test module whose file is missing or has two candidate files, an
+//! out-of-line `mod` inside a block that is not a module, an `include!` in code, and an unbalanced bracket are an
+//! error naming the file and line, never a guess. A product module whose file is missing is not an error: there is
+//! nothing to read. A product module with two candidate files records both (stricter than guessing; rustc rejects
+//! that tree with E0761).
 //!
 //! The same bytes are in three files: `crates/hoh-core/src/source_tree.rs` for hoh-core's unit tests,
 //! `crates/hoh-app/src/host/source_tree.rs` for hoh-app's unit tests and `crates/hoh-app/tests/common/source_tree.rs`
@@ -239,6 +250,20 @@ fn module_decls(file: &Path, text: &str) -> Result<Vec<Decl>, String> {
             i += text[i..].chars().next().map_or(1, char::len_utf8);
             continue;
         };
+        // `include!(...)` splices a file this scan never reads. A comment or a string was skipped above.
+        // `include != ...` is not that macro: the `!` must open a macro delimiter.
+        if word == "include" {
+            let bang = trivia_end(text, end);
+            if b.get(bang) == Some(&b'!') {
+                let delim = trivia_end(text, bang + 1);
+                if matches!(b.get(delim), Some(b'(' | b'{' | b'[')) {
+                    return Err(format!(
+                        "{}: `include!` in code: the file it compiles is not in this tree",
+                        at(i)
+                    ));
+                }
+            }
+        }
         if word == "pub" {
             // A visibility keeps the attributes ahead: `pub`, `pub(crate)`, `pub(in path)`.
             let after = trivia_end(text, end);
@@ -286,12 +311,19 @@ fn module_decls(file: &Path, text: &str) -> Result<Vec<Decl>, String> {
         if inline {
             blocks.push(Block::Module(name, test));
         } else if blocks.iter().any(|block| matches!(block, Block::Other(_))) {
-            if test {
-                return Err(format!(
+            // Test cfg or not: a declaration this scan cannot place at module level is one it has not seen
+            // (DC-GTM-1). The test-cfg wording stays, so the existing fail-closed pin still matches.
+            return Err(if test {
+                format!(
                     "{}: test module `{name}` declared out of line inside a block that is not a module",
                     at(i)
-                ));
-            }
+                )
+            } else {
+                format!(
+                    "{}: `mod {name}` declared out of line inside a block that is not a module",
+                    at(i)
+                )
+            });
         } else {
             let mut dir = module_dir(file);
             for block in &blocks {
