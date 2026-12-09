@@ -46,7 +46,10 @@
       ],
       "timeout_seconds": 3600,
       "artifacts": [
-        "test-results.jsonl"
+        "test-results.jsonl",
+        "m4-measurements.json",
+        "m4-environment.json",
+        "m4-samples.jsonl"
       ]
     },
     "recovery": {
