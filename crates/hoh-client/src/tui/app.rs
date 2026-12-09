@@ -8,6 +8,7 @@
 //! 10) the run's events are shown and counted on the status bar, and the choice also offers "暂停" and "取消任务".
 
 mod bindings;
+mod timeline_view;
 
 use super::actions::{ACTIONS, Action};
 use super::editor::{Editor, cells as grapheme_cells};
@@ -1187,6 +1188,7 @@ enum View {
     Workspace,
     Team,
     Focus,
+    Timeline,
 }
 
 /// One overlay. Draw order is this stack from bottom to top, and the last entry owns keys
@@ -1471,6 +1473,7 @@ pub struct App {
     resources: hoh_core::resource_bundle::Bundle,
     global_root: Option<Option<std::path::PathBuf>>,
     view: View,
+    timeline: timeline_view::State,
     /// Three columns only after the user picks 分屏. Returning to the Workspace clears it.
     split: bool,
     /// The pinned Focus target. None until the user picks one. A shared agent never fills this in,
@@ -1624,6 +1627,7 @@ impl App {
             resources: hoh_core::resource_bundle::Bundle::current(),
             global_root: None,
             view: View::Workspace,
+            timeline: timeline_view::State::default(),
             split: false,
             focus_target: None,
             focus_view: None,
@@ -1686,9 +1690,13 @@ impl App {
         let mut app = App::new(name, History::load(project));
         app.mode = mode_of(project);
         app.root = Some(project.to_path_buf());
-        if let Err(error) = app.reload_ui() {
-            app.say(format!("REQ-018 配置无效：{error}"));
-            app.configuration_error = Some(error);
+        match app.reload_ui() {
+            Ok(config) if config.ui.view == "timeline" => app.enter_timeline(),
+            Ok(_) => {}
+            Err(error) => {
+                app.say(format!("REQ-018 配置无效：{error}"));
+                app.configuration_error = Some(error);
+            }
         }
         app
     }
@@ -1990,6 +1998,9 @@ impl App {
             task_roles: std::collections::BTreeMap::new(),
             attempts: std::collections::BTreeMap::new(),
         });
+        if self.timeline_active() {
+            self.timeline_attach(run_id);
+        }
         self.pending_inputs_page = None;
         self.focus_target = None;
         self.focus_view = None;
@@ -3399,7 +3410,9 @@ impl App {
             return;
         }
         self.pop_layer(Layer::RejectNote);
-        let show = !self.question_options().is_empty() && self.editor_on_screen();
+        let show = !self.timeline_active()
+            && !self.question_options().is_empty()
+            && self.editor_on_screen();
         if show {
             self.place_above_slash(Layer::Question);
         } else {
@@ -4735,7 +4748,16 @@ impl App {
 
     /// One action of the registry. No wildcard arm: every variant is handled here.
     fn apply_action(&mut self, action: Action) {
+        if self.timeline_active()
+            && matches!(
+                action,
+                Action::Workspace | Action::Team | Action::Focus | Action::FocusSession
+            )
+        {
+            self.pop_layer(Layer::Body);
+        }
         match action {
+            Action::Timeline => self.enter_timeline(),
             Action::Workspace => {
                 self.view = View::Workspace;
                 self.split = false;
@@ -5205,6 +5227,9 @@ impl App {
     /// Typed blocks for the main pane. Run, anchor, focus and drawer rows are prefixes. The
     /// latest unsettled exchange is one block of its own text, not a pair of message indexes.
     fn body_blocks(&self, with_focus: bool) -> Vec<BodyBlock> {
+        if self.timeline_active() {
+            return self.timeline_blocks();
+        }
         let mut blocks = Vec::new();
         if self.run.is_none() {
             if self.runs.is_empty() {
@@ -5384,7 +5409,11 @@ impl App {
             Constraint::Length(1),
         ])
         .areas(area);
-        let (_, panes) = columns(area.width, self.split, self.view != View::Workspace);
+        let (_, panes) = columns(
+            area.width,
+            self.split,
+            matches!(self.view, View::Team | View::Focus),
+        );
         // The detail pane is wide enough for a session id (`world-<uuid>-<role>`).
         let areas: Vec<Rect> = match panes {
             1 => vec![body],
@@ -5509,7 +5538,11 @@ impl App {
             self.baseline()
         );
         if planned.top.width >= 80 {
-            let (label, _) = columns(planned.top.width, self.split, self.view != View::Workspace);
+            let (label, _) = columns(
+                planned.top.width,
+                self.split,
+                matches!(self.view, View::Team | View::Focus),
+            );
             head = format!("布局 {label} │{head}");
         }
         frame.render_widget(Paragraph::new(head).style(bar), planned.top);
@@ -5536,6 +5569,17 @@ impl App {
             Paragraph::new(Line::from(vec![Span::raw(prompt), Span::raw(visible)])),
             planned.editor,
         );
+        let navigation_hint = if self.timeline_active() {
+            format!(
+                "↑↓ 选择 · Esc 工作区 · {} 命令面板",
+                self.key_hint(Action::PaletteOpen, crate::keymap::Scope::List)
+            )
+        } else {
+            format!(
+                "Enter 发送 · ↑↓ 历史 · {} 搜索",
+                self.key_hint(Action::HistorySearch, crate::keymap::Scope::Editor)
+            )
+        };
         let line = match (&self.picker, &self.run) {
             (Some(picker), _) => format!(
                 " 选择 Run │ ↑↓ 选择 · Enter 附着 · Esc {}",
@@ -5554,17 +5598,15 @@ impl App {
                     waiting => format!(" · 证明等待 {waiting}"),
                 };
                 format!(
-                    " {} │ 事件 {} · #{}{stale}{degraded}{held} │ Enter 发送 · ↑↓ 历史 · {} 搜索 · Ctrl+C 清空/退出",
+                    " {} │ 事件 {} · #{}{stale}{degraded}{held} │ {navigation_hint} · Ctrl+C 清空/退出",
                     self.mode(),
                     run.events,
                     run.last,
-                    self.key_hint(Action::HistorySearch, crate::keymap::Scope::Editor),
                 )
             }
             (None, None) => format!(
-                " {} │ host 已连接 │ Enter 发送 · ↑↓ 历史 · {} 搜索 · Ctrl+C 清空/退出",
+                " {} │ host 已连接 │ {navigation_hint} · Ctrl+C 清空/退出",
                 self.mode(),
-                self.key_hint(Action::HistorySearch, crate::keymap::Scope::Editor),
             ),
         };
         if planned.status_bar.height > 0 {

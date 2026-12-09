@@ -18,6 +18,47 @@ fn capture(name: &str, session: &Session) -> R {
 }
 
 #[cfg(debug_assertions)]
+fn capture_f13_facts(host: &hoh_app::host::Host, fixture: &f13::F13, name: &str) -> R {
+    let events = host.store().reader()?.events_after(fixture.after, 100)?;
+    let events: Vec<_> = events
+        .into_iter()
+        .filter(|event| event.seq <= fixture.seqs[11])
+        .collect();
+    assert_eq!(
+        events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        fixture.seqs,
+        "F13 oracle must equal the host's committed facts"
+    );
+    if let Some(directory) = std::env::var_os("HOH_EVIDENCE_DIR") {
+        let directory = std::path::PathBuf::from(directory).join("s5-facts");
+        std::fs::create_dir_all(&directory)?;
+        let events: Vec<_> = events
+            .into_iter()
+            .map(|event| {
+                serde_json::json!({
+                    "seq": event.seq, "event_id": event.event_id, "project_id": event.project_id,
+                    "run_id": event.run_id, "kind": event.kind, "payload": event.payload,
+                    "created_at": event.created_at,
+                })
+            })
+            .collect();
+        let facts = serde_json::json!({
+            "source": "committed host facts from the shared S2 F13 producers",
+            "mode": "product", "live_model_calls": false,
+            "r1": fixture.r1, "r2": fixture.r2, "spec_id": fixture.spec_id,
+            "candidate_id": fixture.candidate, "evidence_id": fixture.evidence,
+            "after": fixture.after, "seqs": fixture.seqs, "events": events,
+            "commands_posted": host.commands_posted(),
+        });
+        std::fs::write(
+            directory.join(format!("{name}.json")),
+            serde_json::to_vec_pretty(&facts)?,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
 fn shared<T>(result: f13::R<T>) -> R<T> {
     result.map_err(|error| error as Box<dyn std::error::Error>)
 }
@@ -59,7 +100,11 @@ fn f13_cells(screen: &str, fixture: &f13::F13) -> Vec<i64> {
 fn expect_f13(session: &Session, fixture: &f13::F13, indices: &[usize]) -> R<String> {
     let want = f13::pick(&fixture.seqs, indices);
     pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
-        f13_cells(s, fixture) == want
+        f13_cells(s, fixture) == want && !s.contains(" · stale")
+    })
+    .map_err(|error| {
+        format!("F13 cells must equal indices {indices:?} / committed seqs {want:?}: {error}")
+            .into()
     })
 }
 
@@ -87,6 +132,7 @@ fn test_013_01_f13_project_iteration_and_attempt_cells() -> R {
         let mut fixture =
             shared(runtime.block_on(f13::F13::through_eight(&host, &project, &index)))?;
         shared(runtime.block_on(fixture.through_twelve(&host)))?;
+        capture_f13_facts(&host, &fixture, "levels-f13-through-twelve")?;
         let events = host.store().reader()?.events_after(fixture.after, 50)?;
         assert_eq!(
             events
@@ -120,6 +166,17 @@ fn test_013_01_f13_project_iteration_and_attempt_cells() -> R {
             "I1 filter must be visible: {iteration_screen}"
         );
         capture("levels-iteration", &session)?;
+        // Select another real Run, then return to R1/I1. CR-028 gives a Run-scoped
+        // unknown kind an Iteration layer: F13 #12 belongs to R2/I2.
+        session.pty.send(b"r")?;
+        let r2_iteration = hoh_core::ids::child_id(&fixture.r2, "iteration/1");
+        pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+            s.contains(&format!("Run {}", fixture.r2)) && s.contains(&r2_iteration)
+        })?;
+        expect_f13(&session, &fixture, &[12])?;
+        capture("levels-other-run", &session)?;
+        session.pty.send(b"r")?;
+        expect_f13(&session, &fixture, &[2, 5, 6, 7, 8, 9])?;
         session.pty.send(b"a")?;
         let agent_screen = expect_f13(&session, &fixture, &[3, 4])?;
         assert!(
@@ -166,6 +223,91 @@ fn anchor_line(screen: &str) -> String {
         .find(|line| line.starts_with("锚 "))
         .unwrap_or("")
         .to_owned()
+}
+
+#[cfg(debug_assertions)]
+fn timeline_rows(screen: &str) -> Vec<&str> {
+    screen
+        .lines()
+        .map(|line| line.trim().trim_start_matches('>').trim())
+        .filter(|line| line.starts_with('#'))
+        .collect()
+}
+
+#[cfg(debug_assertions)]
+fn filter_rows(screen: &str) -> Vec<&str> {
+    screen
+        .lines()
+        .filter(|line| {
+            ["Timeline ", "Run ", "Iteration ", "Agent "]
+                .iter()
+                .any(|prefix| line.starts_with(*prefix))
+        })
+        .collect()
+}
+
+/// The selected level and identities, without the header's seq and stale mark.
+#[cfg(debug_assertions)]
+fn filter_identity(screen: &str) -> Vec<String> {
+    filter_rows(screen)
+        .into_iter()
+        .map(|line| match line.strip_prefix("Timeline ") {
+            Some(rest) => format!("Timeline {}", rest.split_whitespace().next().unwrap_or("")),
+            None => line.to_owned(),
+        })
+        .collect()
+}
+
+/// Wait until the reconnected screen equals the continuous one. On timeout, name the first
+/// difference in a fixed order: filter, duplicated block, missing F13 member, other rows, stale.
+#[cfg(debug_assertions)]
+fn recovered_like(
+    session: &Session,
+    fixture: &f13::F13,
+    direct: &str,
+    indices: &[usize],
+) -> R<String> {
+    let want = f13::pick(&fixture.seqs, indices);
+    let end = std::time::Instant::now() + WAIT;
+    loop {
+        let screen = pty::snapshot(&session.pty.output(), 32, 120)?;
+        if !screen.contains(" · stale")
+            && filter_rows(&screen) == filter_rows(direct)
+            && timeline_rows(&screen) == timeline_rows(direct)
+            && f13_cells(&screen, fixture) == want
+        {
+            return Ok(screen);
+        }
+        if std::time::Instant::now() > end {
+            assert_eq!(
+                filter_identity(&screen),
+                filter_identity(direct),
+                "reconnect resets the filter:\n{screen}"
+            );
+            let seqs: Vec<&str> = timeline_rows(&screen)
+                .into_iter()
+                .filter_map(|row| row.split_whitespace().next())
+                .collect();
+            let unique: std::collections::BTreeSet<&str> = seqs.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                seqs.len(),
+                "reconnect duplicates a block:\n{screen}"
+            );
+            assert_eq!(
+                f13_cells(&screen, fixture),
+                want,
+                "reconnect drops F13 members:\n{screen}"
+            );
+            assert_eq!(
+                timeline_rows(&screen),
+                timeline_rows(direct),
+                "reconnect list differs from the continuous read:\n{screen}"
+            );
+            return Err(format!("reconnect never left stale:\n{screen}").into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// The S4 debug drop/hold/replay mechanism, on the same real F13 as a continuously attached reader.
@@ -245,6 +387,7 @@ fn test_013_01_reconnect_keeps_filter_anchor_and_all_f13_members() -> R {
         );
         pty::screen_until(&recovering.pty, 32, 120, WAIT, |s| s.contains("stale"))?;
         shared(runtime.block_on(fixture.through_twelve(&host)))?;
+        capture_f13_facts(&host, &fixture, "reconnect-f13-through-twelve")?;
         expect_f13(&continuous, &fixture, &[2, 5, 6, 7, 8, 9])?;
         // The one file this test created is the S4 reader gate; remove exactly that path.
         std::fs::remove_file(&gate)?;
@@ -266,8 +409,14 @@ fn test_013_01_reconnect_keeps_filter_anchor_and_all_f13_members() -> R {
         })?;
         assert_eq!(anchor_line(&replayed), saved, "redelivery keeps the anchor");
         std::fs::remove_file(&replay)?;
-        let recovered = expect_f13(&recovering, &fixture, &[2, 5, 6, 7, 8, 9])?;
         let direct = expect_f13(&continuous, &fixture, &[2, 5, 6, 7, 8, 9])?;
+        let recovered = recovered_like(&recovering, &fixture, &direct, &[2, 5, 6, 7, 8, 9])?;
+        assert_eq!(
+            timeline_rows(&recovered),
+            timeline_rows(&direct),
+            "the complete visible list, including non-F13 rows, must equal a continuous read"
+        );
+        assert_eq!(filter_rows(&recovered), filter_rows(&direct));
         assert_eq!(
             anchor_line(&recovered),
             saved,
@@ -283,11 +432,22 @@ fn test_013_01_reconnect_keeps_filter_anchor_and_all_f13_members() -> R {
                 "reconnect must not reset the I1 filter: {screen}"
             );
         }
-        // Cross-Run Project facts 10 and 12 must also arrive; a Run-only SSE cannot prove this.
+        // Project reads must also include the cross-Run facts 10 and 12.
+        let mut project_screens = Vec::new();
         for session in [&mut continuous, &mut recovering] {
             session.pty.send(b"p")?;
-            expect_f13(session, &fixture, &[1, 5, 7, 8, 9, 10, 12])?;
+            project_screens.push(expect_f13(session, &fixture, &[1, 5, 7, 8, 9, 10, 12])?);
         }
+        assert_eq!(
+            timeline_rows(&project_screens[0]),
+            timeline_rows(&project_screens[1])
+        );
+        assert_eq!(
+            filter_rows(&project_screens[0]),
+            filter_rows(&project_screens[1])
+        );
+        capture("reconnect-direct-project", &continuous)?;
+        capture("reconnect-recovered-project", &recovering)?;
         assert_eq!(
             host.commands_posted(),
             before_posts,
@@ -334,9 +494,14 @@ fn test_013_01_configured_timeline_and_palette_entry_are_read_only() -> R {
             screen.contains("Timeline") && screen.contains("Project"),
             "ui.view=timeline must show the Project filter bar at 120x32:\n{screen}"
         );
+        assert!(screen.contains("↑↓ 选择") && !screen.contains("Enter 发送"));
         let before = host.commands_posted();
+        session.pty.send(b"R")?;
+        session.pty.drained(WAIT)?;
         session.pty.send(b"\x10")?;
-        pty::screen_until(&session.pty, 32, 120, WAIT, |s| s.contains("命令面板"))?;
+        pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+            s.contains("命令面板 · ↑↓ 选择")
+        })?;
         // Workspace is the first registry action; Timeline is appended, retaining all old indices.
         session.pty.send(b"\r")?;
         session.pty.drained(WAIT)?;
@@ -349,9 +514,45 @@ fn test_013_01_configured_timeline_and_palette_entry_are_read_only() -> R {
             s.contains("Timeline") && s.contains("Project")
         })?;
         assert!(
-            !screen.contains("命令面板"),
+            !screen.contains("命令面板 · ↑↓ 选择"),
             "palette action must enter Timeline: {screen}"
         );
+        capture("palette-entry", &session)?;
+        // A view change must release Timeline's body key owner before the editor is shown again.
+        for other_view in [1, 2, 10] {
+            session.pty.send(b"\x10")?;
+            pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+                s.contains("命令面板 · ↑↓ 选择")
+            })?;
+            for _ in 0..other_view {
+                session.pty.send(b"\x1b[B")?;
+            }
+            session.pty.send(b"\r")?;
+            session.pty.drained(WAIT)?;
+            session.pty.send(b"\x10")?;
+            pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+                s.contains("命令面板 · ↑↓ 选择")
+            })?;
+            session.pty.send(b"\r")?;
+            session.pty.send(b"timeline-return-draft")?;
+            pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+                s.contains("> timeline-return-draft")
+            })?;
+            session.pty.send(b"\x03")?; // clear the unsent draft
+            session.pty.send(b"\x10")?;
+            for _ in 0..30 {
+                session.pty.send(b"\x1b[B")?;
+            }
+            session.pty.send(b"\r")?;
+            pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+                s.contains("Timeline Project") && !s.contains("命令面板 · ↑↓ 选择")
+            })?;
+        }
+        capture("palette-return", &session)?;
+        session.pty.send(b"\x1b")?;
+        pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+            s.contains("host 已连接") && !s.contains("Timeline")
+        })?;
         assert_eq!(host.commands_posted(), before, "navigation must not POST");
         assert_eq!(session.detach()?, Some(0));
         Ok(())

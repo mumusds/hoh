@@ -1,4 +1,4 @@
-//! One worker thread owns every command POST (ADR-041 S4, decision 30).
+//! One worker thread owns command POSTs and Timeline GETs (ADR-041 S4, decision 30).
 //!
 //! The draw loop sends a [`Job`] and keeps polling the terminal. It never joins this thread:
 //! joining would wait out `busy_timeout` or the ten-second retry window, and detach would miss
@@ -25,6 +25,8 @@ pub(super) struct Endpoint {
 pub(super) enum Work {
     Bound(Request),
     Control(String),
+    /// A read-only Timeline snapshot on the existing worker.
+    Timeline(crate::timeline::TimelineQuery),
 }
 
 /// One command submission, named by the exchange its effect answers.
@@ -47,6 +49,7 @@ pub(super) struct Effect {
 
 /// The HTTP result, with no `App` and no terminal handle.
 pub(super) enum Done {
+    Timeline(Result<crate::timeline::TimelineFold, String>),
     Start(Result<String, Failure>),
     SetMode {
         mode: String,

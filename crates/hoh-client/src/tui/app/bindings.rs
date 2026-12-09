@@ -285,6 +285,10 @@ impl App {
     }
 
     pub(super) fn body_key(&mut self, key: KeyEvent) {
+        if self.timeline_active() {
+            self.timeline_key(key);
+            return;
+        }
         let below = self.stack.iter().rev().nth(1).copied();
         if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter)
             && matches!(below, Some(Layer::Team | Layer::Focus))

@@ -1250,6 +1250,7 @@ fn a_links_get_answered_403_goes_once_more_to_the_host_found_again() -> crate::c
     ))?;
     let (_events_in, events) = std::sync::mpsc::channel();
     let link = super::Link {
+        project_events: false,
         host: Arc::new(Mutex::new(stale.clone())),
         project: project.clone(),
         run_id: "R".to_owned(),
@@ -6224,6 +6225,7 @@ fn reviewer_r2_new_page_must_not_evict_seed_of_recent_live_input() {
 fn s4_manual_link(dir: &std::path::Path) -> (super::Link, std::sync::mpsc::Sender<super::Got>) {
     let (send, events) = std::sync::mpsc::channel();
     let link = super::Link {
+        project_events: false,
         host: std::sync::Arc::new(std::sync::Mutex::new(crate::client::HostInfo {
             pid: 1,
             socket: dir.join("no-host.sock"),
@@ -9060,7 +9062,7 @@ fn s5_a_failure_refuses_the_submission_it_names() {
 
 /// The palette rows the S5 registry must give, in order, written from CR-028 §4 and CTO Q13/Q14
 /// (the first five keep ADR-041 decision 2's order), not read from the registry.
-const S5_PALETTE: [&str; 21] = [
+const S5_PALETTE: [&str; 22] = [
     "工作区",
     "团队",
     "聚焦",
@@ -9082,6 +9084,7 @@ const S5_PALETTE: [&str; 21] = [
     "列表搜索",
     "帮助",
     "切换焦点",
+    "Timeline 时间线",
 ];
 
 /// The palette row of each action. No wildcard arm: a new `Action` fails to compile here until
@@ -9110,6 +9113,7 @@ fn s5_row_of(action: super::actions::Action) -> usize {
         Action::ListSearch => 18,
         Action::Help => 19,
         Action::FocusNext => 20,
+        Action::Timeline => 21,
     }
 }
 
