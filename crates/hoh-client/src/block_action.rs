@@ -47,7 +47,7 @@
 //!   grapheme pass), and relocating to a stable position walks grapheme indices up to that offset.
 //!   A host-side search with forward-only cursors needs its own backward-window design.
 //! - [`SearchState`] keeps its fields private and exposes them through accessors; a later slice
-//!   reads the match position through [`SearchMatch::byte_in_grapheme"] and the accessors
+//!   reads the match position through [`SearchMatch::byte_in_grapheme`] and the accessors
 //!   (M4T05S0-F2-R1).
 //!
 //! Version and replay precondition (M4T05S0-004):
