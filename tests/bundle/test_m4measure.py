@@ -4188,6 +4188,382 @@ class SampleEvaluation(unittest.TestCase):
         self.assertEqual(derive.evaluate('sse_conflict',[],conflict)['status'],'PASS')
         self.assertEqual(derive.evaluate('sse_conflict',[],dict(conflict,http_status=200))['status'],'FAIL')
 
+class TerminalLatencyJudgement(unittest.TestCase):
+    """M4-T10 S0 (a): p95 of outer-terminal clock samples per terminal size (AC-015-05, AC-064-02; p95 = ascending rank
+    ceil(0.95 N) from 1, CR-028 §5.1 and ADR-042 decision 2). Synthetic records: a component judgement, never a
+    release measurement."""
+    MS=1_000_000
+    RENDERER={'pid':4242,'start_time':777}
+
+    def samples(self,kind='input',latencies=None,sizes=('80x24','180x40'),**over):
+        latencies=[self.MS]*1000 if latencies is None else latencies
+        out=[]
+        for size in sizes:
+            for n,lat in enumerate(latencies):
+                s={'kind':kind,'size':size,'id':f'{size}/{n}','start_mono_ns':n*10**9,'visible_mono_ns':n*10**9+lat,
+                   'latency_ns':lat,'clock':'outer_pty','timer':{'pid':5151,'start_time':888}}
+                s.update(over);out.append(s)
+        return out
+
+    def judge(self,kind,samples,renderer=RENDERER):
+        import judge
+        return judge.terminal_p95(kind,samples,renderer)
+
+    def test_p95_rank_is_nearest_rank_ceil(self):
+        import judge,math
+        for n in range(1,200001):
+            if judge.p95_rank(n)!=math.ceil(n*.95):
+                self.fail(f'rank of {n}: {judge.p95_rank(n)} != ceil(0.95*{n})')
+        self.assertEqual(judge.p95([7]),7)
+        self.assertEqual(judge.p95([5,1,4,2,3]),5)  # ceil(4.75) = 5: the largest of five
+        self.assertEqual(judge.p95(list(range(1,21))),19)
+        self.assertEqual(judge.p95(list(range(1000,0,-1))),950)
+        with self.assertRaises(ValueError):judge.p95([])
+        limit=100*self.MS
+        at=[limit+1]*50+[limit]*950   # rank 950 is the last sample at the limit
+        self.assertEqual(self.judge('input',self.samples(latencies=at))['status'],'PASS')
+        over=[limit+1]*51+[limit]*949  # rank 950 is the first sample over it
+        decision=self.judge('input',self.samples(latencies=over))
+        self.assertEqual((decision['status'],decision['reason']),('FAIL','LATENCY'))
+        self.assertEqual(decision['sizes']['80x24'],{'count':1000,'p95_ns':limit+1})
+
+    def test_under_count_per_size_is_failure(self):
+        ok=self.samples()
+        self.assertEqual(self.judge('input',ok)['status'],'PASS')
+        decision=self.judge('input',[s for s in ok if s['id']!='80x24/999'])
+        self.assertEqual((decision['status'],decision['reason']),('FAIL','SAMPLE_COUNT'))
+        self.assertEqual((decision['counts'],decision['minimum']),({'80x24':999,'180x40':1000},1000))
+        decision=self.judge('event',self.samples('event',latencies=[self.MS]*999))
+        self.assertEqual((decision['reason'],decision['counts']),('SAMPLE_COUNT',{'80x24':999,'180x40':999}))
+        one_size=self.samples(sizes=('80x24',),latencies=[self.MS]*2000)
+        self.assertEqual(self.judge('input',one_size)['counts'],{'80x24':2000,'180x40':0})
+        self.assertEqual(self.judge('event',[])['reason'],'SAMPLE_COUNT')
+        dup=[dict(s,id='80x24/0') if s['id']=='80x24/1' else s for s in ok]
+        decision=self.judge('input',dup)
+        self.assertEqual((decision['reason'],decision['size']),('DUPLICATE_SAMPLE','80x24'))
+
+    def test_renderer_clock_is_refused(self):
+        for over,why in (({'clock':'renderer'},'label'),({'clock':None},'label'),
+                         ({'timer':dict(self.RENDERER)},'identity'),({'timer':None},'identity')):
+            with self.subTest(over=over):
+                samples=self.samples();samples[1500].update(over)
+                decision=self.judge('input',samples)
+                self.assertEqual((decision['status'],decision['reason'],decision['why']),('FAIL','RENDERER_CLOCK',why))
+        samples=self.samples();del samples[3]['clock']
+        self.assertEqual(self.judge('input',samples)['reason'],'RENDERER_CLOCK')
+        # The renderer's pid number with another start time is another process (pid reuse), not the renderer.
+        self.assertEqual(self.judge('input',self.samples(timer={'pid':4242,'start_time':778}))['status'],'PASS')
+        for renderer in (None,{},{'pid':4242},{'pid':True,'start_time':777}):
+            with self.subTest(renderer=renderer):
+                self.assertEqual(self.judge('input',self.samples(),renderer)['reason'],'OBSERVATION_INVALID')
+
+    def test_input_and_event_limits(self):
+        self.assertEqual(self.judge('input',self.samples())
+                         ,{'status':'PASS','kind':'input','limit_ns':100*self.MS,
+                           'sizes':{'80x24':{'count':1000,'p95_ns':self.MS},'180x40':{'count':1000,'p95_ns':self.MS}}})
+        self.assertEqual(self.judge('input',self.samples(latencies=[100*self.MS]*1000))['status'],'PASS')
+        decision=self.judge('input',self.samples(latencies=[100*self.MS+1]*1000))
+        self.assertEqual((decision['reason'],decision['limit_ns']),('LATENCY',100*self.MS))
+        self.assertEqual(self.judge('event',self.samples('event',latencies=[100*self.MS+1]*1000))['status'],'PASS')
+        self.assertEqual(self.judge('event',self.samples('event',latencies=[500*self.MS]*1000))['status'],'PASS')
+        decision=self.judge('event',self.samples('event',latencies=[500*self.MS+1]*1000))
+        self.assertEqual((decision['reason'],decision['limit_ns']),('LATENCY',500*self.MS))
+        mixed=self.samples(sizes=('80x24',))+self.samples(sizes=('180x40',),latencies=[100*self.MS+1]*1000)
+        decision=self.judge('input',mixed)
+        self.assertEqual(decision['reason'],'LATENCY')
+        self.assertEqual(decision['sizes'],{'80x24':{'count':1000,'p95_ns':self.MS},'180x40':{'count':1000,'p95_ns':100*self.MS+1}})
+        self.assertEqual(self.judge('render',self.samples('render'))['reason'],'KIND_UNKNOWN')
+        self.assertEqual(self.judge('input',self.samples('event'))['reason'],'SAMPLE_INVALID')
+
+    def test_malformed_samples_fail(self):
+        cases=[({'latency_ns':True},'SAMPLE_INVALID'),({'latency_ns':1.0},'SAMPLE_INVALID'),({'size':'100x30'},'SAMPLE_INVALID'),
+               ({'id':True},'SAMPLE_INVALID'),({'id':None},'SAMPLE_INVALID'),({'timer':{'pid':5151}},'RENDERER_CLOCK'),
+               ({'start_mono_ns':5*10**9,'visible_mono_ns':0,'latency_ns':-5*10**9},'CLOCK_ORDER'),({'latency_ns':7},'LATENCY_INVALID')]
+        for over,reason in cases:
+            with self.subTest(over=over):
+                samples=self.samples();samples[3].update(over)
+                self.assertEqual(self.judge('input',samples)['reason'],reason)
+        missing=self.samples();del missing[3]['visible_mono_ns']
+        self.assertEqual(self.judge('input',missing)['reason'],'OBSERVATION_INVALID')
+        self.assertEqual(self.judge('input',self.samples()+['x'])['reason'],'SAMPLE_INVALID')
+        self.assertEqual(self.judge('input',None)['reason'],'OBSERVATION_INVALID')
+
+
+class RssJudgement(unittest.TestCase):
+    """M4-T10 S0 (b): AC-064-02 RSS bounds from recorded VmRSS ticks (CR-028 §5.1 观测与计数: host and TUI recorded
+    separately, idle host+TUI <= 150 MiB, active each <= 256 MiB, VmRSS from /proc/<pid>/status and never
+    memory.current; table: 活动60s、idle10s，100ms采样). Synthetic records."""
+    MIB=1024  # KiB per MiB: /proc/<pid>/status reports VmRSS in kB
+    STEP=100_000_000
+
+    def ticks(self,idle=(70*1024,70*1024),active=(200*1024,200*1024),n_idle=100,n_active=600,idle_step=STEP,active_step=STEP):
+        out,t=[],10**9
+        for phase,(host,tui),n,step in (('idle',idle,n_idle,idle_step),('active',active,n_active,active_step)):
+            for _ in range(n):
+                out.append({'phase':phase,'t_mono_ns':t,'source':'proc_status_vmrss',
+                            'host':{'pid':300,'start_time':30,'vm_rss_kib':host},'tui':{'pid':400,'start_time':40,'vm_rss_kib':tui}})
+                t+=step
+        return out
+
+    def judge(self,ticks):
+        import judge
+        return judge.rss_bounds(ticks)
+
+    def test_idle_total_and_active_each_are_not_swapped(self):
+        M=self.MIB
+        self.assertEqual(self.judge(self.ticks()),{'status':'PASS',
+            'idle':{'count':100,'span_ns':9_900_000_000,'max_gap_ns':self.STEP,'max_total_kib':140*M,'max_host_kib':70*M,'max_tui_kib':70*M},
+            'active':{'count':600,'span_ns':59_900_000_000,'max_gap_ns':self.STEP,'max_host_kib':200*M,'max_tui_kib':200*M},
+            'identities':{'host':[[300,30]],'tui':[[400,40]]}})
+        self.assertEqual(self.judge(self.ticks(idle=(75*M,75*M)))['status'],'PASS')
+        decision=self.judge(self.ticks(idle=(75*M,75*M+1)))
+        self.assertEqual((decision['status'],decision['reason'],decision['max_total_kib']),('FAIL','RSS_IDLE',150*M+1))
+        self.assertEqual(self.judge(self.ticks(idle=(140*M,20*M)))['reason'],'RSS_IDLE')
+        ticks=self.ticks();ticks[50]['tui']['vm_rss_kib']=81*M
+        self.assertEqual(self.judge(ticks)['reason'],'RSS_IDLE')
+        self.assertEqual(self.judge(self.ticks(active=(256*M,256*M)))['status'],'PASS')
+        decision=self.judge(self.ticks(active=(10*M,256*M+1)))
+        self.assertEqual((decision['reason'],decision['role'],decision['max_kib']),('RSS_ACTIVE','tui',256*M+1))
+        self.assertEqual(self.judge(self.ticks(active=(256*M+1,10*M)))['role'],'host')
+
+    def test_memory_current_is_not_rss(self):
+        for source in ('cgroup_memory_current','memory.current',None):
+            with self.subTest(source=source):
+                ticks=self.ticks();ticks[0]['source']=source
+                self.assertEqual(self.judge(ticks)['reason'],'RSS_SOURCE')
+        ticks=self.ticks();del ticks[699]['source']
+        self.assertEqual(self.judge(ticks)['reason'],'RSS_SOURCE')
+
+    def test_missing_or_malformed_ticks_fail(self):
+        for role in ('host','tui'):
+            with self.subTest(role=role):
+                ticks=self.ticks();del ticks[10][role]
+                decision=self.judge(ticks)
+                self.assertEqual((decision['reason'],decision['role']),('RSS_SAMPLE_MISSING',role))
+                ticks=self.ticks();ticks[10][role]=None
+                self.assertEqual(self.judge(ticks)['reason'],'RSS_SAMPLE_MISSING')
+        for field,value in (('vm_rss_kib','1024'),('vm_rss_kib',True),('vm_rss_kib',0),('vm_rss_kib',-1),('pid',0),('start_time',None)):
+            with self.subTest(field=field,value=value):
+                ticks=self.ticks();ticks[10]['host'][field]=value
+                self.assertEqual(self.judge(ticks)['reason'],'SAMPLE_INVALID')
+        ticks=self.ticks();ticks[10]['t_mono_ns']=ticks[9]['t_mono_ns']
+        self.assertEqual(self.judge(ticks)['reason'],'SAMPLE_INVALID')
+        ticks=self.ticks();ticks[10]['phase']='warm'
+        self.assertEqual(self.judge(ticks)['reason'],'SAMPLE_INVALID')
+        self.assertEqual(self.judge(self.ticks()+['x'])['reason'],'SAMPLE_INVALID')
+        self.assertEqual(self.judge([])['reason'],'RSS_COVERAGE')
+        self.assertEqual(self.judge(None)['reason'],'OBSERVATION_INVALID')
+
+    def test_coverage_follows_the_sampling_plan(self):
+        decision=self.judge(self.ticks(n_idle=99,idle_step=102_000_000))  # 99 ticks over 9.996 s
+        self.assertEqual((decision['reason'],decision['phase'],decision['count']),('RSS_COVERAGE','idle',99))
+        decision=self.judge(self.ticks(idle_step=50_000_000))  # 100 ticks over 4.95 s
+        self.assertEqual((decision['reason'],decision['phase'],decision['span_ns']),('RSS_COVERAGE','idle',4_950_000_000))
+        decision=self.judge(self.ticks(n_active=599,active_step=102_000_000))
+        self.assertEqual((decision['reason'],decision['phase'],decision['count']),('RSS_COVERAGE','active',599))
+        decision=self.judge(self.ticks(active_step=99_000_000))  # 600 ticks over 59.301 s
+        self.assertEqual((decision['reason'],decision['phase']),('RSS_COVERAGE','active'))
+        self.assertEqual(self.judge(self.ticks(n_active=0))['reason'],'RSS_COVERAGE')
+        self.assertEqual(self.judge(self.ticks(n_idle=0))['reason'],'RSS_COVERAGE')
+
+    def test_host_restart_is_a_new_identity(self):
+        ticks=self.ticks()
+        for t in ticks[400:]:t['host']=dict(t['host'],pid=301,start_time=31)
+        decision=self.judge(ticks)
+        self.assertEqual(decision['status'],'PASS')
+        self.assertEqual(decision['identities'],{'host':[[300,30],[301,31]],'tui':[[400,40]]})
+
+
+class CoalesceJudgement(unittest.TestCase):
+    """M4-T10 S0 (c): AC-015-05 coalescing windows from recorded window records: each closes at 50 ms or 16 KiB,
+    whichever first; tool/decision/acceptance counts complete; no lost keys or duplicate submits (CR-028 §5.1 table
+    最长50 ms或16 KiB先到). Synthetic records."""
+    MS=1_000_000
+
+    def windows(self,n=30,duration=10*MS,size=4096):
+        out=[]
+        for i in range(n):
+            opened=i*100*self.MS
+            out.append({'opened_mono_ns':opened,'closed_mono_ns':opened+duration,'bytes':size,
+                        'key_events':{'tool':int(i%3==0),'decision':int(i%3==1),'acceptance':int(i%3==2)}})
+        return out
+
+    def facts(self,**over):
+        keys=[f'k{i}' for i in range(50)]
+        f={'key_events':{'tool':10,'decision':10,'acceptance':10},'keys_sent':keys,'keys_seen':list(keys),
+           'submits_sent':['s0','s1'],'submits_committed':['s0','s1']}
+        f.update(over);return f
+
+    def judge(self,windows,facts):
+        import judge
+        return judge.coalesce_windows(windows,facts)
+
+    def test_each_window_closes_at_fifty_ms_or_sixteen_kib(self):
+        self.assertEqual(self.judge(self.windows(),self.facts()),{'status':'PASS','windows':30,'max_duration_ns':10*self.MS,
+            'max_bytes':4096,'key_events':{'tool':10,'decision':10,'acceptance':10},'keys':50,'submits':2})
+        self.assertEqual(self.judge(self.windows(duration=50*self.MS,size=16384),self.facts())['status'],'PASS')
+        w=self.windows();w[7]['closed_mono_ns']=w[7]['opened_mono_ns']+50*self.MS+1
+        decision=self.judge(w,self.facts())
+        self.assertEqual((decision['reason'],decision['window'],decision['duration_ns']),('WINDOW_TIME',7,50*self.MS+1))
+        w=self.windows(duration=self.MS);w[8]['bytes']=16385
+        decision=self.judge(w,self.facts())
+        self.assertEqual((decision['reason'],decision['window'],decision['bytes']),('WINDOW_BYTES',8,16385))
+
+    def test_window_records_are_present_and_ordered(self):
+        self.assertEqual(self.judge([],self.facts())['reason'],'WINDOWS_MISSING')
+        def closed_first(w):w[4]['closed_mono_ns']=w[4]['opened_mono_ns']-1
+        def overlap(w):
+            w[3]['opened_mono_ns']=w[2]['closed_mono_ns']-1;w[3]['closed_mono_ns']=w[3]['opened_mono_ns']+self.MS
+        def bool_bytes(w):w[5]['bytes']=True
+        def negative_bytes(w):w[5]['bytes']=-1
+        def no_kind(w):del w[6]['key_events']['decision']
+        def bool_count(w):w[6]['key_events']['tool']=True
+        def not_a_record(w):w[6]='x'
+        for change in (closed_first,overlap,bool_bytes,negative_bytes,no_kind,bool_count,not_a_record):
+            with self.subTest(change=change.__name__):
+                w=self.windows();change(w)
+                self.assertEqual(self.judge(w,self.facts())['reason'],'WINDOW_INVALID')
+        touching=self.windows(duration=100*self.MS)  # the next window opens when the previous one closes
+        self.assertEqual(self.judge(touching,self.facts())['reason'],'WINDOW_TIME')
+        touching=self.windows(duration=50*self.MS)
+        for i,w in enumerate(touching):w['opened_mono_ns'],w['closed_mono_ns']=i*50*self.MS,(i+1)*50*self.MS
+        self.assertEqual(self.judge(touching,self.facts())['status'],'PASS')
+        self.assertEqual(self.judge(None,self.facts())['reason'],'OBSERVATION_INVALID')
+
+    def test_key_event_counts_are_complete(self):
+        w=self.windows();w[0]['key_events']['tool']=0
+        decision=self.judge(w,self.facts())
+        self.assertEqual((decision['reason'],decision['kind'],decision['expected'],decision['seen']),('KEY_EVENT_COUNT','tool',10,9))
+        w=self.windows();w[1]['key_events']['decision']=2
+        self.assertEqual(self.judge(w,self.facts())['seen'],11)
+        w=self.windows()
+        for x in w:x['key_events']['acceptance']=0
+        decision=self.judge(w,self.facts(key_events={'tool':10,'decision':10,'acceptance':0}))  # the boundary was never inserted
+        self.assertEqual((decision['reason'],decision['kind'],decision['expected']),('KEY_EVENT_COUNT','acceptance',0))
+        self.assertEqual(self.judge(self.windows(),self.facts(key_events={'tool':10,'decision':10}))['reason'],'OBSERVATION_INVALID')
+
+    def test_no_lost_keys_or_duplicate_submits(self):
+        keys=[f'k{i}' for i in range(50)]
+        cases=[({'keys_seen':keys[:-1]},'KEY_LOST'),({'keys_seen':keys+['k3']},'KEY_DUPLICATE'),
+               ({'keys_seen':keys+['zz']},'KEY_UNEXPECTED'),({'submits_committed':['s0']},'SUBMIT_LOST'),
+               ({'submits_committed':['s0','s1','s1']},'DUPLICATE_SUBMIT'),({'submits_committed':['s0','s1','s9']},'SUBMIT_UNEXPECTED'),
+               ({'keys_sent':[],'keys_seen':[]},'OBSERVATION_INVALID'),({'keys_sent':keys+['k0']},'OBSERVATION_INVALID'),
+               ({'submits_sent':['s0','s0']},'OBSERVATION_INVALID'),({'keys_seen':keys[:-1]+[True]},'OBSERVATION_INVALID')]
+        for over,reason in cases:
+            with self.subTest(over=over):
+                self.assertEqual(self.judge(self.windows(),self.facts(**over))['reason'],reason)
+        decision=self.judge(self.windows(),self.facts(submits_sent=[],submits_committed=[]))
+        self.assertEqual((decision['status'],decision['submits']),('PASS',0))
+
+
+class MeasuredRowShape(unittest.TestCase):
+    """M4-T10 S0 (d): the evaluated release row the T05/T07/T10 sub-cases will produce, in collect.py's shape (the
+    decision of derive.result plus test_id, subscenario, path) with the samples' digests, and its m4-measurements.json
+    `samples` descriptors (ADR-042 decision 5)."""
+    REF={'path':'m4/tui/input-80x24.jsonl','sha256':'0'*63+'a','lines':2000}
+
+    def test_row_carries_the_decision_and_the_sample_digests(self):
+        import derive,judge
+        row=judge.measured_row('TEST-015-05','input_p95','80x24',derive.result('PASS',kind='input',limit_ns=100_000_000),[self.REF])
+        self.assertEqual(row,{'status':'PASS','kind':'input','limit_ns':100_000_000,'test_id':'TEST-015-05',
+                              'subscenario':'input_p95','path':'80x24','samples':[self.REF]})
+        self.assertEqual(judge.descriptors(row),[{'subscenario':'input_p95','path':'80x24','file':self.REF['path'],
+                                                  'sha256':self.REF['sha256'],'lines':2000,'reason':None}])
+        failed=judge.measured_row('TEST-064-02','rss','idle',derive.result('FAIL','RSS_IDLE',max_total_kib=1),[self.REF])
+        self.assertEqual((failed['status'],failed['reason'],failed['max_total_kib'],failed['samples']),('FAIL','RSS_IDLE',1,[self.REF]))
+        self.assertEqual(judge.descriptors(failed)[0]['reason'],'RSS_IDLE')
+        early=judge.measured_row('TEST-064-02','rss','idle',derive.result('FAIL','RSS_COVERAGE'),[])
+        self.assertEqual(judge.descriptors(early),[{'subscenario':'rss','path':'idle','file':None,'sha256':None,'lines':0,
+                                                    'reason':'RSS_COVERAGE'}])
+        self.assertEqual(json.loads(json.dumps(row)),row)
+
+    def test_pass_without_sample_digests_is_failure(self):
+        import derive,judge
+        row=judge.measured_row('TEST-015-05','input_p95','80x24',derive.result('PASS'),[])
+        self.assertEqual((row['status'],row['reason'],row['samples']),('FAIL','SAMPLE_DIGEST_MISSING',[]))
+        bad=[dict(self.REF,path='/abs/x.jsonl'),dict(self.REF,path='m4/../x.jsonl'),dict(self.REF,path=''),
+             dict(self.REF,sha256='A'*64),dict(self.REF,sha256='0'*63),dict(self.REF,lines=True),dict(self.REF,lines=-1),
+             {'path':self.REF['path'],'sha256':self.REF['sha256']},dict(self.REF,extra=1),'x']
+        for ref in bad:
+            with self.subTest(ref=ref):
+                row=judge.measured_row('TEST-015-05','input_p95','80x24',derive.result('PASS'),[self.REF,ref])
+                self.assertEqual((row['status'],row['reason']),('FAIL','SAMPLE_REF_INVALID'))
+        row=judge.measured_row('TEST-015-05','input_p95','80x24',derive.result('FAIL','LATENCY'),[bad[0]])
+        self.assertEqual((row['status'],row['reason'],row['cause']),('FAIL','SAMPLE_REF_INVALID','LATENCY'))
+
+    def test_row_refuses_foreign_ids_tokens_and_statuses(self):
+        import derive,judge
+        with self.assertRaises(ValueError):
+            judge.measured_row('TEST-064-05','sse_fast','service',derive.result('PASS'),[self.REF])
+        for sub,path in (('Input','80x24'),('input_p95',''),('input p95','80x24'),('input_p95','80x24]'),(None,'80x24')):
+            with self.subTest(sub=sub,path=path),self.assertRaises(ValueError):
+                judge.measured_row('TEST-015-05',sub,path,derive.result('PASS'),[self.REF])
+        for decision in ({'status':'SKIPPED'},{'status':'PASS','reason':'X'},{'status':'FAIL'},
+                         {'status':'PASS','test_id':'TEST-015-05'},{'status':'PASS','samples':[]},None):
+            with self.subTest(decision=decision),self.assertRaises(ValueError):
+                judge.measured_row('TEST-015-05','input_p95','80x24',decision,[self.REF])
+
+
+class S0DeriveUnchanged(unittest.TestCase):
+    """M4-T10 S0 (2): S0 registers no release obligation and produces no release PASS. derive() gives the rows it gave
+    on main 908d812b before S0 (captured there: .hoh-dev/self-tests/m4t10/s0/baseline-derive-908d812b.txt). The
+    slice that delivers one of these obligations changes REQUIRED and this expectation in the same commit, on purpose."""
+    NOT_DELIVERED=('TEST-012-01','TEST-015-03','TEST-015-05','TEST-064-01','TEST-064-02')
+    WRAPPED={'wrapped':True,'reference':{'match':'hard'},'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
+    BASELINE=[('TEST-064-05','test_064_05_uncommitted_invisible','PASS',None),
+              ('TEST-064-05','test_064_05_byte_bounded_batches','PASS',None),
+              ('TEST-064-05','test_064_05_conflict_409','PASS',None),
+              ('TEST-064-05','test_064_05_env_mismatch_skipped_78','PASS',None),
+              ('TEST-064-01','test_064_01_busy','PASS',None),
+              ('TEST-064-01','test_064_01_noise','PASS',None),
+              ('TEST-064-01','test_064_01_cleanup','PASS',None),
+              ('TEST-064-05','m4_measure::test_064_05_sse_fast[service]','PASS',None),
+              ('TEST-064-05','m4_measure::test_064_05_sse_fast[scope]','PASS',None),
+              ('TEST-064-05','m4_measure::test_064_05_sse_slow[service]','PASS',None),
+              ('TEST-064-05','m4_measure::test_064_05_sse_slow[scope]','PASS',None),
+              ('TEST-064-05','m4_measure::test_064_05_sse_reconnect[service]','PASS',None),
+              ('TEST-064-05','m4_measure::test_064_05_sse_reconnect[scope]','PASS',None),
+              ('TEST-064-05','m4_measure::test_064_05_sse_conflict[service]','PASS',None),
+              ('TEST-064-05','m4_measure::test_064_05_sse_conflict[scope]','PASS',None),
+              ('TEST-012-01','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T05"}'),
+              ('TEST-015-03','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T07"}'),
+              ('TEST-015-05','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T10"}'),
+              ('TEST-064-01','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T10"}'),
+              ('TEST-064-02','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T10"}')]
+
+    def inputs(self):
+        import derive
+        debug=[{'schema_version':'1.0','test_id':t,'name':n,'status':'PASS'} for t,q in derive.REQUIRED.items() for n in q['debug']]
+        release=[{'test_id':'TEST-064-05','subscenario':s,'path':p,'status':'PASS'} for s in derive.SSE for p in derive.PATHS]
+        return debug,release
+
+    def test_s0_derive_rows_match_the_main_baseline(self):
+        import derive
+        for t in self.NOT_DELIVERED:
+            self.assertIsNone(derive.REQUIRED[t]['release'],t)
+        debug,release=self.inputs()
+        rows,code=derive.derive(debug,release,**self.WRAPPED)
+        self.assertEqual(code,0)
+        self.assertEqual([(r['test_id'],r['name'],r['status'],r.get('detail')) for r in rows],self.BASELINE)
+        noise=lambda was:json.dumps({'reason':'MEASUREMENT_NOISE','classes':['lock_coverage_unverifiable'],'was':was},separators=(',',':'))
+        rows,code=derive.derive(debug,release,wrapped=False)
+        self.assertEqual(code,78)
+        self.assertEqual([(r['test_id'],r['name'],r['status'],r.get('detail')) for r in rows],
+                         [(t,n,'SKIPPED',noise(s)) for t,n,s,_ in self.BASELINE])
+
+    def test_s0_judged_pass_rows_never_reach_a_release_pass(self):
+        import derive,judge
+        debug,release=self.inputs()
+        ref={'path':'m4/tui/samples.jsonl','sha256':'0'*64,'lines':1000}
+        judged=[judge.measured_row(t,'s0_probe','80x24',derive.result('PASS'),[ref]) for t in self.NOT_DELIVERED]
+        self.assertEqual([r['status'] for r in judged],['PASS']*5)
+        for kw in (self.WRAPPED,{'wrapped':False}):
+            with self.subTest(wrapped=kw['wrapped']):
+                rows=derive.derive(debug,release+judged,**kw)
+                self.assertEqual(rows,derive.derive(debug,release,**kw))
+                self.assertEqual([r for r in rows[0] if r['test_id'] in self.NOT_DELIVERED
+                                  and r['name'].startswith('m4_measure::') and r['status']=='PASS'],[])
+
 class FixtureVerification(unittest.TestCase):
     """F2 independent constants and entry contracts; component inputs, never release acceptance."""
     def test_fixture_verify_replaces_the_budgeted_build_phase(self):
