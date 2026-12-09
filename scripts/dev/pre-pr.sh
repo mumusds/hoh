@@ -98,7 +98,7 @@ shared build cargo test --workspace --locked --no-run
 shared deny cargo deny --locked check
 sudo -n true 9>&- || { echo '== fault matrix: FAILED: sudo -n is not available (CI fails here too, it never skips)'; exit 1; }
 take_slot workspace
-locked workspace cargo test --workspace --locked
+locked workspace cargo test --workspace --locked --no-fail-fast
 locked fault-matrix-db cargo test -p hoh-app --locked --test db_faults -- --ignored
 locked fault-matrix-selftest cargo test -p hoh-core --locked --lib -- --ignored --exact \
   persistence::selftest::tests::a_file_system_that_fills_before_the_probes_commit_is_db_full
