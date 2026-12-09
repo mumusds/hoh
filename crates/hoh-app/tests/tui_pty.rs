@@ -2524,8 +2524,9 @@ fn test_047_02_tui_diff_and_restore_default() -> R {
 }
 
 /// FLAKE-31: hold the real store while the draw thread consumes a command and marker.
-/// The holder releases on stdin EOF, including unwinding, and exits after at most two seconds
-/// held: below the writer's five-second busy_timeout and the client's ten-second POST timeout.
+/// The holder releases on stdin EOF, including unwinding, and exits after at most four seconds
+/// held: below the writer's five-second busy_timeout, so the product never takes its DB_BUSY
+/// retry path, with room for a loaded runner to draw the marker (FLAKE31-R-001).
 struct MarkerWriteLock(Option<std::process::Child>);
 
 impl MarkerWriteLock {
@@ -2535,10 +2536,10 @@ impl MarkerWriteLock {
             .args([
                 "-c",
                 "import select,sqlite3,sys\n\
-                 c=sqlite3.connect(sys.argv[1], timeout=2, isolation_level=None)\n\
+                 c=sqlite3.connect(sys.argv[1], timeout=10, isolation_level=None)\n\
                  c.execute('BEGIN IMMEDIATE')\n\
                  print('held', flush=True)\n\
-                 released=bool(select.select([sys.stdin], [], [], 2)[0])\n\
+                 released=bool(select.select([sys.stdin], [], [], 4)[0])\n\
                  c.execute('ROLLBACK')\n\
                  c.close()\n\
                  sys.exit(0 if released else 1)\n",
@@ -2553,7 +2554,14 @@ impl MarkerWriteLock {
         let mut line = String::new();
         std::io::BufReader::new(stdout.ok_or("lock stdout")?).read_line(&mut line)?;
         if line.trim() != "held" {
-            return Err("FLAKE-31: write lock was not acquired".into());
+            let child = lock.0.take().ok_or("lock holder")?;
+            let out = child.wait_with_output()?;
+            return Err(format!(
+                "FLAKE-31: write lock was not acquired: {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+            .into());
         }
         Ok(lock)
     }
@@ -2564,7 +2572,7 @@ impl MarkerWriteLock {
         let out = child.wait_with_output()?;
         assert!(
             out.status.success(),
-            "FLAKE-31: write lock exceeded its two-second hold budget"
+            "FLAKE-31: write lock exceeded its four-second hold budget"
         );
         Ok(())
     }
@@ -2656,6 +2664,10 @@ fn test_007_01_mode_effect_wait_rejects_a_second_setmode() -> R {
             err.to_string().contains("expected exactly 1 SetMode"),
             "{err}"
         );
+        // The exact count with another mode is no effect either (FLAKE31-R-002).
+        let err = wait_setmode_effect(&world, &run, 2, "BUILD")
+            .expect_err("two stored SetMode commands in mode PLAN must not satisfy mode BUILD");
+        assert!(err.to_string().contains("got 2 and PLAN"), "{err}");
         Ok(())
     })();
     runtime.block_on(host.shutdown());
@@ -2734,7 +2746,10 @@ fn mode_switch_shape(hold_store: bool) -> R {
             })?;
             if let Some(evidence) = std::env::var_os("HOH_EVIDENCE_DIR") {
                 std::fs::write(
-                    Path::new(&evidence).join(format!("test-007-01-{name}-{i}.txt")),
+                    Path::new(&evidence).join(format!(
+                        "test-007-01-{name}{}-{i}.txt",
+                        if hold_store { "-held" } else { "" }
+                    )),
                     screen.as_bytes(),
                 )?;
             }
