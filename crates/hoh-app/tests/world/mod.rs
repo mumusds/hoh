@@ -723,7 +723,9 @@ def frame_kind(frame):
 def park(attempt, name):
     """Wait for the test's gate file `name` in the world's directory. Before blocking, append the park to
     `parked.jsonl` with the kind of every native frame this process wrote so far (FLAKE-32): a test that holds the
-    attempt proves from this record and the store that nothing it wrote before the gate is still to be committed."""
+    attempt proves from this record and the store that nothing it wrote before the gate is still to be committed.
+    Once through, append the `left` record before anything else: the park is over even if the test removes the gate
+    file again (R-102)."""
     gate = os.path.join(WORLD, name)
     if os.path.exists(gate):
         return
@@ -731,6 +733,7 @@ def park(attempt, name):
                             'kinds': list(EMITTED)})
     while not os.path.exists(gate):
         time.sleep(0.05)
+    append('parked.jsonl', {'agent': AGENT, 'pid': os.getpid(), 'attempt_id': attempt, 'gate': name, 'left': True})
 
 
 def emit(frame):
