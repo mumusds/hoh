@@ -12235,12 +12235,42 @@ fn test_014_03_hold_refuses_unparked_attempt_and_repeated_mapped_tail() -> R {
     s4_start_facts_scenario(S4StartFactsCase::UnparkedThenRepeatedTail)
 }
 
-/// FLAKE-32 (R-101, R-102): a developer parked at its stream-step gate is held (the positive
+/// FLAKE-32 (R-101, R-102, R-302): a developer parked at its stream-step gate is held (the positive
 /// control). Once it has left that gate, the capture is refused while the gate file exists (its
-/// gate is open) and after the test removed the file again (its park is over all the same).
+/// gate is open) and after the test removed the file again (its park is over all the same). N3
+/// then appends another attempt's park line, and the capture still refuses the attempt that left.
 #[test]
 fn test_014_03_hold_refuses_open_and_left_gate() -> R {
     s4_start_facts_scenario(S4StartFactsCase::OpenThenLeftGate)
+}
+
+/// FLAKE-32 (R-300): a Pi `response` after the kind's first frame is a silent repeat only when the
+/// normaliser publishes nothing for it. The scripted pi emits the recording's two success
+/// responses (get_state, prompt) and then one more response before its gate: a failure (`success`
+/// false and an error) or a success carrying an unreviewed key. Each capture must refuse with
+/// `pre-gate tail may still publish`. A predicate that keys only on (agent, kind) admits both.
+#[test]
+fn test_014_03_hold_refuses_pi_response_that_still_publishes() -> R {
+    // Separate captures: a mutant that accepts one shape must not be saved by the other frame.
+    // Both run, so each admission or refusal is visible on its own.
+    let mut missed = Vec::new();
+    for case in [PiPublishingTail::Failing, PiPublishingTail::Unreviewed] {
+        if let Err(error) = s4_pi_publishing_tail(case) {
+            missed.push(error.to_string());
+        }
+    }
+    if missed.is_empty() {
+        Ok(())
+    } else {
+        Err(missed.join("; ").into())
+    }
+}
+
+enum PiPublishingTail {
+    /// `success: false` and a non-empty `error` (public_stream.rs:1093-1113 publishes each time).
+    Failing,
+    /// `success: true` plus a key outside the reviewed response set (:1063 -> :634 each time).
+    Unreviewed,
 }
 
 enum S4StartFactsCase {
@@ -12396,6 +12426,25 @@ fn s4_start_facts_scenario(case: S4StartFactsCase) -> R {
                 std::fs::remove_file(world.fakes().join(step_gate))?;
                 let left = refusal("left its step gate, gate file removed")?;
                 assert_eq!(left["reason"], "left its gate", "{left}");
+                // R-302: B appends a park after A's left, so A's left is not the file's last line.
+                // parked() keeps the last record per attempt; a mutant that reads only the file's
+                // last line would admit A.
+                let later = format!("{attempt}-later");
+                let line = serde_json::to_string(&json!({
+                    "agent": "claude",
+                    "pid": 0,
+                    "attempt_id": later,
+                    "gate": "f32-later.gate",
+                    "kinds": ["system/init"]
+                }))?;
+                let mut parked = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(world.fakes().join("parked.jsonl"))?;
+                std::io::Write::write_all(&mut parked, line.as_bytes())?;
+                std::io::Write::write_all(&mut parked, b"\n")?;
+                let still = refusal("left its gate, another attempt parked later")?;
+                assert_eq!(still["reason"], "left its gate", "{still}");
+                assert_eq!(still["attempt"]["attempt_id"], attempt, "{still}");
             }
         }
         Ok(())
@@ -12403,6 +12452,140 @@ fn s4_start_facts_scenario(case: S4StartFactsCase) -> R {
     let _ = std::fs::write(&shell_gate, "go\n");
     let _ = std::fs::write(world.fakes().join(step_gate), "go\n");
     let _ = std::fs::write(world.fakes().join(hold_gate), "go\n");
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
+/// One pi developer. Before its gate it writes the recording's get_state and prompt responses
+/// (both `success: true`, reviewed keys only) and then `extra`, so the tail is a repeat of
+/// `response`. The capture waits until the first response's part is committed (L = 0): a
+/// kind-only silent list then admits the tail.
+fn s4_pi_publishing_tail(case: PiPublishingTail) -> R {
+    use serde_json::json;
+    let (label, extra) = match case {
+        PiPublishingTail::Failing => (
+            "failing",
+            json!({
+                "id": "f32-fail",
+                "type": "response",
+                "command": "prompt",
+                "success": false,
+                "error": "injected failure"
+            }),
+        ),
+        PiPublishingTail::Unreviewed => (
+            "unreviewed",
+            json!({
+                "id": "f32-extra",
+                "type": "response",
+                "command": "prompt",
+                "success": true,
+                "data": {},
+                "unreviewed_key": true
+            }),
+        ),
+    };
+    let world = world::World::named(&format!("f32pi{label}"))?;
+    let sha = world.commit_project(&world::fixture_spec())?;
+    world.configure(
+        &[
+            ("commander", "codex"),
+            ("cto", "claude"),
+            ("developer", "pi"),
+            ("qa", "claude"),
+            ("reviewer", "claude"),
+            ("researcher", "pi"),
+        ],
+        "[budget]\nmax_iterations = 5\n",
+    )?;
+    let gate = "f32-pi.gate";
+    world.setting(
+        &["commander", "plan"],
+        json!([{"suffix": "d1", "requirement_ids": ["REQ-901"]}]),
+    )?;
+    world.setting(
+        &["developer"],
+        json!({
+            "tasks": {
+                "d1": {
+                    "stream_steps": [
+                        {"frames": [extra]},
+                        {"gate": gate}
+                    ]
+                }
+            }
+        }),
+    )?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_host())?;
+    let outcome = (|| -> R {
+        let run = s4_approve_first_and_start_run(&runtime, &host, "f32-pi", "BUILD", &sha)?;
+        let task = format!("{run}-d1");
+        let attempt = s4_wait_query(
+            &world,
+            &format!(
+                "SELECT coalesce((SELECT a.attempt_id FROM attempts a WHERE a.task_id = '{task}' \
+                 AND a.state = 'RUNNING'), '')"
+            ),
+            |id| !id.is_empty(),
+            "d1 RUNNING",
+        )?;
+        s4_await_parked(&world, &[(&attempt, gate)])?;
+        // L is the first response. Once that part is committed, only the tail can refuse.
+        s4_wait_query(
+            &world,
+            &format!(
+                "SELECT coalesce(max(received_offset), -1) FROM public_native_parts \
+                 WHERE attempt_id = '{attempt}'"
+            ),
+            |offset| offset != "-1",
+            "first pre-gate response committed",
+        )?;
+        s4_await_quiescent_tasks_drains_held(&world, &run, &[&task], 0, false)?;
+        let refused = match S4Hold::capture(&world, &run) {
+            Ok(hold) => {
+                return Err(format!(
+                    "{label} pi response tail: S4Hold admitted {attempt} at H{} \
+                     (held start facts above)",
+                    hold.max_seq
+                )
+                .into());
+            }
+            Err(error) => {
+                let error = error.to_string();
+                eprintln!("{label} pi response tail: {error}");
+                let mut refusals = s4_refusals(&error)?;
+                match refusals.remove(&attempt) {
+                    Some(refusal) => refusal,
+                    None => {
+                        return Err(format!("{label}: {attempt} not refused: {error}").into());
+                    }
+                }
+            }
+        };
+        assert_eq!(
+            refused["reason"], "pre-gate tail may still publish",
+            "{label}: {refused}"
+        );
+        assert_eq!(
+            (
+                &refused["attempt"]["pre_gate_kinds"],
+                &refused["attempt"]["tail_kind"],
+                &refused["attempt"]["tail_offset"]
+            ),
+            (
+                &json!(["response", "response", "response"]),
+                &json!("response"),
+                &json!(2)
+            ),
+            "{label}: {refused}"
+        );
+        Ok(())
+    })();
+    let _ = std::fs::write(world.fakes().join(gate), "go\n");
     runtime.block_on(host.shutdown());
     outcome
 }
