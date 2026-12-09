@@ -157,3 +157,9 @@ fn s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open() -> R {
     direct();
     keyboard::sgr::s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open()
 }
+
+#[test]
+fn s3c_click_selects_a_timeline_row_and_a_double_click_opens_its_detail() -> R {
+    direct();
+    keyboard::click::s3c_click_selects_a_timeline_row_and_a_double_click_opens_its_detail()
+}

@@ -8,6 +8,7 @@
 //! 10) the run's events are shown and counted on the status bar, and the choice also offers "暂停" and "取消任务".
 
 mod bindings;
+mod click;
 mod timeline_view;
 
 use super::actions::{ACTIONS, Action};
@@ -426,6 +427,12 @@ struct FrameBody {
     doc_len: usize,
     /// Rows a PageUp or PageDown moves: the scrollable window of this frame's layout.
     page: usize,
+    /// The hit map (M4-T07 S3c): one rectangle per row of `lines` that shows a block with an identity, with that
+    /// block's id. Line i is painted on row `main.y + i` across `main`, so that row is its rectangle.
+    hits: Vec<(Rect, String)>,
+    /// The top-most layer [`App::cover`] painted over `cover` in this frame. A click inside `cover` goes to it, never
+    /// to the body under it.
+    covered_by: Option<Layer>,
     /// Where the search layer draws. None on a 1×1 frame.
     search_row: Option<Rect>,
     top: Rect,
@@ -453,6 +460,8 @@ impl Default for FrameBody {
             scroll_max: 0,
             doc_len: 0,
             page: 0,
+            hits: Vec::new(),
+            covered_by: None,
             search_row: None,
             top: Rect::default(),
             band: Rect::default(),
@@ -1226,7 +1235,8 @@ enum Input {
     Key(KeyEvent),
     Paste(String),
     PasteRefused(crate::input_model::multiline::InputTooLarge),
-    Mouse(MouseEvent),
+    /// A mouse event and when the decoder delivered it: the double-click rule reads that instant (M4-T07 S3c).
+    Mouse(MouseEvent, std::time::Instant),
 }
 
 /// `单区` below 100 columns, `主区+详情` for 100–159 when a detail is open, `三列` at 160 or more
@@ -1563,6 +1573,8 @@ pub struct App {
     /// Test builds: the editor sinks entered while the read-only Timeline is the view (DC-T06S5-RO I1).
     #[cfg(test)]
     closed_sinks: std::cell::RefCell<Vec<&'static str>>,
+    /// The first press of a possible double click (M4-T07 S3c).
+    clicks: click::ClickPairs,
 }
 
 struct DrawNowGuard<'a> {
@@ -1670,6 +1682,7 @@ impl App {
             draw_now: std::cell::Cell::new(None),
             #[cfg(test)]
             closed_sinks: std::cell::RefCell::default(),
+            clicks: click::ClickPairs::default(),
         }
     }
 
@@ -3200,7 +3213,7 @@ impl App {
                 KeyCode::Up | KeyCode::Down => Some(Edit::HistoryReplace),
                 _ => None,
             },
-            Input::Mouse(_) => None,
+            Input::Mouse(..) => None,
         };
         let escape = matches!(&input, Input::Key(key) if key.code == KeyCode::Esc);
         let cancelled = matches!(&input, Input::Key(key) if
@@ -3237,8 +3250,8 @@ impl App {
                 self.input_notice(error.message());
                 None
             }
-            Input::Mouse(event) => {
-                self.mouse_top(event);
+            Input::Mouse(event, at) => {
+                self.mouse_top(event, at);
                 None
             }
         };
@@ -3951,9 +3964,11 @@ impl App {
     }
 
     /// One mouse event, routed through the same stack. Mouse reporting is on by default
-    /// (AC-015-04); the wheel scrolls ([`Self::mouse_top`]). It never changes the editor.
+    /// (AC-015-04); the wheel scrolls and a click is hit-tested ([`Self::mouse_top`]). It never changes the editor.
+    /// The event carries the instant it reached the shell, which the double-click rule reads; tests give their own
+    /// instant through the same [`Input::Mouse`] (M4-T07 S3c).
     pub fn mouse(&mut self, event: MouseEvent) {
-        self.dispatch(Input::Mouse(event));
+        self.dispatch(Input::Mouse(event, std::time::Instant::now()));
     }
 
     pub(crate) fn paste_refused(&mut self, error: crate::input_model::multiline::InputTooLarge) {
@@ -4026,13 +4041,16 @@ impl App {
     /// The wheel runs the scroll PageUp/PageDown run (REQ-012: keyboard and mouse invoke one action; CR-028
     /// section 4): the body's under the editor and the layers that hand those keys to it (Team, Focus, the slash
     /// menu, a question, a reject note), and the settings page's own. Anywhere else it does nothing; it closes no
-    /// layer and changes no choice. Clicks are not hit-tested yet (M4-T07 S3a); no mouse event edits, arms, disarms
-    /// or asks the host anything.
-    fn mouse_top(&mut self, event: MouseEvent) {
+    /// layer and changes no choice. Every other event is a click's ([`Self::click`], M4-T07 S3c); no mouse event
+    /// edits, arms, disarms or asks the host anything.
+    fn mouse_top(&mut self, event: MouseEvent, at: std::time::Instant) {
         let older = match event.kind {
             MouseEventKind::ScrollUp => true,
             MouseEventKind::ScrollDown => false,
-            _ => return,
+            _ => {
+                self.click(event, at);
+                return;
+            }
         };
         match self.stack.last().copied() {
             None
@@ -5381,6 +5399,8 @@ impl App {
                 scroll_max: laid.scroll_max,
                 doc_len: laid.doc_len,
                 page: laid.page,
+                hits: Vec::new(),
+                covered_by: None,
                 search_row: None,
                 top: area,
                 band: Rect::default(),
@@ -5446,6 +5466,8 @@ impl App {
                 scroll_max: laid.scroll_max,
                 doc_len: laid.doc_len,
                 page: laid.page,
+                hits: Vec::new(),
+                covered_by: None,
                 search_row: (editor.height > 0).then_some(editor),
                 top,
                 band: Rect::default(),
@@ -5547,6 +5569,8 @@ impl App {
             scroll_max: laid.scroll_max,
             doc_len: laid.doc_len,
             page: laid.page,
+            hits: Vec::new(),
+            covered_by: None,
             search_row: Some(status),
             top,
             band,
@@ -6396,3 +6420,6 @@ mod keybinding_tests;
 
 #[cfg(test)]
 mod timeline_input_tests;
+
+#[cfg(test)]
+mod click_tests;
