@@ -3010,3 +3010,196 @@ fn dc_typed_g6_nested_any_keeps_production_open_sites() -> R {
     );
     Ok(())
 }
+
+/// DC-TS3-G6DEBUG: each debug-only observer of `public.rs` with the text of its own gate (on the
+/// item, or on its enclosing impl) and the text that follows the gate.
+const G6_OBSERVER_GATES: [(&str, &str); 3] = [
+    ("public::debug_seed_public_attempt::", "impl super::Store {"),
+    (
+        "public::debug_count_native_parts::",
+        "pub fn debug_count_native_parts(",
+    ),
+    ("public::open::DebugPartCount", "impl DebugPartCount {"),
+];
+
+/// `src` with the `#[cfg(debug_assertions)]` gate before `item` in `public.rs` replaced by `gate`.
+fn g6_regated(src: &Sources, item: &str, gate: &str) -> R<Sources> {
+    let mut source = src.clone();
+    let public = source
+        .get_mut(Path::new("public.rs"))
+        .ok_or("public.rs source")?;
+    let gated = format!("#[cfg(debug_assertions)]\n{item}");
+    if public.matches(&gated).count() != 1 {
+        return Err(format!("public.rs no longer has exactly one {gated:?}").into());
+    }
+    *public = public.replace(&gated, &format!("{gate}{item}"));
+    Ok(source)
+}
+
+fn g6_not_gated(site: &str) -> String {
+    format!(
+        "G6: Connection::open* in a listed debug observer not gated by cfg(debug_assertions): {site}"
+    )
+}
+
+fn g6_outside(site: &str) -> String {
+    format!(
+        "G6: Connection::open* outside the four production sites and the listed debug observers: {site}"
+    )
+}
+
+/// DC-TS3-G6DEBUG (a): a listed observer is allowed only under its own gate; a gate on the item
+/// before it is not its gate.
+#[test]
+fn dc_typed_g6_listed_observer_without_its_gate_is_refused() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let baseline = sources(&root)?;
+    let mut missed = Vec::new();
+    for (site, item) in G6_OBSERVER_GATES {
+        for (case, gate) in [
+            ("removed", ""),
+            (
+                "on_the_previous_item",
+                "#[cfg(debug_assertions)]\nconst _G6_REVIEW_UNRELATED: () = ();\n",
+            ),
+        ] {
+            let wrong = connection_open_problems(&g6_regated(&baseline, item, gate)?)?;
+            println!("G6DEBUG {site} {case}: {wrong:?}");
+            if wrong != [g6_not_gated(site)] {
+                missed.push((site, case, wrong));
+            }
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "a listed debug observer without its own cfg(debug_assertions) must report only that: {missed:?}"
+    );
+    Ok(())
+}
+
+/// DC-TS3-G6DEBUG (b): a debug-gated open that is not listed is outside the allowed sites; the
+/// list is keyed by module, function and owner, and each listed site occurs once.
+#[test]
+fn dc_typed_g6_unlisted_debug_open_is_outside_the_sites() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let baseline = sources(&root)?;
+    let mut missed = Vec::new();
+    for (case, file, text, expected) in [
+        (
+            "fourth_debug_fn",
+            "public.rs",
+            "#[cfg(debug_assertions)]\npub fn debug_review_extra_open(db: &std::path::Path) { let _ = Connection::open(db); }",
+            g6_outside("public::debug_review_extra_open::"),
+        ),
+        (
+            "fourth_in_a_debug_impl",
+            "public.rs",
+            "#[cfg(debug_assertions)]\nimpl DebugPartCount {\n    pub fn reopen(db: &std::path::Path) { let _ = Connection::open(db); }\n}",
+            g6_outside("public::reopen::DebugPartCount"),
+        ),
+        (
+            "listed_name_other_owner",
+            "public.rs",
+            "#[cfg(debug_assertions)]\nimpl DebugReviewCount {\n    pub fn open(db: &std::path::Path) { let _ = Connection::open(db); }\n}",
+            g6_outside("public::open::DebugReviewCount"),
+        ),
+        (
+            "listed_name_other_module",
+            "ui_projection.rs",
+            "#[cfg(debug_assertions)]\npub fn debug_count_native_parts(db: &std::path::Path) { let _ = Connection::open(db); }",
+            g6_outside("ui_projection::debug_count_native_parts::"),
+        ),
+        (
+            "listed_site_twice",
+            "public.rs",
+            "#[cfg(debug_assertions)]\npub fn debug_count_native_parts(db: &std::path::Path) { let _ = Connection::open(db); }",
+            "G6: opening site changed: (\"public\", \"debug_count_native_parts\", None)".to_owned(),
+        ),
+    ] {
+        let mut source = baseline.clone();
+        source
+            .get_mut(Path::new(file))
+            .ok_or("source")?
+            .push_str(&format!("\n{text}\n"));
+        let wrong = connection_open_problems(&source)?;
+        println!("G6DEBUG {case}: {wrong:?}");
+        if wrong != [expected] {
+            missed.push((case, wrong));
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "an unlisted debug-gated open must report only that it is outside the sites: {missed:?}"
+    );
+    Ok(())
+}
+
+/// DC-TS3-G6DEBUG (c): only the exact gate `#[cfg(debug_assertions)]` keeps a listed observer out
+/// of release builds; a condition that also holds in release is not that gate.
+#[test]
+fn dc_typed_g6_listed_observer_needs_the_exact_gate() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let baseline = sources(&root)?;
+    let mut missed = Vec::new();
+    for (site, item) in G6_OBSERVER_GATES {
+        for gate in [
+            "#[cfg(any(debug_assertions, test))]\n",
+            "#[cfg(not(test))]\n",
+        ] {
+            let wrong = connection_open_problems(&g6_regated(&baseline, item, gate)?)?;
+            println!("G6DEBUG {site} {gate:?}: {wrong:?}");
+            if wrong != [g6_not_gated(site)] {
+                missed.push((site, gate, wrong));
+            }
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "a listed debug observer under another cfg must report only that it is not gated: {missed:?}"
+    );
+    Ok(())
+}
+
+/// DC-TS3-G6DEBUG (d): the real tree opens connections at the four production sites and the three
+/// listed debug observers, nothing else, and G6 allows exactly those.
+#[test]
+fn dc_typed_g6_real_tree_has_the_four_sites_and_three_debug_observers() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let real = sources(&root)?;
+    let open = regex::Regex::new(r"\bConnection\s*::\s*open\w*\b")?;
+    let parsed = tree(&g6_production_sources(&real)?)?;
+    let sites: BTreeSet<String> = parsed
+        .fns
+        .iter()
+        .flat_map(|(name, items)| {
+            items
+                .iter()
+                .filter(|item| open.is_match(&item.code))
+                .map(move |item| {
+                    format!(
+                        "{}::{name}::{}",
+                        item.module,
+                        item.owner.as_deref().unwrap_or("")
+                    )
+                })
+        })
+        .collect();
+    let expected: BTreeSet<String> = [
+        "::open_reader::",
+        "::open_checked::Store",
+        "selftest::steps::",
+        "selftest::open::ProbeBehaviour",
+        "public::debug_seed_public_attempt::",
+        "public::debug_count_native_parts::",
+        "public::open::DebugPartCount",
+    ]
+    .map(str::to_owned)
+    .into();
+    assert_eq!(sites, expected, "the real tree's open sites changed");
+    let wrong = connection_open_problems(&real)?;
+    assert!(
+        wrong.is_empty(),
+        "the four production sites and the three listed debug observers must all be allowed: {wrong:?}"
+    );
+    Ok(())
+}
