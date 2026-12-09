@@ -442,6 +442,58 @@ class IndependentReport(unittest.TestCase):
         r=subprocess.run([sys.executable,str(ROOT/'tools/agent_task.py'),'--agent','claude','--role','developer','--prompt-file',str(p),'--report-out',str(self.root/'r.json'),'--dry-run'],capture_output=True,text=True)
         self.assertEqual(r.returncode,2);self.assertIn('qa or reviewer',r.stderr)
 
+def product_test_results():
+    """scripts/product/test_results.py as a module, for calling its results() in process."""
+    import importlib.util
+    spec=importlib.util.spec_from_file_location('product_test_results',ROOT/'scripts/product/test_results.py')
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module
+
+def pre_low6_results(log):
+    """results() of scripts/product/test_results.py before CR-059 (main 908d812b), copied: every result-shaped line is a
+    row. The oracle of LOW6-R-100: CR-059 rule 7 may drop PASS and SKIPPED rows only, never a FAIL row."""
+    line_re=re.compile(r'^test (?P<name>.+?) \.\.\. (?P<result>ok|FAILED|ignored)\b')
+    test_id=re.compile(r'(?:^|[^0-9A-Za-z])test_(\d{3})_(\d{2})(?![0-9])')
+    status={'ok':'PASS','FAILED':'FAIL','ignored':'SKIPPED'}
+    out=[]
+    for line in log.splitlines():
+        m=line_re.match(line.strip())
+        if not m:
+            continue
+        for req,num in sorted(set(test_id.findall(m['name']))):
+            row={'schema_version':'1.0','test_id':f'TEST-{req}-{num}','name':m['name'],'status':status[m['result']]}
+            tail=line.strip()[m.end():].strip()
+            if m['result']=='ignored' and tail.startswith(',') and tail[1:].strip():
+                row['detail']=tail[1:].strip()[:4096]
+            out.append(row)
+    return out
+
+def libtest_shaped_logs(seed,count):
+    """Seeded random logs of libtest's line shapes in any order: result lines (also `- should panic`), `failures:`
+    headers, captured-output headers, failure-name lines, summaries with small counts, running headers, cargo's binary
+    headers, blank lines and leaked text."""
+    import random
+    rnd=random.Random(seed)
+    names=['test_001_01_a','m::test_002_01_b','test_008_01_c','plain_helper']
+    def line():
+        n=rnd.choice(names);k=rnd.randrange(14)
+        if k==0:return f'running {rnd.randrange(4)} tests'
+        if k in (1,2):return f'test {n} ... ok'
+        if k in (3,4):return f'test {n} ... FAILED'
+        if k==5:return f'test {n} ... ignored'+rnd.choice(['',', needs time'])
+        if k==6:return f'test {n} - should panic ... FAILED'
+        if k==7:return 'failures:'
+        if k==8:return f'---- {n} stdout ----'
+        if k==9:return f'    {n}'
+        if k==10:
+            p,f,i=rnd.randrange(3),rnd.randrange(3),rnd.randrange(2)
+            return (f'test result: {"FAILED" if f else "ok"}. {p} passed; {f} failed; {i} ignored; 0 measured; '
+                    '0 filtered out; finished in 0.00s')
+        if k==11:return rnd.choice(['     Running tests/a.rs (target/debug/deps/a-0)','   Doc-tests hoh_core'])
+        if k==12:return ''
+        return rnd.choice(['boom',f'leaked test {n} ... ok','note: run with `RUST_BACKTRACE=1`'])
+    return ['\n'.join(line() for _ in range(rnd.randrange(1,30)))+'\n' for _ in range(count)]
+
 class TestResultsConverter(unittest.TestCase):
     """scripts/product/test_results.py maps libtest lines to TEST ids (CR-003 per-test evidence)."""
     def test_deployment_skip_keeps_its_check_binding_reason(self):
@@ -531,6 +583,104 @@ class TestResultsConverter(unittest.TestCase):
         self.assertEqual(r.returncode,1,r.stderr);self.assertNotIn(note,r.stderr)
         r,_=self.convert(passing,'--check-stdout')
         self.assertEqual((r.returncode,r.stderr),(0,''))
+
+    # LOW6-R-100 (review 1 of low package 6): the reviewer's probes, failing logs on which rule 7 lost a later test's real
+    # FAILED row: a result line broken before the report (its summary's counts never match the block's), a binary that
+    # stopped after its `failures:` line followed by a second cargo run, and a `failures:` line leaked before a FAILED row.
+    R100_PROBES={
+        'broken result line before the report':(
+            '\nrunning 2 tests\nleaked_prefixtest test_001_01_a ... ok\ntest test_002_01_b ... FAILED\n\nfailures:\n\n'
+            '---- test_002_01_b stdout ----\nboom\n\nfailures:\n    test_002_01_b\n\n'
+            'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n'
+            'running 1 test\ntest test_008_01_later_binary_real_failure ... FAILED\n\n'
+            'failures:\n    test_008_01_later_binary_real_failure\n\n'
+            'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'),
+        'aborted after failures, a second cargo run':(
+            '\nrunning 1 test\ntest test_002_01_b ... FAILED\n\nfailures:\n\n'
+            '---- test_002_01_b stdout ----\n(binary killed before summary)\n'
+            '\nrunning 1 test\ntest test_008_01_second_cargo_run_real_failure ... FAILED\n\n'
+            'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'),
+        'failures line leaked mid-block':(
+            '\nrunning 2 tests\ntest test_002_01_first ... FAILED\nfailures:\n'
+            'test test_008_01_second_in_same_binary ... FAILED\n\n'
+            'failures:\n    test_002_01_first\n    test_008_01_second_in_same_binary\n\n'
+            'test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n')}
+    def test_low6_r100_a_failure_report_keeps_every_failed_row(self):
+        # LOW6-R-100: traceability concludes FAIL (and FLAKY beside a passing run) from FAIL rows, and a run claiming
+        # success with a FAIL row is EXIT_INCONSISTENT, so a lost FAILED row loosens the gate. Inside a block's failure
+        # report only ok and ignored lines give no row; a FAILED line gives its row wherever it stands.
+        for label,log in self.R100_PROBES.items():
+            with self.subTest(case=label):
+                r,rows=self.convert(log,'--out')
+                self.assertEqual(r.returncode,0,r.stderr)
+                self.assertEqual([(x['test_id'],x['status']) for x in rows],[('TEST-002-01','FAIL'),('TEST-008-01','FAIL')])
+
+    # A block's failure report that does not end at its own summary (a leaked line broke the counts, or the binary
+    # stopped), and the next block's PASS row that must still be a row.
+    R100_LATER=('\nrunning 1 test\ntest test_008_01_later ... ok\n\n'
+                'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n')
+    R100_BOUNDARIES={
+        'failure-name list':(
+            '\nrunning 2 tests\nleaked test test_001_01_a ... ok\ntest test_002_01_b ... FAILED\n\nfailures:\n\n'
+            '---- test_002_01_b stdout ----\nboom\n\nfailures:\n    test_002_01_b\n\n'
+            'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'),
+        'failure-name list of a should-panic test':(
+            '\nrunning 2 tests\nleaked test test_001_01_a ... ok\ntest test_002_01_b - should panic ... FAILED\n\nfailures:\n\n'
+            '---- test_002_01_b stdout ----\nnote: test did not panic as expected\n\nfailures:\n    test_002_01_b\n\n'
+            'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'),
+        'cargo binary header':(
+            '\nrunning 1 test\ntest test_002_01_b ... FAILED\n\nfailures:\n\n---- test_002_01_b stdout ----\nboom\n'
+            '     Running tests/b.rs (target/debug/deps/b-0)\n'),
+        'cargo doc-tests header':(
+            '\nrunning 1 test\ntest test_002_01_b ... FAILED\n\nfailures:\n\n---- test_002_01_b stdout ----\nboom\n'
+            '   Doc-tests hoh_core\n')}
+    # Inside the report: a nested run's own failure-name list (naming none of the block's FAILED tests), its running
+    # header and its summary; then the block's list, which names a FAILED line leaked into the report too.
+    R100_NESTED=('\nrunning 1 test\ntest test_002_01_b ... FAILED\n\nfailures:\n\n---- test_002_01_b stdout ----\n'
+                 'running 2 tests\ntest test_003_01_nested ... ok\ntest test_004_01_nested ... FAILED\n\n'
+                 'failures:\n    test_004_01_nested\n\n'
+                 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'
+                 'test test_005_01_after_nested_list ... ok\n\nfailures:\n    test_002_01_b\n\n'
+                 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n')
+    R100_LEAKED_FAILED=('\nrunning 2 tests\ntest test_002_01_b ... FAILED\nfailures:\ntest test_006_01_c ... FAILED\n\n'
+                        'failures:\n    test_002_01_b\n    test_006_01_c\n\n'
+                        'test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n')
+    def test_low6_r100_a_failure_report_ends_at_its_own_block_boundary(self):
+        # LOW6-R-100: a report that missed its block's summary went on to the end of the log and dropped the later
+        # blocks' PASS rows too. It now ends at the first of the block's summary, the end of the block's failure-name
+        # list (a `failures:` list naming every FAILED test of the block, without a `- should panic` mode) and cargo's
+        # header of the next binary; the log is read block by block.
+        for label,log in self.R100_BOUNDARIES.items():
+            with self.subTest(case=label):
+                r,rows=self.convert(log+self.R100_LATER,'--out')
+                self.assertEqual(r.returncode,0,r.stderr)
+                self.assertEqual([(x['test_id'],x['status']) for x in rows],[('TEST-002-01','FAIL'),('TEST-008-01','PASS')])
+        # The negative cases: a nested run's failure-name list, running header and summary end no report (its ok lines
+        # give no row, its FAILED line does); a FAILED line leaked into the report is in the block's list, which ends it.
+        for label,log,want in (('nested run',self.R100_NESTED,[('TEST-002-01','FAIL'),('TEST-004-01','FAIL')]),
+                               ('leaked FAILED line',self.R100_LEAKED_FAILED,[('TEST-002-01','FAIL'),('TEST-006-01','FAIL')])):
+            with self.subTest(case=label):
+                r,rows=self.convert(log+self.R100_LATER,'--out')
+                self.assertEqual([(x['test_id'],x['status']) for x in rows],want+[('TEST-008-01','PASS')])
+    def test_low6_r100_failed_rows_are_those_of_the_pre_low6_parser(self):
+        # LOW6-R-100: rule 7 is monotone. On every log (the probes and fixtures of this class, and a seeded corpus of
+        # libtest-shaped lines in any order) the FAIL rows are those of the parser before CR-059 (main 908d812b), in order,
+        # and the rows are a subsequence of its rows: a failure report drops PASS and SKIPPED rows only.
+        current=product_test_results()
+        fixtures=[*self.R100_PROBES.values(),*(log+self.R100_LATER for log in self.R100_BOUNDARIES.values()),
+                  self.R100_NESTED+self.R100_LATER,self.R100_LEAKED_FAILED+self.R100_LATER,self.FAILING_LOG,
+                  'test test_009_01_a ... FAILED\ntest test_009_02_b ... ok\ntest test_009_03_c ... ignored\n',
+                  'running 2 tests\ntest test_009_04_d ... ok\nfailures:\ntest test_009_05_e ... ok\n',
+                  '\nrunning 2 tests\ntest test_006_01_passes ... ok\ntest test_007_01_aborts ... ']
+        def fails(rows):return [x for x in rows if x['status']=='FAIL']
+        def subsequence(rows,of):
+            rest=iter(of);return all(any(x==y for y in rest) for x in rows)
+        bad=[]
+        for k,log in enumerate(fixtures+libtest_shaped_logs(59,4000)):
+            old,new=pre_low6_results(log),current.results(log)
+            if fails(new)!=fails(old) or not subsequence(new,old):
+                bad.append((k,log,[(x['test_id'],x['status']) for x in old],[(x['test_id'],x['status']) for x in new]))
+        self.assertEqual(bad[:1],[],f'{len(bad)} logs lose or add rows against the pre-low6 parser (index, log, old, new)')
 
 # A stand-in cargo for scripts/product/cargo-tests.sh: `cargo test` over two test binaries, the first with a failing test,
 # as cargo runs them (`cargo test --help`: "--no-fail-fast  Run all tests regardless of failure"): without the flag it
@@ -946,6 +1096,25 @@ class CheckShDependencies(unittest.TestCase):
                     self.assertEqual(r.returncode,3,r.stderr)
                     self.assertIn('cannot import jsonschema',r.stderr);self.assertIn('requirements-dev.txt',r.stderr)
                     self.assertNotIn('Traceback',r.stderr)
+                    self.assertFalse(calls.exists(),'the shared lock was asked for before the dependency check')
+    def test_low6_r103_no_python3_on_path_is_told_and_exits_3(self):
+        # LOW6-R-103 (review 1 of low package 6): with no python3 on PATH the jsonschema check printed an empty path and
+        # bash's `python3: command not found` inside its 'cannot import jsonschema' line. It now says python3 is missing,
+        # exits 3 and asks for nothing else.
+        with tempfile.TemporaryDirectory(prefix='hoh-checksh-') as d:
+            d=Path(d);repo=d/'repo';product=repo/'scripts/product';product.mkdir(parents=True)
+            shutil.copy(ROOT/'scripts/check.sh',repo/'scripts/check.sh');calls=install_m4_stand_in(product)
+            # A PATH holding only dirname, the one external command check.sh runs before its checks.
+            bin_=d/'bin';bin_.mkdir();os.symlink(shutil.which('dirname'),bin_/'dirname')
+            env={**os.environ,'PATH':str(bin_),'M4_CALLS':str(calls),'M4_HELD':'0'}
+            for k in ('HOH_M4_LOCKS','PYTHONPATH'):env.pop(k,None)
+            for args in (('--bundle',),('--reports',)):
+                with self.subTest(args=args):
+                    r=subprocess.run([shutil.which('bash'),str(repo/'scripts/check.sh'),*args],capture_output=True,text=True,
+                                     env=env,timeout=60)
+                    self.assertEqual(r.returncode,3,r.stderr)
+                    self.assertIn('no python3 on PATH',r.stderr)
+                    self.assertNotIn('command not found',r.stderr);self.assertNotIn('cannot import jsonschema',r.stderr)
                     self.assertFalse(calls.exists(),'the shared lock was asked for before the dependency check')
 
 class TestInfraPaths(unittest.TestCase):
@@ -1784,6 +1953,25 @@ impl Seek for ReadEventPayload<'_> {
                'crates/hoh-app/tests/world.rs':'const Q: &str = "SELECT state FROM decisions WHERE decision_id LIKE ?";\n'}
         rc,res=self.run_scan(quiet)
         self.assertEqual([h for h in res['hits'] if h['kind']=='bound-pattern'],[],res)
+    def test_low6_r102_digit_led_named_parameters_are_bound_parameters(self):
+        # LOW6-R-102 (review 1 of low package 6): SQLite's tokenizer reads `:`, `@` or `$` followed by any identifier
+        # characters, digits first included, as a variable (sqlite3GetToken, CC_VARALPHA and CC_DOLLAR loop on IdChar),
+        # so `$1`, `:1` and `@1` are bound parameters; check 9 took a parameter name to start with a letter or `_`.
+        rel='crates/hoh-core/src/persistence/qpsg.rs'
+        for label,sql in {'like dollar digit':'SELECT 1 FROM t WHERE a LIKE $1',
+                          'like colon digit':'SELECT 1 FROM t WHERE a LIKE :1',
+                          'glob at digit':'SELECT 1 FROM t WHERE a GLOB @1',
+                          'not like colon digit in parentheses':'SELECT 1 FROM t WHERE a NOT LIKE ( :2x )',
+                          'like function dollar digit':'SELECT like($1, a) FROM t',
+                          'in dollar digit':'SELECT 1 FROM t WHERE a IN $1',
+                          'in at digit':'SELECT 1 FROM t WHERE a IN @7'}.items():
+            with self.subTest(case=label):
+                rc,res=self.run_scan({rel:f'const Q: &str = "{sql}";'})
+                self.assertEqual(rc,1,res)
+                self.assertEqual([h['path'] for h in res['hits'] if h['kind']=='bound-pattern'],[rel],res)
+        # The negative cases: a quoted pattern that looks like one, digit-led parameters in an IN list or as a value.
+        rc,res=self.run_scan({rel:'const A: &str = "SELECT 1 FROM t WHERE a LIKE \':1%\' AND b IN (:1, $2) AND c = @3";\n'})
+        self.assertEqual([h for h in res['hits'] if h['kind']=='bound-pattern'],[],res)
     def test_member_dependency_enabling_hoh_app_features_is_a_hit(self):
         # CR045-003. hoh-client already dev-depends on hoh-app. features = ["tui-acceptance"] on that entry (normal,
         # dev or build) was a scan PASS on 81fefd78: only packages[].features was checked.
@@ -1914,6 +2102,28 @@ impl Seek for ReadEventPayload<'_> {
               f'{cmd}\n')
         self.assertEqual(static_sh_executed_commands(text),
                          ['set -e','echo exit',f'{cmd} 2>&1 | tee log','logs="$(mktemp -d)"; trap \'rm -rf "$logs"\' EXIT',cmd])
+    def test_low6_r101_static_sh_reader_reads_escapes_function_heads_and_heredoc_terminators(self):
+        # LOW6-R-101 (review 1 of low package 6): the reader kept a double-quoted string open after an escaped backslash
+        # (`"\\"`), so a later `|| cmd` counted as run; `f(){`, `function f(){` and `f() (` opened no body; and a line
+        # that only stripped equals the word ended a here-document. Bash (checked) ends `<<WORD` only at a line that is
+        # WORD exactly and `<<-WORD` at one that is WORD after its leading tabs.
+        cmd='cargo clippy --workspace --all-targets --locked -- -D warnings'
+        for label,text in {
+            'escaped backslash before or':f'test "$x" = "\\\\" || {cmd}\n',
+            'function head without space':f'f(){{\n  {cmd}\n}}\n',
+            'keyword function head without space':f'function f(){{\n  {cmd}\n}}\n',
+            'subshell function body':f'f() (\n  {cmd}\n)\n',
+            'indented terminator of <<':f"cat <<'EOF'\n  EOF\n{cmd}\nEOF\n",
+            'terminator with a trailing space':f'cat <<EOF\nEOF \n{cmd}\nEOF\n',
+            'space-indented terminator of <<-':f'cat <<-EOF\n  EOF\n{cmd}\nEOF\n',
+        }.items():
+            with self.subTest(case=label):
+                counted=static_sh_executed_commands(text)
+                self.assertEqual([c for c in counted if cmd in c],[],counted)
+        # The negative cases: a tab-indented terminator ends `<<-`; an escaped quote keeps the string (and its `||`) open;
+        # a one-line function and the command after it.
+        text=f'cat <<-EOF\n\tbody\n\tEOF\necho "a\\" || b"\nf(){{ :; }}\n{cmd}\n'
+        self.assertEqual(static_sh_executed_commands(text),['cat <<-EOF','echo "a\\" || b"',cmd])
     def test_embedded_files_test_classification_and_macro_cfgs(self):
         # M2T01R-41..43: an embedded helper run by an interpreter, a test target beside product modules exempting nothing,
         # and a cfg predicate taken from a macro argument.
