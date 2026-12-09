@@ -1,6 +1,6 @@
 //! DC-S2C-SEQ (ADR-045, S2C2-F-SEQ): S2D-F-203's order applies to every FRAME-TIME part; the END-TIME facts the stream
 //! doc defines (an aggregated diagnostic's summary, written at the stream's end, docs/m4-native-public-streams.md
-//! l.39-40; a held answer's end gap, written at the attempt's end, l.513-515) are checked by their own exact rules. The
+//! l.39-40; a held answer's end gap, written at the attempt's end, l.521-526) are checked by their own exact rules. The
 //! parts come from the product normaliser over every recording, merged and unmerged, under each family the product's
 //! table can grant the recording's transport and version, with `seq` in the order the normaliser hands them to the
 //! public write queue (replay_with: frame by frame, then its flush); the attempt end's gap is built as hoh-core
@@ -100,7 +100,7 @@ fn every_recording() -> Vec<Replayed> {
                     };
                     for coalesce in [false, true] {
                         let parts =
-                            replay_with(granted(mode, family.as_deref(), &v, coalesce), &raw);
+                            replay_with(mode, granted(mode, family.as_deref(), &v, coalesce), &raw);
                         out.push(Replayed {
                             name: name.clone(),
                             raw: raw.clone(),
@@ -331,6 +331,7 @@ fn s2c2_fix1_seq_reads_a_held_answers_end_gap_by_its_own_rule() {
     ]);
     for coalesce in [false, true] {
         let parts = replay_with(
+            Mode::CodexAppServer,
             granted(
                 Mode::CodexAppServer,
                 Some("codex-app-server-v2"),

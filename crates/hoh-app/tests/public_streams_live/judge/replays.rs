@@ -81,28 +81,26 @@ pub(super) fn granted(
     }
 }
 
-fn replay(mode: Mode, version: &str, raw: &[u8], coalesce: bool) -> Vec<Part> {
-    replay_with(normalizer(mode, version, coalesce), raw)
+pub(super) fn replay(mode: Mode, version: &str, raw: &[u8], coalesce: bool) -> Vec<Part> {
+    replay_with(mode, normalizer(mode, version, coalesce), raw)
 }
 
-/// The frames of `raw` as the product's frame reader yields them (hoh_agents::frame::FrameReader under the runner's
-/// limits), each with the received offset the product's stdout reader gives it (process.rs `read_stdout`: from 0, one
-/// more per frame yielded): the product's own numbering, never re-derived from byte positions (DC-S2C-E2E).
-pub(super) fn product_frames(raw: &[u8]) -> Vec<(u64, hoh_agents::frame::Frame)> {
-    use hoh_agents::frame::{FRAME_LIMIT, FrameReader, READ_CHUNK};
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("a runtime for the frame reader");
-    runtime.block_on(async {
-        let mut reader = FrameReader::new(raw, FRAME_LIMIT, READ_CHUNK);
-        let mut frames = Vec::new();
-        let mut receive_offset = 0u64;
-        while let Some(frame) = reader.next().await.expect("the frame reader") {
-            frames.push((receive_offset, frame));
-            receive_offset += 1;
-        }
-        frames
-    })
+/// The family whose frame reader the live host installs for `mode`'s transport ([`native::frames`]: both App Server
+/// families read alike).
+pub(super) fn reader_family(mode: Mode) -> native::Family {
+    match mode {
+        Mode::Claude => native::Family::Claude,
+        Mode::Pi => native::Family::Pi,
+        Mode::CodexAppServer => native::Family::Codex,
+        Mode::CodexExec => native::Family::Exec,
+    }
+}
+
+/// The frames of `raw` as the product's frame reader yields them for `mode` (DC-S2C-FRAMES: [`native::frames`], the
+/// judge's one source, configured as the live host configures it), each with the received offset the product's stdout
+/// reader gives it: the product's own numbering, never re-derived from byte positions (DC-S2C-E2E).
+pub(super) fn product_frames(mode: Mode, raw: &[u8]) -> Vec<(u64, hoh_agents::frame::Frame)> {
+    native::frames(reader_family(mode), raw)
 }
 
 /// The attempt a replay's parts belong to: the parent of the block ids they carry ([`replay_with`]).
@@ -110,12 +108,14 @@ pub(super) const REPLAY_ATTEMPT: &str = "REPLAY/attempt-1";
 
 /// Every frame of `raw` through `normalizer` at its received offset ([`product_frames`]), then its flush: the parts it
 /// publishes, each with the block id the product persists for its block key under [`REPLAY_ATTEMPT`]
-/// ([`persisted_block`]). The recordings' frames are JSON lines; any other frame is refused here, not replayed by a
-/// model of the product's handling of it.
-pub(super) fn replay_with(mut normalizer: Normalizer, raw: &[u8]) -> Vec<Part> {
+/// ([`persisted_block`]). The frames are `mode`'s reader's ([`product_frames`]); the recordings' frames are JSON lines
+/// the reader gives whole, and any other frame (skipped, reduced, cut short, refused, or no JSON) is refused here, not
+/// replayed by a model of the product's handling of it (process.rs `normalise` writes its gaps: the end-to-end
+/// arbiter judges those on what the product wrote).
+pub(super) fn replay_with(mode: Mode, mut normalizer: Normalizer, raw: &[u8]) -> Vec<Part> {
     let mut native = Vec::new();
     let now = Instant::now();
-    for (at, frame) in product_frames(raw) {
+    for (at, frame) in product_frames(mode, raw) {
         let hoh_agents::frame::Frame::Line(line) = frame else {
             panic!("the replays drive JSON lines only: {frame:?} at {at}");
         };
@@ -293,7 +293,7 @@ fn fix2_judge_refuses_wrong_codex_id_and_pi_call_p4bc() {
         let _ = version;
         // This checkout's guard may keep newer command fields private. Forge at the real tool-end frame (its received
         // offset), independently of whether that positive product run published a tool or a gap there.
-        let at = product_frames(&raw)
+        let at = product_frames(mode, &raw)
             .into_iter()
             .find_map(|(here, frame)| {
                 let hoh_agents::frame::Frame::Line(line) = frame else {
@@ -479,7 +479,10 @@ fn fix2_tool_text_paths_are_specific_to_the_native_item_type() {
             false,
         ),
     ] {
-        let raw = serde_json::to_vec(&frame).expect("frame");
+        // A whole frame, ended by its LF: the product's reader gives bytes the stream ends before their LF as a frame
+        // cut short, which the normaliser is never fed (DC-S2C-FRAMES; process.rs `normalise`).
+        let mut raw = serde_json::to_vec(&frame).expect("frame");
+        raw.push(b'\n');
         let part = Part::of(
             1,
             "public.tool_completed",

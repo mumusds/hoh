@@ -1375,7 +1375,8 @@ pub async fn cancel_turn(
             // file; received_offset is the frame ordinal) and their parts. After the cancel the product publishes none
             // of the agent's later frames, only the attempt's interrupted gap (persistence/public.rs `interrupted`).
             let read = offsets.get(path).map_or(0, |o| usize::try_from(*o).unwrap_or(usize::MAX)).min(bytes.len());
-            let read_frames = bytes[..read].iter().filter(|b| **b == b'\n').count() as u64;
+            // DC-S2C-FRAMES: the frames the product's reader gives of the bytes read (the tail stops at a line's end).
+            let read_frames = judge::frame_count(family_id(*family), &bytes[..read]);
             let read_parts: Vec<_> = after.iter().filter(|p| p.received_offset.is_some_and(|o| o < read_frames)).cloned().collect();
             checks.push(("raw_usage", Class::PreFFact, judge::raw_usage_holds(family_id(*family), &bytes[..read], &read_parts)));
         }
@@ -1959,8 +1960,8 @@ pub fn judge_attempt(
         .iter()
         .filter(|p| {
             p.received_offset
-                .and_then(|offset| judge::frame_at(&raw_bytes, offset))
-                .and_then(|f| serde_json::from_slice::<Value>(f).ok())
+                .and_then(|offset| judge::frame_at(family_id(family), &raw_bytes, offset))
+                .and_then(|f| serde_json::from_slice::<Value>(&f).ok())
                 .is_some_and(|f| f["type"] == "result")
         })
         .map(|p| p.seq)

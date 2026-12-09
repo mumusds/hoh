@@ -7,10 +7,13 @@
 //! and no item of theirs; a reduced frame is mapped as reduced with `gap/<ordinal>/native_frame_reduced`; the reader
 //! stops at a refused frame, so the frames after it are none of the product's, and the stream's end gap
 //! `gap/<n>/native_stream_unfinished` (n the frames the product had read) is at most the reader's frame count. Each
-//! reader reason is located only on its own kind of frame. The parts here are built as process.rs `normalise` and public_stream.rs `gap` build them (hand-made
-//! shapes: counter-examples and pins only, never the proof that the reader holds on the product).
-use super::replays::recording;
+//! reader reason is located only on its own kind of frame. The parts here are built as process.rs `normalise` and
+//! public_stream.rs `gap` build them (hand-made shapes: counter-examples and pins only, never the proof that the
+//! reader holds on the product).
+use super::replays::{product_frames, raw_of, recording, replay};
 use super::*;
+use hoh_agents::public_stream::Mode;
+use serde_json::json;
 
 const INVALID: &str = "invalid_native_frame";
 const SKIPPED: &str = "native_frame_incomplete_or_skipped";
@@ -250,4 +253,231 @@ fn s2c4_judge_reads_an_oversized_frame_as_the_familys_reader_does() {
         !located(&gap(fam.stream, 2, "unreviewed_native_shape"), fam.id, &raw),
         "claude: nothing after a refused frame"
     );
+}
+
+/// DC-S2C-FRAMES, the one source pinned (the R-OFF mutants of S2-c2's review): every family's frames are the
+/// product's reader's, numbered from 0, one per frame; a CRLF frame is its line without the CR, an empty line and a
+/// line that is no JSON are frames, and the bytes after the last LF are a frame cut short with its CR kept.
+#[test]
+fn s2c4_frames_are_the_product_readers_from_zero_without_the_cr() {
+    use hoh_agents::frame::Frame as Read;
+    let raw = b"{\"a\":1}\n\n{\"b\":2}\r\ns2c4: not JSON\n{\"c\":3}\r";
+    for family in [
+        native::Family::Claude,
+        native::Family::Pi,
+        native::Family::Codex,
+        native::Family::CodexHeld,
+        native::Family::Exec,
+    ] {
+        assert_eq!(
+            native::frames(family, raw),
+            vec![
+                (0, Read::Line(b"{\"a\":1}".to_vec())),
+                (1, Read::Line(Vec::new())),
+                (2, Read::Line(b"{\"b\":2}".to_vec())),
+                (3, Read::Line(b"s2c4: not JSON".to_vec())),
+                (4, Read::Partial(b"{\"c\":3}\r".to_vec())),
+            ],
+            "{family:?}"
+        );
+    }
+}
+
+/// DC-S2C-FRAMES: each family's reader carries the rules the live host installs (claude.rs, pi.rs, app_server.rs
+/// `config`): an oversized frame the family knows is skipped and framing goes on; one it does not know is refused and
+/// nothing more is read; the App Server's reader reduces a known item (CR-041); exec's reduces nothing here (its rule
+/// is private to the product, ADR-045 DC-S2C-FRAMES).
+#[test]
+fn s2c4_frames_carry_each_familys_rules() {
+    use hoh_agents::frame::Frame as Read;
+    let pad = "x".repeat(OVERSIZED);
+    let user = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{pad}\"}}}}");
+    let diff = format!("{{\"method\":\"turn/diff/updated\",\"params\":{{\"diff\":\"{pad}\"}}}}");
+    let end = format!("{{\"type\":\"agent_end\",\"messages\":[{{\"content\":\"{pad}\"}}]}}");
+    // A whole item the reducer can check (frame.rs `valid_item`: its thread and turn named).
+    let command = format!(
+        "{{\"method\":\"item/completed\",\"params\":{{\"item\":{{\"type\":\"commandExecution\",\"id\":\"c\",\
+         \"aggregatedOutput\":\"{pad}\"}},\"threadId\":\"t\",\"turnId\":\"u\"}}}}"
+    );
+    use native::Family::{Claude, Codex, CodexHeld, Exec, Pi};
+    // (family, the oversized frame, what the reader makes of it)
+    let cases = [
+        (Claude, &user, "skipped"),
+        (Claude, &diff, "refused"),
+        (Claude, &command, "refused"),
+        (Pi, &end, "skipped"),
+        (Pi, &user, "refused"),
+        (Codex, &diff, "skipped"),
+        (Codex, &command, "reduced"),
+        (Codex, &user, "refused"),
+        (CodexHeld, &diff, "skipped"),
+        (CodexHeld, &command, "reduced"),
+        (CodexHeld, &end, "refused"),
+        (Exec, &diff, "refused"),
+        (Exec, &command, "refused"),
+    ];
+    for (family, big, kind) in cases {
+        let raw = format!("{{}}\n{big}\n{{}}\n");
+        let got = native::frames(family, raw.as_bytes());
+        let label = format!("{family:?} {}", &big[..24]);
+        assert_eq!(got[0], (0, Read::Line(b"{}".to_vec())), "{label}");
+        assert_eq!(got[1].0, 1, "{label}");
+        match kind {
+            "skipped" => {
+                assert!(matches!(got[1].1, Read::Skipped(_)), "{label}");
+                assert_eq!(
+                    got.get(2),
+                    Some(&(2, Read::Line(b"{}".to_vec()))),
+                    "{label}"
+                );
+            }
+            "reduced" => {
+                assert!(matches!(got[1].1, Read::Reduced { .. }), "{label}");
+                assert_eq!(
+                    got.get(2),
+                    Some(&(2, Read::Line(b"{}".to_vec()))),
+                    "{label}"
+                );
+            }
+            _ => {
+                assert!(matches!(got[1].1, Read::TooLarge(_)), "{label}");
+                assert_eq!(got.len(), 2, "{label}: nothing after a refused frame");
+            }
+        }
+    }
+}
+
+/// DC-S2C-FRAMES: the product flushes held text at the stream's end on the last frame it fed the normaliser
+/// (public_stream.rs `flush_held_tails`: `received`), so a tail is located at the last JSON frame even when frames the
+/// normaliser was not fed follow it, and not at those.
+#[test]
+fn s2c4_a_tail_is_at_the_last_frame_the_normaliser_judged() {
+    let mut raw = raw_of(&[json!({"method":"item/agentMessage/delta",
+        "params":{"itemId":"m1","delta":"open"}})]);
+    raw.extend(b"s2c4: not JSON\n\n");
+    let tail = |at: u64| {
+        Part::of(
+            1,
+            "public.message",
+            &json!({"native_stream":"codex-app-server","native_item_id":"tail/message/m1/0",
+                "received_offset":at,"first_offset":0}),
+            String::new(),
+        )
+    };
+    assert_eq!(parts_locate_frames(&[tail(0)], &raw), Ok(()));
+    assert!(parts_locate_frames(&[tail(1)], &raw).is_err());
+    assert!(parts_locate_frames(&[tail(2)], &raw).is_err());
+}
+
+/// DC-S2C-FRAMES: a frame the normaliser was not fed yields no activity or usage (process.rs `normalise`: only its
+/// gap): raw_usage refuses a usage part moved onto a line after the recording that is no JSON, and still accepts the
+/// replayed parts with that line in the log.
+#[test]
+fn s2c4_raw_usage_refuses_usage_at_a_frame_the_normaliser_was_not_fed() {
+    for (mode, family, version, path) in [
+        (
+            Mode::Claude,
+            "claude-stream-json-v1",
+            "2.1.333",
+            "claude/2.1.333/read-file-success/stdout.jsonl",
+        ),
+        (
+            Mode::CodexAppServer,
+            "codex-app-server-v1",
+            "0.174.0",
+            "codex/0.174.0/app-server-read-file-success/stdout.jsonl",
+        ),
+        (
+            Mode::Pi,
+            "pi-rpc-v1",
+            "1.8.0",
+            "pi/1.8.0/rpc-read-file-success/stdout.jsonl",
+        ),
+    ] {
+        let recorded = recording(path);
+        let parts = replay(mode, version, &recorded, true);
+        let mut raw = recorded.clone();
+        raw.extend(b"s2c4: not JSON\n");
+        let unread =
+            native::frames(native::Family::of(family).expect("family"), &recorded).len() as u64;
+        assert_eq!(raw_usage_holds(family, &raw, &parts), Ok(()), "{path}");
+        let mut forged = parts
+            .iter()
+            .find(|p| p.usage.is_some())
+            .expect("usage")
+            .clone();
+        forged.seq = parts.len() as u64 + 1;
+        forged.received_offset = Some(unread);
+        let mut with = parts.clone();
+        with.push(forged);
+        assert!(
+            raw_usage_holds(family, &raw, &with).is_err(),
+            "{path}: usage at the frame that is no JSON accepted"
+        );
+    }
+}
+
+/// DC-S2C-FRAMES: the replays read a recording with the reader the live host installs for the transport (replays.rs
+/// `product_frames`), the same one the judge reads with: a frame the family's rule knows is skipped or reduced, one it
+/// does not know is refused.
+#[test]
+fn s2c4_replays_read_frames_with_the_familys_reader() {
+    use hoh_agents::frame::Frame as Read;
+    let pad = "x".repeat(OVERSIZED);
+    let user = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{pad}\"}}}}");
+    let diff = format!("{{\"method\":\"turn/diff/updated\",\"params\":{{\"diff\":\"{pad}\"}}}}");
+    let end = format!("{{\"type\":\"agent_end\",\"messages\":[{{\"content\":\"{pad}\"}}]}}");
+    let command = format!(
+        "{{\"method\":\"item/completed\",\"params\":{{\"item\":{{\"type\":\"commandExecution\",\"id\":\"c\",\
+         \"aggregatedOutput\":\"{pad}\"}},\"threadId\":\"t\",\"turnId\":\"u\"}}}}"
+    );
+    let kind = |mode: Mode, big: &str| match &product_frames(
+        mode,
+        format!("{{}}\n{big}\n{{}}\n").as_bytes(),
+    )[1]
+    .1
+    {
+        Read::Skipped(_) => "skipped",
+        Read::Reduced { .. } => "reduced",
+        Read::TooLarge(_) => "refused",
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(kind(Mode::Claude, &user), "skipped");
+    assert_eq!(kind(Mode::Claude, &diff), "refused");
+    assert_eq!(kind(Mode::Pi, &end), "skipped");
+    assert_eq!(kind(Mode::Pi, &user), "refused");
+    assert_eq!(kind(Mode::CodexAppServer, &diff), "skipped");
+    assert_eq!(kind(Mode::CodexAppServer, &command), "reduced");
+    assert_eq!(kind(Mode::CodexAppServer, &end), "refused");
+    assert_eq!(kind(Mode::CodexExec, &diff), "refused");
+}
+
+/// DC-S2C-FRAMES: bytes the stream ends before their LF are a frame cut short even when they are whole JSON; the
+/// product never feeds such a frame to the normaliser (process.rs `normalise`: only its gap), so no item of it is
+/// located, only the product's gap at its ordinal. Ended by its LF, the same frame carries its item.
+#[test]
+fn s2c4_a_whole_json_frame_without_its_lf_is_cut_short() {
+    let frame = json!({"method":"item/completed","params":{"item":{"id":"call","type":"dynamicToolCall",
+        "contentItems":[{"type":"inputText","text":"marker"}]}}});
+    let part = Part::of(
+        1,
+        "public.tool_completed",
+        &json!({"native_stream":"codex-app-server","native_item_id":"item/completed/call",
+            "received_offset":0}),
+        "marker".into(),
+    );
+    let cut = serde_json::to_vec(&frame).expect("frame");
+    let mut whole = cut.clone();
+    whole.push(b'\n');
+    let log = |raw: &[u8]| native::Log::new(native::Family::Codex, raw);
+    assert!(log(&whole).carries_text(&part, "marker"), "the whole frame");
+    assert!(
+        !log(&cut).carries_text(&part, "marker"),
+        "the frame cut short"
+    );
+    assert_eq!(
+        parts_locate_frames(&[gap("codex-app-server", 0, SKIPPED)], &cut),
+        Ok(())
+    );
+    assert!(parts_locate_frames(&[gap("codex-app-server", 0, SKIPPED)], &whole).is_err());
 }

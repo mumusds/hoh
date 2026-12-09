@@ -91,7 +91,7 @@ fn summary_of(p: &Part) -> Option<(&str, &str, u64)> {
 }
 
 /// DC-S2C-SEQ: a held answer's end gap (written at the attempt's end with its registration's identity and offset,
-/// docs/m4-native-public-streams.md l.513-515).
+/// docs/m4-native-public-streams.md l.521-526, "attempt 结束时" to "恰有一个缺口、永不完整"; S2C2-R-105).
 fn withheld_gap(p: &Part) -> bool {
     p.kind == "public.gap" && p.native_item_id.starts_with("withheld/")
 }
@@ -203,13 +203,22 @@ fn summaries_hold<'a>(
     Ok(())
 }
 
-/// The raw frame a part names: the frame of `raw` at the received offset `offset`, its ordinal ([`native::frames`];
-/// item 2: one frame per identity).
-pub fn frame_at(raw: &[u8], offset: u64) -> Option<&[u8]> {
-    native::frames(raw)
+/// The raw frame a part names: the frame the product's reader gives of `raw` (a native log of the family `family_id`)
+/// at the received offset `offset`, its ordinal ([`native::frames`]; item 2: one frame per identity; DC-S2C-FRAMES),
+/// as the normaliser is fed it: a line without its CR, or a reduced line; none for a frame the reader did not give whole.
+pub fn frame_at(family_id: &str, raw: &[u8], offset: u64) -> Option<Vec<u8>> {
+    use hoh_agents::frame::Frame;
+    native::frames(native::Family::of(family_id)?, raw)
         .into_iter()
         .find(|(at, _)| *at == offset)
-        .map(|(_, line)| line)
+        .and_then(|(_, read)| match read {
+            Frame::Line(line) | Frame::Reduced { line, .. } => Some(line),
+            Frame::Partial(_) | Frame::Skipped(_) | Frame::TooLarge(_) => None,
+        })
+}
+/// DC-S2C-FRAMES: the number of frames the product's reader gives of `raw`, a native log of the family `family_id`.
+pub fn frame_count(family_id: &str, raw: &[u8]) -> u64 {
+    native::Family::of(family_id).map_or(0, |family| native::frames(family, raw).len() as u64)
 }
 
 /// Every part locates exactly a parsed native item or one of the product's generated identities.
@@ -498,7 +507,11 @@ pub fn raw_usage_holds(family: &str, raw: &[u8], parts: &[Part]) -> Result<(), S
         .filter(|p| p.kind == "public.activity" || is_usage(p) || p.usage.is_some())
     {
         if native::Family::of(&p.native_stream).map(native::Family::stream) != Some(family.stream())
-            || p.received_offset.and_then(|at| log.at(at)).is_none()
+            // DC-S2C-FRAMES: a frame the normaliser was not fed as JSON yields no activity or usage.
+            || p
+                .received_offset
+                .and_then(|at| log.at(at))
+                .is_none_or(|f| f.unread.is_some())
         {
             return Err(format!(
                 "raw_usage_identity: part {} has no frame in this raw file",
@@ -781,18 +794,19 @@ mod tests {
         let (log, at) = raw(&[("t1", "read a"), ("t1", "MARK-A")]);
         let second = log.iter().position(|b| *b == b'\n').expect("a frame") + 1;
         assert_eq!(at, [0, 1], "received offsets are frame ordinals");
+        let claude = "claude-stream-json-v1";
         assert_eq!(
-            frame_at(&log, at[1]),
-            Some(&log[second..log.len() - 1]),
+            frame_at(claude, &log, at[1]),
+            Some(log[second..log.len() - 1].to_vec()),
             "the second frame"
         );
         assert_eq!(
-            frame_at(&log, at[1] + 1),
+            frame_at(claude, &log, at[1] + 1),
             None,
             "an ordinal past the last frame names none"
         );
         assert_eq!(
-            frame_at(&log, second as u64),
+            frame_at(claude, &log, second as u64),
             None,
             "a byte position is no received offset"
         );
