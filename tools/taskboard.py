@@ -42,7 +42,9 @@ def main(argv=None):
     p.add_argument('action',choices=['list','next','claim','set'])
     p.add_argument('task_id',nargs='?');p.add_argument('status',nargs='?',choices=sorted(TRANSITIONS))
     p.add_argument('--owner',default='',help='Session/agent identity; required for claim and for leaving running.')
-    p.add_argument('--note',default='');a=p.parse_args(argv)
+    # Intermixed: `set T --owner o done` (an option between the positionals) is refused by Python 3.11's parse_args,
+    # which takes both optional positionals before the option (TASKBOARD-SET).
+    p.add_argument('--note',default='');a=p.parse_intermixed_args(argv)
     source=load_json(ROOT/'contracts/development-tasks.json')['tasks'];index={t['id']:t for t in source}
     maturity={r['id']:r.get('spec_maturity','outline') for r in load_json(ROOT/'contracts/requirements.json')['requirements']}
     statefile=ledger_root(ROOT)/'.hoh-dev/task-state.json';statefile.parent.mkdir(exist_ok=True)
