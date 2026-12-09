@@ -114,8 +114,7 @@ pub fn guard_of(
 /// configures it for the family's transport: the frame limit and read chunk of process.rs `Config::default`, then the
 /// family's rules as process.rs `Process::spawn` installs them (`reducing`, then `skipping`) from the adapter's
 /// `config`: claude.rs `SKIP`; pi.rs `SKIP` (both of pi's configs); app_server.rs `SKIP` and `REDUCE` for both App
-/// Server families; codex/exec.rs `REDUCE` for exec, which the product does not expose (codex.rs `mod exec;`: S2-c4
-/// asks the lead for it), so exec's reader here reduces nothing and an exec frame over the limit reads as refused. The
+/// Server families; codex/exec.rs `REDUCE` for exec (exposed as `codex::EXEC_REDUCE`, the lead's S2C4-EXEC-REDUCE). The
 /// offset is the product's stdout reader's (process.rs `read_stdout`: `receive_offset` from 0, one more per frame the
 /// reader yields), never re-derived here: no line splitter of the judge's own (S2C2-R-100, -101).
 pub fn frames(family: Family, raw: &[u8]) -> Vec<(u64, Read)> {
@@ -128,7 +127,7 @@ pub fn frames(family: Family, raw: &[u8]) -> Vec<(u64, Read)> {
         Family::Codex | Family::CodexHeld => reader
             .reducing(app_server::REDUCE)
             .skipping(app_server::SKIP),
-        Family::Exec => reader,
+        Family::Exec => reader.reducing(hoh_agents::codex::EXEC_REDUCE),
     };
     let mut out = Vec::new();
     let mut receive_offset = 0u64;
