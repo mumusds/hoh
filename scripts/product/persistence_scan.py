@@ -64,7 +64,8 @@ The boundary is enforced by the compiler, and this scan checks that nothing swit
    continuations), with literals separated only by commas joined (concat!), are hits.
 5. web/ (when present): no SQLite package in package.json dependencies (by name or npm: alias spec), nowhere in a
    lockfile (every key and string value), and no import of one.
-6. Every other file of the candidate (git: tracked, and untracked but not ignored), wherever it lies and however
+6. Every other file of the candidate (git: tracked, and untracked but not ignored; elsewhere every file, a `.git`
+   directory below the root included, SCANGIT-101), wherever it lies and however
    product code would reach it (a joined path, `python3 -m`, a driver importing it, an embedded driver; M2T01R-51):
    if it mentions SQLite or holds a SQL write, it must be named in the whitelist configuration
    scripts/product/persistence-whitelist.json (AC-062-05), each entry with its reason; Markdown under docs/ and
@@ -1396,9 +1397,10 @@ def repository_files(root: Path, metadata: dict) -> list[Path]:
         return sorted(p for p in (root / name for name in out.decode('utf-8', 'surrogateescape').split('\0') if name)
                       if os.path.lexists(p))
     else:
+        # The root has no .git here, so a directory named .git below it is an ordinary one: nothing is pruned
+        # (SCANGIT-101, CR-059).
         paths = []
         for d, dirs, names in os.walk(root):
-            dirs[:] = [n for n in dirs if n != '.git']
             paths += [Path(d) / n for n in names]
             paths += [Path(d) / n for n in dirs if (Path(d) / n).is_symlink()]
             dirs[:] = [n for n in dirs if not (Path(d) / n).is_symlink()]
