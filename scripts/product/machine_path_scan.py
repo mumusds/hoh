@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Machine-specific home path scan (DC-M4L1-001, M4L1-100, M4L1-101).
 
-Refuses machine-specific `/home/<user>` paths (quoted or unquoted, with or without a trailing slash,
-any username), `tempdir_in` calls targeting `/home` and shell default expansions naming the bare home directory in
+Refuses machine-specific `/home/<user>`, `/var/home/<user>` and `/Users/<user>` paths (quoted or unquoted, with or
+without a trailing slash, any username; M4L3-205), `tempdir_in` calls targeting `/home` and shell default expansions naming the bare home directory in
 Rust, Python, shell, TOML, YAML, and JSON sources unless explicitly allowlisted in
 `scripts/product/machine-path-allowlist.json`. Every run first scans built-in canaries and fails if one is missed.
 """
@@ -21,14 +21,15 @@ SCAN_DIRS = ("crates", "tests", "tools", "scripts", ".github")
 EXTENSIONS = frozenset({".rs", ".py", ".sh", ".toml", ".yml", ".yaml", ".json"})
 SKIP_DIRS = frozenset({".git", "target", ".hoh-dev", "node_modules", "__pycache__"})
 
-# Matches `/home/<user>` (with optional trailing subpath) regardless of quoting or trailing slash,
+# Matches `/home/<user>`, `/var/home/<user>` and `/Users/<user>` (M4L3-205, CR-059: Fedora Silverblue's and macOS's home
+# directories; with optional trailing subpath) regardless of quoting or trailing slash,
 # as well as `tempdir_in` targeting `/home` even without a username segment, and a shell default or alternative
 # expansion (`${VAR:-..}`, `${VAR-..}`, `${VAR:=..}`, `${VAR=..}`, `${VAR:+..}`, `${VAR+..}`) whose word, quoted or not,
 # is the home directory itself or a home path whose next segment is no literal user name (a variable, a second slash,
 # a glob, a tilde: M4T03A-115, -205, -402, M4T03I-002); a word under /home/<user> is the first branch's, and no allowlist
 # entry admits a match that is a shell expansion word (EXPANSION_WORD, M4T03I-001).
 HOME_PATH = re.compile(
-    r'(?<![A-Za-z0-9_])/home/(?P<user>[A-Za-z0-9._-]+)(?P<rest>/[^\s"\'<>|;)\]},`\\]*)?'
+    r'(?<![A-Za-z0-9_])(?:/var/home|/home|/Users)/(?P<user>[A-Za-z0-9._-]+)(?P<rest>/[^\s"\'<>|;)\]},`\\]*)?'
     r'|tempdir_in\(\s*"' + r'/home(?:/[^"]*)?"?'
     r'|\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]["\']?' + r'/home(?:/?(?=[}"\']|$)|/(?![A-Za-z0-9._-]))'
 )
@@ -40,6 +41,7 @@ EXPANSION_WORD = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]["\']?$')
 def canaries() -> list[tuple[str, str]]:
     """Canary sources, built at run time so this file does not match itself (M4T03A-115, -205, -402)."""
     h = "/" + "home"
+    var_home, users = "/var" + h, "/" + "Users"
     return [
         ("unquoted.sh", "slot=${HOH_X:-%s/someone/x}\n" % h),
         ("quoted-default.sh", 'slot="${HOH_X:-%s/someone/x}"\n' % h),
@@ -53,6 +55,8 @@ def canaries() -> list[tuple[str, str]]:
         ("user-variable.sh", "slot=${HOH_X:-%s/$USER/x}\n" % h),
         ("braced-user-variable.sh", "slot=${HOH_X:-%s/${USER}/x}\n" % h),
         ("quoted.py", 'p = "%s/ai/x"\n' % h),
+        ("var-home.sh", "DIR=%s/someone/x\n" % var_home),
+        ("users.py", 'p = "%s/someone/x"\n' % users),
         ("tempdir.rs", 'tempfile::Builder::new().tempdir_in("%s/x")\n' % h),
     ]
 
