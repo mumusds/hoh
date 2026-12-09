@@ -1205,6 +1205,8 @@ mod tests {
 }
 
 #[cfg(test)]
+mod frames;
+#[cfg(test)]
 mod held;
 #[cfg(test)]
 mod replays;
