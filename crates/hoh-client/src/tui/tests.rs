@@ -10334,3 +10334,32 @@ fn flake26_single_draw_uses_one_instant_for_statusline_and_status_page() {
         "statusline and status page read different seconds in one draw: {elapsed_lines:?}\n{shown}"
     );
 }
+
+/// T06S5-R-001: the Timeline is read-only. Tab (focus.next) or a paste there keeps the Timeline's
+/// keyboard: text typed and Enter afterwards reach no editor and queue no command.
+#[test]
+fn t06s5_fix1_tab_or_paste_in_timeline_never_reaches_the_editor_or_posts() {
+    for step in ["tab", "paste"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = s5_attached(dir.path(), serde_json::Value::Null);
+        app.take_requests();
+        s5_open_row(&mut app, s5_row_of(super::actions::Action::Timeline));
+        assert!(app.timeline_active(), "the palette row opens the Timeline");
+        match step {
+            "tab" => {
+                app.key(key(KeyCode::Tab));
+            }
+            _ => app.paste("pasted"),
+        }
+        for c in "hi".chars() {
+            app.key(key(KeyCode::Char(c)));
+        }
+        app.key(key(KeyCode::Enter));
+        assert_eq!(
+            (app.take_requests(), app.editor_text().to_owned()),
+            (Vec::new(), String::new()),
+            "after {step} in the read-only Timeline, typing and Enter must reach no editor and send no command"
+        );
+        assert!(app.timeline_active(), "{step} keeps the Timeline view");
+    }
+}

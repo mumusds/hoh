@@ -115,11 +115,12 @@ fn issue_and_decision_details_come_from_their_committed_events() {
         "已提交事件 #7 issue.opened",
     );
     issue.extra.push("  issues 接口 无该行".into());
+    // Its issues row is the source (S5 fix1, T06S5-R-002); that row names no candidate or fingerprint.
     let mut unseen = entry(
         "issue",
         "I-row",
         [None, None, None],
-        "未收到该 Issue 的已提交事件",
+        "GET /v1/runs/R1/issues",
     );
     unseen.extra.push("  issues 接口 OPEN".into());
     assert_eq!(
@@ -292,5 +293,71 @@ fn an_old_candidate_frozen_event_shows_its_commit_tree_and_spec_unknown() {
             "已提交事件 #7 candidate.frozen"
         )],
         "a field the event lacks must show unknown, never guessed or filled"
+    );
+}
+
+/// T06S5-R-002: an issue with its `GET /v1/runs/{run}/issues` row takes candidate, fingerprint and
+/// state from that row, also when no committed `issue.opened` arrived or when one says otherwise;
+/// without a row it falls back to the committed event.
+#[test]
+fn an_issue_with_its_issues_row_comes_from_the_row_else_from_its_committed_event() {
+    let mut with_rows = sources();
+    with_rows.issues = vec![
+        json!({"issue_id": "I-row", "candidate_id": "C-ROW", "fingerprint": "FP-ROW", "state": "REOPENED"}),
+        json!({"issue_id": "I-both", "candidate_id": "C-BOTH", "fingerprint": "FP-BOTH", "state": "RESOLVED"}),
+    ];
+    let mut facts = Facts::default();
+    for event in [
+        json!({"seq": 7, "kind": "issue.opened", "payload": {"issue_id": "I-ev", "candidate_id": "C-EV",
+            "fingerprint": "FP-EV"}}),
+        json!({"seq": 8, "kind": "issue.opened", "payload": {"issue_id": "I-both", "candidate_id": "C-OLD",
+            "fingerprint": "FP-OLD"}}),
+    ] {
+        facts.record(&event);
+    }
+    let row = block(
+        Some("R1"),
+        &[
+            ("issue", "I-row", None),
+            ("issue", "I-both", None),
+            ("issue", "I-ev", None),
+        ],
+    );
+    let with_extra = |mut entry: DetailEntry, state: &str| {
+        entry.extra.push(format!("  issues 接口 {state}"));
+        entry
+    };
+    assert_eq!(
+        entries(&row, Some(&with_rows), &facts),
+        vec![
+            with_extra(
+                entry(
+                    "issue",
+                    "I-row",
+                    [None, Some("C-ROW"), Some("FP-ROW")],
+                    "GET /v1/runs/R1/issues"
+                ),
+                "REOPENED"
+            ),
+            with_extra(
+                entry(
+                    "issue",
+                    "I-both",
+                    [None, Some("C-BOTH"), Some("FP-BOTH")],
+                    "GET /v1/runs/R1/issues"
+                ),
+                "RESOLVED"
+            ),
+            with_extra(
+                entry(
+                    "issue",
+                    "I-ev",
+                    [None, Some("C-EV"), Some("FP-EV")],
+                    "已提交事件 #7 issue.opened"
+                ),
+                "无该行"
+            ),
+        ],
+        "an issue's detail must come from its issues row when the route has one, else from its committed event"
     );
 }

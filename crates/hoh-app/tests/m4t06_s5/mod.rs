@@ -724,6 +724,24 @@ fn test_013_01_ref_details_match_sources_and_return_anchor() -> R {
     }
 }
 
+/// Wait until the host counts exactly `want` open event streams. The gauge drops when the host
+/// sees a stream closed, at the latest on its next keep-alive write.
+fn expect_subscribers(host: &hoh_app::host::Host, want: usize, what: &str) -> R {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        let now = host.subscribers();
+        if now == want {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= end {
+            return Err(
+                format!("{what}: the host has {now} open event streams, want {want}").into(),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn test_013_01_configured_timeline_and_palette_entry_are_read_only() -> R {
     let (project, home) = Project::with_home()?;
@@ -755,6 +773,12 @@ fn test_013_01_configured_timeline_and_palette_entry_are_read_only() -> R {
             "ui.view=timeline must show the Project filter bar at 120x32:\n{screen}"
         );
         assert!(screen.contains("↑↓ 选择") && !screen.contains("Enter 发送"));
+        // The Timeline reads project events on the one S4 reader (no Run is attached here).
+        expect_subscribers(
+            &host,
+            1,
+            "the configured Timeline reads on one event stream",
+        )?;
         let before = host.commands_posted();
         session.pty.send(b"R")?;
         session.pty.drained(WAIT)?;
@@ -765,6 +789,12 @@ fn test_013_01_configured_timeline_and_palette_entry_are_read_only() -> R {
         // Workspace is the first registry action; Timeline is appended, retaining all old indices.
         session.pty.send(b"\r")?;
         session.pty.drained(WAIT)?;
+        // T06S5-R-003: replacing the Link stops the old reader; no Run, so no stream is left.
+        expect_subscribers(
+            &host,
+            0,
+            "replacing the Timeline's Link must stop its SSE reader",
+        )?;
         session.pty.send(b"\x10")?;
         for _ in 0..30 {
             session.pty.send(b"\x1b[B")?;
@@ -809,10 +839,20 @@ fn test_013_01_configured_timeline_and_palette_entry_are_read_only() -> R {
             })?;
         }
         capture("palette-return", &session)?;
+        expect_subscribers(
+            &host,
+            1,
+            "replacing the Timeline's Link must stop its SSE reader",
+        )?;
         session.pty.send(b"\x1b")?;
         pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
             s.contains("host 已连接") && !s.contains("Timeline")
         })?;
+        expect_subscribers(
+            &host,
+            0,
+            "replacing the Timeline's Link must stop its SSE reader",
+        )?;
         assert_eq!(host.commands_posted(), before, "navigation must not POST");
         assert_eq!(session.detach()?, Some(0));
         Ok(())
