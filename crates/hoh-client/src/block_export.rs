@@ -30,6 +30,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 static EXPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Name prefix of an export's temporary file (`.export-<pid>-<seq>.tmp`), shared with the usage
+/// listing of leftovers.
+const EXPORT_TEMP_PREFIX: &str = ".export-";
 const GIT_GUARD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Supported clipboard modes (CR-028 §4: `file` only; `osc52` is deferred and refused).
@@ -74,9 +77,10 @@ impl ClipboardMode {
     }
 }
 
-/// Fault injection step for testing the single-threaded temp-file unlink invariant.
+/// Fault injection step for testing the single-threaded temp-file unlink invariant. A test hook
+/// of this module's tests, not part of the crate's API (M4T05S4-112).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExportStep {
+enum ExportStep {
     WriteTemp,
     FsyncTemp,
     BeforeRename,
@@ -93,6 +97,14 @@ pub struct ExportReceipt {
 }
 
 /// Read-only storage accounting for `.hoh/exports/` (never deletes or GCs user exports).
+///
+/// Every directory entry is either a published export (`file_count`, `total_bytes`: a regular
+/// file whose name does not start with `.`) or a leftover temporary file of an interrupted export
+/// (`temp_files`, `temp_bytes`: a regular file named `.export-<pid>-<seq>.tmp`), listed on its
+/// own so that a crash's leftovers are seen next to the user's exports. Directories and symbolic
+/// links inside `exports` are not measured. Nothing is followed: entries are read with `lstat`,
+/// and a `.hoh` or `.hoh/exports` that is itself a symbolic link is an error, as it is for the
+/// export (M4T05S4-109).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportsUsage {
     pub dir: PathBuf,
@@ -176,6 +188,37 @@ fn io_err(path: &Path, err: impl std::fmt::Display) -> ExportError {
     ExportError::Io {
         path: path.to_path_buf(),
         message: err.to_string(),
+    }
+}
+
+/// Why an `O_DIRECTORY | O_NOFOLLOW` open of a directory component failed (M4T05S4-303). A
+/// symbolic link is named as one (Linux reports it as `ENOTDIR` here, because `O_DIRECTORY` is
+/// checked before `O_NOFOLLOW`; the entry itself tells it from a regular file), and anything else
+/// that is not a directory is named as that. Other errors keep the OS text.
+fn dir_open_err(path: &Path, errno: rustix::io::Errno) -> ExportError {
+    let io = std::io::Error::from(errno);
+    let symlink = match errno {
+        rustix::io::Errno::LOOP => true,
+        rustix::io::Errno::NOTDIR => {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+        }
+        _ => false,
+    };
+    let reason = match (symlink, errno) {
+        (true, _) => "it is a symbolic link; refusing to export through it",
+        (false, rustix::io::Errno::NOTDIR) => {
+            "it is not a directory; refusing to export through it"
+        }
+        (false, _) => "",
+    };
+    let message = if reason.is_empty() {
+        io.to_string()
+    } else {
+        format!("{reason}: {io}")
+    };
+    ExportError::Io {
+        path: path.to_path_buf(),
+        message,
     }
 }
 
@@ -454,6 +497,13 @@ impl Drop for TempExportGuard<'_> {
         // Compare fstat(held fd) to statat(SYMLINK_NOFOLLOW) of the directory entry. Never
         // delete a user's export file, never overwrite an existing target (`RENAME_NOREPLACE`),
         // and never add a GC for exports.
+        //
+        // Residual window (M4T05S4-302): between that statat and the unlinkat below, another
+        // process of the same user could rename a different file onto the temporary name, and
+        // that file would then be unlinked. It needs a rename onto our private, unpredictable
+        // name within microseconds; no fault point of the pipeline can widen it, and an
+        // O_TMPFILE + linkat replacement is left for a file-system decision. The check is a
+        // guard, not an absolute guarantee.
         if self.renamed {
             return;
         }
@@ -468,11 +518,11 @@ fn directory_flags() -> OFlags {
 }
 
 fn open_hoh_dir(project: &Path) -> Result<OwnedFd, ExportError> {
-    let project_fd = open(project, directory_flags(), Mode::empty())
-        .map_err(|e| io_err(project, std::io::Error::from(e)))?;
+    let project_fd =
+        open(project, directory_flags(), Mode::empty()).map_err(|e| dir_open_err(project, e))?;
     // `.hoh` belongs to state_dir::ensure. Do not create it or follow a symlink at any level.
     openat(&project_fd, ".hoh", directory_flags(), Mode::empty())
-        .map_err(|e| io_err(&project.join(".hoh"), std::io::Error::from(e)))
+        .map_err(|e| dir_open_err(&project.join(".hoh"), e))
 }
 
 fn open_exports_dir(project: &Path) -> Result<(PathBuf, OwnedFd), ExportError> {
@@ -484,7 +534,7 @@ fn open_exports_dir(project: &Path) -> Result<(PathBuf, OwnedFd), ExportError> {
         Err(e) => return Err(io_err(&exports_dir, std::io::Error::from(e))),
     }
     let fd = openat(&hoh_fd, "exports", directory_flags(), Mode::empty())
-        .map_err(|e| io_err(&exports_dir, std::io::Error::from(e)))?;
+        .map_err(|e| dir_open_err(&exports_dir, e))?;
     Ok((exports_dir, fd))
 }
 
@@ -508,7 +558,7 @@ fn create_temp_export_file(
 ) -> Result<(String, File), ExportError> {
     for _ in 0..1_000 {
         let seq = EXPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp_name = format!(".export-{}-{seq}.tmp", std::process::id());
+        let temp_name = format!("{EXPORT_TEMP_PREFIX}{}-{seq}.tmp", std::process::id());
         // Check this exact proposed name, including after an O_EXCL collision, before writing.
         before_create(&temp_name)?;
         match openat(
@@ -581,6 +631,14 @@ fn existing_target_matches(
         .map(|b| format!("{b:02x}"))
         .collect();
     got == expected_sha256 && same_file(dir_fd, target_name, &file)
+}
+
+/// The failure after the rename: the file is published, the directory sync is what failed.
+fn unsynced(target: &Path, exports_dir: &Path, err: impl std::fmt::Display) -> ExportError {
+    ExportError::PublishedUnsynced {
+        path: target.to_path_buf(),
+        message: format!("{}: {err}", exports_dir.display()),
+    }
 }
 
 /// Single-threaded streaming write -> fsync -> `RENAME_NOREPLACE` export pipeline.
@@ -658,8 +716,11 @@ where
     ) {
         Ok(()) => {
             guard.renamed = true;
-            fault(ExportStep::SyncDir).map_err(|e| io_err(&exports_dir, e))?;
-            fsync(&dir_fd).map_err(|e| io_err(&exports_dir, std::io::Error::from(e)))?;
+            // From here on the export file is published: a failure is not "export failed"
+            // (M4T05S4-108).
+            fault(ExportStep::SyncDir).map_err(|e| unsynced(&target_path, &exports_dir, e))?;
+            fsync(&dir_fd)
+                .map_err(|e| unsynced(&target_path, &exports_dir, std::io::Error::from(e)))?;
             guard.verify_identity(&target_name, &target_path)?;
             verify_exports_dir(project, &exports_dir, &dir_fd)?;
             Ok(ExportReceipt {
@@ -696,8 +757,9 @@ pub fn export_plain_text(
     export_plain_text_with_fault(project, spawner, clipboard, text, &|_| Ok(()))
 }
 
-/// Export a plain-text string with a per-step fault hook (for testing the unlink invariant).
-pub fn export_plain_text_with_fault(
+/// Export a plain-text string with a per-step fault hook: the tests' way into the pipeline
+/// (M4T05S4-112); product callers use [`export_plain_text`].
+fn export_plain_text_with_fault(
     project: &Path,
     spawner: Arc<dyn Spawner>,
     clipboard: &str,
@@ -778,9 +840,32 @@ pub fn export_segments(
     })
 }
 
-/// Count regular files and bytes under `.hoh/exports/` without modifying or deleting anything.
+/// Count published exports and leftover temporary files under `.hoh/exports/` without modifying
+/// or deleting anything; see [`ExportsUsage`].
 pub fn exports_usage(project: &Path) -> std::io::Result<ExportsUsage> {
-    let dir = project.join(".hoh/exports");
+    let hoh = project.join(".hoh");
+    let dir = hoh.join("exports");
+    for component in [&hoh, &dir] {
+        match std::fs::symlink_metadata(component) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::other(format!(
+                    "{} is a symbolic link; exports usage is not read through it",
+                    component.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ExportsUsage {
+                    dir: dir.clone(),
+                    file_count: 0,
+                    total_bytes: 0,
+                    temp_files: 0,
+                    temp_bytes: 0,
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -796,14 +881,20 @@ pub fn exports_usage(project: &Path) -> std::io::Result<ExportsUsage> {
     };
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
+    let mut temp_files = 0usize;
+    let mut temp_bytes = 0u64;
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
+        let name = name.to_string_lossy();
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        if !meta.file_type().is_file() {
             continue;
         }
-        let meta = std::fs::symlink_metadata(entry.path())?;
-        if meta.file_type().is_file() {
+        if name.starts_with(EXPORT_TEMP_PREFIX) {
+            temp_files += 1;
+            temp_bytes = temp_bytes.saturating_add(meta.len());
+        } else if !name.starts_with('.') {
             file_count += 1;
             total_bytes = total_bytes.saturating_add(meta.len());
         }
@@ -812,8 +903,8 @@ pub fn exports_usage(project: &Path) -> std::io::Result<ExportsUsage> {
         dir,
         file_count,
         total_bytes,
-        temp_files: 0,
-        temp_bytes: 0,
+        temp_files,
+        temp_bytes,
     })
 }
 
@@ -822,7 +913,8 @@ fn sanitize_line(text: &str) -> String {
 }
 
 /// Render the UI feedback line for an export result (never claims system clipboard; failures
-/// never emit a success message, `PASS`, or OSC/DCS sequences).
+/// never emit a success message, `PASS`, or OSC/DCS sequences). An export whose file is published
+/// but whose directory sync failed says so instead of "export failed" (M4T05S4-108).
 pub fn export_status_view(result: &Result<ExportReceipt, ExportError>) -> String {
     match result {
         Ok(receipt) => format!(
@@ -831,6 +923,9 @@ pub fn export_status_view(result: &Result<ExportReceipt, ExportError>) -> String
             sanitize_line(&receipt.sha256),
             receipt.bytes
         ),
+        Err(err @ ExportError::PublishedUnsynced { .. }) => {
+            format!("status error\n{}\n", sanitize_line(&err.to_string()))
+        }
         Err(err) => format!(
             "status error\nexport failed: {}\n",
             sanitize_line(&err.to_string())
