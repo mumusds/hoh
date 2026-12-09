@@ -140,6 +140,27 @@ impl App {
         }
     }
 
+    /// A click on the list row of block `id` (M4-T07 S3c, lead ruling Q2 = b): the Select Up/Down make; a double
+    /// click then opens that block's detail as Enter does (one read-only GET on the worker; no Request, no layer
+    /// opened or closed). Inside a detail, or for a block the list no longer has, nothing happens.
+    pub(super) fn timeline_click(&mut self, id: &str, double: bool) {
+        if self.timeline.blocks.fullscreen_block().is_some()
+            || !self
+                .timeline
+                .fold
+                .blocks()
+                .any(|block| block.block_id == id)
+        {
+            return;
+        }
+        self.timeline
+            .blocks
+            .apply(BlockAction::Select(id.to_owned()));
+        if double {
+            self.open_detail();
+        }
+    }
+
     /// Leave the detail through T05's Return: the saved `(block_id, grapheme_offset)` comes back.
     fn close_detail(&mut self) {
         self.timeline.blocks.apply(BlockAction::Return);
@@ -431,12 +452,16 @@ impl App {
                 } else {
                     " "
                 };
-                blocks.push(BodyBlock::Notice(format!(
-                    "{marker} #{} {} {}",
-                    block.seq,
-                    super::super::fold::visible(&block.kind),
-                    super::super::fold::visible(&block.summary)
-                )));
+                // Its identity rides on every row it is laid on: the frame's hit map (M4-T07 S3c).
+                blocks.push(BodyBlock::Owned {
+                    id: block.block_id.clone(),
+                    text: format!(
+                        "{marker} #{} {} {}",
+                        block.seq,
+                        super::super::fold::visible(&block.kind),
+                        super::super::fold::visible(&block.summary)
+                    ),
+                });
             }
         }
         if let Some(hint) = &self.input_hint {

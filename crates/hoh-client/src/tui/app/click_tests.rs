@@ -1026,6 +1026,7 @@ fn s3c_click_sweep_keeps_every_layer_invariant() {
             }
         }
     }
+    eprintln!("s3c sweep: {states} states, {clicks} clicks, {acted} on Timeline list rows");
     assert!(states > 80, "{states} states");
     assert!(clicks > 5000, "{clicks} clicks");
     assert!(acted > 20, "{acted} clicks on Timeline rows");
