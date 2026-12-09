@@ -1299,24 +1299,35 @@ pub fn cancel_requested_seq(project: &Path, run_id: &str) -> R<Option<u64>> {
         .as_u64())
 }
 
-/// The cancel turn's raw_usage on its rows (a pre-cancel fact, PreFFact): the frames the loop had read when it
-/// cancelled (its tail's position in this file; received_offset is the frame ordinal) and their parts. After the cancel
-/// the product publishes none of the agent's later frames, only the attempt's interrupted gap (persistence/public.rs
-/// `interrupted`).
+/// The cancel turn's raw_usage on its rows (S2C3-R-100, ADR-045's cancel turn): the two directions apart, at the cancel
+/// itself. Parts -> frames: every activity or usage part the attempt committed (before the cancel or after it, a product
+/// action after F judged as usual, DC-S2-EVIDENCE (4')) names its frame in the WHOLE raw log, as the product's frame
+/// reader gives it (DC-S2C-FRAMES), and carries its values. Frames -> parts: only the frames before the greatest
+/// received offset among the parts committed before the cancel (seq below `cancel_seq`, the run's
+/// `run.cancel_requested`) need their parts among those: the drain settles in queue order (one publisher,
+/// M4T09R-504) and the normaliser gives a frame's activity and usage when it reads the frame, so every frame before a
+/// committed part's was read and settled before it; that frame itself is not required (the cancel's abort may fall
+/// between two of its parts). Without a committed cancel (the turn ended on its own) both directions cover the whole
+/// log. The loop's tail position (`read`) is an observation only, never the boundary.
 pub fn cancel_raw_usage(rows: &CancelRows) -> Result<(), String> {
     let Some(family) = rows.family else {
         return Err("no raw log".into());
     };
-    let (bytes, after) = (&rows.raw, &rows.parts);
-    let read = rows.read.min(bytes.len());
-    // DC-S2C-FRAMES: the frames the product's reader gives of the bytes read (the tail stops at a line's end).
-    let read_frames = judge::frame_count(family_id(family), &bytes[..read]);
-    let read_parts: Vec<_> = after
+    let before: Vec<Part> = rows
+        .parts
         .iter()
-        .filter(|p| p.received_offset.is_some_and(|o| o < read_frames))
+        .filter(|p| rows.cancel_seq.is_none_or(|c| p.seq < c))
         .cloned()
         .collect();
-    judge::raw_usage_holds(family_id(family), &bytes[..read], &read_parts)
+    let below = match rows.cancel_seq {
+        Some(_) => before
+            .iter()
+            .filter_map(|p| p.received_offset)
+            .max()
+            .unwrap_or_default(),
+        None => u64::MAX,
+    };
+    judge::raw_usage_split(family_id(family), &rows.raw, &rows.parts, &before, below)
 }
 
 /// The cancel turn's ladder on its rows (S2C3-R-101, a product action): the CancelRun accepted, and the attempt's own

@@ -500,8 +500,22 @@ pub fn native_end_in(granted: &[&str], part: &Part, raw: &[u8]) -> bool {
 /// Mapped usage is checked field for field against the parsed raw numbers. The same closed table supplies
 /// identity, completion, text and mapped/unmapped status; unknown frames cannot supply activity or usage.
 pub fn raw_usage_holds(family: &str, raw: &[u8], parts: &[Part]) -> Result<(), String> {
+    raw_usage_split(family, raw, parts, parts, u64::MAX)
+}
+
+/// [`raw_usage_holds`] with its two directions apart (S2C3-R-100): every activity or usage part of `judged` names a
+/// frame of `raw` the normaliser was fed and carries that frame's parsed values (parts -> frames); each mapped activity
+/// frame BEFORE the received offset `below` has its part among `required` (frames -> parts).
+pub fn raw_usage_split(
+    family: &str,
+    raw: &[u8],
+    judged: &[Part],
+    required: &[Part],
+    below: u64,
+) -> Result<(), String> {
     let family = native::Family::of(family).ok_or_else(|| "unknown native family".to_owned())?;
     let log = native::Log::new(family, raw);
+    let parts = judged;
     for p in parts
         .iter()
         .filter(|p| p.kind == "public.activity" || is_usage(p) || p.usage.is_some())
@@ -534,9 +548,12 @@ pub fn raw_usage_holds(family: &str, raw: &[u8], parts: &[Part]) -> Result<(), S
             ));
         }
         if let Some(activity) = &f.activity {
-            if !persisted
-                .iter()
-                .any(|p| p.activity.as_ref() == Some(activity))
+            if f.offset < below
+                && !required.iter().any(|p| {
+                    p.received_offset == Some(f.offset)
+                        && (p.kind == "public.activity" || is_usage(p) || p.usage.is_some())
+                        && p.activity.as_ref() == Some(activity)
+                })
             {
                 return Err(format!(
                     "mapped {activity} frame at {} has no persisted part",
