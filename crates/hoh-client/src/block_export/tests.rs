@@ -6,7 +6,7 @@
 
 use super::{
     ClipboardMode, ExportError, ExportStep, check_exports_ignored, export_plain_text,
-    export_plain_text_with_fault, export_status_view, exports_usage,
+    export_plain_text_with_fault, export_status_view, exports_usage, open_exports_dir,
 };
 use hoh_core::spawn::Direct;
 use sha2::{Digest, Sha256};
@@ -456,5 +456,198 @@ fn s4_osc52_is_refused_with_zero_osc_or_dcs_output() -> R {
     assert!(text.contains("status error"), "{text}");
     assert!(!text.contains("copied to file"), "{text}");
     assert!(!text.contains("PASS"), "{text}");
+    Ok(())
+}
+
+// M4T05S4-303: `O_DIRECTORY | O_NOFOLLOW` reports a symlinked `.hoh` or `exports` as ENOTDIR, so
+// the refusal used to read "Not a directory (os error 20)". A symlink is named as one; a regular
+// file in that place is named as that.
+fn refused_dir_error(setup: impl FnOnce(&Path)) -> R<ExportError> {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t05-s4low7-dir-")
+        .tempdir()?;
+    hoh_core::state_dir::ensure(&dir.path().join(".hoh"))?;
+    setup(dir.path());
+    Ok(open_exports_dir(dir.path()).expect_err("the directory chain must be refused"))
+}
+
+#[test]
+fn s4low7_303_symlinked_hoh_or_exports_is_refused_as_a_symlink() -> R {
+    let victim = tempfile::Builder::new()
+        .prefix("m4t05-s4low7-victim-")
+        .tempdir()?;
+    for component in [".hoh", ".hoh/exports"] {
+        let victim = victim.path().to_path_buf();
+        let err = refused_dir_error(move |project| {
+            let link = project.join(component);
+            if component == ".hoh" {
+                std::fs::rename(&link, project.join("original-state")).unwrap();
+                std::fs::create_dir(victim.join("exports")).unwrap();
+            }
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+        })?;
+        let text = err.to_string();
+        assert!(
+            text.contains("it is a symbolic link; refusing to export through it"),
+            "{component}: {text}"
+        );
+        assert!(!text.contains("not a directory"), "{component}: {text}");
+        let ExportError::Io { path, .. } = err else {
+            panic!("expected Io, got {text}");
+        };
+        assert!(
+            path.ends_with(component.trim_start_matches(".hoh/")),
+            "{path:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn s4low7_303_regular_file_in_place_of_hoh_is_refused_as_not_a_directory() -> R {
+    let err = refused_dir_error(|project| {
+        let state = project.join(".hoh");
+        std::fs::remove_dir_all(&state).unwrap();
+        std::fs::write(&state, "not a state directory").unwrap();
+    })?;
+    let text = err.to_string();
+    assert!(
+        text.contains("it is not a directory; refusing to export through it"),
+        "{text}"
+    );
+    assert!(!text.contains("symbolic link"), "{text}");
+    Ok(())
+}
+
+// M4T05S4-108: a directory fsync failure after the rename used to be reported as "export
+// failed" although the complete file was published and a retry succeeded at once.
+#[test]
+fn s4low7_108_sync_dir_failure_reports_the_published_file_and_a_retry_confirms_it() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t05-s4low7-sync-")
+        .tempdir()?;
+    init_git_project(dir.path())?;
+    let text = "public text published before the sync failed";
+    let target = dir
+        .path()
+        .join(".hoh/exports")
+        .join(format!("{}.txt", sha256_hex(text.as_bytes())));
+    let result =
+        export_plain_text_with_fault(dir.path(), Direct::shared(), "file", text, &|step| {
+            if step == ExportStep::SyncDir {
+                Err(std::io::Error::other("injected directory fsync failure"))
+            } else {
+                Ok(())
+            }
+        });
+    let err = result.expect_err("an unsynced directory is still an error");
+    assert!(
+        matches!(&err, ExportError::PublishedUnsynced { path, .. } if *path == target),
+        "{err:?}"
+    );
+    // The complete file is published under its final name, and nothing else is left.
+    assert_eq!(std::fs::read(&target)?, text.as_bytes());
+    let names: Vec<String> = std::fs::read_dir(dir.path().join(".hoh/exports"))?
+        .map(|e| Ok::<_, std::io::Error>(e?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(names, vec![format!("{}.txt", sha256_hex(text.as_bytes()))]);
+
+    let view = export_status_view(&Err(err));
+    assert!(view.contains("status error"), "{view}");
+    assert!(!view.contains("export failed"), "{view}");
+    assert!(view.contains("published"), "{view}");
+    assert!(view.contains(&target.display().to_string()), "{view}");
+    assert!(view.contains("injected directory fsync failure"), "{view}");
+    assert!(!view.contains("copied to file"), "{view}");
+    assert!(!view.contains("PASS"), "{view}");
+    assert_no_osc_or_dcs(view.as_bytes());
+    assert_eq!(view.lines().count(), 2, "{view}");
+
+    // A retry finds the published bytes and confirms the same file (same inode).
+    let ino_before = std::fs::metadata(&target)?.ino();
+    let receipt = export_plain_text(dir.path(), Direct::shared(), "file", text)?;
+    assert_eq!(receipt.path, target);
+    assert_eq!(std::fs::metadata(&target)?.ino(), ino_before);
+    assert_eq!(std::fs::read(&target)?, text.as_bytes());
+    Ok(())
+}
+
+// M4T05S4-109: usage follows no symlink. A `.hoh` or `.hoh/exports` that is one is an error, as
+// it is for the export; the victim directory's files are never counted.
+#[test]
+fn s4low7_109_symlinked_exports_directory_is_not_followed_by_usage() -> R {
+    for component in [".hoh", ".hoh/exports"] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t05-s4low7-uselink-")
+            .tempdir()?;
+        init_git_project(dir.path())?;
+        let text = "published export";
+        let receipt = export_plain_text(dir.path(), Direct::shared(), "file", text)?;
+        let link = dir.path().join(component);
+        let moved = dir.path().join("moved-by-test");
+        std::fs::rename(&link, &moved)?;
+        std::os::unix::fs::symlink(&moved, &link)?;
+        assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
+        let err = exports_usage(dir.path()).expect_err("usage must not follow a symlink");
+        assert!(
+            err.to_string().contains("symbolic link"),
+            "{component}: {err}"
+        );
+        assert!(
+            err.to_string().contains(&link.display().to_string()),
+            "{err}"
+        );
+        // The directory behind the link is untouched and still holds the one export.
+        let behind = if component == ".hoh" {
+            moved.join("exports")
+        } else {
+            moved
+        };
+        assert_eq!(std::fs::read_dir(behind)?.count(), 1);
+        assert_eq!(std::fs::read(&receipt.path)?, text.as_bytes());
+    }
+    Ok(())
+}
+
+// M4T05S4-109: a crash's leftover temporary file is listed on its own, not skipped as a dot file.
+#[test]
+fn s4low7_109_usage_lists_leftover_temp_files_apart_from_exports() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t05-s4low7-usetemp-")
+        .tempdir()?;
+    init_git_project(dir.path())?;
+    let text = "published export body";
+    let receipt = export_plain_text(dir.path(), Direct::shared(), "file", text)?;
+    let exports = dir.path().join(".hoh/exports");
+    let leftover: Vec<u8> = std::iter::repeat_n(b'x', 1024 * 1024 + 7).collect();
+    let mut temp = std::fs::File::create(exports.join(".export-4242-7.tmp"))?;
+    temp.write_all(&leftover)?;
+    let usage = exports_usage(dir.path())?;
+    assert_eq!(usage.dir, exports);
+    assert_eq!(usage.file_count, 1);
+    assert_eq!(usage.total_bytes, text.len() as u64);
+    assert_eq!(usage.temp_files, 1);
+    assert_eq!(usage.temp_bytes, leftover.len() as u64);
+    assert_eq!(std::fs::read(&receipt.path)?, text.as_bytes());
+    // A directory and a symlink inside exports are not measured.
+    std::fs::create_dir(exports.join("subdir"))?;
+    std::os::unix::fs::symlink(&receipt.path, exports.join("alias.txt"))?;
+    std::fs::remove_file(&receipt.path)?;
+    let usage = exports_usage(dir.path())?;
+    assert_eq!(usage.file_count, 0, "a symlink is not an export file");
+    assert_eq!(usage.total_bytes, 0);
+    assert_eq!(usage.temp_files, 1);
+    assert_eq!(usage.temp_bytes, leftover.len() as u64);
+    // Without the directory there is nothing to report.
+    let empty = exports_usage(&dir.path().join("elsewhere"))?;
+    assert_eq!(
+        (
+            empty.file_count,
+            empty.total_bytes,
+            empty.temp_files,
+            empty.temp_bytes
+        ),
+        (0, 0, 0, 0)
+    );
     Ok(())
 }

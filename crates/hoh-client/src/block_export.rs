@@ -98,18 +98,43 @@ pub struct ExportsUsage {
     pub dir: PathBuf,
     pub file_count: usize,
     pub total_bytes: u64,
+    /// Leftover temporary files (`.export-<pid>-<seq>.tmp`) of interrupted exports.
+    pub temp_files: usize,
+    pub temp_bytes: u64,
 }
 
 /// Why a plain-text block export did not succeed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportError {
-    ClipboardRefused { value: String, detail: String },
-    IgnoreRuleMissing { path: PathBuf, detail: String },
-    TargetExists { path: PathBuf },
-    NotText { detail: String },
-    InvalidUtf8 { offset: usize },
+    ClipboardRefused {
+        value: String,
+        detail: String,
+    },
+    IgnoreRuleMissing {
+        path: PathBuf,
+        detail: String,
+    },
+    TargetExists {
+        path: PathBuf,
+    },
+    NotText {
+        detail: String,
+    },
+    InvalidUtf8 {
+        offset: usize,
+    },
     Artifact(ArtifactFailure),
-    Io { path: PathBuf, message: String },
+    Io {
+        path: PathBuf,
+        message: String,
+    },
+    /// The export file is published under its final name, but the directory sync after the
+    /// rename failed, so the name is not known to be durable. The bytes are at `path`; a retry
+    /// finds them there and returns the same receipt (M4T05S4-108).
+    PublishedUnsynced {
+        path: PathBuf,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for ExportError {
@@ -135,6 +160,12 @@ impl std::fmt::Display for ExportError {
             }
             Self::Artifact(err) => write!(f, "{err}"),
             Self::Io { path, message } => write!(f, "{}: {message}", path.display()),
+            Self::PublishedUnsynced { path, message } => write!(
+                f,
+                "{}: the export file is published, but the exports directory could not be \
+                 synced ({message}); a retry confirms the file",
+                path.display()
+            ),
         }
     }
 }
@@ -757,6 +788,8 @@ pub fn exports_usage(project: &Path) -> std::io::Result<ExportsUsage> {
                 dir,
                 file_count: 0,
                 total_bytes: 0,
+                temp_files: 0,
+                temp_bytes: 0,
             });
         }
         Err(e) => return Err(e),
@@ -779,6 +812,8 @@ pub fn exports_usage(project: &Path) -> std::io::Result<ExportsUsage> {
         dir,
         file_count,
         total_bytes,
+        temp_files: 0,
+        temp_bytes: 0,
     })
 }
 

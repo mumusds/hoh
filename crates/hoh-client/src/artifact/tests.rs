@@ -530,6 +530,35 @@ fn search_page_rejects_more_than_100_items() -> R {
     Ok(())
 }
 
+/// The boundary itself is allowed: exactly 100 items pass (R103c, `>= 100`, must stay red;
+/// M4T05S3-201).
+#[test]
+fn search_page_accepts_exactly_100_items() -> R {
+    let offsets: Vec<u64> = (0..100).collect();
+    let stub = ScriptedHost::start(vec![search_items(&offsets, Some("c1"))])?;
+    let page = search_page(&stub.host(), "obj", "q", 100, None).expect("100 items are allowed");
+    assert_eq!(
+        page.items.iter().map(|m| m.byte_offset).collect::<Vec<_>>(),
+        offsets
+    );
+    assert_eq!(page.next_cursor.as_deref(), Some("c1"));
+    Ok(())
+}
+
+/// Offsets must strictly increase across pages: the same offset on the next page is refused too
+/// (R103b, `<=` loosened to `<`, must stay red; M4T05S3-201).
+#[test]
+fn search_all_rejects_the_same_offset_on_the_next_page() -> R {
+    let stub = ScriptedHost::start(vec![
+        search_items(&[5], Some("c1")),
+        search_items(&[5], None),
+    ])?;
+    let err = search_all(&stub.host(), "obj", "q", 1).expect_err("offset repeated");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(err.detail.contains("increase"), "{err:?}");
+    Ok(())
+}
+
 /// Serves `GET /v1/artifacts/{id}` with the `Range` the client asked for. ETag is the sha the
 /// test bound, not a hash of the bytes: `get_range` compares the header to that sha.
 struct RangeStub {
@@ -739,10 +768,9 @@ fn fetch_page_rejects_an_overlap_that_cancels_a_tail_gap() -> R {
     )
     .expect_err("overlap must not satisfy the request length");
     assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
-    assert!(
-        err.detail.contains("overlap") || err.detail.contains("do not continue"),
-        "{err:?}"
-    );
+    // The gap message ("do not continue") would also accept a removed overlap branch (R104b,
+    // M4T05S3-202): the overlap must be named.
+    assert!(err.detail.contains("overlap"), "{err:?}");
     Ok(())
 }
 
