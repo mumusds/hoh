@@ -15,15 +15,43 @@ const PENDING_SESSION_STARTS: &str = "FROM outbox o JOIN runs r ON r.run_id = o.
        AND o.state <> 'ACKED' AND json_extract(o.payload_json, '$.notice') = 'runtime' \
        AND json_extract(o.payload_json, '$.kind') = 'session.start'";
 
-/// DC-T06S4-HOLD start facts (FLAKE-32): every in-flight attempt of the World that can still
-/// commit a fact. An attempt is held only when it is RUNNING, its scripted agent has parked at a
-/// test gate that is still closed (the agent's own `parked.jsonl` record, written before it
-/// blocks), and the store has committed the public facts of what it wrote before that gate: its
-/// committed parts reach the receive offset of its last pre-gate frame of a kind new to the
-/// attempt (such a frame always publishes, and its drain commits in receive order). The attempt is
-/// RUNNING before its first frame (the start gate opens after the RUNNING commit), so RUNNING
-/// alone proves nothing. Returns (held, unwritten); no unwritten: no in-flight attempt can commit
-/// before the test opens its gate.
+/// Pre-gate frame kinds, per scripted agent, that the product's normaliser never publishes after
+/// the kind's first frame in an attempt (FLAKE-32, R-100/R-201). Each entry names the hoh-agents
+/// `public_stream.rs` lines that prove it and the conditions those lines need.
+const SILENT_REPEATS: &[(&str, &str)] = &[
+    // Pi `response`: `pi` (public_stream.rs:1546) maps none, so a response the reviewed keys admit
+    // ends in `record_unmapped` (:1067 or :1116), which publishes the kind's first diagnostic only
+    // (:927) and nothing for any later frame of it (:943-945). The lines need a response that is
+    // no failure (`success: false` publishes its error each time, :1093) and has no unreviewed key
+    // (`reject` publishes a gap each time, :1063 -> :634); the scripted pi writes only the
+    // recording's two success responses (get_state and prompt).
+    ("pi", "response"),
+];
+
+/// DC-T06S4-HOLD start facts (FLAKE-32): which in-flight attempts of the World (PREPARED,
+/// STARTING, RUNNING) are held. An attempt is held only when
+/// (a) it is RUNNING (it is RUNNING before its first frame: the start gate opens after the
+///     RUNNING commit, so this alone proves nothing);
+/// (b) its scripted agent's last `parked.jsonl` record parks it at a test gate whose file does
+///     not exist, and it has not left that gate (R-102: its `left` record, written before
+///     anything after the gate, ends the park even when the test removes the file again);
+/// (c) with L the receive offset of its last pre-gate frame of a kind new to the attempt, every
+///     later pre-gate frame (its tail) is of a kind [`SILENT_REPEATS`] lists for its agent, and
+///     its committed parts reach L.
+/// Proven then, for the scripted claude and pi (no S4 hold parks another agent): every part its
+/// pre-gate frames publish is committed. A part at offset >= L is the L frame's own (the tail
+/// publishes nothing); each Claude and Pi path that publishes it first flushes pending coalesced
+/// text (public_stream.rs:930, :1134; a streamed delta's own part is that text), and the drain
+/// commits in publish order. Any other tail is refused, not waited for: a repeated mapped kind
+/// publishes again (each Claude assistant text, :1133), and streamed text can be published after
+/// a later frame by the 50 ms timer (process.rs:833) under an earlier receive offset, so no
+/// offset proves it written. An L frame that publishes nothing yet keeps (c) waiting, never admits.
+/// Outside this rule: stderr (no event), lease renewals (an `UPDATE leases`, no snapshot column),
+/// the `public_storage_backpressure` diagnostic a retried SQLITE_BUSY writes after its part row is
+/// visible (host/public_stream.rs:351; R-103, low, deferred), and an agent that saw its gate file
+/// before the test removed it and has not written its `left` line yet (it writes nothing else
+/// first, so its next write follows that line and breaks the hold where `S4Hold::check` reads).
+/// Returns (held, unwritten).
 fn start_facts(world: &world::World) -> R<(Vec<serde_json::Value>, Vec<serde_json::Value>)> {
     let parks = parked(world)?;
     let inflight = world.rows(
@@ -36,7 +64,9 @@ fn start_facts(world: &world::World) -> R<(Vec<serde_json::Value>, Vec<serde_jso
         let attempt = row["attempt_id"].as_str().ok_or("in-flight attempt id")?;
         let committed = row["committed_offset"].as_i64();
         let park = parks.get(attempt);
+        let agent = park.and_then(|p| p["agent"].as_str()).unwrap_or("");
         let gate = park.and_then(|p| p["gate"].as_str());
+        let left = park.is_some_and(|p| p["left"] == true);
         let kinds = park
             .and_then(|p| p["kinds"].as_array())
             .cloned()
@@ -45,20 +75,33 @@ fn start_facts(world: &world::World) -> R<(Vec<serde_json::Value>, Vec<serde_jso
             .rev()
             .find(|&at| !kinds[..at].contains(&kinds[at]))
             .map(|at| at as i64);
+        // The first tail frame no entry proves silent.
+        let tail = last_new_kind.and_then(|last| {
+            (last as usize + 1..kinds.len()).find(|&at| {
+                !SILENT_REPEATS
+                    .iter()
+                    .any(|(silent_agent, kind)| *silent_agent == agent && kinds[at] == *kind)
+            })
+        });
         let reason = if row["state"] != "RUNNING" {
             Some("not running")
         } else if park.is_none() {
             Some("not parked at a test gate")
         } else if gate.is_none_or(|gate| world.fakes().join(gate).exists()) {
             Some("its gate is open")
+        } else if left {
+            Some("left its gate")
+        } else if tail.is_some() {
+            Some("pre-gate tail may still publish")
         } else if last_new_kind.is_some_and(|last| committed.is_none_or(|got| got < last)) {
             Some("pre-gate public facts not committed")
         } else {
             None
         };
         let fact = serde_json::json!({
-            "attempt_id": attempt, "state": row["state"], "gate": gate,
-            "pre_gate_kinds": kinds, "last_new_kind_offset": last_new_kind,
+            "attempt_id": attempt, "state": row["state"], "agent": agent, "gate": gate,
+            "left": left, "pre_gate_kinds": kinds, "last_new_kind_offset": last_new_kind,
+            "tail_offset": tail, "tail_kind": tail.map(|at| &kinds[at]),
             "committed_offset": committed,
         });
         match reason {
@@ -69,8 +112,9 @@ fn start_facts(world: &world::World) -> R<(Vec<serde_json::Value>, Vec<serde_jso
     Ok((held, unwritten))
 }
 
-/// The last park of each attempt in the scripted agents' `parked.jsonl`. A last line without its
-/// newline is still being appended and is not a record yet; any complete line must parse.
+/// The last record of each attempt in the scripted agents' `parked.jsonl`: a park, or the `left`
+/// record of the gate it parked at (R-102). A last line without its newline is still being
+/// appended and is not a record yet; any complete line must parse.
 fn parked(world: &world::World) -> R<std::collections::BTreeMap<String, serde_json::Value>> {
     let text = match std::fs::read_to_string(world.fakes().join("parked.jsonl")) {
         Ok(text) => text,
