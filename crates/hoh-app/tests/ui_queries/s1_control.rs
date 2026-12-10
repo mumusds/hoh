@@ -27,6 +27,30 @@ const CONFIG_TOML: &str = "config_version = \"1.0\"\n[team.developer]\nagent = \
 /// The goal of the S1 release probe's control Run (scripts/product/m4measure/scale_probe.py).
 const CONTROL_GOAL: &str = "m4 control probe";
 
+/// DC-T10S1-CHILDREN rule 5: the largest gap between two consecutive polls of the host's processes.
+const CHILD_GAP_MAX_NS: u64 = 50_000_000;
+/// crates/hoh-app/src/host/control.rs `git`: every workspace read starts with these.
+const GIT_PREFIX: [&str; 4] = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false"];
+/// git's empty tree: the diff base of a workspace record whose HEAD is unreadable.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// A trace2 event's `time` as microseconds since the epoch (M4-T10 S1 fix1 red: not built yet).
+fn trace2_us(_time: &str) -> Option<u64> {
+    None
+}
+
+/// DC-T10S1-CHILDREN rules 2-5 on the gate's facts (M4-T10 S1 fix1 red: not built yet).
+fn children_verdict(
+    _window: &Value,
+    _host_ended_ns: u64,
+    _poll: Option<&Value>,
+    _prestop: &Value,
+    _trace2: &(Vec<Value>, Vec<String>),
+    _records: &[Value],
+) -> Value {
+    json!({"status": "NOT_BUILT"})
+}
+
 fn repo_parent() -> R<PathBuf> {
     let repo = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
     Ok(repo
@@ -787,4 +811,397 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
         assert_eq!(ok, &json!(true), "{name}: {facts}");
     }
     Ok(())
+}
+
+/// Synthetic facts of one gate run (DC-T10S1-CHILDREN rules 2-5): the window opened at 1 s (monotonic, since the
+/// watcher's zero) and 2026-12-10T06:12:00.000000Z, one cancel workspace record of a repository (head `VERDICT_HEAD`),
+/// its five gits traced in the window (each with its exit) and each seen by a poll, the host reaped at 3 s.
+const VERDICT_HEAD: &str = "6efd6f5986fba1ee4cf9cbacafcd844ef2e53641";
+
+struct VerdictFacts {
+    window: Value,
+    host_ended_ns: u64,
+    poll: Option<Value>,
+    prestop: Value,
+    trace2: (Vec<Value>, Vec<String>),
+    records: Vec<Value>,
+}
+
+/// One change of the synthetic facts (a case of the invalid-observation test).
+type Change = Box<dyn Fn(&mut VerdictFacts)>;
+
+impl VerdictFacts {
+    fn new() -> Self {
+        let tails: [&[&str]; 5] = [
+            &["rev-parse", "--verify", "HEAD"],
+            &["rev-parse", "--verify", "HEAD^{tree}"],
+            &[
+                "diff",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                VERDICT_HEAD,
+            ],
+            &["ls-files", "-z", "--others", "--exclude-standard"],
+            &["status", "--porcelain", "-z"],
+        ];
+        let mut facts = Self {
+            window: json!({"realtime_us": 1_796_883_120_000_000_u64, "mono_ns": 1_000_000_000_u64}),
+            host_ended_ns: 3_000_000_000,
+            poll: Some(
+                json!({"polls": 2000, "first_ns": 900_000_000_u64, "last_ns": 3_000_100_000_u64,
+                "largest_gap_ns": 2_000_000_u64, "host_at_first": true, "host_at_last": false, "errors": [],
+                "procs": []}),
+            ),
+            prestop: json!({"host_present": true, "alive": [], "errors": []}),
+            trace2: (Vec::new(), Vec::new()),
+            records: vec![
+                json!({"head": VERDICT_HEAD, "head_tree": "a".repeat(40), "diff_sha256": "d"}),
+            ],
+        };
+        facts.trace2.0.push(
+            json!({"event": "version", "sid": "20261210T061159.000000Z-Hdeadbeef-P00000700",
+            "time": "2026-12-10T06:11:59.000000Z"}),
+        );
+        for (n, tail) in tails.iter().enumerate() {
+            facts.git(0x710 + u32::try_from(n).unwrap_or_default(), n, tail);
+        }
+        facts
+    }
+
+    /// One traced git of `pid` (start and exit `n` microseconds into the window's second) seen by one poll.
+    fn git(&mut self, pid: u32, n: usize, tail: &[&str]) {
+        let sid = format!("20261210T061200.{n:06}Z-Hdeadbeef-P{pid:08x}");
+        let argv: Vec<&str> = GIT_PREFIX
+            .iter()
+            .copied()
+            .chain(tail.iter().copied())
+            .collect();
+        self.trace2.0.push(json!({"event": "start", "sid": sid,
+            "time": format!("2026-12-10T06:12:00.{:06}Z", 100 + n), "argv": argv}));
+        self.trace2.0.push(json!({"event": "exit", "sid": sid,
+            "time": format!("2026-12-10T06:12:00.{:06}Z", 900 + n), "code": 0}));
+        self.seen(pid, json!({"argvs": [argv]}));
+    }
+
+    /// A process of `pid` seen by the polls in the window, with `state` (argvs, own, empty, unreadable).
+    fn seen(&mut self, pid: u32, state: Value) {
+        let mut entry = json!({"pid": pid, "start_time": "5000", "first_ns": 1_100_000_000_u64,
+            "last_ns": 1_110_000_000_u64, "argvs": [], "own": false, "empty": false, "unreadable": false});
+        for (k, v) in state.as_object().into_iter().flatten() {
+            entry[k] = v.clone();
+        }
+        if let Some(procs) = self.poll.as_mut().and_then(|p| p["procs"].as_array_mut()) {
+            procs.push(entry);
+        }
+    }
+
+    fn verdict(&self) -> Value {
+        children_verdict(
+            &self.window,
+            self.host_ended_ns,
+            self.poll.as_ref(),
+            &self.prestop,
+            &self.trace2,
+            &self.records,
+        )
+    }
+
+    fn reason(&self) -> (String, String) {
+        let v = self.verdict();
+        (
+            v["status"].as_str().unwrap_or("?").to_owned(),
+            v["reason"].as_str().unwrap_or("").to_owned(),
+        )
+    }
+}
+
+fn pass() -> (String, String) {
+    ("PASS".to_owned(), String::new())
+}
+
+fn fail(reason: &str) -> (String, String) {
+    ("FAIL".to_owned(), reason.to_owned())
+}
+
+#[test]
+fn t10s1_children_verdict_passes_the_five_reads_of_one_record_each_matched_by_pid() {
+    let facts = VerdictFacts::new();
+    let v = facts.verdict();
+    assert_eq!(v["status"], "PASS", "{v}");
+    assert_eq!(v["gits"].as_array().map(Vec::len), Some(5), "{v}");
+    assert_eq!(v["seen"].as_array().map(Vec::len), Some(5), "{v}");
+    assert_eq!(v["largest_gap_ns"], 2_000_000, "{v}");
+    assert!(
+        v["limit"].as_str().is_some_and(|l| l.contains("poll gap")),
+        "{v}"
+    );
+    // A process seen only between fork and exec (the host's argv), only as an ended child, or unreadable: matched by
+    // its pid all the same.
+    for state in [
+        json!({"argvs": [], "own": true}),
+        json!({"argvs": [], "empty": true}),
+        json!({"argvs": [], "unreadable": true}),
+    ] {
+        let mut facts = VerdictFacts::new();
+        if let Some(p) = facts.poll.as_mut().and_then(|p| p["procs"].as_array_mut()) {
+            p[0] = json!({"pid": 0x710, "start_time": "5000", "first_ns": 1_100_000_000_u64, "last_ns": 1_100_000_000_u64,
+                          "argvs": [], "own": false, "empty": false, "unreadable": false});
+            for (k, val) in state.as_object().into_iter().flatten() {
+                p[0][k] = val.clone();
+            }
+        }
+        assert_eq!(facts.reason(), pass(), "{state}");
+    }
+}
+
+#[test]
+fn t10s1_children_verdict_takes_the_reads_a_record_ran_a_failed_git_ends_them() {
+    // Not a work tree: HEAD unreadable (head null), the diff against git's empty tree fails and ends the record.
+    let mut facts = VerdictFacts::new();
+    facts.trace2.0.retain(|e| e["event"] == "version");
+    if let Some(p) = facts.poll.as_mut() {
+        p["procs"] = json!([]);
+    }
+    facts.records = vec![json!({"head": null, "head_tree": null,
+        "error": format!("git diff --binary --no-ext-diff --no-textconv {EMPTY_TREE}: exit status: 129")})];
+    facts.git(0x720, 0, &["rev-parse", "--verify", "HEAD"]);
+    facts.git(0x721, 1, &["rev-parse", "--verify", "HEAD^{tree}"]);
+    facts.git(
+        0x722,
+        2,
+        &[
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            EMPTY_TREE,
+        ],
+    );
+    assert_eq!(facts.reason(), pass());
+    // Five traced for that record: two more than it ran.
+    let mut more = VerdictFacts::new();
+    more.records = facts.records.clone();
+    assert_eq!(more.reason(), fail("CONTROL_CHILD"));
+    // An error naming no git of the record, a head that is no object id, or a record that is no object.
+    for record in [
+        json!({"head": null, "error": "git fetch: exit status: 1"}),
+        json!({"head": null, "error": "spawn failed"}),
+        json!({"head": "HEAD", "diff_sha256": "d"}),
+        json!("record"),
+    ] {
+        let mut bad = VerdictFacts::new();
+        bad.records = vec![record.clone()];
+        assert_eq!(bad.reason(), fail("CONTROL_CHILD"), "{record}");
+    }
+    // Two records: ten reads expected, five traced.
+    let mut two = VerdictFacts::new();
+    two.records.push(two.records[0].clone());
+    assert_eq!(two.reason(), fail("CONTROL_CHILD"));
+}
+
+#[test]
+fn t10s1_children_verdict_any_other_git_or_process_in_the_window_fails() {
+    // Another git, a read with another diff base, one read fewer, a git without its exit, a git that started a child.
+    let mut other = VerdictFacts::new();
+    other.git(0x730, 7, &["fetch"]);
+    assert_eq!(other.reason(), fail("CONTROL_CHILD"));
+    let mut base = VerdictFacts::new();
+    base.records[0]["head"] = json!("7".repeat(40));
+    assert_eq!(base.reason(), fail("CONTROL_CHILD"));
+    let mut fewer = VerdictFacts::new();
+    fewer
+        .trace2
+        .0
+        .retain(|e| !e["sid"].as_str().is_some_and(|s| s.ends_with("P00000714")));
+    assert_eq!(fewer.reason(), fail("CONTROL_CHILD"));
+    let mut unended = VerdictFacts::new();
+    unended.trace2.0.retain(|e| {
+        !(e["event"] == "exit" && e["sid"].as_str().is_some_and(|s| s.ends_with("P00000712")))
+    });
+    assert_eq!(unended.reason(), fail("CONTROL_CHILD"));
+    let mut spawned = VerdictFacts::new();
+    spawned.trace2.0.push(
+        json!({"event": "child_start", "sid": "20261210T061200.000002Z-Hdeadbeef-P00000712",
+        "time": "2026-12-10T06:12:00.000500Z", "child_id": 0, "argv": ["sh", "-c", "x"]}),
+    );
+    assert_eq!(spawned.reason(), fail("CONTROL_CHILD"));
+    // A process no trace2 start names, in any state the poll read it: an agent, the host's argv, an ended child.
+    for state in [
+        json!({"argvs": [["codex", "exec"]]}),
+        json!({"own": true}),
+        json!({"empty": true}),
+        json!({"unreadable": true}),
+    ] {
+        let mut stranger = VerdictFacts::new();
+        stranger.seen(999, state.clone());
+        let v = stranger.verdict();
+        assert_eq!(
+            (v["status"].as_str(), v["reason"].as_str()),
+            (Some("FAIL"), Some("CONTROL_CHILD")),
+            "{state}"
+        );
+        assert_eq!(v["detail"]["pid"], 999, "{v}");
+    }
+    // Alive at the read right before the stop.
+    let mut alive = VerdictFacts::new();
+    alive.prestop["alive"] = json!([{"pid": 0x714, "start_time": "5000", "cmdline": ["git"]}]);
+    assert_eq!(alive.reason(), fail("CONTROL_CHILD"));
+}
+
+#[test]
+fn t10s1_children_verdict_earlier_starts_and_processes_are_apart_from_the_window() {
+    // A git that started before the window's CLOCK_REALTIME reading is listed apart, never judged in the window; one
+    // in the reading's own microsecond is in it.
+    let mut early = VerdictFacts::new();
+    early.trace2.0.push(
+        json!({"event": "start", "sid": "20261210T061159.000000Z-Hdeadbeef-P00000600",
+        "time": "2026-12-10T06:11:59.999999Z", "argv": ["git", "fetch"]}),
+    );
+    let v = early.verdict();
+    assert_eq!(v["status"], "PASS", "{v}");
+    assert_eq!(v["apart"].as_array().map(Vec::len), Some(1), "{v}");
+    let mut edge = VerdictFacts::new();
+    edge.trace2.0.push(
+        json!({"event": "start", "sid": "20261210T061200.000000Z-Hdeadbeef-P00000601",
+        "time": "2026-12-10T06:12:00.000000Z", "argv": ["git", "fetch"]}),
+    );
+    edge.trace2.0.push(
+        json!({"event": "exit", "sid": "20261210T061200.000000Z-Hdeadbeef-P00000601",
+        "time": "2026-12-10T06:12:00.000001Z", "code": 0}),
+    );
+    assert_eq!(edge.reason(), fail("CONTROL_CHILD"));
+    // A process the polls saw only before the window opened.
+    let mut before = VerdictFacts::new();
+    before.seen(
+        998,
+        json!({"argvs": [["hoh", "__wal-probe"]], "first_ns": 10_u64, "last_ns": 999_999_999_u64}),
+    );
+    assert_eq!(before.reason(), pass());
+    before.seen(997, json!({"argvs": [["hoh", "__wal-probe"]], "first_ns": 10_u64, "last_ns": 1_000_000_000_u64}));
+    assert_eq!(before.reason(), fail("CONTROL_CHILD"));
+}
+
+#[test]
+fn t10s1_children_verdict_an_invalid_observation_fails_as_such() {
+    let invalid = fail("OBSERVATION_INVALID");
+    let cases: Vec<(&str, Change)> = vec![
+        (
+            "the watcher did not end within its bound",
+            Box::new(|f| f.poll = None),
+        ),
+        (
+            "the poll reported an error",
+            Box::new(|f| {
+                if let Some(p) = f.poll.as_mut() {
+                    p["errors"] = json!(["children: EIO"]);
+                }
+            }),
+        ),
+        (
+            "the host was not in the source at the first poll",
+            Box::new(|f| {
+                if let Some(p) = f.poll.as_mut() {
+                    p["host_at_first"] = json!(false);
+                }
+            }),
+        ),
+        (
+            "the host was not in the source right before the stop",
+            Box::new(|f| f.prestop["host_present"] = json!(false)),
+        ),
+        (
+            "the read before the stop failed",
+            Box::new(|f| f.prestop["errors"] = json!(["task: EIO"])),
+        ),
+        (
+            "a gap past CHILD_GAP_MAX_NS",
+            Box::new(|f| {
+                if let Some(p) = f.poll.as_mut() {
+                    p["largest_gap_ns"] = json!(CHILD_GAP_MAX_NS + 1);
+                }
+            }),
+        ),
+        (
+            "the first poll after the window opened",
+            Box::new(|f| {
+                if let Some(p) = f.poll.as_mut() {
+                    p["first_ns"] = json!(1_000_000_001_u64);
+                }
+            }),
+        ),
+        (
+            "the last poll before the host ended",
+            Box::new(|f| {
+                if let Some(p) = f.poll.as_mut() {
+                    p["last_ns"] = json!(2_999_999_999_u64);
+                }
+            }),
+        ),
+        (
+            "one poll only",
+            Box::new(|f| {
+                if let Some(p) = f.poll.as_mut() {
+                    p["polls"] = json!(1);
+                }
+            }),
+        ),
+        (
+            "no trace2 stream",
+            Box::new(|f| {
+                f.trace2 = (
+                    Vec::new(),
+                    vec!["git-trace2.jsonl: No such file".to_owned()],
+                )
+            }),
+        ),
+        (
+            "a trace2 line that does not parse",
+            Box::new(|f| f.trace2.1.push("line 9: EOF".to_owned())),
+        ),
+        (
+            "a trace2 start without a pid in its sid",
+            Box::new(|f| {
+                f.trace2.0.push(json!({"event": "start", "sid": "x", "time": "2026-12-10T06:12:00.000700Z", "argv": ["git"]}));
+            }),
+        ),
+        ("no window", Box::new(|f| f.window = json!({}))),
+        // git-config(1) trace2.destinationDebug: a target git cannot open silently disables tracing.
+        (
+            "git wrote no trace2 event while a record names its reads",
+            Box::new(|f| f.trace2.0.clear()),
+        ),
+    ];
+    for (why, change) in cases {
+        let mut facts = VerdictFacts::new();
+        change(&mut facts);
+        assert_eq!(facts.reason(), invalid, "{why}");
+    }
+    // The gap bound itself passes.
+    let mut at_bound = VerdictFacts::new();
+    if let Some(p) = at_bound.poll.as_mut() {
+        p["largest_gap_ns"] = json!(CHILD_GAP_MAX_NS);
+    }
+    assert_eq!(at_bound.reason(), pass());
+}
+
+#[test]
+fn t10s1_trace2_time_reads_utc_microseconds() {
+    assert_eq!(trace2_us("1970-01-01T00:00:00.000001Z"), Some(1));
+    assert_eq!(
+        trace2_us("2026-12-10T06:12:00.000000Z"),
+        Some(1_796_883_120_000_000)
+    );
+    assert_eq!(
+        trace2_us("2024-02-29T23:59:59.999999Z"),
+        Some(1_709_251_199_999_999)
+    );
+    for bad in [
+        "2026-12-10T06:12:00Z",
+        "2026-12-10T06:12:00.000000",
+        "2026-12-10 06:12:00.000000Z",
+        "x",
+    ] {
+        assert_eq!(trace2_us(bad), None, "{bad}");
+    }
 }

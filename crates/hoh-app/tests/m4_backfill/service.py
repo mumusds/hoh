@@ -11,8 +11,11 @@ Private.close removes everything at the end. The test target's hoh stands in for
 release measurement.
 
 M4-T10 S1: with <fixture run> (the normal fixture's one Run), the normal clone also gets the release entry's
-scale_probe.Probe on this real small host. Its facts that do not depend on how long the rebuild window stays open are
-checked (`scale.*`); the clauses themselves are judged at release scale only (no helper here: no stopped part).
+scale_probe.Probe on this real small host, and its host unit (only it) git's trace2 target (DC-T10S1-CHILDREN rule 1a,
+as release_phase does). Its facts that do not depend on how long the rebuild window stays open are checked (`scale.*`);
+the clauses themselves are judged at release scale only (no helper here: no stopped part). Clause (3)'s children part
+(rules 2-5, scale_judge.children_clause) is judged by a second call, `service.py --children <record> <records>`, once
+the Rust test has read the control Run's cancel workspace records from the stopped clone's store.
 """
 import json
 from pathlib import Path
@@ -59,17 +62,52 @@ def scale_checks(probe, fixture_run):
                                    for e in probe.errors} == scale_judge.ERRORS
     checks['scale.inputs_page'] = [(i['run_id'], i['status'], i['items'], i['next_cursor']) for i in probe.inputs] == [
         (fixture_run, 200, [], None)]
-    children = probe.children.facts() if probe.children is not None else {}
-    checks['scale.children_watched'] = (children.get('watched') is True and children.get('source') == 'cgroup'
-                                        and children.get('polls', 0) > 0)
+    # DC-T10S1-CHILDREN: the poller ended (exit 0) and saw the host in the unit's cgroup at its first poll and before
+    # the stop, its largest gap within CHILD_GAP_MAX_S.
+    children = probe.children
+    poll = children.get('poll') or {}
+    rows = (children.get('poller') or {}).get('rows') or []
+    checks['scale.children_poller_ended'] = [(r.get('ended'), (r.get('stop') or {}).get('exit')) for r in rows] == [
+        (True, 0)]
+    checks['scale.children_saw_host'] = (poll.get('source') == 'cgroup' and poll.get('host_at_first') is True
+                                         and (children.get('prestop') or {}).get('host_present') is True)
+    checks['scale.children_gap'] = isinstance(poll.get('largest_gap_ns'), int) and 0 < poll['largest_gap_ns'] <= \
+        scale_judge.CHILD_GAP_MAX_NS
     return checks
+
+
+def children(record_path, records_path):
+    """DC-T10S1-CHILDREN rules 2-5 on the record's probe facts and `records` (the control Run's cancel workspace
+    records the Rust test read from the stopped normal clone): the traced gits exactly the records' reads (at least
+    one), every polled pid one of them, no CONTROL_CHILD and no OBSERVATION_INVALID. Writes the result beside the record
+    (children-clause.json) and asserts the checks."""
+    import scale_judge
+    raw = json.loads(Path(record_path).read_text())['scale']
+    records = json.loads(Path(records_path).read_text())
+    run = (raw['probe.json']['control_runs'] or [None])[0]
+    facts = raw['children.json']
+    verdict = scale_judge.children_clause(raw['rebuild.json'], run, {'workspace_records': records}, facts) \
+        if run else None
+    checks = {'scale.children_accounted_for': verdict is not None and verdict['status'] == 'PASS',
+              'scale.children_traced': verdict is not None and len(verdict.get('gits') or []) == sum(
+                  len(scale_judge.workspace_reads(r) or []) for r in records) > 0}
+    poll = facts.get('poll') or {}
+    out = {'checks': checks, 'children_clause': verdict, 'records': len(records),
+           'largest_gap_ns': poll.get('largest_gap_ns'), 'polls': poll.get('polls'),
+           'saw_host': poll.get('host_at_first') is True and (facts.get('prestop') or {}).get('host_present') is True}
+    Path(record_path).with_name('children-clause.json').write_text(json.dumps(out, indent=1, default=str) + '\n')
+    print(json.dumps(out, default=str))
+    assert all(checks.values()), checks
 
 
 def main(root, hoh, normal, kill, out, fixture_run=None):
     root, normal, kill = Path(root), Path(normal), Path(kill)
     registered = []
     probe = scale_probe_for(fixture_run)
-    service = private.Backfill(root, 'r3s' + secrets.token_hex(3), hoh, [normal, kill], register=registered.append)
+    service = private.Backfill(root, 'r3s' + secrets.token_hex(3), hoh, [normal, kill], register=registered.append,
+                               trace2_for=normal if probe is not None else None)
+    if probe is not None:
+        probe.observe(service.p.root / 'scale', service.trace2)
     records, checks = {}, {}
     try:
         service.start()
@@ -128,4 +166,7 @@ def main(root, hoh, normal, kill, out, fixture_run=None):
 
 
 if __name__ == '__main__':
-    main(*sys.argv[1:7])
+    if sys.argv[1:2] == ['--children']:
+        children(*sys.argv[2:4])
+    else:
+        main(*sys.argv[1:7])
