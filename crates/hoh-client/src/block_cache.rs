@@ -575,6 +575,15 @@ impl<R: PageReader> BlockList<R> {
         }
     }
 
+    /// Sets the body length of `block_id` at version `seq` while its body is neither loaded nor loading: for a block
+    /// whose length is known only after a read of another route (an evidence or task block, M4-T05 S5a). Nothing is
+    /// reserved for a body that is not loading, so the byte bound is unchanged. False, and nothing changed, for
+    /// another version, an unknown block or a body loaded or loading.
+    pub fn set_body_len(&mut self, block_id: &str, seq: u64, body_len: usize) -> bool {
+        let _ = (block_id, seq, body_len);
+        false
+    }
+
     /// Starts loading a cached block's whole body, or says why not; see the module docs.
     pub fn request_body(&mut self, block_id: &str) -> BodyRequest {
         let Some(entry) = self.entries.get(block_id) else {

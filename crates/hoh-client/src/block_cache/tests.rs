@@ -2023,3 +2023,36 @@ fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
         );
     }
 }
+
+/// M4-T05 S5a: a block whose length is known only after another route's read (evidence, task) gets it while its body
+/// is not loaded or loading; the version must match; a loading or loaded body keeps its length and its reservation.
+#[test]
+fn s5a_set_body_len_applies_only_to_an_unread_body_of_that_version() {
+    let mut list = BlockList::new(FakeReader::default());
+    assert_eq!(
+        list.upsert(desc("ev", Some("R1"), 3), 0),
+        UpsertOutcome::Inserted { evicted: None }
+    );
+    assert_eq!(list.body_len("ev"), Some(0));
+    assert!(!list.set_body_len("ev", 2, 9), "another version");
+    assert!(!list.set_body_len("nope", 3, 9), "an unknown block");
+    assert_eq!(list.body_len("ev"), Some(0));
+    let text = Text::Literal("evidence!".to_owned());
+    list.reader_mut().text("ev", 3, text.clone());
+    assert!(list.set_body_len("ev", 3, text.len()));
+    assert_eq!(list.body_len("ev"), Some(9));
+    assert_eq!(list.body_bytes(), 0, "nothing reserved before the read");
+    assert_eq!(list.request_body("ev"), started(1, &[]));
+    assert!(
+        !list.set_body_len("ev", 3, 1),
+        "a loading body keeps its length"
+    );
+    assert_eq!(list.body_bytes(), 9);
+    assert_eq!(drain(&mut list), [loaded("ev", 3)]);
+    assert_eq!(list.state().loaded_body("ev"), Some("evidence!"));
+    assert!(
+        !list.set_body_len("ev", 3, 1),
+        "a loaded body keeps its length"
+    );
+    assert_eq!(list.body_len("ev"), Some(9));
+}

@@ -929,6 +929,30 @@ fn workspace(dir: &std::path::Path, state: &str, armed: bool) -> App {
     for i in 0..60 {
         app.say(format!("message-{i:03}"));
     }
+    // T05 S5a: three content blocks under the notices, so the Workspace's own block rows are in every sweep.
+    for (seq, kind, payload) in [
+        (
+            1,
+            "public.message",
+            serde_json::json!({"block_id": "blk-m", "speaker": "assistant", "role": "developer",
+                "stream": "text", "first_offset": 0, "text": "正文 X"}),
+        ),
+        (
+            2,
+            "decision.applied",
+            serde_json::json!({"decision_id": "D1"}),
+        ),
+        (
+            3,
+            "task.moved",
+            serde_json::json!({"task_id": "T1", "to": "RUNNING"}),
+        ),
+    ] {
+        app.event(
+            &serde_json::json!({"seq": seq, "project_id": "p1", "run_id": "R", "kind": kind,
+            "payload": payload}),
+        );
+    }
     typed(&mut app, "甲");
     if !armed {
         assert_eq!(app.key(key(KeyCode::Esc)), None);
@@ -956,6 +980,21 @@ fn openers() -> Vec<(String, Opener)> {
             Box::new(|dir, armed| {
                 let mut app = workspace(dir, "RUNNING", armed);
                 assert_eq!(app.key(key(KeyCode::Tab)), None);
+                app
+            }),
+        ),
+        (
+            "block search".into(),
+            Box::new(|dir, armed| {
+                let mut app = workspace(dir, "RUNNING", armed);
+                assert_eq!(app.key(key(KeyCode::Tab)), None);
+                assert_eq!(app.key(key(KeyCode::Down)), None);
+                assert_eq!(app.key(key(KeyCode::Char('/'))), None);
+                assert_eq!(
+                    app.stack.last(),
+                    Some(&Layer::BlockSearch),
+                    "/ on a selected block"
+                );
                 app
             }),
         ),
@@ -1235,7 +1274,7 @@ fn sample_cells(app: &App) -> BTreeSet<(u16, u16)> {
 fn s3c_click_sweep_keeps_every_layer_invariant() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut at = Instant::now();
-    let (mut states, mut clicks, mut acted) = (0, 0, 0);
+    let (mut states, mut clicks, mut acted, mut blocks) = (0, 0, 0, 0);
     let mut opened: BTreeSet<String> = BTreeSet::new();
     for (name, open) in openers() {
         for armed in [true, false] {
@@ -1291,7 +1330,32 @@ fn s3c_click_sweep_keeps_every_layer_invariant() {
                         assert!(sinks.is_empty(), "{cell}: editor sinks {sinks:?}");
                         let reads = gets(&mut app);
                         let on_row = list && inside_main && matches!(target, Target::Block(_));
-                        if on_row {
+                        // T05 S5a: a row of a Workspace content block, whatever non-covering layer is on top (lead
+                        // ruling Q15): a click selects it and keeps it folded, a double click expands it once.
+                        let block_row = !app.timeline_active()
+                            && inside_main
+                            && matches!(target, Target::Block(_));
+                        if block_row {
+                            blocks += 1;
+                            let Target::Block(id) = &target else {
+                                unreachable!()
+                            };
+                            app.poll_blocks();
+                            assert_eq!(
+                                app.blocks.anchor().map(|a| a.block_id.clone()).as_ref(),
+                                Some(id),
+                                "{cell}: the click selects its block"
+                            );
+                            assert_eq!(app.blocks.is_expanded(id), twice, "{cell}: folding");
+                            assert_eq!(
+                                app.blocks.layers().len(),
+                                usize::from(twice),
+                                "{cell}: one Expand"
+                            );
+                            assert_eq!(reads, 0, "{cell}: a Timeline read");
+                            app = fresh();
+                            shown = draw(&app, width, height);
+                        } else if on_row {
                             acted += 1;
                             let Target::Block(id) = &target else {
                                 unreachable!()
@@ -1316,13 +1380,17 @@ fn s3c_click_sweep_keeps_every_layer_invariant() {
             }
         }
     }
-    eprintln!("s3c sweep: {states} states, {clicks} clicks, {acted} on Timeline list rows");
+    eprintln!(
+        "s3c sweep: {states} states, {clicks} clicks, {acted} on Timeline list rows, {blocks} on Workspace block rows"
+    );
     eprintln!("s3c sweep layers: {opened:?}");
     assert!(states > 80, "{states} states");
     assert!(clicks > 5000, "{clicks} clicks");
     assert!(acted > 20, "{acted} clicks on Timeline rows");
+    assert!(blocks > 20, "{blocks} clicks on Workspace block rows");
     let every_layer = [
         "Baseline",
+        "BlockSearch",
         "Body",
         "Detach",
         "Diagnosis",

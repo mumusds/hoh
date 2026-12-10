@@ -8,6 +8,7 @@
 //! 10) the run's events are shown and counted on the status bar, and the choice also offers "暂停" and "取消任务".
 
 mod bindings;
+pub(crate) mod blocks;
 mod click;
 mod timeline_view;
 
@@ -399,6 +400,9 @@ struct Unlinked {
 struct Row {
     id: u64,
     text: String,
+    /// The public content block this event row belongs to (M4-T05 S5a), when its kind is one.
+    #[allow(dead_code)] // S5a red: drawn in the green commit.
+    block: Option<String>,
 }
 
 /// The window [`layout_body`] fills. `scroll_from_end` is how many rows above the tail the window
@@ -1430,6 +1434,9 @@ enum Layer {
     Baseline,
     /// A Task, Issue or Evidence list read from the host.
     Drawer,
+    /// The full-text query of the selected content block (M4-T05 S5a, lead ruling Q5). Takes text like ListSearch.
+    #[allow(dead_code)] // S5a red: opened in the green commit.
+    BlockSearch,
 }
 
 /// One input event. [`App::dispatch`] is the only reader (ADR-041 DC-M4T02b).
@@ -1802,6 +1809,9 @@ pub struct App {
     closed_sinks: std::cell::RefCell<Vec<&'static str>>,
     /// The first press of a possible double click (M4-T07 S3c).
     clicks: click::ClickPairs,
+    /// The Workspace's public content blocks and their bounded list (M4-T05 S5a).
+    #[allow(dead_code)] // S5a red: wired in the green commit.
+    blocks: blocks::Blocks,
 }
 
 struct DrawNowGuard<'a> {
@@ -1834,6 +1844,7 @@ impl App {
             .map(|text| Row {
                 id: 0,
                 text: text.to_owned(),
+                block: None,
             })
             .into_iter()
             .collect();
@@ -1911,6 +1922,7 @@ impl App {
             #[cfg(test)]
             closed_sinks: std::cell::RefCell::default(),
             clicks: click::ClickPairs::default(),
+            blocks: blocks::Blocks::default(),
         }
     }
 
@@ -3121,6 +3133,18 @@ impl App {
         self.note(line);
     }
 
+    /// The answers of the content blocks' reader (M4-T05 S5a): bodies loaded or failed. True when the frame changed.
+    #[allow(dead_code)] // S5a red: called by the event loop in the green commit.
+    pub(crate) fn poll_blocks(&mut self) -> bool {
+        self.blocks.poll()
+    }
+
+    /// The content blocks of the current view, in the order its rows show them (M4-T05 S5a).
+    #[allow(dead_code)] // S5a red: used by Up/Down in the green commit.
+    pub(crate) fn block_view_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Append one notice. Submission, response and control paths do not call this.
     fn note(&mut self, line: String) {
         self.note_row(line);
@@ -3131,7 +3155,11 @@ impl App {
     fn note_row(&mut self, text: String) -> u64 {
         let id = self.next_row;
         self.next_row += 1;
-        self.messages.push(Row { id, text });
+        self.messages.push(Row {
+            id,
+            text,
+            block: None,
+        });
         id
     }
 
@@ -3652,6 +3680,7 @@ impl App {
                 self.drawer_key(key);
                 None
             }
+            Layer::BlockSearch => None,
         }
     }
 
@@ -4246,6 +4275,7 @@ impl App {
             | Layer::Drawer => {}
             Layer::Keybindings => self.binding_paste(text),
             Layer::ListSearch => self.list_search_paste(text),
+            Layer::BlockSearch => {}
             Layer::Search => self.paste_into_search(text),
             Layer::Question | Layer::RejectNote | Layer::Slash | Layer::Team | Layer::Focus => {
                 if self.editor_on_screen() {
@@ -6175,6 +6205,7 @@ impl App {
             }
             let painted = match layer {
                 Layer::Body => false,
+                Layer::BlockSearch => false,
                 Layer::Keybindings => {
                     self.draw_bindings(frame, body);
                     self.binding_dialog.is_some()
@@ -6891,3 +6922,6 @@ mod timeline_input_tests;
 
 #[cfg(test)]
 mod click_tests;
+
+#[cfg(test)]
+mod blocks_tests;
