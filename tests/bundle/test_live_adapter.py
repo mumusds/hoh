@@ -108,11 +108,16 @@ class Harness(unittest.TestCase):
         install_m4_stand_in(self.root/'scripts/product')  # the shared measurement lock's guard, held (M4T03A-210)
         self.bin=self.root/'bin';self.bin.mkdir();self.tools=self.root/'tools';self.tools.mkdir()
         # Only the tools the script uses, and none of the system's PATH: an agent installed there is never found.
-        for tool in ['dirname','basename','mkdir','rm','id','mktemp','flock','cp']:
+        # `env` removes inherited HOH_* names that are not shell identifiers (S2D0-R-200).
+        for tool in ['dirname','basename','mkdir','rm','id','mktemp','flock','cp','env']:
             found=shutil.which(tool,path='/usr/bin:/bin');self.assertIsNotNone(found,tool);os.symlink(found,self.tools/tool)
         (self.tools/'agent_snapshot.py').write_text(FAKE_SNAPSHOT_TOOL)
         (self.root/'cargo.py').write_text(FAKE_CARGO)
-        self.script('cargo',f'exec {shlex.quote(sys.executable)} {shlex.quote(str(self.root/"cargo.py"))} "$@"')
+        # bash, not the script() default of /bin/sh: dash drops environment names that are not identifiers, so a
+        # /bin/sh cargo would hide an inherited HOH_* name the scenario's binary still receives (S2D0-R-200).
+        cargo=self.bin/'cargo'
+        cargo.write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} {shlex.quote(str(self.root/"cargo.py"))} "$@"\n')
+        cargo.chmod(0o755)
         self.ev=self.root/'evidence';self.ev.mkdir();self.calls=self.root/'calls.jsonl'
         self.snap=self.root/'snaps'/SNAPSHOT_ID;(self.snap/'bin').mkdir(parents=True);(self.snap/'node/bin').mkdir(parents=True)
         (self.snap/'snapshot.json').write_text(json.dumps({'snapshot_id':SNAPSHOT_ID,'agents':{a:{
@@ -145,7 +150,12 @@ class Harness(unittest.TestCase):
         else:
             given['doctor'] = {'status': 'BLOCKED', 'detail': 'fake', 'sessions': []}
         given|=(verdicts or {})
-        base={'PATH':own_python(self.bin,str(self.tools)),'HOME':str(self.root),'HOH_EVIDENCE_DIR':str(self.ev),
+        own_python(self.bin,str(self.tools))
+        # Same as cargo: the driver's python has to see every inherited name, not only identifiers (S2D0-R-200).
+        py=self.bin/'python3'
+        py.write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n')
+        py.chmod(0o755)
+        base={'PATH':f'{self.bin}:{self.tools}','HOME':str(self.root),'HOH_EVIDENCE_DIR':str(self.ev),
               'CALLS':str(self.calls),'FAKE_VERDICTS':json.dumps(given),'FAKE_FILES':json.dumps(caller_files),
               'VERIFY_CALLS':str(self.verify_calls)}
         if snapshot:base['HOH_AGENT_SNAPSHOT']=str(self.snap)
@@ -538,9 +548,37 @@ class AdapterLiveS2d0(Harness):
         # 52 bytes: an evidence directory over 55 bytes (run_check's --out/artifacts: a --out over 45) did not fit. This
         # one is far past that.
         self.ev=self.root/('o'*90)/'artifacts';self.ev.mkdir(parents=True)
+    def companion_socket(self,cache:Path)->str:
+        """The path preflight measures: <cache>/hoh-live/adapter-live.XXXXXX + the companion suffix. The six X's stand
+        in for mktemp's suffix, so the byte length is the length the script will see."""
+        return str(cache/'hoh-live'/'adapter-live.XXXXXX')+COMPANION_SOCKET
+    def cache_of_byte_length(self,n:int)->Path:
+        """A directory of exactly `n` bytes under /tmp, removed by this exact path. The socket boundary cannot sit
+        under the fixture root: that root grows with TMPDIR (S2D0-R-202)."""
+        parent=Path('/tmp')
+        stem='s2d0f'+os.urandom(4).hex()
+        name_len=n-len(os.fsencode(str(parent)))-1
+        self.assertGreaterEqual(name_len,len(stem))
+        path=parent/(stem+'x'*(name_len-len(stem)))
+        self.assertEqual(len(os.fsencode(str(path))),n)
+        path.mkdir()
+        self.addCleanup(shutil.rmtree,path)
+        return path
+    def xdg_cache_that_fits(self)->Path:
+        """The xdg-cache sub-case's XDG_CACHE_HOME. When the fixture root is long enough that the companion socket
+        would pass 107 bytes, use a short unique directory instead, and keep every assertion that the scenario runs
+        under that cache (S2D0-R-203)."""
+        candidate=self.root/'xdg-cache'
+        if len(os.fsencode(self.companion_socket(candidate)))<=SOCKET_PATH_MAX:
+            return candidate
+        path=Path('/tmp')/('s2d0f-'+os.urandom(4).hex())
+        path.mkdir()
+        self.addCleanup(shutil.rmtree,path)
+        self.assertLessEqual(len(os.fsencode(self.companion_socket(path))),SOCKET_PATH_MAX,path)
+        return path
     def test_017_02_s2d0_the_scenarios_tmpdir_is_short_and_check_owned_whatever_the_evidence_directory(self):
         self.long_evidence()
-        for cache in (None,self.root/'xdg-cache'):
+        for cache in (None,self.xdg_cache_that_fits()):
             with self.subTest(xdg_cache=cache):
                 self.fresh()
                 env={'XDG_CACHE_HOME':str(cache)} if cache else {}
@@ -552,9 +590,37 @@ class AdapterLiveS2d0(Harness):
                 tmpdir=Path(tmpdirs.pop())
                 self.assertEqual(tmpdir.parent,base,'the TMPDIR is a directory of its own under the live base')
                 self.assertFalse(tmpdir.is_relative_to(self.ev),'never under the evidence directory')
-                self.assertLessEqual(len(str(tmpdir)+COMPANION_SOCKET),SOCKET_PATH_MAX,tmpdir)
+                self.assertLessEqual(len(os.fsencode(str(tmpdir)+COMPANION_SOCKET)),SOCKET_PATH_MAX,tmpdir)
                 self.assertFalse(tmpdir.exists(),'removed by its exact path')
                 self.assertTrue(base.is_dir(),'the shared live base is kept')
+    def test_017_02_s2d0_r202_a_socket_of_107_bytes_runs_and_108_is_refused_before_any_scenario(self):
+        # S2D0-R-202: `size <= 107` is the host's boundary. 107 runs the scenario; 108 is FAIL before any scenario.
+        # An off-by-one `< 107` refuses the 107-byte socket and fails this test.
+        tail=len('/hoh-live/adapter-live.XXXXXX')+len(COMPANION_SOCKET)
+        self.assertEqual(tail,64)
+        for size,runs in ((107,True),(108,False)):
+            with self.subTest(socket_bytes=size):
+                self.fresh()
+                cache=self.cache_of_byte_length(size-tail)
+                self.assertEqual(len(os.fsencode(self.companion_socket(cache))),size)
+                p,results,_=self.run_script(env={'XDG_CACHE_HOME':str(cache)},verdicts=QA_BLOCKED)
+                if runs:
+                    self.assertEqual(p.returncode,3,p.stderr)
+                    calls=self.all_calls();self.assertEqual(len(calls),8,calls)
+                    tmpdirs={c['facts']['tmpdir'] for c in calls};self.assertEqual(len(tmpdirs),1,tmpdirs)
+                    tmpdir=tmpdirs.pop()
+                    self.assertEqual(len(os.fsencode(tmpdir+COMPANION_SOCKET)),107,tmpdir)
+                    self.assertFalse(Path(tmpdir).exists(),'removed by its exact path')
+                    self.assertTrue(all('companion_socket_path_too_long' not in r['detail'] for r in results.values()),results)
+                else:
+                    self.assertEqual(self.all_calls(),[],'no scenario runs')
+                    self.assertEqual(p.returncode,1,p.stderr)
+                    self.assertEqual(len(results),8)
+                    for row in results.values():
+                        self.assertEqual(row['status'],'FAIL',row)
+                        self.assertIn('preflight: companion_socket_path_too_long',row['detail'])
+                        self.assertIn('would have 108 bytes',row['detail'])
+                    self.assertEqual([c.name for c in (cache/'hoh-live').iterdir()],[],'the TMPDIR is removed by its exact path')
     def test_017_02_s2d0_a_live_base_too_long_for_the_companions_socket_fails_before_any_scenario(self):
         cache=self.root/('c'*90)
         p,results,_=self.run_script(env={'XDG_CACHE_HOME':str(cache)},verdicts=QA_BLOCKED)
@@ -582,6 +648,46 @@ class AdapterLiveS2d0(Harness):
         written=(self.ev/'agent-snapshot.json').read_text()+(self.ev/'test-results.jsonl').read_text()
         for value in DEV_NAMES.values():
             self.assertNotIn(value,written,'names only, never values')
+    def test_053_05_s2d0_r200_a_space_or_glob_in_an_inherited_hoh_name_is_removed(self):
+        # S2D0-R-200: the file is what an unquoted HOH_* expands to in the script's cwd (the fixture root, after its
+        # cd). A space in the joined list is a second word. Neither name may remain in the scenario, and no value is
+        # recorded. HOH_LIVE_* is kept.
+        (self.root/'HOH_STARFILE').write_text('x')
+        odd={'HOH_A B':'VALUE-SPACE','HOH_*':'VALUE-GLOB'}
+        env=odd|{'HOH_PROJECT_ROOT':'VALUE-PR','HOH_LIVE_PROFILE':'v1'}
+        p,_,_=self.run_script(env=env,verdicts=QA_BLOCKED)
+        self.assertEqual(p.returncode,3,p.stderr)
+        calls=self.all_calls();self.assertEqual(len(calls),8,calls)
+        for call in calls:
+            names=set(call['facts']['hoh'])
+            self.assertNotIn('HOH_A B',names,sorted(names))
+            self.assertNotIn('HOH_*',names,sorted(names))
+            self.assertNotIn('HOH_PROJECT_ROOT',names,sorted(names))
+            self.assertTrue(all(n.startswith('HOH_LIVE_') for n in names),sorted(names))
+            self.assertIn('HOH_LIVE_OUT',names)
+        qa=[c for c in calls if 'verification_live' in c['argv']][0]
+        self.assertEqual(qa['env']['HOH_LIVE_PROFILE'],'v1','the qa scenario still reads its live profile')
+        record=json.loads((self.ev/'agent-snapshot.json').read_text())
+        self.assertEqual(record['env_removed_hoh'],sorted(set(odd)|{'HOH_PROJECT_ROOT','HOH_AGENT_SNAPSHOT','HOH_EVIDENCE_DIR'}))
+        blob=(self.ev/'agent-snapshot.json').read_text()+(self.ev/'test-results.jsonl').read_text()+p.stdout+p.stderr
+        for path in self.ev.glob('*-live.log'):
+            blob+=path.read_text()
+        for value in ('VALUE-SPACE','VALUE-GLOB','VALUE-PR'):
+            self.assertNotIn(value,blob,'names only, never values')
+    def test_053_05_s2d0_r200_a_newline_in_an_inherited_hoh_name_is_refused_before_any_scenario(self):
+        # A newline cannot be one `IFS= read -r` record. Refusing is the result; leaving the name set is not.
+        env={'HOH_A\nB':'VALUE-NL'}
+        p,results,_=self.run_script(env=env,verdicts=QA_BLOCKED)
+        self.assertEqual(self.all_calls(),[],'no scenario runs')
+        self.assertEqual(p.returncode,1,p.stderr)
+        self.assertEqual(len(results),8)
+        for row in results.values():
+            self.assertEqual(row['status'],'FAIL',row)
+            self.assertIn('preflight: hoh_name_unrepresentable',row['detail'])
+        record=json.loads((self.ev/'agent-snapshot.json').read_text())
+        self.assertIn('HOH_A\nB',record['env_removed_hoh'])
+        blob=(self.ev/'agent-snapshot.json').read_text()+(self.ev/'test-results.jsonl').read_text()+p.stdout+p.stderr
+        self.assertNotIn('VALUE-NL',blob,'names only, never values')
 
 PUBLIC_TEST='crates/hoh-app/tests/public_streams_live.rs::public_streams_live_three_agents_detach_cancel'
 PUBLIC_ARGV=['test','-p','hoh-app','--locked','--test','public_streams_live','--','--ignored','--exact',
