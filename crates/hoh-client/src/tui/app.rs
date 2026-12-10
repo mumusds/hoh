@@ -161,6 +161,9 @@ enum BodyBlock {
     /// A block with an identity on screen, wrapped like a notice; every row it is laid on carries `id`, so the frame's
     /// hit map can name it (M4-T07 S3c). The Timeline list rows; T05 S5a adds the Workspace and Focus blocks.
     Owned { id: String, text: String },
+    /// A row of a block with an identity among the prefix rows, cut to one line like them: the Focus's block rows in
+    /// the one pane, which keep their place under the Focus's header and between its Attempt boundaries (T05 S5a).
+    OwnedPrefix { id: String, text: String },
     /// Unanswered Plan questions and the selection hint. Reserved with the exchange so an
     /// event flood cannot push them off the frame (every size class that has a body row).
     /// Each row wraps in its line's style: the selected choice in the look's selected style.
@@ -472,7 +475,8 @@ struct FrameBody {
     /// Rows a PageUp or PageDown moves: the scrollable window of this frame's layout.
     page: usize,
     /// The hit map (M4-T07 S3c): one rectangle per row of `lines` that shows a block with an identity, with that
-    /// block's id. Line i is painted on row `main.y + i` across `main`, so that row is its rectangle.
+    /// block's id. Line i is painted on row `main.y + i` across `main`, so that row is its rectangle; a detail pane's
+    /// rows (the Focus's, M4-T05 S5a) are laid the same way in their own rectangle.
     hits: Vec<(Rect, String)>,
     /// The top-most layer [`App::cover`] painted over `cover` in this frame. A click inside `cover` goes to it, never
     /// to the body under it.
@@ -598,6 +602,9 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
             BodyBlock::Input(text) => inputs.push((Line::from(cut(text, width, icons)), None)),
             BodyBlock::Notice(text) => notices.push((text.clone(), None)),
             BodyBlock::Owned { id, text } => notices.push((text.clone(), Some(id.clone()))),
+            BodyBlock::OwnedPrefix { id, text } => {
+                prefix.push((Line::from(cut(text, width, icons)), Some(id.clone())))
+            }
             BodyBlock::Questions(lines) => questions.clone_from(lines),
             BodyBlock::Pinned(_) => {}
             BodyBlock::Exchange {
@@ -3191,6 +3198,15 @@ impl App {
     /// The content blocks of the current view, in the order its rows show them (M4-T05 S5a).
     pub(crate) fn block_view_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = Vec::new();
+        // The Focus's blocks in its own order while it shows its slice (S5A1-002).
+        if self.view == View::Focus && self.focus_target.is_some() && self.focus_at.is_none() {
+            for id in self.focus_rows().into_iter().filter_map(|(_, id)| id) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            return ids;
+        }
         for row in &self.messages {
             if let Some(id) = row.block.as_deref().filter(|id| self.blocks.knows(id))
                 && !ids.iter().any(|known| known == id)
@@ -5132,14 +5148,26 @@ impl App {
         view: Result<crate::focus::FocusView, String>,
     ) {
         if self.focus_query().as_ref() == Some(query) {
+            // The slice's blocks are the content blocks' too (M4-T05 S5a, S5A1-002): its rows carry their identity.
+            if let Ok(view) = &view {
+                for block in view
+                    .groups
+                    .iter()
+                    .flat_map(|group| group.blocks.iter())
+                    .filter(|block| is_focus_display_block(block))
+                {
+                    self.blocks.observe_descriptor(block);
+                }
+            }
             self.focus_view = Some((query.clone(), view));
         }
     }
 
     /// Lines of the Focus detail. Empty until a role is chosen, pinned to the selected
     /// `(role, agent, epoch, session, attempt)` until the user explicitly chooses another binding
-    /// or toggles `Action::FocusSession` (AC-011-02).
-    fn focus_lines(&self) -> Vec<String> {
+    /// or toggles `Action::FocusSession` (AC-011-02). A displayed block's row names its block when the content blocks
+    /// know it (M4-T05 S5a): its identity, else `None` (headers, boundaries, a kind that is no block).
+    fn focus_rows(&self) -> Vec<(String, Option<String>)> {
         if self.view != View::Focus {
             return Vec::new();
         }
@@ -5149,8 +5177,11 @@ impl App {
             .filter(|_| self.focus_at.is_none())
         else {
             return vec![
-                "聚焦内容为空".to_owned(),
-                format!("选择聚焦 {} 未选择", self.look.icon(Icon::Dot)),
+                ("聚焦内容为空".to_owned(), None),
+                (
+                    format!("选择聚焦 {} 未选择", self.look.icon(Icon::Dot)),
+                    None,
+                ),
             ];
         };
         let current = self.members().into_iter().find(|m| m.role == target.role);
@@ -5168,28 +5199,35 @@ impl App {
         // The session and attempt ids each keep their own line so a 56-column detail pane shows
         // them unbroken.
         let mut lines = vec![
-            title,
-            target.session.clone(),
-            format!("epoch {} {dot} {}", target.epoch, target.agent),
+            (title, None),
+            (target.session.clone(), None),
+            (
+                format!("epoch {} {dot} {}", target.epoch, target.agent),
+                None,
+            ),
         ];
         if !target.session_filter
             && let Some(aid) = &target.attempt_id
         {
-            lines.push(aid.clone());
+            lines.push((aid.clone(), None));
         }
         if target.removed {
-            lines.push("已移除".to_owned());
+            lines.push(("已移除".to_owned(), None));
         }
         let snapshot = self.run.as_ref().map(|r| &r.snapshot);
-        lines.extend(super::statusline::focus_header_lines(
-            snapshot,
-            super::statusline::FocusId {
-                role: &target.role,
-                agent: &target.agent,
-                epoch: target.epoch,
-                historical,
-            },
-        ));
+        lines.extend(
+            super::statusline::focus_header_lines(
+                snapshot,
+                super::statusline::FocusId {
+                    role: &target.role,
+                    agent: &target.agent,
+                    epoch: target.epoch,
+                    historical,
+                },
+            )
+            .into_iter()
+            .map(|line| (line, None)),
+        );
         match &self.focus_view {
             Some((_, Ok(view))) => {
                 let groups: Vec<(Option<&str>, Vec<&hoh_core::persistence::BlockDescriptor>)> =
@@ -5209,34 +5247,91 @@ impl App {
                 for (aid, blocks) in groups {
                     if show_boundaries {
                         if let Some(aid) = aid {
-                            lines.push("Attempt 边界".to_owned());
-                            lines.push(format!("边界 {aid}"));
+                            lines.push(("Attempt 边界".to_owned(), None));
+                            lines.push((format!("边界 {aid}"), None));
                         } else {
-                            lines.push("会话交接".to_owned());
+                            lines.push(("会话交接".to_owned(), None));
                         }
                     }
                     for block in blocks {
                         if target.session_filter {
-                            lines.push(format!(
-                                "块 {}",
-                                block.attempt_id.as_deref().unwrap_or("无")
+                            lines.push((
+                                format!("块 {}", block.attempt_id.as_deref().unwrap_or("无")),
+                                None,
                             ));
                         }
-                        lines.push(format!(
-                            "#{} {} {}",
-                            block.seq,
-                            block.kind,
-                            super::fold::visible(&block.summary)
+                        lines.push((
+                            format!(
+                                "#{} {} {}",
+                                block.seq,
+                                block.kind,
+                                super::fold::visible(&block.summary)
+                            ),
+                            self.blocks
+                                .knows(&block.block_id)
+                                .then(|| block.block_id.clone()),
                         ));
                     }
                 }
             }
             Some((_, Err(why))) => {
-                lines.push(format!("未能读取：{}", super::fold::visible(why)));
+                lines.push((format!("未能读取：{}", super::fold::visible(why)), None));
             }
             None => {}
         }
         lines
+    }
+
+    /// The Focus's rows as body blocks (M4-T05 S5a, S5A1-002): a row that names a block carries its identity, marked
+    /// when that block is selected, and its expansion follows the block's last row when `expand` says so; every other
+    /// row is plain. In the one pane (`single_pane`) they keep their place among the prefix rows; in the detail pane
+    /// they wrap like its other rows.
+    fn focus_body(&self, single_pane: bool, expand: impl Fn(&str) -> bool) -> Vec<BodyBlock> {
+        let rows = self.focus_rows();
+        let anchored = self.blocks.anchored();
+        let mut last = std::collections::BTreeMap::<&str, usize>::new();
+        for (i, (_, id)) in rows.iter().enumerate() {
+            if let Some(id) = id.as_deref() {
+                last.insert(id, i);
+            }
+        }
+        let owned = |id: &str, text: String| {
+            if single_pane {
+                BodyBlock::OwnedPrefix {
+                    id: id.to_owned(),
+                    text,
+                }
+            } else {
+                BodyBlock::Owned {
+                    id: id.to_owned(),
+                    text,
+                }
+            }
+        };
+        let mut out = Vec::new();
+        for (i, (text, id)) in rows.iter().enumerate() {
+            match id.as_deref() {
+                Some(id) => {
+                    let mark = if anchored.as_deref() == Some(id) {
+                        "> "
+                    } else {
+                        ""
+                    };
+                    out.push(owned(id, format!("{mark}{text}")));
+                    if last.get(id) == Some(&i) && expand(id) {
+                        out.extend(
+                            self.blocks
+                                .rows(id, blocks::EXPANDED_LINES)
+                                .into_iter()
+                                .map(|row| owned(id, row)),
+                        );
+                    }
+                }
+                None if single_pane => out.push(BodyBlock::Prefix(Line::from(text.clone()))),
+                None => out.push(BodyBlock::Notice(text.clone())),
+            }
+        }
+        out
     }
 
     fn anchor_line(&self) -> Option<String> {
@@ -5834,11 +5929,14 @@ impl App {
             blocks.push(BodyBlock::Prefix(Line::from(anchor)));
         }
         if with_focus {
-            blocks.extend(
-                self.focus_lines()
-                    .into_iter()
-                    .map(|line| BodyBlock::Prefix(Line::from(line))),
-            );
+            // A block the transcript below also shows expands after its last row there, once in the pane.
+            let in_transcript: std::collections::BTreeSet<&str> = self
+                .messages
+                .iter()
+                .filter_map(|row| row.block.as_deref())
+                .filter(|id| self.blocks.knows(id))
+                .collect();
+            blocks.extend(self.focus_body(true, |id| !in_transcript.contains(id)));
         }
         blocks.extend(self.input_texts().into_iter().map(BodyBlock::Input));
         let questions = self.question_lines();
@@ -6071,12 +6169,10 @@ impl App {
             usize::from(main.height),
         );
         let mut extras = Vec::new();
+        let mut hits = hit_rows(main, &laid.owners);
         if let Some(detail) = areas.get(1).copied() {
-            let focus: Vec<BodyBlock> = self
-                .focus_lines()
-                .into_iter()
-                .map(BodyBlock::Notice)
-                .collect();
+            // The Focus's rows name their blocks here too (M4-T05 S5a): the same routing rows act on them.
+            let focus = self.focus_body(false, |_| true);
             let detail_lines = layout_body(
                 &focus,
                 BodyWindow {
@@ -6087,6 +6183,7 @@ impl App {
                     icons: self.look.icons,
                 },
             );
+            hits.extend(hit_rows(detail, &detail_lines.owners));
             extras.push((detail, detail_lines.lines));
         }
         if let Some(third) = areas.get(2).copied() {
@@ -6112,7 +6209,7 @@ impl App {
             scroll_max: laid.scroll_max,
             doc_len: laid.doc_len,
             page: laid.page,
-            hits: hit_rows(main, &laid.owners),
+            hits,
             covered_by: None,
             search_row: Some(status),
             top,
