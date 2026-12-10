@@ -107,6 +107,7 @@ jobs:
       # AC-015-02's SSH paths use the unpacked sshd (not the system one). Merge test_sshd into the
       # json --m4-only already wrote, and keep its m4 key. Helpers are null on OpenSSH 9.6.
       - name: unpacked test sshd (AC-015-02)
+        timeout-minutes: 10
         run: |
           dest="$(bash scripts/dev/extract-test-sshd.sh "$PWD/.hoh-dev/tools")"
           python3 - "$PWD/.hoh-dev/test-infra.json" "$dest" <<'PY'
