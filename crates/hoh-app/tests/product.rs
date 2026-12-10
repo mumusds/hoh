@@ -4903,6 +4903,46 @@ fn received(world: &World, agent: &str, attempt_id: &str, field: &str) -> R<Vec<
     Ok(lines)
 }
 
+/// FLAKE-38 (CI run 48609699980: `Error("EOF while parsing a string", line: 1, column: 7979)`): [`received`] is polled
+/// while the fake appends to `log.<pid>/received.jsonl`. The fake writes each line with one `write(2)`, and the kernel
+/// publishes such a write page by page (the file's size moves at each page's end), so a poll can read the file with its
+/// last line cut at a 4096-byte boundary (there: 8192 = initialize 88 + initialized 25 + thread/start 100 + 7979, the
+/// three lines the adapter sends first and what was read of turn/start).
+/// A line without its LF is not a message yet; a line the fake finished is parsed, and one that is not JSON fails.
+#[test]
+fn received_reads_only_the_lines_the_fake_finished() -> R {
+    let world = World::new()?;
+    let d = world.bin().join("codex.d");
+    std::fs::create_dir_all(d.join("log.7"))?;
+    std::fs::write(d.join("marker.7"), "p/T-1/attempt-1\n")?;
+    let log = d.join("log.7/received.jsonl");
+    // Read between two pages of the fake's write of turn/start: no LF at the end.
+    std::fs::write(
+        &log,
+        "{\"method\":\"initialize\"}\n{\"method\":\"turn/start\",\"params\":{\"input\":\"the first page",
+    )?;
+    assert_eq!(
+        received(&world, "codex", "T-1/attempt-1", "method")?,
+        ["initialize"]
+    );
+    // Its write finished: the line is a message.
+    std::fs::write(
+        &log,
+        "{\"method\":\"initialize\"}\n{\"method\":\"turn/start\",\"params\":{\"input\":\"both pages\"}}\n",
+    )?;
+    assert_eq!(
+        received(&world, "codex", "T-1/attempt-1", "method")?,
+        ["initialize", "turn/start"]
+    );
+    // A finished line that is not JSON is an error, never a line left out.
+    std::fs::write(
+        &log,
+        "{\"method\":\"initialize\"}\n{\"method\":\"turn/start\"\n",
+    )?;
+    assert!(received(&world, "codex", "T-1/attempt-1", "method").is_err());
+    Ok(())
+}
+
 /// Wait until attempt `attempt_id`'s gate recorded that it verified its agent and execed it, for at most 60 s.
 async fn gate_verified(project: &Path, attempt_id: &str) -> R {
     let end = Instant::now() + Duration::from_secs(60);

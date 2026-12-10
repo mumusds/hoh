@@ -3479,3 +3479,55 @@ mod splice_fake_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod log_tests {
+    use super::{R, Value, World, json};
+
+    /// An empty world: [`World::log`] needs only the fakes' directory, created as a real one has it.
+    fn world() -> R<World> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("w"))?;
+        Ok(World {
+            dir,
+            setsid: std::path::PathBuf::new(),
+            name: "p".to_owned(),
+        })
+    }
+
+    /// FLAKE-38's audit: [`World::log`] is polled while a fake appends to its log, one `write(2)` per record, which the
+    /// kernel publishes page by page: a poll can read the file with its last record cut at a 4096-byte boundary. A
+    /// line without its LF is not a record yet; a finished line is parsed, and one that is not JSON fails.
+    #[test]
+    fn log_reads_only_the_records_a_fake_finished() -> R {
+        let world = world()?;
+        assert_eq!(
+            world.log("turns.jsonl")?,
+            Vec::<Value>::new(),
+            "no file yet"
+        );
+        let log = world.fakes().join("turns.jsonl");
+        // Read between two pages of a fake's write: no LF at the end.
+        std::fs::write(
+            &log,
+            "{\"event\":\"start\"}\n{\"event\":\"end\",\"prompt\":\"the first page",
+        )?;
+        assert_eq!(world.log("turns.jsonl")?, [json!({"event": "start"})]);
+        // Its write finished.
+        std::fs::write(
+            &log,
+            "{\"event\":\"start\"}\n{\"event\":\"end\",\"prompt\":\"both pages\"}\n",
+        )?;
+        assert_eq!(
+            world.log("turns.jsonl")?,
+            [
+                json!({"event": "start"}),
+                json!({"event": "end", "prompt": "both pages"})
+            ]
+        );
+        // A finished line that is not JSON is an error, never a record left out.
+        std::fs::write(&log, "{\"event\":\"start\"}\n{\"event\":\n")?;
+        assert!(world.log("turns.jsonl").is_err());
+        Ok(())
+    }
+}
