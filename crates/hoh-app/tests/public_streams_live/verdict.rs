@@ -1346,4 +1346,30 @@ mod tests {
         let all = verdicts(&[vec![passing(), broken]]);
         assert_eq!((all[0].status, all[0].row), (Status::Fail, Row::A));
     }
+
+    /// S2C-R-502 (mutant A3, the last worst attempt deciding): of two BLOCKED attempts with different causes the first
+    /// decides, as [`worst`] documents: its row, reasons and cause, whichever of the two comes first. The other one's
+    /// cause (here the only auth subject) is not exported.
+    #[test]
+    fn low11_r502_of_two_blocked_attempts_the_first_decides() {
+        let quota = verdict(&quota_cancelled(), None);
+        let mut missing = refused();
+        missing.probe = Probe::Missing;
+        let login = verdict(&missing, None);
+        assert_eq!((quota.status, quota.row), (Status::Blocked, Row::E));
+        assert_eq!((login.status, login.row), (Status::Blocked, Row::D));
+        assert_ne!(quota.cause, login.cause);
+        for (first, second) in [(&quota, &login), (&login, &quota)] {
+            let v = worst(vec![first.clone(), second.clone()]);
+            assert_eq!(
+                (v.status, v.row, &v.cause),
+                (Status::Blocked, first.row, &first.cause)
+            );
+            assert_eq!(v.reasons[..first.reasons.len()], first.reasons[..]);
+            assert_eq!(
+                v.reasons.last().map(String::as_str),
+                Some("decided by attempt 1 of 2")
+            );
+        }
+    }
 }
