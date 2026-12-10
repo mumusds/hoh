@@ -3006,6 +3006,8 @@ mod ui_queries {
     mod cr044_fanout;
     mod cr044_world;
     #[cfg(debug_assertions)]
+    mod s1_control;
+    #[cfg(debug_assertions)]
     mod s3_one_h;
     mod s3_projection_ui;
     #[cfg(debug_assertions)]
