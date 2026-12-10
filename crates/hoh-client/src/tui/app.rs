@@ -401,7 +401,6 @@ struct Row {
     id: u64,
     text: String,
     /// The public content block this event row belongs to (M4-T05 S5a), when its kind is one.
-    #[allow(dead_code)] // S5a red: drawn in the green commit.
     block: Option<String>,
 }
 
@@ -1435,7 +1434,6 @@ enum Layer {
     /// A Task, Issue or Evidence list read from the host.
     Drawer,
     /// The full-text query of the selected content block (M4-T05 S5a, lead ruling Q5). Takes text like ListSearch.
-    #[allow(dead_code)] // S5a red: opened in the green commit.
     BlockSearch,
 }
 
@@ -1810,8 +1808,9 @@ pub struct App {
     /// The first press of a possible double click (M4-T07 S3c).
     clicks: click::ClickPairs,
     /// The Workspace's public content blocks and their bounded list (M4-T05 S5a).
-    #[allow(dead_code)] // S5a red: wired in the green commit.
     blocks: blocks::Blocks,
+    /// The query field of the open block search ([`Layer::BlockSearch`]).
+    block_query: Option<Editor>,
 }
 
 struct DrawNowGuard<'a> {
@@ -1923,6 +1922,7 @@ impl App {
             closed_sinks: std::cell::RefCell::default(),
             clicks: click::ClickPairs::default(),
             blocks: blocks::Blocks::default(),
+            block_query: None,
         }
     }
 
@@ -2804,7 +2804,27 @@ impl App {
         if let Some(echo) = user_echo {
             self.fold_user_public_message(&echo, input_id.as_deref());
         } else {
-            self.note(line);
+            // A content block's row carries its identity (M4-T05 S5a); every other event stays a notice row.
+            let project = event["project_id"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .or_else(|| self.run.as_ref().and_then(|r| r.project_id.clone()))
+                .unwrap_or_default();
+            let run_id = event["run_id"]
+                .as_str()
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned)
+                .or_else(|| self.run.as_ref().map(|r| r.run_id.clone()));
+            let block = event["seq"].as_i64().and_then(|seq| {
+                self.blocks
+                    .observe(&project, run_id.as_deref(), seq, &kind, &event["payload"])
+            });
+            let id = self.note_row(line);
+            if let Some(row) = self.messages.iter_mut().rev().find(|row| row.id == id) {
+                row.block = block;
+            }
+            self.flush_block_notes();
         }
         if let (Some(command_id), Some(input_id)) = (command_id.as_deref(), input_id.as_deref()) {
             self.alias(command_id, input_id);
@@ -3134,15 +3154,105 @@ impl App {
     }
 
     /// The answers of the content blocks' reader (M4-T05 S5a): bodies loaded or failed. True when the frame changed.
-    #[allow(dead_code)] // S5a red: called by the event loop in the green commit.
     pub(crate) fn poll_blocks(&mut self) -> bool {
-        self.blocks.poll()
+        let changed = self.blocks.poll();
+        self.flush_block_notes();
+        changed
+    }
+
+    /// Segments of the content blocks are read through `fetch` (the connected host's Range route).
+    pub(crate) fn set_block_fetch(&mut self, fetch: std::sync::Arc<dyn blocks::SegmentFetch>) {
+        self.blocks.set_fetch(fetch);
+    }
+
+    /// The read-only jobs the content blocks owe (evidence and task reads, copies), taken once.
+    pub(crate) fn take_block_jobs(&mut self) -> Vec<blocks::Job> {
+        self.blocks.take_jobs()
+    }
+
+    /// A content block job's result.
+    pub(crate) fn block_job_done(&mut self, done: blocks::JobDone) {
+        self.blocks.done(done);
+        self.flush_block_notes();
+    }
+
+    /// The project directory copies are exported under (`.hoh/exports`).
+    pub(crate) fn project_root(&self) -> Option<&std::path::Path> {
+        self.root.as_deref()
+    }
+
+    /// The content blocks' notices (a clamped offset, an unrecoverable block) as transcript rows.
+    fn flush_block_notes(&mut self) {
+        for line in self.blocks.take_notes() {
+            self.note(line);
+        }
     }
 
     /// The content blocks of the current view, in the order its rows show them (M4-T05 S5a).
-    #[allow(dead_code)] // S5a red: used by Up/Down in the green commit.
     pub(crate) fn block_view_ids(&self) -> Vec<String> {
-        Vec::new()
+        let mut ids: Vec<String> = Vec::new();
+        for row in &self.messages {
+            if let Some(id) = row.block.as_deref().filter(|id| self.blocks.knows(id))
+                && !ids.iter().any(|known| known == id)
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        ids
+    }
+
+    /// The content block actions act in the Workspace and Focus views, never in the read-only Timeline (T-inv).
+    fn block_actions_live(&self) -> bool {
+        !self.timeline_active() && matches!(self.view, View::Workspace | View::Focus)
+    }
+
+    /// Up/Down in the list: the next or previous block of the view, the first or last when none is selected.
+    fn step_block(&mut self, forward: bool) {
+        let ids = self.block_view_ids();
+        let at = self
+            .blocks
+            .anchored()
+            .and_then(|id| ids.iter().position(|known| *known == id));
+        let next = match (at, forward) {
+            (None, true) => ids.first(),
+            (None, false) => ids.last(),
+            (Some(i), true) => ids.get((i + 1).min(ids.len().saturating_sub(1))),
+            (Some(i), false) => ids.get(i.saturating_sub(1)),
+        };
+        if let Some(id) = next.cloned() {
+            self.blocks.select(&id);
+        }
+    }
+
+    /// `/` with a selected block of the Workspace or Focus: its full-text query (lead ruling Q5).
+    fn open_block_search(&mut self) {
+        self.block_query = Some(Editor::default());
+        self.push_layer(Layer::BlockSearch);
+    }
+
+    fn block_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.block_query = None;
+                self.pop_layer(Layer::BlockSearch);
+            }
+            KeyCode::Enter => {
+                let query = self
+                    .block_query
+                    .take()
+                    .map(|q| q.text().to_owned())
+                    .unwrap_or_default();
+                self.pop_layer(Layer::BlockSearch);
+                self.blocks.search_for(&query);
+            }
+            _ => {
+                if let Some(query) = &mut self.block_query
+                    && let Some(error) = bindings::edit_field(query, key)
+                {
+                    self.input_notice(&error);
+                }
+            }
+        }
     }
 
     /// Append one notice. Submission, response and control paths do not call this.
@@ -3187,6 +3297,45 @@ impl App {
     #[cfg(debug_assertions)]
     pub(crate) fn target_debug(&self) -> &str {
         self.input_target.as_deref().unwrap_or("")
+    }
+
+    /// The editor's cursor (a byte offset into the draft) for `HOH_DEBUG_TUI_DRAFT` (M4-T05 S5a, ruling Q10).
+    #[cfg(debug_assertions)]
+    pub(crate) fn cursor_debug(&self) -> usize {
+        self.editor.cursor_byte()
+    }
+
+    /// The content block anchor `(block_id, grapheme_offset)` for `HOH_DEBUG_TUI_DRAFT`, empty when none is selected.
+    #[cfg(debug_assertions)]
+    pub(crate) fn block_anchor_debug(&self) -> (String, usize) {
+        self.blocks
+            .anchor()
+            .map(|a| (a.block_id.clone(), a.grapheme_offset))
+            .unwrap_or_default()
+    }
+
+    /// The content block action layers, bottom first (`expand`, `search`, `fullscreen`), for `HOH_DEBUG_TUI_DRAFT`.
+    #[cfg(debug_assertions)]
+    pub(crate) fn block_layers_debug(&self) -> Vec<&'static str> {
+        self.blocks
+            .layers()
+            .iter()
+            .map(|layer| match layer {
+                crate::block_action::ActionLayer::Expand => "expand",
+                crate::block_action::ActionLayer::Search => "search",
+                crate::block_action::ActionLayer::Fullscreen => "fullscreen",
+            })
+            .collect()
+    }
+
+    /// The Workspace's own anchor (`Ctrl+N`), separate from the block anchor, for `HOH_DEBUG_TUI_DRAFT`.
+    #[cfg(debug_assertions)]
+    pub(crate) fn legacy_anchor_debug(&self) -> String {
+        format!(
+            "{}/{}",
+            self.anchor_identity.as_deref().unwrap_or(""),
+            self.anchor_offset
+        )
     }
 
     /// The selected target, empty when the draft names none (the tests, in every profile).
@@ -3680,7 +3829,10 @@ impl App {
                 self.drawer_key(key);
                 None
             }
-            Layer::BlockSearch => None,
+            Layer::BlockSearch => {
+                self.block_search_key(key);
+                None
+            }
         }
     }
 
@@ -4275,7 +4427,14 @@ impl App {
             | Layer::Drawer => {}
             Layer::Keybindings => self.binding_paste(text),
             Layer::ListSearch => self.list_search_paste(text),
-            Layer::BlockSearch => {}
+            Layer::BlockSearch => {
+                if let Some(query) = &mut self.block_query {
+                    query.insert(text);
+                    if let Some(error) = query.take_error() {
+                        self.input_notice(error.message());
+                    }
+                }
+            }
             Layer::Search => self.paste_into_search(text),
             Layer::Question | Layer::RejectNote | Layer::Slash | Layer::Team | Layer::Focus => {
                 if self.editor_on_screen() {
@@ -5196,7 +5355,29 @@ impl App {
             }
             Action::HistorySearch => self.history_search(),
             Action::AnchorNext => self.bump_anchor(),
+            Action::ListSearch
+                if self.block_actions_live()
+                    && self.stack.last() != Some(&Layer::Drawer)
+                    && self.blocks.anchored().is_some() =>
+            {
+                self.open_block_search()
+            }
             Action::ListSearch => self.open_list_search(),
+            Action::BlockExpand
+            | Action::BlockFold
+            | Action::BlockFullscreen
+            | Action::BlockCopy
+            | Action::BlockNext
+            | Action::BlockPrev
+            | Action::BlockRetry
+                if !self.block_actions_live() => {}
+            Action::BlockExpand => self.blocks.open(),
+            Action::BlockFold => self.blocks.fold(),
+            Action::BlockFullscreen => self.blocks.full(),
+            Action::BlockCopy => self.blocks.copy(),
+            Action::BlockNext => self.blocks.next_match(true),
+            Action::BlockPrev => self.blocks.next_match(false),
+            Action::BlockRetry => self.blocks.retry(),
             Action::Help => {
                 let id = self.open_exchange("/help");
                 self.information(&id, "/help");
@@ -5621,6 +5802,20 @@ impl App {
         if self.timeline_active() {
             return self.timeline_blocks();
         }
+        // A fullscreen content block is the whole pane (M4-T05 S5a).
+        if let Some((id, rows)) = self.blocks.fullscreen_rows() {
+            let mut blocks: Vec<BodyBlock> = rows
+                .into_iter()
+                .map(|text| BodyBlock::Owned {
+                    id: id.clone(),
+                    text,
+                })
+                .collect();
+            if self.focus_visible {
+                blocks.push(BodyBlock::Pinned(format!("> 焦点 {}", self.active_scope())));
+            }
+            return blocks;
+        }
         let mut blocks = Vec::new();
         if self.run.is_none() {
             if self.runs.is_empty() {
@@ -5652,8 +5847,41 @@ impl App {
         }
         // Decision rows wrap like the transcript: a source id is never cut off (C2, CR-051).
         blocks.extend(self.decision_lines().into_iter().map(BodyBlock::Notice));
-        for row in &self.messages {
-            blocks.push(BodyBlock::Notice(row.text.clone()));
+        // Content block rows carry their identity; the selected block's rows are marked, and its expansion (or a
+        // failed block's error) follows the block's last row (M4-T05 S5a).
+        let anchored = self.blocks.anchored();
+        let mut last = std::collections::BTreeMap::<&str, usize>::new();
+        for (i, row) in self.messages.iter().enumerate() {
+            if let Some(id) = row.block.as_deref().filter(|id| self.blocks.knows(id)) {
+                last.insert(id, i);
+            }
+        }
+        for (i, row) in self.messages.iter().enumerate() {
+            match row.block.as_deref().filter(|id| last.contains_key(id)) {
+                Some(id) => {
+                    let mark = if anchored.as_deref() == Some(id) {
+                        "> "
+                    } else {
+                        ""
+                    };
+                    blocks.push(BodyBlock::Owned {
+                        id: id.to_owned(),
+                        text: format!("{mark}{}", row.text),
+                    });
+                    if last.get(id) == Some(&i) {
+                        blocks.extend(
+                            self.blocks
+                                .rows(id, blocks::EXPANDED_LINES)
+                                .into_iter()
+                                .map(|text| BodyBlock::Owned {
+                                    id: id.to_owned(),
+                                    text,
+                                }),
+                        );
+                    }
+                }
+                None => blocks.push(BodyBlock::Notice(row.text.clone())),
+            }
         }
         if let Some(exchange) = self.latest_id.as_ref().and_then(|id| {
             self.exchanges
@@ -6205,7 +6433,21 @@ impl App {
             }
             let painted = match layer {
                 Layer::Body => false,
-                Layer::BlockSearch => false,
+                Layer::BlockSearch => {
+                    if let Some(query) = &self.block_query {
+                        Self::draw_options(
+                            frame,
+                            body,
+                            &format!(
+                                " 块内搜索 · {} · Enter 搜索 · Esc 返回 ",
+                                super::fold::visible(query.text())
+                            ),
+                            &["在所选块的全文中查找（只读）".to_owned()],
+                            0,
+                        );
+                    }
+                    self.block_query.is_some()
+                }
                 Layer::Keybindings => {
                     self.draw_bindings(frame, body);
                     self.binding_dialog.is_some()
@@ -6679,7 +6921,25 @@ impl App {
             now_epoch_secs: self.draw_now.get(),
             icons: self.look.icons,
         };
-        super::statusline::status_page_facts(&input, &omitted)
+        let mut facts = super::statusline::status_page_facts(&input, &omitted);
+        // Read-only accounting of `.hoh/exports` (M4-T05 done_when "占用诊断"; lead ruling Q6): never deletes.
+        if let Some(root) = self.root.as_deref() {
+            facts.push(match crate::block_export::exports_usage(root) {
+                Ok(usage) if usage.temp_files > 0 => format!(
+                    "导出 .hoh/exports {} 个文件 {} 字节 · 临时文件 {} 个 {} 字节",
+                    usage.file_count, usage.total_bytes, usage.temp_files, usage.temp_bytes
+                ),
+                Ok(usage) => format!(
+                    "导出 .hoh/exports {} 个文件 {} 字节",
+                    usage.file_count, usage.total_bytes
+                ),
+                Err(error) => format!(
+                    "导出 .hoh/exports 无法统计：{}",
+                    super::fold::visible(&error.to_string())
+                ),
+            });
+        }
+        facts
     }
 
     /// The 1×1 ASCII diagnosis carrying real `projection.progress` and `projection.status` facts.

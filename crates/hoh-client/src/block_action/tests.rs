@@ -217,7 +217,7 @@ fn search_supports_chinese_combining_overlapping_and_wraparound() {
 }
 
 #[test]
-fn anchor_clamps_to_last_grapheme_with_notice_on_chinese_and_combining_text() {
+fn test_012_04_anchor_clamps_to_last_grapheme_with_notice_on_chinese_and_combining_text() {
     // 4 extended graphemes: "你", "好", "e\u{0301}", "👩\u{200d}🔬" (last grapheme index = 3).
     let body = "你好e\u{0301}👩\u{200d}🔬";
     assert_eq!(grapheme_count(body), 4);
@@ -293,7 +293,7 @@ fn anchor_clamps_to_last_grapheme_with_notice_on_chinese_and_combining_text() {
 }
 
 #[test]
-fn anchor_does_not_drift_under_prepends_100_appends_10_resizes_and_duplicate_events() {
+fn test_012_04_anchor_does_not_drift_under_prepends_100_appends_10_resizes_and_duplicate_events() {
     let mut state = BlockState::new();
     for (i, kind) in BlockKind::ALL.iter().enumerate() {
         let seq = 100 + i as u64;
@@ -375,7 +375,7 @@ fn anchor_does_not_drift_under_prepends_100_appends_10_resizes_and_duplicate_eve
 }
 
 #[test]
-fn filter_keeps_hidden_anchor_and_unfiltering_restores_it() {
+fn test_012_04_filter_keeps_hidden_anchor_and_unfiltering_restores_it() {
     let mut state = BlockState::new();
     state.apply(mk_upsert(
         "m1",
@@ -414,7 +414,7 @@ fn filter_keeps_hidden_anchor_and_unfiltering_restores_it() {
 }
 
 #[test]
-fn unrecoverable_block_falls_back_to_prev_else_next_within_same_run_only() {
+fn test_012_04_unrecoverable_block_falls_back_to_prev_else_next_within_same_run_only() {
     // Case 1: previous block exists in same Run -> pick closest previous by seq, ignoring closer block from another Run.
     let mut state = BlockState::new();
     state.apply(mk_upsert(
@@ -2514,7 +2514,7 @@ fn anchor_at(block_id: &str, grapheme_offset: usize) -> Option<Anchor> {
 /// then-clause is only complete once S1 wires this to the TUI App state (M4-T02), so the name
 /// carries no TEST-012-04 number. Every expected value is written out by hand.
 #[test]
-fn ac_012_04_pure_sequence_eight_kinds_appends_resizes_filter_and_reclaim() {
+fn test_012_04_pure_sequence_eight_kinds_appends_resizes_filter_and_reclaim() {
     // Third block body: 13 graphemes 工 具 输 出 ： é ạ̀ 中 文 X 结 束 X (last offset 12),
     // 37 bytes; "X" at byte 29 (grapheme 9) and byte 36 (grapheme 12).
     const TOOL_BODY: &str = "工具输出：e\u{301}a\u{300}\u{323}中文X结束X";

@@ -580,8 +580,15 @@ impl<R: PageReader> BlockList<R> {
     /// reserved for a body that is not loading, so the byte bound is unchanged. False, and nothing changed, for
     /// another version, an unknown block or a body loaded or loading.
     pub fn set_body_len(&mut self, block_id: &str, seq: u64, body_len: usize) -> bool {
-        let _ = (block_id, seq, body_len);
-        false
+        match self.entries.get_mut(block_id) {
+            Some(entry)
+                if entry.seq == seq && matches!(entry.load, Load::Idle | Load::Failed(_)) =>
+            {
+                entry.body_len = body_len;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Starts loading a cached block's whole body, or says why not; see the module docs.
