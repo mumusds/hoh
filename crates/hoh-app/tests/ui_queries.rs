@@ -3010,6 +3010,8 @@ mod ui_queries {
     mod s3_projection_ui;
     #[cfg(debug_assertions)]
     mod s3_registry;
+    #[cfg(debug_assertions)]
+    mod s5_get_run_port;
 }
 
 // A frozen event names immutable candidate metadata, as the real producer does.

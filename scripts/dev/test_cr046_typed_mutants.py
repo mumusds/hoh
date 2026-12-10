@@ -116,6 +116,24 @@ class Classification(unittest.TestCase):
                     self.assertTrue(probes.malformed(error))
                     self.assertFalse(probes.matches('E0599', 101, [error]))
 
+    def test_s5_n9_refusals_name_the_consumed_port_and_missing_clone(self):
+        for form, code, message in (
+            ('N9-second-projection', 'E0382', 'use of moved value: `port`'),
+            ('N9-clone', 'E0599', 'no method named `clone` found for struct `GetRunPort` in the current scope'),
+        ):
+            error = dict(self.error(code, message), form=form, site='handler', tree='s5')
+            with self.subTest(form=form):
+                self.assertTrue(probes.matches(code, 101, [error]))
+                self.assertEqual(probes.classification(error, [code]), 'REFUSAL')
+                for changed in (
+                    dict(error, in_insertion=False),
+                    dict(error, message=message.replace('`port`', '`unrelated`').replace('`GetRunPort`', '`String`')),
+                    dict(error, site='root'),
+                    dict(error, tree='s2'),
+                ):
+                    self.assertFalse(probes.matches(code, 101, [changed]))
+
+
 
 if __name__ == '__main__':
     unittest.main()

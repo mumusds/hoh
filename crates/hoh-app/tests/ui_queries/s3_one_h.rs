@@ -2379,60 +2379,92 @@ async fn s3_dcf35_int1_get_run_holding_proofs_is_one_read_transaction() -> R {
     outcome
 }
 
-/// DCF35-INT1-01 (DC-CR046e item 3, replayed onto batch1 DCF35-INT-1): the getRun wrapper and its
-/// answer function together reach the store only through one `read` calling `Reader::run_projection`.
-/// The runtime trace observes every `read` of the request; this source guard also rejects direct
-/// store access in either function. Every negative case is applied to each function separately.
+/// DCF35-INT1-01 / CR-053 section 3.7: the handler keeps the same forbidden table and cannot
+/// call read; the port alone performs the one traced projection. Rendering receives only data.
 #[test]
 fn s3_cr046e_get_run_handler_reads_only_through_the_traced_read() -> R {
     let http =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/host/http.rs"))?;
     let wrapper = between(&http, "\nasync fn get_run(", "\n}\n")?;
     let answer = between(&http, "\nasync fn get_run_answer(", "\n}\n")?;
-    assert_eq!(wrapper.matches("get_run_answer(shared, run_id)").count(), 1);
     let body = format!("{wrapper}\n{answer}");
     assert_eq!(handler_store_access(&body), Ok(()), "getRun handler");
-    for (bad, why) in [
-        ("let x = shared.store.reader()?;", "a reader of its own"),
-        (
-            "let y = read(&shared, move |reader| reader.run_view(&w)).await;",
-            "a second read",
-        ),
-        ("let z = shared.readers.lock();", "the reader pool"),
-        (
-            "let t = super::begun::spawn_blocking(move || 1);",
-            "a blocking task",
-        ),
-        ("let s = shared.store().watermark();", "the store handle"),
-    ] {
-        for (function, anchor) in [
-            ("get_run", "let answer = get_run_answer(shared, run_id);"),
-            ("get_run_answer", "let wanted = run_id.clone();"),
+    assert_eq!(wrapper.matches("get_run_answer(port, run_id)").count(), 1);
+    let render = between(&http, "\nfn render_get_run(", "\n}\n")?;
+    assert_eq!(handler_store_access(render), Ok(()), "getRun rendering");
+    let port = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/host/get_run_port.rs"),
+    )?;
+    let projection = between(&port, "\n    pub(super) async fn projection(", "\n    }\n")?;
+    assert_eq!(
+        projection_store_access(projection),
+        Ok(()),
+        "GetRunPort::projection"
+    );
+    for (bad, why) in STORE_NEGATIVES {
+        for (function, source, anchor) in [
+            (
+                "get_run",
+                wrapper,
+                "let answer = get_run_answer(port, run_id);",
+            ),
+            (
+                "get_run_answer",
+                answer,
+                "match port.projection(run_id.clone()).await {",
+            ),
+            (
+                "GetRunPort::projection",
+                projection,
+                "let wanted = run_id.clone();",
+            ),
+            ("render_get_run", render, "let label ="),
         ] {
-            assert_eq!(body.matches(anchor).count(), 1, "{function} anchor");
-            let mutated = body.replacen(anchor, &format!("{anchor}\n    {bad}"), 1);
-            assert!(
-                handler_store_access(&mutated).is_err(),
-                "canary passed in {function}: {why}"
-            );
+            assert_eq!(source.matches(anchor).count(), 1, "{function} anchor");
+            let mutated = source.replacen(anchor, &format!("{bad}\n    {anchor}"), 1);
+            let result = if function == "GetRunPort::projection" {
+                projection_store_access(&mutated)
+            } else {
+                handler_store_access(&mutated)
+            };
+            assert!(result.is_err(), "canary passed in {function}: {why}");
+            println!("TRACED NEGATIVE {function}/{why}: REFUSED {result:?}");
         }
     }
     Ok(())
 }
 
-/// `Ok` when the handler body's only store access is exactly one
-/// `read(&shared, move |reader| reader.run_projection(..))`.
-fn handler_store_access(body: &str) -> Result<(), String> {
-    let reads = body.matches("read(&shared").count();
-    let projection = body
-        .matches("read(&shared, move |reader| reader.run_projection(&wanted))")
-        .count();
+#[test]
+fn s5_get_run_port_performs_the_one_traced_read() -> R {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/host/get_run_port.rs");
+    assert!(
+        file.is_file(),
+        "traced read has not moved into GetRunPort::projection"
+    );
+    let port = std::fs::read_to_string(file)?;
+    let projection = between(&port, "\n    pub(super) async fn projection(", "\n    }\n")?;
+    assert_eq!(projection_store_access(projection), Ok(()));
+    Ok(())
+}
+
+// CR-053 section 3.7 retains every original forbidden form and adds the port as an insertion site.
+const STORE_NEGATIVES: [(&str, &str); 5] = [
+    ("let x = shared.store.reader()?;", "a reader of its own"),
+    (
+        "let y = read(&shared, move |reader| reader.run_view(&w)).await;",
+        "a second read",
+    ),
+    ("let z = shared.readers.lock();", "the reader pool"),
+    (
+        "let t = super::begun::spawn_blocking(move || 1);",
+        "a blocking task",
+    ),
+    ("let s = shared.store().watermark();", "the store handle"),
+];
+
+/// The original six-entry table, used on both sides of the port boundary.
+fn other_store_access(body: &str) -> Vec<String> {
     let mut wrong = Vec::new();
-    if reads != 1 || projection != 1 {
-        wrong.push(format!(
-            "{reads} read(&shared ..) calls, {projection} of them run_projection"
-        ));
-    }
     for other in [
         ".store",
         "reader()",
@@ -2445,11 +2477,88 @@ fn handler_store_access(body: &str) -> Result<(), String> {
             wrong.push(format!("another store path: {other}"));
         }
     }
+    wrong
+}
+
+fn store_access_result(wrong: Vec<String>) -> Result<(), String> {
     if wrong.is_empty() {
         Ok(())
     } else {
         Err(wrong.join("; "))
     }
+}
+
+/// Handler-side code keeps the forbidden table and may not call read at all.
+fn handler_store_access(body: &str) -> Result<(), String> {
+    let mut wrong = other_store_access(body);
+    let reads = body.matches("read(").count();
+    if reads != 0 {
+        wrong.push(format!("handler contains {reads} read( calls"));
+    }
+    store_access_result(wrong)
+}
+
+/// The exactly-once traced read moved here from the handler without changing its forbidden table.
+fn projection_store_access(body: &str) -> Result<(), String> {
+    let mut wrong = other_store_access(body);
+    let reads = body.matches("read(").count();
+    let projection = body
+        .matches("read(&self.shared, move |r| r.run_projection(&wanted))")
+        .count();
+    if reads != 1 || projection != 1 {
+        wrong.push(format!(
+            "{reads} read( calls, {projection} of them the port's run_projection"
+        ));
+    }
+    store_access_result(wrong)
+}
+
+/// Before the port exists these body fixtures exercise each refusal independently of the missing
+/// file. After implementation the product test above also mutates each actual function separately.
+#[test]
+fn s5_traced_read_negatives_keep_the_same_forbidden_table() {
+    let port = "read(&self.shared, move |r| r.run_projection(&wanted))";
+    assert_eq!(handler_store_access("get_run_answer(port, run_id)"), Ok(()));
+    assert_eq!(projection_store_access(port), Ok(()));
+    for (bad, why) in STORE_NEGATIVES {
+        for function in ["get_run", "get_run_answer", "GetRunPort::projection"] {
+            let result = if function == "GetRunPort::projection" {
+                projection_store_access(&format!("{port}; {bad}"))
+            } else {
+                handler_store_access(bad)
+            };
+            let expected = match why {
+                "a reader of its own" => "another store path: .store; another store path: reader()",
+                "a second read" if function == "GetRunPort::projection" => {
+                    "2 read( calls, 1 of them the port's run_projection"
+                }
+                "a second read" => "handler contains 1 read( calls",
+                "the reader pool" => "another store path: readers",
+                "a blocking task" => "another store path: spawn_blocking",
+                "the store handle" => "another store path: .store",
+                _ => panic!("unknown negative"),
+            };
+            assert_eq!(result, Err(expected.into()), "{function}/{why}");
+            println!("TRACED BODY FIXTURE {function}/{why}: REFUSED {result:?}");
+        }
+    }
+    for forbidden in [
+        ".store",
+        "reader()",
+        "readers",
+        "spawn_blocking",
+        "Reader::",
+        "Store::",
+    ] {
+        assert_eq!(
+            other_store_access(forbidden),
+            [format!("another store path: {forbidden}")]
+        );
+        assert!(handler_store_access(forbidden).is_err());
+        assert!(projection_store_access(&format!("{port}; {forbidden}")).is_err());
+    }
+    assert!(projection_store_access("").is_err());
+    assert!(projection_store_access("read(&self.shared, move |r| r.run_view(&wanted))").is_err());
 }
 
 /// The same-H changes of the inventory's mutable inputs, committed by a second connection.
