@@ -312,6 +312,20 @@ pub fn get_range(
     Ok(exchange.body)
 }
 
+/// The length of `artifact_id`, whose ref names no length (a Focus block's timeline ref, lead ruling Q3 of M4-T05 S5a):
+/// one `Range: bytes=0-0` probe, the total from its Content-Range.
+pub fn probe_length(
+    host: &HostInfo,
+    artifact_id: &str,
+    expected_sha256: &str,
+) -> Result<u64, ArtifactFailure> {
+    let _ = (host, artifact_id, expected_sha256);
+    Err(ArtifactFailure::new(
+        ReaderErrorKind::UnexpectedResponse,
+        "the length probe is not wired yet",
+    ))
+}
+
 /// Concatenate Range pages of `page_len` bytes covering `[0, total_len)` and check the sha256.
 pub fn assemble_ranges(
     host: &HostInfo,
