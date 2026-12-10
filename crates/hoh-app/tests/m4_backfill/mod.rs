@@ -53,11 +53,90 @@ fn build_status(db: &Path) -> R<Value> {
 /// commits them in batches of 500 (the production commit path), stops; then the store alone starts the rebuild (the
 /// debug production rebuild path, not finished) and closes. The product host started afterwards backfills it.
 fn backfill_fixture(project: &Path, events: usize) -> R<Value> {
+    Ok(fixture_build(project, events, false)?.0)
+}
+
+/// M4-T10 S1: `backfill_fixture` plus one Run, so the S1 probe pages a real Run on a real small host: the fixture host's
+/// production command path starts it (no approved specification: BLOCKED on runtime:no_spec, ADR-031 decision 1) and
+/// cancels it before the host stops and the rebuild starts. Returns the build status (with the Run's last state) and
+/// the Run's id.
+fn backfill_fixture_with_run(project: &Path, events: usize) -> R<(Value, String)> {
+    let (status, run) = fixture_build(project, events, true)?;
+    Ok((status, run.ok_or("the fixture Run was not started")?))
+}
+
+/// One HTTP exchange with an in-process host over its TCP port; the status and the JSON body.
+async fn http_exchange(
+    host: &Host,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> R<(u16, Value)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nX-HoH-Token: {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len(),
+        port = host.port,
+        token = host.token,
+    );
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", host.port)).await?;
+    stream.write_all(request.as_bytes()).await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let text = String::from_utf8(raw)?;
+    let (head, body) = text.split_once("\r\n\r\n").ok_or("no response head")?;
+    let status: u16 = head.split(' ').nth(1).ok_or("no status")?.parse()?;
+    Ok((status, serde_json::from_str(body)?))
+}
+
+/// The fixture Run: StartRun, then CancelRun at the revision the 202 named (once more at a getRun's revision after a
+/// STALE_REVISION); then getRun until the Run leaves CANCEL_REQUESTED (10 s at most). Its id and last state.
+async fn fixture_run(host: &Host) -> R<(String, Value)> {
+    let start = json!({"schema_version": "1.0", "command_id": "t10s1-fixture-start",
+        "idempotency_key": "t10s1-fixture-start", "kind": "StartRun", "run_id": null, "expected_revision": 0,
+        "payload": {"goal": "m4 scale fixture run", "mode": "BUILD", "interactive": true}});
+    let (status, started) = http_exchange(host, "POST", "/v1/commands", Some(&start)).await?;
+    let run = started["run_id"]
+        .as_str()
+        .ok_or_else(|| format!("StartRun {status}: {started}"))?
+        .to_owned();
+    let mut revision = started["revision"]
+        .as_i64()
+        .ok_or_else(|| format!("StartRun {status}: {started}"))?;
+    let path = format!("/v1/runs/{run}");
+    for n in 0..2 {
+        let id = format!("t10s1-fixture-cancel-{n}");
+        let cancel = json!({"schema_version": "1.0", "command_id": id, "idempotency_key": id,
+            "kind": "CancelRun", "run_id": run, "expected_revision": revision,
+            "payload": {"reason": "m4 scale fixture run"}});
+        let (status, answer) = http_exchange(host, "POST", "/v1/commands", Some(&cancel)).await?;
+        if status == 202 {
+            break;
+        }
+        if status != 409 || answer["code"] != "STALE_REVISION" || n == 1 {
+            return Err(format!("CancelRun {status}: {answer}").into());
+        }
+        let (_, got) = http_exchange(host, "GET", &path, None).await?;
+        revision = got["revision"].as_i64().ok_or("no revision")?;
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, got) = http_exchange(host, "GET", &path, None).await?;
+        if status == 200 && (got["state"] != "CANCEL_REQUESTED" || Instant::now() > end) {
+            return Ok((run, got["state"].clone()));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn fixture_build(project: &Path, events: usize, with_run: bool) -> R<(Value, Option<String>)> {
     std::fs::create_dir_all(project)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
+    let run = runtime.block_on(async {
         let mut config = HostConfig::new(project);
         config.port = 0;
         config.store.wal_probe = Some(probe());
@@ -82,8 +161,15 @@ fn backfill_fixture(project: &Path, events: usize) -> R<Value> {
                 })
                 .await?;
         }
+        let run = if with_run {
+            Some(fixture_run(&host).await?)
+        } else {
+            None
+        };
         if !host.shutdown().await {
-            return Err::<(), Box<dyn std::error::Error>>("the fixture host did not stop".into());
+            return Err::<Option<(String, Value)>, Box<dyn std::error::Error>>(
+                "the fixture host did not stop".into(),
+            );
         }
         let store = Store::open(
             &project.join(".hoh/state.db"),
@@ -101,9 +187,16 @@ fn backfill_fixture(project: &Path, events: usize) -> R<Value> {
         if !ended.await {
             return Err("the fixture store's writer did not end cleanly".into());
         }
-        Ok(())
+        Ok(run)
     })?;
-    build_status(&project.join(".hoh/state.db"))
+    let mut status = build_status(&project.join(".hoh/state.db"))?;
+    Ok(match run {
+        Some((id, state)) => {
+            status["fixture_run_state"] = state;
+            (status, Some(id))
+        }
+        None => (status, None),
+    })
 }
 
 /// One `ui.backfill.*` record: the whole line, its byte offset in host.log, and its fields.
@@ -459,10 +552,9 @@ fn m4_backfill_release_service_path() -> R {
     let root = on_disk("service")?;
     let normal = root.path().join("normal");
     let kill = root.path().join("kill");
-    let before = [
-        backfill_fixture(&normal, RESUME_EVENTS)?,
-        backfill_fixture(&kill, RESUME_EVENTS)?,
-    ];
+    // M4-T10 S1: the normal fixture holds one Run, for the S1 probe service.py runs on the normal clone.
+    let (normal_status, fixture_run) = backfill_fixture_with_run(&normal, RESUME_EVENTS)?;
+    let before = [normal_status, backfill_fixture(&kill, RESUME_EVENTS)?];
     let repo = std::fs::canonicalize(repository())?;
     let record = root.path().join("record.json");
     let run = Command::new("python3")
@@ -472,6 +564,7 @@ fn m4_backfill_release_service_path() -> R {
         .arg(std::fs::canonicalize(&normal)?)
         .arg(std::fs::canonicalize(&kill)?)
         .arg(&record)
+        .arg(&fixture_run)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env_remove("HOH_M4_LOCKS")
         .env_remove("HOH_M4_GUARDIAN")
