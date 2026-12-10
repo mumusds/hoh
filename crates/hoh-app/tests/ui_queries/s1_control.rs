@@ -1122,6 +1122,19 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
             })
             .map(|e| e["argv"].clone())
     };
+    // T10S1-R-303 (RM-V12): every pid git's trace2 stream names among its starts.
+    let traced_pids: BTreeSet<u64> = trace2
+        .0
+        .iter()
+        .filter(|e| e["event"] == "start")
+        .filter_map(|e| {
+            e["sid"]
+                .as_str()
+                .and_then(|s| s.rsplit_once("-P"))
+                .and_then(|(_, p)| u32::from_str_radix(p, 16).ok())
+                .map(u64::from)
+        })
+        .collect();
     let window_ns = probe_run["window"]["mono_ns"].as_u64().unwrap_or(u64::MAX);
     let in_window: Vec<Value> = poll
         .as_ref()
@@ -1214,6 +1227,12 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
         // the observation valid (trace2 parsed, the watcher ended in time without errors, the host in its source at
         // the first poll and before the stop, the largest poll gap within CHILD_GAP_MAX_NS).
         "children_accounted_for": verdict["status"] == "PASS",
+        // T10S1-R-303 (RM-V12): the polls themselves saw at least one of the traced gits (not all: a git that lives
+        // inside one poll gap is not seen, rule 6); a watcher blind to the host's children must not pass on trace2
+        // alone.
+        "children_saw_a_traced_git": in_window
+            .iter()
+            .any(|c| c["pid"].as_u64().is_some_and(|p| traced_pids.contains(&p))),
         "host_stopped_cleanly": stopped_ok,
     });
     for (name, ok) in checks.as_object().into_iter().flatten() {
@@ -1407,6 +1426,23 @@ fn t10s1_children_verdict_takes_the_reads_a_record_ran_a_failed_git_ends_them() 
     let mut two = VerdictFacts::new();
     two.records.push(two.records[0].clone());
     assert_eq!(two.reason(), fail("CONTROL_CHILD"));
+    // T10S1-R-303 (RM-V2): an error naming a rev-parse is no way a record ends (control.rs `git` ignores a failed
+    // rev-parse): two rev-parses traced for such a record are a record without its git reads, not a record of two.
+    for tail in [
+        ["rev-parse", "--verify", "HEAD"],
+        ["rev-parse", "--verify", "HEAD^{tree}"],
+    ] {
+        let mut facts = VerdictFacts::new();
+        facts.trace2.0.retain(|e| e["event"] == "version");
+        if let Some(p) = facts.poll.as_mut() {
+            p["procs"] = json!([]);
+        }
+        facts.records = vec![json!({"head": null, "head_tree": null,
+            "error": format!("git {}: exit status: 128", tail.join(" "))})];
+        facts.git(0x728, 0, &["rev-parse", "--verify", "HEAD"]);
+        facts.git(0x729, 1, &["rev-parse", "--verify", "HEAD^{tree}"]);
+        assert_eq!(facts.reason(), fail("CONTROL_CHILD"), "{tail:?}");
+    }
 }
 
 #[test]
