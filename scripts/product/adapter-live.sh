@@ -141,8 +141,8 @@ live() {
       # The snapshot's selection never reaches a native agent (S2D-F-101; the gate strips both too).
       unset HOH_AGENT_SNAPSHOT_ROOT HOH_AGENT_SNAPSHOT
       # No other inherited HOH_* name either but the HOH_LIVE_* ones the scenarios read (S2D-RCA-007): bind lists them
-      # (names only, in agent-snapshot.json's env_removed_hoh).
-      for name in $removed_hoh; do unset "$name"; done
+      # (names only, in agent-snapshot.json's env_removed_hoh). Its own loop variable: `name` is live()'s test name.
+      for inherited in $removed_hoh; do unset "$inherited"; done
       if [[ "$agent" == publicstreams ]]; then
         # TEST-014-05 reads no HOH_LIVE_* but its output directory (S2D-R-404); its login records beside it.
         mkdir -p "$scenario/login-status"
