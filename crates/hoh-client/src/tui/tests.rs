@@ -1229,8 +1229,11 @@ fn the_prompt_and_the_text_are_drawn_apart() {
 
 #[test]
 fn a_links_get_answered_403_goes_once_more_to_the_host_found_again() -> crate::client::tests::R {
-    // M2T06R-155 (docs/adr/ADR-021.md decision 10): the link holds a host that stopped, and another started (another
-    // token) before the reader noticed. A GET is answered by the new host, and the link keeps it.
+    // M2T06R-155 (docs/adr/ADR-021.md decision 10), as lead ruling Q2 (M4-T05 S5a-2) and the ruling S5A2-001 of the S5a
+    // review round 1 changed it for the TUI: the link holds a host that stopped, and another started (another token)
+    // on the same socket before the reader noticed. The links GET is answered 403: the connection is stale, host.json
+    // is not read again and no request goes out with the old token; after `connection.reconnect` the links GET reaches
+    // the host found again and is answered 200.
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     let dir = tempfile::Builder::new().prefix("hoh").tempdir_in("/tmp")?;
@@ -1257,7 +1260,36 @@ fn a_links_get_answered_403_goes_once_more_to_the_host_found_again() -> crate::c
         stop: Arc::new(AtomicBool::new(false)),
     };
     let reply = link.get("/v1/runs")?;
-    assert_eq!(reply.status, 200);
+    assert_eq!(reply.status, 403, "the old token is answered 403");
+    assert!(
+        link.connection.refused().is_some(),
+        "the 403 marks the connection stale"
+    );
+    assert_eq!(
+        link.host().token,
+        stale.token,
+        "a 403 does not read host.json again"
+    );
+    let again = link.get("/v1/runs");
+    assert!(
+        again.is_err(),
+        "no request goes out with the old token: {:?}",
+        again.map(|r| r.status)
+    );
+    assert_eq!(link.host().token, stale.token);
+    let path = "/v1/runs".to_owned();
+    let status = link.connection.reconnect(|found| {
+        crate::client::call(found, "GET", &path, None)
+            .map(|reply| reply.status)
+            .map_err(|e| e.to_string())
+    })?;
+    assert_eq!(status, 200, "the reconnect's snapshot is answered");
+    assert!(link.connection.refused().is_none(), "no longer stale");
+    let reply = link.get("/v1/runs")?;
+    assert_eq!(
+        reply.status, 200,
+        "after the reconnect the links GET reaches the host found again"
+    );
     assert_ne!(
         link.host().token,
         stale.token,
