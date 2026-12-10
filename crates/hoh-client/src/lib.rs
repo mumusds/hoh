@@ -29,6 +29,7 @@ pub mod artifact;
 pub mod block_action;
 pub mod block_cache;
 pub mod block_export;
+pub mod block_kinds;
 pub mod block_ui;
 mod cli;
 mod client;
