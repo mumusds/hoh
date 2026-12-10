@@ -432,10 +432,11 @@ pub fn turn_assertions(
         .collect()
 }
 
-/// The final lifecycle composition used by main: an uncleared process or failed shutdown both override PASS/BLOCKED.
+/// The final lifecycle composition used by main: an uncleared process or failed shutdown both override PASS/BLOCKED;
+/// `stopped` is the host's shutdown result, `None` when no host was started (S2C-R-305).
 pub fn finalize_check(
     mut value: Value,
-    stopped: bool,
+    stopped: Option<bool>,
     cleared: bool,
 ) -> (Value, super::driver::WorldFate) {
     let fate = super::driver::world_fate(stopped, cleared);
