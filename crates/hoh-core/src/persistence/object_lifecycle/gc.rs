@@ -132,6 +132,28 @@ fn directories(root: &Path) -> Result<Vec<String>, PersistError> {
 struct Discovery {
     candidates: Vec<Entry>,
     diagnostics: Vec<String>,
+    /// Retained objects whose diagnostic this process listed in an earlier round (M4T03S4-208).
+    listed_before: usize,
+}
+/// Diagnostics of this process, per project: an unregistered or damaged object stays across the hourly rounds
+/// and would repeat its line every hour and at every start. It is listed once in full, then only counted.
+static LISTED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, std::collections::HashSet<String>>>,
+> = std::sync::OnceLock::new();
+fn retain(result: &mut Discovery, project: &Path, line: String) {
+    let mut listed = LISTED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if listed
+        .entry(project.to_owned())
+        .or_default()
+        .insert(line.clone())
+    {
+        result.diagnostics.push(line);
+    } else {
+        result.listed_before += 1;
+    }
 }
 fn discover(
     conn: &Connection,
@@ -144,7 +166,9 @@ fn discover(
     let pins = Pins::for_project(project).map_err(io)?;
     let mut result = Discovery {
         candidates: Vec::new(),
-        diagnostics: closure.diagnostics.clone(),
+        // The closure's own diagnostics are reported by the sweep from the closure itself (M4T03S4-203).
+        diagnostics: Vec::new(),
+        listed_before: 0,
     };
     if closure.diagnostics.is_empty() {
         for dir in directories(project)? {
@@ -180,9 +204,11 @@ fn discover(
                         continue;
                     }
                     if !stored(conn, &name, &path, m.len())? {
-                        result.diagnostics.push(format!(
-                            "unregistered content-addressed object retained: {path}"
-                        ));
+                        retain(
+                            &mut result,
+                            project,
+                            format!("unregistered content-addressed object retained: {path}"),
+                        );
                         continue;
                     }
                     Some(name)
@@ -204,9 +230,11 @@ fn discover(
                         || after.modified().map_err(io)? != m.modified().map_err(io)?
                         || (after.ctime(), after.ctime_nsec()) != (m.ctime(), m.ctime_nsec())
                     {
-                        result
-                            .diagnostics
-                            .push(format!("unsealed or damaged object retained: {path}"));
+                        retain(
+                            &mut result,
+                            project,
+                            format!("unsealed or damaged object retained: {path}"),
+                        );
                         continue;
                     }
                 }
@@ -221,6 +249,12 @@ fn discover(
                 });
             }
         }
+    }
+    if result.listed_before > 0 {
+        result.diagnostics.push(format!(
+            "{} unregistered or damaged objects retained were reported earlier in this process",
+            result.listed_before
+        ));
     }
     Ok(result)
 }

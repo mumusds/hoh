@@ -103,11 +103,22 @@ fn output_allowed(root: &Path, out: &Path) -> bool {
 }
 
 fn output_directory(root: &Path, out: &Path) -> Result<PathBuf> {
-    let out = out
+    // A bare name has no parent component and is relative to the working directory (M4T07S4A-300); every
+    // refusal names the argument and the reason instead of the operating system's wording alone.
+    let parent = out
         .parent()
-        .ok_or("output parent")?
-        .canonicalize()?
-        .join(out.file_name().ok_or("output directory name")?);
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = parent.canonicalize().map_err(|error| {
+        format!(
+            "--out {}: its parent directory cannot be resolved: {error}",
+            out.display()
+        )
+    })?;
+    let name = out
+        .file_name()
+        .ok_or_else(|| format!("--out {}: a new directory name is required", out.display()))?;
+    let out = parent.join(name);
     if !output_allowed(&root.canonicalize()?, &out) {
         return Err("output must be outside the checkout or beneath .hoh-dev/self-tests or .hoh-dev/evidence".into());
     }
@@ -541,6 +552,36 @@ mod tests {
             root
         );
         assert!(repository_root(Path::new("/")).is_err());
+    }
+
+    // M4T07S4A-300: a bare `--out name` resolves against the working directory; `.`/`..` and a missing parent
+    // are refused with the argument and the reason, never a bare operating-system error.
+    #[test]
+    fn output_directory_names_the_argument_in_every_refusal() {
+        let root = std::env::current_dir().unwrap();
+        let out = output_directory(&root, Path::new("s4a-fresh-output")).unwrap_err();
+        assert_eq!(
+            out.to_string(),
+            "output must be outside the checkout or beneath .hoh-dev/self-tests or .hoh-dev/evidence",
+            "a bare name is resolved before the confinement check"
+        );
+        assert!(!root.join("s4a-fresh-output").exists());
+        for name in [".", ".."] {
+            let error = output_directory(&root, Path::new(name))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("--out {name}")) && error.contains("directory name"),
+                "{error}"
+            );
+        }
+        let error = output_directory(&root, Path::new("s4a-missing-parent/run"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("--out s4a-missing-parent/run") && error.contains("parent directory"),
+            "{error}"
+        );
     }
 
     #[test]

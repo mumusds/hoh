@@ -3,6 +3,8 @@ import importlib.util
 import json
 from pathlib import Path
 import signal
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -62,6 +64,20 @@ class OutputIsolation(unittest.TestCase):
                 with self.assertRaises(SystemExit) as caught:
                     regenerate.main(['--out', str(regenerate.ROOT / relative)])
                 self.assertEqual(caught.exception.code, 2)
+
+
+class NonGitExport(unittest.TestCase):
+    def test_without_a_git_checkout_or_slot_held_nothing_is_written(self):
+        # M4T07S4A-302: the slot lookup precedes every output; before it, mkdir, the corpus rebuild and the
+        # identity ran first and a non-Git export ended in a traceback beside a half-built directory.
+        with tempfile.TemporaryDirectory() as parent:
+            out = Path(parent) / 'run'
+            with patch.object(regenerate.subprocess, 'check_output',
+                              side_effect=subprocess.CalledProcessError(128, 'git')), \
+                 patch.object(Path, 'mkdir', side_effect=AssertionError('output created before the slot check')):
+                with self.assertRaisesRegex(RuntimeError, '--slot-held'):
+                    regenerate.main(['--out', str(out), '--binary', str(SOURCE)])
+            self.assertFalse(out.exists(), 'a failed slot lookup left an output directory')
 
 
 if __name__ == '__main__':

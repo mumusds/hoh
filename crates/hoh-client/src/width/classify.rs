@@ -271,12 +271,21 @@ pub fn classify_cases(cases: &[Case], item: &[u32]) -> Result<Classified, Classi
                 .cells
                 .iter()
                 .find(|cell| [cell.0, cell.1] == case.start);
-            let wrapped_wide = at_start.is_none()
+            // A wrapped wide head is a two-cell glyph: its continuation cell sits beside it on the next row.
+            // A narrow glyph merely marked wide, without that pair, is a capture fault and not a wrap
+            // (M4T07S4A-401); vt100 always writes the continuation beside a wide head.
+            let wrapped_wide = span >= 2
+                && at_start.is_none()
                 && before
                     .outer
                     .cells
                     .iter()
-                    .any(|cell| [cell.0, cell.1] == [case.start[0] + 1, 0] && cell.3);
+                    .any(|cell| [cell.0, cell.1] == [case.start[0] + 1, 0] && cell.3)
+                && before
+                    .outer
+                    .cells
+                    .iter()
+                    .any(|cell| [cell.0, cell.1] == [case.start[0] + 1, 1] && cell.4);
             if !(at_start.is_some() || wrapped_wide) || delta != span + i32::from(wrapped_wide) {
                 reasons.insert("last-column-span-drift".to_owned());
             }

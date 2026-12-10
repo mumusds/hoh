@@ -164,7 +164,12 @@ impl Cache {
 }
 
 fn range(value: &str, size: u64) -> Option<(u64, u64)> {
-    let v = value.strip_prefix("bytes=")?;
+    // RFC 9110 §14.1.2: the range unit is a case-insensitive token (`Bytes=`, `BYTES=`); the byte-range set
+    // after the separator keeps its exact syntax, so no other Range answer changes (M4T03S4-205).
+    let (unit, v) = value.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
     let (start, end) = v.split_once('-')?;
     let number = |s: &str| -> Option<u64> {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {

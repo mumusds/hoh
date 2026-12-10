@@ -425,6 +425,9 @@ mod tests {
                     .unwrap()
                     .pop();
             }
+            // M4T07S4A-400: the four case shapes are checked by value, not only by count.
+            "case-start" => value["observations"][0]["cases"][3]["start"] = json!([1, 126]),
+            "case-copies" => value["observations"][0]["cases"][2]["copies"] = json!(1),
             "empty" => {
                 value["ranges"] = json!([]);
                 value["sequences"] = json!([]);
@@ -459,6 +462,8 @@ mod tests {
     mutation_test!(reject_truncated_cases, "truncated-cases");
     mutation_test!(reject_empty_table, "empty");
     mutation_test!(reject_unreferenced_observations, "unreferenced");
+    mutation_test!(reject_changed_last_case_start, "case-start");
+    mutation_test!(reject_changed_concatenation_copies, "case-copies");
 
     #[test]
     fn per_case_results_are_derived_from_committed_snapshots_for_all_four_cases() {

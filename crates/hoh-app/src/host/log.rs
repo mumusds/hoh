@@ -1,7 +1,7 @@
 //! Byte-bounded host diagnostics. Attempt logs are evidence and never enter this writer.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,13 +64,28 @@ impl RotatingLog {
             .iter()
             .any(|(_, file)| file.metadata().is_ok_and(|m| m.len() > segment_bytes))
         {
-            // Repartition old diagnostics after a size change; open descriptors preserve their byte stream.
+            // Repartition old diagnostics after a size change; open descriptors preserve their byte stream. Only
+            // the part that can survive is read (M4T03S4-211): the first start after an upgrade may face a
+            // host.log of any size, and `ready()` runs this on the main thread before stderr is redirected.
+            let total = old.iter().try_fold(0u64, |sum, (_, file)| {
+                Ok::<u64, io::Error>(sum + file.metadata()?.len())
+            })?;
+            let mut skip = tail_start(total, segment_bytes, segments);
             for (name, _) in &old {
                 remove_if_present(name)?;
             }
             log.file = open(path)?;
             log.bytes = 0;
             for (_, mut input) in old {
+                let len = input.metadata()?.len();
+                if skip >= len {
+                    skip -= len;
+                    continue;
+                }
+                if skip > 0 {
+                    input.seek(SeekFrom::Start(skip))?;
+                    skip = 0;
+                }
                 io::copy(&mut input, &mut log)?;
             }
         } else {
@@ -100,6 +115,16 @@ impl RotatingLog {
         self.bytes = 0;
         Ok(())
     }
+}
+
+/// Where a repartition starts reading a stream of `total` bytes: the writer fills each segment to exactly
+/// `limit` bytes, so the stream is cut at multiples of `limit` from its start and only the last `segments`
+/// pieces remain. Everything before that boundary is dropped by the repartition whether read or not.
+fn tail_start(total: u64, limit: u64, segments: u32) -> u64 {
+    total
+        .div_ceil(limit)
+        .saturating_sub(u64::from(segments))
+        .saturating_mul(limit)
 }
 
 fn open(path: &Path) -> io::Result<File> {
@@ -158,67 +183,12 @@ impl StderrLog {
         let thread = std::thread::Builder::new()
             .name("hoh-host-log".into())
             .spawn(move || {
-                let mut input = File::from(input);
-                let mut fallback = File::from(fallback);
-                let mut failure = None;
-                let mut buf = [0; 65536];
-                let mut deadline = None;
-                loop {
-                    if stopping.load(Ordering::Acquire) && deadline.is_none() {
-                        deadline =
-                            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
-                    }
-                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "host diagnostic pipe still receiving during shutdown",
-                        ));
-                    }
-                    match input.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if failure.is_none() {
-                                if let Err(error) = log.write_all(&buf[..n]) {
-                                    // Restore a live sink before the pipe reader can disappear. Descendants that
-                                    // already inherited the pipe are still drained; never log recursively to fd 2.
-                                    let _ = rustix::stdio::dup2_stderr(&fallback);
-                                    let _ = writeln!(
-                                        fallback,
-                                        "hoh host: diagnostic log failed: {error}; stderr restored"
-                                    );
-                                    let _ = fallback.write_all(&buf[..n]);
-                                    failure = Some(error);
-                                }
-                            } else {
-                                let _ = fallback.write_all(&buf[..n]);
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            if deadline.is_some() {
-                                break;
-                            }
-                            let mut fds = [rustix::event::PollFd::new(
-                                &input,
-                                rustix::event::PollFlags::IN,
-                            )];
-                            let timeout = rustix::event::Timespec {
-                                tv_sec: 0,
-                                tv_nsec: 100_000_000,
-                            };
-                            match rustix::event::poll(&mut fds, Some(&timeout)) {
-                                Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                                Err(e) => return Err(e.into()),
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                if let Some(error) = failure {
-                    Err(error)
-                } else {
-                    log.flush()
-                }
+                drain(
+                    File::from(input),
+                    &mut File::from(fallback),
+                    &mut log,
+                    &stopping,
+                )
             })?;
         if let Err(e) = rustix::stdio::dup2_stderr(&output) {
             drop(output);
@@ -251,10 +221,229 @@ impl StderrLog {
     }
 }
 
+/// Reads the redirected stderr until every writer closed it, or until `stopping` ends a shutdown drain two
+/// seconds after the last bytes. A failing log keeps draining into `fallback` after restoring stderr there.
+fn drain<R: Read + std::os::fd::AsFd>(
+    mut input: R,
+    fallback: &mut File,
+    log: &mut RotatingLog,
+    stopping: &AtomicBool,
+) -> io::Result<()> {
+    // This thread is the pipe's only reader. Whichever way it stops reading (error return, or a panic), a stderr
+    // still pointing at the pipe would lose every later write or block its writer: point it back first
+    // (M4T03S4-206). A drain that ended because every writer closed the pipe leaves stderr to whoever did that.
+    let mut restore = fallback.try_clone().ok().map(|fallback| RestoreStderr {
+        fallback,
+        armed: true,
+    });
+    let outcome = drain_pipe(&mut input, fallback, log, stopping);
+    if outcome.is_ok()
+        && let Some(restore) = restore.as_mut()
+    {
+        restore.armed = false;
+    }
+    outcome.and_then(|()| log.flush())
+}
+
+struct RestoreStderr {
+    fallback: File,
+    armed: bool,
+}
+impl Drop for RestoreStderr {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = rustix::stdio::dup2_stderr(&self.fallback);
+        }
+    }
+}
+
+fn drain_pipe<R: Read + std::os::fd::AsFd>(
+    mut input: R,
+    fallback: &mut File,
+    log: &mut RotatingLog,
+    stopping: &AtomicBool,
+) -> io::Result<()> {
+    let mut failure = None;
+    let mut buf = [0; 65536];
+    let mut deadline = None;
+    loop {
+        if stopping.load(Ordering::Acquire) && deadline.is_none() {
+            deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "host diagnostic pipe still receiving during shutdown",
+            ));
+        }
+        match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if failure.is_none() {
+                    if let Err(error) = log.write_all(&buf[..n]) {
+                        // Restore a live sink before the pipe reader can disappear. Descendants that
+                        // already inherited the pipe are still drained; never log recursively to fd 2.
+                        let _ = rustix::stdio::dup2_stderr(&fallback);
+                        let _ = writeln!(
+                            fallback,
+                            "hoh host: diagnostic log failed: {error}; stderr restored"
+                        );
+                        let _ = fallback.write_all(&buf[..n]);
+                        failure = Some(error);
+                    }
+                } else {
+                    let _ = fallback.write_all(&buf[..n]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if deadline.is_some() {
+                    break;
+                }
+                let mut fds = [rustix::event::PollFd::new(
+                    &input,
+                    rustix::event::PollFlags::IN,
+                )];
+                let timeout = rustix::event::Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 100_000_000,
+                };
+                match rustix::event::poll(&mut fds, Some(&timeout)) {
+                    Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(error) = failure {
+        Err(error)
+    } else {
+        Ok(())
+    }
+}
+
 impl Drop for StderrLog {
     fn drop(&mut self) {
         if let Err(e) = self.close() {
             eprintln!("hoh host: diagnostic log: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    type R<T> = Result<T, Box<dyn std::error::Error>>;
+
+    /// Yields one chunk like a pipe that still carries output, then fails or panics like an unusable reader.
+    struct Broken {
+        calls: usize,
+        panic: bool,
+        fd: File,
+    }
+    impl Read for Broken {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 1 {
+                buf[..6].copy_from_slice(b"first\n");
+                return Ok(6);
+            }
+            if self.panic {
+                panic!("injected drain panic");
+            }
+            Err(io::Error::other("injected drain read failure"))
+        }
+    }
+    impl std::os::fd::AsFd for Broken {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.fd.as_fd()
+        }
+    }
+
+    fn stderr_is(path: &Path) -> bool {
+        std::fs::read_link("/proc/self/fd/2").is_ok_and(|target| target == path)
+    }
+
+    #[test]
+    fn host_log_drain_exit_child() -> R<()> {
+        let Some(root) = std::env::var_os("HOH_S4_LOG_DRAIN_CHILD") else {
+            return Ok(());
+        };
+        let root = PathBuf::from(root);
+        let saved = rustix::io::dup(std::io::stderr())?;
+        for panic in [false, true] {
+            let dir = tempfile::tempdir_in(&root)?;
+            let sink = dir.path().join("fallback");
+            let mut fallback = File::options()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&sink)?;
+            let (input, output) = rustix::pipe::pipe()?;
+            rustix::stdio::dup2_stderr(&output)?;
+            let mut log = RotatingLog::open(&dir.path().join("host.log"), 1 << 20, 2)?;
+            let stopped = AtomicBool::new(false);
+            // The injected panic's own message would go to the pipe under test; keep it out of the evidence.
+            std::panic::set_hook(Box::new(|_| {}));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drain(
+                    Broken {
+                        calls: 0,
+                        panic,
+                        fd: File::from(input),
+                    },
+                    &mut fallback,
+                    &mut log,
+                    &stopped,
+                )
+            }));
+            let _ = std::panic::take_hook();
+            let redirected = stderr_is(&sink);
+            // Written while the pipe still has its writer: lost silently unless stderr was pointed back.
+            let written = std::io::stderr().write_all(b"after the drain ended\n");
+            // From here this child's own diagnostics go back to the harness's stderr, whatever happened.
+            rustix::stdio::dup2_stderr(&saved)?;
+            drop(output);
+            assert!(
+                redirected,
+                "stderr still pointed at the pipe after the drain ended (panic={panic})"
+            );
+            written?;
+            assert_eq!(std::fs::read_to_string(&sink)?, "after the drain ended\n");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("host.log"))?,
+                "first\n"
+            );
+            match (outcome, panic) {
+                (Ok(Err(e)), false) => {
+                    assert!(e.to_string().contains("injected drain read failure"), "{e}")
+                }
+                (Err(_), true) => {}
+                _ => return Err("drain outcome does not match the injected exit".into()),
+            }
+        }
+        Ok(())
+    }
+
+    // M4T03S4-206: the drain thread's reader leaving (read failure, or a panic) must not leave the process's
+    // stderr pointing at a pipe nobody reads; every exit path points it back at the fallback first.
+    #[test]
+    fn test_064_03_log_drain_exit_restores_stderr() -> R<()> {
+        let dir = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "host::log::tests::host_log_drain_exit_child",
+                "--nocapture",
+            ])
+            .env("HOH_S4_LOG_DRAIN_CHILD", dir.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "child: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
     }
 }
