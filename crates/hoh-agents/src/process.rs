@@ -1090,6 +1090,90 @@ mod tests {
     use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
     use std::os::fd::AsFd as _;
 
+    // T09R-107 / AC-011-05: EOF belongs to the current native turn, even in a reused process.
+    async fn low10_current_turn_gap(mode: crate::public_stream::Mode, start: &str, end: &str) {
+        for (label, frames, expected) in [
+            ("single settled turn", vec![start, end], 0),
+            ("last turn settled", vec![start, end, start, end], 0),
+            ("second turn unfinished", vec![start, end, start], 1),
+        ] {
+            let (publisher, receiver) = crate::public_stream::channel(
+                mode,
+                &crate::compat::admission::testing::admitted(mode.transport()),
+            );
+            let bytes = frames.join("\n") + "\n";
+            let (events, parts) =
+                read_stdout_for_test(bytes.as_bytes(), publisher, Some(receiver)).await;
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|(e, _)| matches!(e, Event::Frame(_)))
+                    .count(),
+                frames.len(),
+                "{mode:?} / {label}: all native frames delivered"
+            );
+            assert_eq!(
+                parts
+                    .iter()
+                    .filter(|p| p.activity.as_deref() == Some("native_stream_unfinished"))
+                    .count(),
+                expected,
+                "{mode:?} / {label}: exactly one gap only when the current turn is unfinished"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_011_05_low10_t09r107_claude_current_turn_gap() {
+        low10_current_turn_gap(
+            crate::public_stream::Mode::Claude,
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"result"}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_011_05_low10_t09r107_claude_turn_starting_gap() {
+        // Both pinned Claude registries identify system/turn_starting as well as the initial system/init.
+        low10_current_turn_gap(
+            crate::public_stream::Mode::Claude,
+            r#"{"type":"system","subtype":"turn_starting"}"#,
+            r#"{"type":"result"}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_011_05_low10_t09r107_exec_current_turn_gap() {
+        low10_current_turn_gap(
+            crate::public_stream::Mode::CodexExec,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"turn.completed"}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_011_05_low10_t09r107_app_server_current_turn_gap() {
+        low10_current_turn_gap(
+            crate::public_stream::Mode::CodexAppServer,
+            r#"{"method":"turn/started"}"#,
+            r#"{"method":"turn/completed"}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_011_05_low10_t09r107_pi_current_turn_gap() {
+        low10_current_turn_gap(
+            crate::public_stream::Mode::Pi,
+            r#"{"type":"agent_start"}"#,
+            r#"{"type":"agent_settled"}"#,
+        )
+        .await;
+    }
+
     /// FLAKE25-R-002: the lifecycle queue holds its one frame, so the supervisor cannot deliver Exit yet.
     /// Public EOF belongs to the finished stdout reader and must not wait for that unrelated delivery.
     #[tokio::test]
