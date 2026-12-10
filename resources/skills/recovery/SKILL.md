@@ -57,4 +57,4 @@ description: 故障诊断与恢复——attempt崩溃、超时、卡住，主机
 - 重启后清零重试计数或预算。
 - 把被取消或超时的候选当作已验证。
 
-来源：HoH原创工程规范。上游方法参考见research/SOURCES.md；不是Matt原文件的逐字副本。
+来源：HoH原创工程规范；方法参考Matt Pocock的grill-with-docs与Wayfinder，不是Matt原文件的逐字副本，不依赖用户安装上游Skill。

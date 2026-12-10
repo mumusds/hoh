@@ -9,8 +9,8 @@ description: 完整交付——按发布profile冻结最终spec与candidate，�
 - 分工：Commander汇总并提交请求；QA汇总证据清单；Reviewer复核清单与报告。任何角色都不能覆盖release_gate的结论。
 
 ## 输入
-- `contracts/release-policy.json`（字段以当前版本为准）：各检查的mode与是否degradable、发布profile（如v1、v0.1）及其required_checks与是否要求soak、soak门槛、零容忍严重度、各profile通过后的发布状态。
-- `contracts/requirements.json` 中属于所选profile的REQ/AC（按release_targets筛选），以及每项的release_class（required/degradable）。
+- 本轮发布任务提供的release-policy（字段以冻结版本为准；未提供则BLOCKED）：各检查的mode与是否degradable、发布profile（如v1、v0.1）及其required_checks与是否要求soak、soak门槛、零容忍严重度、各profile通过后的发布状态。
+- 本轮冻结规格中属于所选profile的REQ/AC（按release_targets筛选），以及每项的release_class（required/degradable）。
 - 最终spec revision与candidate manifest；冻结的检查计划；各检查执行记录、观察记录、QA与Reviewer独立报告及其原生attempt记录；open issue列表；Agent与插件版本锁。
 
 ## 步骤
@@ -27,7 +27,7 @@ description: 完整交付——按发布profile冻结最终spec与candidate，�
    - [ ] traceability
 5. 问题：critical/high open issue必须为零；其余未解决项逐条列出，并说明不破坏任何required AC。DEGRADED只出现在degradable项上，且每项有诊断与上游引用。
 6. 交付物：源码、锁文件、Linux发布包、Web资产、资源包、部署/用户/升级/回滚文档（命令已实测）、SBOM与第三方notice、原始测试记录、QA/Review报告、证据清单、release hash。
-7. 生成发布清单（`contracts/release.schema.json`），运行release_gate（自举期 `python3 tools/release_gate.py --manifest <清单路径>`，参数以 `--help` 为准）。
+7. 生成发布清单（本轮发布任务提供的清单Schema，未提供则BLOCKED），通过本轮提供的发布门禁入口运行release_gate；入口缺失则BLOCKED，不猜命令或查找开发工具。
 8. 原样采用结论：
    - 门禁通过：按gate输出的release_status——COMPLETED（v1全部PASS）、COMPLETED_DEGRADED（v1含合规DEGRADED）、INTERIM_RELEASED（v0.1）
    - BLOCKED：缺关键外部前置，列出精确缺项与可执行的恢复动作
@@ -36,8 +36,8 @@ description: 完整交付——按发布profile冻结最终spec与candidate，�
 9. 写changelog与里程碑报告；发布后发现的缺陷进入维护输入，不改写本次结论。
 
 ## 产出物与格式
-- 发布清单（`contracts/release.schema.json`）与release_gate原始输出。
-- `resources/templates/` 中的changelog、milestone-report、deployment、user-guide。
+- 发布清单（本轮发布任务提供的清单Schema，未提供则BLOCKED）与release_gate原始输出。
+- 内置文档模板中的changelog、milestone-report、deployment、user-guide。
 - TaskResult：门禁通过时status=COMPLETED，summary原样写出release_status（不得把COMPLETED_DEGRADED或INTERIM_RELEASED说成COMPLETED）；未通过时status为BLOCKED/INCOMPLETE/FAILED；evidence引用清单、gate输出与各报告；issues列全部缺项、降级项与未解决问题。
 
 ## 完成判据
@@ -51,4 +51,4 @@ description: 完整交付——按发布profile冻结最终spec与candidate，�
 - 把空检查列表当作全部通过；存在critical/high问题仍报告COMPLETED。
 - 删除失败记录以伪造零回归。
 
-来源：HoH原创工程规范。上游方法参考见research/SOURCES.md；不是Matt原文件的逐字副本。
+来源：HoH原创工程规范；方法参考Matt Pocock的grill-with-docs与Wayfinder，不是Matt原文件的逐字副本，不依赖用户安装上游Skill。

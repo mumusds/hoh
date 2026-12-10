@@ -11,8 +11,8 @@ description: 领域与数据建模——引入或改变实体、状态、表、�
 
 ## 输入
 - 相关REQ/AC与已采纳ADR。
-- 现有Schema与迁移历史（如 `contracts/sql/`、`contracts/*.schema.json`）。
-- 现有术语表；HoH运行不变量（`docs/14-resilience.md` 的I1–I8）。
+- 本轮项目上下文引用的现有Schema与迁移历史（实际项目路径与版本）。
+- 现有术语表；HoH运行不变量：I1每repo至多一个有效代码写租约；I2状态、事件与outbox同事务；I3重复消息不重复提交逻辑状态；I4旧role_epoch或expected_revision不能推进任务；I5候选变化使当前验收失效；I6已ack持久状态可重放恢复，未确认外部效果先核对；I7 UI不可用不影响host，Commander不可用不阻止cancel或保存；I8失败历史只追加、不覆盖为PASS。
 
 ## 步骤
 1. 术语表：从REQ/AC抽取名词，逐个写定义、身份、所有者、易混词。HoH常见易混对：Task（全局）与Pi本地todo；Session（底座会话）与Attempt；done（任务完成）与accepted（证据验收）；ACK（已到达）与APPLIED（已生效）。
@@ -33,7 +33,7 @@ description: 领域与数据建模——引入或改变实体、状态、表、�
 9. 契约测试清单：每条不变量与失败例对应TEST ID。
 
 ## 产出物与格式
-- `resources/templates/api-data.md`：实体身份与生命周期、数据表及约束、请求/响应Schema、幂等/并发/错误码、事件与重放、迁移与兼容、契约测试。
+- 内置api-data模板：实体身份与生命周期、数据表及约束、请求/响应Schema、幂等/并发/错误码、事件与重放、迁移与兼容、契约测试。
 - 术语表与状态转换表（文本表或mermaid，须可评审）。
 - TaskResult：evidence引用以上文档与Schema diff；issues列未决术语冲突与迁移风险。
 
@@ -49,4 +49,4 @@ description: 领域与数据建模——引入或改变实体、状态、表、�
 - 覆盖式更新抹掉失败历史。
 - Schema只覆盖成功路径，没有冲突、重放与迁移规则。
 
-来源：HoH原创工程规范。上游方法参考见research/SOURCES.md；不是Matt原文件的逐字副本。
+来源：HoH原创工程规范；方法参考Matt Pocock的grill-with-docs与Wayfinder，不是Matt原文件的逐字副本，不依赖用户安装上游Skill。

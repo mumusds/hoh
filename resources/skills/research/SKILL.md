@@ -6,7 +6,7 @@ description: 局部咨询与事实研究——Researcher 在独立会话中回�
 
 ## 何时使用
 - Developer、CTO 或 Commander 发来 query（局部咨询，REQ-023）：接口行为、版本差异、库的用法、失败原因的外部线索。
-- 规格细化或 readiness 前需要核实原生 CLI、插件或依赖的真实能力（docs/16 的事实核验）。
+- 规格细化或 readiness 前需要核实原生 CLI、插件或依赖的真实能力（查官方文档或固定版本源码，记录版本、原始输出与来源；未经执行的能力标UNKNOWN，不凭模型记忆推定）。
 - 修复陷入僵局，需要独立视角查找根因线索。
 
 ## 输入（按顺序读取）
@@ -24,7 +24,7 @@ description: 局部咨询与事实研究——Researcher 在独立会话中回�
 6. 回答原问题，给出对请求方决定的影响和建议；不替请求方实施修改。
 
 ## 产出物与格式
-- TaskResult（`contracts/protocol.schema.json`）：status、summary（直接回答问题），evidence 引用研究记录与实验日志。
+- TaskResult（本轮任务上下文内联的输出 Schema）：status、summary（直接回答问题），evidence 引用研究记录与实验日志。
 - 研究记录：每条结论含 `claim`、`kind`（fact/observation/assessment/unknown）、`sources`（版本、路径或 URL、commit、日期）、`confidence`（high/medium/low）与 `applies_to`（适用版本或条件）。
 - 需要跨任务保留的结论交给 Commander 写入知识库，并保留引用与适用条件。
 

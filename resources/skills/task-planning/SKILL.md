@@ -10,7 +10,7 @@ description: 可验证增量规划——Commander在候选判定、新issue或sp
 
 ## 输入
 - 当前spec revision与REQ/AC；已accepted的AC与有效证据；open/reopened issue（含严重度与fingerprint）。
-- 任务DAG（自举期为 `contracts/development-tasks.json`，产品期为Runtime任务表）、写租约占用、角色可用性、剩余预算。
+- 任务DAG（本轮任务上下文提供的Runtime任务表及依赖）、写租约占用、角色可用性、剩余预算。
 
 ## 步骤
 1. 快照：accepted AC n/m、按严重度统计的open issue、因spec变化而失效的证据、剩余预算。
@@ -29,7 +29,7 @@ description: 可验证增量规划——Commander在候选判定、新issue或sp
 8. 以HCP Message kind=dispatch提交，带expected_revision与idempotency_key；冲突则基于新快照重算。
 
 ## 产出物与格式
-- 任务条目（上述字段）；里程碑级计划用 `resources/templates/development-plan.md`（阶段与出口、任务及REQ/AC、依赖DAG与主写者、实现顺序与并行边界、风险与阻塞、每任务完成证据）。
+- 任务条目（上述字段）；里程碑级计划用 内置development-plan模板（阶段与出口、任务及REQ/AC、依赖DAG与主写者、实现顺序与并行边界、风险与阻塞、每任务完成证据）。
 - HCP dispatch Message；TaskResult（evidence引用计划文件，summary写所选增量与理由，issues列被推迟项与风险）。
 
 ## 完成判据
@@ -43,4 +43,4 @@ description: 可验证增量规划——Commander在候选判定、新issue或sp
 - 忽略reopened issue，或沿用旧spec revision上已失效的证据。
 - 一个任务跨越多个写者，或明显无法在预算内完成。
 
-来源：HoH原创工程规范。上游方法参考见research/SOURCES.md；不是Matt原文件的逐字副本。
+来源：HoH原创工程规范；方法参考Matt Pocock的grill-with-docs与Wayfinder，不是Matt原文件的逐字副本，不依赖用户安装上游Skill。
