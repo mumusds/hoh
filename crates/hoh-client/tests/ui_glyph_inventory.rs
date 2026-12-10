@@ -3455,6 +3455,7 @@ fn the_paths_of_one_ratatui_item_name_one_item() {
     let _: fn(ratatui::prelude::Line<'static>) -> ratatui::text::Line<'static> = same;
     let _: fn(ratatui::prelude::Span<'static>) -> ratatui::text::Span<'static> = same;
     let _: fn(ratatui::prelude::Rect) -> ratatui::layout::Rect = same;
+    let _: fn(ratatui::prelude::Position) -> ratatui::layout::Position = same;
     let _: fn(ratatui::prelude::Constraint) -> ratatui::layout::Constraint = same;
     let _: fn(ratatui::prelude::Layout) -> ratatui::layout::Layout = same;
     let _: fn(ratatui::prelude::Style) -> ratatui::style::Style = same;
