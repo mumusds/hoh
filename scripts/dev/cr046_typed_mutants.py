@@ -589,7 +589,7 @@ def main():
                         if hashlib.sha256(text_log.read_bytes()).hexdigest() != text_site['log_sha256']:
                             raise ValueError('R1 text log digest differs')
                         module, function = ('questions', 'open') if pair['site']=='questions' else ('commands', 'run_projection' if pair['site']=='root' else 'degraded_tracking')
-                        expected_problem = f'G6: Connection::open* outside the four sites: {module}::{function}::'
+                        expected_problem = f'G6: Connection::open* outside the four production sites and the listed debug observers: {module}::{function}::'
                         text_match = text_site['rc']==101 and text_site['problems']==[expected_problem] and text_site['baseline_rc']==0
                         record.update(text_observed=text_site, text_verdict='MATCH' if text_match else 'MISMATCH')
                         record['match'] &= text_match
