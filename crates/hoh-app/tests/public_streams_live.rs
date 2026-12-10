@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod common;
+mod live_executor;
 
 /// The test's modules, files of `public_streams_live/` (an inline module: no `#[path]`, which the persistence scan
 /// refuses everywhere).

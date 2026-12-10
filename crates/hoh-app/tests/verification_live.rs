@@ -32,13 +32,14 @@
 #![forbid(unsafe_code)]
 
 mod common;
+mod live_executor;
 
 use hoh_agents::compat::Agent;
 use hoh_agents::login::Login;
-use hoh_app::host::{Executor, Gate, Host, HostConfig, Outcome, Refusal, Started, Work};
-use hoh_core::persistence::SessionStart;
+use hoh_app::host::{Executor, Host, HostConfig, Refusal, Started, Work};
 use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
 use hoh_core::retry::FailureClass;
+use live_executor::Live;
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -553,125 +554,6 @@ fn fixture(project: &Path, team: &Team) -> R<String> {
     std::fs::create_dir_all(project.join(".hoh"))?;
     std::fs::write(project.join(".hoh/config.toml"), config)?;
     Ok(sha256_hex(spec.as_bytes()))
-}
-
-/// The product's executor for every role but the Commander, whose turns a fake answers by recording an assumption
-/// (it proposes nothing).
-#[derive(Debug)]
-struct Live {
-    product: Arc<dyn Executor>,
-    /// The run's specification digest, which the Commander's answers name.
-    spec: String,
-    /// The Commander's turns.
-    turns: Arc<AtomicU32>,
-}
-
-impl Executor for Live {
-    fn registry(&self) -> Option<Arc<hoh_app::host::agents::Registry>> {
-        self.product.registry()
-    }
-
-    fn deliver(&self, work: &Work) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
-        self.product.deliver(work)
-    }
-
-    fn start(&self, work: &Work) -> Result<Started, Refusal> {
-        if work.role == "commander" {
-            self.commander(work)
-        } else {
-            self.product.start(work)
-        }
-    }
-
-    fn open_session(
-        &self,
-        start: &SessionStart,
-    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
-        self.product.open_session(start)
-    }
-
-    fn cancel(&self, work: &Work) -> bool {
-        work.role != "commander" && self.product.cancel(work)
-    }
-}
-
-impl Live {
-    /// A Commander turn: a process held at its gate that ends at once, its one output a record_assumption decision on
-    /// the wake it was given.
-    fn commander(&self, work: &Work) -> Result<Started, Refusal> {
-        use std::os::unix::process::CommandExt as _;
-        let transient = FailureClass::Transient { retry_after: None };
-        let refusal = |reason: String| Refusal {
-            reason,
-            class: transient,
-            detail: None,
-            details: None,
-        };
-        self.turns.fetch_add(1, Ordering::SeqCst);
-        let input = work
-            .assignment
-            .supervision
-            .clone()
-            .ok_or_else(|| refusal("NOT_SUPERVISION".to_owned()))?;
-        let message = json!({
-            "schema_version": "1.0", "message_id": format!("{}/answer", work.attempt_id), "run_id": work.run_id,
-            "task_id": "-", "attempt_id": work.attempt_id, "sender_role": "commander",
-            "recipient_role": "runtime", "role_epoch": input.role_epoch, "correlation_id": "c",
-            "causation_id": input.wake, "idempotency_key": format!("{}/k", work.attempt_id),
-            "expected_revision": input.run_revision, "spec_sha256": self.spec, "candidate_id": null,
-            "kind": "decision",
-            "payload": {"kind": "record_assumption", "statement": "nothing to change", "basis": "the wake"}
-        });
-        let messages = vec![json!({"nonce": input.nonce, "message": message}).to_string()];
-        let mut child = Command::new("sh")
-            .args(["-c", "read -r go; exit 0"])
-            .env(hoh_app::host::ATTEMPT_ENV, work.marker())
-            .process_group(0)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| refusal(format!("SPAWN: {e}")))?;
-        let pid = child.id();
-        let stdin = child.stdin.take();
-        let gate = Gate::new(move || {
-            use std::io::Write as _;
-            let mut stdin = stdin.ok_or("no stdin")?;
-            stdin.write_all(b"go\n").map_err(|e| e.to_string())
-        });
-        let (end, ended) = tokio::sync::oneshot::channel();
-        let raw_log_path = format!(
-            ".hoh/attempts/{}/raw.jsonl",
-            work.attempt_id.replace('/', "%2F")
-        );
-        std::thread::spawn(move || {
-            let status = child.wait();
-            let until = Instant::now() + Duration::from_secs(5);
-            let mut group_gone = hoh_agents::identity::group_empty(pid);
-            while !group_gone && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(10));
-                group_gone = hoh_agents::identity::group_empty(pid);
-            }
-            let _ = end.send(Outcome {
-                success: status.as_ref().is_ok_and(std::process::ExitStatus::success),
-                detail: "ended".to_owned(),
-                group_gone,
-                class: transient,
-                observed: hoh_core::persistence::Observed {
-                    messages,
-                    raw_log_path: Some(raw_log_path),
-                    ..Default::default()
-                },
-                unknown_effect: false,
-                retry_at: None,
-            });
-        });
-        Ok(Started {
-            pid,
-            gate,
-            ended,
-            prompt: None,
-            ran: None,
-        })
-    }
 }
 
 /// Run `script` (Python, sqlite3 module) against `db` with `stdin`; its stdout. Test code: the product never writes
@@ -1378,4 +1260,238 @@ fn a_readiness_hold_does_not_end_the_watch() {
     let mut released = look("READINESS_NOT_MET");
     released["developer"] = json!("READY");
     assert!(ended(&released).is_none());
+}
+
+/// TEST-053-05 offline (S2D-RCA-001; no live agent): the live drivers' executor over the product's drains its attempts'
+/// public stream and reads their stdout to its end ([`live_executor::drains`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_053_05_the_live_wrapper_drains_the_public_stream_and_reads_stdout_to_its_end() -> R {
+    live_executor::drains(|product| {
+        Arc::new(Live {
+            product,
+            spec: live_executor::WORLD_SPEC.to_owned(),
+            turns: Arc::default(),
+        })
+    })
+    .await
+}
+
+/// What a [`Recording`] executor answers, each value its own, so a forwarded answer is told from a default.
+const RECORDED_BYTES: u64 = 4242;
+const RECORDED_PRESSURE: (Duration, bool) = (Duration::from_secs(7), true);
+
+/// An executor that records which of its methods were called and answers each with a value no default gives.
+#[derive(Debug)]
+struct Recording {
+    calls: std::sync::Mutex<Vec<&'static str>>,
+    registry: Arc<hoh_app::host::agents::Registry>,
+}
+
+impl Recording {
+    fn called(&self, method: &'static str) {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.push(method);
+        }
+    }
+
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+}
+
+impl Executor for Recording {
+    fn registry(&self) -> Option<Arc<hoh_app::host::agents::Registry>> {
+        self.called("registry");
+        Some(self.registry.clone())
+    }
+
+    fn check_gate(&self) -> Option<PathBuf> {
+        self.called("check_gate");
+        Some(PathBuf::from("/recorded/check-gate"))
+    }
+
+    fn deliver(&self, _work: &Work) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+        self.called("deliver");
+        let (answer, ack) = tokio::sync::oneshot::channel();
+        let _ = answer.send(Err("recorded deliver".to_owned()));
+        ack
+    }
+
+    fn start(&self, _work: &Work) -> Result<Started, Refusal> {
+        self.called("start");
+        Err(Refusal::from("recorded start".to_owned()))
+    }
+
+    fn open_session(
+        &self,
+        _start: &hoh_core::persistence::SessionStart,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+        self.called("open_session");
+        let (answer, ack) = tokio::sync::oneshot::channel();
+        let _ = answer.send(Err("recorded open_session".to_owned()));
+        ack
+    }
+
+    fn steer(
+        &self,
+        _work: &Work,
+        _input: &hoh_core::persistence::InputRow,
+    ) -> tokio::sync::oneshot::Receiver<hoh_agents::codex::SteerReceipt> {
+        self.called("steer");
+        let (answer, receipt) = tokio::sync::oneshot::channel();
+        let _ = answer.send(hoh_agents::codex::SteerReceipt::Rejected {
+            reason: "recorded steer".to_owned(),
+        });
+        receipt
+    }
+
+    fn cancel(&self, _work: &Work) -> bool {
+        self.called("cancel");
+        true
+    }
+
+    fn take_public_stream(&self, _work: &Work) -> Option<hoh_agents::public_stream::Receiver> {
+        self.called("take_public_stream");
+        None
+    }
+
+    fn release_public_stream(&self, _work: &Work) {
+        self.called("release_public_stream");
+    }
+
+    fn local_backpressure(&self, _work: &Work) -> (Duration, bool) {
+        self.called("local_backpressure");
+        RECORDED_PRESSURE
+    }
+
+    fn output_bytes(&self, _work: &Work) -> Option<u64> {
+        self.called("output_bytes");
+        Some(RECORDED_BYTES)
+    }
+
+    fn stop(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.called("stop");
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// TEST-053-05 offline (S2D-RCA-004): the live drivers' executor hands every Executor method of a non-Commander attempt
+/// to the product's as it is (only the Commander's start and cancel are its own), so a live run's attempts are
+/// watched, steered, drained, held at the check gate and stopped as the product's are.
+#[tokio::test]
+async fn test_053_05_the_live_wrapper_forwards_every_executor_method() -> R {
+    let recording = Arc::new(Recording {
+        calls: std::sync::Mutex::default(),
+        registry: Arc::new(hoh_app::host::agents::Registry::with_pi_dir(
+            OsString::new(),
+            None,
+        )),
+    });
+    let live = Live {
+        product: recording.clone(),
+        spec: live_executor::WORLD_SPEC.to_owned(),
+        turns: Arc::default(),
+    };
+    let work = Work {
+        project_id: "p1".to_owned(),
+        run_id: "R".to_owned(),
+        task_id: "T1".to_owned(),
+        attempt_id: "T1/attempt-1".to_owned(),
+        role: "developer".to_owned(),
+        effect_key: "T1/attempt-1/work".to_owned(),
+        assignment: Default::default(),
+        run_dir: None,
+        helpers: None,
+    };
+    let input = hoh_core::persistence::InputRow {
+        input_id: "I1".to_owned(),
+        run_id: "R".to_owned(),
+        kind: "STEER".to_owned(),
+        target_role: Some("developer".to_owned()),
+        state: hoh_core::lifecycle::InputState::Queued,
+        payload: json!({"text": "steer"}),
+    };
+    let start = hoh_core::persistence::SessionStart {
+        message_id: "R/session-start".to_owned(),
+        run_id: "R".to_owned(),
+        role: "developer".to_owned(),
+        role_epoch: 1,
+        package: serde_json::from_value(json!({
+            "schema_version": "1.0", "run_id": "R", "task_id": null, "goal": "g", "role": "developer",
+            "role_epoch": 1, "spec_sha256": null, "candidate": null, "acceptance_ids": [], "references": [],
+            "output_contract": "TaskResult", "budget_tokens": 1, "handoff_kind": "role_change",
+            "spec_revision": null
+        }))?,
+        current_epoch: 1,
+        session_id: None,
+        agent: "claude".to_owned(),
+    };
+    assert!(
+        live.registry()
+            .is_some_and(|r| Arc::ptr_eq(&r, &recording.registry)),
+        "registry"
+    );
+    assert_eq!(
+        live.check_gate(),
+        Some(PathBuf::from("/recorded/check-gate")),
+        "check_gate"
+    );
+    assert_eq!(
+        live.deliver(&work).await?,
+        Err("recorded deliver".to_owned()),
+        "deliver"
+    );
+    assert!(
+        live.start(&work)
+            .is_err_and(|r| r.reason.contains("recorded start")),
+        "start"
+    );
+    assert_eq!(
+        live.open_session(&start).await?,
+        Err("recorded open_session".to_owned()),
+        "open_session"
+    );
+    assert_eq!(
+        live.steer(&work, &input).await?,
+        hoh_agents::codex::SteerReceipt::Rejected {
+            reason: "recorded steer".to_owned()
+        },
+        "steer"
+    );
+    assert!(live.cancel(&work), "cancel");
+    assert!(
+        live.take_public_stream(&work).is_none(),
+        "take_public_stream"
+    );
+    live.release_public_stream(&work);
+    assert_eq!(
+        live.local_backpressure(&work),
+        RECORDED_PRESSURE,
+        "local_backpressure"
+    );
+    assert_eq!(
+        live.output_bytes(&work),
+        Some(RECORDED_BYTES),
+        "output_bytes"
+    );
+    live.stop().await;
+    let mut calls = recording.calls();
+    calls.sort_unstable();
+    let mut every = vec![
+        "registry",
+        "check_gate",
+        "deliver",
+        "start",
+        "open_session",
+        "steer",
+        "cancel",
+        "take_public_stream",
+        "release_public_stream",
+        "local_backpressure",
+        "output_bytes",
+        "stop",
+    ];
+    every.sort_unstable();
+    assert_eq!(calls, every, "the methods the product's executor was asked");
+    Ok(())
 }

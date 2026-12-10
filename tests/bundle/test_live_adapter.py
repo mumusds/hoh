@@ -18,7 +18,8 @@ QA_ARGV=['test','-p','hoh-app','--locked','--test','verification_live','--','--i
 FAKE_CARGO=r"""import json,os,subprocess,sys
 args=sys.argv[1:]
 facts={'fd9_open':os.path.exists('/proc/self/fd/9'),'path_head':os.environ.get('PATH','').split(':')[:2],
-       'tmpdir':os.environ.get('TMPDIR'),'names':sorted(k for k in os.environ if k.startswith(('HOH_AGENT_SNAPSHOT','PI_','NODE_','DISABLE_','CODEX_MANAGED_','LD_')))}
+       'tmpdir':os.environ.get('TMPDIR'),'names':sorted(k for k in os.environ if k.startswith(('HOH_AGENT_SNAPSHOT','PI_','NODE_','DISABLE_','CODEX_MANAGED_','LD_'))),
+       'hoh':sorted(k for k in os.environ if k.startswith('HOH_'))}
 with open(os.environ['CALLS'],'a') as f:f.write(json.dumps({'argv':args,'env':{k:v for k,v in os.environ.items() if k.startswith('HOH_LIVE')},'facts':facts})+'\n')
 if os.environ.get('FAKE_TRY_OUTER_EVIDENCE'):
     # A scenario's descendant inherits cargo's environment, as the in-process host and its agents do. Reproduce a
@@ -517,6 +518,67 @@ class AdapterLiveSnapshot(Harness):
         self.run_script(verdicts={'claude':ok},env={'HOH_CANDIDATE_ID':'CAND-'+'a'*64})
         live=json.loads((self.ev/'live-sessions.json').read_text())
         self.assertEqual([set(s) for s in live['sessions']],[{'agent','cli_version','session_id','resolved_model'}])
+
+# The steer companion's longest host socket under the scenarios' TMPDIR (control.rs host_base_in: m3t09-host-XXXXXX/p,
+# the host's .hoh/host.sock) and the limit the host checks (S2D-RCA-009).
+COMPANION_SOCKET='/m3t09-host-XXXXXX/p/.hoh/host.sock'
+SOCKET_PATH_MAX=107
+# Inherited HOH_* names of a development session that no scenario reads (S2D-RCA-007), each with a value that must
+# never be recorded.
+DEV_NAMES={'HOH_PROJECT_ROOT':'/dev/repo/VALUE-PR','HOH_M4_OUT':'/dev/m4/VALUE-M4','HOH_ENOSPC_MOUNT':'/dev/enospc/VALUE-EN',
+           'HOH_REJUDGE':'/dev/rejudge/VALUE-RJ','HOH_DEBUG_WRITER_WAIT':'VALUE-DW'}
+
+class AdapterLiveS2d0(Harness):
+    """S2-d0: the scenarios' TMPDIR is a short directory of the check's own under the live base, whatever the evidence
+    directory, with a preflight on the steer companion's host socket (S2D-RCA-009); the scenarios get no inherited HOH_*
+    name but the HOH_LIVE_* ones they read, and the removed names (never values) are recorded (S2D-RCA-007)."""
+    def long_evidence(self):
+        # A run_check --out of 72 bytes or more puts HOH_EVIDENCE_DIR far past the 45 bytes the old TMPDIR allowed.
+        self.ev=self.root/('o'*90)/'artifacts';self.ev.mkdir(parents=True)
+    def test_017_02_s2d0_the_scenarios_tmpdir_is_short_and_check_owned_whatever_the_evidence_directory(self):
+        self.long_evidence()
+        for cache in (None,self.root/'xdg-cache'):
+            with self.subTest(xdg_cache=cache):
+                self.fresh()
+                env={'XDG_CACHE_HOME':str(cache)} if cache else {}
+                p,_,_=self.run_script(env=env,verdicts=QA_BLOCKED)
+                self.assertEqual(p.returncode,3,p.stderr)
+                base=(cache or self.root/'.cache')/'hoh-live'
+                calls=self.all_calls();self.assertEqual(len(calls),8)
+                tmpdirs={c['facts']['tmpdir'] for c in calls};self.assertEqual(len(tmpdirs),1,tmpdirs)
+                tmpdir=Path(tmpdirs.pop())
+                self.assertEqual(tmpdir.parent,base,'the TMPDIR is a directory of its own under the live base')
+                self.assertFalse(tmpdir.is_relative_to(self.ev),'never under the evidence directory')
+                self.assertLessEqual(len(str(tmpdir)+COMPANION_SOCKET),SOCKET_PATH_MAX,tmpdir)
+                self.assertFalse(tmpdir.exists(),'removed by its exact path')
+                self.assertTrue(base.is_dir(),'the shared live base is kept')
+    def test_017_02_s2d0_a_live_base_too_long_for_the_companions_socket_fails_before_any_scenario(self):
+        cache=self.root/('c'*90)
+        p,results,_=self.run_script(env={'XDG_CACHE_HOME':str(cache)},verdicts=QA_BLOCKED)
+        self.assertEqual(self.all_calls(),[],'no scenario runs')
+        self.assertEqual(p.returncode,1,p.stderr)
+        self.assertEqual(len(results),8)
+        for row in results.values():
+            self.assertEqual(row['status'],'FAIL',row)
+            self.assertIn('preflight: companion_socket_path_too_long',row['detail'])
+        self.assertEqual([c.name for c in (cache/'hoh-live').iterdir()],[],'the TMPDIR is removed by its exact path')
+    def test_053_05_s2d0_scenarios_get_only_their_hoh_live_names_and_the_removed_names_are_recorded(self):
+        env=DEV_NAMES|{'HOH_LIVE_PROFILE':'v1'}
+        p,_,_=self.run_script(env=env,verdicts=QA_BLOCKED)
+        self.assertEqual(p.returncode,3,p.stderr)
+        calls=self.all_calls();self.assertEqual(len(calls),8)
+        for call in calls:
+            names=set(call['facts']['hoh'])
+            self.assertTrue(all(n.startswith('HOH_LIVE_') for n in names),sorted(names))
+            self.assertIn('HOH_LIVE_OUT',names)
+        qa=[c for c in calls if 'verification_live' in c['argv']][0]
+        self.assertEqual(qa['env']['HOH_LIVE_PROFILE'],'v1','the qa scenario still reads its live profile')
+        record=json.loads((self.ev/'agent-snapshot.json').read_text())
+        self.assertEqual(record['env_removed_hoh'],sorted(set(DEV_NAMES)|{'HOH_AGENT_SNAPSHOT','HOH_EVIDENCE_DIR'}))
+        self.assertEqual(record['env_removed'],[],'E-live\'s own names stay as they are')
+        written=(self.ev/'agent-snapshot.json').read_text()+(self.ev/'test-results.jsonl').read_text()
+        for value in DEV_NAMES.values():
+            self.assertNotIn(value,written,'names only, never values')
 
 PUBLIC_TEST='crates/hoh-app/tests/public_streams_live.rs::public_streams_live_three_agents_detach_cancel'
 PUBLIC_ARGV=['test','-p','hoh-app','--locked','--test','public_streams_live','--','--ignored','--exact',
