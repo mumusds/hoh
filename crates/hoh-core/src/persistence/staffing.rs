@@ -378,6 +378,11 @@ impl Writes<'_> {
 fn register(tx: &Transaction<'_>, evidence: &Evidence) -> Result<String, PersistError> {
     let row = super::runner::ArtifactRow {
         path: crate::objects::relative_path(&evidence.sha256),
+        text_kind: evidence
+            .sha256
+            .clone()
+            .text_classification()
+            .map(Into::into),
         sha256: evidence.sha256.clone(),
         bytes: evidence.bytes,
         mime: "application/json".to_owned(),

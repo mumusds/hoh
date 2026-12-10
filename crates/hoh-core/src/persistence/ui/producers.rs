@@ -1201,6 +1201,7 @@ async fn test_064_01_cr044_spec_review_birth_report_and_no_report_equivalence() 
                 native: None,
                 raw: ArtifactRow {
                     path: format!(".hoh/runs/R/attempts/{}/stdout.jsonl", d.attempt_id),
+                    text_kind: None,
                     sha256: sha.clone().into(),
                     bytes: bytes.len() as u64,
                     mime: "application/jsonl".into(),

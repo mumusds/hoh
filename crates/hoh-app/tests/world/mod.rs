@@ -2728,6 +2728,7 @@ impl Team {
         std::fs::write(&file, &raw).map_err(|e| e.to_string())?;
         let artifact = hoh_core::persistence::ArtifactRow {
             path,
+            text_kind: None,
             sha256: sha256_hex(raw.as_bytes()).into(),
             bytes: raw.len() as u64,
             mime: "application/jsonl".to_owned(),

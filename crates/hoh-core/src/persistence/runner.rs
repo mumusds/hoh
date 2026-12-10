@@ -319,6 +319,27 @@ pub struct Packing {
     pub artifacts: Vec<ArtifactRow>,
 }
 
+/// Classification of the complete object bytes (REQ-012): UTF-8 without NUL, or binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextKind {
+    Text,
+    Binary,
+}
+impl From<bool> for TextKind {
+    fn from(text: bool) -> Self {
+        if text { Self::Text } else { Self::Binary }
+    }
+}
+impl TextKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Binary => "binary",
+        }
+    }
+}
+
 /// An object to register in `artifacts` (docs/adr/ADR-026.md decision 6): its sha256, its path relative to the
 /// project (`.hoh/objects/sha256/<2>/<64>`), its size and type.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -331,18 +352,29 @@ pub struct ArtifactRow {
     /// for (a raw log's file name, an entry's path).
     pub kind: String,
     pub name: String,
+    /// Historical metadata can lack this fact; MIME and path never determine it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_kind: Option<TextKind>,
 }
 
 impl ArtifactRow {
     /// As `attempt.artifacts` and the work effect's OBSERVED detail carry it.
     pub fn json(&self) -> Value {
-        json!({"artifact_id": artifact_id(&self.sha256, &self.path), "sha256": self.sha256, "path": self.path,
-            "bytes": self.bytes, "mime": self.mime, "kind": self.kind, "name": self.name})
+        let mut value = json!({"artifact_id": artifact_id(&self.sha256, &self.path), "sha256": self.sha256, "path": self.path,
+            "bytes": self.bytes, "mime": self.mime, "kind": self.kind, "name": self.name});
+        if let Some(kind) = self.text_kind {
+            value["text_kind"] = json!(kind);
+        }
+        value
     }
 
     /// One read back from [`ArtifactRow::json`].
     pub fn from_json(v: &Value) -> Option<ArtifactRow> {
         Some(ArtifactRow {
+            text_kind: match v.get("text_kind") {
+                None => None,
+                Some(kind) => Some(serde_json::from_value(kind.clone()).ok()?),
+            },
             sha256: v.get("sha256")?.as_str()?.into(),
             path: v.get("path")?.as_str()?.to_owned(),
             bytes: v.get("bytes")?.as_u64()?,
@@ -388,13 +420,19 @@ pub(super) fn register(tx: &Transaction<'_>, rows: &[ArtifactRow]) -> Result<(),
             )));
         }
         if let Some(text) = a.sha256.text_classification() {
+            let kind = TextKind::from(text);
+            if a.text_kind.is_some_and(|supplied| supplied != kind) {
+                return Err(PersistError::IntegrityViolation(
+                    "artifact text_kind differs from its object's bytes".into(),
+                ));
+            }
             super::writer::write_sql(
                 tx,
                 "INSERT INTO ui_object_metadata(object_sha256,bytes,text_kind,validated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(object_sha256) DO UPDATE SET bytes=excluded.bytes,text_kind=excluded.text_kind,validated_at=excluded.validated_at",
                 params![
                     a.sha256,
                     a.bytes as i64,
-                    if text { "text" } else { "binary" },
+                    kind.as_str(),
                     crate::time::rfc3339_millis_utc(std::time::SystemTime::now())
                 ],
             )?;
@@ -1032,6 +1070,50 @@ fn watched(
     Ok(true)
 }
 
+fn fill_text_kind(conn: &Connection, row: &mut ArtifactRow) -> Result<(), PersistError> {
+    if row.text_kind.is_some() {
+        return Ok(());
+    }
+    let registered: Option<String> = conn
+        .query_row(
+            "SELECT text_kind FROM ui_object_metadata WHERE object_sha256=?1",
+            params![row.sha256],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_error)?;
+    let invalid = |detail: String| {
+        PersistError::IntegrityViolation(format!(
+            "effect artifact {} classification: {detail}",
+            row.sha256
+        ))
+    };
+    let kind = match registered.as_deref() {
+        Some("text") => TextKind::Text,
+        Some("binary") => TextKind::Binary,
+        Some(_) => return Err(invalid("invalid registered text_kind".into())),
+        None => {
+            // The store's object area belongs to the database's project directory, even when
+            // the source checkout is elsewhere. open_relative refuses links and nonregular files.
+            let root = conn
+                .path()
+                .and_then(|p| std::path::Path::new(p).parent())
+                .and_then(std::path::Path::parent)
+                .ok_or_else(|| invalid("no object store directory".into()))?;
+            let mut file = crate::objects::open_relative(root, &row.path)
+                .map_err(|e| invalid(e.to_string()))?;
+            let (sha, bytes, text) =
+                crate::objects::inspect::inspect(&mut file).map_err(|e| invalid(e.to_string()))?;
+            if sha != row.sha256 || bytes != row.bytes {
+                return Err(invalid("stored object digest or size differs".into()));
+            }
+            TextKind::from(text)
+        }
+    };
+    row.text_kind = Some(kind);
+    Ok(())
+}
+
 fn effect(
     conn: &mut Connection,
     attempt_id: &str,
@@ -1089,6 +1171,13 @@ fn effect(
     let artifacts = if published.is_empty() {
         artifacts
     } else {
+        let mut artifacts = artifacts;
+        let mut published = published;
+        // DC-T05-KINDS r4a: restore only missing classifications from registered facts or verified
+        // stored bytes. The derived artifact_id and every other JSON field still compare in full.
+        for row in artifacts.iter_mut().chain(published.iter_mut()) {
+            fill_text_kind(&tx, row)?;
+        }
         if published.iter().map(ArtifactRow::json).collect::<Vec<_>>()
             != artifacts.iter().map(ArtifactRow::json).collect::<Vec<_>>()
         {

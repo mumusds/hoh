@@ -903,6 +903,7 @@ impl ProductExecutor {
             })?;
             artifacts.push(hoh_core::persistence::ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha),
+                text_kind: sha.text_classification().map(Into::into),
                 sha256: sha,
                 bytes: object.bytes.len() as u64,
                 mime: object.mime.to_owned(),
@@ -928,6 +929,7 @@ impl ProductExecutor {
             drift_refs.push(serde_json::json!({"layer":report["layer"], "path":report["path"], "base_status":report["base_status"], "sha256":sha}));
             artifacts.push(hoh_core::persistence::ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha),
+                text_kind: sha.text_classification().map(Into::into),
                 sha256: sha,
                 bytes: bytes.len() as u64,
                 mime: "application/json".to_owned(),
@@ -1772,6 +1774,7 @@ fn keep_logs_with(
         match kept {
             Ok((path, sha256, bytes, kind)) => rows.push(hoh_core::persistence::ArtifactRow {
                 path,
+                text_kind: sha256.text_classification().map(Into::into),
                 sha256,
                 bytes,
                 mime: mime.to_owned(),

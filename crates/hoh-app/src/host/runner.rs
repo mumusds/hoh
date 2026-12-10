@@ -2610,6 +2610,7 @@ fn keep_handoff(
         handoff.message_id.clone(),
         hoh_core::persistence::ArtifactRow {
             path: hoh_core::objects::relative_path(&sha256),
+            text_kind: sha256.text_classification().map(Into::into),
             sha256,
             bytes: bytes.len() as u64,
             mime: "application/json".to_owned(),
@@ -2920,6 +2921,7 @@ mod observed_tests {
     fn a_turns_kept_and_failed_logs_ride_its_observed_detail() {
         // M2T09R-151: the glue between the executor and the OBSERVED transaction carries both.
         let row = hoh_core::persistence::ArtifactRow {
+            text_kind: None,
             sha256: "a".repeat(64).into(),
             path: ".hoh/attempts/A/stderr.log".to_owned(),
             bytes: 3,

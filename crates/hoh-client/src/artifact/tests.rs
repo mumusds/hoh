@@ -122,6 +122,7 @@ impl Running {
         self.runtime
             .block_on(self.host.store().debug_register_artifacts(vec![
                 hoh_core::persistence::ArtifactRow {
+                    text_kind: sha.clone().text_classification().map(Into::into),
                     sha256: sha.clone(),
                     path,
                     bytes: bytes.len() as u64,

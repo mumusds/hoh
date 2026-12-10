@@ -343,3 +343,97 @@ async fn effect_rejects_differing_text_kinds() -> R {
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn pre_field_observed_effect_survives_store_reopen_and_real_reconcile() -> R {
+    use crate::reconcile::{Disposition, Effect, Process, Unfinished, dispose};
+    let dir = tempfile::tempdir()?;
+    let (store, path, attempt) = running(&dir).await?;
+    let row = published(dir.path(), b"pre-field committed output", "text")?;
+    let mut historical = row.json();
+    historical
+        .as_object_mut()
+        .ok_or("object")?
+        .remove("text_kind");
+    // Persist the old publication format through the real writer entry, then reopen the store.
+    // No typed producer survives the crash. Reconcile settles OBSERVED work rather than
+    // re-publishing it through runner::effect's typed comparison (tested separately above).
+    assert!(
+        store
+            .runner_effect(
+                &attempt,
+                &crate::reconcile::work_key(&attempt),
+                EffectState::Started,
+                EffectState::Observed,
+                json!({"success":true,"artifacts":[historical.clone()]})
+            )
+            .await?
+    );
+    let read_event = || -> R<String> {
+        Ok(Connection::open(&path)?.query_row(
+            "SELECT payload_json FROM events WHERE kind='attempt.artifacts'",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    let before = read_event()?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&before)?["items"][0],
+        historical
+    );
+    drop(row);
+    drop(store);
+    let (store, _) = open(&dir)?;
+    let now = at("2026-11-07T00:01:00Z")?;
+    let rows = store.reconcile_scan("p1", now).await?;
+    let found = rows
+        .iter()
+        .find(|r| r.attempt_id == attempt)
+        .ok_or("unfinished attempt")?;
+    assert_eq!(found.work_outcome, Some(true));
+    let process = Process::Gone {
+        basis: "fixture_without_process".into(),
+    };
+    let disposition = dispose(&Unfinished {
+        attempt_id: attempt.clone(),
+        state: found.state,
+        task_state: found.task_state,
+        process: process.clone(),
+        effects: found
+            .effects
+            .iter()
+            .map(|e| Effect {
+                key: e.key.clone(),
+                state: e.state,
+                observation: None,
+            })
+            .collect(),
+        lease_expired: found.lease_expired,
+        work_outcome: found.work_outcome,
+        writer: found.writer,
+        verifier: found.verifier,
+    });
+    assert!(matches!(disposition, Disposition::Completed { .. }));
+    store
+        .reconcile_apply(found.clone(), disposition, process, "reconcile", now, 0)
+        .await?;
+    let state: String = Connection::open(&path)?.query_row(
+        "SELECT state FROM attempts WHERE attempt_id=?1",
+        [&attempt],
+        |r| r.get(0),
+    )?;
+    assert_eq!(state, "SETTLED");
+    let effect: String = Connection::open(&path)?.query_row(
+        "SELECT state FROM effects WHERE effect_key=?1",
+        [crate::reconcile::work_key(&attempt)],
+        |r| r.get(0),
+    )?;
+    assert_eq!(effect, "COMMITTED");
+    assert_eq!(
+        read_event()?,
+        before,
+        "recovery preserves historical publication bytes"
+    );
+    assert!(store.reconcile_scan("p1", now).await?.is_empty());
+    Ok(())
+}

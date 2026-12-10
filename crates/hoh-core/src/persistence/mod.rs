@@ -118,7 +118,9 @@ mod trace;
 pub use trace::{TaskItem, TasksPage};
 mod verification;
 mod wakes;
-pub use candidates::{CandidateRow, Freeze, Frozen, RunAcceptance};
+pub use candidates::{
+    CandidateDiff, CandidateRow, DiffReason, DiffStats, Freeze, Frozen, RunAcceptance,
+};
 pub use completion::{
     SelfTests, VerifierCompleted, VerifierCompletion, VerifierOutcome, VerifierReport,
     WriterCompleted, WriterCompletion, WriterOutcome,
@@ -135,7 +137,7 @@ pub use results::{ResultView, TaskResultOutcome, VERIFIERS};
 pub use retry::{Failure, Paced, Repair, RepairRequest, RepairVerdict};
 pub use rounds::{Dispatched, RoundOutcome};
 pub use runner::{
-    ArtifactRow, DispatchNotice, Ending, Observed, Packing, PromptRecord, RUNNER, Waiting,
+    ArtifactRow, DispatchNotice, Ending, Observed, Packing, PromptRecord, RUNNER, TextKind, Waiting,
 };
 pub use snapshot::{
     AcShown, AcceptanceItem, AcceptancePage, AcceptanceView, CandidateShown, CheckShown, IssueItem,
@@ -2966,6 +2968,11 @@ impl Reader {
         sources: &[String],
     ) -> Result<crate::context::Facts, PersistError> {
         context::verification(&self.conn, package, sources)
+    }
+
+    /// The earliest writer start across every task of this run, read before freeze preparation.
+    pub fn run_code_base(&self, run_id: &str) -> Result<Option<String>, PersistError> {
+        context::run_code_base(&self.conn, run_id)
     }
 
     /// Task `task_id`'s rework context (docs/adr/ADR-028.md decisions 12 and 14): the round whose failures a rework of

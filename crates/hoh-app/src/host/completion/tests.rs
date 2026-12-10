@@ -334,6 +334,7 @@ fn a_verifiers_taskresult_issues_go_with_its_report_for_the_store_to_take_its_co
     let sha256 = hoh_core::objects::put(dir.path(), text.as_bytes())?;
     ending.observed.artifacts = vec![ArtifactRow {
         path: hoh_core::objects::relative_path(&sha256),
+        text_kind: sha256.text_classification().map(Into::into),
         sha256,
         bytes: text.len() as u64,
         mime: "application/x-ndjson".to_owned(),
@@ -380,6 +381,7 @@ fn a_verifiers_report_takes_its_session_log_whatever_its_agent_names_it() -> R {
             let sha256 = hoh_core::objects::put(dir.path(), text.as_bytes())?;
             Ok(ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha256),
+                text_kind: sha256.text_classification().map(Into::into),
                 sha256,
                 bytes: text.len() as u64,
                 mime: "application/x-ndjson".to_owned(),
@@ -439,6 +441,7 @@ fn reviewer_end(
     };
     ending.observed.artifacts = vec![ArtifactRow {
         path: hoh_core::objects::relative_path(&sha256),
+        text_kind: sha256.text_classification().map(Into::into),
         sha256,
         bytes: text.len() as u64,
         mime: "application/x-ndjson".to_owned(),

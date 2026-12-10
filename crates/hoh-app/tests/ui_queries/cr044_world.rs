@@ -17,6 +17,7 @@ fn object(id: &str, kind: &str) -> ArtifactRow {
     let sha256 = sha256(id.as_bytes());
     ArtifactRow {
         path: hoh_core::objects::relative_path(&sha256),
+        text_kind: None,
         sha256: sha256.into(),
         bytes: 10,
         mime: "application/json".into(),
@@ -28,6 +29,7 @@ fn numbered(n: char, kind: &str) -> ArtifactRow {
     let sha256 = n.to_string().repeat(64);
     ArtifactRow {
         path: hoh_core::objects::relative_path(&sha256),
+        text_kind: None,
         sha256: sha256.into(),
         bytes: 10,
         mime: "application/json".into(),
@@ -130,6 +132,7 @@ impl<'a> World<'a> {
                     ending: w.ending(),
                     outcome: WriterOutcome::Freeze {
                         job: Box::new(Freeze {
+                            diff: Default::default(),
                             run_id: run.into(),
                             sealed,
                             export: object(run, "candidate"),

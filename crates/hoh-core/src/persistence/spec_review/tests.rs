@@ -69,6 +69,7 @@ fn kept(value: &Value, kind: &str) -> KeptObject {
     KeptObject {
         artifact: ArtifactRow {
             path: crate::objects::relative_path(&sha256),
+            text_kind: None,
             sha256: sha256.into(),
             bytes: bytes.len() as u64,
             mime: "application/json".to_owned(),
@@ -82,6 +83,7 @@ fn kept(value: &Value, kind: &str) -> KeptObject {
 fn raw() -> ArtifactRow {
     ArtifactRow {
         path: ".hoh/runs/R/attempts/x/stdout.jsonl".to_owned(),
+        text_kind: None,
         sha256: sha256_hex(RAW).into(),
         bytes: RAW.len() as u64,
         mime: "application/jsonl".to_owned(),

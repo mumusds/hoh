@@ -153,6 +153,7 @@ fn object(n: u8, kind: &str, name: &str) -> ArtifactRow {
     let sha256: String = format!("{n:x}").repeat(64).chars().take(64).collect();
     ArtifactRow {
         path: format!(".hoh/objects/sha256/{}/{sha256}", &sha256[..2]),
+        text_kind: None,
         sha256: sha256.into(),
         bytes: 10 + u64::from(n),
         mime: "application/json".to_owned(),
@@ -179,6 +180,7 @@ fn completion() -> R<(String, WriterCompletion)> {
     .seal();
     let candidate = sealed.candidate_id.clone();
     let job = Freeze {
+        diff: Default::default(),
         run_id: "R".to_owned(),
         sealed,
         export: object(9, "candidate", "candidate.json"),
@@ -221,6 +223,7 @@ fn kept(project: &Path, bytes: &[u8], kind: &str, name: &str) -> R<ArtifactRow> 
     let sha256 = hoh_core::objects::put(project, bytes)?;
     Ok(ArtifactRow {
         path: hoh_core::objects::relative_path(&sha256),
+        text_kind: sha256.text_classification().map(Into::into),
         sha256,
         bytes: u64::try_from(bytes.len())?,
         mime: "application/json".to_owned(),

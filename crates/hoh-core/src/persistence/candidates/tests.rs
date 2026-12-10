@@ -51,6 +51,7 @@ fn object(n: u8, mime: &str, kind: &str, name: &str) -> ArtifactRow {
     let sha256: String = format!("{n:x}").repeat(64).chars().take(64).collect();
     ArtifactRow {
         path: format!(".hoh/objects/sha256/{}/{sha256}", &sha256[..2]),
+        text_kind: None,
         sha256: sha256.into(),
         bytes: 10 + u64::from(n),
         mime: mime.to_owned(),
@@ -75,6 +76,7 @@ fn freeze_of(run: &str, tree: char) -> Freeze {
     }
     .seal();
     Freeze {
+        diff: Default::default(),
         run_id: run.to_owned(),
         sealed,
         export: object(9, "application/json", "candidate", "candidate.json"),
@@ -188,7 +190,8 @@ async fn a_new_candidate_is_one_frozen_row_that_stales_its_runs_current_ones_and
         event[3],
         json!({"candidate_id": id, "superseded": ["CAND-old-accepted", "CAND-old-verifying"],
                "source_path": job.export.path, "git_commit": m.git_commit, "git_tree": m.git_tree,
-               "spec_sha256": m.spec.sha256})
+               "spec_sha256": m.spec.sha256, "diff_base": null, "diff_stats": null,
+               "artifacts": [], "diff": null, "diff_reason": "no_base"})
     );
     Ok(())
 }
