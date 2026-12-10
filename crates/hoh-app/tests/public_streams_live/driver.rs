@@ -2350,13 +2350,14 @@ pub fn prefix_items(befores: &[Vec<Value>]) -> Option<&Vec<Value>> {
 }
 
 /// ADR-045 decision 6 item 3: the developer's committed `t014-05-result.md` (`shown`, its `git log --all -p`) carries
-/// both seed-file markers `(a, b)`.
+/// both seed-file markers `(a, b)`, in that order (S2C-R-206(a): "含两个标记且顺序一致").
 pub fn result_file_holds(shown: &str, (a, b): (&str, &str)) -> Result<(), String> {
-    let (ia, ib) = (shown.find(a), shown.find(b));
-    if ia.is_some() && ib.is_some() {
-        Ok(())
-    } else {
-        Err("t014-05-result.md lacks a marker".to_owned())
+    match (shown.find(a), shown.find(b)) {
+        (Some(ia), Some(ib)) if ia < ib => Ok(()),
+        (Some(_), Some(_)) => Err(format!(
+            "t014-05-result.md has its markers out of order: {b} before {a}"
+        )),
+        _ => Err("t014-05-result.md lacks a marker".to_owned()),
     }
 }
 
