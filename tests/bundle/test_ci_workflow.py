@@ -39,7 +39,7 @@ from helpers import ROOT
 
 WORKFLOW = ROOT / '.github/workflows/bundle-ci.yml'
 # Pinned digest of WORKFLOW (test_workflow_is_pinned_by_digest): any edit updates it in the same commit.
-WORKFLOW_SHA256 = '17b5a8fc92f042186c1b2a451d0cd143fd9fae941755d211dcfd9970b14dca02'
+WORKFLOW_SHA256 = '6302d91a39f819a29d1361ae155bfeb315e06b778052db36a8d528fb7c1da3dc'
 OLD_VERIFIER = ROOT / 'scripts/dev/verify_ci_jobs.py'
 RERUN_DOCS_URL = 'https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs'
 EXPECTED_SHARDS = frozenset({'product-static', 'product-app', 'product-client', 'product-core-agents'})
@@ -920,6 +920,8 @@ def _parse_cargo_test_line(line: str, label: str) -> dict[str, Any]:
             info['locked'] = True
         elif arg == '--no-run':
             info['no_run'] = True
+        elif arg == '--no-fail-fast':
+            info['no_fail_fast'] = True
         elif arg == '--lib':
             info['lib'] = True
         elif arg == '--doc':
@@ -2068,12 +2070,12 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         # Unicode space that bash, GitHub and PyYAML read differently from this contract (for example a NEL after
         # `#` turns the following cargo command into a comment). Root-cause correction: the contract accepts no
         # escape at all in a double-quoted scalar, and every parsed string satisfies the plain-ASCII/LF invariant.
-        anchor = 'run: cargo test -p hoh-client --locked\n'
+        anchor = 'run: cargo test -p hoh-client --locked --no-fail-fast\n'
         self.assertIn(anchor, self.raw_text)
         for esc in ('\\N', '\\L', '\\P', '\\v', '\\f', '\\r', '\\u00a0', '\\u3000', '\\x85', '\\t'):
             with self.subTest(esc):
                 mutated = self.raw_text.replace(
-                    anchor, 'run: "echo CI-SPLIT-skipped #' + esc + 'cargo test -p hoh-client --locked"\n', 1)
+                    anchor, 'run: "echo CI-SPLIT-skipped #' + esc + 'cargo test -p hoh-client --locked --no-fail-fast"\n', 1)
                 with self.assertRaises(YamlParseError):
                     validate_workflow_text(mutated, root=ROOT)
 
@@ -2082,14 +2084,14 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         # differently for bash than for the parser (500); a required command inside a here-document or an unused
         # function counted as run (501); a step shell `bash -n {0}` only checked syntax (502). The contract refuses
         # these constructs outright, and the workflow is pinned by digest (test_workflow_is_pinned_by_digest).
-        core = 'run: cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked\n'
+        core = 'run: cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked --no-fail-fast\n'
         self.assertIn(core, self.raw_text)
         indent = self.raw_text.split(core)[0].rsplit('\n', 1)[1]
         body = indent + '  '
         cases = {
-            'whitespace-only line in a block scalar': 'run: |\n' + body + ": <<''\n" + body + ' \n' + body + 'cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked\n',
-            'here-document': 'run: |\n' + body + ": <<'SKIP'\n" + body + 'cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked\n' + body + 'SKIP\n',
-            'unused function': 'run: |\n' + body + 'unused() {\n' + body + '  cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked\n' + body + '}\n',
+            'whitespace-only line in a block scalar': 'run: |\n' + body + ": <<''\n" + body + ' \n' + body + 'cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked --no-fail-fast\n',
+            'here-document': 'run: |\n' + body + ": <<'SKIP'\n" + body + 'cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked --no-fail-fast\n' + body + 'SKIP\n',
+            'unused function': 'run: |\n' + body + 'unused() {\n' + body + '  cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked --no-fail-fast\n' + body + '}\n',
         }
         for label, replacement in cases.items():
             with self.subTest(label):
