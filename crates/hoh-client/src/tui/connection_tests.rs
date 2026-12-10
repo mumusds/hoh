@@ -15,6 +15,7 @@ use crate::artifact::BodySegment;
 use app::blocks::{Job, Need, SegmentFetch as _};
 use ratatui::crossterm::event::KeyCode;
 use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
 

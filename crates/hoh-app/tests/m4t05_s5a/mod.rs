@@ -1538,11 +1538,16 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     tui.esc(0)?;
     palette_row(&mut tui, 7)?;
     tui.screen_until("the drawer's read stopped", |s| {
-        s.contains("Task 清单") && s.contains("认证失效")
+        s.contains("未能读取：认证失效")
     })?;
-    // Esc closes the drawer, the next leaves the list for the editor.
-    tui.esc(0)?;
-    tui.esc(0)?;
+    // Esc closes the drawer, then leaves the list for the editor.
+    for _ in 0..4 {
+        if tui.screen()?.contains("> 焦点 editor") {
+            break;
+        }
+        tui.esc(0)?;
+    }
+    tui.screen_until("the editor's focus", |s| s.contains("> 焦点 editor"))?;
     tui.key(b"\r")?;
     tui.screen_until("Enter refused in place", |s| {
         s.contains("未发送") && s.contains("重新连接")

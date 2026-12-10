@@ -152,6 +152,18 @@ pub(crate) fn io_failure_kind(err: &std::io::Error) -> ReaderErrorKind {
 }
 
 pub(crate) fn fail_io(err: std::io::Error) -> ArtifactFailure {
+    // Not sent: the connection is stale after a 403 (M4-T05 S5a-2, lead ruling Q2). The connection's state, never a
+    // permission of this object.
+    if crate::connection::is_stale(&err) {
+        return ArtifactFailure {
+            status: None,
+            code: "AUTH_STALE".to_owned(),
+            reason: None,
+            kind: ReaderErrorKind::Forbidden,
+            detail: "AUTH_STALE the connection is stale after a 403; reconnect from the palette"
+                .to_owned(),
+        };
+    }
     let kind = io_failure_kind(&err);
     ArtifactFailure::new(kind, err.to_string())
 }
