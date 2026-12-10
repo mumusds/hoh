@@ -1355,9 +1355,20 @@ fn root_owner(label: &str) -> Result<(&'static str, String), Box<dyn std::error:
 struct GcVerifyBarrier {
     entered: tokio::sync::Notify,
     release: (std::sync::Mutex<bool>, std::sync::Condvar),
+    /// For every verification call, whether this test had already released the first one (M4T03S4-213).
+    calls: std::sync::Mutex<Vec<bool>>,
 }
 impl hoh_core::persistence::FaultHooks for GcVerifyBarrier {
     fn object_gc_verifying(&self, _path: &str) {
+        let released = self.released();
+        let first = self.calls.lock().is_ok_and(|mut calls| {
+            let first = calls.is_empty();
+            calls.push(released);
+            first
+        });
+        if !first {
+            return;
+        }
         self.entered.notify_one();
         let Ok(mut released) = self.release.0.lock() else {
             return;
@@ -1379,6 +1390,12 @@ impl GcVerifyBarrier {
     }
     fn released(&self) -> bool {
         self.release.0.lock().is_ok_and(|value| *value)
+    }
+    fn calls(&self) -> Vec<bool> {
+        self.calls
+            .lock()
+            .map(|calls| calls.clone())
+            .unwrap_or_default()
     }
 }
 #[tokio::test]
@@ -1434,6 +1451,14 @@ async fn test_064_03_gc_verification_does_not_hold_writer() -> R {
     );
     assert_eq!(report.collected, vec![id[..64].to_owned()], "{report:?}");
     assert!(report.diagnostics.is_empty(), "{report:?}");
+    // The round verified exactly once, in the mark phase before this test released it: nothing re-verified
+    // under the writer once the sweep jobs ran. (A verification moved into a writer job parks that writer
+    // before `entered`, so the commit above never returns; one added there parks it after the commit.)
+    assert_eq!(
+        barrier.calls(),
+        vec![false],
+        "verification calls (released at call)"
+    );
     Ok(())
 }
 
@@ -2340,9 +2365,8 @@ async fn test_064_03_repeated_object_diagnostics_are_listed_once_per_process() -
         ],
         "{third:?}"
     );
-    for id in [&damaged, &first_path] {
-        assert!(hoh_core::objects::object_path(dir.path(), &id[..64])?.exists());
-    }
+    assert!(hoh_core::objects::object_path(dir.path(), &damaged[..64])?.exists());
+    assert!(dir.path().join(&first_path).exists());
     Ok(())
 }
 
