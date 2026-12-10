@@ -411,17 +411,25 @@ class FifoLogProtocol(unittest.TestCase):
         def no_swap(log,held):
             held.unlink(missing_ok=True);os.link(log,held)
         name='test_flake24_a_fragmented_record_is_drained_before_the_reader_closes'
+        def writers():  # the inner test's thread, by its default name (target `writer`), not other tests' threads
+            return [t for t in threading.enumerate() if t.name.endswith('(writer)') and t.is_alive()]
+        def fifo_fds():  # descriptors on the inner test's FIFOs, by their target, not other tests' files
+            out=set()
+            for fd in os.listdir('/proc/self/fd'):
+                try:target=os.readlink(f'/proc/self/fd/{fd}')
+                except OSError:continue
+                if any(n in target for n in ('guardian.jsonl','held.fifo','held.next')):out.add((fd,target))
+            return out
         for attempt in range(3):
             with self.subTest(attempt=attempt):
-                threads=set(threading.enumerate());fds=set(os.listdir('/proc/self/fd'))
+                threads,fds=set(writers()),fifo_fds()
                 result=unittest.TestResult()
                 with patch(f'{__name__}.retire_fifo',no_swap):FifoLogProtocol(name).run(result)
                 self.assertEqual([e[1].splitlines()[-1] for e in result.errors],[])
                 self.assertEqual(len(result.failures),1,'the mutant passed')
                 self.assertIn('FLAKE-24',result.failures[0][1])
-                wait_for(lambda:not [t for t in threading.enumerate() if t not in threads and t.is_alive()],5,
-                         'the writer thread of the failed test ended')
-                self.assertEqual(set(os.listdir('/proc/self/fd'))-fds,set(),'reader descriptors left open')
+                wait_for(lambda:not set(writers())-threads,5,'the writer thread of the failed test ended')
+                self.assertEqual(fifo_fds()-fds,set(),'reader descriptors left open')
 
     def test_flake24_r_002_a_stale_next_fifo_of_an_interrupted_retire_is_replaced(self):
         # FLAKE24-R-002: a retire interrupted between its mkfifo and its replace leaves <held>.next behind.
