@@ -220,6 +220,35 @@ impl BudgetWindow {
     }
 }
 
+/// One verifier attempt's start made to fail (FLAKE-36): once the runner has taken `attempt`'s dispatch (its receipt
+/// written: STARTING, nothing of its start prepared yet) a regular file stands where its run directory would be made,
+/// so its checkout cannot be made and the start fails as one whose preparation met an I/O error does on a loaded
+/// machine (`host::verifying::prepare`: RUN_DIR_REFUSED, transient). Nothing started, so the handoff it was to deliver
+/// in its RUNNING commit stays PENDING; the task's next attempt is dispatched again and delivers it (docs/adr/ADR-028.md
+/// decisions 9 and 10; ADR-020 decision 3). Nothing is done for a project whose id the test has not given yet.
+#[derive(Debug)]
+struct RefusedRunDir {
+    /// Where verifiers' run directories go: the host's own `runs`.
+    runs: PathBuf,
+    /// The end of the attempt's id.
+    attempt: String,
+    project: std::sync::Mutex<Option<String>>,
+}
+
+impl hoh_app::host::HostHooks for RefusedRunDir {
+    fn runner_of(&self, point: hoh_app::host::RunnerPoint, attempt_id: &str) {
+        if point != hoh_app::host::RunnerPoint::AfterAck || !attempt_id.ends_with(&self.attempt) {
+            return;
+        }
+        let Some(project) = self.project.lock().ok().and_then(|p| p.clone()) else {
+            return;
+        };
+        let dir = hoh_app::verify::rundir::dir_of(&self.runs, &project, attempt_id);
+        let _ = std::fs::create_dir_all(dir.parent().unwrap_or(&self.runs));
+        let _ = std::fs::write(&dir, b"");
+    }
+}
+
 /// The query of attempt `attempt_id`'s state and failure reason once it ended.
 fn ended(attempt_id: &str) -> String {
     format!(
@@ -1234,9 +1263,21 @@ async fn a_developers_completed_result_is_frozen_accepted_and_settled_in_one_com
     world.bind_installed()?;
     let digest = <sha2::Sha256 as sha2::Digest>::digest(spec.as_bytes());
     let sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    let host = start_when_free(world.config()).await?;
+    // The reviewer's first start is made to fail ([`RefusedRunDir`]), as a loaded machine can fail one (FLAKE-36).
+    let fault = std::sync::Arc::new(RefusedRunDir {
+        runs: hoh_app::verify::rundir::root(Some(world.commander_dir().as_path())),
+        attempt: "/task/reviewer/attempt-1".to_owned(),
+        project: std::sync::Mutex::new(None),
+    });
+    let mut config = world.config();
+    config.hooks = fault.clone();
+    let host = start_when_free(config).await?;
     let outcome = async {
         let run_id = started(&host, &project, "s1").await?;
+        *fault.project.lock().map_err(|e| e.to_string())? = Some(query(
+            &project,
+            &format!("SELECT project_id FROM runs WHERE run_id = '{run_id}'"),
+        )?);
         exec(
             &project,
             &format!(
