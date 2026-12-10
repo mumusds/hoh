@@ -63,6 +63,22 @@ PER_ROW = ('outbox_by_kind_recipient_state',)
 NOTICE_UNSETTLED = 'BACKFILL_NOTICE_UNSETTLED'
 # Event kinds that mean the candidate dispatched or ran an Attempt.
 DISPATCH_KINDS = ('schedule.round', 'attempt.created', 'attempt.moved', 'candidate_ready', 'verification.attempt_started')
+# M4-T10 S1 (AC-064-01 "新增控制/reconcile事件单列", lead ruling Q1 A): the rows of the control Runs the release probe
+# started on the normal clone, by their exact recorded ids, are counted apart from the fixture's state counts. Only the
+# tables a Run's own rows live in: attempts, effects and artifacts are never excluded, so an Attempt of a control Run
+# still fails quiescence. With no control Run every statement and every output is the one before S1.
+CONTROL_STATE_COUNTS = {
+    'runs_by_state': "SELECT state, count(*) FROM runs WHERE run_id NOT IN ({ids}) GROUP BY state ORDER BY state",
+    'tasks_by_role_state': "SELECT role, state, count(*) FROM tasks WHERE run_id NOT IN ({ids}) "
+                           "GROUP BY role, state ORDER BY role, state",
+    'tasks_by_run_state': "SELECT r.state, t.state, count(*) FROM tasks t JOIN runs r ON r.run_id = t.run_id "
+                          "WHERE t.run_id NOT IN ({ids}) GROUP BY 1, 2 ORDER BY 1, 2",
+    'candidates_by_state': "SELECT state, count(*) FROM candidates WHERE run_id NOT IN ({ids}) "
+                           "GROUP BY state ORDER BY state",
+    'reports_by_role_status_state': "SELECT role, status, state, count(*) FROM independent_reports "
+                                    "WHERE run_id NOT IN ({ids}) GROUP BY role, status, state ORDER BY role, status, state",
+}
+CONTROL_TABLES = ('runs', 'tasks', 'candidates', 'independent_reports', 'iterations', 'commands', 'outbox')
 
 
 class ReadbackError(Exception):
@@ -156,10 +172,19 @@ def object_files(objects):
     return sorted(out)
 
 
-def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable'):
-    """The readback fields from rows, authoritative rows only (seq <= `max_seq`)."""
+def sql_ids(ids):
+    """The exact ids as one SQL list of string literals (each quote doubled)."""
+    if not ids or any(not isinstance(i, str) or not i for i in ids):
+        raise ValueError('control run ids must be non-empty strings')
+    return ', '.join("'" + i.replace("'", "''") + "'" for i in sorted(ids))
+
+
+def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable', control_runs=frozenset()):
+    """The readback fields from rows, authoritative rows only (seq <= `max_seq`); the rows of `control_runs` (exact
+    ids) left out of the Run-owned state counts (CONTROL_STATE_COUNTS), none when it is empty."""
     m = int(max_seq)
     q = lambda sql: select(helper, db, sql, mode)
+    ids = sql_ids(control_runs) if control_runs else None
     out = {}
     out['header'], out['user_version'] = header(db)
     out['schema'] = q("SELECT type, name, tbl_name FROM sqlite_master ORDER BY type, name")
@@ -174,7 +199,7 @@ def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable'
     out['events_sequence'] = sequence[0][0] if sequence else None
     out['events_by_kind'] = counts(q(f'SELECT kind, count(*) FROM events WHERE seq <= {m} GROUP BY kind ORDER BY kind'))
     for name, sql in STATE_COUNTS.items():
-        out[name] = counts(q(sql))
+        out[name] = counts(q(CONTROL_STATE_COUNTS[name].format(ids=ids) if ids and name in CONTROL_STATE_COUNTS else sql))
     out['outbox_by_kind_recipient_state'] = counts(q(
         "SELECT coalesce(e.kind, 'no-event'), o.recipient_role, o.state, count(*) FROM outbox o "
         f"LEFT JOIN events e ON e.seq = o.event_seq WHERE o.event_seq <= {m} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"))
@@ -194,7 +219,8 @@ def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable'
     out['iteration_rows_unclosed'] = q(
         "SELECT i.iteration_id, i.run_id, i.number FROM iterations i WHERE NOT EXISTS (SELECT 1 FROM events e "
         f"WHERE e.kind = 'iteration.completed' AND e.seq <= {m} AND e.run_id = i.run_id "
-        "AND json_extract(e.payload_json, '$.iteration') = i.number) ORDER BY i.run_id, i.number")
+        "AND json_extract(e.payload_json, '$.iteration') = i.number) "
+        + (f"AND i.run_id NOT IN ({ids}) " if ids else '') + "ORDER BY i.run_id, i.number")
     out['fixture_attempts'] = q(
         "WITH f AS MATERIALIZED (SELECT json_extract(payload_json, '$.attempt_id') AS attempt_id, count(*) AS rows, "
         "sum(octet_length(event_id) + octet_length(kind) + octet_length(payload_json)) AS bytes, min(seq) AS first_seq, "
@@ -358,11 +384,14 @@ def outbox_changes(before, outbox, receipts, runs):
     return bad, [settled[m] for m in sorted(settled)]
 
 
-def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable', *, before):
+def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable', *, before, control_runs=frozenset()):
     """An upgraded clone against the fixture's readback and the clone's own outbox snapshot `before`
-    (`outbox_before`): (mismatches [{code, field, expected, actual}], facts)."""
+    (`outbox_before`): (mismatches [{code, field, expected, actual}], facts). With `control_runs` (the exact ids the
+    release probe recorded) their Run-owned rows are counted apart (facts['control']): left out of the state counts,
+    their new outbox rows and the receipts of those rows listed instead of compared; their events after H listed by
+    kind (the total stays in events_after_upgrade_by_kind). Attempts are never left out."""
     m = manifest_readback['max_seq']
-    now = fixture_fields(helper, db, objects, m, ranges, mode)
+    now = fixture_fields(helper, db, objects, m, ranges, mode, control_runs=control_runs)
     bad = []
     authoritative = [k for k in manifest_readback if k not in FILE_FIELDS + NOT_JUDGED + PER_ROW and k != 'objects']
     for name, a, b in compare(manifest_readback, now, authoritative):
@@ -385,20 +414,48 @@ def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable
     if new_attempts:
         bad.append({'code': 'FIXTURE_NOT_QUIESCENT', 'field': 'attempts', 'expected': 0, 'actual': new_attempts})
     runs = {run: state for run, state in q('SELECT run_id, state FROM runs')}
-    changes, settled = outbox_changes(before, rows_of(helper, db, OUTBOX_ROWS, mode),
-                                      rows_of(helper, db, RECEIPT_ROWS, mode), runs)
+    outbox, receipts = rows_of(helper, db, OUTBOX_ROWS, mode), rows_of(helper, db, RECEIPT_ROWS, mode)
+    apart = None
+    if control_runs:
+        outbox, receipts, apart = control_apart(helper, db, mode, m, before, outbox, receipts, control_runs)
+    changes, settled = outbox_changes(before, outbox, receipts, runs)
     bad += changes
     facts = {'max_seq_before': m, 'events_after_upgrade_by_kind': added,
              'outbox_rows_before': len(before['outbox']), 'outbox_settled': settled,
              'object_files_after': now['objects']['files'], 'object_files_before': objects_before['files'],
              'unregistered_after': now['objects']['unregistered']}
+    if apart is not None:
+        facts['control'] = apart
     return bad, facts
 
 
-def index_digest(helper, db, h, mode='--immutable'):
-    """Digest of the UI index tables' rows at H, per table and overall, and ui_event_index's coverage of 1..H."""
+def control_apart(helper, db, mode, m, before, outbox, receipts, control_runs):
+    """The control Runs' rows apart (M4-T10 S1): (outbox rows to compare, receipts to compare, listed). Only outbox rows
+    new since the snapshot and naming a control Run, and the receipts of exactly those rows, leave the comparison; a
+    changed or missing fixture row still fails it."""
+    ids = sql_ids(control_runs)
+    was = {r['message_id'] for r in before['outbox']}
+    own = sorted(r['message_id'] for r in outbox if r['message_id'] not in was and r['run_id'] in control_runs)
+    kept_outbox = [r for r in outbox if r['message_id'] not in own]
+    kept_receipts = [r for r in receipts if r['message_id'] not in own]
+    q = lambda sql: select(helper, db, sql, mode)
+    rows = {t: q(f'SELECT count(*) FROM "{t}" WHERE run_id IN ({ids})')[0][0] for t in CONTROL_TABLES}
+    rows['receipts'] = len(receipts) - len(kept_receipts)
+    rows['events'] = q(f'SELECT count(*) FROM events WHERE run_id IN ({ids})')[0][0]
+    events = counts(q(f'SELECT kind, count(*) FROM events WHERE seq > {int(m)} AND run_id IN ({ids}) '
+                      'GROUP BY kind ORDER BY kind'))
+    return kept_outbox, kept_receipts, {'runs': sorted(control_runs), 'events_by_kind': events, 'rows': rows,
+                                        'outbox': own}
+
+
+def index_digest(helper, db, h, mode='--immutable', control_runs=frozenset()):
+    """Digest of the UI index tables' rows at H, per table and overall, and ui_event_index's coverage of 1..H. With
+    `control_runs` (M4-T10 S1) the rows naming one of those exact Run ids are left out of every table with a run_id
+    column and counted per table (`control_rows`); with none every statement and the result are the ones before S1."""
     q = lambda sql: select(helper, db, sql, mode)
     h = int(h)
+    ids = sql_ids(control_runs) if control_runs else None
+    apart = {}
     tables = [r[0] for r in q("SELECT name FROM sqlite_master WHERE type = 'table' AND (name LIKE 'ui\\_%' ESCAPE '\\' "
                               "OR name LIKE 'public\\_%' ESCAPE '\\') ORDER BY name")]
     per = {}
@@ -408,6 +465,9 @@ def index_digest(helper, db, h, mode='--immutable'):
         quoted = name.replace('"', '""')
         columns, _ = select(helper, db, f'SELECT * FROM "{quoted}" LIMIT 0', mode, columns=True)
         where = f' WHERE seq <= {h}' if 'seq' in columns else ''
+        if ids and 'run_id' in columns:
+            where += (' AND' if where else ' WHERE') + f' run_id NOT IN ({ids})'
+            apart[name] = q(f'SELECT count(*) FROM "{quoted}" WHERE run_id IN ({ids})')[0][0]
         rows = q(f'SELECT * FROM "{quoted}"{where}')
         lines = sorted(json.dumps(r, separators=(',', ':')) + '\n' for r in rows)
         per[name] = {'rows': len(rows), 'sha256': sha256_hex(''.join(lines).encode())}
@@ -417,9 +477,12 @@ def index_digest(helper, db, h, mode='--immutable'):
     indexed = q(f'SELECT count(*), count(DISTINCT seq) FROM ui_event_index WHERE seq <= {h} '
                 'AND generation = (SELECT generation FROM ui_index_generations WHERE active = 1)')[0]
     overall = sha256_hex(json.dumps(per, sort_keys=True).encode())
-    return {'h': h, 'tables': per, 'digest': overall, 'active': generation, 'events': events,
-            'indexed': indexed[0], 'indexed_distinct': indexed[1],
-            'complete': bool(generation) and indexed[0] == indexed[1] == events}
+    out = {'h': h, 'tables': per, 'digest': overall, 'active': generation, 'events': events,
+           'indexed': indexed[0], 'indexed_distinct': indexed[1],
+           'complete': bool(generation) and indexed[0] == indexed[1] == events}
+    if ids:
+        out['control_rows'] = apart
+    return out
 
 
 def attempt_registrations(helper, db, mode='--readonly', timeout=REGISTRATIONS_S):
