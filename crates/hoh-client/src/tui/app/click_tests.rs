@@ -254,8 +254,21 @@ fn row_of(painted: &[(u16, usize)], k: usize) -> u16 {
         .unwrap_or_else(|| panic!("block {k} is not painted: {painted:?}"))
 }
 
+/// Every cell of `rect`, left to right, top to bottom.
+fn rect_cells(rect: ratatui::layout::Rect) -> Vec<(u16, u16)> {
+    let mut cells = Vec::new();
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            cells.push((x, y));
+        }
+    }
+    cells
+}
+
 /// The rects of the standard, compact and narrow frames are the rows each painted: column 0 and the last column of
-/// every painted row hit its block, and no other row hits anything.
+/// every painted row hit its block, and no other row hits anything. A 160-column frame with 分屏 on is three
+/// columns: the hit map stays on the first, and every cell of the other two is nothing (a click there selects
+/// nothing).
 #[test]
 fn s3c_hit_map_rects_are_the_painted_rows_standard_compact_and_narrow() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -285,6 +298,55 @@ fn s3c_hit_map_rects_are_the_painted_rows_standard_compact_and_narrow() {
             }
         }
     }
+    // 160 columns and 分屏: three columns. The side columns are not `main`, so none of their cells is a block, and a
+    // click there does not select one (S3C-R-101; a hit map as wide as the whole body would).
+    let mut split = timeline(dir.path(), true, &[3, 3, 40, 3, 3, 3]);
+    for k in palette_keys(Action::Split) {
+        assert_eq!(split.key(k), None);
+    }
+    let rows = draw(&split, 160, 32);
+    let (main, extras) = {
+        let frame = split.frame_body.borrow();
+        assert_eq!(frame.class, FrameClass::Standard, "160x32");
+        (
+            frame.main,
+            frame
+                .extras
+                .iter()
+                .map(|(rect, _)| *rect)
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        extras.len(),
+        2,
+        "160x32 with 分屏 is three columns: {extras:?}"
+    );
+    assert!(
+        extras
+            .iter()
+            .all(|rect| rect.x >= main.right() && rect.width > 0),
+        "side columns sit past main {main:?}: {extras:?}"
+    );
+    let side: Vec<(u16, u16)> = extras.iter().copied().flat_map(rect_cells).collect();
+    assert!(side.len() > 64, "the side columns have cells: {extras:?}");
+    for (x, y) in &side {
+        assert_eq!(
+            split.hit(*x, *y),
+            Target::Nothing,
+            "side column ({x}, {y}) main={main:?}"
+        );
+    }
+    let selected = anchor(&split);
+    let mut at = Instant::now();
+    for (x, y) in &side {
+        at += ms(1000);
+        single(&mut split, *x, *y, at);
+    }
+    assert_eq!(anchor(&split), selected, "a click in a side column");
+    assert_eq!(detail(&split), None, "a click in a side column");
+    assert_eq!(gets(&mut split), 0, "a click in a side column");
+    let _ = painted_rows(&split, &rows, "160x32 split");
 }
 
 /// A 1×1 frame (and any frame without a body row) paints no block row and has no hit; a click there does nothing.
@@ -429,6 +491,87 @@ fn s3c_click_under_a_covering_layer_goes_to_the_layer() {
     assert_eq!(anchor(&app).as_deref(), Some("id-4"), "the stale frame");
     assert_eq!(app.stack.last(), Some(&Layer::Palette));
     assert_eq!(gets(&mut app), 0);
+    // The cover is wider than `main`: a compact frame's top bar (y = 0) and a split frame's side columns. A covering
+    // layer owns both (S3C-R-101). The geometry is the frame's, not `hit`'s.
+    let mut covered = timeline(dir.path(), true, &[3, 3, 3, 3, 3, 3]);
+    for k in palette_keys(Action::Split) {
+        assert_eq!(covered.key(k), None);
+    }
+    assert_eq!(
+        covered.key(with(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+        None
+    );
+    assert_eq!(covered.stack.last(), Some(&Layer::Palette));
+    let _ = draw(&covered, 79, 24);
+    {
+        let frame = covered.frame_body.borrow();
+        assert_eq!(frame.class, FrameClass::Compact, "79x24");
+        assert_eq!(frame.covered_by, Some(Layer::Palette));
+        let top = ratatui::layout::Position { x: 0, y: 0 };
+        assert!(frame.cover.contains(top), "the top bar is inside the cover");
+        assert!(
+            !frame.main.contains(top),
+            "the top bar is outside main {:?}",
+            frame.main
+        );
+    }
+    for x in 0..79 {
+        assert_eq!(
+            covered.hit(x, 0),
+            Target::Layer(Layer::Palette),
+            "compact top bar ({x}, 0)"
+        );
+    }
+    at += ms(1000);
+    single(&mut covered, 0, 0, at);
+    assert_eq!(anchor(&covered).as_deref(), Some("id-1"), "compact top bar");
+    assert_eq!(covered.stack.last(), Some(&Layer::Palette));
+    assert_eq!(gets(&mut covered), 0, "compact top bar");
+    let _ = draw(&covered, 160, 32);
+    let side = {
+        let frame = covered.frame_body.borrow();
+        assert_eq!(frame.class, FrameClass::Standard, "160x32");
+        assert_eq!(frame.covered_by, Some(Layer::Palette));
+        let extras: Vec<_> = frame.extras.iter().map(|(rect, _)| *rect).collect();
+        assert_eq!(extras.len(), 2, "split side columns: {extras:?}");
+        let mut cells = Vec::new();
+        for rect in extras {
+            assert!(
+                frame.cover.contains(ratatui::layout::Position {
+                    x: rect.x,
+                    y: rect.y
+                }),
+                "a side column is inside the cover: {rect:?}"
+            );
+            assert!(
+                !frame.main.contains(ratatui::layout::Position {
+                    x: rect.x,
+                    y: rect.y
+                }),
+                "a side column is outside main {:?}: {rect:?}",
+                frame.main
+            );
+            cells.extend(rect_cells(rect));
+        }
+        cells
+    };
+    assert!(!side.is_empty(), "the side columns have cells");
+    for (x, y) in &side {
+        assert_eq!(
+            covered.hit(*x, *y),
+            Target::Layer(Layer::Palette),
+            "split side column ({x}, {y})"
+        );
+    }
+    at += ms(1000);
+    single(&mut covered, side[0].0, side[0].1, at);
+    assert_eq!(
+        anchor(&covered).as_deref(),
+        Some("id-1"),
+        "split side column"
+    );
+    assert_eq!(covered.stack.last(), Some(&Layer::Palette));
+    assert_eq!(gets(&mut covered), 0, "split side column");
 }
 
 /// A click on a list row is the Select that Up/Down/Home/End make: the same block state (selection, offset,
@@ -534,9 +677,9 @@ fn s3c_double_click_acts_exactly_once_and_never_toggles_back() {
     );
 }
 
-/// 399 and 400 ms make a double click, 401 ms two single clicks; the second press on another block, or after a drag
-/// or another button, is a single click; a release or a move between the presses keeps the pair; a cell of drift
-/// inside the same block still pairs.
+/// 399 and 400 ms make a double click, 401 ms two single clicks; the second press on another block, or after a drag,
+/// another button, a key or a paste, is a single click; a release or a move between the presses keeps the pair; a
+/// cell of drift inside the same block still pairs.
 #[test]
 fn s3c_double_click_interval_and_target_bounds() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -582,7 +725,7 @@ fn s3c_double_click_interval_and_target_bounds() {
         assert_eq!(detail(&app), None, "{between:?}");
         assert_eq!(gets(&mut app), 0, "{between:?}");
     }
-    // A release, a move or the wheel between them keeps it.
+    // A release or a move between them keeps it.
     let (mut app, painted) = open();
     let y = row_of(&painted, 4);
     press(&mut app, 3, y, t0);
@@ -596,6 +739,64 @@ fn s3c_double_click_interval_and_target_bounds() {
     press(&mut app, 3, y, t0 + ms(100));
     assert_eq!(detail(&app).as_deref(), Some("id-4"));
     assert_eq!(gets(&mut app), 1);
+    // A key or a paste between the two presses ends the pair (S3C-R-100): the second press is a single click. It
+    // selects the row, opens no detail and reads nothing. Down moves the selection first; Enter opens the detail
+    // and Esc closes it; Ctrl+P opens the palette and Esc closes it.
+    for (label, between) in [
+        ("down", vec![key(KeyCode::Down)]),
+        ("enter-esc", vec![key(KeyCode::Enter), key(KeyCode::Esc)]),
+        (
+            "palette-esc",
+            vec![
+                with(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                key(KeyCode::Esc),
+            ],
+        ),
+    ] {
+        let (mut app, painted) = open();
+        let y = row_of(&painted, 4);
+        press(&mut app, 3, y, t0);
+        for k in between {
+            assert_eq!(app.key(k), None, "{label}");
+        }
+        if label == "enter-esc" {
+            assert_eq!(gets(&mut app), 1, "{label}: Enter reads once");
+            assert_eq!(detail(&app), None, "{label}: Esc closed it");
+        }
+        press(&mut app, 3, y, t0 + ms(200));
+        assert_eq!(
+            anchor(&app).as_deref(),
+            Some("id-4"),
+            "{label}: the second press selects"
+        );
+        assert_eq!(
+            detail(&app),
+            None,
+            "{label}: the second press is a single click"
+        );
+        assert_eq!(gets(&mut app), 0, "{label}: a single click reads nothing");
+    }
+    let (mut app, painted) = open();
+    let y = row_of(&painted, 4);
+    press(&mut app, 3, y, t0);
+    app.paste("pasted");
+    press(&mut app, 3, y, t0 + ms(200));
+    assert_eq!(
+        anchor(&app).as_deref(),
+        Some("id-4"),
+        "paste: the second press selects"
+    );
+    assert_eq!(
+        detail(&app),
+        None,
+        "paste: the second press is a single click"
+    );
+    assert_eq!(gets(&mut app), 0, "paste: a single click reads nothing");
+    assert_eq!(
+        app.editor.text(),
+        "hi",
+        "a paste on the Timeline changes no draft"
+    );
     // Two rows of one block, a column apart: the same target.
     let (mut app, painted) = open();
     let rows: Vec<u16> = painted
@@ -914,6 +1115,78 @@ fn openers() -> Vec<(String, Opener)> {
             app
         }),
     ));
+    // Keybindings needs a project directory: `App::new` leaves `root` empty, and the action then only shows a notice.
+    list.push((
+        "keybindings".into(),
+        Box::new(|dir, armed| {
+            let mut app = App::open(dir).with_global_root(None);
+            app.attach("R", "RUNNING");
+            typed(&mut app, "甲");
+            if !armed {
+                assert_eq!(app.key(key(KeyCode::Esc)), None);
+            }
+            for k in palette_keys(Action::KeybindingsEdit) {
+                assert_eq!(app.key(k), None);
+            }
+            assert!(
+                app.stack.contains(&Layer::Keybindings),
+                "App::open's project dir opens the binding editor: {:?}",
+                app.stack
+            );
+            let _ = app.take_requests();
+            app
+        }),
+    ));
+    // Two roles on the same agent: `@claude` resolves to the target picker.
+    list.push((
+        "target picker".into(),
+        Box::new(|dir, _armed| {
+            let mut app = workspace(dir, "RUNNING", true);
+            assert_eq!(
+                app.key(with(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                None
+            );
+            app.projection(&serde_json::json!({
+                "state": "RUNNING",
+                "projection": {"mode": "BUILD", "team": [
+                    {"role": "commander", "agent": "codex", "role_epoch": 3, "session_id": "s-commander"},
+                    {"role": "cto", "agent": "claude", "role_epoch": 1, "session_id": "s-cto"},
+                    {"role": "developer", "agent": "claude", "role_epoch": 2, "session_id": "s-developer"}
+                ]}
+            }));
+            app.paste("@claude draft");
+            assert_eq!(app.key(key(KeyCode::Enter)), None);
+            let held = app.take_held_requests();
+            assert_eq!(held.len(), 1, "the @claude submit waits on a resolution");
+            let id = held[0].0.clone();
+            app.target(&id, "claude", "draft", "@claude draft", false);
+            assert!(
+                app.stack.contains(&Layer::Target),
+                "two claude roles open the picker: {:?}",
+                app.stack
+            );
+            app
+        }),
+    ));
+    // 1×1 Ctrl+P is the diagnosis, not the palette.
+    list.push((
+        "diagnosis".into(),
+        Box::new(|dir, armed| {
+            let mut app = workspace(dir, "RUNNING", armed);
+            let _ = draw(&app, 1, 1);
+            assert_eq!(
+                app.key(with(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+                None
+            );
+            assert_eq!(
+                app.stack.last(),
+                Some(&Layer::Diagnosis),
+                "a 1×1 Ctrl+P opens the diagnosis: {:?}",
+                app.stack
+            );
+            app
+        }),
+    ));
     list
 }
 
@@ -963,6 +1236,7 @@ fn s3c_click_sweep_keeps_every_layer_invariant() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut at = Instant::now();
     let (mut states, mut clicks, mut acted) = (0, 0, 0);
+    let mut opened: BTreeSet<String> = BTreeSet::new();
     for (name, open) in openers() {
         for armed in [true, false] {
             for (width, height) in [(100, 24), (79, 24)] {
@@ -976,16 +1250,32 @@ fn s3c_click_sweep_keeps_every_layer_invariant() {
                     app
                 };
                 let mut app = fresh();
+                for layer in &app.stack {
+                    opened.insert(format!("{layer:?}"));
+                }
                 let what = format!("{name} armed={armed} {width}x{height}");
                 let before = kept(&app);
                 let mut shown = draw(&app, width, height);
                 states += 1;
                 for (x, y) in sample_cells(&app) {
                     for twice in [false, true] {
+                        // Whether the cell is a row of `main` is the frame's rectangle, not `hit`'s answer
+                        // (S3C-R-101: `hit` must not be the oracle for its own geometry).
+                        let inside_main = app
+                            .frame_body
+                            .borrow()
+                            .main
+                            .contains(ratatui::layout::Position { x, y });
                         let target = app.hit(x, y);
                         let list = app.timeline_active()
                             && app.stack.last() == Some(&Layer::Body)
                             && detail(&app).is_none();
+                        if list && matches!(target, Target::Block(_)) {
+                            assert!(
+                                inside_main,
+                                "{what} ({x}, {y}): a block hit is a cell of main, read off the frame"
+                            );
+                        }
                         let selected = anchor(&app);
                         at += ms(1000);
                         if twice {
@@ -1000,7 +1290,7 @@ fn s3c_click_sweep_keeps_every_layer_invariant() {
                         let sinks = std::mem::take(&mut *app.closed_sinks.borrow_mut());
                         assert!(sinks.is_empty(), "{cell}: editor sinks {sinks:?}");
                         let reads = gets(&mut app);
-                        let on_row = list && matches!(target, Target::Block(_));
+                        let on_row = list && inside_main && matches!(target, Target::Block(_));
                         if on_row {
                             acted += 1;
                             let Target::Block(id) = &target else {
@@ -1027,7 +1317,36 @@ fn s3c_click_sweep_keeps_every_layer_invariant() {
         }
     }
     eprintln!("s3c sweep: {states} states, {clicks} clicks, {acted} on Timeline list rows");
+    eprintln!("s3c sweep layers: {opened:?}");
     assert!(states > 80, "{states} states");
     assert!(clicks > 5000, "{clicks} clicks");
     assert!(acted > 20, "{acted} clicks on Timeline rows");
+    let every_layer = [
+        "Baseline",
+        "Body",
+        "Detach",
+        "Diagnosis",
+        "Drawer",
+        "Focus",
+        "Keybindings",
+        "ListSearch",
+        "Palette",
+        "Question",
+        "RejectNote",
+        "RunPicker",
+        "Search",
+        "Settings",
+        "Slash",
+        "Status",
+        "Target",
+        "Team",
+    ];
+    let missing: Vec<&str> = every_layer
+        .into_iter()
+        .filter(|layer| !opened.contains(*layer))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "layers not opened: {missing:?}; opened {opened:?}"
+    );
 }
