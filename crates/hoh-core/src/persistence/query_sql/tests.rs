@@ -1595,11 +1595,15 @@ fn cr053_s3_transaction_shape_negatives_each_have_their_own_reason() {
     assert!(wrong.is_empty(), "incorrect refusals: {wrong:?}");
 }
 
-/// M4-T10 S1 (lead ruling Q8): the golden copy of the registered timeline statements the release probe EXPLAINs on the
-/// stopped normal clone, scripts/product/m4measure/timeline-register.json, equals REGISTER: each statement's id, SQL
-/// text, named indexes and expected SEARCH lines. A changed statement fails here until the golden file is regenerated
-/// on purpose from REGISTER (the JSON this test prints). The path is relative to the package root, cargo test's working
-/// directory.
+/// M4-T10 S1 (lead ruling Q8; fix round 1, T10S1-R-205): the golden copy of the registered statements one timeline
+/// request runs, which the release probe EXPLAINs on the stopped normal clone,
+/// scripts/product/m4measure/timeline-register.json, equals REGISTER: each statement's id, SQL text, named indexes and
+/// expected SEARCH lines. The statements: the page itself (fetch_window: TimelineRun, TimelineIteration,
+/// TimelineAttempt) and the helpers of the same request (timeline.rs query_in_tx: Watermark, RunExists,
+/// ServingGeneration; validate_cross_run: IterationRun, LegacyIterationRun, AttemptRun; fetch_window's iteration
+/// interval: IterationRange; ui.rs tail_hidden_counted: TailKind, TailResumed, TailReconcile), the same list as
+/// scale_judge.EXPLAIN_REQUIRED. A changed statement fails here until the golden file is regenerated on purpose from
+/// REGISTER (the JSON this test prints). The path is relative to the package root, cargo test's working directory.
 #[test]
 fn t10s1_timeline_register_matches_the_golden_file() -> R {
     const GOLDEN: &str = "../../scripts/product/m4measure/timeline-register.json";
@@ -1608,6 +1612,16 @@ fn t10s1_timeline_register_matches_the_golden_file() -> R {
         StmtId::TimelineRun,
         StmtId::TimelineIteration,
         StmtId::TimelineAttempt,
+        StmtId::Watermark,
+        StmtId::RunExists,
+        StmtId::ServingGeneration,
+        StmtId::IterationRun,
+        StmtId::LegacyIterationRun,
+        StmtId::AttemptRun,
+        StmtId::IterationRange,
+        StmtId::TailKind,
+        StmtId::TailResumed,
+        StmtId::TailReconcile,
     ] {
         let path = REGISTER
             .iter()

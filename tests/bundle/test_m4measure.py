@@ -8480,6 +8480,11 @@ class T10S1Paging(unittest.TestCase):
 S1_REGISTER={'TimelineRun':{'sql':'SELECT ...','indexes':['ui4_events_run_seq','INTEGER PRIMARY KEY'],
              'searches':['SEARCH i USING INDEX ui4_events_run_seq (generation=? AND run_id=? AND seq>? AND seq<?)',
                          'SEARCH e USING INTEGER PRIMARY KEY (rowid=?)']}}
+# T10S1-R-205: every statement one timeline request runs (scale_judge.EXPLAIN_REQUIRED), each with its own index.
+S1_STATEMENTS=('AttemptRun','IterationRange','IterationRun','LegacyIterationRun','RunExists','ServingGeneration','TailKind',
+               'TailReconcile','TailResumed','TimelineAttempt','TimelineIteration','TimelineRun','Watermark')
+S1_REGISTER.update({s:{'sql':f'SELECT {s}','indexes':[f'ix_{s}'],'searches':[f'SEARCH t USING INDEX ix_{s} (k=?)']}
+                    for s in S1_STATEMENTS if s!='TimelineRun'})
 
 class T10S1Explain(unittest.TestCase):
     """Clause (4), EXPLAIN: each registered statement's plan on the stopped clone names its indexes, no SCAN."""
@@ -8487,7 +8492,9 @@ class T10S1Explain(unittest.TestCase):
         import scale_judge
         return scale_judge.explain_clause(plans,register)
     def plans(self):
-        return {'TimelineRun':list(S1_REGISTER['TimelineRun']['searches'])+['SEARCH r USING INDEX x (generation=?) LEFT-JOIN']}
+        plans={s:list(e['searches']) for s,e in S1_REGISTER.items()}
+        plans['TimelineRun'].append('SEARCH r USING INDEX x (generation=?) LEFT-JOIN')
+        return plans
     def test_s1_explain_named_index_passes(self):
         got=self.judge(self.plans())
         self.assertEqual(got['status'],'PASS',got)
@@ -8498,7 +8505,7 @@ class T10S1Explain(unittest.TestCase):
     def test_s1_explain_another_index_fails(self):
         plans=self.plans();plans['TimelineRun'][0]=plans['TimelineRun'][0].replace('ui4_events_run_seq','ui_events_effective_kind_h')
         self.assertEqual(self.judge(plans)['reason'],'EXPLAIN_INDEX')
-        reg={'TimelineRun':dict(S1_REGISTER['TimelineRun'],indexes=['ui4_events_attempt_seq'])}
+        reg=dict(S1_REGISTER,TimelineRun=dict(S1_REGISTER['TimelineRun'],indexes=['ui4_events_attempt_seq']))
         self.assertEqual(self.judge(self.plans(),reg)['reason'],'EXPLAIN_INDEX')
     def test_s1_explain_missing_statement_fails(self):
         self.assertEqual(self.judge({})['reason'],'EXPLAIN_MISSING')
@@ -8755,8 +8762,11 @@ class T10S1Probe(unittest.TestCase):
     helper): only the release entry's normal clone gets a probe, its failures are recorded and never raised, queries
     start only after a ready getRun, its parts stop at their own bounds and record the truncation, and one scale
     subrecord binds its raw files."""
-    REGISTER={'TimelineRun':{'sql':'SELECT run','indexes':['ui4_events_run_seq'],
-                             'searches':['SEARCH i USING INDEX ui4_events_run_seq (generation=? AND run_id=? AND seq>? AND seq<?)']}}
+    REGISTER=dict({'TimelineRun':{'sql':'SELECT run','indexes':['ui4_events_run_seq'],
+                                  'searches':['SEARCH i USING INDEX ui4_events_run_seq (generation=? AND run_id=? AND seq>? AND seq<?)']}},
+                  **{s:{'sql':f'SELECT {s}','indexes':[f'ix_{s}'],'searches':[f'SEARCH t USING INDEX ix_{s} (k=?)']}
+                     for s in ('AttemptRun','IterationRange','IterationRun','LegacyIterationRun','RunExists','ServingGeneration',
+                               'TailKind','TailReconcile','TailResumed','TimelineAttempt','TimelineIteration','Watermark')})
     def golden(self):
         p=tmpdir(self)/'timeline-register.json';p.write_text(json.dumps(self.REGISTER));return p
     def standin(self,script='exec sleep 60'):
@@ -9487,5 +9497,34 @@ class T10S1ReadyFailures(unittest.TestCase):
         for pages in (inputs[:1],inputs[:20],inputs+inputs[:1]):
             got=scale_judge.paging_clause(chains,ref,errors,pages,False,S1_RUNS)
             self.assertEqual(got['reason'],'PAGING_INPUTS',len(pages))
+
+# ---- M4-T10 S1 fix round 1: EXPLAIN of every statement one timeline request runs (T10S1-R-205). ----
+class T10S1ExplainSet(unittest.TestCase):
+    """T10S1-R-205: the golden register holds every statement one timeline request runs (the page and its helper
+    statements); explain_clause requires each of them and no temporary B-tree in any plan."""
+    def judge(self,plans,register=S1_REGISTER):
+        import scale_judge
+        return scale_judge.explain_clause(plans,register)
+    def plans(self):
+        return {s:list(e['searches']) for s,e in S1_REGISTER.items()}
+    def test_s1_explain_needs_every_statement_of_a_timeline_request(self):
+        self.assertEqual(self.judge(self.plans())['status'],'PASS')
+        for missing in ('Watermark','RunExists','ServingGeneration','TailKind','IterationRange','AttemptRun'):
+            reg={s:e for s,e in S1_REGISTER.items() if s!=missing};plans={s:p for s,p in self.plans().items() if s!=missing}
+            got=self.judge(plans,reg)
+            self.assertEqual((got['reason'],got['statements']),('EXPLAIN_MISSING',[missing]),missing)
+    def test_s1_explain_a_temporary_btree_fails(self):
+        for stmt in ('TimelineRun','TailResumed'):
+            for line in ('USE TEMP B-TREE FOR ORDER BY','USE TEMP B-TREE FOR GROUP BY','USE TEMP B-TREE FOR DISTINCT'):
+                plans=self.plans();plans[stmt].append(line)
+                got=self.judge(plans)
+                self.assertEqual((got['reason'],got['statement']),('EXPLAIN_TEMP_BTREE',stmt),line)
+    def test_s1_the_golden_register_holds_exactly_the_required_statements(self):
+        import scale_judge
+        golden=json.loads((PKG/'timeline-register.json').read_text())
+        self.assertEqual(sorted(golden),sorted(scale_judge.EXPLAIN_REQUIRED))
+        self.assertEqual(sorted(scale_judge.EXPLAIN_REQUIRED),sorted(S1_STATEMENTS))
+        for stmt,entry in golden.items():
+            self.assertTrue(entry['sql'] and entry['searches'] and all(s.startswith('SEARCH ') for s in entry['searches']),stmt)
 
 if __name__=='__main__':unittest.main()
