@@ -20,6 +20,7 @@ pub struct ObjectScan {
     grace: Duration,
     candidates: Vec<Entry>,
     diagnostics: Vec<String>,
+    pending_list: Vec<String>,
     mark: Mark,
     checked: Option<(u64, i64)>,
 }
@@ -134,6 +135,8 @@ struct Discovery {
     diagnostics: Vec<String>,
     /// Retained objects whose diagnostic this process listed in an earlier round (M4T03S4-208).
     listed_before: usize,
+    /// Full lines recorded as listed only after this round's report is delivered (LOW9-R-101).
+    pending_list: Vec<String>,
 }
 /// Diagnostics of this process, per project: an unregistered or damaged object stays across the hourly rounds
 /// and would repeat its line every hour and at every start. It is listed once in full, then only counted.
@@ -141,18 +144,31 @@ static LISTED: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, std::collections::HashSet<String>>>,
 > = std::sync::OnceLock::new();
 fn retain(result: &mut Discovery, project: &Path, line: String) {
+    let listed = LISTED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if listed.get(project).is_some_and(|set| set.contains(&line)) {
+        result.listed_before += 1;
+    } else {
+        // Not recorded yet: a dropped scan or a failed sweep must still list this path next time.
+        result.diagnostics.push(line.clone());
+        result.pending_list.push(line);
+    }
+}
+
+/// The report carrying `lines` was delivered. Later rounds of this process only count them.
+fn note_delivered(project: &Path, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
     let mut listed = LISTED
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if listed
-        .entry(project.to_owned())
-        .or_default()
-        .insert(line.clone())
-    {
-        result.diagnostics.push(line);
-    } else {
-        result.listed_before += 1;
+    let set = listed.entry(project.to_owned()).or_default();
+    for line in lines {
+        set.insert(line.clone());
     }
 }
 fn discover(
@@ -169,6 +185,7 @@ fn discover(
         // The closure's own diagnostics are reported by the sweep from the closure itself (M4T03S4-203).
         diagnostics: Vec::new(),
         listed_before: 0,
+        pending_list: Vec::new(),
     };
     if closure.diagnostics.is_empty() {
         for dir in directories(project)? {
@@ -323,6 +340,7 @@ pub(in crate::persistence) fn scan(
         grace,
         candidates: files.candidates,
         diagnostics: files.diagnostics,
+        pending_list: files.pending_list,
         mark,
         checked: None,
     };
@@ -357,6 +375,8 @@ pub(in crate::persistence) fn sweep(
         scan.candidates.clear();
         report.diagnostics.push("object roots may have changed between GC batches; remaining objects retained for a fresh scan".into());
         writer::commit_unhooked(tx, ctx)?;
+        note_delivered(&scan.project, &scan.pending_list);
+        scan.pending_list.clear();
         return Ok((scan, report));
     }
     if scan.checked.is_none() {
@@ -443,6 +463,10 @@ pub(in crate::persistence) fn sweep(
         }
     }
     drop(counts);
+    if scan.candidates.is_empty() {
+        note_delivered(&scan.project, &scan.pending_list);
+        scan.pending_list.clear();
+    }
     Ok((scan, report))
 }
 
