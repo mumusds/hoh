@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// The product's executor for every role but the Commander, whose turns a fake answers by recording an assumption.
+/// The product's executor for every role but the Commander, whose turns a fake answers by recording an assumption. Every
+/// Executor method goes to the product's as it is but the Commander's start and cancel, so a live run's attempts are
+/// drained, watched, held at the check gate, steered and stopped as the product's are (S2D-RCA-001, -002, -004).
 #[derive(Debug)]
 pub struct Live {
     pub product: Arc<dyn Executor>,
@@ -31,6 +33,10 @@ pub struct Live {
 impl Executor for Live {
     fn registry(&self) -> Option<Arc<hoh_app::host::agents::Registry>> {
         self.product.registry()
+    }
+
+    fn check_gate(&self) -> Option<std::path::PathBuf> {
+        self.product.check_gate()
     }
 
     fn deliver(&self, work: &Work) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
@@ -52,8 +58,36 @@ impl Executor for Live {
         self.product.open_session(start)
     }
 
+    fn steer(
+        &self,
+        work: &Work,
+        input: &hoh_core::persistence::InputRow,
+    ) -> tokio::sync::oneshot::Receiver<hoh_agents::codex::SteerReceipt> {
+        self.product.steer(work, input)
+    }
+
     fn cancel(&self, work: &Work) -> bool {
         work.role != "commander" && self.product.cancel(work)
+    }
+
+    fn take_public_stream(&self, work: &Work) -> Option<hoh_agents::public_stream::Receiver> {
+        self.product.take_public_stream(work)
+    }
+
+    fn release_public_stream(&self, work: &Work) {
+        self.product.release_public_stream(work);
+    }
+
+    fn local_backpressure(&self, work: &Work) -> (Duration, bool) {
+        self.product.local_backpressure(work)
+    }
+
+    fn output_bytes(&self, work: &Work) -> Option<u64> {
+        self.product.output_bytes(work)
+    }
+
+    fn stop(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.product.stop()
     }
 }
 
@@ -250,6 +284,10 @@ pub async fn drains(wrap: impl FnOnce(Arc<dyn Executor>) -> Arc<dyn Executor>) -
     host.shutdown().await;
     world.stop_fakes()?;
     let (state, public, stdout, diagnostics) = outcome?;
+    eprintln!(
+        "the wrapped attempt: {state}, {public} public.* events, {} raw stdout bytes",
+        stdout.len()
+    );
     assert_eq!(
         state, "SETTLED/",
         "the wrapped attempt's end (public.* events: {public}; diagnostics: {diagnostics})"
