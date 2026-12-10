@@ -672,7 +672,7 @@ pub async fn run(
             snap,
             &classes,
             &gate,
-            logins.get("claude").map_or(Probe::Unknown, |r| r.probe),
+            login_probe(&logins, "claude"),
             watch
                 .followed
                 .values()
@@ -981,15 +981,11 @@ async fn follow(
             }
             let native_cancel = native_cancel_seen(project, &attempt)?;
             for fault in observed_faults(project, &attempt, &agent, &mut offsets, &mut frames) {
-                let existing = watch
-                    .fault_cancel
-                    .clone()
-                    .map(Cancel::Fault)
-                    .or_else(|| watch.other_cancel.clone().map(Cancel::Other));
-                if turn::fault_action(
-                    existing.as_ref(),
-                    f.cancel_requested,
-                    f.failure.as_deref(),
+                if take_fault(
+                    &mut watch.fault_cancel,
+                    watch.other_cancel.as_deref(),
+                    f,
+                    fault,
                     native_cancel,
                 ) {
                     watch.cancel_at = Some(Instant::now());
@@ -1003,10 +999,6 @@ async fn follow(
                     .await;
                     watch.cancel_accepted = Some(accepted);
                     watch.cancel_answers.push(answers);
-                    watch.fault_cancel = Some(fault.clone());
-                    f.faults.push(fault);
-                } else {
-                    f.after_stop.push(json!({"rule":fault.rule.id,"tag":fault.rule.tag.as_str(),"at":fault.at,"family":family_id(fault.family)}));
                 }
             }
             // A counted before-read (decision 6, "结束前后读").
@@ -1100,36 +1092,11 @@ async fn follow(
         tokio::time::sleep(POLL).await;
     }
     // All groups are sampled together against ONE CancelRun Instant, before joining any reconnect thread.
-    if let Some(at) = watch.cancel_at {
-        let world = std::fs::canonicalize(world_of(project)).unwrap_or_else(|_| world_of(project));
-        loop {
-            for f in watch
-                .followed
-                .values_mut()
-                .filter(|f| f.pid.is_some() && f.cleanup.is_none())
-            {
-                let clear = super::procs::left_after(f.pid.unwrap_or_default(), &[], &world)
-                    .is_ok_and(|left| left.is_empty());
-                f.cleanup = turn::cleanup_sample(at.elapsed(), clear);
-            }
-            if at.elapsed() > GONE
-                || watch
-                    .followed
-                    .values()
-                    .all(|f| f.pid.is_none() || f.cleanup.is_some())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        for f in watch
-            .followed
-            .values_mut()
-            .filter(|f| f.pid.is_some() && f.cleanup.is_none())
-        {
-            f.cleanup = Some(turn::Cleanup { gone_after: None });
-        }
-    }
+    let world = std::fs::canonicalize(world_of(project)).unwrap_or_else(|_| world_of(project));
+    observe_cleanup(&mut watch, |pid| {
+        super::procs::left_after(pid, &[], &world).is_ok_and(|left| left.is_empty())
+    })
+    .await;
     for (attempt, handle) in reconnects {
         let seen = handle.join().unwrap_or_else(
             |_| json!({"error": "the reconnect thread panicked", "not_observed": true}),
@@ -1307,7 +1274,8 @@ pub async fn cancel_turn(
         let mut frames = BTreeMap::new();
         let mut sleeps = Vec::new();
         let mut reconnected = None;
-        let mut cancel_at = None;
+        // The cancel turn's CancelRun Instant and, after the loop, its followed attempt: what cleanup_round samples.
+        let mut own = Watch::default();
         let mut answers = Value::Null;
         let mut accepted = false;
         let mut before = Vec::new();
@@ -1317,7 +1285,7 @@ pub async fn cancel_turn(
         loop {
             facts.staffing = staffing_binding(project, &run_id, "developer")?;
             attempt_rows = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
-            if turn::staffing_refusal(facts.staffing.as_ref()).is_some() && attempt_rows.iter().all(|a| a["pid"].is_null()) {
+            if refused_before_wait(facts.staffing.as_ref(), &attempt_rows) {
                 return Ok::<Value, Box<dyn std::error::Error>>(json!({"run_id":run_id,"role_binding":facts.staffing,
                     "attempt_rows":attempt_rows,"stopped_before_wait":"staffing refusal"}));
             }
@@ -1339,12 +1307,12 @@ pub async fn cancel_turn(
                     if turn::fault_action(facts.cancel.as_ref(), a["cancel_requested"].as_i64() == Some(1), a["failure_reason"].as_str(), native_cancel) {
                         facts.frames.push(fault.clone());
                         facts.cancel = Some(Cancel::Fault(fault));
-                        cancel_at = Some(Instant::now());
+                        own.cancel_at = Some(Instant::now());
                         (accepted, answers) = host_io::cancel(host, project, &run_id, "t01405-cancel-fault", "TEST-014-05: cancel turn fault frame").await;
                         break;
                     }
                 }
-                if cancel_at.is_some() { break; }
+                if own.cancel_at.is_some() { break; }
                 if let Some(p) = pid.filter(|_| a["state"] == "RUNNING") {
                     before = public_parts(project, &attempt)?;
                     sleeps = super::procs::tool_sleeps(&std::fs::canonicalize(world_of(project))?, p);
@@ -1357,7 +1325,7 @@ pub async fn cancel_turn(
                         if let Some(step) = before_cancel.take() {
                             step(project.to_path_buf(), attempt.clone()).await?;
                         }
-                        cancel_at = Some(Instant::now());
+                        own.cancel_at = Some(Instant::now());
                         (accepted, answers) = host_io::cancel(host, project, &run_id, "t01405-cancel-turn", "TEST-014-05: the controlled cancel").await;
                         break;
                     }
@@ -1367,7 +1335,7 @@ pub async fn cancel_turn(
                     // S2C-R-403: the run is cancelled all the same (its other turns would run on, unobserved, until the
                     // host stops): a CancelRun after the attempt's observed end, a record of it as the normal run's.
                     facts.cancel = Some(Cancel::AfterEnd("the cancel turn ended before its tool and sleep were observed".into()));
-                    cancel_at = Some(Instant::now());
+                    own.cancel_at = Some(Instant::now());
                     (accepted, answers) = host_io::cancel(host, project, &run_id, "t01405-cancel-ended", "TEST-014-05: the cancel turn ended before its tool").await;
                     break;
                 }
@@ -1375,17 +1343,19 @@ pub async fn cancel_turn(
             if Instant::now() > until {
                 checks.push(("tool_running", Class::NeedsAgentOutputAfterF, Err("no Bash tool and sleep within the bound".into())));
                 facts.cancel = Some(Cancel::Other("cancel tool deadline".into()));
-                cancel_at = Some(Instant::now());
+                own.cancel_at = Some(Instant::now());
                 (accepted, answers) = host_io::cancel(host, project, &run_id, "t01405-cancel-late", "TEST-014-05: cancel tool deadline").await;
                 break;
             }
             tokio::time::sleep(POLL).await;
         }
-        facts.cancel_accepted = cancel_at.map(|_| accepted);
-        let cleanup = if let (Some(at), Some(p)) = (cancel_at, pid) {
-            Some(turn::Cleanup { gone_after: observe_cleanup(at, ||
-                super::procs::left_after(p, &sleeps, &world_of(project)).is_ok_and(|left| left.is_empty())).await })
-        } else { None };
+        facts.cancel_accepted = own.cancel_at.map(|_| accepted);
+        // The followed attempt's group against the cancel turn's own CancelRun Instant, as follow() samples the run's.
+        if pid.is_some() {
+            own.followed.insert(attempt.clone(), Followed { pid, ..Followed::default() });
+        }
+        observe_cleanup(&mut own, |p| super::procs::left_after(p, &sleeps, &world_of(project)).is_ok_and(|left| left.is_empty())).await;
+        let cleanup = own.followed.get(&attempt).and_then(|f| f.cleanup);
         let _ = drained(project).await;
         attempt_rows = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
         let after = public_parts(project, &attempt)?;
@@ -1511,7 +1481,7 @@ fn judge_check(
     };
     let mut scope_notes = Vec::new();
     for (role, agent) in ROLES {
-        let probe = logins.get(agent).map_or(Probe::Unknown, |r| r.probe);
+        let probe = login_probe(logins, agent);
         let template = turn_template(project, run_id, role, agent, probe, watch)?;
         // S2C-R-400: one TurnFacts per attempt row of the role, each with its own parts, raw file, frames, terminal.
         let mut attempts = Vec::new();
@@ -1636,8 +1606,7 @@ fn judge_check(
         }
         turns.push(turn::turn_attempts(template, attempts));
     }
-    turns.push(cancel_turn.facts.clone());
-    let verdicts = turn::judge_turns(&turns);
+    let verdicts = check_verdicts(&mut turns, &cancel_turn.facts);
     let names: Vec<(String, String)> = turns
         .iter()
         .filter_map(|t| t.first().map(|f| (f.name.clone(), f.agent.clone())))
@@ -1704,8 +1673,10 @@ pub fn turn_template(
     watch: &Watch,
 ) -> R<turn::TurnFacts> {
     let mut template = turn::TurnFacts::new(agent, agent, family_of(agent), probe);
-    template.staffing =
-        staffing_binding(project, run_id, role)?.or_else(|| watch.bindings.get(role).cloned());
+    template.staffing = role_binding(
+        staffing_binding(project, run_id, role)?,
+        watch.bindings.get(role),
+    );
     template.upstream = upstream_agent(role).into();
     template.cause = format!("no {role} attempt; run {}", watch.run_state);
     template.cancel = template_cancel(watch.fault_cancel.as_ref(), watch.other_cancel.as_deref());
@@ -1743,6 +1714,62 @@ pub fn followed_facts(
         f.cleanup,
     );
     facts
+}
+
+/// The login probe of `agent` the verdict reads: its record's, UNKNOWN when there is none (never LOGGED_IN).
+pub fn login_probe(logins: &BTreeMap<String, login::Record>, agent: &str) -> Probe {
+    logins.get(agent).map_or(Probe::Unknown, |r| r.probe)
+}
+
+/// A role's binding: the store's row, else the one the loop followed.
+pub fn role_binding(stored: Option<Value>, followed: Option<&Value>) -> Option<Value> {
+    stored.or_else(|| followed.cloned())
+}
+
+/// The cancel turn stops before its wait when its role's binding is a staffing refusal and none of its attempts has
+/// a pid yet.
+pub fn refused_before_wait(staffing: Option<&Value>, attempts: &[Value]) -> bool {
+    turn::staffing_refusal(staffing).is_some() && attempts.iter().all(|a| a["pid"].is_null())
+}
+
+/// A fault frame `fault` read in followed attempt `f` (follow()'s intake): the run's first fault, when
+/// [`turn::fault_action`] says it may cancel, becomes the run's fault cancel and the attempt's own frame, and true
+/// says the caller sends its CancelRun now; any other one is recorded as read after a stop, never evidence.
+pub fn take_fault(
+    fault_cancel: &mut Option<Fault>,
+    other_cancel: Option<&str>,
+    f: &mut Followed,
+    fault: Fault,
+    native_cancel: bool,
+) -> bool {
+    let existing = fault_cancel
+        .clone()
+        .map(Cancel::Fault)
+        .or_else(|| other_cancel.map(|o| Cancel::Other(o.to_owned())));
+    if turn::fault_action(
+        existing.as_ref(),
+        f.cancel_requested,
+        f.failure.as_deref(),
+        native_cancel,
+    ) {
+        *fault_cancel = Some(fault.clone());
+        f.faults.push(fault);
+        true
+    } else {
+        f.after_stop.push(json!({"rule":fault.rule.id,"tag":fault.rule.tag.as_str(),"at":fault.at,"family":family_id(fault.family)}));
+        false
+    }
+}
+
+/// The check's verdicts: the three roles' turns, then the cancel turn's attempts exactly as cancel_turn observed
+/// them, through one [`turn::judge_turns`] (nothing between the observation and the table drops an assertion or a
+/// frame).
+pub fn check_verdicts(
+    turns: &mut Vec<Vec<turn::TurnFacts>>,
+    cancel: &[turn::TurnFacts],
+) -> Vec<verdict::Verdict> {
+    turns.push(cancel.to_vec());
+    turn::judge_turns(turns)
 }
 
 /// The run's activity facts as the projection counts them (ui/baseline.rs:133-138), for the 455 rule: its
@@ -2571,15 +2598,35 @@ pub fn seen_of(ok: bool, why: &str, fault: bool, other_cancel: bool, class: Clas
     }
 }
 
-pub async fn observe_cleanup(cancel_at: Instant, clear: impl FnMut() -> bool) -> Option<Duration> {
-    let mut clear = clear;
-    loop {
-        let held = clear();
-        if let Some(proof) = turn::cleanup_sample(cancel_at.elapsed(), held) {
-            return proof.gone_after;
-        }
+/// Samples the process groups of `watch`'s followed attempts (`clear(pid)`: the group is gone) every 100 ms until
+/// [`cleanup_round`] says the sampling ended.
+pub async fn observe_cleanup(watch: &mut Watch, mut clear: impl FnMut(u32) -> bool) {
+    while !cleanup_round(watch, Instant::now(), &mut clear) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// One sampling round at `now` (S2C-R-401: the IO loop passes the clock and the probe, nothing else). Every attempt
+/// with a pid and no proof yet is sampled against ONE CancelRun Instant, `watch.cancel_at`, never a later one
+/// (S2C-R-304): gone within 16 s of it is proven with its delay, a group still there after 16 s is not gone, and one
+/// still there before then is sampled again. The sampling ends when every group has its proof or the 16 s passed (a
+/// group with none then is not gone), and at once without a CancelRun. Whether it ended.
+pub fn cleanup_round(watch: &mut Watch, now: Instant, mut clear: impl FnMut(u32) -> bool) -> bool {
+    let Some(at) = watch.cancel_at else {
+        return true;
+    };
+    let elapsed = now.saturating_duration_since(at);
+    let open = |f: &Followed| f.pid.is_some() && f.cleanup.is_none();
+    for f in watch.followed.values_mut().filter(|f| open(f)) {
+        f.cleanup = turn::cleanup_sample(elapsed, clear(f.pid.unwrap_or_default()));
+    }
+    let ended = elapsed > GONE || !watch.followed.values().any(open);
+    if ended {
+        for f in watch.followed.values_mut().filter(|f| open(f)) {
+            f.cleanup = Some(turn::Cleanup { gone_after: None });
+        }
+    }
+    ended
 }
 
 /// Fault-cancelled turns: the group must be gone within 16 s (S2C-R-101). `cleared == false` fails.
@@ -2750,10 +2797,21 @@ mod tests {
 
     #[tokio::test]
     async fn fix2_cleanup_deadline_is_anchored_at_cancel_r304() {
-        let cancel_at = Instant::now() - GONE - Duration::from_secs(1);
+        let mut watch = Watch {
+            cancel_at: Some(Instant::now() - GONE - Duration::from_secs(1)),
+            ..Watch::default()
+        };
+        watch.followed.insert(
+            "A1".into(),
+            Followed {
+                pid: Some(1),
+                ..Followed::default()
+            },
+        );
+        observe_cleanup(&mut watch, |_| true).await;
         assert_eq!(
-            observe_cleanup(cancel_at, || true).await,
-            None,
+            watch.followed["A1"].cleanup.map(|c| c.gone_after),
+            Some(None),
             "a delayed observation cannot start a fresh 16-second window"
         );
     }
