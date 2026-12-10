@@ -91,6 +91,8 @@ pub async fn freeze(
     inputs: &Inputs,
 ) -> Result<Frozen, FreezeError> {
     // The run-wide source base is read before any freeze transaction is queued (ADR-028 decision 14).
+    // A store read fault fails preparation like every other store read; only patch-production failures
+    // are optional diff-unavailable reasons (S5B0-R-201).
     let base = store
         .reader()
         .and_then(|reader| reader.run_code_base(run_id))

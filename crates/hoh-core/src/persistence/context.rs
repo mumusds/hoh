@@ -1032,7 +1032,10 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 fn code_base(conn: &Connection, sources: &[String]) -> Result<Option<String>, PersistError> {
     let head: Option<Option<String>> = conn
         .query_row(
-            RUN_CODE_BASE_SQL,
+            "SELECT json_extract(e.payload_json, '$.head') FROM events e \
+             JOIN attempts a ON a.attempt_id = json_extract(e.payload_json, '$.attempt_id') \
+             WHERE e.kind = 'attempt.workspace_start' AND a.task_id IN (SELECT value FROM json_each(?1)) \
+             ORDER BY e.seq LIMIT 1",
             params![json!(sources).to_string()],
             |r| r.get(0),
         )
@@ -1041,11 +1044,12 @@ fn code_base(conn: &Connection, sources: &[String]) -> Result<Option<String>, Pe
     Ok(head.map(|h| h.unwrap_or_else(|| EMPTY_TREE.to_owned())))
 }
 
-// The unchanged baseline SQL used by run_code_base through code_base; also inspected by EXPLAIN.
+// Shared by the run-base reader and its EXPLAIN test. Source-task verifier/rework queries stay unchanged.
 const RUN_CODE_BASE_SQL: &str = "SELECT json_extract(e.payload_json, '$.head') FROM events e \
-             JOIN attempts a ON a.attempt_id = json_extract(e.payload_json, '$.attempt_id') \
-             WHERE e.kind = 'attempt.workspace_start' AND a.task_id IN (SELECT value FROM json_each(?1)) \
-             ORDER BY e.seq LIMIT 1";
+    JOIN attempts a ON a.attempt_id = json_extract(e.payload_json, '$.attempt_id') \
+    WHERE e.run_id = ?1 AND e.kind = 'attempt.workspace_start' \
+    AND a.task_id IN (SELECT task_id FROM tasks WHERE run_id = ?1) \
+    ORDER BY e.seq LIMIT 1";
 
 /// The cumulative base for a run's candidate diff (DC-T05-KINDS r4 decision 3).
 /// Keep the existing source-task query semantics for verifier/rework context unchanged.
@@ -1053,15 +1057,11 @@ pub(super) fn run_code_base(
     conn: &Connection,
     run_id: &str,
 ) -> Result<Option<String>, PersistError> {
-    let mut statement = conn
-        .prepare("SELECT task_id FROM tasks WHERE run_id=?1 ORDER BY task_id")
+    let head: Option<Option<String>> = conn
+        .query_row(RUN_CODE_BASE_SQL, params![run_id], |r| r.get(0))
+        .optional()
         .map_err(sqlite_error)?;
-    let tasks = statement
-        .query_map(params![run_id], |r| r.get(0))
-        .map_err(sqlite_error)?
-        .collect::<Result<Vec<String>, _>>()
-        .map_err(sqlite_error)?;
-    code_base(conn, &tasks)
+    Ok(head.map(|h| h.unwrap_or_else(|| EMPTY_TREE.to_owned())))
 }
 
 /// What a reworked development task's next attempt is given (docs/adr/ADR-028.md decisions 12 and 14): the round
