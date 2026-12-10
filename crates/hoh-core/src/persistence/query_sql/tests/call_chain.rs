@@ -1872,6 +1872,9 @@ pub(super) fn listed_texts() -> R<BTreeSet<String>> {
 /// in CR-046's named inventory, `OUTSIDE_INVENTORY` or `CONDITIONAL_READS`, by text, whatever any
 /// fixture runs, and the guard fails closed on what it cannot judge ([`text_guard`]); no hoh-core
 /// source outside persistence uses rusqlite.
+/// Since DC-CR046-TYPED S4 this is an auxiliary check (ADR-044 D7 item 1, CR-053 §5): that getRun runs only
+/// listed statements is proved by the type closure G1 and the inventory equality G3 (for code outside the TCB,
+/// ADR-044 §0), not by this test; its assertions are unchanged.
 #[test]
 fn cr046e_get_run_statement_texts_are_listed() -> R {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
@@ -2043,6 +2046,9 @@ fn sql_outside_persistence_in(root: &Path) -> R<Vec<String>> {
 /// The guard's own parsing cases (DC-CR046e amendment 2): `use` trees with groups, `self`, `as`
 /// and globs; an SQL argument is a whole literal (escaped continuation, raw string) or a constant;
 /// format!, concat!, `+`, a variable and a function result fail.
+/// Since DC-CR046-TYPED S4 this is an auxiliary check (ADR-044 D7 item 1, CR-053 §5): that getRun runs only
+/// listed statements is proved by the type closure G1 and the inventory equality G3 (for code outside the TCB,
+/// ADR-044 §0), not by this test; its assertions are unchanged.
 #[test]
 fn cr046e_amendment2_sql_arguments_and_use_trees() -> R {
     let bind = |name: Option<&str>, path: &str| Bind {
@@ -2150,6 +2156,9 @@ const MS4_TO: &str = "        .query_row(\n            &(\"SELECT count(*) FROM 
 /// round-3 guard skipped or could not parse; the guard must report each, and must report nothing
 /// for the unmutated sources. MS4 and MS6 are the round-3 reviewer's (both stayed green in the
 /// static guard and in the state matrix); the path call is the reviewer's control MS0.
+/// Since DC-CR046-TYPED S4 this is an auxiliary check (ADR-044 D7 item 1, CR-053 §5): that getRun runs only
+/// listed statements is proved by the type closure G1 and the inventory equality G3 (for code outside the TCB,
+/// ADR-044 §0), not by this test; its assertions are unchanged.
 #[test]
 fn cr046e_amendment2_the_text_guard_fails_closed_on_every_bypass_form() -> R {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
