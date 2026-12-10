@@ -1606,7 +1606,8 @@ struct CallChainCheck {
 fn check_get_run_call_chain(src: &Sources) -> R<CallChainCheck> {
     let tree = tree(src)?;
     let start: Key = ("commands".into(), "run_projection".into(), None);
-    let chain: BTreeSet<Key> = tree.chain(&start).into_keys().collect();
+    let reached = tree.chain(&start);
+    let chain: BTreeSet<Key> = reached.keys().cloned().collect();
     let fns = &tree.fns;
     let mut files = BTreeSet::new();
     let mut splits = Vec::new();
@@ -1623,15 +1624,48 @@ fn check_get_run_call_chain(src: &Sources) -> R<CallChainCheck> {
             }
         }
     }
+    let mut wrong_reaches = Vec::new();
+    for ((module, name, owner), reach) in &reached {
+        if reach.wrong.is_empty() {
+            continue;
+        }
+        let key = match owner {
+            Some(owner) => format!("{module}::{name}::{owner}"),
+            None => format!("{module}::{name}"),
+        };
+        let mut route = Vec::new();
+        let mut at = reach.via.as_ref();
+        while let Some(caller) = at
+            && route.len() < 16
+        {
+            route.push(format!("{}::{}", caller.0, caller.1));
+            at = reached.get(caller).and_then(|r| r.via.as_ref());
+        }
+        let shown = if route.is_empty() {
+            key
+        } else {
+            format!("{key} (via {})", route.join(" <- "))
+        };
+        for why in &reach.wrong {
+            wrong_reaches.push(format!("{shown}: {why}"));
+        }
+    }
+    let unresolved_uses = tree.unresolved_uses(&reached.keys().collect());
     Ok(CallChainCheck {
         chain,
         files,
         splits,
-        wrong_reaches: Vec::new(),
-        unresolved_uses: Vec::new(),
+        wrong_reaches,
+        unresolved_uses,
     })
 }
 
+/// ADR-044 D7 item 2 (M4T02S3-300, CR-053 §15 item 2 / TS4-R-100): derives getRun's call chain and
+/// guarded file list from `commands::run_projection` and checks `split_in`. Since DC-CR046-TYPED S4
+/// fix1 this test is self-sufficient for the two fail-closed derivation checks: it asserts directly
+/// that the derived chain has no `Reach::wrong` entry and that `tree.unresolved_uses` over the
+/// chain's modules is empty, without relying on the auxiliary text guard
+/// (`cr046e_get_run_statement_texts_are_listed`).
 #[test]
 fn cr044_m4t02s3_300_get_run_call_chain_derives_the_guard_file_list() -> R {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
@@ -1671,6 +1705,16 @@ fn cr044_m4t02s3_300_get_run_call_chain_derives_the_guard_file_list() -> R {
     assert!(
         splits.is_empty(),
         "M4T02S3-300: the getRun read must stay one transaction: {splits:#?}"
+    );
+    assert!(
+        check.wrong_reaches.is_empty(),
+        "CR-053 §15.2 (M4T02S3-300): getRun call-chain derivation found Reach::wrong entries:\n{}",
+        check.wrong_reaches.join("\n")
+    );
+    assert!(
+        check.unresolved_uses.is_empty(),
+        "CR-053 §15.2 (M4T02S3-300): getRun call-chain derivation found unresolved uses:\n{}",
+        check.unresolved_uses.join("\n")
     );
     Ok(())
 }
