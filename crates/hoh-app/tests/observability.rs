@@ -1377,6 +1377,9 @@ impl GcVerifyBarrier {
             self.release.1.notify_all();
         }
     }
+    fn released(&self) -> bool {
+        self.release.0.lock().is_ok_and(|value| *value)
+    }
 }
 #[tokio::test]
 async fn test_064_03_gc_verification_does_not_hold_writer() -> R {
@@ -1387,15 +1390,6 @@ async fn test_064_03_gc_verification_does_not_hold_writer() -> R {
     let host = std::sync::Arc::new(start(config).await?);
     let id = register(&host, dir.path(), &vec![b'x'; 4 * 1024 * 1024]).await?;
     aged(dir.path(), &id)?;
-    // Measure the same writer request on this host before suspending GC. A relative budget follows
-    // machine load; the scheduling allowance avoids turning sub-millisecond baselines into flaky bounds.
-    let mut baseline = std::time::Duration::ZERO;
-    for _ in 0..8 {
-        let began = std::time::Instant::now();
-        host.store().commit(Default::default()).await?;
-        baseline = baseline.max(began.elapsed());
-    }
-    let budget = baseline.saturating_mul(10) + std::time::Duration::from_secs(1);
     let owner = host.clone();
     let root = dir.path().to_owned();
     let collector = tokio::spawn(async move { owner.store().collect_objects(&root, GRACE).await });
@@ -1410,15 +1404,36 @@ async fn test_064_03_gc_verification_does_not_hold_writer() -> R {
         collector.await??;
         return Err("GC verification barrier not entered".into());
     }
-    let responsive = tokio::time::timeout(budget, host.store().commit(Default::default())).await;
+    // Proof by ordering, not by elapsed time (M4T03S4-213; the former 500 ms, then baseline-relative, wall-clock
+    // budget depended on machine load). The verification stays parked until this test releases it, so a commit
+    // that returns below returned while the verification still held its read; a writer that verifies under itself
+    // can never return it. The host's own stop bound only turns that case into a failure instead of a hung test
+    // binary: nothing else is queued, so a free writer passes at any machine speed.
+    let committed = tokio::time::timeout(
+        hoh_app::host::STOP_BOUND,
+        host.store().commit(Default::default()),
+    )
+    .await;
+    let released_by_test = barrier.released();
     barrier.release();
-    collector.await??;
+    let report = collector.await??;
     let host = std::sync::Arc::try_unwrap(host).map_err(|_| "collector still holds host")?;
     assert!(host.shutdown().await);
+    let served: Result<hoh_core::persistence::Committed, Box<dyn std::error::Error>> =
+        match committed {
+            Ok(committed) => committed.map_err(Into::into),
+            Err(_) => Err(
+                "the only writer did not serve a commit while an orphan's verification was parked"
+                    .into(),
+            ),
+        };
+    served?;
     assert!(
-        responsive.is_ok_and(|v| v.is_ok()),
-        "slow orphan SHA verification must not occupy the only writer (baseline {baseline:?}, budget {budget:?})"
+        !released_by_test,
+        "the commit must return before the verification is released"
     );
+    assert_eq!(report.collected, vec![id[..64].to_owned()], "{report:?}");
+    assert!(report.diagnostics.is_empty(), "{report:?}");
     Ok(())
 }
 
@@ -2171,5 +2186,325 @@ async fn artifact_unclassified_get_survives_busy_and_full_metadata_writer() -> R
         Some("text"),
         "a later successful GET records classification"
     );
+    Ok(())
+}
+
+// M4T03S4-205: RFC 9110 §14.1.2 names the range unit a case-insensitive token. Only the unit's case changes;
+// every other Range answer (syntax, suffix range, unknown unit, lists, whitespace, signs) stays as before.
+#[tokio::test]
+async fn test_064_03_artifact_range_unit_is_case_insensitive() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    let id = register(&host, dir.path(), b"0123456789").await?;
+    for (unit, spec, content_range, body) in [
+        ("Bytes", "2-4", "bytes 2-4/10", b"234".as_slice()),
+        ("BYTES", "2-4", "bytes 2-4/10", b"234"),
+        ("bYtEs", "-3", "bytes 7-9/10", b"789"),
+        ("bytes", "2-4", "bytes 2-4/10", b"234"),
+    ] {
+        let (status, head, received) =
+            get(&host, &id, &format!("Range: {unit}={spec}\r\n")).await?;
+        assert_eq!(status, 206, "{unit}={spec}: {head}");
+        assert_eq!(received, body, "{unit}={spec}");
+        assert!(
+            head.contains(&format!("content-range: {content_range}")),
+            "{head}"
+        );
+        assert!(head.contains(&format!("etag: \"{}\"", &id[..64])), "{head}");
+    }
+    for value in [
+        "items=0-1",
+        "Bytes =0-1",
+        "Bytes=0-1,4-5",
+        "byte=0-1",
+        "bytesx=0-1",
+        "Bytes=+1-2",
+        "Bytes=10-",
+        "Bytes=4-2",
+    ] {
+        let (status, head, bytes) = get(&host, &id, &format!("Range: {value}\r\n")).await?;
+        assert_eq!(status, 416, "{value}: {head}");
+        assert!(
+            head.contains("content-range: bytes */10"),
+            "{value}: {head}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes)?["code"],
+            "ARTIFACT_RANGE_INVALID",
+            "{value}"
+        );
+    }
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+/// Runs `statements` against the test's own database through a second connection, as `seed_roots` does.
+async fn external_sql(project: &std::path::Path, statements: &str) -> R {
+    let script = format!(
+        "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1], timeout=10)\n{statements}\nc.commit()\n"
+    );
+    let output = std::process::Command::new("python3")
+        .args(["-c", &script])
+        .arg(project.join(".hoh/state.db"))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+// M4T03S4-203: one unresolved root is reported once per round, whether the mark noticed it or the sweep's refresh
+// of the authority tables did; B batches never print one diagnosis more than once.
+#[tokio::test]
+async fn test_064_03_object_diagnostics_are_reported_once_per_round() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    seed_roots(&host, dir.path()).await?;
+    external_sql(
+        dir.path(),
+        "c.execute(\"INSERT INTO effects(effect_key,attempt_id,state,artifact_sha256) \
+         VALUES('gc-invalid-effect','gc-attempt','COMMITTED','not-a-digest')\")",
+    )
+    .await?;
+    let report = host.store().collect_objects(dir.path(), GRACE).await?;
+    assert!(host.shutdown().await);
+    let mut unique = report.diagnostics.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        report.diagnostics.len(),
+        "a diagnostic repeats within one round: {report:?}"
+    );
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .filter(|d| d.contains("gc-invalid-effect"))
+            .count(),
+        1,
+        "{report:?}"
+    );
+    assert!(report.collected.is_empty(), "{report:?}");
+    Ok(())
+}
+
+// M4T03S4-208: an unregistered or damaged object is listed in full once per process; later rounds of the same host
+// summarise the ones already listed and still list anything new in full.
+#[tokio::test]
+async fn test_064_03_repeated_object_diagnostics_are_listed_once_per_process() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    let damaged = register(&host, dir.path(), b"sealed originally").await?;
+    std::fs::write(
+        hoh_core::objects::object_path(dir.path(), &damaged[..64])?,
+        b"same size corrupt",
+    )?;
+    aged(dir.path(), &damaged)?;
+    let unregistered = |bytes: &[u8]| {
+        let sha = hoh_core::objects::put_checked(dir.path(), bytes, 0, None)?;
+        aged(dir.path(), &sha)?;
+        Ok::<_, Box<dyn std::error::Error>>(hoh_core::objects::relative_path(&sha))
+    };
+    let first_path = unregistered(b"unregistered final object")?;
+    let listed = vec![
+        format!("unsealed or damaged object retained: {}", &damaged[65..]),
+        format!("unregistered content-addressed object retained: {first_path}"),
+    ];
+    let summary =
+        "2 unregistered or damaged objects retained were reported earlier in this process"
+            .to_owned();
+    let first = host.store().collect_objects(dir.path(), GRACE).await?;
+    // Directory enumeration order is the file system's; the two lines are compared as a set.
+    let mut listed = listed;
+    listed.sort();
+    let mut first_lines = first.diagnostics.clone();
+    first_lines.sort();
+    assert_eq!(first_lines, listed, "{first:?}");
+    let second = host.store().collect_objects(dir.path(), GRACE).await?;
+    let later_path = unregistered(b"another unregistered object")?;
+    let third = host.store().collect_objects(dir.path(), GRACE).await?;
+    assert!(host.shutdown().await);
+    assert!(
+        first.collected.is_empty() && second.collected.is_empty() && third.collected.is_empty(),
+        "{first:?} {second:?} {third:?}"
+    );
+    assert_eq!(second.diagnostics, vec![summary.clone()], "{second:?}");
+    assert_eq!(
+        third.diagnostics,
+        vec![
+            format!("unregistered content-addressed object retained: {later_path}"),
+            summary
+        ],
+        "{third:?}"
+    );
+    for id in [&damaged, &first_path] {
+        assert!(hoh_core::objects::object_path(dir.path(), &id[..64])?.exists());
+    }
+    Ok(())
+}
+
+// M4T03S4-202: a manifest-type root that lands after the mark is resolved inside the sweep (bounded per sweep), so an
+// active project's round still collects instead of waiting for an idle window. A document whose file changed and no
+// longer matches its digest retains everything with a diagnostic; more new documents than one sweep resolves defers
+// to a fresh scan as before.
+#[tokio::test]
+async fn test_064_03_manifest_root_after_mark_is_resolved_in_sweep() -> R {
+    for case in ["new", "touched", "corrupt", "over-bound"] {
+        let dir = tempfile::tempdir()?;
+        let host = host(dir.path()).await?;
+        seed_roots(&host, dir.path()).await?;
+        let orphan = register(&host, dir.path(), b"orphan while a manifest root lands").await?;
+        aged(dir.path(), &orphan)?;
+        let count = if case == "over-bound" { 65 } else { 1 };
+        let mut manifests = Vec::new();
+        for n in 0..count {
+            // Distinct valid bodies give distinct digests; none names a real object.
+            let body = format!(
+                r#"{{"schema_version":"1.1","checks":[],"acceptance":[],"independent_reports":[],"note":"late manifest {n}"}}"#
+            );
+            manifests.push(register(&host, dir.path(), body.as_bytes()).await?);
+        }
+        let release_rows = || {
+            let mut sql = String::new();
+            for (n, id) in manifests.iter().enumerate() {
+                sql.push_str(&format!(
+                    "c.execute(\"INSERT INTO releases(release_id,run_id,candidate_id,profile,status,manifest_sha256,created_at) \
+                     VALUES('gc-late-release-{n}','gc-run','gc-candidate','v1','INCOMPLETE','{}','2026-01-01T00:00:00Z')\")\n",
+                    &id[..64]
+                ));
+            }
+            sql
+        };
+        if case == "touched" || case == "corrupt" {
+            external_sql(dir.path(), &release_rows()).await?;
+        }
+        let scan = host.store().object_gc_scan(dir.path(), GRACE).await?;
+        if case == "new" || case == "over-bound" {
+            external_sql(dir.path(), &release_rows()).await?;
+        }
+        let path = hoh_core::objects::object_path(dir.path(), &manifests[0][..64])?;
+        match case {
+            "touched" => std::fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_times(std::fs::FileTimes::new().set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(GC_BIRTH),
+                ))?,
+            "corrupt" => std::fs::write(&path, b"{\"schema_version\":\"1.1\"}")?,
+            _ => {}
+        }
+        let report = host.store().object_gc_sweep(scan).await?;
+        let references = host.store().reader()?.debug_object_references()?;
+        assert!(host.shutdown().await);
+        let orphan_kept = hoh_core::objects::object_path(dir.path(), &orphan[..64])?.exists();
+        match case {
+            "new" | "touched" => {
+                assert!(report.diagnostics.is_empty(), "{case}: {report:?}");
+                assert_eq!(report.collected, vec![orphan[..64].to_owned()], "{case}");
+                assert!(!orphan_kept, "{case}");
+                for (n, id) in manifests.iter().enumerate() {
+                    assert!(
+                        hoh_core::objects::object_path(dir.path(), &id[..64])?.exists(),
+                        "{case}: root {n} deleted"
+                    );
+                    assert!(
+                        references.iter().any(|(kind, owner, sha)| kind == "release"
+                            && owner == &format!("gc-late-release-{n}")
+                            && sha == &id[..64]),
+                        "{case}: root {n} not indexed"
+                    );
+                }
+            }
+            "corrupt" => {
+                assert!(report.collected.is_empty(), "{report:?}");
+                assert!(orphan_kept);
+                assert!(
+                    report
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.contains("digest mismatch")),
+                    "{report:?}"
+                );
+            }
+            "over-bound" => {
+                assert!(report.collected.is_empty(), "{report:?}");
+                assert!(orphan_kept);
+                assert!(
+                    report.diagnostics.iter().any(|d| d.contains("fresh scan")),
+                    "{report:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn host_log_repartition_child() -> R {
+    let Some(root) = std::env::var_os("HOH_S4_LOG_REPARTITION_CHILD") else {
+        return Ok(());
+    };
+    let root = std::path::PathBuf::from(root);
+    let rchar = || -> Result<u64, Box<dyn std::error::Error>> {
+        let text = std::fs::read_to_string("/proc/self/io")?;
+        Ok(text
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .ok_or("rchar in /proc/self/io")?
+            .trim()
+            .parse::<u64>()?)
+    };
+    let before = rchar()?;
+    let log = hoh_app::host::log::RotatingLog::open(&root.join("host.log"), 64 * 1024, 4)?;
+    let read = rchar()? - before;
+    drop(log);
+    if read > 1 << 20 {
+        return Err(format!(
+            "repartitioning a 24 MiB host.log for four 64 KiB segments read {read} bytes"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+// M4T03S4-211: the first start after an upgrade repartitions an oversized old host.log from the first segment
+// boundary that can survive, not from byte zero (measured with the child's own read accounting, not a clock).
+#[test]
+fn test_064_03_log_repartition_reads_only_the_kept_tail() -> R {
+    const SEGMENT: usize = 64 * 1024;
+    const BLOCKS: usize = 384;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("host.log");
+    let mut bytes = Vec::with_capacity(BLOCKS * SEGMENT + 100);
+    for block in 0..BLOCKS {
+        bytes.extend(std::iter::repeat_n((block % 250 + 1) as u8, SEGMENT));
+    }
+    bytes.extend([0xEE; 100]);
+    std::fs::write(&path, &bytes)?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "host_log_repartition_child", "--nocapture"])
+        .env("HOH_S4_LOG_REPARTITION_CHILD", dir.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "child: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // 385 stream segments of the old file; the last four survive, split at the stream's own boundaries.
+    let offset = (BLOCKS - 3) * SEGMENT;
+    assert_eq!(std::fs::read(&path)?, &bytes[bytes.len() - 100..]);
+    for n in 1..=3 {
+        let from = offset + (3 - n) * SEGMENT;
+        assert_eq!(
+            std::fs::read(dir.path().join(format!("host.log.{n}")))?,
+            &bytes[from..from + SEGMENT],
+            "host.log.{n}"
+        );
+    }
+    assert!(!dir.path().join("host.log.4").exists());
     Ok(())
 }

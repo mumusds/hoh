@@ -124,7 +124,9 @@ and then decompresses the completed record. Another regression loads all four co
 
 ## Recovery after SIGKILL
 
-SIGKILL cannot run destructors: a private sshd listener can survive the driver, and its temporary directory can
+SIGKILL cannot run destructors: a private sshd listener, the private tmux server and its `tmux -C` control client
+can each survive the driver (which of them do depends on timing; in one reviewed run all tmux children had exited on
+their own, in another the server and the control client stayed with parent PID 1), and the temporary directory can
 remain. Preserve the measurement log and raw reports before cleanup. The log names the exact infrastructure
 directory; do not find or kill processes by a name pattern. Reconcile only this attempt's registrations:
 

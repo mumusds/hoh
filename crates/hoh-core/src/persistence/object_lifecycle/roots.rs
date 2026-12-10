@@ -61,7 +61,12 @@ struct Resolver<'a> {
     visited: HashSet<(String, String, String, Parser)>,
     known: Option<&'a Closure>,
     paths: &'a ArtifactPaths,
+    /// Documents parsed because they appeared or changed after the mark (M4T03S4-202).
+    resolved_after_mark: usize,
 }
+/// Documents one sweep may parse inside its writer transaction when they appeared or changed after the mark.
+/// Each is bounded like at the mark (16 MiB, digest verified); past this the round waits for a fresh scan.
+const RESOLVE_AFTER_MARK_BOUND: usize = 64;
 impl Resolver<'_> {
     fn diagnostic(&mut self, kind: &str, id: &str, why: impl std::fmt::Display) {
         self.closure
@@ -271,9 +276,14 @@ impl Resolver<'_> {
                 if known.documents.get(&key) == Some(&identity) {
                     return Ok(None);
                 }
-                return Err(
-                    "manifest appeared or changed after mark; retained for a fresh scan".into(),
-                );
+                // Appeared or changed after the mark: resolve it now, bounded as at the mark, so one late root does
+                // not defer the whole round to the next hour. Past the bound the round still waits for a fresh scan.
+                self.resolved_after_mark += 1;
+                if self.resolved_after_mark > RESOLVE_AFTER_MARK_BOUND {
+                    return Err(
+                        "manifest appeared or changed after mark; retained for a fresh scan".into(),
+                    );
+                }
             }
             if metadata.len() > 16 * 1024 * 1024 {
                 return Err("manifest exceeds resolver bound".into());
@@ -468,6 +478,7 @@ pub(super) fn resolve_after(
         visited: HashSet::new(),
         known,
         paths,
+        resolved_after_mark: 0,
     };
     for (kind, sql, parser) in [
         (
@@ -739,7 +750,12 @@ impl Closure {
     pub(super) fn extend(&mut self, other: Closure) {
         self.refs.extend(other.refs);
         self.hashes.extend(other.hashes);
-        self.diagnostics.extend(other.diagnostics);
+        // The refresh walks the authority tables again: a root diagnosed at the mark is the same diagnosis.
+        for diagnostic in other.diagnostics {
+            if !self.diagnostics.contains(&diagnostic) {
+                self.diagnostics.push(diagnostic);
+            }
+        }
         self.documents.extend(other.documents);
     }
 }

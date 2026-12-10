@@ -265,6 +265,130 @@ mod tests {
         }
     }
 
+    /// Case 3 with its head moved to the next row's first column and the ruler shifted right accordingly: the
+    /// geometry of a wrap built from a real capture without asking vt100 for one. `wide` marks the head; a
+    /// paired continuation cell at column 1 exists only with `paired`, and the ruler then starts at column 2.
+    fn wrapped_head(item: u32, wide: bool, paired: bool) -> Observation {
+        let (mut observation, _) = direct(&[item]).unwrap();
+        let shift = 1 + u16::from(paired);
+        let case = &mut observation.cases[3];
+        let head = case
+            .before_ruler
+            .outer
+            .cells
+            .iter()
+            .find(|cell| [cell.0, cell.1] == case.start)
+            .unwrap()
+            .clone();
+        let row = case.start[0] + 1;
+        for (stage, cursor) in [
+            (&mut case.before_ruler, shift),
+            (&mut case.after_ruler, shift + RULER.len() as u16),
+        ] {
+            stage
+                .outer
+                .cells
+                .retain(|cell| [cell.0, cell.1] != case.start);
+            for cell in &mut stage.outer.cells {
+                if cell.0 == row {
+                    cell.1 += shift;
+                }
+            }
+            stage.outer.cursor = [row, cursor];
+            stage
+                .outer
+                .cells
+                .push(Cell(row, 0, head.2.clone(), wide, false));
+            if paired {
+                stage.outer.cells.push(Cell(row, 1, vec![], false, true));
+            }
+        }
+        observation
+    }
+
+    // M4T07S4A-401: a wrapped wide head is a two-cell glyph whose continuation sits beside it. A narrow head
+    // marked wide without that pair is a capture fault even when the cursor gap matches a wide wrap's.
+    #[test]
+    fn wide_marked_head_without_a_continuation_is_not_a_wrap() {
+        assert_eq!(
+            direct(&[0x4e2d]).unwrap().0.cells,
+            Some(2),
+            "a real wide head that wraps keeps its span"
+        );
+        let actual = classify(wrapped_head(65, true, false).cases, &[65]).unwrap();
+        assert_eq!(
+            actual.cells, None,
+            "an unpaired wide mark was accepted as a wrap"
+        );
+        assert!(
+            actual
+                .unsafe_reasons
+                .contains(&"last-column-span-drift".to_owned()),
+            "{actual:?}"
+        );
+    }
+
+    /// Case 3 with its head kept in the last column, a continuation cell planted on the next row's first column
+    /// and the cursor moved after it: what a wrapper leaves that turned a narrow glyph into a two-cell wrap.
+    fn stray_continuation_after_head(item: u32) -> Observation {
+        let (mut observation, _) = direct(&[item]).unwrap();
+        let case = &mut observation.cases[3];
+        let row = case.start[0] + 1;
+        case.before_ruler.outer.cursor = [row, 1];
+        case.before_ruler
+            .outer
+            .cells
+            .push(Cell(row, 0, vec![], false, true));
+        for cell in &mut case.after_ruler.outer.cells {
+            if cell.0 == row {
+                cell.1 += 1;
+            }
+        }
+        case.after_ruler.outer.cursor[1] += 1;
+        case.after_ruler
+            .outer
+            .cells
+            .push(Cell(row, 0, vec![], false, true));
+        observation
+    }
+
+    // M4T07S4A-400 (boundary of the last-column check): a head that did not wrap but whose cursor moved one
+    // cell further than its span is a drift; a one-cell gap is only legitimate after a wrapped wide head.
+    #[test]
+    fn stray_continuation_after_a_narrow_head_is_last_column_drift() {
+        let actual = classify(stray_continuation_after_head(65).cases, &[65]).unwrap();
+        assert_eq!(
+            actual.cells, None,
+            "a gap after an unwrapped narrow head was accepted"
+        );
+        assert!(
+            actual
+                .unsafe_reasons
+                .contains(&"last-column-span-drift".to_owned()),
+            "{actual:?}"
+        );
+    }
+
+    // M4T07S4A-400 (boundary of the pane capture length): a capture with more than the eight screen rows is
+    // as incomplete as a shorter one; its extra blank row matches nothing on the screen.
+    #[test]
+    fn overlong_pane_capture_is_unsafe() {
+        let mut observation = with_pane();
+        for case in &mut observation.cases {
+            for stage in [&mut case.before_ruler, &mut case.after_ruler] {
+                stage.pane.as_mut().unwrap().rows.push(vec![]);
+            }
+        }
+        let actual = classify(observation.cases, &[65]).unwrap();
+        assert_eq!(actual.cells, None, "an extra pane row was accepted");
+        assert!(
+            actual
+                .unsafe_reasons
+                .contains(&"layer-cells-disagree".to_owned()),
+            "{actual:?}"
+        );
+    }
+
     #[test]
     fn dsr_is_answered_from_the_actual_screen_after_raw_bytes() {
         let mut parser = parser().unwrap();

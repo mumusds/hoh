@@ -61,6 +61,19 @@ def stop_child(child, out: Path, name: str):
         pass
 
 
+def test_slot():
+    """The machine test slot beside this checkout's Git common directory. A non-Git export has none: without
+    --slot-held it must stop before creating any output, not after rebuilding the corpus (M4T07S4A-302)."""
+    try:
+        common = Path(subprocess.check_output(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                                              cwd=ROOT, text=True).strip())
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f'not a Git checkout (git rev-parse exited {error.returncode}): a non-Git export has no '
+                           'machine test slot to queue for; run it under the registered slot with --slot-held') \
+            from None
+    return common.parent.parent / '.hoh-test-slot.lock'
+
+
 def invoke(argv, out: Path, name: str):
     started = time.monotonic()
     print(f'{name}: starting (log {out / (name + ".log")})', flush=True)
@@ -101,6 +114,7 @@ def main(argv=None):
     out = args.out.resolve()
     if not output_allowed(out):
         parser.error('output must be outside the checkout or beneath .hoh-dev/self-tests or .hoh-dev/evidence')
+    slot = None if args.slot_held else test_slot()
     out.mkdir()  # Exclusive: never resume by replacing a previous failed report.
     (out / 'raw').mkdir()
     binary = args.binary.resolve(strict=True)
@@ -138,10 +152,7 @@ def main(argv=None):
     for path in PATHS:
         command = [binary, 'measure', '--path', path, '--out', out / path]
         # One path per slot session, so other queued workers can run between paths. m4measure shared covers D4.
-        if not args.slot_held:
-            common = Path(subprocess.check_output(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                                                  cwd=ROOT, text=True).strip())
-            slot = common.parent.parent / '.hoh-test-slot.lock'
+        if slot is not None:
             command = ['flock', slot, 'python3',
                        ROOT / 'scripts/product/m4measure', 'shared', '--', *command]
         invoke(command, out, path)
