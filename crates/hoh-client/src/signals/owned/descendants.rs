@@ -4,10 +4,11 @@
 //! alive, by pidfd once its start time showed the pidfd holds the process seen, and scans again until one whole and
 //! complete scan finds none alive (a /proc read or a pidfd that fails leaves a scan incomplete, never clean): a process
 //! has ended only when its pidfd is readable, its whole thread group gone (a Z in /proc is no proof: CLT-1300), and only
-//! on a scan after the one that first saw it, whose table shows what it forked as it exited (CLT-1451). So too one a scan
-//! sees reaped as it reads its start time: its later table is read before the sweep ends (FLAKE-33). Nothing is
-//! reaped here (no `P_ALL`, no ECHILD taken for proof): a registered helper is reaped through its handle, an adopted
-//! orphan by init once doctor has ended.
+//! on a scan after the one that first saw it, whose table shows what it forked as it exited (CLT-1451). So too one a
+//! scan finds gone before its pidfd is opened, sees reaped as it reads its start time, or finds its number naming
+//! another process by then: the scan is left incomplete, names it not alive, and its later table is read before the
+//! sweep ends (FLAKE-33). Nothing is reaped here (no `P_ALL`, no ECHILD taken for proof): a registered helper is
+//! reaped through its handle, an adopted orphan by init once doctor has ended.
 
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use std::os::fd::OwnedFd;
@@ -112,8 +113,9 @@ fn exited(pidfd: &OwnedFd) -> bool {
 const BATCH: usize = 32;
 
 /// What a sweep left: the pids still alive at its last scan, and whether that scan was incomplete (a table not read
-/// whole, a pidfd or a start time that could not be had, a descendant the scan saw reaped, whose later table is not
-/// read yet, or more descendants than one scan takes on).
+/// whole, a pidfd or a start time that could not be had, a descendant the scan saw reaped (found gone before its pidfd
+/// could be opened, reaped as its start time was read, or its number another process's by then), whose later table is
+/// not read yet, or more descendants than one scan takes on).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Swept {
     pub alive: Vec<u32>,
@@ -174,8 +176,13 @@ fn sweep_with(
             };
             let pidfd = match pidfd_open(pid, PidfdFlags::empty()) {
                 Ok(pidfd) => pidfd,
-                // Gone since the scan: the next scan tells.
-                Err(rustix::io::Errno::SRCH) => continue,
+                // No process has the number: the one the table showed was reaped since (a zombie still opens). It may
+                // have forked as it exited, and that child is in a later table only, so the scan is not left to end
+                // the sweep (CLT-1451); nothing is left to confirm or signal, so it is not named alive.
+                Err(rustix::io::Errno::SRCH) => {
+                    complete = false;
+                    continue;
+                }
                 // No descriptor for it (EMFILE, ENOMEM, ...): not confirmed, tried again.
                 Err(_) => {
                     complete = false;
@@ -185,15 +192,19 @@ fn sweep_with(
             };
             opened += 1;
             // Its start time read once the pidfd is held: the same one names the process seen (a number goes to
-            // another process only once its holder is reaped). Another one is left to the next scan; one that cannot
-            // be read leaves this scan incomplete. None (no entry: `ENOENT`, or `ESRCH` from a read that found the task
-            // released since its lookup, FLAKE-33) proves nothing by itself (/proc can hide a live process, M2T06R-800),
-            // so the pidfd held is asked: its process reaped, the scan saw it go, and as it may have forked as it exited
-            // that scan is not left to end the sweep (CLT-1451); alive, a zombie, or nothing told, it cannot be
-            // confirmed, as little as one whose start time cannot be read.
+            // another process only once its holder is reaped). Another one says the one seen was reaped and its number
+            // is another's now: as one the scan saw reaped, the scan is left incomplete, and the pidfd, holding a
+            // process that is gone, is let go. One that cannot be read leaves this scan incomplete. None (no entry:
+            // `ENOENT`, or `ESRCH` from a read that found the task released since its lookup, FLAKE-33) proves nothing by
+            // itself (/proc can hide a live process, M2T06R-800), so the pidfd held is asked: its process reaped, the
+            // scan saw it go, and as it may have forked as it exited that scan is not left to end the sweep (CLT-1451);
+            // alive, a zombie, or nothing told, it cannot be confirmed, as little as one whose start time cannot be read.
             match start_id(seen.pid) {
                 Ok(Some(start)) if start == seen.start => {}
-                Ok(Some(_)) => continue,
+                Ok(Some(_)) => {
+                    complete = false;
+                    continue;
+                }
                 Ok(None) => {
                     complete = false;
                     if !matches!(
