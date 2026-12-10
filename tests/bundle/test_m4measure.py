@@ -8439,4 +8439,123 @@ class T10S1Explain(unittest.TestCase):
         self.assertEqual(self.judge({'TimelineRun':[]})['reason'],'EXPLAIN_MISSING')
         self.assertEqual(self.judge(self.plans(),{})['reason'],'OBSERVATION_INVALID')
 
+class T10S1ReadbackExclusion(unittest.TestCase):
+    """candidate_readback with the release probe's control Runs (exact recorded ids): their Run-owned rows counted apart,
+    every other change still failing, an Attempt of theirs still not quiescent; with none, today's statements and
+    results. Synthetic stores of OutboxInvariants; the helper's select stood in by CloneProject's read-only script."""
+    UI=("CREATE TABLE ui_index_generations(generation INTEGER PRIMARY KEY,indexed_through INTEGER,target_watermark INTEGER,"
+        "index_ready INTEGER,active INTEGER);"
+        "CREATE TABLE ui_event_index(generation INTEGER,seq INTEGER,run_id TEXT,kind TEXT);"
+        "CREATE TABLE ui_pending_runs(generation INTEGER,source_seq INTEGER,run_id TEXT);"
+        "CREATE TABLE ui_task_heads(generation INTEGER,task_id TEXT,run_id TEXT,state TEXT);"
+        "CREATE TABLE ui_object_metadata(object_sha256 TEXT,bytes INTEGER);")
+    NOTICE=OutboxInvariants.NOTICE;write=OutboxInvariants.write;settle=OutboxInvariants.settle
+    def store(self):
+        import sqlite3
+        helper,project,db,readback=OutboxInvariants.store(self)
+        c=sqlite3.connect(db);c.executescript(self.UI)
+        c.execute('INSERT INTO ui_index_generations VALUES (1,4,4,1,1)')
+        c.executemany('INSERT INTO ui_event_index VALUES (1,?,?,?)',[(s,'R','k') for s in range(1,5)])
+        c.execute("INSERT INTO ui_task_heads VALUES (1,'T1','R','FAILED')")
+        c.commit();c.close()
+        return helper,project,db,readback
+    def control(self,db,run='CTL',seq=5):
+        """What the probe's StartRun/PauseRun/CancelRun leave of one control Run after H (no Attempt)."""
+        sql=[f"INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES ('{run}','p-fixture','CANCELLED','BUILD','t')"]
+        for n,kind in enumerate(('run.created','run.pause_requested','run.cancelled')):
+            sql.append(f"INSERT INTO events(seq,project_id,event_id,run_id,kind,payload_json,created_at) VALUES "
+                       f"({seq+n},'p-fixture','{run}/e{n}','{run}','{kind}','{{}}','t')")
+        for kind in ('StartRun','PauseRun','CancelRun'):
+            sql.append(f"INSERT INTO commands(command_id,run_id,idempotency_key,kind,payload_json,payload_sha256,"
+                       f"expected_revision,accepted_at) VALUES ('{run}-{kind}','{run}','{run}-{kind}','{kind}','{{}}',"
+                       f"'{'0'*64}',0,'t')")
+        sql.append(f"INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,role_epoch,payload_json,state) "
+                   f"VALUES ('{run}/notice',{seq},'{run}','runtime',1,'{{}}','ACKED')")
+        sql.append(f"INSERT INTO receipts(consumer,message_id,applied_at,result_json) VALUES ('runner','{run}/notice','t','{{}}')")
+        sql+= [f"INSERT INTO ui_event_index VALUES (1,{seq+n},'{run}','k')" for n in range(3)]
+        sql+= [f"INSERT INTO ui_pending_runs VALUES (1,{seq},'{run}')",f"UPDATE ui_index_generations SET indexed_through={seq+2},target_watermark={seq+2}"]
+        self.write(db,*sql)
+    def run_all(self,helper,project,db,readback,before,**kw):
+        import candidate_readback
+        from unittest import mock
+        seen=[];real=candidate_readback.select
+        def spy(h,d,sql,*a,**k):
+            seen.append(sql);return real(h,d,sql,*a,**k)
+        with mock.patch.object(candidate_readback,'select',spy):
+            inv=candidate_readback.invariants(helper,db,project/'.hoh/objects',readback,None,mode='--readonly',before=before,**kw)
+            ix=candidate_readback.index_digest(helper,db,readback['max_seq'],mode='--readonly',**kw)
+        return inv,ix,seen
+    def test_s1_empty_exclusion_is_byte_identical_to_today(self):
+        import candidate_readback
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db)
+        self.control(db)
+        today=self.run_all(helper,project,db,readback,before)
+        empty=self.run_all(helper,project,db,readback,before,control_runs=frozenset())
+        self.assertEqual(json.dumps(today,sort_keys=True,default=str),json.dumps(empty,sort_keys=True,default=str))
+        (bad,facts),ix,sql=empty
+        self.assertNotIn('control',facts);self.assertNotIn('control_rows',ix)
+        self.assertFalse([s for s in sql if 'NOT IN' in s or "'CTL'" in s],sql)
+        # Today's verdict on the same store: the control Run's rows fail it.
+        self.assertIn(('BACKFILL_INVARIANT','runs_by_state.CANCELLED'),[(b['code'],b['field']) for b in bad])
+        self.assertIn('outbox.new.CTL/notice',[b['field'] for b in bad])
+    def test_s1_control_run_rows_are_listed_apart_and_judged_equal_digests(self):
+        import candidate_readback
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db)
+        plain=candidate_readback.index_digest(helper,db,readback['max_seq'],mode='--readonly')
+        self.control(db)
+        (bad,facts),ix,_sql=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+        self.assertEqual(bad,[])
+        self.assertEqual(facts['control'],{'runs':['CTL'],'events_by_kind':{'run.cancelled':1,'run.created':1,'run.pause_requested':1},
+            'rows':{'runs':1,'tasks':0,'candidates':0,'independent_reports':0,'iterations':0,'commands':3,'outbox':1,
+                    'receipts':1,'events':3},'outbox':['CTL/notice']})
+        self.assertEqual(facts['events_after_upgrade_by_kind'],{'run.cancelled':1,'run.created':1,'run.pause_requested':1})
+        self.assertEqual(ix['control_rows'],{'ui_event_index':3,'ui_pending_runs':1,'ui_task_heads':0})
+        self.assertEqual({k:v for k,v in ix.items() if k not in ('control_rows','active')},
+                         {k:v for k,v in plain.items() if k!='active'})
+    def test_s1_a_non_control_run_change_still_fails(self):
+        import candidate_readback
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db)
+        self.control(db);self.control(db,run='OTHER',seq=8)
+        (bad,facts),ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+        fields=[(b['code'],b['field']) for b in bad]
+        self.assertIn(('BACKFILL_INVARIANT','runs_by_state.CANCELLED'),fields)
+        self.assertIn(('BACKFILL_INVARIANT','outbox.new.OTHER/notice'),fields)
+        self.assertIn(('BACKFILL_INVARIANT','receipts.new.runner/OTHER/notice'),fields)
+        self.assertEqual(facts['control']['runs'],['CTL'])
+        self.assertEqual(ix['control_rows']['ui_event_index'],3)
+        # A fixture Run's own row changed is never hidden by a control Run.
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db);self.control(db)
+        self.write(db,"UPDATE runs SET state='CANCELLED' WHERE run_id='R'")
+        (bad,_f),_ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+        self.assertIn('runs_by_state.FAILED',[b['field'] for b in bad])
+    def test_s1_control_run_attempt_still_fails_quiescence(self):
+        import candidate_readback
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db);self.control(db)
+        self.write(db,
+            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES ('S','p-fixture','"+'0'*64+"',1)",
+            "INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES ('CT','CTL','S','RUNNING','developer',1,5)",
+            "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES ('CA','CT','RUNNING',1,1,1)",
+            "INSERT INTO events(seq,project_id,event_id,run_id,kind,payload_json,created_at) VALUES (9,'p-fixture','CTL/a','CTL','attempt.created','{}','t')")
+        (bad,facts),_ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+        quiet=[(b['code'],b['field']) for b in bad if b['code']=='FIXTURE_NOT_QUIESCENT']
+        self.assertIn(('FIXTURE_NOT_QUIESCENT','attempts'),quiet)
+        self.assertIn(('FIXTURE_NOT_QUIESCENT','events_after_upgrade'),quiet)
+        self.assertIn(('FIXTURE_NOT_QUIESCENT','attempts_by_state.RUNNING'),quiet)
+        self.assertEqual(facts['control']['rows']['tasks'],1)
+    def test_s1_control_ids_are_exact_literals(self):
+        import candidate_readback
+        self.assertEqual(candidate_readback.sql_ids({"b","a'x"}),"'a''x', 'b'")
+        for bad in ({''},{None},set()):
+            with self.assertRaises(ValueError):candidate_readback.sql_ids(bad)
+
 if __name__=='__main__':unittest.main()
