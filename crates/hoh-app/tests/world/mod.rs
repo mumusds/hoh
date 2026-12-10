@@ -2020,12 +2020,15 @@ impl World {
     /// The JSON lines of the fakes' log `name`: `turns.jsonl` (each turn's start and end: agent, role, ids, marker,
     /// cwd, argv), `calls.jsonl` (each Developer start), `commander.jsonl` (each Commander batch with its messages and
     /// its wake's fingerprint), `checks.jsonl` (each check a verifier ran), `codex-requests.jsonl` (each JSON-RPC
-    /// message a codex App Server fake read, with its marker, and a thread request's params); none yet: empty.
+    /// message a codex App Server fake read, with its marker, and a thread request's params); none yet: empty. A fake
+    /// appends one record per `write(2)`, which the kernel publishes page by page, so a poll can read the log with its
+    /// last record cut at a page boundary: a line without its LF is not a record yet (FLAKE-38's audit); a finished
+    /// line is parsed, and one that is not JSON fails.
     pub fn log(&self, name: &str) -> R<Vec<Value>> {
         match std::fs::read_to_string(self.fakes().join(name)) {
             Ok(text) => Ok(text
-                .split('\n')
-                .filter(|l| !l.trim().is_empty())
+                .split_inclusive('\n')
+                .filter(|l| l.ends_with('\n') && !l.trim().is_empty())
                 .map(serde_json::from_str)
                 .collect::<Result<_, _>>()?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),

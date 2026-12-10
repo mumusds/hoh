@@ -4897,12 +4897,19 @@ fn received(world: &World, agent: &str, attempt_id: &str, field: &str) -> R<Vec<
             continue;
         }
         let log = d.join(format!("log.{pid}/received.jsonl"));
-        for line in std::fs::read_to_string(log).unwrap_or_default().lines() {
+        for line in appended_lines(&std::fs::read_to_string(log).unwrap_or_default()) {
             let message: Value = serde_json::from_str(line)?;
             lines.push(message[field].as_str().unwrap_or_default().to_owned());
         }
     }
     Ok(lines)
+}
+
+/// The lines of a text read from a file another process appends to, as a poll may catch it: those that end with their
+/// LF. What follows the last LF is a line its writer has not finished (FLAKE-38) and is no message yet: left out.
+fn appended_lines(text: &str) -> impl Iterator<Item = &str> {
+    let end = text.rfind('\n').map_or(0, |at| at + 1);
+    text[..end].lines()
 }
 
 /// FLAKE-38 (CI run 48609699980: `Error("EOF while parsing a string", line: 1, column: 7979)`): [`received`] is polled
