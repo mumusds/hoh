@@ -1,0 +1,1226 @@
+//! M4-T05 S5a: AC-012-03 (TEST-012-03) in the real terminal, and the slice's PTY click self-test.
+//!
+//! Each test runs the product client (`hoh attach <run>`) in a 32x120 PTY against a host of its own, started in the
+//! test on a git project whose Run, candidates and evidence come from the product's own producers (the shared S2 F13
+//! fixture: freeze, check, `record_public`); no live agent and no model call. Keys and SGR reports are the only
+//! input. The oracle is the screen, the client's debug draft record (`HOH_DEBUG_TUI_DRAFT`, debug builds: the
+//! editor's text and cursor, the content block anchor and layers, the Workspace's own anchor), the host's committed
+//! facts and the files under `.hoh/exports`.
+//!
+//! The S4 201 proof is [`Tui::kept`]: before and after every block action (open, each error, retry, return, each
+//! copy and each refusal) the draft `甲乙`, its cursor between the two, the Workspace's own anchor and the block anchor
+//! are compared, before any error text is looked at.
+
+use super::*;
+use hoh_app::host::{Host, HostConfig};
+use hoh_core::persistence::FaultHooks;
+use serde_json::{Value, json};
+use sha2::Digest as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+const ROWS: u16 = 32;
+const COLS: u16 = 120;
+/// A block's read goes through the host's evidence and artifact routes on threads of the client: allow for a loaded
+/// test machine.
+const LOAD: Duration = Duration::from_secs(30);
+const DOWN: &[u8] = b"\x1b[B";
+const UP: &[u8] = b"\x1b[A";
+const LEFT: &[u8] = b"\x1b[D";
+const ESC: &[u8] = b"\x1b";
+
+fn shared<T>(result: f13::R<T>) -> R<T> {
+    result.map_err(|error| error as Box<dyn std::error::Error>)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The first job of `UiBackfill` after [`Gate::arm`] waits until [`Gate::release`] (ui_queries' index barrier): the
+/// UI index stays rebuilding while the test looks at a route.
+#[derive(Debug, Default)]
+struct Gate {
+    armed: std::sync::atomic::AtomicBool,
+    released: std::sync::Mutex<bool>,
+    cvar: std::sync::Condvar,
+}
+
+impl Gate {
+    fn arm(&self) {
+        *self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        *self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.cvar.notify_all();
+    }
+}
+
+impl FaultHooks for Gate {
+    fn before_job(&self, job: &'static str) {
+        if job != "UiBackfill"
+            || self
+                .armed
+                .compare_exchange(
+                    true,
+                    false,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_err()
+        {
+            return;
+        }
+        let released = self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self
+            .cvar
+            .wait_timeout_while(released, Duration::from_secs(120), |done| !*done);
+    }
+}
+
+/// Releases the gate when a step ends, an assertion included.
+struct Released(Arc<Gate>);
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// The Run the client attaches to and the candidate and evidence its check produced.
+struct Seeded {
+    r1: String,
+    candidate: String,
+    evidence: String,
+}
+
+/// R1 started after the project's specification was approved (so it asks no question), with the F13 producers'
+/// facts: A1's public message and tool result, candidate C1 frozen from the checkout, and C1's `unit` evidence by the
+/// reviewer attempt. The host has no runner: no agent is ever started.
+async fn seed(
+    host: &Host,
+    project: &f13::Project,
+    index: &hoh_core::specindex::Index,
+) -> f13::R<Seeded> {
+    use hoh_core::public_output::PublicKind;
+    let store = host.store();
+    let r0 = f13::start_run(host, "s5a-r0").await?;
+    f13::approve(host, &r0, "s5a-approve", &index.sha256()).await?;
+    let r1 = f13::start_run(host, "s5a-r1").await?;
+    store
+        .upsert_session(f13::session("S1", "claude", "developer"))
+        .await?;
+    f13::seed_tasks(host, &r1, &[("T1", "developer"), ("T-rev", "reviewer")]).await?;
+    store
+        .create_attempt(f13::new_attempt("A1", "T1", Some("S1")))
+        .await?;
+    store
+        .create_attempt(f13::new_attempt("A-rev", "T-rev", None))
+        .await?;
+    for (item, kind, name, text) in [
+        ("m3", PublicKind::Message, None, "msg-3"),
+        ("t4", PublicKind::ToolEnd, Some("tool-4"), "tool-4"),
+    ] {
+        store
+            .record_public("A1", 1, f13::public_part(item, kind, name, text))
+            .await?
+            .ok_or("record_public wrote no event")?;
+    }
+    let candidate = project.freeze(host, &r1).await?;
+    let (evidence, outcome, why) = project.check(host, &candidate, "unit", "A-rev").await?;
+    assert_eq!(outcome, "PASS", "{why}");
+    Ok(Seeded {
+        r1,
+        candidate,
+        evidence,
+    })
+}
+
+/// A git project with its host and [`Seeded`]'s facts, the client's isolated home and `.hoh/config.toml`.
+struct Fixture {
+    project: f13::Project,
+    home: PathBuf,
+    runtime: tokio::runtime::Runtime,
+    host: Option<Host>,
+    gate: Arc<Gate>,
+    seeded: Option<Seeded>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.gate.release();
+        if let Some(host) = self.host.take() {
+            let stopped = self.runtime.block_on(host.shutdown());
+            if !stopped && !std::thread::panicking() {
+                panic!("S5a host shutdown incomplete");
+            }
+        }
+    }
+}
+
+impl Fixture {
+    fn new(ui: &str) -> R<Self> {
+        let project = shared(f13::Project::new())?;
+        let index = shared(project.commit(
+            &f13::requirement("901", &[("result 1", "unit")]),
+            &json!({"unit": f13::check_passing("TEST-901-01")}),
+            "pub fn f13() {}\n",
+        ))?;
+        let home = project.root().join("home");
+        std::fs::create_dir_all(&home)?;
+        // The test's own home is ignored along with the fixture state, before candidate freezing.
+        std::fs::write(project.root().join(".gitignore"), ".hoh/\nhome/\n")?;
+        shared(project.commit_tree("isolated test home"))?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let gate = Arc::new(Gate::default());
+        let mut config = HostConfig::new(&project.root());
+        config.port = 0;
+        config.store.wal_probe = Some(f13::probe());
+        config.store.faults = gate.clone();
+        let host = runtime.block_on(Host::start(config))?;
+        let mut fixture = Fixture {
+            project,
+            home,
+            runtime,
+            host: Some(host),
+            gate,
+            seeded: None,
+        };
+        let seeded = shared(fixture.runtime.block_on(seed(
+            fixture.host()?,
+            &fixture.project,
+            &index,
+        )))?;
+        fixture.seeded = Some(seeded);
+        fixture.configure(ui)?;
+        Ok(fixture)
+    }
+
+    fn host(&self) -> R<&Host> {
+        Ok(self.host.as_ref().ok_or("host")?)
+    }
+
+    fn root(&self) -> PathBuf {
+        self.project.root()
+    }
+
+    fn seeded(&self) -> R<&Seeded> {
+        Ok(self.seeded.as_ref().ok_or("seeded")?)
+    }
+
+    fn r1(&self) -> R<String> {
+        Ok(self.seeded()?.r1.clone())
+    }
+
+    fn configure(&self, ui: &str) -> R {
+        std::fs::write(
+            self.root().join(".hoh/config.toml"),
+            format!("config_version = \"1.0\"\n[ui]\n{ui}"),
+        )?;
+        Ok(())
+    }
+
+    /// R1's committed events, in seq order.
+    fn events(&self) -> R<Vec<hoh_core::persistence::EventRow>> {
+        let r1 = self.r1()?;
+        Ok(self
+            .host()?
+            .store()
+            .reader()?
+            .events_after(0, 10_000)?
+            .into_iter()
+            .filter(|e| e.run_id.as_deref() == Some(r1.as_str()))
+            .collect())
+    }
+
+    /// The block id the client gives the last R1 event of `kind` (`hoh_client::block_kinds`, the one classification).
+    fn block_of(&self, kind: &str) -> R<(String, i64)> {
+        let event = self
+            .events()?
+            .into_iter()
+            .rev()
+            .find(|e| e.kind == kind)
+            .ok_or_else(|| format!("no {kind} event"))?;
+        let class = hoh_client::block_kinds::classify(kind, &event.payload)
+            .ok_or_else(|| format!("{kind} is not a block"))?;
+        Ok((
+            hoh_client::block_kinds::block_identity(
+                &event.project_id,
+                event.seq,
+                class,
+                &event.payload,
+            ),
+            event.seq,
+        ))
+    }
+
+    /// A public message of A1 with `text` (over 16 KiB it is sealed into one artifact segment); its block id and seq.
+    fn message(&self, item: &str, text: &str) -> R<(String, i64)> {
+        self.part(item, 0, 0, text, true)
+    }
+
+    /// Part `part` of A1's public message `item` at byte `offset` of its block; a later part is a newer version of the
+    /// same block. Its block id and seq.
+    fn part(
+        &self,
+        item: &str,
+        part: u64,
+        offset: u64,
+        text: &str,
+        complete: bool,
+    ) -> R<(String, i64)> {
+        let host = self.host()?;
+        let mut part_ = f13::public_part(
+            item,
+            hoh_core::public_output::PublicKind::Message,
+            None,
+            text,
+        );
+        part_.part = part;
+        part_.received_offset = offset;
+        part_.first_offset = offset;
+        part_.complete = complete;
+        let part = part_;
+        let seq = self
+            .runtime
+            .block_on(host.store().record_public("A1", 1, part))?
+            .ok_or("record_public wrote no event")?;
+        let event = self
+            .events()?
+            .into_iter()
+            .find(|e| e.seq == seq)
+            .ok_or("the message event")?;
+        let id = event.payload["block_id"]
+            .as_str()
+            .ok_or("block_id")?
+            .to_owned();
+        Ok((id, seq))
+    }
+
+    /// R1's evidence items as the host lists them (`GET /v1/runs/{run}/evidence`).
+    fn evidence(&self) -> R<Vec<Value>> {
+        let path = format!("/v1/runs/{}/evidence?limit=100", self.r1()?);
+        let reply = shared(self.runtime.block_on(f13::get(self.host()?, &path)))?;
+        assert_eq!(
+            reply.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        Ok(shared(reply.json())?["items"]
+            .as_array()
+            .ok_or("items")?
+            .clone())
+    }
+
+    /// The object file of artifact `sha`.
+    fn object(&self, sha: &str) -> PathBuf {
+        self.root().join(hoh_core::objects::relative_path(sha))
+    }
+
+    /// A second candidate of R1 from a changed source, and its check's evidence by the same reviewer attempt: the
+    /// same check and the same evidence file name as C1's.
+    fn second_candidate(&self) -> R<(String, String)> {
+        std::fs::write(
+            self.root().join("src/lib.rs"),
+            "pub fn f13() { let _c2 = 2; }\n",
+        )?;
+        shared(self.project.commit_tree("C2 source"))?;
+        let host = self.host()?;
+        let candidate = shared(
+            self.runtime
+                .block_on(self.project.freeze(host, &self.r1()?)),
+        )?;
+        let (evidence, outcome, why) = shared(
+            self.runtime
+                .block_on(self.project.check(host, &candidate, "unit", "A-rev")),
+        )?;
+        assert_eq!(outcome, "PASS", "{why}");
+        Ok((candidate, evidence))
+    }
+
+    /// The UI index rebuilding with no serving generation (ui_queries' route test): the evidence route answers 503
+    /// DB_BUSY `index_rebuilding` until the returned guard is dropped and the backfill finished ([`Fixture::rebuilt`]).
+    fn rebuilding(&self) -> R<Released> {
+        let host = self.host()?;
+        let store = host.store();
+        let watermark = store.reader()?.max_seq()?;
+        self.gate.arm();
+        let released = Released(self.gate.clone());
+        let building = self.runtime.block_on(store.debug_rebuild_ui_index(false))?;
+        assert!(!building.index_ready, "{building:?}");
+        let serving = store.reader()?.ui_serving_index_status(watermark)?;
+        assert!(serving.index_ready);
+        sql(
+            &self.root().join(".hoh/state.db"),
+            &format!(
+                "UPDATE ui_index_generations SET active=0 WHERE generation={};",
+                serving.generation
+            ),
+        )?;
+        let path = format!("/v1/runs/{}/evidence?limit=100", self.r1()?);
+        let reply = shared(self.runtime.block_on(f13::get(host, &path)))?;
+        assert_eq!(
+            reply.status,
+            503,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        assert_eq!(
+            shared(reply.json())?["details"]["reason"],
+            "index_rebuilding"
+        );
+        Ok(released)
+    }
+
+    fn rebuilt(&self, released: Released) -> R {
+        drop(released);
+        let store = self.host()?.store();
+        let end = Instant::now() + LOAD;
+        while !self.runtime.block_on(store.ui_backfill())?.index_ready {
+            if Instant::now() > end {
+                return Err("the UI index did not finish rebuilding".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn open(&self, label: &str) -> R<Tui> {
+        let pty = Pty::new(ROWS, COLS)?;
+        let baseline = pty.stty()?;
+        let record = self.home.join(format!("{label}.draft.json"));
+        let record_env = record.to_str().ok_or("record path")?.to_owned();
+        let r1 = self.r1()?;
+        let hoh = spawn_in(
+            &pty,
+            &self.root(),
+            &self.home,
+            &["attach", &r1],
+            &[("HOH_DEBUG_TUI_DRAFT", &record_env)],
+        )?;
+        let tui = Tui {
+            hoh: Some(hoh),
+            pty,
+            baseline,
+            record,
+        };
+        tui.screen_until("the Workspace connected", |s| s.contains("host 已连接"))?;
+        let end = Instant::now() + WAIT;
+        while !tui.record.exists() {
+            if Instant::now() > end {
+                return Err("no debug draft record".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(tui)
+    }
+
+    fn exports(&self) -> R<Vec<PathBuf>> {
+        let dir = self.root().join(".hoh/exports");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<_, _>>()?;
+        files.sort();
+        Ok(files)
+    }
+}
+
+/// `sql` applied to the project's database by Python's sqlite3, as ui_queries seeds a topology (no SQLite outside
+/// hoh-core::persistence in Rust).
+fn sql(db: &Path, sql: &str) -> R {
+    let status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import sqlite3, sys\n\
+             conn = sqlite3.connect(sys.argv[1], timeout=10.0)\n\
+             conn.executescript(sys.argv[2])\n\
+             conn.commit()\n\
+             conn.close()\n",
+        )
+        .arg(db)
+        .arg(sql)
+        .status()?;
+    if !status.success() {
+        return Err(format!("sqlite3 script failed: {status}").into());
+    }
+    Ok(())
+}
+
+/// What no block action may change (S4 201): the draft, its cursor, the Workspace's own anchor; and, where the
+/// action is not a selection, the block anchor.
+#[derive(Debug, Clone, PartialEq)]
+struct Kept {
+    draft: String,
+    cursor: u64,
+    legacy: String,
+    block: String,
+    offset: u64,
+}
+
+impl Kept {
+    fn of(record: &Value) -> R<Kept> {
+        Ok(Kept {
+            draft: record["draft"].as_str().ok_or("draft")?.to_owned(),
+            cursor: record["cursor"]
+                .as_u64()
+                .ok_or("the debug record has no cursor (M4-T05 S5a ruling Q10)")?,
+            legacy: record["legacy_anchor"]
+                .as_str()
+                .ok_or("the debug record has no legacy_anchor (ruling Q10)")?
+                .to_owned(),
+            block: record["block"]
+                .as_str()
+                .ok_or("the debug record has no block anchor (ruling Q10)")?
+                .to_owned(),
+            offset: record["block_offset"]
+                .as_u64()
+                .ok_or("the debug record has no block offset (ruling Q10)")?,
+        })
+    }
+
+    /// The editor part only: a selection moves the block anchor by design.
+    fn editor(&self) -> (String, u64, String) {
+        (self.draft.clone(), self.cursor, self.legacy.clone())
+    }
+}
+
+/// The client in its PTY. `hoh` is stopped before its PTY is closed.
+struct Tui {
+    hoh: Option<pty::Hoh>,
+    pty: Pty,
+    baseline: String,
+    record: PathBuf,
+}
+
+impl Tui {
+    fn hoh(&self) -> R<&pty::Hoh> {
+        Ok(self.hoh.as_ref().ok_or("hoh")?)
+    }
+
+    fn record(&self) -> R<Value> {
+        let end = Instant::now() + WAIT;
+        loop {
+            match std::fs::read(&self.record)
+                .map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()))
+            {
+                Ok(value) => return Ok(value),
+                Err(error) if Instant::now() > end => {
+                    return Err(format!("debug record: {error}").into());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    fn kept(&self) -> R<Kept> {
+        Kept::of(&self.record()?)
+    }
+
+    fn layers(&self) -> R<Vec<String>> {
+        Ok(self.record()?["block_layers"]
+            .as_array()
+            .ok_or("the debug record has no block_layers (ruling Q10)")?
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect())
+    }
+
+    fn screen(&self) -> R<String> {
+        pty::snapshot(&self.pty.output(), ROWS, COLS)
+    }
+
+    fn screen_until(&self, what: &str, until: impl Fn(&str) -> bool) -> R<String> {
+        pty::screen_until(&self.pty, ROWS, COLS, LOAD, |s| until(s)).map_err(|error| {
+            let now = self.screen().unwrap_or_default();
+            format!("{what}: {error}\nnow:\n{now}").into()
+        })
+    }
+
+    /// A new frame after everything typed was read: SIGWINCH redraws and the record is written again after the draw.
+    fn fence(&mut self) -> R {
+        pty::in_poll(self.hoh()?, WAIT)?;
+        let before = std::fs::metadata(&self.record)
+            .and_then(|m| m.modified())
+            .ok();
+        pty::signal(self.hoh()?, Signal::WINCH)?;
+        let end = Instant::now() + WAIT;
+        loop {
+            let after = std::fs::metadata(&self.record)
+                .and_then(|m| m.modified())
+                .ok();
+            if after.is_some() && after != before {
+                break;
+            }
+            if Instant::now() > end {
+                return Err("S5a frame barrier timeout".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        pty::in_poll(self.hoh()?, WAIT)
+    }
+
+    /// Type `bytes`, wait until `hoh` read them, then the next frame.
+    fn key(&mut self, bytes: &[u8]) -> R {
+        let hoh = self.hoh.take().ok_or("hoh")?;
+        let sent = self.pty.send_and_wait_until_read(&hoh, bytes, WAIT);
+        self.hoh = Some(hoh);
+        sent?;
+        self.fence()
+    }
+
+    /// Esc on its own: the decoder takes it as Esc once no byte follows it; the next frame after that.
+    fn esc(&mut self, layers_after: usize) -> R {
+        self.pty.send(ESC)?;
+        let end = Instant::now() + LOAD;
+        while self.layers()?.len() != layers_after {
+            if Instant::now() > end {
+                return Err(format!(
+                    "Esc did not leave {layers_after} block layers: {:?}",
+                    self.layers()?
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.fence()
+    }
+
+    /// `want` equals the record of the next frame (the S4 201 comparison). It runs before any error text is read.
+    fn same(&mut self, want: &Kept, what: &str) -> R {
+        self.fence()?;
+        assert_eq!(&self.kept()?, want, "{what}: draft, cursor and anchors");
+        Ok(())
+    }
+
+    /// Up/Down until `id` is the selected block. The editor is never touched (only the block anchor moves).
+    fn select(&mut self, id: &str) -> R {
+        let editor = self.kept()?.editor();
+        for direction in [DOWN, UP] {
+            for _ in 0..200 {
+                let now = self.kept()?.block;
+                if now == id {
+                    assert_eq!(
+                        self.kept()?.editor(),
+                        editor,
+                        "a selection keeps the editor"
+                    );
+                    return Ok(());
+                }
+                self.key(direction)?;
+                if self.kept()?.block == now && !now.is_empty() {
+                    break;
+                }
+            }
+        }
+        Err(format!("block {id} not reached by Up/Down: {}", self.screen()?).into())
+    }
+
+    /// The draft `甲乙` with its cursor between the two, then the list focus.
+    fn draft_and_list(&mut self) -> R<Kept> {
+        self.pty.send("甲乙".as_bytes())?;
+        self.screen_until("the draft", |s| s.contains("甲乙"))?;
+        self.key(LEFT)?;
+        let kept = self.kept()?;
+        assert_eq!((kept.draft.as_str(), kept.cursor), ("甲乙", 3), "{kept:?}");
+        self.key(b"\t")?;
+        assert_eq!(
+            self.kept()?.editor(),
+            kept.editor(),
+            "the list focus keeps the editor"
+        );
+        Ok(kept)
+    }
+
+    /// Detach: Ctrl+C clears the draft (the first one, decision 35), the next opens the menu, Enter on "脱离"; the
+    /// exit code once `hoh` ended, with the terminal attributes as before.
+    fn detach(mut self) -> R<Option<i32>> {
+        self.pty.send(b"\x03")?;
+        let end = Instant::now() + WAIT;
+        while !self.record()?["draft"].as_str().is_some_and(str::is_empty) {
+            if Instant::now() > end {
+                return Err("the first Ctrl+C did not clear the draft".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.fence()?;
+        let from = self.pty.output().len();
+        self.pty.send(b"\x03")?;
+        self.pty.wait_for("脱离", from, WAIT)?;
+        self.pty.send(b"\r")?;
+        let mut hoh = self.hoh.take().ok_or("hoh")?;
+        let status = exit_within(&mut hoh, WAIT)?;
+        self.pty.drained(WAIT)?;
+        assert_eq!(self.pty.stty()?, self.baseline, "terminal attributes");
+        Ok(status.code())
+    }
+}
+
+/// Whether `line` is an event row (`#<seq> <kind>`, or an assistant's `助手 <role> · #<seq> ...`).
+fn event_row(line: &str) -> bool {
+    let t = line.trim_start().trim_start_matches("> ");
+    let numbered = |s: &str| {
+        s.strip_prefix('#')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    numbered(t) || (t.starts_with("助手 ") && t.contains(" · #"))
+}
+
+/// The rows of a block's expansion on `screen`: after its header, up to the next event row (at most one pane).
+fn expansion<'a>(screen: &'a str, header: &str) -> Vec<&'a str> {
+    let mut lines = screen.lines().skip_while(|l| !l.contains(header));
+    if lines.next().is_none() {
+        return Vec::new();
+    }
+    lines.take_while(|l| !event_row(l)).take(20).collect()
+}
+
+/// No OSC (`ESC ]`, C1 0x9D) or DCS (`ESC P`, C1 0x90) anywhere in what the client wrote.
+fn no_osc_or_dcs(output: &[u8]) {
+    for (at, pair) in output.windows(2).enumerate() {
+        assert!(
+            pair != b"\x1b]" && pair != b"\x1bP",
+            "an OSC or DCS introducer at byte {at}"
+        );
+    }
+    let text = String::from_utf8_lossy(output);
+    assert!(
+        !text.contains('\u{9d}') && !text.contains('\u{90}'),
+        "a C1 OSC or DCS introducer in the output"
+    );
+}
+
+/// An error view in the block's own rows: its code, `status error`, `retry return`; never `PASS` or an empty body.
+fn error_view(rows: &[&str], code: &str) {
+    let text = rows.join("\n");
+    assert!(text.contains("status error"), "{text}");
+    assert!(text.contains(&format!("error {code}")), "{code}:\n{text}");
+    assert!(text.contains("detail "), "{text}");
+    assert!(text.contains("actions retry return"), "{text}");
+    assert!(!text.contains("PASS"), "{text}");
+    assert!(!text.contains("（正文为空）"), "{text}");
+}
+
+/// Restores an object file's bytes and mode when a step ends.
+struct Object {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    mode: u32,
+}
+
+impl Object {
+    fn of(path: PathBuf) -> R<Object> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path)?.permissions().mode();
+        let bytes = std::fs::read(&path)?;
+        Ok(Object { path, bytes, mode })
+    }
+
+    fn remove(&self) -> R {
+        std::fs::remove_file(&self.path)?;
+        Ok(())
+    }
+
+    fn put(&self, bytes: &[u8]) -> R {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::remove_file(&self.path);
+        std::fs::write(&self.path, bytes)?;
+        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode))?;
+        Ok(())
+    }
+
+    fn chmod(&self, mode: u32) -> R {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(mode))?;
+        Ok(())
+    }
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        let _ = self.put(&self.bytes.clone());
+    }
+}
+
+/// AC-012-03: a public block whose sealed object is missing (404), holds other bytes (409) or cannot be read (503,
+/// permission), and an evidence block read while the real host's UI index rebuilds (503 DB_BUSY from its evidence
+/// route), are each shown in the block itself with the code, the reason and `retry return`; a retry while the fault
+/// holds fails again, after it is removed it loads; Esc returns one layer; a block whose read failed keeps its error
+/// rows when another block is selected (LOW7-R-107). The draft, its cursor and both anchors never change (S4 201).
+#[test]
+fn test_012_03_error_views_open_retry_return() -> R {
+    let fixture = Fixture::new("mouse = false\n")?;
+    let (other, _) = fixture.block_of("public.message")?;
+    let (evidence, _) = fixture.block_of("evidence.recorded")?;
+    let text = big_text();
+    let (failing, _) = fixture.part("big", 0, 0, &text, false)?;
+    let event = fixture
+        .events()?
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "public.message")
+        .ok_or("the message")?;
+    let sha = event.payload["refs"][0]["sha256"]
+        .as_str()
+        .ok_or("the sealed segment")?
+        .to_owned();
+    let object = Object::of(fixture.object(&sha))?;
+    let before = fixture.host()?.commands_posted();
+    let mut tui = fixture.open("errors")?;
+    tui.draft_and_list()?;
+    tui.select(&failing)?;
+    let header = format!("展开 message {failing}");
+    // The block read once and its anchor moved to a non-zero offset (S4 201), then a newer version of it (its next
+    // part): the body is read again on the next open, and that read meets the faults below.
+    tui.key(b"\r")?;
+    tui.screen_until("the body", |s| s.contains("第00000行"))?;
+    tui.key(b"\x1b[6~")?;
+    tui.screen_until("the next page", |s| !s.contains("第00000行"))?;
+    let kept = tui.kept()?;
+    assert_eq!(kept.block, failing);
+    assert!(kept.offset > 0, "{kept:?}");
+    let (again, part_seq) = fixture.part("big", 1, text.len() as u64, "第二段 tail\n", true)?;
+    assert_eq!(again, failing, "one block, a newer version");
+    tui.screen_until("the newer version", |s| {
+        row_of(s, part_seq, "public.message").is_some()
+    })?;
+    tui.same(&kept, "after the newer version")?;
+
+    // 404: the object file is gone.
+    object.remove()?;
+    tui.key(b"\r")?;
+    tui.screen_until("404 in the block", |s| {
+        s.contains("error 404 ARTIFACT_NOT_FOUND")
+    })?;
+    tui.same(&kept, "after the 404")?;
+    assert_eq!(tui.layers()?, ["expand"]);
+    error_view(
+        &expansion(&tui.screen()?, &header),
+        "404 ARTIFACT_NOT_FOUND",
+    );
+    // A retry while it is still gone fails again, in place.
+    tui.key(b"\r")?;
+    tui.screen_until("404 again", |s| s.contains("error 404 ARTIFACT_NOT_FOUND"))?;
+    tui.same(&kept, "after the second 404")?;
+    // LOW7-R-107: selecting another block leaves this one's error rows on screen.
+    tui.select(&other)?;
+    error_view(
+        &expansion(&tui.screen()?, &header),
+        "404 ARTIFACT_NOT_FOUND",
+    );
+    tui.select(&failing)?;
+    tui.same(&kept, "back on the failed block")?;
+
+    // 409: other bytes under the digest's name.
+    object.put(b"not the sealed bytes\n")?;
+    tui.key(b"\r")?;
+    tui.screen_until("409 in the block", |s| {
+        s.contains("error 409 ARTIFACT_INVALID")
+    })?;
+    tui.same(&kept, "after the 409")?;
+    error_view(&expansion(&tui.screen()?, &header), "409 ARTIFACT_INVALID");
+
+    // 503: the right bytes, unreadable.
+    object.put(&object.bytes)?;
+    object.chmod(0)?;
+    tui.key(b"\r")?;
+    tui.screen_until("503 in the block", |s| {
+        s.contains("error 503 ARTIFACT_UNREADABLE")
+    })?;
+    tui.same(&kept, "after the 503")?;
+    error_view(
+        &expansion(&tui.screen()?, &header),
+        "503 ARTIFACT_UNREADABLE",
+    );
+
+    // The fault removed: the retry loads the body, and the error rows are gone.
+    object.chmod(object.mode)?;
+    tui.key(b"\r")?;
+    let loaded = tui.screen_until("the body after the retry", |s| {
+        expansion(s, &header)
+            .iter()
+            .any(|l| l.contains("第00000行"))
+    })?;
+    assert!(
+        !expansion(&loaded, &header)
+            .join("\n")
+            .contains("status error"),
+        "{loaded}"
+    );
+    tui.same(&kept, "after the load")?;
+    // Esc returns exactly one layer: the expansion; the list keeps the focus and the block its selection.
+    tui.esc(0)?;
+    tui.same(&kept, "after Esc")?;
+
+    // 503 DB_BUSY from the real host's evidence route while its UI index rebuilds (ruling Q13).
+    let rebuilding = fixture.rebuilding()?;
+    tui.select(&evidence)?;
+    let busy_kept = tui.kept()?;
+    tui.key(b"\r")?;
+    tui.screen_until("503 DB_BUSY in the block", |s| {
+        s.contains("error 503 DB_BUSY")
+    })?;
+    tui.same(&busy_kept, "after the DB_BUSY")?;
+    let busy_header = format!("展开 evidence {evidence}");
+    let busy = tui.screen()?;
+    error_view(&expansion(&busy, &busy_header), "503 DB_BUSY");
+    assert!(
+        expansion(&busy, &busy_header)
+            .join("\n")
+            .contains("index_rebuilding"),
+        "the reason is shown:\n{busy}"
+    );
+    tui.key(b"\r")?;
+    tui.screen_until("DB_BUSY again", |s| s.contains("error 503 DB_BUSY"))?;
+    tui.same(&busy_kept, "after the second DB_BUSY")?;
+    fixture.rebuilt(rebuilding)?;
+    tui.key(b"\r")?;
+    tui.screen_until("the evidence after the rebuild", |s| {
+        let rows = expansion(s, &busy_header).join("\n");
+        rows.contains("candidate ")
+            && rows.contains("action download")
+            && !rows.contains("status error")
+    })?;
+    tui.same(&busy_kept, "after the rebuild")?;
+
+    assert_eq!(
+        fixture.host()?.commands_posted(),
+        before,
+        "block reads never post"
+    );
+    no_osc_or_dcs(&tui.pty.output());
+    assert_eq!(tui.detach()?, Some(0));
+    Ok(())
+}
+
+/// AC-012-03: C1's evidence and C2's name the same files; opening C1's block shows C1's candidate and evidence
+/// identity, historical, and C1's own object (its sha256; the record object is registered as binary, so its metadata
+/// and the download action, never its bytes); C2's block shows C2, current, and C2's object.
+#[test]
+fn test_012_03_c1_is_never_replaced_by_c2() -> R {
+    let fixture = Fixture::new("mouse = false\n")?;
+    let c1 = fixture.seeded()?.candidate.clone();
+    let e1 = fixture.seeded()?.evidence.clone();
+    let (c1_block, _) = fixture.block_of("evidence.recorded")?;
+    let (c2, e2) = fixture.second_candidate()?;
+    let (c2_block, _) = fixture.block_of("evidence.recorded")?;
+    assert_ne!(c1_block, c2_block);
+    let items = fixture.evidence()?;
+    let artifact = |evidence: &str| -> R<String> {
+        Ok(items
+            .iter()
+            .find(|i| i["evidence_id"] == evidence)
+            .ok_or("evidence item")?["artifact"]["sha256"]
+            .as_str()
+            .ok_or("artifact sha256")?
+            .to_owned())
+    };
+    let (a1, a2) = (artifact(&e1)?, artifact(&e2)?);
+    assert_ne!(a1, a2);
+    // The two evidence events name the same files (one check, the same record layout); only the objects differ.
+    let names = |evidence: &str| -> R<Vec<String>> {
+        let event = fixture
+            .events()?
+            .into_iter()
+            .find(|e| e.kind == "evidence.recorded" && e.payload["evidence_id"] == evidence)
+            .ok_or("evidence event")?;
+        let mut names: Vec<String> = event.payload["artifacts"]
+            .as_array()
+            .ok_or("artifacts")?
+            .iter()
+            .filter_map(|a| a["name"].as_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        Ok(names)
+    };
+    let n1 = names(&e1)?;
+    assert!(!n1.is_empty());
+    assert_eq!(n1, names(&e2)?, "the same evidence file names");
+    let mut tui = fixture.open("c1c2")?;
+    tui.draft_and_list()?;
+    tui.select(&c1_block)?;
+    let kept = tui.kept()?;
+    tui.key(b"\r")?;
+    let header = format!("展开 evidence {c1_block}");
+    let shown = tui.screen_until("C1's identity", |s| {
+        expansion(s, &header)
+            .iter()
+            .any(|l| l.contains("action download"))
+    })?;
+    tui.same(&kept, "after opening C1")?;
+    let rows = expansion(&shown, &header).join("\n");
+    assert!(rows.contains(&format!("candidate {c1}")), "{rows}");
+    assert!(rows.contains(&format!("evidence {e1}")), "{rows}");
+    assert!(rows.contains("state historical"), "{rows}");
+    assert!(
+        rows.contains(&format!("sha256 {a1}")),
+        "C1's own object:\n{rows}"
+    );
+    assert!(
+        !rows.contains(&c2) && !rows.contains(&e2) && !rows.contains(&a2),
+        "{rows}"
+    );
+    // C2's own block is C2, current.
+    tui.esc(0)?;
+    tui.select(&c2_block)?;
+    tui.key(b"\r")?;
+    let header2 = format!("展开 evidence {c2_block}");
+    let shown2 = tui.screen_until("C2's identity", |s| {
+        expansion(s, &header2)
+            .iter()
+            .any(|l| l.contains("action download"))
+    })?;
+    let rows2 = expansion(&shown2, &header2).join("\n");
+    assert!(rows2.contains(&format!("candidate {c2}")), "{rows2}");
+    assert!(rows2.contains(&format!("evidence {e2}")), "{rows2}");
+    assert!(rows2.contains("state current"), "{rows2}");
+    assert!(rows2.contains(&format!("sha256 {a2}")), "{rows2}");
+    assert_eq!(tui.kept()?.editor(), kept.editor());
+    no_osc_or_dcs(&tui.pty.output());
+    assert_eq!(tui.detach()?, Some(0));
+    Ok(())
+}
+
+/// The 65 KiB public text (one sealed segment) for the copy test: Chinese and ASCII lines.
+fn big_text() -> String {
+    let mut text = String::new();
+    let mut n = 0;
+    while text.len() < 65 * 1024 {
+        text.push_str(&format!("第{n:05}行 public text 公开正文 line {n}\n"));
+        n += 1;
+    }
+    text
+}
+
+/// AC-012-03: `y` copies a 65 KiB public message to `.hoh/exports` whole (its bytes and sha256 are the public text's,
+/// the receipt is shown); with `.hoh/exports` unwritable the copy fails with no success line and no file; with the
+/// ignore rule removed it is refused and `git status` shows nothing new. Draft and anchors never change; no OSC or
+/// DCS byte is written.
+#[test]
+fn test_012_03_copy_65kib_unwritable_dir_and_removed_ignore_rule() -> R {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::new("mouse = false\n")?;
+    let text = big_text();
+    let (block, _) = fixture.message("big", &text)?;
+    let event = fixture
+        .events()?
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "public.message")
+        .ok_or("the message")?;
+    assert!(
+        event.payload["refs"]
+            .as_array()
+            .is_some_and(|r| r.len() == 1),
+        "a 65 KiB message is one sealed segment: {}",
+        event.payload
+    );
+    let mut tui = fixture.open("copy")?;
+    tui.draft_and_list()?;
+    tui.select(&block)?;
+    tui.key(b"\r")?;
+    tui.screen_until("the body", |s| s.contains("第00000行"))?;
+    // The anchor at a non-zero offset: a copy or a refusal must not move it.
+    tui.key(b"\x1b[6~")?;
+    tui.screen_until("the next page", |s| !s.contains("第00000行"))?;
+    let kept = tui.kept()?;
+    assert!(kept.offset > 0, "{kept:?}");
+
+    tui.key(b"y")?;
+    let copied = tui.screen_until("the receipt", |s| s.contains("copied to file"))?;
+    tui.same(&kept, "after the copy")?;
+    let want = sha256(text.as_bytes());
+    assert!(copied.contains(&format!("sha256 {want}")), "{copied}");
+    assert!(
+        copied.contains(&format!("bytes {}", text.len())),
+        "{copied}"
+    );
+    let files = fixture.exports()?;
+    assert_eq!(files.len(), 1, "{files:?}");
+    let bytes = std::fs::read(&files[0])?;
+    assert_eq!(bytes.len(), text.len());
+    assert_eq!(sha256(&bytes), want, "the copy is the public plain text");
+
+    // `.hoh/exports` unwritable: no success line, no file.
+    let exports = fixture.root().join(".hoh/exports");
+    let mode = std::fs::metadata(&exports)?.permissions().mode();
+    std::fs::set_permissions(&exports, std::fs::Permissions::from_mode(0o500))?;
+    let refused = (|| -> R<String> {
+        tui.key(b"y")?;
+        tui.screen_until("the unwritable refusal", |s| s.contains("export failed"))
+    })();
+    std::fs::set_permissions(&exports, std::fs::Permissions::from_mode(mode))?;
+    let refused = refused?;
+    tui.same(&kept, "after the unwritable refusal")?;
+    assert!(!refused.contains("copied to file"), "{refused}");
+    assert!(refused.contains("status error"), "{refused}");
+    assert_eq!(fixture.exports()?, files, "no new file");
+
+    // The ignore rule removed (the project's `.hoh/` rule, and `.hoh/.gitignore` re-including exports, as S4's
+    // library test does): refused, and git sees nothing new under .hoh/exports.
+    let gitignore = fixture.root().join(".gitignore");
+    let inner = fixture.root().join(".hoh/.gitignore");
+    let rules = (std::fs::read(&gitignore)?, std::fs::read(&inner).ok());
+    std::fs::write(&gitignore, "home/\n")?;
+    std::fs::write(&inner, "*\n!exports\n!exports/**\n")?;
+    let status = || -> R<Vec<String>> {
+        Ok(fixture
+            .project
+            .git(&["status", "--porcelain", "-uall"])
+            .map_err(|e| e.to_string())?
+            .lines()
+            .filter(|l| l.contains(".hoh/exports"))
+            .map(str::to_owned)
+            .collect())
+    };
+    let before = status()?;
+    tui.key(b"y")?;
+    let ignored = tui.screen_until("the ignore refusal", |s| {
+        s.contains("export failed") && s.contains("ignore")
+    });
+    let after = status();
+    std::fs::write(&gitignore, rules.0)?;
+    match rules.1 {
+        Some(bytes) => std::fs::write(&inner, bytes)?,
+        None => std::fs::remove_file(&inner)?,
+    }
+    let ignored = ignored?;
+    tui.same(&kept, "after the ignore refusal")?;
+    assert!(!ignored.contains("copied to file"), "{ignored}");
+    assert_eq!(after?, before, "git status shows nothing new");
+    assert_eq!(fixture.exports()?, files, "no new file");
+
+    no_osc_or_dcs(&tui.pty.output());
+    assert_eq!(tui.detach()?, Some(0));
+    Ok(())
+}
+
+/// AC-012-03: `ui.clipboard = "osc52"` is refused: at start the product client exits 78 before it draws anything;
+/// set while it runs, `y` re-reads it and refuses in place with no file. No OSC or DCS byte in either capture.
+#[test]
+fn test_012_03_osc52_is_refused_with_zero_osc_or_dcs() -> R {
+    let fixture = Fixture::new("mouse = false\nclipboard = \"osc52\"\n")?;
+    let pty = Pty::new(ROWS, COLS)?;
+    let r1 = fixture.r1()?;
+    let mut hoh = spawn_in(&pty, &fixture.root(), &fixture.home, &["attach", &r1], &[])?;
+    let status = exit_within(&mut hoh, WAIT)?;
+    pty.drained(WAIT)?;
+    assert_eq!(
+        status.code(),
+        Some(78),
+        "osc52 at start is a configuration error"
+    );
+    let output = pty.output();
+    no_osc_or_dcs(&output);
+    assert!(
+        String::from_utf8_lossy(&output).contains("clipboard"),
+        "the refusal names the setting: {}",
+        String::from_utf8_lossy(&output)
+    );
+    drop(hoh);
+
+    // Valid at start, osc52 at copy time: refused in place, no file.
+    fixture.configure("mouse = false\n")?;
+    let (block, _) = fixture.block_of("public.message")?;
+    let mut tui = fixture.open("osc52")?;
+    tui.draft_and_list()?;
+    tui.select(&block)?;
+    let kept = tui.kept()?;
+    fixture.configure("mouse = false\nclipboard = \"osc52\"\n")?;
+    tui.key(b"y")?;
+    let refused = tui.screen_until("the osc52 refusal", |s| s.contains("复制被拒绝"));
+    fixture.configure("mouse = false\n")?;
+    let refused = refused?;
+    tui.same(&kept, "after the osc52 refusal")?;
+    assert!(refused.contains("osc52"), "{refused}");
+    assert!(!refused.contains("copied to file"), "{refused}");
+    assert!(fixture.exports()?.is_empty(), "no file");
+    no_osc_or_dcs(&tui.pty.output());
+    assert_eq!(tui.detach()?, Some(0));
+    Ok(())
+}
+
+/// One left press and its release at the 0-based cell (`column`, `row`), as SGR 1006 reports them (1-based).
+fn click_at(column: usize, row: usize) -> Vec<u8> {
+    let (x, y) = (column + 1, row + 1);
+    format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").into_bytes()
+}
+
+/// The screen row of the event row `#<seq> <kind>`.
+fn row_of(screen: &str, seq: i64, kind: &str) -> Option<usize> {
+    let want = format!("#{seq} {kind}");
+    screen.lines().position(|l| l.contains(&want))
+}
+
+/// S5a self-test (ADR-014 decision 5 routing rows; not a TEST-012-01 case): through real SGR reports in the
+/// application PTY, a click on a Workspace block row selects it and keeps it folded; a double click selects and
+/// expands it exactly once, and a second double click keeps the one layer. The draft, its cursor and the Workspace's
+/// own anchor are unchanged and nothing is posted.
+#[test]
+fn s5a_click_selects_a_workspace_block_and_a_double_click_expands_it() -> R {
+    let fixture = Fixture::new("mouse = true\n")?;
+    let (message, message_seq) = fixture.block_of("public.message")?;
+    let (evidence, evidence_seq) = fixture.block_of("evidence.recorded")?;
+    let before = fixture.host()?.commands_posted();
+    let mut tui = fixture.open("click")?;
+    tui.pty.send("甲乙".as_bytes())?;
+    tui.screen_until("the draft", |s| s.contains("甲乙"))?;
+    tui.key(LEFT)?;
+    let editor = tui.kept()?.editor();
+    let screen = tui.screen_until("both rows", |s| {
+        row_of(s, message_seq, "public.message").is_some()
+            && row_of(s, evidence_seq, "evidence.recorded").is_some()
+    })?;
+    let y = row_of(&screen, message_seq, "public.message").ok_or("message row")?;
+    tui.key(&click_at(8, y))?;
+    let kept = tui.kept()?;
+    assert_eq!(kept.block, message, "a click selects the block");
+    assert!(tui.layers()?.is_empty(), "a click keeps it folded");
+    assert_eq!(kept.editor(), editor);
+    let screen = tui.screen()?;
+    let y = row_of(&screen, evidence_seq, "evidence.recorded").ok_or("evidence row")?;
+    tui.key(&[click_at(8, y), click_at(8, y)].concat())?;
+    assert_eq!(tui.kept()?.block, evidence, "a double click selects");
+    assert_eq!(tui.layers()?, ["expand"], "and expands once");
+    tui.screen_until("the expansion", |s| {
+        s.contains(&format!("展开 evidence {evidence}"))
+    })?;
+    let screen = tui.screen()?;
+    let y = row_of(&screen, evidence_seq, "evidence.recorded").ok_or("evidence row")?;
+    tui.key(&[click_at(8, y), click_at(8, y)].concat())?;
+    assert_eq!(
+        tui.layers()?,
+        ["expand"],
+        "a second double click keeps one layer"
+    );
+    assert_eq!(tui.kept()?.editor(), editor, "the editor is untouched");
+    assert_eq!(
+        fixture.host()?.commands_posted(),
+        before,
+        "nothing is posted"
+    );
+    assert_eq!(tui.detach()?, Some(0));
+    Ok(())
+}

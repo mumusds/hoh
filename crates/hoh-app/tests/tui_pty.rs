@@ -23,6 +23,9 @@ mod direct_names;
 mod f13;
 mod keyboard;
 mod lifecycle;
+// M4-T05 S5a: TEST-012-03 in the real terminal (the F13 producers are debug-only).
+#[cfg(debug_assertions)]
+mod m4t05_s5a;
 mod m4t06_s5;
 mod prerequisites;
 mod pty;
