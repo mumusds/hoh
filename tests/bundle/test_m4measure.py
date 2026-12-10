@@ -7898,4 +7898,223 @@ class R23FinalHostCreates(unittest.TestCase):
         self.assertIsNone(host_row['ended'],host_row)
         self.assertIn('ended_unproven',host_row,host_row)
 
+# ---- M4-T10 S1 (release-scale TEST-064-01 clauses (1)-(5)): pure evaluators of scripts/product/m4measure/scale_judge.py.
+# Synthetic facts in the C5 shapes (C5 step 2 attempt 11 records); never measurement evidence. No test name carries a
+# reserved TEST id: S1 closes no AC.
+
+def s1_fixture_facts():
+    """C5-shaped fixture_verify facts (phase record, fixture record, retained raw files) that prove clause (1)."""
+    files=[{'path':'bin/hoh','bytes':10,'sha256':'1'*64},{'path':'project/.hoh/config.toml','bytes':141,'sha256':'2'*64},
+           {'path':'project/.hoh/state.db','bytes':4096,'sha256':'3'*64}]
+    readback={'runs_by_state':{'FAILED':100},
+              'iterations':[[f'run-{r}',n,f'c-{r}-{n}','repair',1000*r+10*n,1000*r+10*n+5,f'it-{r}-{n}'] for r in range(100) for n in range(1,11)],
+              'iteration_rows_unclosed':[],'events_by_kind':{'adapter.item':936103,'attempt.tracking':3001,'other':60923},
+              'max_seq':1000027,'artifacts_by_bytes':{'77':900,'16384':10000},
+              'references':{'referenced_by_bytes':{'77':900,'16384':10000}},
+              'objects':{'missing':[],'mismatched':[],'unregistered':[['x',1,'0'*64]]},
+              'journal_mode_immutable':'delete','tasks_by_role_state':{'developer/READY':100,'qa/ACCEPTED':1000,'reviewer/ACCEPTED':1001}}
+    manifest={'files':files,'readback':json.loads(json.dumps(readback))}
+    listing=[{'path':f['path'],'type':'file','bytes':f['bytes'],'nlink':1} for f in files]+[{'path':'manifest.json','type':'file','bytes':5,'nlink':1}]
+    record={'copied':[dict(f) for f in files if f['path'].startswith('project/')]}
+    phase={'elapsed_seconds':11.835,'limit_seconds':40}
+    facts={'reference_digest':'8'*64,'manifest_sha256':'8'*64,'manifest':manifest,'listings':[listing,[dict(r) for r in listing]],
+           'readback':json.loads(json.dumps(readback)),'integrity':{'backfill-normal':[['ok']],'backfill-kill':[['ok']]}}
+    return phase,record,facts
+
+class T10S1FixtureClause(unittest.TestCase):
+    """Clause (1): fixture_verify <= 600 s and its facts, judged from the raw files, never from record.status."""
+    def judge(self,phase,record,facts):
+        import scale_judge
+        return scale_judge.fixture_clause(phase,record,facts)
+    def test_s1_fixture_clause_passes_the_c5_shaped_facts(self):
+        got=self.judge(*s1_fixture_facts())
+        self.assertEqual(got['status'],'PASS',got)
+        self.assertEqual(got['counts']['runs'],100);self.assertEqual(got['counts']['rounds_per_run'],[10])
+    def test_s1_fixture_clause_fails_an_unlisted_wal_even_when_the_record_says_pass(self):
+        phase,record,facts=s1_fixture_facts();record['status']='PASS';phase['status']='PASS'
+        facts['listings'][1].append({'path':'project/.hoh/state.db-wal','type':'file','bytes':0,'nlink':1})
+        got=self.judge(phase,record,facts)
+        self.assertEqual((got['status'],got['reason'],got['path']),('FAIL','FIXTURE_UNLISTED','project/.hoh/state.db-wal'))
+        for side in ('-shm','-journal'):
+            phase,record,facts=s1_fixture_facts();facts['manifest']['files'].append({'path':'project/.hoh/state.db'+side,'bytes':0,'sha256':'4'*64})
+            facts['listings'][0].append({'path':'project/.hoh/state.db'+side,'type':'file','bytes':0,'nlink':1})
+            self.assertEqual(self.judge(phase,record,facts)['reason'],'FIXTURE_UNLISTED',side)
+    def test_s1_fixture_clause_missing_record_is_fail_never_skipped(self):
+        phase,record,facts=s1_fixture_facts()
+        for args in ((None,record,facts),(phase,None,facts),(phase,record,None)):
+            got=self.judge(*args)
+            self.assertEqual((got['status'],got['reason']),('FAIL','FIXTURE_MISSING'))
+    def test_s1_fixture_clause_elapsed_at_and_over_the_limit(self):
+        for elapsed,limit,status in ((40,40,'PASS'),(40.001,40,'FAIL'),(600,600,'PASS'),(600.001,700,'FAIL'),(600.001,600,'FAIL')):
+            phase,record,facts=s1_fixture_facts();phase.update(elapsed_seconds=elapsed,limit_seconds=limit)
+            got=self.judge(phase,record,facts)
+            self.assertEqual(got['status'],status,(elapsed,limit,got))
+            if status=='FAIL':self.assertEqual(got['reason'],'FIXTURE_ELAPSED')
+    def test_s1_fixture_clause_counts_need_100_runs_10_rounds_a_million_events_and_10000_16k_objects(self):
+        def runs99(rb):rb['runs_by_state']={'FAILED':99}
+        def events(rb):rb['events_by_kind']['other']=60895;rb['max_seq']=999999
+        def objects(rb):rb['artifacts_by_bytes']['16384']=9999;rb['artifacts_by_bytes']['16383']=1
+        def referenced(rb):rb['references']['referenced_by_bytes']['16384']=9999
+        def rounds(rb):rb['iterations']=[i for i in rb['iterations'] if not (i[0]=='run-7' and i[1]==10)]
+        def unclosed(rb):rb['iteration_rows_unclosed']=[['it','run-1',11]]
+        def running(rb):rb['runs_by_state']={'FAILED':99,'RUNNING':1}
+        for name,mutate,short in (('runs',runs99,'runs'),('events',events,'events'),('objects',objects,'objects_16k'),
+                                  ('referenced',referenced,'objects_16k_referenced'),('rounds',rounds,'rounds_per_run'),
+                                  ('unclosed',unclosed,'unclosed_rounds'),('terminal',running,'terminal_runs')):
+            with self.subTest(name):
+                phase,record,facts=s1_fixture_facts();mutate(facts['readback']);mutate(facts['manifest']['readback'])
+                got=self.judge(phase,record,facts)
+                self.assertEqual((got['status'],got['reason']),('FAIL','FIXTURE_COUNTS'),got)
+                self.assertIn(short,got['short'])
+    def test_s1_fixture_clause_needs_ok_integrity_on_both_clones(self):
+        for clone,rows in (('backfill-kill',None),('backfill-normal',[['ok ']]),('backfill-kill',[['ok'],['ok']]),('backfill-normal',[])):
+            phase,record,facts=s1_fixture_facts()
+            if rows is None:del facts['integrity'][clone]
+            else:facts['integrity'][clone]=rows
+            got=self.judge(phase,record,facts)
+            self.assertEqual((got['status'],got['reason'],got['clone']),('FAIL','FIXTURE_INTEGRITY',clone))
+    def test_s1_fixture_clause_digest_must_equal_the_reference_exactly(self):
+        for ref,got in (('8'*64,'8'*63),('8'*64,'8'*64+'\n'),('a'*64,'A'*64),('A'*64,'A'*64),('8'*64+'\n','8'*64+'\n'),(None,None)):
+            phase,record,facts=s1_fixture_facts();facts.update(reference_digest=ref,manifest_sha256=got)
+            self.assertEqual(self.judge(phase,record,facts)['reason'],'FIXTURE_DIGEST',(ref,got))
+    def test_s1_fixture_clause_item_hash_and_readback_come_from_the_raw_files(self):
+        phase,record,facts=s1_fixture_facts();record['copied'][0]['sha256']='9'*64
+        self.assertEqual(self.judge(phase,record,facts)['reason'],'FIXTURE_ITEM')
+        phase,record,facts=s1_fixture_facts();facts['readback']['max_seq']=1000026
+        self.assertEqual(self.judge(phase,record,facts)['reason'],'FIXTURE_READBACK')
+        phase,record,facts=s1_fixture_facts();facts['readback']['journal_mode_immutable']='wal'
+        self.assertEqual(self.judge(phase,record,facts)['status'],'PASS')
+
+def s1_backfill_facts():
+    """C5-shaped backfill facts (phase record, both clone records, manifest readback, recorded control Runs)."""
+    _p,_r,f=s1_fixture_facts();readback=f['readback']
+    heads={'rows':2101,'sha256':'5'*64}
+    def clone(name,t0,stop,ready,integrity):
+        return {'clone':name,'t0_mono':t0,'stop':{'mono':stop},'first_ready_s':1.4,'index_ready_s':ready,
+                'index_ready_mono':t0+ready,'failures':[],
+                'project_row':{'integrity_s':integrity},
+                'invariants':{'events_after_upgrade_by_kind':{'reconcile.completed':1,'reconcile.started':1,'runner.diagnostic':3001}},
+                'index':{'h':1000027,'digest':'a14e'+'0'*60,'complete':True,'tables':{'ui_task_heads':dict(heads)}}}
+    normal=clone('backfill-normal',995030.113,995095.471,65.306,0.934)
+    kill=clone('backfill-kill',995238.347,995309.408,70.992,0.868)
+    kill['invariants']['events_after_upgrade_by_kind'].update({'reconcile.completed':2,'reconcile.started':2})
+    kill.update(kill_mono=995239.715,kill_ready_s=5.767,kill_reconcile_s=5.801,P_seen=389,
+                trigger={'offset':359,'generation':1,'indexed_through':389,'target_watermark':1000031},
+                checkpoint={'P_seen':389,'g_kill':1,'P_last':389,'g_r':1,'T_r':389,'h_r':1000031,'ready_r':False,'unobserved':0})
+    phase={'elapsed_seconds':373.538,'limit_seconds':430}
+    return phase,{'backfill-normal':normal,'backfill-kill':kill},readback,[]
+
+def s1_with_control(clones,run='ctl-1',kinds=None):
+    kinds=kinds or {'run.created':1,'spec.changed':1,'run.cancelled':1}
+    inv=clones['backfill-normal']['invariants']
+    for k,v in kinds.items():inv['events_after_upgrade_by_kind'][k]=inv['events_after_upgrade_by_kind'].get(k,0)+v
+    inv['control']={'runs':[run],'events_by_kind':dict(kinds),'rows':{'runs':1,'commands':3}}
+    return [run]
+
+class T10S1BackfillClause(unittest.TestCase):
+    """Clause (2): both clones, kill/resume and the listed-apart events, from the clone records' facts."""
+    def judge(self,*args):
+        import scale_judge
+        return scale_judge.backfill_clause(*args)
+    def test_s1_backfill_clause_passes_the_c5_records(self):
+        got=self.judge(*s1_backfill_facts())
+        self.assertEqual(got['status'],'PASS',got)
+        self.assertEqual(got['apart']['backfill-kill']['reconcile'],{'reconcile.completed':2,'reconcile.started':2})
+        self.assertAlmostEqual(got['spans']['backfill-normal']['integrity_s'],0.934)
+        phase,clones,rb,_=s1_backfill_facts();control=s1_with_control(clones)
+        got=self.judge(phase,clones,rb,control)
+        self.assertEqual(got['status'],'PASS',got)
+        self.assertEqual(got['apart']['backfill-normal']['control'],{'run.created':1,'spec.changed':1,'run.cancelled':1})
+    def test_s1_backfill_kill_point_at_h_or_zero_fails(self):
+        # H is the fixture's (1000027); 1000029 lies below the rebuild's target but not below H.
+        for through,target in ((0,1000031),(1000031,1000031),(1000032,1000031),(389,1000026),(1000027,1000031),(1000029,1000031),(-1,1000031)):
+            phase,clones,rb,control=s1_backfill_facts()
+            clones['backfill-kill']['trigger'].update(indexed_through=through,target_watermark=target)
+            clones['backfill-kill']['checkpoint']['P_seen']=through
+            got=self.judge(phase,clones,rb,control)
+            self.assertEqual((got['status'],got['reason']),('FAIL','BACKFILL_KILL_POINT'),(through,target))
+    def test_s1_backfill_resume_resetting_the_clock_fails(self):
+        phase,clones,rb,control=s1_backfill_facts();kill=clones['backfill-kill']
+        # Measured from the restarted host's ready (kill_mono + kill_ready_s), not from t0.
+        kill['index_ready_s']=kill['index_ready_s']-(kill['kill_mono']-kill['t0_mono'])-kill['kill_ready_s']
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_CLOCK_RESET')
+        # The read time itself before the restarted host was ready, or not recorded (a record before S1).
+        for mono in ('before',None,'absent'):
+            phase,clones,rb,control=s1_backfill_facts();kill=clones['backfill-kill']
+            if mono=='before':kill['index_ready_mono']=kill['kill_mono']+kill['kill_ready_s'];kill['index_ready_s']=kill['index_ready_mono']-kill['t0_mono']
+            elif mono is None:kill['index_ready_mono']=None
+            else:del kill['index_ready_mono']
+            self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_CLOCK_RESET',mono)
+        for key,value in (('g_r',2),('T_r',388),('ready_r',True),('P_seen',390)):
+            phase,clones,rb,control=s1_backfill_facts();clones['backfill-kill']['checkpoint'][key]=value
+            self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_RESUME',key)
+        for key in ('kill_reconcile_s','kill_ready_s'):
+            phase,clones,rb,control=s1_backfill_facts();clones['backfill-kill'][key]=30.001
+            self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_KILL_BOUND',key)
+            clones['backfill-kill'][key]=30
+            self.assertEqual(self.judge(phase,clones,rb,control)['status'],'PASS',key)
+    def test_s1_backfill_total_counts_both_clones_and_integrity(self):
+        phase,clones,rb,control=s1_backfill_facts();phase['elapsed_seconds']=430.001
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_ELAPSED')
+        phase,clones,rb,control=s1_backfill_facts();phase.update(elapsed_seconds=600.001,limit_seconds=700)
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_ELAPSED')
+        # Each clone's own span is far under 600 s; the two spans and both integrity checks exceed the phase's record.
+        phase,clones,rb,control=s1_backfill_facts()
+        listed=sum(c['stop']['mono']-c['t0_mono'] for c in clones.values())
+        phase['elapsed_seconds']=listed+0.934+0.868-0.001
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_SPANS')
+        phase['elapsed_seconds']=listed+0.934+0.868+0.001
+        self.assertEqual(self.judge(phase,clones,rb,control)['status'],'PASS')
+        phase,clones,rb,control=s1_backfill_facts();clones['backfill-kill']['first_ready_s']=30.001
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_FIRST_READY')
+    def test_s1_backfill_an_unlisted_post_h_kind_fails(self):
+        phase,clones,rb,control=s1_backfill_facts()
+        clones['backfill-kill']['invariants']['events_after_upgrade_by_kind']['task.transition']=1
+        got=self.judge(phase,clones,rb,control)
+        self.assertEqual((got['reason'],got['clone'],got['kinds']),('BACKFILL_UNLISTED_KIND','backfill-kill',{'task.transition':1}))
+    def test_s1_backfill_control_kinds_of_an_unrecorded_run_fail(self):
+        # One control Run recorded; another Run's run.created after H is not listed apart by its kind.
+        phase,clones,rb,_=s1_backfill_facts();control=s1_with_control(clones)
+        clones['backfill-normal']['invariants']['events_after_upgrade_by_kind']['run.created']+=1
+        got=self.judge(phase,clones,rb,control)
+        self.assertEqual((got['reason'],got['kinds']),('BACKFILL_UNLISTED_KIND',{'run.created':1}))
+        # The readback's control split must name exactly the recorded Runs, on the normal clone only.
+        phase,clones,rb,_=s1_backfill_facts();s1_with_control(clones,run='ctl-other')
+        self.assertEqual(self.judge(phase,clones,rb,['ctl-1'])['reason'],'BACKFILL_CONTROL_RUNS')
+        phase,clones,rb,_=s1_backfill_facts();control=s1_with_control(clones)
+        clones['backfill-kill']['invariants']['control']={'runs':['ctl-1'],'events_by_kind':{}}
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_CONTROL_RUNS')
+    def test_s1_backfill_one_clone_digest_compared_with_itself_fails(self):
+        phase,clones,rb,control=s1_backfill_facts();clones['backfill-kill']['index']['digest']='b'*64
+        got=self.judge(phase,clones,rb,control)
+        self.assertEqual((got['reason'],got['why']),('BACKFILL_INDEX','digests differ'))
+        phase,clones,rb,control=s1_backfill_facts();clones['backfill-normal']['index']['h']=1000031
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_INDEX')
+        phase,clones,rb,control=s1_backfill_facts();clones['backfill-kill']['index']['complete']=False
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_INDEX')
+    def test_s1_backfill_heads_never_compared_with_the_tasks_table(self):
+        # C5: the heads' states are not the tasks table's (developer/READY 100, ...): listed, never compared.
+        phase,clones,rb,control=s1_backfill_facts()
+        for c in clones.values():c['heads_histogram']={'FAILED':100,'ACCEPTED':2001}
+        got=self.judge(phase,clones,rb,control)
+        self.assertEqual(got['status'],'PASS',got)
+        self.assertEqual(got['heads']['histogram']['backfill-normal'],{'FAILED':100,'ACCEPTED':2001})
+        phase,clones,rb,control=s1_backfill_facts();clones['backfill-kill']['index']['tables']['ui_task_heads']['rows']=2100
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_HEADS')
+        phase,clones,rb,control=s1_backfill_facts();clones['backfill-kill']['index']['tables']['ui_task_heads']['sha256']='6'*64
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_HEADS')
+    def test_s1_backfill_diagnostics_must_equal_attempt_tracking(self):
+        phase,clones,rb,control=s1_backfill_facts()
+        clones['backfill-normal']['invariants']['events_after_upgrade_by_kind']['runner.diagnostic']=3000
+        got=self.judge(phase,clones,rb,control)
+        self.assertEqual((got['reason'],got['diagnostics'],got['attempt_tracking']),('BACKFILL_DIAGNOSTICS',3000,3001))
+        phase,clones,rb,control=s1_backfill_facts();rb['events_by_kind']['attempt.tracking']=3002
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_DIAGNOSTICS')
+    def test_s1_backfill_failures_of_a_clone_fail_the_clause(self):
+        phase,clones,rb,control=s1_backfill_facts()
+        clones['backfill-normal']['failures']=[{'code':'FIXTURE_NOT_QUIESCENT','field':'attempts'}]
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_CLONE_FAILURES')
+        phase,clones,rb,control=s1_backfill_facts();del clones['backfill-kill']
+        self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_CLONE_MISSING')
+
 if __name__=='__main__':unittest.main()
