@@ -750,3 +750,72 @@ fn fix4_a_pidless_attempt_with_its_raw_log_ran_r500() {
         "refused before start with the probe's MISSING: {v:?}"
     );
 }
+
+/// S2C-R-402 (R-300's regression, mutant A3-M01): a login refusal before start latches only an auth frame of its own
+/// family. With another family's auth frame alone it latches nothing and is the probe's to judge: LOGGED_IN gives (b)
+/// `missing_contradicted`; with its own family's auth frame it latches it, (d).
+#[test]
+fn low11_r402_a_refusal_with_only_a_foreign_auth_frame_latches_nothing() {
+    let mut refused = TurnFacts::new("claude", "claude", Family::Claude, Probe::LoggedIn);
+    refused.staffing = Some(json!({"blocked_reason":"BLOCKED_AUTH","missing_json":"[]"}));
+    assert!(matches!(
+        refused.turn().outcome,
+        Outcome::RefusedBeforeStart { login: true, .. }
+    ));
+    for foreign in [Family::Pi, Family::CodexAppServer, Family::CodexExec] {
+        refused.prior_frames = vec![fault(foreign)];
+        assert_eq!(
+            refused.turn().latch,
+            None,
+            "{foreign:?}'s auth frame latched"
+        );
+        let v = judge_turns(&[vec![refused.clone()]]);
+        assert_eq!(
+            (v[0].status, v[0].row),
+            (Status::Fail, verdict::Row::B),
+            "{foreign:?}: {v:?}"
+        );
+    }
+    refused.prior_frames = vec![fault(Family::Pi), fault(Family::Claude)];
+    assert_eq!(refused.turn().latch, Some(fault(Family::Claude)));
+    let v = judge_turns(&[vec![refused]]);
+    assert_eq!(
+        (v[0].status, v[0].row),
+        (Status::Blocked, verdict::Row::D),
+        "{v:?}"
+    );
+}
+
+/// S2C-R-402 (mutant A3-M08): a controlled cancel whose CancelRun acceptance was not observed (`cancel_accepted` None)
+/// or was refused fails its `cancel_accepted` assertion, row (a); the accepted one passes.
+#[test]
+fn low11_r402_a_controlled_cancel_without_an_observed_acceptance_is_row_a() {
+    let accepted = controlled();
+    assert_eq!(
+        judge_turns(&[vec![accepted.clone()]])[0].status,
+        Status::Pass
+    );
+    for seen in [None, Some(false)] {
+        let mut f = accepted.clone();
+        f.cancel_accepted = seen;
+        let fails = f
+            .turn()
+            .assertions
+            .into_iter()
+            .find(|a| a.name == "cancel_accepted")
+            .map(|a| a.seen);
+        assert!(matches!(fails, Some(Seen::Fails(_))), "{seen:?}: {fails:?}");
+        let v = judge_turns(&[vec![f]]);
+        assert_eq!(
+            (v[0].status, v[0].row),
+            (Status::Fail, verdict::Row::A),
+            "{seen:?}: {v:?}"
+        );
+        assert!(
+            v[0].reasons
+                .iter()
+                .any(|r| r.starts_with("cancel_accepted: ")),
+            "{v:?}"
+        );
+    }
+}
