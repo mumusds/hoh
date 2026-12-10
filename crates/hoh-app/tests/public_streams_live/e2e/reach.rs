@@ -1045,6 +1045,30 @@ fn raw_logs_of(project: &Path, attempt: &str) -> Value {
 /// (b)'s judging: the cancel turn's one attempt row, cancelled by the controlled cancel, its native cancel seen
 /// (driver::native_cancel_seen) first on its ladder; every assertion the run warrants holds and the live-only closure
 /// (a scripted agent is no snapshot) is what a scripted turn gives; turn::judge_turns on the rows it feeds: PASS.
+/// The closure problems a scripted claude gives (observe.rs `Observation::problems`; S2C3-R-103): its executables are
+/// not the snapshot's (`implementation_not_observed`), so neither its update switches (`neutralisation`), and each image
+/// outside the system's directories is unclassified (`exe_unclassified ... (K4b)`, the interpreter a runner installs
+/// elsewhere); both of the first two, and nothing else: no missing sample, no snapshot escape, no gate after an exec.
+fn scripted_closure(why: &str) -> R {
+    const NOT_OBSERVED: &str = "implementation_not_observed: no exe inside the snapshot";
+    const SWITCHES: &str =
+        "neutralisation: claude's DISABLE_AUTOUPDATER and DISABLE_UPDATES are not both 1";
+    let problems: Vec<&str> = why.split("; ").collect();
+    let other: Vec<&&str> = problems
+        .iter()
+        .filter(|p| {
+            **p != NOT_OBSERVED
+                && **p != SWITCHES
+                && !(p.starts_with("exe_unclassified: ") && p.ends_with(" (K4b)"))
+        })
+        .collect();
+    ensure!(
+        problems.contains(&NOT_OBSERVED) && problems.contains(&SWITCHES) && other.is_empty(),
+        "the live-only closure of a scripted agent fails for more than its not being the snapshot's: {other:?} ({why})"
+    );
+    Ok(())
+}
+
 fn cancel_judged(project: &Path, observed: driver::CancelObserved) -> R {
     let driver::CancelObserved {
         mut facts,
@@ -1095,7 +1119,7 @@ fn cancel_judged(project: &Path, observed: driver::CancelObserved) -> R {
     let mut closure = None;
     for a in &facts[0].assertions {
         if a.name == "closure" {
-            closure = Some(matches!(a.seen, Seen::Fails(_)));
+            closure = Some(a.seen.clone());
         } else if a.seen != Seen::Holds {
             wrong.push(format!("{}: {:?}", a.name, a.seen));
         }
@@ -1104,10 +1128,20 @@ fn cancel_judged(project: &Path, observed: driver::CancelObserved) -> R {
         wrong.is_empty(),
         "the cancel turn's assertions: {wrong:#?} ({summary})"
     );
+    // S2C3-R-103: the live-only closure fails only for what makes a scripted agent no snapshot's, on a turn the loop
+    // sampled.
+    let samples = record["observation"]["samples"].as_u64().unwrap_or(0);
     ensure!(
-        closure == Some(true),
-        "the live-only closure of a scripted agent (fails: {closure:?})"
+        samples > 0,
+        "the cancel turn's process was never sampled: {}",
+        record["observation"]
     );
+    match &closure {
+        Some(Seen::Fails(why)) => scripted_closure(why)?,
+        other => {
+            return Err(format!("the live-only closure of a scripted agent: {other:?}").into());
+        }
+    }
     facts[0].assertions.retain(|a| a.name != "closure");
     let verdicts = turn::judge_turns(&[facts]);
     ensure!(
