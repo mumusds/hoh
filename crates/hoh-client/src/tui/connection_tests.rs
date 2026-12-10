@@ -12,6 +12,7 @@ use super::history::History;
 use super::tests::{ctrl, key, screen, typed};
 use super::*;
 use crate::artifact::BodySegment;
+use crate::block_action::ActionLayer;
 use app::blocks::{Job, Need, SegmentFetch as _};
 use ratatui::crossterm::event::KeyCode;
 use std::io::{Read as _, Write as _};
@@ -489,6 +490,73 @@ fn s5a2_a_reconnect_refused_again_stays_stale_and_opens_no_stream() -> R {
         "a refused snapshot opens no stream"
     );
     assert_eq!(old.seen().len(), 1);
+    drop(link);
+    Ok(())
+}
+
+/// The selected content block, empty when none is.
+fn anchored(app: &App) -> String {
+    app.blocks()
+        .anchor()
+        .map(|a| a.block_id.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn s5a_fix1_r102_a_reconnect_resets_the_blocks_and_keeps_the_draft() -> R {
+    // DC-T05S5A-FIX1 rule 2 (S5A1-R-102): the 403/reconnect path resets the block state as attaching another Run does
+    // (selection, expansion, fullscreen, queued jobs); the draft stays. The stream read afterwards gives the blocks
+    // again.
+    let (dir, project) = project()?;
+    let old = Stub::start(dir.path().join("old.sock"), "t-old", Mode::Refuse)?;
+    let new = Stub::start(dir.path().join("new.sock"), "t-new", Mode::Serve)?;
+    let conn = Conn::new(&project, old.host());
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    for (seq, kind, payload) in [
+        (
+            1,
+            "public.message",
+            json!({"block_id": "blk-a", "speaker": "assistant", "text": "A body"}),
+        ),
+        (2, "task.moved", json!({"task_id": "T1", "to": "RUNNING"})),
+    ] {
+        app.event(&json!({"seq": seq, "project_id": "p1", "run_id": "R", "kind": kind, "payload": payload}));
+    }
+    typed(&mut app, "草稿");
+    app.key(key(KeyCode::Tab));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    app.poll_blocks();
+    app.key(key(KeyCode::Char('f')));
+    assert_eq!(anchored(&app), "blk-a");
+    assert_eq!(
+        app.blocks().layers(),
+        [ActionLayer::Expand, ActionLayer::Fullscreen]
+    );
+    // The task block opened: its read is asked for and not taken yet.
+    app.key(key(KeyCode::Esc));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    assert_eq!(anchored(&app), "entity:task:T1");
+    assert_eq!(conn.get("/v1/runs/R")?.status, 403);
+    assert!(conn.refused().is_some());
+    new.announce(&project)?;
+    let mut link = None;
+    reconnect(&mut app, &conn, &mut link)?;
+    assert!(conn.refused().is_none());
+    assert_eq!(app.editor_text(), "草稿", "the draft stays");
+    assert_eq!(anchored(&app), "", "no selection survives the reconnect");
+    assert!(app.blocks().layers().is_empty(), "no block layer");
+    assert!(
+        app.take_block_jobs().is_empty(),
+        "the queued jobs are dropped"
+    );
+    assert!(
+        app.block_view_ids().is_empty(),
+        "no block of the old generation: {:?}",
+        app.block_view_ids()
+    );
     drop(link);
     Ok(())
 }
