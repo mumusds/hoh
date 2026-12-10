@@ -534,7 +534,9 @@ class AdapterLiveS2d0(Harness):
     directory, with a preflight on the steer companion's host socket (S2D-RCA-009); the scenarios get no inherited HOH_*
     name but the HOH_LIVE_* ones they read, and the removed names (never values) are recorded (S2D-RCA-007)."""
     def long_evidence(self):
-        # A run_check --out of 72 bytes or more puts HOH_EVIDENCE_DIR far past the 45 bytes the old TMPDIR allowed.
+        # Under the old line (TMPDIR = HOH_EVIDENCE_DIR/.live-tmp.XXXXXX) the companion's socket is HOH_EVIDENCE_DIR plus
+        # 52 bytes: an evidence directory over 55 bytes (run_check's --out/artifacts: a --out over 45) did not fit. This
+        # one is far past that.
         self.ev=self.root/('o'*90)/'artifacts';self.ev.mkdir(parents=True)
     def test_017_02_s2d0_the_scenarios_tmpdir_is_short_and_check_owned_whatever_the_evidence_directory(self):
         self.long_evidence()
