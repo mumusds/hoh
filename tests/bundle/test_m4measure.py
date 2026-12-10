@@ -8631,6 +8631,9 @@ class S1FakeHost:
         import http.server,threading,urllib.parse
         self.events=[];self.rebuilding=True;self.ready_after=ready_after;self.fail=fail;self.delay=delay
         self.log=[];self.control={};self.getruns=0;self.watermark=0;self.settle_after=1
+        # M4-T10 S1 fix round 1 knobs, off by default: a delay of the control Run's getRun while its pause settles, paths
+        # answered by a dropped connection, and a PauseRun that is always STALE.
+        self.settle_delay=0.0;self.drop=set();self.always_stale=False;self.arrivals=[]
         seq=0
         for r in range(1,7):
             run=f'run-{r}'
@@ -8654,7 +8657,10 @@ class S1FakeHost:
                 if body['kind']=='StartRun':
                     host.control['ctl-1']={'state':'CREATED','revision':0}
                     return self.reply(202,{'run_id':'ctl-1','command_id':body['command_id']})
+                host.arrivals.append((time.monotonic(),'POST',body['kind']))
                 run=host.control[body['run_id']]
+                if body['kind']=='PauseRun' and host.always_stale:
+                    run['revision']+=1;return self.reply(409,{'code':'STALE_REVISION'})
                 if body['kind']=='PauseRun' and body['command_id'].endswith('-0'):
                     run['revision']+=1   # the runtime moved the Run meanwhile: one STALE_REVISION, then a 202
                 if body['expected_revision']!=run['revision']:
@@ -8667,6 +8673,9 @@ class S1FakeHost:
                 parts=[urllib.parse.unquote(p) for p in url.path.split('/')]
                 host.log.append(('GET',url.path,dict(q)))
                 if host.fail:return self.reply(500,{'code':'INTERNAL'})
+                if url.path in host.drop:
+                    self.close_connection=True;return
+                if len(parts)==4 and host.control.get(parts[3],{}).get('state')=='PAUSE_REQUESTED':time.sleep(host.settle_delay)
                 known={e[1] for e in host.events}|set(host.control)
                 busy={'code':'DB_BUSY','details':{'reason':'index_rebuilding'}}
                 if len(parts)==4 and parts[2]=='runs':
@@ -9334,5 +9343,100 @@ class T10S1Trace2DropIn(unittest.TestCase):
         probe=seen['backfill-normal']
         self.assertIsInstance(probe,scale_probe.Probe)
         self.assertEqual((probe.trace2_path,probe.work),(service.trace2,service.p.root/'scale'))
+
+# ---- M4-T10 S1 fix round 1: deadlines (T10S1-R-201, -106). ----
+class T10S1Deadlines(unittest.TestCase):
+    """T10S1-R-201/-106: every probe request completes through its part's bound (deadline.py's call; each socket wait
+    set to what is left of it, at most REQUEST_S), settle() waits through its own SETTLE_S bound and gives it to its
+    reads, and a part whose bound passed is truncated whatever it returned. Synthetic servers; no product host."""
+    REGISTER=T10S1Probe.REGISTER;golden=T10S1Probe.golden;standin=T10S1Probe.standin;probe=T10S1Probe.probe
+    ledger=T10S1Probe.ledger
+    def server(self,handler):
+        import socket
+        srv=socket.socket();srv.bind(('127.0.0.1',0));srv.listen(8);stop=threading.Event()
+        def loop():
+            while not stop.is_set():
+                try:conn,_=srv.accept()
+                except OSError:return
+                threading.Thread(target=handler,args=(conn,stop),daemon=True).start()
+        t=threading.Thread(target=loop,daemon=True);t.start()
+        def close():
+            stop.set();srv.close();t.join(5)
+        self.addCleanup(close)
+        return {'port':srv.getsockname()[1],'token':'t'}
+    def test_s1_a_dribbling_answer_never_outlives_the_part_bound(self):
+        import scale_probe
+        from deadline import Deadline,now
+        def dribble(conn,stop):
+            with conn:
+                conn.recv(65536)
+                conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n')
+                for _ in range(60):   # one byte every 50 ms: each read answers well within any socket timeout
+                    if stop.is_set():return
+                    try:conn.sendall(b' ')
+                    except OSError:return
+                    time.sleep(0.05)
+        host=self.server(dribble)
+        bound=Deadline.after(0.4);started=now()
+        got=scale_probe.exchange(host,'GET','/v1/runs/x',bound)
+        self.assertLess(now()-started,0.4+0.25)
+        self.assertIsNone(got['status'],got);self.assertTrue(got['error'])
+    def test_s1_a_stalled_answer_ends_at_the_part_bound(self):
+        import scale_probe
+        from deadline import Deadline,now
+        def stall(conn,stop):
+            with conn:
+                conn.recv(65536);stop.wait(30)
+        host=self.server(stall)
+        bound=Deadline.after(0.3);started=now()
+        got=scale_probe.exchange(host,'GET','/v1/runs/x',bound)
+        self.assertLess(now()-started,0.3+0.25)
+        self.assertIsNone(got['status'])
+    def bare(self,fake):
+        """The probe without a poller directory (its children part records that and the rest runs)."""
+        import scale_probe
+        from deadline import now
+        return scale_probe.Probe(now()+1000,fake.readback(),golden=self.golden())
+    def test_s1_settle_waits_within_its_own_bound(self):
+        import scale_probe
+        from unittest import mock
+        fake=S1FakeHost(self);fake.settle_delay=1.5;fake.settle_after=None
+        with mock.patch.object(scale_probe,'SETTLE_S',0.3):
+            p=self.bare(fake);p.rebuild(fake.host,self.standin())
+        posts=[(t,kind) for t,method,kind in fake.arrivals if method=='POST']
+        paused=[t for t,kind in posts if kind=='PauseRun'][-1];cancel=[t for t,kind in posts if kind=='CancelRun'][0]
+        self.assertLess(cancel-paused,0.3+0.25,posts)
+        seq=p.sequence
+        first=[i for i,e in enumerate(seq) if e['op']=='CancelRun'][0];accepted=[i for i,e in enumerate(seq) if e['op']=='PauseRun'][-1]
+        reads=seq[accepted+1:first]
+        self.assertTrue(reads and all(e['op']=='getRun' and e['status'] is None for e in reads),reads)
+    def test_s1_a_part_past_its_bound_is_truncated_whatever_it_returned(self):
+        import scale_probe
+        from deadline import now
+        from unittest import mock
+        p=scale_probe.Probe(now()+1000,{'iterations':[]})
+        with mock.patch.object(scale_probe,'PROBE_S',0.05):
+            p.run_part('ready',lambda bound:(time.sleep(0.1),True)[1])
+            p.run_part('stopped',lambda bound:True)
+        self.assertEqual((p.truncated['ready'],p.truncated['stopped']),(True,False))
+        self.assertEqual(p.done,{'rebuild':False,'ready':True,'stopped':True})
+        raw=json.loads(json.dumps(p.raw()));raw['probe.json']['ran']={k:True for k in raw['probe.json']['ran']}
+        self.assertEqual(scale_probe.clauses(raw)['paging']['reason'],'PROBE_TRUNCATED')
+    def test_s1_no_request_passes_its_part_deadline(self):
+        import scale_judge,scale_probe
+        from deadline import now
+        from unittest import mock
+        fake=S1FakeHost(self,delay=0.03);fake.rebuilding=False
+        p=self.bare(fake);bounds=[];real=p.bound
+        def bound(part):
+            bounds.append(real(part));return bounds[-1]
+        p.bound=bound
+        with mock.patch.object(scale_probe,'PROBE_S',0.35),mock.patch.object(scale_judge,'QUERY_MIN_SAMPLES',5):
+            p.ready(fake.host,True)
+        (b,)=bounds
+        self.assertTrue(p.truncated['ready'])
+        answered=[s['end_ns'] for s in p.samples]
+        self.assertTrue(answered)
+        self.assertLessEqual(max(answered),int(b.end*1e9),(max(answered),b.end))
 
 if __name__=='__main__':unittest.main()
