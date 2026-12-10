@@ -402,6 +402,14 @@ class Step2Script(unittest.TestCase):
     def test_c5fix_551_a_second_ctrl_c_during_the_restore_still_runs_restore_and_status(self):
         # C5FIX-551: undo ignores INT, TERM and HUP from its start, and restore and status inherit that: a second Ctrl-C
         # while restore runs ends neither, and the script still exits with the interruption's code.
+        self.second_signal_during_the_restore(signal.SIGINT,130)
+    def test_t07s3b_r_302_a_second_term_or_hup_during_the_restore_still_runs_restore_and_status(self):
+        # T07S3B-R-302: the same for TERM and HUP, each the script's own trap code (143, 129). The exclusive stand-in
+        # ends with 143 for any cancel, so for TERM the code alone does not tell the trap from it; that restore and
+        # status run to their end after the second signal does.
+        for sig,code in ((signal.SIGTERM,143),(signal.SIGHUP,129)):
+            with self.subTest(signal=sig.name):self.second_signal_during_the_restore(sig,code)
+    def second_signal_during_the_restore(self,sig,code):
         base=ROOT/'target'/'m4tmp';base.mkdir(parents=True,exist_ok=True)
         cwd=Path(tempfile.mkdtemp(prefix='measure-iso-step2-',dir=base))
         self.addCleanup(lambda:subprocess.run(['rm','-rf','--',str(cwd)],check=False))
@@ -425,12 +433,12 @@ class Step2Script(unittest.TestCase):
             end=time.monotonic()+30
             while line not in log.read_text().splitlines():
                 self.assertLess(time.monotonic(),end,f'never logged {line!r}: {log.read_text()}');time.sleep(0.02)
-        until('exclusive');os.killpg(p.pid,signal.SIGINT)
-        until('iso restore');time.sleep(0.3);os.killpg(p.pid,signal.SIGINT)
+        until('exclusive');os.killpg(p.pid,sig)
+        until('iso restore');time.sleep(0.3);os.killpg(p.pid,sig)
         _,err=p.communicate(timeout=60)
         calls=log.read_text().splitlines()
         self.assertEqual(calls[-4:],['iso restore','iso restore -> 0','iso status','iso status -> 0'],err)
-        self.assertEqual(p.returncode,130,err)
+        self.assertEqual(p.returncode,code,err)
 
 if __name__=='__main__':
     unittest.main()
