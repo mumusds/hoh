@@ -15,6 +15,15 @@ type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 mod artifact_metadata;
 
+// A fixture registration that predates the simulated crash; this test-only file is outside the product guard.
+fn register_before_crash(path: &Path, row: &crate::persistence::ArtifactRow) -> R {
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction()?;
+    crate::persistence::runner::register(&tx, std::slice::from_ref(row))?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn open(dir: &tempfile::TempDir) -> R<(Store, PathBuf)> {
     let path = dir.path().join(".hoh/state.db");
     let options = Options {
