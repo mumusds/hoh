@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 import deadline
@@ -65,20 +66,36 @@ NOTICE_UNSETTLED = 'BACKFILL_NOTICE_UNSETTLED'
 DISPATCH_KINDS = ('schedule.round', 'attempt.created', 'attempt.moved', 'candidate_ready', 'verification.attempt_started')
 # M4-T10 S1 (AC-064-01 "新增控制/reconcile事件单列", lead ruling Q1 A): the rows of the control Runs the release probe
 # started on the normal clone, by their exact recorded ids, are counted apart from the fixture's state counts. Only the
-# tables a Run's own rows live in: attempts, effects and artifacts are never excluded, so an Attempt of a control Run
-# still fails quiescence. With no control Run every statement and every output is the one before S1.
+# tables a Run's own rows live in: attempts and effects are never excluded, so an Attempt of a control Run still fails
+# quiescence. With no control Run every statement and every output is the one before S1. Each statement leaves out the
+# rows `outside(<its column>, ids)` keeps (rule N of DC-T10S1-CTLOBJ: a NULL run_id row is kept).
 CONTROL_STATE_COUNTS = {
-    'runs_by_state': "SELECT state, count(*) FROM runs WHERE run_id NOT IN ({ids}) GROUP BY state ORDER BY state",
-    'tasks_by_role_state': "SELECT role, state, count(*) FROM tasks WHERE run_id NOT IN ({ids}) "
-                           "GROUP BY role, state ORDER BY role, state",
-    'tasks_by_run_state': "SELECT r.state, t.state, count(*) FROM tasks t JOIN runs r ON r.run_id = t.run_id "
-                          "WHERE t.run_id NOT IN ({ids}) GROUP BY 1, 2 ORDER BY 1, 2",
-    'candidates_by_state': "SELECT state, count(*) FROM candidates WHERE run_id NOT IN ({ids}) "
-                           "GROUP BY state ORDER BY state",
-    'reports_by_role_status_state': "SELECT role, status, state, count(*) FROM independent_reports "
-                                    "WHERE run_id NOT IN ({ids}) GROUP BY role, status, state ORDER BY role, status, state",
+    'runs_by_state': ("SELECT state, count(*) FROM runs WHERE {kept} GROUP BY state ORDER BY state", 'run_id'),
+    'tasks_by_role_state': ("SELECT role, state, count(*) FROM tasks WHERE {kept} "
+                            "GROUP BY role, state ORDER BY role, state", 'run_id'),
+    'tasks_by_run_state': ("SELECT r.state, t.state, count(*) FROM tasks t JOIN runs r ON r.run_id = t.run_id "
+                           "WHERE {kept} GROUP BY 1, 2 ORDER BY 1, 2", 't.run_id'),
+    'candidates_by_state': ("SELECT state, count(*) FROM candidates WHERE {kept} GROUP BY state ORDER BY state",
+                            'run_id'),
+    'reports_by_role_status_state': ("SELECT role, status, state, count(*) FROM independent_reports WHERE {kept} "
+                                     "GROUP BY role, status, state ORDER BY role, status, state", 'run_id'),
 }
 CONTROL_TABLES = ('runs', 'tasks', 'candidates', 'independent_reports', 'iterations', 'commands', 'outbox')
+# M4-T10 S1 fix3 (DC-T10S1-CTLOBJ rule O): the objects a control Run's own new events name, by the product's fields
+# only (never by size, type or path). Kind -> (the field naming an artifacts row by its id, the field naming the object
+# by its sha256), as the product's own root resolver reads them (crates/hoh-core/src/persistence/object_lifecycle/
+# roots.rs, its `team.binding_*` and `resource.pinned` arms). Writers: a staffing judgment registers its evidence
+# object (staffing.rs `register`, the artifacts row `<sha256>:<path>` and, through runner.rs `register`, its
+# ui_object_metadata row) in the transaction of the event naming it (staffing.rs `probe`: probe_artifact_id,
+# probe_sha256); a resource pin names the bundle it put (resources.rs `events`: bundle_sha256; no artifacts row).
+CONTROL_OBJECT_FIELDS = {
+    'resource.pinned': (None, 'bundle_sha256'),
+    'team.binding_blocked': ('probe_artifact_id', 'probe_sha256'),
+    'team.binding_change_pending': ('probe_artifact_id', 'probe_sha256'),
+    'team.binding_fallback': ('probe_artifact_id', 'probe_sha256'),
+}
+CONTROL_ARTIFACTS_BY_BYTES = "SELECT bytes, count(*) FROM artifacts WHERE {kept} GROUP BY bytes ORDER BY bytes"
+SHA256_HEX = re.compile('[0-9a-f]{64}')
 
 
 class ReadbackError(Exception):
@@ -179,12 +196,81 @@ def sql_ids(ids):
     return ', '.join("'" + i.replace("'", "''") + "'" for i in sorted(ids))
 
 
-def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable', control_runs=frozenset()):
+def outside(column, ids):
+    """The rows whose `column` is none of `ids` (an SQL list, `sql_ids`), a NULL one kept: `column NOT IN (...)` alone
+    is NULL for a NULL value and would drop the row (rule N of DC-T10S1-CTLOBJ; the fixture's seq 1 has no Run)."""
+    return f'({column} IS NULL OR {column} NOT IN ({ids}))'
+
+
+def control_objects(helper, db, m, control_runs, mode, objects=None):
+    """The objects the control Runs' own new events name (rule O of DC-T10S1-CTLOBJ): events with seq > `m` whose
+    run_id is one of `control_runs`, read by CONTROL_OBJECT_FIELDS only. (listed, mismatches): one entry per object,
+    {artifact_id, sha256, bytes, seq, kind, field, named_by}, its first naming event's seq, kind and field and the seqs
+    of every event naming it, ordered by that first seq; an artifacts row by its id (sha256 and bytes its row's), a
+    hash-only object (artifact_id None) by its sha256 (bytes its file's under `objects`, None when there is none or no
+    `objects`). An id named with no artifacts row, or a row whose sha256 is not the one its naming event carries, is a
+    BACKFILL_INVARIANT mismatch (`control.objects.<id>`); the unresolved id is not listed."""
+    ids = sql_ids(control_runs)
+    kinds = sql_ids(CONTROL_OBJECT_FIELDS)
+    q = lambda sql: select(helper, db, sql, mode)
+    named, claims = {}, []
+    for seq, kind, raw in q(f'SELECT seq, kind, payload_json FROM events WHERE seq > {int(m)} AND run_id IN ({ids}) '
+                            f'AND kind IN ({kinds}) ORDER BY seq'):
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            payload = None
+        if not isinstance(payload, dict):
+            continue
+        by_id, by_sha = CONTROL_OBJECT_FIELDS[kind]
+        artifact, sha = payload.get(by_id) if by_id else None, payload.get(by_sha)
+        if isinstance(artifact, str) and artifact:
+            key, field = ('artifact', artifact), by_id
+            if sha is not None:
+                claims.append((artifact, sha, seq))
+        elif isinstance(sha, str) and sha:
+            key, field = ('sha256', sha), by_sha
+        else:
+            continue
+        entry = named.setdefault(key, {'artifact_id': artifact if key[0] == 'artifact' else None,
+                                       'sha256': sha if key[0] == 'sha256' else None, 'bytes': None, 'seq': seq,
+                                       'kind': kind, 'field': field, 'named_by': []})
+        entry['named_by'].append(seq)
+    artifacts = sorted(k[1] for k in named if k[0] == 'artifact')
+    rows = {a: (s, b) for a, s, b in q(f'SELECT artifact_id, sha256, bytes FROM artifacts WHERE artifact_id IN '
+                                       f'({sql_ids(artifacts)})')} if artifacts else {}
+    bad = []
+    for key in sorted(named):
+        entry = named[key]
+        if key[0] == 'artifact':
+            if key[1] not in rows:
+                bad.append({'code': 'BACKFILL_INVARIANT', 'field': f'control.objects.{key[1]}',
+                            'expected': {'artifacts_row': True, 'named_by': entry['named_by']}, 'actual': None})
+                del named[key]
+                continue
+            entry['sha256'], entry['bytes'] = rows[key[1]]
+        elif objects is not None and SHA256_HEX.fullmatch(key[1]):
+            path = Path(objects) / 'sha256' / key[1][:2] / key[1]
+            if path.is_file() and not path.is_symlink():
+                entry['bytes'] = path.stat().st_size
+    for artifact, sha, seq in claims:
+        if artifact in rows and rows[artifact][0] != sha:
+            bad.append({'code': 'BACKFILL_INVARIANT', 'field': f'control.objects.{artifact}',
+                        'expected': {'seq': seq, 'sha256': sha}, 'actual': rows[artifact][0]})
+    listed = sorted(named.values(), key=lambda e: (e['seq'], e['artifact_id'] or '', e['sha256'] or ''))
+    return listed, bad
+
+
+def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable', control_runs=frozenset(),
+                   control_artifacts=frozenset()):
     """The readback fields from rows, authoritative rows only (seq <= `max_seq`); the rows of `control_runs` (exact
-    ids) left out of the Run-owned state counts (CONTROL_STATE_COUNTS), none when it is empty."""
+    ids) left out of the Run-owned state counts (CONTROL_STATE_COUNTS), none when it is empty; the artifacts rows of
+    `control_artifacts` (the exact ids `control_objects` lists) left out of the artifacts readback (rows, bytes,
+    digest, artifacts_by_bytes, references) but not out of the object files' comparison with their rows."""
     m = int(max_seq)
     q = lambda sql: select(helper, db, sql, mode)
     ids = sql_ids(control_runs) if control_runs else None
+    apart = sql_ids(control_artifacts) if control_artifacts else None
     out = {}
     out['header'], out['user_version'] = header(db)
     out['schema'] = q("SELECT type, name, tbl_name FROM sqlite_master ORDER BY type, name")
@@ -199,7 +285,12 @@ def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable'
     out['events_sequence'] = sequence[0][0] if sequence else None
     out['events_by_kind'] = counts(q(f'SELECT kind, count(*) FROM events WHERE seq <= {m} GROUP BY kind ORDER BY kind'))
     for name, sql in STATE_COUNTS.items():
-        out[name] = counts(q(CONTROL_STATE_COUNTS[name].format(ids=ids) if ids and name in CONTROL_STATE_COUNTS else sql))
+        if ids and name in CONTROL_STATE_COUNTS:
+            statement, column = CONTROL_STATE_COUNTS[name]
+            sql = statement.format(kept=outside(column, ids))
+        elif apart and name == 'artifacts_by_bytes':
+            sql = CONTROL_ARTIFACTS_BY_BYTES.format(kept=outside('artifact_id', apart))
+        out[name] = counts(q(sql))
     out['outbox_by_kind_recipient_state'] = counts(q(
         "SELECT coalesce(e.kind, 'no-event'), o.recipient_role, o.state, count(*) FROM outbox o "
         f"LEFT JOIN events e ON e.seq = o.event_seq WHERE o.event_seq <= {m} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"))
@@ -220,7 +311,7 @@ def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable'
         "SELECT i.iteration_id, i.run_id, i.number FROM iterations i WHERE NOT EXISTS (SELECT 1 FROM events e "
         f"WHERE e.kind = 'iteration.completed' AND e.seq <= {m} AND e.run_id = i.run_id "
         "AND json_extract(e.payload_json, '$.iteration') = i.number) "
-        + (f"AND i.run_id NOT IN ({ids}) " if ids else '') + "ORDER BY i.run_id, i.number")
+        + (f"AND {outside('i.run_id', ids)} " if ids else '') + "ORDER BY i.run_id, i.number")
     out['fixture_attempts'] = q(
         "WITH f AS MATERIALIZED (SELECT json_extract(payload_json, '$.attempt_id') AS attempt_id, count(*) AS rows, "
         "sum(octet_length(event_id) + octet_length(kind) + octet_length(payload_json)) AS bytes, min(seq) AS first_seq, "
@@ -237,10 +328,13 @@ def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable'
         "LEFT JOIN ready rd ON rd.attempt_id = f.attempt_id "
         "LEFT JOIN independent_reports r ON r.attempt_id = f.attempt_id ORDER BY f.first_seq")
     artifacts = q("SELECT artifact_id, sha256, path, bytes, mime FROM artifacts ORDER BY artifact_id")
+    # Every row, a control object's too, is the one its file is compared with (rule O).
+    by_path = {p: (s, b) for _a, s, p, b, _m in artifacts}
+    if control_artifacts:
+        artifacts = [a for a in artifacts if a[0] not in control_artifacts]
     lines = sorted(f'{a} {s} {p} {b} {mi}\n' for a, s, p, b, mi in artifacts)
     out['artifacts'] = {'rows': len(artifacts), 'bytes': sum(max(r[3], 0) for r in artifacts),
                         'digest': sha256_hex(''.join(lines).encode())}
-    by_path = {p: (s, b) for _a, s, p, b, _m in artifacts}
     files = object_files(objects)
     listed, unregistered, mismatched, seen = [], [], [], set()
     for rel, size, sha in files:
@@ -389,9 +483,13 @@ def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable
     (`outbox_before`): (mismatches [{code, field, expected, actual}], facts). With `control_runs` (the exact ids the
     release probe recorded) their Run-owned rows are counted apart (facts['control']): left out of the state counts,
     their new outbox rows and the receipts of those rows listed instead of compared; their events after H listed by
-    kind (the total stays in events_after_upgrade_by_kind). Attempts are never left out."""
+    kind (the total stays in events_after_upgrade_by_kind); the objects their own new events name (`control_objects`)
+    left out of the artifacts readback and listed (facts['control']['objects']), their files still compared with
+    their rows. Attempts are never left out."""
     m = manifest_readback['max_seq']
-    now = fixture_fields(helper, db, objects, m, ranges, mode, control_runs=control_runs)
+    named, named_bad = control_objects(helper, db, m, control_runs, mode, objects) if control_runs else ([], [])
+    now = fixture_fields(helper, db, objects, m, ranges, mode, control_runs=control_runs,
+                         control_artifacts=frozenset(o['artifact_id'] for o in named if o['artifact_id'] is not None))
     bad = []
     authoritative = [k for k in manifest_readback if k not in FILE_FIELDS + NOT_JUDGED + PER_ROW and k != 'objects']
     for name, a, b in compare(manifest_readback, now, authoritative):
@@ -404,6 +502,7 @@ def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable
         if now['objects'][key] != objects_before[key]:
             bad.append({'code': 'BACKFILL_INVARIANT', 'field': 'objects.' + key, 'expected': objects_before[key],
                         'actual': now['objects'][key]})
+    bad += named_bad
     q = lambda sql: select(helper, db, sql, mode)
     added = counts(q(f'SELECT kind, count(*) FROM events WHERE seq > {int(m)} GROUP BY kind ORDER BY kind'))
     dispatched = {k: v for k, v in added.items() if k in DISPATCH_KINDS}
@@ -425,7 +524,7 @@ def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable
              'object_files_after': now['objects']['files'], 'object_files_before': objects_before['files'],
              'unregistered_after': now['objects']['unregistered']}
     if apart is not None:
-        facts['control'] = apart
+        facts['control'] = dict(apart, objects=named)
     return bad, facts
 
 
@@ -456,10 +555,16 @@ def control_apart(helper, db, mode, m, before, outbox, receipts, control_runs):
 def index_digest(helper, db, h, mode='--immutable', control_runs=frozenset()):
     """Digest of the UI index tables' rows at H, per table and overall, and ui_event_index's coverage of 1..H. With
     `control_runs` (M4-T10 S1) the rows naming one of those exact Run ids are left out of every table with a run_id
-    column and counted per table (`control_rows`); with none every statement and the result are the ones before S1."""
+    column (a NULL run_id kept, rule N), and the rows keyed by the sha256 of an object the control Runs' own new events
+    name (`control_objects`, rule O) out of every table with an object_sha256 column (the ui_object_* tables), each
+    counted per table (`control_rows`); with none every statement and the result are the ones before S1."""
     q = lambda sql: select(helper, db, sql, mode)
     h = int(h)
     ids = sql_ids(control_runs) if control_runs else None
+    shas = None
+    if ids:
+        named, _bad = control_objects(helper, db, h, control_runs, mode)
+        shas = sql_ids({o['sha256'] for o in named}) if named else None
     apart = {}
     tables = [r[0] for r in q("SELECT name FROM sqlite_master WHERE type = 'table' AND (name LIKE 'ui\\_%' ESCAPE '\\' "
                               "OR name LIKE 'public\\_%' ESCAPE '\\') ORDER BY name")]
@@ -469,10 +574,16 @@ def index_digest(helper, db, h, mode='--immutable', control_runs=frozenset()):
             continue
         quoted = name.replace('"', '""')
         columns, _ = select(helper, db, f'SELECT * FROM "{quoted}" LIMIT 0', mode, columns=True)
-        where = f' WHERE seq <= {h}' if 'seq' in columns else ''
+        kept = [f'seq <= {h}'] if 'seq' in columns else []
         if ids and 'run_id' in columns:
-            where += (' AND' if where else ' WHERE') + f' run_id NOT IN ({ids})'
+            kept.append(outside('run_id', ids))
             apart[name] = q(f'SELECT count(*) FROM "{quoted}" WHERE run_id IN ({ids})')[0][0]
+        if ids and 'object_sha256' in columns:
+            if shas:
+                kept.append(outside('object_sha256', shas))
+            own = q(f'SELECT count(*) FROM "{quoted}" WHERE object_sha256 IN ({shas})')[0][0] if shas else 0
+            apart[name] = apart.get(name, 0) + own
+        where = ' WHERE ' + ' AND '.join(kept) if kept else ''
         rows = q(f'SELECT * FROM "{quoted}"{where}')
         lines = sorted(json.dumps(r, separators=(',', ':')) + '\n' for r in rows)
         per[name] = {'rows': len(rows), 'sha256': sha256_hex(''.join(lines).encode())}

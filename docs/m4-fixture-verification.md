@@ -193,8 +193,24 @@ iteration 过滤器的目标用索引的键 `<run>/iteration/<n>`（n 为该 Run
 
 **读回中的控制 Run。** `candidate_readback.invariants` 与 `index_digest` 增加 `control_runs`（探针记录的精确 id）：这些 Run
 自己的行从状态计数与带 run_id 列的索引表中剔除，逐表计数列在 `control`/`control_rows` 中；只有快照之后新增且属于控制 Run
-的 outbox 行及其收据离开比较。attempts、effects 与对象从不剔除，控制 Run 的 Attempt 仍是 `FIXTURE_NOT_QUIESCENT`；不传控制 Run
-时每条语句与每个结果都与 S1 之前相同。
+的 outbox 行及其收据离开比较。attempts 与 effects 从不剔除，控制 Run 的 Attempt 仍是 `FIXTURE_NOT_QUIESCENT`；不传控制 Run
+时每条语句与每个结果都与 S1 之前相同。DC-T10S1-CTLOBJ（S1 第 3 轮修复，正式 C5 两个克隆都因此 `BACKFILL_INVARIANT`）补两条规则：
+
+- 规则 N（NULL）：按 run_id 剔除控制 Run 的每一处（状态计数、未关闭的 iteration、索引表）都写成
+  `(列 IS NULL OR 列 NOT IN (ids))`，run_id 为 NULL 的行保留（单写 `NOT IN` 对 NULL 得 NULL，会把行丢掉：fixture 的 seq 1
+  `team.configured` 没有 Run，normal 克隆的 ui_event_index 因此比 kill 克隆少一行）；单列的计数仍是精确的 `run_id IN (ids)`。
+- 规则 O（控制 Run 的对象）：控制 Run 自己在 H 之后的事件（seq > H、run_id 是记录的控制 Run id）按产品字段点名的对象单列，
+  只认这些字段，不按大小、类型或路径匹配：`team.binding_blocked`、`team.binding_change_pending`、`team.binding_fallback`
+  的 `probe_artifact_id`（artifacts 行的 id，`probe_sha256` 须等于该行的 sha256）与 `resource.pinned` 的 `bundle_sha256`
+  （只有对象文件，没有 artifacts 行）；字段出处是产品自己的对象根解析
+  `crates/hoh-core/src/persistence/object_lifecycle/roots.rs`，写入处是 `staffing.rs` 的 `register`/`probe` 与
+  `resources.rs` 的 `events`。这些 artifacts 行不计入 artifacts 读回（rows、bytes、digest、artifacts_by_bytes、references），
+  逐个列在 `invariants` 的 `control.objects`（artifact_id、sha256、bytes、第一个点名它的事件的 seq、kind 与字段、
+  点名它的全部 seq）；以这些 sha256 为键的索引行（带 `object_sha256` 列的表：ui_object_metadata、ui_object_references、
+  ui_object_tombstones）不进 `index_digest`，计在 `control_rows`。其余任何新增对象仍是 `BACKFILL_INVARIANT`；控制对象的
+  文件仍与它的行比较（不符为 `objects.mismatched`，缺失为 `objects.missing`），点名的 id 没有行、或行的 sha256 与事件的
+  `probe_sha256` 不同为 `control.objects.<id>`。限度（失败方向）：控制对象若与 fixture 已有的对象同一 id 或 sha256（内容
+  相同），剔除会连 fixture 的行一起拿掉，结果是 `BACKFILL_INVARIANT` 而不是误判 PASS。
 
 **秒数（估计，未做正式测量）。** 依据 C5 attempt 11 的阶段记录：backfill 373.538 s（上限 430，余 56）、measure 224.799 s
 （255，余 30）、debug_integration 1753.057 s（2050，余 297）。没有逐页 HTTP 延迟的记录，每个请求按 10–40 ms 估计。
