@@ -376,6 +376,35 @@ class FifoLogProtocol(unittest.TestCase):
         self.assertEqual(readers,[]);self.assertEqual(first,payload[:-1]);self.assertEqual(next_record,next_line[:-1])
         self.assertEqual(b''.join(through),payload+next_line)
 
+    def test_flake24_r_001_the_fragmented_record_test_fails_cleanly_without_the_fresh_fifo(self):
+        # FLAKE24-R-001: under the no-swap mutant (the next open reaches the reader still open on the old inode) the
+        # fragmented-record test must FAIL on its FLAKE-24 assertion, never ERROR (FileNotFoundError from a finished
+        # writer's /proc wchan) or pass by a lucky EOF; and it must leave no writer thread and no reader descriptor.
+        from unittest.mock import patch
+        def no_swap(log,held):
+            held.unlink(missing_ok=True);os.link(log,held)
+        name='test_flake24_a_fragmented_record_is_drained_before_the_reader_closes'
+        for attempt in range(3):
+            with self.subTest(attempt=attempt):
+                threads=set(threading.enumerate());fds=set(os.listdir('/proc/self/fd'))
+                result=unittest.TestResult()
+                with patch(f'{__name__}.retire_fifo',no_swap):FifoLogProtocol(name).run(result)
+                self.assertEqual([e[1].splitlines()[-1] for e in result.errors],[])
+                self.assertEqual(len(result.failures),1,'the mutant passed')
+                self.assertIn('FLAKE-24',result.failures[0][1])
+                wait_for(lambda:not [t for t in threading.enumerate() if t not in threads and t.is_alive()],5,
+                         'the writer thread of the failed test ended')
+                self.assertEqual(set(os.listdir('/proc/self/fd'))-fds,set(),'reader descriptors left open')
+
+    def test_flake24_r_002_a_stale_next_fifo_of_an_interrupted_retire_is_replaced(self):
+        # FLAKE24-R-002: a retire interrupted between its mkfifo and its replace leaves <held>.next behind.
+        import stat
+        d=tmpdir(self);log=d/'guardian.jsonl';held=d/'held.fifo';os.mkfifo(log);os.mkfifo(held.with_suffix('.next'))
+        first=os.stat(log).st_ino
+        retire_fifo(log,held)
+        self.assertEqual(os.stat(held).st_ino,first);self.assertNotEqual(os.stat(log).st_ino,first)
+        self.assertTrue(stat.S_ISFIFO(os.stat(log).st_mode));self.assertFalse(held.with_suffix('.next').exists())
+
     def test_flake24_a_read_error_keeps_the_reader_open_for_writer_cleanup(self):
         d=tmpdir(self);fifo=d/'guardian.jsonl';os.mkfifo(fifo);readers=[];through=[]
         self.addCleanup(lambda:[os.close(fd) for fd in readers])
