@@ -430,10 +430,25 @@ struct Laid {
     page: usize,
     /// Rows in the scrollable document. The next page step shares this length.
     doc_len: usize,
+    /// Where the blocks sit in the scrollable document and the window over it.
+    reveal: Reveal,
 }
 
 /// The block a laid row shows when that block has an identity on screen ([`BodyBlock::Owned`]).
 type Owner = Option<String>;
+
+/// One frame's scrollable document as its layout placed it (M4-T05 S5a DC-T05S5A-FIX1 rule 4): a selection change
+/// scrolls its block into view from this stored layout, as a page step does (DC-M4T02c).
+#[derive(Debug, Clone, Default)]
+struct Reveal {
+    /// The block each row of the document shows, drawn or not.
+    owners: Vec<Owner>,
+    /// Rows of the document the window shows, and how far above the document's end that window ends.
+    room: usize,
+    from_end: usize,
+    /// Question rows above the window, consumed by a scroll before the document.
+    question_overflow: usize,
+}
 
 impl Laid {
     fn empty(scroll_max: usize, page: usize, doc_len: usize) -> Self {
@@ -443,6 +458,7 @@ impl Laid {
             scroll_max,
             page,
             doc_len,
+            reveal: Reveal::default(),
         }
     }
 
@@ -495,6 +511,8 @@ struct FrameBody {
     status_lines: Vec<String>,
     /// Optional statusline field names omitted on narrow screens (listed on the Status page).
     status_omitted: Vec<String>,
+    /// The main pane's document as this frame laid it out (DC-T05S5A-FIX1 rule 4).
+    reveal: Reveal,
 }
 
 impl Default for FrameBody {
@@ -519,6 +537,7 @@ impl Default for FrameBody {
             status: Rect::default(),
             status_lines: Vec::new(),
             status_omitted: Vec::new(),
+            reveal: Reveal::default(),
         }
     }
 }
@@ -761,6 +780,12 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         room.max(1),
         doc_len,
     );
+    laid.reveal = Reveal {
+        owners: scrollable.iter().map(|(_, owner)| owner.clone()).collect(),
+        room,
+        from_end,
+        question_overflow,
+    };
     for (line, owner) in scrollable
         .into_iter()
         .skip(start)
@@ -1813,6 +1838,15 @@ pub struct App {
     /// page, and `HOH_DEBUG_TUI_FRAME`'s `TestBackend` redraw render the same `elapsed` snapshot
     /// (FLAKE-26). `None` outside a draw.
     draw_now: std::cell::Cell<Option<u64>>,
+    /// The `.hoh/exports` usage line the last count gave, with the epoch second it was counted at; whether the Status
+    /// page asked for a count; whether one is out (M4-T05 S5a DC-T05S5A-FIX1 rule 5: counted by a job, never by the
+    /// draw).
+    exports_usage: Option<(String, u64)>,
+    usage_wanted: bool,
+    usage_in_flight: bool,
+    /// The main pane the last frame laid out: whether it showed the Focus, its width and height (M4-T05 S5a
+    /// DC-T05S5A-FIX1 rule 4: the content blocks' windows and the selection's scroll use it).
+    pane: std::cell::Cell<Option<(bool, usize, usize)>>,
     /// Test builds: the editor sinks entered while the read-only Timeline is the view (DC-T06S5-RO I1).
     #[cfg(test)]
     closed_sinks: std::cell::RefCell<Vec<&'static str>>,
@@ -1931,6 +1965,10 @@ impl App {
             statusline: hoh_core::config::Config::default().ui.statusline,
             statusline_fields: hoh_core::config::Config::default().ui.statusline_fields,
             draw_now: std::cell::Cell::new(None),
+            pane: std::cell::Cell::new(None),
+            exports_usage: None,
+            usage_wanted: false,
+            usage_in_flight: false,
             #[cfg(test)]
             closed_sinks: std::cell::RefCell::default(),
             clicks: click::ClickPairs::default(),
@@ -2290,6 +2328,17 @@ impl App {
         self.pop_layer(Layer::RunPicker);
         self.body_scroll = 0;
         self.scroll_doc = 0;
+        // Another Run: none of the former's blocks, layers, search or jobs (DC-T05S5A-FIX1 rule 2).
+        self.reset_blocks();
+    }
+
+    /// The content block state starts again (another Run attached, or the connection renewed: DC-T05S5A-FIX1 rule 2):
+    /// list, facts, selection, expansion, fullscreen, the block search layer and the queued jobs; the answers of the
+    /// older generation are dropped when they come. The draft is untouched.
+    pub(crate) fn reset_blocks(&mut self) {
+        self.blocks.reset();
+        self.block_query = None;
+        self.pop_layer(Layer::BlockSearch);
     }
 
     /// The project's runs as list_runs gives them (every page): listed those not ended first, each group newest first.
@@ -2622,6 +2671,29 @@ impl App {
             run.folded
                 .merge(&super::fold::fold_events(std::slice::from_ref(event)));
             let Some(seq) = event["seq"].as_i64().filter(|seq| *seq > run.last) else {
+                // A replayed event (the stream read again from its start after a reconnect) adds no row; its block
+                // comes back to the block state the reset emptied (DC-T05S5A-FIX1 rule 2).
+                if let Some(seq) = event["seq"].as_i64() {
+                    let project = event["project_id"]
+                        .as_str()
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| run.project_id.clone())
+                        .unwrap_or_default();
+                    let run_id = event["run_id"]
+                        .as_str()
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or(&run.run_id)
+                        .to_owned();
+                    let kind = event["kind"].as_str().unwrap_or_default();
+                    if kind == "plan.imported" {
+                        self.blocks
+                            .observe_plan(&project, Some(&run_id), seq, &event["payload"]);
+                    } else {
+                        self.blocks
+                            .observe(&project, Some(&run_id), seq, kind, &event["payload"]);
+                    }
+                }
                 return false;
             };
             run.last = seq;
@@ -2829,13 +2901,28 @@ impl App {
                 .filter(|r| !r.is_empty())
                 .map(str::to_owned)
                 .or_else(|| self.run.as_ref().map(|r| r.run_id.clone()));
-            let block = event["seq"].as_i64().and_then(|seq| {
-                self.blocks
-                    .observe(&project, run_id.as_deref(), seq, &kind, &event["payload"])
-            });
-            let id = self.note_row(line);
-            if let Some(row) = self.messages.iter_mut().rev().find(|row| row.id == id) {
-                row.block = block;
+            if kind == "plan.imported" {
+                // One task row per task of the plan, each its task's block (DC-T05S5A-FIX1 rule 6).
+                let tasks = event["seq"].as_i64().map_or_else(Vec::new, |seq| {
+                    self.blocks
+                        .observe_plan(&project, run_id.as_deref(), seq, &event["payload"])
+                });
+                self.note_row(line);
+                for (block, text) in tasks {
+                    let id = self.note_row(text);
+                    if let Some(row) = self.messages.iter_mut().rev().find(|row| row.id == id) {
+                        row.block = Some(block);
+                    }
+                }
+            } else {
+                let block = event["seq"].as_i64().and_then(|seq| {
+                    self.blocks
+                        .observe(&project, run_id.as_deref(), seq, &kind, &event["payload"])
+                });
+                let id = self.note_row(line);
+                if let Some(row) = self.messages.iter_mut().rev().find(|row| row.id == id) {
+                    row.block = block;
+                }
             }
             self.flush_block_notes();
         }
@@ -3178,6 +3265,11 @@ impl App {
         self.blocks.set_fetch(fetch);
     }
 
+    /// The content blocks' page reads run in the event loop's one queue (DC-T05S5A-FIX1 rule 1).
+    pub(crate) fn set_block_queue(&mut self, queue: super::block_queue::BlockQueue) {
+        self.blocks.set_queue(queue);
+    }
+
     /// The read-only jobs the content blocks owe (evidence and task reads, copies), taken once.
     pub(crate) fn take_block_jobs(&mut self) -> Vec<blocks::Job> {
         self.blocks.take_jobs()
@@ -3243,7 +3335,49 @@ impl App {
         };
         if let Some(id) = next.cloned() {
             self.blocks.select(&id);
+            self.reveal_block(&id);
         }
+    }
+
+    /// Scroll the main pane so `block_id`'s rows are in its window, laid out as the last frame was (DC-T05S5A-FIX1
+    /// rule 4): its first row at the top when it is above, its last row at the bottom when it is below (its first
+    /// when it is taller than the window). The draft is untouched; a block the main pane does not show changes nothing.
+    fn reveal_block(&mut self, block_id: &str) {
+        let frame = self.frame_body.borrow();
+        let (reveal, doc) = (&frame.reveal, frame.doc_len);
+        let mut rows = reveal
+            .owners
+            .iter()
+            .enumerate()
+            .filter(|(_, owner)| owner.as_deref() == Some(block_id))
+            .map(|(i, _)| i);
+        let Some(first) = rows.next() else {
+            return;
+        };
+        let last = rows.next_back().unwrap_or(first);
+        let (room, shown_from_end, overflow) =
+            (reveal.room, reveal.from_end, reveal.question_overflow);
+        drop(frame);
+        if room == 0 {
+            return;
+        }
+        let end = doc.saturating_sub(shown_from_end);
+        let start = end.saturating_sub(room);
+        let max_from_end = doc.saturating_sub(room);
+        let from_end = if first < start || last + 1 - first > room {
+            doc.saturating_sub(first + room)
+        } else if last >= end {
+            doc.saturating_sub(last + 1)
+        } else {
+            return;
+        }
+        .min(max_from_end);
+        self.body_scroll = if from_end == 0 {
+            0
+        } else {
+            from_end + overflow
+        };
+        self.scroll_doc = doc;
     }
 
     /// `/` with a selected block of the Workspace or Focus: its full-text query (lead ruling Q5).
@@ -3350,7 +3484,28 @@ impl App {
     /// Runs the exports usage count the Status page asked for, as counted at `at` (epoch seconds; tests).
     #[cfg(test)]
     pub(crate) fn settle_exports_usage(&mut self, at: u64) {
-        let _ = at;
+        if let Some(root) = self.take_usage_request() {
+            let line = exports_usage_line(&root);
+            self.exports_usage_done(line, at);
+        }
+    }
+
+    /// The project directory whose `.hoh/exports` the Status page asked to count, taken once; none while a count is
+    /// out (one job at a time, DC-T05S5A-FIX1 rule 5).
+    pub(crate) fn take_usage_request(&mut self) -> Option<std::path::PathBuf> {
+        if !self.usage_wanted || self.usage_in_flight {
+            return None;
+        }
+        let root = self.root.clone()?;
+        self.usage_wanted = false;
+        self.usage_in_flight = true;
+        Some(root)
+    }
+
+    /// A count of `.hoh/exports` came back, counted at epoch second `at`.
+    pub(crate) fn exports_usage_done(&mut self, line: String, at: u64) {
+        self.exports_usage = Some((line, at));
+        self.usage_in_flight = false;
     }
 
     /// The content blocks (tests outside this module).
@@ -3380,6 +3535,14 @@ impl App {
                 crate::block_action::ActionLayer::Fullscreen => "fullscreen",
             })
             .collect()
+    }
+
+    /// The selected block's read (`failed`, `waiting`, `resolving`, `loading`, `loaded`, `idle`, empty when none is
+    /// selected) and how many reads, resolutions and copies have finished, for `HOH_DEBUG_TUI_DRAFT`: completion
+    /// evidence a PTY test waits for without reading the screen (DC-T05S5A-FIX1 rule 8).
+    #[cfg(debug_assertions)]
+    pub(crate) fn block_load_debug(&self) -> (&'static str, u64) {
+        (self.blocks.load_word(), self.blocks.settled())
     }
 
     /// The Workspace's own anchor (`Ctrl+N`), separate from the block anchor, for `HOH_DEBUG_TUI_DRAFT`.
@@ -4550,7 +4713,17 @@ impl App {
                 | Layer::Slash
                 | Layer::Question
                 | Layer::RejectNote,
-            ) => self.scroll_body(older),
+            ) => {
+                // Over the selected expanded or fullscreen block the wheel is its PageUp/PageDown (DC-T05S5A-FIX1
+                // rule 4); elsewhere it scrolls the body.
+                let over_selected = self.block_actions_live()
+                    && self.blocks.anchored().is_some_and(|id| {
+                        self.hit(event.column, event.row) == click::Target::Block(id)
+                    });
+                if !(over_selected && self.blocks.page(!older)) {
+                    self.scroll_body(older);
+                }
+            }
             Some(Layer::Settings) => {
                 if let Some(settings) = self.settings.as_mut() {
                     settings.scroll(if older { -20 } else { 20 });
@@ -5364,9 +5537,18 @@ impl App {
                     };
                     out.push(owned(id, format!("{mark}{text}")));
                     if last.get(id) == Some(&i) && expand(id) {
+                        // The main pane's width, or the detail pane's (56 columns, plan_frame).
+                        let width = match self.pane.get() {
+                            Some((_, width, _)) if single_pane && width > 0 => width,
+                            _ => 56,
+                        };
+                        let room = blocks::Room {
+                            width,
+                            rows: blocks::EXPANDED_LINES,
+                        };
                         out.extend(
                             self.blocks
-                                .rows(id, blocks::EXPANDED_LINES)
+                                .rows(id, room)
                                 .into_iter()
                                 .map(|row| owned(id, row)),
                         );
@@ -5458,6 +5640,8 @@ impl App {
                 self.status_page = true;
                 self.status_scroll = 0;
                 self.push_layer(Layer::Status);
+                // The exports' usage is counted again off the draw; the page shows the last count meanwhile.
+                self.usage_wanted = true;
             }
             Action::TeamSummary => self.team_collapsed = !self.team_collapsed,
             Action::BaselineDetail => {
@@ -5943,8 +6127,17 @@ impl App {
         if self.timeline_active() {
             return self.timeline_blocks();
         }
+        // The content blocks' windows fit the pane laid out now (DC-T05S5A-FIX1 rule 4); before any, a default.
+        let (width, height) = match self.pane.get() {
+            Some((_, width, height)) if width > 0 && height > 0 => (width, height),
+            _ => (usize::MAX / 4, blocks::EXPANDED_LINES + 2),
+        };
         // A fullscreen content block is the whole pane (M4-T05 S5a).
-        if let Some((id, rows)) = self.blocks.fullscreen_rows() {
+        let full = blocks::Room {
+            width,
+            rows: height.saturating_sub(usize::from(self.focus_visible)),
+        };
+        if let Some((id, rows)) = self.blocks.fullscreen_rows(full) {
             let mut blocks: Vec<BodyBlock> = rows
                 .into_iter()
                 .map(|text| BodyBlock::Owned {
@@ -6013,15 +6206,16 @@ impl App {
                         text: format!("{mark}{}", row.text),
                     });
                     if last.get(id) == Some(&i) {
-                        blocks.extend(
-                            self.blocks
-                                .rows(id, blocks::EXPANDED_LINES)
-                                .into_iter()
-                                .map(|text| BodyBlock::Owned {
-                                    id: id.to_owned(),
-                                    text,
-                                }),
-                        );
+                        let room = blocks::Room {
+                            width,
+                            rows: blocks::EXPANDED_LINES.min(height.saturating_sub(2)).max(1),
+                        };
+                        blocks.extend(self.blocks.rows(id, room).into_iter().map(|text| {
+                            BodyBlock::Owned {
+                                id: id.to_owned(),
+                                text,
+                            }
+                        }));
                     }
                 }
                 None => blocks.push(BodyBlock::Notice(row.text.clone())),
@@ -6057,6 +6251,7 @@ impl App {
 
     /// The main pane through the one body layout. `body_scroll` is rows above the tail.
     fn pane_lines(&self, with_focus: bool, width: usize, height: usize) -> Laid {
+        self.pane.set(Some((with_focus, width, height)));
         layout_body(
             &self.body_blocks(with_focus),
             BodyWindow {
@@ -6095,6 +6290,7 @@ impl App {
                 status: Rect::default(),
                 status_lines: Vec::new(),
                 status_omitted: Vec::new(),
+                reveal: laid.reveal,
             };
         }
         if area.width < 80 || area.height < 12 {
@@ -6162,6 +6358,7 @@ impl App {
                 status,
                 status_lines: Vec::new(),
                 status_omitted: Vec::new(),
+                reveal: laid.reveal,
             };
         }
         // The team summary takes rows only on a frame of at least TEAM_BAND_MIN_ROWS: a shorter
@@ -6266,6 +6463,7 @@ impl App {
             status,
             status_lines,
             status_omitted,
+            reveal: laid.reveal,
         }
     }
 
@@ -7095,21 +7293,18 @@ impl App {
             icons: self.look.icons,
         };
         let mut facts = super::statusline::status_page_facts(&input, &omitted);
-        // Read-only accounting of `.hoh/exports` (M4-T05 done_when "占用诊断"; lead ruling Q6): never deletes.
-        if let Some(root) = self.root.as_deref() {
-            facts.push(match crate::block_export::exports_usage(root) {
-                Ok(usage) if usage.temp_files > 0 => format!(
-                    "导出 .hoh/exports {} 个文件 {} 字节 · 临时文件 {} 个 {} 字节",
-                    usage.file_count, usage.total_bytes, usage.temp_files, usage.temp_bytes
-                ),
-                Ok(usage) => format!(
-                    "导出 .hoh/exports {} 个文件 {} 字节",
-                    usage.file_count, usage.total_bytes
-                ),
-                Err(error) => format!(
-                    "导出 .hoh/exports 无法统计：{}",
-                    super::fold::visible(&error.to_string())
-                ),
+        // Read-only accounting of `.hoh/exports` (M4-T05 done_when "占用诊断"; lead ruling Q6): never deletes. The
+        // count is a job's (DC-T05S5A-FIX1 rule 5); the page shows the last one and its age.
+        if self.root.is_some() {
+            facts.push(match &self.exports_usage {
+                Some((line, at)) => {
+                    let now = self
+                        .draw_now
+                        .get()
+                        .unwrap_or_else(super::statusline::now_epoch_secs);
+                    format!("{line}（{} 秒前）", now.saturating_sub(*at))
+                }
+                None => "导出 .hoh/exports 统计中".to_owned(),
             });
         }
         facts
@@ -7336,6 +7531,25 @@ pub(crate) fn trace_summary_in(trace: &Value, icons: IconSet) -> Option<String> 
         count("orphan"),
         count("stale")
     ))
+}
+
+/// The `.hoh/exports` usage line of the Status page: read-only accounting, never a deletion (M4-T05 done_when
+/// "占用诊断"; lead ruling Q6). A job of the blocks' queue runs it (DC-T05S5A-FIX1 rule 5).
+pub(crate) fn exports_usage_line(root: &std::path::Path) -> String {
+    match crate::block_export::exports_usage(root) {
+        Ok(usage) if usage.temp_files > 0 => format!(
+            "导出 .hoh/exports {} 个文件 {} 字节 · 临时文件 {} 个 {} 字节",
+            usage.file_count, usage.total_bytes, usage.temp_files, usage.temp_bytes
+        ),
+        Ok(usage) => format!(
+            "导出 .hoh/exports {} 个文件 {} 字节",
+            usage.file_count, usage.total_bytes
+        ),
+        Err(error) => format!(
+            "导出 .hoh/exports 无法统计：{}",
+            super::fold::visible(&error.to_string())
+        ),
+    }
 }
 
 #[cfg(test)]

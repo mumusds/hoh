@@ -186,8 +186,7 @@ fn answer_jobs(app: &mut App, copied: &mut Vec<(String, String)>) -> usize {
             n += 1;
             let done = match job {
                 Job::Resolve {
-                    block_id,
-                    seq,
+                    tag,
                     need:
                         Need::Evidence {
                             run_id,
@@ -196,14 +195,14 @@ fn answer_jobs(app: &mut App, copied: &mut Vec<(String, String)>) -> usize {
                         },
                 } => JobDone::Resolved {
                     // The evidence route is the event's Run's (its payload names none).
-                    block_id: {
+                    tag: {
                         assert_eq!(
                             run_id, "R",
-                            "{block_id}: the evidence is read from its event's Run"
+                            "{}: the evidence is read from its event's Run",
+                            tag.block_id
                         );
-                        block_id
+                        tag
                     },
-                    seq,
                     result: Ok((
                         vec![Piece::Segment(BodySegment {
                             artifact_id: "art-e1".to_owned(),
@@ -220,18 +219,17 @@ fn answer_jobs(app: &mut App, copied: &mut Vec<(String, String)>) -> usize {
                     )),
                 },
                 Job::Resolve {
-                    block_id,
-                    seq,
+                    tag,
                     need: Need::Task { run_id, task_id },
                 } => JobDone::Resolved {
-                    block_id: {
+                    tag: {
                         assert_eq!(
                             run_id, "R",
-                            "{block_id}: the task is read from its event's Run"
+                            "{}: the task is read from its event's Run",
+                            tag.block_id
                         );
-                        block_id
+                        tag
                     },
-                    seq,
                     result: Ok((
                         vec![Piece::Text {
                             offset: 0,
@@ -241,11 +239,13 @@ fn answer_jobs(app: &mut App, copied: &mut Vec<(String, String)>) -> usize {
                     )),
                 },
                 Job::Resolve {
-                    block_id,
+                    tag,
                     need: Need::Probe { .. },
-                    ..
-                } => panic!("{block_id}: a Workspace block names its length and is never probed"),
-                Job::Copy { block_id, source } => {
+                } => panic!(
+                    "{}: a Workspace block names its length and is never probed",
+                    tag.block_id
+                ),
+                Job::Copy { tag, source } => {
                     let text = match source {
                         super::blocks::CopySource::Text(text) => text,
                         super::blocks::CopySource::Segments(segments) => segments
@@ -253,10 +253,20 @@ fn answer_jobs(app: &mut App, copied: &mut Vec<(String, String)>) -> usize {
                             .map(|s| s.artifact_id.clone())
                             .collect::<Vec<_>>()
                             .join(","),
+                        super::blocks::CopySource::Parts(parts) => parts
+                            .iter()
+                            .map(|p| match p {
+                                crate::block_export::ExportPart::Text { text, .. } => text.clone(),
+                                crate::block_export::ExportPart::Segment(s) => {
+                                    s.artifact_id.clone()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(","),
                     };
-                    copied.push((block_id.clone(), text));
+                    copied.push((tag.block_id.clone(), text));
                     JobDone::Copied {
-                        block_id,
+                        tag,
                         lines: vec![
                             "copied to file /p/.hoh/exports/x.txt".to_owned(),
                             "sha256 0".to_owned(),
@@ -902,8 +912,8 @@ fn s5a_a_body_above_4_mib_names_the_bound_and_copy_still_streams() {
     app.key(key(KeyCode::Char('y')));
     let jobs = app.blocks.take_jobs();
     assert!(
-        matches!(&jobs[..], [Job::Copy { block_id, source: super::blocks::CopySource::Segments(s) }]
-            if block_id == "blk-big" && s.len() == 2 && s[1].first_offset == 1048576),
+        matches!(&jobs[..], [Job::Copy { tag, source: super::blocks::CopySource::Segments(s) }]
+            if tag.block_id == "blk-big" && s.len() == 2 && s[1].first_offset == 1048576),
         "{jobs:?}"
     );
 }
@@ -1017,6 +1027,8 @@ fn test_012_04_app_sequence_keeps_identity_through_the_wiring() {
     );
     // A newer version of the selected message whose body is shorter: the offset clamps with a notice.
     select_by_keys(&mut app, "blk-msg");
+    // A page step acts on the window drawn (DC-T05S5A-FIX1 rule 4): the frame after the selection draws it.
+    let _ = draw(&app, 120, 30);
     app.key(key(KeyCode::PageDown));
     app.key(key(KeyCode::PageDown));
     let far = app.blocks.anchor().cloned().expect("anchor");
@@ -1037,7 +1049,9 @@ fn test_012_04_app_sequence_keeps_identity_through_the_wiring() {
         now.grapheme_offset, 1,
         "clamped to the last grapheme boundary"
     );
-    let shown = draw(&app, 120, 50).join("\n");
+    // The notice is a transcript row at the end, and selecting the block scrolled the view to it (DC-T05S5A-FIX1
+    // rule 4): a frame tall enough for the whole transcript shows both.
+    let shown = draw(&app, 120, 400).join("\n");
     assert!(
         shown.contains("已钳到最后字素 1"),
         "the clamp is said:\n{shown}"
@@ -1084,7 +1098,7 @@ fn test_012_04_app_sequence_keeps_identity_through_the_wiring() {
         Some("blk-msg"),
         "the nearest predecessor by seq, not the successor"
     );
-    let shown = draw(&app, 120, 50).join("\n");
+    let shown = draw(&app, 120, 400).join("\n");
     assert!(shown.contains("不可恢复"), "the notice is said:\n{shown}");
     assert!(app.take_requests().is_empty());
 }
@@ -1440,7 +1454,7 @@ fn s5a_q3_a_focus_block_unseen_in_the_workspace_probes_its_length_only_when_open
         "one probe of far-1's two refs: {probe}"
     );
     assert!(!probe.contains("far-z"), "{probe}");
-    let Job::Resolve { block_id, seq, .. } = jobs[0].clone() else {
+    let Job::Resolve { tag, .. } = jobs[0].clone() else {
         panic!("a probe is a read-only resolution: {probe}");
     };
     // The host's totals: 3 and 4 bytes, one after the other in the body.
@@ -1454,8 +1468,7 @@ fn s5a_q3_a_focus_block_unseen_in_the_workspace_probes_its_length_only_when_open
         })
     };
     app.blocks.done(JobDone::Resolved {
-        block_id,
-        seq,
+        tag,
         result: Ok((
             vec![segment("far-x", 0, 3), segment("far-y", 3, 4)],
             Vec::new(),

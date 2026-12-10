@@ -883,6 +883,30 @@ fn export_plain_text_with_fault(
     })
 }
 
+/// One stretch of a block's public body to export: text the event carried inline, or a sealed segment read by Range
+/// (M4-T05 S5a DC-T05S5A-FIX1 rule 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportPart {
+    Text { offset: u64, text: String },
+    Segment(BodySegment),
+}
+
+impl ExportPart {
+    fn offset(&self) -> u64 {
+        match self {
+            ExportPart::Text { offset, .. } => *offset,
+            ExportPart::Segment(seg) => seg.first_offset,
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            ExportPart::Text { text, .. } => text.len() as u64,
+            ExportPart::Segment(seg) => seg.len,
+        }
+    }
+}
+
 /// Stream a block's bound public segments through the host Artifact Range API and export the
 /// assembled plain text to `.hoh/exports/<sha256>.txt`.
 pub fn export_segments(
@@ -892,11 +916,28 @@ pub fn export_segments(
     clipboard: &str,
     segments: &[BodySegment],
 ) -> Result<ExportReceipt, ExportError> {
-    let mut ordered = segments.to_vec();
-    ordered.sort_by_key(|seg| seg.first_offset);
+    let parts: Vec<ExportPart> = segments.iter().cloned().map(ExportPart::Segment).collect();
+    export_parts(project, host, spawner, clipboard, &parts)
+}
+
+/// Export a block's public body made of inline text and sealed segments, piece by piece in offset order (inline text
+/// as it is, each segment page by page through the Artifact Range API), to `.hoh/exports/<sha256>.txt`: any body
+/// size, and no display cache (M4-T05 S5a DC-T05S5A-FIX1 rule 7). The pieces must continue from offset 0 with no gap;
+/// a segment registered as binary is refused.
+pub fn export_parts(
+    project: &Path,
+    host: &HostInfo,
+    spawner: Arc<dyn Spawner>,
+    clipboard: &str,
+    parts: &[ExportPart],
+) -> Result<ExportReceipt, ExportError> {
+    let mut ordered = parts.to_vec();
+    ordered.sort_by_key(ExportPart::offset);
     let mut expected_offset = 0u64;
-    for seg in &ordered {
-        if !seg.text {
+    for part in &ordered {
+        if let ExportPart::Segment(seg) = part
+            && !seg.text
+        {
             return Err(ExportError::NotText {
                 detail: format!(
                     "segment {} is registered as binary and cannot be exported as plain text",
@@ -904,22 +945,41 @@ pub fn export_segments(
                 ),
             });
         }
-        if seg.first_offset != expected_offset {
+        if part.offset() != expected_offset {
             return Err(ExportError::Io {
                 path: project.join(".hoh/exports"),
                 message: format!(
                     "segments are not contiguous at offset {expected_offset} (got {})",
-                    seg.first_offset
+                    part.offset()
                 ),
             });
         }
-        expected_offset = expected_offset.saturating_add(seg.len);
+        expected_offset = expected_offset.saturating_add(part.len());
     }
 
     export_stream_with_fault(project, spawner, clipboard, &|_| Ok(()), |emit| {
         let mut decoder = Utf8PageDecoder::new();
         let mut scratch = String::new();
-        for seg in &ordered {
+        let utf8 = |e| match e {
+            crate::block_cache::Utf8PageError::Invalid { offset }
+            | crate::block_cache::Utf8PageError::Truncated { offset } => {
+                ExportError::InvalidUtf8 { offset }
+            }
+        };
+        for part in &ordered {
+            let seg = match part {
+                ExportPart::Text { text, .. } => {
+                    for chunk in text.as_bytes().chunks(MAX_PAGE_BYTES) {
+                        scratch.clear();
+                        decoder.push(chunk, &mut scratch).map_err(utf8)?;
+                        if !scratch.is_empty() {
+                            emit(scratch.as_bytes())?;
+                        }
+                    }
+                    continue;
+                }
+                ExportPart::Segment(seg) => seg,
+            };
             let mut local_offset = 0u64;
             while local_offset < seg.len {
                 let page_len = (MAX_PAGE_BYTES as u64).min(seg.len - local_offset);
@@ -927,24 +987,14 @@ pub fn export_segments(
                 let page = get_range(host, &seg.artifact_id, &seg.sha256, local_offset, local_end)
                     .map_err(ExportError::Artifact)?;
                 scratch.clear();
-                decoder.push(&page, &mut scratch).map_err(|e| match e {
-                    crate::block_cache::Utf8PageError::Invalid { offset }
-                    | crate::block_cache::Utf8PageError::Truncated { offset } => {
-                        ExportError::InvalidUtf8 { offset }
-                    }
-                })?;
+                decoder.push(&page, &mut scratch).map_err(utf8)?;
                 if !scratch.is_empty() {
                     emit(scratch.as_bytes())?;
                 }
                 local_offset += page_len;
             }
         }
-        decoder.finish().map_err(|e| match e {
-            crate::block_cache::Utf8PageError::Invalid { offset }
-            | crate::block_cache::Utf8PageError::Truncated { offset } => {
-                ExportError::InvalidUtf8 { offset }
-            }
-        })?;
+        decoder.finish().map_err(utf8)?;
         Ok(())
     })
 }
