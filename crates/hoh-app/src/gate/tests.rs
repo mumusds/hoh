@@ -148,6 +148,7 @@ fn checked(expect: &Expect, status: &Path, program: &Path, args: &[&str]) -> Vec
     let gate = GateCommand {
         program: PathBuf::new(),
         args: Vec::new(),
+        env_remove: Vec::new(),
         env: Vec::new(),
         expect: Some(expect.clone()),
         status: Some(GateStatus {
@@ -857,4 +858,98 @@ fn a_rewrite_while_hashing_is_refused() -> R {
         ("implementation_rewritten", false)
     );
     Ok(())
+}
+
+// S2D-RCA-007P, ADR-045 decision 2: exercise both real exec paths with names-only observations.
+fn agent_environment_observation(forbidden: Option<&str>) -> R {
+    let dir = tempfile::tempdir()?;
+    let agent = dir.path().join("agent");
+    executable(
+        &agent,
+        r#"#!/usr/bin/env python3
+import json, os
+expected = {'HOH_ATTEMPT_ID': 'attempt-owned', 'HOH_RUN_CHECK': 'check-owned',
+            'HOH_ASK': 'ask-owned', 'HOH_AGENT_TEST_CONFIG': 'scripted-agent',
+            'S2E_ORDINARY': 'ordinary'}
+print(json.dumps({'present': sorted(k for k in os.environ if k.startswith('HOH_')),
+                  'matches': {k: os.environ.get(k) == v for k, v in expected.items()}}))
+"#,
+    )?;
+    for is_checked in [false, true] {
+        let args = if is_checked {
+            checked(
+                &expect_of(Agent::Claude, &agent)?,
+                &dir.path().join("gate.jsonl"),
+                &agent,
+                &[],
+            )
+        } else {
+            vec![agent.as_os_str().to_owned()]
+        };
+        let mut command = child_command(&args, None)?;
+        command
+            .env("HOH_PROJECT_ROOT", "inherited-project")
+            .env("HOH_DEBUG_S2E", "inherited-debug")
+            .env("HOH_ATTEMPT_ID", "attempt-owned")
+            .env("HOH_RUN_CHECK", "check-owned")
+            .env("HOH_ASK", "ask-owned")
+            .env("HOH_AGENT_TEST_CONFIG", "scripted-agent")
+            .env("S2E_ORDINARY", "ordinary");
+        let mut child = command.spawn()?;
+        let go = if is_checked {
+            format!("go {KEY}\n")
+        } else {
+            "go\n".to_owned()
+        };
+        child
+            .stdin
+            .take()
+            .ok_or("no stdin")?
+            .write_all(go.as_bytes())?;
+        let output = output_within(child, Duration::from_secs(60))?;
+        assert!(output.status.success(), "gate exec failed");
+        let stdout = String::from_utf8(output.stdout)?;
+        let observation: Value = stdout
+            .lines()
+            .find_map(|line| {
+                line.find('{')
+                    .and_then(|at| serde_json::from_str(&line[at..]).ok())
+            })
+            .ok_or("no names-only agent observation")?;
+        if let Some(name) = forbidden {
+            let names = observation["present"].as_array().ok_or("no names")?;
+            assert!(
+                !names.iter().any(|n| n.as_str() == Some(name)),
+                "{name} reached the agent (checked={is_checked})"
+            );
+        }
+        for name in [
+            "HOH_ATTEMPT_ID",
+            "HOH_RUN_CHECK",
+            "HOH_ASK",
+            "HOH_AGENT_TEST_CONFIG",
+            "S2E_ORDINARY",
+        ] {
+            assert!(
+                observation["matches"][name] == true,
+                "{name} was not preserved (checked={is_checked})"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn agent_environment_strips_inherited_project_root() -> R {
+    agent_environment_observation(Some("HOH_PROJECT_ROOT"))
+}
+
+#[test]
+fn agent_environment_strips_inherited_debug_names() -> R {
+    agent_environment_observation(Some("HOH_DEBUG_S2E"))
+}
+
+#[test]
+fn agent_environment_preserves_attempt_and_verification_helpers() -> R {
+    agent_environment_observation(None)
 }

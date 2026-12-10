@@ -34,6 +34,8 @@ pub struct AttemptRef {
 pub struct GateCommand {
     pub program: std::path::PathBuf,
     pub args: Vec<std::ffi::OsString>,
+    /// Inherited names removed before `env` is applied.
+    pub env_remove: Vec<std::ffi::OsString>,
     pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     pub expect: Option<Expect>,
     pub status: Option<GateStatus>,
