@@ -623,9 +623,12 @@ def post(out: Path, env: dict) -> int:
     if doctor_assert is not None:
         write_json(out / 'doctor' / 'doctor-live-assert.json', doctor_assert)
     write_json(out / 'agent-snapshot.json', bound)
-    # One write, after the bytes the file already had (S2D-R-306): a run killed before it leaves no new rows.
+    # One write, after the bytes the file already had (S2D-R-306): a run killed before it leaves no new rows. A last
+    # line without its newline is ended first, so the first new row is a line of its own (S2C-R-107).
     target = out / 'test-results.jsonl'
     existing = target.read_bytes() if target.exists() else b''
+    if existing and not existing.endswith(b'\n'):
+        existing += b'\n'
     staged = out / '.test-results.jsonl.tmp'
     staged.write_bytes(existing + ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows).encode('utf-8'))
     os.replace(staged, target)
