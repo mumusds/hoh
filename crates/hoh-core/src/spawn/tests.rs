@@ -604,6 +604,24 @@ fn zombie_on_main_list(pid: u32) -> bool {
     true
 }
 
+/// What became of child `pid` within 10 s: `Some(true)`, a zombie on the main thread's list; `Some(false)`, gone (a wait
+/// consumed its status: nothing is left); `None`, neither (still running, or a zombie elsewhere).
+fn zombie_or_gone_on_main_list(pid: u32) -> Option<bool> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            return Some(false);
+        }
+        if is_zombie(pid) && on_main_list(pid) {
+            return Some(true);
+        }
+        if Instant::now() > end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// A hold point the test controls: reached once, held until released.
 #[derive(Default)]
 struct Gate {
@@ -785,12 +803,8 @@ fn child_a_registration_goes_when_nobody_will_wait() -> R {
         return Ok(());
     }
     become_subreaper()?;
-    let taken = |pid: u32, what: &str| -> R {
-        assert!(registered(pid).is_none(), "{what}: still registered");
-        assert!(
-            zombie_on_main_list(pid),
-            "{what}: premise, a zombie on the main thread's list"
-        );
+    // The next pass reaps it and nothing of it stays: what follows the premise, for a zombie on the main thread's list.
+    let reaped_by_a_pass = |pid: u32, what: &str| {
         assert!(
             matches!(reap(), Pass::Reaped(n) if n >= 1),
             "{what}: the next pass did not reap it"
@@ -799,9 +813,41 @@ fn child_a_registration_goes_when_nobody_will_wait() -> R {
             !std::path::Path::new(&format!("/proc/{pid}")).exists(),
             "{what}: left a zombie"
         );
+    };
+    let taken = |pid: u32, what: &str| -> R {
+        assert!(registered(pid).is_none(), "{what}: still registered");
+        assert!(
+            zombie_on_main_list(pid),
+            "{what}: premise, a zombie on the main thread's list"
+        );
+        reaped_by_a_pass(pid, what);
         Ok(())
     };
-    // No pidfd and no reaper thread: the thread's closure goes, with the registration.
+    // [`taken`] for a child that was killed (the pidfd failure's kill path, `Helper::spawn_by`): whether it exited
+    // before that path's closing wait, which then consumes its status, or after it, is the kernel's timing, never a
+    // premise of the test (FLAKE-39: the pre-pr failure of 2026-12-10 demanded a zombie 10 s after a start whose
+    // child that wait may have reaped). Gone: nothing is left for a pass. A zombie on the main thread's list: [`taken`]
+    // from its premise on.
+    let taken_killed = |pid: u32, what: &str| -> R {
+        assert!(registered(pid).is_none(), "{what}: still registered");
+        match zombie_or_gone_on_main_list(pid) {
+            Some(true) => reaped_by_a_pass(pid, what),
+            Some(false) => assert_eq!(
+                reap(),
+                Pass::NoCandidate,
+                "{what}: a pass found a zombie to reap"
+            ),
+            None => return Err(format!(
+                "{what}: neither gone nor a zombie on the main thread's list within 10 s: {} {}",
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default(),
+                on_main_list(pid)
+            )
+            .into()),
+        }
+        Ok(())
+    };
+    // No pidfd and no reaper thread: the thread's closure goes, with the registration (a child still running then:
+    // a zombie for the next pass).
     NO_THREAD.store(true, std::sync::atomic::Ordering::SeqCst);
     let pid = on_a_thread_that_exits(|| {
         let seen = std::sync::Mutex::new(0u32);
@@ -819,11 +865,12 @@ fn child_a_registration_goes_when_nobody_will_wait() -> R {
         seen.into_inner().unwrap_or_else(PoisonError::into_inner)
     })?;
     NO_THREAD.store(false, std::sync::atomic::Ordering::SeqCst);
-    taken(pid, "no reaper thread")?;
+    taken_killed(pid, "no reaper thread")?;
     // FLAKE-39: the same start whose child had exited by the closing wait. A killed process exits when the kernel gets
     // to it, not when the kill path's `try_wait` runs: a zombie by then has its status consumed by that wait, and the
     // registration goes with it. Forced here (killed, and seen exit without consuming its status, in the pidfd seam,
-    // before the kill path runs).
+    // before the kill path runs); met by timing in 1 of 9000 starts at a load of 2, and the pre-pr run of 2026-12-10
+    // had 16 sessions loading the machine.
     NO_THREAD.store(true, std::sync::atomic::Ordering::SeqCst);
     let pid = on_a_thread_that_exits(|| {
         let seen = std::sync::Mutex::new(0u32);
@@ -847,10 +894,13 @@ fn child_a_registration_goes_when_nobody_will_wait() -> R {
         seen.into_inner().unwrap_or_else(PoisonError::into_inner)
     })?;
     NO_THREAD.store(false, std::sync::atomic::Ordering::SeqCst);
-    taken(
-        pid,
-        "no reaper thread, the child exited by the closing wait",
-    )?;
+    assert!(registered(pid).is_none(), "still registered");
+    assert_eq!(
+        zombie_or_gone_on_main_list(pid),
+        Some(false),
+        "the closing wait consumed its status: it is gone"
+    );
+    assert_eq!(reap(), Pass::NoCandidate, "a pass found a zombie to reap");
     // reap_later sees no exit: it returns, and the registration with it.
     NOT_EXITED.store(true, std::sync::atomic::Ordering::SeqCst);
     let helper = on_a_thread_that_exits(|| {
