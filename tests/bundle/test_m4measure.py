@@ -8684,7 +8684,7 @@ class T10S1Probe(unittest.TestCase):
                              'searches':['SEARCH i USING INDEX ui4_events_run_seq (generation=? AND run_id=? AND seq>? AND seq<?)']}}
     def golden(self):
         p=tmpdir(self)/'timeline-register.json';p.write_text(json.dumps(self.REGISTER));return p
-    def standin(self,script='sleep 60'):
+    def standin(self,script='exec sleep 60'):
         """A stand-in host process of this test (its own session, killed at cleanup): (pid, start time, boot id)."""
         import backfill
         proc=subprocess.Popen(['sh','-c',script],start_new_session=True,stdin=subprocess.DEVNULL,
@@ -8814,7 +8814,7 @@ class T10S1Probe(unittest.TestCase):
         rec=collect.read_subcases(ev)['scale']
         self.assertEqual(sorted(Path(f['path']).name for f in rec['files']),sorted(scale_probe.RAW))
         self.assertEqual((rec['record']['gate'],rec['record']['mode']),(False,'component'))
-        self.assertEqual({k:(v['status'],v['reason']) for k,v in rec['record']['clauses'].items()},
+        self.assertEqual({k:(v['status'],v.get('reason')) for k,v in rec['record']['clauses'].items()},
                          {k:('PASS',None) for k in ('rebuild_control','query_p95','paging','explain')},rec['record']['clauses'])
         self.assertEqual(rec['record']['control_runs'],['ctl-1'])
         # The reference is the events table's (Q9), never the pages: iteration 2 of run-1 is the events after its first close.
