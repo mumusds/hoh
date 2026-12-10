@@ -87,6 +87,11 @@ pub(in crate::persistence) fn seed(
     let source = f.put("candidate-source", Value::Null, true)?;
     let candidate=f.put("candidate-manifest",json!({"schema_version":"1.0","spec":rf(&input),"environment":rf(&environment),"test_plan":rf(&plan),"source_files":[rf(&source)]}),true)?;
     tx.execute("INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at) VALUES('gc-candidate','gc-run',?1,?1,?2,?2,?2,?3,'STALE','2026-01-01T00:00:00Z')",params!["a".repeat(40),input.sha256,candidate.path]).map_err(sqlite_error)?;
+    let diff = f.put("frozen-diff", Value::Null, true)?;
+    f.event(
+        ProducedEventKind::CandidateFrozen,
+        json!({"candidate_id":"gc-candidate","artifacts":[diff.json()]}),
+    )?;
     let stdout = f.put("execution-stdout", Value::Null, true)?;
     let stderr = f.put("execution-stderr", Value::Null, true)?;
     let evidence = f.put("execution-artifact", Value::Null, true)?;
