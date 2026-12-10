@@ -584,6 +584,12 @@ impl Blocks {
         self.notes.extend(notices.iter().map(notice_line));
     }
 
+    /// Sets a block-state filter (tests: the TUI sets none, so a copy the block state refuses needs one).
+    #[cfg(test)]
+    pub(crate) fn set_filter(&mut self, filter: crate::block_action::BlockFilter) {
+        let _ = self.act(BlockAction::SetFilter(filter));
+    }
+
     fn act(&mut self, action: BlockAction) -> Option<BlockEffect> {
         match self.list.apply(action) {
             Ok(outcome) => {

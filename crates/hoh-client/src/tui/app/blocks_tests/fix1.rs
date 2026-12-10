@@ -339,3 +339,360 @@ fn s5a_fix1_rv_m06_a_deferred_search_runs_only_on_its_still_selected_block() {
         app.blocks.search().map(|s| s.block_id().to_owned())
     );
 }
+
+/// The numbers `n` of the `{prefix}NNN` markers on screen.
+fn markers(shown: &[String], prefix: &str, digits: usize) -> Vec<usize> {
+    let mut found = std::collections::BTreeSet::new();
+    for row in shown {
+        let mut rest = row.as_str();
+        while let Some(at) = rest.find(prefix) {
+            let tail = &rest[at + prefix.len()..];
+            let number: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            if number.len() == digits {
+                found.insert(number.parse::<usize>().expect("digits"));
+            }
+            rest = &rest[at + prefix.len()..];
+        }
+    }
+    found.into_iter().collect()
+}
+
+#[test]
+fn s5a_fix1_r104_fullscreen_pages_by_its_drawn_window_without_a_gap() {
+    // DC-T05S5A-FIX1 rule 4 (S5A1-R-104): a fullscreen block shows its body from the anchor and PageDown moves by the
+    // window drawn: the next window starts on the line after the last one shown, and PageUp shows the previous one.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, _) = workspace(dir.path());
+    let text: String = (0..300).map(|i| format!("RVLINE-{i:03}\n")).collect();
+    event(
+        &mut app,
+        1,
+        "public.message",
+        json!({"block_id": "paging", "speaker": "assistant", "text": text}),
+    );
+    select_by_keys(&mut app, "paging");
+    app.key(key(KeyCode::Enter));
+    app.poll_blocks();
+    app.key(key(KeyCode::Char('f')));
+    let before = kept(&app);
+    let mut windows = Vec::new();
+    for _ in 0..3 {
+        windows.push(markers(&draw(&app, 120, 30), "RVLINE-", 3));
+        app.key(key(KeyCode::PageDown));
+    }
+    windows.push(markers(&draw(&app, 120, 30), "RVLINE-", 3));
+    assert_eq!(
+        windows[0].first(),
+        Some(&0),
+        "the first line first: {windows:?}"
+    );
+    for pair in windows.windows(2) {
+        let (shown, next) = (&pair[0], &pair[1]);
+        assert!(shown.len() > 10, "a full window: {windows:?}");
+        assert_eq!(
+            next.first().copied(),
+            shown.last().map(|l| l + 1),
+            "the next window starts after the last line shown: {windows:?}"
+        );
+        assert!(
+            shown.windows(2).all(|w| w[1] == w[0] + 1),
+            "no line skipped inside a window: {windows:?}"
+        );
+    }
+    app.key(key(KeyCode::PageUp));
+    assert_eq!(
+        markers(&draw(&app, 120, 30), "RVLINE-", 3),
+        windows[2],
+        "PageUp shows the window before"
+    );
+    assert_eq!(
+        (kept(&app).draft, kept(&app).cursor),
+        (before.draft, before.cursor)
+    );
+}
+
+#[test]
+fn s5a_fix1_r104_an_expanded_wrapped_block_pages_by_its_rendered_rows() {
+    // DC-T05S5A-FIX1 rule 4 (S5A1-R-104): lines longer than the pane wrap; the expansion shows its rendered rows from
+    // the anchor, and PageDown moves past exactly the words shown (at most one word cut at the window's edge).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, _) = workspace(dir.path());
+    let text: String = (0..40)
+        .map(|line| {
+            let words: Vec<String> = (0..20).map(|w| format!("w{:04}", line * 20 + w)).collect();
+            format!("{}\n", words.join(" "))
+        })
+        .collect();
+    event(
+        &mut app,
+        1,
+        "public.message",
+        json!({"block_id": "wrapped", "speaker": "assistant", "text": text}),
+    );
+    select_by_keys(&mut app, "wrapped");
+    app.key(key(KeyCode::Enter));
+    app.poll_blocks();
+    // Only the expansion's rows: the block's own row above it shows words of its own.
+    let window = |app: &App| {
+        let shown = draw(app, 80, 20);
+        let header = shown
+            .iter()
+            .position(|row| row.contains("展开 "))
+            .unwrap_or_else(|| {
+                panic!("the expansion's header is on screen (its window fits the pane): {shown:#?}")
+            });
+        markers(&shown[header + 1..], "w", 4)
+    };
+    let first = window(&app);
+    app.key(key(KeyCode::PageDown));
+    let second = window(&app);
+    app.key(key(KeyCode::PageUp));
+    let back = window(&app);
+    assert_eq!(
+        first.first(),
+        Some(&0),
+        "the window starts at the anchor: {first:?}"
+    );
+    assert!(
+        first.windows(2).all(|w| w[1] == w[0] + 1),
+        "the rendered window has no gap: {first:?}"
+    );
+    let (last, next) = (
+        *first.last().expect("words"),
+        *second.first().expect("words"),
+    );
+    assert!(
+        next > last && next <= last + 2,
+        "PageDown moves past the words shown, no further: {first:?} then {second:?}"
+    );
+    assert_eq!(back, first, "PageUp comes back");
+}
+
+#[test]
+fn s5a_fix1_r105_the_wheel_over_the_selected_expanded_or_fullscreen_block_pages_it() {
+    // DC-T05S5A-FIX1 rule 4 (S5A1-R-105): the wheel over the selected expanded (or fullscreen) block takes the same
+    // action as PageUp/PageDown.
+    let dir = tempfile::tempdir().expect("tempdir");
+    for full in [false, true] {
+        let make = || {
+            let (mut app, _) = workspace(dir.path());
+            let text: String = (0..80).map(|i| format!("line-{i:03}\n")).collect();
+            event(
+                &mut app,
+                1,
+                "public.message",
+                json!({"block_id": "paging", "speaker": "assistant", "text": text}),
+            );
+            select_by_keys(&mut app, "paging");
+            app.key(key(KeyCode::Enter));
+            app.poll_blocks();
+            if full {
+                app.key(key(KeyCode::Char('f')));
+            }
+            app
+        };
+        let (mut keys, mut wheels) = (make(), make());
+        let shown = draw(&wheels, 120, 30);
+        let row = row_with(&shown, "line-003");
+        assert_eq!(
+            wheels.hit(4, row),
+            super::super::click::Target::Block("paging".to_owned())
+        );
+        let before = kept(&wheels);
+        // Both Apps drawn at the same size: a key, like the wheel, acts on what was drawn.
+        let _ = draw(&keys, 120, 30);
+        keys.key(key(KeyCode::PageDown));
+        wheels.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 4,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let moved = wheels.blocks.anchor().map(|a| a.grapheme_offset);
+        assert!(moved > Some(0), "full {full}: the wheel paged the block");
+        assert_eq!(
+            wheels.blocks.anchor(),
+            keys.blocks.anchor(),
+            "full {full}: the wheel is PageDown"
+        );
+        assert_eq!(kept(&wheels), before, "full {full}: the draft stays");
+        let _ = draw(&wheels, 120, 30);
+        let _ = draw(&keys, 120, 30);
+        keys.key(key(KeyCode::PageUp));
+        let row = row_with(&draw(&wheels, 120, 30), "line-0");
+        wheels.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 4,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            wheels.blocks.anchor(),
+            keys.blocks.anchor(),
+            "full {full}: the wheel up is PageUp"
+        );
+    }
+}
+
+#[test]
+fn s5a_fix1_r106_a_selection_change_scrolls_the_selected_block_into_view() {
+    // DC-T05S5A-FIX1 rule 4 (S5A1-R-106): Up/Down select a block and scroll it into the body's view; the draft stays.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, _) = workspace(dir.path());
+    for i in 1..=80 {
+        event(
+            &mut app,
+            i,
+            "public.message",
+            json!({"block_id": format!("row-{i}"), "speaker": "assistant", "text": format!("ROW-{i:03}")}),
+        );
+    }
+    let before = kept(&app);
+    let _ = draw(&app, 120, 30);
+    app.key(key(KeyCode::Tab));
+    let visible = |app: &App, id: &str| app.frame_body.borrow().hits.iter().any(|(_, b)| b == id);
+    for step in 0..6 {
+        app.key(key(KeyCode::Down));
+        let shown = draw(&app, 120, 30).join("\n");
+        let id = selected(&app).expect("selected");
+        assert!(
+            visible(&app, &id),
+            "step {step}: {id} is on screen:\n{shown}"
+        );
+    }
+    for _ in 0..80 {
+        app.key(key(KeyCode::Down));
+    }
+    let _ = draw(&app, 120, 30);
+    assert_eq!(selected(&app).as_deref(), Some("row-80"));
+    assert!(visible(&app, "row-80"));
+    for step in 0..40 {
+        app.key(key(KeyCode::Up));
+        let _ = draw(&app, 120, 30);
+        let id = selected(&app).expect("selected");
+        assert!(visible(&app, &id), "up {step}: {id} is on screen");
+    }
+    assert_eq!(kept(&app), before, "the draft stays");
+}
+
+#[test]
+fn s5a_fix1_r107_the_status_page_shows_the_cached_exports_usage_and_its_age() {
+    // DC-T05S5A-FIX1 rule 5 (S5A1-R-107, S5A1-006): the exports' usage is counted by a job, not by the draw; the
+    // Status page shows the value cached and its age.
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join(".hoh/exports")).expect("exports");
+    std::fs::write(dir.path().join(".hoh/exports/a.txt"), b"abc").expect("export");
+    let mut app = App::open(dir.path()).with_global_root(None);
+    app.attach("R", "RUNNING");
+    app.apply_action(Action::Status);
+    app.settle_exports_usage(EPOCH - 7);
+    // Written after the count: the draw does not count again.
+    std::fs::write(dir.path().join(".hoh/exports/b.txt"), b"defg").expect("export");
+    let shown = draw(&app, 120, 40).join("\n");
+    assert!(
+        shown.contains("导出 .hoh/exports 1 个文件 3 字节"),
+        "the cached count:\n{shown}"
+    );
+    assert!(shown.contains("7 秒前"), "its age:\n{shown}");
+}
+
+#[test]
+fn s5a_fix1_r108_a_plan_gives_one_task_row_per_task_continuous_with_its_task_events() {
+    // DC-T05S5A-FIX1 rule 6 (S5A1-R-108): plan.imported gives one entity:task:<id> row per task of its payload, the
+    // body read through the tasks route, the same block as the later task.* events of that id.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, _) = workspace(dir.path());
+    event(
+        &mut app,
+        1,
+        "plan.imported",
+        json!({"run_id": "R", "tasks": [
+            {"task_id": "T1", "title": "甲任务", "state": "READY", "layer": 0, "created_seq": 1, "paths": []},
+            {"task_id": "T2", "title": "乙任务", "state": "READY", "layer": 1, "created_seq": 1, "paths": []}]}),
+    );
+    assert_eq!(app.block_view_ids(), ["entity:task:T1", "entity:task:T2"]);
+    event(
+        &mut app,
+        2,
+        "task.moved",
+        json!({"task_id": "T1", "from": "READY", "to": "RUNNING"}),
+    );
+    assert_eq!(
+        app.block_view_ids(),
+        ["entity:task:T1", "entity:task:T2"],
+        "the task event is the same block"
+    );
+    app.blocks.select("entity:task:T2");
+    app.blocks.open();
+    let jobs = app.take_block_jobs();
+    assert_eq!(ids(&jobs), ["entity:task:T2"]);
+    assert!(
+        matches!(&jobs[0], Job::Resolve { need: Need::Task { run_id, task_id }, .. }
+            if run_id == "R" && task_id == "T2"),
+        "the body through the tasks route: {jobs:?}"
+    );
+}
+
+#[test]
+fn s5a_fix1_r101_a_mixed_body_above_4_mib_is_copied_piece_by_piece() {
+    // DC-T05S5A-FIX1 rule 7 (S5A1-R-101): a body of inline text and a segment, above 4 MiB together, is copied without
+    // the display cache: one export of its pieces in offset order.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, _) = workspace(dir.path());
+    event(
+        &mut app,
+        1,
+        "public.message",
+        json!({"block_id": "mixed", "speaker": "assistant", "first_offset": 0, "text": "prefix\n"}),
+    );
+    event(
+        &mut app,
+        2,
+        "public.message",
+        json!({"block_id": "mixed", "speaker": "assistant", "first_offset": 7,
+            "refs": [{"artifact_id": "big", "sha256": "a".repeat(64), "bytes": 5 * 1024 * 1024, "mime": "text/plain"}]}),
+    );
+    select_by_keys(&mut app, "mixed");
+    app.key(key(KeyCode::Enter));
+    app.poll_blocks();
+    app.key(key(KeyCode::Char('y')));
+    app.poll_blocks();
+    let jobs = app.take_block_jobs();
+    assert_eq!(ids(&jobs), ["mixed"], "one copy: {jobs:?}");
+    let shown = format!("{jobs:?}");
+    let (text, segment) = (
+        shown.find("prefix").expect("the inline piece"),
+        shown.find("\"big\"").expect("the segment"),
+    );
+    assert!(text < segment, "in offset order: {shown}");
+}
+
+#[test]
+fn s5a_fix1_r101_a_copy_the_block_state_refuses_is_shown_never_silent() {
+    // DC-T05S5A-FIX1 rule 7 (S5A1-R-101, S5A1-008): a copy the block state does not ask for (here the selected block is
+    // hidden by a block filter) is refused where the block is drawn, never a silent no-op.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, _) = workspace(dir.path());
+    event(
+        &mut app,
+        1,
+        "public.message",
+        json!({"block_id": "hidden", "speaker": "assistant", "text": "body\n"}),
+    );
+    select_by_keys(&mut app, "hidden");
+    app.blocks.set_filter(crate::block_action::BlockFilter {
+        kinds: Some(Vec::new()),
+        run_id: None,
+        text_contains: None,
+    });
+    let before = kept(&app);
+    app.key(key(KeyCode::Char('y')));
+    app.poll_blocks();
+    assert!(app.take_block_jobs().is_empty(), "nothing to copy");
+    let shown = draw(&app, 120, 30);
+    assert!(
+        shown.iter().any(|row| row.contains("复制被拒绝")),
+        "the refusal is shown: {shown:#?}"
+    );
+    assert_eq!(kept(&app), before, "the draft stays");
+}

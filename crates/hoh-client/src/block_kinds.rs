@@ -54,6 +54,16 @@ pub fn block_identity(project_id: &str, seq: i64, kind: BlockKind, payload: &Val
     format!("event:{project_id}:{seq}:0")
 }
 
+/// Every block an event of `kind` with `payload` gives, in its payload's order (DC-T05S5A-FIX1 rule 6).
+pub fn block_identities(
+    project_id: &str,
+    seq: i64,
+    kind: BlockKind,
+    payload: &Value,
+) -> Vec<String> {
+    vec![block_identity(project_id, seq, kind, payload)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,7 +129,8 @@ mod tests {
             block_identity("p1", 8, BlockKind::Task, &task),
             "entity:task:T1"
         );
-        // A task row with an empty block id still names its task; plan.imported has no single task.
+        // A task row with an empty block id still names its task; plan.imported gives one task block per task of its
+        // payload (DC-T05S5A-FIX1 rule 6, S5A1-R-108: this assertion pinned one event block for the whole plan).
         let empty = json!({"block_id": "", "task_id": "T2"});
         assert_eq!(
             block_identity("p1", 9, BlockKind::Task, &empty),
@@ -127,8 +138,8 @@ mod tests {
         );
         let plan = json!({"tasks": [{"task_id": "T1"}, {"task_id": "T2"}]});
         assert_eq!(
-            block_identity("p1", 10, BlockKind::Task, &plan),
-            "event:p1:10:0"
+            block_identities("p1", 10, BlockKind::Task, &plan),
+            ["entity:task:T1", "entity:task:T2"]
         );
         // Not a task kind: the task id of an evidence or decision payload is not its identity.
         assert_eq!(

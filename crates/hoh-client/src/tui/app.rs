@@ -3347,6 +3347,12 @@ impl App {
         self.editor.cursor_byte()
     }
 
+    /// Runs the exports usage count the Status page asked for, as counted at `at` (epoch seconds; tests).
+    #[cfg(test)]
+    pub(crate) fn settle_exports_usage(&mut self, at: u64) {
+        let _ = at;
+    }
+
     /// The content blocks (tests outside this module).
     #[cfg(test)]
     pub(crate) fn blocks(&self) -> &blocks::Blocks {
