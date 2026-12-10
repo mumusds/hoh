@@ -1,38 +1,43 @@
-"""M4-T10 S1: the release probe of TEST-064-01's clauses (3)-(5) on the normal clone (lead rulings Q1-Q15, 2026-12-10).
+"""M4-T10 S1: the release probe of TEST-064-01's clauses (3)-(5) on the normal clone (lead rulings Q1-Q15, 2026-12-10;
+DC-T10S1-CHILDREN).
 
-backfill._subcase calls it at three points of the normal clone of the release entry only (the kill clone and the
-tests pass no probe):
+backfill._subcase calls it at four points of the normal clone of the release entry only (the kill clone and the tests
+of T03 pass no probe); release_phase names its work directory and git's trace2 target first (`observe`):
 
-- `rebuild(host, identity, cgroup)`: right after the first ready, while the index rebuilds: a getRun of a fixture Run,
-  StartRun of one control Run, PauseRun (at the revision a getRun read), getRuns until the pause settled (PAUSED, or
-  the revision moved: ruling G2), CancelRun at the last of them (each command one more try at the revision a getRun
-  reads after a STALE_REVISION), the three paging routes and a getRun again (clause 3; Q1 A). From StartRun on, the
-  processes of the host's unit cgroup (`cgroup`, the release path; else the host's children) are polled every
-  CHILD_POLL_S until the part ends, each one's argv read while it is readable (ruling G1);
+- `rebuild(host, identity, cgroup, ledger)`: right after the first ready, while the index rebuilds: a getRun of a
+  fixture Run; the children poller (child_poll.py, a process of its own owned by the clone's ledger) started and its
+  first poll waited for; the window's CLOCK_REALTIME and CLOCK_MONOTONIC read; StartRun of one control Run, PauseRun
+  (at the revision a getRun read), getRuns until the pause settled (PAUSED, or the revision moved: ruling G2), CancelRun
+  at the last of them (each command one more try at the revision a getRun reads after a STALE_REVISION), the three
+  paging routes and a getRun again (clause 3; Q1 A);
 - `ready(host, index_ready)`: once index_ready=true was read and the client's end judged: a getRun that shows the index
   ready, then timeline chains per filter (Run, iteration, attempt; Q4) and limit (100, 500), each followed to its last
   page and the last page replayed, until each pair has QUERY_MIN_SAMPLES requests (Q3); each request is timed on this
   process's CLOCK_MONOTONIC from the request's write to the end of its body (outer_http, Q13); then the error answers
-  of both routes and the first input page of every fixture Run (Q5, Q6); last, before the host's stop, one more read
-  of the host's processes and of every child seen: ended or not (ruling G1);
+  of both routes and the first input page of every fixture Run (Q5, Q6); last, right before the host's stop, one read
+  of the host's processes: alive or not (ruling G1);
+- `host_ended()`: once the host's stop was proven: the poller ended (its ledger's bounded stop, the outcome recorded),
+  its facts and git's trace2 stream of the host's gits read (rules 1-5);
 - `stopped(helper, db)`: after T03's invariants and index digest, on the stopped clone through the helper: the control
-  Run's persisted rows (state, commands, and its tasks, attempts, sessions and leases), EXPLAIN QUERY PLAN of the
-  golden timeline statements (Q8) and the authoritative seq lists of every chain at its H (Q9: the events table, never
-  ui_event_index; an iteration's key is the index's own `<run>/iteration/<n>`, n from the Run's iteration.completed
-  events).
+  Run's persisted rows (state, commands, its cancel workspace records, and its tasks, attempts, sessions and leases),
+  the runs count, EXPLAIN QUERY PLAN of the golden statements (Q8) and the authoritative seq lists of every chain at
+  its H (Q9: the events table, never ui_event_index; an iteration's key is the index's own `<run>/iteration/<n>`, n
+  from the Run's iteration.completed events).
 
 Facts only: nothing here judges a fact; `finish` hands them to scale_judge. Every part has its own bound: PROBE_S, and
 never past the phase end minus the reserves of what still follows it (Q15): the kill clone (KILL_CLONE_RESERVE_S) and,
-for the parts before the normal clone's stop, its post-stop readback (NORMAL_READBACK_RESERVE_S). A part its bound cut
-short records `truncated`, which fails clauses (4) and (5). A probe failure is recorded in the scale record and never
-raised into the clone: T03's clone record stays T03's.
+for the parts before the normal clone's stop, its post-stop readback (NORMAL_READBACK_RESERVE_S). Every exchange is
+judged by that bound (deadline.call): its socket timeout is set to what is left of it before each read, and an answer
+completed after it is `late`. A part whose bound passed records `truncated`, which fails clauses (3)-(5). A probe
+failure is recorded in the scale record and never raised into the clone: T03's clone record stays T03's.
 """
 from __future__ import annotations
 import http.client
 import json
 import os
 from pathlib import Path
-import threading
+import subprocess
+import sys
 import time
 from urllib.parse import quote
 
@@ -46,11 +51,15 @@ import scale_judge
 PROBE_S = 30.0
 KILL_CLONE_RESERVE_S = 175.0
 NORMAL_READBACK_RESERVE_S = 150.0
-REQUEST_S = 10.0          # one HTTP exchange, clamped to what is left of its part's bound
+REQUEST_S = 10.0          # one read of an HTTP exchange, clamped to what is left of its part's bound
+READ_FLOOR_S = 0.001      # a read's timeout once the bound is nearly over (0 would make the socket non-blocking)
 POLL_S = 0.05             # the ready getRun's and the settling pause's polling step
 SETTLE_S = 10.0           # ruling G2: how long the probe waits for the pause to settle (within the part's bound)
-CHILD_POLL_S = 0.001      # ruling G1: the host's processes, polled while the control commands run
-JOIN_S = 5.0              # the end of the children watch's thread (one poll at most)
+CHILD_POLL_S = 0.001      # the ready file of the children poller, polled this often
+POLLER_READY_S = 5.0      # the children poller's first poll, waited for before StartRun (within the part's bound)
+POLLER_STOP_S = 5.0       # the children poller's end after SIGTERM (its ledger kills it past that)
+POLLER = Path(__file__).with_name('child_poll.py')
+TRACE2_MAX_BYTES = 4 * 1024 * 1024   # git's trace2 stream of the host's gits in one clone (a few KiB per git)
 MAX_ID = 160              # crates/hoh-core/src/ids.rs MAX_ID: an iteration key `<run>/iteration/<n>` up to it is kept whole
 CONTROL_GOAL = 'm4 control probe'
 UNKNOWN_RUN = 'm4-scale-no-such-run'
@@ -58,6 +67,9 @@ GOLDEN = Path(__file__).with_name('timeline-register.json')
 PARTS = ('rebuild', 'ready', 'stopped')
 RAW = ('rebuild.json', 'control-readback.json', 'children.json', 'query-samples.json', 'pages.json', 'errors.json',
        'inputs.json', 'explain.json', 'reference-seqs.json', 'probe.json')
+# Clauses (1) and (2): their source files in the evidence directory (a missing one makes its clause NOT_RUN).
+FIXTURE_PHASE = 'm4/phases/fixture_verify.json'
+BACKFILL_PHASE = 'm4/phases/backfill.json'
 
 
 def dig(value, *keys):
@@ -70,12 +82,14 @@ def dig(value, *keys):
 
 
 def exchange(host, method, path, bound, body=None):
-    """One HTTP exchange with the host within `bound` (at most REQUEST_S): {status, body (JSON or None), bytes,
-    start_ns, end_ns}, the clock read right before the request is written and right after its body was read. A failed
-    exchange has status None and its error; nothing is raised."""
+    """One HTTP exchange with the host within `bound`: {status, body (JSON or None), bytes, start_ns, end_ns, late},
+    the clock read right before the request is written and right after its body was read. Every socket wait is set to
+    what is left of the bound (at most REQUEST_S) before it starts, so no read outlives it; the exchange is judged by
+    the bound (deadline.call): one that completed after it is `late` (kept, and failing its part). A failed exchange
+    has status None and its error; nothing is raised."""
     port, token = host['port'], host['token']
     out = {'method': method, 'path': path, 'status': None, 'body': None, 'bytes': None, 'start_ns': None,
-           'end_ns': None}
+           'end_ns': None, 'late': False}
     if bound.expired():
         out['error'] = 'bound ended'
         return out
@@ -84,22 +98,40 @@ def exchange(host, method, path, bound, body=None):
     if body is not None:
         data = json.dumps(body).encode()
         headers['Content-Type'] = 'application/json'
-    c = http.client.HTTPConnection('127.0.0.1', port, timeout=bound.remaining(REQUEST_S))
-    try:
-        out['start_ns'] = time.monotonic_ns()
-        c.request(method, path, body=data, headers=headers)
-        r = c.getresponse()
-        raw = r.read()
-        out['end_ns'] = time.monotonic_ns()
-        out['status'], out['bytes'] = r.status, len(raw)
+
+    def once():
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=bound.remaining(REQUEST_S, floor=READ_FLOOR_S))
         try:
-            out['body'] = json.loads(raw) if raw else None
-        except ValueError:
-            out['error'] = 'body is not JSON'
-    except (OSError, http.client.HTTPException) as exc:
-        out['error'] = f'{type(exc).__name__}: {exc}'[:300]
-    finally:
-        c.close()
+            out['start_ns'] = time.monotonic_ns()
+            c.request(method, path, body=data, headers=headers)
+            sock = c.sock   # the response reads through it after getresponse() let go of it (Connection: close)
+            sock.settimeout(bound.remaining(REQUEST_S, floor=READ_FLOOR_S))
+            r = c.getresponse()
+            chunks = []
+            while not r.isclosed():   # a body read whole closes the response (and the socket with it)
+                if bound.expired():
+                    raise TimeoutError('the bound ended while the body was read')
+                sock.settimeout(bound.remaining(REQUEST_S, floor=READ_FLOOR_S))
+                chunk = r.read1(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            raw = b''.join(chunks)
+            out['end_ns'] = time.monotonic_ns()
+            out['status'], out['bytes'] = r.status, len(raw)
+            try:
+                out['body'] = json.loads(raw) if raw else None
+            except ValueError:
+                out['error'] = 'body is not JSON'
+        except (OSError, http.client.HTTPException) as exc:
+            out['error'] = f'{type(exc).__name__}: {exc}'[:300]
+        finally:
+            c.close()
+        return out['status'] is not None
+    done = bound.call(once)
+    if out['status'] is not None and not done.ok:
+        out['late'] = True
+        out['error'] = f'answered {done.late} s after its bound'
     return out
 
 
@@ -108,7 +140,8 @@ def answer(op, got, **extra):
     body = got['body']
     entry = {'op': op, 'status': got['status'], 'code': dig(body, 'code'), 'details_reason': dig(body, 'details', 'reason'),
              'index_status': dig(body, 'projection', 'ui', 'index_status'), 'run_id': None, 'command_id': None,
-             'expected_revision': None, 'state': None, 'revision': None, 'error': got.get('error')}
+             'expected_revision': None, 'state': None, 'revision': None, 'error': got.get('error'),
+             'start_ns': got.get('start_ns'), 'end_ns': got.get('end_ns'), 'late': got.get('late', False)}
     entry.update(extra)
     return entry
 
@@ -119,117 +152,69 @@ def timer_identity():
     return {'pid': os.getpid(), 'start_time': int(start) if start is not None else None}
 
 
-def _argv(pid):
-    """/proc/<pid>/cmdline as a list (None when unreadable or empty: an ended, unreaped process shows none)."""
-    try:
-        raw = Path(f'/proc/{pid}/cmdline').read_bytes()
-    except OSError:
-        return None
-    return [a.decode('utf-8', 'replace') for a in raw.split(b'\0') if a] or None
-
-
-class Children:
-    """Ruling G1's watch: the processes of the host's unit cgroup and its descendants (`cgroup`, a ControlGroup path:
-    the release path) or else the children of the host's threads, polled every CHILD_POLL_S on a thread of this
-    process from `start()` to `stop()`; `close()` reads them once more and reads every one seen back: ended (its pid
-    gone or another process's). The host itself is never listed; an argv equal to the host's (a child between fork
-    and exec) is skipped."""
-
-    def __init__(self, host_pid, cgroup=None):
-        self.host_pid = int(host_pid)
-        self.cgroup = cgroup
-        self.procs, self.polls, self.errors = {}, 0, []
-        self.own = _argv(self.host_pid)
-        self.on = threading.Event()
-        self.thread = None
-
-    def pids(self):
-        if self.cgroup:
-            import lifecycle
-            out = set()
-            for d, _dirs, _files in os.walk(lifecycle.cgroup_dir(self.cgroup)):
-                try:
-                    out |= {int(x) for x in (Path(d) / 'cgroup.procs').read_text().split()}
-                except OSError:
-                    continue
-            return out - {self.host_pid}
-        out = set()
-        for task in Path(f'/proc/{self.host_pid}/task').glob('*/children'):
-            try:
-                out |= {int(x) for x in task.read_text().split()}
-            except OSError:
-                continue
+def read_trace2(path):
+    """git's trace2 event stream at `path` (rule 1a): {path, bytes, dev, ino, events, errors}; a missing, oversized or
+    unparsable stream is recorded in `errors` (an unwritable target leaves no file: git disables tracing silently)."""
+    out = {'path': None if path is None else str(path), 'bytes': None, 'dev': None, 'ino': None, 'events': [],
+           'errors': []}
+    if path is None:
+        out['errors'].append('no trace2 target was named')
         return out
-
-    def poll(self):
-        self.polls += 1
-        for pid in self.pids():
-            start = backfill.start_time(pid)
-            if start is None:
-                continue
-            key = f'{pid}/{start}'
-            entry = self.procs.setdefault(key, {'pid': pid, 'start_time': int(start), 'argv': None, 'argvs': [],
-                                                'first_poll': self.polls})
-            entry['last_poll'] = self.polls
-            argv = _argv(pid)
-            if argv is not None and argv != self.own:
-                entry['argv'] = argv
-                if not entry['argvs'] or entry['argvs'][-1] != argv:
-                    entry['argvs'].append(argv)
-
-    def _run(self):
-        while self.on.is_set():
-            try:
-                self.poll()
-            except OSError as exc:
-                self.errors.append(f'{type(exc).__name__}: {exc}'[:300])
-            time.sleep(CHILD_POLL_S)
-
-    def start(self):
-        self.on.set()
-        self.thread = threading.Thread(target=self._run, name='s1-children', daemon=True)
-        self.thread.start()
-
-    def stop(self):
-        self.on.clear()
-        if self.thread is not None:
-            Deadline.after(JOIN_S).join(self.thread)
-
-    def close(self):
-        """The last read before the host's stop: once more, then each one seen ended or not."""
-        self.stop()
-        self.poll()
-        for entry in self.procs.values():
-            start = backfill.start_time(entry['pid'])
-            entry['ended'] = start is None or int(start) != entry['start_time']
-        return self.facts()
-
-    def facts(self):
-        return {'watched': self.polls > 0, 'source': 'cgroup' if self.cgroup else 'children', 'cgroup': self.cgroup,
-                'polls': self.polls, 'errors': self.errors[:20],
-                'procs': [dict(e, ended=e.get('ended')) for _k, e in sorted(self.procs.items())]}
+    try:
+        with open(path, 'rb') as f:
+            st = os.fstat(f.fileno())
+            raw = f.read(TRACE2_MAX_BYTES + 1)
+    except OSError as exc:
+        out['errors'].append(f'{type(exc).__name__}: {exc}'[:300])
+        return out
+    out.update(bytes=st.st_size, dev=st.st_dev, ino=st.st_ino)
+    if len(raw) > TRACE2_MAX_BYTES:
+        out['errors'].append(f'over {TRACE2_MAX_BYTES} bytes')
+        return out
+    for n, line in enumerate(raw.splitlines(), 1):
+        try:
+            event = json.loads(line)
+            if not isinstance(event, dict) or not isinstance(event.get('event'), str) \
+                    or not isinstance(event.get('sid'), str):
+                raise ValueError('not a trace2 event')
+        except ValueError as exc:
+            out['errors'].append(f'line {n}: {exc}'[:300])
+            continue
+        out['events'].append(event)
+    return out
 
 
 class Probe:
     """The facts of one normal clone's probe (see the module text). `end` is the backfill phase's CLOCK_MONOTONIC end;
-    `readback` the fixture manifest's readback (its Runs, iterations and attempts name the targets)."""
+    `readback` the fixture manifest's readback (its Runs, iterations and attempts name the targets); `work` the
+    directory of the children poller's files and `trace2` git's trace2 target of the host's unit (`observe`)."""
 
-    def __init__(self, end, readback, golden=GOLDEN):
+    def __init__(self, end, readback, golden=GOLDEN, work=None, trace2=None):
         self.end = float(end)
         self.readback = readback
         self.golden = Path(golden)
+        self.work = None if work is None else Path(work)
+        self.trace2_path = trace2
         self.timer = timer_identity()
         self.host = None
+        self.cgroup = None
         self.sequence, self.control = [], []
         self.ready_getrun = None
         self.samples, self.chains, self.errors, self.inputs = [], [], [], []
         self.persisted, self.plans, self.register, self.reference = None, {}, None, {}
         self.truncated = {p: False for p in PARTS}
         self.ran = {p: False for p in PARTS}
+        self.done = {p: False for p in PARTS}
         self.seconds = {}
         self.failures = []
         self.watermark = None
-        self.children = None
+        self.poller = None
+        self.children = {'window': None, 'host_ended_ns': None, 'poll': None, 'poller': {'rows': None, 'ready': None},
+                         'prestop': None, 'trace2': None}
+
+    def observe(self, work, trace2):
+        """The children poller's directory and git's trace2 target (both inside the release group's private root)."""
+        self.work, self.trace2_path = Path(work), trace2
 
     # -- bounds ---------------------------------------------------------------------------------------------------
     def bound(self, part):
@@ -238,7 +223,8 @@ class Probe:
         return Deadline.after(PROBE_S).earliest(Deadline(self.end - reserve))
 
     def run_part(self, part, fn, *args):
-        """One part, its failure recorded and never raised (the clone stays T03's)."""
+        """One part, its failure recorded and never raised (the clone stays T03's); `truncated` whenever its bound
+        passed, whatever the part returned."""
         self.ran[part] = True
         bound = self.bound(part)
         start = time.monotonic()
@@ -247,7 +233,8 @@ class Probe:
         except Exception as exc:   # recorded: the probe never fails the clone
             self.failures.append({'part': part, 'error': f'{type(exc).__name__}: {exc}'[-1000:]})
             done = False
-        if not done and bound.expired():
+        self.done[part] = done is True
+        if bound.expired():
             self.truncated[part] = True
         self.seconds[part] = time.monotonic() - start
 
@@ -270,17 +257,71 @@ class Probe:
                     if len(f'{run}/iteration/{number}') <= MAX_ID]
         return [(row[0], row[2], None) for row in self.readback['fixture_attempts'] if row[2] is not None]
 
-    # -- part 1: during the rebuild ---------------------------------------------------------------------------------
-    def rebuild(self, host, identity, cgroup=None):
-        self.run_part('rebuild', self._rebuild, host, identity, cgroup)
+    # -- the children poller (DC-T10S1-CHILDREN rule 1b) -------------------------------------------------------------
+    def _watch(self, bound: Deadline, identity, cgroup, ledger):
+        """Start the children poller through the clone's ledger and wait (within POLLER_READY_S and the part's bound)
+        for its first poll. False when it could not start or did not report it (recorded)."""
+        if ledger is None or self.work is None:
+            self.failures.append({'part': 'children', 'error': 'no ledger or work directory: the poller cannot start'})
+            return False
+        self.work.mkdir(parents=True, exist_ok=True)
+        out, ready = self.work / 'child-poll.json', self.work / 'child-poll-ready.json'
+        for path in (out, ready):
+            path.unlink(missing_ok=True)
+        self.poller = ledger.child('scale-children')
+        self.poller.popen([sys.executable, '-I', str(POLLER), str(int(identity[0])), str(int(identity[1])),
+                           cgroup or '', str(out), str(ready)], kind='scale-children', stop_s=POLLER_STOP_S,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        within = bound.earliest(Deadline.after(POLLER_READY_S))
+        seen = within.wait(ready.exists, CHILD_POLL_S)
+        self.children['poller']['ready'] = seen.ok
+        if not seen.ok:
+            self.failures.append({'part': 'children', 'error': 'the poller did not report its first poll'})
+        return seen.ok
 
-    def _rebuild(self, bound: Deadline, host, identity, cgroup):
+    def pre_stop(self):
+        """Ruling G1's read right before the host's stop: the host's processes, alive or not (recorded, never raised)."""
+        if self.host is None:
+            return
+        try:
+            import child_poll
+            errors = []
+            pids, host = child_poll.source(self.host['pid'], str(self.host['start_time']), self.cgroup, errors)
+            alive = [{'pid': pid, 'start_time': child_poll.start_time(pid),
+                      'cmdline': (child_poll.cmdline(pid) or b'').decode('utf-8', 'replace')[:500]} for pid in sorted(pids)]
+            self.children['prestop'] = {'host_present': host, 'alive': alive, 'errors': errors,
+                                        'mono_ns': time.monotonic_ns()}
+        except Exception as exc:   # recorded: the probe never fails the clone
+            self.failures.append({'part': 'children', 'error': f'pre-stop read: {type(exc).__name__}: {exc}'[-1000:]})
+
+    def host_ended(self):
+        """Once the host's stop was proven: the poller ended through its ledger (SIGTERM, then a bounded wait; the rows
+        are the outcome), its facts read, and git's trace2 stream of the host's gits read (rules 1, 2 and 5)."""
+        if self.poller is None:
+            return
+        try:
+            self.children['host_ended_ns'] = time.monotonic_ns()
+            self.children['poller']['rows'] = self.poller.close()
+            out = self.work / 'child-poll.json'
+            self.children['poll'] = json.loads(out.read_text()) if out.exists() else None
+            if self.children['poll'] is None:
+                self.failures.append({'part': 'children', 'error': 'the poller wrote no facts'})
+        except Exception as exc:   # recorded: the probe never fails the clone
+            self.failures.append({'part': 'children', 'error': f'{type(exc).__name__}: {exc}'[-1000:]})
+        self.children['trace2'] = read_trace2(self.trace2_path)
+
+    # -- part 1: during the rebuild ---------------------------------------------------------------------------------
+    def rebuild(self, host, identity, cgroup=None, ledger=None):
+        self.run_part('rebuild', self._rebuild, host, identity, cgroup, ledger)
+
+    def _rebuild(self, bound: Deadline, host, identity, cgroup, ledger):
         self.host = {'pid': identity[0], 'start_time': int(identity[1])}
+        self.cgroup = cgroup
         fixture = self.fixture_runs()[0]
         seq = self.sequence
 
-        def get(run):
-            got = exchange(host, 'GET', f'/v1/runs/{quote(run, safe="")}', bound)
+        def get(run, within=bound):
+            got = exchange(host, 'GET', f'/v1/runs/{quote(run, safe="")}', within)
             entry = answer('getRun', got, run_id=run, state=dig(got['body'], 'state'),
                            revision=dig(got['body'], 'revision'), watermark=dig(got['body'], 'watermark'))
             seq.append(entry)
@@ -301,46 +342,45 @@ class Probe:
             return entry
 
         def settle(run):
-            """Ruling G2: getRuns until the run is PAUSED or its revision moved past the first read's (SETTLE_S at
-            most): the last read."""
+            """Ruling G2: getRuns, each within SETTLE_S (and the part's bound), until the run is PAUSED or its
+            revision moved past the first read's: the last read."""
             within = bound.earliest(Deadline.after(SETTLE_S))
-            first = last = get(run)
-            while not (last['state'] == 'PAUSED' or (isinstance(last['revision'], int)
-                                                       and isinstance(first['revision'], int)
-                                                       and last['revision'] > first['revision'])):
-                if within.expired() or last['status'] is None:
-                    break
-                within.sleep(POLL_S)
-                last = get(run)
-            return last
+            reads = []
+
+            def read():
+                last = get(run, within)
+                reads.append(last)
+                moved = isinstance(last['revision'], int) and isinstance(reads[0]['revision'], int) \
+                    and last['revision'] > reads[0]['revision']
+                return last if last['status'] is None or last['state'] == 'PAUSED' or moved else None
+            within.wait(read, POLL_S)
+            return reads[-1]
 
         opened = get(fixture)
-        self.children = Children(identity[0], cgroup)
-        self.children.start()
-        try:
-            cid = 'm4-scale-StartRun'
-            got = exchange(host, 'POST', '/v1/commands', bound, {
-                'schema_version': '1.0', 'command_id': cid, 'idempotency_key': cid, 'expected_revision': 0,
-                'run_id': None, 'kind': 'StartRun', 'payload': {'goal': CONTROL_GOAL, 'mode': 'BUILD',
-                                                                'interactive': True}})
-            started = answer('StartRun', got, run_id=dig(got['body'], 'run_id'), command_id=cid, expected_revision=0)
-            seq.append(started)
-            run = started['run_id']
-            if started['status'] == 202 and isinstance(run, str) and run:
-                self.control.append(run)
-                paused = command(run, 'PauseRun', get(run)['revision'])
-                if paused['status'] == 202:
-                    command(run, 'CancelRun', settle(run)['revision'])
-            mark = opened.get('watermark')
-            at = f'watermark={mark}&' if isinstance(mark, int) else ''
-            quoted = quote(fixture, safe='')
-            for op, path in (('timeline_run', f'/v1/runs/{quoted}/timeline?limit=100'),
-                             ('timeline_project', '/v1/timeline?limit=100'),
-                             ('inputs', f'/v1/runs/{quoted}/inputs?{at}limit=100')):
-                seq.append(answer(op, exchange(host, 'GET', path, bound), run_id=fixture))
-            get(fixture)
-        finally:
-            self.children.stop()
+        self._watch(bound, identity, cgroup, ledger)
+        # Rule 2: the window opens here; git starts before this CLOCK_REALTIME reading are listed apart.
+        self.children['window'] = {'realtime_ns': time.time_ns(), 'mono_ns': time.monotonic_ns()}
+        cid = 'm4-scale-StartRun'
+        got = exchange(host, 'POST', '/v1/commands', bound, {
+            'schema_version': '1.0', 'command_id': cid, 'idempotency_key': cid, 'expected_revision': 0,
+            'run_id': None, 'kind': 'StartRun', 'payload': {'goal': CONTROL_GOAL, 'mode': 'BUILD',
+                                                            'interactive': True}})
+        started = answer('StartRun', got, run_id=dig(got['body'], 'run_id'), command_id=cid, expected_revision=0)
+        seq.append(started)
+        run = started['run_id']
+        if started['status'] == 202 and isinstance(run, str) and run:
+            self.control.append(run)
+            paused = command(run, 'PauseRun', get(run)['revision'])
+            if paused['status'] == 202:
+                command(run, 'CancelRun', settle(run)['revision'])
+        mark = opened.get('watermark')
+        at = f'watermark={mark}&' if isinstance(mark, int) else ''
+        quoted = quote(fixture, safe='')
+        for op, path in (('timeline_run', f'/v1/runs/{quoted}/timeline?limit=100'),
+                         ('timeline_project', '/v1/timeline?limit=100'),
+                         ('inputs', f'/v1/runs/{quoted}/inputs?{at}limit=100')):
+            seq.append(answer(op, exchange(host, 'GET', path, bound), run_id=fixture))
+        get(fixture)
         return all(e['status'] is not None for e in seq)
 
     # -- part 2: after the index is ready ---------------------------------------------------------------------------
@@ -352,16 +392,7 @@ class Probe:
                 return
             self.run_part('ready', self._ready, host)
         finally:
-            self.close_children()
-
-    def close_children(self):
-        """Ruling G1: the last read of the host's processes before its stop (recorded, never raised)."""
-        if self.children is None:
-            return
-        try:
-            self.children.close()
-        except Exception as exc:   # recorded: the probe never fails the clone
-            self.failures.append({'part': 'children', 'error': f'{type(exc).__name__}: {exc}'[-1000:]})
+            self.pre_stop()
 
     def _ready(self, bound: Deadline, host):
         fixture = self.fixture_runs()[0]
@@ -369,11 +400,12 @@ class Probe:
         def probe():
             got = exchange(host, 'GET', f'/v1/runs/{quote(fixture, safe="")}', bound)
             status = dig(got['body'], 'projection', 'ui', 'index_status')
-            if got['status'] == 200 and dig(status, 'state') == 'ready':
+            if got['status'] == 200 and not got['late'] and dig(status, 'state') == 'ready':
                 return {'index_status': status, 'end_ns': got['end_ns'], 'watermark': dig(got['body'], 'watermark')}
             return None
         seen = bound.wait(probe, POLL_S)
         if not seen.ok:
+            self.failures.append({'part': 'ready', 'error': 'no getRun showed the index ready within the bound'})
             return False
         self.ready_getrun = seen.value
         self.watermark = mark = seen.value['watermark']
@@ -387,8 +419,10 @@ class Probe:
         if not self._errors(bound, host, fixture):
             return False
         for run in self.fixture_runs():
-            got = exchange(host, 'GET', f'/v1/runs/{quote(run, safe="")}/inputs?watermark={mark}&limit=100', bound)
-            if got['status'] is None:
+            path = f'/v1/runs/{quote(run, safe="")}/inputs?watermark={mark}&limit=100'
+            got = exchange(host, 'GET', path, bound)
+            if got['status'] is None or got['late']:
+                self.failures.append({'part': 'ready', 'path': path, 'error': got.get('error')})
                 return False
             self.inputs.append({'run_id': run, 'status': got['status'], 'items': dig(got['body'], 'items'),
                                 'next_cursor': dig(got['body'], 'next_cursor'),
@@ -431,7 +465,7 @@ class Probe:
 
     def _timed(self, host, path, bound, name, limit, target):
         got = exchange(host, 'GET', path, bound)
-        if got['status'] is None:
+        if got['status'] is None or got['late']:
             self.failures.append({'part': 'ready', 'path': path, 'error': got.get('error')})
             return None
         self.samples.append({'filter': name, 'limit': limit, 'target': target, 'start_ns': got['start_ns'],
@@ -455,7 +489,8 @@ class Probe:
                  ('inputs', 'unknown_run', f'/v1/runs/{UNKNOWN_RUN}/inputs?limit=100'))
         for route, case, path in cases:
             got = exchange(host, 'GET', path, bound)
-            if got['status'] is None:
+            if got['status'] is None or got['late']:
+                self.failures.append({'part': 'ready', 'path': path, 'error': got.get('error')})
                 return False
             self.errors.append({'route': route, 'case': case, 'status': got['status'], 'code': dig(got['body'], 'code'),
                                 'path': path})
@@ -482,8 +517,16 @@ class Probe:
                          f'WHERE t.run_id IN ({ids}) AND a.session_id IS NOT NULL), '
                          '(SELECT count(*) FROM leases l JOIN attempts a ON a.attempt_id = l.attempt_id '
                          f'JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id IN ({ids}))')[0]
+                # DC-T10S1-CHILDREN rule 3: the cancel workspace records persisted for it (each names its git reads).
+                records = q(f"SELECT payload_json FROM events WHERE run_id IN ({ids}) AND kind = 'cancel.workspace' "
+                            'ORDER BY seq')
+                # R-104: the control Run is a new one: the runs table holds the manifest's Runs and it.
+                runs = q('SELECT count(*) FROM runs')[0][0]
                 self.persisted = {'run_id': run, 'state': state[0][0] if state else None, 'commands': commands,
-                                  **dict(zip(scale_judge.DISPATCH_ROWS, rows))}
+                                  **dict(zip(scale_judge.DISPATCH_ROWS, rows)),
+                                  'workspace_records': [json.loads(r[0]) for r in records], 'runs': runs,
+                                  'fixture_runs': sum(self.readback['runs_by_state'].values()),
+                                  'fixture_run_ids': self.fixture_runs()}
             self.register = json.loads(self.golden.read_text())
             for stmt, entry in sorted(self.register.items()):
                 self.plans[stmt] = [row[-1] for row in q('EXPLAIN QUERY PLAN ' + entry['sql'])]
@@ -541,23 +584,36 @@ class Probe:
     def raw(self):
         """The raw files (name -> JSON value), each bound into the scale record by its sha256."""
         return {'rebuild.json': self.sequence, 'control-readback.json': self.persisted,
-                'children.json': None if self.children is None else self.children.facts(),
+                'children.json': dict(self.children, host=self.host, cgroup=self.cgroup),
                 'query-samples.json': {'samples': self.samples, 'ready': self.ready_getrun, 'timer': self.timer,
                                        'host': self.host},
                 'pages.json': self.chains, 'errors.json': self.errors, 'inputs.json': self.inputs,
                 'explain.json': {'plans': self.plans, 'register': self.register},
                 'reference-seqs.json': self.reference,
-                'probe.json': {'truncated': self.truncated, 'ran': self.ran, 'seconds': self.seconds,
-                               'failures': self.failures, 'control_runs': self.control, 'watermark': self.watermark,
+                'probe.json': {'truncated': self.truncated, 'ran': self.ran, 'done': self.done,
+                               'seconds': self.seconds, 'failures': self.failures, 'control_runs': self.control,
+                               'watermark': self.watermark, 'fixture_runs': self._runs_or_none(),
                                'bounds_s': {'probe': PROBE_S, 'kill_clone_reserve': KILL_CLONE_RESERVE_S,
                                             'normal_readback_reserve': NORMAL_READBACK_RESERVE_S,
-                                            'request': REQUEST_S, 'settle': SETTLE_S, 'child_poll': CHILD_POLL_S}}}
+                                            'request': REQUEST_S, 'settle': SETTLE_S, 'poller_ready': POLLER_READY_S,
+                                            'poller_stop': POLLER_STOP_S,
+                                            'child_gap_max': scale_judge.CHILD_GAP_MAX_S}}}
+
+    def _runs_or_none(self):
+        try:
+            return self.fixture_runs()
+        except (KeyError, TypeError, IndexError):
+            return None
 
 
 def clauses(raw):
-    """scale_judge's results from the raw files' values (read back from disk by `finish`): facts only."""
+    """scale_judge's results from the raw files' values (read back from disk by `finish`): facts only. Clauses (4) and
+    (5) count as cut short when any part's bound passed, a part never ran, or the ready or stopped part did not
+    complete (its failure recorded)."""
     probe = raw['probe.json']
-    truncated = any(v is not False for v in probe['truncated'].values()) or not all(probe['ran'].values())
+    done = probe.get('done') or {}
+    truncated = any(v is not False for v in probe['truncated'].values()) or not all(probe['ran'].values()) \
+        or done.get('ready') is not True or done.get('stopped') is not True
     samples = raw['query-samples.json']
     return {
         'rebuild_control': scale_judge.rebuild_control_clause(raw['rebuild.json'], raw['control-readback.json'],
@@ -567,15 +623,79 @@ def clauses(raw):
         'paging': scale_judge.paging_clause([dict(c, pages=[{k: v for k, v in p.items() if k != 'path'}
                                                             for p in c['pages']]) for c in raw['pages.json']],
                                             raw['reference-seqs.json'], raw['errors.json'], raw['inputs.json'],
-                                            truncated),
+                                            truncated, probe['fixture_runs']),
         'explain': scale_judge.explain_clause(raw['explain.json']['plans'], raw['explain.json']['register']),
     }
 
 
+class SourceMissing(Exception):
+    """A source file of clause (1) or (2) is not in the evidence directory (yet): that clause is NOT_RUN."""
+
+
+def release_clauses(evidence, probe):
+    """Clauses (1) and (2) from the phase, fixture and clone records already in the evidence directory (R-108):
+    ({'fixture': result, 'backfill': result}, {relative path: sha256 of every source read}). A missing source makes its
+    clause NOT_RUN naming the path, never PASS; m4/phases/backfill.json is the phase runner's record, written after
+    this phase returns, so clause (2) is NOT_RUN here until S4 judges it after the phase."""
+    import collect
+    evidence = Path(evidence)
+    sources = {}
+
+    def read(rel):
+        path = evidence / rel
+        if not path.is_file():
+            raise SourceMissing(rel)
+        data = path.read_bytes()
+        sources[rel] = collect.sha256_file(path)
+        return data
+
+    def parsed(rel):
+        return json.loads(read(rel))
+
+    def lines(rel):
+        return [json.loads(line) for line in read(rel).splitlines() if line.strip()]
+
+    out = {}
+    try:
+        fixture = collect.read_bound(evidence, evidence / 'm4/fixture.json')['fixture'] \
+            if (evidence / 'm4/fixture.json').is_file() else None
+        if fixture is None:
+            raise SourceMissing('m4/fixture.json')
+        sources['m4/fixture.json'] = collect.sha256_file(evidence / 'm4/fixture.json')
+        read('m4/fixture/manifest.json')
+        facts = {'reference_digest': fixture.get('digest'), 'manifest_sha256': sources['m4/fixture/manifest.json'],
+                 'manifest': parsed('m4/fixture/manifest.json'),
+                 'listings': [lines('m4/fixture/listing-1.jsonl'), lines('m4/fixture/listing-2.jsonl')],
+                 'readback': parsed('m4/fixture/readback.stdout'),
+                 'integrity': {c: parsed(f'm4/fixture/{c}-integrity.stdout').get('integrity_check')
+                               for c in scale_judge.CLONES}}
+        out['fixture'] = scale_judge.fixture_clause(parsed(FIXTURE_PHASE), parsed('m4/fixture/record.json')['record'],
+                                                    facts)
+    except SourceMissing as exc:
+        out['fixture'] = scale_judge.result('NOT_RUN', 'SOURCE_MISSING', path=str(exc))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        out['fixture'] = scale_judge.result('FAIL', 'OBSERVATION_INVALID', error=f'{type(exc).__name__}: {exc}'[:500])
+    try:
+        clones = {c: collect.read_bound(evidence, evidence / f'm4/backfill/{c}.json')['backfill']
+                  for c in scale_judge.CLONES if (evidence / f'm4/backfill/{c}.json').is_file()}
+        for c in scale_judge.CLONES:
+            if c not in clones:
+                raise SourceMissing(f'm4/backfill/{c}.json')
+            sources[f'm4/backfill/{c}.json'] = collect.sha256_file(evidence / f'm4/backfill/{c}.json')
+        out['backfill'] = scale_judge.backfill_clause(parsed(BACKFILL_PHASE), clones, probe.readback,
+                                                      list(probe.control))
+    except SourceMissing as exc:
+        out['backfill'] = scale_judge.result('NOT_RUN', 'SOURCE_MISSING', path=str(exc))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        out['backfill'] = scale_judge.result('FAIL', 'OBSERVATION_INVALID', error=f'{type(exc).__name__}: {exc}'[:500])
+    return out, sources
+
+
 def finish(evidence, probe):
-    """Write the probe's raw files under m4/scale/, read them back, judge clauses (3)-(5) from what was read and bind
-    everything into m4/scale/record.json (gate/mode as fixture_verify sets them). The record lists; it changes no phase
-    status (Q11: S4 wires the clauses)."""
+    """Write the probe's raw files under m4/scale/, read them back, judge clauses (3)-(5) from what was read and clauses
+    (1) and (2) from the records already written (release_clauses), and bind everything into m4/scale/record.json
+    (gate/mode as fixture_verify sets them). The record lists; it changes no phase status (Q11: S4 wires the
+    clauses)."""
     import collect
     import locks
     evidence = Path(evidence)
@@ -591,7 +711,9 @@ def finish(evidence, probe):
         gate = locks.verify_inherited(os.environ)['gate'] if 'HOH_M4_LOCKS' in os.environ else False
     except locks.InheritError:
         gate = False
-    record = {'gate': gate, 'mode': 'gate' if gate else 'component', 'clauses': clauses(raw),
+    early, sources = release_clauses(evidence, probe)
+    record = {'gate': gate, 'mode': 'gate' if gate else 'component', 'clauses': dict(early, **clauses(raw)),
+              'sources': sources,
               'control_runs': raw['probe.json']['control_runs'], 'truncated': raw['probe.json']['truncated'],
               'seconds': raw['probe.json']['seconds'], 'failures': raw['probe.json']['failures'],
               'bounds_s': raw['probe.json']['bounds_s']}
