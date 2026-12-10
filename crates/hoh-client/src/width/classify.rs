@@ -482,3 +482,88 @@ pub fn outer_line(
     }
     Ok(out)
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage(cursor: [u16; 2], cells: Vec<Cell>) -> Stage {
+        Stage {
+            outer: Screen { cursor, cells },
+            pane: None,
+            dsr: None,
+        }
+    }
+
+    fn measurement(start: [u16; 2], copies: u16, before: [u16; 2], cells: Vec<Cell>) -> Case {
+        let after = [before[0], before[1].saturating_add(RULER.len() as u16)];
+        Case {
+            start,
+            copies,
+            before_ruler: stage(before, cells.clone()),
+            after_ruler: stage(after, cells),
+        }
+    }
+
+    fn last_column_drift(classified: &Classified) -> bool {
+        match &classified.cases[3] {
+            CaseResult::Unsafe(reasons) => reasons.iter().any(|r| r == "last-column-span-drift"),
+            CaseResult::Safe(_) => false,
+        }
+    }
+
+    // LOW9-R-202: span >= 2, a wide head, and no continuation cell. The cursor gap is span+1, which a
+    // wrap would explain, but without the continuation cell it is a capture fault. Drops the
+    // continuation conjunct and this reason disappears.
+    #[test]
+    fn test_015_01_wide_span_without_a_continuation_is_not_a_wrap() {
+        let classified = classify_cases(
+            &[
+                measurement([0, 0], 1, [0, 2], Vec::new()),
+                measurement([1, 5], 1, [1, 7], Vec::new()),
+                measurement([1, 5], 2, [1, 9], Vec::new()),
+                measurement(
+                    [1, COLUMNS - 1],
+                    1,
+                    [2, 2],
+                    vec![Cell(2, 0, vec![i64::from(b'A')], true, false)],
+                ),
+            ],
+            &[u32::from('A')],
+        )
+        .expect("synthetic cases classify");
+        assert!(
+            last_column_drift(&classified),
+            "last-column-span-drift missing: {:?}",
+            classified.cases[3]
+        );
+    }
+
+    // LOW9-R-202: span 1 with both a wide head and a continuation cell, gap span+1. A real wrap needs
+    // span >= 2, so this is still drift. Drops that conjunct and the reason disappears.
+    #[test]
+    fn test_015_01_span_one_with_a_continuation_is_not_a_wrap() {
+        let classified = classify_cases(
+            &[
+                measurement([0, 0], 1, [0, 1], Vec::new()),
+                measurement([1, 5], 1, [1, 6], Vec::new()),
+                measurement([1, 5], 2, [1, 7], Vec::new()),
+                measurement(
+                    [1, COLUMNS - 1],
+                    1,
+                    [2, 1],
+                    vec![
+                        Cell(2, 0, vec![i64::from(b'A')], true, false),
+                        Cell(2, 1, Vec::new(), false, true),
+                    ],
+                ),
+            ],
+            &[u32::from('A')],
+        )
+        .expect("synthetic cases classify");
+        assert!(
+            last_column_drift(&classified),
+            "last-column-span-drift missing: {:?}",
+            classified.cases[3]
+        );
+    }
+}
