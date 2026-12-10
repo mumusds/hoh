@@ -49,6 +49,27 @@ fn build_status(db: &Path) -> R<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
+/// M4-T10 S1 (DC-T10S1-CHILDREN rule 3): the payloads of `run`'s cancel workspace records in `db`, in order (test code:
+/// python's sqlite3, read only; the release probe reads them through the helper's stopped part).
+fn workspace_records(db: &Path, run: &str) -> R<Value> {
+    let out = Command::new("python3")
+        .args([
+            "-c",
+            "import json, sqlite3, sys\n\
+             c = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)\n\
+             print(json.dumps([json.loads(r[0]) for r in c.execute(\"SELECT payload_json FROM events \
+             WHERE run_id = ? AND kind = 'cancel.workspace' ORDER BY seq\", (sys.argv[2],))]))",
+        ])
+        .arg(db)
+        .arg(run)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
 /// A project whose store holds `events` committed events and a new UI generation still to build: an in-process host
 /// commits them in batches of 500 (the production commit path), stops; then the store alone starts the rebuild (the
 /// debug production rebuild path, not finished) and closes. The product host started afterwards backfills it.
@@ -587,6 +608,40 @@ fn m4_backfill_release_service_path() -> R {
         "service path: before {before:?}\n{}\n{}",
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
+    );
+    // M4-T10 S1 (DC-T10S1-CHILDREN rules 2-5): the probe's children facts against the control Run's cancel workspace
+    // records, read from the stopped normal clone's store (service.py --children).
+    let written: Value = serde_json::from_slice(&std::fs::read(&record)?)?;
+    let control = written["scale"]["probe.json"]["control_runs"][0]
+        .as_str()
+        .ok_or("the probe started no control Run")?
+        .to_owned();
+    let records = root.path().join("workspace-records.json");
+    std::fs::write(
+        &records,
+        serde_json::to_vec(&workspace_records(&normal.join(".hoh/state.db"), &control)?)?,
+    )?;
+    let judged = Command::new("python3")
+        .arg(repo.join("crates/hoh-app/tests/m4_backfill/service.py"))
+        .arg("--children")
+        .arg(&record)
+        .arg(&records)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()?;
+    if let Some(ev) = std::env::var_os("HOH_R3_SELFTEST_OUT") {
+        let dir = PathBuf::from(ev).join("service_path");
+        let _ = std::fs::copy(
+            root.path().join("children-clause.json"),
+            dir.join("children-clause.json"),
+        );
+        std::fs::write(dir.join("children.stdout"), &judged.stdout)?;
+        std::fs::write(dir.join("children.stderr"), &judged.stderr)?;
+    }
+    assert!(
+        judged.status.success(),
+        "children: {}\n{}",
+        String::from_utf8_lossy(&judged.stdout),
+        String::from_utf8_lossy(&judged.stderr)
     );
     Ok(())
 }
