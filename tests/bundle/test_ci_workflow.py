@@ -16,6 +16,10 @@ and verifies:
      sets, and every workspace package and test target runs exactly once.
   5. Timeouts are bounded and consistent, and the workflow comment documents
      GitHub's dependent-job rerun guarantee with the official docs URL.
+  6. A step that installs packages with apt has a short step timeout of its own
+     (CI-APT-HANG).
+  7. A `cargo test` that runs more than one test target passes `--no-fail-fast`
+     (PREPRNFF-R-100).
 """
 
 from __future__ import annotations
@@ -899,6 +903,7 @@ def _parse_cargo_test_line(line: str, label: str) -> dict[str, Any]:
         'bin_names': [],
         'test_names': [],
         'no_run': False,
+        'no_fail_fast': False,
         'ignored': False,
         'exact': False,
         'skip': [],
@@ -1485,6 +1490,51 @@ def check_no_custom_shell_and_plain_shard_scripts(workflow: dict[str, Any]) -> N
                         raise ContractViolation(f'{job_name} step {idx}: {what} is not accepted in a shard script: {run!r}')
 
 
+# CI-APT-HANG: `apt-get update` hung on a mirror for the whole 100-minute product-app job (PR #182 push run). A package
+# installation step fails on its own short timeout instead.
+APT_STEP_TIMEOUT_MAX = 15
+
+
+def check_package_install_steps_time_out_early(workflow: dict[str, Any]) -> None:
+    for job_name, job in (workflow.get('jobs') or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for idx, step in enumerate(job.get('steps') or []):
+            run = step.get('run') if isinstance(step, dict) else None
+            if not isinstance(run, str) or not any(re.search(r'\bapt(-get)?\s', line) for line in _logical_shell_lines(run)):
+                continue
+            sto = step.get('timeout-minutes')
+            if not isinstance(sto, int) or isinstance(sto, bool) or not 1 <= sto <= APT_STEP_TIMEOUT_MAX:
+                raise ContractViolation(
+                    f'{job_name}.steps[{idx}]: a package installation step needs its own timeout-minutes in '
+                    f'1..{APT_STEP_TIMEOUT_MAX}, got {sto!r}'
+                )
+
+
+def check_multi_target_test_runs_do_not_fail_fast(workflow: dict[str, Any], root: Path = ROOT) -> None:
+    """PREPRNFF-R-100: without `--no-fail-fast` cargo stops at the first failing test binary, so one failure hides the
+    results of every later binary of the shard until the next CI run."""
+    workspace_targets = discover_workspace_targets(root)
+    jobs = workflow['jobs']
+    for shard in _product_shards(jobs):
+        for idx, step in enumerate(jobs[shard].get('steps') or []):
+            run_script = step.get('run')
+            if not isinstance(run_script, str):
+                continue
+            label = f'{shard}.steps[{idx}]'
+            for line in _logical_shell_lines(run_script):
+                if not re.match(r'^cargo\s+test\b', line):
+                    continue
+                parsed = _parse_cargo_test_line(line, label)
+                if parsed['ignored'] or parsed['no_run']:
+                    continue
+                _pkgs, targets = _targets_run_by_command(parsed, workspace_targets, label)
+                if len(targets) > 1 and not parsed['no_fail_fast']:
+                    raise ContractViolation(
+                        f'{label}: a cargo test over {len(targets)} test targets must pass `--no-fail-fast`: {line!r}'
+                    )
+
+
 def validate_workflow_text(raw_text: str, root: Path = ROOT) -> dict[str, Any]:
     """Run all structural & behavioral contract checks on a workflow YAML string."""
     doc = parse_yaml(raw_text)
@@ -1497,6 +1547,8 @@ def validate_workflow_text(raw_text: str, root: Path = ROOT) -> dict[str, Any]:
     check_package_and_test_target_partition(doc, root=root)
     check_timeouts_and_rerun_doc_comment(doc, raw_text)
     check_no_custom_shell_and_plain_shard_scripts(doc)
+    check_package_install_steps_time_out_early(doc)
+    check_multi_target_test_runs_do_not_fail_fast(doc, root=root)
     return doc
 
 
@@ -1688,6 +1740,32 @@ class BundleCiWorkflowContractTest(unittest.TestCase):
     def test_timeouts_and_rerun_doc_comment(self):
         check_timeouts_and_rerun_doc_comment(self.doc, self.raw_text)
 
+    def test_ci_apt_hang_the_package_installation_step_has_a_short_timeout(self):
+        check_package_install_steps_time_out_early(self.doc)
+
+    def test_preprnff_r_100_every_multi_target_test_run_passes_no_fail_fast(self):
+        check_multi_target_test_runs_do_not_fail_fast(self.doc, root=ROOT)
+        # Exactly the three multi-target runs carry the flag; the single-target fault-matrix runs stay as they are.
+        flagged = sorted(
+            (shard, idx)
+            for shard in _product_shards(self.doc['jobs'])
+            for idx, step in enumerate(self.doc['jobs'][shard].get('steps') or [])
+            if isinstance(step.get('run'), str)
+            for line in _logical_shell_lines(step['run'])
+            if re.match(r'^cargo\s+test\b', line) and _parse_cargo_test_line(line, shard)['no_fail_fast']
+        )
+        self.assertEqual([shard for shard, _ in flagged], ['product-app', 'product-client', 'product-core-agents'])
+
+
+class CargoTestLineParserTest(unittest.TestCase):
+    def test_preprnff_r_100_the_parser_accepts_no_fail_fast_as_a_cargo_option_only(self):
+        parsed = _parse_cargo_test_line('cargo test -p hoh-client --locked --no-fail-fast', 'probe')
+        self.assertTrue(parsed['no_fail_fast'])
+        self.assertFalse(_parse_cargo_test_line('cargo test -p hoh-client --locked', 'probe')['no_fail_fast'])
+        # After `--` it is a test harness flag, which libtest does not have.
+        with self.assertRaises(ContractViolation):
+            _parse_cargo_test_line('cargo test -p hoh-client --locked -- --no-fail-fast', 'probe')
+
 
 class BundleCiWorkflowMutantTest(unittest.TestCase):
     """Negative tests: one mutant per contract check must turn RED."""
@@ -1866,6 +1944,37 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         text_without_url = self.raw_text.replace(RERUN_DOCS_URL, 'https://example.invalid/removed')
         with self.assertRaises(ContractViolation):
             check_timeouts_and_rerun_doc_comment(self._clone(), text_without_url)
+
+    def test_mutant_ci_apt_hang_installation_step_without_or_with_a_long_timeout(self):
+        for timeout in (None, 0, 16, 100, True, '10'):
+            with self.subTest(timeout=timeout):
+                doc = self._clone()
+                steps = [s for s in doc['jobs']['product-app']['steps'] if 'apt-get install' in str(s.get('run', ''))]
+                self.assertEqual(len(steps), 1)
+                if timeout is None:
+                    steps[0].pop('timeout-minutes', None)
+                else:
+                    steps[0]['timeout-minutes'] = timeout
+                with self.assertRaises(ContractViolation):
+                    check_package_install_steps_time_out_early(doc)
+        doc = self._clone()
+        doc['jobs']['bundle']['steps'].append({'run': 'sudo apt update -q'})
+        with self.assertRaises(ContractViolation):
+            check_package_install_steps_time_out_early(doc)
+
+    def test_mutant_preprnff_r_100_a_multi_target_run_that_stops_at_the_first_failing_binary(self):
+        for shard in ('product-app', 'product-client', 'product-core-agents'):
+            with self.subTest(shard=shard):
+                doc = self._clone()
+                n = 0
+                for step in doc['jobs'][shard]['steps']:
+                    run = step.get('run')
+                    if isinstance(run, str) and 'cargo test' in run and '--ignored' not in run:
+                        step['run'] = run.replace(' --no-fail-fast', '')
+                        n += 1
+                self.assertEqual(n, 1)
+                with self.assertRaises(ContractViolation):
+                    check_multi_target_test_runs_do_not_fail_fast(doc, root=ROOT)
 
     def test_mutant_17_cisplit200_escaped_shard_key_missing_from_needs(self):
         # Reviewer string 1: "\u0070roduct-extra" decodes to `product-extra` in GitHub/YAML 1.2;
