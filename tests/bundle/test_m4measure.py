@@ -8,7 +8,7 @@ from helpers import ROOT
 
 PKG=ROOT/'scripts/product/m4measure'
 sys.path.insert(0,str(PKG))
-import admission, lifecycle, locks, phases, proc  # noqa: E402
+import admission, child_poll, lifecycle, locks, phases, proc  # noqa: E402
 
 CLI=[sys.executable,str(PKG)]
 
@@ -8134,6 +8134,25 @@ S1_EMPTY_TREE='4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 S1_READS=[['rev-parse','--verify','HEAD'],['rev-parse','--verify','HEAD^{tree}'],
           ['diff','--binary','--no-ext-diff','--no-textconv',S1_HEAD],['ls-files','-z','--others','--exclude-standard'],
           ['status','--porcelain','-z']]
+# M4-T10 S1 fix round 2 (T10S1-R-302): the cancel workspace record of a clone that is no work tree (the release
+# fixture's): HEAD unreadable, the diff against git's empty tree fails with 129, so the record ran the first three reads.
+# Clause (3) needs the control Run CANCELLED with at least one such record persisted.
+S1_RECORD={'head':None,'head_tree':None,
+           'error':f'git diff --binary --no-ext-diff --no-textconv {S1_EMPTY_TREE}: exit status: 129'}
+
+def s1_trace2_writes(path,records,after_ns):
+    """What git appends to its trace2 target for the reads of `records` (DC-T10S1-CHILDREN rule 1a; each record's reads
+    by scale_judge.workspace_reads), every start after `after_ns` (the window's CLOCK_REALTIME reading in ns), written
+    by the test as git would: a start and its exit per read, pids no poll ever saw. Synthetic hosts run no git."""
+    import scale_judge
+    reads=[r for record in records for r in scale_judge.workspace_reads(record)]
+    with open(path,'a') as f:
+        for i,argv in enumerate(reads):
+            us=after_ns//1000+1+i*20;sec,micro=divmod(us,1_000_000)
+            stamp=time.strftime('%Y-%m-%dT%H:%M:%S',time.gmtime(sec))
+            sid=time.strftime('%Y%m%dT%H%M%S',time.gmtime(sec-1))+f'.{micro:06d}Z-Hdeadbeef-P{0x750+i:08x}'
+            f.write(json.dumps({'event':'start','sid':sid,'time':f'{stamp}.{micro:06d}Z','argv':argv})+'\n')
+            f.write(json.dumps({'event':'exit','sid':sid,'time':f'{stamp}.{micro:06d}Z','code':0})+'\n')
 
 def s1_polled(children,pid,**state):
     """One process the poller saw in the window (DC-T10S1-CHILDREN rule 1b), in `state` (argvs, own, empty, unreadable,
@@ -8275,8 +8294,11 @@ class T10S1RebuildControl(unittest.TestCase):
                        {'run_id':'other'},{'commands':[['PauseRun','cmd-PauseRun'],['CancelRun','cmd-other']]}):
             seq,persisted,children=s1_rebuild_sequence();persisted.update(change)
             self.assertEqual(self.judge(seq,persisted,children)['reason'],'CONTROL_NOT_PERSISTED',change)
+        # M4-T10 S1 fix round 2 (T10S1-R-302, stricter): a Run still CANCEL_REQUESTED at the stopped clone did not end its
+        # cancel (it has no workspace record: the children half would judge nothing); before this round it passed.
         seq,persisted,children=s1_rebuild_sequence();persisted['state']='CANCEL_REQUESTED'
-        self.assertEqual(self.judge(seq,persisted,children)['status'],'PASS')
+        got=self.judge(seq,persisted,children)
+        self.assertEqual((got['status'],got['reason'],got['state']),('FAIL','CONTROL_NOT_CANCELLED','CANCEL_REQUESTED'))
     def test_s1_rebuild_control_any_dispatch_row_fails(self):
         for key in ('tasks','attempts','sessions','leases'):
             for value in (1,None):
@@ -8756,6 +8778,9 @@ class S1FakeHost:
         c.executemany("INSERT INTO runs VALUES (?,'FAILED')",[(r,) for r in sorted({e[1] for e in self.events})])
         c.executemany("INSERT INTO commands VALUES (?,'ctl-1',?,?)",[('m4-scale-StartRun','StartRun','1'),
             ('m4-scale-PauseRun-1','PauseRun','2'),('m4-scale-CancelRun-0','CancelRun','3')])
+        # M4-T10 S1 fix round 2 (T10S1-R-302): the control Run's cancel.workspace event, as the product writes it with
+        # CANCELLED in one transaction (REQ-043); its record is the no-work-tree one.
+        c.execute('INSERT INTO events VALUES (?,?,?,?)',(self.watermark+1,'ctl-1','cancel.workspace',json.dumps(S1_RECORD)))
         c.commit();c.close()
         return db
 
@@ -8809,6 +8834,12 @@ class T10S1Probe(unittest.TestCase):
         work=tmpdir(self);trace=work/'hoh-m4-git-trace2.jsonl';trace.write_bytes(b'')
         p.observe(work/'scale',trace)
         return p
+    def record_gits(self,p):
+        """M4-T10 S1 fix round 2 (T10S1-R-302): clause (3) passes only for a control Run that ended CANCELLED with its
+        cancel workspace record, and the traced gits must then be exactly that record's reads (rule 3): once the window
+        opened, git's trace2 target receives the store's record's reads (s1_trace2_writes; the stand-in host runs no
+        git)."""
+        s1_trace2_writes(p.trace2_path,[S1_RECORD],p.children['window']['realtime_ns'])
     def ledger(self):
         """The clone's ledger (backfill._subcase's `owner`): it owns the probe's poller; closed at cleanup."""
         import owned
@@ -8820,6 +8851,7 @@ class T10S1Probe(unittest.TestCase):
         p=self.probe(fake)
         with mock.patch.object(scale_judge,'QUERY_MIN_SAMPLES',5):
             p.rebuild(fake.host,self.standin(),None,self.ledger())
+            self.record_gits(p)
             fake.rebuilding=False
             p.ready(fake.host,True)
             p.host_ended()
@@ -8911,8 +8943,17 @@ class T10S1Probe(unittest.TestCase):
         fake=S1FakeHost(self)
         p=self.full_run(fake)
         self.assertEqual(p.failures,[]);self.assertEqual(p.control,['ctl-1'])
+        # T10S1-R-303 (RV-01): the real poller's facts record the poll gap (rule 5): above zero, below its stop wait.
+        gap=p.children['poll']['largest_gap_ns']
+        self.assertTrue(0<gap<int(scale_probe.POLLER_STOP_S*1e9),gap)
         ev=self.evidence()
-        # The poll gap's bound is pinned by T10S1Children on synthetic facts; a busy VM must not flake this record.
+        # T10S1-R-400: a REAL poller runs here, and a scheduling gap between two of its polls depends on the machine's
+        # load: asserting the 50 ms bound (CHILD_GAP_MAX_NS) in this test would be a flake, not a check. The bound is
+        # pinned without a patch by the synthetic facts of
+        # T10S1Children.test_s1_children_an_invalid_observation_fails_as_such (a gap past it is OBSERVATION_INVALID,
+        # the bound itself PASS) and by the unpatched runs on real hosts: the component's scale.children_gap
+        # (crates/hoh-app/tests/m4_backfill/service.py) and the debug gate's children_accounted_for
+        # (ui_queries::s1_control). The bound is not changed; under the patch the gap is still recorded and asserted.
         with mock.patch.object(scale_judge,'QUERY_MIN_SAMPLES',5),mock.patch.object(scale_judge,'CHILD_GAP_MAX_NS',10**12):
             scale_probe.finish(ev,p)
         rec=collect.read_subcases(ev)['scale']
@@ -8962,17 +9003,29 @@ class T10S1Probe(unittest.TestCase):
         facts=p.children
         self.assertEqual((facts['poll']['source'],facts['poll']['host_at_first']),('children',True))
         self.assertGreater(facts['poll']['polls'],1)
+        # T10S1-R-303 (RV-01): the real poller records the poll gap (rule 5): above zero, below its stop wait.
+        self.assertTrue(0<facts['poll']['largest_gap_ns']<int(scale_probe.POLLER_STOP_S*1e9),facts['poll'])
         self.assertEqual([c['argvs'] for c in facts['poll']['procs']],[[['sleep','30']]],facts['poll'])
         self.assertEqual([c['cmdline'] for c in facts['prestop']['alive']],['sleep\x0030\x00'])
+        # M4-T10 S1 fix round 2 (T10S1-R-302): the control Run ended CANCELLED with its workspace record (before this
+        # round the record list was empty and still passed); the stand-in host runs no git, so nothing is traced: the
+        # process alive at the stop fails the clause before any git is compared.
         persisted={'run_id':'ctl-1','state':'CANCELLED','commands':[['PauseRun','m4-scale-PauseRun-1'],
                    ['CancelRun','m4-scale-CancelRun-0']],'tasks':0,'attempts':0,'sessions':0,'leases':0,
-                   'workspace_records':[],'runs':7,'fixture_runs':6,'fixture_run_ids':[f'run-{r}' for r in range(1,7)]}
+                   'workspace_records':[S1_RECORD],'runs':7,'fixture_runs':6,'fixture_run_ids':[f'run-{r}' for r in range(1,7)]}
+        # T10S1-R-400: a REAL poller runs here, and a scheduling gap between two of its polls depends on the machine's
+        # load: asserting the 50 ms bound (CHILD_GAP_MAX_NS) would be a flake, not a check. The bound is pinned without
+        # a patch by T10S1Children.test_s1_children_an_invalid_observation_fails_as_such (synthetic facts), by the
+        # component's scale.children_gap and by the debug gate's children_accounted_for (unpatched, real hosts).
         with mock.patch.object(scale_judge,'CHILD_GAP_MAX_NS',10**12):
             got=scale_judge.rebuild_control_clause(p.sequence,persisted,facts)
         self.assertEqual((got['reason'],got['child']['cmdline']),('CONTROL_CHILD','sleep\x0030\x00'),got)
-        # The same watch with no child at all passes clause (3).
+        # The same watch with no child at all passes clause (3): the traced gits are then exactly the record's reads
+        # (T10S1-R-302: written to git's trace2 target once the window opened; the stand-in runs none itself).
         fake=S1FakeHost(self);q=self.probe(fake);q.rebuild(fake.host,self.standin(),None,self.ledger())
+        self.record_gits(q)
         q.ready(fake.host,False);q.host_ended()
+        self.assertTrue(0<q.children['poll']['largest_gap_ns']<int(scale_probe.POLLER_STOP_S*1e9),q.children['poll'])
         with mock.patch.object(scale_judge,'CHILD_GAP_MAX_NS',10**12):
             self.assertEqual(scale_judge.rebuild_control_clause(q.sequence,persisted,q.children)['status'],'PASS')
         # The raw files carry the watch.
@@ -9203,6 +9256,13 @@ class T10S1ChildPoll(unittest.TestCase):
         starts=[e for e in facts['trace2']['events'] if e['event']=='start']
         self.assertEqual([e['argv'] for e in starts],[S1_GIT+S1_READS[0],S1_GIT+S1_READS[1],S1_GIT+S1_READS[2][:-1]+[S1_EMPTY_TREE]])
         self.assertEqual([e['code'] for e in facts['trace2']['events'] if e['event']=='exit'],[128,128,129])
+        # T10S1-R-400: a REAL poller runs here, and a scheduling gap between two of its polls depends on the machine's
+        # load: asserting the 50 ms bound (CHILD_GAP_MAX_NS) would be a flake, not a check. The bound is pinned without
+        # a patch by T10S1Children.test_s1_children_an_invalid_observation_fails_as_such (synthetic facts), by the
+        # component's scale.children_gap and by the debug gate's children_accounted_for (unpatched, real hosts).
+        # T10S1-R-303 (RV-01): under the patch the gap is still recorded and asserted: above zero, below the stop wait.
+        import scale_probe
+        self.assertTrue(0<facts['poll']['largest_gap_ns']<int(scale_probe.POLLER_STOP_S*1e9),facts['poll'])
         with mock.patch.object(scale_judge,'CHILD_GAP_MAX_NS',10**12):
             got=scale_judge.children_clause(p.sequence,'ctl-1',self.persisted([self.RECORD]),facts)
         self.assertEqual((got['reason'],got['child']['argvs']),('CONTROL_CHILD',[['sleep','0.3']]),got)
@@ -9210,6 +9270,13 @@ class T10S1ChildPoll(unittest.TestCase):
         import scale_judge
         from unittest import mock
         p=self.run_host('')
+        # T10S1-R-400: a REAL poller runs here, and a scheduling gap between two of its polls depends on the machine's
+        # load: asserting the 50 ms bound (CHILD_GAP_MAX_NS) would be a flake, not a check. The bound is pinned without
+        # a patch by T10S1Children.test_s1_children_an_invalid_observation_fails_as_such (synthetic facts), by the
+        # component's scale.children_gap and by the debug gate's children_accounted_for (unpatched, real hosts).
+        # T10S1-R-303 (RV-01): under the patch the gap is still recorded and asserted: above zero, below the stop wait.
+        import scale_probe
+        self.assertTrue(0<p.children['poll']['largest_gap_ns']<int(scale_probe.POLLER_STOP_S*1e9),p.children['poll'])
         with mock.patch.object(scale_judge,'CHILD_GAP_MAX_NS',10**12):
             got=scale_judge.children_clause(p.sequence,'ctl-1',self.persisted([self.RECORD]),p.children)
         self.assertEqual(got['status'],'PASS',got)
@@ -9221,8 +9288,10 @@ class T10S1ChildPoll(unittest.TestCase):
         for _ in range(5):
             work=tmpdir(self);out,ready=work/'out.json',work/'ready.json'
             host=self.standin('exec sleep 60')
+            # M4-T10 S1 fix round 2 (T10S1-R-301): the last argument is the poller's starter, this test's process.
             proc=subprocess.Popen([sys.executable,'-I',str(PKG/'child_poll.py'),str(host[0]),str(host[1]),'',str(out),
-                                   str(ready)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                                   str(ready),str(os.getpid())],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
             self.addCleanup(lambda p=proc:(p.poll() is None and p.kill(),p.wait(10)))
             end=time.monotonic()+10
             while not ready.exists() and time.monotonic()<end:time.sleep(0.005)
@@ -9231,6 +9300,7 @@ class T10S1ChildPoll(unittest.TestCase):
             self.assertGreaterEqual(facts['last_ns'],asked,facts)
             self.assertEqual((facts['host_at_first'],facts['host_at_last'],facts['errors']),(True,True,[]))
             self.assertGreaterEqual(facts['polls'],2)
+            self.assertEqual(facts['ended_by'],'stop',facts)   # the SIGTERM this test sent, its starter alive
     def test_s1_poller_marks_the_hosts_own_argv_and_never_records_it_as_a_childs(self):
         # Between fork and exec a child shows the host's command line: `own`, not an argv (here a child that never execs).
         import child_poll
@@ -9260,6 +9330,10 @@ class T10S1ChildPoll(unittest.TestCase):
             # OBSERVATION_INVALID; an unreadable cgroup.procs is an error, a vanished one is not.
             errors=[];self.assertEqual(child_poll.source(os.getpid(),start,'/u.slice/hoh-host@x.service/sub',errors),({4242,4343,4444},False))
             errors=[];self.assertEqual(child_poll.source(os.getpid(),start,'/u.slice/missing',errors),(set(),False));self.assertEqual(errors,[])
+            # T10S1-R-303 (RV-02): in cgroup mode the host is proven by its pid AND its start time: the right pid with
+            # another start time is not the host (the clause turns that fact into OBSERVATION_INVALID).
+            errors=[];self.assertEqual(child_poll.source(os.getpid(),'not-the-start','/u.slice/hoh-host@x.service',errors),
+                                       ({4242,4343,4444},False));self.assertEqual(errors,[])
             (unit/'sub/deeper/cgroup.procs').unlink();(unit/'sub/deeper/cgroup.procs').mkdir()
             errors=[];child_poll.source(os.getpid(),start,'/u.slice/hoh-host@x.service',errors)
             self.assertEqual(len(errors),1,errors)
@@ -9278,6 +9352,122 @@ class T10S1ChildPoll(unittest.TestCase):
         self.assertEqual((row['ended'],row['stop']['exit']),(True,-signal.SIGKILL),row)
         self.assertEqual(scale_judge.children_clause(p.sequence,'ctl-1',self.persisted([]),p.children)['reason'],
                          'OBSERVATION_INVALID')
+
+    # ---- M4-T10 S1 fix round 2: the poller's lifetime (T10S1-R-301, -304) and its start (T10S1-R-303 RV-05, RV-06, RV-09). ----
+    # A helper of the test that starts one poller naming itself the starter (child_poll.py's last argument), writes its
+    # pid, then waits to be killed.
+    STARTER=('import json,subprocess,sys,time\n'
+             'py,poller,host,start,cgroup,out,ready,child=sys.argv[1:9]\n'
+             'p=subprocess.Popen([py,"-I",poller,host,start,cgroup,out,ready,str(__import__("os").getpid())],'
+             'stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n'
+             'open(child,"w").write(json.dumps({"pid":p.pid}))\n'
+             'time.sleep(120)\n')
+    @staticmethod
+    def ended(pid,start):
+        """The process `pid` with the start time `start` ended: gone, a zombie (its new parent's to reap), or its pid is
+        another process's."""
+        try:
+            with open(f'/proc/{pid}/stat','rb') as f:stat=f.read()
+        except OSError:
+            return True
+        fields=stat[stat.rindex(b')')+1:].split()
+        return fields[0]==b'Z' or fields[19].decode()!=start
+    def end_poller(self,pid,start,out):
+        """The cleanup of a poller this test's helper started: ended by its read identity (pid, start time) and its own
+        command line (the out path of this test's directory), never by a name."""
+        def end():
+            if self.ended(pid,start):return
+            try:cmdline=Path(f'/proc/{pid}/cmdline').read_bytes()
+            except OSError:return
+            if str(out).encode() not in cmdline:return   # not this test's poller: the pid is another process's
+            os.kill(pid,signal.SIGTERM)
+            end=time.monotonic()+10
+            while not self.ended(pid,start) and time.monotonic()<end:time.sleep(0.005)
+        self.addCleanup(end)
+    def test_s1_poller_ends_with_its_starter_and_writes_its_facts(self):
+        # T10S1-R-301: the poller ends with the process that started it. The starter is a helper of this test (its own
+        # child, killed through its Popen handle: unreaped, so its pid cannot be another's); the poller it started must
+        # then end by itself within a bound, through its SIGTERM path: one last poll, its facts written. Before the fix
+        # it was a 1 kHz orphan (the cleanup ends such a leftover by its identity).
+        host=self.standin('exec sleep 60')
+        work=tmpdir(self);out,ready,child=work/'out.json',work/'ready.json',work/'child.json'
+        starter=subprocess.Popen([sys.executable,'-I','-c',self.STARTER,sys.executable,str(PKG/'child_poll.py'),str(host[0]),
+                                  str(host[1]),'',str(out),str(ready),str(child)],stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda p=starter:(p.poll() is None and p.kill(),p.wait(10)))
+        end=time.monotonic()+10
+        while not ready.exists() and time.monotonic()<end:time.sleep(0.005)
+        self.assertTrue(ready.exists(),'the poller reported no first poll')
+        pid=json.loads(child.read_text())['pid'];start=child_poll.start_time(pid)
+        self.end_poller(pid,start,out)
+        starter.kill();starter.wait(10)
+        began=time.monotonic();ended=False
+        while time.monotonic()-began<5:
+            if self.ended(pid,start):ended=True;break
+            time.sleep(0.002)
+        self.assertTrue(ended,f'the poller {pid} outlived its starter')
+        self.assertLess(time.monotonic()-began,5)
+        facts=json.loads(out.read_text())
+        self.assertGreaterEqual(facts['polls'],2,facts)   # the first poll and the one after the signal
+        self.assertEqual((facts['errors'],facts['host_at_first'],facts['ended_by']),([],True,'starter ended'),facts)
+    def test_s1_poller_whose_starter_is_already_gone_polls_not(self):
+        # T10S1-R-301: started with a starter that is not its parent (pid 1 here), the poller exits at once: no first
+        # poll reported, facts without a poll, its end named.
+        host=self.standin('exec sleep 60');work=tmpdir(self);out,ready=work/'out.json',work/'ready.json'
+        proc=subprocess.Popen([sys.executable,'-I',str(PKG/'child_poll.py'),str(host[0]),str(host[1]),'',str(out),
+                               str(ready),'1'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda p=proc:(p.poll() is None and p.kill(),p.wait(10)))
+        self.assertEqual(proc.wait(10),0)
+        self.assertFalse(ready.exists())
+        facts=json.loads(out.read_text())
+        self.assertEqual((facts['polls'],facts['first_ns'],facts['ended_by']),(0,None,'starter ended'),facts)
+    def test_s1_a_crashed_pollers_stderr_is_kept_in_its_work_directory(self):
+        # T10S1-R-304: the poller's stderr goes to a file of its work directory and its tail into the probe's facts: a
+        # crash's reason stays readable beside the exit code of its ledger row.
+        import scale_probe
+        from unittest import mock
+        stub=tmpdir(self)/'crash.py'
+        stub.write_text('import sys\nsys.stderr.write("child-poll stub: boom\\n")\nsys.exit(3)\n')
+        fake=S1FakeHost(self);p=self.probe(fake)
+        with mock.patch.object(scale_probe,'POLLER',stub),mock.patch.object(scale_probe,'POLLER_READY_S',0.3):
+            p.rebuild(fake.host,self.standin(),None,self.ledger());p.host_ended()
+        (row,)=p.children['poller']['rows']
+        self.assertEqual((row['ended'],row['stop']),(True,{'exit':3}),row)
+        self.assertEqual((p.work/'child-poll.stderr').read_text(),'child-poll stub: boom\n')
+        self.assertEqual(p.children['poller']['stderr_tail'],'child-poll stub: boom\n')
+    def test_s1_the_probe_starts_the_poller_in_isolated_mode_and_names_itself_its_starter(self):
+        # T10S1-R-303 (RV-09; T10S1-R-301): the poller's argv as the probe starts it: this interpreter, -I, child_poll.py,
+        # and as its last argument the probe's own process, the starter the poller ends with.
+        import owned,scale_probe
+        from unittest import mock
+        argvs=[];real=owned.Owned.popen
+        def spy(ledger,argv,**kw):
+            argvs.append([str(a) for a in argv]);return real(ledger,argv,**kw)
+        fake=S1FakeHost(self)
+        with mock.patch.object(owned.Owned,'popen',spy):
+            p=self.probe(fake);p.rebuild(fake.host,self.standin(),None,self.ledger());p.host_ended()
+        (argv,)=argvs
+        self.assertEqual(argv[:3],[sys.executable,'-I',str(scale_probe.POLLER)])
+        self.assertEqual(argv[-1],str(os.getpid()))
+        self.assertEqual(p.children['poll']['ended_by'],'stop')
+    def test_s1_the_poller_polls_every_millisecond(self):
+        # T10S1-R-303 (RV-05): the real poller's step is the 1 ms constant its facts record, and its polls follow: the
+        # floor of 10 per second leaves room for a loaded machine (several hundred are usual); a 200 ms step gives five.
+        p=self.run_host('');poll=p.children['poll']
+        self.assertEqual(poll['poll_s'],0.001);self.assertEqual(poll['poll_s'],child_poll.CHILD_POLL_S)
+        self.assertGreaterEqual((poll['polls']-1)*1e9/(poll['last_ns']-poll['first_ns']),10,poll)
+    def test_s1_the_probe_polls_the_unit_cgroup_subtree(self):
+        # T10S1-R-303 (RV-06): given the host unit's control group, the poller polls that cgroup subtree (the release
+        # path), not the children of the host's threads; its facts name the source and the path. init.scope is PID 1's
+        # own cgroup on a cgroup v2 system: one process, read only, not the stand-in host's (a fact the clause turns
+        # into OBSERVATION_INVALID, rule 5).
+        self.assertTrue(os.access('/sys/fs/cgroup/init.scope/cgroup.procs',os.R_OK))
+        fake=S1FakeHost(self);p=self.probe(fake)
+        p.rebuild(fake.host,self.standin(),'/init.scope',self.ledger());p.host_ended()
+        poll=p.children['poll']
+        self.assertEqual((poll['source'],poll['cgroup']),('cgroup','/init.scope'),poll)
+        self.assertTrue(p.children['poller']['ready']);self.assertIs(poll['host_at_first'],False)
+        self.assertEqual(poll['errors'],[])
 
 class T10S1Trace2DropIn(unittest.TestCase):
     """DC-T10S1-CHILDREN rule 1a: git's trace2 target is set by the backfill NORMAL clone's instance drop-in only, a
@@ -9561,7 +9751,9 @@ class T10S1Lows(unittest.TestCase):
         self.assertEqual(p.failures,[])
         self.assertEqual((p.persisted['runs'],p.persisted['fixture_runs'],p.persisted['fixture_run_ids']),
                          (7,6,[f'run-{r}' for r in range(1,7)]))
-        self.assertEqual(p.persisted['workspace_records'],[])
+        # M4-T10 S1 fix round 2 (T10S1-R-302): the fake store holds the control Run's cancel.workspace event (the
+        # no-work-tree record), read back as it is; before this round the store had none and the list was empty.
+        self.assertEqual(p.persisted['workspace_records'],[S1_RECORD])
     REGISTER=T10S1Probe.REGISTER
     def test_s1_pause_tries_come_after_start_and_before_cancel(self):
         seq,persisted,children=s1_rebuild_sequence()
@@ -9776,5 +9968,215 @@ class T10S1MutantKillers(unittest.TestCase):
                              fixture_readback=readback,probe=Probe())
         self.assertEqual(calls,[('rebuild','Owned'),('ready',True),('host_ended',),('stopped',)])
         self.assertEqual(seen,{'invariants':frozenset({'CTL'}),'index':frozenset({'CTL'})})
+
+# ---- M4-T10 S1 fix round 2: clause (3) ends CANCELLED with its record (T10S1-R-302), the defensive guards (T10S1-R-404),
+# and one test per surviving reviewer mutant of round 2 (T10S1-R-401: M-F01, F02, F04, F05, F06, F07, F12, F15, F16). ----
+class T10S1Fix2(unittest.TestCase):
+    """Fix round 2 of M4-T10 S1, synthetic facts and hosts: clause (3) needs the control Run CANCELLED with its cancel
+    workspace record (T10S1-R-302, as the debug gate does); the defensive guards and the docstring (T10S1-R-404); the
+    reviewer mutants that survived round 1's tests, each killed by one test here (T10S1-R-401; the table is
+    .hoh-dev/self-tests/m4t10/s1/fix2/mutants.tsv)."""
+    REGISTER=T10S1Probe.REGISTER;golden=T10S1Probe.golden;standin=T10S1Probe.standin;probe=T10S1Probe.probe
+    ledger=T10S1Probe.ledger;select=T10S1Probe.select;full_run=T10S1Probe.full_run;record_gits=T10S1Probe.record_gits
+    server=T10S1Deadlines.server
+    def judge(self,seq,persisted,children):
+        import scale_judge
+        return scale_judge.rebuild_control_clause(seq,persisted,children)
+    def bare(self,fake):
+        import scale_probe
+        from deadline import now
+        return scale_probe.Probe(now()+1000,fake.readback(),golden=self.golden())
+    def test_s1_clause_3_needs_the_control_run_cancelled_with_its_workspace_record(self):
+        # T10S1-R-302 (as the debug gate's `cancelled`): a Run still CANCEL_REQUESTED at the stopped clone, or no cancel
+        # workspace record, FAILs clause (3): with no record the children half judges nothing (none would pass, any git
+        # would fail), and a Run that stayed CANCEL_REQUESTED never ran its cancel to its end (REQ-043: CANCELLED is
+        # written with the record, in one transaction; only a live process group of the Run keeps CANCEL_REQUESTED, and
+        # the control Run has no Attempt).
+        seq,persisted,children=s1_rebuild_sequence()
+        self.assertEqual(self.judge(seq,persisted,children)['status'],'PASS')
+        for change,why in (({'state':'CANCEL_REQUESTED'},'still CANCEL_REQUESTED'),({'workspace_records':[]},'no record')):
+            seq,persisted,children=s1_rebuild_sequence();persisted.update(change)
+            got=self.judge(seq,persisted,children)
+            self.assertEqual((got['status'],got['reason']),('FAIL','CONTROL_NOT_CANCELLED'),why)
+            self.assertEqual((got['run_id'],got['state'],got['workspace_records']),
+                             ('ctl-1',persisted['state'],len(persisted['workspace_records'])),got)
+        for bad in (None,'record',{'head':S1_HEAD}):
+            seq,persisted,children=s1_rebuild_sequence();persisted['workspace_records']=bad
+            self.assertEqual(self.judge(seq,persisted,children)['reason'],'OBSERVATION_INVALID',bad)
+        seq,persisted,children=s1_rebuild_sequence();del persisted['workspace_records']
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'OBSERVATION_INVALID')
+    def test_s1_clause_3_needs_as_many_fixture_run_ids_as_the_manifest_counts(self):
+        # T10S1-R-404: the manifest's Run ids must be as many as its Run count (the list is what proves the control Run's
+        # id no fixture Run's): a short or a long list, or none, proves nothing.
+        _seq,persisted,_children=s1_rebuild_sequence()
+        for ids in (persisted['fixture_run_ids'][:-1],persisted['fixture_run_ids']+['run-extra'],None,'runs'):
+            seq,persisted,children=s1_rebuild_sequence();persisted['fixture_run_ids']=ids
+            got=self.judge(seq,persisted,children)
+            self.assertEqual((got['status'],got['reason']),('FAIL','CONTROL_RUN_NOT_NEW'),ids and len(ids))
+    def test_s1_explain_refuses_a_register_entry_without_searches_or_indexes(self):
+        # T10S1-R-404: a register entry that names no SEARCH line or no index (a tampered register) judges nothing.
+        import scale_judge
+        plans={s:list(e['searches']) for s,e in S1_REGISTER.items()}
+        self.assertEqual(scale_judge.explain_clause(plans,S1_REGISTER)['status'],'PASS')
+        for entry in ({'sql':'SELECT run','indexes':[],'searches':[]},
+                      {'sql':'SELECT run','searches':['SEARCH t USING INDEX ix (k=?)']},
+                      {'sql':'SELECT run','indexes':['ix']},
+                      {'sql':'SELECT run','indexes':['ix'],'searches':['']},
+                      dict(S1_REGISTER['TimelineRun'],searches=[None]),'entry'):
+            got=scale_judge.explain_clause(plans,dict(S1_REGISTER,TimelineRun=entry))
+            self.assertEqual((got['status'],got['reason'],got['statement']),('FAIL','OBSERVATION_INVALID','TimelineRun'),
+                             (entry,got))
+    def test_s1_every_socket_wait_is_clamped_to_what_is_left_of_the_part_bound(self):
+        # M-F01, M-F16: the socket timeout is set again right before the headers are read and before each body chunk,
+        # each time to what is left of the part's bound: never more than the time before, at most REQUEST_S. The socket
+        # is wrapped after the request was written, so every clamp the exchange makes from there is seen here.
+        import http.client,scale_probe
+        from deadline import Deadline
+        from unittest import mock
+        timeouts=[]
+        def chunked(conn,stop):
+            with conn:
+                conn.recv(65536)
+                conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n')
+                for part in (b'{',b'"x":1',b'}'):
+                    if stop.is_set():return
+                    try:conn.sendall(b'%x\r\n'%len(part)+part+b'\r\n')
+                    except OSError:return
+                    time.sleep(0.06)
+                try:conn.sendall(b'0\r\n\r\n')
+                except OSError:pass
+        class Sock:
+            def __init__(self,sock):self.sock=sock
+            def settimeout(self,t):timeouts.append(t);return self.sock.settimeout(t)
+            def __getattr__(self,name):return getattr(self.sock,name)
+        class Conn(http.client.HTTPConnection):
+            def request(self,method,url,body=None,headers=None,*,encode_chunked=False):
+                super().request(method,url,body,headers,encode_chunked=encode_chunked)
+                self.sock=Sock(self.sock)
+        host=self.server(chunked)
+        with mock.patch.object(http.client,'HTTPConnection',Conn):
+            got=scale_probe.exchange(host,'GET','/v1/runs/x',Deadline.after(2.0))
+        self.assertEqual((got['status'],got['body'],got.get('error')),(200,{'x':1},None),got)
+        # one before the headers, one before each of the three chunks, one before the last (empty) read
+        self.assertEqual(len(timeouts),3+2,got)
+        self.assertEqual(timeouts,sorted(timeouts,reverse=True),timeouts)
+        self.assertLessEqual(timeouts[0],scale_probe.REQUEST_S)
+    def test_s1_an_answer_completed_after_its_bound_is_kept_and_late(self):
+        # M-F02: an answer whose body arrives after its part's bound (within the floor of a socket wait, raised for
+        # the test) is kept with its status and marked late; clause (3) fails on that entry.
+        import scale_judge,scale_probe
+        from deadline import Deadline
+        from unittest import mock
+        def late_body(conn,stop):
+            with conn:
+                conn.recv(65536);time.sleep(0.1)
+                try:conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n')
+                except OSError:return
+                time.sleep(0.35)   # the headers before the bound (0.4 s), the body after it
+                try:conn.sendall(b'{}')
+                except OSError:pass
+        host=self.server(late_body)
+        with mock.patch.object(scale_probe,'READ_FLOOR_S',0.5):
+            got=scale_probe.exchange(host,'GET','/v1/runs/x',Deadline.after(0.4))
+        self.assertEqual((got['status'],got['late'],got['body']),(200,True,{}),got)
+        self.assertIn('after its bound',got['error'])
+        seq,persisted,children=s1_rebuild_sequence();seq[0].update(scale_probe.answer('getRun',got))
+        self.assertEqual(scale_judge.rebuild_control_clause(seq,persisted,children)['reason'],'PROBE_TRUNCATED')
+    def test_s1_a_stopped_part_that_did_not_complete_cuts_clauses_4_and_5_short(self):
+        # M-F04: the stopped part not completed (its failure recorded), every other part whole, cuts clauses (4) and
+        # (5) short: no PASS on the facts of a probe that did not finish.
+        import scale_judge,scale_probe
+        from unittest import mock
+        fake=S1FakeHost(self);p=self.full_run(fake)
+        raw=json.loads(json.dumps(p.raw()))
+        with mock.patch.object(scale_judge,'QUERY_MIN_SAMPLES',5):
+            self.assertEqual({k:v['status'] for k,v in scale_probe.clauses(raw).items()},
+                             {'rebuild_control':'PASS','query_p95':'PASS','paging':'PASS','explain':'PASS'})
+            raw['probe.json']['done']['stopped']=False
+            got=scale_probe.clauses(raw)
+        self.assertEqual([(got[k]['status'],got[k]['reason']) for k in ('paging','query_p95')],
+                         [('FAIL','PROBE_TRUNCATED')]*2,got)
+    def test_s1_a_late_inputs_answer_is_recorded_and_cuts_the_ready_part_short(self):
+        # M-F05: an input page answered after the part's bound (late) is a recorded failure like a dropped one: the part
+        # ends there, its facts incomplete, so clauses (4) and (5) count it cut short.
+        import scale_judge,scale_probe
+        from unittest import mock
+        real=scale_probe.exchange
+        def late(host,method,path,bound,body=None):
+            got=real(host,method,path,bound,body)
+            if '/inputs?watermark=' in path:got.update(late=True,error='answered after its bound')   # the fixture Run pages
+            return got
+        fake=S1FakeHost(self);fake.rebuilding=False
+        p=self.bare(fake)
+        with mock.patch.object(scale_probe,'exchange',side_effect=late),mock.patch.object(scale_judge,'QUERY_MIN_SAMPLES',5):
+            p.ready(fake.host,True)
+        self.assertEqual([(f['part'],f['path'].split('?')[0]) for f in p.failures],[('ready','/v1/runs/run-1/inputs')],p.failures)
+        self.assertEqual(p.inputs,[]);self.assertIs(p.done['ready'],False)
+        raw=json.loads(json.dumps(p.raw()));raw['probe.json']['done']['stopped']=True
+        got=scale_probe.clauses(raw)
+        self.assertEqual([(got[k]['status'],got[k]['reason']) for k in ('paging','query_p95')],[('FAIL','PROBE_TRUNCATED')]*2)
+    def test_s1_a_record_error_naming_a_rev_parse_is_no_way_a_record_ends(self):
+        # M-F06: control.rs ignores a failed rev-parse (`.ok()`): a record whose error names one accounts for no reads,
+        # traced or not (one, or two, rev-parses traced would be exactly what the mutant expects).
+        import scale_judge
+        seq,persisted,_=s1_rebuild_sequence()
+        for n,tail in enumerate(S1_READS[:2]):
+            children=s1_children();children['trace2']['events']=children['trace2']['events'][:1];children['poll']['procs']=[]
+            for i in range(n+1):s1_traced(children,0x725+i,i,S1_READS[i])
+            record=dict(S1_RECORD,error=f'git {" ".join(tail)}: exit status: 128')
+            got=scale_judge.children_clause(seq,'ctl-1',dict(persisted,workspace_records=[record]),children)
+            self.assertEqual((got['status'],got['reason'],got['why']),
+                             ('FAIL','CONTROL_CHILD','a workspace record without its git reads'),(tail,got))
+    def test_s1_a_record_whose_ls_files_or_status_failed_keeps_the_reads_before_it(self):
+        # M-F07: a record with an error expects the reads up to the git its error names: four when ls-files failed, five
+        # when status did (never a fixed three); one read fewer or one more traced is not that record.
+        import scale_judge
+        seq,persisted,_=s1_rebuild_sequence()
+        for n in (4,5):
+            children=s1_children();children['trace2']['events']=children['trace2']['events'][:1];children['poll']['procs']=[]
+            for i in range(n):s1_traced(children,0x730+i,i,S1_READS[i])
+            record={'head':S1_HEAD,'head_tree':'a'*40,'diff_sha256':'d',
+                    'error':f'git {" ".join(S1_READS[n-1])}: exit status: 128'}
+            got=scale_judge.children_clause(seq,'ctl-1',dict(persisted,workspace_records=[record]),children)
+            self.assertEqual((got['status'],len(got.get('gits') or [])),('PASS',n),n)
+            fewer=json.loads(json.dumps(children))
+            fewer['trace2']['events']=[e for e in fewer['trace2']['events'] if not e['sid'].endswith(f'P{0x730+n-1:08x}')]
+            self.assertEqual(scale_judge.children_clause(seq,'ctl-1',dict(persisted,workspace_records=[record]),fewer)['reason'],'CONTROL_CHILD')
+            more=json.loads(json.dumps(children));s1_traced(more,0x73f,9,S1_READS[n] if n<5 else ['fetch'])
+            self.assertEqual(scale_judge.children_clause(seq,'ctl-1',dict(persisted,workspace_records=[record]),more)['reason'],'CONTROL_CHILD')
+    NOTICE=OutboxInvariants.NOTICE;write=OutboxInvariants.write;settle=OutboxInvariants.settle
+    store=T10S1ReadbackExclusion.store;control=T10S1ReadbackExclusion.control;run_all=T10S1ReadbackExclusion.run_all
+    UI=T10S1ReadbackExclusion.UI
+    def test_s1_an_outbox_row_of_the_control_run_naming_an_old_event_stays_compared(self):
+        # M-F12: only an outbox row whose event is new too (event_seq above H) leaves the comparison, even when the
+        # events table says that old event is the control Run's: a row of the fixture's seq range is a change of a
+        # fixture row's neighbour and fails the invariants.
+        import candidate_readback
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db);self.control(db)
+        self.write(db,"UPDATE events SET run_id='CTL' WHERE seq=2",
+                   "INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,role_epoch,payload_json,state) "
+                   "VALUES ('CTL/old',2,'CTL','runtime',1,'{}','ACKED')")
+        (bad,facts),_ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+        self.assertIn(('BACKFILL_INVARIANT','outbox.new.CTL/old'),[(b['code'],b['field']) for b in bad],bad)
+        self.assertEqual(facts['control']['outbox'],['CTL/notice'])
+    def test_s1_an_accepted_pause_after_the_first_cancel_try_fails_as_command_order(self):
+        # M-F15: the accepted PauseRun try, not only its first, comes before the first CancelRun try. The interleaved
+        # sequence here passes each command's own tries (one STALE, a getRun, 202 at the revision read again); the
+        # clause names it a command-order failure, not an unsettled pause.
+        stale=lambda e,**k:dict(e,status=409,code='STALE_REVISION',command_id='cmd-stale',**k)
+        seq,persisted,children=s1_rebuild_sequence()
+        # Pause's first try (409), Cancel's first try (409), the getRun both retry at, Pause accepted, Cancel accepted.
+        seq[6:10]=[stale(seq[6]),stale(seq[9]),dict(seq[8],revision=3),
+                   dict(seq[6],command_id='cmd-PauseRun',expected_revision=3),
+                   dict(seq[9],command_id='cmd-CancelRun',expected_revision=3)]
+        got=self.judge(seq,persisted,children)
+        self.assertEqual((got['status'],got['reason'],got['why']),('FAIL','CONTROL_STATUS','command order'),got)
+        # The same tries in their order (both of Pause, then Cancel after a settling read) pass.
+        seq,persisted,children=s1_rebuild_sequence()
+        seq[6:10]=[stale(seq[6]),dict(seq[7],revision=3),dict(seq[6],expected_revision=3),
+                   dict(seq[8],state='PAUSED',revision=4),dict(seq[9],expected_revision=4)]
+        self.assertEqual(self.judge(seq,persisted,children)['status'],'PASS')
 
 if __name__=='__main__':unittest.main()
