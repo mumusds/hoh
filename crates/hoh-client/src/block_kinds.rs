@@ -54,13 +54,30 @@ pub fn block_identity(project_id: &str, seq: i64, kind: BlockKind, payload: &Val
     format!("event:{project_id}:{seq}:0")
 }
 
-/// Every block an event of `kind` with `payload` gives, in its payload's order (DC-T05S5A-FIX1 rule 6).
+/// Every block an event of `kind` with `payload` gives, in its payload's order (M4-T05 S5a DC-T05S5A-FIX1 rule 6): a
+/// task event that names no task but lists `tasks` (`plan.imported`) gives one `entity:task:<task_id>` per listed
+/// task, the same block its later `task.*` events give; every other event gives its one [`block_identity`].
 pub fn block_identities(
     project_id: &str,
     seq: i64,
     kind: BlockKind,
     payload: &Value,
 ) -> Vec<String> {
+    let named = |key: &str| payload[key].as_str().is_some_and(|s| !s.is_empty());
+    if kind == BlockKind::Task
+        && !named("block_id")
+        && !named("task_id")
+        && let Some(tasks) = payload["tasks"].as_array()
+    {
+        let ids: Vec<String> = tasks
+            .iter()
+            .filter_map(|t| t["task_id"].as_str().filter(|id| !id.is_empty()))
+            .map(|id| format!("entity:task:{id}"))
+            .collect();
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
     vec![block_identity(project_id, seq, kind, payload)]
 }
 
