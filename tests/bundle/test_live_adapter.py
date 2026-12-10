@@ -5,7 +5,7 @@ native sessions of its bindings is ever a PASS; TEST-021-07 is v1 only: not run 
 under v1. No agent and no cargo is ever run: every program the script finds is this test's own, the registered agent
 snapshot C' included (a directory of fake launchers with a stand-in `tools/agent_snapshot.py verify`; docs/adr/ADR-045.md
 decisions 2, 3, 5-7: the binding, the use lock, E-live, TEST-014-05's row and the doctor post-assertion)."""
-import hashlib,json,os,re,shlex,shutil,subprocess,sys,tempfile,unittest
+import hashlib,json,os,re,shlex,shutil,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from helpers import ROOT,install_m4_stand_in,own_python
 
@@ -127,6 +127,15 @@ class Harness(unittest.TestCase):
         p=(where or self.bin)/name;p.write_text(f'#!/bin/sh\n{body}\n');p.chmod(0o755);return p
     def agent(self,name):return str(self.snap/'bin'/name)
     def run_script(self,agents=('claude','codex','pi'),verdicts=None,root=False,env=None,files=None,snapshot=True,status=None):
+        p=subprocess.run([shutil.which('bash'),str(self.root/'scripts/product/adapter-live.sh')],capture_output=True,text=True,
+                         env=self.script_env(agents,verdicts,root,env,files,snapshot,status),timeout=60)
+        results={}
+        for line in (self.ev/'test-results.jsonl').read_text().splitlines():
+            row=json.loads(line);results[row['test_id']]=row
+        calls=[json.loads(l) for l in self.calls.read_text().splitlines()] if self.calls.exists() else []
+        return p,results,[c for c in calls if 'verification_live' in c['argv']]
+    def script_env(self,agents=('claude','codex','pi'),verdicts=None,root=False,env=None,files=None,snapshot=True,status=None):
+        """The fakes run_script installs and the environment it runs the script under."""
         for name in ['claude','codex','pi']:(self.snap/'bin'/name).unlink(missing_ok=True)
         (self.bin/'id').unlink(missing_ok=True)
         # The snapshot's launchers answer the status commands as a logged-in CLI does.
@@ -159,13 +168,7 @@ class Harness(unittest.TestCase):
               'CALLS':str(self.calls),'FAKE_VERDICTS':json.dumps(given),'FAKE_FILES':json.dumps(caller_files),
               'VERIFY_CALLS':str(self.verify_calls)}
         if snapshot:base['HOH_AGENT_SNAPSHOT']=str(self.snap)
-        p=subprocess.run([shutil.which('bash'),str(self.root/'scripts/product/adapter-live.sh')],capture_output=True,text=True,
-                         env=base|(env or {}),timeout=60)
-        results={}
-        for line in (self.ev/'test-results.jsonl').read_text().splitlines():
-            row=json.loads(line);results[row['test_id']]=row
-        calls=[json.loads(l) for l in self.calls.read_text().splitlines()] if self.calls.exists() else []
-        return p,results,[c for c in calls if 'verification_live' in c['argv']]
+        return base|(env or {})
     def all_calls(self):return [json.loads(l) for l in self.calls.read_text().splitlines()] if self.calls.exists() else []
     def candidate(self,block=True,**changes):
         """A candidate whose frozen environment carries the snapshot block the stand-in verify agrees with (decision 3),
@@ -688,6 +691,72 @@ class AdapterLiveS2d0(Harness):
         self.assertIn('HOH_A\nB',record['env_removed_hoh'])
         blob=(self.ev/'agent-snapshot.json').read_text()+(self.ev/'test-results.jsonl').read_text()+p.stdout+p.stderr
         self.assertNotIn('VALUE-NL',blob,'names only, never values')
+
+# Appended to the stand-in cargo: the scenario FAKE_HOLD names (its directory is FAKE_HOLD_DIR) reports that it runs,
+# with its TMPDIR, its ignored INT/QUIT and its stdin, waits for the test's release (30 s at most), then writes into its
+# TMPDIR as a scenario still running after the script was interrupted would, and reports whether it could.
+HOLD_CARGO=r"""
+if os.environ.get('FAKE_HOLD')==agent:
+    import time
+    hold=os.environ['FAKE_HOLD_DIR']
+    ignored=int(next(l for l in open('/proc/self/status') if l.startswith('SigIgn:')).split()[1],16)
+    open(os.path.join(hold,'facts.json'),'w').write(json.dumps({'tmpdir':os.environ['TMPDIR'],'stdin':os.readlink('/proc/self/fd/0'),
+        'int_ignored':bool(ignored&1<<1),'quit_ignored':bool(ignored&1<<2)}))
+    open(os.path.join(hold,'ready'),'w').close()
+    deadline=time.monotonic()+30
+    while not os.path.exists(os.path.join(hold,'release')) and time.monotonic()<deadline:time.sleep(0.05)
+    try:
+        open(os.path.join(os.environ['TMPDIR'],'late-write'),'w').write('written after the signal')
+        wrote='wrote'
+    except OSError as e:
+        wrote=type(e).__name__
+    open(os.path.join(hold,'done'),'w').write(wrote)
+"""
+
+class AdapterLiveInterrupted(Harness):
+    """S2C-R-106: a TERM or HUP ends the script at once while a scenario may still write in the E-live TMPDIR; the
+    script keeps that directory and names it on stderr instead of removing it. A normal exit still removes it by its
+    exact path (test_017_02_s2d0_the_scenarios_tmpdir_is_short_and_check_owned_whatever_the_evidence_directory)."""
+    def wait_for(self,path:Path,seconds=30):
+        deadline=time.monotonic()+seconds
+        while not path.exists():
+            self.assertLess(time.monotonic(),deadline,f'{path.name} never appeared')
+            time.sleep(0.05)
+        return path
+    def test_053_05_low11_r106_an_interrupted_run_keeps_and_names_its_e_live_tmpdir(self):
+        with (self.root/'cargo.py').open('a') as f:f.write(HOLD_CARGO)
+        for sig,code in ((signal.SIGTERM,143),(signal.SIGHUP,129)):
+            with self.subTest(signal=sig.name):
+                self.fresh()
+                hold=self.root/f'hold-{sig.name}';hold.mkdir()
+                env=self.script_env()|{'FAKE_HOLD':'claude','FAKE_HOLD_DIR':str(hold)}
+                with (hold/'stderr').open('w') as err:
+                    p=subprocess.Popen([shutil.which('bash'),str(self.root/'scripts/product/adapter-live.sh')],
+                                       stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=err,env=env)
+                rc=None
+                try:
+                    self.wait_for(hold/'ready')
+                    os.kill(p.pid,sig)
+                    try:
+                        rc=p.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        self.fail(f'the script did not end within 10 s of SIG{sig.name}: it waited for the scenario')
+                finally:
+                    (hold/'release').touch()
+                    self.wait_for(hold/'done')
+                    if p.poll() is None:p.kill()
+                    p.wait(timeout=10);p.stdin.close()
+                facts=json.loads((hold/'facts.json').read_text());tmpdir=Path(facts['tmpdir'])
+                stderr=(hold/'stderr').read_text()
+                self.assertEqual(tmpdir.parent,self.root/'.cache'/'hoh-live')
+                self.assertTrue(tmpdir.is_dir(),'an interrupted run keeps the E-live TMPDIR')
+                self.assertEqual((hold/'done').read_text(),'wrote','the scenario still writes in its TMPDIR after the signal')
+                self.assertIn(f'kept the E-live TMPDIR {tmpdir} ',stderr,'and names it by its exact path')
+                self.assertEqual(rc,code,stderr)
+                # The scenario is still what it was: INT and QUIT reach it (a terminal's ^C still stops it) and it reads
+                # the script's stdin, not the /dev/null an asynchronous list gets by default.
+                self.assertFalse(facts['int_ignored'] or facts['quit_ignored'],facts)
+                self.assertTrue(facts['stdin'].startswith('pipe:'),facts['stdin'])
 
 PUBLIC_TEST='crates/hoh-app/tests/public_streams_live.rs::public_streams_live_three_agents_detach_cancel'
 PUBLIC_ARGV=['test','-p','hoh-app','--locked','--test','public_streams_live','--','--ignored','--exact',
