@@ -1352,30 +1352,63 @@ async fn a_developers_completed_result_is_frozen_accepted_and_settled_in_one_com
             )?,
             "integer"
         );
-        // The round's verifier tasks are dispatched by the Runtime (decision 10); each attempt's start delivers its
-        // handoff in its RUNNING commit: the message ACKED, a handoffs row DELIVERED whose package object is the
-        // message's package (decision 9).
+        // The round's verifier tasks are dispatched by the Runtime (decision 10). A verifier attempt's start that gets
+        // as far as RUNNING delivers its handoff in that commit: the message ACKED, a handoffs row DELIVERED whose
+        // package object is the message's package (decision 9). A start that fails before that delivers nothing and
+        // leaves the message PENDING: the attempt fails transiently and the task's next attempt is dispatched again,
+        // which delivers it (ADR-020 decision 3; one `handoffs` row per message). The reviewer's first start is made
+        // to fail here, as on a loaded machine a start can fail (FLAKE-36), so each handoff is waited for by its
+        // message and read by the attempt whose start delivered it, never by an attempt's leaving PREPARED/STARTING,
+        // which a failed start does too.
         let round = format!("{id}/round/1");
+        let mut by_reviewer = None;
         for role in ["qa", "reviewer"] {
-            let attempt = format!("{round}/task/{role}/attempt-1");
-            until(
+            let task = format!("{round}/task/{role}");
+            let handoff = format!("{round}/verify/{role}");
+            if let Err(e) = until(
                 &project,
-                &format!("SELECT count(*) FROM attempts WHERE attempt_id = '{attempt}' AND state != 'PREPARED' AND state != 'STARTING'"),
-                "1",
+                &format!("SELECT state FROM outbox WHERE message_id = '{handoff}'"),
+                "ACKED",
                 limit,
             )
-            .await?;
-            let handoff = format!("{round}/verify/{role}");
-            assert_eq!(
-                state(&format!("SELECT state FROM outbox WHERE message_id = '{handoff}'"))?,
-                "ACKED",
-                "{role}"
-            );
+            .await
+            {
+                return Err(format!(
+                    "{role}: no start of its task delivered its handoff ({e}); its attempts: {}",
+                    state(&format!(
+                        "SELECT group_concat(attempt_id || ' ' || state || '/' || coalesce(failure_reason, ''), '; ') \
+                         FROM attempts WHERE task_id = '{task}'"
+                    ))?
+                )
+                .into());
+            }
             assert_eq!(
                 state(&format!(
                     "SELECT from_role || ':' || to_role || ':' || state FROM handoffs WHERE handoff_id = '{handoff}'"
                 ))?,
                 format!("runtime:{role}:DELIVERED")
+            );
+            // The attempt whose start delivered it: the first of its task to get as far as RUNNING, in whose commit
+            // its delivery and its move to RUNNING were written together, nothing of another commit between them.
+            let by = state(&format!(
+                "SELECT json_extract(payload_json, '$.attempt_id') FROM events WHERE kind = 'handoff.delivered' \
+                 AND json_extract(payload_json, '$.handoff_id') = '{handoff}' ORDER BY seq LIMIT 1"
+            ))?;
+            assert!(by.starts_with(&format!("{task}/attempt-")), "{role}: by {by}");
+            assert_eq!(
+                state(&format!("SELECT count(*) FROM events WHERE event_id IN ('{by}/handoff', '{by}/RUNNING')"))?,
+                "2",
+                "{role}: {by}'s delivery and its RUNNING"
+            );
+            assert_eq!(
+                state(&format!(
+                    "SELECT count(*) FROM events WHERE seq BETWEEN \
+                     (SELECT min(seq) FROM events WHERE event_id IN ('{by}/handoff', '{by}/RUNNING')) AND \
+                     (SELECT max(seq) FROM events WHERE event_id IN ('{by}/handoff', '{by}/RUNNING')) \
+                     AND substr(event_id, 1, length('{by}/')) <> '{by}/'"
+                ))?,
+                "0",
+                "{role}: {by}'s delivery is not in its RUNNING commit"
             );
             let object = state(&format!(
                 "SELECT a.path FROM handoffs h JOIN artifacts a ON a.artifact_id = h.package_artifact_id \
@@ -1386,7 +1419,30 @@ async fn a_developers_completed_result_is_frozen_accepted_and_settled_in_one_com
                 "SELECT payload_json FROM outbox WHERE message_id = '{handoff}'"
             ))?)?;
             assert_eq!(package, message["payload"], "{role}");
+            if role == "reviewer" {
+                by_reviewer = Some(by);
+            }
         }
+        // The reviewer's first start failed, as one can under load: nothing started, so nothing was delivered by it,
+        // and the task's next attempt delivered the handoff.
+        let first = format!("{round}/task/reviewer/attempt-1");
+        let refused = state(&format!(
+            "SELECT state || '/' || failure_reason FROM attempts WHERE attempt_id = '{first}'"
+        ))?;
+        assert!(
+            refused.starts_with("FAILED/RUN_DIR_REFUSED: the run directory could not be prepared: "),
+            "{refused}"
+        );
+        assert_eq!(
+            state(&format!("SELECT count(*) FROM events WHERE event_id = '{first}/handoff'"))?,
+            "0",
+            "a start that failed delivered nothing"
+        );
+        assert_ne!(
+            by_reviewer.as_deref(),
+            Some(first.as_str()),
+            "a later attempt of the task delivered the handoff the first left PENDING"
+        );
         R::Ok(())
     }
     .await;
