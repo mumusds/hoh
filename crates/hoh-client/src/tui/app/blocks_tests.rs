@@ -240,6 +240,11 @@ fn answer_jobs(app: &mut App, copied: &mut Vec<(String, String)>) -> usize {
                         Vec::new(),
                     )),
                 },
+                Job::Resolve {
+                    block_id,
+                    need: Need::Probe { .. },
+                    ..
+                } => panic!("{block_id}: a Workspace block names its length and is never probed"),
                 Job::Copy { block_id, source } => {
                     let text = match source {
                         super::blocks::CopySource::Text(text) => text,

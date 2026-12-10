@@ -16,7 +16,7 @@
 use crate::artifact::{BodySegment, get_range};
 use crate::block_action::{
     ActionLayer, Anchor, BlockAction, BlockDescriptor, BlockEffect, BlockKind,
-    MAX_CACHED_BODY_BYTES, Notice, byte_offset_for_grapheme, grapheme_count,
+    MAX_CACHED_BODY_BYTES, MAX_IN_FLIGHT_PAGES, Notice, byte_offset_for_grapheme, grapheme_count,
 };
 use crate::block_cache::{
     BlockList, BodyLoad, BodyRequest, LoadError, LoadEvent, PageReader, PageRequest, ReaderError,
@@ -266,6 +266,9 @@ pub(crate) enum Need {
     },
     /// The row of `task_id` in `GET /v1/runs/{run_id}/tasks`.
     Task { run_id: String, task_id: String },
+    /// The lengths of a Focus block's artifact refs `(artifact_id, sha256)`, in body order: its timeline descriptor
+    /// names no length, so each is probed with one Range request, the total from Content-Range (lead ruling Q3).
+    Probe { refs: Vec<(String, String)> },
 }
 
 /// A read-only job the event loop runs off the draw thread.
@@ -313,6 +316,8 @@ struct Fact {
     need: Option<Need>,
     /// The candidate identity of a resolved evidence block (`evidence_identity_view`).
     identity: Vec<String>,
+    /// Known only from a Focus timeline descriptor: the block's own event, once it comes, replaces it.
+    provisional: bool,
 }
 
 impl Fact {
@@ -350,6 +355,8 @@ pub(crate) struct Blocks {
     pending_search: Option<(String, String)>,
     /// A copy asked before its block's body source was resolved: run once it is.
     pending_copy: BTreeSet<String>,
+    /// Blocks whose read (a length probe or a body's pages) waits for one of the two read slots, oldest first.
+    waiting: Vec<String>,
     jobs: Vec<Job>,
     notes: Vec<String>,
 }
@@ -399,6 +406,7 @@ impl Blocks {
             results: BTreeMap::new(),
             pending_search: None,
             pending_copy: BTreeSet::new(),
+            waiting: Vec::new(),
             jobs: Vec::new(),
             notes: Vec::new(),
         }
@@ -502,17 +510,31 @@ impl Blocks {
             .filter(|r| !r.is_empty())
             .or_else(|| payload["run_id"].as_str())
             .map(str::to_owned);
-        if self.facts.get(&block_id).is_some_and(|f| f.seq >= seq_u) {
+        if self
+            .facts
+            .get(&block_id)
+            .is_some_and(|f| f.seq >= seq_u && !f.provisional)
+        {
             return Some(block_id);
         }
-        let mut fact = self.facts.remove(&block_id).unwrap_or(Fact {
-            kind: block_kind,
-            run_id: run_id.clone(),
-            seq: seq_u,
-            pieces: BTreeMap::new(),
-            need: None,
-            identity: Vec::new(),
-        });
+        // A fact from a Focus descriptor is replaced whole: the event carries the lengths the descriptor did not.
+        let mut fact = match self.facts.remove(&block_id) {
+            Some(fact) if !fact.provisional => fact,
+            replaced => {
+                if replaced.is_some() {
+                    self.waiting.retain(|id| *id != block_id);
+                }
+                Fact {
+                    kind: block_kind,
+                    run_id: run_id.clone(),
+                    seq: seq_u,
+                    pieces: BTreeMap::new(),
+                    need: None,
+                    identity: Vec::new(),
+                    provisional: false,
+                }
+            }
+        };
         fact.seq = seq_u;
         if fact.run_id.is_none() {
             fact.run_id = run_id;
@@ -618,10 +640,86 @@ impl Blocks {
             },
             body_len,
         );
+        // The same version a Focus descriptor gave first: its length is known now (an unread body only).
+        self.list.set_body_len(&block_id, seq_u, body_len);
         self.list.reader_mut().bind(&block_id, seq_u, pieces);
         self.unresolved.remove(&block_id);
         self.facts.insert(block_id.clone(), fact);
         Some(block_id)
+    }
+
+    /// A block the Focus shows: one timeline descriptor of the attached Run. A block the Workspace's events already
+    /// gave stays as they gave it. One they have not given yet is known from its descriptor when its body is in
+    /// artifacts: its refs, whose lengths the descriptor does not carry, are probed only once it is opened (lead ruling
+    /// Q3). A body the descriptor does not carry at all (inline text, a handoff's payload) waits for its event, and
+    /// the row has no block actions until then. Returns the identity when the row is a block.
+    pub(crate) fn observe_descriptor(
+        &mut self,
+        descriptor: &hoh_core::persistence::BlockDescriptor,
+    ) -> Option<String> {
+        let kind = crate::block_kinds::classify(&descriptor.kind, &Value::Null)?;
+        let block_id = descriptor.block_id.clone();
+        if self.knows(&block_id) {
+            return Some(block_id);
+        }
+        if !matches!(kind, BlockKind::Message | BlockKind::Tool) {
+            return None;
+        }
+        let refs: Vec<(String, String)> = descriptor
+            .refs
+            .iter()
+            .filter(|r| r.ref_type == "artifact")
+            .filter_map(|r| Some((r.id.clone(), r.sha256.clone()?)))
+            .collect();
+        let seq = u64::try_from(descriptor.seq).ok()?;
+        if refs.is_empty() || block_id.is_empty() {
+            return None;
+        }
+        self.list.upsert(
+            BlockDescriptor {
+                block_id: block_id.clone(),
+                kind,
+                run_id: descriptor.run_id.clone(),
+                seq,
+            },
+            0,
+        );
+        self.list.reader_mut().bind(&block_id, seq, Vec::new());
+        self.facts.insert(
+            block_id.clone(),
+            Fact {
+                kind,
+                run_id: descriptor.run_id.clone(),
+                seq,
+                pieces: BTreeMap::new(),
+                need: Some(Need::Probe { refs }),
+                identity: Vec::new(),
+                provisional: true,
+            },
+        );
+        self.knows(&block_id).then_some(block_id)
+    }
+
+    /// Reads out now: the bounded list's pages and the length probes. Together never more than two.
+    fn reads_in_flight(&self) -> usize {
+        self.list.in_flight().len()
+            + self
+                .resolving
+                .iter()
+                .filter(|id| {
+                    self.facts
+                        .get(*id)
+                        .is_some_and(|f| matches!(f.need, Some(Need::Probe { .. })))
+                })
+                .count()
+    }
+
+    /// Start the reads that waited for a slot, oldest first, while a slot is free.
+    fn start_waiting(&mut self) {
+        while self.reads_in_flight() < MAX_IN_FLIGHT_PAGES && !self.waiting.is_empty() {
+            let id = self.waiting.remove(0);
+            self.load(&id);
+        }
     }
 
     /// Select `block_id` (a click, or Up/Down through the view's order). The folding of every block is kept.
@@ -661,6 +759,24 @@ impl Blocks {
         let Some(fact) = self.facts.get(block_id) else {
             return;
         };
+        let probe = matches!(fact.need, Some(Need::Probe { .. }));
+        let page = fact.need.is_none()
+            && !fact.binary()
+            && matches!(
+                self.list.body_load(block_id),
+                Some(BodyLoad::Idle | BodyLoad::Failed(_))
+            )
+            && fact.body_len() <= MAX_CACHED_BODY_BYTES as u64;
+        if ((probe && !self.resolving.contains(block_id)) || page)
+            && self.reads_in_flight() >= MAX_IN_FLIGHT_PAGES
+        {
+            // Two reads are out: this one waits for a slot (lead ruling Q3: within the 2-in-flight bound).
+            if !self.waiting.iter().any(|id| id == block_id) {
+                self.waiting.push(block_id.to_owned());
+            }
+            return;
+        }
+        self.waiting.retain(|id| id != block_id);
         if let Some(need) = fact.need.clone() {
             if !self.resolving.contains(block_id) {
                 self.unresolved.remove(block_id);
@@ -879,6 +995,7 @@ impl Blocks {
                 LoadEvent::Discarded { .. } => {}
             }
         }
+        self.start_waiting();
         changed
     }
 
@@ -891,12 +1008,19 @@ impl Blocks {
                 result,
             } => {
                 self.resolving.remove(&block_id);
-                let Some(fact) = self.facts.get_mut(&block_id).filter(|f| f.seq == seq) else {
+                // A result for a version since replaced, or for a block its own event gave meanwhile, is dropped.
+                let Some(fact) = self
+                    .facts
+                    .get_mut(&block_id)
+                    .filter(|f| f.seq == seq && f.need.is_some())
+                else {
+                    self.start_waiting();
                     return;
                 };
                 match result {
                     Ok((pieces, identity)) => {
                         fact.need = None;
+                        fact.provisional = false;
                         fact.identity = identity;
                         fact.pieces = pieces.into_iter().map(|p| (p.offset(), p)).collect();
                         let len = usize::try_from(fact.body_len()).unwrap_or(usize::MAX);
@@ -921,6 +1045,7 @@ impl Blocks {
                         self.unresolved.insert(block_id, LoadError::Reader(error));
                     }
                 }
+                self.start_waiting();
             }
             JobDone::Copied { block_id, lines } => {
                 self.results.insert(block_id, lines);
@@ -991,6 +1116,12 @@ impl Blocks {
                     .lines()
                     .map(|l| format!("  {l}")),
             );
+        } else if self.waiting.iter().any(|id| id == block_id) {
+            rows.push("  等待读取槽位（同时最多 2 个读取）".to_owned());
+        } else if matches!(fact.need, Some(Need::Probe { .. }))
+            && !self.resolving.contains(block_id)
+        {
+            rows.push("  未读取 · Enter 展开（先探测长度）".to_owned());
         } else if self.resolving.contains(block_id) || fact.need.is_some() {
             rows.push("  解析中（只读查询）".to_owned());
         } else if fact.binary() {
@@ -1087,6 +1218,7 @@ pub(crate) fn run_job(
                     sha256s,
                 } => resolve_evidence(host, &run_id, &evidence_id, &sha256s),
                 Need::Task { run_id, task_id } => resolve_task(host, &run_id, &task_id),
+                Need::Probe { refs } => resolve_probe(host, &refs),
             },
         },
         Job::Copy { block_id, source } => {
@@ -1212,6 +1344,29 @@ fn resolve_evidence(
         kind: ReaderErrorKind::UnexpectedResponse,
         detail: "evidence cursor did not end".to_owned(),
     })
+}
+
+/// A Focus block's segments: each artifact ref probed once for its length (one `Range: bytes=0-0` each, one after the
+/// other), laid end to end in the order the descriptor names them. A public message or tool body is text.
+fn resolve_probe(
+    host: &HostInfo,
+    refs: &[(String, String)],
+) -> Result<(Vec<Piece>, Vec<String>), ReaderError> {
+    let mut pieces = Vec::with_capacity(refs.len());
+    let mut offset = 0u64;
+    for (artifact_id, sha256) in refs {
+        let len = crate::artifact::probe_length(host, artifact_id, sha256)
+            .map_err(|failure| failure.reader())?;
+        pieces.push(Piece::Segment(BodySegment {
+            artifact_id: artifact_id.clone(),
+            sha256: sha256.clone(),
+            first_offset: offset,
+            len,
+            text: true,
+        }));
+        offset = offset.saturating_add(len);
+    }
+    Ok((pieces, Vec::new()))
 }
 
 /// The row of `task_id` from `GET /v1/runs/{run_id}/tasks`, as its public JSON text.
