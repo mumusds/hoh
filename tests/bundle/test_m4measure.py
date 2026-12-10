@@ -8558,4 +8558,332 @@ class T10S1ReadbackExclusion(unittest.TestCase):
         for bad in ({''},{None},set()):
             with self.assertRaises(ValueError):candidate_readback.sql_ids(bad)
 
+class S1FakeHost:
+    """A stand-in for the release host's HTTP API (synthetic events; no product host): getRun with its index status,
+    the run commands, both timeline routes and the inputs route, with CR-044's 503 while rebuilding. Pages hold at most
+    PAGE items (a continuation cursor like the product's window), every request logged in order."""
+    PAGE=4
+    def __init__(self,case,ready_after=None,fail=False,delay=0.0):
+        import http.server,threading,urllib.parse
+        self.events=[];self.rebuilding=True;self.ready_after=ready_after;self.fail=fail;self.delay=delay
+        self.log=[];self.control={};self.getruns=0;self.watermark=0;self.settle_after=1
+        seq=0
+        for r in range(1,7):
+            run=f'run-{r}'
+            for n in (1,2):
+                for k in range(5):
+                    seq+=1;self.events.append((seq,run,'adapter.item',{'attempt_id':f'{run}/a{n}'} if k<3 else {}))
+                seq+=1;self.events.append((seq,run,'iteration.completed',{'iteration':n}))
+            seq+=1;self.events.append((seq,run,'run.failed',{}))
+        self.watermark=seq
+        host=self
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*a):pass
+            def reply(self,status,body):
+                data=json.dumps(body).encode();self.send_response(status)
+                self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)))
+                self.end_headers();self.wfile.write(data)
+            def do_POST(self):
+                body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                host.log.append(('POST',body['kind']))
+                if host.fail:return self.reply(500,{'code':'INTERNAL'})
+                if body['kind']=='StartRun':
+                    host.control['ctl-1']={'state':'CREATED','revision':0}
+                    return self.reply(202,{'run_id':'ctl-1','command_id':body['command_id']})
+                run=host.control[body['run_id']]
+                if body['kind']=='PauseRun' and body['command_id'].endswith('-0'):
+                    run['revision']+=1   # the runtime moved the Run meanwhile: one STALE_REVISION, then a 202
+                if body['expected_revision']!=run['revision']:
+                    return self.reply(409,{'code':'STALE_REVISION'})
+                run['state']={'PauseRun':'PAUSE_REQUESTED','CancelRun':'CANCELLED'}[body['kind']];run['revision']+=1
+                self.reply(202,{'command_id':body['command_id']})
+            def do_GET(self):
+                time.sleep(host.delay)
+                url=urllib.parse.urlsplit(self.path);q=dict(urllib.parse.parse_qsl(url.query))
+                parts=[urllib.parse.unquote(p) for p in url.path.split('/')]
+                host.log.append(('GET',url.path,dict(q)))
+                if host.fail:return self.reply(500,{'code':'INTERNAL'})
+                known={e[1] for e in host.events}|set(host.control)
+                busy={'code':'DB_BUSY','details':{'reason':'index_rebuilding'}}
+                if len(parts)==4 and parts[2]=='runs':
+                    run=parts[3]
+                    if run not in known:return self.reply(404,{'code':'RUN_NOT_FOUND'})
+                    host.getruns+=1
+                    if host.ready_after is not None and host.getruns>host.ready_after:host.rebuilding=False
+                    status=({'state':'rebuilding','generation':None,'indexed_through':None} if host.rebuilding else
+                            {'state':'ready','generation':1,'indexed_through':host.watermark})
+                    ctl=host.control.get(run,{'state':'FAILED','revision':7})
+                    if ctl['state']=='PAUSE_REQUESTED' and host.settle_after is not None:
+                        host.settle_after-=1
+                        if host.settle_after<0:ctl.update(state='PAUSED',revision=ctl['revision']+1)
+                    return self.reply(200,{'run_id':run,'state':ctl['state'],'revision':ctl['revision'],
+                                           'watermark':host.watermark,'projection':{'ui':{'index_status':status}}})
+                route='project' if parts[1:3]==['v1','timeline'] else 'inputs' if parts[-1]=='inputs' else 'run'
+                run=None if route=='project' else parts[3]
+                if run is not None and run not in known:return self.reply(404,{'code':'RUN_NOT_FOUND'})
+                limit=int(q.get('limit','100'))
+                if not 1<=limit<=500:
+                    return self.reply(400,{'code':'QUERY_INVALID'}) if route=='project' else self.reply(404,{'code':'BAD_REQUEST'})
+                if host.rebuilding:return self.reply(503,busy)
+                mark=int(q.get('watermark',host.watermark))
+                if route=='inputs':return self.reply(200,{'items':[],'next_cursor':None,'watermark':mark})
+                after=int(q.get('cursor','0'))
+                closes={}
+                for s,r,k,p in host.events:
+                    if k=='iteration.completed':closes.setdefault(r,[]).append(s)
+                def iteration(s,r):
+                    done=[c for c in closes.get(r,[]) if c<s]
+                    return f'{r}/iteration/{len(done)+1}'
+                rows=[e for e in host.events if e[0]>after and e[0]<=mark and (run is None or e[1]==run)
+                      and ('iteration_id' not in q or iteration(e[0],e[1])==q['iteration_id'])
+                      and ('attempt_id' not in q or e[3].get('attempt_id')==q['attempt_id'])]
+                page=rows[:min(limit,host.PAGE)]
+                more=len(rows)>len(page)
+                self.reply(200,{'items':[{'seq':s,'kind':k} for s,_r,k,_p in page],
+                                'next_cursor':str(page[-1][0]) if more else None,'watermark':mark})
+        self.server=http.server.ThreadingHTTPServer(('127.0.0.1',0),H);self.server.daemon_threads=True
+        self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
+        case.addCleanup(self.close)
+        self.host={'port':self.server.server_address[1],'token':'t'}
+    def close(self):
+        self.server.shutdown();self.server.server_close();self.thread.join(5)
+    def readback(self):
+        its=[];atts=[]
+        for r in sorted({e[1] for e in self.events}):
+            closes=[s for s,rr,k,_p in self.events if rr==r and k=='iteration.completed']
+            for n,c in enumerate(closes,1):
+                its.append([r,n,f'CAND-{r}-{n}','repair',c-5,c,f'{r}/iteration/{n}'])
+                atts.append([f'{r}/a{n}','developer',r,'SETTLED',3,0,c-5,c-3,None,None,None])
+        return {'iterations':its,'fixture_attempts':atts,'max_seq':self.watermark}
+    def store(self,case):
+        """The stopped clone as the probe's helper reads it: the same events, the control Run and its commands, the
+        registered attempts (sqlite3 file; the helper's select stood in by the test)."""
+        import sqlite3
+        db=tmpdir(case)/'state.db';c=sqlite3.connect(db)
+        c.executescript("CREATE TABLE events(seq INTEGER PRIMARY KEY,run_id TEXT,kind TEXT,payload_json TEXT);"
+                        "CREATE TABLE runs(run_id TEXT PRIMARY KEY,state TEXT);"
+                        "CREATE TABLE commands(command_id TEXT PRIMARY KEY,run_id TEXT,kind TEXT,accepted_at TEXT);"
+                        "CREATE TABLE tasks(task_id TEXT PRIMARY KEY,run_id TEXT);"
+                        "CREATE TABLE attempts(attempt_id TEXT PRIMARY KEY,task_id TEXT,session_id TEXT);"
+                        "CREATE TABLE leases(kind TEXT PRIMARY KEY,attempt_id TEXT);")
+        c.executemany('INSERT INTO events VALUES (?,?,?,?)',[(s,r,k,json.dumps(p)) for s,r,k,p in self.events])
+        for a in self.readback()['fixture_attempts']:
+            c.execute('INSERT INTO tasks VALUES (?,?)',(a[0]+'/t',a[2]));c.execute('INSERT INTO attempts VALUES (?,?,?)',(a[0],a[0]+'/t','s'))
+        c.execute("INSERT INTO runs VALUES ('ctl-1','CANCELLED')")
+        c.executemany("INSERT INTO commands VALUES (?,'ctl-1',?,?)",[('m4-scale-StartRun','StartRun','1'),
+            ('m4-scale-PauseRun-1','PauseRun','2'),('m4-scale-CancelRun-0','CancelRun','3')])
+        c.commit();c.close()
+        return db
+
+class T10S1Probe(unittest.TestCase):
+    """scale_probe.py, the release driver of clauses (3)-(5), against S1FakeHost (synthetic; no product host, no
+    helper): only the release entry's normal clone gets a probe, its failures are recorded and never raised, queries
+    start only after a ready getRun, its parts stop at their own bounds and record the truncation, and one scale
+    subrecord binds its raw files."""
+    REGISTER={'TimelineRun':{'sql':'SELECT run','indexes':['ui4_events_run_seq'],
+                             'searches':['SEARCH i USING INDEX ui4_events_run_seq (generation=? AND run_id=? AND seq>? AND seq<?)']}}
+    def golden(self):
+        p=tmpdir(self)/'timeline-register.json';p.write_text(json.dumps(self.REGISTER));return p
+    def standin(self,script='sleep 60'):
+        """A stand-in host process of this test (its own session, killed at cleanup): (pid, start time, boot id)."""
+        import backfill
+        proc=subprocess.Popen(['sh','-c',script],start_new_session=True,stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        def end():
+            try:os.killpg(proc.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            proc.wait(10)
+        self.addCleanup(end)
+        return (proc.pid,backfill.start_time(proc.pid),backfill.boot_id())
+    def select(self,register):
+        import sqlite3
+        def fake(_helper,db,sql,_mode='--immutable',columns=False,timeout=None):
+            if sql.startswith('EXPLAIN QUERY PLAN '):
+                stmt=next(k for k,v in register.items() if v['sql']==sql[len('EXPLAIN QUERY PLAN '):])
+                return [[n,0,0,line] for n,line in enumerate(register[stmt]['searches'])]
+            c=sqlite3.connect(f'file:{db}?mode=ro',uri=True)
+            try:return [list(r) for r in c.execute(sql)]
+            finally:c.close()
+        return fake
+    def evidence(self):
+        import collect
+        from unittest import mock
+        ev=tmpdir(self)
+        env=mock.patch.dict(os.environ,{k:v for k,v in os.environ.items() if k not in ('HOH_M4_EXEC_ID','HOH_M4_LOCKS')},clear=True)
+        env.start();self.addCleanup(env.stop)
+        collect.begin(ev)
+        return ev
+    def probe(self,fake,end=None):
+        import scale_probe
+        from deadline import now
+        return scale_probe.Probe(end if end is not None else now()+1000,fake.readback(),golden=self.golden())
+    def full_run(self,fake):
+        import candidate_readback,scale_judge
+        from unittest import mock
+        p=self.probe(fake)
+        with mock.patch.object(scale_judge,'QUERY_MIN_SAMPLES',5):
+            p.rebuild(fake.host,self.standin())
+            fake.rebuilding=False
+            p.ready(fake.host,True)
+            with mock.patch.object(candidate_readback,'select',self.select(self.REGISTER)):
+                p.stopped('no-helper',fake.store(self))
+        return p
+    def test_s1_probe_runs_only_on_the_normal_clone_of_the_release_entry(self):
+        import backfill,collect,scale_probe,types
+        from unittest import mock
+        ev=BackfillRelease.evidence(self);seen={}
+        fake=types.SimpleNamespace(Backfill=BackfillRelease.service())
+        def sub(name,project,launch,**kw):
+            seen[name]=kw.get('probe','absent')
+            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True,
+                    'resources_ended':True}
+        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
+            self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
+        self.assertIsInstance(seen['backfill-normal'],scale_probe.Probe)
+        self.assertIsNone(seen['backfill-kill'])
+        # The scale record lists the never-run probe's clauses as FAIL; the phase stays T03's (Q11).
+        scale=collect.read_bound(ev,ev/'m4/scale/record.json')['record']
+        self.assertEqual({k:v['status'] for k,v in scale['clauses'].items()},
+                         {'rebuild_control':'FAIL','query_p95':'FAIL','paging':'FAIL','explain':'FAIL'})
+        self.assertEqual(collect.read_bound(ev,ev/'m4/backfill/phase.json')['backfill_phase']['status'],'PASS')
+    def test_s1_probe_records_and_never_raises_into_the_clone(self):
+        import candidate_readback,scale_probe
+        from deadline import now
+        from unittest import mock
+        fake=S1FakeHost(self,fail=True)
+        p=self.probe(fake)
+        with mock.patch.object(scale_probe,'PROBE_S',0.3):p.rebuild(fake.host,self.standin());p.ready(fake.host,True)
+        self.assertEqual({e['status'] for e in p.sequence},{500})
+        self.assertEqual(p.samples,[])
+        # Missing manifest facts, a start time that is no number and a failing helper: recorded, never raised.
+        broken=scale_probe.Probe(now()+1000,{},golden=self.golden())
+        broken.rebuild(fake.host,(1,'not-a-number','b'));broken.ready(fake.host,True)
+        def refuse(*a,**k):raise candidate_readback.ReadbackError('the helper refused')
+        with mock.patch.object(candidate_readback,'select',refuse):broken.stopped('no-helper',Path('no.db'))
+        self.assertEqual([f['part'] for f in broken.failures],['rebuild','ready','stopped'])
+        self.assertIn('the helper refused',broken.failures[-1]['error'])
+        self.assertEqual(broken.truncated,{'rebuild':False,'ready':False,'stopped':False})
+        # An index that never got ready: no query at all.
+        quiet=S1FakeHost(self);q=self.probe(quiet);q.ready(quiet.host,False)
+        self.assertEqual(quiet.log,[]);self.assertEqual(q.failures[0]['part'],'ready')
+    def test_s1_probe_samples_only_after_a_ready_getrun(self):
+        import scale_judge
+        from unittest import mock
+        fake=S1FakeHost(self,ready_after=3);fake.rebuilding=True
+        p=self.probe(fake)
+        with mock.patch.object(scale_judge,'QUERY_MIN_SAMPLES',5):p.ready(fake.host,True)
+        first=next(i for i,e in enumerate(fake.log) if e[0]=='GET' and e[1].endswith('/timeline'))
+        self.assertEqual([e[1].count('/') for e in fake.log[:first]],[3]*first)   # getRuns only before it
+        self.assertGreaterEqual(first,4)
+        self.assertEqual(p.ready_getrun['index_status']['state'],'ready')
+        self.assertTrue(all(s['start_ns']>=p.ready_getrun['end_ns'] for s in p.samples))
+        self.assertEqual({(s['filter'],s['limit']) for s in p.samples},
+                         {(f,n) for f in scale_judge.FILTERS for n in scale_judge.LIMITS})
+        self.assertTrue(all(s['clock']=='outer_http' and s['timer']==p.timer for s in p.samples))
+    def test_s1_probe_stops_at_its_own_deadline_and_records_truncation(self):
+        import scale_probe
+        from deadline import now
+        from unittest import mock
+        fake=S1FakeHost(self,delay=0.02);fake.rebuilding=False
+        # Q15: never past the phase end minus the reserves, whatever PROBE_S says.
+        end=now()+scale_probe.KILL_CLONE_RESERVE_S+scale_probe.NORMAL_READBACK_RESERVE_S+0.3
+        p=self.probe(fake,end=end)
+        self.assertLessEqual(p.bound('ready').end,end-(scale_probe.KILL_CLONE_RESERVE_S+scale_probe.NORMAL_READBACK_RESERVE_S)+1e-6)
+        self.assertLessEqual(p.bound('stopped').end,end-scale_probe.KILL_CLONE_RESERVE_S+1e-6)
+        started=now();p.ready(fake.host,True)
+        self.assertLess(now()-started,0.3+2*0.02+1.0)
+        self.assertTrue(p.truncated['ready'])
+        # The PROBE_S cap on its own.
+        with mock.patch.object(scale_probe,'PROBE_S',0.2):
+            q=self.probe(fake);self.assertLessEqual(q.bound('ready').end,now()+0.2)
+            started=now();q.ready(fake.host,True)
+        self.assertLess(now()-started,0.2+1.0);self.assertTrue(q.truncated['ready'])
+        raw=json.loads(json.dumps(q.raw()))
+        raw['probe.json']['ran']={k:True for k in raw['probe.json']['ran']}
+        got=scale_probe.clauses(raw)
+        self.assertEqual((got['query_p95']['status'],got['query_p95']['reason']),('FAIL','PROBE_TRUNCATED'))
+        self.assertEqual((got['paging']['status'],got['paging']['reason']),('FAIL','PROBE_TRUNCATED'))
+    def test_s1_probe_writes_one_scale_subrecord_with_bound_raw_files(self):
+        import collect,scale_judge,scale_probe
+        from unittest import mock
+        fake=S1FakeHost(self)
+        p=self.full_run(fake)
+        self.assertEqual(p.failures,[]);self.assertEqual(p.control,['ctl-1'])
+        ev=self.evidence()
+        with mock.patch.object(scale_judge,'QUERY_MIN_SAMPLES',5):scale_probe.finish(ev,p)
+        rec=collect.read_subcases(ev)['scale']
+        self.assertEqual(sorted(Path(f['path']).name for f in rec['files']),sorted(scale_probe.RAW))
+        self.assertEqual((rec['record']['gate'],rec['record']['mode']),(False,'component'))
+        self.assertEqual({k:(v['status'],v['reason']) for k,v in rec['record']['clauses'].items()},
+                         {k:('PASS',None) for k in ('rebuild_control','query_p95','paging','explain')},rec['record']['clauses'])
+        self.assertEqual(rec['record']['control_runs'],['ctl-1'])
+        # The reference is the events table's (Q9), never the pages: iteration 2 of run-1 is the events after its first close.
+        ref=json.loads((ev/'m4/scale/reference-seqs.json').read_text())
+        self.assertEqual(ref[f'iteration:run-1/iteration/2:{fake.watermark}'],[7,8,9,10,11,12])
+        with self.assertRaises(collect.CollectError):scale_probe.finish(ev,p)
+
+    def test_s1_probe_cancels_at_the_revision_read_after_the_pause_settled(self):
+        # Lead ruling G2: Pause meets one STALE_REVISION and is sent again at the revision a getRun read; Cancel goes
+        # out only once a getRun shows PAUSED, at that read's revision.
+        fake=S1FakeHost(self);fake.settle_after=2
+        p=self.probe(fake);p.rebuild(fake.host,self.standin())
+        ops=[(e['op'],e['status'],e['state'],e['revision'],e['expected_revision']) for e in p.sequence if e['run_id']=='ctl-1']
+        self.assertEqual(ops,[('StartRun',202,None,None,0),('getRun',200,'CREATED',0,None),('PauseRun',409,None,None,0),
+                              ('getRun',200,'CREATED',1,None),('PauseRun',202,None,None,1),
+                              ('getRun',200,'PAUSE_REQUESTED',2,None),('getRun',200,'PAUSE_REQUESTED',2,None),
+                              ('getRun',200,'PAUSED',3,None),('CancelRun',202,None,None,3)],ops)
+        self.assertEqual(p.failures,[])
+        # A pause that never settles within SETTLE_S: Cancel is still sent (at the last read) and the clause says so.
+        import scale_judge,scale_probe
+        from unittest import mock
+        fake=S1FakeHost(self);fake.settle_after=None
+        with mock.patch.object(scale_probe,'SETTLE_S',0.2):p=self.probe(fake);p.rebuild(fake.host,self.standin())
+        got=scale_judge.rebuild_control_clause(p.sequence,{'run_id':'ctl-1','state':'CANCELLED','commands':[],
+                                               'tasks':0,'attempts':0,'sessions':0,'leases':0},p.children.facts())
+        self.assertEqual(got['reason'],'CONTROL_CANCEL_UNSETTLED',got)
+    def test_s1_probe_watches_the_host_children_and_a_foreign_one_fails_the_clause(self):
+        # Lead ruling G1: a child of the host that is not a workspace git read (here `sleep 30`, as an agent would be)
+        # is listed with its argv and fails clause (3); one still running at the host's stop is not ended.
+        import scale_judge,scale_probe
+        fake=S1FakeHost(self)
+        ident=self.standin('sleep 30 & wait')
+        p=self.probe(fake);p.rebuild(fake.host,ident)
+        fake.rebuilding=False
+        p.ready(fake.host,False)
+        facts=p.children.facts()
+        self.assertTrue(facts['watched']);self.assertGreater(facts['polls'],0);self.assertEqual(facts['source'],'children')
+        self.assertEqual([c['argv'] for c in facts['procs']],[['sleep','30']],facts)
+        self.assertEqual([c['ended'] for c in facts['procs']],[False])
+        persisted={'run_id':'ctl-1','state':'CANCELLED','commands':[['PauseRun','m4-scale-PauseRun-1'],
+                   ['CancelRun','m4-scale-CancelRun-0']],'tasks':0,'attempts':0,'sessions':0,'leases':0}
+        got=scale_judge.rebuild_control_clause(p.sequence,persisted,facts)
+        self.assertEqual((got['reason'],got['child']['argv']),('CONTROL_CHILD',['sleep','30']),got)
+        # The same watch with no child at all passes clause (3).
+        fake=S1FakeHost(self);q=self.probe(fake);q.rebuild(fake.host,self.standin());q.ready(fake.host,False)
+        self.assertEqual(scale_judge.rebuild_control_clause(q.sequence,persisted,q.children.facts())['status'],'PASS')
+        # The raw files carry the watch.
+        self.assertEqual(json.loads(json.dumps(q.raw()))['children.json']['procs'],[])
+        self.assertIn('children.json',scale_probe.RAW)
+    def test_s1_clone_record_keeps_the_index_ready_read_time(self):
+        # Clause (2)'s resume clock needs the read time itself: index_ready_mono = t0_mono + index_ready_s.
+        import backfill,types
+        from unittest import mock
+        project=tmpdir(self);(project/'.hoh').mkdir();ident=(99999999,'1',backfill.boot_id());clock=[100.0]
+        def line(kind,t,ready):
+            return (f'ui.backfill.{kind} host_pid={ident[0]} host_start_time={ident[1]} boot_id={ident[2]} generation=1 '
+                    f'indexed_through={t} target_watermark=1000 index_ready={str(ready).lower()}\n')
+        (project/'.hoh/host.log').write_text(line('begin',0,False)+line('progress',1000,True))
+        def ready(*a,**k):
+            clock[0]=101.0;return {'identity':ident,'host':{},'ready_mono':101.0}
+        original=backfill.records_of
+        def records(log):
+            clock[0]=230.0;return original(log)
+        launch=backfill.Launch(lambda ledger:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
+                               lambda pid:{'MainPID':str(pid)},lambda:{'exit':0})
+        with mock.patch('time.monotonic',side_effect=lambda:clock[0]),\
+             mock.patch.object(backfill,'wait_ready',side_effect=ready),\
+             mock.patch.object(backfill,'records_of',side_effect=records):
+            rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,deadline=700)
+        self.assertEqual((rec['index_ready_s'],rec['index_ready_mono'],rec['t0_mono']),(130.0,230.0,100.0))
+
 if __name__=='__main__':unittest.main()
