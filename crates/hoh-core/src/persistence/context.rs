@@ -1032,10 +1032,7 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 fn code_base(conn: &Connection, sources: &[String]) -> Result<Option<String>, PersistError> {
     let head: Option<Option<String>> = conn
         .query_row(
-            "SELECT json_extract(e.payload_json, '$.head') FROM events e \
-             JOIN attempts a ON a.attempt_id = json_extract(e.payload_json, '$.attempt_id') \
-             WHERE e.kind = 'attempt.workspace_start' AND a.task_id IN (SELECT value FROM json_each(?1)) \
-             ORDER BY e.seq LIMIT 1",
+            RUN_CODE_BASE_SQL,
             params![json!(sources).to_string()],
             |r| r.get(0),
         )
@@ -1043,6 +1040,12 @@ fn code_base(conn: &Connection, sources: &[String]) -> Result<Option<String>, Pe
         .map_err(sqlite_error)?;
     Ok(head.map(|h| h.unwrap_or_else(|| EMPTY_TREE.to_owned())))
 }
+
+// The unchanged baseline SQL used by run_code_base through code_base; also inspected by EXPLAIN.
+const RUN_CODE_BASE_SQL: &str = "SELECT json_extract(e.payload_json, '$.head') FROM events e \
+             JOIN attempts a ON a.attempt_id = json_extract(e.payload_json, '$.attempt_id') \
+             WHERE e.kind = 'attempt.workspace_start' AND a.task_id IN (SELECT value FROM json_each(?1)) \
+             ORDER BY e.seq LIMIT 1";
 
 /// The cumulative base for a run's candidate diff (DC-T05-KINDS r4 decision 3).
 /// Keep the existing source-task query semantics for verifier/rework context unchanged.

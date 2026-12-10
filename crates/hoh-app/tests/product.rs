@@ -7,6 +7,7 @@
 
 mod common;
 mod live_executor;
+mod product_frozen_diff;
 mod product_prompts;
 mod product_public_streams;
 mod steer_live;
