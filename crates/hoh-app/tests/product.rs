@@ -6376,11 +6376,14 @@ async fn test_027_04_a_public_group_change_alone_keeps_the_session_and_its_epoch
     outcome
 }
 
+/// The quiet time of [`watched`]'s inactivity watchdog.
+const WATCH_QUIET: Duration = Duration::from_secs(2);
+
 /// The host of `world` with an inactivity watchdog of 2 s, looked at every 100 ms (docs/adr/ADR-022.md decision 19).
 fn watched(world: &World) -> HostConfig {
     let mut config = world.config();
     config.watchdog = hoh_app::host::Watchdog {
-        quiet: Duration::from_secs(2),
+        quiet: WATCH_QUIET,
         every: Duration::from_millis(100),
     };
     config
@@ -6493,6 +6496,9 @@ async fn a_silent_turn_is_inactive_once_only_with_no_tool_running_and_its_output
             )?,
             "RUNNING"
         );
+        // The turn runs on past the quiet time before the test lets it end, as on a loaded runner this test is that
+        // slow between seeing the clear and writing watch-end (FLAKE-37): still the one episode, cleared once.
+        tokio::time::sleep(WATCH_QUIET + Duration::from_secs(1)).await;
         std::fs::write(d.join("watch-end"), "")?;
         until(
             &project,
