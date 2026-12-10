@@ -2309,14 +2309,19 @@ pub fn driver_stopped(error: &str, host_started: bool) -> (Value, bool, Option<b
     )
 }
 
-/// K0 removal. A failed shutdown keeps the directory even when the turns are gone (S2C-R-102).
+/// K0 removal. A failed shutdown keeps the directory even when the turns are gone (S2C-R-102); so does a driver that
+/// stopped before its host started, under that name (S2C-R-305: no host was started).
 pub enum WorldFate {
     Remove,
     Keep { because: &'static str },
 }
 
 pub fn world_fate(shutdown_stopped: Option<bool>, cleared: bool) -> WorldFate {
-    if shutdown_stopped != Some(true) {
+    if shutdown_stopped.is_none() {
+        WorldFate::Keep {
+            because: "the driver stopped before its host started",
+        }
+    } else if shutdown_stopped == Some(false) {
         WorldFate::Keep {
             because: "host.shutdown returned false",
         }
