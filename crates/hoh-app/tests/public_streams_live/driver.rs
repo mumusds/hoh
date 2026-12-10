@@ -3457,4 +3457,242 @@ mod tests {
             Class::PreFFact
         );
     }
+
+    fn r401_fault(attempt: &str) -> Fault {
+        Fault {
+            family: Family::CodexAppServer,
+            rule: faults::Rule {
+                id: "codex.app.usageLimitExceeded",
+                tag: faults::Tag::Quota,
+            },
+            attempt: attempt.into(),
+            at: "app-server.stdout.jsonl:3@200".into(),
+        }
+    }
+
+    /// S2C-R-401 (A3-M06-site, A3-M06-cancel): the roles' and the cancel turn's probe come from one function; a role
+    /// without a login record is UNKNOWN, never LOGGED_IN.
+    #[test]
+    fn low11_r401_login_probe_of_an_absent_record_is_unknown() {
+        let mut logins = BTreeMap::new();
+        assert_eq!(login_probe(&logins, "claude"), Probe::Unknown);
+        logins.insert(
+            "codex".to_owned(),
+            login::Record {
+                probe: Probe::Missing,
+                record: Value::Null,
+                problem: None,
+            },
+        );
+        assert_eq!(login_probe(&logins, "codex"), Probe::Missing);
+        assert_eq!(login_probe(&logins, "pi"), Probe::Unknown);
+    }
+
+    /// S2C-R-401 (A3-M11-site): a role's binding is the store's row, else the followed one, else none.
+    #[test]
+    fn low11_r401_a_stored_binding_wins_and_a_followed_one_stands_in() {
+        let (stored, followed) = (json!({"state": "BLOCKED"}), json!({"state": "ACTIVE"}));
+        assert_eq!(
+            role_binding(Some(stored.clone()), Some(&followed)),
+            Some(stored)
+        );
+        assert_eq!(role_binding(None, Some(&followed)), Some(followed));
+        assert_eq!(role_binding(None, None), None);
+    }
+
+    /// S2C-R-401 (A3-M02-site): a staffing refusal stops the cancel turn before its wait only while no attempt has a
+    /// pid.
+    #[test]
+    fn low11_r401_a_refusal_before_any_pid_stops_the_cancel_turn_before_its_wait() {
+        let refused = json!({"state": "BLOCKED", "blocked_reason": "model unavailable", "missing_json": "[]"});
+        let active = json!({"state": "ACTIVE", "blocked_reason": null, "missing_json": "[]"});
+        let pidless = [json!({"attempt_id": "A1", "pid": null})];
+        let started = [json!({"attempt_id": "A1", "pid": 42})];
+        assert!(refused_before_wait(Some(&refused), &[]));
+        assert!(refused_before_wait(Some(&refused), &pidless));
+        assert!(!refused_before_wait(Some(&refused), &started));
+        assert!(!refused_before_wait(Some(&active), &pidless));
+        assert!(!refused_before_wait(None, &pidless));
+    }
+
+    /// S2C-R-401 (RA-M9-site): follow()'s intake of a fault frame. The run's first one cancels it and is the attempt's
+    /// own frame; after the run's fault or other cancel, or on an attempt already cancelled, a frame is only recorded
+    /// as read after the stop.
+    #[test]
+    fn low11_r401_a_fault_is_taken_once_and_later_ones_are_after_stop() {
+        let mut fault_cancel = None;
+        let mut f = Followed::default();
+        assert!(take_fault(
+            &mut fault_cancel,
+            None,
+            &mut f,
+            r401_fault("A1"),
+            false
+        ));
+        assert_eq!(fault_cancel, Some(r401_fault("A1")));
+        assert_eq!(f.faults, vec![r401_fault("A1")]);
+        assert!(f.after_stop.is_empty());
+        let mut second = Followed::default();
+        assert!(!take_fault(
+            &mut fault_cancel,
+            None,
+            &mut second,
+            r401_fault("A2"),
+            false
+        ));
+        assert_eq!(
+            fault_cancel,
+            Some(r401_fault("A1")),
+            "the run's fault cancel stays the first"
+        );
+        assert!(second.faults.is_empty());
+        assert_eq!(
+            second.after_stop,
+            vec![
+                json!({"rule": "codex.app.usageLimitExceeded", "tag": "quota", "at": "app-server.stdout.jsonl:3@200",
+                "family": family_id(Family::CodexAppServer)})
+            ]
+        );
+        let (mut none, mut after_other) = (None, Followed::default());
+        assert!(!take_fault(
+            &mut none,
+            Some("the three turns SETTLED"),
+            &mut after_other,
+            r401_fault("A3"),
+            false
+        ));
+        assert_eq!(none, None);
+        assert_eq!(after_other.after_stop.len(), 1);
+        let mut requested = Followed {
+            cancel_requested: true,
+            ..Followed::default()
+        };
+        assert!(!take_fault(
+            &mut none,
+            None,
+            &mut requested,
+            r401_fault("A4"),
+            false
+        ));
+        assert_eq!(none, None);
+        assert!(requested.faults.is_empty());
+    }
+
+    /// S2C-R-401 (A3-M04-site, A3-M04-turn, N2-site): one sampling round of follow()'s and cancel_turn()'s groups. The
+    /// 16 s window runs from `watch.cancel_at`, never from the round; a group still there before it ends is sampled
+    /// again, never cleared at once.
+    #[test]
+    fn low11_r401_cleanup_rounds_start_their_window_at_the_cancel_run() {
+        let now = Instant::now();
+        let watch_at = |ago: Duration, pids: &[Option<u32>]| {
+            let mut watch = Watch {
+                cancel_at: Some(now - ago),
+                ..Watch::default()
+            };
+            for (i, pid) in pids.iter().enumerate() {
+                watch.followed.insert(
+                    format!("A{i}"),
+                    Followed {
+                        pid: *pid,
+                        ..Followed::default()
+                    },
+                );
+            }
+            watch
+        };
+        // A group still there 17 s after the CancelRun: the window ended, not gone.
+        let mut late = watch_at(Duration::from_secs(17), &[Some(7)]);
+        assert!(cleanup_round(&mut late, now, |_| false));
+        assert_eq!(
+            late.followed["A0"].cleanup.map(|c| c.gone_after),
+            Some(None)
+        );
+        // Still there 1 s after it: sampled again, no proof yet.
+        let mut early = watch_at(Duration::from_secs(1), &[Some(7), None]);
+        assert!(!cleanup_round(&mut early, now, |_| false));
+        assert!(early.followed["A0"].cleanup.is_none());
+        // Gone 2 s after it: proven with that delay; the pid-less attempt is never sampled.
+        let mut seen = Vec::new();
+        assert!(cleanup_round(
+            &mut early,
+            now + Duration::from_secs(1),
+            |pid| {
+                seen.push(pid);
+                true
+            }
+        ));
+        assert_eq!(seen, vec![7]);
+        assert_eq!(
+            early.followed["A0"].cleanup.map(|c| c.gone_after),
+            Some(Some(Duration::from_secs(2)))
+        );
+        assert!(early.followed["A1"].cleanup.is_none());
+        // No CancelRun: nothing is sampled.
+        let mut none = watch_at(Duration::ZERO, &[Some(7)]);
+        none.cancel_at = None;
+        assert!(cleanup_round(&mut none, now, |_| unreachable!()));
+        assert!(none.followed["A0"].cleanup.is_none());
+    }
+
+    /// S2C-R-401 (A3-M10-site): a followed attempt's facts carry its fault frames to the verdict.
+    #[test]
+    fn low11_r401_followed_facts_carry_the_attempts_frames() {
+        let template =
+            turn::TurnFacts::new("codex", "codex", Family::CodexAppServer, Probe::LoggedIn);
+        let f = Followed {
+            attempt: "A1".into(),
+            pid: Some(42),
+            faults: vec![r401_fault("A1")],
+            ..Followed::default()
+        };
+        let log = PathBuf::from("app-server.stdout.jsonl");
+        let sources = [(Family::CodexAppServer, log.clone(), b"{}\n".to_vec())];
+        let facts = followed_facts(
+            &template,
+            &json!({"attempt_id": "A1", "pid": 42, "state": "FAILED"}),
+            &f,
+            (Family::CodexAppServer, &log, &sources, Vec::new()),
+            Some(Cancel::Fault(r401_fault("A1"))),
+            Some(true),
+        );
+        assert_eq!(facts.frames, vec![r401_fault("A1")]);
+        assert!(facts.raw_log);
+        assert_eq!(facts.raw_file, "app-server.stdout.jsonl");
+    }
+
+    /// S2C-R-401 (A3-M05-site): the cancel turn reaches the verdict table as cancel_turn() observed it, its failing
+    /// assertion and its frames included.
+    #[test]
+    fn low11_r401_the_cancel_turn_reaches_the_verdict_as_observed() {
+        let mut cancel = turn::TurnFacts::new("cancel", "claude", Family::Claude, Probe::LoggedIn);
+        cancel.attempt = Some(
+            json!({"attempt_id":"A-cancel","pid":42,"state":"CANCELLED","cancel_requested":1}),
+        );
+        cancel.raw_log = true;
+        cancel.raw_file = "stdout.jsonl".into();
+        cancel.cancel_accepted = Some(true);
+        cancel.cancel = Some(Cancel::Controlled("observed tool, sleep and detach".into()));
+        let mut turns = Vec::new();
+        assert_eq!(
+            check_verdicts(&mut turns, std::slice::from_ref(&cancel))[0].status,
+            verdict::Status::Pass,
+            "the controlled cancel alone passes"
+        );
+        cancel.frames = vec![r401_fault("A-cancel")];
+        cancel.assertions = vec![Assertion::new(
+            "run_terminal",
+            Class::ProductAction,
+            Seen::Fails("cancel run terminal is RUNNING".into()),
+        )];
+        let mut turns = Vec::new();
+        let verdicts = check_verdicts(&mut turns, std::slice::from_ref(&cancel));
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(
+            (verdicts[0].status, verdicts[0].row),
+            (verdict::Status::Fail, verdict::Row::A)
+        );
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0][0].frames, vec![r401_fault("A-cancel")]);
+        assert_eq!(turns[0][0].assertions.len(), 1);
+    }
 }
