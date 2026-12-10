@@ -287,6 +287,98 @@ mod tests {
         })
     }
 
+    /// [`Under`] where the test does something once the table has read `pid`'s stat and before the sweep looks at the
+    /// table: the table shows the process as it was then.
+    struct AfterStat<'a> {
+        under: &'a Under,
+        pid: u32,
+        then: RefCell<Option<Then<'a>>>,
+    }
+
+    /// What the test does once the table has read a process's stat.
+    type Then<'a> = Box<dyn FnMut() -> io::Result<()> + 'a>;
+
+    impl Proc for AfterStat<'_> {
+        fn pids(&self) -> io::Result<Vec<io::Result<u32>>> {
+            self.under.pids()
+        }
+
+        fn stat(&self, pid: u32) -> io::Result<Vec<u8>> {
+            let line = self.under.stat(pid)?;
+            if pid == self.pid {
+                let mut then = self.then.borrow_mut().take();
+                if let Some(then) = then.as_mut() {
+                    then()?;
+                }
+            }
+            Ok(line)
+        }
+    }
+
+    /// Reap `d`: its parent (the test) kills and waits for it, so that no pidfd can be opened for it and one held
+    /// says it exited; the later tables show `later`.
+    fn reap(d: &mut Child, rows: &RefCell<Vec<u32>>, later: &[u32]) -> io::Result<()> {
+        d.kill()?;
+        d.wait()?;
+        *rows.borrow_mut() = later.to_vec();
+        Ok(())
+    }
+
+    /// The sweep over a table that shows D alone: between the table's read of its stat and the sweep's look at the
+    /// table D is reaped (by [`reap`]), so that no pidfd can be opened for it; the later tables show `later`. What it
+    /// left, and how many scans it took. D is the sweep's to reap, by the way of this arm: no pidfd is opened for it.
+    fn swept_with_d_reaped_before_its_pidfd(d: Child, end: Instant, later: &[u32]) -> (Swept, u32) {
+        let d_pid = d.id();
+        let root = std::process::id();
+        let under = Under {
+            root,
+            rows: RefCell::new(vec![d_pid]),
+            scans: Cell::new(0),
+        };
+        let d = RefCell::new(d);
+        let proc = AfterStat {
+            under: &under,
+            pid: d_pid,
+            then: RefCell::new(Some(Box::new(|| {
+                reap(&mut d.borrow_mut(), &under.rows, later)
+            }))),
+        };
+        let left = sweep_with(root, end, &proc, hoh_agents::identity::start_id);
+        (left, under.scans.get())
+    }
+
+    /// The sweep over a table that shows D alone: as its start time is read (its pidfd held), D is reaped (by
+    /// [`reap`]) and the read answers another process's start time, as it does once the number is another's (a number
+    /// is reused only once its holder is reaped: the next holder started after the one seen); the later tables show
+    /// `later`. What it left, and how many scans it took. D is the sweep's to reap, by the way of this arm: as its
+    /// start time is read.
+    fn swept_with_d_replaced_as_its_start_time_was_read(
+        d: Child,
+        end: Instant,
+        later: &[u32],
+    ) -> (Swept, u32) {
+        let d_pid = d.id();
+        let root = std::process::id();
+        let under = Under {
+            root,
+            rows: RefCell::new(vec![d_pid]),
+            scans: Cell::new(0),
+        };
+        let seen = hoh_agents::identity::start_id(d_pid)
+            .expect("D's start time reads")
+            .expect("D has a start time");
+        let other = (seen.parse::<u64>().expect("a start time is a number") + 1).to_string();
+        let d = RefCell::new(d);
+        let left = sweep_with(root, end, &under, |pid| {
+            if pid == d_pid {
+                reap(&mut d.borrow_mut(), &under.rows, later)?;
+                return Ok(Some(other.clone()));
+            }
+            hoh_agents::identity::start_id(pid)
+        });
+        (left, under.scans.get())
+    }
+
     #[test]
     fn a_descendant_reaped_as_its_start_time_was_read_keeps_the_sweep_open_for_what_it_forked() -> R
     {
@@ -364,6 +456,133 @@ mod tests {
                 incomplete: true,
             },
             "no entry was left to the next scan to tell"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_descendant_reaped_before_its_pidfd_was_opened_keeps_the_sweep_open_for_what_it_forked() -> R
+    {
+        // FLAKE-33 (CLT-1451), before the pidfd: the scan's table shows the descendant D alone. Before the sweep opens
+        // its pidfd, its parent reaps it, and the child G it forked as it exited, re-parented to the root, is in no
+        // table but a later one. No pidfd is held, so nothing is confirmed or signalled; the scan saw D go, so it is
+        // not the one to end the sweep: the next scan finds G and ends it. Before, the arm went on to the next entry
+        // and the scan ended the sweep clean: G outlived it.
+        let d = piped()?;
+        let mut g = piped()?;
+        let g_pid = g.id();
+        let (left, scans) = swept_with_d_reaped_before_its_pidfd(
+            d,
+            Instant::now() + Duration::from_secs(5),
+            &[g_pid],
+        );
+        let ended = ended(g_pid);
+        let _ = g.kill();
+        let _ = g.wait();
+        assert!(
+            ended,
+            "what the descendant reaped before its pidfd was opened had forked outlived the sweep: {left:?}"
+        );
+        assert_eq!(left, Swept::default());
+        assert!(
+            scans >= 2,
+            "the scan that saw the reap ended the sweep: {scans} scans"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_descendant_reaped_before_its_pidfd_was_opened_is_not_named_alive_and_leaves_its_scan_incomplete()
+    -> R {
+        // The same arm with the bound come (one pass): the scan is incomplete, so that the sweep is not ended by it,
+        // and does not name D alive: nothing is left of it to confirm or to signal. Before, the scan was left clean.
+        let d = piped()?;
+        let (left, _) = swept_with_d_reaped_before_its_pidfd(d, Instant::now(), &[]);
+        assert_eq!(
+            left,
+            Swept {
+                alive: Vec::new(),
+                incomplete: true,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_sweep_that_saw_a_descendant_reaped_before_its_pidfd_ends_once_nothing_new_follows() -> R {
+        // The same arm with nothing forked: the later table shows no descendant, and the sweep ends on it, clean: one
+        // scan more than the one that saw the reap, and no more.
+        let d = piped()?;
+        let (left, scans) =
+            swept_with_d_reaped_before_its_pidfd(d, Instant::now() + Duration::from_secs(5), &[]);
+        assert_eq!(left, Swept::default());
+        assert_eq!(scans, 2, "the scan that saw the reap, then one clean one");
+        Ok(())
+    }
+
+    #[test]
+    fn a_descendant_whose_number_names_another_process_keeps_the_sweep_open_for_what_it_forked() -> R
+    {
+        // FLAKE-33 (CLT-1451), at the start time: the scan's table shows the descendant D alone, and its pidfd is
+        // opened. As its start time is read, its parent reaps it, and the read answers another process's start time:
+        // the number is another's now. The child G it forked as it exited, re-parented to the root, is in no table
+        // but a later one. The pidfd held says nothing to confirm (the one seen is gone), so it is not signalled;
+        // the scan saw D go, so it is not the one to end the sweep: the next scan finds G and ends it. Before, the
+        // arm went on to the next entry and the scan ended the sweep clean: G outlived it.
+        let d = piped()?;
+        let mut g = piped()?;
+        let g_pid = g.id();
+        let (left, scans) = swept_with_d_replaced_as_its_start_time_was_read(
+            d,
+            Instant::now() + Duration::from_secs(5),
+            &[g_pid],
+        );
+        let ended = ended(g_pid);
+        let _ = g.kill();
+        let _ = g.wait();
+        assert!(
+            ended,
+            "what the descendant whose number named another process had forked outlived the sweep: {left:?}"
+        );
+        assert_eq!(left, Swept::default());
+        assert!(
+            scans >= 2,
+            "the scan that saw the number taken ended the sweep: {scans} scans"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_descendant_whose_number_names_another_process_is_not_named_alive_and_leaves_its_scan_incomplete()
+    -> R {
+        // The same arm with the bound come (one pass): the scan is incomplete, so that the sweep is not ended by it,
+        // and does not name D alive: nothing is left of it to confirm or to signal. Before, the scan was left clean.
+        let d = piped()?;
+        let (left, _) = swept_with_d_replaced_as_its_start_time_was_read(d, Instant::now(), &[]);
+        assert_eq!(
+            left,
+            Swept {
+                alive: Vec::new(),
+                incomplete: true,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_sweep_that_saw_a_descendants_number_taken_ends_once_nothing_new_follows() -> R {
+        // The same arm with nothing forked: the later table shows no descendant, and the sweep ends on it, clean: one
+        // scan more than the one that saw the number taken, and no more.
+        let d = piped()?;
+        let (left, scans) = swept_with_d_replaced_as_its_start_time_was_read(
+            d,
+            Instant::now() + Duration::from_secs(5),
+            &[],
+        );
+        assert_eq!(left, Swept::default());
+        assert_eq!(
+            scans, 2,
+            "the scan that saw the number taken, then one clean one"
         );
         Ok(())
     }
