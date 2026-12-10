@@ -2077,6 +2077,13 @@ impl Seek for ReadEventPayload<'_> {
                         {'hoh-core':[('test','crates/hoh-core/tests/m.rs',['tui-acceptance'])]})
             self.assertEqual(rc,1,res)
             self.assertTrue(any(h['kind']=='features' and 'required-features' in h['match'] and 'hoh-core' in h['match'] for h in res['hits']),res)
+        for kind,src in (('bench','crates/hoh-app/benches/b.rs'),('example','crates/hoh-app/examples/e.rs')):
+            # CR045-106: a [[bench]] or [[example]] with required-features is a hit like a bin or a test.
+            with self.subTest(case=f'hoh-app {kind} target'):
+                rc,res=scan({src:F+'fn main(){}'},{'hoh-app':[(kind,src,['tui-acceptance'])]})
+                self.assertEqual(rc,1,res)
+                self.assertEqual([h['match'] for h in res['hits'] if h['kind']=='features'],
+                                 [f"hoh-app target {Path(src).stem} kind ['{kind}'] required-features ['tui-acceptance']"],res)
     def test_stale_feature_allow_entry_is_a_hit(self):
         # CR045-007. The allow entry is present and exact, but hoh-app does not declare tui-acceptance = [].
         files={'scripts/product/persistence-whitelist.json':self.tui_acceptance_allow(),
