@@ -231,28 +231,28 @@ fn drain<R: Read + std::os::fd::AsFd>(
 ) -> io::Result<()> {
     // This thread is the pipe's only reader. Whichever way it stops reading (error return, or a panic), a stderr
     // still pointing at the pipe would lose every later write or block its writer: point it back first
-    // (M4T03S4-206). A drain that ended because every writer closed the pipe leaves stderr to whoever did that.
-    let mut restore = fallback.try_clone().ok().map(|fallback| RestoreStderr {
+    // (M4T03S4-206). The guard borrows the fallback the caller already holds. Duplicating it can fail when the
+    // descriptor table is full, and a missing guard would leave fd 2 on the pipe (LOW9-R-200). A drain that
+    // ended because every writer closed the pipe leaves stderr where it is (LOW9-R-201).
+    let mut restore = RestoreStderr {
         fallback,
         armed: true,
-    });
-    let outcome = drain_pipe(&mut input, fallback, log, stopping);
-    if outcome.is_ok()
-        && let Some(restore) = restore.as_mut()
-    {
+    };
+    let outcome = drain_pipe(&mut input, restore.fallback, log, stopping);
+    if outcome.is_ok() {
         restore.armed = false;
     }
     outcome.and_then(|()| log.flush())
 }
 
-struct RestoreStderr {
-    fallback: File,
+struct RestoreStderr<'a> {
+    fallback: &'a mut File,
     armed: bool,
 }
-impl Drop for RestoreStderr {
+impl Drop for RestoreStderr<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = rustix::stdio::dup2_stderr(&self.fallback);
+            let _ = rustix::stdio::dup2_stderr(&*self.fallback);
         }
     }
 }
