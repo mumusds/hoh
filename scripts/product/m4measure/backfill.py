@@ -288,7 +288,7 @@ class ClientWatch:
 
 
 def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readback=None, ranges=None,
-             deadline=None, hooks=None, rebind=False, fixture_root=None):
+             deadline=None, hooks=None, rebind=False, fixture_root=None, probe=None):
     """Run one clone. Returns its record (also written to `out`, the m4/backfill/<clone>.json path). With `rebind`
     (the release entry; needs `helper`), the clone step of D-R3-1 runs before the first client call and its checks
     after each host start; `fixture_root` is the prepared fixture's root, which the step refuses to write under.
@@ -298,7 +298,13 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
     the client that starts it), the client, and the client's own child ledger (its unit). The client creates the host
     and its child's unit (DC-R23c item 2): it is stopped first and read back ended before them. Leaving the clone,
     normally or early, stops each and then reads every one back afresh; `resources_ended` is True only when every one
-    ended, and the phase starts the next clone only then (M4T03R23-300, -400)."""
+    ended, and the phase starts the next clone only then (M4T03R23-300, -400).
+
+    `probe` (M4-T10 S1, scale_probe.Probe; the release entry's normal clone only) is called at three points: during the
+    rebuild right after the first ready (with the host unit's ControlGroup, whose processes it watches), after
+    index_ready and the client's end (before the host's stop), and after the stopped clone's readback. It records facts
+    and never raises; its control Run's exact ids are counted apart by the invariants and the index digest. Without it
+    every step is the one before S1 (the record also keeps `index_ready_mono`, the read time of index_ready=true)."""
     hooks = hooks or Hooks()
     project = Path(project)
     segment_bytes, segments = observability(project)
@@ -403,6 +409,9 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         if rebind:
             bad += clone_project.after_start(helper, project, rec['project_row'], host=first['host'])
         poll_log()
+        if probe is not None:
+            unit = rec['identities'][-1]['unit']
+            probe.rebuild(first['host'], ident, unit.get('ControlGroup') if isinstance(unit, dict) else None)
 
         def scan():
             poll_log()
@@ -487,12 +496,15 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         ready = budget.wait(ready_read, POLL_S)
         if ready.ok:
             rec['index_ready_s'] = ready.at - t0
+            rec['index_ready_mono'] = ready.at   # M4-T10 S1: the read time itself (clause (2)'s resume clock)
         else:   # (a) judged by when the line was read, never by a read that started before the deadline
             rec['index_ready_late_s'] = None if not ready.value else ready.at - t0
             bad.append({'code': 'BACKFILL_NOT_READY', 'detail': 'index_ready=true not read before the deadline'})
         rec['client'] = client_result(watch, t0)
         if rec['client'].get('facility_fail'):
             bad.append({'code': 'BACKFILL_CLIENT_FACILITY', 'detail': rec['client']})
+        if probe is not None:
+            probe.ready(first['host'], ready.ok)
         # The client's and the host's ends, proven (c) before the stopped host's log and store are read.
         owner.end(client_duty)
         owner.end(host_duty)
@@ -505,13 +517,17 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         rec.update(log_fields(log, found, torn, hosts, kills))
         if helper is not None and fixture_readback is not None:
             db = project / '.hoh/state.db'
+            control = probe.control_runs() if probe is not None else frozenset()
             inv, facts = candidate_readback.invariants(helper, db, project / '.hoh/objects', fixture_readback, ranges,
-                                                       mode='--readonly', before=before)
+                                                       mode='--readonly', before=before, control_runs=control)
             rec['invariants'] = facts
             bad += inv
-            rec['index'] = candidate_readback.index_digest(helper, db, fixture_readback['max_seq'], mode='--readonly')
+            rec['index'] = candidate_readback.index_digest(helper, db, fixture_readback['max_seq'], mode='--readonly',
+                                                           control_runs=control)
             if not rec['index']['complete']:
                 bad.append({'code': 'BACKFILL_INVARIANT', 'detail': 'the index at the fixture watermark is incomplete'})
+            if probe is not None:
+                probe.stopped(helper, db)
         return rec
     except (OSError, ValueError, backfill_log.LogError, candidate_readback.ReadbackError,
             clone_project.ProjectError) as exc:
@@ -584,6 +600,7 @@ def release_phase(evidence, limit_s, say):
     import collect
     evidence = Path(evidence)
     summary = {'status': 'FAIL', 'reason': 'BACKFILL_FACILITY', 'detail': None, 'clones': []}
+    probe = None
     try:
         fixture = collect.read_bound(evidence, evidence / 'm4/fixture.json')['fixture']
         record = json.loads(collect.checked_file(evidence, fixture['record']).read_text())['record']
@@ -598,6 +615,8 @@ def release_phase(evidence, limit_s, say):
         run_id = manifest['readback']['iterations'][0][0]
         clones = [(c['name'], Path(c['root']) / 'project') for c in record['clones']]
         end = deadline_now() + min(limit_s, BACKFILL_S)
+        import scale_probe
+        probe = scale_probe.Probe(end, manifest['readback'])
         service = private.Backfill(disk.DISK_PARENT, collect.begin(evidence)['exec_id'], hoh, [p for _n, p in clones])
         results = []
         try:
@@ -605,7 +624,8 @@ def release_phase(evidence, limit_s, say):
             for name, project in clones:
                 rec = subcase(name, project, service.launch(name, project, run_id), kill_it=name == 'backfill-kill',
                               out=None, helper=helper, fixture_readback=manifest['readback'], ranges=ranges,
-                              deadline=end, rebind=True, fixture_root=fixture['root'])
+                              deadline=end, rebind=True, fixture_root=fixture['root'],
+                              probe=probe if name == 'backfill-normal' else None)
                 collect.bound_json(evidence, evidence / 'm4/backfill' / f'{name}.json', {'backfill': rec})
                 results.append(rec)
                 if rec.get('resources_ended') is not True:
@@ -640,4 +660,9 @@ def release_phase(evidence, limit_s, say):
         summary['detail'] = f'{type(exc).__name__}: {exc}'[-2000:]
         raise
     finally:
+        if probe is not None:
+            try:
+                scale_probe.finish(evidence, probe)
+            except Exception as exc:   # S1 records only (Q11): the scale record never changes the phase
+                scale_probe.failed(evidence, exc)
         collect.bound_json(evidence, evidence / 'm4/backfill/phase.json', {'backfill_phase': summary})
