@@ -4,7 +4,8 @@
 //! alive, by pidfd once its start time showed the pidfd holds the process seen, and scans again until one whole and
 //! complete scan finds none alive (a /proc read or a pidfd that fails leaves a scan incomplete, never clean): a process
 //! has ended only when its pidfd is readable, its whole thread group gone (a Z in /proc is no proof: CLT-1300), and only
-//! on a scan after the one that first saw it, whose table shows what it forked as it exited (CLT-1451). Nothing is
+//! on a scan after the one that first saw it, whose table shows what it forked as it exited (CLT-1451). So too one a scan
+//! sees reaped as it reads its start time: its later table is read before the sweep ends (FLAKE-33). Nothing is
 //! reaped here (no `P_ALL`, no ECHILD taken for proof): a registered helper is reaped through its handle, an adopted
 //! orphan by init once doctor has ended.
 
@@ -111,7 +112,8 @@ fn exited(pidfd: &OwnedFd) -> bool {
 const BATCH: usize = 32;
 
 /// What a sweep left: the pids still alive at its last scan, and whether that scan was incomplete (a table not read
-/// whole, a pidfd or a start time that could not be had, or more descendants than one scan takes on).
+/// whole, a pidfd or a start time that could not be had, a descendant the scan saw reaped, whose later table is not
+/// read yet, or more descendants than one scan takes on).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Swept {
     pub alive: Vec<u32>,
@@ -183,11 +185,25 @@ fn sweep_with(
             };
             opened += 1;
             // Its start time read once the pidfd is held: the same one names the process seen (a number goes to
-            // another process only once its holder is reaped). Another one, or none, is left to the next scan; one that
-            // cannot be read leaves this scan incomplete.
+            // another process only once its holder is reaped). Another one is left to the next scan; one that cannot
+            // be read leaves this scan incomplete. None (no entry: `ENOENT`, or `ESRCH` from a read that found the task
+            // released since its lookup, FLAKE-33) proves nothing by itself (/proc can hide a live process, M2T06R-800),
+            // so the pidfd held is asked: its process reaped, the scan saw it go, and as it may have forked as it exited
+            // that scan is not left to end the sweep (CLT-1451); alive, a zombie, or nothing told, it cannot be
+            // confirmed, as little as one whose start time cannot be read.
             match start_id(seen.pid) {
                 Ok(Some(start)) if start == seen.start => {}
-                Ok(_) => continue,
+                Ok(Some(_)) => continue,
+                Ok(None) => {
+                    complete = false;
+                    if !matches!(
+                        hoh_agents::identity::reaped_held(&pidfd, seen.pid),
+                        Ok(true)
+                    ) {
+                        alive.push(seen.pid);
+                    }
+                    continue;
+                }
                 Err(_) => {
                     complete = false;
                     alive.push(seen.pid);

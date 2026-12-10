@@ -796,11 +796,17 @@ pub fn in_input_wait(pid: u32, timeout: Duration) -> R {
     Err(format!("pid {pid} was not seen waiting for input within {timeout:?}").into())
 }
 
-/// `/proc/<pid>/stat` state letter after the command name.
+/// `/proc/<pid>/stat` state letter after the command name; `None` when the process is gone: no entry (`ENOENT`), or
+/// `ESRCH` from a read that found the task released since its lookup (FLAKE-33).
 pub fn proc_state(pid: u32) -> R<Option<char>> {
     let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            return Ok(None);
+        }
         Err(e) => return Err(e.into()),
     };
     Ok(hoh_agents::identity::after_command_name(&stat)

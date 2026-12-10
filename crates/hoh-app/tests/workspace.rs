@@ -226,9 +226,15 @@ fn bare_hoh_exits_69_without_the_tui_when_no_host_can_start() -> R {
 
 /// Whether process `pid` has `dir` open (one of its descriptors names it).
 fn holds_open(pid: u32, dir: &std::path::Path) -> R<bool> {
+    // Gone: no entry (`ENOENT`), or `ESRCH` from a look that found the task released since its lookup (FLAKE-33).
     let fds = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
         Ok(fds) => fds,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            return Ok(false);
+        }
         Err(e) => return Err(e.into()),
     };
     Ok(fds

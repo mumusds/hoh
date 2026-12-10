@@ -48,9 +48,10 @@ pub fn after_command_name(stat: &[u8]) -> Option<&str> {
 
 /// The start time of process `pid`, `None` when /proc has no entry for it (which alone proves nothing: /proc can hide
 /// a live process, M2T06R-800): no entry by the lookup (`ENOENT`), or none by the read (`ESRCH`: the lookup found the
-/// process, then the kernel released it, reaped, before the read, its dentry still there, so `proc_pid_getattr` and
-/// `proc_single_show` find no task of that pid: a read racing a reap, FLAKE-33). What `None` proves is the kernel's to
-/// say, never this read's: [`find_with_open`] asks the pidfd it holds ([`unread_start`]).
+/// entry, then the kernel released the task before the read, so `proc_single_show`, reading the open dentry, finds no
+/// task of that pid: a read racing a reap, FLAKE-33. The number may be a thread's, released while its process lives;
+/// the callers pass none but a thread group leader's). What `None` proves is the kernel's to say, never this read's:
+/// [`find_with_open`] asks the pidfd it holds ([`unread_start`]).
 pub fn start_id(pid: u32) -> io::Result<Option<String>> {
     start_id_from(std::fs::read(format!("/proc/{pid}/stat")), pid)
 }
@@ -72,8 +73,8 @@ fn start_id_from(read: io::Result<Vec<u8>>, pid: u32) -> io::Result<Option<Strin
 }
 
 /// Whether a failed read of `/proc/<pid>/stat` says the process has no entry there: `ENOENT`, or `ESRCH`, the read's
-/// answer once its lookup found the process and the kernel released it before the read (FLAKE-33). Any other failure
-/// says nothing and stays an error.
+/// answer once its lookup found the entry and the kernel released the task before the read (FLAKE-33). Any other
+/// failure says nothing and stays an error.
 fn no_entry(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
         || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
@@ -213,9 +214,10 @@ pub fn signal_if_same(pid: u32, start: &str, signal: Signal) -> io::Result<bool>
 
 /// Whether process `pid` is reaped: /proc has no entry for it (a zombie still has one). A look that fails for any
 /// other reason than the entry's absence is an error, never "reaped" (ADR-022 decision 10, convention v2; CIR-003).
-/// The entry's absence is `ENOENT`, or `ESRCH` from the look at the entry itself once its lookup found the process and
-/// the kernel released it before the look (`proc_pid_getattr`: the same race as a stat read's, FLAKE-33). A number
-/// taken again reads as not reaped, which can only fail a test, never pass it.
+/// The entry's absence is `ENOENT`; `ESRCH` is mapped with it as the same class of answer (a task released between a
+/// lookup and the look, as a stat read's gives, FLAKE-33), a closed mapping and not one observed here: on this kernel
+/// the look itself (`lstat`) answers `ENOENT` once the process is reaped. A number taken again reads as not reaped,
+/// which can only fail a test, never pass it.
 pub fn reaped(pid: u32) -> io::Result<bool> {
     reaped_from(std::fs::symlink_metadata(format!("/proc/{pid}")))
 }
@@ -596,7 +598,7 @@ fn find_with_open(
     // known to be the attempt's is taken before the read, never after it (M2T05R-401).
     let seen = Instant::now();
     let Some(now) = read_start(pid)? else {
-        // No /proc entry is no proof, nor a read that found the process released since (ESRCH, FLAKE-33): /proc can
+        // No /proc entry is no proof, nor a read that found the task released since (ESRCH, FLAKE-33): /proc can
         // hide a live process (hidepid, a mount over it). Only the kernel's answer through the pidfd tells it is gone
         // (reaped); alive or a zombie, it cannot be confirmed (M2T06R-800).
         return unread_start(pidfd_leader(&pidfd, pid), pid).map(Err);
@@ -1556,14 +1558,18 @@ mod tests {
 
     #[test]
     fn a_stat_read_racing_a_reap_is_no_entry_and_the_pidfd_decides() -> io::Result<()> {
-        // FLAKE-33 (REQ-041 b3): a read of /proc/<pid>/stat gives ESRCH, not ENOENT, when its lookup found the process
-        // and the kernel released it before the read (proc_pid_getattr, proc_single_show: no task of that pid any
-        // more) while its dentry lived: a reap racing the read, as when doctor's stop kills an orphan it adopted and
-        // init reaps it as doctor ends. start_id took that for an inspection error. It is no entry (which proves
+        // FLAKE-33 (REQ-041 b3): a read of /proc/<pid>/stat gives ESRCH, not ENOENT, when its lookup found the entry
+        // and the kernel released the task before the read (proc_single_show, reading the open dentry, finds no task
+        // of that pid) while its dentry lived: a reap racing the read, as when doctor's stop kills an orphan it adopted
+        // and init reaps it as doctor ends. start_id took that for an inspection error. It is no entry (which proves
         // nothing alone, M2T06R-800), and the pidfd decides: its process still alive, the same read is an error (the
         // record cannot be confirmed); its process reaped, NoProcess. The raw error goes through start_id's own
-        // mapping at the seam where `find` reads the start time (read_start is start_id there).
-        let mut child = std::process::Command::new("sleep").arg("60").spawn()?;
+        // mapping at the seam where `find` reads the start time (read_start is start_id there). The child ends once
+        // its pipe is closed, so an early error leaves none behind.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read -r x"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
         let pid = child.id();
         let me = of(pid)?.ok_or_else(|| io::Error::other("it is not running"))?;
         fn open(pid: Pid) -> rustix::io::Result<OwnedFd> {
@@ -1597,14 +1603,15 @@ mod tests {
             },
             open,
         );
+        // The record's own error (the pidfd's process not known gone), never the raw ESRCH of a read left unmapped.
+        let unread = alive.expect_err("a live process read as gone");
+        assert!(
+            unread.raw_os_error().is_none(),
+            "the read's ESRCH escaped start_id's mapping: {unread:?}"
+        );
         assert!(
             reaped_read.is_ok(),
             "a reaped process read as an inspection error: {reaped_read:?}"
-        );
-        assert!(
-            alive.is_err(),
-            "a live process read as gone: {:?}",
-            alive.map(|f| f.map(|f| f.identity))
         );
         assert_eq!(reaped_read?.err(), Some(Gone::NoProcess));
         Ok(())
@@ -1645,9 +1652,11 @@ mod tests {
 
     #[test]
     fn an_esrch_from_a_look_at_procs_entry_says_reaped_as_no_entry_does() {
-        // FLAKE-33, the same race through the entry's own attributes (proc_pid_getattr answers ESRCH once its lookup
-        // found the process and the kernel released it before the look): reaped, as no entry is. Any other failed look
-        // is an error, never "reaped" (CIR-003); an entry that is there, not reaped.
+        // FLAKE-33: a look at /proc/<pid> that answers ESRCH is taken as the same class as a stat read that does (a
+        // task released between a lookup and the look, as the read's open dentry gives). This kernel answers `ENOENT`
+        // for the look itself once the process is reaped, so the arm is a closed mapping, not an observed behaviour:
+        // reaped, as no entry is. Any other failed look is an error, never "reaped" (CIR-003); an entry that is
+        // there, not reaped.
         let raw = |e: rustix::io::Errno| Err(io::Error::from_raw_os_error(e.raw_os_error()));
         assert!(
             reaped_from(raw(rustix::io::Errno::SRCH)).unwrap(),

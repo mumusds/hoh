@@ -359,7 +359,9 @@ impl Sandbox {
 
 /// Whether process `pid` is on its way out though not ended yet: a SIGKILL pending for it (its thread's or its group's,
 /// `/proc/<pid>/status` SigPnd and ShdPnd, signal 9's bit) or its exit begun (`PF_EXITING`, 0x4, in its stat's flags).
-/// A look that fails is an error, so the caller counts it as running.
+/// A process a read finds gone (FLAKE33-R-203: reaped between the caller's `identity::ended` and this look) is no
+/// member running either, so it says true: whether its group is empty is then the kernel's to say again
+/// (`identity::group_empty`). Any other look that fails is an error, so the caller counts it as running.
 fn dying(pid: u32) -> R<bool> {
     dying_with(
         pid,
@@ -368,7 +370,9 @@ fn dying(pid: u32) -> R<bool> {
     )
 }
 
-/// [`dying`] from the reads of `/proc/<pid>/status` and `/proc/<pid>/stat` (a test's seam).
+/// [`dying`] from the reads of `/proc/<pid>/status` and `/proc/<pid>/stat` (a test's seam). A read that finds the
+/// process gone says so: no entry (`ENOENT`), or `ESRCH` once its lookup found the entry and the kernel released the
+/// task before the read (FLAKE-33).
 fn dying_with(
     pid: u32,
     status: impl FnOnce() -> std::io::Result<String>,
@@ -376,7 +380,15 @@ fn dying_with(
 ) -> R<bool> {
     const SIGKILL_BIT: u64 = 1 << 8;
     const PF_EXITING: u32 = 0x4;
-    let status = status()?;
+    let gone = |e: &std::io::Error| {
+        e.kind() == std::io::ErrorKind::NotFound
+            || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+    };
+    let status = match status() {
+        Ok(status) => status,
+        Err(e) if gone(&e) => return Ok(true),
+        Err(e) => return Err(e.into()),
+    };
     for line in status.lines() {
         if let Some(mask) = line
             .strip_prefix("SigPnd:")
@@ -386,7 +398,11 @@ fn dying_with(
             return Ok(true);
         }
     }
-    let stat = stat()?;
+    let stat = match stat() {
+        Ok(stat) => stat,
+        Err(e) if gone(&e) => return Ok(true),
+        Err(e) => return Err(e.into()),
+    };
     let flags: u32 = hoh_agents::identity::after_command_name(&stat)
         .and_then(|fields| fields.split_whitespace().nth(6))
         .and_then(|flags| flags.parse().ok())
@@ -817,9 +833,11 @@ fn slow_and_hung_commands_share_one_limit_and_stay_unknown() -> R {
         ),
     )?;
     let (out, report, took) = s.doctor()?;
-    // The helper left codex's group, out of doctor's reach: stop its group here, only while the helper that wrote
-    // its stat line is still the process of that number (ADR-022 decision 10: identity::find holds it by a pidfd and
-    // checks its start time; Found::kill signals the group only right after a look that shows it held).
+    // Doctor, its helpers' subreaper, already ends in its stop's sweep the helper that left codex's group (ADR-031,
+    // 设计修正 2, B). Should anything be left (the sweep is bounded, or could not confirm), stop it here: only while
+    // the process of that number is still the helper that wrote its stat line (ADR-022 decision 10: identity::find
+    // holds it by a pidfd and checks its start time; Found::kill signals the group only right after a look that shows
+    // it held).
     if let Ok(stat) = std::fs::read(s.home.path().join("helper.pid")) {
         let pid: i64 = String::from_utf8_lossy(&stat)
             .split_whitespace()
