@@ -2634,9 +2634,15 @@ mod debug_draft_publish {
             draft.len(),
             "the editor kept the 32 KiB draft"
         );
+        // The record also carries the cursor and the anchors (M4-T05 S5a, ruling Q10): no block is selected here.
         let expected = serde_json::json!({
             "draft": app.draft_debug(),
             "target": app.target_debug(),
+            "cursor": app.cursor_debug(),
+            "block": "",
+            "block_offset": 0,
+            "block_layers": serde_json::json!([]),
+            "legacy_anchor": app.legacy_anchor_debug(),
         })
         .to_string();
         assert!(

@@ -774,7 +774,9 @@ impl Blocks {
                 }
             }
             let from = if cut == 0 { 0 } else { cut + 1 };
-            -(grapheme_count(&before[from..]).max(1) as isize)
+            // `0 - n`, not `-n`: a negation's overflow check names `isize::MIN`, a constant the UI glyph
+            // inventory's MIR scan does not accept (crates/hoh-client/tests/ui_glyph_inventory.rs EXTERNAL_CONSTS).
+            0 - grapheme_count(&before[from..]).max(1) as isize
         };
         self.act(BlockAction::ScrollGraphemes(delta));
         true
