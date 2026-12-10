@@ -1494,7 +1494,9 @@ def check_no_custom_shell_and_plain_shard_scripts(workflow: dict[str, Any]) -> N
 
 # CI-APT-HANG: `apt-get update` hung on a mirror for the whole 100-minute product-app job (PR #182 push run). A package
 # installation step fails on its own short timeout instead.
+# LOW8-R-101: scripts/dev/extract-test-sshd.sh runs `apt-get download` against the same apt mirror.
 APT_STEP_TIMEOUT_MAX = 15
+_APT_STEP_PATTERN = re.compile(r'\bapt(-get)?\s|\bextract-test-sshd\.sh\b')
 
 
 def check_package_install_steps_time_out_early(workflow: dict[str, Any]) -> None:
@@ -1503,7 +1505,7 @@ def check_package_install_steps_time_out_early(workflow: dict[str, Any]) -> None
             continue
         for idx, step in enumerate(job.get('steps') or []):
             run = step.get('run') if isinstance(step, dict) else None
-            if not isinstance(run, str) or not any(re.search(r'\bapt(-get)?\s', line) for line in _logical_shell_lines(run)):
+            if not isinstance(run, str) or not any(_APT_STEP_PATTERN.search(line) for line in _logical_shell_lines(run)):
                 continue
             sto = step.get('timeout-minutes')
             if not isinstance(sto, int) or isinstance(sto, bool) or not 1 <= sto <= APT_STEP_TIMEOUT_MAX:
@@ -1963,6 +1965,46 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         doc['jobs']['bundle']['steps'].append({'run': 'sudo apt update -q'})
         with self.assertRaises(ContractViolation):
             check_package_install_steps_time_out_early(doc)
+
+    def test_mutant_low8_r_101_sshd_download_step_without_or_with_a_long_timeout(self):
+        for timeout in (None, 0, 16, 100, True, '10'):
+            with self.subTest(timeout=timeout):
+                doc = self._clone()
+                matches = [
+                    (idx, s)
+                    for idx, s in enumerate(doc['jobs']['product-app']['steps'])
+                    if 'extract-test-sshd.sh' in str(s.get('run', ''))
+                ]
+                self.assertEqual(len(matches), 1)
+                idx, step = matches[0]
+                if timeout is None:
+                    step.pop('timeout-minutes', None)
+                else:
+                    step['timeout-minutes'] = timeout
+                with self.assertRaises(ContractViolation) as cm:
+                    check_package_install_steps_time_out_early(doc)
+                self.assertIn(f'product-app.steps[{idx}]', str(cm.exception))
+
+    def test_mutant_low8_r_102_multi_target_ignored_run_without_no_fail_fast(self):
+        # LOW8-R-102: `--ignored` is not an exemption from `--no-fail-fast`; len(targets) > 1 decides for ignored and
+        # non-ignored runs alike, while `--no-run` (build only) stays skipped.
+        doc = self._clone()
+        steps = doc['jobs']['product-client']['steps']
+        idx = len(steps)
+        steps.append({'run': 'cargo test -p hoh-client --locked -- --ignored'})
+        with self.assertRaises(ContractViolation) as cm:
+            check_multi_target_test_runs_do_not_fail_fast(doc, root=ROOT)
+        self.assertIn(f'product-client.steps[{idx}]', str(cm.exception))
+
+        doc_with_nff = self._clone()
+        doc_with_nff['jobs']['product-client']['steps'].append(
+            {'run': 'cargo test -p hoh-client --locked --no-fail-fast -- --ignored'}
+        )
+        check_multi_target_test_runs_do_not_fail_fast(doc_with_nff, root=ROOT)
+
+        doc_no_run = self._clone()
+        doc_no_run['jobs']['product-client']['steps'].append({'run': 'cargo test -p hoh-client --locked --no-run'})
+        check_multi_target_test_runs_do_not_fail_fast(doc_no_run, root=ROOT)
 
     def test_mutant_preprnff_r_100_a_multi_target_run_that_stops_at_the_first_failing_binary(self):
         for shard in ('product-app', 'product-client', 'product-core-agents'):
