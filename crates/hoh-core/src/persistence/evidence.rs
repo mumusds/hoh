@@ -289,6 +289,7 @@ pub(super) fn record(
         crate::kinds::ProducedEventKind::EvidenceRecorded,
         json!({
             "evidence_id": r.record_id, "record_id": r.record_id, "attempt_id": attempt, "check_id": r.check_id,
+            "candidate_id": r.candidate_id, "kind": kind,
             "outcome": job.outcome.status.code(), "outcome_reason": job.outcome.reason,
             "tree_before": job.tree_before, "tree_after": job.tree_after, "clock": job.clock,
             "observations": job.observations, "reasons": job.reasons,
