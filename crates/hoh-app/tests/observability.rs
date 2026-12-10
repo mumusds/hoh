@@ -1431,7 +1431,12 @@ async fn test_064_03_gc_verification_does_not_hold_writer() -> R {
         host.store().commit(Default::default()),
     )
     .await;
-    let released_by_test = barrier.released();
+    // LOW9-R-103: whether this test has called release is true by construction. The observation is that
+    // the parked verification has not finished the collector when the commit returns.
+    assert!(
+        !collector.is_finished(),
+        "the collector must still be verifying when the commit returns"
+    );
     barrier.release();
     let report = collector.await??;
     let host = std::sync::Arc::try_unwrap(host).map_err(|_| "collector still holds host")?;
@@ -1445,19 +1450,17 @@ async fn test_064_03_gc_verification_does_not_hold_writer() -> R {
             ),
         };
     served?;
-    assert!(
-        !released_by_test,
-        "the commit must return before the verification is released"
-    );
     assert_eq!(report.collected, vec![id[..64].to_owned()], "{report:?}");
     assert!(report.diagnostics.is_empty(), "{report:?}");
     // The round verified exactly once, in the mark phase before this test released it: nothing re-verified
     // under the writer once the sweep jobs ran. (A verification moved into a writer job parks that writer
     // before `entered`, so the commit above never returns; one added there parks it after the commit.)
+    // The recorded boolean was true by construction (release is after the call); the count is the observation.
     assert_eq!(
-        barrier.calls(),
-        vec![false],
-        "verification calls (released at call)"
+        barrier.calls().len(),
+        1,
+        "the round verifies once, off the writer: {:?}",
+        barrier.calls()
     );
     Ok(())
 }
@@ -2370,6 +2373,36 @@ async fn test_064_03_repeated_object_diagnostics_are_listed_once_per_process() -
     Ok(())
 }
 
+// LOW9-R-101: a mark that never delivers a report must not consume the once-per-process listing. The next
+// delivered round lists the path in full (reviewer probe P208: scan, drop, then collect).
+#[tokio::test]
+async fn test_064_03_unreported_round_lists_the_retained_path_next() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    let path = {
+        let sha = hoh_core::objects::put_checked(
+            dir.path(),
+            b"unregistered until a report is delivered",
+            0,
+            None,
+        )?;
+        aged(dir.path(), &sha)?;
+        let path = hoh_core::objects::relative_path(&sha);
+        drop(sha);
+        path
+    };
+    let abandoned = host.store().object_gc_scan(dir.path(), GRACE).await?;
+    drop(abandoned);
+    let second = host.store().collect_objects(dir.path(), GRACE).await?;
+    assert!(host.shutdown().await);
+    assert!(dir.path().join(&path).exists());
+    assert!(
+        second.diagnostics.iter().any(|d| d.contains(&path)),
+        "the unregistered object's path was never reported in this process: {second:?}"
+    );
+    Ok(())
+}
+
 // M4T03S4-202: a manifest-type root that lands after the mark is resolved inside the sweep (bounded per sweep), so an
 // active project's round still collects instead of waiting for an idle window. A document whose file changed and no
 // longer matches its digest retains everything with a diagnostic; more new documents than one sweep resolves defers
@@ -2463,6 +2496,91 @@ async fn test_064_03_manifest_root_after_mark_is_resolved_in_sweep() -> R {
             }
             _ => unreachable!(),
         }
+    }
+    // LOW9-R-100: the cases above keep a late manifest that names nothing. These name a past-grace
+    // registered orphan directly and another through a nested report finding, and resolve exactly 64
+    // late documents (reviewer probe P202).
+    for case in ["named", "bound-64"] {
+        let dir = tempfile::tempdir()?;
+        let host = host(dir.path()).await?;
+        seed_roots(&host, dir.path()).await?;
+        let unrelated = register(&host, dir.path(), b"unrelated past-grace orphan").await?;
+        aged(dir.path(), &unrelated)?;
+        let direct = register(
+            &host,
+            dir.path(),
+            format!("direct target of {case}").as_bytes(),
+        )
+        .await?;
+        aged(dir.path(), &direct)?;
+        let reference =
+            |id: &str| format!(r#"{{"sha256":"{}","path":"{}"}}"#, &id[..64], &id[65..]);
+        // bound-64 names only `direct`. An extra unreferenced orphan would be collected too.
+        let (manifests, nested) = if case == "named" {
+            let nested_target =
+                register(&host, dir.path(), b"nested target of a late report").await?;
+            aged(dir.path(), &nested_target)?;
+            let body = format!(
+                r#"{{"schema_version":"1.0","findings":[{{"evidence":[{}]}}]}}"#,
+                reference(&nested_target)
+            );
+            let report = register(&host, dir.path(), body.as_bytes()).await?;
+            aged(dir.path(), &report)?;
+            let manifest = format!(
+                r#"{{"schema_version":"1.1","checks":[],"acceptance":[],"independent_reports":[{{"artifact":{}}}],"release_artifact":{}}}"#,
+                reference(&report),
+                reference(&direct)
+            );
+            let manifest = register(&host, dir.path(), manifest.as_bytes()).await?;
+            (vec![manifest], Some((nested_target, report)))
+        } else {
+            let mut manifests = Vec::new();
+            for n in 0..64 {
+                let extra = if n == 0 {
+                    format!(r#","release_artifact":{}"#, reference(&direct))
+                } else {
+                    String::new()
+                };
+                let body = format!(
+                    r#"{{"schema_version":"1.1","checks":[],"acceptance":[],"independent_reports":[],"note":"late bound {n}"{extra}}}"#
+                );
+                manifests.push(register(&host, dir.path(), body.as_bytes()).await?);
+            }
+            (manifests, None)
+        };
+        let scan = host.store().object_gc_scan(dir.path(), GRACE).await?;
+        let mut sql = String::new();
+        for (n, id) in manifests.iter().enumerate() {
+            sql.push_str(&format!(
+                "c.execute(\"INSERT INTO releases(release_id,run_id,candidate_id,profile,status,manifest_sha256,created_at) \
+                 VALUES('gc-named-release-{n}','gc-run','gc-candidate','v1','INCOMPLETE','{}','2026-01-01T00:00:00Z')\")\n",
+                &id[..64]
+            ));
+        }
+        external_sql(dir.path(), &sql).await?;
+        let report = host.store().object_gc_sweep(scan).await?;
+        assert!(host.shutdown().await);
+        let kept = |id: &str| dir.path().join(&id[65..]).exists();
+        assert!(
+            kept(&direct),
+            "{case}: an object named only by a late manifest was deleted: {report:?}"
+        );
+        if let Some((nested_target, nested_report)) = &nested {
+            assert!(
+                kept(nested_target),
+                "{case}: an object named only by a nested late report was deleted: {report:?}"
+            );
+            assert!(
+                kept(nested_report),
+                "{case}: a nested report named only by a late manifest was deleted: {report:?}"
+            );
+        }
+        assert!(report.diagnostics.is_empty(), "{case}: {report:?}");
+        assert_eq!(
+            report.collected,
+            vec![unrelated[..64].to_owned()],
+            "{case}: {report:?}"
+        );
     }
     Ok(())
 }
