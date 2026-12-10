@@ -4045,12 +4045,37 @@ async fn input_state_barrier(project: &Path, id: &str, state: &str) -> R {
     .await?
 }
 
+/// The directory TEST-017-02's companion makes its project `p` in, under `base` (adapter-live runs it with the check's
+/// own TMPDIR, S2D-RCA-009).
+fn host_base_in(base: &Path) -> R<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix("m3t09-host-")
+        .tempdir_in(base)?)
+}
+
+#[test]
+fn test_017_02_a_companion_base_whose_host_socket_would_not_fit_is_refused_at_once() -> R {
+    // S2D-RCA-009 (the attach.rs pattern, M3C-01): a base so long that `<base>/m3t09-host-XXXXXX/p/.hoh/host.sock`
+    // passes 107 bytes is refused when the companion makes its directory, with the host's own words and the cause
+    // (TMPDIR), not by the host's start after its project and database are made.
+    let base = tempfile::tempdir()?;
+    let long = base.path().join("b".repeat(100));
+    std::fs::create_dir_all(&long)?;
+    let Err(e) = host_base_in(&long) else {
+        return Err("a companion base was made whose host socket path does not fit".into());
+    };
+    let e = e.to_string();
+    assert!(e.contains("longer than 107 bytes"), "{e}");
+    assert!(e.contains("a shorter TMPDIR is needed"), "{e}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_017_02_host_selects_turn_or_next_attempt_with_explicit_barriers() -> R {
     for outcome in ["delivered", "unsupported", "unknown", "not_now"] {
         let supported = outcome != "unsupported";
         let carries = matches!(outcome, "unsupported" | "not_now");
-        let dir = tempfile::Builder::new().prefix("m3t09-host-").tempdir()?;
+        let dir = host_base_in(&std::env::temp_dir())?;
         let project = dir.path().join("p");
         std::fs::create_dir(&project)?;
         Host::start(config(&project)).await?.shutdown().await;

@@ -14,10 +14,9 @@ use super::login;
 use super::observe::{self, Observation};
 use super::turn;
 use super::verdict::{self, Assertion, Cancel, Class, Fault, Probe, Seen};
-use hoh_app::host::{Executor, Gate, Host, HostConfig, Outcome as Ended, Refusal, Started, Work};
-use hoh_core::persistence::SessionStart;
+use crate::live_executor::Live;
+use hoh_app::host::{Host, HostConfig};
 use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
-use hoh_core::retry::FailureClass;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -325,121 +324,6 @@ pub fn seed(project: &Path, run_id: &str, task: &str, title: &str) -> R {
             quoted(&plan)
         ),
     )
-}
-
-/// The product's executor for every role but the Commander, whose turns a fake answers by recording an assumption
-/// (verification_live.rs's `Live`: no model turn is spent on supervision).
-#[derive(Debug)]
-struct Live {
-    product: Arc<dyn Executor>,
-    spec: String,
-    turns: Arc<AtomicU32>,
-}
-
-impl Executor for Live {
-    fn registry(&self) -> Option<Arc<hoh_app::host::agents::Registry>> {
-        self.product.registry()
-    }
-
-    fn deliver(&self, work: &Work) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
-        self.product.deliver(work)
-    }
-
-    fn start(&self, work: &Work) -> Result<Started, Refusal> {
-        if work.role == "commander" {
-            self.commander(work)
-        } else {
-            self.product.start(work)
-        }
-    }
-
-    fn open_session(
-        &self,
-        start: &SessionStart,
-    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
-        self.product.open_session(start)
-    }
-
-    fn cancel(&self, work: &Work) -> bool {
-        work.role != "commander" && self.product.cancel(work)
-    }
-}
-
-impl Live {
-    fn commander(&self, work: &Work) -> Result<Started, Refusal> {
-        use std::os::unix::process::CommandExt as _;
-        let transient = FailureClass::Transient { retry_after: None };
-        let refusal = |reason: String| Refusal {
-            reason,
-            class: transient,
-            detail: None,
-            details: None,
-        };
-        self.turns.fetch_add(1, Ordering::SeqCst);
-        let input = work
-            .assignment
-            .supervision
-            .clone()
-            .ok_or_else(|| refusal("NOT_SUPERVISION".to_owned()))?;
-        let message = json!({
-            "schema_version": "1.0", "message_id": format!("{}/answer", work.attempt_id), "run_id": work.run_id,
-            "task_id": "-", "attempt_id": work.attempt_id, "sender_role": "commander",
-            "recipient_role": "runtime", "role_epoch": input.role_epoch, "correlation_id": "c",
-            "causation_id": input.wake, "idempotency_key": format!("{}/k", work.attempt_id),
-            "expected_revision": input.run_revision, "spec_sha256": self.spec, "candidate_id": null,
-            "kind": "decision",
-            "payload": {"kind": "record_assumption", "statement": "nothing to change", "basis": "the wake"}
-        });
-        let messages = vec![json!({"nonce": input.nonce, "message": message}).to_string()];
-        let mut child = Command::new("sh")
-            .args(["-c", "read -r go; exit 0"])
-            .env(hoh_app::host::ATTEMPT_ENV, work.marker())
-            .process_group(0)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| refusal(format!("SPAWN: {e}")))?;
-        let pid = child.id();
-        let stdin = child.stdin.take();
-        let gate = Gate::new(move || {
-            use std::io::Write as _;
-            let mut stdin = stdin.ok_or("no stdin")?;
-            stdin.write_all(b"go\n").map_err(|e| e.to_string())
-        });
-        let (end, ended) = tokio::sync::oneshot::channel();
-        let raw_log_path = format!(
-            ".hoh/attempts/{}/raw.jsonl",
-            hoh_core::layout::component(&work.attempt_id)
-        );
-        std::thread::spawn(move || {
-            let status = child.wait();
-            let until = Instant::now() + Duration::from_secs(5);
-            let mut group_gone = hoh_agents::identity::group_empty(pid);
-            while !group_gone && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(10));
-                group_gone = hoh_agents::identity::group_empty(pid);
-            }
-            let _ = end.send(Ended {
-                success: status.as_ref().is_ok_and(std::process::ExitStatus::success),
-                detail: "ended".to_owned(),
-                group_gone,
-                class: transient,
-                observed: hoh_core::persistence::Observed {
-                    messages,
-                    raw_log_path: Some(raw_log_path),
-                    ..Default::default()
-                },
-                unknown_effect: false,
-                retry_at: None,
-            });
-        });
-        Ok(Started {
-            pid,
-            gate,
-            ended,
-            prompt: None,
-            ran: None,
-        })
-    }
 }
 
 /// An attempt's raw log files by family: in the product's own attempt directory (hoh_core::layout::attempt_logs, which
