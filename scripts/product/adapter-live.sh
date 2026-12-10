@@ -87,10 +87,28 @@ if binding="$(python3 scripts/product/adapter_live.py bind --out "$out")"; then
   fi
   bound=1
 fi
+# On a normal exit the E-live TMPDIR is removed by its exact path. A TERM, HUP or INT ends the script at once while a
+# scenario, which runs in the background so the signal is taken at once, may still write in it: then it is kept and
+# named, never removed (S2C-R-106).
+interrupted=""
 cleanup() {
-  if [[ -n "$livetmp" ]]; then rm -rf -- "$livetmp"; fi
+  if [[ -z "$livetmp" ]]; then
+    return 0
+  elif [[ -n "$interrupted" ]]; then
+    printf 'adapter-live: interrupted by SIG%s: kept the E-live TMPDIR %s (a scenario may still write in it)\n' \
+      "$interrupted" "$livetmp" >&2
+  else
+    rm -rf -- "$livetmp"
+  fi
+}
+interrupt() {
+  interrupted="$1"
+  exit "$2"
 }
 trap cleanup EXIT
+trap 'interrupt TERM 143' TERM
+trap 'interrupt HUP 129' HUP
+trap 'interrupt INT 130' INT
 if [[ "$bound" == 1 ]]; then
   # Drop every listed name from a child and refuse unless nothing but HOH_LIVE_* remains. A name the line split, or
   # one `env --unset` cannot apply, must not reach a scenario.
@@ -170,7 +188,11 @@ live() {
     # Only this driver owns run_check's evidence context. A scenario may start an inner host whose agents run fixture
     # checks directly; none may inherit the outer evidence directory or its candidate/check identity. Keep the live
     # profile here for the scenario's team selection; the product's agent gate strips it before native turns start.
+    # The scenario runs in the background and the script waits for it with `wait`, so a TERM or HUP is taken at once
+    # (S2C-R-106). It is otherwise what a foreground scenario was: INT and QUIT reach it (bash ignores both in an
+    # asynchronous list) and it reads the script's stdin, not /dev/null.
     (
+      trap - INT QUIT
       unset HOH_EVIDENCE_DIR HOH_CHECK_ID HOH_CANDIDATE_ID HOH_SPEC_SHA256 HOH_CANDIDATE_FILE HOH_CHECK_RECORD_ID
       # The snapshot's selection never reaches a native agent (S2D-F-101; the gate strips both too).
       unset HOH_AGENT_SNAPSHOT_ROOT HOH_AGENT_SNAPSHOT
@@ -191,7 +213,8 @@ live() {
         env "${hoh_drop[@]}" HOH_LIVE_OUT="$scenario" HOH_LIVE_CLAUDE="$bin" HOH_LIVE_CODEX="$codex" HOH_LIVE_PI="$pi" cargo test -p "$package" \
           --locked --test "$binary" -- --ignored --exact "$name" --nocapture
       fi
-    ) 9>&- > "$out/$agent-live.log" 2>&1 || true
+    ) 9>&- <&0 > "$out/$agent-live.log" 2>&1 &
+    wait "$!" || true
   fi
 }
 live claude claude_live claude_live_turns_resume_and_cancel
