@@ -15,16 +15,43 @@ use serde_json::Value;
 /// `payload` is part of the signature because a row may need it (the diff and test rows of DC-T05-KINDS); none of the
 /// current rows reads it.
 pub fn classify(kind: &str, payload: &Value) -> Option<BlockKind> {
-    let _ = (kind, payload);
-    None
+    let _ = payload;
+    match kind {
+        "public.message" => Some(BlockKind::Message),
+        "public.tool_started" | "public.tool_completed" => Some(BlockKind::Tool),
+        "evidence.recorded" => Some(BlockKind::Evidence),
+        "plan.imported" => Some(BlockKind::Task),
+        _ if crate::focus::is_handoff_kind(kind) => Some(BlockKind::Handoff),
+        _ if kind
+            .strip_prefix("decision.")
+            .is_some_and(|rest| !rest.is_empty()) =>
+        {
+            Some(BlockKind::Decision)
+        }
+        _ if kind
+            .strip_prefix("task.")
+            .is_some_and(|rest| !rest.is_empty()) =>
+        {
+            Some(BlockKind::Task)
+        }
+        _ => None,
+    }
 }
 
 /// The stable identity of the block an event of `kind` belongs to: the payload's `block_id` when it carries one, a
 /// task event's `entity:task:<task_id>`, else the host's event rule `event:<project_id>:<seq>:0`
 /// (`hoh_core::persistence::timeline`).
 pub fn block_identity(project_id: &str, seq: i64, kind: BlockKind, payload: &Value) -> String {
-    let _ = (project_id, seq, kind, payload);
-    String::new()
+    let nonempty = |key: &str| payload[key].as_str().filter(|s| !s.is_empty());
+    if let Some(block) = nonempty("block_id") {
+        return block.to_owned();
+    }
+    if kind == BlockKind::Task
+        && let Some(task) = nonempty("task_id")
+    {
+        return format!("entity:task:{task}");
+    }
+    format!("event:{project_id}:{seq}:0")
 }
 
 #[cfg(test)]

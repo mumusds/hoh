@@ -9063,7 +9063,7 @@ fn s5_a_failure_refuses_the_submission_it_names() {
 
 /// The palette rows the S5 registry must give, in order, written from CR-028 §4 and CTO Q13/Q14
 /// (the first five keep ADR-041 decision 2's order), not read from the registry.
-const S5_PALETTE: [&str; 22] = [
+const S5_PALETTE: [&str; 29] = [
     "工作区",
     "团队",
     "聚焦",
@@ -9085,6 +9085,14 @@ const S5_PALETTE: [&str; 22] = [
     "列表搜索",
     "帮助",
     "切换焦点",
+    // M4-T05 S5a: the content block list actions (plan section 2, A2-A10), before the Timeline row.
+    "展开",
+    "折叠",
+    "全屏",
+    "复制到文件",
+    "下一处",
+    "上一处",
+    "重试",
     "Timeline 时间线",
 ];
 
@@ -9114,7 +9122,14 @@ fn s5_row_of(action: super::actions::Action) -> usize {
         Action::ListSearch => 18,
         Action::Help => 19,
         Action::FocusNext => 20,
-        Action::Timeline => 21,
+        Action::BlockExpand => 21,
+        Action::BlockFold => 22,
+        Action::BlockFullscreen => 23,
+        Action::BlockCopy => 24,
+        Action::BlockNext => 25,
+        Action::BlockPrev => 26,
+        Action::BlockRetry => 27,
+        Action::Timeline => 28,
     }
 }
 

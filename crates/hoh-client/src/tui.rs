@@ -1717,6 +1717,36 @@ fn pump_requests(
     dirty
 }
 
+/// The content blocks' loads that answered and job results that came back, then the jobs the keys asked for, each on
+/// a thread of its own (a GET or an export blocks; the draw thread never waits for it). True when the frame changed.
+fn pump_blocks(
+    app: &mut App,
+    conn: &Conn,
+    done: &std::sync::mpsc::Sender<app::blocks::JobDone>,
+    results: &std::sync::mpsc::Receiver<app::blocks::JobDone>,
+) -> bool {
+    let mut changed = app.poll_blocks();
+    while let Ok(result) = results.try_recv() {
+        app.block_job_done(result);
+        changed = true;
+    }
+    for job in app.take_block_jobs() {
+        let (done, host) = (done.clone(), conn.host());
+        let project = app.project_root().map(Path::to_path_buf);
+        let spawner = crate::signals::spawner();
+        std::thread::spawn(move || {
+            let _ = done.send(app::blocks::run_job(
+                job,
+                &host,
+                project.as_deref(),
+                spawner,
+            ));
+        });
+        changed = true;
+    }
+    changed
+}
+
 fn event_loop(
     app: &mut App,
     signal: &AtomicUsize,
@@ -1737,6 +1767,10 @@ fn event_loop(
     let mut held = std::collections::VecDeque::<(String, Request)>::new();
     // Keys already in the read that put a submission in flight, applied once it is accepted.
     let mut deferred = std::collections::VecDeque::<HeldInput>::new();
+    // The content blocks read segments from the host found last; their evidence/task reads and copies run on threads
+    // of their own and come back here (M4-T05 S5a). Read-only GETs and a file under `.hoh/exports`, never a command.
+    app.set_block_fetch(Arc::new(app::blocks::HostFetch(conn.host.clone())));
+    let (block_done, block_results) = std::sync::mpsc::channel::<app::blocks::JobDone>();
     loop {
         let sig = signal.load(Ordering::SeqCst);
         if sig != 0 {
@@ -1804,6 +1838,9 @@ fn event_loop(
         if pump_requests(app, conn, link, &jobs, &mut held, &mut in_flight) {
             dirty = true;
         }
+        if pump_blocks(app, conn, &block_done, &block_results) {
+            dirty = true;
+        }
         if resized.swap(false, Ordering::SeqCst) {
             dirty = true;
         }
@@ -1864,6 +1901,9 @@ fn event_loop(
             return Ok(end);
         }
         if pump_requests(app, conn, link, &jobs, &mut held, &mut in_flight) {
+            dirty = true;
+        }
+        if pump_blocks(app, conn, &block_done, &block_results) {
             dirty = true;
         }
         // Draw the key before a scroll-triggered inputs GET and before the next `take_events`.
@@ -2340,9 +2380,17 @@ fn write_debug_draft(app: &App) {
 /// and a reader then saw an empty file or a page-sized prefix (FLAKE-8).
 #[cfg(debug_assertions)]
 fn write_debug_draft_at(app: &App, path: &Path) {
+    // `cursor` (a byte offset) and the content block anchor let a PTY test compare the real editor and anchor before
+    // and after a block action (M4-T05 S5a, lead ruling Q10; S4 201).
+    let (block, offset) = app.block_anchor_debug();
     let body = json!({
         "draft": app.draft_debug(),
         "target": app.target_debug(),
+        "cursor": app.cursor_debug(),
+        "block": block,
+        "block_offset": offset,
+        "block_layers": app.block_layers_debug(),
+        "legacy_anchor": app.legacy_anchor_debug(),
     });
     crate::debug_hold::publish(path, body.to_string().as_bytes());
 }

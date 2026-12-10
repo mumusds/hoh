@@ -113,7 +113,15 @@ impl App {
             {
                 self.timeline_click(id, click == Click::Double);
             }
-            // T05 S5a adds the Workspace and Focus body rows here: a click its Select, a double click its Expand.
+            // A row of a Workspace or Focus content block, whatever non-covering layer is on top (T05 S5a, lead ruling
+            // Q15): a click is its Select and keeps it folded, a double click then its Expand, exactly once (a block
+            // already expanded stays so).
+            (Target::Block(id), _) if self.block_actions_live() && self.blocks.knows(id) => {
+                self.blocks.select(id);
+                if click == Click::Double {
+                    self.blocks.open();
+                }
+            }
             (
                 Target::Block(_) | Target::Layer(_) | Target::Nothing,
                 Click::Single | Click::Double,
