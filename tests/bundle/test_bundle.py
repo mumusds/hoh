@@ -1,7 +1,8 @@
 import contextlib,io,json,os,shutil,subprocess,sys,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
-from helpers import ROOT,load_json
+from helpers import ROOT,load_json,own_python
+from agent_task import REQUIRED
 from jsonschema import Draft202012Validator
 from validate_bundle import validate
 import taskboard
@@ -171,14 +172,32 @@ class ValidatorScope(unittest.TestCase):
             (root/'tests/fixtures').mkdir(parents=True,exist_ok=True);(root/'tests/fixtures/broken.json').write_text('{not json')
             r=validate(root);self.assertEqual(r['status'],'PASS',r['errors'])
 
+# S2B-CI-M1: every executable bootstrap.sh's preflight probes (tools/preflight.py report), as a stand-in that records
+# its name and arguments (never an environment value) and answers like the real CLI.
+STAND_IN_PROBES=('git','node','npm','cargo','rustc')+tuple(REQUIRED)
+
 class SetupAndLedger(unittest.TestCase):
     def setUp(self):
         self.t=tempfile.TemporaryDirectory(prefix='hoh 包 path ');self.addCleanup(self.t.cleanup);self.root=Path(self.t.name)/'project';self.root.mkdir()
         for d in ['scripts','tools','config','contracts','examples']:shutil.copytree(ROOT/d,self.root/d,ignore=shutil.ignore_patterns('__pycache__'))
         for f in ['LAUNCH_PROMPT.md','requirements-dev.txt']:shutil.copy(ROOT/f,self.root/f)
+        # S2B-CI-M1: the scripts run with a stub PATH of stand-ins and a HOME of their own, so no installed agent CLI
+        # starts (bootstrap's env.sh puts $HOME/.local/bin and $CARGO_HOME/bin first on PATH).
+        self.stand_ins=Path(self.t.name)/'stand-in-bin';self.stand_ins.mkdir();self.trace=Path(self.t.name)/'stand-in-trace.jsonl'
+        for name in STAND_IN_PROBES:
+            flags=' '.join(REQUIRED.get(name,[]))
+            exe=self.stand_ins/name
+            exe.write_text(f'#!{sys.executable}\nimport json,sys\na=sys.argv[1:]\n'
+                           f'with open({str(self.trace)!r},"a") as f:f.write(json.dumps({{"name":{name!r},"args":a}})+"\\n")\n'
+                           f'if a==["--version"]:print({("v24.11.0" if name=="node" else "1.0.0-stand-in")!r});sys.exit(0)\n'
+                           f'if a in (["--help"],["exec","--help"]):print({f"Usage: {name} {flags}"!r});sys.exit(0)\n'
+                           'sys.exit(9)\n')
+            exe.chmod(0o755)
+        self.home=Path(self.t.name)/'home';self.home.mkdir()
+        self.stub_path=own_python(self.stand_ins,'/usr/bin:/bin')
     def shell(self,*args,env=None):
-        e={k:v for k,v in os.environ.items() if k not in ('HOH_BOOTSTRAP_PARENT','HOH_TOP_LEVEL_SESSION','HOH_DELEGATED_TASK')}|(env or {})
-        # In the copy: a probe the scripts run (preflight's pi --version) may write into its working directory (TB-05).
+        e={k:v for k,v in os.environ.items() if k not in ('HOH_BOOTSTRAP_PARENT','HOH_TOP_LEVEL_SESSION','HOH_DELEGATED_TASK')}
+        e|={'PATH':self.stub_path,'HOME':str(self.home),'CARGO_HOME':str(self.home/'.cargo')}|(env or {})
         return subprocess.run(['bash',str(self.root/'scripts'/args[0]),*args[1:]],cwd=self.root,capture_output=True,text=True,timeout=30,env=e)
     def test_bootstrap_requires_yolo_ack(self):self.assertEqual(self.shell('bootstrap.sh','--dry-run').returncode,64)
     def test_bootstrap_dry_no_writes(self):
@@ -216,6 +235,9 @@ class SetupAndLedger(unittest.TestCase):
         prog.write_text('KEEP_EXISTING_PROGRESS')
         p=self.shell('bootstrap.sh','--yolo','--skip-install');self.assertIn(p.returncode,[0,3],p.stderr);self.assertEqual(prog.read_text(),'KEEP_EXISTING_PROGRESS')
         self.assertTrue((self.root/'.hoh-dev/env.sh').is_file())
+        # S2B-CI-M1: preflight's probes ran the stand-ins.
+        ran=[json.loads(l)['name'] for l in self.trace.read_text().splitlines()]
+        self.assertTrue(set(REQUIRED)<=set(ran),sorted(set(ran)))
     def test_start_interactive_dry(self):
         p=self.shell('start.sh','codex','--dry-run');self.assertEqual(p.returncode,0,p.stderr);self.assertIn('--dangerously-bypass',p.stdout);self.assertIn('HOH_TOP_LEVEL_BOOTSTRAP',p.stdout)
     def test_start_defaults_to_main_developer(self):
@@ -227,7 +249,7 @@ class SetupAndLedger(unittest.TestCase):
         (fake/'claude').write_text('#!/usr/bin/env python3\nimport json,os,sys\nif sys.argv[1:]==["--help"]:print("  --dangerously-skip-permissions  bypass");sys.exit(0)\n'
                                    f'json.dump({{k:v for k,v in os.environ.items() if k.startswith("HOH_")}},open({str(seen)!r},"w"))\n')
         (fake/'claude').chmod(0o755)
-        p=self.shell('start.sh','claude',env={'PATH':str(fake)+os.pathsep+os.environ.get('PATH','')})
+        p=self.shell('start.sh','claude',env={'PATH':str(fake)+os.pathsep+self.stub_path})
         self.assertEqual(p.returncode,0,p.stderr)
         hoh=json.loads(seen.read_text())
         self.assertTrue(hoh['HOH_BOOTSTRAP_PARENT'].startswith('interactive-'),hoh)
