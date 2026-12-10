@@ -8117,4 +8117,326 @@ class T10S1BackfillClause(unittest.TestCase):
         phase,clones,rb,control=s1_backfill_facts();del clones['backfill-kill']
         self.assertEqual(self.judge(phase,clones,rb,control)['reason'],'BACKFILL_CLONE_MISSING')
 
+S1_REBUILDING={'state':'rebuilding','generation':None,'indexed_through':None}
+
+def s1_rebuild_sequence():
+    """The rebuild probes in answer order, the control Run's post-stop readback and the watch of the host's children
+    (clause (3)): StartRun, PauseRun, the pause settling (PAUSE_REQUESTED r1 -> PAUSED r2), CancelRun at r2."""
+    def g(run='fixture-run',status=200,ix=None,state='FAILED',revision=7):
+        return {'op':'getRun','status':status,'code':None,'details_reason':None,'run_id':run,'command_id':None,
+                'index_status':dict(S1_REBUILDING) if ix is None else ix,'state':state,'revision':revision,
+                'expected_revision':None}
+    def cmd(op,status=202,code=None,cid=None,expected=None):
+        return {'op':op,'status':status,'code':code,'details_reason':None,'index_status':None,'run_id':'ctl-1',
+                'command_id':cid or f'cmd-{op}','expected_revision':expected,'state':None,'revision':None}
+    page=lambda op:{'op':op,'status':503,'code':'DB_BUSY','details_reason':'index_rebuilding','index_status':None,
+                    'run_id':'fixture-run','command_id':None,'expected_revision':None,'state':None,'revision':None}
+    seq=[g(),page('timeline_run'),page('timeline_project'),page('inputs'),cmd('StartRun',expected=0),
+         g('ctl-1',state='CREATED',revision=0),cmd('PauseRun',expected=0),g('ctl-1',state='PAUSE_REQUESTED',revision=1),
+         g('ctl-1',state='PAUSED',revision=2),cmd('CancelRun',expected=2),g()]
+    persisted={'run_id':'ctl-1','state':'CANCELLED','commands':[['StartRun','cmd-StartRun'],['PauseRun','cmd-PauseRun'],
+                                                               ['CancelRun','cmd-CancelRun']],
+               'tasks':0,'attempts':0,'sessions':0,'leases':0}
+    base=['git','--no-optional-locks','-c','core.fsmonitor=false']
+    reads=[['rev-parse','--verify','HEAD'],['rev-parse','--verify','HEAD^{tree}'],
+           ['diff','--binary','--no-ext-diff','--no-textconv','6efd6f5986fba1ee4cf9cbacafcd844ef2e53641'],
+           ['ls-files','-z','--others','--exclude-standard'],['status','--porcelain','-z']]
+    children={'watched':True,'source':'cgroup','polls':900,
+              'procs':[{'pid':700+i,'start_time':5000+i,'argv':base+r,'ended':True} for i,r in enumerate(reads)]}
+    return seq,persisted,children
+
+class T10S1RebuildControl(unittest.TestCase):
+    """Clause (3): Pause/Cancel 202 (G2: one STALE retry at the revision read again; Cancel after the pause settled)
+    and persisted, nothing dispatched, every host child a workspace git read that ended (G1), getRun 200 rebuilding,
+    paging 503: judged by order, never a clock."""
+    def judge(self,seq,persisted,children):
+        import scale_judge
+        return scale_judge.rebuild_control_clause(seq,persisted,children)
+    def test_s1_rebuild_control_passes_a_complete_sequence(self):
+        seq,persisted,children=s1_rebuild_sequence()
+        got=self.judge(seq,persisted,children)
+        self.assertEqual(got['status'],'PASS',got)
+        self.assertEqual(len(got['children']),5)
+        # One STALE_REVISION, a getRun of the Run, then 202 at the revision that getRun read: a bounded retry.
+        seq,persisted,children=s1_rebuild_sequence()
+        seq[9:10]=[dict(seq[9],status=409,code='STALE_REVISION',command_id='cmd-stale'),
+                   dict(seq[8],state='PAUSED',revision=3),dict(seq[9],expected_revision=3)]
+        self.assertEqual(self.judge(seq,persisted,children)['status'],'PASS')
+        # No child at all is fine too.
+        seq,persisted,children=s1_rebuild_sequence();children['procs']=[]
+        self.assertEqual(self.judge(seq,persisted,children)['status'],'PASS')
+    def test_s1_rebuild_control_409_pause_fails(self):
+        for status,code in ((409,'ILLEGAL_TRANSITION'),(200,None),(204,None),(400,'QUERY_INVALID')):
+            seq,persisted,children=s1_rebuild_sequence();seq[6].update(status=status,code=code)
+            got=self.judge(seq,persisted,children)
+            self.assertEqual((got['status'],got['reason'],got['op']),('FAIL','CONTROL_STATUS','PauseRun'),(status,code))
+        seq,persisted,children=s1_rebuild_sequence();seq.insert(6,dict(seq[6],status=409,code='ILLEGAL_TRANSITION'))
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'CONTROL_STATUS')
+    def test_s1_rebuild_control_cancel_retry_only_once_and_at_the_revision_read_again(self):
+        stale=lambda e,**k:dict(e,status=409,code='STALE_REVISION',command_id='cmd-stale',**k)
+        # Two STALE answers before the 202.
+        seq,persisted,children=s1_rebuild_sequence()
+        seq[9:10]=[stale(seq[9]),dict(seq[8],revision=3),stale(seq[9],expected_revision=3),dict(seq[8],revision=4),
+                   dict(seq[9],expected_revision=4)]
+        got=self.judge(seq,persisted,children)
+        self.assertEqual((got['reason'],got['op']),('CONTROL_STATUS','CancelRun'),got)
+        # The retry at a revision no getRun read after the 409.
+        seq,persisted,children=s1_rebuild_sequence()
+        seq[9:10]=[stale(seq[9]),dict(seq[8],revision=3),dict(seq[9],expected_revision=2)]
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'CONTROL_STATUS')
+        # The retry without a getRun between.
+        seq,persisted,children=s1_rebuild_sequence();seq[9:10]=[stale(seq[9]),dict(seq[9],expected_revision=2)]
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'CONTROL_STATUS')
+        # A 409 of another code first.
+        seq,persisted,children=s1_rebuild_sequence()
+        seq[9:10]=[dict(stale(seq[9]),code='ILLEGAL_TRANSITION'),dict(seq[8],revision=3),dict(seq[9],expected_revision=3)]
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'CONTROL_STATUS')
+    def test_s1_rebuild_control_cancel_before_the_pause_settled_fails(self):
+        # Cancel sent at the revision the pause produced, before PAUSED or a moved revision was read.
+        seq,persisted,children=s1_rebuild_sequence();del seq[8];seq[8]['expected_revision']=1
+        got=self.judge(seq,persisted,children)
+        self.assertEqual(got['reason'],'CONTROL_CANCEL_UNSETTLED',got)
+        # Settled, but Cancel sent at an older revision than the last read.
+        seq,persisted,children=s1_rebuild_sequence();seq[9]['expected_revision']=1
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'CONTROL_CANCEL_UNSETTLED')
+        # No getRun between the pause and the cancel.
+        seq,persisted,children=s1_rebuild_sequence();del seq[7:9]
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'CONTROL_CANCEL_UNSETTLED')
+        # The revision moved without PAUSED: settled.
+        seq,persisted,children=s1_rebuild_sequence();seq[8]['state']='PAUSE_REQUESTED'
+        self.assertEqual(self.judge(seq,persisted,children)['status'],'PASS')
+    def test_s1_rebuild_control_ready_before_cancel_is_window_missed(self):
+        seq,persisted,children=s1_rebuild_sequence()
+        seq[-1]['index_status']={'state':'ready','generation':2,'indexed_through':1000031}
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'REBUILD_WINDOW_MISSED')
+        seq,persisted,children=s1_rebuild_sequence();del seq[-1]
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'REBUILD_WINDOW_MISSED')
+        seq,persisted,children=s1_rebuild_sequence()
+        for i in (0,5):seq[i]['index_status']={'state':'ready','generation':1,'indexed_through':5}
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'REBUILD_WINDOW_MISSED')
+    def test_s1_rebuild_control_paging_200_or_other_reason_fails(self):
+        for op_index,change in ((1,{'status':200,'code':None,'details_reason':None}),(2,{'details_reason':'busy'}),
+                                (3,{'code':'INTERNAL'}),(1,{'status':500})):
+            seq,persisted,children=s1_rebuild_sequence();seq[op_index].update(change)
+            self.assertEqual(self.judge(seq,persisted,children)['reason'],'PAGING_STATUS',change)
+        seq,persisted,children=s1_rebuild_sequence();del seq[3]
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'PAGING_STATUS')
+    def test_s1_rebuild_control_index_status_with_a_generation_fails(self):
+        for ix in ({'state':'rebuilding','generation':1,'indexed_through':None},
+                   {'state':'rebuilding','generation':None,'indexed_through':389},{'state':'rebuilding'}):
+            seq,persisted,children=s1_rebuild_sequence();seq[5]['index_status']=ix
+            self.assertEqual(self.judge(seq,persisted,children)['reason'],'GETRUN_STATUS',ix)
+        seq,persisted,children=s1_rebuild_sequence();seq[7]['status']=503
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'GETRUN_STATUS')
+    def test_s1_rebuild_control_unpersisted_cancel_fails(self):
+        for change in ({'state':'PAUSED'},{'commands':[['StartRun','cmd-StartRun'],['PauseRun','cmd-PauseRun']]},
+                       {'run_id':'other'},{'commands':[['PauseRun','cmd-PauseRun'],['CancelRun','cmd-other']]}):
+            seq,persisted,children=s1_rebuild_sequence();persisted.update(change)
+            self.assertEqual(self.judge(seq,persisted,children)['reason'],'CONTROL_NOT_PERSISTED',change)
+        seq,persisted,children=s1_rebuild_sequence();persisted['state']='CANCEL_REQUESTED'
+        self.assertEqual(self.judge(seq,persisted,children)['status'],'PASS')
+    def test_s1_rebuild_control_any_dispatch_row_fails(self):
+        for key in ('tasks','attempts','sessions','leases'):
+            for value in (1,None):
+                seq,persisted,children=s1_rebuild_sequence();persisted[key]=value
+                got=self.judge(seq,persisted,children)
+                self.assertEqual(got['reason'],'CONTROL_DISPATCHED' if value==1 else 'CONTROL_DISPATCHED',(key,value,got))
+            seq,persisted,children=s1_rebuild_sequence();del persisted[key]
+            self.assertEqual(self.judge(seq,persisted,children)['reason'],'OBSERVATION_INVALID',key)
+    def test_s1_rebuild_control_a_child_other_than_a_workspace_git_read_fails(self):
+        base=['git','--no-optional-locks','-c','core.fsmonitor=false']
+        for argv in (['codex','exec'],base+['fetch'],['/usr/bin/git']+base[1:]+['status','--porcelain','-z'],
+                     base+['status','--porcelain'],base+['diff','--binary','--no-ext-diff','--no-textconv','HEAD'],
+                     base+['diff','--binary','--no-ext-diff','--no-textconv','6EFD6F5986FBA1EE4CF9CBACAFCD844EF2E53641'],
+                     ['hoh','__wal-probe'],None,[]):
+            seq,persisted,children=s1_rebuild_sequence();children['procs'].append({'pid':9,'start_time':1,'argv':argv,'ended':True})
+            got=self.judge(seq,persisted,children)
+            self.assertEqual((got['reason'],got['child']['argv']),('CONTROL_CHILD',argv),argv)
+    def test_s1_rebuild_control_a_child_still_running_or_unwatched_fails(self):
+        for ended in (False,None):
+            seq,persisted,children=s1_rebuild_sequence();children['procs'][2]['ended']=ended
+            self.assertEqual(self.judge(seq,persisted,children)['reason'],'CONTROL_CHILD',ended)
+        for change in ({'watched':False},{'polls':0},{'procs':None}):
+            seq,persisted,children=s1_rebuild_sequence();children.update(change)
+            self.assertEqual(self.judge(seq,persisted,children)['reason'],'OBSERVATION_INVALID',change)
+        seq,persisted,_=s1_rebuild_sequence()
+        self.assertEqual(self.judge(seq,persisted,None)['reason'],'OBSERVATION_INVALID')
+
+S1_TIMER={'pid':4242,'start_time':777};S1_HOST={'pid':5151,'start_time':888}
+
+def s1_samples(latency=10_000_000,n=100,ready_end=1_000):
+    out=[]
+    for f in ('run','iteration','attempt'):
+        for limit in (100,500):
+            for i in range(n):
+                start=ready_end+1+i*100_000_000
+                out.append({'filter':f,'limit':limit,'i':i,'start_ns':start,'end_ns':start+latency,'latency_ns':latency,
+                            'status':200,'clock':'outer_http','timer':dict(S1_TIMER)})
+    return out,{'index_status':{'state':'ready','generation':2,'indexed_through':1000031},'end_ns':ready_end}
+
+def s1_set_latency(sample,latency):
+    sample.update(end_ns=sample['start_ns']+latency,latency_ns=latency)
+
+class T10S1QueryP95(unittest.TestCase):
+    """Clause (5): per filter and limit >= 100 outer-HTTP samples after ready, nearest-rank p95 <= 500 ms."""
+    def judge(self,samples,ready,timer=S1_TIMER,host=S1_HOST,truncated=False):
+        import scale_judge
+        return scale_judge.query_p95_clause(samples,ready,timer,host,truncated)
+    def test_s1_query_p95_passes_at_the_nearest_rank_boundary(self):
+        samples,ready=s1_samples()
+        group=[s for s in samples if s['filter']=='attempt' and s['limit']==500]
+        for s in group[:95]:s1_set_latency(s,500_000_000)
+        for s in group[95:]:s1_set_latency(s,900_000_000)
+        got=self.judge(samples,ready)
+        self.assertEqual(got['status'],'PASS',got);self.assertEqual(got['p95_ns']['attempt/500'],500_000_000)
+    def test_s1_query_p95_fails_one_over_at_rank_95(self):
+        samples,ready=s1_samples()
+        group=[s for s in samples if s['filter']=='iteration' and s['limit']==100]
+        for s in group[:94]:s1_set_latency(s,1_000_000)
+        for s in group[94:]:s1_set_latency(s,500_000_001)
+        got=self.judge(samples,ready)
+        self.assertEqual((got['status'],got['reason']),('FAIL','QUERY_P95'),got)
+        self.assertEqual(got['p95_ns']['iteration/100'],500_000_001)
+    def test_s1_query_p95_99_samples_is_short(self):
+        samples,ready=s1_samples()
+        samples=[s for s in samples if not (s['filter']=='run' and s['limit']==500 and s['i']==0)]
+        got=self.judge(samples,ready)
+        self.assertEqual((got['reason'],got['counts']['run/500']),('QUERY_SAMPLES_SHORT',99))
+        samples,ready=s1_samples();samples=[s for s in samples if s['limit']!=500]
+        self.assertEqual(self.judge(samples,ready)['reason'],'QUERY_SAMPLES_SHORT')
+    def test_s1_query_p95_one_slow_filter_is_not_pooled_away(self):
+        samples,ready=s1_samples(latency=1_000_000)
+        for s in samples:
+            if s['filter']=='run' and s['limit']==100 and s['i']>=90:s1_set_latency(s,2_000_000_000)
+        got=self.judge(samples,ready)
+        self.assertEqual((got['reason'],got['p95_ns']['run/100']),('QUERY_P95',2_000_000_000))
+    def test_s1_query_p95_a_sample_before_ready_fails(self):
+        samples,ready=s1_samples();samples[7]['start_ns']=ready['end_ns']-1;s1_set_latency(samples[7],1)
+        self.assertEqual(self.judge(samples,ready)['reason'],'QUERY_BEFORE_READY')
+        samples,ready=s1_samples();ready['index_status']=dict(S1_REBUILDING)
+        self.assertEqual(self.judge(samples,ready)['reason'],'QUERY_BEFORE_READY')
+        self.assertEqual(self.judge(samples,None)['reason'],'QUERY_BEFORE_READY')
+    def test_s1_query_p95_host_timed_or_mixed_timer_fails(self):
+        samples,ready=s1_samples()
+        self.assertEqual(self.judge(samples,ready,timer=S1_HOST)['reason'],'CLOCK_SOURCE')
+        samples,ready=s1_samples();samples[3]['timer']={'pid':4242,'start_time':778}
+        self.assertEqual(self.judge(samples,ready)['reason'],'CLOCK_SOURCE')
+        samples,ready=s1_samples();samples[3]['clock']='outer_pty'
+        self.assertEqual(self.judge(samples,ready)['reason'],'CLOCK_SOURCE')
+        self.assertEqual(self.judge(samples,ready,timer=None)['reason'],'CLOCK_SOURCE')
+    def test_s1_query_p95_non_200_sample_fails(self):
+        samples,ready=s1_samples();samples[150]['status']=503
+        self.assertEqual(self.judge(samples,ready)['reason'],'QUERY_STATUS')
+    def test_s1_query_p95_truncated_probe_never_passes(self):
+        samples,ready=s1_samples()
+        for flag in (True,None,'TRUNCATED'):
+            self.assertEqual(self.judge(samples,ready,truncated=flag)['reason'],'PROBE_TRUNCATED',flag)
+
+def s1_chains():
+    """One chain per filter and limit, followed to next_cursor null, and the authoritative seqs (clause (4))."""
+    chains,reference=[],{}
+    for f,target,total in (('run','run-1',230),('iteration','run-1/iteration/2',150),('attempt','att-1',120)):
+        seqs=list(range(1000,1000+3*total,3))
+        for limit in (100,500):
+            pages=[];n=0
+            while True:
+                part=seqs[n:n+limit];n+=limit
+                last=n>=len(seqs)
+                pages.append({'status':200,'seqs':part,'bytes':300*len(part)+40,'watermark':1000031,
+                              'next_cursor':None if last else f'c{n}'})
+                if last:break
+            chains.append({'filter':f,'limit':limit,'target':target,'pages':pages,
+                           'replay':{'status':200,'seqs':list(pages[-1]['seqs']),'watermark':1000031,'next_cursor':None}})
+            reference[f'{f}:{target}:1000031']=list(seqs)
+    errors=[{'route':r,'case':c,'status':s,'code':k} for (r,c),(s,k) in (
+        (('project','limit0'),(400,'QUERY_INVALID')),(('project','limit501'),(400,'QUERY_INVALID')),
+        (('run','limit0'),(404,'BAD_REQUEST')),(('run','limit501'),(404,'BAD_REQUEST')),
+        (('run','unknown_run'),(404,'RUN_NOT_FOUND')),(('inputs','unknown_run'),(404,'RUN_NOT_FOUND')))]
+    inputs=[{'run_id':f'run-{i}','status':200,'items':[],'next_cursor':None,'watermark':1000031,'run_watermark':1000031}
+            for i in range(100)]
+    return chains,reference,errors,inputs
+
+class T10S1Paging(unittest.TestCase):
+    """Clause (4), paging: <= limit, <= 256 KiB, H fixed, seq complete against the reference, error codes, inputs."""
+    def judge(self,chains,reference,errors,inputs,truncated=False):
+        import scale_judge
+        return scale_judge.paging_clause(chains,reference,errors,inputs,truncated)
+    def test_s1_paging_passes_a_complete_chain_set(self):
+        got=self.judge(*s1_chains())
+        self.assertEqual(got['status'],'PASS',got)
+        self.assertEqual(self.judge(*s1_chains(),truncated=True)['reason'],'PROBE_TRUNCATED')
+    def test_s1_paging_limit_plus_one_items_fails(self):
+        chains,ref,errors,inputs=s1_chains();page=chains[0]['pages'][0]
+        page['seqs'].append(page['seqs'][-1]+1);ref['run:run-1:1000031'].insert(100,page['seqs'][-1])
+        self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_LIMIT')
+    def test_s1_paging_duplicate_seq_at_a_page_boundary_fails(self):
+        chains,ref,errors,inputs=s1_chains();pages=chains[0]['pages']
+        pages[1]['seqs'].insert(0,pages[0]['seqs'][-1]);pages[1]['seqs'].pop()
+        self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_ORDER')
+    def test_s1_paging_gap_against_the_reference_fails(self):
+        chains,ref,errors,inputs=s1_chains();ref['iteration:run-1/iteration/2:1000031'].insert(5,1004)
+        got=self.judge(chains,ref,errors,inputs)
+        self.assertEqual((got['reason'],got['missing']),('PAGING_INCOMPLETE',[1004]))
+        chains,ref,errors,inputs=s1_chains();del ref['attempt:att-1:1000031']
+        self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_INCOMPLETE')
+    def test_s1_paging_watermark_drift_fails(self):
+        chains,ref,errors,inputs=s1_chains();chains[0]['pages'][2]['watermark']=1000032
+        self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_WATERMARK')
+    def test_s1_paging_last_page_with_a_cursor_fails(self):
+        chains,ref,errors,inputs=s1_chains();chains[1]['pages'][-1]['next_cursor']='more'
+        self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_LAST_PAGE')
+        chains,ref,errors,inputs=s1_chains();chains[0]['pages'][0]['next_cursor']=None
+        self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_LAST_PAGE')
+        chains,ref,errors,inputs=s1_chains();chains[0]['replay']['seqs']=chains[0]['replay']['seqs'][:-1]
+        self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_REPLAY')
+    def test_s1_paging_body_over_256_kib_fails(self):
+        chains,ref,errors,inputs=s1_chains();chains[3]['pages'][0]['bytes']=262145
+        self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_BYTES')
+        chains[3]['pages'][0]['bytes']=262144
+        self.assertEqual(self.judge(chains,ref,errors,inputs)['status'],'PASS')
+    def test_s1_paging_new_and_old_route_error_codes_are_not_swapped(self):
+        chains,ref,errors,inputs=s1_chains()
+        for e in errors:
+            if e['case']=='limit0':e.update(status=400 if e['route']=='run' else 404,code='QUERY_INVALID' if e['route']=='run' else 'BAD_REQUEST')
+        got=self.judge(chains,ref,errors,inputs)
+        self.assertEqual((got['reason'],got['case']),('PAGING_ERROR_CODE','limit0'))
+        chains,ref,errors,inputs=s1_chains();errors=[e for e in errors if e['case']!='unknown_run' or e['route']!='inputs']
+        self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_ERROR_CODE')
+        chains,ref,errors,inputs=s1_chains();chains=[c for c in chains if not (c['filter']=='attempt' and c['limit']==500)]
+        self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_MISSING')
+    def test_s1_paging_nonempty_inputs_page_fails(self):
+        for change in ({'items':[{'input_id':'i'}]},{'next_cursor':'x'},{'watermark':1000030},{'status':503}):
+            chains,ref,errors,inputs=s1_chains();inputs[42].update(change)
+            self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_INPUTS',change)
+        chains,ref,errors,_=s1_chains()
+        self.assertEqual(self.judge(chains,ref,errors,[])['reason'],'PAGING_INPUTS')
+
+S1_REGISTER={'TimelineRun':{'sql':'SELECT ...','indexes':['ui4_events_run_seq','INTEGER PRIMARY KEY'],
+             'searches':['SEARCH i USING INDEX ui4_events_run_seq (generation=? AND run_id=? AND seq>? AND seq<?)',
+                         'SEARCH e USING INTEGER PRIMARY KEY (rowid=?)']}}
+
+class T10S1Explain(unittest.TestCase):
+    """Clause (4), EXPLAIN: each registered statement's plan on the stopped clone names its indexes, no SCAN."""
+    def judge(self,plans,register=S1_REGISTER):
+        import scale_judge
+        return scale_judge.explain_clause(plans,register)
+    def plans(self):
+        return {'TimelineRun':list(S1_REGISTER['TimelineRun']['searches'])+['SEARCH r USING INDEX x (generation=?) LEFT-JOIN']}
+    def test_s1_explain_named_index_passes(self):
+        got=self.judge(self.plans())
+        self.assertEqual(got['status'],'PASS',got)
+    def test_s1_explain_a_scan_fails(self):
+        for line in ('SCAN i','SCAN events','SCAN i USING INDEX ui4_events_run_seq','SCAN e'):
+            plans=self.plans();plans['TimelineRun'].append(line)
+            self.assertEqual(self.judge(plans)['reason'],'EXPLAIN_SCAN',line)
+    def test_s1_explain_another_index_fails(self):
+        plans=self.plans();plans['TimelineRun'][0]=plans['TimelineRun'][0].replace('ui4_events_run_seq','ui_events_effective_kind_h')
+        self.assertEqual(self.judge(plans)['reason'],'EXPLAIN_INDEX')
+        reg={'TimelineRun':dict(S1_REGISTER['TimelineRun'],indexes=['ui4_events_attempt_seq'])}
+        self.assertEqual(self.judge(self.plans(),reg)['reason'],'EXPLAIN_INDEX')
+    def test_s1_explain_missing_statement_fails(self):
+        self.assertEqual(self.judge({})['reason'],'EXPLAIN_MISSING')
+        self.assertEqual(self.judge({'TimelineRun':[]})['reason'],'EXPLAIN_MISSING')
+        self.assertEqual(self.judge(self.plans(),{})['reason'],'OBSERVATION_INVALID')
+
 if __name__=='__main__':unittest.main()
