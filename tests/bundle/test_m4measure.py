@@ -314,7 +314,8 @@ def read_fifo_log(fifo,through,readers,read=os.read):
 def retire_fifo(log,held):
     """Keep the blocked open's inode and put the next open behind a separate gate, before releasing this one."""
     held.unlink(missing_ok=True);os.link(log,held)
-    fresh=held.with_suffix('.next');os.mkfifo(fresh);os.replace(fresh,log)
+    # FLAKE24-R-002: a retire interrupted between its mkfifo and its replace left this name behind.
+    fresh=held.with_suffix('.next');fresh.unlink(missing_ok=True);os.mkfifo(fresh);os.replace(fresh,log)
 
 class FifoLogProtocol(unittest.TestCase):
     def test_flake24_a_reopened_writer_is_not_judged_against_the_first_open(self):
@@ -363,13 +364,39 @@ class FifoLogProtocol(unittest.TestCase):
                     for offset in range(0,len(payload),97):f.write(payload[offset:offset+97])
                 with fifo.open('wb',buffering=0) as f:second.set();f.write(next_line)
             except BaseException as exc:errors.append(exc)
-        thread=threading.Thread(target=writer);thread.start()
-        def blocked():
-            return Path(f'/proc/self/task/{thread.native_id}/wchan').read_text().strip()=='wait_for_partner'
         through=[];readers=[]
+        # FLAKE24-R-001: on a failure the readers close only after the writer is released and joined (cleanups run
+        # last in, first out); a writer left blocked in open() or write() would otherwise keep the run from exiting.
+        self.addCleanup(lambda:[os.close(fd) for fd in readers])
+        thread=threading.Thread(target=writer,daemon=True);thread.start()
+        def release():
+            end=time.monotonic()+5
+            while thread.is_alive() and time.monotonic()<end:
+                for fd in readers:
+                    try:os.read(fd,1<<16)  # drain a write the reader holds back
+                    except OSError:pass
+                for path in (fifo,held):  # a reader's open completes a blocked open; the write then fails with EPIPE
+                    try:os.close(os.open(path,os.O_RDONLY|os.O_NONBLOCK))
+                    except OSError:pass
+                thread.join(0.05)
+            self.assertFalse(thread.is_alive(),'the scripted writer did not end')
+        self.addCleanup(release)
+        def blocked():
+            try:return Path(f'/proc/self/task/{thread.native_id}/wchan').read_text().strip()=='wait_for_partner'
+            except OSError:return False  # the thread has ended: it is not blocked
+        seen=[]
+        def barrier(fd,size):
+            # At the first open's EOF, with this reader still open, the writer's next open must wait for a reader of its
+            # own (the fresh FIFO retire_fifo put in place): it may not open on this one.
+            chunk=os.read(fd,size)
+            if chunk:seen.append(len(chunk))
+            elif seen:
+                wait_for(lambda:blocked() or second.is_set() or not thread.is_alive(),5,'the scripted writer reached its next open')
+                self.assertFalse(second.is_set(),'FLAKE-24: the next open reached the reader of the first open')
+            return chunk
         # Both opens must wait for their own reader; in particular the second cannot start a write as the first closes.
         wait_for(blocked,5,'the scripted writer blocked on its first open')
-        retire_fifo(fifo,held);first=read_fifo_log(held,through,readers)
+        retire_fifo(fifo,held);first=read_fifo_log(held,through,readers,read=barrier)
         wait_for(blocked,5,'the scripted writer blocked on its next open');self.assertFalse(second.is_set())
         retire_fifo(fifo,held);next_record=read_fifo_log(held,through,readers)
         thread.join(5);self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
