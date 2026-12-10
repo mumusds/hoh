@@ -717,6 +717,12 @@ class AdapterLiveInterrupted(Harness):
     """S2C-R-106: a TERM or HUP ends the script at once while a scenario may still write in the E-live TMPDIR; the
     script keeps that directory and names it on stderr instead of removing it. A normal exit still removes it by its
     exact path (test_017_02_s2d0_the_scenarios_tmpdir_is_short_and_check_owned_whatever_the_evidence_directory)."""
+    @staticmethod
+    def handled_signals_at_default():
+        """The script starts with the signals it handles at their default dispositions, whatever its runner ignores
+        (nohup ignores HUP, an asynchronous list INT and QUIT): bash can neither trap nor reset a signal ignored on
+        entry, so an inherited SIG_IGN would test the runner instead of the script."""
+        for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT,signal.SIGQUIT):signal.signal(sig,signal.SIG_DFL)
     def wait_for(self,path:Path,seconds=30):
         deadline=time.monotonic()+seconds
         while not path.exists():
@@ -732,7 +738,8 @@ class AdapterLiveInterrupted(Harness):
                 env=self.script_env()|{'FAKE_HOLD':'claude','FAKE_HOLD_DIR':str(hold)}
                 with (hold/'stderr').open('w') as err:
                     p=subprocess.Popen([shutil.which('bash'),str(self.root/'scripts/product/adapter-live.sh')],
-                                       stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=err,env=env)
+                                       stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=err,env=env,
+                                       preexec_fn=self.handled_signals_at_default)
                 rc=None
                 try:
                     self.wait_for(hold/'ready')
