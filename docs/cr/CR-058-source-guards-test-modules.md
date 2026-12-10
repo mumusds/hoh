@@ -1,8 +1,8 @@
 # CR-058 · 源码守卫的测试代码判定：一个分类器认出只在 cfg(test) 下编译的模块文件
 
 ID：CR-058
-状态：DRAFT
-批准人：待定。独立审查判定不放宽（无 critical/high）后，由 lead（CTO）依 CR-003 D1 批准；审查认定某处是放宽或拿不准时，交项目所有者批准（docs/21）
+状态：APPROVED（2026-12-10，CTO 依 CR-003 D1 预授权批准；独立 Review 会话 Pi 四轮均 PASS、无 critical/high，第 4 轮为上限轮，原生会话 `01a25bbc-0ce6-728e-96d8-927fa387fe46`；fix 4 由 lead 核查；审查记录 `reports/reviews/M4-GUARD-TESTMOD.md`）
+批准人：CTO 依 CR-003 D1 预授权（独立 Review 会话 Pi `01a25bbc-0ce6-728e-96d8-927fa387fe46`）
 日期：2026-12-08
 基线：起草于 `task/M4-guard-testmod`，分支起点 `main` `0f7fcaa9`。不改任何受锁文件，不 relock，不登记入锁（先例 CR-020、CR-034、CR-051、CR-053）。不改 `tests/check-plan.json`、release-policy、gate、阈值、`scripts/product/` 的扫描器与清单；不改任何守卫的允许清单、计数或失败消息。
 关联：REQ-062、REQ-015，CR-003 D1，CR-046（unchanged-source-guards、fixture-placement 两节），CIRF-53（同一实现、同字节两份文件的先例），M2T01R-67（persistence_scan 对模块文件的规则），lead 记录 `.hoh-dev/m4t08/s1-lead-decisions.md` 2026-12-08 16:55 与 17:55 两条。
@@ -223,3 +223,11 @@ fix 4（DC-GTM-3，GTM-R-400、GTM-R-401、GTM-R-402、GTM-R-403、GTM-R-406）�
 - 真实树：迭代 `$I/iter-15.log`（exit 0）移出清单 29 行，与 Pi 的 `review-pi-evidence/moved-files.txt` 逐行相同（`$I/moved-files.txt`）。绿槽再对一次，结果以 `$I/slot-green/moved-files.txt` 为准。产品集若变化即停止。
 - 点名测试的迭代运行（`$I/iterations.txt`）只是诊断，不是槽内证据，也不是验收。整库、守卫、变异体与 bundle 以 `$I/slot-red/` 与 `$I/slot-green/` 为准。自测，非验收。
 - 本轮仍不做：GTM-R-103、GTM-R-104、GTM-R-105。批准行保持「待定」。
+
+## 审查与批准
+
+- 四轮独立审查均由 Pi 完成（第 1–4 轮 attempt `74612e29`、`55fc5e8a`、`a3f16064`、`7f96a713`），开发者为 Claude（原切片）与 Grok（fix 1–4），审查者不是任何一轮的作者。每轮都无 critical/high；第 2、3、4 轮的 medium 属同一类（分类器看不到的声明让产品代码漏出），依 docs/19 先做设计修正 DC-GTM-1、DC-GTM-2、DC-GTM-3，再修复。第 4 轮为上限轮，其 medium 由 Grok 先红后绿修复，lead 核查，不再加轮（审查记录 `reports/reviews/M4-GUARD-TESTMOD.md`）。
+- 不放宽：审查核对了上文「不放宽」一节；`tests.rs` 按名判为测试代码（GTM-R-202）、测试代码中的 `include!` 一律拒绝（GTM-R-304）与过程宏生成的模块，都是已命名的限制，不是放宽。
+- 最终变基：提交 1 的两处追加冲突由 Claude 会话解决（双方块原样保留），Pi 复审该解决（GTM-R-500..599，attempt `fbb6725a`）PASS，只有 low；G6 在真实树上的覆盖与 main 相同。
+- GTM-R-105：分支上的提交以标题引用，不补哈希（rebase 合并会改写哈希）。GTM-R-103、GTM-R-104 留在 M4 低项待办。
+- 本 CR 不改任何受锁文件，不 relock，不登记入锁（先例 CR-020、CR-034、CR-051、CR-053）。
