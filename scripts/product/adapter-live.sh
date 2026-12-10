@@ -37,7 +37,9 @@
 # the agents its verdict says it bound.
 # The parent agent session's variables are removed first, as the protocol recorder does, so a nested run is a fresh
 # native session; each scenario gets no inherited HOH_* name but the HOH_LIVE_* ones (S2D-RCA-007; the removed names
-# are recorded in agent-snapshot.json, never their values).
+# are recorded in agent-snapshot.json, never their values). bind prints those names one per line. A name that cannot
+# be one line (a newline or a NUL) is FAIL `preflight: hoh_name_unrepresentable` before any scenario (S2D0-R-200).
+# `unset` only edits shell identifiers, so the scenario command is `env --unset` for every name, quoted.
 set -Eeuo pipefail
 # shellcheck source=scripts/product/m4shared.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/m4shared.sh"  # under the shared D4 measurement lock
@@ -51,7 +53,22 @@ unset AI_AGENT CLAUDECODE CLAUDE_PID CLAUDE_EFFORT CLAUDE_CODE_SESSION_ID CLAUDE
 # The snapshot C' and its binding to the candidate (decision 3), before any scenario and before HOH_CANDIDATE_FILE is
 # unset; agent-snapshot.json is written before PATH changes (decision 5).
 # Locate (no verify) and take LOCK_SH before bind's first verify (S2C-R-105).
-bound=0 snapshot="" lock="" removed="" removed_hoh="" livetmp=""
+bound=0 snapshot="" lock="" removed="" removed_hoh_names=() hoh_drop=() livetmp=""
+# Record a FAIL on the binding and do not run scenarios. Returns 0 so `set -e` still reaches `post`.
+refuse_hoh_names() {
+  local reason="$1"
+  python3 - "$out" "$reason" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "scripts/product")
+import adapter_live
+out, reason = Path(sys.argv[1]), sys.argv[2]
+record = adapter_live.read_json(out / "agent-snapshot.json")
+record["result"] = {"status": "FAIL", "reason": reason}
+adapter_live.write_json(out / "agent-snapshot.json", record)
+print(f"adapter-live: FAIL: {reason}", file=sys.stderr)
+PY
+}
 if located_out="$(python3 scripts/product/adapter_live.py locate --out "$out")"; then
   { read -r snapshot; read -r lock; } <<< "$located_out"
   mkdir -p "$(dirname -- "$lock")"
@@ -59,15 +76,32 @@ if located_out="$(python3 scripts/product/adapter_live.py locate --out "$out")";
   python3 scripts/product/adapter_live.py lock --fd 9
 fi
 if binding="$(python3 scripts/product/adapter_live.py bind --out "$out")"; then
-  # The third line (the names E-live removes) and the fourth (the inherited HOH_* names no scenario gets) are empty
-  # when there are none: `read` then meets EOF.
-  { read -r snapshot; read -r lock; read -r removed || removed=""; read -r removed_hoh || removed_hoh=""; } <<< "$binding"
+  # Line 3 is the names E-live removes (empty when there are none). Every later line is one inherited HOH_* name
+  # but the HOH_LIVE_* ones, read back whole: no word splitting and no pathname expansion (S2D0-R-200).
+  mapfile -t bind_lines <<< "$binding"
+  snapshot="${bind_lines[0]:-}"
+  lock="${bind_lines[1]:-}"
+  removed="${bind_lines[2]:-}"
+  if ((${#bind_lines[@]} > 3)); then
+    removed_hoh_names=("${bind_lines[@]:3}")
+  fi
   bound=1
 fi
 cleanup() {
   if [[ -n "$livetmp" ]]; then rm -rf -- "$livetmp"; fi
 }
 trap cleanup EXIT
+if [[ "$bound" == 1 ]]; then
+  # Drop every listed name from a child and refuse unless nothing but HOH_LIVE_* remains. A name the line split, or
+  # one `env --unset` cannot apply, must not reach a scenario.
+  for inherited in "${removed_hoh_names[@]}"; do
+    hoh_drop+=("--unset=${inherited}")
+  done
+  if ! env "${hoh_drop[@]}" python3 -c 'import os,sys; sys.exit(1 if any(k.startswith("HOH_") and not k.startswith("HOH_LIVE_") for k in os.environ) else 0)'; then
+    refuse_hoh_names 'preflight: hoh_name_unrepresentable: an inherited HOH_* name was not removed before the scenarios' || true
+    bound=0
+  fi
+fi
 if [[ "$bound" == 1 ]]; then
   # The use lock is already held (LOCK_SH on fd 9, taken before bind's verify) and closed for every scenario (9>&-).
   # E-live (decision 2): the snapshot first on PATH, its updaters off, the inherited names that would redirect it removed
@@ -140,16 +174,21 @@ live() {
       unset HOH_EVIDENCE_DIR HOH_CHECK_ID HOH_CANDIDATE_ID HOH_SPEC_SHA256 HOH_CANDIDATE_FILE HOH_CHECK_RECORD_ID
       # The snapshot's selection never reaches a native agent (S2D-F-101; the gate strips both too).
       unset HOH_AGENT_SNAPSHOT_ROOT HOH_AGENT_SNAPSHOT
-      # No other inherited HOH_* name either but the HOH_LIVE_* ones the scenarios read (S2D-RCA-007): bind lists them
-      # (names only, in agent-snapshot.json's env_removed_hoh). Its own loop variable: `name` is live()'s test name.
-      for inherited in $removed_hoh; do unset "$inherited"; done
+      # No other inherited HOH_* name either but the HOH_LIVE_* ones the scenarios read (S2D-RCA-007). `unset` removes
+      # a shell identifier only; a name with a space or a glob stays in the environment block, so `env --unset` (one
+      # quoted argument per name, built above) is what the scenario command actually runs under (S2D0-R-200).
+      for inherited in "${removed_hoh_names[@]}"; do
+        if [[ "$inherited" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+          unset -- "$inherited"
+        fi
+      done
       if [[ "$agent" == publicstreams ]]; then
         # TEST-014-05 reads no HOH_LIVE_* but its output directory (S2D-R-404); its login records beside it.
         mkdir -p "$scenario/login-status"
         for file in "$out"/login-status/*; do [[ -f "$file" ]] && cp -- "$file" "$scenario/login-status/"; done
-        HOH_LIVE_OUT="$scenario" cargo test -p "$package" --locked --test "$binary" -- --ignored --exact "$name" --nocapture
+        env "${hoh_drop[@]}" HOH_LIVE_OUT="$scenario" cargo test -p "$package" --locked --test "$binary" -- --ignored --exact "$name" --nocapture
       else
-        HOH_LIVE_OUT="$scenario" HOH_LIVE_CLAUDE="$bin" HOH_LIVE_CODEX="$codex" HOH_LIVE_PI="$pi" cargo test -p "$package" \
+        env "${hoh_drop[@]}" HOH_LIVE_OUT="$scenario" HOH_LIVE_CLAUDE="$bin" HOH_LIVE_CODEX="$codex" HOH_LIVE_PI="$pi" cargo test -p "$package" \
           --locked --test "$binary" -- --ignored --exact "$name" --nocapture
       fi
     ) 9>&- > "$out/$agent-live.log" 2>&1 || true
