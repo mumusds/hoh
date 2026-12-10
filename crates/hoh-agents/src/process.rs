@@ -737,6 +737,19 @@ pub(crate) fn normalise(
     let mut verdict;
     if let Frame::Line(bytes) | Frame::Reduced { line: bytes, .. } = frame {
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            // Settlement belongs to the current native turn, not the lifetime of this stdout stream.
+            let started = match mode {
+                crate::public_stream::Mode::Claude => {
+                    value["type"] == "system"
+                        && matches!(value["subtype"].as_str(), Some("init" | "turn_starting"))
+                }
+                crate::public_stream::Mode::CodexExec => value["type"] == "turn.started",
+                crate::public_stream::Mode::CodexAppServer => value["method"] == "turn/started",
+                crate::public_stream::Mode::Pi => value["type"] == "agent_start",
+            };
+            if started {
+                *settled = false;
+            }
             *settled |= value["type"] == "result"
                 || value["type"] == "turn.completed"
                 || value["method"] == "turn/completed"
