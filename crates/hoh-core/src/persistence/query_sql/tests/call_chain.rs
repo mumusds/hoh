@@ -2721,6 +2721,16 @@ fn g6_production_sources(src: &Sources) -> R<Sources> {
                     *byte = b' ';
                 }
             }
+            // TS3G6-R-100: keep a terminator. The gate reader stops at the previous
+            // item's `;` or `}`. Blanking that byte lets a `#[cfg(debug_assertions)]`
+            // stacked on this test-only item read as the next item's own gate. `;` is
+            // not a brace, so the length, `Item.at` and every brace depth stay put.
+            // Only this G6 filter writes it. `without_test_items` is unchanged, so the
+            // other guards still read the text they read before.
+            if (semi.is_some() || brace.is_some()) && end > whole.start() && bytes[end - 1] == b' '
+            {
+                bytes[end - 1] = b';';
+            }
         }
         filtered.insert(path.clone(), String::from_utf8(bytes)?);
     }
