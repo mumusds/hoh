@@ -629,7 +629,7 @@ async fn test_011_05_s2bp_a_cancelled_held_final_answer_is_never_published_throu
 }
 
 /// The run's SSE stream as a client reads it (`GET /v1/events?run_id=`), up to the replay's `: upto H` mark.
-async fn client_sse(host: &Host, run: &str) -> R<String> {
+pub(super) async fn client_sse(host: &Host, run: &str) -> R<String> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", host.port)).await?;
     let request = format!(

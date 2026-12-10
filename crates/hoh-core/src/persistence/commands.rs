@@ -1484,4 +1484,168 @@ mod sse_tests {
         );
         assert_eq!(sse_event_json(&diagnosis)["payload"], diagnosis.payload);
     }
+
+    #[test]
+    fn test_011_05_adapter_item_raw_sse_withholds_unredacted_adapter_content_and_keeps_store_row() {
+        // ADAPTER-ITEM-RAW (REQ-011 / AC-011-05, REQ-014, CR-028 §2.2 & l.396): adapter.* events stored for raw audit
+        // and store-side readers (ADR-032 read-only judge, adapter diagnostics) carry unredacted agent/tool/native
+        // content that the public stream redacts or excludes. sse_event_json must withhold those fields on /v1/events
+        // SSE, list them in raw_audit_only, preserve non-content metadata, and leave the stored EventRow untouched.
+        const SECRET: &str = "M4T09_NATIVE_FAULT_SECRET_c17d40b2";
+        let bearer = format!("Authorization: Bearer {SECRET}");
+        let cases = [
+            (
+                "adapter.item",
+                json!({
+                    "attempt_id": "T/attempt-1",
+                    "method": "item/completed",
+                    "threadId": "thr-1",
+                    "turnId": "turn-1",
+                    "itemId": "item-cmd",
+                    "itemType": "commandExecution",
+                    "command": format!("curl -H '{bearer}' https://example.invalid"),
+                    "status": "completed",
+                    "exitCode": 0,
+                    "aggregatedOutput": format!("{bearer}\nok\n"),
+                }),
+                vec!["command", "aggregatedOutput"],
+            ),
+            (
+                "adapter.item",
+                json!({
+                    "attempt_id": "T/attempt-1",
+                    "method": "item/completed",
+                    "threadId": "thr-1",
+                    "turnId": "turn-1",
+                    "itemId": "item-fc",
+                    "itemType": "fileChange",
+                    "status": "completed",
+                    "changes": [{"path": "secret.txt", "kind": {"type": "update"}, "diff": format!("+{bearer}\n")}],
+                }),
+                vec!["changes"],
+            ),
+            (
+                "adapter.item",
+                json!({
+                    "attempt_id": "T/attempt-1",
+                    "method": "item.completed",
+                    "threadId": "thr-1",
+                    "turnId": null,
+                    "itemId": "item_0",
+                    "itemType": "command_execution",
+                    "aggregated_output": format!("{bearer}\n"),
+                }),
+                vec!["aggregated_output"],
+            ),
+            (
+                "adapter.ui_request",
+                json!({
+                    "attempt_id": "T/attempt-1",
+                    "method": "confirm",
+                    "decision": "cancelled",
+                    "request": {"type": "extension_ui_request", "id": "ui-1", "method": "confirm", "title": "Confirm", "message": bearer},
+                }),
+                vec!["request"],
+            ),
+            (
+                "adapter.ui_data",
+                json!({
+                    "attempt_id": "T/attempt-1",
+                    "method": "notify",
+                    "request": {"type": "extension_ui_request", "id": "ui-2", "method": "notify", "message": format!("api_key={SECRET}")},
+                }),
+                vec!["request"],
+            ),
+            (
+                "adapter.error",
+                json!({
+                    "attempt_id": "T/attempt-1",
+                    "willRetry": false,
+                    "threadId": "thr-1",
+                    "turnId": "turn-1",
+                    "error": {"message": bearer, "codexErrorInfo": null, "additionalDetails": format!("secret={SECRET}")},
+                }),
+                vec!["error"],
+            ),
+            (
+                "adapter.turn_failed",
+                json!({
+                    "attempt_id": "T/attempt-1",
+                    "status": "failed",
+                    "blocked_reason": null,
+                    "retry": "none",
+                    "error": {"message": format!("token={SECRET}"), "codexErrorInfo": "internalServerError", "additionalDetails": bearer},
+                }),
+                vec!["error"],
+            ),
+            (
+                "adapter.turn_failed",
+                json!({
+                    "attempt_id": "T/attempt-1",
+                    "reason": "PERMANENT_EXTERNAL",
+                    "errorMessage": format!("password={SECRET}"),
+                }),
+                vec!["errorMessage"],
+            ),
+            (
+                "adapter.prompt_refused",
+                json!({
+                    "attempt_id": "T/attempt-1",
+                    "reason": "PERMANENT_EXTERNAL",
+                    "error": format!("access_token={SECRET}"),
+                }),
+                vec!["error"],
+            ),
+        ];
+        for (kind, payload, held) in cases {
+            let event = row(kind, payload.clone());
+            let sent = sse_event_json(&event);
+            assert!(
+                !sent.to_string().contains(SECRET),
+                "{kind}: SSE must not carry secret value: {sent}"
+            );
+            assert_eq!(
+                sent["payload"]["raw_audit_only"],
+                json!(held),
+                "{kind}: raw_audit_only must name held fields: {sent}"
+            );
+            for (key, value) in payload.as_object().into_iter().flatten() {
+                if held.contains(&key.as_str()) {
+                    assert!(
+                        sent["payload"].get(key).is_none(),
+                        "{kind}.{key} must be omitted from SSE: {sent}"
+                    );
+                } else {
+                    assert_eq!(
+                        &sent["payload"][key], value,
+                        "{kind}.{key} metadata must stay in SSE"
+                    );
+                }
+            }
+            assert_eq!(
+                event.payload, payload,
+                "{kind}: stored row must stay intact"
+            );
+            assert_eq!(
+                sse_event_bytes(&event),
+                format!("id: 7\ndata: {sent}\n\n").len(),
+                "{kind}: sse_event_bytes must match stripped SSE JSON"
+            );
+        }
+        // An adapter.item without held content fields (e.g. agentMessage) keeps its payload unchanged without raw_audit_only.
+        let text_item = row(
+            "adapter.item",
+            json!({
+                "attempt_id": "T/attempt-1",
+                "method": "item/completed",
+                "threadId": "thr-1",
+                "turnId": "turn-1",
+                "itemId": "item-msg",
+                "itemType": "agentMessage",
+            }),
+        );
+        let sent_text = sse_event_json(&text_item);
+        assert_eq!(sent_text["payload"], text_item.payload);
+        assert!(sent_text["payload"].get("raw_audit_only").is_none());
+    }
 }
