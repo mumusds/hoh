@@ -709,10 +709,20 @@ fn longest_line(full: &str) -> usize {
 /// M4T09R-400: no byte of `secret` in `full` within [`WITHHELD_WINDOW`] bytes before the end of a keyword on its line
 /// may appear in `published`. Every test text places each secret once, before its keyword on the same line.
 fn assert_no_secret_within_window(published: &str, full: &str, secret: &str, label: &str) {
-    for line in full.split_inclusive('\n') {
+    for (index, line) in full.split_inclusive('\n').enumerate() {
         let (Some(at), Some(end)) = (line.find(secret), keyword_end(line)) else {
             continue;
         };
+        // Check bytes, not only a whole-secret contains(): even a one-byte protected prefix leaking must fail.
+        let streamed = published
+            .split_inclusive('\n')
+            .nth(index)
+            .unwrap_or_default();
+        let raw_prefix = streamed.split("[redacted]").next().unwrap_or_default();
+        assert!(
+            raw_prefix.len() <= end.saturating_sub(WITHHELD_WINDOW + 1),
+            "{label}: a protected byte before the keyword was published"
+        );
         if end <= at + secret.len() + WITHHELD_WINDOW {
             assert!(
                 !published.contains(secret),
@@ -826,7 +836,7 @@ fn near_cap_texts() -> Vec<String> {
             texts.push(format!("ok\n{}hunter2 token=v", "c".repeat(len - 15)));
         }
     }
-    // Keyword far beyond the window: only its own line's late bytes are redacted.
+    // A late keyword immediately follows its credential; only the earlier clean prefix may escape the window.
     texts.push(format!(
         "{}{}hunter2 api_key=K\nclean\n",
         "d".repeat(COALESCE_BYTES + WITHHELD_WINDOW + 4000),
@@ -1020,7 +1030,7 @@ fn test_011_05_credential_within_the_window_of_its_keyword_is_never_published() 
             }
         }
     }
-    // The exact bound: a keyword ending within the window after the credential always redacts it, whatever the split.
+    // Short lines exercise chunk splitting without early publication; the low10 exact-byte test below crosses 32 KiB.
     for gap in [window - 8, window - 9, 1000] {
         let full = format!("hunter2{}password\n", "b".repeat(gap));
         let chunks: Vec<&str> = full
@@ -1113,7 +1123,7 @@ fn test_011_05_redacted_flag_marks_parts_altered_by_redaction_and_not_a_bare_ter
             "the bare terminator after a redacted unit is not flagged"
         );
     }
-    // A keyword straddling where the first early publication cuts the line is still seen.
+    // A keyword straddling the old 16 KiB cap is seen before the current 32 KiB early-publication threshold.
     let head = format!("{}pass", "a".repeat(cap - 4));
     let rest = format!("word{}", "b".repeat(window + 100));
     for mut n in normalizers() {
@@ -2478,6 +2488,106 @@ async fn test_011_05_flake25_fix1_handover_keeps_completion_order_and_block_iden
                     assert_eq!(loss.unsettled_facts(), vec![fact]);
                     assert_eq!(loss.summary().unrecorded, 1);
                 }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_011_05_low10_s2bp601_unreadable_frames_carry_the_readers_withheld_reason() {
+    use crate::process::Event;
+    use hold::Verdict;
+    // The reader cannot parse the first frame, or finish the second one. Its verdict must travel with each frame;
+    // the driver's no_public_verdict fallback is not an equivalent diagnostic (A5M14).
+    for (mode, transport) in [
+        (Mode::CodexAppServer, Transport::AppServer),
+        (Mode::Pi, Transport::Rpc),
+    ] {
+        let (publisher, receiver) = channel(mode, &testing::admitted(transport));
+        let (events, parts) = crate::process::read_stdout_for_test(
+            b"not-json\n{\"method\":",
+            publisher,
+            Some(receiver),
+        )
+        .await;
+        let verdicts: Vec<_> = events
+            .iter()
+            .filter_map(|(event, verdict)| matches!(event, Event::Frame(_)).then_some(*verdict))
+            .collect();
+        let expected = if mode == Mode::CodexAppServer {
+            vec![
+                Some(Verdict::Withheld("invalid_native_frame")),
+                Some(Verdict::Withheld("native_frame_incomplete_or_skipped")),
+            ]
+        } else {
+            vec![None, None]
+        };
+        assert_eq!(verdicts, expected, "{mode:?}: unreadable-frame verdicts");
+        for reason in ["invalid_native_frame", "native_frame_incomplete_or_skipped"] {
+            assert!(
+                parts
+                    .iter()
+                    .any(|p| p.kind == PublicKind::Gap && p.activity.as_deref() == Some(reason)),
+                "{mode:?}: the reader must publish the corresponding gap"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_011_05_low10_t09r601_701_exact_byte_window_exercises_early_publication() {
+    // The documented bound is per byte: bytes at or after k-W-1 (k exclusive keyword end) remain protected.
+    // Padding crosses 32 KiB and puts the next early cut inside the credential if the retained window shrinks by one byte.
+    const SECRET: &str = "hunter2";
+    const KEYWORD: &str = "password";
+    for gap in [
+        WITHHELD_WINDOW + 1 - SECRET.len() - KEYWORD.len(),
+        WITHHELD_WINDOW - SECRET.len() - KEYWORD.len(),
+    ] {
+        let full = format!(
+            "{}{}{}{}",
+            "a".repeat(3 * WITHHELD_WINDOW - 1),
+            SECRET,
+            "b".repeat(gap),
+            KEYWORD
+        );
+        let protected = full.len() - WITHHELD_WINDOW - 1;
+        for chunk_size in [1, 997] {
+            for mut n in normalizers() {
+                let mut out = Vec::new();
+                let mut early = false;
+                for (i, chunk) in full.as_bytes().chunks(chunk_size).enumerate() {
+                    let parts = n.feed(
+                        &json!({"method":"item/agentMessage/delta","params":{
+                        "itemId":"m","delta":std::str::from_utf8(chunk).unwrap()}}),
+                        i as u64,
+                    );
+                    early |= parts.iter().any(|p| !p.text.is_empty() && !p.redacted);
+                    out.extend(parts);
+                }
+                assert!(
+                    early,
+                    "fixture must exercise publication before the newline"
+                );
+                out.extend(n.flush());
+                let parts: Vec<_> = out.iter().collect();
+                let label = format!("gap={gap} chunks={chunk_size}");
+                let combined = assert_parts_contiguous_and_flagged(&parts, &label);
+                let raw = combined
+                    .strip_suffix("[redacted]")
+                    .expect("one redacted tail");
+                assert!(
+                    raw.len() <= protected,
+                    "{label}: a byte within the window leaked"
+                );
+                assert!(
+                    raw.bytes().all(|b| b == b'a'),
+                    "{label}: even a credential prefix must be withheld"
+                );
+                assert!(
+                    !combined.contains(SECRET),
+                    "{label}: full credential leaked"
+                );
             }
         }
     }

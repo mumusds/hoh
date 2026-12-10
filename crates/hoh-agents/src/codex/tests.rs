@@ -478,6 +478,7 @@ async fn the_driver_writes_what_the_request_builders_give() {
         None,
         &mut crate::adapter::Watch::new(None),
         crate::adapter::Observer::default(),
+        app_server::judges(&turn),
     )
     .await
     .expect("driven");
@@ -2399,4 +2400,63 @@ async fn test_011_05_s2bp_fix3_one_verdict_equivalence_of_the_stdout_readers_str
             );
         }
     }
+}
+
+#[tokio::test]
+async fn test_011_05_low10_r150_public_eof_does_not_wait_for_the_held_turn()
+-> Result<(), Box<dyn std::error::Error>> {
+    // A scripted gate closes stdout but remains held: ended cannot finish until we drop open.
+    // No native agent is started, and the assertion follows cleanup even for the sender-retention mutant.
+    let dir = tempfile::tempdir()?;
+    let mut turn = replay_turn();
+    turn.launch.exec_help = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/protocol/codex/0.166.0/help-exec.txt"
+    ))?;
+    turn.launch.program = "/bin/true".into();
+    turn.launch.cwd = dir.path().to_path_buf();
+    turn.logs = dir.path().join("logs");
+    turn.spawner = hoh_core::spawn::Direct::shared();
+    let (publisher, mut receiver) = crate::public_stream::channel(
+        crate::public_stream::Mode::CodexExec,
+        &crate::compat::admission::testing::admitted(crate::compat::Transport::Exec),
+    );
+    turn.public = Some(publisher);
+    let gate = GateCommand {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"exec 1>&-; read -r go; exec "$@""#.into(),
+            "gate".into(),
+        ],
+        env: Vec::new(),
+        expect: None,
+        status: None,
+    };
+    let attempt = AttemptRef {
+        attempt_id: "p/low10-codex".to_owned(),
+        session_id: "s".to_owned(),
+        role: "developer".to_owned(),
+        agent_version: String::new(),
+    };
+    let held = start(&attempt, &turn, &gate).map_err(|r| format!("{}: {}", r.code, r.detail))?;
+    drop(turn);
+    let closed = tokio::time::timeout(Duration::from_secs(1), async {
+        while receiver.recv().await.is_some() {}
+    })
+    .await
+    .is_ok();
+    let was_held = !held.ended.is_finished();
+    drop(held.open);
+    let facts = tokio::time::timeout(Duration::from_secs(10), held.ended).await??;
+    assert!(facts.group_reaped, "the test's gate must be reaped");
+    assert!(
+        was_held,
+        "the gate must still be held when public EOF is observed"
+    );
+    assert!(
+        closed,
+        "FLAKE25-R-150: ended retained a Publisher after stdout EOF"
+    );
+    Ok(())
 }

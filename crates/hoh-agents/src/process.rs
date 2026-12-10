@@ -156,6 +156,9 @@ pub enum Cause {
 /// What became of one output stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamReport {
+    /// Test-only observation of work performed after public delivery closes (S2BP-R-654).
+    #[cfg(test)]
+    pub(crate) normalized_frames: u64,
     pub bytes: u64,
     /// Most bytes the frame reader held at once (stdout only).
     pub max_buffered: usize,
@@ -855,10 +858,16 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                 {
                     loss.frame_after_close(receive_offset);
                 }
-                // DC-S2BP-ONE-VERDICT: the normaliser sees every frame, also once its queue has closed (for its verdict
-                // only: what it would publish goes nowhere, counted above), and its verdict goes with the frame.
+                // DC-S2BP-ONE-VERDICT: after close only a judging normaliser still needs frames for its verdict.
+                // Native delivery and receive/loss accounting continue for every mode (S2BP-R-654).
                 let mut verdict = None;
-                if let (Some(normalizer), Some(mode)) = (normalizer.as_mut(), mode) {
+                if let (Some(normalizer), Some(mode)) = (normalizer.as_mut(), mode)
+                    && (public.is_some() || normalizer.judges())
+                {
+                    #[cfg(test)]
+                    {
+                        report.normalized_frames += 1;
+                    }
                     let (parts, judged) =
                         normalise(normalizer, mode, &frame, receive_offset, &mut settled);
                     verdict = judged;
@@ -877,6 +886,8 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                             }
                         }
                     }
+                }
+                if normalizer.is_some() {
                     receive_offset += 1;
                 }
                 // Waiting here for the consumer is the backpressure; it is never abandoned.
@@ -1116,6 +1127,63 @@ mod tests {
             closed,
             "FLAKE25-R-002: an unused supervisor Publisher kept the public channel open after stdout EOF"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_011_05_low10_s2bp654_closed_nonjudging_queue_skips_normalization()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // docs/m4-native-public-streams.md: after close normalization is needed "only for the verdict".
+        // Each first frame produces a part, observes the closed queue, and leaves two later native frames to drain.
+        for (mode, transport, frame, normalized) in [
+            (
+                crate::public_stream::Mode::Claude,
+                crate::compat::Transport::StreamJson,
+                r#"{"type":"assistant","uuid":"u","message":{"id":"m","content":[{"type":"text","text":"hello"}]}}"#,
+                1,
+            ),
+            (
+                crate::public_stream::Mode::CodexAppServer,
+                crate::compat::Transport::AppServer,
+                r#"{"method":"item/completed","params":{"threadId":"t","turnId":"r","item":{"id":"m","type":"agentMessage","text":"hello"}}}"#,
+                3,
+            ),
+        ] {
+            let (publisher, receiver) = crate::public_stream::channel(
+                mode,
+                &crate::compat::admission::testing::admitted(transport),
+            );
+            let loss = publisher.loss();
+            drop(receiver);
+            let bytes = format!("{frame}\n{frame}\n{frame}\n");
+            let reader = FrameReader::new(
+                Tee {
+                    inner: bytes.as_bytes(),
+                    copy: None,
+                },
+                FRAME_LIMIT,
+                READ_CHUNK,
+            );
+            let (events, mut delivered) = mpsc::channel(8);
+            let (_stop, abandon) = watch::channel(false);
+            let report = read_stdout(reader, events, abandon, Some(publisher)).await;
+            let mut count = 0;
+            while delivered.recv().await.is_some() {
+                count += 1;
+            }
+            assert_eq!(count, 3, "native delivery continues after close");
+            assert!(report.eof);
+            assert_eq!(report.public_gap, Some(0));
+            assert_eq!(
+                loss.summary().frames_after_close,
+                2,
+                "every later receive position is counted"
+            );
+            assert_eq!(
+                report.normalized_frames, normalized,
+                "{mode:?}: normalization after close is only for a verdict"
+            );
+        }
         Ok(())
     }
 

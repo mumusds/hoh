@@ -714,6 +714,7 @@ pub(crate) async fn drive_watched(
         None,
         watch,
         observer,
+        app_server::judges(&turn),
     )
     .await?
     {
@@ -760,6 +761,7 @@ pub(crate) async fn app_server_facts_watched(
         Some(gate.go()),
         watch,
         observer.clone(),
+        app_server::judges(&turn),
     )
     .await;
     app_server_facts(
@@ -915,7 +917,14 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
     let (open, opened) = oneshot::channel::<()>();
     let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
     let native = cancel.clone();
-    let (attempt, turn) = (attempt.clone(), turn.clone());
+    let judged = app_server::judges(turn);
+    let proven = turn
+        .public
+        .as_ref()
+        .is_some_and(|p| p.display_decision_absent(crate::public_stream::Mode::CodexExec));
+    let (attempt, mut turn) = (attempt.clone(), turn.clone());
+    // FLAKE25-R-150: only the stdout reader owns the publisher; the driver keeps admission facts, not a sender.
+    turn.public = None;
     let raw_log_path = turn.logs.to_string_lossy().into_owned();
     let observer = Observer::new(&attempt.attempt_id, turn.observe.clone());
     let gate = gate.clone();
@@ -943,6 +952,7 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
                 Some(gate.go()),
                 &mut watch,
                 observer.clone(),
+                judged,
             )
             .await;
             return app_server_facts(drove, &attempt.attempt_id, &gate, raw_log_path, &observer);
@@ -965,10 +975,6 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
         // blocked answer verbatim. Unless the turn's admission proves the implementation makes none (0.166.0: the exec
         // record's display_decision_absent PASS), the final text (input.applied.answer, supervision decision lines,
         // verifiers' reports) is the unknown decision's notice, diagnosed; the agent still runs and the turn settles.
-        let proven = turn
-            .public
-            .as_ref()
-            .is_some_and(|p| p.display_decision_absent(crate::public_stream::Mode::CodexExec));
         let driven = match driven {
             Ok(mut driven) if driven.reply.is_some() && !proven => {
                 driven.reply = Some(crate::public_stream::hold::unknown_notice());
