@@ -9,9 +9,10 @@
         `tools/agent_snapshot.py verify` first, then the entry points; the candidate's block and its
         `probes.{claude,codex,pi}.path` against the verify result. Writes <dir>/agent-snapshot.json (the snapshot, the
         binding, the user's PATH versions read from files only, the first verify, the names E-live removes and the
-        inherited HOH_* names no scenario gets) before PATH changes. Prints, one per line: the snapshot path, its use
-        lock, the names of the inherited variables E-live removes, and the inherited HOH_* names but HOH_LIVE_* that
-        every scenario's environment drops (S2D-RCA-007). Exit 0 bound,
+        inherited HOH_* names no scenario gets) before PATH changes. Prints the snapshot path, its use lock, and the
+        space-separated names of the inherited variables E-live removes, each on its own line, then one inherited
+        HOH_* name per line (every name but HOH_LIVE_*). A name that cannot be one line is not printed: the result
+        is FAIL `preflight: hoh_name_unrepresentable` and no scenario runs (S2D-RCA-007, S2D0-R-200). Exit 0 bound,
         3 BLOCKED (no agent snapshot for this check), 1 FAIL (agent_snapshot_modified,
         agent_snapshot_candidate_mismatch); the reason is in agent-snapshot.json.
 
@@ -100,6 +101,19 @@ def removed_hoh_names(env: dict) -> list[str]:
     scenarios read. A development session's own (its project root, its measurement and fault paths) and the check's
     (removed by name as well) never reach a live test, its inner host or the agents it starts."""
     return sorted(n for n in env if n.startswith('HOH_') and not n.startswith('HOH_LIVE_'))
+
+def hoh_name_representable(name: str) -> bool:
+    """One `mapfile` / `IFS= read -r` record, then a quoted `env --unset`. A newline or NUL would split the record;
+    a name this stdout cannot encode would be dropped on the way. Either is a refusal, never a silent pass
+    (S2D0-R-200)."""
+    if name == '' or '\n' in name or '\0' in name:
+        return False
+    encoding = sys.stdout.encoding or 'utf-8'
+    try:
+        name.encode(encoding)
+    except UnicodeEncodeError:
+        return False
+    return True
 
 # ---------------------------------------------------------------- the user's PATH (decision 5: files only)
 
@@ -248,13 +262,24 @@ def bind(out: Path, env: dict) -> int:
                 # so a modified snapshot or a mismatched candidate still FAILs.
                 record['result'] = {'status': 'BLOCKED', 'reason': 'running as root'}
                 code = 3
+        if code == 0:
+            # Names only. A name that cannot travel as one line is refused here, before any scenario, instead of
+            # being split or dropped by the shell (S2D0-R-200).
+            bad = [n for n in record['env_removed_hoh'] if not hoh_name_representable(n)]
+            if bad:
+                record['result'] = {'status': 'FAIL', 'reason': (
+                    'preflight: hoh_name_unrepresentable: '
+                    f'{len(bad)} inherited HOH_* name(s) cannot be passed as one record '
+                    'and were not removed; refusing before any scenario')}
+                code = 1
     write_json(out / 'agent-snapshot.json', record)
     if code == 0:
         snap = Path(record['snapshot']['path'])
         print(snap)
         print(snap.parent / '.locks' / f"{record['snapshot']['snapshot_id']}.lock")
         print(' '.join(record['env_removed']))
-        print(' '.join(record['env_removed_hoh']))
+        for name in record['env_removed_hoh']:
+            print(name)
     else:
         print(f"adapter-live: {record['result']['status']}: {record['result']['reason']}", file=sys.stderr)
     return code
