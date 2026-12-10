@@ -312,16 +312,29 @@ class Private:
         self.records['slice'] = rec
         return rec
 
-    def dropin(self, project: Path) -> dict:
-        """The service path's instance drop-in: within the envelope, nothing else of the template changed."""
+    def dropin(self, project: Path, trace2: Path | None = None) -> dict:
+        """The service path's instance drop-in: within the envelope, nothing else of the template changed. With
+        `trace2` (M4-T10 S1, DC-T10S1-CHILDREN rule 1a: the backfill normal clone's instance only), one more line sets
+        GIT_TRACE2_EVENT to that file: a declared observation aid that changes what git writes (git(1): a file target
+        is appended to; git-config(1) trace2.destinationDebug: an unopenable target disables tracing silently), not a
+        code path of the host; every other drop-in's text is the one before S1, byte for byte."""
         name = f'hoh-host@{instance(project)}.service'
         d = self.runtime / 'systemd/user' / f'{name}.d'
         d.mkdir(parents=True, exist_ok=True)
         text = (f'[Service]\nSlice={self.slice}\nCPUAffinity=0 1 2 3\nMemoryMax=8589934592\nMemorySwapMax=0\n'
                 'CPUQuota=400%\n')
+        if trace2 is not None:
+            target = str(trace2)
+            # systemd.exec(5) Environment=: no quoting, no specifier (`%`) and no space, so the value is the path itself.
+            if not target.startswith('/') or any(not (c.isascii() and (c.isalnum() or c in '/._-')) for c in target):
+                raise SetupError('ENVELOPE_SETUP', {'trace2_target': target, 'why': 'not a plain absolute path'})
+            text += f'Environment=GIT_TRACE2_EVENT={target}\n'
         (d / 'm4.conf').write_text(text)
         self.reload('drop-in ' + name)
         rec = {'unit': name, 'file': str(d / 'm4.conf'), 'text': text}
+        if trace2 is not None:
+            rec['observation_aid'] = {'GIT_TRACE2_EVENT': str(trace2), 'declared': 'git trace2 event stream of the '
+                                      "host's gits: it changes what git writes, not a host code path (M4-T10 S1)"}
         self.records.setdefault('dropins', []).append(rec)
         return rec
 
@@ -682,19 +695,34 @@ class Backfill:
     Every object outlives this process only as a registered object of the release group: decision 4's group teardown
     stops and removes them (component tests call `p.close()`)."""
 
-    def __init__(self, parent: Path, exec_id: str, hoh: Path, projects: list, register=None):
+    def __init__(self, parent: Path, exec_id: str, hoh: Path, projects: list, register=None,
+                 trace2_for: Path | None = None):
         self.hoh = Path(hoh)
         self.projects = [Path(p) for p in projects]
         self.p = Private(parent, f'{exec_id}-backfill', register=register)
         self.installed: Path | None = None
         self.lock = threading.Lock()
         self.records: dict = {'private': self.p.records, 'clones': {}}
+        # M4-T10 S1 (DC-T10S1-CHILDREN rule 1a): git's trace2 target of `trace2_for`'s host unit only, a file in the
+        # private runtime directory: inside the release group's registered root, removed with it.
+        self.trace2_for = None if trace2_for is None else Path(trace2_for)
+        self.trace2 = None if trace2_for is None else self.p.runtime / 'hoh-m4-git-trace2.jsonl'
+        if self.trace2_for is not None and self.trace2_for not in self.projects:
+            raise SetupError('ENVELOPE_SETUP', {'trace2_for': str(trace2_for), 'why': 'not a project of this round'})
 
     def start(self) -> None:
         self.p.start()
         self.p.start_slice()
+        if self.trace2 is not None:
+            fd = os.open(self.trace2, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                st = os.fstat(fd)
+            finally:
+                os.close(fd)
+            self.records['trace2'] = {'path': str(self.trace2), 'project': str(self.trace2_for), 'dev': st.st_dev,
+                                      'ino': st.st_ino, 'registered': "inside the release group's private root"}
         for project in self.projects:
-            self.p.dropin(project)
+            self.p.dropin(project, trace2=self.trace2 if project == self.trace2_for else None)
         install = self.p.install(self.hoh, *self.projects)
         self.records['install'] = install
         self.installed = Path(install['installed'])
@@ -708,6 +736,13 @@ class Backfill:
                or s.get('ActiveState') != 'inactive'}
         if bad:
             raise SetupError('ENVELOPE_SETUP', {'host_units': bad})
+        if self.trace2 is not None:
+            # The manager's own view: GIT_TRACE2_EVENT on the observed instance exactly, on no other.
+            env = {host_unit(p): self.p.show(host_unit(p), 'Environment').get('Environment', '') for p in self.projects}
+            self.records['trace2']['environment'] = env
+            want = {host_unit(p): f'GIT_TRACE2_EVENT={self.trace2}' if p == self.trace2_for else '' for p in self.projects}
+            if env != want:
+                raise SetupError('ENVELOPE_SETUP', {'trace2_environment': env, 'expected': want})
 
     def launch(self, clone: str, project: Path, run_id: str):
         import backfill

@@ -2,12 +2,15 @@
 //! started, paused and cancelled through the product HTTP API while the product host (`hoh __host`, environment
 //! cleared, PATH=/usr/bin:/bin and a private HOME as the release manager gives it: no agent CLI) does the first
 //! backfill of a small project that holds an approved specification and the release fixture's team file. Pause and
-//! Cancel must answer 202 and persist (Cancel at the revision read after the pause settled, one STALE_REVISION retry
+//! Cancel must answer 202 and persist (each at the revision read after the pause settled, one STALE_REVISION retry
 //! allowed and recorded: lead ruling G2, 2026-12-10), and the Run must dispatch nothing: no Attempt, session, lease or
-//! task row, and every child of the host from StartRun to the host's stop is one of the cancel workspace record's git
-//! reads (argv matched exactly, crates/hoh-app/src/host/control.rs `workspace_within`) and ended before the stop
-//! (ruling G1): any other child, an agent's included, fails it. The facts go to `$HOH_T10S1_PROBE_OUT/probe.json` when
-//! it is set (the gate's evidence), and to stdout.
+//! task row, and every process of the host from before StartRun until the host ended is one of the cancel workspace
+//! records' git reads (argv matched exactly, crates/hoh-app/src/host/control.rs `workspace_within`) and ended before the
+//! stop (ruling G1): any other process, an agent's included, fails it. How that is observed and judged is the lead's
+//! DC-T10S1-CHILDREN (rules 2-5, the release probe's rules, docs/m4-fixture-verification.md): git's trace2 event stream
+//! names every git the host ran (pid, argv, exit), a watcher thread polls the host's task children every millisecond
+//! and every pid it saw must be a traced git's. The facts go to `$HOH_T10S1_PROBE_OUT/probe.json` when it is set (the
+//! gate's evidence), and to stdout.
 use super::*;
 use hoh_core::persistence::{Options, Store};
 use std::collections::BTreeMap;
@@ -16,7 +19,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 /// Committed events before the rebuild: a first backfill of several seconds in a debug build.
 const FILLER: usize = 60_000;
@@ -26,30 +29,19 @@ const CONFIG_TOML: &str = "config_version = \"1.0\"\n[team.developer]\nagent = \
     [team.reviewer]\nagent = \"codex\"\nindependent_session = true\n";
 /// The goal of the S1 release probe's control Run (scripts/product/m4measure/scale_probe.py).
 const CONTROL_GOAL: &str = "m4 control probe";
-
-/// DC-T10S1-CHILDREN rule 5: the largest gap between two consecutive polls of the host's processes.
+/// DC-T10S1-CHILDREN rule 5: the largest gap allowed between two consecutive polls of the host's processes
+/// (scripts/product/m4measure/scale_judge.py CHILD_GAP_MAX_S).
 const CHILD_GAP_MAX_NS: u64 = 50_000_000;
-/// crates/hoh-app/src/host/control.rs `git`: every workspace read starts with these.
+/// Rule 5: the watcher takes its first poll, and ends once asked, within this.
+const WATCH_END: Duration = Duration::from_secs(5);
+/// Rule 3: the prefix of every git the host runs (crates/hoh-app/src/host/control.rs `git_run_limited`).
 const GIT_PREFIX: [&str; 4] = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false"];
-/// git's empty tree: the diff base of a workspace record whose HEAD is unreadable.
+/// git's empty tree: workspace_within's diff base when HEAD is unreadable.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-/// A trace2 event's `time` as microseconds since the epoch (M4-T10 S1 fix1 red: not built yet).
-fn trace2_us(_time: &str) -> Option<u64> {
-    None
-}
-
-/// DC-T10S1-CHILDREN rules 2-5 on the gate's facts (M4-T10 S1 fix1 red: not built yet).
-fn children_verdict(
-    _window: &Value,
-    _host_ended_ns: u64,
-    _poll: Option<&Value>,
-    _prestop: &Value,
-    _trace2: &(Vec<Value>, Vec<String>),
-    _records: &[Value],
-) -> Value {
-    json!({"status": "NOT_BUILT"})
-}
+/// Rule 6, stated with every PASS (scale_judge.CHILD_LIMIT).
+const CHILD_LIMIT: &str = "a non-git process that starts and ends inside one poll gap (at most largest_gap_ns) is not \
+    seen; an agent process lives for seconds, and the persisted facts (no Attempt, session, lease or task) prove no \
+    dispatch independently";
 
 fn repo_parent() -> R<PathBuf> {
     let repo = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
@@ -235,24 +227,73 @@ fn spawn_host(
         .spawn()?)
 }
 
-/// The `start` events of a git trace2 event stream: pid (the last `-P<hex>` of the event's sid) -> argv.
-fn git_starts(trace: &Path) -> R<BTreeMap<u32, Value>> {
-    let mut starts = BTreeMap::new();
+/// git's trace2 event stream (DC-T10S1-CHILDREN rule 1a): (events, errors); a missing file or a line that is no
+/// trace2 event is an error (rule 5).
+fn trace2_events(trace: &Path) -> (Vec<Value>, Vec<String>) {
     let text = match std::fs::read_to_string(trace) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(starts),
-        Err(e) => return Err(e.into()),
+        Err(e) => return (Vec::new(), vec![format!("{}: {e}", trace.display())]),
     };
-    for line in text.lines() {
-        let event: Value = serde_json::from_str(line)?;
-        if event["event"] != "start" {
-            continue;
+    let (mut events, mut errors) = (Vec::new(), Vec::new());
+    for (n, line) in text.lines().enumerate() {
+        match serde_json::from_str::<Value>(line) {
+            Ok(event) if event["event"].is_string() && event["sid"].is_string() => {
+                events.push(event)
+            }
+            Ok(_) => errors.push(format!("line {}: not a trace2 event", n + 1)),
+            Err(e) => errors.push(format!("line {}: {e}", n + 1)),
         }
-        let sid = event["sid"].as_str().ok_or("trace2 sid")?;
-        let pid = sid.rsplit_once("-P").ok_or("trace2 sid without a pid")?.1;
-        starts.insert(u32::from_str_radix(pid, 16)?, event["argv"].clone());
     }
-    Ok(starts)
+    (events, errors)
+}
+
+/// A trace2 event's `time` (UTC, microseconds: "2026-12-10T06:12:00.726023Z") as microseconds since the epoch.
+fn trace2_us(time: &str) -> Option<u64> {
+    let (day, clock) = time.split_once('T')?;
+    let (whole, micro) = clock.strip_suffix('Z')?.split_once('.')?;
+    if micro.len() != 6 {
+        return None;
+    }
+    let number = |s: Option<&str>| s?.parse::<i64>().ok();
+    let mut date = day.split('-');
+    let (y, m, d) = (
+        number(date.next())?,
+        number(date.next())?,
+        number(date.next())?,
+    );
+    let mut hms = whole.split(':');
+    let (h, mi, sec) = (
+        number(hms.next())?,
+        number(hms.next())?,
+        number(hms.next())?,
+    );
+    if date.next().is_some() || hms.next().is_some() || !(1..=12).contains(&m) {
+        return None;
+    }
+    // Days since 1970-01-01 of the proleptic Gregorian date (H. Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let seconds = u64::try_from(((days * 24 + h) * 60 + mi) * 60 + sec).ok()?;
+    seconds
+        .checked_mul(1_000_000)?
+        .checked_add(micro.parse::<u64>().ok()?)
+}
+
+/// Nanoseconds since `zero` (the watcher's and the window's monotonic clock).
+fn nanos_since(zero: Instant) -> u64 {
+    u64::try_from(zero.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// CLOCK_REALTIME now in microseconds since the epoch (git's trace2 times are on that clock).
+fn realtime_us() -> R<u64> {
+    Ok(u64::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_micros(),
+    )?)
 }
 
 /// The host's port and token once host.json names `pid` (it announces itself after its ready callback).
@@ -302,8 +343,20 @@ fn stop(child: &mut std::process::Child) -> R<std::process::ExitStatus> {
 
 /// One HTTP exchange with the host (`Connection: close`): status and JSON body (null when empty).
 fn call(port: u16, token: &str, method: &str, path: &str, body: Option<&Value>) -> R<(u16, Value)> {
+    call_within(port, token, method, path, body, Duration::from_secs(30))
+}
+
+/// [`call`] whose reads wait at most `read` each (T10S1-R-206: a settling read within the settle limit).
+fn call_within(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    read: Duration,
+) -> R<(u16, Value)> {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_read_timeout(Some(read.max(Duration::from_millis(1))))?;
     let body = body.map(Value::to_string).unwrap_or_default();
     let mut request = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-HoH-Token: {token}\r\nConnection: close\r\n"
@@ -383,13 +436,15 @@ fn revision_of(port: u16, token: &str, run: &str) -> R<Value> {
     Ok(got["revision"].clone())
 }
 
-/// After an accepted PauseRun: getRun every 20 ms, at most `limit`, until the run is PAUSED or its revision moved past
-/// the first read's (ruling G2: the pause settled); every read listed, the last one deciding.
+/// After an accepted PauseRun: getRun every 20 ms, at most `limit` (each read's wait clamped to what is left of it,
+/// T10S1-R-206), until the run is PAUSED or its revision moved past the first read's (ruling G2: the pause settled);
+/// every read listed, the last one deciding.
 fn settle_pause(port: u16, token: &str, run: &str, limit: Duration) -> R<Vec<Value>> {
     let end = Instant::now() + limit;
     let mut reads: Vec<Value> = Vec::new();
     loop {
-        let got = get_run(port, token, run)?;
+        let left = end.saturating_duration_since(Instant::now());
+        let got = get_run_within(port, token, run, left)?;
         let first = reads.first().unwrap_or(&got)["revision"].as_u64();
         let settled = got["state"] == "PAUSED" || got["revision"].as_u64() > first;
         reads.push(got);
@@ -409,67 +464,373 @@ fn start_run(port: u16, token: &str, key: &str, goal: &str) -> R<Value> {
 }
 
 fn get_run(port: u16, token: &str, run: &str) -> R<Value> {
-    let (status, got) = call(port, token, "GET", &format!("/v1/runs/{run}"), None)?;
+    get_run_within(port, token, run, Duration::from_secs(30))
+}
+
+fn get_run_within(port: u16, token: &str, run: &str, read: Duration) -> R<Value> {
+    let (status, got) = call_within(port, token, "GET", &format!("/v1/runs/{run}"), None, read)?;
     Ok(
         json!({"status": status, "state": got["state"], "revision": got["revision"],
         "index_status": got["projection"]["ui"]["index_status"], "watermark": got["watermark"]}),
     )
 }
 
-/// Every child of `pid` (any of its threads) seen while `on` holds, polled every millisecond: pid, start time, the
-/// milliseconds since `zero` it was first and last seen as a child, and its argv, read again at every poll while it is a
-/// child (one read between fork and exec still shows the host's argv and is skipped; an ended, unreaped child shows
-/// none: the last argv read is the one judged).
+/// A command line as its arguments.
+fn split_argv(raw: &[u8]) -> Vec<String> {
+    raw.split(|c| *c == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect()
+}
+
+/// The host's processes now (DC-T10S1-CHILDREN rule 1b, debug: the children of the host's threads): (their pids,
+/// whether the host itself, that pid with that start time, was there). A thread or process that ended between its
+/// listing and its read is no error; any other failed read goes to `errors`.
+fn host_source(pid: u32, start: &str, errors: &mut Vec<String>) -> (BTreeSet<u32>, bool) {
+    let gone = |e: &std::io::Error| {
+        e.kind() == std::io::ErrorKind::NotFound
+            || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+    };
+    let mut kids = BTreeSet::new();
+    if start_of(pid).ok().as_deref() != Some(start) {
+        return (kids, false);
+    }
+    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(tasks) => tasks,
+        Err(e) if gone(&e) => return (kids, false),
+        Err(e) => {
+            errors.push(format!("task: {e}"));
+            return (kids, true);
+        }
+    };
+    for task in tasks {
+        let path = match task {
+            Ok(task) => task.path().join("children"),
+            Err(e) => {
+                errors.push(format!("task entry: {e}"));
+                continue;
+            }
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                for child in text.split_whitespace() {
+                    match child.parse::<u32>() {
+                        Ok(child) => {
+                            kids.insert(child);
+                        }
+                        Err(e) => errors.push(format!("children {child:?}: {e}")),
+                    }
+                }
+            }
+            Err(e) if gone(&e) => {}
+            Err(e) => errors.push(format!("children: {e}")),
+        }
+    }
+    (kids, true)
+}
+
+/// DC-T10S1-CHILDREN rule 1b (debug): a thread of the test (no interpreter lock here) polls the host's processes every
+/// millisecond from its start until `on` is cleared, then takes one last poll and sends its facts, the release
+/// poller's (scripts/product/m4measure/child_poll.py): polls, the first and last poll and the largest gap between two
+/// consecutive ones (nanoseconds since `zero`), whether the host was in the source at the first and the last poll,
+/// errors, and every process seen, keyed pid/start time: the argvs read, `own` (the host's argv: between fork and
+/// exec), `empty` (an ended, unreaped child), `unreadable`, first and last seen. `first` is set after the first poll.
 fn watch_children(
     pid: u32,
+    start: String,
     zero: Instant,
     on: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<BTreeMap<String, Value>> {
+    first: Arc<AtomicBool>,
+) -> std::sync::mpsc::Receiver<Value> {
+    let (send, facts) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut seen: BTreeMap<String, Value> = BTreeMap::new();
         let own = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        while on.load(Ordering::SeqCst) {
-            if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
-                for task in tasks.flatten() {
-                    let Ok(text) = std::fs::read_to_string(task.path().join("children")) else {
-                        continue;
-                    };
-                    for child in text.split_whitespace() {
-                        let Some(start) = child.parse::<u32>().ok().and_then(|c| start_of(c).ok())
-                        else {
-                            continue;
-                        };
-                        let ms = zero.elapsed().as_secs_f64() * 1000.0;
-                        let argv = std::fs::read(format!("/proc/{child}/cmdline"))
-                            .ok()
-                            .filter(|b| *b != own)
-                            .map(|b| {
-                                b.split(|c| *c == 0)
-                                    .filter(|a| !a.is_empty())
-                                    .map(|a| String::from_utf8_lossy(a).into_owned())
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        let entry = seen.entry(format!("{child}/{start}")).or_insert_with(
-                            || json!({"pid": child, "start": start, "first_ms": ms, "argvs": []}),
-                        );
-                        entry["last_ms"] = json!(ms);
-                        if !argv.is_empty() {
-                            let argv = json!(argv);
-                            if let Some(list) = entry["argvs"].as_array_mut()
-                                && list.last() != Some(&argv)
-                            {
-                                list.push(argv.clone());
-                            }
-                            entry["argv"] = argv;
+        let mut procs: BTreeMap<String, Value> = BTreeMap::new();
+        let mut errors: Vec<String> = Vec::new();
+        let (mut polls, mut first_ns, mut last_ns, mut gap) =
+            (0_u64, None::<u64>, None::<u64>, 0_u64);
+        let mut host_at_first = None;
+        let mut host_at_last: Option<bool>;
+        loop {
+            let last_round = !on.load(Ordering::SeqCst);
+            let (kids, host) = host_source(pid, &start, &mut errors);
+            let at = nanos_since(zero);
+            if let Some(before) = last_ns {
+                gap = gap.max(at.saturating_sub(before));
+            }
+            polls += 1;
+            if first_ns.is_none() {
+                first_ns = Some(at);
+                host_at_first = Some(host);
+            }
+            last_ns = Some(at);
+            host_at_last = Some(host);
+            for kid in kids {
+                let kid_start = start_of(kid).ok();
+                let raw = std::fs::read(format!("/proc/{kid}/cmdline")).ok();
+                let key = format!("{kid}/{}", kid_start.as_deref().unwrap_or("-"));
+                let entry = procs.entry(key).or_insert_with(|| {
+                    json!({"pid": kid, "start_time": kid_start, "first_ns": at, "argvs": [], "own": false,
+                           "empty": false, "unreadable": false})
+                });
+                entry["last_ns"] = json!(at);
+                match raw {
+                    None => entry["unreadable"] = json!(true),
+                    Some(raw) if raw == own => entry["own"] = json!(true),
+                    Some(raw) if raw.iter().all(|b| *b == 0) => entry["empty"] = json!(true),
+                    Some(raw) => {
+                        let argv = json!(split_argv(&raw));
+                        if let Some(list) = entry["argvs"].as_array_mut()
+                            && !list.contains(&argv)
+                        {
+                            list.push(argv);
                         }
                     }
                 }
             }
+            first.store(true, Ordering::SeqCst);
+            if last_round {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
-        seen
-    })
+        let error_count = errors.len();
+        errors.truncate(50);
+        let _ = send.send(json!({"source": "children", "host": {"pid": pid, "start_time": start}, "polls": polls,
+            "first_ns": first_ns, "last_ns": last_ns, "largest_gap_ns": gap, "host_at_first": host_at_first,
+            "host_at_last": host_at_last, "errors": errors, "error_count": error_count,
+            "procs": procs.into_values().collect::<Vec<_>>()}));
+    });
+    facts
+}
+
+/// The exact argv of every git one cancel workspace record ran (control.rs `workspace_within`), in order: both
+/// rev-parses, the diff against the record's head (git's empty tree when it is null), ls-files, status; a record with
+/// an error stops at the git its error names ("git <args>: exit status: N"). None when the record cannot be accounted
+/// for (no object, a head that is no object id, an error naming no git of the record).
+fn workspace_reads(record: &Value) -> Option<Vec<Vec<String>>> {
+    let object_id = |s: &str| {
+        matches!(s.len(), 40 | 64)
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    record.as_object()?;
+    let base = match &record["head"] {
+        Value::Null => EMPTY_TREE.to_owned(),
+        Value::String(head) if object_id(head) => head.clone(),
+        _ => return None,
+    };
+    let tails: [Vec<&str>; 5] = [
+        vec!["rev-parse", "--verify", "HEAD"],
+        vec!["rev-parse", "--verify", "HEAD^{tree}"],
+        vec!["diff", "--binary", "--no-ext-diff", "--no-textconv", &base],
+        vec!["ls-files", "-z", "--others", "--exclude-standard"],
+        vec!["status", "--porcelain", "-z"],
+    ];
+    let reads: Vec<Vec<String>> = tails
+        .iter()
+        .map(|tail| {
+            GIT_PREFIX
+                .iter()
+                .chain(tail)
+                .map(|a| (*a).to_owned())
+                .collect()
+        })
+        .collect();
+    match &record["error"] {
+        Value::Null => Some(reads),
+        Value::String(error) => {
+            let (args, code) = error.strip_prefix("git ")?.rsplit_once(": exit status: ")?;
+            let digits = code.strip_prefix('-').unwrap_or(code);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let named = tails.iter().position(|tail| tail.join(" ") == args)?;
+            (named >= 2).then(|| reads[..=named].to_vec())
+        }
+        _ => None,
+    }
+}
+
+/// DC-T10S1-CHILDREN rules 2-5 on the gate's facts (the release probe's scale_judge.children_clause; one rule text in
+/// docs/m4-fixture-verification.md): {status PASS, gits, apart, seen, polls, largest_gap_ns, limit} or {status FAIL,
+/// reason OBSERVATION_INVALID | CONTROL_CHILD, why, detail}. `window`: {realtime_us, mono_ns} read right before
+/// StartRun was sent; `host_ended_ns`: read once the host was reaped; `poll`: the watcher's facts, None when it did not
+/// end within WATCH_END; `prestop`: the read right before the stop ({host_present, alive, errors}); `trace2`: (events,
+/// errors) of git's stream; `records`: the control Run's persisted cancel.workspace payloads.
+fn children_verdict(
+    window: &Value,
+    host_ended_ns: u64,
+    poll: Option<&Value>,
+    prestop: &Value,
+    trace2: &(Vec<Value>, Vec<String>),
+    records: &[Value],
+) -> Value {
+    let fail = |reason: &str, why: &str, detail: Value| json!({"status": "FAIL", "reason": reason, "why": why, "detail": detail});
+    let invalid = |why: &str, detail: Value| fail("OBSERVATION_INVALID", why, detail);
+    let empty = |v: &Value| v.as_array().is_some_and(Vec::is_empty);
+    // Rule 5: the observation itself.
+    let Some(poll) = poll else {
+        return invalid("the watcher did not end within its bound", Value::Null);
+    };
+    if !empty(&poll["errors"]) || poll["error_count"].as_u64().is_some_and(|n| n != 0) {
+        return invalid("the poll reported errors", poll["errors"].clone());
+    }
+    if poll["host_at_first"] != true
+        || prestop["host_present"] != true
+        || !empty(&prestop["errors"])
+    {
+        return invalid(
+            "the host was not in the polled source",
+            json!({"host_at_first": poll["host_at_first"], "prestop": prestop}),
+        );
+    }
+    let (Some(first), Some(last), Some(gap), Some(polls)) = (
+        poll["first_ns"].as_u64(),
+        poll["last_ns"].as_u64(),
+        poll["largest_gap_ns"].as_u64(),
+        poll["polls"].as_u64(),
+    ) else {
+        return invalid("the poll timestamps were not recorded", poll.clone());
+    };
+    let (Some(window_ns), Some(window_us)) =
+        (window["mono_ns"].as_u64(), window["realtime_us"].as_u64())
+    else {
+        return invalid("the window was not recorded", window.clone());
+    };
+    if polls < 2 || first > window_ns || last < host_ended_ns {
+        return invalid(
+            "the polls do not cover the window",
+            json!({"first_ns": first, "window_ns": window_ns, "last_ns": last, "host_ended_ns": host_ended_ns,
+                   "polls": polls}),
+        );
+    }
+    if gap > CHILD_GAP_MAX_NS {
+        return invalid(
+            "poll gap",
+            json!({"largest_gap_ns": gap, "limit_ns": CHILD_GAP_MAX_NS}),
+        );
+    }
+    let (events, errors) = trace2;
+    if !errors.is_empty() {
+        return invalid("the trace2 stream is missing or unparsed", json!(errors));
+    }
+    let Some(procs) = poll["procs"].as_array() else {
+        return invalid("the poll lists no processes", Value::Null);
+    };
+    // Rule 2: only the host alive right before its stop.
+    if !empty(&prestop["alive"]) {
+        return fail(
+            "CONTROL_CHILD",
+            "alive at the host stop",
+            prestop["alive"].clone(),
+        );
+    }
+    // Rule 2: git starts before the window's CLOCK_REALTIME reading are listed apart, never judged in it.
+    let (mut starts, mut apart) = (Vec::new(), Vec::new());
+    for event in events.iter().filter(|e| e["event"] == "start") {
+        let sid = event["sid"].as_str().unwrap_or_default();
+        let Some(pid) = sid
+            .rsplit_once("-P")
+            .and_then(|(_, p)| u32::from_str_radix(p, 16).ok())
+        else {
+            return invalid("a trace2 start without a pid in its sid", event.clone());
+        };
+        let Some(us) = event["time"].as_str().and_then(trace2_us) else {
+            return invalid("a trace2 start without a time", event.clone());
+        };
+        let entry = json!({"sid": sid, "pid": pid, "argv": event["argv"], "time": event["time"]});
+        if us >= window_us {
+            starts.push(entry);
+        } else {
+            apart.push(entry);
+        }
+    }
+    let sids: BTreeSet<&str> = starts.iter().filter_map(|s| s["sid"].as_str()).collect();
+    let ours = |e: &&Value| e["sid"].as_str().is_some_and(|s| sids.contains(s));
+    // Rule 3: each start has its exit; none started a child.
+    if let Some(spawned) = events
+        .iter()
+        .filter(ours)
+        .find(|e| e["event"] == "child_start")
+    {
+        return fail(
+            "CONTROL_CHILD",
+            "a traced git started a child",
+            spawned.clone(),
+        );
+    }
+    let exits: BTreeMap<&str, Value> = events
+        .iter()
+        .filter(ours)
+        .filter(|e| e["event"] == "exit")
+        .filter_map(|e| Some((e["sid"].as_str()?, e["code"].clone())))
+        .collect();
+    if let Some(unended) = starts
+        .iter()
+        .find(|s| !exits.contains_key(s["sid"].as_str().unwrap_or_default()))
+    {
+        return fail("CONTROL_CHILD", "a traced git has no exit", unended.clone());
+    }
+    // Rule 3: exactly the reads of every persisted cancel workspace record (a multiset).
+    let mut expected = Vec::new();
+    for record in records {
+        let Some(reads) = workspace_reads(record) else {
+            return fail(
+                "CONTROL_CHILD",
+                "a workspace record without its git reads",
+                record.clone(),
+            );
+        };
+        expected.extend(reads.iter().map(|argv| json!(argv).to_string()));
+    }
+    expected.sort();
+    if !expected.is_empty() && starts.is_empty() && apart.is_empty() {
+        // git-config(1) trace2.destinationDebug: a target git cannot open silently disables tracing.
+        return invalid(
+            "git wrote no trace2 event while a record names its reads",
+            json!({"records": records.len()}),
+        );
+    }
+    let mut traced: Vec<String> = starts.iter().map(|s| s["argv"].to_string()).collect();
+    traced.sort();
+    if traced != expected {
+        return fail(
+            "CONTROL_CHILD",
+            "the traced gits are not the workspace records' reads",
+            json!({"traced": traced, "expected": expected, "records": records.len()}),
+        );
+    }
+    // Rule 4: every process a poll saw in the window is one of those gits (or a traced git's child), by pid.
+    let mut known: BTreeSet<u64> = starts.iter().filter_map(|s| s["pid"].as_u64()).collect();
+    known.extend(
+        events
+            .iter()
+            .filter(ours)
+            .filter(|e| e["event"] == "child_exit")
+            .filter_map(|e| e["pid"].as_u64()),
+    );
+    let seen: Vec<&Value> = procs
+        .iter()
+        .filter(|c| c["last_ns"].as_u64().is_none_or(|l| l >= window_ns))
+        .collect();
+    if let Some(stranger) = seen
+        .iter()
+        .find(|c| !c["pid"].as_u64().is_some_and(|p| known.contains(&p)))
+    {
+        return fail(
+            "CONTROL_CHILD",
+            "a process no trace2 start names",
+            (*stranger).clone(),
+        );
+    }
+    let gits: Vec<Value> = starts
+        .iter()
+        .map(|s| json!({"pid": s["pid"], "argv": s["argv"], "exit": exits.get(s["sid"].as_str().unwrap_or_default())}))
+        .collect();
+    json!({"status": "PASS", "gits": gits, "apart": apart, "seen": seen, "polls": polls, "largest_gap_ns": gap,
+           "pid_max": std::fs::read_to_string("/proc/sys/kernel/pid_max").ok().map(|t| t.trim().to_owned()),
+           "limit": CHILD_LIMIT})
 }
 
 /// The cancel workspace record's git reads (crates/hoh-app/src/host/control.rs `git` and `workspace_within`): the
@@ -499,14 +860,6 @@ fn workspace_git_read(argv: &Value) -> Option<&'static str> {
         ["status", "--porcelain", "-z"] => Some("status"),
         _ => None,
     }
-}
-
-/// Whether the process `pid` that started at `start` still exists.
-fn alive(pid: &Value, start: &Value) -> bool {
-    pid.as_str()
-        .and_then(|p| p.parse::<u32>().ok())
-        .and_then(|p| start_of(p).ok())
-        .is_some_and(|now| start.as_str() == Some(now.as_str()))
 }
 
 fn wait_ready_line(log: &Path, limit: Duration) -> bool {
@@ -634,14 +987,32 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
         Some(&git_trace),
     )?;
     let host_pid = child.id();
+    let host_start = start_of(host_pid).unwrap_or_default();
     let zero = Instant::now();
     let on = Arc::new(AtomicBool::new(true));
-    let watcher = watch_children(host_pid, zero, on.clone());
+    let first_poll = Arc::new(AtomicBool::new(false));
+    let watcher = watch_children(
+        host_pid,
+        host_start.clone(),
+        zero,
+        on.clone(),
+        first_poll.clone(),
+    );
     let at = |t: Instant| t.duration_since(zero).as_secs_f64() * 1000.0;
     let probe_run = (|| -> R<Value> {
         let (port, token) = announced(&project, &mut child)?;
         let announced_ms = at(Instant::now());
+        let polled = Instant::now() + WATCH_END;
+        while !first_poll.load(Ordering::SeqCst) {
+            if Instant::now() >= polled {
+                return Err("the child watcher took no first poll within WATCH_END".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let owner_rebuilding = get_run(port, &token, &owner_id)?;
+        // DC-T10S1-CHILDREN rule 2: the window opens here (CLOCK_REALTIME for git's trace2 times, the watcher's clock
+        // for its polls) and closes once the host was reaped.
+        let window = json!({"realtime_us": realtime_us()?, "mono_ns": nanos_since(zero)});
         let start_sent_ms = at(Instant::now());
         let started = start_run(port, &token, "control", CONTROL_GOAL)?;
         let run = started["body"]["run_id"]
@@ -689,66 +1060,99 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
         let settled = get_run(port, &token, &run)?;
         Ok(
             json!({"run_id": run, "announced_ms": announced_ms, "owner_rebuilding": owner_rebuilding,
-            "start_sent_ms": start_sent_ms, "start": started, "after_start": after_start, "pause": pause,
+            "window": window, "start_sent_ms": start_sent_ms, "start": started, "after_start": after_start, "pause": pause,
             "pause_settling": settling, "cancel": cancel, "after_cancel": after_cancel,
             "cancel_answered_ms": cancel_answered_ms, "paging_while_rebuilding": paging,
             "ready_line": ready_line, "ready_ms": ready_ms, "cancelled": last, "settled": settled}),
         )
     })();
-    let host_start = start_of(host_pid).unwrap_or_default();
-    // One more poll of the watcher, then every child it saw is read back: ended (and reaped) before the stop.
-    std::thread::sleep(Duration::from_millis(20));
-    on.store(false, Ordering::SeqCst);
-    let children = watcher.join().map_err(|_| "the child watcher panicked")?;
-    let stop_ms = at(Instant::now());
-    let children: Vec<Value> = children
-        .into_values()
-        .map(|mut c| {
-            c["ended_before_stop"] = json!(!alive(&c["pid"], &c["start"]));
-            c
-        })
-        .collect();
-    let stopped = stop(&mut child);
-    // Each child's argv: the one the watcher read, else (seen only after it ended) git's own trace2 start of that pid.
-    let starts = git_starts(&git_trace)?;
-    let children: Vec<Value> = children
-        .into_iter()
-        .map(|mut c| {
-            let traced = c["pid"]
-                .as_str()
-                .and_then(|p| p.parse::<u32>().ok())
-                .and_then(|p| starts.get(&p))
-                .cloned();
-            c["trace2_argv"] = json!(traced);
-            let argv = if c["argv"].is_array() {
-                c["argv"].clone()
-            } else {
-                c["trace2_argv"].clone()
-            };
-            c["git_read"] = json!(workspace_git_read(&argv));
-            c
-        })
-        .collect();
-    let traced: Vec<Value> = starts
+    // Rule 2: the read of the host's processes right before its stop: nothing but the host alive.
+    let mut prestop_errors = Vec::new();
+    let (alive_now, host_present) = host_source(host_pid, &host_start, &mut prestop_errors);
+    let alive_now: Vec<Value> = alive_now
         .iter()
-        .map(|(pid, argv)| json!({"pid": pid, "argv": argv, "git_read": workspace_git_read(argv)}))
+        .map(|p| {
+            json!({"pid": p, "start_time": start_of(*p).ok(),
+                   "cmdline": std::fs::read(format!("/proc/{p}/cmdline")).ok().map(|b| split_argv(&b))})
+        })
         .collect();
+    let prestop = json!({"host_present": host_present, "alive": alive_now, "errors": prestop_errors,
+                         "mono_ns": nanos_since(zero)});
+    let stop_ms = at(Instant::now());
+    let stopped = stop(&mut child);
+    // The host reaped: the window closes; the watcher takes one more poll and ends within WATCH_END (rule 5).
+    let host_ended_ns = nanos_since(zero);
+    on.store(false, Ordering::SeqCst);
+    let poll = watcher.recv_timeout(WATCH_END).ok();
+    let trace2 = trace2_events(&git_trace);
     let probe_run = probe_run?;
     let stopped_ok = stopped?.success();
     let run = probe_run["run_id"].as_str().ok_or("run id")?.to_owned();
     let after = counts(&db)?;
     let control = control_facts(&db, &run)?;
-    let start_sent_ms = probe_run["start_sent_ms"].as_f64().ok_or("start ms")?;
-    // The window: StartRun sent -> the host's stop. A child first seen before it (the host's own WAL probe at start)
-    // is listed, not judged.
-    let in_window: Vec<&Value> = children
+    // Rule 3: the cancel workspace records persisted for the control Run, each naming the gits it ran.
+    let records = readback(
+        &db,
+        &format!(
+            "SELECT json_group_array(json(payload_json)) FROM (SELECT payload_json FROM events \
+             WHERE run_id='{run}' AND kind='cancel.workspace' ORDER BY seq)"
+        ),
+    )?;
+    let verdict = children_verdict(
+        &probe_run["window"],
+        host_ended_ns,
+        poll.as_ref(),
+        &prestop,
+        &trace2,
+        records.as_array().map_or(&[][..], Vec::as_slice),
+    );
+    // Each process the watcher saw in the window, with the argv judged: the last one it read, else git's own trace2
+    // start of that pid; and every git the stream names.
+    let traced_argv = |pid: &Value| {
+        trace2
+            .0
+            .iter()
+            .filter(|e| e["event"] == "start")
+            .find(|e| {
+                e["sid"]
+                    .as_str()
+                    .and_then(|s| s.rsplit_once("-P"))
+                    .and_then(|(_, p)| u32::from_str_radix(p, 16).ok())
+                    .is_some_and(|p| pid.as_u64() == Some(u64::from(p)))
+            })
+            .map(|e| e["argv"].clone())
+    };
+    let window_ns = probe_run["window"]["mono_ns"].as_u64().unwrap_or(u64::MAX);
+    let in_window: Vec<Value> = poll
+        .as_ref()
+        .and_then(|p| p["procs"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|c| c["last_ns"].as_u64().is_none_or(|l| l >= window_ns))
+        .map(|c| {
+            let mut c = c.clone();
+            let argv = c["argvs"]
+                .as_array()
+                .and_then(|a| a.last())
+                .cloned()
+                .or_else(|| traced_argv(&c["pid"]))
+                .unwrap_or_default();
+            c["git_read"] = json!(workspace_git_read(&argv));
+            c
+        })
+        .collect();
+    let traced: Vec<Value> = trace2
+        .0
         .iter()
-        .filter(|c| c["last_ms"].as_f64().is_some_and(|ms| ms >= start_sent_ms))
+        .filter(|e| e["event"] == "start")
+        .map(|e| json!({"sid": e["sid"], "argv": e["argv"], "time": e["time"], "git_read": workspace_git_read(&e["argv"])}))
         .collect();
     let facts = json!({
         "approval": approval, "pending_backfill": pending, "host": {"pid": host_pid, "start": host_start,
-        "stopped_cleanly": stopped_ok, "stop_ms": stop_ms}, "probe": probe_run, "before": before, "after": after,
-        "control": control, "children": children, "children_in_window": in_window, "git_trace2_starts": traced,
+        "stopped_cleanly": stopped_ok, "stop_ms": stop_ms, "ended_ns": host_ended_ns}, "probe": probe_run,
+        "before": before, "after": after, "control": control, "workspace_records": records, "prestop": prestop,
+        "poll": poll, "trace2_errors": trace2.1, "children_in_window": in_window, "git_trace2_starts": traced,
+        "children_verdict": verdict,
     });
     println!("t10s1 probe facts: {facts}");
     if let Some(out) = std::env::var_os("HOH_T10S1_PROBE_OUT") {
@@ -784,8 +1188,9 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
     let checks = json!({
         "start_202": probe_run["start"]["status"] == 202,
         "first_backfill_at_start": probe_run["owner_rebuilding"]["index_status"] == rebuilding,
-        "pause_202": pause_tries == vec![accepted.clone()],
-        // Ruling G2: exactly 202, or one 409 STALE_REVISION then 202 at the revision read again.
+        // Ruling G2 (T10S1-R-206: Pause as Cancel): exactly 202, or one 409 STALE_REVISION then 202 at the revision
+        // read again.
+        "pause_202": pause_tries == vec![accepted.clone()] || pause_tries == vec![stale.clone(), accepted.clone()],
         "cancel_202": cancel_tries == vec![accepted.clone()] || cancel_tries == vec![stale, accepted],
         "pause_settled_before_cancel": probe_run["pause_settling"].as_array().is_some_and(|r| {
             r.last().is_some_and(|l| l["state"] == "PAUSED" || l["revision"].as_u64() > r[0]["revision"].as_u64())
@@ -802,9 +1207,13 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
         "no_task": control["tasks"] == 0 && counts_equal("tasks"),
         // Ruling G1: every child in the window is one of the workspace record's git reads, ended before the stop.
         "children_are_workspace_git_reads": in_window.iter().all(|c| c["git_read"].is_string()),
-        "children_ended_before_stop": in_window.iter().all(|c| c["ended_before_stop"] == true),
+        "children_ended_before_stop": prestop["alive"].as_array().is_some_and(Vec::is_empty),
         // Every git the host ran (trace2, the ones no poll saw included) is one of those reads.
         "every_traced_git_is_a_workspace_read": traced.iter().all(|t| t["git_read"].is_string()),
+        // DC-T10S1-CHILDREN rules 2-5: the traced gits are exactly the records' reads, each polled pid one of them,
+        // the observation valid (trace2 parsed, the watcher ended in time without errors, the host in its source at
+        // the first poll and before the stop, the largest poll gap within CHILD_GAP_MAX_NS).
+        "children_accounted_for": verdict["status"] == "PASS",
         "host_stopped_cleanly": stopped_ok,
     });
     for (name, ok) in checks.as_object().into_iter().flatten() {

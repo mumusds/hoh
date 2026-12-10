@@ -8,11 +8,14 @@
     0 < indexed_through < H, the resume without resetting the clock, kill->reconcile and host-ready <= 30 s without the
     full index, the new control/reconcile events listed apart, both clones' final index equal at the same H.
 (3) rebuild_control_clause: during the rebuild Pause/Cancel answer 202 and persist, getRun says rebuilding (200) and
-    the paging routes answer 503 DB_BUSY index_rebuilding (CR-044 CR044-104); the control Run dispatches nothing and
-    every host child in the window is one of the cancel workspace record's git reads, ended (lead rulings G1, G2).
+    the paging routes answer 503 DB_BUSY index_rebuilding (CR-044 CR044-104); the control Run is new and dispatches
+    nothing; every git the host started in the window is one of the cancel workspace records' git reads (git's own
+    trace2 stream), and every process a poll of the host saw is one of those gits (lead rulings G1, G2;
+    DC-T10S1-CHILDREN).
 (4) paging_clause and explain_clause: pages <= limit, <= 256 KiB, seq complete against the authoritative events at
-    the chain's H, H fixed per chain, the error codes of both routes, the empty input pages of the fixture Runs; the
-    plans of the registered timeline statements use their named indexes.
+    the chain's H, H fixed per chain, the error codes of both routes, one empty input page per fixture Run; the plans
+    of every registered statement a timeline request runs use their named indexes, with no SCAN and no temporary
+    B-tree.
 (5) query_p95_clause: per filter and limit >= 100 samples after the index is ready, p95 <= 500 ms on the outer HTTP
     clock of a timer that is not the host.
 
@@ -24,6 +27,8 @@ an obligation: derive.REQUIRED['TEST-064-01']['release'] stays None, so no resul
 no AC; S4 wires them).
 """
 from __future__ import annotations
+import calendar
+import json
 import re
 
 from derive import result
@@ -64,10 +69,20 @@ STALE = (409, 'STALE_REVISION')
 # record's git reads (crates/hoh-app/src/host/control.rs `git` and `workspace_within`), each argv exactly.
 DISPATCH_ROWS = ('tasks', 'attempts', 'sessions', 'leases')
 GIT_PREFIX = ('git', '--no-optional-locks', '-c', 'core.fsmonitor=false')
-WORKSPACE_GIT_READS = (('rev-parse', '--verify', 'HEAD'), ('rev-parse', '--verify', 'HEAD^{tree}'),
-                       ('ls-files', '-z', '--others', '--exclude-standard'), ('status', '--porcelain', '-z'))
+# DC-T10S1-CHILDREN rule 3: workspace_within runs these in this order, the diff against HEAD (or git's empty tree when
+# HEAD is unreadable); a git that fails ends the record there, its error naming that git ("git <args>: exit status: N").
 WORKSPACE_GIT_DIFF = ('diff', '--binary', '--no-ext-diff', '--no-textconv')   # then HEAD's (or the empty tree's) id
+EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 OBJECT_ID = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
+WORKSPACE_ERROR = re.compile(r'git (?P<args>.+): exit status: -?[0-9]+')
+# DC-T10S1-CHILDREN rule 5: the largest gap between two consecutive polls of the host's processes.
+CHILD_GAP_MAX_S = 0.050
+CHILD_GAP_MAX_NS = int(CHILD_GAP_MAX_S * 1_000_000_000)
+# Rule 6, stated with every PASS of clause (3).
+CHILD_LIMIT = ('a non-git process that starts and ends inside one poll gap (at most largest_gap_ns) is not seen; an '
+               'agent process lives for seconds, and the persisted facts (no Attempt, session, lease or task) prove '
+               'no dispatch independently')
+TRACE2_END = ('exit',)
 # AC-064-01 Then "查询p95≤500ms"; When "按Run/iteration/attempt各查100页，limit100/500" (Q3: per filter and limit; Q4:
 # the AC's own enumeration of filters); CR-028 l.300 "每种过滤与每种块≥100次；不能只量renderer".
 QUERY_P95_LIMIT_NS = 500_000_000
@@ -293,13 +308,42 @@ def backfill_clause(phase, clones, fixture_readback, control):
 
 
 
-def workspace_git_read(argv) -> bool:
-    """Whether `argv` is exactly one of the cancel workspace record's git reads (ruling G1)."""
-    if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv) or tuple(argv[:4]) != GIT_PREFIX:
-        return False
-    rest = tuple(argv[4:])
-    return rest in WORKSPACE_GIT_READS or (len(rest) == 5 and rest[:4] == WORKSPACE_GIT_DIFF
-                                           and OBJECT_ID.fullmatch(rest[4]) is not None)
+def workspace_reads(record):
+    """The exact argv of every git one cancel workspace record ran (crates/hoh-app/src/host/control.rs
+    workspace_within), in order: both rev-parses, the diff against the record's head (git's empty tree when it is
+    null), ls-files, status; a record with an error stops at the git its error names. None when the record cannot be
+    accounted for (no dict, a head that is no object id, an error naming no git of the record)."""
+    if not isinstance(record, dict):
+        return None
+    head = record.get('head')
+    if head is not None and (not isinstance(head, str) or OBJECT_ID.fullmatch(head) is None):
+        return None
+    reads = [GIT_PREFIX + rest for rest in (('rev-parse', '--verify', 'HEAD'), ('rev-parse', '--verify', 'HEAD^{tree}'),
+                                             WORKSPACE_GIT_DIFF + (head or EMPTY_TREE,),
+                                             ('ls-files', '-z', '--others', '--exclude-standard'),
+                                             ('status', '--porcelain', '-z'))]
+    error = record.get('error')
+    if error is None:
+        return [list(r) for r in reads]
+    named = WORKSPACE_ERROR.fullmatch(error) if isinstance(error, str) else None
+    tails = [' '.join(r[len(GIT_PREFIX):]) for r in reads]
+    if named is None or named.group('args') not in tails[2:]:
+        return None
+    return [list(r) for r in reads[:tails.index(named.group('args')) + 1]]
+
+
+def _trace2_us(value):
+    """A trace2 event's `time` (UTC, microseconds: 2026-12-10T06:12:00.726023Z) as microseconds since the epoch."""
+    day, clock = value.split('T')
+    if not clock.endswith('Z'):
+        raise ValueError(f'trace2 time {value!r}')
+    whole, micro = clock[:-1].split('.')
+    hours, minutes, seconds = (int(x) for x in whole.split(':'))
+    year, month, mday = (int(x) for x in day.split('-'))
+    stamp = calendar.timegm((year, month, mday, hours, minutes, seconds, 0, 0, 0))
+    if len(micro) != 6:
+        raise ValueError(f'trace2 time {value!r}')
+    return stamp * 1_000_000 + int(micro)
 
 
 def _command(sequence, op, run):
@@ -321,23 +365,128 @@ def _command(sequence, op, run):
 
 
 @_guard
+def children_clause(sequence, run, persisted, children):
+    """Ruling G1 by DC-T10S1-CHILDREN (rules 2-6): None when every process of the host in the window is accounted for,
+    else the failing result. `children`: {window: {realtime_ns, mono_ns} read right before StartRun was sent,
+    host_ended_ns (read once the host's stop was proven), poll (the poller's facts: polls, first_ns, last_ns,
+    largest_gap_ns, host_at_first, errors, procs [{pid, start_time, argvs, own, empty, unreadable, first_ns,
+    last_ns}]), poller ({rows: its ledger rows, ready}), prestop ({host_present, alive: [...], errors}: the read right
+    before the host's stop), trace2 ({events, errors}: git's event stream of every git the host ran)}."""
+    poll, trace2, prestop = children['poll'], children['trace2'], children['prestop']
+    window, ended_ns = children['window'], children['host_ended_ns']
+    start = [e for e in sequence if e['op'] == 'StartRun'][0]
+    rows = children['poller']['rows']
+    if not isinstance(rows, list) or len(rows) != 1 or rows[0].get('ended') is not True \
+            or (rows[0].get('stop') or {}).get('exit') != 0:
+        return result('FAIL', 'OBSERVATION_INVALID', why='the poller did not end within its bound', rows=rows)
+    if not isinstance(poll, dict) or poll['errors'] != [] or poll.get('error_count', 0) != 0:
+        return result('FAIL', 'OBSERVATION_INVALID', why='the poll is missing or reported errors',
+                      errors=None if not isinstance(poll, dict) else poll['errors'][:5])
+    if poll['host_at_first'] is not True or prestop['host_present'] is not True or prestop['errors'] != []:
+        return result('FAIL', 'OBSERVATION_INVALID', why='the host was not in the polled source',
+                      host_at_first=poll['host_at_first'], prestop=prestop['host_present'])
+    for key in ('first_ns', 'last_ns', 'largest_gap_ns'):
+        if not _int(poll[key]):
+            return result('FAIL', 'OBSERVATION_INVALID', why=f'poll {key}')
+    if not _int(window['mono_ns']) or not _int(window['realtime_ns']) or not _int(ended_ns) \
+            or not _int(start['start_ns']) or not _int(poll['polls']) or poll['polls'] < 2:
+        return result('FAIL', 'OBSERVATION_INVALID', why='the window was not recorded')
+    if not poll['first_ns'] <= window['mono_ns'] <= start['start_ns'] or poll['last_ns'] < ended_ns:
+        return result('FAIL', 'OBSERVATION_INVALID', why='the polls do not cover the window', first_ns=poll['first_ns'],
+                      window_ns=window['mono_ns'], start_ns=start['start_ns'], last_ns=poll['last_ns'],
+                      host_ended_ns=ended_ns)
+    if poll['largest_gap_ns'] > CHILD_GAP_MAX_NS:
+        return result('FAIL', 'OBSERVATION_INVALID', why='poll gap', largest_gap_ns=poll['largest_gap_ns'],
+                      limit_ns=CHILD_GAP_MAX_NS)
+    if not isinstance(trace2, dict) or trace2['errors'] != [] or not isinstance(trace2['events'], list):
+        return result('FAIL', 'OBSERVATION_INVALID', why='the trace2 stream is missing or unparsed',
+                      errors=None if not isinstance(trace2, dict) else trace2['errors'][:5])
+    alive = prestop['alive']
+    if alive:
+        return result('FAIL', 'CONTROL_CHILD', why='alive at the host stop', child=alive[0])
+    # Rule 2: git starts before the window's CLOCK_REALTIME reading are listed apart, never judged in it.
+    events = trace2['events']
+    sid_pid = {}
+    starts, apart = [], []
+    for e in events:
+        if e['event'] == 'start':
+            sid = e['sid'].rsplit('-P', 1)
+            if len(sid) != 2:
+                return result('FAIL', 'OBSERVATION_INVALID', why='a trace2 start without a pid in its sid', event=e)
+            pid = int(sid[1], 16)
+            entry = {'sid': e['sid'], 'pid': pid, 'argv': e['argv'], 'time': e['time']}
+            # trace2 times are microseconds: a start in the window reading's own microsecond counts as in it.
+            (starts if _trace2_us(e['time']) >= window['realtime_ns'] // 1000 else apart).append(entry)
+            sid_pid[e['sid']] = pid
+    sids = {s['sid'] for s in starts}
+    ends = {e['sid']: e.get('code') for e in events if e['event'] in TRACE2_END and e['sid'] in sids}
+    spawned = [e for e in events if e['event'] == 'child_start' and e['sid'] in sids]
+    if spawned:
+        return result('FAIL', 'CONTROL_CHILD', why='a traced git started a child', event=spawned[0])
+    unended = [s for s in starts if s['sid'] not in ends]
+    if unended:
+        return result('FAIL', 'CONTROL_CHILD', why='a traced git has no exit', git=unended[0])
+    # Rule 3: exactly the reads of every persisted cancel workspace record (a multiset).
+    records = persisted['workspace_records']
+    if not isinstance(records, list):
+        return result('FAIL', 'OBSERVATION_INVALID', why='workspace records')
+    expected = []
+    for record in records:
+        reads = workspace_reads(record)
+        if reads is None:
+            return result('FAIL', 'CONTROL_CHILD', why='a workspace record without its git reads',
+                          record={k: record.get(k) for k in ('head', 'error')} if isinstance(record, dict) else None)
+        expected += reads
+    if expected and not starts and not apart:
+        # git-config(1) trace2.destinationDebug: a target git cannot open silently disables tracing.
+        return result('FAIL', 'OBSERVATION_INVALID', why='git wrote no trace2 event while a record names its reads',
+                      records=len(records))
+    traced = sorted(json_key(s['argv']) for s in starts)
+    if traced != sorted(json_key(r) for r in expected):
+        return result('FAIL', 'CONTROL_CHILD', why='the traced gits are not the workspace records\' reads',
+                      traced=[s['argv'] for s in starts][:12], expected=expected[:12], records=len(records))
+    # Rule 4: every process a poll saw in the window is one of those gits (or a traced git's child), by pid.
+    known = {s['pid'] for s in starts} | {e['pid'] for e in events if e['event'] == 'child_exit' and e['sid'] in sids
+                                          and _int(e.get('pid'))}
+    seen = [c for c in poll['procs'] if c['last_ns'] >= window['mono_ns']]
+    for c in seen:
+        if c['pid'] not in known:
+            return result('FAIL', 'CONTROL_CHILD', why='a process no trace2 start names', child=c)
+    return result('PASS', gits=[{'pid': s['pid'], 'argv': s['argv'], 'exit': ends[s['sid']]} for s in starts],
+                  apart=apart, seen=[{'pid': c['pid'], 'argvs': c['argvs'], 'own': c['own'], 'empty': c['empty']}
+                                     for c in seen],
+                  polls=poll['polls'], largest_gap_ns=poll['largest_gap_ns'], pid_max=poll.get('pid_max'),
+                  limit=CHILD_LIMIT)
+
+
+def json_key(argv):
+    """A sortable key of one argv (a list of strings): its JSON text."""
+    return json.dumps(argv)
+
+
+@_guard
 def rebuild_control_clause(sequence, persisted, children):
     """Clause (3). `sequence`: the probes in the order they were answered, each {op, status, code, details_reason,
-    index_status, run_id, command_id, expected_revision, state, revision}: getRun (index_status, state, revision),
-    StartRun/PauseRun/CancelRun (one entry per try) and the paging routes (timeline_run, timeline_project, inputs).
+    index_status, run_id, command_id, expected_revision, state, revision, start_ns, end_ns, late}: getRun
+    (index_status, state, revision), StartRun/PauseRun/CancelRun (one entry per try) and the paging routes
+    (timeline_run, timeline_project, inputs). An answer that completed after its part's bound (`late`) FAILs it.
     Order, not a clock: a getRun rebuilding before StartRun and one after the accepted CancelRun hold the window open.
     StartRun answers 202; Pause and Cancel each exactly 202, or one 409 STALE_REVISION then 202 at the revision read
-    again; Cancel is sent at the revision of the last getRun after the pause settled (PAUSED, or the revision moved
-    past the first read after the pause: ruling G2). `persisted`: the post-stop readback of the control Run {run_id,
-    state, commands: [[kind, command_id]], tasks, attempts, sessions, leases}. `children`: the watch of the host's
-    processes in the window {watched, polls, procs: [{pid, start_time, argv, ended}]} (ruling G1: every one a
-    workspace git read, ended before the host's stop; listed in the result)."""
+    again, in the order StartRun, Pause, Cancel; Cancel is sent at the revision of the last getRun after the pause
+    settled (PAUSED, or the revision moved past the first read after the pause: ruling G2). `persisted`: the post-stop
+    readback of the control Run {run_id, state, commands: [[kind, command_id]], tasks, attempts, sessions, leases,
+    workspace_records (the payloads of its cancel.workspace events), runs (count of the runs table), fixture_runs (the
+    manifest's Run count), fixture_run_ids}: the control Run is a new one (runs = fixture_runs + 1, its id not a
+    fixture Run's). `children`: see children_clause (ruling G1, DC-T10S1-CHILDREN)."""
     if not isinstance(sequence, list) or not sequence or not isinstance(persisted, dict) \
             or not isinstance(children, dict):
         return result('FAIL', 'OBSERVATION_INVALID', error='no sequence, persisted or children facts')
     ops = [e['op'] for e in sequence]
     if any(op not in ('getRun',) + COMMANDS + PAGING_OPS for op in ops):
         return result('FAIL', 'OBSERVATION_INVALID', error='unknown op')
+    late = [i for i, e in enumerate(sequence) if e.get('late')]
+    if late:
+        return result('FAIL', 'PROBE_TRUNCATED', why='an answer completed after its bound', at=late[:5])
     starts = [i for i, op in enumerate(ops) if op == 'StartRun']
     run = sequence[starts[0]]['run_id'] if len(starts) == 1 else None
     if len(starts) != 1 or sequence[starts[0]]['status'] != 202 or not isinstance(run, str) or not run:
@@ -350,7 +499,7 @@ def rebuild_control_clause(sequence, persisted, children):
             return result('FAIL', 'CONTROL_STATUS', op=op, answers=answers)
         accepted[op] = index
     first_cancel = ops.index('CancelRun')
-    if not accepted['StartRun'] < accepted['PauseRun'] < first_cancel:
+    if not accepted['StartRun'] < ops.index('PauseRun') <= accepted['PauseRun'] < first_cancel:
         return result('FAIL', 'CONTROL_STATUS', why='command order', ops=ops)
     reads = [e for e in sequence[accepted['PauseRun'] + 1:first_cancel] if e['op'] == 'getRun' and e['run_id'] == run]
     settled = bool(reads) and _int(reads[0]['revision']) and _int(reads[-1]['revision']) \
@@ -379,18 +528,17 @@ def rebuild_control_clause(sequence, persisted, children):
             or any((op, sequence[accepted[op]]['command_id']) not in ids for op in ('PauseRun', 'CancelRun')):
         return result('FAIL', 'CONTROL_NOT_PERSISTED', run_id=run, state=persisted['state'],
                       commands=sorted(ids)[:10])
+    total, fixture = persisted['runs'], persisted['fixture_runs']
+    if not _int(total) or not _int(fixture) or total != fixture + 1 or run in persisted['fixture_run_ids']:
+        return result('FAIL', 'CONTROL_RUN_NOT_NEW', run_id=run, runs=total, fixture_runs=fixture)
     rows = {k: persisted[k] for k in DISPATCH_ROWS}
     if any(not _int(v) or v != 0 for v in rows.values()):
         return result('FAIL', 'CONTROL_DISPATCHED', run_id=run, rows=rows)
-    procs = children['procs']
-    if children['watched'] is not True or not _int(children['polls']) or children['polls'] < 1 \
-            or not isinstance(procs, list):
-        return result('FAIL', 'OBSERVATION_INVALID', error='the host children were not watched')
-    listed = [{'pid': c['pid'], 'start_time': c['start_time'], 'argv': c['argv'], 'ended': c['ended']} for c in procs]
-    for c in listed:
-        if not workspace_git_read(c['argv']) or c['ended'] is not True:
-            return result('FAIL', 'CONTROL_CHILD', child=c)
-    return result('PASS', run_id=run, state=persisted['state'], window=len(window), children=listed)
+    failed = children_clause(sequence, run, persisted, children)
+    if failed['status'] != 'PASS':
+        return failed
+    return result('PASS', run_id=run, state=persisted['state'], window=len(window),
+                  children={k: v for k, v in failed.items() if k not in ('status', 'reason')})
 
 
 def _identity(value):
@@ -434,12 +582,13 @@ def query_p95_clause(samples, ready, timer, host, truncated):
 
 
 @_guard
-def paging_clause(chains, reference, errors, inputs, truncated):
+def paging_clause(chains, reference, errors, inputs, truncated, runs):
     """Clause (4), paging. `chains`: [{filter, limit, target, pages: [{status, seqs, bytes, watermark, next_cursor}],
     replay: {status, seqs, watermark, next_cursor}}], each followed from its first page to next_cursor null;
     `reference`: {'<filter>:<target>:<watermark>': [seq, ...]} from the authoritative events table at that H (Q9);
     `errors`: [{route, case, status, code}]; `inputs`: the first input page of each fixture Run [{run_id, status,
-    items, next_cursor, watermark, run_watermark}]; `truncated`: the probe hit its cap."""
+    items, next_cursor, watermark, run_watermark}]; `truncated`: the probe hit its cap or a part did not complete;
+    `runs`: the fixture Runs of the manifest's readback, each of which needs exactly one input page."""
     if truncated is not False:
         return result('FAIL', 'PROBE_TRUNCATED')
     if not isinstance(chains, list) or not chains:
@@ -485,8 +634,13 @@ def paging_clause(chains, reference, errors, inputs, truncated):
         if answered.get(key) != want:
             return result('FAIL', 'PAGING_ERROR_CODE', route=key[0], case=key[1], expected=list(want),
                           answered=answered.get(key))
-    if not isinstance(inputs, list) or not inputs:
+    if not isinstance(inputs, list) or not inputs or not isinstance(runs, list) or not runs:
         return result('FAIL', 'PAGING_INPUTS', why='no input page')
+    paged = sorted(str(page['run_id']) for page in inputs)
+    if paged != sorted(runs) or len(set(runs)) != len(runs):
+        return result('FAIL', 'PAGING_INPUTS', why='not one input page per fixture Run', pages=len(paged),
+                      runs=len(runs), missing=sorted(set(runs) - set(paged))[:5],
+                      unexpected=sorted(set(paged) - set(runs))[:5])
     for page in inputs:
         if (page['status'], page['items'], page['next_cursor']) != (200, [], None) \
                 or not _int(page['watermark']) or page['watermark'] != page['run_watermark']:

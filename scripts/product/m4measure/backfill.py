@@ -300,11 +300,13 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
     normally or early, stops each and then reads every one back afresh; `resources_ended` is True only when every one
     ended, and the phase starts the next clone only then (M4T03R23-300, -400).
 
-    `probe` (M4-T10 S1, scale_probe.Probe; the release entry's normal clone only) is called at three points: during the
-    rebuild right after the first ready (with the host unit's ControlGroup, whose processes it watches), after
-    index_ready and the client's end (before the host's stop), and after the stopped clone's readback. It records facts
-    and never raises; its control Run's exact ids are counted apart by the invariants and the index digest. Without it
-    every step is the one before S1 (the record also keeps `index_ready_mono`, the read time of index_ready=true)."""
+    `probe` (M4-T10 S1, scale_probe.Probe; the release entry's normal clone only) is called at four points: during the
+    rebuild right after the first ready (with the host unit's ControlGroup, whose processes its poller watches, and
+    this clone's ledger, which owns that poller), after index_ready and the client's end (before the host's stop), once
+    the host's stop was proven (the poller ended; DC-T10S1-CHILDREN), and after the stopped clone's readback. It records
+    facts and never raises; its control Run's exact ids are counted apart by the invariants and the index digest.
+    Without it every step is the one before S1 (the record also keeps `index_ready_mono`, the read time of
+    index_ready=true)."""
     hooks = hooks or Hooks()
     project = Path(project)
     segment_bytes, segments = observability(project)
@@ -411,7 +413,7 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         poll_log()
         if probe is not None:
             unit = rec['identities'][-1]['unit']
-            probe.rebuild(first['host'], ident, unit.get('ControlGroup') if isinstance(unit, dict) else None)
+            probe.rebuild(first['host'], ident, unit.get('ControlGroup') if isinstance(unit, dict) else None, owner)
 
         def scan():
             poll_log()
@@ -508,6 +510,8 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         # The client's and the host's ends, proven (c) before the stopped host's log and store are read.
         owner.end(client_duty)
         owner.end(host_duty)
+        if probe is not None:
+            probe.host_ended()
         if not stopped[0]:
             return rec
         log.reread()
@@ -617,7 +621,12 @@ def release_phase(evidence, limit_s, say):
         end = deadline_now() + min(limit_s, BACKFILL_S)
         import scale_probe
         probe = scale_probe.Probe(end, manifest['readback'])
-        service = private.Backfill(disk.DISK_PARENT, collect.begin(evidence)['exec_id'], hoh, [p for _n, p in clones])
+        # DC-T10S1-CHILDREN rule 1a: git's trace2 target for the normal clone's instance only (a declared observation
+        # aid in the group's private runtime directory); the poller's files beside it.
+        normal = dict(clones).get('backfill-normal')
+        service = private.Backfill(disk.DISK_PARENT, collect.begin(evidence)['exec_id'], hoh, [p for _n, p in clones],
+                                   trace2_for=normal)
+        probe.observe(service.p.root / 'scale', service.trace2)
         results = []
         try:
             service.start()
