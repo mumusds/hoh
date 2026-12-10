@@ -13,6 +13,8 @@ use std::time::{Duration, SystemTime};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+mod artifact_metadata;
+
 fn open(dir: &tempfile::TempDir) -> R<(Store, PathBuf)> {
     let path = dir.path().join(".hoh/state.db");
     let options = Options {

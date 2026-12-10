@@ -171,6 +171,52 @@ fn texts(path: &Path, sql: &str) -> R<Vec<String>> {
     Ok(rows)
 }
 
+// REQ-012 producer contract, DC-T05-KINDS r4 decision 1. Client acceptance belongs to S5b.
+#[tokio::test]
+async fn evidence_event_carries_the_bound_candidate() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path, candidate) = world(dir.path()).await?;
+    store
+        .record_evidence(recording("bound", &candidate, "Q/attempt-1"))
+        .await?;
+    let events = texts(
+        &path,
+        "SELECT payload_json FROM events WHERE kind='evidence.recorded'",
+    )?;
+    let payload: Value = serde_json::from_str(&events[0])?;
+    assert_eq!(payload["candidate_id"], candidate);
+    Ok(())
+}
+
+#[tokio::test]
+async fn evidence_event_kind_is_intake_kind_even_for_a_planned_check_without_output() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path, candidate) = world(dir.path()).await?;
+    for (id, command, expected) in [
+        (
+            "attempt-kind",
+            crate::verification::ATTEMPT_MARKER,
+            "attempt",
+        ),
+        ("check-kind", "bash", "check"),
+    ] {
+        let mut job = recording(id, &candidate, "Q/attempt-1");
+        job.record.check_id = "independent-review".into();
+        job.record.command = vec![command.into()];
+        job.observations.clear();
+        job.rows.clear();
+        store.record_evidence(job).await?;
+        let conn = Connection::open(&path)?;
+        let (kind, payload): (String, String) = conn.query_row(
+            "SELECT ev.kind,e.payload_json FROM evidence ev JOIN events e ON e.event_id=ev.evidence_id||'/evidence' WHERE ev.evidence_id=?1",
+            [id], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(kind, expected);
+        assert_eq!(serde_json::from_str::<Value>(&payload)?["kind"], expected);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_passing_evidence_writes_its_row_its_acceptance_rows_its_objects_and_its_producer_event()
 -> R {

@@ -1,0 +1,266 @@
+//! REQ-012 producer regression: full effect integrity and pre-field recovery (DC-T05-KINDS r4 decision 2).
+use super::*;
+use crate::persistence::{ArtifactRow, PersistError};
+use crate::reconcile::EffectState;
+
+async fn running(dir: &tempfile::TempDir) -> R<(Store, PathBuf, String)> {
+    let (store, path) = open(dir)?;
+    Connection::open(&path)?.execute_batch(WORLD)?;
+    let clock = at("2026-11-07T00:00:00Z")?;
+    let attempts = tick(&store, clock).await?;
+    assert_eq!(attempts.len(), 1);
+    let attempt = attempts[0].clone();
+    let notice = store
+        .runner_waiting("p1")
+        .await?
+        .dispatches
+        .into_iter()
+        .find(|d| d.attempt_id == attempt)
+        .ok_or("no dispatch")?;
+    assert!(store.runner_received(notice, clock).await?);
+    assert!(
+        store
+            .runner_running(
+                &attempt,
+                crate::persistence::AttemptFacts::default(),
+                json!({})
+            )
+            .await?
+    );
+    Ok((store, path, attempt))
+}
+
+fn published(project: &Path, body: &[u8], text_kind: &str) -> R<ArtifactRow> {
+    let sha = crate::objects::put_checked(project, body, 0, None)?;
+    let path = crate::objects::relative_path(&sha);
+    let value = json!({"artifact_id":format!("{sha}:{path}"),"sha256":sha,"path":path,
+        "bytes":body.len(),"mime":"application/octet-stream","kind":"raw_log","name":"stdout.log",
+        "text_kind":text_kind});
+    let mut row = ArtifactRow::from_json(&value).ok_or("row")?;
+    row.sha256 = sha;
+    Ok(row)
+}
+
+async fn observed(
+    store: &Store,
+    attempt: &str,
+    detail: Value,
+    row: ArtifactRow,
+) -> Result<bool, PersistError> {
+    store
+        .runner_effect_with_artifacts(
+            attempt,
+            &crate::reconcile::work_key(attempt),
+            EffectState::Started,
+            EffectState::Observed,
+            json!({"success":true,"artifacts":[detail]}),
+            vec![row],
+        )
+        .await
+}
+
+#[test]
+fn artifact_json_round_trips_classification_and_accepts_historical_absence() -> R {
+    let dir = tempfile::tempdir()?;
+    for (body, kind) in [
+        (b"text".as_slice(), "text"),
+        (b"nul\0".as_slice(), "binary"),
+    ] {
+        let row = published(dir.path(), body, kind)?;
+        assert_eq!(row.json()["text_kind"], kind);
+        assert_eq!(
+            ArtifactRow::from_json(&row.json())
+                .ok_or("roundtrip")?
+                .json(),
+            row.json()
+        );
+        let encoded = serde_json::to_value(&row)?;
+        let decoded: ArtifactRow = serde_json::from_value(encoded.clone())?;
+        assert_eq!(decoded.json(), row.json(), "pending Facts uses serde too");
+        let mut historical = encoded;
+        historical
+            .as_object_mut()
+            .ok_or("object")?
+            .remove("text_kind");
+        let decoded: ArtifactRow = serde_json::from_value(historical)?;
+        assert!(decoded.json().get("text_kind").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn classified_artifact_event_is_preserved_and_charged_by_sse_byte_bounding() -> R {
+    let dir = tempfile::tempdir()?;
+    let row = published(dir.path(), b"SSE classification", "text")?;
+    let event = crate::persistence::EventRow {
+        seq: 19,
+        project_id: "P".into(),
+        event_id: "record/evidence".into(),
+        run_id: Some("R".into()),
+        kind: "evidence.recorded".into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        payload: json!({"candidate_id":"C","kind":"check","artifacts":[row.json()]}),
+    };
+    let json = crate::persistence::sse_event_json(&event);
+    assert_eq!(json["payload"], event.payload);
+    assert_eq!(json["payload"]["artifacts"][0]["text_kind"], "text");
+    assert_eq!(
+        crate::persistence::sse_event_bytes(&event),
+        format!("id: 19\ndata: {json}\n\n").len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn normal_attempt_artifact_commit_preserves_registered_text_kind() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path, attempt) = running(&dir).await?;
+    let row = published(dir.path(), b"normal attempt output", "text")?;
+    assert!(observed(&store, &attempt, row.json(), row.clone()).await?);
+    let conn = Connection::open(path)?;
+    let payload: String = conn.query_row(
+        "SELECT payload_json FROM events WHERE kind='attempt.artifacts'",
+        [],
+        |r| r.get(0),
+    )?;
+    let payload: Value = serde_json::from_str(&payload)?;
+    assert_eq!(payload["items"][0], row.json());
+    assert_eq!(payload["items"][0]["text_kind"], "text");
+    let kind: String = conn.query_row(
+        "SELECT text_kind FROM ui_object_metadata WHERE object_sha256=?1",
+        [row.sha256.as_str()],
+        |r| r.get(0),
+    )?;
+    assert_eq!(kind, "text");
+    Ok(())
+}
+
+#[tokio::test]
+async fn effect_rejects_each_changed_identity_on_either_side() -> R {
+    for typed_side in [false, true] {
+        for (field, changed) in [
+            ("sha256", json!("f".repeat(64))),
+            ("path", json!("changed/path")),
+            ("bytes", json!(999)),
+            ("mime", json!("changed/mime")),
+            ("kind", json!("changed-kind")),
+            ("name", json!("changed-name")),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let (store, path, attempt) = running(&dir).await?;
+            let row = published(dir.path(), b"identity", "text")?;
+            let mut altered = row.json();
+            altered[field] = changed;
+            // artifact_id is derived from sha/path; change it consistently to isolate the other identity field.
+            altered["artifact_id"] = json!(format!(
+                "{}:{}",
+                altered["sha256"].as_str().ok_or("sha")?,
+                altered["path"].as_str().ok_or("path")?
+            ));
+            let (detail, typed) = if typed_side {
+                (
+                    row.json(),
+                    ArtifactRow::from_json(&altered).ok_or("altered row")?,
+                )
+            } else {
+                (altered, row)
+            };
+            assert!(
+                matches!(
+                    observed(&store, &attempt, detail, typed).await,
+                    Err(PersistError::IntegrityViolation(_))
+                ),
+                "{field}, typed={typed_side}"
+            );
+            let state: String = Connection::open(path)?.query_row(
+                "SELECT state FROM effects WHERE effect_key=?1",
+                [crate::reconcile::work_key(&attempt)],
+                |r| r.get(0),
+            )?;
+            assert_eq!(state, "STARTED", "failed publication rolls back");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn effect_rejects_changed_derived_artifact_id() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, _, attempt) = running(&dir).await?;
+    let row = published(dir.path(), b"id", "text")?;
+    let mut detail = row.json();
+    detail["artifact_id"] = json!("another-artifact");
+    assert!(matches!(
+        observed(&store, &attempt, detail, row).await,
+        Err(PersistError::IntegrityViolation(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovered_effect_fills_either_missing_kind_from_registration() -> R {
+    for typed_side in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (store, path, attempt) = running(&dir).await?;
+        let row = published(dir.path(), b"registered before crash", "text")?;
+        // This fixture represents a registration committed before the crash (also in release libtests).
+        {
+            let mut conn = Connection::open(&path)?;
+            let tx = conn.transaction()?;
+            crate::persistence::runner::register(&tx, std::slice::from_ref(&row))?;
+            tx.commit()?;
+        }
+        let mut historical = row.json();
+        historical
+            .as_object_mut()
+            .ok_or("object")?
+            .remove("text_kind");
+        let (detail, typed) = if typed_side {
+            (
+                row.json(),
+                ArtifactRow::from_json(&historical).ok_or("old row")?,
+            )
+        } else {
+            (historical, row)
+        };
+        assert!(observed(&store, &attempt, detail, typed).await?);
+        let payload: String = Connection::open(path)?.query_row(
+            "SELECT payload_json FROM events WHERE kind='attempt.artifacts'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&payload)?["items"][0]["text_kind"],
+            "text"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovered_effect_without_registered_kind_fails_closed() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, _, attempt) = running(&dir).await?;
+    let row = published(dir.path(), b"no durable registration", "text")?;
+    let mut detail = row.json();
+    detail.as_object_mut().ok_or("object")?.remove("text_kind");
+    assert!(matches!(
+        observed(&store, &attempt, detail, row).await,
+        Err(PersistError::IntegrityViolation(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn effect_rejects_differing_text_kinds() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, _, attempt) = running(&dir).await?;
+    let row = published(dir.path(), b"text kind integrity", "text")?;
+    let mut detail = row.json();
+    detail["text_kind"] = json!("binary");
+    assert!(matches!(
+        observed(&store, &attempt, detail, row).await,
+        Err(PersistError::IntegrityViolation(_))
+    ));
+    Ok(())
+}

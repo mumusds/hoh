@@ -2153,7 +2153,17 @@ mod recovery_reservation_tests {
                 integrity: vec![],
                 clock: Value::Null,
             };
-            let encoded = serde_json::to_vec(&facts)?;
+            // A pre-field pending record uses serde, independently of ArtifactRow::from_json.
+            let mut historical = serde_json::to_value(&facts)?;
+            historical["record_object"]
+                .as_object_mut()
+                .ok_or("record object")?
+                .remove("text_kind");
+            historical["objects"][0]
+                .as_object_mut()
+                .ok_or("stdout object")?
+                .remove("text_kind");
+            let encoded = serde_json::to_vec(&historical)?;
             drop(facts);
             let mut facts: Facts = serde_json::from_slice(&encoded)?;
             if remove_objects {
@@ -2177,6 +2187,8 @@ mod recovery_reservation_tests {
                 "raw output reservation survives restore, including reuse"
             );
             assert_eq!(facts.objects[0].sha256.text_classification(), Some(true));
+            assert_eq!(facts.record_object.json()["text_kind"], "text");
+            assert_eq!(facts.objects[0].json()["text_kind"], "text");
         }
         Ok(())
     }

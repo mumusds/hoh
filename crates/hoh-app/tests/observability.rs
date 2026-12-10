@@ -379,6 +379,10 @@ async fn test_064_03_every_root_protected() -> R {
     let host = start(config).await?;
     let expected = seed_roots(&host, dir.path()).await?;
     assert!(
+        expected.iter().any(|(name, _)| name == "frozen-diff"),
+        "candidate diff has its own root fixture"
+    );
+    assert!(
         expected.len() > 40,
         "fixture enumerates the full root closure"
     );
@@ -433,6 +437,33 @@ async fn test_064_03_every_root_protected() -> R {
         before,
         "events/evidence/acceptance deletions = 0"
     );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_03_historical_candidate_without_artifacts_does_not_stop_gc() -> R {
+    use hoh_core::persistence::{Commit, Intent, NewEvent};
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    let orphan = register(
+        &host,
+        dir.path(),
+        b"historical candidate must not stop collection",
+    )
+    .await?;
+    aged(dir.path(), &orphan)?;
+    host.store().commit(Commit {
+        events: vec![NewEvent {
+            project_id: host.project_id.clone(), run_id: None, event_id: "historical-candidate".into(),
+            kind: hoh_core::kinds::ProducedEventKind::CandidateFrozen,
+            payload: serde_json::json!({"candidate_id":"old","superseded":[],"source_path":"old.json"}),
+            intent: Intent::Progress,
+        }], ..Default::default()
+    }).await?;
+    let report = host.store().collect_objects(dir.path(), GRACE).await?;
+    assert!(report.diagnostics.is_empty(), "{report:?}");
+    assert_eq!(report.collected, vec![orphan[..64].to_owned()]);
     assert!(host.shutdown().await);
     Ok(())
 }
@@ -1332,6 +1363,7 @@ fn root_owner(label: &str) -> Result<(&'static str, String), Box<dyn std::error:
         return Ok((kind, id.into()));
     }
     let event = match label {
+        "frozen-diff" => "candidate.frozen",
         "attempt-output" => "attempt.artifacts",
         "public-event-only" => "public.tool_completed",
         "resource-without-registration" => "resource.pinned",

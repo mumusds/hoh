@@ -3,6 +3,23 @@ use rusqlite::params;
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[test]
+fn classified_artifact_keeps_timeline_identity_without_extending_block_ref() -> R {
+    let payload = serde_json::json!({"artifacts":[{"artifact_id":"artifact-id","sha256":"a".repeat(64),
+        "path":".hoh/objects/body","bytes":12,"mime":"application/octet-stream","kind":"candidate_diff",
+        "name":"candidate.diff","text_kind":"text"}]});
+    let refs = extract_refs(&payload, Some("spec"), Some("candidate"), Some("attempt"));
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].id, "artifact-id");
+    assert_eq!(refs[0].sha256.as_deref(), Some("a".repeat(64).as_str()));
+    assert_eq!(refs[0].candidate_id.as_deref(), Some("candidate"));
+    assert!(
+        serde_json::to_value(&refs[0])?.get("text_kind").is_none(),
+        "BlockRef's closed schema is unchanged"
+    );
+    Ok(())
+}
+
 fn seeded_db() -> R<Connection> {
     let conn = Connection::open_in_memory()?;
     crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;

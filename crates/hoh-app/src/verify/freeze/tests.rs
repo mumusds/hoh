@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+mod diff;
+
 fn git(root: &Path, args: &[&str]) -> R {
     let out = Command::new("git")
         .current_dir(root)
