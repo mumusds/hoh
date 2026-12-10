@@ -758,6 +758,29 @@ class AdapterLiveInterrupted(Harness):
                 self.assertFalse(facts['int_ignored'] or facts['quit_ignored'],facts)
                 self.assertTrue(facts['stdin'].startswith('pipe:'),facts['stdin'])
 
+class AdapterLiveResultsFile(Harness):
+    """S2C-R-107: post appends its rows after the bytes test-results.jsonl already has (S2D-R-306); when those bytes do
+    not end their last line, the first new row still starts a line of its own."""
+    def test_053_05_low11_r107_rows_after_a_results_file_without_its_final_newline_start_a_line_of_their_own(self):
+        results_file=self.ev/'test-results.jsonl'
+        old=json.dumps({'schema_version':'1.0','test_id':'TEST-025-04','name':'outer','status':'PASS'}).encode()
+        results_file.write_bytes(old)
+        p=subprocess.run([shutil.which('bash'),str(self.root/'scripts/product/adapter-live.sh')],capture_output=True,text=True,
+                         env=self.script_env(verdicts=QA_BLOCKED),timeout=60)
+        self.assertEqual(p.returncode,3,p.stderr)
+        data=results_file.read_bytes()
+        self.assertTrue(data.startswith(old+b'\n'),'the old row is kept byte for byte and its line is ended')
+        self.assertTrue(data.endswith(b'\n'))
+        lines=data.decode('utf-8').split('\n')[:-1]
+        rows=[]
+        for n,line in enumerate(lines,1):
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                self.fail(f'line {n} of test-results.jsonl is not one row: {e}')
+        self.assertEqual(rows[0]['test_id'],'TEST-025-04')
+        self.assertIn('TEST-053-05',{r['test_id'] for r in rows[1:]})
+
 PUBLIC_TEST='crates/hoh-app/tests/public_streams_live.rs::public_streams_live_three_agents_detach_cancel'
 PUBLIC_ARGV=['test','-p','hoh-app','--locked','--test','public_streams_live','--','--ignored','--exact',
              'public_streams_live_three_agents_detach_cancel','--nocapture']
