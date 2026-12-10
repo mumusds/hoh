@@ -90,6 +90,11 @@ fn normaliser_of(turn: &Turn) -> Option<crate::public_stream::Normalizer> {
     ))
 }
 
+/// Whether this turn's public stream judges its final answer. Capture before handing the publisher to Process.
+pub(super) fn judges(turn: &Turn) -> bool {
+    normaliser_of(turn).is_some_and(|n| n.judges())
+}
+
 /// A replay's stand-in for the stdout reader's normaliser (DC-S2BP-ONE-VERDICT): `turn`'s channel's normaliser, fed
 /// each line as the reader feeds a frame ([`crate::process::normalise`]), its verdict going with the line to the
 /// driver; what it would publish goes nowhere.
@@ -1257,6 +1262,7 @@ pub(super) async fn run(
         None,
         &mut Watch::new(None),
         Observer::default(),
+        judges(turn),
     )
     .await?
     {
@@ -1366,6 +1372,7 @@ pub(super) async fn drive(
     preamble: Option<Vec<u8>>,
     watch: &mut Watch,
     observer: Observer,
+    judged: bool,
 ) -> Result<Drove, AdapterError> {
     let (lines, mut queue) = mpsc::unbounded_channel::<Vec<u8>>();
     if let Some(preamble) = preamble {
@@ -1388,6 +1395,8 @@ pub(super) async fn drive(
         stop.is_native(),
         stop.requested_now(),
     );
+    // The running driver need not retain a Publisher to remember its stream's admission (FLAKE25-R-150).
+    s.judged = judged;
     s.observer = observer;
     s.expect = watch.expect().cloned();
     s.conn.request(Pending::Initialize, requests::initialize);
