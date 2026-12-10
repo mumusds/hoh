@@ -446,4 +446,200 @@ mod tests {
         );
         Ok(())
     }
+
+    /// One read, then end. `eof` is a clean close; otherwise the drain stops on an error.
+    struct Stopping {
+        eof: bool,
+        fd: File,
+    }
+    impl Read for Stopping {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            if self.eof {
+                Ok(0)
+            } else {
+                Err(io::Error::other("injected drain read failure"))
+            }
+        }
+    }
+    impl std::os::fd::AsFd for Stopping {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.fd.as_fd()
+        }
+    }
+
+    fn highest_fd() -> u64 {
+        std::fs::read_dir("/proc/self/fd")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .max()
+            .unwrap_or(2)
+    }
+
+    // LOW9-R-200: today's guard dups the fallback and drops itself when that dup fails, so a read
+    // error leaves fd 2 on the pipe. The child fills the descriptor table until a dup fails.
+    #[test]
+    fn host_log_drain_emfile_child() -> R<()> {
+        let Some(root) = std::env::var_os("HOH_S4_LOG_DRAIN_EMFILE") else {
+            return Ok(());
+        };
+        let root = PathBuf::from(root);
+        let saved = rustix::io::dup(std::io::stderr())?;
+        let dir = tempfile::tempdir_in(&root)?;
+        let sink = dir.path().join("fallback");
+        let mut fallback = File::options()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&sink)?;
+        let (input, output) = rustix::pipe::pipe()?;
+        rustix::stdio::dup2_stderr(&output)?;
+        let pipe_path = std::fs::read_link("/proc/self/fd/2")?;
+        let mut log = RotatingLog::open(&dir.path().join("host.log"), 1 << 20, 2)?;
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        let highest = highest_fd();
+        let room = highest.saturating_add(1);
+        let tightened = match limit.maximum {
+            Some(max) => room.min(max),
+            None => room,
+        };
+        if tightened <= highest {
+            rustix::stdio::dup2_stderr(&saved)?;
+            return Err("soft nofile limit cannot sit just above the open descriptors".into());
+        }
+        rustix::process::setrlimit(
+            rustix::process::Resource::Nofile,
+            rustix::process::Rlimit {
+                current: Some(tightened),
+                maximum: limit.maximum,
+            },
+        )?;
+        let mut held = Vec::new();
+        let mut exhausted = false;
+        loop {
+            match rustix::io::dup(std::io::stdin()) {
+                Ok(fd) => {
+                    held.push(fd);
+                    if held.len() > 256 {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    exhausted = true;
+                    break;
+                }
+            }
+        }
+        let clone_failed = fallback.try_clone().is_err();
+        let stopped = AtomicBool::new(false);
+        let outcome = drain(
+            Stopping {
+                eof: false,
+                fd: File::from(input),
+            },
+            &mut fallback,
+            &mut log,
+            &stopped,
+        );
+        rustix::process::setrlimit(rustix::process::Resource::Nofile, limit)?;
+        let still_pipe = std::fs::read_link("/proc/self/fd/2").ok().as_ref() == Some(&pipe_path);
+        rustix::stdio::dup2_stderr(&saved)?;
+        drop(held);
+        drop(output);
+        assert!(exhausted, "descriptor table was not exhausted");
+        assert!(
+            clone_failed,
+            "fallback dup succeeded; a guard that dups the fallback would still be installed"
+        );
+        let outcome = outcome.map(|_| ()).map_err(|e| e.to_string());
+        assert!(
+            outcome.is_err(),
+            "drain did not stop on an error: {outcome:?}"
+        );
+        assert!(
+            !still_pipe,
+            "stderr still pointed at the pipe after a drain that stopped on an error while a dup would fail"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_064_03_log_drain_restores_stderr_when_dup_fails() -> R<()> {
+        let dir = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "host::log::tests::host_log_drain_emfile_child",
+                "--nocapture",
+            ])
+            .env("HOH_S4_LOG_DRAIN_EMFILE", dir.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "child: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    // LOW9-R-201: a drain that ends because the read returns EOF must leave fd 2 where the caller
+    // pointed it. A guard that stays armed would point it back at the fallback.
+    #[test]
+    fn host_log_drain_eof_child() -> R<()> {
+        let Some(root) = std::env::var_os("HOH_S4_LOG_DRAIN_EOF") else {
+            return Ok(());
+        };
+        let root = PathBuf::from(root);
+        let saved = rustix::io::dup(std::io::stderr())?;
+        let dir = tempfile::tempdir_in(&root)?;
+        let sink = dir.path().join("fallback");
+        let mut fallback = File::options()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&sink)?;
+        let (input, output) = rustix::pipe::pipe()?;
+        rustix::stdio::dup2_stderr(&output)?;
+        let pipe_path = std::fs::read_link("/proc/self/fd/2")?;
+        let mut log = RotatingLog::open(&dir.path().join("host.log"), 1 << 20, 2)?;
+        let stopped = AtomicBool::new(false);
+        let outcome = drain(
+            Stopping {
+                eof: true,
+                fd: File::from(input),
+            },
+            &mut fallback,
+            &mut log,
+            &stopped,
+        );
+        let still_pipe = std::fs::read_link("/proc/self/fd/2").ok().as_ref() == Some(&pipe_path);
+        rustix::stdio::dup2_stderr(&saved)?;
+        drop(output);
+        outcome?;
+        assert!(
+            still_pipe,
+            "a drain that ended on EOF moved fd 2 off the pipe"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_064_03_log_drain_eof_leaves_stderr() -> R<()> {
+        let dir = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "host::log::tests::host_log_drain_eof_child",
+                "--nocapture",
+            ])
+            .env("HOH_S4_LOG_DRAIN_EOF", dir.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "child: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
 }
