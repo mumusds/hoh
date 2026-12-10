@@ -461,9 +461,21 @@ pub fn attempts(project: &Path, run_id: &str) -> R<Vec<Value>> {
     Ok(found)
 }
 
-/// Attempt rows (`task_id`, `attempt_id`) in the order the product made them.
+/// Attempt rows (`task_id`, `attempt_id`) in the order the product made them (S2C-R-504): by task, then by the number
+/// of the id's last `attempt-<n>` (hoh-core ids.rs `child_id`, rounds.rs: no zero padding, so the ids' string order
+/// puts attempt-10 before attempt-2), then by the id.
 pub fn in_attempt_order(rows: &mut [Value]) {
-    rows.sort_by_cached_key(|r| r["attempt_id"].as_str().unwrap_or_default().to_owned());
+    rows.sort_by_cached_key(|r| {
+        let id = r["attempt_id"].as_str().unwrap_or_default();
+        let n = id
+            .rsplit_once("attempt-")
+            .and_then(|(_, n)| n.parse::<u64>().ok());
+        (
+            r["task_id"].as_str().unwrap_or_default().to_owned(),
+            n,
+            id.to_owned(),
+        )
+    });
 }
 
 /// The committed public events of `attempt` (seq, kind, payload) and their body texts: the payload's inline `text`,
