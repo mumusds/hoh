@@ -77,6 +77,11 @@ LIMITS = (100, 500)
 OUTER_HTTP = 'outer_http'   # Q13: the orchestrator's CLOCK_MONOTONIC around one HTTP request (judge.OUTER_CLOCK is the TUI's)
 # AC-064-01 Then "每页描述反序列化≤500/正文≤256KiB"; contracts/openapi.json TimelinePage.
 PAGE_BODY_BYTES = 256 * 1024
+# AC-064-01 Then "EXPLAIN用指定索引，无全库加载": every registered statement one timeline request runs (crates/hoh-core/src/
+# persistence/timeline.rs query_in_tx, validate_cross_run, fetch_window; ui.rs status_counted, tail_hidden_counted).
+EXPLAIN_REQUIRED = ('AttemptRun', 'IterationRange', 'IterationRun', 'LegacyIterationRun', 'RunExists', 'ServingGeneration',
+                    'TailKind', 'TailReconcile', 'TailResumed', 'TimelineAttempt', 'TimelineIteration', 'TimelineRun',
+                    'Watermark')
 # AC-064-01 Then: the error answers of both routes and the missing Run.
 ERRORS = {('project', 'limit0'): (400, 'QUERY_INVALID'), ('project', 'limit501'): (400, 'QUERY_INVALID'),
           ('run', 'limit0'): (404, 'BAD_REQUEST'), ('run', 'limit501'): (404, 'BAD_REQUEST'),
@@ -494,11 +499,15 @@ def paging_clause(chains, reference, errors, inputs, truncated):
 def explain_clause(plans, register):
     """Clause (4), EXPLAIN. `plans`: {statement id: [detail lines]} of EXPLAIN QUERY PLAN on the stopped normal clone;
     `register`: the golden {statement id: {sql, indexes, searches}} (scripts/product/m4measure/timeline-register.json,
-    proven equal to hoh-core's REGISTER by its unit test). Every registered SEARCH line in the plan, every named index
-    in one of them, and no SCAN line at all (AC-064-01 "EXPLAIN用指定索引，无全库加载": a registered timeline statement
-    only searches; a SCAN, even through an index, reads a whole table)."""
+    proven equal to hoh-core's REGISTER by its unit test). The register holds every statement of EXPLAIN_REQUIRED (what
+    one timeline request runs); every registered SEARCH line in the plan, every named index in one of them, no SCAN
+    line and no temporary B-tree at all (AC-064-01 "EXPLAIN用指定索引，无全库加载": a registered timeline statement
+    only searches; a SCAN, even through an index, reads a whole table; a TEMP B-TREE sorts what it read)."""
     if not isinstance(register, dict) or not register or not isinstance(plans, dict):
         return result('FAIL', 'OBSERVATION_INVALID', error='plans/register')
+    absent = sorted(set(EXPLAIN_REQUIRED) - set(register))
+    if absent:
+        return result('FAIL', 'EXPLAIN_MISSING', statements=absent)
     for stmt, entry in sorted(register.items()):
         lines = plans.get(stmt)
         if not isinstance(lines, list) or not lines:
@@ -512,4 +521,7 @@ def explain_clause(plans, register):
         scans = [line for line in lines if line.startswith('SCAN ')]
         if scans:
             return result('FAIL', 'EXPLAIN_SCAN', statement=stmt, scans=sorted(set(scans))[:5])
+        sorts = [line for line in lines if 'TEMP B-TREE' in line]
+        if sorts:
+            return result('FAIL', 'EXPLAIN_TEMP_BTREE', statement=stmt, sorts=sorted(set(sorts))[:5])
     return result('PASS', statements=sorted(register))
