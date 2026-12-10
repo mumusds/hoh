@@ -228,10 +228,12 @@ pub(crate) fn exchange(
     path: &str,
     extra: &[(&str, &str)],
 ) -> std::io::Result<Exchange> {
+    crate::connection::admit(host)?;
     let mut stream = connect(host, WAIT)?;
     stream.write_all(&request(host, method, path, None, None, extra))?;
     let mut reader = BufReader::new(stream);
     let head = head(&mut reader)?;
+    crate::connection::answered(host, head.status);
     let body = read_body(&mut reader, head.chunked, head.length)?;
     Ok(Exchange {
         status: head.status,
@@ -273,10 +275,12 @@ pub fn call(
     path: &str,
     body: Option<&[u8]>,
 ) -> std::io::Result<Reply> {
+    crate::connection::admit(host)?;
     let mut stream = connect(host, WAIT)?;
     stream.write_all(&request(host, method, path, body, None, &[]))?;
     let mut reader = BufReader::new(stream);
     let head = head(&mut reader)?;
+    crate::connection::answered(host, head.status);
     let body = read_body(&mut reader, head.chunked, head.length)?;
     Ok(Reply {
         status: head.status,
@@ -1040,7 +1044,27 @@ pub fn refusal_exit(status: u16, code: &str, details: &Value) -> u8 {
 /// Submit a command (its body with a fresh id and key) and retry the very same bytes while the host is unreachable,
 /// answers a retryable 503 or no longer knows the token (a host started again), within 10 s (ADR-021 decision 4): the
 /// accepted body, or why not.
-pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Value, Failure> {
+pub fn submit(project: &Path, host: &HostInfo, command: Value) -> Result<Value, Failure> {
+    submit_with(project, host, command, true)
+}
+
+/// [`submit`] for the shell's connection (M4-T05 S5a-2, lead ruling Q2): a 403 is the answer (the connection is stale
+/// now), never sent again to a host found again; a request its stale connection stopped is said, not retried. A host
+/// that did not answer is still found again.
+pub(crate) fn submit_on_connection(
+    project: &Path,
+    host: &HostInfo,
+    command: Value,
+) -> Result<Value, Failure> {
+    submit_with(project, host, command, false)
+}
+
+fn submit_with(
+    project: &Path,
+    host: &HostInfo,
+    mut command: Value,
+    again_after_403: bool,
+) -> Result<Value, Failure> {
     // A draw thread may bind an id before enqueue so the acceptance echo finds that
     // exchange. A command without one still gets a fresh id. The key matches the id.
     // One call keeps this body for every retry; `fresh` builds a new command per attempt.
@@ -1085,7 +1109,7 @@ pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Val
                 };
                 // A host started again meanwhile does not know the token this client read: the very same bytes go to
                 // the one that answers now (M2T06R-04).
-                if reply.status == 403 {
+                if reply.status == 403 && again_after_403 {
                     match running(project) {
                         Some(again) if again != host && Instant::now() < end => {
                             host = again;
@@ -1100,6 +1124,10 @@ pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Val
                     return Err(failure);
                 }
                 failure
+            }
+            Err(e) if crate::connection::is_stale(&e) => {
+                debug_log_command(&command, &body, None, None, None);
+                return Err(crate::connection::stale_failure(&e));
             }
             Err(e) => {
                 debug_log_command(&command, &body, None, None, None);
@@ -1379,6 +1407,7 @@ impl Events {
         run_id: Option<&str>,
         after: i64,
     ) -> Result<Events, StreamOpenError> {
+        crate::connection::admit(host).map_err(StreamOpenError::io)?;
         let mut stream = connect(host, Duration::from_secs(1)).map_err(StreamOpenError::io)?;
         stream
             .set_read_timeout(Some(Duration::from_millis(200)))
@@ -1402,6 +1431,7 @@ impl Events {
             .map_err(StreamOpenError::io)?;
         let mut reader = BufReader::new(stream);
         let head = head(&mut reader).map_err(StreamOpenError::io)?;
+        crate::connection::answered(host, head.status);
         if head.status != 200 {
             let mut body = Vec::new();
             if head.chunked {

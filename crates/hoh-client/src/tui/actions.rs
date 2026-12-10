@@ -42,6 +42,7 @@ pub(crate) enum Action {
     BlockNext,
     BlockPrev,
     BlockRetry,
+    Reconnect,
     Timeline,
 }
 
@@ -74,6 +75,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     Action::BlockNext,
     Action::BlockPrev,
     Action::BlockRetry,
+    Action::Reconnect,
     Action::Timeline,
 ];
 
@@ -144,6 +146,8 @@ impl Action {
             Self::BlockNext => ("list.next", "下一处", Scope::List, &[(Scope::List, "n")]),
             Self::BlockPrev => ("list.prev", "上一处", Scope::List, &[(Scope::List, "N")]),
             Self::BlockRetry => ("list.retry", "重试", Scope::List, &[]),
+            // M4-T05 S5a-2, lead ruling Q2: the stale connection's only way back; a palette row, no default key.
+            Self::Reconnect => ("connection.reconnect", "重新连接", Scope::Global, &[]),
             Self::FocusNext => (
                 "focus.next",
                 "切换焦点",

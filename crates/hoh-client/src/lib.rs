@@ -33,6 +33,7 @@ pub mod block_kinds;
 pub mod block_ui;
 mod cli;
 mod client;
+mod connection;
 pub mod debug_hold;
 mod doctor;
 pub mod exit;

@@ -1789,6 +1789,10 @@ pub struct App {
     input_target: Option<String>,
     /// Why the last submission was refused, drawn pinned under the body until the next Enter.
     refusal: Option<String>,
+    /// Why the connection is stale (a request was answered 403; M4-T05 S5a-2, lead ruling Q2), or `None`.
+    auth: Option<String>,
+    /// `connection.reconnect` was chosen; the event loop takes it.
+    reconnect_pending: bool,
     /// A local editor/guard notice, shown only when no submission refusal is pinned.
     input_hint: Option<String>,
     /// The refused submission's same-read tail is dropped, not typed (M4T02S4-104).
@@ -1916,6 +1920,8 @@ impl App {
             seen_receipts: Vec::new(),
             input_target: None,
             refusal: None,
+            auth: None,
+            reconnect_pending: false,
             input_hint: None,
             drop_tail: false,
             team_collapsed: false,
@@ -3298,13 +3304,23 @@ impl App {
     }
 
     /// The connection's state as the event loop found it (M4-T05 S5a-2, lead ruling Q2): why it is stale, or `None`.
+    /// The change is said once; the draft and the last snapshot stay as they are.
     pub(crate) fn set_connection(&mut self, refused: Option<&str>) {
-        let _ = refused;
+        if self.auth.as_deref() == refused {
+            return;
+        }
+        match refused {
+            Some(why) => self.note(format!(
+                "连接认证失效（{why}）：草稿与上次快照保留，不再发送任何请求；在命令面板中选「重新连接」（connection.reconnect）重新读取凭据"
+            )),
+            None => self.note("已重新连接：凭据已重新读取，快照已更新，事件流已恢复".to_owned()),
+        }
+        self.auth = refused.map(str::to_owned);
     }
 
     /// Whether `connection.reconnect` was chosen since the last look (M4-T05 S5a-2).
     pub(crate) fn take_pending_reconnect(&mut self) -> bool {
-        false
+        std::mem::take(&mut self.reconnect_pending)
     }
 
     #[cfg(test)]
@@ -4550,6 +4566,13 @@ impl App {
         // Slash commands that never POST a user input still clear the line. Host-bound text
         // (`/agent`, `@`, plain input, a new run) is a pending submission until its 202.
         if keeps_draft_until_accepted(raw.trim()) {
+            // A stale connection sends nothing; the draft stays for after the reconnect (M4-T05 S5a-2).
+            if self.auth.is_some() {
+                self.refusal = Some(
+                    "未发送：连接认证失效（stale），草稿保留；在命令面板中选「重新连接」后再按 Enter".to_owned(),
+                );
+                return;
+            }
             self.submit_pending(raw);
             return;
         }
@@ -5483,6 +5506,7 @@ impl App {
             Action::BlockNext => self.blocks.next_match(true),
             Action::BlockPrev => self.blocks.next_match(false),
             Action::BlockRetry => self.blocks.retry(),
+            Action::Reconnect => self.reconnect_pending = true,
             Action::Help => {
                 let id = self.open_exchange("/help");
                 self.information(&id, "/help");
@@ -6271,6 +6295,15 @@ impl App {
         }
     }
 
+    /// The top bar's and the status line's word for the connection (M4-T05 S5a-2).
+    fn host_state(&self) -> &'static str {
+        if self.auth.is_some() {
+            "认证失效"
+        } else {
+            "已连接"
+        }
+    }
+
     fn paint_standard(&self, frame: &mut Frame) {
         let planned = self.frame_body.borrow().clone();
         let look = self.look;
@@ -6306,9 +6339,15 @@ impl App {
             None => head.push(Span::raw("无")),
         }
         head.push(Span::raw(format!(
-            " {sep} baseline {} {sep} host 已连接 ",
+            " {sep} baseline {} {sep} host ",
             self.baseline()
         )));
+        if self.auth.is_some() {
+            head.extend(look.status(Status::Stale, self.host_state()));
+        } else {
+            head.push(Span::raw(self.host_state()));
+        }
+        head.push(Span::raw(" "));
         frame.render_widget(Paragraph::new(Line::from(head)).style(bar), planned.top);
         if planned.band.height > 0 {
             // One row per line, clipped at the band's width like the top bar: no second layout.
@@ -6365,9 +6404,14 @@ impl App {
                 ))];
                 // The link's stale and the degraded tracking are the bar's own facts of STALE and DEGRADED, drawn
                 // through the status presentation (`stale [~]`, `跟踪降级 1 [-]`, ADR-041 decision 80).
-                if run.stale {
+                if self.auth.is_some() || run.stale {
                     spans.push(Span::raw(format!(" {dot} ")));
-                    spans.extend(look.status(Status::Stale, "stale"));
+                    let word = if self.auth.is_some() {
+                        "认证失效 stale"
+                    } else {
+                        "stale"
+                    };
+                    spans.extend(look.status(Status::Stale, word));
                 }
                 if !run.degraded.is_empty() {
                     spans.push(Span::raw(format!(" {dot} ")));
@@ -6386,10 +6430,20 @@ impl App {
                 )));
                 Line::from(spans)
             }
-            (None, None) => Line::from(format!(
-                " {} {sep} host 已连接 {sep} {navigation_hint} {dot} {ctrl_c_hint}",
-                self.mode(),
-            )),
+            (None, None) => {
+                let mut spans = vec![Span::raw(format!(" {} {sep} host ", self.mode()))];
+                if self.auth.is_some() {
+                    spans.extend(
+                        look.status(Status::Stale, &format!("{} stale", self.host_state())),
+                    );
+                } else {
+                    spans.push(Span::raw(self.host_state()));
+                }
+                spans.push(Span::raw(format!(
+                    " {sep} {navigation_hint} {dot} {ctrl_c_hint}"
+                )));
+                Line::from(spans)
+            }
         };
         if planned.status_bar.height > 0 {
             let fact_rows: Vec<Line> = planned
