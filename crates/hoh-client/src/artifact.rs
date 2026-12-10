@@ -319,11 +319,41 @@ pub fn probe_length(
     artifact_id: &str,
     expected_sha256: &str,
 ) -> Result<u64, ArtifactFailure> {
-    let _ = (host, artifact_id, expected_sha256);
-    Err(ArtifactFailure::new(
-        ReaderErrorKind::UnexpectedResponse,
-        "the length probe is not wired yet",
-    ))
+    let path = format!("/v1/artifacts/{}", crate::client::encode(artifact_id));
+    let exchange = exchange(host, "GET", &path, &[("Range", "bytes=0-0")]).map_err(fail_io)?;
+    let cr = header(&exchange.headers, "content-range");
+    // An empty object has no byte 0: the host answers 416 with `bytes */0` (RFC 9110 §14.4).
+    if exchange.status == 416 && cr.map(str::trim) == Some("bytes */0") {
+        return Ok(0);
+    }
+    if exchange.status != 206 {
+        return Err(failure_status(exchange.status, &exchange.body, false));
+    }
+    let etag = header(&exchange.headers, "etag").ok_or_else(|| {
+        ArtifactFailure::new(ReaderErrorKind::UnexpectedResponse, "206 without ETag")
+    })?;
+    if !etag_matches(etag, expected_sha256) {
+        return Err(ArtifactFailure {
+            status: Some(206),
+            code: String::new(),
+            reason: None,
+            kind: ReaderErrorKind::BindingMismatch,
+            detail: format!("ETag {etag} is not the bound sha256"),
+        });
+    }
+    let cr = cr.ok_or_else(|| {
+        ArtifactFailure::new(
+            ReaderErrorKind::UnexpectedResponse,
+            "206 without Content-Range",
+        )
+    })?;
+    match content_range(cr) {
+        Some((0, 0, total)) if total > 0 => Ok(total),
+        _ => Err(ArtifactFailure::new(
+            ReaderErrorKind::UnexpectedResponse,
+            format!("Content-Range {cr} is not bytes 0-0 of a length"),
+        )),
+    }
 }
 
 /// Concatenate Range pages of `page_len` bytes covering `[0, total_len)` and check the sha256.
