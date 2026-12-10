@@ -226,6 +226,27 @@ class SetupAndLedger(unittest.TestCase):
         wrong={name:('not found' if path is None else 'outside the stand-in PATH') for name,path in found.items()
                if path is None or Path(path).parent!=stand_ins}
         self.assertEqual(wrong,{},'the bundle would run these executables of the session, not stand-ins')
+    def test_low8_r_100_exported_agent_snapshot_keeps_stand_in_preflight(self):
+        # LOW8-R-100: an exported HOH_AGENT_SNAPSHOT in the parent environment must not divert bootstrap.sh's preflight
+        # away from the stand-in PATH (tools/preflight.py reads HOH_AGENT_SNAPSHOT when --agent-snapshot is omitted).
+        # Failure messages report only names and verdicts, never paths or environment variable values.
+        unused_snapshot=Path(self.t.name)/'exported-agent-snapshot'
+        with patch.dict(os.environ,{'HOH_AGENT_SNAPSHOT':str(unused_snapshot)}):
+            p=self.shell('bootstrap.sh','--yolo','--skip-install')
+        preflight_out=self.root/'.hoh-dev/preflight.json'
+        self.assertTrue(preflight_out.is_file(),'bootstrap preflight did not write preflight.json (HOH_AGENT_SNAPSHOT leaked)')
+        self.assertEqual(p.returncode,0,f'bootstrap preflight exited {p.returncode}')
+        probes=load_json(preflight_out)['probes']
+        self.assertNotIn('agent_snapshot',probes,'bootstrap preflight took the snapshot branch instead of stand-in PATH')
+        expected={'git','node','npm','cargo','rustc','codex','claude','pi'}|{f'{n}_capabilities' for n in REQUIRED}
+        self.assertTrue(expected<=set(probes),sorted(probes))
+        wrong={name:('not found' if not entry.get('path') else 'outside the stand-in PATH')
+               for name,entry in probes.items()
+               if not entry.get('path') or Path(entry['path']).parent!=self.stand_ins}
+        self.assertEqual(wrong,{},'bootstrap preflight resolved probes outside the stand-in PATH')
+        self.assertTrue(self.trace.is_file(),'stand-in trace missing (preflight bypassed the stand-ins)')
+        ran={json.loads(l)['name'] for l in self.trace.read_text().splitlines()}
+        self.assertTrue(set(STAND_IN_PROBES)<=ran,sorted(ran))
     def test_offline_setup_idempotent(self):
         p=self.shell('bootstrap.sh','--yolo','--skip-install');self.assertIn(p.returncode,[0,3],p.stderr)
         prog=self.root/'.hoh-dev/PROGRESS.md';self.assertTrue(prog.exists())
