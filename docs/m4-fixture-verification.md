@@ -103,3 +103,71 @@ FAIL）。`descriptors` 返回样本描述列表。缺失、格式不符或样�
 | `measured_row(test_id, subscenario, path, decision, files)`、`descriptors(row)` | 不是 `derive.result()`：`measured_row` 是 `collect.release_data` 的 release 行形状加 `samples`（每个原始样本文件的证据目录相对路径、sha256、行数），`descriptors` 是 m4-measurements.json 的 `samples` 项。无摘要的 PASS 为 FAIL `SAMPLE_DIGEST_MISSING`。sha256 用 `fullmatch`（64 位十六进制后再跟换行是 `SAMPLE_REF_INVALID`；`collect.NAME` 的 `$` 不在本切片，记入待办）。引用不合法时，原 FAIL 原因放在 `failed_reason`，不覆盖决策里已有的 `cause` | ADR-042 决定 5；lead 裁定 2026-12-09（R-107、R-108） |
 
 尚未判定、留给后续切片：「含后台索引完成后的稳态」需要 S2 驱动在 tick 中记录索引状态；`event` 样本起点在另一个进程的时钟上，boot_id 与时间命名空间的核对仍由调用方做（同 `derive.evaluate` 的 `CLOCK_IDENTITY`）。外层计时器读 `start_mono_ns` 的身份由调用方传入（上面的 `timer`），S2/S3 驱动须让读数进程就是这个身份，而不是 renderer 自报起点。`collect.NAME` 仍用 `$`，末尾换行的 token 不在本切片修改。
+
+## release 规模子句（M4-T10 S1，`scale_judge.py`、`scale_probe.py`）
+
+TEST-064-01 AC-064-01 的 release 规模子句 (1)–(5) 各有一个纯判定函数（`scripts/product/m4measure/scale_judge.py`）与它要的事实。
+判定函数只收调用方从保留的原始文件与记录读出的事实，不读被判记录的 `status`，不访问文件、进程或时钟；缺失或格式不符一律 FAIL
+（`OBSERVATION_INVALID` 或该子句自己的原因），不会以更少的事实 PASS。AC 的数字是模块常量，不是参数。S1 不登记义务：
+`derive.REQUIRED['TEST-064-01']['release']` 仍为 `None`，各子句结果只列在子例记录 `m4/scale/record.json` 的 `clauses` 中，
+经 `collect.read_subcases` 并入 m4-measurements.json 的 `subcases.scale`，不进入 `derive`，不改变任何阶段的状态（lead 裁定
+Q7、Q11）；S4 再把它们接成 release 行。
+
+| 子句 | 判定函数 | 判定 | 规格来源 |
+| --- | --- | --- | --- |
+| (1) fixture | `fixture_clause(phase, record, facts)` | fixture_verify 耗时 ≤ min(600, 阶段上限)；manifest 的 sha256 等于 `m4_reference.fixture`（`fullmatch`）；两次列目录都没有清单外的文件（含 `-wal`/`-shm`/`-journal`）、缺项或大小不符；复制的 project/ 文件哈希等于清单；readback 除 `journal_mode_immutable` 外等于 manifest；规模只由 readback 自身计出（100 Run、每 Run 恰好第 1–10 轮已关闭、≥1,000,000 事件且 max_seq ≥1,000,000、≥10,000 个 16 KiB 已登记且被引用的对象、无缺失或不符的对象文件）；两个克隆的 integrity_check 都是 `[['ok']]`。缺记录为 `FIXTURE_MISSING`（FAIL，不是 SKIPPED） | AC-064-01 Given/Then；CR-042；ADR-042 决定 3 |
+| (2) backfill | `backfill_clause(phase, clones, fixture_readback, control)` | 阶段耗时 ≤ min(600, 上限)，两个克隆的 span 与各自 integrity_s 之和不超过阶段耗时（Q12：integrity_s 计入阶段总数并逐克隆列出）；两个克隆首次 ready ≤30 s 并各自列出；kill 点 0 < indexed_through < H 且 indexed_through < target、target ≥ H（在 H 处或 0 处杀都不算）；kill→reconcile 与 kill→ready 各 ≤30 s；续建不重置（g_r = g_kill、T_r ≥ P_last、ready_r 为 false、P_seen 等于触发点），并且读到 index_ready=true 的时刻 `index_ready_mono` 等于 t0_mono + index_ready_s（容差 1e-6 s）且晚于 kill 后的 ready（否则 `BACKFILL_CLOCK_RESET`）；H 之后新增事件中控制 Run 的事件单列，其余只能是 reconcile 与 runner.diagnostic，且 diagnostic 数等于 readback 的 attempt.tracking 数（Q10，不用字面数）；控制 Run 只在 normal 克隆、且与探针记录的 id 完全相同；两个克隆在同一 H 的索引完整、摘要相等；ui_task_heads 行数等于 tasks_by_role_state 之和、两克隆 heads 摘要相等，状态直方图只列出不比较（Q10） | AC-064-01 Then；CR-028 l.317；ADR-042 §9；lead 裁定 D-R23-2、D-R23-6 |
+| (3) 重建期间的控制 | `rebuild_control_clause(sequence, persisted, children)` | 以应答顺序判定（不用时钟）：StartRun 之前与 CancelRun 之后各有一次 getRun 200 且 `index_status` 为 rebuilding（否则 `REBUILD_WINDOW_MISSED`，FAIL，不重试，Q14）；StartRun 恰好一次 202；Pause 与 Cancel 依次在窗口内，最后一次尝试 202，之前至多一次 409 STALE_REVISION，重试的 revision 必须是其后 getRun 读到的（G2）；Cancel 只在暂停落定之后发出：被接受的 Pause 与第一次 Cancel 之间有 getRun，最后一次读到 PAUSED 或 revision 超过第一次读，且 Cancel 的 expected_revision 等于最后一次读到的（否则 `CONTROL_CANCEL_UNSETTLED`）；窗口内三条分页路由（run timeline、project timeline、inputs）都是 503 DB_BUSY `index_rebuilding`；停机后读回控制 Run 的状态为 CANCEL_REQUESTED 或 CANCELLED，Pause 与 Cancel 的 command_id 已持久化；控制 Run 的 tasks、attempts、sessions、leases 行数都是整数 0（否则 `CONTROL_DISPATCHED`）；子进程观察有效（`watched`、至少一次轮询，否则 `OBSERVATION_INVALID`），观察到的每个 host 子进程都是 cancel 工作区记录的五个 git 只读命令之一（argv 逐项匹配，diff 的基准是 40 或 64 位小写十六进制 id）且已结束，否则 `CONTROL_CHILD`；PASS 列出这些子进程（G1） | AC-064-01 Then；CR-044 CR044-104；CR-028 l.317「控制ACK持久」；lead 裁定 Q1 A、G1、G2 |
+| (4) 分页 | `paging_clause(chains, reference, errors, inputs, truncated)` | 每条链从第一页走到 next_cursor 为 null，链内 H 不变；每页 ≤ limit 项、正文 ≤256 KiB；seq 严格递增，且整条链等于停机后 events 表在该链 H 下的权威 seq 列表（Q9）；末页重放结果相同；Run/iteration/attempt × limit 100/500 六种组合都出现；两条路由的错误码（project limit 0/501 → 400 QUERY_INVALID，run limit 0/501 → 404 BAD_REQUEST，未知 Run 的 timeline 与 inputs → 404 RUN_NOT_FOUND）；每个 fixture Run 的 inputs 第一页为空、无 cursor、watermark 等于所请求的 H | AC-064-01 When/Then；contracts/openapi.json TimelinePage、InputStatePageRef；lead 裁定 Q4、Q5、Q6、Q9 |
+| (4) EXPLAIN | `explain_clause(plans, register)` | 黄金登记文件 `timeline-register.json` 中每条 timeline 语句（TimelineRun、TimelineIteration、TimelineAttempt）的计划包含它登记的全部 SEARCH 行，登记的索引都出现在其中，且没有任何 SCAN 行 | AC-064-01「EXPLAIN用指定索引，无全库加载」；lead 裁定 Q8 |
+| (5) 查询 p95 | `query_p95_clause(samples, ready, timer, host, truncated)` | 每个 (filter, limit) ≥100 个样本（Q3），全部 200，全部在显示索引 ready 的 getRun 结束之后开始；时钟为 `outer_http`（Q13：编排进程在请求写出前与正文读完后各读一次 CLOCK_MONOTONIC），计时进程不是 host；p95（`judge.p95`，最近秩）≤500 ms | AC-064-01 When/Then「查询p95≤500ms」；CR-028 l.300；lead 裁定 Q3、Q13 |
+
+三个读法（lead 裁定）：Q4，过滤器取 AC 原文列举的 Run、iteration、attempt（不加 project 与 openapi 的其他参数）；Q5，410
+CURSOR_EXPIRED 只在 debug 覆盖（`test_064_01_inputs_generation_410` 等），release 没有不改索引版本就能触发它的路径；Q6，多页
+inputs 只在 debug 覆盖，release 覆盖 100 个 fixture Run 的空 inputs 页（fixture 没有 input）。
+
+**驱动。** `scale_probe.py`（`Probe`）只在 release 入口的 normal 克隆上运行（Q2；kill 克隆与测试都不传探针），在 `backfill._subcase`
+的三处被调用：首次 ready 之后、索引仍在重建时（控制 Run 与分页 503；Pause 之后每 `POLL_S` 读一次 getRun，直到 PAUSED 或 revision 前进，至多 `SETTLE_S`，Cancel 用最后读到的 revision，G2；从 StartRun 起每 `CHILD_POLL_S` 读一次 host unit 的 ControlGroup 及其子 cgroup 的 `cgroup.procs`，记录每个进程的 pid、启动时刻与 argv，host 停止前再读一次并确认每个都已结束，G1）；读到 index_ready=true 且客户端结束已判定之后（ready 的
+getRun、各过滤器与 limit 的链、错误码、inputs）；停机且 T03 的 invariants 与索引摘要读完之后（经 helper 读控制 Run 的持久行、
+黄金语句的 EXPLAIN QUERY PLAN、各链在其 H 下的权威 seq）。它只记录事实，失败记入子例记录，从不抛进克隆：克隆记录仍是 T03 的。
+iteration 过滤器的目标用索引的键 `<run>/iteration/<n>`（n 为该 Run 此前 `iteration.completed` 的个数加 1，键长不超过 MAX_ID 160）；iteration 的权威划分取索引自己的规则：第 N 轮是该 Run 第 N−1 个与第 N 个 `iteration.completed` 之间（不含前者、含后者）的事件；attempt
+是该 Run 中 `$.attempt_id` 等于它、且在该 Run 下登记过的 attempt 的事件。
+
+**上限（Q15）。** 每部分 `PROBE_S` = 30 s，且不超过阶段截止时刻减去其后还要运行的部分的预留：`KILL_CLONE_RESERVE_S` = 175 s
+（C5 attempt 11 的 kill 克隆从 t0 到读回结束 163.2 s，加余量），停机之前的两部分另减 `NORMAL_READBACK_RESERVE_S` = 150 s
+（normal 克隆停机到读回结束 141.9 s，加余量）；单个请求 `REQUEST_S` = 10 s，暂停落定 `SETTLE_S` = 10 s，轮询 `POLL_S` = 0.05 s、子进程 `CHILD_POLL_S` = 0.001 s，都受该部分截止时刻约束。到达上限记 `truncated`，
+子句 (4)(5) 因此为 FAIL（`PROBE_TRUNCATED`），不以更少的样本 PASS。
+
+**读回中的控制 Run。** `candidate_readback.invariants` 与 `index_digest` 增加 `control_runs`（探针记录的精确 id）：这些 Run
+自己的行从状态计数与带 run_id 列的索引表中剔除，逐表计数列在 `control`/`control_rows` 中；只有快照之后新增且属于控制 Run
+的 outbox 行及其收据离开比较。attempts、effects 与对象从不剔除，控制 Run 的 Attempt 仍是 `FIXTURE_NOT_QUIESCENT`；不传控制 Run
+时每条语句与每个结果都与 S1 之前相同。
+
+**秒数（估计，未做正式测量）。** 依据 C5 attempt 11 的阶段记录：backfill 373.538 s（上限 430，余 56）、measure 224.799 s
+（255，余 30）、debug_integration 1753.057 s（2050，余 297）。没有逐页 HTTP 延迟的记录，每个请求按 10–40 ms 估计。
+
+| 增量 | 阶段 | 秒 |
+| --- | --- | --- |
+| 重建期间：控制 Run 与分页 503（约 12 个请求，含暂停落定的轮询） | backfill（normal 克隆约 64 s 的重建窗口内） | 0–2（落定至多 10） |
+| ready getRun | backfill | ≤0.1 |
+| 查询样本 3 个过滤器 × 2 个 limit × 100 = 600 个请求 | backfill | 6–24 |
+| 100 个 fixture Run 的 inputs 首页 | backfill | 1–4 |
+| 错误码、未知 Run、末页重放（约 20 个请求） | backfill | 0.2–0.8 |
+| 停机后经 helper：EXPLAIN、权威 seq、控制 Run 读回（约 13 次） | backfill | 3–13 |
+| 子例记录与哈希 | backfill | <0.5 |
+| **backfill 合计** | | **约 10–44，余量 56**；每部分另受 `PROBE_S` 与预留约束，超出记 `truncated` |
+| measure | measure | 0（S1 不改 measure.py） |
+| debug 控制 Run 门禁测试 `t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_nothing` | debug_integration | 单独迭代实测约 55 s（与该目标其他测试并行），余量 297 |
+| 黄金登记等式测试（hoh-core 单元测试） | 无（CI/pre-pr） | 0 |
+
+**debug 门禁与组件。** `crates/hoh-app/tests/ui_queries/s1_control.rs`（仅 debug 构建）在一个持有已批准规格与 release fixture
+团队文件的小项目的首次 backfill 期间，经产品 host 的 HTTP 依次发出 StartRun、PauseRun、（暂停落定后）CancelRun：三个都是
+202，Pause 与 Cancel 已持久化，没有 Attempt、session、lease 或 task，窗口内 host 的子进程只有 cancel 工作区记录的五个 git
+只读命令（经 git trace2 取得 argv）且都已结束。`m4_backfill_release_service_path`（组件）的 normal fixture 由 fixture host
+的生产命令路径加入一个 Run（无规格，BLOCKED 后取消），service.py 在 normal 克隆上运行同一个 `Probe`，只核对与重建窗口长短
+无关的事实（各部分无异常且未截断、StartRun 202、ready getRun、run 过滤器的链、两条路由的错误码、inputs 首页、子进程观察来自
+cgroup）；子句本身只在 release 规模判定。该组件的 fixture 留有上一代已就绪的索引，重建期间 getRun 已显示 ready、分页为 200，看不到 release 首次 backfill 的重建窗口，所以窗口相关的事实只由 debug 门禁与 release 记录覆盖。单独迭代实测该组件测试约 129 s。
+
+**已知风险。** release 上子进程只能由本进程轮询 `cgroup.procs` 与 `/proc/<pid>/cmdline` 读到；一个只以僵尸状态被看到的 git
+子进程没有 argv，会被判 `CONTROL_CHILD`（FAIL）。debug 门禁用 trace2 不受此限，release 的 host unit 不设 trace2（private.py
+不在 S1 范围内），由首次正式运行的记录确认。
