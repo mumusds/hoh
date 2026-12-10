@@ -41,6 +41,7 @@
   "scripts/product/m4measure/sqlite-helper/Cargo.lock": "M4 release measurement SQLite helper (docs/adr/ADR-042.md decision 3): its lock pins libsqlite3-sys to the old-schema producer's entries",
   "scripts/product/m4measure/sqlite-helper/Cargo.toml": "M4 release measurement SQLite helper (docs/adr/ADR-042.md decision 3): its own workspace outside the product's, depends on libsqlite3-sys bundled",
   "scripts/product/m4measure/sqlite-helper/src/main.rs": "M4 release measurement SQLite helper (docs/adr/ADR-042.md decision 3): read-only version, backup, integrity_check and readback of old-schema fixture copies; outside the product workspace",
+  "scripts/product/m4measure/timeline-register.json": "M4-T10 S1 golden copy of the registered TimelineRun, TimelineIteration and TimelineAttempt statements (lead ruling Q8): data the release probe hands to the read-only m4-sqlite helper as EXPLAIN QUERY PLAN on the stopped normal clone; hoh-core's t10s1_timeline_register_matches_the_golden_file proves it equals REGISTER; names SQLite indexes, holds no SQL write",
   "scripts/product/persistence_scan.py": "this check",
   "scripts/product/static.sh": "runs this check",
   "tests/bundle/test_m4_r0_spike.py": "bundle tests of the M4-T03 R0 spike's lock, header and readback checks (synthetic fixtures)",
