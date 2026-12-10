@@ -80,7 +80,86 @@ def fixture_clause(phase, record, facts):
     m4/fixture/record.json (`copied`); `facts`: {reference_digest (m4_reference.fixture), manifest_sha256 (of the
     retained manifest.json), manifest (parsed), listings ([listing-1 rows, listing-2 rows]), readback (the helper's
     readback.stdout), integrity ({clone: integrity_check rows})}. A missing phase or record is FIXTURE_MISSING (FAIL)."""
-    raise NotImplementedError('M4-T10 S1 clause (1)')
+    if not isinstance(phase, dict) or not isinstance(record, dict) or not isinstance(facts, dict):
+        return result('FAIL', 'FIXTURE_MISSING')
+    elapsed, limit = phase['elapsed_seconds'], phase['limit_seconds']
+    if not _num(elapsed) or not _num(limit) or elapsed < 0 or limit <= 0:
+        return result('FAIL', 'OBSERVATION_INVALID', error='elapsed_seconds/limit_seconds')
+    bound = min(CAP_S, limit)
+    if elapsed > bound:
+        return result('FAIL', 'FIXTURE_ELAPSED', elapsed_s=elapsed, bound_s=bound)
+    ref, got = facts['reference_digest'], facts['manifest_sha256']
+    if not isinstance(ref, str) or not judge.SHA256.fullmatch(ref) or got != ref:
+        return result('FAIL', 'FIXTURE_DIGEST', reference=str(ref)[:80], manifest=str(got)[:80])
+    listed = {f['path']: f for f in facts['manifest']['files']}
+    listings = facts['listings']
+    if not isinstance(listings, list) or len(listings) != 2:
+        return result('FAIL', 'OBSERVATION_INVALID', error='two listings expected')
+    for number, rows in enumerate(listings, 1):
+        seen = {}
+        for row in rows:
+            path = row['path']
+            if path == 'manifest.json':
+                continue
+            if row['type'] != 'file' or path.endswith(SIDECARS) or path not in listed:
+                return result('FAIL', 'FIXTURE_UNLISTED', listing=number, path=str(path)[:200])
+            seen[path] = row
+        missing = sorted(set(listed) - set(seen))
+        if missing:
+            return result('FAIL', 'FIXTURE_ITEM', why='missing', listing=number, paths=missing[:5])
+        sizes = [p for p, row in seen.items() if row['bytes'] != listed[p]['bytes']]
+        if sizes:
+            return result('FAIL', 'FIXTURE_ITEM', why='size', listing=number, paths=sorted(sizes)[:5])
+    copied = {c['path']: c for c in record['copied']}
+    project = sorted(p for p in listed if p.startswith('project/'))
+    if not project or sorted(copied) != project:
+        return result('FAIL', 'FIXTURE_ITEM', why='copied', missing=sorted(set(project) - set(copied))[:5],
+                      extra=sorted(set(copied) - set(project))[:5])
+    hashes = [p for p in project if (copied[p]['sha256'], copied[p]['bytes']) != (listed[p]['sha256'], listed[p]['bytes'])]
+    if hashes:
+        return result('FAIL', 'FIXTURE_ITEM', why='hash', paths=hashes[:5])
+    rb, expected = facts['readback'], facts['manifest']['readback']
+    differ = [k for k in sorted(set(rb) | set(expected)) if k not in READBACK_NOT_JUDGED and rb.get(k) != expected.get(k)]
+    if differ:
+        return result('FAIL', 'FIXTURE_READBACK', fields=differ[:10])
+    counts, short = fixture_counts(rb)
+    if short:
+        return result('FAIL', 'FIXTURE_COUNTS', counts=counts, short=short)
+    integrity = facts['integrity']
+    for clone in CLONES:
+        if integrity.get(clone) != [['ok']]:
+            return result('FAIL', 'FIXTURE_INTEGRITY', clone=clone, rows=str(integrity.get(clone))[:200])
+    return result('PASS', elapsed_s=elapsed, bound_s=bound, counts=counts)
+
+
+def fixture_counts(rb):
+    """The AC's scale from the helper's readback alone: ({name: value}, [short names])."""
+    runs = rb['runs_by_state']
+    per_run = {}
+    for run, number, _candidate, _verdict, start, close, _iteration in rb['iterations']:
+        if _int(start) and _int(close) and close > start:
+            per_run.setdefault(run, set()).add(number)
+    rounds = sorted({len(n) for n in per_run.values()})
+    sixteen = str(FIXTURE_OBJECT_BYTES)
+    counts = {'runs': sum(runs.values()), 'terminal_runs': sum(v for k, v in runs.items() if k in TERMINAL),
+              'runs_with_rounds': len(per_run), 'rounds_per_run': rounds,
+              'unclosed_rounds': len(rb['iteration_rows_unclosed']),
+              'events': sum(rb['events_by_kind'].values()), 'max_seq': rb['max_seq'],
+              'objects_16k': rb['artifacts_by_bytes'].get(sixteen, 0),
+              'objects_16k_referenced': rb['references']['referenced_by_bytes'].get(sixteen, 0),
+              'object_files_missing': len(rb['objects']['missing']),
+              'object_files_mismatched': len(rb['objects']['mismatched'])}
+    need = {'runs': counts['runs'] == FIXTURE_RUNS, 'terminal_runs': counts['terminal_runs'] == FIXTURE_RUNS,
+            'runs_with_rounds': counts['runs_with_rounds'] == FIXTURE_RUNS,
+            'rounds_per_run': rounds == [FIXTURE_ROUNDS] and all(n == set(range(1, FIXTURE_ROUNDS + 1))
+                                                                 for n in per_run.values()),
+            'unclosed_rounds': counts['unclosed_rounds'] == 0,
+            'events': counts['events'] >= FIXTURE_EVENTS and _int(rb['max_seq']) and rb['max_seq'] >= FIXTURE_EVENTS,
+            'objects_16k': counts['objects_16k'] >= FIXTURE_OBJECTS,
+            'objects_16k_referenced': counts['objects_16k_referenced'] >= FIXTURE_OBJECTS,
+            'object_files_missing': counts['object_files_missing'] == 0,
+            'object_files_mismatched': counts['object_files_mismatched'] == 0}
+    return counts, sorted(k for k, ok in need.items() if not ok)
 
 
 @_guard
@@ -89,4 +168,91 @@ def backfill_clause(phase, clones, fixture_readback, control):
     `backfill` record of m4/backfill/<clone>.json}; `fixture_readback`: the manifest's readback (max_seq = H,
     events_by_kind, tasks_by_role_state); `control`: the control Run ids the S1 probe recorded (normal clone only).
     integrity_s (taken after the rebind UPDATE, before t0) is listed per clone inside the phase total (Q12, D-R23-2)."""
-    raise NotImplementedError('M4-T10 S1 clause (2)')
+    if not isinstance(phase, dict) or not isinstance(clones, dict) or any(c not in clones for c in CLONES):
+        return result('FAIL', 'BACKFILL_CLONE_MISSING', clones=sorted(clones) if isinstance(clones, dict) else None)
+    if not isinstance(control, list) or not all(isinstance(r, str) and r for r in control):
+        return result('FAIL', 'OBSERVATION_INVALID', error='control run ids')
+    elapsed, limit = phase['elapsed_seconds'], phase['limit_seconds']
+    if not _num(elapsed) or not _num(limit) or elapsed < 0 or limit <= 0:
+        return result('FAIL', 'OBSERVATION_INVALID', error='elapsed_seconds/limit_seconds')
+    bound = min(CAP_S, limit)
+    h = fixture_readback['max_seq']
+    normal, kill = clones['backfill-normal'], clones['backfill-kill']
+    spans = {}
+    for name in CLONES:
+        rec = clones[name]
+        t0, stop, integrity = rec['t0_mono'], rec['stop']['mono'], rec['project_row']['integrity_s']
+        if not _num(t0) or not _num(stop) or stop < t0 or not _num(integrity) or integrity < 0:
+            return result('FAIL', 'OBSERVATION_INVALID', error=f'{name}: t0/stop/integrity_s')
+        spans[name] = {'t0_mono': t0, 'stop_mono': stop, 'span_s': stop - t0, 'integrity_s': integrity,
+                       'first_ready_s': rec.get('first_ready_s')}
+    listed = sum(s['span_s'] + s['integrity_s'] for s in spans.values())
+    if elapsed > bound:
+        return result('FAIL', 'BACKFILL_ELAPSED', elapsed_s=elapsed, bound_s=bound, spans=spans)
+    if listed > elapsed:
+        return result('FAIL', 'BACKFILL_SPANS', elapsed_s=elapsed, listed_s=listed, spans=spans)
+    for name in CLONES:
+        first = clones[name]['first_ready_s']
+        if not _num(first) or not 0 <= first <= FIRST_READY_S:
+            return result('FAIL', 'BACKFILL_FIRST_READY', clone=name, first_ready_s=first)
+        if clones[name]['failures'] != []:
+            return result('FAIL', 'BACKFILL_CLONE_FAILURES', clone=name,
+                          codes=[f.get('code') for f in clones[name]['failures']][:10])
+    if not _num(normal['index_ready_s']):
+        return result('FAIL', 'BACKFILL_NOT_READY', clone='backfill-normal')
+    trigger = kill['trigger']
+    through, target = trigger['indexed_through'], trigger['target_watermark']
+    # "中断发生于0<indexed_through<H": below the fixture's H and below the rebuild's own target.
+    if not _int(through) or not _int(target) or not _int(h) or not 0 < through < h or through >= target or target < h:
+        return result('FAIL', 'BACKFILL_KILL_POINT', indexed_through=through, target_watermark=target, h=h)
+    for key, limit_s in (('kill_reconcile_s', KILL_RECONCILE_S), ('kill_ready_s', KILL_READY_S)):
+        if not _num(kill[key]) or not 0 <= kill[key] <= limit_s:
+            return result('FAIL', 'BACKFILL_KILL_BOUND', field=key, value=kill[key], limit_s=limit_s)
+    point = kill['checkpoint']
+    if point['g_r'] != point['g_kill'] or not _int(point['T_r']) or not _int(point['P_last']) \
+            or point['T_r'] < point['P_last'] or point['ready_r'] is not False or point['P_seen'] != through:
+        return result('FAIL', 'BACKFILL_RESUME', checkpoint=point)
+    # "断点续跑不重置计时": the kill clone's index_ready_s is counted from its t0 across the kill: it equals the time
+    # index_ready=true was read (index_ready_mono) minus t0_mono, and that read follows the restarted host's ready.
+    ready_mono, ready_s = kill.get('index_ready_mono'), kill['index_ready_s']
+    restarted = kill['kill_mono'] + kill['kill_ready_s']
+    if not _num(ready_mono) or not _num(ready_s) or abs((ready_mono - kill['t0_mono']) - ready_s) > CLOCK_TOLERANCE_S \
+            or not ready_mono > restarted:
+        return result('FAIL', 'BACKFILL_CLOCK_RESET', index_ready_s=ready_s, index_ready_mono=ready_mono,
+                      t0_mono=kill['t0_mono'], restarted_ready_mono=restarted)
+    tracking = fixture_readback['events_by_kind'].get(TRACKING_KIND, 0)
+    apart = {}
+    for name in CLONES:
+        inv = clones[name]['invariants']
+        split = inv.get('control', {'runs': [], 'events_by_kind': {}})
+        expected = control if name == 'backfill-normal' else []
+        if sorted(split['runs']) != sorted(expected):
+            return result('FAIL', 'BACKFILL_CONTROL_RUNS', clone=name, recorded=sorted(expected),
+                          readback=sorted(split['runs']))
+        added, own = inv['events_after_upgrade_by_kind'], split['events_by_kind']
+        if any(not _int(v) or v < 0 or v > added.get(k, 0) for k, v in own.items()):
+            return result('FAIL', 'OBSERVATION_INVALID', error=f'{name}: control events exceed the events after H')
+        rest = {k: v - own.get(k, 0) for k, v in added.items() if v - own.get(k, 0)}
+        unlisted = sorted(k for k in rest if k not in RECONCILE_KINDS + (DIAGNOSTIC_KIND,))
+        if unlisted:
+            return result('FAIL', 'BACKFILL_UNLISTED_KIND', clone=name, kinds={k: rest[k] for k in unlisted})
+        if rest.get(DIAGNOSTIC_KIND, 0) != tracking:
+            return result('FAIL', 'BACKFILL_DIAGNOSTICS', clone=name, diagnostics=rest.get(DIAGNOSTIC_KIND, 0),
+                          attempt_tracking=tracking)
+        apart[name] = {'reconcile': {k: rest.get(k, 0) for k in RECONCILE_KINDS}, 'diagnostics': rest.get(DIAGNOSTIC_KIND, 0),
+                       'control': own, 'control_rows': split.get('rows', {})}
+    index = {name: clones[name]['index'] for name in CLONES}
+    for name, ix in index.items():
+        if ix['h'] != h or ix['complete'] is not True:
+            return result('FAIL', 'BACKFILL_INDEX', clone=name, h=ix['h'], expected_h=h, complete=ix['complete'])
+    if not isinstance(index['backfill-normal']['digest'], str) \
+            or index['backfill-normal']['digest'] != index['backfill-kill']['digest']:
+        return result('FAIL', 'BACKFILL_INDEX', why='digests differ',
+                      digests={n: ix['digest'] for n, ix in index.items()})
+    tasks = sum(fixture_readback['tasks_by_role_state'].values())
+    heads = {n: ix['tables'][HEADS_TABLE] for n, ix in index.items()}
+    if any(hd['rows'] != tasks for hd in heads.values()) or heads[CLONES[0]]['sha256'] != heads[CLONES[1]]['sha256']:
+        return result('FAIL', 'BACKFILL_HEADS', heads=heads, tasks=tasks)
+    return result('PASS', elapsed_s=elapsed, bound_s=bound, spans=spans, listed_s=listed, apart=apart,
+                  index={'h': h, 'digest': index['backfill-normal']['digest']},
+                  heads={'rows': tasks, 'histogram': {n: clones[n].get('heads_histogram') for n in CLONES}})
