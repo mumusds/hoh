@@ -601,6 +601,7 @@ fn events(r: &mut Resolver<'_>, after: i64) -> Result<(), PersistError> {
                 | "attempt.artifacts"
                 | "bridge.rejected"
                 | "evidence.recorded"
+                | "candidate.frozen"
         ) || kind.starts_with("public.");
         if !relevant {
             continue;
@@ -740,6 +741,7 @@ fn events(r: &mut Resolver<'_>, after: i64) -> Result<(), PersistError> {
                 }
             }
             "evidence.recorded" => r.refs(&kind, &id, &v, "artifacts", true)?,
+            "candidate.frozen" => r.refs(&kind, &id, &v, "artifacts", false)?,
             _ => r.refs(&kind, &id, &v, "refs", false)?,
         }
     }
