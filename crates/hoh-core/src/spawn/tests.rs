@@ -820,6 +820,37 @@ fn child_a_registration_goes_when_nobody_will_wait() -> R {
     })?;
     NO_THREAD.store(false, std::sync::atomic::Ordering::SeqCst);
     taken(pid, "no reaper thread")?;
+    // FLAKE-39: the same start whose child had exited by the closing wait. A killed process exits when the kernel gets
+    // to it, not when the kill path's `try_wait` runs: a zombie by then has its status consumed by that wait, and the
+    // registration goes with it. Forced here (killed, and seen exit without consuming its status, in the pidfd seam,
+    // before the kill path runs).
+    NO_THREAD.store(true, std::sync::atomic::Ordering::SeqCst);
+    let pid = on_a_thread_that_exits(|| {
+        let seen = std::sync::Mutex::new(0u32);
+        let _ = Helper::spawn_by(
+            Command::new("sleep")
+                .arg("30")
+                .stderr(std::process::Stdio::null()),
+            &|pid| {
+                // Killed here, and seen exit without consuming its status: the kill path's wait finds it exited.
+                let _ = kill_process_group(pid, Signal::KILL);
+                let _ = waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                );
+                *seen.lock().unwrap_or_else(PoisonError::into_inner) =
+                    pid.as_raw_pid().unsigned_abs();
+                Err(io::Error::from_raw_os_error(24))
+            },
+            Duration::ZERO,
+        );
+        seen.into_inner().unwrap_or_else(PoisonError::into_inner)
+    })?;
+    NO_THREAD.store(false, std::sync::atomic::Ordering::SeqCst);
+    taken(
+        pid,
+        "no reaper thread, the child exited by the closing wait",
+    )?;
     // reap_later sees no exit: it returns, and the registration with it.
     NOT_EXITED.store(true, std::sync::atomic::Ordering::SeqCst);
     let helper = on_a_thread_that_exits(|| {
