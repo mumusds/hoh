@@ -2933,3 +2933,246 @@ fn s2c_failure_of_the_recorded_429_object_is_turn_failed() -> R {
     ));
     Ok(())
 }
+
+/// ADAPTER-ITEM-RAW (REQ-011 / AC-011-05, REQ-014): real Codex App Server (`commandExecution`, `fileChange`, `error`,
+/// `turn/completed` failed) and Codex exec (`command_execution`, `error`, `turn.failed`) producer paths persist raw
+/// content in the store for raw audit and store-side readers, while `sse_event_json` omits those fields, names them
+/// in `raw_audit_only`, and never emits the secret-shaped test vector.
+#[tokio::test]
+async fn test_011_05_adapter_item_raw_codex_app_server_and_exec_producers_withhold_content_in_sse_and_keep_store()
+-> R {
+    const SECRET: &str = "M4T09_NATIVE_FAULT_SECRET_c17d40b2";
+    let bearer = format!("Authorization: Bearer {SECRET}");
+    let world = World::new()?;
+
+    // Path A: real Codex App Server producer persisting adapter.item (commandExecution + fileChange),
+    // adapter.error, and adapter.turn_failed.
+    let mut app_case = Case::load("app-server-turn")?;
+    let thread = app_case.thread_id()?;
+    let turn_id = app_case
+        .frames
+        .iter()
+        .find_map(|f| f["result"]["turn"]["id"].as_str().map(str::to_owned))
+        .ok_or("no turn id")?;
+    let end = app_case.position("turn/completed")?;
+    app_case.frames[end]["params"]["turn"]["status"] = json!("failed");
+    app_case.frames[end]["params"]["turn"]["error"] = json!({
+        "message": format!("token={SECRET}"),
+        "codexErrorInfo": "internalServerError",
+        "additionalDetails": format!("secret={SECRET}"),
+    });
+    app_case.frames.splice(
+        end..end,
+        [
+            json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": thread,
+                    "turnId": turn_id,
+                    "item": {
+                        "type": "commandExecution",
+                        "id": "airaw-cmd",
+                        "command": format!("curl -H '{bearer}' https://example.invalid"),
+                        "status": "inProgress"
+                    }
+                }
+            }),
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": thread,
+                    "turnId": turn_id,
+                    "item": {
+                        "type": "commandExecution",
+                        "id": "airaw-cmd",
+                        "command": format!("curl -H '{bearer}' https://example.invalid"),
+                        "status": "completed",
+                        "exitCode": 0,
+                        "aggregatedOutput": format!("{bearer}\nok\n")
+                    }
+                }
+            }),
+            json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": thread,
+                    "turnId": turn_id,
+                    "item": {
+                        "type": "fileChange",
+                        "id": "airaw-fc",
+                        "status": "inProgress",
+                        "changes": [{"path": "secret.txt", "kind": {"type": "update"}, "diff": format!("+{bearer}\n")}]
+                    }
+                }
+            }),
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": thread,
+                    "turnId": turn_id,
+                    "item": {
+                        "type": "fileChange",
+                        "id": "airaw-fc",
+                        "status": "completed",
+                        "changes": [{"path": "secret.txt", "kind": {"type": "update"}, "diff": format!("+{bearer}\n")}]
+                    }
+                }
+            }),
+            json!({
+                "method": "error",
+                "params": {
+                    "threadId": thread,
+                    "turnId": turn_id,
+                    "willRetry": true,
+                    "error": {
+                        "message": bearer,
+                        "codexErrorInfo": null,
+                        "additionalDetails": format!("api_key={SECRET}")
+                    }
+                }
+            }),
+        ],
+    );
+    let fake_app = world.fake("airaw-app", Some(&app_case), "exec", false)?;
+    let app_attempt = world.attempt("A-APP").await?;
+    let app_turn = world.turn(&fake_app, "logs/A-APP")?;
+    let app_out = run(&world, &app_attempt, &app_turn).await?;
+    assert_eq!(app_out.mode, Mode::AppServer);
+
+    // Path B: real Codex exec producer persisting adapter.item (command_execution), adapter.error, and adapter.turn_failed.
+    let fake_exec = world.fake("airaw-exec", None, "exec", false)?;
+    let exec_dir = fake_exec.parent().ok_or("no exec dir")?;
+    for entry in std::fs::read_dir(exec_dir)? {
+        let p = entry?.path();
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("exec."))
+        {
+            std::fs::remove_file(p)?;
+        }
+    }
+    let exec_frames = [
+        json!({"type": "thread.started", "thread_id": "airaw-exec-thread"}),
+        json!({"type": "turn.started"}),
+        json!({
+            "type": "item.started",
+            "item": {
+                "id": "airaw-exec-cmd",
+                "type": "command_execution",
+                "command": format!("curl -H '{bearer}' https://example.invalid"),
+                "aggregated_output": "",
+                "exit_code": null,
+                "status": "in_progress"
+            }
+        }),
+        json!({
+            "type": "item.completed",
+            "item": {
+                "id": "airaw-exec-cmd",
+                "type": "command_execution",
+                "command": format!("curl -H '{bearer}' https://example.invalid"),
+                "aggregated_output": format!("{bearer}\nexec-ok\n"),
+                "exit_code": 0,
+                "status": "completed"
+            }
+        }),
+        json!({"type": "error", "message": format!("api_key={SECRET}")}),
+        json!({"type": "turn.failed", "error": {"message": format!("password={SECRET}")}}),
+    ];
+    for (i, frame) in exec_frames.iter().enumerate() {
+        std::fs::write(exec_dir.join(format!("exec.{i:04}")), format!("{frame}\n"))?;
+    }
+    let exec_attempt = world.attempt("A-EXEC").await?;
+    let mut exec_turn = world.turn(&fake_exec, "logs/A-EXEC")?;
+    exec_turn.launch.app_server_help = None;
+    let exec_out = run(&world, &exec_attempt, &exec_turn).await?;
+    assert_eq!(exec_out.mode, Mode::Exec);
+
+    let rows = world.store.reader()?.events_after(0, 1000)?;
+    let find_row = |attempt_id: &str, kind: &str, pred: &dyn Fn(&Value) -> bool| {
+        rows.iter()
+            .find(|r| r.kind == kind && r.payload["attempt_id"] == attempt_id && pred(&r.payload))
+            .cloned()
+            .ok_or_else(|| format!("missing stored row {attempt_id} {kind}"))
+    };
+
+    let app_cmd = find_row("A-APP", "adapter.item", &|p| {
+        p["method"] == "item/completed" && p["itemId"] == "airaw-cmd"
+    })?;
+    let app_fc = find_row("A-APP", "adapter.item", &|p| {
+        p["method"] == "item/completed" && p["itemId"] == "airaw-fc"
+    })?;
+    let app_err = find_row("A-APP", "adapter.error", &|_| true)?;
+    let app_fail = find_row("A-APP", "adapter.turn_failed", &|_| true)?;
+    let exec_cmd = find_row("A-EXEC", "adapter.item", &|p| {
+        p["method"] == "item.completed" && p["itemId"] == "airaw-exec-cmd"
+    })?;
+    let exec_err = find_row("A-EXEC", "adapter.error", &|_| true)?;
+    let exec_fail = find_row("A-EXEC", "adapter.turn_failed", &|_| true)?;
+
+    // Stored rows retain raw audit content verbatim.
+    assert!(app_cmd.payload["command"].to_string().contains(SECRET));
+    assert!(
+        app_cmd.payload["aggregatedOutput"]
+            .to_string()
+            .contains(SECRET)
+    );
+    assert!(app_fc.payload["changes"].to_string().contains(SECRET));
+    assert!(app_err.payload["error"].to_string().contains(SECRET));
+    assert!(app_fail.payload["error"].to_string().contains(SECRET));
+    assert!(
+        exec_cmd.payload["aggregated_output"]
+            .to_string()
+            .contains(SECRET)
+    );
+    assert!(exec_err.payload["error"].to_string().contains(SECRET));
+    assert!(exec_fail.payload["error"].to_string().contains(SECRET));
+
+    // Every persisted row's SSE projection omits the held fields, lists them in raw_audit_only,
+    // and never carries the secret-shaped vector.
+    for (label, row, expected_held) in [
+        (
+            "app commandExecution",
+            &app_cmd,
+            vec!["command", "aggregatedOutput"],
+        ),
+        ("app fileChange", &app_fc, vec!["changes"]),
+        ("app error", &app_err, vec!["error"]),
+        ("app turn_failed", &app_fail, vec!["error"]),
+        (
+            "exec command_execution",
+            &exec_cmd,
+            vec!["aggregated_output"],
+        ),
+        ("exec error", &exec_err, vec!["error"]),
+        ("exec turn_failed", &exec_fail, vec!["error"]),
+    ] {
+        let sent = hoh_core::persistence::sse_event_json(row);
+        assert!(
+            !sent.to_string().contains(SECRET),
+            "{label}: SSE leaked secret: {sent}"
+        );
+        for key in &expected_held {
+            assert!(
+                sent["payload"].get(*key).is_none(),
+                "{label}: SSE kept held key {key}: {sent}"
+            );
+        }
+        assert_eq!(
+            sent["payload"]["raw_audit_only"],
+            json!(expected_held),
+            "{label}: raw_audit_only mismatch: {sent}"
+        );
+    }
+    // Sweep every persisted event of the run so no other event (e.g. item/started) leaks the secret either.
+    for row in &rows {
+        let sent = hoh_core::persistence::sse_event_json(row);
+        assert!(
+            !sent.to_string().contains(SECRET),
+            "seq {} ({}): SSE leaked secret: {sent}",
+            row.seq,
+            row.kind
+        );
+    }
+    Ok(())
+}

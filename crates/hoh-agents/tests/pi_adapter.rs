@@ -1986,3 +1986,124 @@ async fn s2c_cited_pi_fault_recordings_replay_to_an_allowed_terminal() -> R {
     }
     Ok(())
 }
+
+/// ADAPTER-ITEM-RAW (REQ-011 / AC-011-05, REQ-014): real Pi producer paths persisting `adapter.ui_request`,
+/// `adapter.ui_data`, `adapter.turn_failed`, and `adapter.prompt_refused` keep raw content in the store while
+/// `sse_event_json` omits the held fields, names them in `raw_audit_only`, and never emits the secret-shaped vector.
+#[tokio::test]
+async fn test_011_05_adapter_item_raw_pi_producers_withhold_content_in_sse_and_keep_store() -> R {
+    const SECRET: &str = "M4T09_NATIVE_FAULT_SECRET_c17d40b2";
+    let bearer = format!("Authorization: Bearer {SECRET}");
+    let world = World::new()?;
+
+    // Path A: Pi turn emitting extension_ui_request (dialog -> adapter.ui_request, notify -> adapter.ui_data)
+    // and an error assistant message_end (-> adapter.turn_failed).
+    let mut ui_case = Case::load("rpc-prompt")?;
+    let start = ui_case.position("agent_start")?;
+    ui_case.frames.splice(
+        start + 1..start + 1,
+        [
+            json!({
+                "type": "extension_ui_request",
+                "id": "airaw-confirm",
+                "method": "confirm",
+                "title": "Run command?",
+                "message": bearer
+            }),
+            json!({
+                "type": "extension_ui_request",
+                "id": "airaw-notify",
+                "method": "notify",
+                "message": format!("api_key={SECRET}")
+            }),
+        ],
+    );
+    let end = ui_case.position("agent_end")?;
+    ui_case.frames.insert(
+        end,
+        json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [],
+                "stopReason": "error",
+                "errorMessage": format!("token={SECRET}")
+            }
+        }),
+    );
+    let fake_ui = world.fake("airaw-pi-ui", &ui_case)?;
+    let a1 = world.attempt_in("pi", "PI-UI", "S-PI-1", "1.5.0").await?;
+    let mut t1 = world.turn(&fake_ui, "logs/PI-UI")?;
+    t1.launch.settled_event = true;
+    t1.clock = Arc::new(FrozenClock::default());
+    let _ = run(&world, &a1, &t1).await?;
+
+    // Path B: Pi turn whose prompt command is refused (-> adapter.prompt_refused).
+    let mut refuse_case = Case::load("rpc-no-provider")?;
+    let at = refuse_case.response("p1")?;
+    refuse_case.frames[at]["error"] = json!(format!("password={SECRET}"));
+    let fake_refuse = world.fake("airaw-pi-refuse", &refuse_case)?;
+    let a2 = world
+        .attempt_in("pi", "PI-REFUSE", "S-PI-2", "1.5.0")
+        .await?;
+    let mut t2 = world.turn(&fake_refuse, "logs/PI-REFUSE")?;
+    t2.clock = Arc::new(FrozenClock::default());
+    let _ = run(&world, &a2, &t2).await?;
+
+    let rows = world.store.reader()?.events_after(0, 1000)?;
+    let find_row = |attempt_id: &str, kind: &str| {
+        rows.iter()
+            .find(|r| r.kind == kind && r.payload["attempt_id"] == attempt_id)
+            .cloned()
+            .ok_or_else(|| format!("missing stored row {attempt_id} {kind}"))
+    };
+
+    let ui_req = find_row("PI-UI", "adapter.ui_request")?;
+    let ui_data = find_row("PI-UI", "adapter.ui_data")?;
+    let turn_fail = find_row("PI-UI", "adapter.turn_failed")?;
+    let refused = find_row("PI-REFUSE", "adapter.prompt_refused")?;
+
+    // Stored rows retain raw audit content verbatim.
+    assert!(ui_req.payload["request"].to_string().contains(SECRET));
+    assert!(ui_data.payload["request"].to_string().contains(SECRET));
+    assert!(
+        turn_fail.payload["errorMessage"]
+            .to_string()
+            .contains(SECRET)
+    );
+    assert!(refused.payload["error"].to_string().contains(SECRET));
+
+    for (label, row, expected_held) in [
+        ("pi ui_request", &ui_req, vec!["request"]),
+        ("pi ui_data", &ui_data, vec!["request"]),
+        ("pi turn_failed", &turn_fail, vec!["errorMessage"]),
+        ("pi prompt_refused", &refused, vec!["error"]),
+    ] {
+        let sent = hoh_core::persistence::sse_event_json(row);
+        assert!(
+            !sent.to_string().contains(SECRET),
+            "{label}: SSE leaked secret: {sent}"
+        );
+        for key in &expected_held {
+            assert!(
+                sent["payload"].get(*key).is_none(),
+                "{label}: SSE kept held key {key}: {sent}"
+            );
+        }
+        assert_eq!(
+            sent["payload"]["raw_audit_only"],
+            json!(expected_held),
+            "{label}: raw_audit_only mismatch: {sent}"
+        );
+    }
+    for row in &rows {
+        let sent = hoh_core::persistence::sse_event_json(row);
+        assert!(
+            !sent.to_string().contains(SECRET),
+            "seq {} ({}): SSE leaked secret: {sent}",
+            row.seq,
+            row.kind
+        );
+    }
+    Ok(())
+}

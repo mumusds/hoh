@@ -1047,3 +1047,301 @@ print(json.dumps({'type':'result','uuid':'m3','subtype':'success','is_error':Fal
     world.stop_fakes()?;
     outcome
 }
+
+/// ADAPTER-ITEM-RAW (REQ-011 / AC-011-05, REQ-014): real HTTP `GET /v1/events` through the product host must never
+/// emit unredacted `adapter.item` (`command`, `aggregatedOutput`, `aggregated_output`, `changes`), `adapter.error`
+/// (`error`), `adapter.ui_request` (`request`), or `adapter.ui_data` (`request`) content while keeping the raw audit
+/// rows intact in SQLite and keeping the public stream's redaction unchanged.
+#[tokio::test]
+async fn test_011_05_adapter_item_raw_http_sse_withholds_unredacted_adapter_content() -> R {
+    let bearer = format!("Authorization: Bearer {SECRET}");
+    let frames = |mode: &str| -> R<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../hoh-agents/src/compat/fixtures/{mode}/tool.jsonl"
+        ));
+        let mut parsed: Vec<Value> = std::fs::read_to_string(path)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        match mode {
+            "codex" => {
+                for frame in &mut parsed {
+                    if frame["method"] == "item/started"
+                        && frame["params"]["item"]["type"] == "commandExecution"
+                    {
+                        frame["params"]["item"]["command"] =
+                            json!(format!("curl -H '{bearer}' https://example.invalid"));
+                    }
+                    if frame["method"] == "item/completed"
+                        && frame["params"]["item"]["type"] == "commandExecution"
+                    {
+                        frame["params"]["item"]["command"] =
+                            json!(format!("curl -H '{bearer}' https://example.invalid"));
+                        frame["params"]["item"]["aggregatedOutput"] =
+                            json!(format!("{bearer}\nhoh\n"));
+                    }
+                }
+                let end = parsed
+                    .iter()
+                    .position(|f| f["method"] == "turn/completed")
+                    .ok_or("no turn/completed")?;
+                let thread = parsed[end]["params"]["threadId"].clone();
+                let turn_id = parsed[end]["params"]["turn"]["id"].clone();
+                parsed.splice(
+                    end..end,
+                    [
+                        json!({
+                            "method": "item/started",
+                            "params": {
+                                "threadId": thread,
+                                "turnId": turn_id,
+                                "item": {
+                                    "type": "fileChange",
+                                    "id": "item-airaw-fc",
+                                    "status": "inProgress",
+                                    "changes": [{"path": "secret.txt", "kind": {"type": "update"}, "diff": format!("+{bearer}\n")}]
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "item/completed",
+                            "params": {
+                                "threadId": thread,
+                                "turnId": turn_id,
+                                "item": {
+                                    "type": "fileChange",
+                                    "id": "item-airaw-fc",
+                                    "status": "completed",
+                                    "changes": [{"path": "secret.txt", "kind": {"type": "update"}, "diff": format!("+{bearer}\n")}]
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "error",
+                            "params": {
+                                "threadId": thread,
+                                "turnId": turn_id,
+                                "willRetry": true,
+                                "error": {
+                                    "message": bearer,
+                                    "codexErrorInfo": null,
+                                    "additionalDetails": format!("api_key={SECRET}")
+                                }
+                            }
+                        }),
+                    ],
+                );
+            }
+            "codex-exec" => {
+                for frame in &mut parsed {
+                    if frame["type"] == "item.completed"
+                        && frame["item"]["type"] == "command_execution"
+                    {
+                        frame["item"]["aggregated_output"] = json!(format!("{bearer}\nhoh\n"));
+                    }
+                }
+                let end = parsed
+                    .iter()
+                    .position(|f| f["type"] == "turn.completed")
+                    .ok_or("no turn.completed")?;
+                parsed.insert(
+                    end,
+                    json!({"type": "error", "message": format!("token={SECRET}")}),
+                );
+            }
+            "pi" => {
+                let start = parsed
+                    .iter()
+                    .position(|f| f["type"] == "agent_start")
+                    .ok_or("no agent_start")?;
+                parsed.splice(
+                    start + 1..start + 1,
+                    [
+                        json!({
+                            "type": "extension_ui_request",
+                            "id": "airaw-confirm",
+                            "method": "confirm",
+                            "title": "Run?",
+                            "message": bearer
+                        }),
+                        json!({
+                            "type": "extension_ui_request",
+                            "id": "airaw-notify",
+                            "method": "notify",
+                            "message": format!("api_key={SECRET}")
+                        }),
+                    ],
+                );
+            }
+            _ => {}
+        }
+        Ok(parsed.iter().map(|f| format!("{f}\n")).collect())
+    };
+
+    for mode in ["codex", "codex-exec", "pi"] {
+        let world = World::new()?;
+        world.claude(None)?;
+        world.codex("gpt-6-astra")?;
+        world.pi()?;
+        install_fixtures_with(&world, &frames)?;
+        world.bind_installed()?;
+        let registry = world.registry();
+        if mode == "codex-exec" {
+            let ready = registry.look(hoh_agents::compat::Agent::Codex)?;
+            registry.exec_degraded(hoh_agents::compat::Agent::Codex, ready.entry.identity());
+        }
+        let host = start_when_free(world.config_with(
+            hoh_core::config::Config::default(),
+            registry,
+            None,
+            None,
+        ))
+        .await?;
+        let project = world.project();
+        let outcome = async {
+            let role = match mode {
+                "codex" => "reviewer",
+                "codex-exec" => "developer",
+                _ => "qa",
+            };
+            if mode == "codex-exec" {
+                configure(
+                    &host,
+                    "airaw-exec-binding",
+                    team_revision(&project)?,
+                    json!({"developer":{"agent":"codex"},"commander":{"agent":"claude"}}),
+                )
+                .await?;
+            }
+            let run = started(&host, &project, &format!("airaw-{mode}")).await?;
+            ready(&project, &run, &[("AIRAW", role)])?;
+            until(
+                &project,
+                "SELECT state FROM attempts WHERE attempt_id='AIRAW/attempt-1'",
+                "SETTLED",
+                Duration::from_secs(45),
+            )
+            .await?;
+
+            let sse = hold::client_sse(&host, &run).await?;
+            let stored: Vec<(&str, String)> = match mode {
+                "codex" => vec![
+                    (
+                        "codex commandExecution",
+                        query(
+                            &project,
+                            "SELECT payload_json FROM events WHERE kind='adapter.item' AND json_extract(payload_json,'$.method')='item/completed' AND json_extract(payload_json,'$.itemType')='commandExecution'",
+                        )?,
+                    ),
+                    (
+                        "codex fileChange",
+                        query(
+                            &project,
+                            "SELECT payload_json FROM events WHERE kind='adapter.item' AND json_extract(payload_json,'$.method')='item/completed' AND json_extract(payload_json,'$.itemType')='fileChange'",
+                        )?,
+                    ),
+                    (
+                        "codex error",
+                        query(&project, "SELECT payload_json FROM events WHERE kind='adapter.error'")?,
+                    ),
+                ],
+                "codex-exec" => vec![
+                    (
+                        "exec command_execution",
+                        query(
+                            &project,
+                            "SELECT payload_json FROM events WHERE kind='adapter.item' AND json_extract(payload_json,'$.method')='item.completed' AND json_extract(payload_json,'$.itemType')='command_execution'",
+                        )?,
+                    ),
+                    (
+                        "exec error",
+                        query(&project, "SELECT payload_json FROM events WHERE kind='adapter.error'")?,
+                    ),
+                ],
+                _ => vec![
+                    (
+                        "pi ui_request",
+                        query(&project, "SELECT payload_json FROM events WHERE kind='adapter.ui_request'")?,
+                    ),
+                    (
+                        "pi ui_data",
+                        query(&project, "SELECT payload_json FROM events WHERE kind='adapter.ui_data'")?,
+                    ),
+                ],
+            };
+            R::Ok((sse, stored))
+        }
+        .await;
+        host.shutdown().await;
+        world.stop_fakes()?;
+        let (sse, stored) = outcome?;
+
+        // Raw audit rows in SQLite retain the unredacted fields verbatim.
+        for (label, raw) in &stored {
+            assert!(raw.contains(SECRET), "{label}: raw audit must stay intact");
+        }
+        assert!(
+            !sse.contains(SECRET),
+            "{mode}: HTTP /v1/events SSE leaked secret"
+        );
+        let sse_events: Vec<Value> = sse
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let find_sse = |kind: &str, pred: &dyn Fn(&Value) -> bool| {
+            sse_events
+                .iter()
+                .find(|e| e["kind"] == kind && pred(&e["payload"]))
+                .cloned()
+                .ok_or_else(|| format!("{mode}: missing SSE event {kind}"))
+        };
+        match mode {
+            "codex" => {
+                let cmd = find_sse("adapter.item", &|p| {
+                    p["method"] == "item/completed" && p["itemType"] == "commandExecution"
+                })?;
+                assert!(cmd["payload"].get("command").is_none());
+                assert!(cmd["payload"].get("aggregatedOutput").is_none());
+                assert_eq!(
+                    cmd["payload"]["raw_audit_only"],
+                    json!(["command", "aggregatedOutput"])
+                );
+                let fc = find_sse("adapter.item", &|p| {
+                    p["method"] == "item/completed" && p["itemType"] == "fileChange"
+                })?;
+                assert!(fc["payload"].get("changes").is_none());
+                assert_eq!(fc["payload"]["raw_audit_only"], json!(["changes"]));
+                let err = find_sse("adapter.error", &|_| true)?;
+                assert!(err["payload"].get("error").is_none());
+                assert_eq!(err["payload"]["raw_audit_only"], json!(["error"]));
+                let pub_tool = find_sse("public.tool_completed", &|_| true)?;
+                assert_eq!(pub_tool["payload"]["redacted"], json!(true));
+            }
+            "codex-exec" => {
+                let cmd = find_sse("adapter.item", &|p| {
+                    p["method"] == "item.completed" && p["itemType"] == "command_execution"
+                })?;
+                assert!(cmd["payload"].get("aggregated_output").is_none());
+                assert_eq!(
+                    cmd["payload"]["raw_audit_only"],
+                    json!(["aggregated_output"])
+                );
+                let err = find_sse("adapter.error", &|_| true)?;
+                assert!(err["payload"].get("error").is_none());
+                assert_eq!(err["payload"]["raw_audit_only"], json!(["error"]));
+                let pub_tool = find_sse("public.tool_completed", &|_| true)?;
+                assert_eq!(pub_tool["payload"]["redacted"], json!(true));
+            }
+            _ => {
+                let req = find_sse("adapter.ui_request", &|p| p["method"] == "confirm")?;
+                assert!(req["payload"].get("request").is_none());
+                assert_eq!(req["payload"]["raw_audit_only"], json!(["request"]));
+                let data = find_sse("adapter.ui_data", &|p| p["method"] == "notify")?;
+                assert!(data["payload"].get("request").is_none());
+                assert_eq!(data["payload"]["raw_audit_only"], json!(["request"]));
+            }
+        }
+    }
+    Ok(())
+}
