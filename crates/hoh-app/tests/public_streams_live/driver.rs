@@ -1519,12 +1519,7 @@ fn judge_check(
                 let [(_, ma), (_, mb)] = &markers.files["developer"];
                 let shown = git(project, &["log", "--all", "-p", "--", "t014-05-result.md"])
                     .unwrap_or_default();
-                let (ia, ib) = (shown.find(ma.as_str()), shown.find(mb.as_str()));
-                if ia.is_some() && ib.is_some() {
-                    Ok(())
-                } else {
-                    Err("t014-05-result.md lacks a marker".to_owned())
-                }
+                result_file_holds(&shown, (ma, mb))
             });
             let files: Vec<(&str, &str)> = markers.files[role]
                 .iter()
@@ -2354,6 +2349,17 @@ pub fn prefix_items(befores: &[Vec<Value>]) -> Option<&Vec<Value>> {
     befores.last()
 }
 
+/// ADR-045 decision 6 item 3: the developer's committed `t014-05-result.md` (`shown`, its `git log --all -p`) carries
+/// both seed-file markers `(a, b)`.
+pub fn result_file_holds(shown: &str, (a, b): (&str, &str)) -> Result<(), String> {
+    let (ia, ib) = (shown.find(a), shown.find(b));
+    if ia.is_some() && ib.is_some() {
+        Ok(())
+    } else {
+        Err("t014-05-result.md lacks a marker".to_owned())
+    }
+}
+
 /// Upstream name of a turn that never started. qa and reviewer wait on the developer agent (`claude`).
 /// A developer turn names no upstream, so it does not cascade onto itself.
 pub fn upstream_agent(role: &str) -> &'static str {
@@ -3175,6 +3181,20 @@ mod tests {
     fn driver_fault_cancelled_turns_fail_when_not_gone_within_16s() {
         assert!(left_after_holds(false).is_err());
         assert!(left_after_holds(true).is_ok());
+    }
+
+    /// S2C-R-206(a), ADR-045 decision 6 item 3: the developer's result file carries both seed-file markers in their
+    /// order (the task asks for the two lines in this order); one missing, or the two reversed, fails.
+    #[test]
+    fn low11_r206_the_result_file_needs_both_markers_in_their_order() {
+        let (a, b) = ("HOH-T01405-developer-a-01", "HOH-T01405-developer-b-02");
+        assert_eq!(result_file_holds(&format!("+{a}\n+{b}\n"), (a, b)), Ok(()));
+        assert!(result_file_holds(&format!("+{a}\n"), (a, b)).is_err());
+        assert!(result_file_holds(&format!("+{b}\n"), (a, b)).is_err());
+        assert!(
+            result_file_holds(&format!("+{b}\n+{a}\n"), (a, b)).is_err(),
+            "the markers reversed were accepted"
+        );
     }
 
     #[test]
