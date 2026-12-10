@@ -8,10 +8,10 @@
     0 < indexed_through < H, the resume without resetting the clock, kill->reconcile and host-ready <= 30 s without the
     full index, the new control/reconcile events listed apart, both clones' final index equal at the same H.
 (3) rebuild_control_clause: during the rebuild Pause/Cancel answer 202 and persist, getRun says rebuilding (200) and
-    the paging routes answer 503 DB_BUSY index_rebuilding (CR-044 CR044-104); the control Run is new and dispatches
-    nothing; every git the host started in the window is one of the cancel workspace records' git reads (git's own
-    trace2 stream), and every process a poll of the host saw is one of those gits (lead rulings G1, G2;
-    DC-T10S1-CHILDREN).
+    the paging routes answer 503 DB_BUSY index_rebuilding (CR-044 CR044-104); the control Run is new, dispatched
+    nothing and ended CANCELLED with its cancel workspace record persisted; every git the host started in the window is
+    one of the cancel workspace records' git reads (git's own trace2 stream), and every process a poll of the host saw
+    is one of those gits (lead rulings G1, G2; DC-T10S1-CHILDREN).
 (4) paging_clause and explain_clause: pages <= limit, <= 256 KiB, seq complete against the authoritative events at
     the chain's H, H fixed per chain, the error codes of both routes, one empty input page per fixture Run; the plans
     of every registered statement a timeline request runs use their named indexes, with no SCAN and no temporary
@@ -64,6 +64,11 @@ REBUILDING = {'state': 'rebuilding', 'generation': None, 'indexed_through': None
 COMMANDS = ('StartRun', 'PauseRun', 'CancelRun')
 PAGING_OPS = ('timeline_run', 'timeline_project', 'inputs')
 CONTROL_STATES = ('CANCEL_REQUESTED', 'CANCELLED')
+# T10S1-R-302: and its state at the stopped clone is CANCELLED, with at least one cancel workspace record (as the debug
+# gate requires). REQ-043 keeps a Run CANCEL_REQUESTED only while a process group of its still lives (a timeout is not a
+# cancel) and writes CANCELLED in one transaction with the workspace record; the control Run dispatches nothing, so no
+# group of it can live: CANCEL_REQUESTED at the stopped clone means its cancel never completed.
+CANCELLED = 'CANCELLED'
 STALE = (409, 'STALE_REVISION')
 # Lead ruling G1: what the control Run may leave behind: none of these rows, and no host child but the cancel workspace
 # record's git reads (crates/hoh-app/src/host/control.rs `git` and `workspace_within`), each argv exactly.
@@ -476,8 +481,10 @@ def rebuild_control_clause(sequence, persisted, children):
     settled (PAUSED, or the revision moved past the first read after the pause: ruling G2). `persisted`: the post-stop
     readback of the control Run {run_id, state, commands: [[kind, command_id]], tasks, attempts, sessions, leases,
     workspace_records (the payloads of its cancel.workspace events), runs (count of the runs table), fixture_runs (the
-    manifest's Run count), fixture_run_ids}: the control Run is a new one (runs = fixture_runs + 1, its id not a
-    fixture Run's). `children`: see children_clause (ruling G1, DC-T10S1-CHILDREN)."""
+    manifest's Run count), fixture_run_ids (the manifest's Run ids, as many as fixture_runs)}: the control Run is a new
+    one (runs = fixture_runs + 1, its id not a fixture Run's) and ended CANCELLED with its workspace record
+    (T10S1-R-302: CANCEL_REQUESTED, or no record, FAILs: the children half would else judge nothing). `children`: see
+    children_clause (ruling G1, DC-T10S1-CHILDREN)."""
     if not isinstance(sequence, list) or not sequence or not isinstance(persisted, dict) \
             or not isinstance(children, dict):
         return result('FAIL', 'OBSERVATION_INVALID', error='no sequence, persisted or children facts')
@@ -528,9 +535,22 @@ def rebuild_control_clause(sequence, persisted, children):
             or any((op, sequence[accepted[op]]['command_id']) not in ids for op in ('PauseRun', 'CancelRun')):
         return result('FAIL', 'CONTROL_NOT_PERSISTED', run_id=run, state=persisted['state'],
                       commands=sorted(ids)[:10])
+    # T10S1-R-302: the cancel ran to its end (the debug gate's `cancelled`): the Run CANCELLED and its workspace
+    # record persisted; a Run still CANCEL_REQUESTED has no record, and an empty record set would leave the children
+    # half of this clause with nothing to judge.
+    records = persisted['workspace_records']
+    if not isinstance(records, list):
+        return result('FAIL', 'OBSERVATION_INVALID', error='workspace records')
+    if persisted['state'] != CANCELLED or not records:
+        return result('FAIL', 'CONTROL_NOT_CANCELLED', run_id=run, state=persisted['state'],
+                      workspace_records=len(records))
     total, fixture = persisted['runs'], persisted['fixture_runs']
-    if not _int(total) or not _int(fixture) or total != fixture + 1 or run in persisted['fixture_run_ids']:
-        return result('FAIL', 'CONTROL_RUN_NOT_NEW', run_id=run, runs=total, fixture_runs=fixture)
+    ids = persisted['fixture_run_ids']
+    # T10S1-R-404: as many fixture Run ids as the manifest counts (the list is what proves the id is no fixture Run's).
+    if not _int(total) or not _int(fixture) or total != fixture + 1 or not isinstance(ids, list) \
+            or len(ids) != fixture or run in ids:
+        return result('FAIL', 'CONTROL_RUN_NOT_NEW', run_id=run, runs=total, fixture_runs=fixture,
+                      fixture_run_ids=len(ids) if isinstance(ids, list) else None)
     rows = {k: persisted[k] for k in DISPATCH_ROWS}
     if any(not _int(v) or v != 0 for v in rows.values()):
         return result('FAIL', 'CONTROL_DISPATCHED', run_id=run, rows=rows)
@@ -663,6 +683,11 @@ def explain_clause(plans, register):
     if absent:
         return result('FAIL', 'EXPLAIN_MISSING', statements=absent)
     for stmt, entry in sorted(register.items()):
+        # T10S1-R-404: an entry names its searches and its indexes; one with neither (a tampered register) judges nothing.
+        if not isinstance(entry, dict) or not isinstance(entry.get('searches'), list) or not entry['searches'] \
+                or not all(isinstance(s, str) and s for s in entry['searches']) \
+                or not isinstance(entry.get('indexes'), list) or not entry['indexes']:
+            return result('FAIL', 'OBSERVATION_INVALID', statement=stmt, error='register entry: searches/indexes')
         lines = plans.get(stmt)
         if not isinstance(lines, list) or not lines:
             return result('FAIL', 'EXPLAIN_MISSING', statement=stmt)
