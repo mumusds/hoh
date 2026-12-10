@@ -512,6 +512,10 @@ pub(super) fn raw_of(frames: &[Value]) -> Vec<u8> {
 /// complete=false with a gap (public_stream.rs: an App Server commandExecution whose `aggregatedOutput` is absent or
 /// null, a Pi tool_execution_end with `result.details.fullOutputError`); the judge refuses the same part forged
 /// complete=true (P4e) and still accepts the product's own parts and every available output, an empty one included.
+/// S2C-R-505: the conditions' edges too, on frames the product refuses as unreviewed shapes (a diagnostic and a gap, no
+/// tool end of its own): a tool end forged complete with a Pi `fullOutputError` present but null (`.get(..).is_some()`;
+/// mutant A8 counts it available), an App Server `aggregatedOutput` that is no string, or an exec `aggregated_output`
+/// that is absent or null is refused; exec's "" is complete.
 #[test]
 fn fix3_output_unavailable_tool_ends_are_never_complete_r451() {
     let pi_end = |details: Value| {
@@ -527,6 +531,14 @@ fn fix3_output_unavailable_tool_ends_are_never_complete_r451() {
             item["aggregatedOutput"] = output;
         }
         json!({"method":"item/completed","params":{"item":item}})
+    };
+    let exec = |output: Option<Value>| {
+        let mut item = json!({"type":"command_execution","id":"c","command":"ls","status":"completed",
+            "exit_code":0});
+        if let Some(output) = output {
+            item["aggregated_output"] = output;
+        }
+        json!({"type":"item.completed","item":item})
     };
     let unavailable = [
         (Mode::CodexAppServer, "0.174.0", raw_of(&[codex(None)])),
@@ -592,7 +604,11 @@ fn fix3_output_unavailable_tool_ends_are_never_complete_r451() {
                 pi_end(json!({"fullOutputPath":"/tmp/out.txt"})),
             ]),
         ),
-        (Mode::Pi, "1.8.0", raw_of(&[pi_start, pi_end(Value::Null)])),
+        (
+            Mode::Pi,
+            "1.8.0",
+            raw_of(&[pi_start.clone(), pi_end(Value::Null)]),
+        ),
     ];
     for (mode, version, raw) in &available {
         let parts = replay(*mode, version, raw, true);
@@ -607,6 +623,75 @@ fn fix3_output_unavailable_tool_ends_are_never_complete_r451() {
         assert_eq!(
             no_invented_complete(&parts, |p| native_end_after(&parts, p, raw)),
             Ok(()),
+            "{label}"
+        );
+    }
+    // S2C-R-505: the product writes no tool end of these frames (an unreviewed shape); a tool end forged complete on
+    // one is refused by the same condition, and exec's "" is complete.
+    let pi = raw_of(&[
+        pi_start,
+        pi_end(json!({"truncation":{"truncated":true},"fullOutputError":null})),
+    ]);
+    let app = raw_of(&[codex(Some(json!(42)))]);
+    for (mode, version, raw) in [
+        (Mode::Pi, "1.8.0", &pi),
+        (Mode::CodexAppServer, "0.174.0", &app),
+    ] {
+        let parts = replay(mode, version, raw, true);
+        assert!(
+            parts.iter().all(|p| p.kind != "public.tool_completed")
+                && parts
+                    .iter()
+                    .any(|p| p.activity.as_deref() == Some("unreviewed_native_shape")),
+            "{mode:?}: {parts:?}"
+        );
+    }
+    let forged = [
+        ("pi", "tool_execution_end/c", 1, pi, false),
+        ("codex-app-server", "item/completed/c", 0, app, false),
+        (
+            "codex-exec",
+            "item.completed/c",
+            0,
+            raw_of(&[exec(None)]),
+            false,
+        ),
+        (
+            "codex-exec",
+            "item.completed/c",
+            0,
+            raw_of(&[exec(Some(Value::Null))]),
+            false,
+        ),
+        (
+            "codex-exec",
+            "item.completed/c",
+            0,
+            raw_of(&[exec(Some(json!("")))]),
+            true,
+        ),
+    ];
+    for (stream, id, offset, raw, complete) in &forged {
+        let label = format!("{stream} {}", String::from_utf8_lossy(raw));
+        let end = Part::of(
+            1,
+            "public.tool_completed",
+            &json!({"native_stream":stream,"native_item_id":id,"received_offset":offset,"complete":true}),
+            String::new(),
+        );
+        assert_eq!(
+            parts_locate_frames(std::slice::from_ref(&end), raw),
+            Ok(()),
+            "{label}"
+        );
+        assert_eq!(
+            no_invented_complete(std::slice::from_ref(&end), |p| native_end_after(
+                &[],
+                p,
+                raw
+            ))
+            .is_ok(),
+            *complete,
             "{label}"
         );
     }
