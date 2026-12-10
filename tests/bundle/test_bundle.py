@@ -184,6 +184,29 @@ class SetupAndLedger(unittest.TestCase):
     def test_bootstrap_dry_no_writes(self):
         before=set(self.root.rglob('*'));p=self.shell('bootstrap.sh','--yolo','--dry-run');self.assertEqual(p.returncode,0,p.stderr);self.assertEqual(set(self.root.rglob('*')),before)
     def test_unknown_bootstrap_option(self):self.assertEqual(self.shell('bootstrap.sh','--yolo','--made-up').returncode,64)
+    def test_s2b_ci_m1_bootstrap_preflight_resolves_every_probed_executable_to_a_stand_in(self):
+        # S2B-CI-M1: bootstrap.sh's preflight probes `<cli> --version`/`--help` by PATH. The copy's preflight runs here as
+        # a recorder around the real module: each executable it would start is resolved and recorded, none is run.
+        # Only names and verdicts are reported, never a path or another environment value.
+        tools=self.root/'tools';(tools/'preflight.py').rename(tools/'preflight_real.py')
+        seen=Path(self.t.name)/'probe.json'
+        (tools/'preflight.py').write_text(
+            'import json,shutil,subprocess,sys\nfrom pathlib import Path\n'
+            'sys.path.insert(0,str(Path(__file__).resolve().parent))\nimport preflight_real\nfound={}\n'
+            'def run(argv,*a,**k):\n    found[argv[0]]=shutil.which(argv[0]);raise OSError("probe: not run")\n'
+            'def which(name,*a,**k):\n    path=shutil.which(name,*a,**k);found.setdefault(name,path);return path\n'
+            'preflight_real.subprocess=type("S",(),{"run":staticmethod(run),"PIPE":subprocess.PIPE,"STDOUT":subprocess.STDOUT,'
+            '"TimeoutExpired":subprocess.TimeoutExpired})\n'
+            'preflight_real.shutil=type("W",(),{"which":staticmethod(which)})\n'
+            'preflight_real.report()\n'
+            f'Path({str(seen)!r}).write_text(json.dumps(found))\n')
+        p=self.shell('bootstrap.sh','--yolo','--skip-install');self.assertIn(p.returncode,[0,3],p.stderr)
+        found=json.loads(seen.read_text())
+        self.assertTrue({'codex','claude','pi','grok','agy','node','npm'}<=set(found),sorted(found))
+        stand_ins=Path(self.t.name)/'stand-in-bin'
+        wrong={name:('not found' if path is None else 'outside the stand-in PATH') for name,path in found.items()
+               if path is None or Path(path).parent!=stand_ins}
+        self.assertEqual(wrong,{},'the bundle would run these executables of the session, not stand-ins')
     def test_offline_setup_idempotent(self):
         p=self.shell('bootstrap.sh','--yolo','--skip-install');self.assertIn(p.returncode,[0,3],p.stderr)
         prog=self.root/'.hoh-dev/PROGRESS.md';self.assertTrue(prog.exists())
