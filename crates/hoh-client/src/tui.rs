@@ -9,6 +9,8 @@
 
 mod actions;
 mod app;
+#[cfg(test)]
+mod connection_tests;
 mod decisions;
 mod editor;
 mod fold;
@@ -91,6 +93,11 @@ impl Conn {
 
     fn host(&self) -> HostInfo {
         current(&self.host)
+    }
+
+    /// Why the connection is stale (a request was answered 403), or `None` (M4-T05 S5a-2, lead ruling Q2).
+    fn refused(&self) -> Option<String> {
+        None
     }
 
     /// GET `path`, once more from the host found again when it does not answer or no longer knows the token; the
@@ -1769,7 +1776,7 @@ fn event_loop(
     let mut deferred = std::collections::VecDeque::<HeldInput>::new();
     // The content blocks read segments from the host found last; their evidence/task reads and copies run on threads
     // of their own and come back here (M4-T05 S5a). Read-only GETs and a file under `.hoh/exports`, never a command.
-    app.set_block_fetch(Arc::new(app::blocks::HostFetch(conn.host.clone())));
+    app.set_block_fetch(Arc::new(block_fetch(conn)));
     let (block_done, block_results) = std::sync::mpsc::channel::<app::blocks::JobDone>();
     loop {
         let sig = signal.load(Ordering::SeqCst);
@@ -1841,6 +1848,8 @@ fn event_loop(
         if pump_blocks(app, conn, &block_done, &block_results) {
             dirty = true;
         }
+        // The connection's state as its requests found it (M4-T05 S5a-2).
+        app.set_connection(conn.refused().as_deref());
         if resized.swap(false, Ordering::SeqCst) {
             dirty = true;
         }
@@ -1953,6 +1962,11 @@ fn event_loop(
                 dirty = true;
             }
         }
+        // `connection.reconnect` (M4-T05 S5a-2, lead ruling Q2).
+        if app.take_pending_reconnect() {
+            let _ = reconnect(app, conn, link);
+            dirty = true;
+        }
         // Focus reads its pinned slice from `GET /v1/runs/{run_id}/timeline?level=agent&...`
         // (read-only GET, never a command or spawn; AC-011-02 / AC-011-03).
         if let Some(query) = app.take_pending_focus_read() {
@@ -1961,6 +1975,17 @@ fn event_loop(
             paint(&mut terminal, app, &mut dirty)?;
         }
     }
+}
+
+/// `connection.reconnect` (M4-T05 S5a-2, lead ruling Q2): not wired yet.
+fn reconnect(app: &mut App, conn: &Conn, link: &mut Option<Link>) -> Result<(), String> {
+    let _ = (app, conn, link);
+    Err("connection.reconnect is not wired yet".to_owned())
+}
+
+/// The content blocks' segment reads, from the connection's host.
+fn block_fetch(conn: &Conn) -> app::blocks::HostFetch {
+    app::blocks::HostFetch(conn.host.clone())
 }
 
 fn load_focus_view(app: &mut App, conn: &Conn, query: &crate::focus::FocusQuery) {
