@@ -47,7 +47,8 @@ case "${1:---bundle}" in
   [[ -f Cargo.toml ]] || { echo 'NOT_IMPLEMENTED: no Cargo workspace. Bundle checks cannot certify product acceptance.' >&2; exit 3; }
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets --locked -- -D warnings
-  cargo test --workspace --locked
+  # Every test binary runs also after one failed (PREPRNFF-R-100); cargo still exits non-zero.
+  cargo test --workspace --locked --no-fail-fast
   echo 'Only Rust checks ran. Release acceptance runs each check of the frozen check plan via tools/run_check.py, then tools/release_gate.py.' >&2
   [[ -n "${HOH_RELEASE_MANIFEST:-}" ]] || { echo 'Set HOH_RELEASE_MANIFEST to the complete version-bound release manifest.' >&2; exit 3; }
   python3 tools/release_gate.py --manifest "$HOH_RELEASE_MANIFEST"

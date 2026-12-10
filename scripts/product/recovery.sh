@@ -16,9 +16,10 @@ log="$(mktemp)"; trap 'rm -f "$log"' EXIT
 rc=0
 # The parsed log is cargo's stdout only: its stderr (build output, and diagnostics of the processes the tests start)
 # stays on this script's stderr, where it cannot break a libtest result line (M3QA-018, DC-QA018).
+# The second run has two test binaries: --no-fail-fast runs control.rs also after recovery.rs failed (PREPRNFF-R-100).
 cargo test -p hoh-app --locked --test recovery | tee "$log" || rc=$?
 systemd-run --user --scope -p Delegate=yes --quiet --collect -- \
-  cargo test -p hoh-app --locked --test recovery --test control | tee -a "$log" || rc=$?
+  cargo test -p hoh-app --locked --no-fail-fast --test recovery --test control | tee -a "$log" || rc=$?
 if [[ -n "${HOH_EVIDENCE_DIR:-}" ]]; then
   python3 scripts/product/test_results.py --log "$log" --out "$HOH_EVIDENCE_DIR/test-results.jsonl"
 fi
