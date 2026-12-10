@@ -88,22 +88,30 @@ for info in iter(lambda: signal.sigtimedwait(wanted, max(0.0, end - time.monoton
 
 /// The WATCH turn (docs/adr/ADR-022.md decision 19): a "tool" (`sleep 600`, its pid `argv[3]`) runs from before the
 /// recorded turn's first frame; once `claude.d/watch-tool-end` exists it is killed and reaped and `claude.d/watch-alone`
-/// is made; then nothing runs and nothing is printed until `claude.d/watch-speak` exists; then its second frame, and the
-/// rest of the turn once `claude.d/watch-end` exists.
-pub const WATCH_STAND_IN: &str = "import os, signal, sys, time
+/// is made; then nothing runs and nothing is printed until `claude.d/watch-speak` exists; then a second tool (`sleep
+/// 600` again, its pid `claude.d/watch-hold`) starts, before its second frame is printed, and runs until the turn is to
+/// end: past that output the turn is silent as long as the test takes to write `claude.d/watch-end`, and a turn whose
+/// tool runs is never inactive however silent (FLAKE-37: by construction, not by the test's speed). The rest of the
+/// turn once `claude.d/watch-end` exists, the second tool killed and reaped first.
+pub const WATCH_STAND_IN: &str = "import os, signal, subprocess, sys, time
 d, frames, tool = sys.argv[1], sys.argv[2], int(sys.argv[3])
 def wait(name):
     while not os.path.exists(os.path.join(d, name)):
         time.sleep(0.02)
+def end(pid):
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
 wait(\"watch-tool-end\")
-os.kill(tool, signal.SIGKILL)
-os.waitpid(tool, 0)
+end(tool)
 open(os.path.join(d, \"watch-alone\"), \"w\").close()
 lines = open(frames).readlines()
 wait(\"watch-speak\")
+hold = subprocess.Popen([\"sleep\", \"600\"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+open(os.path.join(d, \"watch-hold\"), \"w\").write(str(hold.pid))
 sys.stdout.write(lines[1])
 sys.stdout.flush()
 wait(\"watch-end\")
+end(hold.pid)
 sys.stdout.write(\"\".join(lines[2:]))
 sys.stdout.flush()
 ";

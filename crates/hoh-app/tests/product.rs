@@ -6419,21 +6419,29 @@ async fn until_file(path: &Path, limit: Duration) -> R {
     Ok(())
 }
 
-/// Kill the WATCH turn's tool if it still runs (it is not the fakes' to stop: its command line is `sleep 600`).
+/// Kill the WATCH turn's tools (its first, then the one its output started) if either still runs: they are not the
+/// fakes' to stop (the command line of each is `sleep 600`).
 fn stop_watch_tool(world: &World) {
-    let Ok(pid) = std::fs::read_to_string(world.bin().join("claude.d/watch-tool")) else {
-        return;
-    };
-    let pid = pid.trim();
-    if std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c == b"sleep\x00600\x00") {
-        let _ = Command::new("kill").args(["-KILL", pid]).status();
+    for name in ["watch-tool", "watch-hold"] {
+        let Ok(pid) = std::fs::read_to_string(world.bin().join("claude.d").join(name)) else {
+            continue;
+        };
+        let pid = pid.trim();
+        if std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c == b"sleep\x00600\x00") {
+            let _ = Command::new("kill").args(["-KILL", pid]).status();
+        }
     }
 }
 
 #[tokio::test]
 async fn a_silent_turn_is_inactive_once_only_with_no_tool_running_and_its_output_clears_it() -> R {
     // REQ-042 behaviour 8 (docs/adr/ADR-022.md decision 19): silent past the quiet time while its tool runs, nothing;
-    // silent with no tool, one attempt.inactive and the attempt runs on; its output then clears it. A residual
+    // silent with no tool, one attempt.inactive and the attempt runs on; its output then clears it; silent with its
+    // tool running again, nothing more. Exactly one episode is by construction ([`WATCH_STAND_IN`]): from the output
+    // that clears it a second tool runs until the turn is to end, so however long the test takes to end the turn (on a
+    // loaded runner longer than the quiet time, FLAKE-37) no second episode can open, as the watchdog's own unit test
+    // says it would for a silent turn with no tool (`output_clears_the_episode_and_the_next_one_needs_the_quiet_time_again`).
+    // A residual
     // (decision 19 item 12, WDF-50): a live process of this user started after the agent whose environment cannot be
     // read (PR_SET_DUMPABLE=0, such as the bundle self-test's "hidden" child) counts as a tool however unrelated, so
     // while one runs on this machine the quiet time never completes and this test fails; processes that are only
@@ -6486,7 +6494,8 @@ async fn a_silent_turn_is_inactive_once_only_with_no_tool_running_and_its_output
             )?,
             "RUNNING"
         );
-        // Its output clears it while it runs on, and the turn then ends as it would have.
+        // Its output clears it while it runs on, and the turn then ends as it would have. With that output a second
+        // tool started and runs until the turn is to end.
         std::fs::write(d.join("watch-speak"), "")?;
         until(&project, &cleared, "1", Duration::from_secs(30)).await?;
         assert_eq!(
@@ -6497,7 +6506,8 @@ async fn a_silent_turn_is_inactive_once_only_with_no_tool_running_and_its_output
             "RUNNING"
         );
         // The turn runs on past the quiet time before the test lets it end, as on a loaded runner this test is that
-        // slow between seeing the clear and writing watch-end (FLAKE-37): still the one episode, cleared once.
+        // slow between seeing the clear and writing watch-end (FLAKE-37): its second tool is running, so still the one
+        // episode.
         tokio::time::sleep(WATCH_QUIET + Duration::from_secs(1)).await;
         std::fs::write(d.join("watch-end"), "")?;
         until(
@@ -6513,6 +6523,8 @@ async fn a_silent_turn_is_inactive_once_only_with_no_tool_running_and_its_output
             clear["inactive_ms"].as_u64().ok_or("no inactive_ms")? >= 5000,
             "{clear}"
         );
+        // Exactly the one episode, its clearing, and nothing after it: the turn was silent past the quiet time with
+        // its second tool running.
         let ids = query(
             &project,
             &format!(
