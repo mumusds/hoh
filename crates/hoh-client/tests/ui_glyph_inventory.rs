@@ -299,6 +299,15 @@ const RATATUI: &[Entry] = &[
         Draws::Nothing,
         &["ratatui-core-0.1.2/src/layout/rect.rs"],
     ),
+    // The hit map's cell coordinate (tui/app/click.rs): two u16 fields; its Display writes them in ASCII.
+    (
+        &[
+            &["ratatui", "layout", "Position"],
+            &["ratatui", "prelude", "Position"],
+        ],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/layout/position.rs"],
+    ),
     // `Modifier` and `Borders` are bitflags types: release MIR evaluates their constants to values, which rustc
     // prints with the bitflags internals' own path (`ratatui::style::_::InternalBitFlags`).
     (
