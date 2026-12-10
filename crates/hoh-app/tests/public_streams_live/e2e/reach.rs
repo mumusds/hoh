@@ -840,6 +840,90 @@ async fn s2c3_e2e_b_a_cancel_of_an_open_turn_writes_the_native_cancel_the_cancel
     .await
 }
 
+/// S2C-R-403's scripted claude cancel turn: a COMPLETED TaskResult by its prompt's identity header (the world's
+/// RESULT_FAKE, `claude.d/result.py`, on the prompt the fake keeps in `claude.d/stdin.<pid>`; the fake's exec keeps the
+/// pid), then the committed `success` turn, which runs no tool: it ends before the tool and sleep the driver's
+/// controlled cancel waits for.
+const ENDS_AT_ONCE: &str = r#"import os, subprocess, sys
+d, frames = sys.argv[1], sys.argv[2]
+subprocess.run([sys.executable, os.path.join(d, "result.py"), os.path.join(d, "stdin.%d" % os.getpid()), "COMPLETED"],
+               check=True)
+success = os.path.join(os.path.dirname(os.path.dirname(frames)), "success", "stdout.jsonl")
+sys.stdout.write(open(success).read())
+sys.stdout.flush()
+"#;
+
+/// S2C-R-403: a cancel turn whose attempt ends on its own before its tool and sleep are observed still cancels its run
+/// (its QA and Reviewer turns would otherwise run on, unobserved, until the host stops): the driver's CancelRun after
+/// the attempt's observed end, a record of it (`Cancel::AfterEnd`), accepted, the run CANCELLED (`run_terminal`
+/// holds); the turn itself fails row (a) on `tool_running`, as it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn low11_r403_e2e_a_cancel_turn_that_ends_before_its_tool_still_cancels_its_run() -> R {
+    cancel_run(ENDS_AT_ONCE, false, |project, observed, _| {
+        let driver::CancelObserved { facts, record, .. } = observed;
+        ensure!(
+            record["detail"].is_null(),
+            "the cancel turn stopped: {}",
+            record["detail"]
+        );
+        ensure!(
+            facts.len() == 1,
+            "one attempt row of the cancel task: {}",
+            record["attempt_rows"]
+        );
+        let row = facts[0].attempt.clone().unwrap_or(Value::Null);
+        ensure!(
+            matches!(row["state"].as_str(), Some("SETTLED" | "FAILED"))
+                && row["cancel_requested"] == 0,
+            "the attempt ended on its own before any CancelRun: {row}"
+        );
+        ensure!(
+            record["cancel"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("Some(AfterEnd(")),
+            "the cancel turn's cancel after its attempt's end: {}",
+            record["cancel"]
+        );
+        ensure!(
+            record["accepted"] == true,
+            "the CancelRun after the turn's end was not accepted: {record}"
+        );
+        let run = host_io::rows(
+            project,
+            &format!(
+                "SELECT state FROM runs WHERE run_id = {}",
+                host_io::quoted(record["run_id"].as_str().unwrap_or_default())
+            ),
+        )?;
+        ensure!(run[0]["state"] == "CANCELLED", "the cancel run: {run}");
+        let seen = |name: &str| {
+            facts[0]
+                .assertions
+                .iter()
+                .find(|a| a.name == name)
+                .map(|a| a.seen.clone())
+        };
+        ensure!(
+            seen("run_terminal") == Some(Seen::Holds),
+            "run_terminal: {:?}",
+            seen("run_terminal")
+        );
+        ensure!(
+            matches!(seen("tool_running"), Some(Seen::Fails(_))),
+            "tool_running: {:?}",
+            seen("tool_running")
+        );
+        let v = turn::judge_turns(&[facts]);
+        ensure!(
+            (v[0].status, v[0].row) == (Status::Fail, Row::A)
+                && v[0].reasons.iter().any(|r| r.starts_with("tool_running: ")),
+            "the cancel turn's verdict: {v:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// S2C3-R-100 (b'), DC-S2C4-WINDOW: a frame the agent writes after the driver's last tail and before its CancelRun,
 /// whose part the product commits before the cancel, is judged by the cancel turn's raw_usage: the product's rows hold
 /// (the cancel turn's PASS, as (b)), the late usage part's values forged or the part dropped are refused. The window is
