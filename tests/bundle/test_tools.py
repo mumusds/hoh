@@ -723,6 +723,41 @@ class CargoTestsScript(unittest.TestCase):
         self.assertEqual(r.returncode,101,r.stderr)
         self.assertEqual(results,[('TEST-001-01','FAIL'),('TEST-002-01','PASS'),('TEST-003-01','PASS')])
 
+class MultiBinaryRunsPastAFailure(unittest.TestCase):
+    """PREPRNFF-R-100: recovery.sh's second run (two test binaries) and check.sh --product (the workspace) pass
+    --no-fail-fast like cargo-tests.sh, so a failing binary does not hide the results of the ones after it; recovery.sh's
+    first run is one binary and stays as it is."""
+    def run_entry(self,rel,*args):
+        with tempfile.TemporaryDirectory(prefix='hoh-low8-nff-') as d:
+            d=Path(d);repo=d/'repo';product=repo/'scripts/product';product.mkdir(parents=True)
+            shutil.copy(ROOT/rel,repo/rel);shutil.copy(ROOT/'scripts/product/test_results.py',product/'test_results.py')
+            calls=install_m4_stand_in(product);(repo/'Cargo.toml').write_text('[workspace]\nmembers=[]\n')
+            bin_=d/'bin';bin_.mkdir();cargo=bin_/'cargo'
+            # check.sh --product formats and lints first: those pass here and only `cargo test` is the stand-in.
+            cargo.write_text(STAND_IN_CARGO.replace('#!/usr/bin/env bash\n','#!/usr/bin/env bash\n'
+                             'if [[ "$1" == fmt || "$1" == clippy ]]; then echo "$*" >> "$(dirname "$0")/argv"; exit 0; fi\n',1))
+            cargo.chmod(0o755)
+            run=bin_/'systemd-run';run.write_text('#!/usr/bin/env bash\nwhile [[ "$1" != -- ]];do shift;done;shift;exec "$@"\n');run.chmod(0o755)
+            evidence=d/'evidence';evidence.mkdir()
+            env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','HOH_EVIDENCE_DIR':str(evidence),'M4_CALLS':str(calls)}
+            env.pop('HOH_M4_LOCKS',None);env.pop('HOH_RELEASE_MANIFEST',None)
+            r=subprocess.run(['bash',str(repo/rel),*args],capture_output=True,text=True,env=env,timeout=60)
+            argv=[l for l in (bin_/'argv').read_text().splitlines() if l.startswith('test ')]
+            rows=evidence/'test-results.jsonl'
+            results=[(x['test_id'],x['status']) for x in map(json.loads,rows.read_text().splitlines())] if rows.exists() else None
+            return r,argv,results
+    def test_preprnff_r_100_recovery_runs_both_binaries_of_its_second_run_past_a_failure(self):
+        r,argv,results=self.run_entry('scripts/product/recovery.sh')
+        self.assertEqual(r.returncode,101,r.stderr)
+        self.assertEqual(argv,['test -p hoh-app --locked --test recovery',
+                               'test -p hoh-app --locked --no-fail-fast --test recovery --test control'])
+        self.assertEqual(results,[('TEST-001-01','FAIL'),('TEST-001-01','FAIL'),('TEST-002-01','PASS')])
+    def test_preprnff_r_100_check_product_runs_every_test_binary_past_a_failure(self):
+        r,argv,results=self.run_entry('scripts/check.sh','--product')
+        self.assertEqual(r.returncode,101,r.stderr)
+        self.assertEqual(argv,['test --workspace --locked --no-fail-fast'])
+        self.assertIn('test test_002_01_second ... ok',r.stdout)
+
 # A stand-in cargo whose test binary has host children writing to the inherited stderr while libtest writes its result
 # lines to stdout in pieces (`test X ... `, `ok`, newline: libtest's pretty formatter flushes each), as in M3QA-018: a
 # diagnostic before an unfinished line and one inside it. `HOH_FAKE_BUILD_ERROR` makes it a failed build instead.
