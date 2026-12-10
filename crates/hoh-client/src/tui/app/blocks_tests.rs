@@ -91,7 +91,8 @@ fn failure(kind: ReaderErrorKind, detail: &str) -> ReaderError {
 
 /// The public plain text of each fixture block: a first `X` and a last `X` that do not overlap, Chinese and a
 /// combining mark between them.
-const MESSAGE: &str = "X 中文 e\u{301} 消息正文\n第二行 X";
+// Three matches: with two, `n` and `N` both reach "the other one" whatever their direction.
+const MESSAGE: &str = "X 中文 e\u{301} 消息正文 X\n第二行 X";
 const TOOL: &str = "X 工具输出 a\u{308}\nline two X";
 const EVIDENCE: &str = "X evidence report 证据 X";
 
@@ -435,9 +436,12 @@ fn s5a_keys_drive_every_kind_through_the_registry_without_a_command() {
             .loaded_body(id)
             .unwrap_or_else(|| panic!("{id}: the body is loaded"))
             .to_owned();
-        let x1 = body.find('X').expect("first X");
-        let x2 = body.rfind('X').expect("last X");
-        assert!(x1 < x2, "{id}: two matches");
+        let matches: Vec<usize> = body.match_indices('X').map(|(at, _)| at).collect();
+        assert!(matches.len() >= 2, "{id}: two matches at least");
+        if i == 0 {
+            assert_eq!(matches.len(), 3, "{id}: three matches tell n from N");
+        }
+        let (x1, x2) = (matches[0], matches[1]);
         // Search X: the query field takes the text, the editor does not.
         app.key(key(KeyCode::Char('/')));
         assert_eq!(
