@@ -319,6 +319,7 @@ writer → 项目数据库，断言只读持久化的行与公开对象，不注
   Attempt 仍在运行，重试活动已提交且为 current，释放后 pi 以录制的 429 结束，Attempt 为 `FAILED`，失败原因是该错误的 provider
   类（`PERMANENT_EXTERNAL`，`adapter.turn_failed` 记同一类与错误正文），没有结束 gap（T11S1F-103）；在该处截断（`agent_settled` 之前 EOF）则 Attempt 失败，并落
   `native_stream_unfinished` gap。重试与 `agent_end` 都不算 settled。
+  同一原生流包含多回合时，settled 按当前回合记录：Claude 的 `system/init` 或 `system/turn_starting`、exec 的 `turn.started`、App Server 的 `turn/started`、Pi 的 `agent_start` 清除上一回合的 settled；当前回合尚未结束就 EOF 时仍落恰一条 `native_stream_unfinished`。各模式既有的回合结束判定不变，包括 Pi 的 Handled/State。
 - 旧补丁号列表之外的 claude 2.1.333 经自身验证后，其录制的读文件回合经真实链路落库；报告 0.171.0 的 codex（录制的 help 与
   App Server schema）照常运行，App Server 公开组 NOT_RUN（`schema_closed`），只落 `public_stream_unsupported` 诊断，正文含
   版本、transport 与用例名。
