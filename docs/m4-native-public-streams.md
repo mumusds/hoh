@@ -583,9 +583,8 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   的 `item/completed` 带结论；规范化器在其模式为 App Server、未被判为 unsupported 且受审键可读时才给结论（`judges`）。通道投递
   不计入结论：公开队列背压丢弃、队列关闭或登记丢失都不改变结论；队列关闭后，`judges()` 为真的规范化器仍逐帧判定
   （只为结论，其部件不再发布）。其他模式不再解析或规范化公开部件；所有模式照常交付原生帧、递增接收位置，计入
-  `frames_after_close`（S2BP-R-654）。不完整或不可解析的帧在读取器中记缺口，判定模式的结论为 `Withheld`（原因即该缺口）；
-  缩减帧同样记缺口，但只把 `Decided` 改为 `Withheld(native_frame_reduced)`，已有的 `Withheld` 原因和 `Repeated` 不变；
-  非判定模式没有结论。完成帧到达驱动的路径与各自取得结论的方式：
+  `frames_after_close`（S2BP-R-654）。不完整、不可解析或被缩减的帧在读取器中记缺口，其结论为
+  `Withheld`（原因即该缺口）。完成帧到达驱动的路径与各自取得结论的方式：
   1. 运行中的回合：读取器 → `Judged` → `drive` → `on_line` → `on_notification` → `on_turn_notification` → `final_text`，结论随帧。
   2. 回合 id 确认之前到达的本线程帧：连同结论暂存于 `early`，回合 id 确认后经路径 1 的 `on_notification` 处理。
   3. 回放（`replay_facts`，以及判定录制的 `drove`）：不经过进程。以读取器所用的同一构造函数（`Normalizer::admitted_coalescing`）

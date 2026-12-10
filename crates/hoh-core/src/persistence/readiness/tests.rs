@@ -376,3 +376,49 @@ async fn test_031_02_s8_content_gap_does_not_stop_ready_or_running_product_work(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn low10_ready01_m5_shared_spec_does_not_cross_run_task_boundaries() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = world(dir.path())?;
+    let conn = rusqlite::Connection::open(&path)?;
+    conn.execute_batch(
+        "INSERT INTO runs(run_id, project_id, spec_id, state, mode, revision, created_at) VALUES \
+         ('R2', 'p1', 's1', 'RUNNING', 'AUTO', 1, '2026-11-22T00:00:00Z'); \
+         INSERT INTO tasks(task_id, run_id, spec_id, state, revision, role, writer, created_seq) VALUES \
+         ('OTHER', 'R2', 's1', 'PENDING', 0, 'developer', 1, 4); \
+         INSERT INTO task_requirements(task_id, requirement_id, spec_id) VALUES ('OTHER', 'REQ-B1', 's1'); \
+         INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES \
+         ('p1', 'ev-plan-other', 'R2', 'plan.imported', json_object('run_id','R2','tasks',json_array( \
+         json_object('task_id','OTHER','paths',json_array('src/other')))), '2026-11-22T00:00:00Z');"
+    )?;
+    pass(&path, "s1", "sv")?;
+    assert!(store.settle_readiness("R").await?);
+    assert_eq!(
+        states(&path)?,
+        [
+            "OTHER PENDING -",
+            "TA READY -",
+            "TB BLOCKED READINESS_NOT_MET",
+            "TC PENDING -"
+        ]
+    );
+    assert_eq!(
+        texts(
+            &path,
+            "SELECT CAST(count(*) AS TEXT) FROM events WHERE kind = 'task.blocked' AND run_id = 'R2'"
+        )?,
+        ["0"]
+    );
+    // The sibling is genuinely unready; its own readiness step, and only that step, blocks it.
+    assert!(store.settle_readiness("R2").await?);
+    assert_eq!(states(&path)?[0], "OTHER BLOCKED READINESS_NOT_MET");
+    assert_eq!(
+        texts(
+            &path,
+            "SELECT run_id FROM events WHERE kind = 'task.blocked' AND json_extract(payload_json, '$.task_id') = 'OTHER'"
+        )?,
+        ["R2"]
+    );
+    Ok(())
+}
