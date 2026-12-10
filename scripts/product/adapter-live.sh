@@ -36,7 +36,8 @@
 # BLOCKED without claude, as root, or without pi or codex otherwise; its PASS counts only with the native sessions of
 # the agents its verdict says it bound.
 # The parent agent session's variables are removed first, as the protocol recorder does, so a nested run is a fresh
-# native session.
+# native session; each scenario gets no inherited HOH_* name but the HOH_LIVE_* ones (S2D-RCA-007; the removed names
+# are recorded in agent-snapshot.json, never their values).
 set -Eeuo pipefail
 # shellcheck source=scripts/product/m4shared.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/m4shared.sh"  # under the shared D4 measurement lock
@@ -50,7 +51,7 @@ unset AI_AGENT CLAUDECODE CLAUDE_PID CLAUDE_EFFORT CLAUDE_CODE_SESSION_ID CLAUDE
 # The snapshot C' and its binding to the candidate (decision 3), before any scenario and before HOH_CANDIDATE_FILE is
 # unset; agent-snapshot.json is written before PATH changes (decision 5).
 # Locate (no verify) and take LOCK_SH before bind's first verify (S2C-R-105).
-bound=0 snapshot="" lock="" removed="" livetmp=""
+bound=0 snapshot="" lock="" removed="" removed_hoh="" livetmp=""
 if located_out="$(python3 scripts/product/adapter_live.py locate --out "$out")"; then
   { read -r snapshot; read -r lock; } <<< "$located_out"
   mkdir -p "$(dirname -- "$lock")"
@@ -58,8 +59,9 @@ if located_out="$(python3 scripts/product/adapter_live.py locate --out "$out")";
   python3 scripts/product/adapter_live.py lock --fd 9
 fi
 if binding="$(python3 scripts/product/adapter_live.py bind --out "$out")"; then
-  # The third line (the names E-live removes) is empty when there are none: `read` then meets EOF.
-  { read -r snapshot; read -r lock; read -r removed || removed=""; } <<< "$binding"
+  # The third line (the names E-live removes) and the fourth (the inherited HOH_* names no scenario gets) are empty
+  # when there are none: `read` then meets EOF.
+  { read -r snapshot; read -r lock; read -r removed || removed=""; read -r removed_hoh || removed_hoh=""; } <<< "$binding"
   bound=1
 fi
 cleanup() {
@@ -138,6 +140,9 @@ live() {
       unset HOH_EVIDENCE_DIR HOH_CHECK_ID HOH_CANDIDATE_ID HOH_SPEC_SHA256 HOH_CANDIDATE_FILE HOH_CHECK_RECORD_ID
       # The snapshot's selection never reaches a native agent (S2D-F-101; the gate strips both too).
       unset HOH_AGENT_SNAPSHOT_ROOT HOH_AGENT_SNAPSHOT
+      # No other inherited HOH_* name either but the HOH_LIVE_* ones the scenarios read (S2D-RCA-007): bind lists them
+      # (names only, in agent-snapshot.json's env_removed_hoh).
+      for name in $removed_hoh; do unset "$name"; done
       if [[ "$agent" == publicstreams ]]; then
         # TEST-014-05 reads no HOH_LIVE_* but its output directory (S2D-R-404); its login records beside it.
         mkdir -p "$scenario/login-status"

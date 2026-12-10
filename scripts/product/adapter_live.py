@@ -8,8 +8,10 @@
         HOH_AGENT_SNAPSHOT is then ignored), else from HOH_AGENT_SNAPSHOT (a development self-test), else there is none.
         `tools/agent_snapshot.py verify` first, then the entry points; the candidate's block and its
         `probes.{claude,codex,pi}.path` against the verify result. Writes <dir>/agent-snapshot.json (the snapshot, the
-        binding, the user's PATH versions read from files only, the first verify) before PATH changes. Prints, one per
-        line: the snapshot path, its use lock, and the names of the inherited variables E-live removes. Exit 0 bound,
+        binding, the user's PATH versions read from files only, the first verify, the names E-live removes and the
+        inherited HOH_* names no scenario gets) before PATH changes. Prints, one per line: the snapshot path, its use
+        lock, the names of the inherited variables E-live removes, and the inherited HOH_* names but HOH_LIVE_* that
+        every scenario's environment drops (S2D-RCA-007). Exit 0 bound,
         3 BLOCKED (no agent snapshot for this check), 1 FAIL (agent_snapshot_modified,
         agent_snapshot_candidate_mismatch); the reason is in agent-snapshot.json.
 
@@ -92,6 +94,12 @@ def preflight(out: Path, tmpdir: str) -> int:
 def removed_names(env: dict) -> list[str]:
     return sorted(n for n in env if (n.startswith('PI_') and n not in KEPT) or n.startswith('CODEX_MANAGED_')
                   or n in REMOVED_EXACT)
+
+def removed_hoh_names(env: dict) -> list[str]:
+    """The inherited HOH_* names a scenario does not read (S2D-RCA-007): every one but the HOH_LIVE_* names the
+    scenarios read. A development session's own (its project root, its measurement and fault paths) and the check's
+    (removed by name as well) never reach a live test, its inner host or the agents it starts."""
+    return sorted(n for n in env if n.startswith('HOH_') and not n.startswith('HOH_LIVE_'))
 
 # ---------------------------------------------------------------- the user's PATH (decision 5: files only)
 
@@ -207,7 +215,8 @@ def locate(env: dict) -> int:
 def bind(out: Path, env: dict) -> int:
     path, binding, probes, why = chosen(env)
     record = {'binding': binding, 'snapshot': None, 'user_path': {a: user_version(a, env.get('PATH', '')) for a in AGENTS},
-              'env_removed': removed_names(env), 'verify': {'before': None, 'after': None}, 'result': None}
+              'env_removed': removed_names(env), 'env_removed_hoh': removed_hoh_names(env),
+              'verify': {'before': None, 'after': None}, 'result': None}
     code = 0
     if path is None:
         record['result'] = {'status': 'BLOCKED', 'reason': f'no agent snapshot for this check: {why}'}
@@ -245,6 +254,7 @@ def bind(out: Path, env: dict) -> int:
         print(snap)
         print(snap.parent / '.locks' / f"{record['snapshot']['snapshot_id']}.lock")
         print(' '.join(record['env_removed']))
+        print(' '.join(record['env_removed_hoh']))
     else:
         print(f"adapter-live: {record['result']['status']}: {record['result']['reason']}", file=sys.stderr)
     return code
