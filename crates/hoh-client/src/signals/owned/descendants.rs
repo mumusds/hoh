@@ -43,15 +43,10 @@ impl Proc for RealProc {
     }
 }
 
-/// Every process /proc shows, and whether it was read whole: a /proc that cannot be listed, or a process's stat that
-/// cannot be read for another reason than its being gone, leaves the table incomplete (CLT-1200). A refused stat (a
-/// /proc mounted with hidepid) is such a reason, whoever owns the process: a setuid descendant's directory is root's,
-/// yet doctor may signal it (CLT-1353, CLN4-150).
-fn table() -> (Vec<Seen>, bool) {
-    table_with(&RealProc)
-}
-
-/// [`table`] from `proc`.
+/// Every process the /proc `proc` shows, and whether it was read whole: a /proc that cannot be listed, or a process's
+/// stat that cannot be read for another reason than its being gone, leaves the table incomplete (CLT-1200). A refused
+/// stat (a /proc mounted with hidepid) is such a reason, whoever owns the process: a setuid descendant's directory is
+/// root's, yet doctor may signal it (CLT-1353, CLN4-150).
 fn table_with(proc: &dyn Proc) -> (Vec<Seen>, bool) {
     let Ok(pids) = proc.pids() else {
         return (Vec::new(), false);
@@ -126,6 +121,17 @@ pub struct Swept {
 /// Kill every descendant of `root` found alive, scanning again until one whole, complete scan finds none alive or `end`
 /// has come.
 pub fn sweep(root: u32, end: Instant) -> Swept {
+    sweep_with(root, end, &RealProc, hoh_agents::identity::start_id)
+}
+
+/// [`sweep`] over the /proc `proc` shows, each held process's start time read by `start_id` (a test's seam: a read
+/// during which the process is reaped).
+fn sweep_with(
+    root: u32,
+    end: Instant,
+    proc: &dyn Proc,
+    start_id: impl Fn(u32) -> std::io::Result<Option<String>>,
+) -> Swept {
     // Those killed, by the pidfd the kill went through while it has not ended: one whose pidfd is readable has ended,
     // its pidfd is let go at once, and its number seen again belongs to another process.
     let mut killed: Vec<(u32, String, Option<OwnedFd>)> = Vec::new();
@@ -137,7 +143,7 @@ pub fn sweep(root: u32, end: Instant) -> Swept {
                 *pidfd = None;
             }
         }
-        let (table, mut complete) = table();
+        let (table, mut complete) = table_with(proc);
         // Where a test holds a scan between its table and its looks at the processes in it (debug builds only).
         crate::debug_hold::at("sweep-scanned");
         let mut alive = Vec::new();
@@ -179,7 +185,7 @@ pub fn sweep(root: u32, end: Instant) -> Swept {
             // Its start time read once the pidfd is held: the same one names the process seen (a number goes to
             // another process only once its holder is reaped). Another one, or none, is left to the next scan; one that
             // cannot be read leaves this scan incomplete.
-            match hoh_agents::identity::start_id(seen.pid) {
+            match start_id(seen.pid) {
                 Ok(Some(start)) if start == seen.start => {}
                 Ok(_) => continue,
                 Err(_) => {
@@ -208,6 +214,143 @@ pub fn sweep(root: u32, end: Instant) -> Swept {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::io;
+    use std::process::{Child, Command, Stdio};
+
+    type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// A /proc that lists the pids in `rows` as children of `root`, each with its real stat but that parent. The rows
+    /// are changed between scans, as a later table shows what a process forked as it exited; the scans are counted.
+    struct Under {
+        root: u32,
+        rows: RefCell<Vec<u32>>,
+        scans: Cell<u32>,
+    }
+
+    impl Proc for Under {
+        fn pids(&self) -> io::Result<Vec<io::Result<u32>>> {
+            self.scans.set(self.scans.get() + 1);
+            Ok(self.rows.borrow().iter().map(|pid| Ok(*pid)).collect())
+        }
+
+        fn stat(&self, pid: u32) -> io::Result<Vec<u8>> {
+            let real = std::fs::read(format!("/proc/{pid}/stat"))?;
+            let at = real
+                .iter()
+                .rposition(|&b| b == b')')
+                .map(|at| at + 1)
+                .ok_or_else(|| io::Error::other("no command name"))?;
+            let mut fields: Vec<String> = std::str::from_utf8(&real[at..])
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            fields[1] = self.root.to_string();
+            let mut line = real[..at].to_vec();
+            line.push(b' ');
+            line.extend(fields.join(" ").as_bytes());
+            Ok(line)
+        }
+    }
+
+    /// A child of this process that ends once the pipe is closed (its handle dropped: on an early error too).
+    fn piped() -> io::Result<Child> {
+        Command::new("sh")
+            .args(["-c", "read -r x"])
+            .stdin(Stdio::piped())
+            .spawn()
+    }
+
+    /// Whether process `pid` has ended: gone from /proc, or a zombie there.
+    fn ended(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_some_and(|state| state == "Z" || state == "X")
+        })
+    }
+
+    #[test]
+    fn a_descendant_reaped_as_its_start_time_was_read_keeps_the_sweep_open_for_what_it_forked() -> R
+    {
+        // FLAKE33-R-100 (CLT-1451, FLAKE-33): the scan's table shows the descendant D alone. During the read of its
+        // start time (its pidfd already held) another process, its parent, reaps it, so the read finds no entry (ESRCH:
+        // the task was released since the lookup), and the child G it forked as it exited, re-parented to the root, is in
+        // no table but a later one. The scan saw D go, so it is not the one to end the sweep: the next scan finds G and
+        // ends it. Before, no entry was left to "the next scan", which never came: the sweep ended clean and G outlived it.
+        let d = piped()?;
+        let mut g = piped()?;
+        let (d_pid, g_pid) = (d.id(), g.id());
+        let root = std::process::id();
+        let under = Under {
+            root,
+            rows: RefCell::new(vec![d_pid]),
+            scans: Cell::new(0),
+        };
+        let d = RefCell::new(d);
+        let left = sweep_with(
+            root,
+            Instant::now() + Duration::from_secs(5),
+            &under,
+            |pid| {
+                if pid == d_pid {
+                    let mut d = d.borrow_mut();
+                    d.kill()?;
+                    d.wait()?;
+                    // The later table: G, whose parent D was, is the root's now.
+                    *under.rows.borrow_mut() = vec![g_pid];
+                }
+                hoh_agents::identity::start_id(pid)
+            },
+        );
+        let ended = ended(g_pid);
+        let _ = g.kill();
+        let _ = g.wait();
+        assert!(
+            ended,
+            "what the reaped descendant forked after its table was read outlived the sweep: {left:?}"
+        );
+        assert_eq!(left, Swept::default());
+        assert!(
+            under.scans.get() >= 2,
+            "the scan that saw the reap ended the sweep: {} scans",
+            under.scans.get()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_descendant_proc_has_no_entry_for_is_not_confirmed_and_gets_no_signal() -> R {
+        // M2T06R-800 through the sweep (FLAKE33-R-100): no entry alone proves nothing (/proc can hide a live process).
+        // The pidfd held says its process not reaped, so the descendant cannot be confirmed: the scan is incomplete and
+        // names it alive, as a start time that cannot be read leaves it, and it gets no signal.
+        let mut d = piped()?;
+        let pid = d.id();
+        let root = std::process::id();
+        let under = Under {
+            root,
+            rows: RefCell::new(vec![pid]),
+            scans: Cell::new(0),
+        };
+        let left = sweep_with(root, Instant::now(), &under, |_| Ok(None));
+        let alive = !ended(pid);
+        let _ = d.kill();
+        let _ = d.wait();
+        assert!(
+            alive,
+            "a descendant that could not be confirmed was signalled"
+        );
+        assert_eq!(
+            left,
+            Swept {
+                alive: vec![pid],
+                incomplete: true,
+            },
+            "no entry was left to the next scan to tell"
+        );
+        Ok(())
+    }
 
     /// A /proc of a few processes, `(pid, parent, owner uid)` each (the uid names the case; the sweep does not read it); the stat of each pid in `denied` is refused with
     /// its error number (EPERM or EACCES, as a /proc mounted with hidepid answers for another user's process).
