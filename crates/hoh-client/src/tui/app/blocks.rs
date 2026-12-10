@@ -315,6 +315,64 @@ pub(crate) enum JobDone {
     },
 }
 
+#[cfg(test)]
+impl Job {
+    /// The block a job is for (tests).
+    pub(crate) fn block_id(&self) -> &str {
+        match self {
+            Job::Resolve { block_id, .. } | Job::Copy { block_id, .. } => block_id,
+        }
+    }
+
+    /// The block version a job is for; a copy names none (tests).
+    pub(crate) fn seq(&self) -> Option<u64> {
+        match self {
+            Job::Resolve { seq, .. } => Some(*seq),
+            Job::Copy { .. } => None,
+        }
+    }
+
+    /// The answer `run_job` gives a resolution job, with `result` (tests).
+    pub(crate) fn resolved(
+        &self,
+        result: Result<(Vec<Piece>, Vec<String>), ReaderError>,
+    ) -> JobDone {
+        match self {
+            Job::Resolve { block_id, seq, .. } => JobDone::Resolved {
+                block_id: block_id.clone(),
+                seq: *seq,
+                result,
+            },
+            Job::Copy { .. } => panic!("a copy is not resolved: {self:?}"),
+        }
+    }
+
+    /// The answer `run_job` gives a copy job, with `lines` (tests).
+    pub(crate) fn copied(&self, lines: Vec<String>) -> JobDone {
+        match self {
+            Job::Copy { block_id, .. } => JobDone::Copied {
+                block_id: block_id.clone(),
+                lines,
+            },
+            Job::Resolve { .. } => panic!("a resolution is not a copy: {self:?}"),
+        }
+    }
+}
+
+/// What the blocks hold besides the list's own descriptors (tests, DC-T05S5A-FIX1 rule 3).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// Blocks with a fact.
+    pub(crate) facts: usize,
+    /// Descriptors in the bounded list.
+    pub(crate) descriptors: usize,
+    /// Bodies bound in the page reader, one per block version.
+    pub(crate) versions: usize,
+    /// Bytes held: inline text of the facts and of the reader's bindings, and every loaded body.
+    pub(crate) bytes: usize,
+}
+
 #[derive(Debug, Clone)]
 struct Fact {
     kind: BlockKind,
@@ -474,6 +532,42 @@ impl Blocks {
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.list.in_flight().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> Held {
+        let inline = |pieces: &mut dyn Iterator<Item = &Piece>| -> usize {
+            pieces
+                .map(|p| match p {
+                    Piece::Text { text, .. } => text.len(),
+                    Piece::Segment(_) => 0,
+                })
+                .sum()
+        };
+        let facts: usize = self
+            .facts
+            .values()
+            .map(|f| inline(&mut f.pieces.values()))
+            .sum();
+        let bound: usize = self
+            .list
+            .reader()
+            .bodies
+            .values()
+            .map(|pieces| inline(&mut pieces.iter()))
+            .sum();
+        let loaded: usize = self
+            .facts
+            .keys()
+            .filter_map(|id| self.list.state().loaded_body(id))
+            .map(str::len)
+            .sum();
+        Held {
+            facts: self.facts.len(),
+            descriptors: self.list.descriptor_count(),
+            versions: self.list.reader().bodies.len(),
+            bytes: facts + bound + loaded,
+        }
     }
 
     /// The notices owed to the transcript (clamps, an unrecoverable block), taken once.
