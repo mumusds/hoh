@@ -8412,11 +8412,13 @@ def s1_chains():
             for i in range(100)]
     return chains,reference,errors,inputs
 
+S1_RUNS=[f'run-{i}' for i in range(100)]   # the fixture Runs of the manifest's readback (s1_chains' input pages)
+
 class T10S1Paging(unittest.TestCase):
     """Clause (4), paging: <= limit, <= 256 KiB, H fixed, seq complete against the reference, error codes, inputs."""
-    def judge(self,chains,reference,errors,inputs,truncated=False):
+    def judge(self,chains,reference,errors,inputs,truncated=False,runs=S1_RUNS):
         import scale_judge
-        return scale_judge.paging_clause(chains,reference,errors,inputs,truncated)
+        return scale_judge.paging_clause(chains,reference,errors,inputs,truncated,runs)
     def test_s1_paging_passes_a_complete_chain_set(self):
         got=self.judge(*s1_chains())
         self.assertEqual(got['status'],'PASS',got)
@@ -9438,5 +9440,52 @@ class T10S1Deadlines(unittest.TestCase):
         answered=[s['end_ns'] for s in p.samples]
         self.assertTrue(answered)
         self.assertLessEqual(max(answered),int(b.end*1e9),(max(answered),b.end))
+
+# ---- M4-T10 S1 fix round 1: _ready and paging (T10S1-R-202). ----
+class T10S1ReadyFailures(unittest.TestCase):
+    """T10S1-R-202: a failed inputs or error-case request of the ready part is recorded (path, error) and leaves the part
+    not done, so clauses (4) and (5) count as cut short; the paging clause needs exactly one input page per fixture Run
+    of the manifest's readback (the count from the readback, never a literal). Synthetic host."""
+    REGISTER=T10S1Probe.REGISTER;golden=T10S1Probe.golden
+    def bare(self,fake):
+        import scale_probe
+        from deadline import now
+        return scale_probe.Probe(now()+1000,fake.readback(),golden=self.golden())
+    def ready(self,fake):
+        import scale_judge
+        from unittest import mock
+        p=self.bare(fake);fake.rebuilding=False
+        with mock.patch.object(scale_judge,'QUERY_MIN_SAMPLES',5):p.ready(fake.host,True)
+        return p
+    def test_s1_a_failed_inputs_request_is_recorded_and_cuts_the_part_short(self):
+        import scale_probe
+        fake=S1FakeHost(self);fake.drop={'/v1/runs/run-2/inputs'}
+        p=self.ready(fake)
+        self.assertEqual([(f['part'],f['path'].split('?')[0]) for f in p.failures],[('ready','/v1/runs/run-2/inputs')],p.failures)
+        self.assertTrue(p.failures[0]['error'])
+        self.assertEqual([i['run_id'] for i in p.inputs],['run-1'])
+        raw=json.loads(json.dumps(p.raw()));raw['probe.json']['ran']={k:True for k in raw['probe.json']['ran']}
+        raw['probe.json']['done']['stopped']=True
+        got=scale_probe.clauses(raw)
+        self.assertEqual((got['paging']['reason'],got['query_p95']['reason']),('PROBE_TRUNCATED','PROBE_TRUNCATED'))
+    def test_s1_a_failed_error_case_request_is_recorded(self):
+        fake=S1FakeHost(self);fake.drop={'/v1/timeline'}
+        p=self.ready(fake)
+        self.assertEqual([(f['part'],f['path']) for f in p.failures],[('ready','/v1/timeline?limit=0')],p.failures)
+        self.assertEqual(p.inputs,[])
+    def test_s1_the_probe_pages_the_inputs_of_every_fixture_run(self):
+        fake=S1FakeHost(self);p=self.ready(fake)
+        self.assertEqual([i['run_id'] for i in p.inputs],[f'run-{r}' for r in range(1,7)])
+        self.assertEqual(p.failures,[])
+    def test_s1_paging_needs_one_input_page_per_fixture_run(self):
+        import scale_judge
+        chains,ref,errors,inputs=s1_chains()
+        self.assertEqual(scale_judge.paging_clause(chains,ref,errors,inputs,False,S1_RUNS)['status'],'PASS')
+        for runs in (S1_RUNS+['run-100'],S1_RUNS[1:],S1_RUNS+['run-0'],[],None):
+            got=scale_judge.paging_clause(chains,ref,errors,inputs,False,runs)
+            self.assertEqual(got['reason'],'PAGING_INPUTS',runs and len(runs))
+        for pages in (inputs[:1],inputs[:20],inputs+inputs[:1]):
+            got=scale_judge.paging_clause(chains,ref,errors,pages,False,S1_RUNS)
+            self.assertEqual(got['reason'],'PAGING_INPUTS',len(pages))
 
 if __name__=='__main__':unittest.main()
