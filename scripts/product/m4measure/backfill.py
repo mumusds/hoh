@@ -660,9 +660,12 @@ def release_phase(evidence, limit_s, say):
         summary['detail'] = f'{type(exc).__name__}: {exc}'[-2000:]
         raise
     finally:
-        if probe is not None:
-            try:
-                scale_probe.finish(evidence, probe)
-            except Exception as exc:   # S1 records only (Q11): the scale record never changes the phase
-                scale_probe.failed(evidence, exc)
-        collect.bound_json(evidence, evidence / 'm4/backfill/phase.json', {'backfill_phase': summary})
+        # R-109: phase.json is written whatever the scale record's two writes do.
+        try:
+            if probe is not None:
+                try:
+                    scale_probe.finish(evidence, probe)
+                except Exception as exc:   # S1 records only (Q11): the scale record never changes the phase
+                    scale_probe.failed(evidence, exc)
+        finally:
+            collect.bound_json(evidence, evidence / 'm4/backfill/phase.json', {'backfill_phase': summary})
