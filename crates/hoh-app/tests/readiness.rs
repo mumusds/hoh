@@ -519,3 +519,55 @@ async fn test_031_04_a_review_pass_does_not_wake_a_run_blocked_for_authenticatio
     host.shutdown().await;
     outcome
 }
+
+/// READY01-R-002 / READY01-F4: a review PASS releases readiness, not an unavailable Commander's outstanding decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_031_04_low10_review_pass_preserves_commander_unavailable() -> R {
+    let world = World::new()?;
+    let (run, ta, spec, host) = parked(&world, None, |run, _| {
+        format!(
+            "UPDATE role_bindings SET state = 'BLOCKED', blocked_reason = 'AGENT_UNAVAILABLE' \
+             WHERE run_id = '{run}' AND role = 'commander'; \
+             INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES \
+             (:p, 'low10-critical', '{run}', 'issue.opened', \
+             json_object('issue_id','low10-I1','severity','critical','fingerprint','low10-critical'), \
+             '2026-12-07T00:00:00Z');"
+        )
+    }).await?;
+    let outcome = async {
+        let parked = "BLOCKED [\"COMMANDER_UNAVAILABLE\"]";
+        world.until(&format!("SELECT state || ' ' || blocked_reasons_json FROM runs WHERE run_id = '{run}'"), parked, WAIT).await?;
+        world.review_spec(&spec)?;
+        world.until(&format!("SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'task.unblocked' AND json_extract(payload_json, '$.task_id') = '{ta}'"), "1", WAIT).await?;
+        stays(&world, &run, &ta, parked).await?;
+        assert_eq!(task_state(&world, &ta)?, "READY -");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }.await;
+    host.shutdown().await;
+    outcome
+}
+
+/// READY01-R-002 / READY01-F4: a review PASS cannot make a role with missing capabilities dispatchable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_031_04_low10_review_pass_preserves_blocked_capability() -> R {
+    let world = World::new()?;
+    let (run, ta, spec, host) = parked(&world, None, |run, spec| {
+        format!(
+            "UPDATE role_bindings SET state = 'BLOCKED', blocked_reason = 'BLOCKED_CAPABILITY' \
+             WHERE run_id = '{run}' AND role = 'developer'; {}",
+            blocked_task(run, spec, &format!("{run}-TB"), 2, "BLOCKED_CAPABILITY")
+        )
+    })
+    .await?;
+    let outcome = async {
+        let parked = "BLOCKED [\"BLOCKED_CAPABILITY\"]";
+        world.until(&format!("SELECT state || ' ' || blocked_reasons_json FROM runs WHERE run_id = '{run}'"), parked, WAIT).await?;
+        world.review_spec(&spec)?;
+        world.until(&format!("SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'task.unblocked' AND json_extract(payload_json, '$.task_id') = '{ta}'"), "1", WAIT).await?;
+        stays(&world, &run, &ta, parked).await?;
+        assert_eq!(task_state(&world, &ta)?, "BLOCKED BLOCKED_CAPABILITY");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }.await;
+    host.shutdown().await;
+    outcome
+}

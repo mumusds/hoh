@@ -503,6 +503,12 @@ fn failed_start_registers_nothing(
         "the start did not fail"
     );
     let other = meanwhile()?;
+    if let Some(other) = &other {
+        assert!(
+            registered(other.id()).is_some(),
+            "FLAKE30-R-001: the concurrent start must be registered before the negative check"
+        );
+    }
     let nothing = registrations()
         .iter()
         .all(|r| r.owner.as_deref() != Some(FAILED_START_OWNER));
@@ -529,6 +535,36 @@ fn a_failed_start_is_judged_by_its_own_registrations_while_another_start_registe
     assert!(
         nothing,
         "another test's start was taken for the failed start's registration"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_direct_child_registers_its_explicit_owner_until_wait() -> R {
+    // FLAKE30-R-002: the failed-start negative is meaningful only if this same path preserves an explicit owner.
+    let mut child = Direct::plain().child(
+        Command::new("sh")
+            .args(["-c", "exit 0"])
+            .env(OWNER_ENV, "p/low10-direct-child"),
+    )?;
+    let pid = child.id();
+    let entry = registered(pid);
+    let expected_start = start_ticks(pid);
+    // Reap before asserting, including with the registration/owner mutants.
+    let status = child.wait()?;
+    assert!(status.success());
+    let entry = entry.ok_or("the direct child was not registered")?;
+    assert!(
+        entry.owner.as_deref() == Some("p/low10-direct-child"),
+        "explicit owner missing"
+    );
+    assert!(
+        entry.start.is_some() && entry.start == expected_start,
+        "start identity missing"
+    );
+    assert!(
+        registered(pid).is_none(),
+        "wait must consume the registration"
     );
     Ok(())
 }
