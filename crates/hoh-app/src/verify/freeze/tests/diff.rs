@@ -16,7 +16,7 @@ impl hoh_core::persistence::FaultHooks for Room {
 
 // Fixture authority rows and independent observations, never a product SQL path.
 #[cfg(test)]
-mod db {
+mod tests {
     use super::*;
     pub(super) fn seed(root: &Path) -> R {
         let script = r#"
@@ -88,7 +88,7 @@ async fn world(min_free_bytes: u64) -> R<(tempfile::TempDir, Store, Arc<Room>)> 
     store
         .ensure_project("P", dir.path().to_str().ok_or("root")?)
         .await?;
-    db::seed(dir.path())?;
+    tests::seed(dir.path())?;
     Ok((dir, store, room))
 }
 
@@ -150,11 +150,11 @@ async fn frozen_diff_is_cumulative_from_every_task_of_the_run() -> R {
     let (dir, store, _) = world(64 << 20).await?;
     let root = dir.path();
     let base = head(root)?;
-    db::start(root, "other", "unrelated", Some(&"f".repeat(40)))?;
-    db::start(root, "R", "first", Some(&base))?;
+    tests::start(root, "other", "unrelated", Some(&"f".repeat(40)))?;
+    tests::start(root, "R", "first", Some(&base))?;
     commit(root, "first.rs", b"first task\n")?;
     let middle = head(root)?;
-    db::start(root, "R", "second", Some(&middle))?;
+    tests::start(root, "R", "second", Some(&middle))?;
     commit(root, "second.rs", b"second task\nsecond line\n")?;
     let event = frozen(&store, root).await?;
     assert_eq!(
@@ -206,7 +206,7 @@ async fn frozen_diff_has_explicit_no_base_without_a_writer_start() -> R {
 #[tokio::test]
 async fn frozen_diff_uses_empty_tree_for_a_writer_started_before_the_first_commit() -> R {
     let (dir, store, _) = world(64 << 20).await?;
-    db::start(dir.path(), "R", "initial", None)?;
+    tests::start(dir.path(), "R", "initial", None)?;
     let event = frozen(&store, dir.path()).await?;
     let empty = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     assert_eq!(event["diff_base"], empty);
@@ -232,7 +232,7 @@ async fn frozen_diff_uses_empty_tree_for_a_writer_started_before_the_first_commi
 async fn frozen_binary_source_patch_is_a_text_object() -> R {
     let (dir, store, _) = world(64 << 20).await?;
     let base = head(dir.path())?;
-    db::start(dir.path(), "R", "binary", Some(&base))?;
+    tests::start(dir.path(), "R", "binary", Some(&base))?;
     commit(dir.path(), "binary.bin", &[0, 255, 1, 2, 0, 128])?;
     let event = frozen(&store, dir.path()).await?;
     let (artifact, bytes) = patch(&event, dir.path())?;
@@ -258,7 +258,7 @@ async fn frozen_binary_source_patch_is_a_text_object() -> R {
 #[tokio::test]
 async fn frozen_diff_git_failure_keeps_the_candidate_and_cleans_staging() -> R {
     let (dir, store, _) = world(64 << 20).await?;
-    db::start(dir.path(), "R", "invalid-base", Some(&"f".repeat(40)))?;
+    tests::start(dir.path(), "R", "invalid-base", Some(&"f".repeat(40)))?;
     let event = frozen(&store, dir.path()).await?;
     assert_eq!(event["diff_reason"], "git_failed");
     assert_eq!(event["diff"], Value::Null);
@@ -271,7 +271,7 @@ async fn frozen_diff_budget_uses_nondefault_floor_and_cleans_partial_output() ->
     let floor = 64 << 20;
     let (dir, store, room) = world(floor).await?;
     let base = head(dir.path())?;
-    db::start(dir.path(), "R", "budget", Some(&base))?;
+    tests::start(dir.path(), "R", "budget", Some(&base))?;
     commit(dir.path(), "large.txt", &b"large diff line\n".repeat(1000))?;
     // Freeze prerequisites already have canonical objects; only the optional diff needs new space.
     drop(prepare_job(

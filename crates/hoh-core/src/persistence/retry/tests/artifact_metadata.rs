@@ -204,12 +204,7 @@ async fn recovered_effect_fills_either_missing_kind_from_registration() -> R {
         let (store, path, attempt) = running(&dir).await?;
         let row = published(dir.path(), b"registered before crash", "text")?;
         // This fixture represents a registration committed before the crash (also in release libtests).
-        {
-            let mut conn = Connection::open(&path)?;
-            let tx = conn.transaction()?;
-            crate::persistence::runner::register(&tx, std::slice::from_ref(&row))?;
-            tx.commit()?;
-        }
+        register_before_crash(&path, &row)?;
         let mut historical = row.json();
         historical
             .as_object_mut()
