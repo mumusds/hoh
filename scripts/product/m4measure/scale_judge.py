@@ -286,6 +286,35 @@ def backfill_clause(phase, clones, fixture_readback, control):
                   heads={'rows': tasks, 'histogram': {n: clones[n].get('heads_histogram') for n in CLONES}})
 
 
+
+
+def workspace_git_read(argv) -> bool:
+    """Whether `argv` is exactly one of the cancel workspace record's git reads (ruling G1)."""
+    if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv) or tuple(argv[:4]) != GIT_PREFIX:
+        return False
+    rest = tuple(argv[4:])
+    return rest in WORKSPACE_GIT_READS or (len(rest) == 5 and rest[:4] == WORKSPACE_GIT_DIFF
+                                           and OBJECT_ID.fullmatch(rest[4]) is not None)
+
+
+def _command(sequence, op, run):
+    """The tries of a Pause/Cancel command: (index of the accepted try, answers) when they are exactly a 202, or one
+    409 STALE_REVISION and then a 202 at the revision a getRun of the Run read between them (ruling G2); else
+    (None, answers)."""
+    tries = [i for i, e in enumerate(sequence) if e['op'] == op]
+    answers = [[sequence[i]['status'], sequence[i]['code']] for i in tries]
+    if not tries or any(sequence[i]['run_id'] != run for i in tries):
+        return None, answers
+    if len(tries) == 1 and sequence[tries[0]]['status'] == 202:
+        return tries[0], answers
+    if len(tries) == 2 and (sequence[tries[0]]['status'], sequence[tries[0]]['code']) == STALE \
+            and sequence[tries[1]]['status'] == 202:
+        reads = [e for e in sequence[tries[0] + 1:tries[1]] if e['op'] == 'getRun' and e['run_id'] == run]
+        if reads and _int(reads[-1]['revision']) and sequence[tries[1]]['expected_revision'] == reads[-1]['revision']:
+            return tries[1], answers
+    return None, answers
+
+
 @_guard
 def rebuild_control_clause(sequence, persisted, children):
     """Clause (3). `sequence`: the probes in the order they were answered, each {op, status, code, details_reason,
@@ -298,7 +327,69 @@ def rebuild_control_clause(sequence, persisted, children):
     state, commands: [[kind, command_id]], tasks, attempts, sessions, leases}. `children`: the watch of the host's
     processes in the window {watched, polls, procs: [{pid, start_time, argv, ended}]} (ruling G1: every one a
     workspace git read, ended before the host's stop; listed in the result)."""
-    raise NotImplementedError('M4-T10 S1 clause (3)')
+    if not isinstance(sequence, list) or not sequence or not isinstance(persisted, dict) \
+            or not isinstance(children, dict):
+        return result('FAIL', 'OBSERVATION_INVALID', error='no sequence, persisted or children facts')
+    ops = [e['op'] for e in sequence]
+    if any(op not in ('getRun',) + COMMANDS + PAGING_OPS for op in ops):
+        return result('FAIL', 'OBSERVATION_INVALID', error='unknown op')
+    starts = [i for i, op in enumerate(ops) if op == 'StartRun']
+    run = sequence[starts[0]]['run_id'] if len(starts) == 1 else None
+    if len(starts) != 1 or sequence[starts[0]]['status'] != 202 or not isinstance(run, str) or not run:
+        return result('FAIL', 'CONTROL_STATUS', op='StartRun',
+                      answers=[[sequence[i]['status'], sequence[i]['code']] for i in starts])
+    accepted = {'StartRun': starts[0]}
+    for op in ('PauseRun', 'CancelRun'):
+        index, answers = _command(sequence, op, run)
+        if index is None:
+            return result('FAIL', 'CONTROL_STATUS', op=op, answers=answers)
+        accepted[op] = index
+    first_cancel = ops.index('CancelRun')
+    if not accepted['StartRun'] < accepted['PauseRun'] < first_cancel:
+        return result('FAIL', 'CONTROL_STATUS', why='command order', ops=ops)
+    reads = [e for e in sequence[accepted['PauseRun'] + 1:first_cancel] if e['op'] == 'getRun' and e['run_id'] == run]
+    settled = bool(reads) and _int(reads[0]['revision']) and _int(reads[-1]['revision']) \
+        and (reads[-1]['state'] == 'PAUSED' or reads[-1]['revision'] > reads[0]['revision'])
+    if not settled or sequence[first_cancel]['expected_revision'] != reads[-1]['revision']:
+        return result('FAIL', 'CONTROL_CANCEL_UNSETTLED', reads=[[e['state'], e['revision']] for e in reads][-5:],
+                      cancel_revision=sequence[first_cancel]['expected_revision'])
+    opened = [i for i, e in enumerate(sequence) if e['op'] == 'getRun' and e['index_status'] == REBUILDING]
+    if not opened or opened[0] > accepted['StartRun'] or opened[-1] < accepted['CancelRun']:
+        return result('FAIL', 'REBUILD_WINDOW_MISSED', getrun_rebuilding=opened, start=accepted['StartRun'],
+                      cancel=accepted['CancelRun'])
+    window = sequence[opened[0]:opened[-1] + 1]
+    for e in window:
+        if e['op'] == 'getRun' and (e['status'] != 200 or e['index_status'] != REBUILDING):
+            return result('FAIL', 'GETRUN_STATUS', http_status=e['status'], index_status=e['index_status'])
+    for op in PAGING_OPS:
+        pages = [e for e in window if e['op'] == op]
+        if not pages:
+            return result('FAIL', 'PAGING_STATUS', op=op, why='not probed during the rebuild')
+        for e in pages:
+            if (e['status'], e['code'], e['details_reason']) != (503, 'DB_BUSY', 'index_rebuilding'):
+                return result('FAIL', 'PAGING_STATUS', op=op, http_status=e['status'], code=e['code'],
+                              details_reason=e['details_reason'])
+    ids = {tuple(c) for c in persisted['commands']}
+    if persisted['run_id'] != run or persisted['state'] not in CONTROL_STATES \
+            or any((op, sequence[accepted[op]]['command_id']) not in ids for op in ('PauseRun', 'CancelRun')):
+        return result('FAIL', 'CONTROL_NOT_PERSISTED', run_id=run, state=persisted['state'],
+                      commands=sorted(ids)[:10])
+    rows = {k: persisted[k] for k in DISPATCH_ROWS}
+    if any(not _int(v) or v != 0 for v in rows.values()):
+        return result('FAIL', 'CONTROL_DISPATCHED', run_id=run, rows=rows)
+    procs = children['procs']
+    if children['watched'] is not True or not _int(children['polls']) or children['polls'] < 1 \
+            or not isinstance(procs, list):
+        return result('FAIL', 'OBSERVATION_INVALID', error='the host children were not watched')
+    listed = [{'pid': c['pid'], 'start_time': c['start_time'], 'argv': c['argv'], 'ended': c['ended']} for c in procs]
+    for c in listed:
+        if not workspace_git_read(c['argv']) or c['ended'] is not True:
+            return result('FAIL', 'CONTROL_CHILD', child=c)
+    return result('PASS', run_id=run, state=persisted['state'], window=len(window), children=listed)
+
+
+def _identity(value):
+    return judge._identity(value)
 
 
 @_guard
@@ -308,7 +399,33 @@ def query_p95_clause(samples, ready, timer, host, truncated):
     {index_status, end_ns}; `timer`: the orchestrator's declared {pid, start_time}; `host`: the host's; `truncated`:
     the probe hit its cap (Q15: never a PASS on fewer samples). Per (filter, limit) >= 100 samples, all 200, each
     started after the ready getRun ended, p95 (judge.p95, nearest rank) <= 500 ms."""
-    raise NotImplementedError('M4-T10 S1 clause (5)')
+    if truncated is not False:
+        return result('FAIL', 'PROBE_TRUNCATED')
+    if not isinstance(ready, dict) or not isinstance(ready.get('index_status'), dict) \
+            or ready['index_status'].get('state') != 'ready' or not _int(ready.get('end_ns')):
+        return result('FAIL', 'QUERY_BEFORE_READY', why='no ready getRun')
+    declared, own = _identity(timer), _identity(host)
+    if declared is None or own is None or declared == own:
+        return result('FAIL', 'CLOCK_SOURCE', why='timer identity')
+    latencies = {(f, n): [] for f in FILTERS for n in LIMITS}
+    for index, s in enumerate(samples):
+        if any(not _int(s[k]) for k in ('start_ns', 'end_ns', 'latency_ns')) or s['end_ns'] < s['start_ns'] \
+                or s['latency_ns'] != s['end_ns'] - s['start_ns'] or (s['filter'], s['limit']) not in latencies:
+            return result('FAIL', 'SAMPLE_INVALID', sample=index)
+        if s['clock'] != OUTER_HTTP or _identity(s['timer']) != declared:
+            return result('FAIL', 'CLOCK_SOURCE', sample=index)
+        if s['status'] != 200:
+            return result('FAIL', 'QUERY_STATUS', sample=index, http_status=s['status'])
+        if s['start_ns'] < ready['end_ns']:
+            return result('FAIL', 'QUERY_BEFORE_READY', sample=index)
+        latencies[(s['filter'], s['limit'])].append(s['latency_ns'])
+    counts = {f'{f}/{n}': len(v) for (f, n), v in latencies.items()}
+    if any(n < QUERY_MIN_SAMPLES for n in counts.values()):
+        return result('FAIL', 'QUERY_SAMPLES_SHORT', counts=counts, minimum=QUERY_MIN_SAMPLES)
+    p95 = {f'{f}/{n}': judge.p95(v) for (f, n), v in latencies.items()}
+    if any(v > QUERY_P95_LIMIT_NS for v in p95.values()):
+        return result('FAIL', 'QUERY_P95', p95_ns=p95, limit_ns=QUERY_P95_LIMIT_NS)
+    return result('PASS', counts=counts, p95_ns=p95, limit_ns=QUERY_P95_LIMIT_NS)
 
 
 @_guard
@@ -318,7 +435,59 @@ def paging_clause(chains, reference, errors, inputs, truncated):
     `reference`: {'<filter>:<target>:<watermark>': [seq, ...]} from the authoritative events table at that H (Q9);
     `errors`: [{route, case, status, code}]; `inputs`: the first input page of each fixture Run [{run_id, status,
     items, next_cursor, watermark, run_watermark}]; `truncated`: the probe hit its cap."""
-    raise NotImplementedError('M4-T10 S1 clause (4)')
+    if truncated is not False:
+        return result('FAIL', 'PROBE_TRUNCATED')
+    if not isinstance(chains, list) or not chains:
+        return result('FAIL', 'PAGING_MISSING', why='no chain')
+    seen = set()
+    for n, chain in enumerate(chains):
+        f, limit, pages = chain['filter'], chain['limit'], chain['pages']
+        if f not in FILTERS or limit not in LIMITS or not pages:
+            return result('FAIL', 'OBSERVATION_INVALID', chain=n)
+        seen.add((f, limit))
+        marks = {p['watermark'] for p in pages}
+        if len(marks) != 1 or not _int(pages[0]['watermark']):
+            return result('FAIL', 'PAGING_WATERMARK', chain=n, watermarks=sorted(map(str, marks))[:5])
+        got = []
+        for i, page in enumerate(pages):
+            if page['status'] != 200:
+                return result('FAIL', 'PAGING_STATUS', chain=n, page=i, http_status=page['status'])
+            if len(page['seqs']) > limit:
+                return result('FAIL', 'PAGING_LIMIT', chain=n, page=i, items=len(page['seqs']), limit=limit)
+            if not _int(page['bytes']) or page['bytes'] > PAGE_BODY_BYTES:
+                return result('FAIL', 'PAGING_BYTES', chain=n, page=i, bytes=page['bytes'])
+            if (page['next_cursor'] is None) != (i == len(pages) - 1):
+                return result('FAIL', 'PAGING_LAST_PAGE', chain=n, page=i)
+            got += page['seqs']
+        if any(not _int(s) for s in got) or any(a >= b for a, b in zip(got, got[1:])):
+            return result('FAIL', 'PAGING_ORDER', chain=n)
+        key = f"{f}:{chain['target']}:{pages[0]['watermark']}"
+        if reference.get(key) != got:
+            want = reference.get(key)
+            return result('FAIL', 'PAGING_INCOMPLETE', chain=n, key=key, got=len(got),
+                          expected=None if want is None else len(want),
+                          missing=None if want is None else sorted(set(want) - set(got))[:5],
+                          unexpected=None if want is None else sorted(set(got) - set(want))[:5])
+        replay = chain['replay']
+        if (replay['status'], replay['seqs'], replay['watermark']) != (200, pages[-1]['seqs'], pages[0]['watermark']) \
+                or (replay['next_cursor'] is None) != (pages[-1]['next_cursor'] is None):
+            return result('FAIL', 'PAGING_REPLAY', chain=n)
+    missing = sorted(f'{f}/{n}' for f in FILTERS for n in LIMITS if (f, n) not in seen)
+    if missing:
+        return result('FAIL', 'PAGING_MISSING', combinations=missing)
+    answered = {(e['route'], e['case']): (e['status'], e['code']) for e in errors}
+    for key, want in ERRORS.items():
+        if answered.get(key) != want:
+            return result('FAIL', 'PAGING_ERROR_CODE', route=key[0], case=key[1], expected=list(want),
+                          answered=answered.get(key))
+    if not isinstance(inputs, list) or not inputs:
+        return result('FAIL', 'PAGING_INPUTS', why='no input page')
+    for page in inputs:
+        if (page['status'], page['items'], page['next_cursor']) != (200, [], None) \
+                or not _int(page['watermark']) or page['watermark'] != page['run_watermark']:
+            return result('FAIL', 'PAGING_INPUTS', run_id=str(page.get('run_id'))[:80], http_status=page['status'],
+                          items=len(page['items']) if isinstance(page['items'], list) else None)
+    return result('PASS', chains=len(chains), pages=sum(len(c['pages']) for c in chains), inputs=len(inputs))
 
 
 @_guard
@@ -328,4 +497,19 @@ def explain_clause(plans, register):
     proven equal to hoh-core's REGISTER by its unit test). Every registered SEARCH line in the plan, every named index
     in one of them, and no SCAN line at all (AC-064-01 "EXPLAIN用指定索引，无全库加载": a registered timeline statement
     only searches; a SCAN, even through an index, reads a whole table)."""
-    raise NotImplementedError('M4-T10 S1 clause (4) EXPLAIN')
+    if not isinstance(register, dict) or not register or not isinstance(plans, dict):
+        return result('FAIL', 'OBSERVATION_INVALID', error='plans/register')
+    for stmt, entry in sorted(register.items()):
+        lines = plans.get(stmt)
+        if not isinstance(lines, list) or not lines:
+            return result('FAIL', 'EXPLAIN_MISSING', statement=stmt)
+        absent = [s for s in entry['searches'] if s not in lines]
+        if absent:
+            return result('FAIL', 'EXPLAIN_INDEX', statement=stmt, absent=absent, plan=lines[:10])
+        unnamed = [i for i in entry['indexes'] if not any(i in s for s in entry['searches'])]
+        if unnamed:
+            return result('FAIL', 'EXPLAIN_INDEX', statement=stmt, unnamed=unnamed)
+        scans = [line for line in lines if line.startswith('SCAN ')]
+        if scans:
+            return result('FAIL', 'EXPLAIN_SCAN', statement=stmt, scans=sorted(set(scans))[:5])
+    return result('PASS', statements=sorted(register))
