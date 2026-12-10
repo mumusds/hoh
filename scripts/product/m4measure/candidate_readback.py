@@ -431,14 +431,19 @@ def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable
 
 def control_apart(helper, db, mode, m, before, outbox, receipts, control_runs):
     """The control Runs' rows apart (M4-T10 S1): (outbox rows to compare, receipts to compare, listed). Only outbox rows
-    new since the snapshot and naming a control Run, and the receipts of exactly those rows, leave the comparison; a
-    changed or missing fixture row still fails it."""
+    new since the snapshot and naming a control Run whose event is new too (event_seq above H) and is that same control
+    Run's event (the events table's own run_id, T10S1-R-110), and the receipts of exactly those rows, leave the
+    comparison; a changed or missing fixture row still fails it."""
     ids = sql_ids(control_runs)
+    q = lambda sql: select(helper, db, sql, mode)
     was = {r['message_id'] for r in before['outbox']}
-    own = sorted(r['message_id'] for r in outbox if r['message_id'] not in was and r['run_id'] in control_runs)
+    new = [r for r in outbox if r['message_id'] not in was and r['run_id'] in control_runs
+           and isinstance(r['event_seq'], int) and r['event_seq'] > int(m)]
+    seqs = sorted({r['event_seq'] for r in new})
+    event_run = dict(q(f'SELECT seq, run_id FROM events WHERE seq IN ({", ".join(str(s) for s in seqs)})')) if seqs else {}
+    own = sorted(r['message_id'] for r in new if event_run.get(r['event_seq']) == r['run_id'])
     kept_outbox = [r for r in outbox if r['message_id'] not in own]
     kept_receipts = [r for r in receipts if r['message_id'] not in own]
-    q = lambda sql: select(helper, db, sql, mode)
     rows = {t: q(f'SELECT count(*) FROM "{t}" WHERE run_id IN ({ids})')[0][0] for t in CONTROL_TABLES}
     rows['receipts'] = len(receipts) - len(kept_receipts)
     rows['events'] = q(f'SELECT count(*) FROM events WHERE run_id IN ({ids})')[0][0]
