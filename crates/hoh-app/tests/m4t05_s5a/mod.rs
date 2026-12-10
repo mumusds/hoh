@@ -192,11 +192,7 @@ impl Fixture {
             .enable_all()
             .build()?;
         let gate = Arc::new(Gate::default());
-        let mut config = HostConfig::new(&project.root());
-        config.port = 0;
-        config.store.wal_probe = Some(f13::probe());
-        config.store.faults = gate.clone();
-        let host = runtime.block_on(Host::start(config))?;
+        let host = runtime.block_on(Host::start(host_config(&project.root(), &gate)))?;
         let mut fixture = Fixture {
             project,
             home,
@@ -217,6 +213,29 @@ impl Fixture {
 
     fn host(&self) -> R<&Host> {
         Ok(self.host.as_ref().ok_or("host")?)
+    }
+
+    /// The 独立认证403变体 (lead ruling Q2): the host stopped and started again for the same project, on the same socket
+    /// path, with another token. A client keeps the HostInfo it read before.
+    fn restart(&mut self) -> R {
+        let host = self.host.take().ok_or("host")?;
+        if !self.runtime.block_on(host.shutdown()) {
+            return Err("the first host's stop was incomplete".into());
+        }
+        let end = Instant::now() + WAIT;
+        let host = loop {
+            match self
+                .runtime
+                .block_on(Host::start(host_config(&self.root(), &self.gate)))
+            {
+                Err(e) if e.exit_code == 69 && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                other => break other?,
+            }
+        };
+        self.host = Some(host);
+        Ok(())
     }
 
     fn root(&self) -> PathBuf {
@@ -445,6 +464,15 @@ impl Fixture {
         files.sort();
         Ok(files)
     }
+}
+
+/// The fixture's host configuration: an OS-chosen port, the WAL probe, the test's fault gate.
+fn host_config(root: &Path, gate: &Arc<Gate>) -> HostConfig {
+    let mut config = HostConfig::new(root);
+    config.port = 0;
+    config.store.wal_probe = Some(f13::probe());
+    config.store.faults = gate.clone();
+    config
 }
 
 /// `sql` applied to the project's database by Python's sqlite3, as ui_queries seeds a topology (no SQLite outside
@@ -1230,5 +1258,366 @@ fn s5a_click_selects_a_workspace_block_and_a_double_click_expands_it() -> R {
         "nothing is posted"
     );
     assert_eq!(tui.detach()?, Some(0));
+    Ok(())
+}
+
+/// The token `host.json` names.
+fn host_token(root: &Path) -> R<String> {
+    let info: Value = serde_json::from_slice(&std::fs::read(root.join(".hoh/host.json"))?)?;
+    Ok(info["token"]
+        .as_str()
+        .ok_or("host.json has no token")?
+        .to_owned())
+}
+
+/// Which token a request carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Token {
+    Old,
+    New,
+    Other,
+}
+
+/// What the proxy saw, in order: a request read from the client (its connection, `METHOD path`, token) and the status
+/// the host answered on that connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    Request {
+        conn: usize,
+        line: String,
+        token: Token,
+    },
+    Answer {
+        conn: usize,
+        status: u16,
+    },
+}
+
+/// The 403 fixture's counting proxy: the restarted host's socket moved aside, the proxy bound at `.hoh/host.sock`
+/// (where `host.json` says the host is), so every request of the client passes it. It writes down each request when
+/// it has read it and each answer's status when the host gave it, then passes the bytes on.
+struct Proxy {
+    log: Arc<std::sync::Mutex<Vec<Seen>>>,
+    open: Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Proxy {
+    fn start(root: &Path, old: &str) -> R<Proxy> {
+        use std::sync::atomic::Ordering;
+        let socket = root.join(".hoh/host.sock");
+        let upstream = root.join(".hoh/host-restarted.sock");
+        std::fs::rename(&socket, &upstream)?;
+        let new = host_token(root)?;
+        assert_ne!(new, old, "the restarted host has a token of its own");
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let open = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log_in, open_in, stop_in, old) =
+            (log.clone(), open.clone(), stop.clone(), old.to_owned());
+        let thread = std::thread::spawn(move || {
+            let mut conn = 0usize;
+            while !stop_in.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        conn += 1;
+                        let (log, open, upstream) =
+                            (log_in.clone(), open_in.clone(), upstream.clone());
+                        let (old, new) = (old.clone(), new.clone());
+                        std::thread::spawn(move || {
+                            let _ = relay(conn, client, &upstream, &log, &open, &old, &new);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Proxy {
+            log,
+            open,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn log(&self) -> Vec<Seen> {
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn until(&self, what: &str, done: impl Fn(&[Seen]) -> bool) -> R {
+        let end = Instant::now() + LOAD;
+        while !done(&self.log()) {
+            if Instant::now() > end {
+                return Err(format!("{what}: the proxy saw {:?}", self.log()).into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for stream in self
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// One connection through the proxy: the request head (and a body by Content-Length) read and written down, sent to
+/// the host, the answer's status line written down, everything after it copied back until the host closes.
+fn relay(
+    conn: usize,
+    mut client: std::os::unix::net::UnixStream,
+    upstream: &Path,
+    log: &std::sync::Mutex<Vec<Seen>>,
+    open: &std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>,
+    old: &str,
+    new: &str,
+) -> std::io::Result<()> {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    client.set_nonblocking(false)?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if client.read(&mut byte)? == 0 {
+            return Ok(());
+        }
+        head.push(byte[0]);
+    }
+    let text = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = text.split("\r\n");
+    let mut first = lines.next().unwrap_or_default().split(' ');
+    let line = format!(
+        "{} {}",
+        first.next().unwrap_or_default(),
+        first.next().unwrap_or_default()
+    );
+    let mut token = Token::Other;
+    let mut length = 0usize;
+    for header in lines {
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("x-hoh-token") {
+                let value = value.trim();
+                token = if value == old {
+                    Token::Old
+                } else if value == new {
+                    Token::New
+                } else {
+                    Token::Other
+                };
+            }
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; length];
+    client.read_exact(&mut body)?;
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(Seen::Request { conn, line, token });
+    let mut host = std::os::unix::net::UnixStream::connect(upstream)?;
+    {
+        let mut open = open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        open.push(client.try_clone()?);
+        open.push(host.try_clone()?);
+    }
+    host.write_all(&head)?;
+    host.write_all(&body)?;
+    let mut answer = std::io::BufReader::new(host);
+    let mut status_line = String::new();
+    answer.read_line(&mut status_line)?;
+    let status = status_line
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(Seen::Answer { conn, status });
+    client.write_all(status_line.as_bytes())?;
+    std::io::copy(&mut answer, &mut client)?;
+    Ok(())
+}
+
+/// Ctrl+P, then Down `row` times and Enter: the palette's row `row`.
+fn palette_row(tui: &mut Tui, row: usize) -> R {
+    tui.key(b"\x10")?;
+    tui.screen_until("the palette", |s| s.contains("命令面板"))?;
+    for _ in 0..row {
+        tui.key(DOWN)?;
+    }
+    tui.key(b"\r")
+}
+
+/// The palette's row just before its last (Timeline): Down past the end (the selection stops there), Up, Enter.
+fn palette_before_last(tui: &mut Tui) -> R {
+    tui.key(b"\x10")?;
+    tui.screen_until("the palette", |s| s.contains("命令面板"))?;
+    for _ in 0..40 {
+        tui.key(DOWN)?;
+    }
+    tui.key(UP)?;
+    tui.key(b"\r")
+}
+
+/// AC-012-03, the 403 clause (lead ruling Q2; fixture 独立认证403变体): the attached client stopped, its host stopped
+/// and started again on the same socket path with another token while the client keeps the old one, a counting proxy
+/// in front of the new host, the client continued. The stream's next open is answered 403: the whole connection is
+/// stale. The draft, its cursor and the anchors are as they were (the S4 201 proof, before any error text); the status
+/// names 认证失效 and stale. While stale, no key sends a request: a block's segment read, the evidence block's
+/// resolution, the Task drawer and Enter on the draft are stopped in the client, the stream does not open again and
+/// `host.json` is not read again. `connection.reconnect` (the palette) reads the credentials again, takes the getRun
+/// snapshot and only then opens the stream; every request after it carries the new token, and the draft stays.
+#[test]
+fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
+    let mut fixture = Fixture::new("mouse = false\n")?;
+    let (big, _) = fixture.message("big403", &big_text())?;
+    let (evidence, _) = fixture.block_of("evidence.recorded")?;
+    let r1 = fixture.r1()?;
+    let mut tui = fixture.open("auth403")?;
+    tui.draft_and_list()?;
+    tui.select(&big)?;
+    let kept = tui.kept()?;
+    let old = host_token(&fixture.root())?;
+    pty::signal(tui.hoh()?, Signal::STOP)?;
+    let proxy = fixture
+        .restart()
+        .and_then(|()| Proxy::start(&fixture.root(), &old));
+    pty::signal(tui.hoh()?, Signal::CONT)?;
+    let proxy = proxy?;
+    proxy.until("the first 403", |log| {
+        log.iter()
+            .any(|seen| matches!(seen, Seen::Answer { status: 403, .. }))
+    })?;
+    // The S4 201 proof, before any error text.
+    tui.same(&kept, "after the 403")?;
+    tui.screen_until("the stale connection named", |s| {
+        s.lines()
+            .next()
+            .is_some_and(|top| top.contains("host 认证失效"))
+            && s.contains("认证失效 stale")
+    })?;
+    // While stale: the selected block's segment read, the evidence block's resolution, the Task drawer, Enter on the
+    // draft. Each is stopped in the client and says why; the draft stays.
+    tui.key(b"\r")?;
+    tui.screen_until("the block's read stopped", |s| {
+        expansion(s, &format!("展开 message {big}"))
+            .iter()
+            .any(|l| l.contains("认证失效"))
+    })?;
+    tui.esc(0)?;
+    tui.select(&evidence)?;
+    tui.key(b"\r")?;
+    tui.screen_until("the evidence read stopped", |s| {
+        expansion(s, &format!("展开 evidence {evidence}"))
+            .iter()
+            .any(|l| l.contains("认证失效"))
+    })?;
+    tui.esc(0)?;
+    palette_row(&mut tui, 7)?;
+    tui.screen_until("the drawer's read stopped", |s| {
+        s.contains("Task 清单") && s.contains("认证失效")
+    })?;
+    // Esc closes the drawer, the next leaves the list for the editor.
+    tui.esc(0)?;
+    tui.esc(0)?;
+    tui.key(b"\r")?;
+    tui.screen_until("Enter refused in place", |s| {
+        s.contains("未发送") && s.contains("重新连接")
+    })?;
+    assert_eq!(tui.kept()?.editor(), kept.editor(), "the draft stays");
+    // The stream's reader would have opened again by now (it waits 500 ms after a failure).
+    std::thread::sleep(Duration::from_millis(1500));
+    let stale = proxy.log();
+    let refused = stale
+        .iter()
+        .position(|seen| matches!(seen, Seen::Answer { status: 403, .. }))
+        .ok_or("no 403")?;
+    let after: Vec<&Seen> = stale[refused..]
+        .iter()
+        .filter(|seen| matches!(seen, Seen::Request { .. }))
+        .collect();
+    assert!(
+        after.is_empty(),
+        "after the first 403 no request reached the host (no old token, no host found again): {stale:?}"
+    );
+    assert!(
+        stale[..refused].iter().all(|seen| match seen {
+            Seen::Request { token, .. } => *token == Token::Old,
+            Seen::Answer { status, .. } => *status == 403,
+        }),
+        "before it only the old token, refused: {stale:?}"
+    );
+    // connection.reconnect: the palette row just before Timeline.
+    let mark = stale.len();
+    palette_before_last(&mut tui)?;
+    tui.screen_until("reconnected", |s| {
+        s.contains("已重新连接")
+            && s.lines()
+                .next()
+                .is_some_and(|top| top.contains("host 已连接"))
+            && !s.contains("认证失效 stale")
+    })?;
+    proxy.until("the stream opened again", |log| {
+        log[mark..].iter().any(
+            |seen| matches!(seen, Seen::Request { line, .. } if line.starts_with("GET /v1/events")),
+        )
+    })?;
+    let log = proxy.log();
+    let requests: Vec<(&str, Token)> = log[mark..]
+        .iter()
+        .filter_map(|seen| match seen {
+            Seen::Request { line, token, .. } => Some((line.as_str(), *token)),
+            Seen::Answer { .. } => None,
+        })
+        .collect();
+    assert_eq!(
+        requests.first(),
+        Some(&("GET /healthz", Token::New)),
+        "the reconnect reads host.json and finds the host first: {requests:?}"
+    );
+    assert!(
+        requests.iter().all(|(_, token)| *token == Token::New),
+        "every request after the reconnect carries the new token: {requests:?}"
+    );
+    let snapshot = requests
+        .iter()
+        .position(|(line, _)| *line == format!("GET /v1/runs/{r1}"))
+        .ok_or_else(|| format!("no getRun snapshot: {requests:?}"))?;
+    let stream = requests
+        .iter()
+        .position(|(line, _)| line.starts_with("GET /v1/events"))
+        .ok_or("no stream")?;
+    assert!(
+        snapshot < stream,
+        "the snapshot before the stream: {requests:?}"
+    );
+    assert_eq!(tui.kept()?.editor(), kept.editor(), "the draft stays");
+    assert_eq!(fixture.host()?.commands_posted(), 0, "nothing was posted");
+    no_osc_or_dcs(&tui.pty.output());
+    assert_eq!(tui.detach()?, Some(0));
+    drop(proxy);
     Ok(())
 }

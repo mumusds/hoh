@@ -3297,6 +3297,16 @@ impl App {
         }
     }
 
+    /// The connection's state as the event loop found it (M4-T05 S5a-2, lead ruling Q2): why it is stale, or `None`.
+    pub(crate) fn set_connection(&mut self, refused: Option<&str>) {
+        let _ = refused;
+    }
+
+    /// Whether `connection.reconnect` was chosen since the last look (M4-T05 S5a-2).
+    pub(crate) fn take_pending_reconnect(&mut self) -> bool {
+        false
+    }
+
     #[cfg(test)]
     pub fn editor_text(&self) -> &str {
         self.editor.text()
