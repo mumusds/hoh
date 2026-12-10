@@ -3286,6 +3286,11 @@ impl App {
                     | (Some(Layer::Detach | Layer::Target | Layer::RunPicker), KeyCode::Char('c'))
                     | (Some(Layer::Palette), KeyCode::Char('c'))))
                 || (layer == Some(Layer::Palette) && self.bound_action(*key) == Some(Action::PaletteOpen)));
+        // A key or a paste ends a pending double-click pair (ADR-014 decision 5). A release or a move does not:
+        // those reach `App::click` and leave the pair as it is.
+        if matches!(&input, Input::Key(_) | Input::Paste(_)) {
+            self.clicks.reset();
+        }
         let exit = match input {
             Input::Key(key)
                 if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::ALT) =>
