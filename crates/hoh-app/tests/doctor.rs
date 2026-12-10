@@ -361,9 +361,22 @@ impl Sandbox {
 /// `/proc/<pid>/status` SigPnd and ShdPnd, signal 9's bit) or its exit begun (`PF_EXITING`, 0x4, in its stat's flags).
 /// A look that fails is an error, so the caller counts it as running.
 fn dying(pid: u32) -> R<bool> {
+    dying_with(
+        pid,
+        || std::fs::read_to_string(format!("/proc/{pid}/status")),
+        || std::fs::read(format!("/proc/{pid}/stat")),
+    )
+}
+
+/// [`dying`] from the reads of `/proc/<pid>/status` and `/proc/<pid>/stat` (a test's seam).
+fn dying_with(
+    pid: u32,
+    status: impl FnOnce() -> std::io::Result<String>,
+    stat: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> R<bool> {
     const SIGKILL_BIT: u64 = 1 << 8;
     const PF_EXITING: u32 = 0x4;
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let status = status()?;
     for line in status.lines() {
         if let Some(mask) = line
             .strip_prefix("SigPnd:")
@@ -373,12 +386,62 @@ fn dying(pid: u32) -> R<bool> {
             return Ok(true);
         }
     }
-    let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+    let stat = stat()?;
     let flags: u32 = hoh_agents::identity::after_command_name(&stat)
         .and_then(|fields| fields.split_whitespace().nth(6))
         .and_then(|flags| flags.parse().ok())
         .ok_or_else(|| format!("/proc/{pid}/stat has no flags"))?;
     Ok(flags & PF_EXITING != 0)
+}
+
+/// A member of a group `Sandbox::groups_left` looks at that /proc has no entry for any more was reaped between the
+/// scan's `identity::ended` and `dying`'s reads (its own parent reaped it): it ended, so it is no member running. Any
+/// other failed look is an error, which the caller counts as running.
+#[test]
+fn a_member_reaped_between_the_scan_and_its_look_is_not_counted_as_running() -> R {
+    // FLAKE33-R-203: `groups_left` reads each member with `identity::ended`, then `dying`. Reaped in between, the
+    // process has no entry for the status read (`ENOENT`), or the lookup found it and the kernel released the task
+    // before the read (`ESRCH`, FLAKE-33: as the kernel answers through a dentry that is open or looked up already).
+    // Before, `dying` gave that look on as an error, which `groups_left` counts as running, so the test failed on a
+    // member that had ended. A refused look is an error still; a process that is there is judged as before.
+    let raw = |e: rustix::io::Errno| std::io::Error::from_raw_os_error(e.raw_os_error());
+    let no_stat = || -> std::io::Result<Vec<u8>> {
+        unreachable!("the stat is not read once the status read finds the process gone")
+    };
+    for gone in [rustix::io::Errno::NOENT, rustix::io::Errno::SRCH] {
+        let look = dying_with(1, || Err(raw(gone)), no_stat).unwrap();
+        assert!(look, "{gone:?}: a member reaped before the look for it");
+    }
+    let look = dying_with(
+        1,
+        || Ok(String::new()),
+        || -> std::io::Result<Vec<u8>> { Err(raw(rustix::io::Errno::SRCH)) },
+    )
+    .unwrap();
+    assert!(look, "reaped between the two reads");
+    for refused in [
+        rustix::io::Errno::PERM,
+        rustix::io::Errno::ACCESS,
+        rustix::io::Errno::IO,
+    ] {
+        let look = dying_with(1, || Err(raw(refused)), no_stat);
+        assert!(
+            matches!(look, Err(ref e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.raw_os_error() == Some(refused.raw_os_error()))),
+            "{refused:?}: a refused look is an error, got {look:?}"
+        );
+    }
+    // A process that is there (this one) is neither dying nor gone; the kernel's own answer for a reaped one is no
+    // entry.
+    assert!(!dying(std::process::id())?);
+    let mut child = Command::new("sh")
+        .args(["-c", "read -r x"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    drop(child.stdin.take());
+    child.wait()?;
+    assert!(dying(pid)?, "a reaped child is a member running");
+    Ok(())
 }
 
 /// An installed CLI its adapter cannot start is incompatible and blocks (exit 3), for every agent and not only codex
