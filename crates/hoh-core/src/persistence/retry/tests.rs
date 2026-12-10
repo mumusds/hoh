@@ -24,6 +24,24 @@ fn register_before_crash(path: &Path, row: &crate::persistence::ArtifactRow) -> 
     Ok(())
 }
 
+fn artifact_world(path: &Path, root: &Path) -> R {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(WORLD)?;
+    conn.execute(
+        "UPDATE projects SET repo_path=?1 WHERE project_id='p1'",
+        [root.to_str().ok_or("root")?],
+    )?;
+    Ok(())
+}
+
+fn change_registered_kind(path: &Path, sha: &str, kind: &str) -> R {
+    Connection::open(path)?.execute(
+        "UPDATE ui_object_metadata SET text_kind=?1 WHERE object_sha256=?2",
+        [kind, sha],
+    )?;
+    Ok(())
+}
+
 fn open(dir: &tempfile::TempDir) -> R<(Store, PathBuf)> {
     let path = dir.path().join(".hoh/state.db");
     let options = Options {

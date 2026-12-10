@@ -1,11 +1,11 @@
-//! REQ-012 producer regression: full effect integrity and pre-field recovery (DC-T05-KINDS r4 decision 2).
+//! REQ-012 producer regression: full effect integrity and pre-field recovery (DC-T05-KINDS r4 + r4a decision 2).
 use super::*;
 use crate::persistence::{ArtifactRow, PersistError};
 use crate::reconcile::EffectState;
 
 async fn running(dir: &tempfile::TempDir) -> R<(Store, PathBuf, String)> {
     let (store, path) = open(dir)?;
-    Connection::open(&path)?.execute_batch(WORLD)?;
+    artifact_world(&path, dir.path())?;
     let clock = at("2026-11-07T00:00:00Z")?;
     let attempts = tick(&store, clock).await?;
     assert_eq!(attempts.len(), 1);
@@ -68,6 +68,11 @@ fn artifact_json_round_trips_classification_and_accepts_historical_absence() -> 
     ] {
         let row = published(dir.path(), body, kind)?;
         assert_eq!(row.json()["text_kind"], kind);
+        assert_eq!(
+            serde_json::to_vec(&ArtifactRow::from_json(&row.json()).ok_or("row")?.json())?,
+            serde_json::to_vec(&row.json())?,
+            "byte-for-byte JSON round trip"
+        );
         assert_eq!(
             ArtifactRow::from_json(&row.json())
                 .ok_or("roundtrip")?
@@ -184,16 +189,15 @@ async fn effect_rejects_each_changed_identity_on_either_side() -> R {
 }
 
 #[tokio::test]
-async fn effect_rejects_changed_derived_artifact_id() -> R {
+async fn effect_rederives_a_supplied_artifact_id() -> R {
     let dir = tempfile::tempdir()?;
     let (store, _, attempt) = running(&dir).await?;
     let row = published(dir.path(), b"id", "text")?;
     let mut detail = row.json();
     detail["artifact_id"] = json!("another-artifact");
-    assert!(matches!(
-        observed(&store, &attempt, detail, row).await,
-        Err(PersistError::IntegrityViolation(_))
-    ));
+    let reparsed = ArtifactRow::from_json(&detail).ok_or("rederived row")?;
+    assert_eq!(reparsed.json()["artifact_id"], row.json()["artifact_id"]);
+    assert!(observed(&store, &attempt, detail, row).await?);
     Ok(())
 }
 
@@ -233,16 +237,96 @@ async fn recovered_effect_fills_either_missing_kind_from_registration() -> R {
 }
 
 #[tokio::test]
-async fn recovered_effect_without_registered_kind_fails_closed() -> R {
-    let dir = tempfile::tempdir()?;
-    let (store, _, attempt) = running(&dir).await?;
-    let row = published(dir.path(), b"no durable registration", "text")?;
-    let mut detail = row.json();
-    detail.as_object_mut().ok_or("object")?.remove("text_kind");
-    assert!(matches!(
-        observed(&store, &attempt, detail, row).await,
-        Err(PersistError::IntegrityViolation(_))
-    ));
+async fn effect_fills_missing_kind_from_stored_bytes_without_registration() -> R {
+    for typed_side in [false, true] {
+        for (bytes, kind) in [
+            (b"plain".as_slice(), "text"),
+            (b"nul\0".as_slice(), "binary"),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let (store, path, attempt) = running(&dir).await?;
+            let mut row = published(dir.path(), bytes, kind)?;
+            // Neither MIME nor name may supply the missing classification.
+            row.mime = "text/plain".into();
+            row.name = "looks-like-text.txt".into();
+            let mut historical = row.json();
+            historical
+                .as_object_mut()
+                .ok_or("object")?
+                .remove("text_kind");
+            let (detail, typed) = if typed_side {
+                (
+                    row.json(),
+                    ArtifactRow::from_json(&historical).ok_or("old row")?,
+                )
+            } else {
+                (historical, row)
+            };
+            assert!(observed(&store, &attempt, detail, typed).await?);
+            let payload: String = Connection::open(&path)?.query_row(
+                "SELECT payload_json FROM events WHERE kind='attempt.artifacts'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&payload)?["items"][0]["text_kind"],
+                kind
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn effect_missing_kind_without_registration_requires_readable_object() -> R {
+    for missing in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let (store, _, attempt) = running(&dir).await?;
+        let row = published(dir.path(), b"missing or unreadable", "text")?;
+        let object = dir.path().join(&row.path);
+        std::fs::remove_file(&object)?;
+        if !missing {
+            std::fs::create_dir(&object)?;
+        }
+        let mut detail = row.json();
+        detail.as_object_mut().ok_or("object")?.remove("text_kind");
+        assert!(
+            matches!(
+                observed(&store, &attempt, detail, row).await,
+                Err(PersistError::IntegrityViolation(_))
+            ),
+            "missing={missing}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn effect_missing_kind_uses_registration_and_rejects_a_different_kind() -> R {
+    for typed_side in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (store, path, attempt) = running(&dir).await?;
+        let row = published(dir.path(), b"durable metadata", "text")?;
+        register_before_crash(&path, &row)?;
+        change_registered_kind(&path, &row.sha256, "binary")?;
+        let mut historical = row.json();
+        historical
+            .as_object_mut()
+            .ok_or("object")?
+            .remove("text_kind");
+        let (detail, typed) = if typed_side {
+            (
+                row.json(),
+                ArtifactRow::from_json(&historical).ok_or("old row")?,
+            )
+        } else {
+            (historical, row)
+        };
+        assert!(matches!(
+            observed(&store, &attempt, detail, typed).await,
+            Err(PersistError::IntegrityViolation(_))
+        ));
+    }
     Ok(())
 }
 
