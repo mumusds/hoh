@@ -8736,7 +8736,8 @@ class S1FakeHost:
             for n,c in enumerate(closes,1):
                 its.append([r,n,f'CAND-{r}-{n}','repair',c-5,c,f'{r}/iteration/{n}'])
                 atts.append([f'{r}/a{n}','developer',r,'SETTLED',3,0,c-5,c-3,None,None,None])
-        return {'iterations':its,'fixture_attempts':atts,'max_seq':self.watermark}
+        runs=sorted({e[1] for e in self.events})
+        return {'iterations':its,'fixture_attempts':atts,'max_seq':self.watermark,'runs_by_state':{'FAILED':len(runs)}}
     def store(self,case):
         """The stopped clone as the probe's helper reads it: the same events, the control Run and its commands, the
         registered attempts (sqlite3 file; the helper's select stood in by the test)."""
@@ -8752,6 +8753,7 @@ class S1FakeHost:
         for a in self.readback()['fixture_attempts']:
             c.execute('INSERT INTO tasks VALUES (?,?)',(a[0]+'/t',a[2]));c.execute('INSERT INTO attempts VALUES (?,?,?)',(a[0],a[0]+'/t','s'))
         c.execute("INSERT INTO runs VALUES ('ctl-1','CANCELLED')")
+        c.executemany("INSERT INTO runs VALUES (?,'FAILED')",[(r,) for r in sorted({e[1] for e in self.events})])
         c.executemany("INSERT INTO commands VALUES (?,'ctl-1',?,?)",[('m4-scale-StartRun','StartRun','1'),
             ('m4-scale-PauseRun-1','PauseRun','2'),('m4-scale-CancelRun-0','CancelRun','3')])
         c.commit();c.close()
@@ -8837,10 +8839,14 @@ class T10S1Probe(unittest.TestCase):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
         self.assertIsInstance(seen['backfill-normal'],scale_probe.Probe)
         self.assertIsNone(seen['backfill-kill'])
-        # The scale record lists the never-run probe's clauses as FAIL; the phase stays T03's (Q11).
+        # The scale record lists the never-run probe's clauses as FAIL, and clauses (1) and (2) (R-108) as NOT_RUN
+        # naming the source file not there yet; the phase stays T03's (Q11).
         scale=collect.read_bound(ev,ev/'m4/scale/record.json')['record']
         self.assertEqual({k:v['status'] for k,v in scale['clauses'].items()},
-                         {'rebuild_control':'FAIL','query_p95':'FAIL','paging':'FAIL','explain':'FAIL'})
+                         {'rebuild_control':'FAIL','query_p95':'FAIL','paging':'FAIL','explain':'FAIL',
+                          'fixture':'NOT_RUN','backfill':'NOT_RUN'})
+        self.assertEqual((scale['clauses']['fixture']['path'],scale['clauses']['backfill']['path']),
+                         ('m4/fixture/listing-1.jsonl','m4/phases/backfill.json'))
         self.assertEqual(collect.read_bound(ev,ev/'m4/backfill/phase.json')['backfill_phase']['status'],'PASS')
     def test_s1_probe_records_and_never_raises_into_the_clone(self):
         import candidate_readback,scale_probe
@@ -8913,7 +8919,8 @@ class T10S1Probe(unittest.TestCase):
         self.assertEqual(sorted(Path(f['path']).name for f in rec['files']),sorted(scale_probe.RAW))
         self.assertEqual((rec['record']['gate'],rec['record']['mode']),(False,'component'))
         self.assertEqual({k:(v['status'],v.get('reason')) for k,v in rec['record']['clauses'].items()},
-                         {k:('PASS',None) for k in ('rebuild_control','query_p95','paging','explain')},rec['record']['clauses'])
+                         dict({k:('PASS',None) for k in ('rebuild_control','query_p95','paging','explain')},
+                              fixture=('NOT_RUN','SOURCE_MISSING'),backfill=('NOT_RUN','SOURCE_MISSING')),rec['record']['clauses'])
         self.assertEqual(rec['record']['control_runs'],['ctl-1'])
         # The reference is the events table's (Q9), never the pages: iteration 2 of run-1 is the events after its first close.
         ref=json.loads((ev/'m4/scale/reference-seqs.json').read_text())
@@ -9526,5 +9533,116 @@ class T10S1ExplainSet(unittest.TestCase):
         self.assertEqual(sorted(scale_judge.EXPLAIN_REQUIRED),sorted(S1_STATEMENTS))
         for stmt,entry in golden.items():
             self.assertTrue(entry['sql'] and entry['searches'] and all(s.startswith('SEARCH ') for s in entry['searches']),stmt)
+
+# ---- M4-T10 S1 fix round 1: lows T10S1-R-104, -108, -109, -110, -206. ----
+class T10S1Lows(unittest.TestCase):
+    """The round's lows: the control Run is a new one (R-104); clauses (1) and (2) are in the scale record, a missing
+    source NOT_RUN naming it (R-108); phase.json is written whatever the scale record's writes do (R-109); the command
+    order is StartRun, every PauseRun try, CancelRun (R-206). Synthetic facts."""
+    def judge(self,seq,persisted,children):
+        import scale_judge
+        return scale_judge.rebuild_control_clause(seq,persisted,children)
+    def test_s1_the_control_run_is_a_new_run(self):
+        seq,persisted,children=s1_rebuild_sequence()
+        self.assertEqual(self.judge(seq,persisted,children)['status'],'PASS')
+        for change in ({'runs':100},{'runs':102},{'runs':None},{'fixture_runs':None},
+                       {'fixture_run_ids':['ctl-1']+persisted['fixture_run_ids'][1:]}):
+            seq,persisted,children=s1_rebuild_sequence();persisted.update(change)
+            got=self.judge(seq,persisted,children)
+            self.assertEqual((got['status'],got['reason']),('FAIL','CONTROL_RUN_NOT_NEW'),change)
+    def test_s1_the_stopped_part_reads_the_run_counts(self):
+        import candidate_readback,scale_probe
+        from deadline import now
+        from unittest import mock
+        fake=S1FakeHost(self);p=scale_probe.Probe(now()+1000,fake.readback(),golden=T10S1Probe.golden(self))
+        p.control.append('ctl-1')
+        with mock.patch.object(candidate_readback,'select',T10S1Probe.select(self,T10S1Probe.REGISTER)):
+            p.stopped('no-helper',fake.store(self))
+        self.assertEqual(p.failures,[])
+        self.assertEqual((p.persisted['runs'],p.persisted['fixture_runs'],p.persisted['fixture_run_ids']),
+                         (7,6,[f'run-{r}' for r in range(1,7)]))
+        self.assertEqual(p.persisted['workspace_records'],[])
+    REGISTER=T10S1Probe.REGISTER
+    def test_s1_pause_tries_come_after_start_and_before_cancel(self):
+        seq,persisted,children=s1_rebuild_sequence()
+        # A PauseRun try before StartRun (its accepted retry after it) is out of order.
+        seq.insert(4,dict(seq[6],status=409,code='STALE_REVISION',command_id='cmd-early'))
+        got=self.judge(seq,persisted,children)
+        self.assertEqual((got['reason'],got.get('why')),('CONTROL_STATUS','command order'),got)
+        # A PauseRun after the first CancelRun try.
+        seq,persisted,children=s1_rebuild_sequence()
+        seq[9:10]=[dict(seq[9],status=409,code='STALE_REVISION',command_id='cmd-stale'),dict(seq[8],revision=3),
+                   dict(seq[9],expected_revision=3)]
+        seq.insert(10,dict(seq[6],status=409,code='STALE_REVISION',command_id='cmd-late'))
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'CONTROL_STATUS')
+    def test_s1_late_answers_fail_clause_3(self):
+        seq,persisted,children=s1_rebuild_sequence();seq[7]['late']=True
+        got=self.judge(seq,persisted,children)
+        self.assertEqual((got['reason'],got['at']),('PROBE_TRUNCATED',[7]))
+    def release_sources(self,ev):
+        """Every source file of clauses (1) and (2) beside BackfillRelease's evidence."""
+        import collect
+        (ev/'m4/phases').mkdir(parents=True,exist_ok=True)
+        (ev/'m4/phases/fixture_verify.json').write_text(json.dumps({'elapsed_seconds':100,'limit_seconds':600}))
+        (ev/'m4/phases/backfill.json').write_text(json.dumps({'elapsed_seconds':200,'limit_seconds':600}))
+        for n in (1,2):(ev/f'm4/fixture/listing-{n}.jsonl').write_text(json.dumps({'path':'state.db','type':'file'})+'\n')
+        (ev/'m4/fixture/readback.stdout').write_text(json.dumps({'runs_by_state':{'FAILED':1}}))
+        for c in ('backfill-normal','backfill-kill'):
+            (ev/f'm4/fixture/{c}-integrity.stdout').write_text(json.dumps({'integrity_check':[['ok']]}))
+            collect.bound_json(ev,ev/f'm4/backfill/{c}.json',{'backfill':{'clone':c,'status':'PASS'}})
+    def test_s1_scale_record_judges_clauses_1_and_2_from_their_sources(self):
+        import scale_judge,scale_probe
+        from unittest import mock
+        ev=BackfillRelease.evidence(self);probe=scale_probe.Probe(1000,{'iterations':[['run-1',1,'c','repair',1,2,'i']]})
+        probe.control.append('ctl-1')
+        got,sources=scale_probe.release_clauses(ev,probe)
+        self.assertEqual({k:(v['status'],v.get('reason'),v.get('path')) for k,v in got.items()},
+                         {'fixture':('NOT_RUN','SOURCE_MISSING','m4/fixture/listing-1.jsonl'),
+                          'backfill':('NOT_RUN','SOURCE_MISSING','m4/backfill/backfill-normal.json')})
+        self.release_sources(ev);seen={}
+        def fixture(phase,record,facts):
+            seen['fixture']=(phase,record,facts);return scale_judge.result('PASS')
+        def backfill(phase,clones,readback,control):
+            seen['backfill']=(phase,clones,readback,control);return scale_judge.result('FAIL','BACKFILL_INVARIANT')
+        with mock.patch.object(scale_judge,'fixture_clause',side_effect=fixture),\
+             mock.patch.object(scale_judge,'backfill_clause',side_effect=backfill):
+            got,sources=scale_probe.release_clauses(ev,probe)
+        self.assertEqual({k:(v['status'],v.get('reason')) for k,v in got.items()},
+                         {'fixture':('PASS',None),'backfill':('FAIL','BACKFILL_INVARIANT')})
+        phase,record,facts=seen['fixture']
+        self.assertEqual((phase,record['status']),({'elapsed_seconds':100,'limit_seconds':600},'PASS'))
+        self.assertEqual(sorted(facts),['integrity','listings','manifest','manifest_sha256','readback','reference_digest'])
+        self.assertEqual(facts['integrity'],{'backfill-normal':[['ok']],'backfill-kill':[['ok']]})
+        phase,clones,readback,control=seen['backfill']
+        self.assertEqual((phase['elapsed_seconds'],sorted(clones),readback,control),
+                         (200,['backfill-kill','backfill-normal'],probe.readback,['ctl-1']))
+        self.assertIn('m4/phases/backfill.json',sources);self.assertIn('m4/fixture/manifest.json',sources)
+    def test_s1_phase_record_is_written_when_both_scale_writes_fail(self):
+        import backfill,collect,scale_probe,types
+        from unittest import mock
+        ev=BackfillRelease.evidence(self)
+        fake=types.SimpleNamespace(Backfill=BackfillRelease.service())
+        def sub(name,project,launch,**kw):
+            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True,
+                    'resources_ended':True}
+        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub),\
+             mock.patch.object(scale_probe,'finish',side_effect=OSError('the scale record')),\
+             mock.patch.object(scale_probe,'failed',side_effect=OSError('its note')):
+            with self.assertRaises(OSError):backfill.release_phase(ev,500,lambda t:None)
+        self.assertEqual(collect.read_bound(ev,ev/'m4/backfill/phase.json')['backfill_phase']['status'],'PASS')
+    NOTICE=OutboxInvariants.NOTICE;write=OutboxInvariants.write;settle=OutboxInvariants.settle
+    store=T10S1ReadbackExclusion.store;control=T10S1ReadbackExclusion.control;run_all=T10S1ReadbackExclusion.run_all
+    UI=T10S1ReadbackExclusion.UI
+    def test_s1_own_outbox_rows_need_a_new_event_of_the_control_run(self):
+        import candidate_readback
+        for event_seq,why in ((2,'a fixture event (seq <= H)'),(8,"another Run's new event")):
+            helper,project,db,readback=self.store()
+            before,_=candidate_readback.outbox_before(helper,db,readback)
+            self.settle(db);self.control(db);self.control(db,run='OTHER',seq=8)
+            self.write(db,f"INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,role_epoch,payload_json,state) "
+                          f"VALUES ('CTL/forged',{event_seq},'CTL','runtime',1,'{{}}','ACKED')")
+            (bad,facts),_ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+            self.assertIn(('BACKFILL_INVARIANT','outbox.new.CTL/forged'),[(b['code'],b['field']) for b in bad],why)
+            self.assertEqual(facts['control']['outbox'],['CTL/notice'],why)
 
 if __name__=='__main__':unittest.main()
