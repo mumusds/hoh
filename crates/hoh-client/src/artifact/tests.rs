@@ -939,3 +939,53 @@ fn a_page_across_segments_checks_each_etag_and_refuses_binary_from_classificatio
     running.shutdown();
     Ok(())
 }
+
+/// Lead ruling Q3 (M4-T05 S5a): a Focus block's artifact ref carries no length. One `Range: bytes=0-0` probe gives the
+/// object's total from Content-Range (an empty object answers 416 `bytes */0`); its ETag must be the ref's sha256, and a
+/// refusal keeps its documented kind (a 403 is the connection's, never a length).
+#[test]
+fn s5a_q3_probe_reads_the_total_from_content_range() -> R {
+    let sha = sha64();
+    let stub = ScriptedHost::start(vec![
+        range_206(&sha, Some("bytes 0-0/100"), b"a"),
+        http_response(
+            416,
+            "Range Not Satisfiable",
+            &[("Content-Range", "bytes */0")],
+            br#"{"code":"ARTIFACT_RANGE_INVALID","message":"one satisfiable byte range is required"}"#,
+        ),
+        range_206(&"cd".repeat(32), Some("bytes 0-0/100"), b"a"),
+        http_response(
+            403,
+            "Forbidden",
+            &[],
+            br#"{"code":"FORBIDDEN","message":"missing or wrong X-HoH-Token"}"#,
+        ),
+        range_206(&sha, None, b"a"),
+        http_response(
+            404,
+            "Not Found",
+            &[],
+            br#"{"code":"ARTIFACT_NOT_FOUND","message":"gone","details":{"reason":"missing_file"}}"#,
+        ),
+    ])?;
+    let host = stub.host();
+    assert_eq!(super::probe_length(&host, "obj", &sha)?, 100);
+    assert_eq!(super::probe_length(&host, "empty", &sha)?, 0);
+    let refused = |what: &str| {
+        super::probe_length(&host, "obj", &sha)
+            .expect_err(what)
+            .kind
+    };
+    assert_eq!(
+        refused("another object's ETag"),
+        ReaderErrorKind::BindingMismatch
+    );
+    assert_eq!(refused("the token refused"), ReaderErrorKind::Forbidden);
+    assert_eq!(
+        refused("206 without Content-Range"),
+        ReaderErrorKind::UnexpectedResponse
+    );
+    assert_eq!(refused("missing"), ReaderErrorKind::NotFound);
+    Ok(())
+}
