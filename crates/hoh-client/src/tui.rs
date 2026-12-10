@@ -30,6 +30,7 @@ mod tests;
 mod worker;
 
 use crate::client::{Failure, HostInfo};
+use crate::connection::Connection;
 use crate::exit::{ClientEvent, Ending, exit_code};
 use crate::signals::State;
 use app::{App, Exit, Fact, InputsPageRequest, Outcome, Request};
@@ -39,7 +40,7 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use rustix::event::{PollFd, PollFlags, Timespec};
 use serde_json::{Value, json};
 use std::io::Stdin;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -76,37 +77,34 @@ fn waited<T>(answer: Result<Result<T, String>, u8>) -> Result<T, String> {
     answer.unwrap_or_else(|code| Err(format!("收到信号（{code}）")))
 }
 
-/// The project's host as the shell talks to it: the one found last, which a host started again (another token)
-/// replaces for the shell and its link (M2T06R-04).
+/// The project's host as the shell talks to it: the one found last, which a host found again after a request that got
+/// no answer replaces for the shell and its link (M2T06R-04). A 403 marks the connection stale until
+/// `connection.reconnect` (M4-T05 S5a-2, lead ruling Q2; [`crate::connection`]).
 pub struct Conn {
-    host: Arc<std::sync::Mutex<HostInfo>>,
-    project: PathBuf,
+    connection: Arc<Connection>,
 }
 
 impl Conn {
     fn new(project: &Path, host: HostInfo) -> Conn {
         Conn {
-            host: Arc::new(std::sync::Mutex::new(host)),
-            project: project.to_path_buf(),
+            connection: Connection::open(project, host),
         }
     }
 
     fn host(&self) -> HostInfo {
-        current(&self.host)
+        self.connection.host()
     }
 
     /// Why the connection is stale (a request was answered 403), or `None` (M4-T05 S5a-2, lead ruling Q2).
     fn refused(&self) -> Option<String> {
-        None
+        self.connection.refused()
     }
 
-    /// GET `path`, once more from the host found again when it does not answer or no longer knows the token; the
-    /// client's signal state looked at while it waits.
+    /// GET `path`; once more from the host found again when it does not answer (never after a 403); the client's
+    /// signal state looked at while it waits.
     fn get(&self, path: &str) -> Result<crate::client::Reply, String> {
-        let (project, host, path) = (self.project.clone(), self.host.clone(), path.to_owned());
-        waited(crate::signals::wait(move || {
-            get_from(&project, &host, &path)
-        }))
+        let (connection, path) = (self.connection.clone(), path.to_owned());
+        waited(crate::signals::wait(move || get_from(&connection, &path)))
     }
 
     /// Every run of the host (every page); the client's signal state looked at while it waits.
@@ -124,28 +122,10 @@ impl Conn {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<hoh_core::persistence::InputsPage, Failure> {
-        let (project, host, run_id, cursor) = (
-            self.project.clone(),
-            self.host.clone(),
-            run_id.to_owned(),
-            cursor.map(str::to_owned),
-        );
+        let (host, run_id, cursor) = (self.host(), run_id.to_owned(), cursor.map(str::to_owned));
+        // A 403 is the answer (the connection is stale now), never a reason to read host.json again.
         match crate::signals::wait(move || {
-            let first = crate::client::inputs_page(
-                &current(&host),
-                &run_id,
-                watermark,
-                limit,
-                cursor.as_deref(),
-            );
-            match first {
-                Ok(page) => Ok(page),
-                Err(ref f) if f.status == Some(403) => {
-                    let found = again(&project, &host)?;
-                    crate::client::inputs_page(&found, &run_id, watermark, limit, cursor.as_deref())
-                }
-                Err(other) => Err(other),
-            }
+            crate::client::inputs_page(&host, &run_id, watermark, limit, cursor.as_deref())
         }) {
             Ok(result) => result,
             Err(_) => Err(Failure::unreachable("信号中断了输入历史读取")),
@@ -167,8 +147,8 @@ impl Conn {
         let (send, events) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         {
-            let (host, run_id, stop) = (self.host.clone(), run_id.to_owned(), stop.clone());
-            let project = self.project.clone();
+            let (connection, run_id, stop) =
+                (self.connection.clone(), run_id.to_owned(), stop.clone());
             std::thread::spawn(move || {
                 let mut last = 0i64;
                 let mut up = false;
@@ -180,7 +160,7 @@ impl Conn {
                 while !stop.load(Ordering::SeqCst) {
                     let after = if last > 0 { last.saturating_sub(1) } else { 0 };
                     let mut stream = match crate::client::Events::open_scope(
-                        &current(&host),
+                        &connection.host(),
                         (!project_events).then_some(run_id.as_str()),
                         after,
                     ) {
@@ -194,6 +174,14 @@ impl Conn {
                             let _ = send.send(Got::Conflict(format_stream_open(&error)));
                             return;
                         }
+                        // Answered 403, or stopped because the connection is stale: this reader ends; the stream
+                        // opens again only after `connection.reconnect` took its snapshot (lead ruling Q2).
+                        Err(error) if error.status == 403 || connection.refused().is_some() => {
+                            if up {
+                                let _ = send.send(Got::Down);
+                            }
+                            return;
+                        }
                         Err(_) => {
                             // A failure before the stream has been up is the existing retry, not stale.
                             if up {
@@ -201,7 +189,7 @@ impl Conn {
                                 let _ = send.send(Got::Down);
                             }
                             std::thread::sleep(Duration::from_millis(500));
-                            let _ = again(&project, &host);
+                            let _ = connection.find_again();
                             continue;
                         }
                     };
@@ -211,6 +199,11 @@ impl Conn {
                     }
                     let mut dropped = false;
                     while !stop.load(Ordering::SeqCst) {
+                        // Another request was answered 403: the stream with that token stops too.
+                        if connection.refused().is_some() {
+                            let _ = send.send(Got::Down);
+                            return;
+                        }
                         match stream.next_frame() {
                             Ok(Some(crate::client::Frame::Upto(upto))) => {
                                 if send.send(Got::Caught(upto)).is_err() {
@@ -260,8 +253,7 @@ impl Conn {
             });
         }
         Link {
-            host: self.host.clone(),
-            project: self.project.clone(),
+            connection: self.connection.clone(),
             run_id: run_id.to_owned(),
             events,
             stop,
@@ -295,7 +287,7 @@ fn debug_drop_after_seq(seq: i64) -> bool {
 fn debug_hold_link() {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_LINK_GATE") {
-        let path = PathBuf::from(path);
+        let path = std::path::PathBuf::from(path);
         if !path.exists() {
             let started = std::time::Instant::now();
             while !path.exists() && started.elapsed() < Duration::from_secs(30) {
@@ -314,7 +306,7 @@ fn debug_hold_link() {
 fn debug_hold_replay() {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_REPLAY_GATE") {
-        let path = PathBuf::from(path);
+        let path = std::path::PathBuf::from(path);
         let started = std::time::Instant::now();
         while path.exists() && started.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(20));
@@ -338,13 +330,12 @@ enum Got {
     Conflict(String),
 }
 
-/// A run the shell is attached to (docs/adr/ADR-021.md decision 10): its host, its id, and its events as a reader
-/// thread receives them over the host's socket. The host is the one found last: a host started again (another token)
-/// is found again by the reader and by the commands, which go on after the last event and with the same key
-/// (M2T06R-04).
+/// A run the shell is attached to (docs/adr/ADR-021.md decision 10): its connection, its id, and its events as a
+/// reader thread receives them over the host's socket. The host is the one found last: a host that does not answer is
+/// found again by the reader and by the commands, which go on after the last event and with the same key (M2T06R-04);
+/// a 403 ends the reader and stops the commands until `connection.reconnect` (M4-T05 S5a-2, lead ruling Q2).
 pub struct Link {
-    host: Arc<std::sync::Mutex<HostInfo>>,
-    project: PathBuf,
+    connection: Arc<Connection>,
     run_id: String,
     events: std::sync::mpsc::Receiver<Got>,
     project_events: bool,
@@ -360,16 +351,14 @@ impl Drop for Link {
 
 impl Link {
     fn host(&self) -> HostInfo {
-        current(&self.host)
+        self.connection.host()
     }
 
-    /// GET `path` from the run's host; once more from the host found again when it does not answer or no longer
-    /// knows the token; the client's signal state looked at while it waits.
+    /// GET `path` from the run's host; once more from the host found again when it does not answer (never after a
+    /// 403); the client's signal state looked at while it waits.
     fn get(&self, path: &str) -> Result<crate::client::Reply, String> {
-        let (project, host, path) = (self.project.clone(), self.host.clone(), path.to_owned());
-        waited(crate::signals::wait(move || {
-            get_from(&project, &host, &path)
-        }))
+        let (connection, path) = (self.connection.clone(), path.to_owned());
+        waited(crate::signals::wait(move || get_from(&connection, &path)))
     }
 }
 
@@ -396,23 +385,21 @@ impl Port for Link {
     }
 
     fn submit(&self, command: Value) -> Result<Value, Failure> {
-        crate::client::submit(&self.project, &self.host(), command)
+        crate::client::submit_on_connection(self.connection.project(), &self.host(), command)
     }
 }
 
 /// The worker's port. It talks to the host directly and does not consult the draw thread's signal flags:
 /// `signals::wait` would stall this thread on the same HTTP the draw loop must stay free of.
 struct CmdPort {
-    project: PathBuf,
-    host: Arc<std::sync::Mutex<HostInfo>>,
+    connection: Arc<Connection>,
     run_id: String,
 }
 
 impl Port for CmdPort {
     fn run(&self) -> Result<Option<Value>, Failure> {
         match get_from(
-            &self.project,
-            &self.host,
+            &self.connection,
             &format!("/v1/runs/{}", crate::client::encode(&self.run_id)),
         ) {
             Ok(reply) if reply.status == 200 => Ok(Some(reply.json())),
@@ -426,7 +413,11 @@ impl Port for CmdPort {
     }
 
     fn submit(&self, command: Value) -> Result<Value, Failure> {
-        crate::client::submit(&self.project, &current(&self.host), command)
+        crate::client::submit_on_connection(
+            self.connection.project(),
+            &self.connection.host(),
+            command,
+        )
     }
 }
 
@@ -540,33 +531,19 @@ fn input_to(
     sent
 }
 
-fn current(host: &std::sync::Mutex<HostInfo>) -> HostInfo {
-    host.lock()
-        .map_or_else(|p| p.into_inner().clone(), |h| h.clone())
-}
-
-/// GET `path` from `host`; once more from the host found again when it does not answer or no longer knows the token.
-fn get_from(
-    project: &Path,
-    host: &std::sync::Mutex<HostInfo>,
-    path: &str,
-) -> Result<crate::client::Reply, String> {
-    match crate::client::call(&current(host), "GET", path, None) {
-        Ok(reply) if reply.status != 403 => return Ok(reply),
-        _ => {}
+/// GET `path` from the connection's host; once more from the host found again when it does not answer. A 403 is the
+/// answer (the transport marked the connection stale), and a request the stale connection stopped is not retried
+/// (M4-T05 S5a-2, lead ruling Q2).
+fn get_from(connection: &Connection, path: &str) -> Result<crate::client::Reply, String> {
+    match crate::client::call(&connection.host(), "GET", path, None) {
+        Ok(reply) => return Ok(reply),
+        Err(e) if crate::connection::is_stale(&e) => return Err(e.to_string()),
+        Err(_) => {}
     }
-    let found = again(project, host).map_err(|f| format!("{}: {}", f.code, f.message))?;
+    let found = connection
+        .find_again()
+        .map_err(|f| format!("{}: {}", f.code, f.message))?;
     crate::client::call(&found, "GET", path, None).map_err(|e| e.to_string())
-}
-
-/// The project's host found (or started) again, kept for the link.
-fn again(project: &Path, host: &std::sync::Mutex<HostInfo>) -> Result<HostInfo, Failure> {
-    let found = crate::client::ensure(project)?;
-    match host.lock() {
-        Ok(mut h) => *h = found.clone(),
-        Err(p) => *p.into_inner() = found.clone(),
-    }
-    Ok(found)
 }
 
 /// `hoh attach` with a terminal: the shell bound to `run` (getRun's answer) of `host`, with the signal `state` the
@@ -827,8 +804,7 @@ fn refresh_snapshot(app: &mut App, link: &Link) {
         }
         app.projection(&run);
         let conn = Conn {
-            project: link.project.clone(),
-            host: link.host.clone(),
+            connection: link.connection.clone(),
         };
         load_inputs_history(app, &conn, &run);
         app.tracking(&run["projection"]["degraded_tracking"]);
@@ -1226,16 +1202,14 @@ fn load_next_inputs_page(app: &mut App, conn: &Conn, req: InputsPageRequest) {
 
 fn endpoint_of(link: &Link) -> worker::Endpoint {
     worker::Endpoint {
-        project: link.project.clone(),
-        host: Arc::clone(&link.host),
+        connection: Arc::clone(&link.connection),
         run_id: link.run_id.clone(),
     }
 }
 
 fn endpoint_of_conn(conn: &Conn) -> worker::Endpoint {
     worker::Endpoint {
-        project: conn.project.clone(),
-        host: Arc::clone(&conn.host),
+        connection: Arc::clone(&conn.connection),
         run_id: String::new(),
     }
 }
@@ -1258,17 +1232,16 @@ fn blocks_on_submit(request: &Request) -> bool {
 fn execute(job: worker::Job) -> worker::Effect {
     debug_worker_panic();
     let port = CmdPort {
-        project: job.endpoint.project.clone(),
-        host: Arc::clone(&job.endpoint.host),
+        connection: Arc::clone(&job.endpoint.connection),
         run_id: job.endpoint.run_id.clone(),
     };
     let done = match &job.work {
         worker::Work::Timeline(query) => worker::Done::Timeline(
-            crate::timeline::load_timeline(&current(&job.endpoint.host), query)
+            crate::timeline::load_timeline(&job.endpoint.connection.host(), query)
                 .map_err(|error| error.to_string()),
         ),
         worker::Work::TimelineDetail(query) => worker::Done::TimelineDetail(
-            crate::timeline::detail::load_detail(&current(&job.endpoint.host), query),
+            crate::timeline::detail::load_detail(&job.endpoint.connection.host(), query),
         ),
         worker::Work::Control(kind) => worker::Done::Control {
             kind: kind.clone(),
@@ -1287,8 +1260,12 @@ fn execute(job: worker::Job) -> worker::Effect {
             }
             trace_command("StartRun");
             worker::Done::Start(
-                crate::client::submit(&job.endpoint.project, &current(&job.endpoint.host), command)
-                    .map(|accepted| accepted["run_id"].as_str().unwrap_or_default().to_owned()),
+                crate::client::submit_on_connection(
+                    job.endpoint.connection.project(),
+                    &job.endpoint.connection.host(),
+                    command,
+                )
+                .map(|accepted| accepted["run_id"].as_str().unwrap_or_default().to_owned()),
             )
         }
         worker::Work::Bound(Request::SetMode(mode)) => {
@@ -1977,15 +1954,67 @@ fn event_loop(
     }
 }
 
-/// `connection.reconnect` (M4-T05 S5a-2, lead ruling Q2): not wired yet.
+/// What `connection.reconnect` reads with the credentials it found: the attached run (getRun), else the runs.
+enum Snapshot {
+    Run(Value),
+    Runs(Vec<Value>),
+}
+
+/// `connection.reconnect` (M4-T05 S5a-2, lead ruling Q2): the credentials read again (`ensure`), the snapshot taken
+/// with them (getRun of the attached run, else the runs), and only then the stream opened again. Until all of it
+/// succeeded the connection stays stale and sends nothing else; why not is said.
 fn reconnect(app: &mut App, conn: &Conn, link: &mut Option<Link>) -> Result<(), String> {
-    let _ = (app, conn, link);
-    Err("connection.reconnect is not wired yet".to_owned())
+    let run_id = app.attached_run_id().map(str::to_owned);
+    let (connection, path) = (
+        conn.connection.clone(),
+        run_id
+            .as_deref()
+            .map(|id| format!("/v1/runs/{}", crate::client::encode(id))),
+    );
+    let taken = waited(crate::signals::wait(move || {
+        connection.reconnect(|found| match &path {
+            Some(path) => match crate::client::call(found, "GET", path, None) {
+                Ok(reply) if reply.status == 200 => Ok(Snapshot::Run(reply.json())),
+                Ok(reply) => Err(format!("getRun 答 {}", reply.status)),
+                Err(e) => Err(e.to_string()),
+            },
+            None => crate::client::runs(found)
+                .map(Snapshot::Runs)
+                .map_err(|f| format!("{}：{}", f.code, f.message)),
+        })
+    }));
+    let taken = match taken {
+        Ok(taken) => taken,
+        Err(why) => {
+            app.say(format!("重新连接失败：{why}；连接仍认证失效"));
+            return Err(why);
+        }
+    };
+    match taken {
+        Snapshot::Run(run) => {
+            if let Some(label) = run["projection"]["label"].as_str() {
+                app.relabel(label);
+            }
+            app.projection(&run);
+            load_inputs_history(app, conn, &run);
+            app.tracking(&run["projection"]["degraded_tracking"]);
+            app.proof_held(&run["projection"]["proof_held"]);
+        }
+        Snapshot::Runs(runs) => app.list(&runs),
+    }
+    app.set_connection(None);
+    // The stream last: after the snapshot.
+    drop(link.take());
+    let project_events = app.timeline_active();
+    if run_id.is_some() || project_events {
+        *link = Some(conn.link_scope(run_id.as_deref().unwrap_or_default(), project_events));
+    }
+    Ok(())
 }
 
 /// The content blocks' segment reads, from the connection's host.
 fn block_fetch(conn: &Conn) -> app::blocks::HostFetch {
-    app::blocks::HostFetch(conn.host.clone())
+    app::blocks::HostFetch(conn.connection.clone())
 }
 
 fn load_focus_view(app: &mut App, conn: &Conn, query: &crate::focus::FocusQuery) {

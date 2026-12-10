@@ -6,17 +6,15 @@
 //! Detach drops the receiver, so a late [`Effect`] is discarded unsent. A panicking job is
 //! caught here and comes back as [`Done::Panicked`]; the worker keeps serving (M4T02S4-105).
 
-use crate::client::{Failure, HostInfo};
-use std::path::PathBuf;
+use crate::client::Failure;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
 
 use super::app::Request;
 
 /// Where a command is sent. Moved into the job so the worker does not borrow the draw loop.
 pub(super) struct Endpoint {
-    pub(super) project: PathBuf,
-    pub(super) host: Arc<Mutex<HostInfo>>,
+    pub(super) connection: Arc<crate::connection::Connection>,
     pub(super) run_id: String,
 }
 
@@ -120,6 +118,9 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::HostInfo;
+    use crate::connection::Connection;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
@@ -154,12 +155,14 @@ mod tests {
         let job = Job {
             exchange_id: "ex".to_owned(),
             endpoint: Endpoint {
-                project: PathBuf::from("/nowhere"),
-                host: Arc::new(Mutex::new(HostInfo {
-                    pid: 1,
-                    socket: PathBuf::from("/nowhere/host.sock"),
-                    token: "t".to_owned(),
-                })),
+                connection: Connection::open(
+                    Path::new("/nowhere"),
+                    HostInfo {
+                        pid: 1,
+                        socket: PathBuf::from("/nowhere/host.sock"),
+                        token: "t".to_owned(),
+                    },
+                ),
                 run_id: "R".to_owned(),
             },
             work: Work::Bound(Request::Input("blocked".to_owned())),
@@ -207,12 +210,14 @@ mod tests {
             }
         });
         let endpoint = || Endpoint {
-            project: PathBuf::from("/nowhere"),
-            host: Arc::new(Mutex::new(HostInfo {
-                pid: 1,
-                socket: PathBuf::from("/nowhere/host.sock"),
-                token: "t".to_owned(),
-            })),
+            connection: Connection::open(
+                Path::new("/nowhere"),
+                HostInfo {
+                    pid: 1,
+                    socket: PathBuf::from("/nowhere/host.sock"),
+                    token: "t".to_owned(),
+                },
+            ),
             run_id: "R".to_owned(),
         };
         for id in ["boom", "next"] {

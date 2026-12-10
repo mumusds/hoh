@@ -44,19 +44,28 @@ pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
 }
 
 /// The product's segments: `GET /v1/artifacts/{artifact_id}` with one byte Range ([`get_range`]) from the host the
-/// shell found last.
+/// shell's connection found last (stopped while it is stale, M4-T05 S5a-2).
 #[derive(Debug)]
-pub(crate) struct HostFetch(pub(crate) Arc<std::sync::Mutex<HostInfo>>);
+pub(crate) struct HostFetch(pub(crate) Arc<crate::connection::Connection>);
 
 impl SegmentFetch for HostFetch {
     fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
-        let host = self
-            .0
-            .lock()
-            .map_or_else(|p| p.into_inner().clone(), |h| h.clone());
-        get_range(&host, &segment.artifact_id, &segment.sha256, start, end)
-            .map_err(|failure| failure.reader())
+        get_range(
+            &self.0.host(),
+            &segment.artifact_id,
+            &segment.sha256,
+            start,
+            end,
+        )
+        .map_err(|failure| failure.reader())
     }
+}
+
+/// The line under a block whose read met a 403 or was stopped by the stale connection (M4-T05 S5a-2, lead ruling Q2):
+/// the ASCII error view names `403 AUTH_REQUIRED`; this says it is the connection's state and what to do.
+fn stale_line(error: &LoadError) -> Option<String> {
+    matches!(error, LoadError::Reader(e) if e.kind == ReaderErrorKind::Forbidden)
+        .then(|| "  连接认证失效（stale）· 在命令面板中选「重新连接」，之后 Enter 重试".to_owned())
 }
 
 /// No host yet: every segment read fails as a transport failure, never as an empty body.
@@ -1079,6 +1088,7 @@ impl Blocks {
                     .find_map(|l| l.strip_prefix("error "))
                     .unwrap_or("error");
                 rows.push(format!("  读取失败 {label} · Enter 重试"));
+                rows.extend(stale_line(error));
             }
             rows.extend(
                 self.results
@@ -1116,6 +1126,7 @@ impl Blocks {
                     .lines()
                     .map(|l| format!("  {l}")),
             );
+            rows.extend(stale_line(error));
         } else if self.waiting.iter().any(|id| id == block_id) {
             rows.push("  等待读取槽位（同时最多 2 个读取）".to_owned());
         } else if matches!(fact.need, Some(Need::Probe { .. }))

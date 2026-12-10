@@ -1231,8 +1231,8 @@ fn the_prompt_and_the_text_are_drawn_apart() {
 fn a_links_get_answered_403_goes_once_more_to_the_host_found_again() -> crate::client::tests::R {
     // M2T06R-155 (docs/adr/ADR-021.md decision 10): the link holds a host that stopped, and another started (another
     // token) before the reader noticed. A GET is answered by the new host, and the link keeps it.
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
     let dir = tempfile::Builder::new().prefix("hoh").tempdir_in("/tmp")?;
     let project = dir.path().join("p");
     std::fs::create_dir_all(&project)?;
@@ -1251,8 +1251,7 @@ fn a_links_get_answered_403_goes_once_more_to_the_host_found_again() -> crate::c
     let (_events_in, events) = std::sync::mpsc::channel();
     let link = super::Link {
         project_events: false,
-        host: Arc::new(Mutex::new(stale.clone())),
-        project: project.clone(),
+        connection: crate::connection::Connection::open(&project, stale.clone()),
         run_id: "R".to_owned(),
         events,
         stop: Arc::new(AtomicBool::new(false)),
@@ -6227,12 +6226,14 @@ fn s4_manual_link(dir: &std::path::Path) -> (super::Link, std::sync::mpsc::Sende
     let (send, events) = std::sync::mpsc::channel();
     let link = super::Link {
         project_events: false,
-        host: std::sync::Arc::new(std::sync::Mutex::new(crate::client::HostInfo {
-            pid: 1,
-            socket: dir.join("no-host.sock"),
-            token: "t".to_owned(),
-        })),
-        project: dir.to_path_buf(),
+        connection: crate::connection::Connection::open(
+            dir,
+            crate::client::HostInfo {
+                pid: 1,
+                socket: dir.join("no-host.sock"),
+                token: "t".to_owned(),
+            },
+        ),
         run_id: "R".to_owned(),
         events,
         stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -9063,7 +9064,7 @@ fn s5_a_failure_refuses_the_submission_it_names() {
 
 /// The palette rows the S5 registry must give, in order, written from CR-028 §4 and CTO Q13/Q14
 /// (the first five keep ADR-041 decision 2's order), not read from the registry.
-const S5_PALETTE: [&str; 29] = [
+const S5_PALETTE: [&str; 30] = [
     "工作区",
     "团队",
     "聚焦",
@@ -9093,6 +9094,8 @@ const S5_PALETTE: [&str; 29] = [
     "下一处",
     "上一处",
     "重试",
+    // M4-T05 S5a-2 (lead ruling Q2): the stale connection's reconnect, before the Timeline row.
+    "重新连接",
     "Timeline 时间线",
 ];
 
@@ -9129,7 +9132,8 @@ fn s5_row_of(action: super::actions::Action) -> usize {
         Action::BlockNext => 25,
         Action::BlockPrev => 26,
         Action::BlockRetry => 27,
-        Action::Timeline => 28,
+        Action::Reconnect => 28,
+        Action::Timeline => 29,
     }
 }
 
