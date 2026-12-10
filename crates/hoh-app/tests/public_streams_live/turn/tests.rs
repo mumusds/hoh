@@ -241,7 +241,7 @@ fn fix2_finalize_composition_ra_m1_site_n1_site() {
             for cleared in [false, true] {
                 let (value, fate) = finalize_check(
                     json!({"status":status,"detail":"observed"}),
-                    stopped,
+                    Some(stopped),
                     cleared,
                 );
                 if stopped && cleared {

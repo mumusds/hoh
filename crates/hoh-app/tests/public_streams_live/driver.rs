@@ -551,12 +551,15 @@ pub struct Watch {
 }
 
 /// The driver's run: everything up to the verdict file, in the K0 directory `world`. The returned value says whether
-/// the host stopped and the turns' processes are gone (only then is `world` removed).
+/// the host stopped and the turns' processes are gone (only then is `world` removed). `host_started` is set once
+/// `Host::start` returned a host: an error before it started none (S2C-R-305); every error after it comes after the
+/// host's shutdown.
 pub async fn run(
     out: &Path,
     path: &std::ffi::OsString,
     snap: &Snapshot,
     world: &Path,
+    host_started: &mut bool,
 ) -> R<(Value, bool, bool)> {
     let raw = out.join(RAW);
     std::fs::create_dir_all(raw.join("login-status"))?;
@@ -617,6 +620,7 @@ pub async fn run(
     });
     let at = Instant::now();
     let host = Host::start(config).await?;
+    *host_started = true;
     let info = hoh_client::HostInfo {
         pid: std::process::id(),
         socket: host.socket.clone(),
@@ -2270,14 +2274,11 @@ pub async fn main() -> R {
         .prefix("t014-05-")
         .tempdir_in(&base)?
         .keep();
-    let result = run(&out, &path, &snap, &world).await;
+    let mut host_started = false;
+    let result = run(&out, &path, &snap, &world, &mut host_started).await;
     let (mut verdict, cleared, stopped) = match result {
-        Ok(v) => v,
-        Err(e) => (
-            json!({"status": "FAIL", "detail": format!("the driver stopped: {e}"), "sessions": [], "fields": {}}),
-            false,
-            false,
-        ),
+        Ok((verdict, cleared, stopped)) => (verdict, cleared, Some(stopped)),
+        Err(e) => driver_stopped(&e.to_string(), host_started),
     };
     let (finalized, fate) = turn::finalize_check(verdict, stopped, cleared);
     verdict = finalized;
@@ -2297,14 +2298,25 @@ pub async fn main() -> R {
     Ok(())
 }
 
+/// [`turn::finalize_check`]'s inputs when [`run`] stopped with `error`: a FAIL naming it, the turns' processes not
+/// proven gone, and the host's shutdown: `None` when no host was started (`host_started` false: an error before or in
+/// `Host::start`, S2C-R-305), else `Some(false)` (run() returned no shutdown result).
+pub fn driver_stopped(error: &str, host_started: bool) -> (Value, bool, Option<bool>) {
+    (
+        json!({"status": "FAIL", "detail": format!("the driver stopped: {error}"), "sessions": [], "fields": {}}),
+        false,
+        host_started.then_some(false),
+    )
+}
+
 /// K0 removal. A failed shutdown keeps the directory even when the turns are gone (S2C-R-102).
 pub enum WorldFate {
     Remove,
     Keep { because: &'static str },
 }
 
-pub fn world_fate(shutdown_stopped: bool, cleared: bool) -> WorldFate {
-    if !shutdown_stopped {
+pub fn world_fate(shutdown_stopped: Option<bool>, cleared: bool) -> WorldFate {
+    if shutdown_stopped != Some(true) {
         WorldFate::Keep {
             because: "host.shutdown returned false",
         }
@@ -3108,19 +3120,51 @@ mod tests {
 
     #[test]
     fn driver_world_fate_keeps_k0_when_shutdown_fails_ra_m1() {
-        match world_fate(false, true) {
+        match world_fate(Some(false), true) {
             WorldFate::Keep { because } => {
                 assert_eq!(because, "host.shutdown returned false");
             }
             WorldFate::Remove => panic!("a failed shutdown must keep the K0 directory"),
         }
-        match world_fate(true, false) {
+        match world_fate(Some(true), false) {
             WorldFate::Keep { because } => {
                 assert_eq!(because, "the turns' processes were not proven gone");
             }
             WorldFate::Remove => panic!("uncleared processes must keep the K0 directory"),
         }
-        assert!(matches!(world_fate(true, true), WorldFate::Remove));
+        assert!(matches!(world_fate(Some(true), true), WorldFate::Remove));
+    }
+
+    /// S2C-R-305: a driver that stopped before its host started keeps K0 under its own name, never "host.shutdown
+    /// returned false" (no host was started); one that stopped after its host's shutdown keeps that reading.
+    #[test]
+    fn low11_r305_a_driver_stopped_before_its_host_started_keeps_k0_under_its_own_name() {
+        let (value, cleared, stopped) = driver_stopped("no fixture", false);
+        assert_eq!((cleared, stopped), (false, None));
+        let (value, fate) = turn::finalize_check(value, stopped, cleared);
+        match fate {
+            WorldFate::Keep { because } => {
+                assert_eq!(because, "the driver stopped before its host started");
+            }
+            WorldFate::Remove => panic!("a driver stopped before its host started must keep K0"),
+        }
+        assert_eq!(value["status"], "FAIL");
+        assert_eq!(
+            value["detail"],
+            "the driver stopped: no fixture; the driver stopped before its host started"
+        );
+        assert_eq!(
+            value["observations"]["world_kept_because"],
+            "the driver stopped before its host started"
+        );
+        let (_, cleared, stopped) = driver_stopped("no kept logs", true);
+        assert_eq!((cleared, stopped), (false, Some(false)));
+        assert!(matches!(
+            world_fate(stopped, cleared),
+            WorldFate::Keep {
+                because: "host.shutdown returned false"
+            }
+        ));
     }
 
     #[test]
