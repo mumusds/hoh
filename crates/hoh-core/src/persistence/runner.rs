@@ -1095,12 +1095,9 @@ fn fill_text_kind(conn: &Connection, row: &mut ArtifactRow) -> Result<(), Persis
         None => {
             // The store's object area belongs to the database's project directory, even when
             // the source checkout is elsewhere. open_relative refuses links and nonregular files.
-            let root = conn
-                .path()
-                .and_then(|p| std::path::Path::new(p).parent())
-                .and_then(std::path::Path::parent)
+            let root = super::read_handle::Reads::project_root(conn)
                 .ok_or_else(|| invalid("no object store directory".into()))?;
-            let mut file = crate::objects::open_relative(root, &row.path)
+            let mut file = crate::objects::open_relative(&root, &row.path)
                 .map_err(|e| invalid(e.to_string()))?;
             let (sha, bytes, text) =
                 crate::objects::inspect::inspect(&mut file).map_err(|e| invalid(e.to_string()))?;

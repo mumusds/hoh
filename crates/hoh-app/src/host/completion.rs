@@ -602,6 +602,8 @@ pub(super) async fn complete(
                     avail,
                     base.as_deref(),
                 ),
+                // A failed store read invalidates freeze preparation, like its other store reads.
+                // It is not an optional patch-production failure or a diff-unavailable reason (S5B0-R-201).
                 Err(error) => WriterOutcome::Decide {
                     reason: WorkReason::FreezeFailed,
                     detail: format!("run code base observation failed: {error}"),

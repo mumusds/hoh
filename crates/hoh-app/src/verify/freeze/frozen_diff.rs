@@ -19,6 +19,7 @@ pub(super) fn prepare(
             reason: DiffReason::NoBase,
         };
     };
+    let mut base = base.to_owned();
     let result = (|| {
         // The first capacity observation bounds the producer itself, including its later canonical copy.
         let free = available_override
@@ -27,9 +28,31 @@ pub(super) fn prepare(
                 Ok,
             )
             .map_err(io_reason)?;
+        // Resolve the context's legacy empty-tree marker in this repository's object format.
+        // Keep the no-budget path free of Git invocations, including this bounded observation.
+        if free <= min_free_bytes || (free - min_free_bytes) / 2 == 0 {
+            return Err(DiffReason::StorageLowSpace);
+        }
+        if base == "4b825dc642cb6eb9a060e54bf8d69288fbee4904" {
+            let mut hash = Vec::new();
+            git_to_writer(
+                checkout,
+                &["hash-object", "-t", "tree", "/dev/null"],
+                &mut hash,
+                Some(128),
+            )
+            .map_err(|_| DiffReason::GitFailed)?;
+            let hash = std::str::from_utf8(&hash)
+                .map_err(|_| DiffReason::GitFailed)?
+                .trim();
+            if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(DiffReason::GitFailed);
+            }
+            base = hash.to_owned();
+        }
         write_with(
             project,
-            base,
+            &base,
             commit,
             min_free_bytes,
             free,
@@ -41,12 +64,12 @@ pub(super) fn prepare(
     })();
     match result {
         Ok((artifact, stats)) => CandidateDiff::Stored {
-            base: base.into(),
+            base,
             artifact: Box::new(artifact),
             stats,
         },
         Err(reason) => CandidateDiff::Unavailable {
-            base: Some(base.into()),
+            base: Some(base),
             reason,
         },
     }
@@ -75,14 +98,7 @@ fn write_with(
     let mut staged = StagedFile::create(project).map_err(io_reason)?;
     let result = (|| {
         git(
-            &[
-                "diff",
-                "--binary",
-                "--no-ext-diff",
-                "--no-textconv",
-                base,
-                commit,
-            ],
+            &diff_args(&["--binary"], base, commit),
             staged.file(),
             Some(budget),
         )
@@ -90,15 +106,7 @@ fn write_with(
         staged.file().flush().map_err(io_reason)?;
         let mut stats = Numstat::default();
         git(
-            &[
-                "diff",
-                "--numstat",
-                "-z",
-                "--no-ext-diff",
-                "--no-textconv",
-                base,
-                commit,
-            ],
+            &diff_args(&["--numstat", "-z"], base, commit),
             &mut stats,
             None,
         )
@@ -123,6 +131,38 @@ fn write_with(
     // Explicit cleanup on success, overflow, Git failure and a refused put; Drop retries only this exact file.
     staged.remove().map_err(io_reason)?;
     result
+}
+
+// The same neutral configuration as host::drafting's observation (S5B0-R-202), for both patch and numstat.
+fn diff_args<'a>(mode: &[&'a str], base: &'a str, commit: &'a str) -> Vec<&'a str> {
+    let mut args = vec![
+        "--no-pager",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "log.decorate=false",
+        "-c",
+        "log.follow=false",
+        "-c",
+        "color.ui=false",
+        "-c",
+        "diff.renames=false",
+        "-c",
+        "diff.relative=false",
+        "-c",
+        "diff.ignoreSubmodules=none",
+        "-c",
+        "diff.submodule=short",
+        "-c",
+        "diff.orderFile=/dev/null",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
+    args.extend_from_slice(mode);
+    args.extend([base, commit]);
+    args
 }
 
 fn io_reason(error: io::Error) -> DiffReason {
