@@ -29,8 +29,6 @@ use std::time::{Duration, Instant};
 /// (3 x SUITE_LIMIT, decision 4), claude's own retries of a 401 (about 10 retries, about 5 minutes, before its given-up
 /// frame: the lead's input S2B2-R-204), and the turns themselves.
 pub const LOOP: Duration = Duration::from_secs(60 * 60);
-/// The bounded wait for the snapshot's three compat entries to be Verified (decision 4).
-pub const COMPAT: Duration = Duration::from_secs(15 * 60);
 /// How long the cancel turn may take to show its tool and its `sleep 120`.
 pub const CANCEL_TOOL: Duration = Duration::from_secs(20 * 60);
 /// The process groups' bound after the cancel (claude_live.rs:9-11).
