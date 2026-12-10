@@ -9645,4 +9645,136 @@ class T10S1Lows(unittest.TestCase):
             self.assertIn(('BACKFILL_INVARIANT','outbox.new.CTL/forged'),[(b['code'],b['field']) for b in bad],why)
             self.assertEqual(facts['control']['outbox'],['CTL/notice'],why)
 
+# ---- M4-T10 S1 fix round 1: one test per surviving reviewer mutant (T10S1-R-203, -107). ----
+class T10S1MutantKillers(unittest.TestCase):
+    """T10S1-R-203/-107: the behaviours the reviewers' surviving mutants changed, each pinned (the mutant each test
+    kills is named in .hoh-dev/self-tests/m4t10/s1/fix1/mutants.tsv). Synthetic facts and hosts."""
+    REGISTER=T10S1Probe.REGISTER;golden=T10S1Probe.golden;standin=T10S1Probe.standin;select=T10S1Probe.select
+    def judge(self,seq,persisted,children):
+        import scale_judge
+        return scale_judge.rebuild_control_clause(seq,persisted,children)
+    def bare(self,fake,end=None):
+        import scale_probe
+        from deadline import now
+        return scale_probe.Probe(end if end is not None else now()+1000,fake.readback(),golden=self.golden())
+    def test_s1_a_stale_retry_reads_the_control_runs_revision(self):
+        # RM02: the getRun between a STALE_REVISION and the retry must be the control Run's, not a fixture Run's.
+        seq,persisted,children=s1_rebuild_sequence()
+        seq[9:10]=[dict(seq[9],status=409,code='STALE_REVISION',command_id='cmd-stale'),dict(seq[10],revision=3),
+                   dict(seq[9],expected_revision=3)]
+        got=self.judge(seq,persisted,children)
+        self.assertEqual((got['reason'],got['op']),('CONTROL_STATUS','CancelRun'),got)
+    def test_s1_the_pause_settles_on_the_control_runs_reads(self):
+        # RM03: a fixture Run's PAUSED between the pause and the cancel does not settle the control Run's pause.
+        seq,persisted,children=s1_rebuild_sequence()
+        seq[7:9]=[dict(seq[0],state='PAUSED',revision=2)]
+        self.assertEqual(self.judge(seq,persisted,children)['reason'],'CONTROL_CANCEL_UNSETTLED')
+    def test_s1_every_part_but_the_stopped_one_keeps_both_reserves(self):
+        # RM06 (and P-M05): the rebuild and ready parts end before the normal readback's and the kill clone's reserves.
+        import scale_probe
+        end=1000.0;p=scale_probe.Probe(end,{'iterations':[]})
+        both=scale_probe.KILL_CLONE_RESERVE_S+scale_probe.NORMAL_READBACK_RESERVE_S
+        for part in ('rebuild','ready'):
+            self.assertLessEqual(p.bound(part).end,end-both+1e-6,part)
+        self.assertLessEqual(p.bound('stopped').end,end-scale_probe.KILL_CLONE_RESERVE_S+1e-6)
+        self.assertGreater(p.bound('stopped').end,end-both+1e-6)
+    def test_s1_a_record_head_that_is_no_lowercase_object_id_fails(self):
+        # R-M01: a record's diff base is its head only when that head is an object id (lowercase hex); a record whose
+        # head is anything else is not accounted for, even when the traced diff names the same text.
+        import scale_judge
+        seq,persisted,_=s1_rebuild_sequence()
+        upper=S1_HEAD.upper();children=s1_children()
+        for e in children['trace2']['events']:
+            if e['event']=='start' and e['argv'][-1]==S1_HEAD:e['argv']=e['argv'][:-1]+[upper]
+        record=dict(persisted['workspace_records'][0],head=upper)
+        got=scale_judge.children_clause(seq,'ctl-1',dict(persisted,workspace_records=[record]),children)
+        self.assertEqual((got['status'],got.get('reason')),('FAIL','CONTROL_CHILD'),got)
+    def test_s1_a_command_is_retried_once_only(self):
+        # RM07: one STALE_REVISION retry, never a second.
+        fake=S1FakeHost(self);fake.always_stale=True
+        p=self.bare(fake);p.rebuild(fake.host,self.standin())
+        tries=[(e['status'],e['code']) for e in p.sequence if e['op']=='PauseRun']
+        self.assertEqual(tries,[(409,'STALE_REVISION')]*2)
+        self.assertEqual([e for e in p.sequence if e['op']=='CancelRun'],[])
+    def test_s1_the_stopped_part_clamps_every_helper_call_to_its_bound(self):
+        # RM08: candidate_readback's budget is the part's bound inside the stopped part.
+        import candidate_readback,scale_probe
+        from deadline import now
+        fake=S1FakeHost(self);p=self.bare(fake,end=now()+1000);p.control.append('ctl-1')
+        ends=[];real=self.select(self.REGISTER)
+        def spy(*a,**k):
+            ends.append(candidate_readback.budget_end());return real(*a,**k)
+        from unittest import mock
+        with mock.patch.object(candidate_readback,'select',spy):p.stopped('no-helper',fake.store(self))
+        self.assertTrue(ends);self.assertEqual(p.failures,[])
+        self.assertTrue(all(e is not None and e<=now()+scale_probe.PROBE_S for e in ends),ends)
+    def test_s1_a_replay_with_a_cursor_after_the_last_page_fails(self):
+        # RM09: the replay of the last page answers its next_cursor null too.
+        import scale_judge
+        chains,ref,errors,inputs=s1_chains();chains[2]['replay']['next_cursor']='more'
+        self.assertEqual(scale_judge.paging_clause(chains,ref,errors,inputs,False,S1_RUNS)['reason'],'PAGING_REPLAY')
+    def test_s1_a_part_that_never_ran_cuts_clauses_4_and_5_short(self):
+        # RM10: clauses() counts a part that never ran as cut short, even with every recorded part done.
+        import scale_probe
+        from deadline import now
+        p=scale_probe.Probe(now()+1000,{'iterations':[]})
+        raw=json.loads(json.dumps(p.raw()))
+        raw['probe.json']['done']={k:True for k in raw['probe.json']['done']}
+        raw['probe.json']['ran']={'rebuild':True,'ready':True,'stopped':False}
+        got=scale_probe.clauses(raw)
+        self.assertEqual((got['query_p95']['reason'],got['paging']['reason']),('PROBE_TRUNCATED','PROBE_TRUNCATED'))
+    def test_s1_a_sample_started_as_the_ready_getrun_ended_counts(self):
+        # RM11: a sample whose start equals the ready getRun's end is after it (not before).
+        import scale_judge
+        samples,ready=s1_samples();samples[0]['start_ns']=ready['end_ns'];s1_set_latency(samples[0],10_000_000)
+        got=scale_judge.query_p95_clause(samples,ready,S1_TIMER,S1_HOST,False)
+        self.assertEqual(got['status'],'PASS',got)
+    NOTICE=OutboxInvariants.NOTICE;write=OutboxInvariants.write;settle=OutboxInvariants.settle
+    store=T10S1ReadbackExclusion.store;control=T10S1ReadbackExclusion.control;run_all=T10S1ReadbackExclusion.run_all
+    UI=T10S1ReadbackExclusion.UI
+    def test_s1_an_unclosed_iteration_row_of_the_control_run_is_apart(self):
+        # C-M05: the control Run's own iterations row leaves iteration_rows_unclosed; a fixture Run's stays in it.
+        import candidate_readback
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db);self.control(db)
+        self.write(db,"INSERT INTO iterations(iteration_id,run_id,number) VALUES ('CTL/it1','CTL',1)")
+        (bad,_f),_ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+        self.assertNotIn('iteration_rows_unclosed',[b['field'].split('.')[0] for b in bad])
+        self.write(db,"INSERT INTO iterations(iteration_id,run_id,number) VALUES ('R/it9','R',9)")
+        (bad,_f),_ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+        self.assertIn('iteration_rows_unclosed',[b['field'].split('.')[0] for b in bad])
+    def test_s1_subcase_calls_every_probe_hook_and_gives_the_readback_the_control_runs(self):
+        # B-M02/B-M03: _subcase calls the probe's rebuild (with the clone's ledger), ready, host_ended and stopped hooks,
+        # and both readbacks take the probe's control Runs.
+        import backfill,candidate_readback,types
+        from unittest import mock
+        helper,project,db,readback=self.store()
+        calls=[];seen={}
+        class Probe:
+            def rebuild(self,host,ident,cgroup,ledger):calls.append(('rebuild',type(ledger).__name__))
+            def ready(self,host,ok):calls.append(('ready',ok))
+            def host_ended(self):calls.append(('host_ended',))
+            def stopped(self,helper,db):calls.append(('stopped',))
+            def control_runs(self):return frozenset({'CTL'})
+        def client(ledger):
+            self.settle(db);return types.SimpleNamespace(poll=lambda:0,result=lambda:(0,''))
+        launch=backfill.Launch(client=client,unit=lambda pid:{'MainPID':str(pid)},stop=lambda:{'exit':0})
+        ready={'identity':(os.getpid(),'1','b'),'host':{'project_id':'p-fixture','host_epoch':2},'ready_mono':backfill.mono()}
+        (project/'.hoh/host.log').write_text(''.join(
+            f'ui.backfill.{k} host_pid={os.getpid()} host_start_time=1 boot_id=b generation=1 indexed_through={t} '
+            f'target_watermark=1 index_ready={r}\n' for k,t,r in (('begin',0,'false'),('progress',1,'true'))))
+        real_inv,real_ix=candidate_readback.invariants,candidate_readback.index_digest
+        def inv(*a,**k):
+            seen['invariants']=k.get('control_runs');return real_inv(*a,**k)
+        def ix(*a,**k):
+            seen['index']=k.get('control_runs');return real_ix(*a,**k)
+        with mock.patch.object(backfill,'wait_ready',return_value=ready),\
+             mock.patch.object(candidate_readback,'invariants',side_effect=inv),\
+             mock.patch.object(candidate_readback,'index_digest',side_effect=ix):
+            backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
+                             fixture_readback=readback,probe=Probe())
+        self.assertEqual(calls,[('rebuild','Owned'),('ready',True),('host_ended',),('stopped',)])
+        self.assertEqual(seen,{'invariants':frozenset({'CTL'}),'index':frozenset({'CTL'})})
+
 if __name__=='__main__':unittest.main()
