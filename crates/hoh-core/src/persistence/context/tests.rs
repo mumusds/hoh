@@ -505,6 +505,55 @@ fn package_of_cand7() -> R<crate::protocol::ContextHandoff> {
     }))?)
 }
 
+fn verification_skill_index(role: &str, expected: &[&str]) -> R {
+    // REQ-046: exercise the verification collector used by team::assignment, then the real bundle, selector,
+    // index renderer and context packer used by the product executor. No phase is supplied by the test.
+    let (dir, conn) = world()?;
+    let mut package = package_of_cand7()?;
+    package.role = role.to_owned();
+    let facts = verification(&conn, &package, &["T1".to_owned()])?;
+    let bundle = crate::resource_bundle::Bundle::current();
+    let skills = crate::skills::load(dir.path(), None, "R", &bundle)?;
+    let matched = crate::skills::for_turn(&skills, role, facts.skill_phase.as_deref());
+    let mut mandatory = crate::context::mandatory(&facts, role, "", None)?;
+    mandatory.project.push_str("\nSkill 索引：\n");
+    for skill in &matched {
+        mandatory.project.push_str(&skill.index_line());
+        mandatory.project.push('\n');
+    }
+    mandatory.project.push_str("Skill 索引结束");
+    let template = bundle.text(&format!("resources/prompts/{role}.md"))?;
+    let packed = crate::context::pack(template, &mandatory, &facts.entries, package.budget_tokens)?;
+    let index = packed
+        .prompt
+        .split_once("Skill 索引：\n")
+        .and_then(|(_, tail)| tail.split_once("Skill 索引结束"))
+        .map(|(index, _)| index)
+        .ok_or("missing rendered Skill index")?;
+    let ids: Vec<_> = index
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(ids, expected, "{role} verification rendered Skill index");
+    for id in expected {
+        let skill = skills.get(*id).ok_or("missing registry Skill")?;
+        assert!(skill.skill.roles.iter().any(|r| r == role));
+        assert!(index.contains(&skill.index_line()), "registry entry {id}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_046_01_qa_verification_renders_verify_skill_index() -> R {
+    verification_skill_index("qa", &["independent-qa", "ux-validation"])
+}
+
+#[test]
+fn test_046_01_reviewer_verification_renders_review_skill_index() -> R {
+    verification_skill_index("reviewer", &["code-review"])
+}
+
 #[test]
 fn a_verification_turn_names_the_developers_registered_self_tests_and_its_rounds_changed_files() -> R
 {

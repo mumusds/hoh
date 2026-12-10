@@ -757,6 +757,9 @@ pub(super) fn verification(
     };
     let mut facts = Facts {
         goal: Some(package.goal.clone()),
+        // Verification handoffs are work turns too: use the same role-to-phase mapping as ordinary work.
+        skill_phase: crate::skills::phase(&package.role, "work", false, false, false)
+            .map(str::to_owned),
         spec: package
             .spec_sha256
             .clone()
