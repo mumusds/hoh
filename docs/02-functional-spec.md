@@ -460,6 +460,9 @@ M4 · P1 · 发布类 required · 目标 v1 · 成熟度 detailed，参考：`do
 **已确认的设计选择**（项目所有者 2026-11-03 确认，CR-002；“初值”指可经 CR 调整的基线值）
 
 - （CR-028，CTO 2026-11-21 批准 D1–D12）D1/D4/D7/D9；§1/2/4/5.1 的缓存、Range/搜索、文件复制与同一动作；八类块不缩减。AC 中的章节号、F13/H13 与参考环境均指 docs/cr/CR-028-m4-detailed-spec.md；2026-11-25 应用核对仅更新来源/已实现前提及已授权的事件分类和 GC 根，不修改 AC 语义或阈值。
+- （CR-060，CR-003 D1 细化）diff 块来源为冻结候选的累计代码补丁，身份 entity:diff:<candidate_id>；基准为对 Run 全部 Task 调用 code_base 的最早 writer 起点，首个提交之前的起点用 Git 空树，无起点不回退 commit^。host 在冻结事务前经 Reader 查询，以 git diff --binary --no-ext-diff --no-textconv <base> <commit> 流式写入项目对象区 staging；free <= 本次冻结配置的 min_free_bytes 时不启动 diff Git，否则字节预算 (free - min_free_bytes)/2。以相同配置调用 canonical put_file_checked，put 后删除本次 staging，ObjectHash reservation 保留到 candidate.frozen 事务提交；所有失败路径清理。事件加法字段 diff_base、diff_stats（同一对提交的 numstat：files_changed、insertions、deletions）、artifacts[] 承载补丁。不能存储时冻结仍可成功，diff:null 与 diff_reason:no_base|storage_low_space|git_failed 明示原因；历史事件无字段时明示未记录。
+- （CR-060，CR-003 D1 细化）test 块来源为一条 kind=check 的 evidence.recorded 检查执行，身份 entity:test:<evidence_id>；evidence_id、candidate_id、TEST ids 与全部登记工件为引用，概览为 observations 状态计数与 TEST ids。正文为 stdout.log；仅 stdout.log 为 0 字节而 stderr.log 非空时选后者，标题标明文件且不拼接。evidence 块仍独立，以 event:<p>:<seq>:0 标识、execution.json 为正文。evidence.recorded 加法携带 candidate_id 和 intake 按 ATTEMPT_MARKER 已决定的 kind，绝不按 check_id、空输出或 observations 猜测；历史事件缺字段时打开行经 evidence API 查询，失败则显示 kind/candidate unknown，kind 未知时不生成 test 块，候选未知时不提供候选绑定动作。
+- （CR-060，CR-003 D1 细化）ArtifactRow 的可选 text_kind 来自对象字节的既有登记规则：UTF-8 且无 NUL 为 text，其余 binary；JSON 往返与恢复保留分类，既有 MIME 不变。effect 保持全部工件身份字段完整比较，双方有 text_kind 时也比较；缺失方仅按 sha256 从 ui_object_metadata 补齐，无登记则拒绝。补丁分类描述补丁对象自身字节，二进制源文件的 GIT binary patch ASCII 编码通常仍是 text。历史缺分类的引用使用二进制元数据/下载视图，文本页解码仍拒绝 NUL，展示转义控制字符。八类块及原动作、阈值不缩减。
 
 ## REQ-013 · 三级时间线
 
@@ -2229,6 +2232,7 @@ M4 · P1 · 发布类 required · 目标 v1 · 成熟度 detailed，参考：`do
 
 - （CR-028，CTO 2026-11-21 批准 D1–D12）D1/D4/D5/D6；§1/2/5/5.1 的分页、异步回填、字节背压、对象引用/GC/pin、日志与空间保护、唯一串行 release 测量；应用核对的 GC 根闭包。AC 中的章节号、F13/H13 与参考环境均指 docs/cr/CR-028-m4-detailed-spec.md；2026-11-25 应用核对仅更新来源/已实现前提及已授权的事件分类和 GC 根，不修改 AC 语义或阈值。
 - C1/C5（CTO 2026-11-25）：M4-T03 的 measurement runner/guardian 先独占 /home/ai/dev/.hoh-test-slot.lock，再取 D4 测量锁；每个被测 run_check/cargo/构建都经持有两锁的外部包装器，run_check 自身保持 BT-03 不取槽。两锁、原阈值、覆盖与清理要求共存。M3-T05 后绑定真实 pre-003 产品 commit 并先实测五阶段；3600s 内不能留600s余量则 CTO 以正式 CR 重规划 required check，任何降阈值/缩范围交所有者。本准备稿不预填耗时或分配数值。
+- （CR-060，CR-003 D1 细化）对象 GC 根闭包增加 candidate.frozen.artifacts[]，按事件引用保留候选 diff；字段可选，历史 candidate.frozen 缺失该字段不诊断、不阻断 GC。canonical put 的 ObjectHash reservation 保护发布后到冻结事件事务提交前的对象，提交后由该事件根保护；登记本身仍不是根，原宽限、pin、并发重检与空间阈值不变。
 
 ## REQ-065 · Git集成与交付
 
