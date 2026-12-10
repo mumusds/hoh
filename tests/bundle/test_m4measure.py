@@ -8606,9 +8606,9 @@ class T10S1ReadbackExclusion(unittest.TestCase):
         self.assertEqual(bad,[])
         self.assertEqual(facts['control'],{'runs':['CTL'],'events_by_kind':{'run.cancelled':1,'run.created':1,'run.pause_requested':1},
             'rows':{'runs':1,'tasks':0,'candidates':0,'independent_reports':0,'iterations':0,'commands':3,'outbox':1,
-                    'receipts':1,'events':3},'outbox':['CTL/notice']})
+                    'receipts':1,'events':3},'outbox':['CTL/notice'],'objects':[]})
         self.assertEqual(facts['events_after_upgrade_by_kind'],{'run.cancelled':1,'run.created':1,'run.pause_requested':1})
-        self.assertEqual(ix['control_rows'],{'ui_event_index':3,'ui_pending_runs':1,'ui_task_heads':0})
+        self.assertEqual(ix['control_rows'],{'ui_event_index':3,'ui_pending_runs':1,'ui_task_heads':0,'ui_object_metadata':0})
         self.assertEqual({k:v for k,v in ix.items() if k not in ('control_rows','active')},
                          {k:v for k,v in plain.items() if k!='active'})
     def test_s1_a_non_control_run_change_still_fails(self):
@@ -10178,5 +10178,208 @@ class T10S1Fix2(unittest.TestCase):
         seq[6:10]=[stale(seq[6]),dict(seq[7],revision=3),dict(seq[6],expected_revision=3),
                    dict(seq[8],state='PAUSED',revision=4),dict(seq[9],expected_revision=4)]
         self.assertEqual(self.judge(seq,persisted,children)['status'],'PASS')
+
+class T10S1ControlObjects(unittest.TestCase):
+    """Fix round 3 of M4-T10 S1 (DC-T10S1-CTLOBJ, the formal C5's BACKFILL_INVARIANT on both clones): rule N, every
+    exclusion of the control Runs by run_id keeps the rows whose run_id is NULL (the real fixture's seq 1,
+    team.configured, has none); rule O, the objects the control Runs' own new events name by the product's fields
+    (team.binding_blocked's probe_artifact_id and probe_sha256, crates/hoh-core/src/persistence/staffing.rs; resource.pinned's
+    bundle_sha256, resources.rs) are counted apart from the artifacts readback and their ui_object_* rows from the
+    index digest. Synthetic stores of T10S1ReadbackExclusion; not the fixture, not the candidate host."""
+    maxDiff=None
+    NOTICE=OutboxInvariants.NOTICE;write=OutboxInvariants.write;settle=OutboxInvariants.settle
+    UI=T10S1ReadbackExclusion.UI;control=T10S1ReadbackExclusion.control;run_all=T10S1ReadbackExclusion.run_all
+    H=6
+    REFS="CREATE TABLE ui_object_references(owner_kind TEXT,owner_id TEXT,object_sha256 TEXT,artifact_id TEXT);"
+    FIXTURE_OBJECT=b'{"fixture":"an object of the prepared store"}'
+    def put(self,project,data):
+        """An object as objects::put keeps it (crates/hoh-core/src/objects.rs relative_path): (sha256, path, bytes)."""
+        import hashlib
+        sha=hashlib.sha256(data).hexdigest();path=f'.hoh/objects/sha256/{sha[:2]}/{sha}'
+        (project/path).parent.mkdir(parents=True,exist_ok=True);(project/path).write_bytes(data)
+        return sha,path,len(data)
+    def register(self,db,sha,path,size,metadata=True):
+        """runner::register: the artifacts row (its id `<sha256>:<path>`) and its ui_object_metadata row."""
+        sql=[f"INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime) VALUES ('{sha}:{path}','{sha}','{path}',{size},"
+             "'application/json')"]
+        if metadata:sql.append(f"INSERT INTO ui_object_metadata VALUES ('{sha}',{size})")
+        self.write(db,*sql)
+        return f'{sha}:{path}'
+    def event(self,db,seq,run,kind,payload):
+        run_sql='NULL' if run is None else f"'{run}'"
+        self.write(db,f"INSERT INTO events(seq,project_id,event_id,run_id,kind,payload_json,created_at) VALUES "
+                      f"({seq},'p-fixture','e{seq}',{run_sql},'{kind}','{json.dumps(payload)}','t')")
+    def store(self):
+        """T10S1ReadbackExclusion's store with what the real fixture has besides: an event of no Run within H (seq 5,
+        team.configured, its index row's run_id NULL), one registered object, an index of object references; H=6."""
+        import sqlite3,candidate_readback
+        helper,project,db,_=T10S1ReadbackExclusion.store(self)
+        c=sqlite3.connect(db);c.executescript(self.REFS);c.commit();c.close()
+        self.event(db,5,None,'team.configured',{})
+        self.event(db,6,'R','run.result',{'state':'FAILED'})
+        sha,path,size=self.put(project,self.FIXTURE_OBJECT);artifact=self.register(db,sha,path,size)
+        self.write(db,"INSERT INTO ui_event_index VALUES (1,5,NULL,'team.configured')",
+                   "INSERT INTO ui_event_index VALUES (1,6,'R','run.result')",
+                   f"INSERT INTO ui_object_references VALUES ('fixture','R','{sha}','{artifact}')",
+                   'UPDATE ui_index_generations SET indexed_through=6,target_watermark=6')
+        readback=candidate_readback.fixture_fields(helper,db,project/'.hoh/objects',self.H,mode='--readonly')
+        return helper,project,db,readback
+    PROBES=(b'[{"agent":"codex","line":"codex:auth_missing","probe":null}]',
+            b'[{"agent":"claude","line":"claude:auth_missing","probe":null}]')
+    BUNDLE=b'{"resource_bundle":"the candidate\'s"}'
+    def named(self,project,db,run='CTL',seq=10):
+        """What the probe's control Run leaves of its own objects after H (the C5 record: team.binding_blocked 6,
+        resource.pinned 6): each staffing judgment's evidence object put, registered with its ui_object_metadata row
+        and named by its team.binding_blocked (probe_artifact_id, probe_sha256; two roles name the first probe), the
+        resource bundle put and named by resource.pinned (bundle_sha256, no artifacts row). Returns the expected
+        facts['control']['objects']."""
+        out=[]
+        for n,data in enumerate(self.PROBES):
+            sha,path,size=self.put(project,data);artifact=self.register(db,sha,path,size)
+            seqs=[seq+2*n,seq+2*n+1] if n==0 else [seq+2*n]
+            for s in seqs:
+                self.event(db,s,run,'team.binding_blocked',{'reason':'auth_missing','cause':'staffing',
+                                                              'probe_artifact_id':artifact,'probe_sha256':sha})
+            out.append({'artifact_id':artifact,'sha256':sha,'bytes':size,'seq':seqs[0],'kind':'team.binding_blocked',
+                        'field':'probe_artifact_id','named_by':seqs})
+        sha,_path,size=self.put(project,self.BUNDLE)
+        self.event(db,seq+8,run,'resource.pinned',{'role':'qa','resource_bundle_version':'v','bundle_sha256':sha})
+        # The reference a collection pass would index for that pin (object_lifecycle/gc.rs index_rows).
+        self.write(db,f"INSERT INTO ui_object_references VALUES ('resource.pinned','e{seq+8}','{sha}',NULL)")
+        self.event(db,seq+9,run,'resource.pinned',{'role':'reviewer','resource_bundle_version':'v','bundle_sha256':sha})
+        out.append({'artifact_id':None,'sha256':sha,'bytes':size,'seq':seq+8,'kind':'resource.pinned',
+                    'field':'bundle_sha256','named_by':[seq+8,seq+9]})
+        return out
+    def fields(self,bad):
+        return sorted((b['code'],b['field']) for b in bad)
+    def test_s1_fix3_a_null_run_id_row_is_kept_by_every_control_exclusion(self):
+        # Rule N: `run_id NOT IN (ids)` is NULL for a NULL run_id (SQL three-valued logic) and dropped the row (the C5
+        # kill clone's ui_event_index had 1000027 rows, the normal clone's digest 1000026). Every site keeps it: the
+        # state counts, the unclosed iterations, every index table with a run_id column. NULL run_id rows in the
+        # tables of a NOT NULL column are possible only in this relaxed copy; they pin the statement, not the schema.
+        import re,sqlite3,candidate_readback
+        from unittest import mock
+        helper,project,db,_=self.store()
+        c=sqlite3.connect(db);c.execute('PRAGMA legacy_alter_table=ON')
+        for t in ('tasks','candidates','independent_reports','iterations'):
+            c.executescript(f'ALTER TABLE {t} RENAME TO {t}_strict;CREATE TABLE {t} AS SELECT * FROM {t}_strict WHERE 0;'
+                            f'DROP TABLE {t}_strict;')
+        c.commit();c.close()
+        self.write(db,"INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES (NULL,'p-fixture','READY','AUTO','t')",
+                   "INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES ('TN',NULL,'S','READY','qa',0,5)",
+                   "INSERT INTO candidates(candidate_id,run_id,state) VALUES ('CN',NULL,'FROZEN')",
+                   "INSERT INTO independent_reports(report_id,run_id,role,status,state) VALUES ('IRN',NULL,'qa','PASS','CURRENT')",
+                   "INSERT INTO iterations(iteration_id,run_id,number) VALUES ('IN',NULL,1)",
+                   "INSERT INTO ui_pending_runs VALUES (1,5,NULL)","INSERT INTO ui_task_heads VALUES (1,'TN',NULL,'READY')")
+        objects=project/'.hoh/objects'
+        plain=candidate_readback.fixture_fields(helper,db,objects,self.H,mode='--readonly')
+        seen=[];real=candidate_readback.select
+        def spy(h,d,sql,*a,**k):
+            seen.append(sql);return real(h,d,sql,*a,**k)
+        with mock.patch.object(candidate_readback,'select',spy):
+            ctl=candidate_readback.fixture_fields(helper,db,objects,self.H,mode='--readonly',control_runs=frozenset({'CTL'}))
+            ix_ctl=candidate_readback.index_digest(helper,db,self.H,mode='--readonly',control_runs=frozenset({'CTL'}))
+        ix_plain=candidate_readback.index_digest(helper,db,self.H,mode='--readonly')
+        # The NULL rows are there to keep (the plain statements count them).
+        self.assertEqual((plain['runs_by_state'].get('READY'),plain['tasks_by_role_state'].get('qa/READY'),
+                          plain['candidates_by_state'].get('FROZEN'),plain['reports_by_role_status_state'].get('qa/PASS/CURRENT')),
+                         (1,1,1,1))
+        self.assertIn(['IN',None,1],plain['iteration_rows_unclosed'])
+        for key in (*candidate_readback.CONTROL_STATE_COUNTS,'iteration_rows_unclosed'):
+            self.assertEqual(ctl[key],plain[key],key)
+        for name in ('ui_event_index','ui_pending_runs','ui_task_heads'):
+            self.assertEqual(ix_ctl['tables'][name],ix_plain['tables'][name],name)
+        self.assertEqual(ix_ctl['tables']['ui_event_index']['rows'],6)
+        self.assertEqual(ix_ctl['digest'],ix_plain['digest'])
+        # Every NOT IN of a control exclusion is guarded by its IS NULL (the same column), in every statement.
+        guarded=re.compile(r'\(([\w.]+) IS NULL OR \1 NOT IN \(')
+        for sql in seen:
+            self.assertEqual(len(guarded.findall(sql)),sql.count('NOT IN ('),sql)
+        self.assertTrue([s for s in seen if 'NOT IN (' in s])
+    def test_s1_fix3_control_objects_are_apart_and_both_clones_give_equal_digests(self):
+        # Rule O: the C5 normal clone had 3 objects of 281/290/293 bytes more (artifacts, artifacts_by_bytes,
+        # references.unreferenced_by_bytes) and 3 ui_object_metadata rows the kill clone has not. A clone whose
+        # control Run's events name N objects and a clone without a control Run: both pass, equal index digests, and
+        # facts['control']['objects'] lists exactly the N (each with its first naming event and every event naming it).
+        import candidate_readback
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db);self.control(db,seq=7);expected=self.named(project,db)
+        (bad,facts),ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+        self.assertEqual(bad,[])
+        self.assertEqual(facts['control']['objects'],expected)
+        self.assertEqual(ix['control_rows']['ui_object_metadata'],2)
+        self.assertEqual(ix['control_rows']['ui_object_references'],1)
+        self.assertEqual(ix['tables']['ui_object_metadata']['rows'],1)
+        self.assertEqual(ix['tables']['ui_event_index']['rows'],6)
+        kill_helper,kill_project,kill_db,kill_readback=self.store()
+        kill_before,_=candidate_readback.outbox_before(kill_helper,kill_db,kill_readback)
+        self.settle(kill_db)
+        (kill_bad,kill_facts),kill_ix,_=self.run_all(kill_helper,kill_project,kill_db,kill_readback,kill_before)
+        self.assertEqual(kill_bad,[]);self.assertNotIn('control',kill_facts)
+        self.assertEqual(ix['tables'],kill_ix['tables'])
+        self.assertEqual(ix['digest'],kill_ix['digest'])
+        # A control Run whose events name no object lists none and leaves every object row in the digest.
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db);self.control(db,seq=7)
+        (bad,facts),ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+        self.assertEqual((bad,facts['control']['objects'],ix['control_rows']['ui_object_metadata']),([],[],0))
+    def test_s1_fix3_an_object_no_control_event_names_still_fails(self):
+        # Rule O, closed direction: only the exact ids the control Runs' own new events carry in the product's fields
+        # leave the readback; any other new object still fails BACKFILL_INVARIANT by exactly itself.
+        import candidate_readback
+        extra=b'{"extra":"no control event names this"}'
+        cases=(('unnamed',None),
+               ("another Run's new event",lambda db,artifact,sha:self.event(db,30,'R','team.binding_blocked',
+                   {'probe_artifact_id':artifact,'probe_sha256':sha})),
+               ('a field the product never names an object by',lambda db,artifact,sha:self.event(db,30,'CTL','run.result',
+                   {'probe_artifact_id':artifact,'probe_sha256':sha})),
+               ('a fixture event moved to the control Run',lambda db,artifact,sha:self.write(db,
+                   "UPDATE events SET run_id='CTL',kind='team.binding_blocked',payload_json='"
+                   +json.dumps({'probe_artifact_id':artifact,'probe_sha256':sha})+"' WHERE seq=6")))
+        for why,name in cases:
+            with self.subTest(why=why):
+                helper,project,db,readback=self.store()
+                before,_=candidate_readback.outbox_before(helper,db,readback)
+                self.settle(db);self.control(db,seq=7);expected=self.named(project,db)
+                sha,path,size=self.put(project,extra);artifact=self.register(db,sha,path,size,metadata=False)
+                if name:name(db,artifact,sha)
+                (bad,facts),_ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+                got={b['field']:(b['expected'],b['actual']) for b in bad if b['field'].startswith(('artifacts','references'))}
+                self.assertEqual(got['artifacts.rows'],(1,2),why)
+                self.assertEqual(got[f'artifacts_by_bytes.{size}'],(None,1),why)
+                self.assertEqual(got[f'references.unreferenced_by_bytes.{size}'],(None,1),why)
+                self.assertEqual(got['artifacts.bytes'],(len(self.FIXTURE_OBJECT),len(self.FIXTURE_OBJECT)+size),why)
+                self.assertEqual({b['code'] for b in bad},{'BACKFILL_INVARIANT'},why)
+                self.assertEqual(sorted(got),sorted(['artifacts.bytes','artifacts.digest','artifacts.rows',
+                    f'artifacts_by_bytes.{size}',f'references.unreferenced_by_bytes.{size}']),why)
+                self.assertEqual(facts['control']['objects'],expected,why)
+    def test_s1_fix3_a_control_object_that_does_not_match_its_row_fails(self):
+        # Rule O: a control object counted apart is still checked: its file against its row (sha256 and bytes:
+        # objects.mismatched; absent: objects.missing) and its row against the event naming it (probe_sha256), each
+        # BACKFILL_INVARIANT by exactly that field.
+        import candidate_readback
+        for why in ('bytes','missing','row'):
+            with self.subTest(why=why):
+                helper,project,db,readback=self.store()
+                before,_=candidate_readback.outbox_before(helper,db,readback)
+                self.settle(db);self.control(db,seq=7);expected=self.named(project,db)
+                first=expected[0];path=project/first['artifact_id'].split(':',1)[1]
+                if why=='bytes':path.write_bytes(path.read_bytes()+b' ')
+                elif why=='missing':path.unlink()
+                else:self.write(db,"UPDATE events SET payload_json=json_set(payload_json,'$.probe_sha256','"+'f'*64+"') WHERE seq=11")
+                (bad,facts),_ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+                field={'bytes':'objects.mismatched','missing':'objects.missing',
+                       'row':f"control.objects.{first['artifact_id']}"}[why]
+                self.assertEqual(self.fields(bad),[('BACKFILL_INVARIANT',field)],why)
+                self.assertEqual([o['artifact_id'] for o in facts['control']['objects']],[o['artifact_id'] for o in expected],why)
+        # An artifact id a control event names that has no row is no object of the control Run: it fails too.
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db);self.control(db,seq=7)
+        self.event(db,30,'CTL','team.binding_blocked',{'probe_artifact_id':'0'*64+':nowhere','probe_sha256':'0'*64})
+        (bad,_facts),_ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+        self.assertEqual(self.fields(bad),[('BACKFILL_INVARIANT','control.objects.'+'0'*64+':nowhere')])
 
 if __name__=='__main__':unittest.main()
