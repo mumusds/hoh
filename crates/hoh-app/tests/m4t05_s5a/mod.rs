@@ -636,6 +636,35 @@ impl Tui {
         self.fence()
     }
 
+    /// How many block reads, resolutions and copies have finished (the debug record's `block_settled`).
+    fn settled(&self) -> R<u64> {
+        Ok(self.record()?["block_settled"]
+            .as_u64()
+            .ok_or("the debug record has no block_settled (DC-T05S5A-FIX1 rule 8)")?)
+    }
+
+    /// Completion evidence that does not read the screen (DC-T05S5A-FIX1 rule 8): a read, resolution or copy finished
+    /// after `since`, and the selected block's load is `state` when one is named (`failed`, `loaded`).
+    fn settle(&mut self, since: u64, state: Option<&str>) -> R {
+        let end = Instant::now() + LOAD;
+        loop {
+            let record = self.record()?;
+            let count = record["block_settled"]
+                .as_u64()
+                .ok_or("the debug record has no block_settled (DC-T05S5A-FIX1 rule 8)")?;
+            let load = record["block_load"]
+                .as_str()
+                .ok_or("the debug record has no block_load (DC-T05S5A-FIX1 rule 8)")?;
+            if count > since && state.is_none_or(|state| state == load) {
+                return self.fence();
+            }
+            if Instant::now() > end {
+                return Err(format!("no block settled {state:?} after {since}: {record}").into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// `want` equals the record of the next frame (the S4 201 comparison). It runs before any error text is read.
     fn same(&mut self, want: &Kept, what: &str) -> R {
         self.fence()?;
@@ -836,40 +865,49 @@ fn test_012_03_error_views_open_retry_return() -> R {
     })?;
     tui.same(&kept, "after the newer version")?;
 
-    // 404: the object file is gone.
+    // 404: the object file is gone. The read's end is waited for in the debug record and the Kept proof comes before
+    // any error text is read (DC-T05S5A-FIX1 rule 8).
     object.remove()?;
+    let since = tui.settled()?;
     tui.key(b"\r")?;
+    tui.settle(since, Some("failed"))?;
+    tui.same(&kept, "after the 404")?;
     tui.screen_until("404 in the block", |s| {
         s.contains("error 404 ARTIFACT_NOT_FOUND")
     })?;
-    tui.same(&kept, "after the 404")?;
     assert_eq!(tui.layers()?, ["expand"]);
     error_view(
         &expansion(&tui.screen()?, &header),
         "404 ARTIFACT_NOT_FOUND",
     );
     // A retry while it is still gone fails again, in place.
+    let since = tui.settled()?;
     tui.key(b"\r")?;
-    tui.screen_until("404 again", |s| s.contains("error 404 ARTIFACT_NOT_FOUND"))?;
+    tui.settle(since, Some("failed"))?;
     tui.same(&kept, "after the second 404")?;
+    tui.screen_until("404 again", |s| s.contains("error 404 ARTIFACT_NOT_FOUND"))?;
 
     // 409: other bytes under the digest's name.
     object.put(b"not the sealed bytes\n")?;
+    let since = tui.settled()?;
     tui.key(b"\r")?;
+    tui.settle(since, Some("failed"))?;
+    tui.same(&kept, "after the 409")?;
     tui.screen_until("409 in the block", |s| {
         s.contains("error 409 ARTIFACT_INVALID")
     })?;
-    tui.same(&kept, "after the 409")?;
     error_view(&expansion(&tui.screen()?, &header), "409 ARTIFACT_INVALID");
 
     // 503: the right bytes, unreadable.
     object.put(&object.bytes)?;
     object.chmod(0)?;
+    let since = tui.settled()?;
     tui.key(b"\r")?;
+    tui.settle(since, Some("failed"))?;
+    tui.same(&kept, "after the 503")?;
     tui.screen_until("503 in the block", |s| {
         s.contains("error 503 ARTIFACT_UNREADABLE")
     })?;
-    tui.same(&kept, "after the 503")?;
     error_view(
         &expansion(&tui.screen()?, &header),
         "503 ARTIFACT_UNREADABLE",
@@ -893,7 +931,10 @@ fn test_012_03_error_views_open_retry_return() -> R {
 
     // The fault removed: the retry loads the body, and the error rows are gone.
     object.chmod(object.mode)?;
+    let since = tui.settled()?;
     tui.key(b"\r")?;
+    tui.settle(since, Some("loaded"))?;
+    tui.same(&kept, "after the load")?;
     let loaded = tui.screen_until("the body after the retry", |s| {
         expansion(s, &header)
             .iter()
@@ -905,7 +946,6 @@ fn test_012_03_error_views_open_retry_return() -> R {
             .contains("status error"),
         "{loaded}"
     );
-    tui.same(&kept, "after the load")?;
     // Esc returns exactly one layer: the expansion; the list keeps the focus and the block its selection.
     tui.esc(0)?;
     tui.same(&kept, "after Esc")?;
@@ -914,11 +954,13 @@ fn test_012_03_error_views_open_retry_return() -> R {
     let rebuilding = fixture.rebuilding()?;
     tui.select(&evidence)?;
     let busy_kept = tui.kept()?;
+    let since = tui.settled()?;
     tui.key(b"\r")?;
+    tui.settle(since, Some("failed"))?;
+    tui.same(&busy_kept, "after the DB_BUSY")?;
     tui.screen_until("503 DB_BUSY in the block", |s| {
         s.contains("error 503 DB_BUSY")
     })?;
-    tui.same(&busy_kept, "after the DB_BUSY")?;
     let busy_header = format!("展开 evidence {evidence}");
     let busy = tui.screen()?;
     error_view(&expansion(&busy, &busy_header), "503 DB_BUSY");
@@ -928,18 +970,22 @@ fn test_012_03_error_views_open_retry_return() -> R {
             .contains("index_rebuilding"),
         "the reason is shown:\n{busy}"
     );
+    let since = tui.settled()?;
     tui.key(b"\r")?;
-    tui.screen_until("DB_BUSY again", |s| s.contains("error 503 DB_BUSY"))?;
+    tui.settle(since, Some("failed"))?;
     tui.same(&busy_kept, "after the second DB_BUSY")?;
+    tui.screen_until("DB_BUSY again", |s| s.contains("error 503 DB_BUSY"))?;
     fixture.rebuilt(rebuilding)?;
+    let since = tui.settled()?;
     tui.key(b"\r")?;
+    tui.settle(since, Some("loaded"))?;
+    tui.same(&busy_kept, "after the rebuild")?;
     tui.screen_until("the evidence after the rebuild", |s| {
         let rows = expansion(s, &busy_header).join("\n");
         rows.contains("candidate ")
             && rows.contains("action download")
             && !rows.contains("status error")
     })?;
-    tui.same(&busy_kept, "after the rebuild")?;
 
     assert_eq!(
         fixture.host()?.commands_posted(),
@@ -1103,13 +1149,15 @@ fn test_012_03_copy_65kib_unwritable_dir_and_removed_ignore_rule() -> R {
     let exports = fixture.root().join(".hoh/exports");
     let mode = std::fs::metadata(&exports)?.permissions().mode();
     std::fs::set_permissions(&exports, std::fs::Permissions::from_mode(0o500))?;
-    let refused = (|| -> R<String> {
+    let since = tui.settled()?;
+    let settled = (|| -> R {
         tui.key(b"y")?;
-        tui.screen_until("the unwritable refusal", |s| s.contains("export failed"))
+        tui.settle(since, None)
     })();
     std::fs::set_permissions(&exports, std::fs::Permissions::from_mode(mode))?;
-    let refused = refused?;
+    settled?;
     tui.same(&kept, "after the unwritable refusal")?;
+    let refused = tui.screen_until("the unwritable refusal", |s| s.contains("export failed"))?;
     assert!(!refused.contains("copied to file"), "{refused}");
     assert!(refused.contains("status error"), "{refused}");
     assert_eq!(fixture.exports()?, files, "no new file");
@@ -1132,18 +1180,22 @@ fn test_012_03_copy_65kib_unwritable_dir_and_removed_ignore_rule() -> R {
             .collect())
     };
     let before = status()?;
-    tui.key(b"y")?;
-    let ignored = tui.screen_until("the ignore refusal", |s| {
-        s.contains("export failed") && s.contains("ignore")
-    });
+    let since = tui.settled()?;
+    let settled = (|| -> R {
+        tui.key(b"y")?;
+        tui.settle(since, None)
+    })();
     let after = status();
     std::fs::write(&gitignore, rules.0)?;
     match rules.1 {
         Some(bytes) => std::fs::write(&inner, bytes)?,
         None => std::fs::remove_file(&inner)?,
     }
-    let ignored = ignored?;
+    settled?;
     tui.same(&kept, "after the ignore refusal")?;
+    let ignored = tui.screen_until("the ignore refusal", |s| {
+        s.contains("export failed") && s.contains("ignore")
+    })?;
     assert!(!ignored.contains("copied to file"), "{ignored}");
     assert_eq!(after?, before, "git status shows nothing new");
     assert_eq!(fixture.exports()?, files, "no new file");
@@ -1185,11 +1237,15 @@ fn test_012_03_osc52_is_refused_with_zero_osc_or_dcs() -> R {
     tui.select(&block)?;
     let kept = tui.kept()?;
     fixture.configure("mouse = false\nclipboard = \"osc52\"\n")?;
-    tui.key(b"y")?;
-    let refused = tui.screen_until("the osc52 refusal", |s| s.contains("复制被拒绝"));
+    let since = tui.settled()?;
+    let settled = (|| -> R {
+        tui.key(b"y")?;
+        tui.settle(since, None)
+    })();
     fixture.configure("mouse = false\n")?;
-    let refused = refused?;
+    settled?;
     tui.same(&kept, "after the osc52 refusal")?;
+    let refused = tui.screen_until("the osc52 refusal", |s| s.contains("复制被拒绝"))?;
     assert!(refused.contains("osc52"), "{refused}");
     assert!(!refused.contains("copied to file"), "{refused}");
     assert!(fixture.exports()?.is_empty(), "no file");

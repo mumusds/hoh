@@ -922,6 +922,8 @@ fn s5a_status_page_names_the_exports_usage() {
         app.key(key(KeyCode::Down));
     }
     app.key(key(KeyCode::Enter));
+    // The usage is counted by a job off the draw (DC-T05S5A-FIX1 rule 5): it ends before the frame.
+    app.settle_exports_usage(EPOCH);
     let shown = draw(&app, 120, 40).join("\n");
     assert!(
         shown.contains("导出 .hoh/exports 1 个文件 3 字节"),
