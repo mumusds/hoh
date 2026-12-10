@@ -24,6 +24,7 @@ an obligation: derive.REQUIRED['TEST-064-01']['release'] stays None, so no resul
 no AC; S4 wires them).
 """
 from __future__ import annotations
+import re
 
 from derive import result
 import judge
@@ -53,6 +54,33 @@ RECONCILE_KINDS = ('reconcile.completed', 'reconcile.started')
 DIAGNOSTIC_KIND = 'runner.diagnostic'
 TRACKING_KIND = 'attempt.tracking'
 HEADS_TABLE = 'ui_task_heads'
+# CR-044 CR044-104: getRun keeps 200 with this marker while the index rebuilds; paging answers 503.
+REBUILDING = {'state': 'rebuilding', 'generation': None, 'indexed_through': None}
+COMMANDS = ('StartRun', 'PauseRun', 'CancelRun')
+PAGING_OPS = ('timeline_run', 'timeline_project', 'inputs')
+CONTROL_STATES = ('CANCEL_REQUESTED', 'CANCELLED')
+STALE = (409, 'STALE_REVISION')
+# Lead ruling G1: what the control Run may leave behind: none of these rows, and no host child but the cancel workspace
+# record's git reads (crates/hoh-app/src/host/control.rs `git` and `workspace_within`), each argv exactly.
+DISPATCH_ROWS = ('tasks', 'attempts', 'sessions', 'leases')
+GIT_PREFIX = ('git', '--no-optional-locks', '-c', 'core.fsmonitor=false')
+WORKSPACE_GIT_READS = (('rev-parse', '--verify', 'HEAD'), ('rev-parse', '--verify', 'HEAD^{tree}'),
+                       ('ls-files', '-z', '--others', '--exclude-standard'), ('status', '--porcelain', '-z'))
+WORKSPACE_GIT_DIFF = ('diff', '--binary', '--no-ext-diff', '--no-textconv')   # then HEAD's (or the empty tree's) id
+OBJECT_ID = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
+# AC-064-01 Then "查询p95≤500ms"; When "按Run/iteration/attempt各查100页，limit100/500" (Q3: per filter and limit; Q4:
+# the AC's own enumeration of filters); CR-028 l.300 "每种过滤与每种块≥100次；不能只量renderer".
+QUERY_P95_LIMIT_NS = 500_000_000
+QUERY_MIN_SAMPLES = 100
+FILTERS = ('run', 'iteration', 'attempt')
+LIMITS = (100, 500)
+OUTER_HTTP = 'outer_http'   # Q13: the orchestrator's CLOCK_MONOTONIC around one HTTP request (judge.OUTER_CLOCK is the TUI's)
+# AC-064-01 Then "每页描述反序列化≤500/正文≤256KiB"; contracts/openapi.json TimelinePage.
+PAGE_BODY_BYTES = 256 * 1024
+# AC-064-01 Then: the error answers of both routes and the missing Run.
+ERRORS = {('project', 'limit0'): (400, 'QUERY_INVALID'), ('project', 'limit501'): (400, 'QUERY_INVALID'),
+          ('run', 'limit0'): (404, 'BAD_REQUEST'), ('run', 'limit501'): (404, 'BAD_REQUEST'),
+          ('run', 'unknown_run'): (404, 'RUN_NOT_FOUND'), ('inputs', 'unknown_run'): (404, 'RUN_NOT_FOUND')}
 _INVALID = (KeyError, TypeError, ValueError, AttributeError, IndexError)
 
 
@@ -256,3 +284,48 @@ def backfill_clause(phase, clones, fixture_readback, control):
     return result('PASS', elapsed_s=elapsed, bound_s=bound, spans=spans, listed_s=listed, apart=apart,
                   index={'h': h, 'digest': index['backfill-normal']['digest']},
                   heads={'rows': tasks, 'histogram': {n: clones[n].get('heads_histogram') for n in CLONES}})
+
+
+@_guard
+def rebuild_control_clause(sequence, persisted, children):
+    """Clause (3). `sequence`: the probes in the order they were answered, each {op, status, code, details_reason,
+    index_status, run_id, command_id, expected_revision, state, revision}: getRun (index_status, state, revision),
+    StartRun/PauseRun/CancelRun (one entry per try) and the paging routes (timeline_run, timeline_project, inputs).
+    Order, not a clock: a getRun rebuilding before StartRun and one after the accepted CancelRun hold the window open.
+    StartRun answers 202; Pause and Cancel each exactly 202, or one 409 STALE_REVISION then 202 at the revision read
+    again; Cancel is sent at the revision of the last getRun after the pause settled (PAUSED, or the revision moved
+    past the first read after the pause: ruling G2). `persisted`: the post-stop readback of the control Run {run_id,
+    state, commands: [[kind, command_id]], tasks, attempts, sessions, leases}. `children`: the watch of the host's
+    processes in the window {watched, polls, procs: [{pid, start_time, argv, ended}]} (ruling G1: every one a
+    workspace git read, ended before the host's stop; listed in the result)."""
+    raise NotImplementedError('M4-T10 S1 clause (3)')
+
+
+@_guard
+def query_p95_clause(samples, ready, timer, host, truncated):
+    """Clause (5). `samples`: {filter, limit, start_ns, end_ns, latency_ns, status, clock, timer: {pid, start_time}}
+    taken by the orchestrator around each whole HTTP exchange; `ready`: the getRun that showed the index ready
+    {index_status, end_ns}; `timer`: the orchestrator's declared {pid, start_time}; `host`: the host's; `truncated`:
+    the probe hit its cap (Q15: never a PASS on fewer samples). Per (filter, limit) >= 100 samples, all 200, each
+    started after the ready getRun ended, p95 (judge.p95, nearest rank) <= 500 ms."""
+    raise NotImplementedError('M4-T10 S1 clause (5)')
+
+
+@_guard
+def paging_clause(chains, reference, errors, inputs, truncated):
+    """Clause (4), paging. `chains`: [{filter, limit, target, pages: [{status, seqs, bytes, watermark, next_cursor}],
+    replay: {status, seqs, watermark, next_cursor}}], each followed from its first page to next_cursor null;
+    `reference`: {'<filter>:<target>:<watermark>': [seq, ...]} from the authoritative events table at that H (Q9);
+    `errors`: [{route, case, status, code}]; `inputs`: the first input page of each fixture Run [{run_id, status,
+    items, next_cursor, watermark, run_watermark}]; `truncated`: the probe hit its cap."""
+    raise NotImplementedError('M4-T10 S1 clause (4)')
+
+
+@_guard
+def explain_clause(plans, register):
+    """Clause (4), EXPLAIN. `plans`: {statement id: [detail lines]} of EXPLAIN QUERY PLAN on the stopped normal clone;
+    `register`: the golden {statement id: {sql, indexes, searches}} (scripts/product/m4measure/timeline-register.json,
+    proven equal to hoh-core's REGISTER by its unit test). Every registered SEARCH line in the plan, every named index
+    in one of them, and no SCAN line at all (AC-064-01 "EXPLAIN用指定索引，无全库加载": a registered timeline statement
+    only searches; a SCAN, even through an index, reads a whole table)."""
+    raise NotImplementedError('M4-T10 S1 clause (4) EXPLAIN')
