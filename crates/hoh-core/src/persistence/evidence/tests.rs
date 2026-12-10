@@ -32,6 +32,7 @@ fn object(n: u8, kind: &str, name: &str) -> ArtifactRow {
     let sha256: String = format!("{n:x}").repeat(64).chars().take(64).collect();
     ArtifactRow {
         path: format!(".hoh/objects/sha256/{}/{sha256}", &sha256[..2]),
+        text_kind: None,
         sha256: sha256.into(),
         bytes: 10 + u64::from(n),
         mime: "application/octet-stream".to_owned(),
@@ -67,6 +68,7 @@ async fn world(dir: &Path) -> R<(Store, PathBuf, String)> {
     let id = sealed.candidate_id.clone();
     let frozen = store
         .freeze_candidate(Freeze {
+            diff: Default::default(),
             run_id: "R".to_owned(),
             sealed,
             export: object(9, "candidate", "candidate.json"),

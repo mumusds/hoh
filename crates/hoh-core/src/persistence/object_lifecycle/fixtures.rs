@@ -26,6 +26,7 @@ impl Fixture<'_> {
             .map_err(|e| PersistError::Storage(e.to_string()))?;
         let row = ArtifactRow {
             path: crate::objects::relative_path(&sha),
+            text_kind: sha.text_classification().map(Into::into),
             sha256: sha,
             bytes: bytes.len() as u64,
             mime: "application/json".into(),

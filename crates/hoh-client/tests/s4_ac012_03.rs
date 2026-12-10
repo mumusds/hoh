@@ -347,6 +347,7 @@ impl Running {
             self.host
                 .store()
                 .debug_register_artifacts(vec![ArtifactRow {
+                    text_kind: sha.clone().text_classification().map(Into::into),
                     sha256: sha.clone(),
                     path: rel.clone(),
                     bytes: bytes.len() as u64,
@@ -631,6 +632,7 @@ fn put_artifact(project: &Path, bytes: &[u8], kind: &str, name: &str) -> R<Artif
     let sha = hoh_core::objects::put(project, bytes).map_err(std::io::Error::other)?;
     let path = hoh_core::objects::relative_path(&sha);
     Ok(ArtifactRow {
+        text_kind: sha.text_classification().map(Into::into),
         sha256: sha,
         path,
         bytes: bytes.len() as u64,
@@ -691,6 +693,7 @@ fn freeze_and_record_evidence(
     let frozen = running
         .runtime
         .block_on(running.host.store().freeze_candidate(Freeze {
+            diff: Default::default(),
             run_id: run_id.to_owned(),
             sealed,
             export: cand_export.clone(),

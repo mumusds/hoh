@@ -69,6 +69,7 @@ pub(in crate::persistence) fn object(n: u8, kind: &str, name: &str) -> ArtifactR
     let sha256: String = format!("{n:x}").repeat(64).chars().take(64).collect();
     ArtifactRow {
         path: format!(".hoh/objects/sha256/{}/{sha256}", &sha256[..2]),
+        text_kind: None,
         sha256: sha256.into(),
         bytes: 10 + u64::from(n),
         mime: "application/json".to_owned(),
@@ -93,6 +94,7 @@ pub(in crate::persistence) fn freeze_of(tree: char) -> Freeze {
     }
     .seal();
     Freeze {
+        diff: Default::default(),
         run_id: "R".to_owned(),
         sealed,
         export: object(9, "candidate", "candidate.json"),
@@ -1260,6 +1262,7 @@ pub(in crate::persistence) fn fresh_objects(path: &Path) -> R<[ArtifactRow; 3]> 
         let sha256 = format!("{:064x}", 0xfeed_0000 + n + offset);
         ArtifactRow {
             path: format!(".hoh/objects/sha256/{}/{sha256}", &sha256[..2]),
+            text_kind: None,
             sha256: sha256.into(),
             bytes: 10,
             mime: "application/json".to_owned(),

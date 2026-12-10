@@ -929,8 +929,9 @@ enum PipeRead {
 
 fn drain_pipe(
     pipe: &mut std::process::ChildStdout,
-    out: &mut Vec<u8>,
-    limit: Option<usize>,
+    out: &mut dyn std::io::Write,
+    written: &mut u64,
+    limit: Option<u64>,
     discard: bool,
     deadline: Instant,
 ) -> PipeRead {
@@ -941,15 +942,19 @@ fn drain_pipe(
             Ok(0) => return PipeRead::Eof,
             Ok(n) => {
                 if !discard {
-                    if let Some(max) = limit {
-                        let remaining = (max + 1).saturating_sub(out.len());
-                        let take = n.min(remaining);
-                        out.extend_from_slice(&buf[..take]);
-                        if out.len() > max {
-                            return PipeRead::LimitExceeded;
-                        }
-                    } else {
-                        out.extend_from_slice(&buf[..n]);
+                    let take = limit.map_or(n, |max| {
+                        n.min(
+                            max.saturating_sub(*written)
+                                .try_into()
+                                .unwrap_or(usize::MAX),
+                        )
+                    });
+                    if let Err(error) = out.write_all(&buf[..take]) {
+                        return PipeRead::Error(error);
+                    }
+                    *written = written.saturating_add(take as u64);
+                    if take < n {
+                        return PipeRead::LimitExceeded;
                     }
                 }
                 if Instant::now() >= deadline {
@@ -979,6 +984,66 @@ fn git_run_limited<S: AsRef<std::ffi::OsStr>>(
     args: &[S],
     limit: Option<usize>,
 ) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    let mut out = Vec::new();
+    let status =
+        git_output(project, args, &mut out, limit.map(|n| n as u64)).map_err(
+            |error| match error {
+                GitOutputError::LimitExceeded => format!(
+                    "git {}: draft path output limit exceeded",
+                    args.iter()
+                        .map(|a| a.as_ref().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                other => other.to_string(),
+            },
+        )?;
+    Ok((status, out))
+}
+
+/// A streamed Git failure: capacity is distinct from Git/pipe failure for optional candidate diffs.
+#[derive(Debug)]
+pub(crate) enum GitOutputError {
+    LimitExceeded,
+    Io(std::io::Error),
+    Git(String),
+}
+impl std::fmt::Display for GitOutputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LimitExceeded => f.write_str("git output byte budget exceeded"),
+            Self::Io(error) => error.fmt(f),
+            Self::Git(error) => f.write_str(error),
+        }
+    }
+}
+impl From<String> for GitOutputError {
+    fn from(error: String) -> Self {
+        Self::Git(error)
+    }
+}
+
+/// Stream stdout with fixed memory. Every overflow/error still kills the owned process group and reaps Git.
+pub(crate) fn git_to_writer<S: AsRef<std::ffi::OsStr>>(
+    project: &Path,
+    args: &[S],
+    out: &mut dyn std::io::Write,
+    limit: Option<u64>,
+) -> Result<(), GitOutputError> {
+    let status = git_output(project, args, out, limit)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(GitOutputError::Git(format!("git diff: {status}")))
+    }
+}
+
+fn git_output<S: AsRef<std::ffi::OsStr>>(
+    project: &Path,
+    args: &[S],
+    out: &mut dyn std::io::Write,
+    limit: Option<u64>,
+) -> Result<std::process::ExitStatus, GitOutputError> {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use rustix::process::{WaitId, WaitIdOptions};
     use std::os::fd::AsFd as _;
@@ -1019,24 +1084,24 @@ fn git_run_limited<S: AsRef<std::ffi::OsStr>>(
                 let _ = rustix::process::kill_process_group(git, rustix::process::Signal::KILL);
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("git {}: {e}", label));
+                return Err(GitOutputError::Git(format!("git {}: {e}", label)));
             }
         },
         None => {
             let _ = rustix::process::kill_process_group(git, rustix::process::Signal::KILL);
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("git {}: no stdout", label));
+            return Err(GitOutputError::Git(format!("git {}: no stdout", label)));
         }
     };
-    let mut out = Vec::new();
+    let mut written = 0u64;
     let mut read_error: Option<std::io::Error> = None;
     let mut limit_exceeded = false;
     let end = Instant::now() + GIT_LIMIT;
     // Its end is seen without reaping it: its pid, which names its group, stays its own until the wait below.
     let ended = loop {
         if let Some(pipe) = stdout.as_mut() {
-            match drain_pipe(pipe, &mut out, limit, false, end) {
+            match drain_pipe(pipe, out, &mut written, limit, false, end) {
                 PipeRead::Open => {}
                 PipeRead::Eof => stdout = None,
                 PipeRead::LimitExceeded => {
@@ -1047,6 +1112,7 @@ fn git_run_limited<S: AsRef<std::ffi::OsStr>>(
                 PipeRead::Error(e) => {
                     read_error = Some(e);
                     stdout = None;
+                    break Ok(());
                 }
             }
         }
@@ -1076,7 +1142,7 @@ fn git_run_limited<S: AsRef<std::ffi::OsStr>>(
     // What git started and left in its group ends with it (and git, past the limit); then git is reaped, then
     // remaining buffered stdout is drained up to GIT_DRAIN_LIMIT (M3CX-700).
     let _ = rustix::process::kill_process_group(git, rustix::process::Signal::KILL);
-    if ended.is_err() || limit_exceeded {
+    if ended.is_err() || limit_exceeded || read_error.is_some() {
         let _ = child.kill();
     }
     let status = child.wait();
@@ -1085,7 +1151,7 @@ fn git_run_limited<S: AsRef<std::ffi::OsStr>>(
         let drain_end = Instant::now() + GIT_DRAIN_LIMIT;
         let discard = ended.is_err();
         while let Some(pipe) = stdout.as_mut() {
-            match drain_pipe(pipe, &mut out, limit, discard, drain_end) {
+            match drain_pipe(pipe, out, &mut written, limit, discard, drain_end) {
                 PipeRead::Open => {
                     let left = drain_end.saturating_duration_since(Instant::now());
                     if left.is_zero() {
@@ -1117,18 +1183,18 @@ fn git_run_limited<S: AsRef<std::ffi::OsStr>>(
     ended?;
     let status = status.map_err(|e| format!("git {}: {e}", label))?;
     if limit_exceeded {
-        return Err(format!("git {}: draft path output limit exceeded", label));
+        return Err(GitOutputError::LimitExceeded);
     }
     if let Some(e) = read_error {
-        return Err(format!("git {}: {e}", label));
+        return Err(GitOutputError::Io(e));
     }
     if stdout_held_open {
-        return Err(format!(
+        return Err(GitOutputError::Git(format!(
             "git {}: stdout stayed open past {GIT_DRAIN_LIMIT:?}",
             label
-        ));
+        )));
     }
-    Ok((status, out))
+    Ok(status)
 }
 
 fn hex(bytes: &[u8]) -> String {

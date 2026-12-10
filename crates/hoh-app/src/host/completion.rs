@@ -36,6 +36,7 @@ pub(super) fn outcome(project: &Path, identity: &Identity, ending: &mut Ending) 
         ending,
         hoh_core::space::DEFAULT_MIN_FREE_BYTES,
         None,
+        None,
     )
 }
 
@@ -45,6 +46,7 @@ pub(super) fn outcome_with(
     ending: &mut Ending,
     min_free_bytes: u64,
     available_override: Option<u64>,
+    diff_base: Option<&str>,
 ) -> WriterOutcome {
     let result = match result_of(identity, ending) {
         Ok(result) => result,
@@ -84,6 +86,7 @@ pub(super) fn outcome_with(
                 &inputs(),
                 min_free_bytes,
                 available_override,
+                diff_base,
             )
         });
     match prepared {
@@ -161,6 +164,7 @@ fn self_tests(
         match hoh_core::objects::put_checked(project, &bytes, min_free_bytes, available_override) {
             Ok(sha256) => kept.items.push(ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha256),
+                text_kind: sha256.text_classification().map(Into::into),
                 sha256,
                 bytes: bytes.len() as u64,
                 mime: if std::str::from_utf8(&bytes).is_ok() {
@@ -294,6 +298,7 @@ fn report_of(
         Ok((
             hoh_core::persistence::ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha256),
+                text_kind: sha256.text_classification().map(Into::into),
                 sha256,
                 bytes: bytes.len() as u64,
                 mime: "application/json".to_owned(),
@@ -414,6 +419,7 @@ pub(super) fn spec_review_end_with(
         Ok(hoh_core::persistence::KeptObject {
             artifact: hoh_core::persistence::ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha256),
+                text_kind: sha256.text_classification().map(Into::into),
                 sha256,
                 bytes: bytes.len() as u64,
                 mime: "application/json".to_owned(),
@@ -576,13 +582,31 @@ pub(super) async fn complete(
     let draft = store
         .reader()
         .and_then(|reader| reader.draft_start(&attempt_id));
+    // This reader query observes every task's earliest writer start before the blocking preparation and
+    // before complete_writer_attempt queues the transaction that freezes and settles this completion.
+    let base = store
+        .reader()
+        .and_then(|reader| reader.run_code_base(&identity.run_id));
     let completing = hooks.clone();
     let (outcome, ending) = super::begun::spawn_blocking(move || {
         completing.completing(&identity.attempt_id);
         let mut ending = ending;
         let outcome = match draft {
             Ok(Some(start)) => super::drafting::outcome(&held, &identity, &mut ending, &start),
-            Ok(None) => outcome_with(&held, &identity, &mut ending, min_free, avail),
+            Ok(None) => match base {
+                Ok(base) => outcome_with(
+                    &held,
+                    &identity,
+                    &mut ending,
+                    min_free,
+                    avail,
+                    base.as_deref(),
+                ),
+                Err(error) => WriterOutcome::Decide {
+                    reason: WorkReason::FreezeFailed,
+                    detail: format!("run code base observation failed: {error}"),
+                },
+            },
             // Hand the ending to its transaction even if the start could not be read (M3L-302).
             // The draft blocker rechecks task kind there; a read error cannot authorize a freeze.
             Err(error) => WriterOutcome::DraftBlocked {

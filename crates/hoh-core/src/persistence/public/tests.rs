@@ -749,6 +749,7 @@ async fn test_064_03_public_bodies_from_the_public_path_are_object_roots() -> R 
     store
         .debug_register_artifacts(vec![ArtifactRow {
             path: crate::objects::relative_path(&orphan_sha),
+            text_kind: None,
             sha256: orphan_sha.clone().into(),
             bytes: orphan.len() as u64,
             mime: "text/plain".into(),
@@ -868,6 +869,7 @@ async fn register_unrooted(store: &Store, dir: &std::path::Path, bytes: &[u8]) -
     store
         .debug_register_artifacts(vec![crate::persistence::ArtifactRow {
             path: crate::objects::relative_path(&sha),
+            text_kind: None,
             sha256: sha.clone().into(),
             bytes: bytes.len() as u64,
             mime: "text/plain".into(),

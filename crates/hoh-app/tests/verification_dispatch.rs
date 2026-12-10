@@ -529,6 +529,7 @@ impl hoh_app::host::Executor for Team {
                         .map_err(|e| refusal(&format!("RAW_LOG: {e}"), transient))?;
                     artifacts.push(hoh_core::persistence::ArtifactRow {
                         path: hoh_core::objects::relative_path(&sha256),
+                        text_kind: sha256.text_classification().map(Into::into),
                         sha256,
                         bytes: raw.len() as u64,
                         mime: "application/x-ndjson".to_owned(),

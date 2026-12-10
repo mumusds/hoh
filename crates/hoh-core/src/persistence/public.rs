@@ -591,6 +591,7 @@ fn body(
         })?;
         let row = super::runner::ArtifactRow {
             path: crate::objects::relative_path(&sha),
+            text_kind: sha.text_classification().map(Into::into),
             sha256: sha,
             bytes: bytes.len() as u64,
             mime: "text/plain; charset=utf-8".into(),

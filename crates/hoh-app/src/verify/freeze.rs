@@ -5,6 +5,8 @@ use hoh_core::persistence::{ArtifactRow, Freeze, Frozen, PersistError, Store};
 use hoh_core::verification::{FileRef, Manifest};
 use std::path::{Path, PathBuf};
 
+mod frozen_diff;
+
 /// The files a candidate binds besides its sources, relative to the checkout: the specification and the test plan are
 /// tracked files of it; the environment is a tracked file or a regular file under `.hoh/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +90,11 @@ pub async fn freeze(
     run_id: &str,
     inputs: &Inputs,
 ) -> Result<Frozen, FreezeError> {
+    // The run-wide source base is read before any freeze transaction is queued (ADR-028 decision 14).
+    let base = store
+        .reader()
+        .and_then(|reader| reader.run_code_base(run_id))
+        .map_err(FreezeError::Store)?;
     let (checkout, state, inputs, run, min_free, avail) = (
         checkout.to_owned(),
         state.to_owned(),
@@ -97,7 +104,15 @@ pub async fn freeze(
         store.public_available_bytes(),
     );
     let job = crate::host::begun::spawn_blocking(move || {
-        prepare_job_with(&checkout, &state, &run, &inputs, min_free, avail)
+        prepare_job_with(
+            &checkout,
+            &state,
+            &run,
+            &inputs,
+            min_free,
+            avail,
+            base.as_deref(),
+        )
     })
     .await
     .map_err(|e| FreezeError::Io(format!("the freeze stopped: {e}")))??;
@@ -123,6 +138,7 @@ pub fn prepare_job(
         inputs,
         hoh_core::space::DEFAULT_MIN_FREE_BYTES,
         None,
+        None,
     )
 }
 
@@ -134,13 +150,26 @@ pub(crate) fn prepare_job_with(
     inputs: &Inputs,
     min_free_bytes: u64,
     available_override: Option<u64>,
+    diff_base: Option<&str>,
 ) -> Result<Freeze, FreezeError> {
     let prepared = prepare(checkout, state, inputs, min_free_bytes, available_override)?;
+    let project = state
+        .parent()
+        .ok_or_else(|| FreezeError::Io("state has no project directory".into()))?;
+    let diff = frozen_diff::prepare(
+        checkout,
+        project,
+        diff_base,
+        &prepared.sealed.manifest.git_commit,
+        min_free_bytes,
+        available_override,
+    );
     Ok(Freeze {
         run_id: run_id.to_owned(),
         sealed: prepared.sealed,
         export: prepared.export,
         inputs: prepared.inputs,
+        diff,
     })
 }
 
@@ -448,6 +477,7 @@ fn prepare(
         }
         kept.push(ArtifactRow {
             path: hoh_core::objects::relative_path(&sha256),
+            text_kind: sha256.text_classification().map(Into::into),
             sha256,
             bytes,
             mime: mime(rel).to_owned(),
@@ -477,6 +507,7 @@ fn prepare(
         }
         kept.push(ArtifactRow {
             path: hoh_core::objects::relative_path(&sha256),
+            text_kind: sha256.text_classification().map(Into::into),
             sha256,
             bytes,
             mime: "application/json".to_owned(),
@@ -491,6 +522,7 @@ fn prepare(
             .map_err(|e| io(e.to_string()))?;
     let export = ArtifactRow {
         path: hoh_core::objects::relative_path(&sha256),
+        text_kind: sha256.text_classification().map(Into::into),
         sha256,
         bytes: bytes.len() as u64,
         mime: "application/json".to_owned(),

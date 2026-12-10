@@ -4,6 +4,8 @@
 //! bundle version every packed prompt records (decision 7).
 
 pub mod inspect;
+mod staged;
+pub use staged::StagedFile;
 mod paths;
 pub mod pins;
 pub use paths::open_relative;

@@ -315,6 +315,7 @@ fn intake(f: &Fixture, role: &str) -> R<hoh_core::persistence::ReportIntake> {
     use hoh_core::persistence::{ArtifactRow, ReportIntake};
     let suffix = if role == "qa" { "Q" } else { "V" };
     let object = |n: u8, kind: &str| ArtifactRow {
+        text_kind: None,
         sha256: format!("{n:064x}").into(),
         path: format!(".hoh/objects/{role}-{n}"),
         bytes: 10,

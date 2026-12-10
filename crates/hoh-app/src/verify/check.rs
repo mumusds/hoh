@@ -1015,6 +1015,7 @@ async fn finish(
                         .map_err(|e| io(e.to_string()))?;
                 Ok(ArtifactRow {
                     path: hoh_core::objects::relative_path(&sha256),
+                    text_kind: sha256.text_classification().map(Into::into),
                     sha256,
                     bytes,
                     mime: "application/octet-stream".to_owned(),
@@ -1033,6 +1034,7 @@ async fn finish(
                 .map_err(|e| io(e.to_string()))?;
             let record_object = ArtifactRow {
                 path: hoh_core::objects::relative_path(&record_sha),
+                text_kind: record_sha.text_classification().map(Into::into),
                 sha256: record_sha,
                 bytes: bytes.len() as u64,
                 mime: "application/octet-stream".to_owned(),
@@ -1174,6 +1176,7 @@ pub async fn record_attempt_change(
                     .map_err(|e| io(e.to_string()))?;
             Ok(ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha256),
+                text_kind: sha256.text_classification().map(Into::into),
                 sha256,
                 bytes,
                 mime: "application/octet-stream".to_owned(),
@@ -1226,6 +1229,7 @@ pub async fn record_attempt_change(
         let facts = Facts {
             record_object: ArtifactRow {
                 path: hoh_core::objects::relative_path(&record_sha),
+                text_kind: record_sha.text_classification().map(Into::into),
                 sha256: record_sha,
                 bytes: bytes.len() as u64,
                 mime: "application/octet-stream".to_owned(),
@@ -1930,6 +1934,7 @@ fn restore(
             record_dir.display()
         )));
     }
+    facts.record_object.text_kind = reserved.text_classification().map(Into::into);
     facts.record_object.sha256 = reserved;
     // Written where a crash left none; one there must be those bytes, as a regular file, or the record is not the
     // one its evidence would name and the reconciliation refuses it (M2T10R-300).
@@ -1984,6 +1989,7 @@ fn restore(
         drop(hold);
         if let Some((sha, _)) = restored {
             let mut row = o.clone();
+            row.text_kind = sha.text_classification().map(Into::into);
             row.sha256 = sha;
             kept.push(row);
         } else {
@@ -2134,6 +2140,7 @@ mod recovery_reservation_tests {
                 record,
                 record_object: ArtifactRow {
                     path: hoh_core::objects::relative_path(&record_sha),
+                    text_kind: record_sha.text_classification().map(Into::into),
                     sha256: record_sha,
                     bytes: record_bytes.len() as u64,
                     mime: "application/json".into(),
@@ -2142,6 +2149,7 @@ mod recovery_reservation_tests {
                 },
                 objects: vec![ArtifactRow {
                     path: hoh_core::objects::relative_path(&sha),
+                    text_kind: sha.text_classification().map(Into::into),
                     sha256: sha,
                     bytes,
                     mime: "text/plain".into(),

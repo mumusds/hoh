@@ -15,6 +15,74 @@ pub struct Freeze {
     pub sealed: Sealed,
     pub export: ArtifactRow,
     pub inputs: Vec<ArtifactRow>,
+    /// Carries the optional patch reservation through the freeze transaction.
+    pub diff: CandidateDiff,
+}
+
+/// Numstat totals for the same base and commit as a candidate patch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DiffStats {
+    pub files_changed: u64,
+    pub insertions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffReason {
+    NoBase,
+    StorageLowSpace,
+    GitFailed,
+}
+
+/// A patch is optional presentation data, not part of the candidate's content identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CandidateDiff {
+    Stored {
+        base: String,
+        stats: DiffStats,
+        artifact: Box<ArtifactRow>,
+    },
+    Unavailable {
+        base: Option<String>,
+        reason: DiffReason,
+    },
+}
+impl Default for CandidateDiff {
+    fn default() -> Self {
+        Self::Unavailable {
+            base: None,
+            reason: DiffReason::NoBase,
+        }
+    }
+}
+impl CandidateDiff {
+    fn artifact(&self) -> Option<&ArtifactRow> {
+        match self {
+            Self::Stored { artifact, .. } => Some(artifact),
+            Self::Unavailable { .. } => None,
+        }
+    }
+    fn extend_payload(&self, payload: &mut serde_json::Value) {
+        match self {
+            Self::Stored {
+                base,
+                stats,
+                artifact,
+            } => {
+                payload["diff_base"] = json!(base);
+                payload["diff_stats"] = json!(stats);
+                payload["artifacts"] = json!([artifact.json()]);
+            }
+            Self::Unavailable { base, reason } => {
+                payload["diff_base"] = json!(base);
+                payload["diff_stats"] = serde_json::Value::Null;
+                payload["artifacts"] = json!([]);
+                payload["diff"] = serde_json::Value::Null;
+                payload["diff_reason"] = json!(reason);
+            }
+        }
+    }
 }
 
 /// What a freeze did.
@@ -196,7 +264,11 @@ pub(super) fn freeze_in(tx: &Transaction<'_>, job: &Freeze) -> Result<Frozen, Pe
             )));
         }
     }
-    let rows: Vec<ArtifactRow> = kept.into_iter().cloned().collect();
+    let rows: Vec<ArtifactRow> = kept
+        .into_iter()
+        .chain(job.diff.artifact())
+        .cloned()
+        .collect();
     super::runner::register(tx, &rows)?;
     let superseded: Vec<String> = {
         let mut statement = tx
@@ -239,8 +311,12 @@ pub(super) fn freeze_in(tx: &Transaction<'_>, job: &Freeze) -> Result<Frozen, Pe
             kind: crate::kinds::ProducedEventKind::CandidateFrozen,
             // The commit, tree and spec digest are this row's, inserted above: the Timeline's typed commit ref and its
             // detail read them from this committed event (M4-T06 S5D-001).
-            payload: json!({"candidate_id": id, "superseded": superseded, "source_path": job.export.path,
-                "git_commit": m.git_commit, "git_tree": m.git_tree, "spec_sha256": m.spec.sha256}),
+            payload: {
+                let mut payload = json!({"candidate_id": id, "superseded": superseded, "source_path": job.export.path,
+                    "git_commit": m.git_commit, "git_tree": m.git_tree, "spec_sha256": m.spec.sha256});
+                job.diff.extend_payload(&mut payload);
+                payload
+            },
             intent: super::writer::Intent::Progress,
         },
     )?;

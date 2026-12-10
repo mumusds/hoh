@@ -1044,6 +1044,23 @@ fn code_base(conn: &Connection, sources: &[String]) -> Result<Option<String>, Pe
     Ok(head.map(|h| h.unwrap_or_else(|| EMPTY_TREE.to_owned())))
 }
 
+/// The cumulative base for a run's candidate diff (DC-T05-KINDS r4 decision 3).
+/// Keep the existing source-task query semantics for verifier/rework context unchanged.
+pub(super) fn run_code_base(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<String>, PersistError> {
+    let mut statement = conn
+        .prepare("SELECT task_id FROM tasks WHERE run_id=?1 ORDER BY task_id")
+        .map_err(sqlite_error)?;
+    let tasks = statement
+        .query_map(params![run_id], |r| r.get(0))
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<String>, _>>()
+        .map_err(sqlite_error)?;
+    code_base(conn, &tasks)
+}
+
 /// What a reworked development task's next attempt is given (docs/adr/ADR-028.md decisions 12 and 14): the round
 /// whose failures its rework took, the rejected candidate, those failure items, the candidate's open Issues and the
 /// base of its changed files.

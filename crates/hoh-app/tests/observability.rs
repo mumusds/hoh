@@ -227,6 +227,7 @@ async fn register(
     let id = format!("{sha}:{path}");
     host.store()
         .debug_register_artifacts(vec![hoh_core::persistence::ArtifactRow {
+            text_kind: sha.text_classification().map(Into::into),
             sha256: sha,
             path,
             bytes: bytes.len() as u64,
@@ -901,6 +902,7 @@ async fn artifact_classification_is_registered_before_any_read() -> R {
         let id = format!("{sha}:{path}");
         host.store()
             .debug_register_artifacts(vec![hoh_core::persistence::ArtifactRow {
+                text_kind: sha.text_classification().map(Into::into),
                 sha256: sha,
                 path,
                 bytes: len,
@@ -1086,6 +1088,7 @@ async fn test_064_03_gc_only_sealed_managed_objects_and_stale_stages() -> R {
     let sha = hoh_core::objects::hash_file(&attempt)?.0;
     host.store()
         .debug_register_artifacts(vec![hoh_core::persistence::ArtifactRow {
+            text_kind: None,
             sha256: sha.into(),
             path: ".hoh/attempts/evidence.stderr.log".into(),
             bytes: 17,
@@ -1165,6 +1168,7 @@ async fn test_064_03_observed_publication_keeps_guards() -> R {
     let sha = hoh_core::objects::put_checked(dir.path(), b"republished attempt stdout", 0, None)?;
     let row = hoh_core::persistence::ArtifactRow {
         path: hoh_core::objects::relative_path(&sha),
+        text_kind: sha.text_classification().map(Into::into),
         sha256: sha,
         bytes: b"republished attempt stdout".len() as u64,
         mime: "text/plain".into(),
@@ -1174,6 +1178,7 @@ async fn test_064_03_observed_publication_keeps_guards() -> R {
     let fresh = hoh_core::objects::put_checked(dir.path(), b"new\0raw", 0, None)?;
     let fresh_row = hoh_core::persistence::ArtifactRow {
         path: hoh_core::objects::relative_path(&fresh),
+        text_kind: fresh.text_classification().map(Into::into),
         sha256: fresh,
         bytes: 7,
         mime: "application/octet-stream".into(),
@@ -1649,6 +1654,7 @@ async fn test_064_03_low_space_in_place_publication_is_not_collected() -> R {
     host.store()
         .debug_register_artifacts(vec![hoh_core::persistence::ArtifactRow {
             path: hoh_core::objects::relative_path(&sha),
+            text_kind: sha.text_classification().map(Into::into),
             sha256: sha,
             bytes: bytes.len() as u64,
             mime: "text/plain".into(),
@@ -2048,6 +2054,7 @@ async fn test_064_03_path_root_registered_after_mark_is_protected() -> R {
     std::fs::write(dir.path().join(alias), body)?;
     host.store()
         .debug_register_artifacts(vec![hoh_core::persistence::ArtifactRow {
+            text_kind: None,
             sha256: id[..64].into(),
             path: alias.into(),
             bytes: body.len() as u64,
@@ -2186,6 +2193,7 @@ async fn artifact_unclassified_get_survives_busy_and_full_metadata_writer() -> R
     host.store()
         .debug_register_artifacts(vec![hoh_core::persistence::ArtifactRow {
             // Historic digests carry neither a publication reservation nor text classification.
+            text_kind: None,
             sha256: sha.to_string().into(),
             path,
             bytes: bytes.len() as u64,

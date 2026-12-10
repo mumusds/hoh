@@ -2,15 +2,27 @@
 use super::*;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 #[derive(Debug)]
-struct Room(AtomicU64);
+struct Room {
+    available: AtomicU64,
+    fail_commit: AtomicBool,
+}
 impl hoh_core::persistence::FaultHooks for Room {
     fn public_available_bytes(&self) -> Option<u64> {
-        let value = self.0.load(Ordering::SeqCst);
+        let value = self.available.load(Ordering::SeqCst);
         (value != u64::MAX).then_some(value)
+    }
+    fn before_commit(&self) -> Result<(), PersistError> {
+        if self.fail_commit.load(Ordering::SeqCst) {
+            Err(PersistError::Storage(
+                "injected candidate commit failure".into(),
+            ))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -45,6 +57,16 @@ c.commit()
             &[run_id, task, &serde_json::to_string(&head)?],
         )
     }
+    pub(super) fn register(root: &Path, sha: &str, bytes: u64) -> R {
+        run(
+            root,
+            r#"import sqlite3,sys
+c=sqlite3.connect(sys.argv[1]); sha=sys.argv[2]; path='.hoh/objects/sha256/'+sha[:2]+'/'+sha
+c.execute('INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime) VALUES(?,?,?,?,?)',(sha+':'+path,sha,path,int(sys.argv[3]),'text/x-diff'));c.commit()
+"#,
+            &[sha, &bytes.to_string()],
+        )
+    }
     fn run(root: &Path, script: &str, args: &[&str]) -> R {
         let output = Command::new("python3")
             .args(["-c", script])
@@ -62,7 +84,10 @@ c.commit()
 
 async fn world(min_free_bytes: u64) -> R<(tempfile::TempDir, Store, Arc<Room>)> {
     let dir = repository_with_ignored_markdown(false)?;
-    let room = Arc::new(Room(AtomicU64::new(u64::MAX)));
+    let room = Arc::new(Room {
+        available: AtomicU64::new(u64::MAX),
+        fail_commit: AtomicBool::new(false),
+    });
     let store = Store::open(
         &dir.path().join(".hoh/state.db"),
         Options {
@@ -280,10 +305,192 @@ async fn frozen_diff_budget_uses_nondefault_floor_and_cleans_partial_output() ->
         "R",
         &inputs(),
     )?);
-    room.0.store(floor + 256, Ordering::SeqCst);
+    room.available.store(floor + 256, Ordering::SeqCst);
     let event = frozen(&store, dir.path()).await?;
     assert_eq!(event["diff_reason"], "storage_low_space");
     assert_eq!(event["diff"], Value::Null);
     assert_eq!(event["artifacts"], json!([]));
+    staging_empty(dir.path())
+}
+
+fn age_patch(root: &Path, sha: &str) -> R {
+    std::fs::File::options()
+        .write(true)
+        .open(hoh_core::objects::object_path(root, sha)?)?
+        .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))?;
+    Ok(())
+}
+
+async fn prepared_aged_diff() -> R<(
+    tempfile::TempDir,
+    Store,
+    hoh_core::persistence::Freeze,
+    String,
+    Arc<Room>,
+)> {
+    let (dir, store, room) = world(64 << 20).await?;
+    let root = dir.path();
+    let base = head(root)?;
+    tests::start(root, "R", "first", Some(&base))?;
+    commit(
+        root,
+        "changed.rs",
+        b"candidate diff kept across the transaction\n",
+    )?;
+    let expected = crate::host::control::git(
+        root,
+        &[
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base,
+            &head(root)?,
+        ],
+    )?;
+    let held = hoh_core::objects::put_checked(root, &expected, 64 << 20, None)?;
+    let sha = held.to_string();
+    tests::register(root, &sha, expected.len() as u64)?;
+    age_patch(root, &sha)?;
+    drop(held);
+    assert_eq!(
+        hoh_core::objects::pins::Pins::for_project(root)?.count(&sha),
+        0
+    );
+    // Reuse an already registered, aged, otherwise unreferenced object, so only the returned reservation
+    // can protect the gap before candidate.frozen commits. Fresh-object grace cannot make this test pass.
+    let observed_base = store.reader()?.run_code_base("R")?;
+    let job = prepare_job_with(
+        root,
+        &root.join(".hoh"),
+        "R",
+        &inputs(),
+        store.min_free_bytes(),
+        None,
+        observed_base.as_deref(),
+    )?;
+    match &job.diff {
+        hoh_core::persistence::CandidateDiff::Stored { artifact, .. } => {
+            assert_eq!(artifact.sha256, sha)
+        }
+        other => return Err(format!("missing prepared diff: {other:?}").into()),
+    }
+    staging_empty(root)?;
+    Ok((dir, store, job, sha, room))
+}
+
+#[tokio::test]
+async fn frozen_diff_reservation_protects_the_gap_then_event_root_protects_after_commit() -> R {
+    let (dir, store, job, sha, _) = prepared_aged_diff().await?;
+    let root = dir.path();
+    let pins = hoh_core::objects::pins::Pins::for_project(root)?;
+    assert!(pins.count(&sha) > 0);
+    let control = b"GC must collect this aged unreferenced control";
+    let orphan = hoh_core::objects::put_checked(root, control, 64 << 20, None)?;
+    let orphan_sha = orphan.to_string();
+    tests::register(root, &orphan_sha, control.len() as u64)?;
+    drop(orphan);
+    age_patch(root, &orphan_sha)?;
+    let report = store
+        .collect_objects(root, std::time::Duration::from_secs(48 * 3600))
+        .await?;
+    assert!(report.diagnostics.is_empty(), "{report:?}");
+    assert!(!report.collected.contains(&sha), "{report:?}");
+    assert!(report.collected.contains(&orphan_sha), "{report:?}");
+    assert!(hoh_core::objects::present(root, &sha));
+    let id = job.sealed.candidate_id.clone();
+    assert!(matches!(
+        store.freeze_candidate(job).await?,
+        Frozen::New { .. }
+    ));
+    assert_eq!(
+        pins.count(&sha),
+        0,
+        "transaction completed and released its last publication reservation"
+    );
+    let report = store
+        .collect_objects(root, std::time::Duration::from_secs(48 * 3600))
+        .await?;
+    assert!(report.diagnostics.is_empty(), "{report:?}");
+    assert!(!report.collected.contains(&sha), "{report:?}");
+    assert!(hoh_core::objects::present(root, &sha));
+    let refs = rows(
+        root,
+        "SELECT owner_kind,owner_id,object_sha256 FROM ui_object_references WHERE owner_kind='candidate.frozen'",
+    )?;
+    assert!(
+        refs.as_array()
+            .ok_or("reference rows")?
+            .iter()
+            .any(|r| r["owner_id"] == hoh_core::ids::child_id(&id, "frozen")
+                && r["object_sha256"] == sha)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_freeze_drops_diff_reservation_without_publishing_a_root() -> R {
+    let (dir, store, mut job, sha, _) = prepared_aged_diff().await?;
+    job.run_id = "absent-run".into();
+    assert!(matches!(
+        store.freeze_candidate(job).await,
+        Err(hoh_core::persistence::PersistError::RunNotFound(_))
+    ));
+    assert_eq!(
+        hoh_core::objects::pins::Pins::for_project(dir.path())?.count(&sha),
+        0
+    );
+    assert!(
+        rows(
+            dir.path(),
+            "SELECT event_id FROM events WHERE kind='candidate.frozen'"
+        )?
+        .as_array()
+        .ok_or("candidate rows")?
+        .is_empty()
+    );
+    let report = store
+        .collect_objects(dir.path(), std::time::Duration::from_secs(48 * 3600))
+        .await?;
+    assert!(report.diagnostics.is_empty(), "{report:?}");
+    assert!(
+        report.collected.contains(&sha),
+        "failed transaction left no root or pin: {report:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_failure_rolls_back_diff_root_and_releases_publication_reservation() -> R {
+    let (dir, store, job, sha, room) = prepared_aged_diff().await?;
+    room.fail_commit.store(true, Ordering::SeqCst);
+    let result = store.freeze_candidate(job).await;
+    assert!(
+        matches!(result, Err(PersistError::Storage(ref detail)) if detail == "injected candidate commit failure")
+    );
+    room.fail_commit.store(false, Ordering::SeqCst);
+    assert_eq!(
+        hoh_core::objects::pins::Pins::for_project(dir.path())?.count(&sha),
+        0
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT candidate_id FROM candidates")?,
+        json!([])
+    );
+    assert_eq!(
+        rows(
+            dir.path(),
+            "SELECT event_id FROM events WHERE kind='candidate.frozen'"
+        )?,
+        json!([])
+    );
+    let report = store
+        .collect_objects(dir.path(), std::time::Duration::from_secs(48 * 3600))
+        .await?;
+    assert!(report.diagnostics.is_empty(), "{report:?}");
+    assert!(
+        report.collected.contains(&sha),
+        "rollback left no root or reservation: {report:?}"
+    );
     staging_empty(dir.path())
 }
