@@ -1081,3 +1081,400 @@ fn test_012_04_app_sequence_keeps_identity_through_the_wiring() {
     assert!(shown.contains("不可恢复"), "the notice is said:\n{shown}");
     assert!(app.take_requests().is_empty());
 }
+
+/// The developer's Focus (attempt A1), its slice read at H=60: `items` are the host's timeline descriptors.
+fn focus_on(app: &mut App, items: serde_json::Value) {
+    app.projection(&json!({
+        "state": "RUNNING", "revision": 2, "watermark": 60,
+        "projection": {"mode": "AUTO", "active_roles": ["developer"], "team": [
+            {"role": "developer", "agent": "claude", "role_epoch": 1, "session_id": "S1"}]}
+    }));
+    event(
+        app,
+        20,
+        "attempt.created",
+        json!({"attempt_id": "A1", "task_id": "T1", "state": "PREPARED", "session_id": "S1"}),
+    );
+    app.apply_action(Action::Team);
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.view, View::Focus, "the developer's Focus");
+    let query = app
+        .take_pending_focus_read()
+        .expect("the Focus reads its slice");
+    let page: hoh_core::persistence::TimelinePage =
+        serde_json::from_value(json!({"watermark": 60, "items": items, "next_cursor": null}))
+            .expect("timeline page");
+    let view = crate::focus::fold_focus_pages(&[page], query.attempt_id.as_deref()).expect("view");
+    app.apply_focus_view(&query, Ok(view));
+}
+
+/// One timeline descriptor of A1 (`GET /v1/runs/R/timeline?level=agent`): no body, no length, only its refs.
+fn descriptor(
+    seq: i64,
+    kind: &str,
+    block_id: &str,
+    summary: &str,
+    refs: serde_json::Value,
+) -> serde_json::Value {
+    json!({"seq": seq, "event_id": format!("e{seq}"), "kind": kind, "level": "agent", "role": "developer",
+        "role_epoch": 1, "session_id": "S1", "attempt_id": "A1", "run_id": "R", "block_id": block_id,
+        "summary": summary, "refs": refs})
+}
+
+/// The row of the screen that shows `needle`.
+fn row_with(shown: &[String], needle: &str) -> u16 {
+    u16::try_from(
+        shown
+            .iter()
+            .position(|r| r.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} on screen:\n{}", shown.join("\n"))),
+    )
+    .expect("row")
+}
+
+/// The rectangle the Focus's rows are painted in: the detail pane beside the transcript, else the one pane.
+fn focus_pane(app: &App) -> ratatui::layout::Rect {
+    let frame = app.frame_body.borrow();
+    frame.extras.first().map_or(frame.main, |(rect, _)| *rect)
+}
+
+#[test]
+fn s5a_focus_rows_carry_their_block_and_take_the_block_keys_and_clicks() {
+    // S5A1-002 (ADR-014 decision 5: the Focus's body rows get their identity when S5a wires the blocks, and the same
+    // routing rows act on them): a Focus row of a block the classification accepts names that block in the hit map,
+    // in the detail pane (wide) and in the one pane (narrow, where the Focus rows keep their place above the
+    // transcript); a row of another kind names nothing. Up/Down follow the Focus's own order, Enter expands, Space
+    // folds, a click selects and a double click expands exactly once; the editor, the guard and the Workspace's own
+    // anchor are kept and nothing is asked of the host.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, fake) = workspace(dir.path());
+    six(&mut app, &fake);
+    focus_on(
+        &mut app,
+        json!([
+            descriptor(1, "public.message", "blk-msg", "FOCUS-SUM-1", json!([])),
+            descriptor(
+                2,
+                "public.tool_completed",
+                "blk-tool",
+                "FOCUS-SUM-2",
+                json!([])
+            ),
+            descriptor(
+                8,
+                "public.diagnostic",
+                "event:p1:8:0",
+                "FOCUS-SUM-8",
+                json!([])
+            ),
+        ]),
+    );
+    let before = kept(&app);
+    for (width, height) in [(120u16, 32u16), (80, 24)] {
+        let shown = draw(&app, width, height);
+        let pane = focus_pane(&app);
+        for (needle, id) in [
+            ("FOCUS-SUM-1", Some("blk-msg")),
+            ("FOCUS-SUM-2", Some("blk-tool")),
+            ("FOCUS-SUM-8", None),
+        ] {
+            let y = row_with(&shown, needle);
+            assert!(
+                pane.y <= y && y < pane.bottom(),
+                "{width}x{height}: {needle} is in the Focus's pane"
+            );
+            assert_eq!(
+                app.hit(pane.x, y),
+                id.map_or(super::click::Target::Nothing, |id| {
+                    super::click::Target::Block(id.to_owned())
+                }),
+                "{width}x{height}: the Focus row {needle}:\n{}",
+                shown.join("\n")
+            );
+        }
+        if width == 80 {
+            // One pane: the Focus's header and its rows keep their place above the transcript's rows.
+            let header = row_with(&shown, "聚焦 developer");
+            assert!(
+                header < row_with(&shown, "FOCUS-SUM-1")
+                    && row_with(&shown, "FOCUS-SUM-8") < row_with(&shown, "#6 task.moved"),
+                "{}",
+                shown.join("\n")
+            );
+        }
+    }
+    // The keyboard: the Focus's blocks in its own order (the diagnostic is no block); the last stays the last.
+    draw(&app, 120, 32);
+    app.key(key(KeyCode::Tab));
+    assert_eq!(
+        app.stack.last(),
+        Some(&Layer::Body),
+        "the list has the focus"
+    );
+    assert_eq!(app.block_view_ids(), ["blk-msg", "blk-tool"]);
+    app.key(key(KeyCode::Down));
+    assert_eq!(selected(&app).as_deref(), Some("blk-msg"));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Down));
+    assert_eq!(
+        selected(&app).as_deref(),
+        Some("blk-tool"),
+        "Down stays on the Focus's last block, never a Workspace-only one"
+    );
+    app.key(key(KeyCode::Enter));
+    app.poll_blocks();
+    assert!(app.blocks.is_expanded("blk-tool"));
+    let shown = draw(&app, 120, 32);
+    let pane = focus_pane(&app);
+    let in_pane = app
+        .frame_body
+        .borrow()
+        .hits
+        .iter()
+        .filter(|(rect, id)| id == "blk-tool" && rect.x == pane.x)
+        .count();
+    assert!(
+        in_pane >= 3,
+        "the expansion follows the Focus row, its rows the tool's:\n{}",
+        shown.join("\n")
+    );
+    app.key(key(KeyCode::Char(' ')));
+    assert!(!app.blocks.is_expanded("blk-tool"), "Space folds");
+    // The mouse on the Focus pane: one click selects and keeps the block folded, a double click expands it once.
+    let t0 = Instant::now();
+    let press = |app: &mut App, y: u16, at: Instant| {
+        let x = focus_pane(app).x + 2;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.dispatch(Input::Mouse(
+                MouseEvent {
+                    kind,
+                    column: x,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                at,
+            ));
+        }
+    };
+    let shown = draw(&app, 120, 32);
+    let y = row_with(&shown, "FOCUS-SUM-1");
+    press(&mut app, y, t0);
+    assert_eq!(selected(&app).as_deref(), Some("blk-msg"));
+    assert!(
+        !app.blocks.is_expanded("blk-msg"),
+        "a click keeps it folded"
+    );
+    let shown = draw(&app, 120, 32);
+    let y = row_with(&shown, "FOCUS-SUM-1");
+    let t1 = t0 + Duration::from_secs(5);
+    press(&mut app, y, t1);
+    press(&mut app, y, t1 + Duration::from_millis(300));
+    app.poll_blocks();
+    assert!(app.blocks.is_expanded("blk-msg"));
+    let shown = draw(&app, 120, 32);
+    let y = row_with(&shown, "FOCUS-SUM-1");
+    let t2 = t1 + Duration::from_secs(5);
+    press(&mut app, y, t2);
+    press(&mut app, y, t2 + Duration::from_millis(300));
+    assert_eq!(
+        app.blocks.layers(),
+        [ActionLayer::Expand],
+        "a second double click expands nothing more"
+    );
+    assert_eq!(kept(&app), before);
+    assert!(app.take_requests().is_empty());
+    assert!(
+        app.blocks.take_jobs().is_empty(),
+        "inline bodies need no read"
+    );
+}
+
+/// A segment source whose reads wait until [`Gated::open`]: its pages stay in flight meanwhile.
+#[derive(Debug, Default)]
+struct Gated {
+    open: Mutex<bool>,
+    opened: std::sync::Condvar,
+    bytes: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl Gated {
+    fn open(&self) {
+        *self.open.lock().expect("gate") = true;
+        self.opened.notify_all();
+    }
+}
+
+impl SegmentFetch for Gated {
+    fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
+        let mut open = self.open.lock().expect("gate");
+        while !*open {
+            open = self.opened.wait(open).expect("gate");
+        }
+        drop(open);
+        let bytes = self.bytes.lock().expect("gate");
+        let object = bytes
+            .get(&segment.artifact_id)
+            .ok_or_else(|| failure(ReaderErrorKind::NotFound, "HTTP 404 ARTIFACT_NOT_FOUND"))?;
+        Ok(object[start as usize..=end as usize].to_vec())
+    }
+}
+
+/// Poll until `done` holds (the gated pages answer on threads of their own).
+fn poll_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done(app) {
+        assert!(Instant::now() < end, "{what}");
+        app.poll_blocks();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn s5a_q3_a_focus_block_unseen_in_the_workspace_probes_its_length_only_when_opened() {
+    // Lead ruling Q3 = (a), lazily: a Focus block the Workspace's events have not given yet is known from its
+    // timeline descriptor, whose refs carry no length. Its artifact refs are probed (one Range probe each, the total
+    // from Content-Range) only when that block is opened, never for the whole list, and only within the bound of two
+    // reads in flight; the probe's lengths then let the bounded list read the body. Its own event, once it comes, is
+    // the block: no probe is needed for it any more.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, _) = workspace(dir.path());
+    let gated = Arc::new(Gated::default());
+    app.blocks.set_fetch(gated.clone());
+    {
+        let mut bytes = gated.bytes.lock().expect("gate");
+        for (id, body) in [
+            ("seg-a", "AAAAA"),
+            ("seg-b", "BBBBB"),
+            ("far-x", "abc"),
+            ("far-y", "defg"),
+            ("far-z", "zz"),
+        ] {
+            bytes.insert(id.to_owned(), body.as_bytes().to_vec());
+        }
+    }
+    for (seq, id) in [(1, "seg-a"), (2, "seg-b")] {
+        event(
+            &mut app,
+            seq,
+            "public.message",
+            json!({"block_id": format!("blk-{id}"), "attempt_id": "A1", "first_offset": 0,
+                "refs": [{"artifact_id": id, "sha256": format!("s-{id}"), "bytes": 5, "mime": "text/plain"}]}),
+        );
+    }
+    let artifact =
+        |id: &str| json!({"type": "artifact", "id": id, "sha256": format!("{:0>64}", id.len())});
+    focus_on(
+        &mut app,
+        json!([
+            descriptor(1, "public.message", "blk-seg-a", "SEG-A", json!([])),
+            descriptor(2, "public.message", "blk-seg-b", "SEG-B", json!([])),
+            descriptor(
+                40,
+                "public.message",
+                "far-1",
+                "FAR-1",
+                json!([artifact("far-x"), artifact("far-y")])
+            ),
+            descriptor(
+                41,
+                "public.tool_completed",
+                "far-2",
+                "FAR-2",
+                json!([artifact("far-z")])
+            ),
+        ]),
+    );
+    let before = kept(&app);
+    assert!(
+        app.blocks.knows("far-1") && app.blocks.knows("far-2"),
+        "a Focus block unseen in the Workspace is a block from its descriptor"
+    );
+    assert!(
+        app.blocks.take_jobs().is_empty(),
+        "nothing is probed for the list"
+    );
+    let shown = draw(&app, 120, 32);
+    let pane = focus_pane(&app);
+    assert_eq!(
+        app.hit(pane.x, row_with(&shown, "FAR-1")),
+        super::click::Target::Block("far-1".to_owned())
+    );
+    // Two bodies loading take both read slots; the opened far-1 waits for one, and is not probed meanwhile.
+    for id in ["blk-seg-a", "blk-seg-b"] {
+        select_by_keys(&mut app, id);
+        app.key(key(KeyCode::Enter));
+    }
+    assert_eq!(app.blocks.in_flight(), 2, "two pages in flight");
+    select_by_keys(&mut app, "far-1");
+    app.key(key(KeyCode::Enter));
+    assert!(
+        app.blocks.take_jobs().is_empty(),
+        "no probe beyond two reads in flight"
+    );
+    assert!(
+        draw(&app, 120, 32).join("\n").contains("等待读取槽位"),
+        "the block says it waits for a read slot"
+    );
+    gated.open();
+    poll_until(&mut app, "the two bodies load", |app| {
+        app.blocks.in_flight() == 0
+            && app.blocks.loaded_body("blk-seg-a").is_some()
+            && app.blocks.loaded_body("blk-seg-b").is_some()
+    });
+    // A slot freed: far-1's refs are probed, in one job, and far-2's are not.
+    let jobs = app.blocks.take_jobs();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    let probe = format!("{:?}", jobs[0]);
+    assert!(
+        probe.contains("far-1") && probe.contains("far-x") && probe.contains("far-y"),
+        "one probe of far-1's two refs: {probe}"
+    );
+    assert!(!probe.contains("far-z"), "{probe}");
+    let Job::Resolve { block_id, seq, .. } = jobs[0].clone() else {
+        panic!("a probe is a read-only resolution: {probe}");
+    };
+    // The host's totals: 3 and 4 bytes, one after the other in the body.
+    let segment = |id: &str, first_offset: u64, len: u64| {
+        Piece::Segment(BodySegment {
+            artifact_id: id.to_owned(),
+            sha256: format!("{:0>64}", id.len()),
+            first_offset,
+            len,
+            text: true,
+        })
+    };
+    app.blocks.done(JobDone::Resolved {
+        block_id,
+        seq,
+        result: Ok((
+            vec![segment("far-x", 0, 3), segment("far-y", 3, 4)],
+            Vec::new(),
+        )),
+    });
+    poll_until(&mut app, "far-1's body loads", |app| {
+        app.blocks.loaded_body("far-1") == Some("abcdefg")
+    });
+    assert!(draw(&app, 120, 32).join("\n").contains("abcdefg"));
+    // far-2's own event comes: it is that block, with its length, and opening it reads its body without a probe.
+    event(
+        &mut app,
+        41,
+        "public.tool_completed",
+        json!({"block_id": "far-2", "attempt_id": "A1", "first_offset": 0,
+            "refs": [{"artifact_id": "far-z", "sha256": format!("{:0>64}", 5), "bytes": 2, "mime": "text/plain"}]}),
+    );
+    select_by_keys(&mut app, "far-2");
+    app.key(key(KeyCode::Enter));
+    assert!(
+        app.blocks.take_jobs().is_empty(),
+        "the event gave the length: no probe"
+    );
+    poll_until(&mut app, "far-2's body loads", |app| {
+        app.blocks.loaded_body("far-2") == Some("zz")
+    });
+    assert_eq!(kept(&app), before);
+    assert!(app.take_requests().is_empty());
+}
