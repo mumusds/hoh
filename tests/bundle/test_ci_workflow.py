@@ -39,7 +39,7 @@ from helpers import ROOT
 
 WORKFLOW = ROOT / '.github/workflows/bundle-ci.yml'
 # Pinned digest of WORKFLOW (test_workflow_is_pinned_by_digest): any edit updates it in the same commit.
-WORKFLOW_SHA256 = '6302d91a39f819a29d1361ae155bfeb315e06b778052db36a8d528fb7c1da3dc'
+WORKFLOW_SHA256 = 'bb69ae97e1aa15ddb329bc80c59d0f460fb27449c3e57890f2ed37c5416d8ee9'
 OLD_VERIFIER = ROOT / 'scripts/dev/verify_ci_jobs.py'
 RERUN_DOCS_URL = 'https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs'
 EXPECTED_SHARDS = frozenset({'product-static', 'product-app', 'product-client', 'product-core-agents'})
@@ -1530,7 +1530,7 @@ def check_multi_target_test_runs_do_not_fail_fast(workflow: dict[str, Any], root
                 if not re.match(r'^cargo\s+test\b', line):
                     continue
                 parsed = _parse_cargo_test_line(line, label)
-                if parsed['ignored'] or parsed['no_run']:
+                if parsed['no_run']:
                     continue
                 _pkgs, targets = _targets_run_by_command(parsed, workspace_targets, label)
                 if len(targets) > 1 and not parsed['no_fail_fast']:

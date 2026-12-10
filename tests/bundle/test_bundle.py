@@ -196,7 +196,7 @@ class SetupAndLedger(unittest.TestCase):
         self.home=Path(self.t.name)/'home';self.home.mkdir()
         self.stub_path=own_python(self.stand_ins,'/usr/bin:/bin')
     def shell(self,*args,env=None):
-        e={k:v for k,v in os.environ.items() if k not in ('HOH_BOOTSTRAP_PARENT','HOH_TOP_LEVEL_SESSION','HOH_DELEGATED_TASK')}
+        e={k:v for k,v in os.environ.items() if k not in ('HOH_BOOTSTRAP_PARENT','HOH_TOP_LEVEL_SESSION','HOH_DELEGATED_TASK','HOH_AGENT_SNAPSHOT')}
         e|={'PATH':self.stub_path,'HOME':str(self.home),'CARGO_HOME':str(self.home/'.cargo')}|(env or {})
         return subprocess.run(['bash',str(self.root/'scripts'/args[0]),*args[1:]],cwd=self.root,capture_output=True,text=True,timeout=30,env=e)
     def test_bootstrap_requires_yolo_ack(self):self.assertEqual(self.shell('bootstrap.sh','--dry-run').returncode,64)
