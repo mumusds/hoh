@@ -28,8 +28,15 @@ Facts only: nothing here judges a fact; `finish` hands them to scale_judge. Ever
 never past the phase end minus the reserves of what still follows it (Q15): the kill clone (KILL_CLONE_RESERVE_S) and,
 for the parts before the normal clone's stop, its post-stop readback (NORMAL_READBACK_RESERVE_S). Every exchange is
 judged by that bound (deadline.call): its socket timeout is set to what is left of it before each read, and an answer
-completed after it is `late`. A part whose bound passed records `truncated`, which fails clauses (3)-(5). A probe
-failure is recorded in the scale record and never raised into the clone: T03's clone record stays T03's.
+completed after it is `late`. A part whose bound passed records `truncated`, which fails clauses (4) and (5) (T10S1-R-404:
+the paging and p95 clauses count on every part having run whole); clause (3) fails on each answer that completed after
+its part's bound (PROBE_TRUNCATED on its `late` entries), the rebuild part's bound passing with no late answer being a
+fact of that part alone (its answers are judged one by one). The one read not clamped here is the standard library's
+own header read inside http.client's getresponse() (T10S1-R-402: it reads the status line and the headers line by line
+under the one timeout set before it, so a peer that dribbles header lines outlives the bound by up to that timeout;
+the answer is still never a PASS: the bound has passed when it completes, so the exchange is `late`, or it is cut at
+the first body read; the product's host writes its headers whole). A probe failure is recorded in the scale record and
+never raised into the clone: T03's clone record stays T03's.
 """
 from __future__ import annotations
 import http.client
@@ -59,6 +66,7 @@ CHILD_POLL_S = 0.001      # the ready file of the children poller, polled this o
 POLLER_READY_S = 5.0      # the children poller's first poll, waited for before StartRun (within the part's bound)
 POLLER_STOP_S = 5.0       # the children poller's end after SIGTERM (its ledger kills it past that)
 POLLER = Path(__file__).with_name('child_poll.py')
+POLLER_STDERR_TAIL = 2000  # the tail of the poller's stderr kept in the facts (empty while it ran clean)
 TRACE2_MAX_BYTES = 4 * 1024 * 1024   # git's trace2 stream of the host's gits in one clone (a few KiB per git)
 MAX_ID = 160              # crates/hoh-core/src/ids.rs MAX_ID: an iteration key `<run>/iteration/<n>` up to it is kept whole
 CONTROL_GOAL = 'm4 control probe'
@@ -209,7 +217,8 @@ class Probe:
         self.failures = []
         self.watermark = None
         self.poller = None
-        self.children = {'window': None, 'host_ended_ns': None, 'poll': None, 'poller': {'rows': None, 'ready': None},
+        self.children = {'window': None, 'host_ended_ns': None, 'poll': None,
+                         'poller': {'rows': None, 'ready': None, 'stderr': None, 'stderr_tail': None},
                          'prestop': None, 'trace2': None}
 
     def observe(self, work, trace2):
@@ -266,12 +275,18 @@ class Probe:
             return False
         self.work.mkdir(parents=True, exist_ok=True)
         out, ready = self.work / 'child-poll.json', self.work / 'child-poll-ready.json'
-        for path in (out, ready):
+        # T10S1-R-304: the poller's stderr in a file of the work directory (the private root's), its tail read into the
+        # facts once it ended: a crash leaves its traceback beside its exit code.
+        err = self.work / 'child-poll.stderr'
+        self.children['poller']['stderr'] = err.name
+        for path in (out, ready, err):
             path.unlink(missing_ok=True)
         self.poller = ledger.child('scale-children')
-        self.poller.popen([sys.executable, '-I', str(POLLER), str(int(identity[0])), str(int(identity[1])),
-                           cgroup or '', str(out), str(ready)], kind='scale-children', stop_s=POLLER_STOP_S,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # The last argument is this process, the poller's starter: it ends with it (child_poll.py, T10S1-R-301).
+        with open(err, 'wb') as stderr:
+            self.poller.popen([sys.executable, '-I', str(POLLER), str(int(identity[0])), str(int(identity[1])),
+                               cgroup or '', str(out), str(ready), str(os.getpid())], kind='scale-children',
+                              stop_s=POLLER_STOP_S, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr)
         within = bound.earliest(Deadline.after(POLLER_READY_S))
         seen = within.wait(ready.exists, CHILD_POLL_S)
         self.children['poller']['ready'] = seen.ok
@@ -302,10 +317,16 @@ class Probe:
         try:
             self.children['host_ended_ns'] = time.monotonic_ns()
             self.children['poller']['rows'] = self.poller.close()
+            err = self.work / 'child-poll.stderr'
+            if err.exists():
+                tail = err.read_bytes()[-POLLER_STDERR_TAIL:].decode('utf-8', 'replace')
+                if tail:
+                    self.children['poller']['stderr_tail'] = tail
             out = self.work / 'child-poll.json'
             self.children['poll'] = json.loads(out.read_text()) if out.exists() else None
             if self.children['poll'] is None:
-                self.failures.append({'part': 'children', 'error': 'the poller wrote no facts'})
+                self.failures.append({'part': 'children', 'error': 'the poller wrote no facts',
+                                      'stderr_tail': self.children['poller']['stderr_tail']})
         except Exception as exc:   # recorded: the probe never fails the clone
             self.failures.append({'part': 'children', 'error': f'{type(exc).__name__}: {exc}'[-1000:]})
         self.children['trace2'] = read_trace2(self.trace2_path)
