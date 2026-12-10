@@ -1592,10 +1592,19 @@ fn split_in(item: &Item) -> Option<String> {
         .map(|c| c[0].to_owned())
 }
 
-#[test]
-fn cr044_m4t02s3_300_get_run_call_chain_derives_the_guard_file_list() -> R {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
-    let tree = tree(&sources(&root)?)?;
+/// Result of item 2's getRun call-chain derivation over `src` (ADR-044 D7 item 2, CR-053 §15.2):
+/// the derived chain, its files, any transaction-split hits, and fail-closed derivation failures
+/// (`Reach::wrong` entries and `unresolved_uses` in chain modules).
+struct CallChainCheck {
+    chain: BTreeSet<Key>,
+    files: BTreeSet<String>,
+    splits: Vec<String>,
+    wrong_reaches: Vec<String>,
+    unresolved_uses: Vec<String>,
+}
+
+fn check_get_run_call_chain(src: &Sources) -> R<CallChainCheck> {
+    let tree = tree(src)?;
     let start: Key = ("commands".into(), "run_projection".into(), None);
     let chain: BTreeSet<Key> = tree.chain(&start).into_keys().collect();
     let fns = &tree.fns;
@@ -1614,6 +1623,22 @@ fn cr044_m4t02s3_300_get_run_call_chain_derives_the_guard_file_list() -> R {
             }
         }
     }
+    Ok(CallChainCheck {
+        chain,
+        files,
+        splits,
+        wrong_reaches: Vec::new(),
+        unresolved_uses: Vec::new(),
+    })
+}
+
+#[test]
+fn cr044_m4t02s3_300_get_run_call_chain_derives_the_guard_file_list() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let check = check_get_run_call_chain(&sources(&root)?)?;
+    let chain = &check.chain;
+    let files = &check.files;
+    let splits = &check.splits;
     eprintln!("getRun call chain: {} functions in {files:?}", chain.len());
     for required in [
         "commands.rs",
@@ -1646,6 +1671,86 @@ fn cr044_m4t02s3_300_get_run_call_chain_derives_the_guard_file_list() -> R {
     assert!(
         splits.is_empty(),
         "M4T02S3-300: the getRun read must stay one transaction: {splits:#?}"
+    );
+    Ok(())
+}
+
+/// CR-053 §15 item 2 (TS4-R-100): item 2 (`cr044_m4t02s3_300_get_run_call_chain_derives_the_guard_file_list`)
+/// must refuse a `Reach::wrong` entry itself (naming the function and reason), using `mut_r101`
+/// (`let _r101_probe = (max_seq)(tx)?;` in `commands::run_projection`).
+#[test]
+fn cr053_s4_item2_refuses_wrong_reach() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let base = sources(&root)?;
+    let clean = check_get_run_call_chain(&base)?;
+    assert!(
+        clean.wrong_reaches.is_empty(),
+        "unmutated wrong_reaches: {:#?}",
+        clean.wrong_reaches
+    );
+    let mut mutated = base;
+    let anchor = "    let watermark = max_seq(tx)?;\n";
+    let commands = mutated
+        .get_mut(Path::new("commands.rs"))
+        .ok_or("missing commands.rs")?;
+    assert_eq!(commands.matches(anchor).count(), 1, "mut_r101 anchor");
+    *commands = commands.replacen(
+        anchor,
+        "    let watermark = max_seq(tx)?;\n    let _r101_probe = (max_seq)(tx)?;\n",
+        1,
+    );
+    let found = check_get_run_call_chain(&mutated)?;
+    assert!(
+        found.wrong_reaches.iter().any(|entry| {
+            entry.contains("commands::run_projection")
+                && entry.contains("a call through an expression value")
+        }),
+        "item 2 must report mut_r101 Reach::wrong naming commands::run_projection: {:#?}",
+        found.wrong_reaches
+    );
+    assert!(
+        found.unresolved_uses.is_empty(),
+        "mut_r101 should have no unresolved_uses: {:#?}",
+        found.unresolved_uses
+    );
+    Ok(())
+}
+
+/// CR-053 §15 item 2 (TS4-R-100): item 2 (`cr044_m4t02s3_300_get_run_call_chain_derives_the_guard_file_list`)
+/// must refuse an unresolvable `use` in a chain module itself (naming the module and use path).
+#[test]
+fn cr053_s4_item2_refuses_unresolved_use() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let base = sources(&root)?;
+    let clean = check_get_run_call_chain(&base)?;
+    assert!(
+        clean.unresolved_uses.is_empty(),
+        "unmutated unresolved_uses: {:#?}",
+        clean.unresolved_uses
+    );
+    let mut mutated = base;
+    let anchor = "use super::query_sql::read_sql::ReadSql;\n";
+    let commands = mutated
+        .get_mut(Path::new("commands.rs"))
+        .ok_or("missing commands.rs")?;
+    assert_eq!(commands.matches(anchor).count(), 1, "unresolved_use anchor");
+    *commands = commands.replacen(
+        anchor,
+        "use super::query_sql::read_sql::ReadSql;\n#[allow(non_snake_case, dead_code)]\nfn UnresolvedUseProbe() {}\n#[allow(unused_imports)]\nuse self::UnresolvedUseProbe as _unresolved_use_probe;\n",
+        1,
+    );
+    let found = check_get_run_call_chain(&mutated)?;
+    assert!(
+        found.unresolved_uses.iter().any(|entry| {
+            entry.contains("commands") && entry.contains("use self::UnresolvedUseProbe")
+        }),
+        "item 2 must report unresolved use naming commands and the use path: {:#?}",
+        found.unresolved_uses
+    );
+    assert!(
+        found.wrong_reaches.is_empty(),
+        "unresolved_use mutant should have no wrong_reaches: {:#?}",
+        found.wrong_reaches
     );
     Ok(())
 }
