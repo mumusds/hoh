@@ -1299,12 +1299,26 @@ pub(super) fn events_after(
     Ok(events)
 }
 
-/// The payload fields of an agent's raw bytes, by event kind: kept in the store's event and the attempt's raw audit
-/// (AC-027-02, -03), never sent to a client (M4-T11 S2-b' fix 1: an oversized held answer's head, an unregistered frame
-/// carrying an answer). The sent payload names them in `raw_audit_only`.
-const RAW_AUDIT_ONLY: [(&str, &[&str]); 2] = [
+/// The payload fields of an agent's raw bytes or unredacted content, by event kind: kept in the store's event and
+/// the attempt's raw audit (AC-027-02, -03; ADR-032 read-only judge), never sent to a client (M4-T11 S2-b' fix 1;
+/// ADAPTER-ITEM-RAW, REQ-011 / AC-011-05, CR-028 §2.2 & l.396). The sent payload names them in `raw_audit_only`.
+const RAW_AUDIT_ONLY: [(&str, &[&str]); 8] = [
     ("adapter.diagnostic", &["head", "frame"]),
     ("adapter.unknown_event", &["frame"]),
+    (
+        "adapter.item",
+        &[
+            "command",
+            "aggregatedOutput",
+            "aggregated_output",
+            "changes",
+        ],
+    ),
+    ("adapter.ui_request", &["request"]),
+    ("adapter.ui_data", &["request"]),
+    ("adapter.error", &["error"]),
+    ("adapter.turn_failed", &["error", "errorMessage"]),
+    ("adapter.prompt_refused", &["error"]),
 ];
 
 /// Protocol `Event` JSON representation of a stored event row (shared by persistence byte-bounding and HTTP SSE): the
