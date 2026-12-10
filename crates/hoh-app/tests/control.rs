@@ -4046,11 +4046,15 @@ async fn input_state_barrier(project: &Path, id: &str, state: &str) -> R {
 }
 
 /// The directory TEST-017-02's companion makes its project `p` in, under `base` (adapter-live runs it with the check's
-/// own TMPDIR, S2D-RCA-009).
+/// own TMPDIR, S2D-RCA-009). As attach.rs's `Env::new_in` (M3C-01): the project host's socket `p/.hoh/host.sock` is
+/// checked to fit as the directory is made, so a TMPDIR too long for it is refused at once, with the host's own words
+/// and the cause, not by the host's start after the project and its database are made.
 fn host_base_in(base: &Path) -> R<tempfile::TempDir> {
-    Ok(tempfile::Builder::new()
+    let dir = tempfile::Builder::new()
         .prefix("m3t09-host-")
-        .tempdir_in(base)?)
+        .tempdir_in(base)?;
+    pty::socket_fits(&dir.path().join("p"))?;
+    Ok(dir)
 }
 
 #[test]

@@ -476,7 +476,8 @@ class AdapterLiveSnapshot(Harness):
                                                   'CODEX_MANAGED_BY','LD_PRELOAD'},set(),facts['names'])
             self.assertTrue({'DISABLE_AUTOUPDATER','DISABLE_UPDATES','PI_CODING_AGENT_DIR','PI_OFFLINE','PI_SKIP_VERSION_CHECK',
                              'PI_TELEMETRY'}<=set(facts['names']),facts['names'])
-            self.assertTrue(Path(facts['tmpdir']).is_relative_to(self.ev),facts['tmpdir'])
+            # A short directory of the check's own under the live base, not the evidence directory (S2D-RCA-009).
+            self.assertEqual(Path(facts['tmpdir']).parent,self.root/'.cache/hoh-live',facts['tmpdir'])
         self.assertFalse(Path(calls[0]['facts']['tmpdir']).exists(),'the check-owned TMPDIR is removed by its exact path')
         self.assertTrue(lock.is_file(),'the use lock lives beside the snapshot root')
         record=json.loads((self.ev/'agent-snapshot.json').read_text())

@@ -21,7 +21,8 @@
 # another: every live row FAIL, exit 1. The use lock (never
 # inherited by a scenario) is held from before the first verify until the verify after the last scenario. Then it records each agent's login status, and runs the
 # scenarios in E-live: PATH starts with <C'>/bin:<C'>/node/bin, the updaters switched off, the inherited PI_* (but
-# PI_CODING_AGENT_DIR), CODEX_MANAGED_*, NODE_PATH, NODE_OPTIONS and LD_* removed, TMPDIR a directory of its own.
+# PI_CODING_AGENT_DIR), CODEX_MANAGED_*, NODE_PATH, NODE_OPTIONS and LD_* removed, TMPDIR a short directory of its own
+# under ${XDG_CACHE_HOME:-$HOME/.cache}/hoh-live (adapter_live.py preflight: the steer companion's host socket fits).
 # adapter_live.py post then verifies the snapshot again (a change makes every live row FAIL), checks every session's
 # cli_version against the snapshot, recomputes the doctor row from its observations (decision 7) and writes
 # test-results.jsonl once, atomically, after the bytes it already had.
@@ -72,8 +73,16 @@ if [[ "$bound" == 1 ]]; then
   for name in $removed; do unset "$name"; done
   export PATH="$snapshot/bin:$snapshot/node/bin:$PATH"
   export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 PI_SKIP_VERSION_CHECK=1 PI_OFFLINE=1 PI_TELEMETRY=0
-  livetmp="$(mktemp -d -p "$out" .live-tmp.XXXXXX)"
+  # The TMPDIR is short and outside the evidence directory, whatever --out is (S2D-RCA-009): under the live base the
+  # live tests' worlds use (XDG_CACHE_HOME, else HOME/.cache; never the system /tmp), removed by its exact path on exit.
+  # The preflight fails every live row before any scenario when the steer companion's host socket would not fit in it.
+  livebase="${XDG_CACHE_HOME:-$HOME/.cache}/hoh-live"
+  mkdir -p "$livebase"
+  livetmp="$(mktemp -d -p "$livebase" adapter-live.XXXXXX)"
   export TMPDIR="$livetmp"
+  python3 scripts/product/adapter_live.py preflight --out "$out" --tmpdir "$livetmp" || bound=0
+fi
+if [[ "$bound" == 1 ]]; then
   # Each agent's login status before the run, from the test side's own rules (decision 6).
   python3 scripts/product/live_login_status.py --snapshot "$snapshot" --out "$out" 9>&- > "$out/login-status.log" 2>&1 || true
 fi
