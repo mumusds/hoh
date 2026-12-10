@@ -24,8 +24,8 @@ description: 实现与候选提交——Developer在写租约内按任务范围�
 5. 回归：运行影响闭包内的测试，影响不确定时全量，记录结果。
 6. 文档：行为、命令或配置变化时更新相应文档，只写实际执行过的命令。
 7. 提交：commit消息关联任务与REQ；确认工作树干净（证据放在被忽略的目录）。
-8. 冻结候选：绑定commit/tree/spec/environment/检查计划（test_plan）摘要（产品期由Runtime完成；自举期用 `tools/candidate.py freeze`，参数以 `--help` 为准）。冻结后不再修改。
-9. 自测：在冻结候选上运行done_when对应的检查计划条目（经run_check类工具，argv/mode由计划决定，生成执行记录）；每项标PASS/FAIL/BLOCKED/UNKNOWN/NOT_RUN，并写明计划给出的mode。
+8. 冻结候选：绑定commit/tree/spec/environment/检查计划（test_plan）摘要（由Runtime完成；若本轮采用外部冻结工具，只用任务上下文实际提供的入口，缺失则报告BLOCKED）。冻结后不再修改。
+9. 自测：在冻结候选上运行done_when对应的检查计划条目（经本轮提供的绑定检查助手，argv/mode由计划决定，生成执行记录）；每项标PASS/FAIL/BLOCKED/UNKNOWN/NOT_RUN，并写明计划给出的mode。
 10. 提交TaskResult（见下）。
 
 ## 限额与升级
@@ -35,8 +35,8 @@ description: 实现与候选提交——Developer在写租约内按任务范围�
 - 需要修改AC、删改检查计划中已有检查或修改gate才能通过：停止并提出CR请求，不自行修改。
 
 ## 产出物与格式
-- Git commit与candidate manifest（`contracts/candidate.schema.json`）。
-- 执行记录（`contracts/execution.schema.json`）及stdout/stderr。
+- Git commit与candidate manifest（Runtime生成的候选清单，绑定commit/tree/spec/environment/test_plan及candidate_id）。
+- 执行记录（Runtime检查助手生成的执行记录，绑定检查命令、模式、目录、退出码、时间与产物摘要）及stdout/stderr。
 - TaskResult：role="developer"；candidate_id=冻结候选；evidence=manifest与执行记录；summary=AC→测试映射+自测状态表（注明“自测，非验收”）+改动文件；issues=剩余风险、未运行检查、范围外发现；next_action=“等待QA/Review”或阻塞的恢复动作。
 
 ## 完成判据
@@ -50,4 +50,4 @@ description: 实现与候选提交——Developer在写租约内按任务范围�
 - 把自测PASS写成“已验收”。
 - 覆盖用户未提交的改动，或执行 `git reset --hard`。
 
-来源：HoH原创工程规范。上游方法参考见research/SOURCES.md；不是Matt原文件的逐字副本。
+来源：HoH原创工程规范；方法参考Matt Pocock的grill-with-docs与Wayfinder，不是Matt原文件的逐字副本，不依赖用户安装上游Skill。

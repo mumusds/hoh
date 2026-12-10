@@ -1,6 +1,6 @@
 ---
 name: hoh-architecture
-description: 架构设计——新模块、跨模块改动或技术选型时，在CONTRACT固定决策之内确定模块职责、状态所有者、错误与恢复边界和依赖方向，产出架构文档、ADR与验证计划。
+description: 架构设计——新模块、跨模块改动或技术选型时，在已采纳的项目约束固定决策之内确定模块职责、状态所有者、错误与恢复边界和依赖方向，产出架构文档、ADR与验证计划。
 ---
 # 架构设计
 
@@ -10,7 +10,7 @@ description: 架构设计——新模块、跨模块改动或技术选型时，�
 
 ## 输入
 - REQ/AC、领域模型（domain-modeling产出）、已采纳ADR、研究记录。
-- 固定约束（见CONTRACT）：Rust模块化单体、Tokio、SQLite、本地Git、Ratatui/Crossterm、Axum、TypeScript/React Web；原生Agent优先；不加微服务、消息队列、向量数据库或另一全局编排框架。
+- 固定约束（见已采纳的项目约束）：Rust模块化单体、Tokio、SQLite、本地Git、Ratatui/Crossterm、Axum、TypeScript/React Web；原生Agent优先；不加微服务、消息队列、向量数据库或另一全局编排框架。
 
 ## 步骤
 1. 约束表：区分不可偏离决定（写出处）与本次可选项。
@@ -30,8 +30,8 @@ description: 架构设计——新模块、跨模块改动或技术选型时，�
    - [ ] 改变固定决定之处都有CR
 
 ## 产出物与格式
-- `resources/templates/architecture.md`：上下文与约束、模块职责与依赖、运行时与数据流、状态所有者与事务、错误/恢复/资源生命周期、技术取舍ADR、可测性与演化。
-- 每个重要选择一份 `resources/templates/adr.md`。
+- 内置architecture模板：上下文与约束、模块职责与依赖、运行时与数据流、状态所有者与事务、错误/恢复/资源生命周期、技术取舍ADR、可测性与演化。
+- 每个重要选择一份 内置adr模板。
 - TaskResult：evidence引用文档与ADR；issues列未决选择与风险；candidate_id通常为null。
 
 ## 完成判据
@@ -45,4 +45,4 @@ description: 架构设计——新模块、跨模块改动或技术选型时，�
 - 照抄未经核验的CLI参数或插件配置键。
 - 架构文档没有验证计划，或悄悄推翻已有ADR。
 
-来源：HoH原创工程规范。上游方法参考见research/SOURCES.md；不是Matt原文件的逐字副本。
+来源：HoH原创工程规范；方法参考Matt Pocock的grill-with-docs与Wayfinder，不是Matt原文件的逐字副本，不依赖用户安装上游Skill。

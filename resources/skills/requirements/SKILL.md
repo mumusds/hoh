@@ -7,13 +7,13 @@ description: 需求澄清——新目标、Brownfield增量或需求变更时，
 ## 何时使用
 - 新目标进入Plan，或Greenfield/Brownfield项目需要首版或增量规格。
 - 用户提出需求变更（配合change-request模板），或独立规格评审指出AC不可观察。
-- 不用于重新采访已采纳的决定：CONTRACT或已批准spec中的选择直接作为约束。
+- 不用于重新采访已采纳的决定：已采纳的项目约束或已批准spec中的选择直接作为约束。
 
 ## 输入
 - goal原文与用户提供的资料；当前spec revision、需求主表、已采纳ADR。
-- interaction mode（interactive / headless）；headless时的既有授权默认（项目配置、CONTRACT、用户先前明示的规则）。
+- interaction mode（interactive / headless）；headless时的既有授权默认（项目配置、已采纳的项目约束、用户先前明示的规则）。
 - Brownfield：现有行为的真实观察（运行记录或源码阅读），不凭印象。
-- 规格profile（`resources/templates/profiles.json` 的lite/standard/full）与预算。
+- 规格profile（本轮任务上下文选择的lite/standard/full）与预算。
 
 ## 步骤
 1. 盘点已定事实：列出已采纳决定及出处，它们不进入提问清单。
@@ -39,10 +39,10 @@ description: 需求澄清——新目标、Brownfield增量或需求变更时，
 
 ## Brownfield与变更
 - Brownfield：先记录现状行为与证据，再写“现状→目标”的差异，不把现状缺陷误写成需求。
-- 变更：使用 `resources/templates/change-request.md`，写明旧/新spec revision、受影响REQ/AC、影响闭包与需重验的证据。
+- 变更：使用 内置change-request模板，写明旧/新spec revision、受影响REQ/AC、影响闭包与需重验的证据。
 
 ## 产出物与格式
-- 规格文档：`resources/templates/` 中的product-definition、prd、feature（Given/When/Then+TEST ID）、acceptance；变更用change-request。
+- 规格文档：内置文档模板中的product-definition、prd、feature（Given/When/Then+TEST ID）、acceptance；变更用change-request。
 - 假设台账与开放问题清单（独立工件）。
 - TaskResult：evidence引用以上文件的path+sha256；issues每项含kind（open_question/assumption）、blocking、decision_owner；summary写新spec revision与REQ/AC增删。
 
@@ -58,4 +58,4 @@ description: 需求澄清——新目标、Brownfield增量或需求变更时，
 - AC只写“功能正常”，无法判定PASS/FAIL。
 - 为缩小工作量而静默删除需求。
 
-来源：HoH原创工程规范。上游方法参考见research/SOURCES.md；不是Matt原文件的逐字副本。
+来源：HoH原创工程规范；方法参考Matt Pocock的grill-with-docs与Wayfinder，不是Matt原文件的逐字副本，不依赖用户安装上游Skill。

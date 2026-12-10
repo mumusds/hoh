@@ -81,7 +81,7 @@
       "id": "architecture",
       "version": "1.1.0",
       "name": "架构设计",
-      "description": "在CONTRACT固定决策内确定模块职责、状态所有者、错误与恢复边界和依赖方向，产出架构文档、ADR与验证计划。",
+      "description": "在项目已采纳的固定决策内确定模块职责、状态所有者、错误与恢复边界和依赖方向，产出架构文档、ADR与验证计划。",
       "roles": [
         "cto",
         "commander"

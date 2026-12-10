@@ -36,8 +36,8 @@ description: 测试驱动开发——Developer对任何行为变更或缺陷修�
 
 ## 产出物与格式
 - 测试代码与生产代码（同一commit或相邻commit）。
-- 检查计划：新测试需要独立检查时，在检查计划（`contracts/check-plan.schema.json`）中追加条目（argv、mode、cwd、产物）；不删改既有检查。
-- 执行记录：冻结候选上的检查用 `contracts/execution.schema.json` 记录（自举期由 `tools/run_check.py` 按检查计划执行生成，参数以其 `--help` 为准）；冻结之前的红灯记录至少保存命令、退出码与输出文件路径。
+- 检查计划：新测试需要独立检查时，在检查计划（本轮提供的检查计划格式：check_id、argv、mode、cwd、timeout与声明产物）中追加条目（argv、mode、cwd、产物）；不删改既有检查。
+- 执行记录：冻结候选上的检查用 Runtime检查助手生成的执行记录，绑定检查命令、模式、目录、退出码、时间与产物摘要 记录（由本轮身份头中的检查助手按冻结计划执行生成，不手写执行事实）；冻结之前的红灯记录至少保存命令、退出码与输出文件路径。
 - AC→测试映射表，写入TaskResult.summary或单独的证据工件。
 
 ## 完成判据
@@ -52,4 +52,4 @@ description: 测试驱动开发——Developer对任何行为变更或缺陷修�
 - 为了绿灯删除、跳过或弱化既有测试。
 - 用mock结果冒充live验证。
 
-来源：HoH原创工程规范。上游方法参考见research/SOURCES.md；不是Matt原文件的逐字副本。
+来源：HoH原创工程规范；方法参考Matt Pocock的grill-with-docs与Wayfinder，不是Matt原文件的逐字副本，不依赖用户安装上游Skill。
