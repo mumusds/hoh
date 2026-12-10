@@ -824,14 +824,6 @@ fn test_012_03_error_views_open_retry_return() -> R {
     tui.key(b"\r")?;
     tui.screen_until("404 again", |s| s.contains("error 404 ARTIFACT_NOT_FOUND"))?;
     tui.same(&kept, "after the second 404")?;
-    // LOW7-R-107: selecting another block leaves this one's error rows on screen.
-    tui.select(&other)?;
-    error_view(
-        &expansion(&tui.screen()?, &header),
-        "404 ARTIFACT_NOT_FOUND",
-    );
-    tui.select(&failing)?;
-    tui.same(&kept, "back on the failed block")?;
 
     // 409: other bytes under the digest's name.
     object.put(b"not the sealed bytes\n")?;
@@ -854,6 +846,22 @@ fn test_012_03_error_views_open_retry_return() -> R {
         &expansion(&tui.screen()?, &header),
         "503 ARTIFACT_UNREADABLE",
     );
+    // LOW7-R-107: selecting another block leaves this one's error rows on screen. Selecting it again starts its
+    // anchor at grapheme 0 (S1 `select_id`, a selection of another block), so only the editor and the block
+    // identity are compared; the error steps above ran at the non-zero offset.
+    tui.select(&other)?;
+    error_view(
+        &expansion(&tui.screen()?, &header),
+        "503 ARTIFACT_UNREADABLE",
+    );
+    tui.select(&failing)?;
+    let back = tui.kept()?;
+    assert_eq!(
+        (back.editor(), back.block.as_str()),
+        (kept.editor(), failing.as_str()),
+        "back on the failed block"
+    );
+    let kept = back;
 
     // The fault removed: the retry loads the body, and the error rows are gone.
     object.chmod(object.mode)?;
