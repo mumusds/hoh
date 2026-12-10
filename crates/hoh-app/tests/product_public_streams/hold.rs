@@ -1316,12 +1316,6 @@ impl hoh_app::host::Executor for Losing {
     fn cancel(&self, work: &hoh_app::host::Work) -> bool {
         self.inner.cancel(work)
     }
-    fn take_public_stream(
-        &self,
-        work: &hoh_app::host::Work,
-    ) -> Option<hoh_agents::public_stream::Receiver> {
-        self.inner.take_public_stream(work)
-    }
     fn release_public_stream(&self, work: &hoh_app::host::Work) {
         self.inner.release_public_stream(work)
     }

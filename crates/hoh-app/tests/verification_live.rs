@@ -1350,11 +1350,6 @@ impl Executor for Recording {
         true
     }
 
-    fn take_public_stream(&self, _work: &Work) -> Option<hoh_agents::public_stream::Receiver> {
-        self.called("take_public_stream");
-        None
-    }
-
     fn release_public_stream(&self, _work: &Work) {
         self.called("release_public_stream");
     }
@@ -1459,10 +1454,6 @@ async fn test_053_05_the_live_wrapper_forwards_every_executor_method() -> R {
         "steer"
     );
     assert!(live.cancel(&work), "cancel");
-    assert!(
-        live.take_public_stream(&work).is_none(),
-        "take_public_stream"
-    );
     live.release_public_stream(&work);
     assert_eq!(
         live.local_backpressure(&work),
@@ -1485,7 +1476,6 @@ async fn test_053_05_the_live_wrapper_forwards_every_executor_method() -> R {
         "open_session",
         "steer",
         "cancel",
-        "take_public_stream",
         "release_public_stream",
         "local_backpressure",
         "output_bytes",

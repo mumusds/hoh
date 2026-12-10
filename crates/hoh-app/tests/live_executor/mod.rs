@@ -70,10 +70,6 @@ impl Executor for Live {
         work.role != "commander" && self.product.cancel(work)
     }
 
-    fn take_public_stream(&self, work: &Work) -> Option<hoh_agents::public_stream::Receiver> {
-        self.product.take_public_stream(work)
-    }
-
     fn release_public_stream(&self, work: &Work) {
         self.product.release_public_stream(work);
     }
