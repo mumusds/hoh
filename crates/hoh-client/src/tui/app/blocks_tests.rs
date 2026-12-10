@@ -95,7 +95,8 @@ const MESSAGE: &str = "X 中文 e\u{301} 消息正文\n第二行 X";
 const TOOL: &str = "X 工具输出 a\u{308}\nline two X";
 const EVIDENCE: &str = "X evidence report 证据 X";
 
-/// An attached Run with the draft `甲乙`, its cursor between the two, and the fake segment source.
+/// An attached Run with the draft `甲乙`, its cursor between the two, the submit guard disarmed by a standalone Esc
+/// (so a block's Esc, which disarms by CR-028 section 4, keeps the guard as it was), and the fake segment source.
 fn workspace(dir: &std::path::Path) -> (App, Arc<Fake>) {
     let mut app = App::new("demo".to_owned(), History::load(dir)).with_global_root(None);
     app.attach("R", "RUNNING");
@@ -105,6 +106,9 @@ fn workspace(dir: &std::path::Path) -> (App, Arc<Fake>) {
         app.key(key(KeyCode::Char(c)));
     }
     app.key(key(KeyCode::Left));
+    app.key(key(KeyCode::Esc));
+    assert!(!app.submit_guard.armed(), "the start's guard");
+    assert_eq!((app.editor.text(), app.editor.cursor_byte()), ("甲乙", 3));
     (app, fake)
 }
 
@@ -183,9 +187,21 @@ fn answer_jobs(app: &mut App, copied: &mut Vec<(String, String)>) -> usize {
                 Job::Resolve {
                     block_id,
                     seq,
-                    need: Need::Evidence { evidence_id, .. },
+                    need:
+                        Need::Evidence {
+                            run_id,
+                            evidence_id,
+                            ..
+                        },
                 } => JobDone::Resolved {
-                    block_id,
+                    // The evidence route is the event's Run's (its payload names none).
+                    block_id: {
+                        assert_eq!(
+                            run_id, "R",
+                            "{block_id}: the evidence is read from its event's Run"
+                        );
+                        block_id
+                    },
                     seq,
                     result: Ok((
                         vec![Piece::Segment(BodySegment {
@@ -205,9 +221,15 @@ fn answer_jobs(app: &mut App, copied: &mut Vec<(String, String)>) -> usize {
                 Job::Resolve {
                     block_id,
                     seq,
-                    need: Need::Task { task_id, .. },
+                    need: Need::Task { run_id, task_id },
                 } => JobDone::Resolved {
-                    block_id,
+                    block_id: {
+                        assert_eq!(
+                            run_id, "R",
+                            "{block_id}: the task is read from its event's Run"
+                        );
+                        block_id
+                    },
                     seq,
                     result: Ok((
                         vec![Piece::Text {
@@ -284,7 +306,7 @@ fn select_by_keys(app: &mut App, id: &str) {
     if selected(app).is_none() {
         app.key(key(KeyCode::Down));
     }
-    for _ in 0..20 {
+    for _ in 0..=app.block_view_ids().len() {
         match selected(app) {
             Some(now) if now == id => return,
             Some(now) => {
@@ -1030,6 +1052,13 @@ fn test_012_04_app_sequence_keeps_identity_through_the_wiring() {
             "artifacts": [{"artifact_id": "art-e1", "sha256": "s-e1", "path": "report.txt",
                 "bytes": EVIDENCE.len(), "mime": "text/plain", "kind": "report", "name": "report.txt"}]}),
     );
+    // A later block of the same Run: the reclaimed block has a successor too, and the predecessor still wins.
+    event(
+        &mut app,
+        202,
+        "decision.applied",
+        json!({"decision_id": "D-after"}),
+    );
     select_by_keys(&mut app, "event:p1:201:0");
     app.key(key(KeyCode::Enter));
     answer_jobs(&mut app, &mut copied);
@@ -1038,10 +1067,11 @@ fn test_012_04_app_sequence_keeps_identity_through_the_wiring() {
         !app.blocks.knows("event:p1:201:0"),
         "the reclaimed block is unrecoverable"
     );
+    assert!(app.blocks.knows("event:p1:202:0"), "the successor is there");
     assert_eq!(
         selected(&app).as_deref(),
         Some("blk-msg"),
-        "the nearest predecessor by seq"
+        "the nearest predecessor by seq, not the successor"
     );
     let shown = draw(&app, 120, 50).join("\n");
     assert!(shown.contains("不可恢复"), "the notice is said:\n{shown}");
