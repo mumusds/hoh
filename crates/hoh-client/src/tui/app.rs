@@ -3347,6 +3347,12 @@ impl App {
         self.editor.cursor_byte()
     }
 
+    /// The content blocks (tests outside this module).
+    #[cfg(test)]
+    pub(crate) fn blocks(&self) -> &blocks::Blocks {
+        &self.blocks
+    }
+
     /// The content block anchor `(block_id, grapheme_offset)` for `HOH_DEBUG_TUI_DRAFT`, empty when none is selected.
     #[cfg(debug_assertions)]
     pub(crate) fn block_anchor_debug(&self) -> (String, usize) {

@@ -9,6 +9,7 @@
 
 mod actions;
 mod app;
+mod block_queue;
 #[cfg(test)]
 mod connection_tests;
 mod decisions;
@@ -1701,11 +1702,13 @@ fn pump_requests(
     dirty
 }
 
-/// The content blocks' loads that answered and job results that came back, then the jobs the keys asked for, each on
-/// a thread of its own (a GET or an export blocks; the draw thread never waits for it). True when the frame changed.
+/// The content blocks' loads that answered and job results that came back, then the jobs the keys asked for, handed
+/// to the blocks' job queue (a GET or an export blocks; the draw thread never waits for it). True when the frame
+/// changed.
 fn pump_blocks(
     app: &mut App,
     conn: &Conn,
+    queue: &block_queue::BlockQueue,
     done: &std::sync::mpsc::Sender<app::blocks::JobDone>,
     results: &std::sync::mpsc::Receiver<app::blocks::JobDone>,
 ) -> bool {
@@ -1718,14 +1721,17 @@ fn pump_blocks(
         let (done, host) = (done.clone(), conn.host());
         let project = app.project_root().map(Path::to_path_buf);
         let spawner = crate::signals::spawner();
-        std::thread::spawn(move || {
-            let _ = done.send(app::blocks::run_job(
-                job,
-                &host,
-                project.as_deref(),
-                spawner,
-            ));
-        });
+        queue.submit(
+            0,
+            Box::new(move || {
+                let _ = done.send(app::blocks::run_job(
+                    job,
+                    &host,
+                    project.as_deref(),
+                    spawner,
+                ));
+            }),
+        );
         changed = true;
     }
     changed
@@ -1755,6 +1761,7 @@ fn event_loop(
     // of their own and come back here (M4-T05 S5a). Read-only GETs and a file under `.hoh/exports`, never a command.
     app.set_block_fetch(Arc::new(block_fetch(conn)));
     let (block_done, block_results) = std::sync::mpsc::channel::<app::blocks::JobDone>();
+    let block_queue = block_queue::BlockQueue::new();
     loop {
         let sig = signal.load(Ordering::SeqCst);
         if sig != 0 {
@@ -1822,7 +1829,7 @@ fn event_loop(
         if pump_requests(app, conn, link, &jobs, &mut held, &mut in_flight) {
             dirty = true;
         }
-        if pump_blocks(app, conn, &block_done, &block_results) {
+        if pump_blocks(app, conn, &block_queue, &block_done, &block_results) {
             dirty = true;
         }
         // The connection's state as its requests found it (M4-T05 S5a-2).
@@ -1889,7 +1896,7 @@ fn event_loop(
         if pump_requests(app, conn, link, &jobs, &mut held, &mut in_flight) {
             dirty = true;
         }
-        if pump_blocks(app, conn, &block_done, &block_results) {
+        if pump_blocks(app, conn, &block_queue, &block_done, &block_results) {
             dirty = true;
         }
         // Draw the key before a scroll-triggered inputs GET and before the next `take_events`.
