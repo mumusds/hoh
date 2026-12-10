@@ -3193,6 +3193,20 @@ fn g6_outside(site: &str) -> String {
     )
 }
 
+/// TS3G6-R-100: `gate` is a `#[cfg(debug_assertions)]` stacked on a cfg(test)-family item, written
+/// where the listed observer's own gate was. G6 must report exactly that observer's not-gated
+/// problem: the stacked gate belongs to the blanked test item, not to the observer.
+fn g6_phantom_gate(src: &Sources, item: &str, gate: &str, site: &str) -> R {
+    let wrong = connection_open_problems(&g6_regated(src, item, gate)?)?;
+    println!("G6CASE phantom {site}: {wrong:?}");
+    assert_eq!(
+        wrong,
+        [g6_not_gated(site)],
+        "the observer must report exactly that it is not gated by cfg(debug_assertions)"
+    );
+    Ok(())
+}
+
 /// DC-TS3-G6DEBUG (a): a listed observer is allowed only under its own gate; a gate on the item
 /// before it is not its gate.
 #[test]
@@ -3347,4 +3361,64 @@ fn dc_typed_g6_real_tree_has_the_four_sites_and_three_debug_observers() -> R {
         "the four production sites and the three listed debug observers must all be allowed: {wrong:?}"
     );
     Ok(())
+}
+
+/// TS3G6-R-100 p01: `#[cfg(debug_assertions)]` on a `#[cfg(test)]` fn immediately before the observer.
+#[test]
+fn dc_typed_g6_p01_phantom_cfg_test_fn_is_not_the_observers_gate() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    g6_phantom_gate(
+        &sources(&root)?,
+        "pub fn debug_count_native_parts(",
+        "#[cfg(debug_assertions)]\n#[cfg(test)]\npub fn review_test_helper() {}\n",
+        "public::debug_count_native_parts::",
+    )
+}
+
+/// TS3G6-R-100 p02: the same stack on a `#[cfg(test)] mod review_tests;` declaration.
+#[test]
+fn dc_typed_g6_p02_phantom_cfg_test_mod_is_not_the_observers_gate() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    g6_phantom_gate(
+        &sources(&root)?,
+        "pub fn debug_count_native_parts(",
+        "#[cfg(debug_assertions)]\n#[cfg(test)]\nmod review_tests;\n",
+        "public::debug_count_native_parts::",
+    )
+}
+
+/// TS3G6-R-100 p03: the same stack on `#[cfg(all(test, debug_assertions))]`.
+#[test]
+fn dc_typed_g6_p03_phantom_all_test_fn_is_not_the_observers_gate() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    g6_phantom_gate(
+        &sources(&root)?,
+        "pub fn debug_count_native_parts(",
+        "#[cfg(debug_assertions)]\n#[cfg(all(test, debug_assertions))]\npub fn review_test_helper() {}\n",
+        "public::debug_count_native_parts::",
+    )
+}
+
+/// TS3G6-R-100 p04: the stack on a test impl immediately before `impl super::Store`.
+#[test]
+fn dc_typed_g6_p04_phantom_test_impl_is_not_the_store_observers_gate() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    g6_phantom_gate(
+        &sources(&root)?,
+        "impl super::Store {",
+        "#[cfg(debug_assertions)]\n#[cfg(test)]\nimpl ReviewBlank for u8 {}\n",
+        "public::debug_seed_public_attempt::",
+    )
+}
+
+/// TS3G6-R-100 p05: the stack on a test impl immediately before `impl DebugPartCount`.
+#[test]
+fn dc_typed_g6_p05_phantom_test_impl_is_not_the_part_count_observers_gate() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    g6_phantom_gate(
+        &sources(&root)?,
+        "impl DebugPartCount {",
+        "#[cfg(debug_assertions)]\n#[cfg(test)]\nimpl ReviewBlank2 for u8 {}\n",
+        "public::open::DebugPartCount",
+    )
 }
