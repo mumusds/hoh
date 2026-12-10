@@ -445,7 +445,7 @@ pub fn reconnect(info: &hoh_client::HostInfo, port: u16, run_id: &str, attempt: 
     result.unwrap_or_else(|e| json!({"error": e.to_string(), "not_observed": true}))
 }
 
-/// The run's attempts of the normal roles (not the Commander's).
+/// The run's attempts of the normal roles (not the Commander's), in [`in_attempt_order`].
 pub fn attempts(project: &Path, run_id: &str) -> R<Vec<Value>> {
     let found = rows(
         project,
@@ -456,7 +456,14 @@ pub fn attempts(project: &Path, run_id: &str) -> R<Vec<Value>> {
             quoted(run_id)
         ),
     )?;
-    Ok(found.as_array().cloned().unwrap_or_default())
+    let mut found = found.as_array().cloned().unwrap_or_default();
+    in_attempt_order(&mut found);
+    Ok(found)
+}
+
+/// Attempt rows (`task_id`, `attempt_id`) in the order the product made them.
+pub fn in_attempt_order(rows: &mut [Value]) {
+    rows.sort_by_cached_key(|r| r["attempt_id"].as_str().unwrap_or_default().to_owned());
 }
 
 /// The committed public events of `attempt` (seq, kind, payload) and their body texts: the payload's inline `text`,
@@ -3231,6 +3238,37 @@ mod tests {
     fn driver_fault_cancelled_turns_fail_when_not_gone_within_16s() {
         assert!(left_after_holds(false).is_err());
         assert!(left_after_holds(true).is_ok());
+    }
+
+    /// S2C-R-504: a task's attempts in the order the product made them (`<task>/attempt-<n>`, hoh-core ids.rs
+    /// `child_id`: no zero padding), attempt-10 after attempt-9, never the ids' string order.
+    #[test]
+    fn low11_r504_attempts_are_ordered_by_their_number_not_their_ids_string_order() {
+        let row = |task: &str, n: u32| json!({"task_id": task, "attempt_id": format!("{task}/attempt-{n}")});
+        let mut rows = vec![
+            row("T-B", 2),
+            row("T-A", 10),
+            row("T-A", 2),
+            row("T-A", 1),
+            row("T-B", 11),
+            row("T-A", 9),
+        ];
+        in_attempt_order(&mut rows);
+        let ids: Vec<&str> = rows
+            .iter()
+            .map(|r| r["attempt_id"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "T-A/attempt-1",
+                "T-A/attempt-2",
+                "T-A/attempt-9",
+                "T-A/attempt-10",
+                "T-B/attempt-2",
+                "T-B/attempt-11"
+            ]
+        );
     }
 
     /// S2C-R-206(a), ADR-045 decision 6 item 3: the developer's result file carries both seed-file markers in their
