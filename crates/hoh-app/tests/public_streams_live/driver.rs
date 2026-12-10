@@ -1191,7 +1191,8 @@ pub struct CancelRows {
     pub read: usize,
     /// The attempt's public parts as committed ([`public_parts`]).
     pub parts: Vec<Part>,
-    /// The seq of the run's `run.cancel_requested` event the driver's CancelRun committed ([`cancel_requested_seq`]).
+    /// The seq of the run's `run.cancel_requested` event the driver's CancelRun committed ([`cancel_requested_seq`]);
+    /// none when the turn ended on its own before it (`Cancel::AfterEnd`, S2C-R-403).
     pub cancel_seq: Option<u64>,
     /// The cancel events of the attempt and of the run, by seq (`seq`, `kind`, `created_at`, `attempt_id`).
     pub ladder: Vec<Value>,
@@ -1363,6 +1364,11 @@ pub async fn cancel_turn(
                 }
                 if matches!(a["state"].as_str(), Some("SETTLED" | "FAILED" | "CANCELLED")) {
                     checks.push(("tool_running", Class::NeedsAgentOutputAfterF, Err("the turn ended before its tool and sleep were observed".into())));
+                    // S2C-R-403: the run is cancelled all the same (its other turns would run on, unobserved, until the
+                    // host stops): a CancelRun after the attempt's observed end, a record of it as the normal run's.
+                    facts.cancel = Some(Cancel::AfterEnd("the cancel turn ended before its tool and sleep were observed".into()));
+                    cancel_at = Some(Instant::now());
+                    (accepted, answers) = host_io::cancel(host, project, &run_id, "t01405-cancel-ended", "TEST-014-05: the cancel turn ended before its tool").await;
                     break;
                 }
             }
@@ -1384,8 +1390,10 @@ pub async fn cancel_turn(
         attempt_rows = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
         let after = public_parts(project, &attempt)?;
         let logs = raw_logs(project, &attempt, "claude");
+        // A CancelRun after the attempt's own end is no boundary of its raw usage: its whole log is judged (S2C-R-403).
+        let ended_first = matches!(facts.cancel, Some(Cancel::AfterEnd(_)));
         judged = CancelRows { attempt: attempt.clone(), parts: after.clone(), accepted,
-            cancel_seq: cancel_requested_seq(project, &run_id)?, ..CancelRows::default() };
+            cancel_seq: if ended_first { None } else { cancel_requested_seq(project, &run_id)? }, ..CancelRows::default() };
         if let Some((family, path)) = logs.iter().find(|(_, p)| p.is_file()) {
             facts.family = *family;
             facts.raw_file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1403,7 +1411,8 @@ pub async fn cancel_turn(
             FROM events WHERE kind LIKE 'cancel.%' AND (json_extract(payload_json, '$.attempt_id') = {a} OR run_id = {r}) ORDER BY seq",
             a=quoted(&attempt), r=quoted(&run_id)))?;
         judged.ladder = ladder.as_array().cloned().unwrap_or_default();
-        if facts.cancel.is_some() && pid.is_some() {
+        // An attempt that ended before the CancelRun has no ladder of it (S2C-R-403).
+        if facts.cancel.is_some() && !ended_first && pid.is_some() {
             checks.push(("cancel_ladder", Class::ProductAction, cancel_ladder(&judged)));
         }
         let prefix:Vec<_> = before.iter().map(|p| (p.seq,json!(p.text))).collect();

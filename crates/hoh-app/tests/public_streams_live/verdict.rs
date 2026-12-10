@@ -89,7 +89,8 @@ pub enum Cancel {
     Other(String),
     /// Other-reason cancellation with the controlled turn's observed tool/detach and cancel record.
     Controlled(String),
-    /// The normal run's closing CancelRun was issued after this attempt's observed terminal.
+    /// The run's closing CancelRun was issued after this attempt's observed terminal (the normal run's, or the cancel
+    /// turn's when its attempt ended before its tool was observed, S2C-R-403).
     AfterEnd(String),
 }
 
