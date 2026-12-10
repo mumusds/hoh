@@ -7953,12 +7953,15 @@ class T10S1FixtureClause(unittest.TestCase):
     def test_s1_fixture_clause_counts_need_100_runs_10_rounds_a_million_events_and_10000_16k_objects(self):
         def runs99(rb):rb['runs_by_state']={'FAILED':99}
         def events(rb):rb['events_by_kind']['other']=60895;rb['max_seq']=999999
+        def events_count(rb):rb['events_by_kind']['other']=60895      # 999,999 events, max_seq still 1,000,027
+        def events_seq(rb):rb['max_seq']=999999                       # 1,000,027 events, max_seq 999,999
         def objects(rb):rb['artifacts_by_bytes']['16384']=9999;rb['artifacts_by_bytes']['16383']=1
         def referenced(rb):rb['references']['referenced_by_bytes']['16384']=9999
         def rounds(rb):rb['iterations']=[i for i in rb['iterations'] if not (i[0]=='run-7' and i[1]==10)]
         def unclosed(rb):rb['iteration_rows_unclosed']=[['it','run-1',11]]
         def running(rb):rb['runs_by_state']={'FAILED':99,'RUNNING':1}
-        for name,mutate,short in (('runs',runs99,'runs'),('events',events,'events'),('objects',objects,'objects_16k'),
+        for name,mutate,short in (('runs',runs99,'runs'),('events',events,'events'),('events_count',events_count,'events'),
+                                  ('events_max_seq',events_seq,'events'),('objects',objects,'objects_16k'),
                                   ('referenced',referenced,'objects_16k_referenced'),('rounds',rounds,'rounds_per_run'),
                                   ('unclosed',unclosed,'unclosed_rounds'),('terminal',running,'terminal_runs')):
             with self.subTest(name):
@@ -8319,6 +8322,10 @@ class T10S1QueryP95(unittest.TestCase):
     def test_s1_query_p95_host_timed_or_mixed_timer_fails(self):
         samples,ready=s1_samples()
         self.assertEqual(self.judge(samples,ready,timer=S1_HOST)['reason'],'CLOCK_SOURCE')
+        # Every sample timed by the host itself and declared so: consistent, still never the outer clock.
+        samples,ready=s1_samples()
+        for s in samples:s['timer']=dict(S1_HOST)
+        self.assertEqual(self.judge(samples,ready,timer=S1_HOST)['reason'],'CLOCK_SOURCE')
         samples,ready=s1_samples();samples[3]['timer']={'pid':4242,'start_time':778}
         self.assertEqual(self.judge(samples,ready)['reason'],'CLOCK_SOURCE')
         samples,ready=s1_samples();samples[3]['clock']='outer_pty'
@@ -8399,7 +8406,15 @@ class T10S1Paging(unittest.TestCase):
         for e in errors:
             if e['case']=='limit0':e.update(status=400 if e['route']=='run' else 404,code='QUERY_INVALID' if e['route']=='run' else 'BAD_REQUEST')
         got=self.judge(chains,ref,errors,inputs)
-        self.assertEqual((got['reason'],got['case']),('PAGING_ERROR_CODE','limit0'))
+        self.assertEqual((got['reason'],got['route'],got['case']),('PAGING_ERROR_CODE','project','limit0'))
+        # Each route alone answering the other's code fails on that route; the literal codes pass.
+        for route,status,code in (('project',404,'BAD_REQUEST'),('run',400,'QUERY_INVALID')):
+            chains,ref,errors,inputs=s1_chains()
+            for e in errors:
+                if (e['route'],e['case'])==(route,'limit0'):e.update(status=status,code=code)
+            got=self.judge(chains,ref,errors,inputs)
+            self.assertEqual((got['reason'],got['route'],got['case']),('PAGING_ERROR_CODE',route,'limit0'))
+        self.assertEqual(self.judge(*s1_chains())['status'],'PASS')
         chains,ref,errors,inputs=s1_chains();errors=[e for e in errors if e['case']!='unknown_run' or e['route']!='inputs']
         self.assertEqual(self.judge(chains,ref,errors,inputs)['reason'],'PAGING_ERROR_CODE')
         chains,ref,errors,inputs=s1_chains();chains=[c for c in chains if not (c['filter']=='attempt' and c['limit']==500)]
