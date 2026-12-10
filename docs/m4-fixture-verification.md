@@ -120,7 +120,7 @@ Q7、Q11）；S4 再把它们接成 release 行。子句 (1)(2) 由 `scale_probe
 | --- | --- | --- | --- |
 | (1) fixture | `fixture_clause(phase, record, facts)` | fixture_verify 耗时 ≤ min(600, 阶段上限)；manifest 的 sha256 等于 `m4_reference.fixture`（`fullmatch`）；两次列目录都没有清单外的文件（含 `-wal`/`-shm`/`-journal`）、缺项或大小不符；复制的 project/ 文件哈希等于清单；readback 除 `journal_mode_immutable` 外等于 manifest；规模只由 readback 自身计出（100 Run、每 Run 恰好第 1–10 轮已关闭、≥1,000,000 事件且 max_seq ≥1,000,000、≥10,000 个 16 KiB 已登记且被引用的对象、无缺失或不符的对象文件）；两个克隆的 integrity_check 都是 `[['ok']]`。缺记录为 `FIXTURE_MISSING`（FAIL，不是 SKIPPED） | AC-064-01 Given/Then；CR-042；ADR-042 决定 3 |
 | (2) backfill | `backfill_clause(phase, clones, fixture_readback, control)` | 阶段耗时 ≤ min(600, 上限)，两个克隆的 span 与各自 integrity_s 之和不超过阶段耗时（Q12：integrity_s 计入阶段总数并逐克隆列出）；两个克隆首次 ready ≤30 s 并各自列出；kill 点 0 < indexed_through < H 且 indexed_through < target、target ≥ H（在 H 处或 0 处杀都不算）；kill→reconcile 与 kill→ready 各 ≤30 s；续建不重置（g_r = g_kill、T_r ≥ P_last、ready_r 为 false、P_seen 等于触发点），并且读到 index_ready=true 的时刻 `index_ready_mono` 等于 t0_mono + index_ready_s（容差 1e-6 s）且晚于 kill 后的 ready（否则 `BACKFILL_CLOCK_RESET`）；H 之后新增事件中控制 Run 的事件单列，其余只能是 reconcile 与 runner.diagnostic，且 diagnostic 数等于 readback 的 attempt.tracking 数（Q10，不用字面数）；控制 Run 只在 normal 克隆、且与探针记录的 id 完全相同；两个克隆在同一 H 的索引完整、摘要相等；ui_task_heads 行数等于 tasks_by_role_state 之和、两克隆 heads 摘要相等，状态直方图只列出不比较（Q10） | AC-064-01 Then；CR-028 l.317；ADR-042 §9；lead 裁定 D-R23-2、D-R23-6 |
-| (3) 重建期间的控制 | `rebuild_control_clause(sequence, persisted, children)` | 以应答顺序判定（不用时钟）：任何一次应答在该部分上限之后才完成（`late`）为 `PROBE_TRUNCATED`；StartRun 之前与 CancelRun 之后各有一次 getRun 200 且 `index_status` 为 rebuilding（否则 `REBUILD_WINDOW_MISSED`，FAIL，不重试，Q14）；StartRun 恰好一次 202；StartRun、Pause、Cancel 依次发出（第一次 Pause 在 StartRun 之后，第一次 Cancel 在被接受的 Pause 之后），最后一次尝试 202，之前至多一次 409 STALE_REVISION，重试的 revision 必须是其后 getRun 读到的（G2）；Cancel 只在暂停落定之后发出：被接受的 Pause 与第一次 Cancel 之间有 getRun，最后一次读到 PAUSED 或 revision 超过第一次读，且 Cancel 的 expected_revision 等于最后一次读到的（否则 `CONTROL_CANCEL_UNSETTLED`）；窗口内三条分页路由（run timeline、project timeline、inputs）都是 503 DB_BUSY `index_rebuilding`；停机后读回控制 Run 的状态为 CANCEL_REQUESTED 或 CANCELLED，Pause 与 Cancel 的 command_id 已持久化；控制 Run 是新建的（停机后 runs 行数等于 manifest 的 Run 数加 1，且它的 id 不是 fixture Run 的，否则 `CONTROL_RUN_NOT_NEW`）；控制 Run 的 tasks、attempts、sessions、leases 行数都是整数 0（否则 `CONTROL_DISPATCHED`）；窗口内 host 的进程按下文「子进程（裁定 G1）」判定（`children_clause`：`OBSERVATION_INVALID` 或 `CONTROL_CHILD`），PASS 列出窗口内的 git（pid、argv、退出码）、窗口之前启动而只列不判的 git、轮询看到的进程、轮询次数与最大间隔、pid_max，以及规则 6 的限度原文 | AC-064-01 Then；CR-044 CR044-104；CR-028 l.317「控制ACK持久」；lead 裁定 Q1 A、G1、G2；DC-T10S1-CHILDREN |
+| (3) 重建期间的控制 | `rebuild_control_clause(sequence, persisted, children)` | 以应答顺序判定（不用时钟）：任何一次应答在该部分上限之后才完成（`late`）为 `PROBE_TRUNCATED`；StartRun 之前与 CancelRun 之后各有一次 getRun 200 且 `index_status` 为 rebuilding（否则 `REBUILD_WINDOW_MISSED`，FAIL，不重试，Q14）；StartRun 恰好一次 202；StartRun、Pause、Cancel 依次发出（第一次 Pause 在 StartRun 之后，第一次 Cancel 在被接受的 Pause 之后），最后一次尝试 202，之前至多一次 409 STALE_REVISION，重试的 revision 必须是其后 getRun 读到的（G2）；Cancel 只在暂停落定之后发出：被接受的 Pause 与第一次 Cancel 之间有 getRun，最后一次读到 PAUSED 或 revision 超过第一次读，且 Cancel 的 expected_revision 等于最后一次读到的（否则 `CONTROL_CANCEL_UNSETTLED`）；窗口内三条分页路由（run timeline、project timeline、inputs）都是 503 DB_BUSY `index_rebuilding`；停机后读回控制 Run 的状态为 CANCELLED，且至少有一条 cancel 工作区记录（否则 `CONTROL_NOT_CANCELLED`，与 debug 门禁的 `cancelled` 同一要求，T10S1-R-302：REQ-043 只在 Run 的进程组仍有存活进程时保持 CANCEL_REQUESTED，而控制 Run 没有 Attempt，CANCEL_REQUESTED 说明取消没有跑到结尾；没有记录时子进程那一半无从判定），Pause 与 Cancel 的 command_id 已持久化；控制 Run 是新建的（停机后 runs 行数等于 manifest 的 Run 数加 1，fixture Run 的 id 与 manifest 的 Run 数一样多，且它的 id 不是 fixture Run 的，否则 `CONTROL_RUN_NOT_NEW`）；控制 Run 的 tasks、attempts、sessions、leases 行数都是整数 0（否则 `CONTROL_DISPATCHED`）；窗口内 host 的进程按下文「子进程（裁定 G1）」判定（`children_clause`：`OBSERVATION_INVALID` 或 `CONTROL_CHILD`），PASS 列出窗口内的 git（pid、argv、退出码）、窗口之前启动而只列不判的 git、轮询看到的进程、轮询次数与最大间隔、pid_max，以及规则 6 的限度原文 | AC-064-01 Then；CR-044 CR044-104；CR-028 l.317「控制ACK持久」；lead 裁定 Q1 A、G1、G2；DC-T10S1-CHILDREN |
 | (4) 分页 | `paging_clause(chains, reference, errors, inputs, truncated, runs)` | 每条链从第一页走到 next_cursor 为 null，链内 H 不变；每页 ≤ limit 项、正文 ≤256 KiB；seq 严格递增，且整条链等于停机后 events 表在该链 H 下的权威 seq 列表（Q9）；末页重放结果相同；Run/iteration/attempt × limit 100/500 六种组合都出现；两条路由的错误码（project limit 0/501 → 400 QUERY_INVALID，run limit 0/501 → 404 BAD_REQUEST，未知 Run 的 timeline 与 inputs → 404 RUN_NOT_FOUND）；`runs`（manifest readback 的 fixture Run）中每个 Run 恰好一页 inputs，第一页为空、无 cursor、watermark 等于所请求的 H | AC-064-01 When/Then；contracts/openapi.json TimelinePage、InputStatePageRef；lead 裁定 Q4、Q5、Q6、Q9 |
 | (4) EXPLAIN | `explain_clause(plans, register)` | 黄金登记文件 `timeline-register.json` 恰好登记一次 timeline 请求会执行的全部 13 条语句（`EXPLAIN_REQUIRED`：timeline.rs 的 TimelineRun、TimelineIteration、TimelineAttempt、Watermark、RunExists、ServingGeneration、IterationRun、LegacyIterationRun、AttemptRun、IterationRange，ui.rs 的 TailKind、TailResumed、TailReconcile；黄金文件少一条即 `EXPLAIN_MISSING`）；每条的计划包含它登记的全部 SEARCH 行，登记的索引都出现在其中，没有任何 SCAN 行（`EXPLAIN_SCAN`），也没有 TEMP B-TREE（`EXPLAIN_TEMP_BTREE`） | AC-064-01「EXPLAIN用指定索引，无全库加载」；lead 裁定 Q8 |
 | (5) 查询 p95 | `query_p95_clause(samples, ready, timer, host, truncated)` | 每个 (filter, limit) ≥100 个样本（Q3），全部 200，全部在显示索引 ready 的 getRun 结束之后开始；时钟为 `outer_http`（Q13：编排进程在请求写出前与正文读完后各读一次 CLOCK_MONOTONIC），计时进程不是 host；p95（`judge.p95`，最近秩）≤500 ms | AC-064-01 When/Then「查询p95≤500ms」；CR-028 l.300；lead 裁定 Q3、Q13 |
@@ -151,13 +151,24 @@ iteration 过滤器的目标用索引的键 `<run>/iteration/<n>`（n 为该 Run
    drop-in 记录把它标为声明的观察辅助（`observation_aid`）：它只改变 git 写什么，不改变 host 的代码路径。启动后再经 systemd
    读回每个实例的 `Environment`，normal 克隆必须恰好是这一行、其余必须为空，否则建组失败（`SetupError`）。debug 门禁自己设置
    同一个变量。git 自己的文档（git 2.53.0，`/usr/share/man/man1/git-config.1.gz` 的 `trace2.eventTarget` 与
-   `trace2.destinationDebug`，`/usr/share/man/man1/git.1.gz` 的 `GIT_TRACE2`）说明：绝对路径的目标以追加方式打开
-   （"Writes to the file in append mode"）；目标打不开时错误默认被抑制、跟踪静默关闭（"By default, these errors are
-   suppressed and tracing is silently disabled"）。所以一个记录了 git 读却没有任何 trace2 事件的流判为
+   `trace2.destinationDebug`，`/usr/share/man/man1/git.1.gz` 的 `GIT_TRACE2`；T10S1-R-307：以下引文逐字取自这两页，
+   `GIT_TRACE2_EVENT` 在 git(1) 中只写 "See GIT_TRACE2 for available trace output options"）说明：`trace2.eventTarget`
+   表中 `<absolute-pathname>` 一行是 "<absolute-pathname> - Writes to the file in append mode. If the target already
+   exists and is a directory, the traces will be written to files (one per process) underneath the given directory."
+   （git(1) 的 `GIT_TRACE2` 同义："Git will interpret this as a file path and will try to append the trace messages to
+   it."）；目标打不开时错误默认被抑制、跟踪静默关闭（`trace2.destinationDebug`："When true Git will print error
+   messages when a trace target destination cannot be opened for writing. By default, these errors are suppressed and
+   tracing is silently disabled."）。所以一个记录了 git 读却没有任何 trace2 事件的流判为
    `OBSERVATION_INVALID`，不会被当成「没有 git」。(b) 对 host 进程的轮询记录任何进程：release 读 host unit 的 cgroup
    及其全部子 cgroup 的 `cgroup.procs`，debug 读 host 各线程的 `task/<tid>/children`。轮询在独立进程 `child_poll.py` 中进行
    （不是探针的线程，探针的 GIL 不会拖慢它），经克隆的 ledger（m4measure 的 owned 进程）启动；host 停止之后探针向它发 SIGTERM，
    它再轮询一次、写出事实后以 0 退出，等待有上限，ledger 行的结果（`ended`、`stop.exit`）即被记录的事实。
+   轮询器随启动它的进程（探针所在的编排进程，命令行最后一个参数）一起结束（T10S1-R-301）：装好 SIGTERM 处理之后经
+   ctypes 调 `prctl(PR_SET_PDEATHSIG, SIGTERM)`（系统调用，不是 ptrace），随即以 `getppid()` 核对启动者的 pid（启动者已经
+   不在就一次也不轮询，立即写出事实退出）；启动者被单独 SIGKILL 或 OOM 杀掉时，轮询器由此走与探针发 SIGTERM 相同的路径，
+   不会再成为 1 kHz 的孤儿，事实的 `ended_by` 写明是哪一种（`stop` 或 `starter ended`）。它的 stderr 写在 work 目录的
+   `child-poll.stderr`（随组的私有根目录清理），末尾 2000 字节读进探针的事实（`poller.stderr_tail`），崩溃的原因因此留在
+   证据里（T10S1-R-304）。
 2. 窗口：从发出 StartRun 之前（探针在此读一次 CLOCK_REALTIME 与 CLOCK_MONOTONIC）到 host 进程结束为止，跨越重建与 ready
    两部分。停机请求之前再读一次存活集合：此时除 host 本身外还有任何进程存活即 FAIL（`CONTROL_CHILD`，「alive at the host
    stop」）。trace2 的 start 时间（UTC 微秒）早于窗口的 CLOCK_REALTIME 读数的 git 单独列出（`apart`），不在窗口内判定。
@@ -203,10 +214,13 @@ iteration 过滤器的目标用索引的键 `<run>/iteration/<n>`（n 为该 Run
 | 黄金登记等式测试（hoh-core 单元测试） | 无（CI/pre-pr） | 0 |
 
 **debug 门禁与组件。** `crates/hoh-app/tests/ui_queries/s1_control.rs`（仅 debug 构建）在一个持有已批准规格与 release fixture
-团队文件的小项目的首次 backfill 期间，经产品 host 的 HTTP 依次发出 StartRun、PauseRun、（暂停落定后）CancelRun：StartRun 与
-CancelRun 是 202，PauseRun 是 202 或一次 409 STALE_REVISION（裁定 G2 的重试由 release 探针覆盖），Pause 与 Cancel 已持久化，
+团队文件的小项目的首次 backfill 期间，经产品 host 的 HTTP 依次发出 StartRun、PauseRun、（暂停落定后）CancelRun：StartRun 是
+202；PauseRun 与 CancelRun 各恰好是 202，或一次 409 STALE_REVISION 之后以重新读到的 revision 得到 202（`s1_control.rs` 的
+`pause_202` 与 `cancel_202` 接受的正是这两种序列，与 release 探针的裁定 G2 同一规则；T10S1-R-403），Pause 与 Cancel 已持久化，
 没有 Attempt、session、lease 或 task；窗口内 host 的进程按上文「子进程」规则 2–5 判定（该项目是 git 工作树，每条记录对应
-五个读），轮询线程在 StartRun 之前开始、在 host 退出后结束，每次读之间的等待与单次 HTTP 都受门禁自己的上限约束。`m4_backfill_release_service_path`（组件）的 normal fixture 由 fixture host
+五个读），轮询线程在 StartRun 之前开始、在 host 退出后结束，每次读之间的等待与单次 HTTP 都受门禁自己的上限约束；门禁另要求
+轮询本身在窗口内看到过至少一个被跟踪的 git pid（`children_saw_a_traced_git`，不要求全部：活在一次轮询间隔之内的 git 看不到，
+规则 6），只靠 trace2 而看不到 host 子进程的轮询不能通过。`m4_backfill_release_service_path`（组件）的 normal fixture 由 fixture host
 的生产命令路径加入一个 Run（无规格，BLOCKED 后取消），service.py 在 normal 克隆上运行同一个 `Probe`，只核对与重建窗口长短
 无关的事实（各部分无异常且未截断、StartRun 202、ready getRun、run 过滤器的链、两条路由的错误码、inputs 首页、子进程观察来自
 cgroup）；子句本身只在 release 规模判定。该组件的 fixture 留有上一代已就绪的索引，重建期间 getRun 已显示 ready、分页为 200，看不到 release 首次 backfill 的重建窗口，所以窗口相关的事实只由 debug 门禁与 release 记录覆盖。单独迭代实测该组件测试约 129 s。
