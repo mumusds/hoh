@@ -20,6 +20,11 @@
         atomically, after the bytes it already had, and live-sessions.json with the schema's keys only. Exit 0 all PASS,
         1 any FAIL, 3 otherwise BLOCKED or NOT_RUN (TEST-021-07's NOT_RUN under v0.1 does not count).
 
+    adapter_live.py preflight --out <dir> --tmpdir <dir>
+        After bind, before any scenario (S2D-RCA-009): the steer companion's longest host socket under the scenarios'
+        TMPDIR must fit the host's limit. Exit 0 when it does; otherwise 1, with the binding's result in
+        agent-snapshot.json set to FAIL `preflight: companion_socket_path_too_long` (every live row FAIL, no scenario).
+
     adapter_live.py lock [--fd 9]
         LOCK_SH on the inherited descriptor (adapter-live.sh opens the use lock on fd 9 first); the lock stays with the
         caller's open file description until it closes fd 9.
@@ -64,6 +69,25 @@ def sha256_bytes(data: bytes) -> str:
 
 def read_json(path: Path):
     return json.loads(path.read_text(encoding='utf-8'))
+
+# The steer companion's longest host socket under the scenarios' TMPDIR (crates/hoh-app/tests/control.rs host_base_in:
+# its project `m3t09-host-XXXXXX/p`, the host's `.hoh/host.sock`) and the longest path the host binds
+# (crates/hoh-app/src/host/mod.rs SOCKET_PATH_MAX; S2D-RCA-009).
+COMPANION_SOCKET = '/m3t09-host-XXXXXX/p/.hoh/host.sock'
+SOCKET_PATH_MAX = 107
+
+def preflight(out: Path, tmpdir: str) -> int:
+    socket = tmpdir + COMPANION_SOCKET
+    size = len(os.fsencode(socket))
+    if size <= SOCKET_PATH_MAX:
+        return 0
+    record = read_json(out / 'agent-snapshot.json')
+    record['result'] = {'status': 'FAIL', 'reason': (
+        f"preflight: companion_socket_path_too_long: the steer companion's host socket {socket} would have {size} "
+        f"bytes, more than {SOCKET_PATH_MAX}: the live base (XDG_CACHE_HOME, else HOME/.cache) needs a shorter path")}
+    write_json(out / 'agent-snapshot.json', record)
+    print(f"adapter-live: FAIL: {record['result']['reason']}", file=sys.stderr)
+    return 1
 
 def removed_names(env: dict) -> list[str]:
     return sorted(n for n in env if (n.startswith('PI_') and n not in KEPT) or n.startswith('CODEX_MANAGED_')
@@ -586,8 +610,9 @@ def share_lock(fd: int) -> int:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('step', choices=['locate', 'bind', 'post', 'lock'])
+    p.add_argument('step', choices=['locate', 'bind', 'preflight', 'post', 'lock'])
     p.add_argument('--out', type=Path)
+    p.add_argument('--tmpdir', help="preflight: the scenarios' TMPDIR")
     p.add_argument('--fd', type=int, default=9, help='lock: the inherited descriptor to take LOCK_SH on')
     a = p.parse_args(argv)
     if a.step == 'lock':
@@ -596,6 +621,10 @@ def main(argv=None) -> int:
         return locate(dict(os.environ))
     if a.out is None:
         p.error(f'{a.step} needs --out')
+    if a.step == 'preflight':
+        if not a.tmpdir:
+            p.error('preflight needs --tmpdir')
+        return preflight(a.out, a.tmpdir)
     return bind(a.out, dict(os.environ)) if a.step == 'bind' else post(a.out, dict(os.environ))
 
 if __name__ == '__main__':
