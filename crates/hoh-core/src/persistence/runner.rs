@@ -1987,3 +1987,6 @@ impl rusqlite::types::ToSql for crate::objects::ObjectHash {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests;

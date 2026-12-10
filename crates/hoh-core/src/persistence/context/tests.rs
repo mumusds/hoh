@@ -60,6 +60,53 @@ fn texts(conn: &Connection, sql: &str) -> R<Vec<String>> {
     Ok(rows)
 }
 
+// S5B0-R-205 / REQ-012, REQ-064: the product query and its index plan, without widening the trace boundary.
+#[test]
+fn run_code_base_is_scoped_to_each_run_and_uses_events_run_kind() -> R {
+    let (_dir, conn) = world()?;
+    conn.execute_batch(
+        "INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at)
+           VALUES('other','p1','s2','RUNNING','AUTO','2026-11-07T00:00:00Z');
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq)
+           VALUES('other-task','other','s2','RUNNING','developer',1,4);
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision)
+           VALUES('other-attempt','other-task','RUNNING',1,1,1);",
+    )?;
+    for (event, run, attempt, head) in [
+        ("other-start", "other", "other-attempt", "b".repeat(40)),
+        ("first-start", "R", "A0", "a".repeat(40)),
+        ("later-start", "R", "A1", "c".repeat(40)),
+    ] {
+        conn.execute(
+            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+             VALUES('p1',?1,?2,'attempt.workspace_start',?3,'2026-11-07T00:00:00Z')",
+            params![
+                event,
+                run,
+                json!({"attempt_id":attempt,"head":head}).to_string()
+            ],
+        )?;
+    }
+    assert_eq!(run_code_base(&conn, "R")?, Some("a".repeat(40)));
+    assert_eq!(run_code_base(&conn, "other")?, Some("b".repeat(40)));
+    assert_eq!(run_code_base(&conn, "absent")?, None);
+    for run_id in ["R", "other", "absent"] {
+        let query = RUN_CODE_BASE_SQL;
+        let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
+        let plan = explain
+            .query_map([run_id], |r| r.get::<_, String>(3))?
+            .collect::<Result<Vec<_>, _>>()?;
+        println!("QUERY: {query}\nPLAN: {plan:?}");
+        assert!(
+            plan.iter()
+                .any(|p| p.contains("SEARCH e USING INDEX events_run_kind")),
+            "run base must seek this Run's writer starts: {plan:?}"
+        );
+        assert!(!plan.iter().any(|p| p == "SCAN e"), "no full events scan");
+    }
+    Ok(())
+}
+
 #[test]
 fn test_039_02_a_work_tasks_mandatory_items_come_from_its_rows() -> R {
     let (_dir, conn) = world()?;

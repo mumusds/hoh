@@ -84,6 +84,13 @@ c.execute('INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime) VALUES(?,?,
 
 async fn world(min_free_bytes: u64) -> R<(tempfile::TempDir, Store, Arc<Room>)> {
     let dir = repository_with_ignored_markdown(false)?;
+    world_in(dir, min_free_bytes).await
+}
+
+async fn world_in(
+    dir: tempfile::TempDir,
+    min_free_bytes: u64,
+) -> R<(tempfile::TempDir, Store, Arc<Room>)> {
     let room = Arc::new(Room {
         available: AtomicU64::new(u64::MAX),
         fail_commit: AtomicBool::new(false),
@@ -251,6 +258,181 @@ async fn frozen_diff_uses_empty_tree_for_a_writer_started_before_the_first_commi
         )?
     );
     staging_empty(dir.path())
+}
+
+// S5B0-R-203: this fixture records the start while HEAD truly is unborn, in each object format.
+async fn unborn_writer(object_format: &str) -> R {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(
+        root,
+        &["init", "-q", &format!("--object-format={object_format}")],
+    )?;
+    std::fs::create_dir_all(root.join("docs/spec"))?;
+    std::fs::create_dir_all(root.join("tests"))?;
+    for (path, body) in [
+        (".gitignore", ".hoh/\n"),
+        ("environment.json", "{}\n"),
+        ("tests/check-plan.json", "{\"checks\":{}}\n"),
+        (
+            "docs/spec/a.md",
+            "# 用户\n# 范围\n# 非目标\n# 决策\n# 开放问题\n# 需求\n",
+        ),
+        ("first.txt", "first writer's change\n"),
+    ] {
+        std::fs::write(root.join(path), body)?;
+    }
+    let index = hoh_core::specindex::generate_index(&crate::host::spec::sources(root)?)?;
+    std::fs::write(root.join(hoh_core::specindex::PATH), index.bytes())?;
+    let (dir, store, _) = world_in(dir, 64 << 20).await?;
+    let root = dir.path();
+    assert!(crate::host::control::git(root, &["rev-parse", "--verify", "HEAD"]).is_err());
+    tests::start(root, "R", "unborn", None)?;
+    git(root, &["add", "."])?;
+    git(
+        root,
+        &["commit", "-qm", "first commit after the writer start"],
+    )?;
+    let empty = String::from_utf8(crate::host::control::git(
+        root,
+        &["hash-object", "-t", "tree", "/dev/null"],
+    )?)?
+    .trim()
+    .to_owned();
+    assert_eq!(empty.len(), if object_format == "sha256" { 64 } else { 40 });
+    let event = frozen(&store, root).await?;
+    assert_eq!(
+        event["diff_reason"],
+        Value::Null,
+        "empty tree must resolve in the repository's format: {event}"
+    );
+    assert_eq!(event["diff_base"], empty);
+    let (_, bytes) = patch(&event, root)?;
+    let expected = crate::host::control::git(
+        root,
+        &[
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            &empty,
+            &head(root)?,
+        ],
+    )?;
+    assert_eq!(bytes, expected);
+    assert_eq!(event["diff_stats"]["files_changed"], 6);
+    staging_empty(root)
+}
+
+#[tokio::test]
+async fn frozen_diff_unborn_writer_uses_repository_sha256_empty_tree() -> R {
+    unborn_writer("sha256").await
+}
+
+#[tokio::test]
+async fn frozen_diff_unborn_writer_keeps_sha1_empty_tree() -> R {
+    unborn_writer("sha1").await
+}
+
+// S5B0-R-202: independent neutral command, not the producer's argument builder.
+fn neutral_diff(root: &Path, base: &str, commit: &str, numstat: bool) -> R<Vec<u8>> {
+    let mut args = vec![
+        "--no-pager",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "log.decorate=false",
+        "-c",
+        "log.follow=false",
+        "-c",
+        "color.ui=false",
+        "-c",
+        "diff.renames=false",
+        "-c",
+        "diff.relative=false",
+        "-c",
+        "diff.ignoreSubmodules=none",
+        "-c",
+        "diff.submodule=short",
+        "-c",
+        "diff.orderFile=/dev/null",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
+    if numstat {
+        args.extend(["--numstat", "-z"]);
+    } else {
+        args.push("--binary");
+    }
+    args.extend([base, commit]);
+    Ok(crate::host::control::git(root, &args)?)
+}
+
+async fn configured_diff(setting: &str) -> R {
+    let (dir, store, _) = world(64 << 20).await?;
+    let root = dir.path();
+    git(root, &["config", "diff.renames", "false"])?;
+    commit(root, "before.txt", &b"rename contents\n".repeat(20))?;
+    commit(root, "a.txt", b"before\n")?;
+    commit(root, "z.txt", b"before\n")?;
+    let base = head(root)?;
+    tests::start(root, "R", "configured", Some(&base))?;
+    git(root, &["mv", "before.txt", "after.txt"])?;
+    commit(root, "a.txt", b"after\n")?;
+    commit(root, "z.txt", b"after\n")?;
+    let committed = head(root)?;
+    let expected = neutral_diff(root, &base, &committed, false)?;
+    let numstat = neutral_diff(root, &base, &committed, true)?;
+    match setting {
+        "color" => {
+            git(root, &["config", "color.ui", "always"])?;
+            git(root, &["config", "color.diff", "always"])?;
+        }
+        "renames" => git(root, &["config", "diff.renames", "true"])?,
+        "order" => {
+            std::fs::write(root.join(".hoh/diff-order"), "z.txt\na.txt\n")?;
+            git(root, &["config", "diff.orderFile", ".hoh/diff-order"])?;
+        }
+        _ => return Err("unknown fixture setting".into()),
+    }
+    let event = frozen(&store, root).await?;
+    let (_, bytes) = patch(&event, root)?;
+    assert!(
+        !bytes.contains(&0x1b),
+        "stored patch contains ESC bytes from repository color config"
+    );
+    assert_eq!(
+        bytes, expected,
+        "stored patch must equal neutral git output: {setting}"
+    );
+    assert_eq!(
+        neutral_diff(root, &base, &committed, true)?,
+        numstat,
+        "neutral numstat unchanged"
+    );
+    assert_eq!(
+        event["diff_stats"],
+        json!({"files_changed":4,"insertions":22,"deletions":22})
+    );
+    staging_empty(root)
+}
+
+#[tokio::test]
+async fn frozen_diff_neutralizes_repository_color() -> R {
+    configured_diff("color").await
+}
+
+#[tokio::test]
+async fn frozen_diff_neutralizes_repository_rename_detection() -> R {
+    configured_diff("renames").await
+}
+
+#[tokio::test]
+async fn frozen_diff_neutralizes_repository_order_file() -> R {
+    configured_diff("order").await
 }
 
 #[tokio::test]
