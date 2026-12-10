@@ -3297,6 +3297,72 @@ mod tests {
         );
     }
 
+    /// S2C3-R-104: public_text checks every body against the payload's digest: the inline text too, an empty one
+    /// included; a digest with no body is the empty body's.
+    #[test]
+    fn low11_s2c3_r104_public_text_checks_every_body_against_its_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let digest = |t: &str| hoh_core::specindex::digest(t.as_bytes());
+        let text = |payload: &Value| public_text(project, payload).map_err(|e| e.to_string());
+        // Inline bodies.
+        assert_eq!(
+            text(&json!({"text": "hi", "sha256": digest("hi")})),
+            Ok("hi".into())
+        );
+        assert_eq!(
+            text(&json!({"text": "", "sha256": digest("")})),
+            Ok(String::new())
+        );
+        for forged in [
+            json!({"text": "hi", "sha256": digest("ho")}),
+            json!({"text": "", "sha256": digest("hi")}),
+            json!({"text": "hi"}),
+        ] {
+            assert!(text(&forged).is_err(), "accepted: {forged}");
+        }
+        // No body (a gap, a tool's start): neither text nor refs; a digest without a body is the empty body's.
+        assert_eq!(text(&json!({"reason": "gap"})), Ok(String::new()));
+        assert_eq!(text(&json!({"sha256": digest("")})), Ok(String::new()));
+        assert!(text(&json!({"sha256": digest("hi")})).is_err());
+    }
+
+    /// S2C3-R-104: public_text reads a segment's object as a regular file only: a FIFO at the object's path is refused
+    /// at once, never read (an open for reading would wait for a writer).
+    #[test]
+    fn low11_s2c3_r104_public_text_refuses_a_fifo_segment_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let body = "segment";
+        let sha = hoh_core::specindex::digest(body.as_bytes());
+        let object = hoh_core::objects::object_path(project, &sha).unwrap();
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(&object)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let payload = json!({"sha256": sha, "refs": [{"path": hoh_core::objects::relative_path(&sha),
+            "sha256": sha, "bytes": body.len()}]});
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (root, read) = (project.to_path_buf(), payload.clone());
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send(public_text(&root, &read).map_err(|e| e.to_string()));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        if got.is_err() {
+            // The reader waits in the FIFO's open: a writer that opens and closes it ends that wait.
+            drop(std::fs::OpenOptions::new().write(true).open(&object));
+        }
+        reader.join().unwrap();
+        assert!(
+            matches!(got, Ok(Err(_))),
+            "a FIFO segment was not refused at once: {got:?}"
+        );
+    }
+
     #[test]
     fn driver_a_first_request_fault_does_not_preempt_row_a_with_pre_f() {
         assert_eq!(
