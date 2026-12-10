@@ -35,6 +35,13 @@ pub(crate) enum Action {
     ListSearch,
     Help,
     FocusNext,
+    BlockExpand,
+    BlockFold,
+    BlockFullscreen,
+    BlockCopy,
+    BlockNext,
+    BlockPrev,
+    BlockRetry,
     Timeline,
 }
 
@@ -60,6 +67,13 @@ pub(crate) const ACTIONS: &[Action] = &[
     Action::ListSearch,
     Action::Help,
     Action::FocusNext,
+    Action::BlockExpand,
+    Action::BlockFold,
+    Action::BlockFullscreen,
+    Action::BlockCopy,
+    Action::BlockNext,
+    Action::BlockPrev,
+    Action::BlockRetry,
     Action::Timeline,
 ];
 
@@ -112,6 +126,24 @@ impl Action {
                 &[(Scope::List, "/")],
             ),
             Self::Help => ("help", "帮助", Scope::List, &[(Scope::List, "?")]),
+            // M4-T05 S5a: the content block actions of CR-028 section 4 (Enter expands and retries: it is reserved).
+            Self::BlockExpand => ("list.expand", "展开", Scope::List, &[]),
+            Self::BlockFold => ("list.fold", "折叠", Scope::List, &[(Scope::List, "Space")]),
+            Self::BlockFullscreen => (
+                "list.fullscreen",
+                "全屏",
+                Scope::List,
+                &[(Scope::List, "f")],
+            ),
+            Self::BlockCopy => (
+                "list.copy",
+                "复制到文件",
+                Scope::List,
+                &[(Scope::List, "y")],
+            ),
+            Self::BlockNext => ("list.next", "下一处", Scope::List, &[(Scope::List, "n")]),
+            Self::BlockPrev => ("list.prev", "上一处", Scope::List, &[(Scope::List, "N")]),
+            Self::BlockRetry => ("list.retry", "重试", Scope::List, &[]),
             Self::FocusNext => (
                 "focus.next",
                 "切换焦点",

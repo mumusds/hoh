@@ -91,7 +91,11 @@ impl App {
         // validation keeps free of text and editing keys.
         let text = spec.is_some_and(|k| k.is_text_input() || k.is_editing_key());
         let scope = match self.stack.last() {
-            Some(Layer::Keybindings | Layer::ListSearch | Layer::Diagnosis) if text => return None,
+            Some(
+                Layer::Keybindings | Layer::ListSearch | Layer::BlockSearch | Layer::Diagnosis,
+            ) if text => {
+                return None;
+            }
             Some(Layer::Question) if text => Scope::Editor,
             _ => self.active_scope(),
         };
@@ -324,8 +328,21 @@ impl App {
             }
             return;
         }
+        let has_blocks = self.block_actions_live() && !self.block_view_ids().is_empty();
         match key.code {
-            KeyCode::Esc => self.leave_body_focus(),
+            // Esc leaves one content block layer first, then the list (CR-028 section 4: one layer per Esc).
+            KeyCode::Esc => {
+                if !self.blocks.back() {
+                    self.leave_body_focus();
+                }
+            }
+            // Up/Down select the view's content blocks (lead ruling Q11); without blocks they scroll as before.
+            KeyCode::Up | KeyCode::Down if has_blocks => self.step_block(key.code == KeyCode::Down),
+            // Enter opens the selected block; on a failed one it retries (lead ruling Q4).
+            KeyCode::Enter if has_blocks => self.blocks.open(),
+            KeyCode::PageUp | KeyCode::PageDown
+                if self.block_actions_live() && self.blocks.page(key.code == KeyCode::PageDown) => {
+            }
             KeyCode::Up | KeyCode::PageUp => self.scroll_body(true),
             KeyCode::Down | KeyCode::PageDown => self.scroll_body(false),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -560,7 +577,7 @@ impl App {
     }
 }
 
-fn edit_field(editor: &mut Editor, key: KeyEvent) -> Option<String> {
+pub(super) fn edit_field(editor: &mut Editor, key: KeyEvent) -> Option<String> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Char('c') if ctrl => editor.clear(),

@@ -12,7 +12,6 @@
 //! A load that fails is shown in its own block, with its code, its reason and `retry`/`return` (block_ui), whether or
 //! not the block is the selected one (LOW7-R-107); only a 404 whose reason is `collected` on the selected block makes
 //! it unrecoverable (AC-012-04: a notice, then the nearest predecessor of its Run).
-#![allow(dead_code)] // S5a red: the App does not call these yet.
 
 use crate::artifact::{BodySegment, get_range};
 use crate::block_action::{
@@ -44,13 +43,18 @@ pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// The product's segments: `GET /v1/artifacts/{artifact_id}` with one byte Range ([`get_range`]).
+/// The product's segments: `GET /v1/artifacts/{artifact_id}` with one byte Range ([`get_range`]) from the host the
+/// shell found last.
 #[derive(Debug)]
-pub(crate) struct HostFetch(pub(crate) HostInfo);
+pub(crate) struct HostFetch(pub(crate) Arc<std::sync::Mutex<HostInfo>>);
 
 impl SegmentFetch for HostFetch {
     fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
-        get_range(&self.0, &segment.artifact_id, &segment.sha256, start, end)
+        let host = self
+            .0
+            .lock()
+            .map_or_else(|p| p.into_inner().clone(), |h| h.clone());
+        get_range(&host, &segment.artifact_id, &segment.sha256, start, end)
             .map_err(|failure| failure.reader())
     }
 }
@@ -319,6 +323,16 @@ impl Fact {
             .max()
             .unwrap_or(0)
     }
+
+    /// A body made only of objects the host registered as binary: never read; its metadata and the download
+    /// action are shown instead (AC-012-02), with the identity lines.
+    fn binary(&self) -> bool {
+        !self.pieces.is_empty()
+            && self
+                .pieces
+                .values()
+                .all(|p| matches!(p, Piece::Segment(s) if !s.text))
+    }
 }
 
 /// The Workspace's blocks: the bounded list and what each block's body is read from.
@@ -399,6 +413,7 @@ impl Blocks {
         self.facts.contains_key(block_id) && self.list.state().descriptor(block_id).is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn kind(&self, block_id: &str) -> Option<BlockKind> {
         self.facts.get(block_id).map(|f| f.kind)
     }
@@ -425,10 +440,12 @@ impl Blocks {
         self.list.state().fullscreen_block()
     }
 
+    #[cfg(test)]
     pub(crate) fn body_load(&self, block_id: &str) -> Option<BodyLoad> {
         self.list.body_load(block_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn loaded_body(&self, block_id: &str) -> Option<&str> {
         self.list.state().loaded_body(block_id)
     }
@@ -437,12 +454,9 @@ impl Blocks {
         self.list.state().search()
     }
 
+    #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.list.in_flight().len()
-    }
-
-    pub(crate) fn body_bytes(&self) -> usize {
-        self.list.body_bytes()
     }
 
     /// The notices owed to the transcript (clamps, an unrecoverable block), taken once.
@@ -469,64 +483,583 @@ impl Blocks {
         }
     }
 
-    /// One committed event. Returns the identity of the block it belongs to, when it is one.
+    /// One committed event. Returns the identity of the block it belongs to, when it is one. A newer event of a
+    /// block is its newer version: its pieces join the block's (a streamed part at its own offset), and the list
+    /// reads the body again when it is opened; an older or repeated one changes nothing (AC-012-04).
+    /// `run_id` is the event's own Run (an evidence or task payload does not repeat it); its reads go there.
     pub(crate) fn observe(
         &mut self,
         project_id: &str,
+        run_id: Option<&str>,
         seq: i64,
         kind: &str,
         payload: &Value,
     ) -> Option<String> {
-        let _ = (project_id, seq, kind, payload);
-        None
+        let block_kind = crate::block_kinds::classify(kind, payload)?;
+        let seq_u = u64::try_from(seq).ok()?;
+        let block_id = crate::block_kinds::block_identity(project_id, seq, block_kind, payload);
+        let run_id = run_id
+            .filter(|r| !r.is_empty())
+            .or_else(|| payload["run_id"].as_str())
+            .map(str::to_owned);
+        if self.facts.get(&block_id).is_some_and(|f| f.seq >= seq_u) {
+            return Some(block_id);
+        }
+        let mut fact = self.facts.remove(&block_id).unwrap_or(Fact {
+            kind: block_kind,
+            run_id: run_id.clone(),
+            seq: seq_u,
+            pieces: BTreeMap::new(),
+            need: None,
+            identity: Vec::new(),
+        });
+        fact.seq = seq_u;
+        if fact.run_id.is_none() {
+            fact.run_id = run_id;
+        }
+        match block_kind {
+            BlockKind::Message | BlockKind::Tool => {
+                let first = payload["first_offset"].as_u64().unwrap_or(0);
+                if let Some(text) = payload["text"].as_str() {
+                    fact.pieces.insert(
+                        first,
+                        Piece::Text {
+                            offset: first,
+                            text: text.to_owned(),
+                        },
+                    );
+                } else if let Some(refs) = payload["refs"].as_array() {
+                    let mut offset = first;
+                    for r in refs {
+                        let (Some(id), Some(sha), Some(bytes)) = (
+                            r["artifact_id"].as_str(),
+                            r["sha256"].as_str(),
+                            r["bytes"].as_u64(),
+                        ) else {
+                            continue;
+                        };
+                        let mime = r["mime"].as_str();
+                        let text = mime.is_none_or(|m| m.starts_with("text/"));
+                        if !text {
+                            let view = crate::artifact::binary_download_view(
+                                &crate::artifact::BinaryDownload {
+                                    artifact_id: id.to_owned(),
+                                    sha256: sha.to_owned(),
+                                    bytes,
+                                    media_type: mime.unwrap_or_default().to_owned(),
+                                },
+                            );
+                            for line in view.lines() {
+                                if !fact.identity.iter().any(|l| l == line) {
+                                    fact.identity.push(line.to_owned());
+                                }
+                            }
+                        }
+                        fact.pieces.insert(
+                            offset,
+                            Piece::Segment(BodySegment {
+                                artifact_id: id.to_owned(),
+                                sha256: sha.to_owned(),
+                                first_offset: offset,
+                                len: bytes,
+                                text,
+                            }),
+                        );
+                        offset = offset.saturating_add(bytes);
+                    }
+                }
+            }
+            BlockKind::Evidence => {
+                fact.pieces.clear();
+                fact.identity.clear();
+                fact.need = Some(Need::Evidence {
+                    run_id: fact.run_id.clone().unwrap_or_default(),
+                    evidence_id: payload["evidence_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    sha256s: payload["artifacts"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|r| r["sha256"].as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                });
+            }
+            BlockKind::Task if block_id.starts_with("entity:task:") => {
+                fact.pieces.clear();
+                fact.need = Some(Need::Task {
+                    run_id: fact.run_id.clone().unwrap_or_default(),
+                    task_id: block_id["entity:task:".len()..].to_owned(),
+                });
+            }
+            // Handoff, decision and a whole plan: the event's own public payload is the body.
+            _ => {
+                fact.pieces.clear();
+                fact.pieces.insert(
+                    0,
+                    Piece::Text {
+                        offset: 0,
+                        text: serde_json::to_string_pretty(payload).unwrap_or_default(),
+                    },
+                );
+            }
+        }
+        let body_len = usize::try_from(fact.body_len()).unwrap_or(usize::MAX);
+        let pieces: Vec<Piece> = fact.pieces.values().cloned().collect();
+        self.list.upsert(
+            BlockDescriptor {
+                block_id: block_id.clone(),
+                kind: block_kind,
+                run_id: fact.run_id.clone(),
+                seq: seq_u,
+            },
+            body_len,
+        );
+        self.list.reader_mut().bind(&block_id, seq_u, pieces);
+        self.unresolved.remove(&block_id);
+        self.facts.insert(block_id.clone(), fact);
+        Some(block_id)
     }
 
+    /// Select `block_id` (a click, or Up/Down through the view's order). The folding of every block is kept.
     pub(crate) fn select(&mut self, block_id: &str) {
-        let _ = block_id;
+        if self.knows(block_id) {
+            self.act(BlockAction::Select(block_id.to_owned()));
+        }
     }
 
-    pub(crate) fn open(&mut self) {}
+    /// Open the selected block once: one Expand layer, and its body read (or resolved) when it is not yet; a block
+    /// whose read failed is read again (open and retry are one action in the error view, lead ruling Q4).
+    pub(crate) fn open(&mut self) {
+        let Some(id) = self.anchored() else {
+            return;
+        };
+        if !self.is_expanded(&id) {
+            self.act(BlockAction::Expand);
+        }
+        self.load(&id);
+    }
 
-    pub(crate) fn retry(&mut self) {}
+    /// Read the selected block again after a failure; nothing when it did not fail.
+    pub(crate) fn retry(&mut self) {
+        let Some(id) = self.anchored() else {
+            return;
+        };
+        if self.unresolved.contains_key(&id)
+            || matches!(self.list.body_load(&id), Some(BodyLoad::Failed(_)))
+        {
+            self.load(&id);
+        }
+    }
 
-    pub(crate) fn fold(&mut self) {}
+    /// Start what the body of `block_id` needs: its resolution, else its first page. A loaded or loading body is
+    /// left as it is; a body above the cache bound is not read (its rows name the bound, lead ruling Q7).
+    fn load(&mut self, block_id: &str) {
+        let Some(fact) = self.facts.get(block_id) else {
+            return;
+        };
+        if let Some(need) = fact.need.clone() {
+            if !self.resolving.contains(block_id) {
+                self.unresolved.remove(block_id);
+                self.resolving.insert(block_id.to_owned());
+                self.jobs.push(Job::Resolve {
+                    block_id: block_id.to_owned(),
+                    seq: fact.seq,
+                    need,
+                });
+            }
+            return;
+        }
+        if fact.binary() {
+            return;
+        }
+        if let BodyRequest::Loaded { notices } = self.list.request_body(block_id) {
+            self.notices(&notices);
+        }
+    }
 
-    pub(crate) fn full(&mut self) {}
+    pub(crate) fn fold(&mut self) {
+        if self.anchored().is_some() {
+            self.act(BlockAction::Collapse);
+        }
+    }
 
+    pub(crate) fn full(&mut self) {
+        let Some(id) = self.anchored() else {
+            return;
+        };
+        self.act(BlockAction::Fullscreen);
+        self.load(&id);
+    }
+
+    /// Esc: leave exactly one block action layer. False when there was none.
     pub(crate) fn back(&mut self) -> bool {
-        false
+        if self.layers().is_empty() {
+            return false;
+        }
+        self.act(BlockAction::Return);
+        true
     }
 
+    /// The full-text search of the selected block: run now when its body is loaded, else once it is.
     pub(crate) fn search_for(&mut self, query: &str) {
-        let _ = query;
+        let Some(id) = self.anchored() else {
+            return;
+        };
+        if query.is_empty() {
+            return;
+        }
+        if self.list.state().loaded_body(&id).is_some() {
+            self.act(BlockAction::Search(query.to_owned()));
+        } else {
+            self.pending_search = Some((id.clone(), query.to_owned()));
+            self.load(&id);
+        }
     }
 
     pub(crate) fn next_match(&mut self, forward: bool) {
-        let _ = forward;
+        if self.anchored().is_none() {
+            return;
+        }
+        let action = if forward {
+            BlockAction::NextMatch
+        } else {
+            BlockAction::PrevMatch
+        };
+        // At the end of a bounded window the next window is scanned first (CR-028 section 2).
+        let before = self.search().and_then(|s| s.current_index());
+        self.act(action.clone());
+        let after = self.search().and_then(|s| s.current_index());
+        if forward && before == after && self.search().is_some_and(|s| s.next_cursor().is_some()) {
+            self.act(BlockAction::ContinueSearch);
+        }
     }
 
+    /// PageUp/PageDown inside the selected expanded or fullscreen block. False when it is neither (the list scrolls).
     pub(crate) fn page(&mut self, forward: bool) -> bool {
-        let _ = forward;
-        false
+        let Some(id) = self.anchored() else {
+            return false;
+        };
+        let full = self.fullscreen() == Some(id.as_str());
+        if !(full || self.is_expanded(&id)) {
+            return false;
+        }
+        let Some(body) = self.list.state().loaded_body(&id) else {
+            return true;
+        };
+        let lines = if full {
+            FULLSCREEN_LINES
+        } else {
+            EXPANDED_LINES
+        };
+        let offset = self.anchor().map_or(0, |a| a.grapheme_offset);
+        let delta = if forward {
+            let start = byte_offset_for_grapheme(body, offset);
+            let window: String = body[start..].split_inclusive('\n').take(lines).collect();
+            grapheme_count(&window).max(1) as isize
+        } else {
+            let start = byte_offset_for_grapheme(body, offset);
+            let before = &body[..start];
+            let mut cut = before.len();
+            for _ in 0..=lines {
+                match before[..cut].rfind('\n') {
+                    Some(at) => cut = at,
+                    None => {
+                        cut = 0;
+                        break;
+                    }
+                }
+            }
+            let from = if cut == 0 { 0 } else { cut + 1 };
+            -(grapheme_count(&before[from..]).max(1) as isize)
+        };
+        self.act(BlockAction::ScrollGraphemes(delta));
+        true
     }
 
-    pub(crate) fn copy(&mut self) {}
+    /// Copy the selected block's public plain text to a file under `.hoh/exports` (CR-028 section 4).
+    pub(crate) fn copy(&mut self) {
+        let Some(id) = self.anchored() else {
+            return;
+        };
+        let Some(Some(BlockEffect::RequestCopy(request))) = Some(self.act(BlockAction::Copy))
+        else {
+            return;
+        };
+        self.copy_block(&request.block_id);
+        let _ = id;
+    }
 
+    fn copy_block(&mut self, block_id: &str) {
+        let Some(fact) = self.facts.get(block_id) else {
+            return;
+        };
+        if fact.need.is_some() {
+            self.pending_copy.insert(block_id.to_owned());
+            self.load(block_id);
+            return;
+        }
+        let pieces: Vec<&Piece> = fact.pieces.values().collect();
+        let source = if !pieces.is_empty() && pieces.iter().all(|p| matches!(p, Piece::Segment(_)))
+        {
+            CopySource::Segments(
+                pieces
+                    .iter()
+                    .filter_map(|p| match p {
+                        Piece::Segment(segment) => Some(segment.clone()),
+                        Piece::Text { .. } => None,
+                    })
+                    .collect(),
+            )
+        } else if let Some(body) = self.list.state().loaded_body(block_id) {
+            CopySource::Text(body.to_owned())
+        } else if pieces.iter().all(|p| matches!(p, Piece::Text { .. })) {
+            let mut text = String::new();
+            for piece in &pieces {
+                if let Piece::Text { text: part, .. } = piece {
+                    text.push_str(part);
+                }
+            }
+            CopySource::Text(text)
+        } else {
+            // Mixed inline and segment pieces not read yet: read the body first, then copy it.
+            self.pending_copy.insert(block_id.to_owned());
+            self.load(block_id);
+            return;
+        };
+        self.results.remove(block_id);
+        self.jobs.push(Job::Copy {
+            block_id: block_id.to_owned(),
+            source,
+        });
+    }
+
+    /// Answers of the reader: bodies loaded or failed. True when something changed.
     pub(crate) fn poll(&mut self) -> bool {
-        false
+        let events = self.list.poll();
+        let changed = !events.is_empty();
+        for event in events {
+            match event {
+                LoadEvent::Loaded {
+                    block_id, notices, ..
+                } => {
+                    self.notices(&notices);
+                    if let Some((id, query)) = self.pending_search.take() {
+                        if id == block_id && self.anchored().as_deref() == Some(id.as_str()) {
+                            self.act(BlockAction::Search(query));
+                        } else if id != block_id {
+                            self.pending_search = Some((id, query));
+                        }
+                    }
+                    if self.pending_copy.remove(&block_id) {
+                        self.copy_block(&block_id);
+                    }
+                }
+                LoadEvent::Failed {
+                    block_id, error, ..
+                } => {
+                    self.pending_copy.remove(&block_id);
+                    // Only a reclaimed object of the selected block is unrecoverable (lead ruling Q9); any other
+                    // failure stays in its own block with retry and return (LOW7-R-107).
+                    if let LoadError::Reader(err) = &error
+                        && err.kind == ReaderErrorKind::NotFound
+                        && err.detail.contains("(collected)")
+                        && self.anchor().is_some_and(|a| a.block_id == block_id)
+                    {
+                        self.act(BlockAction::MarkUnrecoverable(block_id.clone()));
+                        self.facts.remove(&block_id);
+                        self.results.remove(&block_id);
+                    }
+                }
+                LoadEvent::Discarded { .. } => {}
+            }
+        }
+        changed
     }
 
+    /// A job's result.
     pub(crate) fn done(&mut self, done: JobDone) {
-        let _ = done;
+        match done {
+            JobDone::Resolved {
+                block_id,
+                seq,
+                result,
+            } => {
+                self.resolving.remove(&block_id);
+                let Some(fact) = self.facts.get_mut(&block_id).filter(|f| f.seq == seq) else {
+                    return;
+                };
+                match result {
+                    Ok((pieces, identity)) => {
+                        fact.need = None;
+                        fact.identity = identity;
+                        fact.pieces = pieces.into_iter().map(|p| (p.offset(), p)).collect();
+                        let len = usize::try_from(fact.body_len()).unwrap_or(usize::MAX);
+                        let pieces: Vec<Piece> = fact.pieces.values().cloned().collect();
+                        self.list.set_body_len(&block_id, seq, len);
+                        self.list.reader_mut().bind(&block_id, seq, pieces);
+                        if self.pending_copy.remove(&block_id) {
+                            self.copy_block(&block_id);
+                        }
+                        if self.is_expanded(&block_id)
+                            || self.fullscreen() == Some(block_id.as_str())
+                            || self
+                                .pending_search
+                                .as_ref()
+                                .is_some_and(|(id, _)| *id == block_id)
+                        {
+                            self.load(&block_id);
+                        }
+                    }
+                    Err(error) => {
+                        self.pending_copy.remove(&block_id);
+                        self.unresolved.insert(block_id, LoadError::Reader(error));
+                    }
+                }
+            }
+            JobDone::Copied { block_id, lines } => {
+                self.results.insert(block_id, lines);
+            }
+        }
     }
 
+    fn error(&self, block_id: &str) -> Option<LoadError> {
+        if let Some(error) = self.unresolved.get(block_id) {
+            return Some(error.clone());
+        }
+        match self.list.body_load(block_id) {
+            Some(BodyLoad::Failed(error)) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// The rows drawn after a block's own rows: a failure's one-line marker when folded, its error view, body window,
+    /// search position and copy result when expanded. Empty for a folded block that has nothing to say.
     pub(crate) fn rows(&self, block_id: &str, lines: usize) -> Vec<String> {
-        let _ = (block_id, lines);
-        Vec::new()
+        let Some(fact) = self.facts.get(block_id) else {
+            return Vec::new();
+        };
+        let error = self.error(block_id);
+        let mut rows = Vec::new();
+        if !self.is_expanded(block_id) {
+            if let Some(error) = &error {
+                let view = crate::block_ui::block_error_view(block_id, None, error);
+                let label = view
+                    .lines()
+                    .find_map(|l| l.strip_prefix("error "))
+                    .unwrap_or("error");
+                rows.push(format!("  读取失败 {label} · Enter 重试"));
+            }
+            rows.extend(
+                self.results
+                    .get(block_id)
+                    .into_iter()
+                    .flatten()
+                    .map(|l| format!("  {l}")),
+            );
+            return rows;
+        }
+        rows.push(format!(
+            "  展开 {} {} · Space 折叠 · Esc 返回",
+            fact.kind.as_str(),
+            crate::tui::fold::visible(block_id)
+        ));
+        rows.extend(self.content(block_id, fact, error.as_ref(), lines));
+        rows
     }
 
+    fn content(
+        &self,
+        block_id: &str,
+        fact: &Fact,
+        error: Option<&LoadError>,
+        lines: usize,
+    ) -> Vec<String> {
+        let mut rows: Vec<String> = fact.identity.iter().map(|l| format!("  {l}")).collect();
+        if let Some(error) = error {
+            let candidate = fact
+                .identity
+                .iter()
+                .find_map(|l| l.strip_prefix("candidate "));
+            rows.extend(
+                crate::block_ui::block_error_view(block_id, candidate, error)
+                    .lines()
+                    .map(|l| format!("  {l}")),
+            );
+        } else if self.resolving.contains(block_id) || fact.need.is_some() {
+            rows.push("  解析中（只读查询）".to_owned());
+        } else if fact.binary() {
+            // The metadata and the download action are among the identity lines; no byte of it is shown.
+        } else {
+            let len = fact.body_len();
+            match self.list.body_load(block_id) {
+                Some(BodyLoad::Loaded) => {
+                    if let Some(body) = self.list.state().loaded_body(block_id) {
+                        let start = match (self.search(), self.anchor()) {
+                            (Some(search), _) if search.block_id() == block_id => search
+                                .current_match()
+                                .map_or(0, |m| m.grapheme_offset),
+                            (_, Some(anchor)) if anchor.block_id == block_id => anchor.grapheme_offset,
+                            _ => 0,
+                        };
+                        let from = byte_offset_for_grapheme(body, start);
+                        rows.extend(
+                            visible_lines(&body[from..])
+                                .into_iter()
+                                .take(lines)
+                                .map(|l| format!("  {l}")),
+                        );
+                        if body.is_empty() {
+                            rows.push("  （正文为空）".to_owned());
+                        }
+                    }
+                }
+                Some(BodyLoad::Loading { received, .. }) => {
+                    rows.push(format!("  读取中 {received}/{len} 字节"));
+                }
+                _ if len > MAX_CACHED_BODY_BYTES as u64 => rows.push(format!(
+                    "  正文 {len} 字节，超过 4 MiB 缓存上限：本版本不在终端分页显示（S5b），y 仍可复制到文件"
+                )),
+                _ => rows.push("  未读取 · Enter 展开".to_owned()),
+            }
+        }
+        if let Some(search) = self.search().filter(|s| s.block_id() == block_id) {
+            rows.push(match search.current_match() {
+                Some(m) => format!(
+                    "  搜索 {} · 字节 {} · n 下一处 · N 上一处",
+                    crate::tui::fold::visible(search.query()),
+                    m.byte_offset
+                ),
+                None => format!(
+                    "  搜索 {} · 无匹配",
+                    crate::tui::fold::visible(search.query())
+                ),
+            });
+        }
+        rows.extend(
+            self.results
+                .get(block_id)
+                .into_iter()
+                .flatten()
+                .map(|l| format!("  {l}")),
+        );
+        rows
+    }
+
+    /// The body window of the fullscreen block, with its header.
     pub(crate) fn fullscreen_rows(&self) -> Option<(String, Vec<String>)> {
-        None
+        let id = self.fullscreen()?.to_owned();
+        let fact = self.facts.get(&id)?;
+        let mut rows = vec![format!(
+            "全屏 {} {} · Esc 返回",
+            fact.kind.as_str(),
+            crate::tui::fold::visible(&id)
+        )];
+        rows.extend(self.content(&id, fact, self.error(&id).as_ref(), FULLSCREEN_LINES));
+        Some((id, rows))
     }
 }
 
@@ -537,29 +1070,189 @@ pub(crate) fn run_job(
     project: Option<&std::path::Path>,
     spawner: Arc<dyn hoh_core::spawn::Spawner>,
 ) -> JobDone {
-    let _ = (host, project, spawner);
     match job {
-        Job::Resolve { block_id, seq, .. } => JobDone::Resolved {
+        Job::Resolve {
             block_id,
             seq,
-            result: Err(ReaderError {
-                kind: ReaderErrorKind::UnexpectedResponse,
-                detail: "S5a red".to_owned(),
-            }),
-        },
-        Job::Copy { block_id, .. } => JobDone::Copied {
+            need,
+        } => JobDone::Resolved {
             block_id,
-            lines: Vec::new(),
+            seq,
+            result: match need {
+                Need::Evidence {
+                    run_id,
+                    evidence_id,
+                    sha256s,
+                } => resolve_evidence(host, &run_id, &evidence_id, &sha256s),
+                Need::Task { run_id, task_id } => resolve_task(host, &run_id, &task_id),
+            },
         },
+        Job::Copy { block_id, source } => {
+            let lines = match project {
+                None => vec![
+                    "status error".to_owned(),
+                    "没有项目，无法复制到文件".to_owned(),
+                ],
+                Some(project) => copy_lines(project, host, spawner, &source),
+            };
+            JobDone::Copied { block_id, lines }
+        }
     }
 }
 
-fn unused(_: BlockDescriptor, _: BodyRequest, _: LoadEvent) -> usize {
-    let _ = (
-        byte_offset_for_grapheme("", 0),
-        grapheme_count(""),
-        MAX_CACHED_BODY_BYTES,
-    );
-    let _: Option<BlockEffect> = None;
-    0
+/// `ui.clipboard` read again at copy time (lead ruling Q6 b): a value other than `file` is refused in place, before
+/// any file, and nothing is written to the terminal but the refusal's text.
+fn copy_lines(
+    project: &std::path::Path,
+    host: &HostInfo,
+    spawner: Arc<dyn hoh_core::spawn::Spawner>,
+    source: &CopySource,
+) -> Vec<String> {
+    let clipboard = match hoh_core::config::load(project) {
+        Ok(config) => config.ui.clipboard,
+        Err(error) => {
+            return vec![
+                "status error".to_owned(),
+                format!("复制被拒绝：配置无效：{error}"),
+            ]
+            .into_iter()
+            .map(|l| crate::tui::fold::visible(&l))
+            .collect();
+        }
+    };
+    let result = match source {
+        CopySource::Text(text) => {
+            crate::block_export::export_plain_text(project, spawner, &clipboard, text)
+        }
+        CopySource::Segments(segments) => {
+            crate::block_export::export_segments(project, host, spawner, &clipboard, segments)
+        }
+    };
+    crate::block_export::export_status_view(&result)
+        .lines()
+        .map(crate::tui::fold::visible)
+        .collect()
+}
+
+/// The evidence record of `evidence_id`, bound to its own candidate (never a same-named file of another one) and to
+/// one of the artifacts its event named; its single segment and its identity lines (candidate, evidence, state).
+fn resolve_evidence(
+    host: &HostInfo,
+    run_id: &str,
+    evidence_id: &str,
+    sha256s: &[String],
+) -> Result<(Vec<Piece>, Vec<String>), ReaderError> {
+    let mut cursor: Option<String> = None;
+    for _ in 0..1_000 {
+        let page = crate::block_ui::list_evidence(host, run_id, None, None, 100, cursor.as_deref())
+            .map_err(|f| f.reader())?;
+        if let Some(item) = page.items.iter().find(|i| i.evidence_id == evidence_id) {
+            let Some(art) = item.artifact.clone() else {
+                return Err(ReaderError {
+                    kind: ReaderErrorKind::NotFound,
+                    detail: format!("evidence {evidence_id} has no bound artifact"),
+                });
+            };
+            if !sha256s.is_empty() && !sha256s.contains(&art.sha256) {
+                return Err(ReaderError {
+                    kind: ReaderErrorKind::BindingMismatch,
+                    detail: format!(
+                        "evidence {evidence_id} names {} ({}), not an artifact of its event",
+                        art.artifact_id, art.sha256
+                    ),
+                });
+            }
+            let text = art.mime.starts_with("text/") || art.mime.contains("json");
+            let resolved = crate::block_ui::resolve_evidence_for_candidate(
+                host,
+                &crate::block_ui::EvidenceRef {
+                    run_id: run_id.to_owned(),
+                    evidence_id: evidence_id.to_owned(),
+                    candidate_id: item.candidate_id.clone(),
+                    name: art.path.clone(),
+                    artifact_id: art.artifact_id.clone(),
+                    sha256: art.sha256.clone(),
+                    text,
+                },
+            )
+            .map_err(|f| f.reader())?;
+            let mut identity: Vec<String> = crate::block_ui::evidence_identity_view(&resolved)
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            if !text {
+                // Registered as binary (the product's evidence record object is): its metadata and the download
+                // action, never its bytes (AC-012-02).
+                identity.extend(
+                    crate::artifact::binary_download_view(&crate::artifact::BinaryDownload {
+                        artifact_id: art.artifact_id.clone(),
+                        sha256: art.sha256.clone(),
+                        bytes: art.bytes,
+                        media_type: art.mime.clone(),
+                    })
+                    .lines()
+                    .map(str::to_owned),
+                );
+            }
+            return Ok((vec![Piece::Segment(resolved.segment)], identity));
+        }
+        match page.next_cursor {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => {
+                return Err(ReaderError {
+                    kind: ReaderErrorKind::NotFound,
+                    detail: format!("evidence {evidence_id} not found in run {run_id}"),
+                });
+            }
+        }
+    }
+    Err(ReaderError {
+        kind: ReaderErrorKind::UnexpectedResponse,
+        detail: "evidence cursor did not end".to_owned(),
+    })
+}
+
+/// The row of `task_id` from `GET /v1/runs/{run_id}/tasks`, as its public JSON text.
+fn resolve_task(
+    host: &HostInfo,
+    run_id: &str,
+    task_id: &str,
+) -> Result<(Vec<Piece>, Vec<String>), ReaderError> {
+    let mut cursor: Option<String> = None;
+    for _ in 0..1_000 {
+        let mut path = format!("/v1/runs/{}/tasks?limit=100", crate::client::encode(run_id));
+        if let Some(c) = &cursor {
+            path.push_str("&cursor=");
+            path.push_str(&crate::client::encode(c));
+        }
+        let reply = crate::client::exchange(host, "GET", &path, &[])
+            .map_err(|e| crate::artifact::fail_io(e).reader())?;
+        if reply.status != 200 {
+            return Err(crate::artifact::failure_status(reply.status, &reply.body, false).reader());
+        }
+        let page: Value = serde_json::from_slice(&reply.body).map_err(|e| ReaderError {
+            kind: ReaderErrorKind::UnexpectedResponse,
+            detail: format!("tasks page is not JSON: {e}"),
+        })?;
+        if let Some(item) = page["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|i| i["task_id"] == task_id))
+        {
+            let text = serde_json::to_string_pretty(item).unwrap_or_default();
+            return Ok((vec![Piece::Text { offset: 0, text }], Vec::new()));
+        }
+        match page["next_cursor"].as_str() {
+            Some(next) if cursor.as_deref() != Some(next) => cursor = Some(next.to_owned()),
+            _ => {
+                return Err(ReaderError {
+                    kind: ReaderErrorKind::NotFound,
+                    detail: format!("task {task_id} not found in run {run_id}"),
+                });
+            }
+        }
+    }
+    Err(ReaderError {
+        kind: ReaderErrorKind::UnexpectedResponse,
+        detail: "tasks cursor did not end".to_owned(),
+    })
 }
