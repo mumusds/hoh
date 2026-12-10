@@ -8886,4 +8886,55 @@ class T10S1Probe(unittest.TestCase):
             rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,deadline=700)
         self.assertEqual((rec['index_ready_s'],rec['index_ready_mono'],rec['t0_mono']),(130.0,230.0,100.0))
 
+class T10S1DeriveUnchanged(unittest.TestCase):
+    """M4-T10 S1 (lead rulings Q7, Q11): the scale subcase m4/scale/record.json is merged into m4-measurements.json
+    under subcases.scale and never reaches derive: REQUIRED keeps release None for the owned rows, and derive_files gives
+    the same test-results.jsonl with or without a scale record, PASS or FAIL clauses alike (S4 wires them)."""
+    OWNED={'TEST-012-01':'M4-T05','TEST-015-03':'M4-T07','TEST-015-05':'M4-T10','TEST-064-01':'M4-T10','TEST-064-02':'M4-T10'}
+    def evidence(self,scale=None):
+        import collect
+        ev=tmpdir(self);collect.begin(ev)
+        debug,_release=S0DeriveUnchanged.inputs(self)
+        (ev/'test-results.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in debug))
+        if scale is not None:
+            raw=ev/'m4/scale/probe.json';raw.parent.mkdir(parents=True);raw.write_text('{}\n')
+            clauses={k:{'status':scale,'reason':None if scale=='PASS' else 'PROBE_TRUNCATED'}
+                     for k in ('rebuild_control','query_p95','paging','explain')}
+            collect.subrecord(ev,'scale',{'gate':False,'mode':'component','clauses':clauses},[raw])
+        return ev
+    def rows(self,ev):
+        import collect
+        code=collect.derive_files(ev,lambda t:None)
+        return code,(ev/'test-results.jsonl').read_text()
+    def env(self,**extra):
+        from unittest import mock
+        keep={k:v for k,v in os.environ.items() if k not in ('HOH_M4_EXEC_ID','HOH_M4_LOCKS')}
+        return mock.patch.dict(os.environ,dict(keep,**extra),clear=True)
+    def test_s1_required_release_stays_none_for_the_t10_rows(self):
+        import derive
+        for t,owner in self.OWNED.items():
+            self.assertEqual((derive.REQUIRED[t]['owner'],derive.REQUIRED[t]['release']),(owner,None),t)
+        self.assertEqual(derive.REQUIRED['TEST-064-01'],{'owner':'M4-T10','debug':['test_064_01_busy','test_064_01_noise',
+                                                          'test_064_01_cleanup'],'release':None})
+        # S0's baseline inputs are REQUIRED's: the same debug names.
+        debug,_=S0DeriveUnchanged.inputs(self)
+        self.assertEqual(sorted((r['test_id'],r['name']) for r in debug),
+                         sorted((t,n) for t,q in derive.REQUIRED.items() for n in q['debug']))
+    def test_s1_derive_files_rows_identical_with_and_without_a_scale_subcase(self):
+        for extra in ({},{'HOH_M4_LOCKS':'set'}):
+            with self.subTest(wrapped=bool(extra)),self.env(**extra):
+                without=self.rows(self.evidence())
+                for status in ('PASS','FAIL'):
+                    self.assertEqual(self.rows(self.evidence(status)),without,status)
+    def test_s1_scale_subresults_never_become_test_rows(self):
+        import collect
+        with self.env():
+            ev=self.evidence('PASS')
+            _code,text=self.rows(ev)
+            names=[json.loads(l)['name'] for l in text.splitlines()]
+            self.assertFalse([n for n in names if 'scale' in n],names)
+            merged=collect.collect(ev)
+        self.assertEqual(merged['subcases']['scale']['record']['clauses']['paging']['status'],'PASS')
+        self.assertEqual(json.loads((ev/'m4-measurements.json').read_text())['subcases']['scale']['subcase'],'scale')
+
 if __name__=='__main__':unittest.main()
