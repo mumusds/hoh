@@ -17,11 +17,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, oneshot};
 
-type PublicPort = (
-    Option<hoh_agents::public_stream::Receiver>,
-    hoh_agents::public_stream::Backpressure,
-);
-
 /// The product's executor: the agents of the roles through the host's registry.
 #[derive(Debug)]
 pub struct ProductExecutor {
@@ -34,7 +29,9 @@ pub struct ProductExecutor {
     graces: (Duration, Duration),
     /// The native cancel of each attempt whose turn runs.
     cancels: Arc<Mutex<BTreeMap<String, Arc<Notify>>>>,
-    public_streams: Mutex<BTreeMap<String, PublicPort>>,
+    /// The local backpressure of each attempt's public stream until its drain ends (its receiver goes with the start's
+    /// gate, [`Gate::with_public_stream`]).
+    public_streams: Mutex<BTreeMap<String, hoh_agents::public_stream::Backpressure>>,
     steers: Arc<Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<hoh_agents::codex::Steer>>>>,
     /// A test's look at each attempt's gate key as it is drawn; the product has none.
     keys: Option<KeyHook>,
@@ -1461,7 +1458,7 @@ impl Executor for ProductExecutor {
         self.public_streams
             .lock()
             .map_err(|_| Refusal::from("public stream registry poisoned".to_owned()))?
-            .insert(work.attempt_id.clone(), (Some(receiver), pressure));
+            .insert(work.attempt_id.clone(), pressure);
         let id = work.attempt_id.clone();
         if let Some(sender) = held.steers.clone() {
             self.steers
@@ -1565,7 +1562,8 @@ impl Executor for ProductExecutor {
             gate: Gate::new(move || {
                 open.send(())
                     .map_err(|()| "the turn ended before its gate opened".to_owned())
-            }),
+            })
+            .with_public_stream(receiver),
             ended,
             prompt: Some(record),
             ran: Some(ran),
@@ -1639,19 +1637,11 @@ impl Executor for ProductExecutor {
         held.is_some()
     }
 
-    fn take_public_stream(&self, work: &Work) -> Option<hoh_agents::public_stream::Receiver> {
-        self.public_streams
-            .lock()
-            .ok()?
-            .get_mut(&work.attempt_id)?
-            .0
-            .take()
-    }
     fn local_backpressure(&self, work: &Work) -> (Duration, bool) {
         self.public_streams
             .lock()
             .ok()
-            .and_then(|streams| streams.get(&work.attempt_id).map(|(_, p)| p.snapshot()))
+            .and_then(|streams| streams.get(&work.attempt_id).map(|p| p.snapshot()))
             .unwrap_or((Duration::ZERO, false))
     }
     fn release_public_stream(&self, work: &Work) {

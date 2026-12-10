@@ -40,10 +40,17 @@ const INTERRUPTED: &str = "public_storage_interrupted_at_process_end";
 /// (M4T09R-300).
 const GAP_RETRY: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(100)];
 impl Drain {
-    pub(super) fn start(shared: Arc<Shared>, executor: Arc<dyn Executor>, work: Work) -> Self {
+    /// The drain of `work`'s public stream, `receiver` the one its start's gate carried (none: the turn has no public
+    /// stream).
+    pub(super) fn start(
+        shared: Arc<Shared>,
+        executor: Arc<dyn Executor>,
+        work: Work,
+        receiver: Option<hoh_agents::public_stream::Receiver>,
+    ) -> Self {
         let mut loss = hoh_agents::public_stream::Loss::default();
         let kept = shared.clone();
-        let task = executor.take_public_stream(&work).map(|mut receiver| {
+        let task = receiver.map(|mut receiver| {
             loss = receiver.loss.clone();
             let attempt = work.attempt_id.clone();
             let epoch = work.assignment.role_epoch;

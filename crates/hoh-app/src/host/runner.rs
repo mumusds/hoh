@@ -109,16 +109,37 @@ impl Jitter {
 }
 
 /// A started process's start gate: until it is opened the process runs nothing of the agent; dropped unopened, the
-/// process ends without running it (M2T05R-01, -52).
-pub struct Gate(Box<dyn FnOnce() -> Result<(), String> + Send>);
+/// process ends without running it (M2T05R-01, -52). It carries the receiver of the turn's public stream, if the turn
+/// has one, which the runner hands to the attempt's drain before it opens the gate: the stream travels with the start
+/// itself, so an executor that wraps another and returns its start passes it on with nothing to forward, and one that
+/// does not run that start drops it with the gate (S2D-RCA-003). A receiver nobody took is dropped when the gate
+/// opens: the queue closes and the stdout reader records the gap rather than waiting on it.
+pub struct Gate {
+    open: Box<dyn FnOnce() -> Result<(), String> + Send>,
+    public: Option<hoh_agents::public_stream::Receiver>,
+}
 
 impl Gate {
     pub fn new(open: impl FnOnce() -> Result<(), String> + Send + 'static) -> Gate {
-        Gate(Box::new(open))
+        Gate {
+            open: Box::new(open),
+            public: None,
+        }
+    }
+
+    /// This gate with the receiver of its turn's public stream (the product's executor's, docs/adr/ADR-043.md).
+    pub fn with_public_stream(mut self, receiver: hoh_agents::public_stream::Receiver) -> Gate {
+        self.public = Some(receiver);
+        self
+    }
+
+    /// The receiver of its turn's public stream, for the attempt's drain (taken once).
+    fn take_public_stream(&mut self) -> Option<hoh_agents::public_stream::Receiver> {
+        self.public.take()
     }
 
     fn open(self) -> Result<(), String> {
-        (self.0)()
+        (self.open)()
     }
 }
 
@@ -221,18 +242,17 @@ pub trait Executor: Send + Sync + std::fmt::Debug {
         false
     }
 
-    /// How many bytes `work`'s turn has output so far, its stdout and stderr as kept raw, read on a blocking thread
-    /// for the inactivity watchdog (docs/adr/ADR-022.md decision 19 item 3). The default cannot tell (`None`): its
-    /// attempts are never found inactive.
-    /// Cumulative local normalization-queue delay and whether it is blocked now.
-    fn take_public_stream(&self, _work: &Work) -> Option<hoh_agents::public_stream::Receiver> {
-        None
-    }
+    /// The attempt's drain of `work`'s public stream has ended: what the executor keeps of the stream (its local
+    /// backpressure) goes. The stream's receiver itself comes with the start ([`Gate::with_public_stream`]).
     fn release_public_stream(&self, _work: &Work) {}
+    /// Cumulative local normalization-queue delay of `work`'s public stream and whether it is blocked now.
     fn local_backpressure(&self, _work: &Work) -> (Duration, bool) {
         (Duration::ZERO, false)
     }
 
+    /// How many bytes `work`'s turn has output so far, its stdout and stderr as kept raw, read on a blocking thread
+    /// for the inactivity watchdog (docs/adr/ADR-022.md decision 19 item 3). The default cannot tell (`None`): its
+    /// attempts are never found inactive.
     fn output_bytes(&self, _work: &Work) -> Option<u64> {
         None
     }
@@ -1746,7 +1766,7 @@ async fn attempt(
             start => break start,
         }
     };
-    let started = match start {
+    let mut started = match start {
         Ok(started) => started,
         Err(refusal) => {
             // Nothing ran: its work stays PREPARED, the attempt fails from STARTING by the refusal's class (its task
@@ -1770,6 +1790,7 @@ async fn attempt(
         common.shared.clone(),
         common.executor.clone(),
         work.clone(),
+        started.gate.take_public_stream(),
     );
     // What its turn runs as, kept while it is in flight, for its end (docs/adr/ADR-030.md decision 2).
     let ran = started.ran.clone();
