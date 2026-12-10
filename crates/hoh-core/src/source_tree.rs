@@ -20,22 +20,35 @@
 //! `mod <name>;` it cannot place at module level -- inside a non-module block such as a `macro_rules!` body, a macro
 //! invocation's arguments, or a `fn`, `const`, `impl` or `trait` block -- is an error naming the file and the line,
 //! whether or not that declaration carries a test cfg. An `include!(...)` in code is the same kind of error: the file
-//! it compiles is not one the classifier read. A comment or a string literal stays text. The tokeniser follows
-//! the Rust 2024 lexical grammar for every token that can hide text, and fails closed where it would otherwise
-//! guess (DC-GTM-2): an identifier glued to `"`, `'` or `#` must be a literal prefix of the edition (`b`, `r`,
-//! `br`, `c`, `cr`, raw forms, `r#name`), a `#"` or `##` outside a comment or a literal is a reserved guarded
-//! string, and an unterminated string, char, raw string or block comment is an error naming the line it opens.
-//! `r#include` is the identifier `include`. A proc-macro attribute that
-//! generates a module is out of reach; the real tree has none.
+//! it compiles is not one the classifier read. A comment or a string literal stays text.
+//!
+//! One front end reads every file (DC-GTM-3). At byte 0 a leading BOM is stripped, and a shebang is skipped when
+//! `#!` is not followed, after pattern whitespace and comments, by `[`. Whitespace is Rust's Pattern_White_Space
+//! (U+0009–U+000D, U+0020, U+0085, U+200E, U+200F, U+2028 and U+2029) wherever it is skipped. The declaration loop,
+//! the `include!` check and attribute reading consume that one token stream: comments and whitespace are trivia, and
+//! `r#` is removed from an identifier's name. An attribute is the tokens from `#` `[` through the matching `]`;
+//! `path` and `cfg_attr(..., path = ...)` are recognised from those tokens, and an attribute that does not reach its
+//! closing bracket is an error. Every `mod` keyword token must be followed by an identifier and then `;` or `{`;
+//! anything else, including a macro fragment such as `$n`, is an error naming the file and the line, wherever the
+//! `mod` stands. A character outside a comment or a literal that is neither pattern whitespace nor a token is an
+//! error naming the file and the line.
+//!
+//! Comments and the string, character, byte and C-string literals follow the Rust 2024 lexical grammar (DC-GTM-2).
+//! An identifier glued to `"`, `'` or `#` must be a literal prefix of the edition (`b`, `r`, `br`, `c`, `cr`, a raw
+//! form, or `r#name`); anything else is a reserved prefix. A `#"` or `##` outside a comment or a literal is a
+//! reserved guarded string. An unterminated string, character, raw string or block comment is an error naming the
+//! line it opens. `r#include` is the identifier `include`. `r#mod` and `r#pub` are not the keywords. A proc-macro
+//! attribute that generates a module is out of reach; the real tree has none.
 //!
 //! `#[cfg(any(test, ...))]`, `#[cfg(feature = ...)]` or `#[cfg(not(test))]` do not make a module test code. The
-//! declarations are read as code through the guards' lexer ([`skip_rust_literal_or_comment`]): an attribute or a
+//! declarations are read as code through that one token stream ([`tokenize`]): an attribute or a
 //! declaration inside a comment or a string literal is text. The classifier fails closed: a module declaration with a
-//! `path` attribute (also inside `cfg_attr`), a test module whose file is missing or has two candidate files, an
-//! out-of-line `mod` inside a block that is not a module, an `include!` in code, and an unbalanced bracket are an
-//! error naming the file and line, never a guess. A product module whose file is missing is not an error: there is
-//! nothing to read. A product module with two candidate files records both (stricter than guessing; rustc rejects
-//! that tree with E0761).
+//! `path` attribute (also inside `cfg_attr`, a comment or an `r#` name included), a test module whose file is missing
+//! or has two candidate files, an out-of-line `mod` inside a block that is not a module, a `mod` not followed by an
+//! identifier and then `;` or `{`, an `include!` in code, an attribute that does not parse to its closing bracket, a
+//! character that is not a token, and an unbalanced bracket are an error naming the file and line, never a guess. A
+//! product module whose file is missing is not an error: there is nothing to read. A product module with two
+//! candidate files records both (stricter than guessing; rustc rejects that tree with E0761).
 //!
 //! The same bytes are in three files: `crates/hoh-core/src/source_tree.rs` for hoh-core's unit tests,
 //! `crates/hoh-app/src/host/source_tree.rs` for hoh-app's unit tests and `crates/hoh-app/tests/common/source_tree.rs`
@@ -186,161 +199,369 @@ struct Decl {
 }
 
 /// A block the scan of one file is inside: an inline module (its name, and whether it is test code), or any other
-/// bracketed group (its closing byte).
+/// bracketed group (the token that closes it).
 enum Block {
     Module(String, bool),
-    Other(u8),
+    Other(TokKind),
+}
+
+/// One token of the single stream every reader consumes (DC-GTM-3). Whitespace is not a token: it is skipped with
+/// [`is_pattern_whitespace`]. A comment is trivia. A literal's spelling is empty, so a comma inside a string is not
+/// a comma in an attribute.
+struct Tok<'a> {
+    kind: TokKind,
+    at: usize,
+    spelling: &'a str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokKind {
+    Trivia,
+    Ident,
+    Literal,
+    Pound,
+    Bang,
+    Semi,
+    Comma,
+    Eq,
+    Dollar,
+    OpenParen,
+    CloseParen,
+    OpenBrace,
+    CloseBrace,
+    OpenBracket,
+    CloseBracket,
+    Other,
+}
+
+/// Pattern_White_Space, the Reference's whitespace (U+0009–U+000D, U+0020, U+0085, U+200E, U+200F, U+2028, U+2029).
+fn is_pattern_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{0085}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// The first byte of the token stream: a leading BOM is stripped, and a shebang skips its line.
+fn input_front(text: &str) -> usize {
+    let mut i = 0;
+    if text.starts_with('\u{feff}') {
+        i = '\u{feff}'.len_utf8();
+    }
+    // A shebang skips the first line when `#!` is not an inner attribute (DC-GTM-3).
+    if text[i..].starts_with("#!") && !shebang_is_inner_attribute(text, i + 2) {
+        let rest = &text[i + 2..];
+        let nl = rest.find('\n').map_or(rest.len(), |n| n + 1);
+        return i + 2 + nl;
+    }
+    i
+}
+
+/// Whether `#!` at the front is `#![...]`: pattern whitespace and comments, then `[`. A literal or a lexical fault
+/// is not that `[`, so the line is a shebang and the fault is not reported from the shebang line.
+fn shebang_is_inner_attribute(text: &str, mut i: usize) -> bool {
+    loop {
+        if i >= text.len() || !text.is_char_boundary(i) {
+            return false;
+        }
+        match lex_skip(text, i) {
+            Ok(Some(next))
+                if next > i && (text[i..].starts_with("//") || text[i..].starts_with("/*")) =>
+            {
+                i = next;
+            }
+            Ok(Some(_)) | Err(_) => return false,
+            Ok(None) => {
+                let Some(ch) = text[i..].chars().next() else {
+                    return false;
+                };
+                if is_pattern_whitespace(ch) {
+                    i += ch.len_utf8();
+                    continue;
+                }
+                return ch == '[';
+            }
+        }
+    }
+}
+
+/// The token stream of `text`, or the first lexical fault. Offsets stay in the original text, shebang line included.
+fn tokenize(text: &str) -> Result<Vec<Tok<'_>>, LexFault> {
+    let mut tokens = Vec::new();
+    let mut i = input_front(text);
+    while i < text.len() {
+        let (tok, next) = next_token(text, i)?;
+        if next <= i {
+            return Err(LexFault {
+                at: i,
+                kind: "unknown start of token",
+            });
+        }
+        if let Some(tok) = tok {
+            tokens.push(tok);
+        }
+        i = next;
+    }
+    Ok(tokens)
+}
+
+/// The token at `i`, or `None` when `i` is pattern whitespace, and the offset after it.
+fn next_token(text: &str, i: usize) -> Result<(Option<Tok<'_>>, usize), LexFault> {
+    if !text.is_char_boundary(i) {
+        return Err(LexFault {
+            at: i,
+            kind: "unknown start of token",
+        });
+    }
+    match lex_skip(text, i) {
+        Err(fault) => return Err(fault),
+        Ok(Some(next)) => {
+            let comment = text[i..].starts_with("//") || text[i..].starts_with("/*");
+            let tok = Tok {
+                kind: if comment {
+                    TokKind::Trivia
+                } else {
+                    TokKind::Literal
+                },
+                at: i,
+                spelling: if comment { &text[i..next] } else { "" },
+            };
+            return Ok((Some(tok), next));
+        }
+        Ok(None) => {}
+    }
+    let Some(ch) = text[i..].chars().next() else {
+        return Ok((None, text.len()));
+    };
+    if is_pattern_whitespace(ch) {
+        return Ok((None, i + ch.len_utf8()));
+    }
+    if let Some((spelling, next)) = identifier(text, i) {
+        return Ok((
+            Some(Tok {
+                kind: TokKind::Ident,
+                at: i,
+                spelling,
+            }),
+            next,
+        ));
+    }
+    if ch.is_ascii_digit() {
+        return Ok((
+            Some(Tok {
+                kind: TokKind::Literal,
+                at: i,
+                spelling: "",
+            }),
+            number_end(text, i),
+        ));
+    }
+    if ch == '\'' {
+        // A normal lifetime `'a` / `'_`. A char literal and a raw lifetime were taken by `lex_skip`.
+        return if let Some((_, next)) = identifier(text, i + 1) {
+            Ok((
+                Some(Tok {
+                    kind: TokKind::Other,
+                    at: i,
+                    spelling: "",
+                }),
+                next,
+            ))
+        } else {
+            Err(LexFault {
+                at: i,
+                kind: "unterminated char",
+            })
+        };
+    }
+    if let Some(kind) = punct_kind(ch) {
+        let next = i + ch.len_utf8();
+        return Ok((
+            Some(Tok {
+                kind,
+                at: i,
+                spelling: &text[i..next],
+            }),
+            next,
+        ));
+    }
+    Err(LexFault {
+        at: i,
+        kind: "unknown start of token",
+    })
+}
+
+/// The offset after the number that starts at `i`. A `.` joins it only when a digit follows (`1.0`, not `1.foo`).
+fn number_end(text: &str, i: usize) -> usize {
+    let b = text.as_bytes();
+    let mut j = i + 1;
+    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+        j += 1;
+    }
+    if j + 1 < b.len() && b[j] == b'.' && b[j + 1].is_ascii_digit() {
+        j += 1;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+            j += 1;
+        }
+    }
+    j
+}
+
+/// The token kind of one punctuation character, or `None` when `c` cannot start a token.
+fn punct_kind(c: char) -> Option<TokKind> {
+    Some(match c {
+        '#' => TokKind::Pound,
+        '!' => TokKind::Bang,
+        ';' => TokKind::Semi,
+        ',' => TokKind::Comma,
+        '=' => TokKind::Eq,
+        '$' => TokKind::Dollar,
+        '(' => TokKind::OpenParen,
+        ')' => TokKind::CloseParen,
+        '{' => TokKind::OpenBrace,
+        '}' => TokKind::CloseBrace,
+        '[' => TokKind::OpenBracket,
+        ']' => TokKind::CloseBracket,
+        ':' | '.' | '<' | '>' | '-' | '&' | '|' | '+' | '*' | '/' | '^' | '%' | '@' | '?' | '~' => {
+            TokKind::Other
+        }
+        _ => return None,
+    })
+}
+
+/// The closing token of an opening bracket.
+fn opener(kind: TokKind) -> Option<TokKind> {
+    match kind {
+        TokKind::OpenParen => Some(TokKind::CloseParen),
+        TokKind::OpenBrace => Some(TokKind::CloseBrace),
+        TokKind::OpenBracket => Some(TokKind::CloseBracket),
+        _ => None,
+    }
+}
+
+fn is_closer(kind: TokKind) -> bool {
+    matches!(
+        kind,
+        TokKind::CloseParen | TokKind::CloseBrace | TokKind::CloseBracket
+    )
+}
+
+/// The first index at or after `i` that is not trivia.
+fn skip_to(tokens: &[Tok<'_>], mut i: usize) -> usize {
+    while i < tokens.len() && tokens[i].kind == TokKind::Trivia {
+        i += 1;
+    }
+    i
+}
+
+/// `file:line` of the byte `at`.
+fn line_of(file: &Path, text: &str, at: usize) -> String {
+    format!(
+        "{}:{}",
+        file.display(),
+        text[..at].matches('\n').count() + 1
+    )
 }
 
 /// The out-of-line modules `file` (`text`) declares at module level, or the error that refuses to guess. A test
 /// module with no file or with two candidate files is an error. A product module with no file is omitted; one with
 /// two candidate files records both (the guards then read both, which is stricter than guessing).
 fn module_decls(file: &Path, text: &str) -> Result<Vec<Decl>, String> {
-    let at = |i: usize| format!("{}:{}", file.display(), text[..i].matches('\n').count() + 1);
-    let b = text.as_bytes();
+    let tokens = tokenize(text).map_err(|fault| fault_line(file, text, fault))?;
+    let at = |i: usize| line_of(file, text, i);
     let mut blocks: Vec<Block> = Vec::new();
-    // The outer attributes of the item ahead, whitespace removed.
+    // The outer attributes of the item ahead, rendered from the token stream.
     let mut attrs: Vec<String> = Vec::new();
     let mut found = Vec::new();
     let mut i = 0;
-    while i < b.len() {
-        // A comment (a doc comment too) or a literal is no code; a comment between an attribute and its item keeps
-        // the attribute. A lexical fault names this file and the opening line (DC-GTM-2).
-        match lex_skip(text, i) {
-            Ok(Some(next)) => {
-                if !text[i..].starts_with("//") && !text[i..].starts_with("/*") {
-                    attrs.clear();
-                }
-                i = next;
-                continue;
-            }
-            Ok(None) => {}
-            Err(fault) => return Err(fault_line(file, text, fault)),
-        }
-        let c = b[i];
-        if c.is_ascii_whitespace() {
+    while i < tokens.len() {
+        let kind = tokens[i].kind;
+        let at_byte = tokens[i].at;
+        let spelling = tokens[i].spelling;
+        if kind == TokKind::Trivia {
             i += 1;
             continue;
         }
-        if c == b'#' {
-            let open = trivia_end(text, i + 1);
-            let (inner, open) = if b.get(open) == Some(&b'!') {
-                (true, trivia_end(text, open + 1))
-            } else {
-                (false, open)
-            };
-            if b.get(open) == Some(&b'[') {
-                let close = match group_end(text, open) {
-                    Ok(Some(close)) => close,
-                    Ok(None) => return Err(format!("{}: an unclosed attribute", at(i))),
-                    Err(fault) => return Err(fault_line(file, text, fault)),
-                };
-                if !inner {
-                    attrs.push(text[open + 1..close].split_whitespace().collect());
-                }
-                i = close + 1;
-                continue;
-            }
+        if kind == TokKind::Pound {
+            i = apply_attr(file, text, &tokens, i, &mut attrs)?;
+            continue;
+        }
+        if let Some(close) = opener(kind) {
+            blocks.push(Block::Other(close));
             attrs.clear();
             i += 1;
             continue;
         }
-        match c {
-            b'{' | b'(' | b'[' => {
-                blocks.push(Block::Other(closing(c)));
-                attrs.clear();
-                i += 1;
-                continue;
-            }
-            b'}' | b')' | b']' => {
-                let closes = match blocks.pop() {
-                    Some(Block::Module(..)) => b'}',
-                    Some(Block::Other(close)) => close,
-                    None => 0,
-                };
-                if closes != c {
-                    return Err(format!("{}: an unbalanced `{}`", at(i), char::from(c)));
-                }
-                attrs.clear();
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        let Some((word, end)) = identifier(text, i) else {
+        if is_closer(kind) {
+            pop_block(&mut blocks, kind, spelling, &at(at_byte))?;
             attrs.clear();
-            i += text[i..].chars().next().map_or(1, char::len_utf8);
+            i += 1;
             continue;
-        };
-        // `r#include` is the identifier `include` (DC-GTM-2). rustc does not treat `r#mod` or `r#pub` as the
-        // keyword, so the `r#` is stripped only for this comparison.
+        }
+        if kind != TokKind::Ident {
+            attrs.clear();
+            i += 1;
+            continue;
+        }
+        // `r#include` is the identifier `include` (DC-GTM-2). `r#mod` and `r#pub` are not the keywords, so the
+        // `r#` is stripped only for this comparison.
+        let word = spelling;
         let bare = word.strip_prefix("r#").unwrap_or(word);
         let word = if bare == "include" { bare } else { word };
-        // `include!(...)` splices a file this scan never reads. A comment or a string was skipped above.
+        // `include!(...)` splices a file this scan never reads. A comment or a string is trivia or a literal.
         // `include != ...` is not that macro: the `!` must open a macro delimiter.
-        if word == "include" {
-            let bang = trivia_end(text, end);
-            if b.get(bang) == Some(&b'!') {
-                let delim = trivia_end(text, bang + 1);
-                if matches!(b.get(delim), Some(b'(' | b'{' | b'[')) {
-                    return Err(format!(
-                        "{}: `include!` in code: the file it compiles is not in this tree",
-                        at(i)
-                    ));
-                }
-            }
+        if word == "include" && include_macro(&tokens, i) {
+            return Err(format!(
+                "{}: `include!` in code: the file it compiles is not in this tree",
+                at(at_byte)
+            ));
         }
         if word == "pub" {
             // A visibility keeps the attributes ahead: `pub`, `pub(crate)`, `pub(in path)`.
-            let after = trivia_end(text, end);
-            i = if b.get(after) == Some(&b'(') {
-                match group_end(text, after) {
-                    Ok(Some(close)) => close + 1,
-                    Ok(None) => return Err(format!("{}: an unclosed visibility", at(i))),
-                    Err(fault) => return Err(fault_line(file, text, fault)),
+            i = match visibility_end(&tokens, i) {
+                Some(next) => next,
+                None => {
+                    return Err(format!("{}: an unclosed visibility", at(at_byte)));
                 }
-            } else {
-                end
             };
             continue;
         }
         if word != "mod" {
             attrs.clear();
-            i = end;
+            i += 1;
             continue;
         }
-        let Some((name, name_end)) = identifier(text, trivia_end(text, end)) else {
-            attrs.clear();
-            i = end;
-            continue;
+        let mod_at = at_byte;
+        let Some((name, delim, inline)) = mod_shape(&tokens, i) else {
+            return Err(format!(
+                "{}: a `mod` is not followed by an identifier and then `;` or a brace",
+                at(mod_at)
+            ));
         };
-        let after = trivia_end(text, name_end);
-        let inline = match b.get(after) {
-            Some(b'{') => true,
-            Some(b';') => false,
-            _ => {
-                attrs.clear();
-                i = end;
-                continue;
-            }
-        };
-        let name = name.strip_prefix("r#").unwrap_or(name).to_owned();
         if attrs.iter().any(|a| names_path(a)) {
             return Err(format!(
                 "{}: `mod {name}` has a path attribute: its file is not where the standard layout puts it",
-                at(i)
+                at(mod_at)
             ));
         }
-        let test = attrs.iter().any(|a| implies_test(a))
-            || blocks
-                .iter()
-                .any(|block| matches!(block, Block::Module(_, true)));
+        let test = item_is_test(&attrs, &blocks);
         attrs.clear();
         if inline {
             blocks.push(Block::Module(name, test));
         } else if blocks.iter().any(|block| matches!(block, Block::Other(_))) {
             // Test cfg or not: a declaration this scan cannot place at module level is one it has not seen
             // (DC-GTM-1). The test-cfg wording stays, so the existing fail-closed pin still matches.
+            let i = mod_at;
             return Err(if test {
                 format!(
                     "{}: test module `{name}` declared out of line inside a block that is not a module",
@@ -353,58 +574,209 @@ fn module_decls(file: &Path, text: &str) -> Result<Vec<Decl>, String> {
                 )
             });
         } else {
-            let mut dir = module_dir(file);
-            for block in &blocks {
-                if let Block::Module(inline_name, _) = block {
-                    dir.push(inline_name);
-                }
-            }
-            dir.push(&name);
-            let candidates = [
-                dir.with_extension("rs"),
-                dir.join("mod").with_extension("rs"),
-            ];
-            let present: Vec<&PathBuf> = candidates.iter().filter(|c| c.is_file()).collect();
-            if test {
-                match present[..] {
-                    [one] => found.push(Decl {
-                        file: one.clone(),
-                        dir,
-                        test: true,
-                    }),
-                    [] => {
-                        return Err(format!(
-                            "{}: test module `{name}` has no file ({} or {})",
-                            at(i),
-                            candidates[0].display(),
-                            candidates[1].display()
-                        ));
-                    }
-                    _ => {
-                        return Err(format!(
-                            "{}: test module `{name}` has two candidate files ({} and {})",
-                            at(i),
-                            candidates[0].display(),
-                            candidates[1].display()
-                        ));
-                    }
-                }
-            } else {
-                for one in present {
-                    found.push(Decl {
-                        file: one.clone(),
-                        dir: dir.clone(),
-                        test: false,
-                    });
-                }
-            }
+            record_mod(file, &at(mod_at), &name, &blocks, test, &mut found)?;
         }
-        i = after + 1;
+        i = delim + 1;
     }
     if !blocks.is_empty() {
         return Err(format!("{}: an unclosed bracket", file.display()));
     }
     Ok(found)
+}
+
+/// Whether the item ahead is test code: one of its attributes implies `test`, or it sits in an inline test module.
+fn item_is_test(attrs: &[String], blocks: &[Block]) -> bool {
+    attrs.iter().any(|a| implies_test(a))
+        || blocks
+            .iter()
+            .any(|block| matches!(block, Block::Module(_, true)))
+}
+
+/// `include` at `i` is the `include!` macro when `!` and a delimiter follow, trivia aside.
+fn include_macro(tokens: &[Tok<'_>], i: usize) -> bool {
+    let bang = skip_to(tokens, i + 1);
+    if tokens.get(bang).map(|t| t.kind) != Some(TokKind::Bang) {
+        return false;
+    }
+    let delim = skip_to(tokens, bang + 1);
+    matches!(
+        tokens.get(delim).map(|t| t.kind),
+        Some(TokKind::OpenParen | TokKind::OpenBrace | TokKind::OpenBracket)
+    )
+}
+
+/// The index after `pub` at `i`, including a `pub(...)` group. `None` is an unclosed group.
+fn visibility_end(tokens: &[Tok<'_>], i: usize) -> Option<usize> {
+    let next = skip_to(tokens, i + 1);
+    if tokens.get(next).map(|t| t.kind) != Some(TokKind::OpenParen) {
+        return Some(i + 1);
+    }
+    bracket_end(tokens, next).map(|close| close + 1)
+}
+
+/// The name, the index of `;` or `{`, and whether `{` opens an inline module. `None` is not that shape.
+fn mod_shape(tokens: &[Tok<'_>], i: usize) -> Option<(String, usize, bool)> {
+    let name_at = skip_to(tokens, i + 1);
+    let name_tok = tokens.get(name_at)?;
+    if name_tok.kind != TokKind::Ident {
+        return None;
+    }
+    let name = name_tok
+        .spelling
+        .strip_prefix("r#")
+        .unwrap_or(name_tok.spelling)
+        .to_owned();
+    let delim = skip_to(tokens, name_at + 1);
+    let inline = match tokens.get(delim).map(|t| t.kind) {
+        Some(TokKind::OpenBrace) => true,
+        Some(TokKind::Semi) => false,
+        _ => return None,
+    };
+    Some((name, delim, inline))
+}
+
+/// Pop the block that `kind` closes, or the unbalanced-bracket error.
+fn pop_block(
+    blocks: &mut Vec<Block>,
+    kind: TokKind,
+    spelling: &str,
+    where_: &str,
+) -> Result<(), String> {
+    let expected = match blocks.pop() {
+        Some(Block::Module(..)) => TokKind::CloseBrace,
+        Some(Block::Other(close)) => close,
+        None => {
+            return Err(format!("{where_}: an unbalanced `{spelling}`"));
+        }
+    };
+    if expected != kind {
+        return Err(format!("{where_}: an unbalanced `{spelling}`"));
+    }
+    Ok(())
+}
+
+/// Read the attribute that starts at the `#` token `i`. An inner attribute is consumed and not recorded. A `#`
+/// that does not open `[` is not an attribute. An attribute that does not reach its closing bracket is an error.
+fn apply_attr(
+    file: &Path,
+    text: &str,
+    tokens: &[Tok<'_>],
+    i: usize,
+    attrs: &mut Vec<String>,
+) -> Result<usize, String> {
+    let mut j = skip_to(tokens, i + 1);
+    let mut inner = false;
+    if tokens.get(j).map(|t| t.kind) == Some(TokKind::Bang) {
+        inner = true;
+        j = skip_to(tokens, j + 1);
+    }
+    if tokens.get(j).map(|t| t.kind) != Some(TokKind::OpenBracket) {
+        attrs.clear();
+        return Ok(i + 1);
+    }
+    let Some(close) = bracket_end(tokens, j) else {
+        return Err(format!(
+            "{}: an unclosed attribute",
+            line_of(file, text, tokens[i].at)
+        ));
+    };
+    if !inner {
+        attrs.push(attr_text(&tokens[j + 1..close]));
+    }
+    Ok(close + 1)
+}
+
+/// The index of the bracket that closes the one at `open`, or `None` when it does not parse to that bracket.
+fn bracket_end(tokens: &[Tok<'_>], open: usize) -> Option<usize> {
+    let mut stack = vec![opener(tokens[open].kind)?];
+    let mut k = open + 1;
+    while k < tokens.len() {
+        if let Some(close) = opener(tokens[k].kind) {
+            stack.push(close);
+        } else if is_closer(tokens[k].kind) {
+            if stack.pop() != Some(tokens[k].kind) {
+                return None;
+            }
+            if stack.is_empty() {
+                return Some(k);
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The attribute's tokens with comments dropped and `r#` stripped. A literal is `""`, so its text cannot split a
+/// cfg predicate or hide a `path`.
+fn attr_text(tokens: &[Tok<'_>]) -> String {
+    let mut out = String::new();
+    for tok in tokens {
+        match tok.kind {
+            TokKind::Trivia => {}
+            TokKind::Ident => {
+                out.push_str(tok.spelling.strip_prefix("r#").unwrap_or(tok.spelling));
+            }
+            TokKind::Literal => out.push_str("\"\""),
+            _ => out.push_str(tok.spelling),
+        }
+    }
+    out
+}
+
+/// Record the out-of-line module `name` declared at `where_`. A test module with no file or with two candidate
+/// files is an error. A product module with no file is omitted; one with two candidate files records both.
+fn record_mod(
+    file: &Path,
+    where_: &str,
+    name: &str,
+    blocks: &[Block],
+    test: bool,
+    found: &mut Vec<Decl>,
+) -> Result<(), String> {
+    let mut dir = module_dir(file);
+    for block in blocks {
+        if let Block::Module(inline_name, _) = block {
+            dir.push(inline_name);
+        }
+    }
+    dir.push(name);
+    let candidates = [
+        dir.with_extension("rs"),
+        dir.join("mod").with_extension("rs"),
+    ];
+    let present: Vec<&PathBuf> = candidates.iter().filter(|c| c.is_file()).collect();
+    if test {
+        match present[..] {
+            [one] => found.push(Decl {
+                file: one.clone(),
+                dir,
+                test: true,
+            }),
+            [] => {
+                return Err(format!(
+                    "{where_}: test module `{name}` has no file ({} or {})",
+                    candidates[0].display(),
+                    candidates[1].display()
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "{where_}: test module `{name}` has two candidate files ({} and {})",
+                    candidates[0].display(),
+                    candidates[1].display()
+                ));
+            }
+        }
+    } else {
+        for one in present {
+            found.push(Decl {
+                file: one.clone(),
+                dir: dir.clone(),
+                test: false,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The directory of `file`'s submodules: its own directory for `lib.rs`, `main.rs` and `mod.rs`, else `<stem>/` beside
@@ -417,67 +789,6 @@ fn module_dir(file: &Path) -> PathBuf {
         Some("lib" | "main" | "mod") => parent,
         _ => parent.join(file.file_stem().unwrap_or_default()),
     }
-}
-
-/// The closing bracket of the opening one `open`.
-fn closing(open: u8) -> u8 {
-    match open {
-        b'(' => b')',
-        b'[' => b']',
-        _ => b'}',
-    }
-}
-
-/// The byte offset of the bracket that closes the one at `open`, nested brackets, literals and comments skipped.
-/// `Ok(None)` is an unclosed group. A lexical fault is its own error.
-fn group_end(text: &str, open: usize) -> Result<Option<usize>, LexFault> {
-    let b = text.as_bytes();
-    let Some(open_byte) = b.get(open) else {
-        return Ok(None);
-    };
-    let mut stack = vec![closing(*open_byte)];
-    let mut i = open + 1;
-    while i < b.len() {
-        match lex_skip(text, i) {
-            Ok(Some(next)) => {
-                i = next;
-                continue;
-            }
-            Ok(None) => {}
-            Err(fault) => return Err(fault),
-        }
-        match b[i] {
-            c @ (b'(' | b'[' | b'{') => stack.push(closing(c)),
-            c @ (b')' | b']' | b'}') => {
-                if stack.pop() != Some(c) {
-                    return Ok(None);
-                }
-                if stack.is_empty() {
-                    return Ok(Some(i));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    Ok(None)
-}
-
-/// The first offset from `i` on that is neither whitespace nor a comment.
-fn trivia_end(text: &str, mut i: usize) -> usize {
-    let b = text.as_bytes();
-    while i < b.len() {
-        if b[i].is_ascii_whitespace() {
-            i += 1;
-        } else if (text[i..].starts_with("//") || text[i..].starts_with("/*"))
-            && let Some(next) = skip_rust_literal_or_comment(text, i)
-        {
-            i = next;
-        } else {
-            break;
-        }
-    }
-    i
 }
 
 /// The identifier (a raw one included, `r#name`) that starts at `i`, and the offset after it.
@@ -548,7 +859,8 @@ fn names_path(attr: &str) -> bool {
 }
 
 /// A place the tokeniser will not guess (DC-GTM-2). `at` is the byte offset of the opening token.
-struct LexFault {
+/// Visible to the hold guards' test helper, which calls [`lex_skip`] and does not read these fields.
+pub(crate) struct LexFault {
     at: usize,
     kind: &'static str,
 }
@@ -558,17 +870,10 @@ fn fault_line(file: &Path, text: &str, fault: LexFault) -> String {
     format!("{}:{}: {}", file.display(), line, fault.kind)
 }
 
-/// Skip a Rust comment or literal starting at `i`, or `None` when `i` is ordinary code.
-/// A fault (reserved prefix, guarded string, unterminated literal or block comment) is not a skip:
-/// the classifier reports it, and a scanner that only asks "is this a literal" does not swallow the
-/// rest of the file.
-pub(crate) fn skip_rust_literal_or_comment(text: &str, i: usize) -> Option<usize> {
-    // A fault is not a skip. `Option`'s default is `None`, so the error is not turned into "read to the end".
-    lex_skip(text, i).unwrap_or_default()
-}
-
 /// The next token if it can hide text, in the Rust 2024 lexical grammar. `Ok(None)` is not such a token.
-fn lex_skip(text: &str, i: usize) -> Result<Option<usize>, LexFault> {
+/// [`next_token`] and [`shebang_is_inner_attribute`] call this as part of the one token stream. The hold
+/// guards' test helper calls the same function so it does not keep a second copy of the grammar.
+pub(crate) fn lex_skip(text: &str, i: usize) -> Result<Option<usize>, LexFault> {
     if i >= text.len() || !text.is_char_boundary(i) {
         return Ok(None);
     }

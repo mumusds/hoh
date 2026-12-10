@@ -9,7 +9,6 @@ use crate::persistence::{
     SubmitCommand, selftest,
 };
 use crate::protocol::RunState;
-use crate::source_tree::skip_rust_literal_or_comment;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -546,10 +545,21 @@ fn product_sources_in(crates: &Path) -> R<Vec<(PathBuf, String)>> {
     Ok(found)
 }
 
+/// Skip a Rust comment or literal starting at `i`, or `None` when `i` is ordinary code.
+/// A fault (reserved prefix, guarded string, unterminated literal or block comment) is not a skip:
+/// the classifier reports that fault on its token stream, and this scanner only asks whether the
+/// bytes at `i` hide text. It is not part of the classifier. The classifier reads one token stream
+/// and must not re-scan raw text through this function (DC-GTM-3).
+fn skip_rust_literal_or_comment(text: &str, i: usize) -> Option<usize> {
+    // A fault is not a skip. `Option`'s default is `None`, so the error is not turned into "read to the end".
+    crate::source_tree::lex_skip(text, i).unwrap_or_default()
+}
+
 /// The product part of one source file as the source guards read it: from its inline test module on, the
 /// `#[cfg(test)]` items are left out and any product item after them stays (M4T06S1-106: the view used to end at the
-/// test module); and the lines that start with a comment are left out. Both read the code through the guards' one lexer
-/// ([`skip_rust_literal_or_comment`]): a test-module header or a `//` inside a string literal is text, not code.
+/// test module); and the lines that start with a comment are left out. Both read the code through
+/// [`skip_rust_literal_or_comment`] in this module: a test-module header or a `//` inside a string literal is text,
+/// not code.
 fn product_view(text: &str) -> String {
     let product = match code_find(text, "#[cfg(test)]\nmod tests {") {
         Some(at) => format!(
@@ -1484,8 +1494,8 @@ struct Token<'a> {
     at: usize,
 }
 
-/// The tokens of `text`: the source guards' one lexer, whose literals and comments are those of
-/// [`skip_rust_literal_or_comment`].
+/// The tokens of `text`. Literals and comments are those of [`skip_rust_literal_or_comment`], which calls
+/// the classifier's `lex_skip`.
 fn rust_tokens(text: &str) -> Vec<Token<'_>> {
     let mut out = Vec::new();
     let mut i = 0;
