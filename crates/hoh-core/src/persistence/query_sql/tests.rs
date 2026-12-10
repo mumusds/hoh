@@ -1594,3 +1594,50 @@ fn cr053_s3_transaction_shape_negatives_each_have_their_own_reason() {
     }
     assert!(wrong.is_empty(), "incorrect refusals: {wrong:?}");
 }
+
+/// M4-T10 S1 (lead ruling Q8): the golden copy of the registered timeline statements the release probe EXPLAINs on the
+/// stopped normal clone, scripts/product/m4measure/timeline-register.json, equals REGISTER: each statement's id, SQL
+/// text, named indexes and expected SEARCH lines. A changed statement fails here until the golden file is regenerated
+/// on purpose from REGISTER (the JSON this test prints). The path is relative to the package root, cargo test's working
+/// directory.
+#[test]
+fn t10s1_timeline_register_matches_the_golden_file() -> R {
+    const GOLDEN: &str = "../../scripts/product/m4measure/timeline-register.json";
+    let mut expected = serde_json::Map::new();
+    for id in [
+        StmtId::TimelineRun,
+        StmtId::TimelineIteration,
+        StmtId::TimelineAttempt,
+    ] {
+        let path = REGISTER
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| format!("{id:?} is not registered"))?;
+        expected.insert(
+            format!("{id:?}"),
+            serde_json::json!({"sql": path.sql, "indexes": path.indexes, "searches": path.searches}),
+        );
+    }
+    let expected = serde_json::Value::Object(expected);
+    let golden = match std::fs::read(GOLDEN) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)?,
+        Err(e) => {
+            eprintln!(
+                "T10S1_REGISTER {}",
+                serde_json::to_string_pretty(&expected)?
+            );
+            return Err(format!("the golden register {GOLDEN}: {e}").into());
+        }
+    };
+    if golden != expected {
+        eprintln!(
+            "T10S1_REGISTER {}",
+            serde_json::to_string_pretty(&expected)?
+        );
+    }
+    assert_eq!(
+        golden, expected,
+        "the golden register differs from REGISTER"
+    );
+    Ok(())
+}
