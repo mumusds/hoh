@@ -246,6 +246,7 @@ impl App {
                 }
             }
             Some(Layer::Diagnosis) => self.diag_scroll = self.diag_scroll.saturating_add(1),
+            Some(Layer::BlockSearch) => {}
             None | Some(Layer::Slash | Layer::Search | Layer::RejectNote) => {
                 let text = self.editor.text();
                 let candidates: Vec<_> = COMMANDS
