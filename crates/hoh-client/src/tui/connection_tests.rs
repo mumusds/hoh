@@ -331,8 +331,12 @@ fn s5a2_a_403_marks_the_connection_stale_and_no_request_kind_sends_its_token_aga
     ] {
         let _ = app::blocks::run_job(
             Job::Resolve {
-                block_id: "b".to_owned(),
-                seq: 1,
+                tag: app::blocks::Tag {
+                    generation: 0,
+                    run_id: Some("R".to_owned()),
+                    block_id: "b".to_owned(),
+                    seq: 1,
+                },
                 need,
             },
             &conn.host(),

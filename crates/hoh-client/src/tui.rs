@@ -1702,13 +1702,17 @@ fn pump_requests(
     dirty
 }
 
+/// How the event loop runs one content block job: against the host the connection found last, copies under the
+/// project.
+type BlockRun = Arc<dyn Fn(app::blocks::Job) -> app::blocks::JobDone + Send + Sync>;
+
 /// The content blocks' loads that answered and job results that came back, then the jobs the keys asked for, handed
-/// to the blocks' job queue (a GET or an export blocks; the draw thread never waits for it). True when the frame
-/// changed.
+/// to the blocks' one job queue with their generation (a GET or an export blocks; the draw thread never waits for it;
+/// DC-T05S5A-FIX1 rules 1 and 2). True when the frame changed.
 fn pump_blocks(
     app: &mut App,
-    conn: &Conn,
     queue: &block_queue::BlockQueue,
+    run: &BlockRun,
     done: &std::sync::mpsc::Sender<app::blocks::JobDone>,
     results: &std::sync::mpsc::Receiver<app::blocks::JobDone>,
 ) -> bool {
@@ -1718,21 +1722,40 @@ fn pump_blocks(
         changed = true;
     }
     for job in app.take_block_jobs() {
-        let (done, host) = (done.clone(), conn.host());
-        let project = app.project_root().map(Path::to_path_buf);
-        let spawner = crate::signals::spawner();
+        let (done, run) = (done.clone(), run.clone());
         queue.submit(
-            0,
+            job.tag().generation,
             Box::new(move || {
-                let _ = done.send(app::blocks::run_job(
-                    job,
-                    &host,
-                    project.as_deref(),
-                    spawner,
-                ));
+                let _ = done.send(run(job));
             }),
         );
         changed = true;
+    }
+    changed
+}
+
+/// The Status page's count of `.hoh/exports`: asked for, it is one job of the blocks' queue, never the draw's
+/// (DC-T05S5A-FIX1 rule 5); its answer is cached with the second it was counted at. True when the frame changed.
+fn pump_usage(
+    app: &mut App,
+    queue: &block_queue::BlockQueue,
+    done: &std::sync::mpsc::Sender<String>,
+    results: &std::sync::mpsc::Receiver<String>,
+) -> bool {
+    let mut changed = false;
+    while let Ok(line) = results.try_recv() {
+        app.exports_usage_done(line, statusline::now_epoch_secs());
+        changed = true;
+    }
+    if let Some(root) = app.take_usage_request() {
+        let done = done.clone();
+        // Not of a block generation: a reset never drops it.
+        queue.submit(
+            u64::MAX,
+            Box::new(move || {
+                let _ = done.send(app::exports_usage_line(&root));
+            }),
+        );
     }
     changed
 }
@@ -1761,7 +1784,23 @@ fn event_loop(
     // of their own and come back here (M4-T05 S5a). Read-only GETs and a file under `.hoh/exports`, never a command.
     app.set_block_fetch(Arc::new(block_fetch(conn)));
     let (block_done, block_results) = std::sync::mpsc::channel::<app::blocks::JobDone>();
+    // One queue for every block job, two workers at most; closed when this loop returns, never joined (ADR-041 S4).
     let block_queue = block_queue::BlockQueue::new();
+    let _close_blocks = block_queue::CloseOnDrop(block_queue.clone());
+    let (usage_done, usage_results) = std::sync::mpsc::channel::<String>();
+    app.set_block_queue(block_queue.clone());
+    let block_run: BlockRun = {
+        let connection = conn.connection.clone();
+        let project = app.project_root().map(Path::to_path_buf);
+        Arc::new(move |job| {
+            app::blocks::run_job(
+                job,
+                &connection.host(),
+                project.as_deref(),
+                crate::signals::spawner(),
+            )
+        })
+    };
     loop {
         let sig = signal.load(Ordering::SeqCst);
         if sig != 0 {
@@ -1829,7 +1868,9 @@ fn event_loop(
         if pump_requests(app, conn, link, &jobs, &mut held, &mut in_flight) {
             dirty = true;
         }
-        if pump_blocks(app, conn, &block_queue, &block_done, &block_results) {
+        if pump_blocks(app, &block_queue, &block_run, &block_done, &block_results)
+            | pump_usage(app, &block_queue, &usage_done, &usage_results)
+        {
             dirty = true;
         }
         // The connection's state as its requests found it (M4-T05 S5a-2).
@@ -1896,7 +1937,9 @@ fn event_loop(
         if pump_requests(app, conn, link, &jobs, &mut held, &mut in_flight) {
             dirty = true;
         }
-        if pump_blocks(app, conn, &block_queue, &block_done, &block_results) {
+        if pump_blocks(app, &block_queue, &block_run, &block_done, &block_results)
+            | pump_usage(app, &block_queue, &usage_done, &usage_results)
+        {
             dirty = true;
         }
         // Draw the key before a scroll-triggered inputs GET and before the next `take_events`.
@@ -2009,6 +2052,9 @@ fn reconnect(app: &mut App, conn: &Conn, link: &mut Option<Link>) -> Result<(), 
         }
         Snapshot::Runs(runs) => app.list(&runs),
     }
+    // The renewed connection starts the block state again; the stream read again gives its blocks back
+    // (DC-T05S5A-FIX1 rule 2).
+    app.reset_blocks();
     app.set_connection(None);
     // The stream last: after the snapshot.
     drop(link.take());
@@ -2444,6 +2490,7 @@ fn write_debug_draft_at(app: &App, path: &Path) {
     // `cursor` (a byte offset) and the content block anchor let a PTY test compare the real editor and anchor before
     // and after a block action (M4-T05 S5a, lead ruling Q10; S4 201).
     let (block, offset) = app.block_anchor_debug();
+    let (load, settled) = app.block_load_debug();
     let body = json!({
         "draft": app.draft_debug(),
         "target": app.target_debug(),
@@ -2451,6 +2498,8 @@ fn write_debug_draft_at(app: &App, path: &Path) {
         "block": block,
         "block_offset": offset,
         "block_layers": app.block_layers_debug(),
+        "block_load": load,
+        "block_settled": settled,
         "legacy_anchor": app.legacy_anchor_debug(),
     });
     crate::debug_hold::publish(path, body.to_string().as_bytes());
@@ -2703,6 +2752,8 @@ mod debug_draft_publish {
             "block": "",
             "block_offset": 0,
             "block_layers": serde_json::json!([]),
+            "block_load": "",
+            "block_settled": 0,
             "legacy_anchor": app.legacy_anchor_debug(),
         })
         .to_string();

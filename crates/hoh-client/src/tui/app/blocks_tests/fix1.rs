@@ -5,6 +5,12 @@ use super::*;
 use crate::block_action::MAX_CACHED_BODY_BYTES;
 use crate::tui::app::blocks::Blocks;
 
+/// A pane of 120 columns and an expansion of twelve rows.
+const ROOM: super::super::blocks::Room = super::super::blocks::Room {
+    width: 120,
+    rows: 12,
+};
+
 fn text(body: &str) -> Result<(Vec<Piece>, Vec<String>), ReaderError> {
     Ok((
         vec![Piece::Text {
@@ -159,7 +165,7 @@ fn s5a_fix1_r102_attaching_another_run_resets_the_blocks_and_drops_old_answers()
 #[test]
 fn s5a_fix1_r103_resolves_copies_and_reads_share_two_in_flight_first_in_first_out() {
     // DC-T05S5A-FIX1 rule 1: resolutions and copies count against S2's two in flight with the page reads; the others
-    // wait, first in first out, and start as answers come.
+    // wait, first in first out, and start as answers come. A resolution waits behind the copy, so a copy out counts.
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut app, _) = workspace(dir.path());
     for i in 1..=5 {
@@ -188,9 +194,17 @@ fn s5a_fix1_r103_resolves_copies_and_reads_share_two_in_flight_first_in_first_ou
     for _ in 0..8 {
         app.blocks.copy();
     }
+    event(
+        &mut app,
+        7,
+        "task.moved",
+        json!({"task_id": "T6", "to": "RUNNING"}),
+    );
+    app.blocks.select("entity:task:T6");
+    app.blocks.open();
     assert!(
         app.take_block_jobs().is_empty(),
-        "the copy waits behind the two reads"
+        "the copy and the next resolution wait behind the two reads"
     );
     let mut order = Vec::new();
     let mut out = first;
@@ -212,7 +226,13 @@ fn s5a_fix1_r103_resolves_copies_and_reads_share_two_in_flight_first_in_first_ou
     }
     assert_eq!(
         order,
-        ["entity:task:T3", "entity:task:T4", "entity:task:T5", "copy"],
+        [
+            "entity:task:T3",
+            "entity:task:T4",
+            "entity:task:T5",
+            "copy",
+            "entity:task:T6"
+        ],
         "first in, first out; one copy for the presses that waited"
     );
 }
@@ -290,13 +310,13 @@ fn s5a_fix1_rv_m05_a_late_copy_receipt_stays_with_its_block() {
     app.block_job_done(jobs[0].copied(vec!["RV COPY RECEIPT".to_owned()]));
     assert!(
         app.blocks
-            .rows("blk-msg", 12)
+            .rows("blk-msg", ROOM)
             .iter()
             .any(|l| l.contains("RV COPY RECEIPT"))
     );
     assert!(
         !app.blocks
-            .rows("blk-tool", 12)
+            .rows("blk-tool", ROOM)
             .iter()
             .any(|l| l.contains("RV COPY RECEIPT"))
     );
@@ -550,6 +570,8 @@ fn s5a_fix1_r106_a_selection_change_scrolls_the_selected_block_into_view() {
     let before = kept(&app);
     let _ = draw(&app, 120, 30);
     app.key(key(KeyCode::Tab));
+    // A selection scrolls from the layout drawn last (DC-M4T02c), as the loop draws after every key.
+    let _ = draw(&app, 120, 30);
     let visible = |app: &App, id: &str| app.frame_body.borrow().hits.iter().any(|(_, b)| b == id);
     for step in 0..6 {
         app.key(key(KeyCode::Down));
