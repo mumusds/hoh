@@ -68,7 +68,8 @@ jobs:
     # tests plus db_faults --ignored and all prerequisites the single `product` job ran that are not in another shard.
     # Measured on PR #180 (ubuntu-24.04 4-vCPU): ~47-48 min total (~1.6 min setup/strace/linger/m4-only, 44.24 min
     # workspace tests [3.37 min build + 40.87 min hoh-app], ~1.5-2 min db_faults --ignored).
-    # Timeouts: 100 min job (keeps old single-job limit, 2.1x), 80 min workspace tests (1.8x), 10 min fault matrix.
+    # Timeouts: 100 min job (keeps old single-job limit, 2.1x), 80 min workspace tests (1.8x), 10 min fault matrix,
+    # 10 min package installation (CI-APT-HANG: a hung apt mirror once used the whole 100 min job, PR #182).
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
@@ -84,7 +85,9 @@ jobs:
       - run: python -m pip install -r requirements-dev.txt
       # TEST-006-02 traces hoh doctor's opens with strace (REQ-006: credential files are never opened). tui_pty's tmux
       # mouse-on probe (M4-T07 S3a) starts a private tmux server; the runner image is not relied on to carry tmux.
-      - run: sudo apt-get update -q && sudo apt-get install -y -q strace tmux
+      - name: strace and tmux
+        timeout-minutes: 10
+        run: sudo apt-get update -q && sudo apt-get install -y -q strace tmux
       # The cgroup tracking tests (CR-011, ADR-021 decision 8d v5) run in a delegated scope of the user's systemd
       # manager (systemd-run --user): lingering starts one for the runner user.
       - name: user systemd manager
