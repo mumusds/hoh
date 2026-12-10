@@ -156,6 +156,7 @@ fn a_checked_gate_is_told_what_to_expect_and_its_key_only_on_its_go_line() {
     let gate = GateCommand {
         program: "/hoh".into(),
         args: vec!["__gate".into()],
+        env_remove: Vec::new(),
         env: Vec::new(),
         expect: Some(expect()),
         status: Some(status(std::path::Path::new("/logs"), KEY)),
@@ -283,6 +284,7 @@ fn a_gate_refusal_is_a_typed_compat_failure_with_its_diagnostic() -> R {
     let gate = GateCommand {
         program: "/hoh".into(),
         args: Vec::new(),
+        env_remove: Vec::new(),
         env: Vec::new(),
         expect: Some(expect()),
         status: Some(status(dir.path(), KEY)),
@@ -889,6 +891,7 @@ fn a_gate_refusal_is_shown_to_the_observer_as_its_diagnostic_is_collected() -> R
     let gate = GateCommand {
         program: "/hoh".into(),
         args: Vec::new(),
+        env_remove: Vec::new(),
         env: Vec::new(),
         expect: Some(expect()),
         status: Some(status(dir.path(), KEY)),
@@ -1052,6 +1055,7 @@ fn plain_gate() -> GateCommand {
     GateCommand {
         program: "/hoh".into(),
         args: Vec::new(),
+        env_remove: Vec::new(),
         env: Vec::new(),
         expect: None,
         status: None,

@@ -1045,6 +1045,7 @@ async fn test_011_05_s2bp_fix2_r302_an_exec_turn_without_a_proven_absent_display
     let gate = GateCommand {
         program: "sh".into(),
         args: vec!["-c".into(), "read -r go; exec \"$@\"".into(), "gate".into()],
+        env_remove: Vec::new(),
         env: Vec::new(),
         expect: None,
         status: None,
@@ -2429,6 +2430,7 @@ async fn test_011_05_low10_r150_public_eof_does_not_wait_for_the_held_turn()
             r#"exec 1>&-; read -r go; exec "$@""#.into(),
             "gate".into(),
         ],
+        env_remove: Vec::new(),
         env: Vec::new(),
         expect: None,
         status: None,
@@ -2458,5 +2460,74 @@ async fn test_011_05_low10_r150_public_eof_does_not_wait_for_the_held_turn()
         closed,
         "FLAKE25-R-150: ended retained a Publisher after stdout EOF"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn gate_environment_removals_precede_attempt_values() -> Result<(), Box<dyn std::error::Error>>
+{
+    // S2D-RCA-007P: inspect the actual command at the spawn boundary without starting a native agent.
+    #[derive(Debug)]
+    struct EnvironmentProbe;
+    impl hoh_core::spawn::Spawner for EnvironmentProbe {
+        fn helper(
+            &self,
+            command: &mut std::process::Command,
+            _stderr: hoh_core::spawn::HelperStderr,
+        ) -> std::io::Result<hoh_core::spawn::Helper> {
+            let change = |name: &str| {
+                command
+                    .get_envs()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value)
+            };
+            assert!(
+                change("HOH_DEBUG_S2E_REMOVED") == Some(None),
+                "HOH_DEBUG_S2E_REMOVED was not removed at the adapter spawn boundary"
+            );
+            assert!(
+                change("HOH_ATTEMPT_ID") == Some(Some(std::ffi::OsStr::new("current-attempt"))),
+                "HOH_ATTEMPT_ID must be set after env_remove"
+            );
+            Err(std::io::Error::other(
+                "S2E environment observed; no process started",
+            ))
+        }
+
+        fn host(
+            &self,
+            _command: &mut std::process::Command,
+        ) -> std::io::Result<hoh_core::spawn::WaitOnly> {
+            Err(std::io::Error::other("S2E probe cannot start a host"))
+        }
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("s2e-adapter-env-")
+        .tempdir()?;
+    let mut turn = replay_turn();
+    turn.launch.exec_help =
+        include_str!("../../../../tests/fixtures/protocol/codex/0.174.0/help-exec.txt").to_owned();
+    turn.launch.cwd = dir.path().to_owned();
+    turn.logs = dir.path().join("logs");
+    turn.spawner = std::sync::Arc::new(EnvironmentProbe);
+    let gate = GateCommand {
+        program: dir.path().join("never-started-gate"),
+        args: Vec::new(),
+        env_remove: vec!["HOH_DEBUG_S2E_REMOVED".into(), "HOH_ATTEMPT_ID".into()],
+        env: vec![("HOH_ATTEMPT_ID".into(), "current-attempt".into())],
+        expect: None,
+        status: None,
+    };
+    let attempt = crate::adapter::AttemptRef {
+        attempt_id: "s2e-attempt".to_owned(),
+        session_id: "s2e-session".to_owned(),
+        role: "developer".to_owned(),
+        agent_version: "scripted".to_owned(),
+    };
+    let refused = start(&attempt, &turn, &gate)
+        .err()
+        .ok_or("probe unexpectedly started")?;
+    assert_eq!(refused.code, "SPAWN");
+    assert!(refused.detail.contains("S2E environment observed"));
     Ok(())
 }

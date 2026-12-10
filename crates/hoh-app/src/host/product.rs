@@ -1213,6 +1213,7 @@ impl ProductExecutor {
         Ok(GateCommand {
             program: self.gate.clone(),
             args: vec!["__gate".into()],
+            env_remove: Vec::new(),
             env: std::iter::once((super::ATTEMPT_ENV.into(), work.marker().into()))
                 .chain(work.helpers.iter().flat_map(|h| {
                     [

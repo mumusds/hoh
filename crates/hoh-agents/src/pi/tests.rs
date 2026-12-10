@@ -624,6 +624,7 @@ async fn test_011_05_low10_r152_public_eof_does_not_wait_for_the_held_turn()
             r#"exec 1>&-; read -r go; exec "$@""#.into(),
             "gate".into(),
         ],
+        env_remove: Vec::new(),
         env: Vec::new(),
         expect: None,
         status: None,

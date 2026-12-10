@@ -1993,3 +1993,205 @@ fn test_011_05_prepare_carries_the_admission_of_its_own_fact()
     );
     Ok(())
 }
+
+// S2D-RCA-007P: isolate the host's inherited environment in a child, then use its real GateCommand and gate exec.
+fn gate_command_environment_case(
+    name: &str,
+    verification: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "host::product::tests::gate_command_environment_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("S2E_ENV_CASE", name)
+        .env("S2E_VERIFICATION", if verification { "yes" } else { "no" })
+        .env("HOH_PROJECT_ROOT", "inherited-project")
+        .env("HOH_DEBUG_S2E", "inherited-debug")
+        .env("HOH_RUN_CHECK", "inherited-check")
+        .env("HOH_ASK", "inherited-ask")
+        .env("HOH_ATTEMPT_ID", "inherited-attempt")
+        .env("HOH_AGENT_TEST_CONFIG", "scripted-agent")
+        .env("S2E_ORDINARY", "ordinary")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "names-only child assertion: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn gate_command_strips_inherited_project_root() -> Result<(), Box<dyn std::error::Error>> {
+    gate_command_environment_case("HOH_PROJECT_ROOT", false)
+}
+
+#[test]
+fn gate_command_strips_inherited_debug_names() -> Result<(), Box<dyn std::error::Error>> {
+    gate_command_environment_case("HOH_DEBUG_S2E", false)
+}
+
+#[test]
+fn gate_command_strips_non_verification_run_check() -> Result<(), Box<dyn std::error::Error>> {
+    gate_command_environment_case("HOH_RUN_CHECK", false)
+}
+
+#[test]
+fn gate_command_strips_non_verification_ask() -> Result<(), Box<dyn std::error::Error>> {
+    gate_command_environment_case("HOH_ASK", false)
+}
+
+#[test]
+fn gate_command_preserves_attempt_and_verification_helpers()
+-> Result<(), Box<dyn std::error::Error>> {
+    gate_command_environment_case("HOH_PROJECT_ROOT", true)
+}
+
+#[test]
+#[ignore = "the gate command environment tests' isolated host process"]
+fn gate_command_environment_child() -> Result<(), Box<dyn std::error::Error>> {
+    use hoh_core::staffing::{FileStamp, Stamp};
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::process::{Command, Stdio};
+
+    let name = std::env::var("S2E_ENV_CASE")?;
+    let verification = std::env::var("S2E_VERIFICATION")? == "yes";
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let mut w = work(None);
+    if verification {
+        w.role = "qa".to_owned();
+        w.helpers = Some(crate::host::requests::Helpers {
+            requests: root.join("requests"),
+            run_check: root.join("run-check"),
+            ask: root.join("ask"),
+        });
+    }
+    let expected = serde_json::json!({
+        "HOH_ATTEMPT_ID": w.marker(),
+        "HOH_RUN_CHECK": w.helpers.as_ref().map(|h| h.run_check.to_string_lossy()),
+        "HOH_ASK": w.helpers.as_ref().map(|h| h.ask.to_string_lossy()),
+        "HOH_AGENT_TEST_CONFIG": "scripted-agent",
+        "S2E_ORDINARY": "ordinary",
+    });
+    let observation = format!(
+        "expected = json.loads({})\nobservation = {{'present': sorted(k for k in os.environ if k.startswith('HOH_')), \
+         'matches': {{k: os.environ.get(k) == v for k, v in expected.items()}}}}\n",
+        serde_json::to_string(&expected.to_string())?
+    );
+    let agent = root.join("agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/usr/bin/env python3\nimport json, os\n{observation}\nwith open({}, 'w') as f: json.dump(observation, f)\n",
+            serde_json::to_string(&root.join("agent-observation.json"))?
+        ),
+    )?;
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))?;
+    // Observe the gate's incoming environment before entering the actual gate in this test executable. The shim
+    // sets the test-only gate-child selector at its own child boundary, after the host's environment policy.
+    let gate = root.join("gate");
+    std::fs::write(
+        &gate,
+        format!(
+            "#!/usr/bin/env python3\nimport json, os, sys\n{observation}\n\
+             with open({}, 'w') as f: json.dump(observation, f)\n\
+             assert sys.argv[1] == '__gate'\n\
+             os.environ['HOH_GATE_TEST_CHILD'] = json.dumps(sys.argv[2:])\n\
+             binary = {}\n\
+             os.execv(binary, [binary, 'gate::tests::gate_child', '--exact', '--ignored', '--nocapture', '--test-threads=1'])\n",
+            serde_json::to_string(&root.join("gate-observation.json"))?,
+            serde_json::to_string(&std::env::current_exe()?)?,
+        ),
+    )?;
+    std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755))?;
+    let metadata = std::fs::metadata(&agent)?;
+    let stamp = FileStamp {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        ctime_sec: metadata.ctime(),
+        ctime_nsec: metadata.ctime_nsec(),
+    };
+    let digest: String = Sha256::digest(std::fs::read(&agent)?)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let usable = Usable {
+        version: "scripted-agent".to_owned(),
+        identity: AgentIdentity {
+            launcher_path: agent.display().to_string(),
+            launcher_sha256: digest.clone(),
+            implementation_path: agent.display().to_string(),
+            implementation_sha256: digest,
+        },
+        stamp: Stamp {
+            launcher: stamp,
+            implementation: stamp,
+        },
+        generation: (1, 1),
+        session: serde_json::json!({}),
+        granted: Default::default(),
+        withheld: Default::default(),
+        compat: Compat::Verified,
+    };
+    let executor = test_executor(
+        Arc::new(Registry::new(std::ffi::OsString::new())),
+        root.clone(),
+        gate,
+        (Duration::from_secs(1), Duration::from_secs(1)),
+    );
+    let command = executor
+        .gate(&w, Agent::Claude, &usable)
+        .map_err(|_| "gate construction failed")?;
+    let status = command.status.as_ref().ok_or("no checked gate status")?;
+    std::fs::create_dir_all(status.path.parent().ok_or("no status directory")?)?;
+    let mut gate_process = Command::new(&command.program);
+    for name in &command.env_remove {
+        gate_process.env_remove(name);
+    }
+    let mut child = gate_process
+        .args(command.argv())
+        .arg(&agent)
+        .envs(command.env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("no gate stdin")?
+        .write_all(format!("go {}\n", status.key).as_bytes())?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success(), "real gate exec failed");
+    for boundary in ["agent", "gate"] {
+        let observed: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            root.join(format!("{boundary}-observation.json")),
+        )?)?;
+        let names = observed["present"]
+            .as_array()
+            .ok_or("no environment names")?;
+        assert!(
+            !names.iter().any(|n| n.as_str() == Some(&name)),
+            "{name} reached {boundary}"
+        );
+        for key in [
+            "HOH_ATTEMPT_ID",
+            "HOH_RUN_CHECK",
+            "HOH_ASK",
+            "HOH_AGENT_TEST_CONFIG",
+            "S2E_ORDINARY",
+        ] {
+            assert!(
+                observed["matches"][key] == true,
+                "{key} has incorrect attempt ownership at {boundary}"
+            );
+        }
+    }
+    Ok(())
+}

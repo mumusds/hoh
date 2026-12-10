@@ -673,6 +673,7 @@ async fn live_round(
     let gate = hoh_agents::adapter::GateCommand {
         program: "python3".into(),
         args,
+        env_remove: Vec::new(),
         env: Vec::new(),
         expect: None,
         status: None,
