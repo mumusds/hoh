@@ -356,7 +356,6 @@ fn mapped(
     let (cancel, note) = driver::attempt_cancel(
         Some(f),
         None,
-        row["state"].as_str(),
         &row,
         CancelOrder {
             terminal_seq: Some(terminal_seq),
@@ -721,7 +720,6 @@ mod tests {
             let (cancel, note) = driver::attempt_cancel(
                 Some(&f),
                 None,
-                row["state"].as_str(),
                 &row,
                 CancelOrder {
                     terminal_seq: Some(terminal_seq),

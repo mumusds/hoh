@@ -1473,9 +1473,12 @@ fn judge_check(
     let activities = run_activities(project, run_id)?;
     let mut turns = Vec::new();
     let mut turn_obs = serde_json::Map::new();
-    // DC-S2-EVIDENCE (6): F covers the attempts its CancelRun cancelled, ordered by the product's own events.
+    // DC-S2-EVIDENCE (6): F covers the attempts its CancelRun cancelled, ordered by the product's own events; without F
+    // the driver's other-reason CancelRun is ordered the same way (S2D2-RCA-006).
     let cancel_seq = if watch.fault_cancel.is_some() {
         fault_cancel_seq(project, run_id)?
+    } else if watch.other_cancel.is_some() {
+        other_cancel_seq(project, run_id)?
     } else {
         None
     };
@@ -1499,7 +1502,6 @@ fn judge_check(
             let (cancel, note) = attempt_cancel(
                 watch.fault_cancel.as_ref(),
                 watch.other_cancel.as_deref(),
-                watch.followed.get(&id).map(|f| f.state.as_str()),
                 row,
                 order,
             );
@@ -1558,7 +1560,6 @@ fn judge_check(
                     cancel: cancel.as_ref(),
                     order,
                     fault_cancel: watch.fault_cancel.as_ref(),
-                    other_cancel: watch.other_cancel.is_some(),
                 },
             )?;
             let facts = followed_facts(
@@ -1804,7 +1805,7 @@ pub fn run_activities(project: &Path, run_id: &str) -> R<Vec<judge::Activity>> {
 
 /// What [`attempt_checks`] judges one followed attempt by, beside the store: its run and agent, the family its turn
 /// falls back to, the role's markers, the developer's result-file check (`None` for another role), the attempt's cancel
-/// and its order against F's CancelRun (DC-S2-EVIDENCE (6)), F itself and whether another cancel stopped the run.
+/// and its order against the run's CancelRun (DC-S2-EVIDENCE (6), S2D2-RCA-006) and F itself.
 pub struct AttemptScope<'a> {
     pub run_id: &'a str,
     pub agent: &'a str,
@@ -1815,7 +1816,6 @@ pub struct AttemptScope<'a> {
     pub cancel: Option<&'a Cancel>,
     pub order: CancelOrder,
     pub fault_cancel: Option<&'a Fault>,
-    pub other_cancel: bool,
 }
 
 /// One followed attempt as [`attempt_checks`] read and judged it: its committed public parts, its raw logs (family,
@@ -1904,14 +1904,13 @@ pub fn judge_attempt(
     let mut checks = Vec::new();
     // Judged under F only when F's CancelRun covers this attempt (DC-S2-EVIDENCE (6)).
     let fault = matches!(scope.cancel, Some(Cancel::Fault(_)));
-    let other_cancel = scope.other_cancel;
     let no_part_before_f = turn::no_part_before_fault(
         &f.attempt,
         &log,
         &parts,
         scope.fault_cancel.filter(|_| fault),
     );
-    let output = agent_output_class(scope.cancel, other_cancel, &f.state);
+    let output = agent_output_class(scope.cancel);
     let mut push = |name: &'static str, class: Class, result: Result<(), String>| {
         checks.push((name, class, result));
     };
@@ -2464,34 +2463,41 @@ pub fn template_cancel(fault: Option<&Fault>, other: Option<&str>) -> Option<Can
 }
 
 /// The cancel one attempt row of the normal run carries in its facts: judge_check's one mapping, for followed and
-/// unfollowed rows alike. The second value notes an attempt whose order against F's CancelRun the facts left open.
+/// unfollowed rows alike. The second value notes an attempt whose order against the run's CancelRun the facts left
+/// open.
 ///
-/// With F, DC-S2-EVIDENCE (6) "F 的作用域" from product facts only (S2C-R-501): F covers an attempt exactly when F's
-/// CancelRun cancelled it. The attempt whose raw log holds F is F's own and covered. Another attempt whose terminal
-/// `attempt.moved` committed before F's `run.cancel_requested` event, and which that command therefore did not mark
+/// From product facts only, never from the driver's last observed state (S2C-R-501; S2D2-RCA-006: that state may be
+/// stale). With F, DC-S2-EVIDENCE (6) "F 的作用域": F covers an attempt exactly when F's CancelRun cancelled it; the
+/// attempt whose raw log holds F is F's own and covered. Without F, the driver's other-reason CancelRun (the cancel
+/// trigger, a staffing refusal or the deadline) is ordered the same way. An attempt whose terminal `attempt.moved`
+/// committed before the CancelRun's `run.cancel_requested` event, and which that command therefore did not mark
 /// (`cancel_requested` 0; hoh-core persistence/commands.rs marks the run's attempts not yet ended in the same
-/// transaction), had ended: `Cancel::AfterEnd` with F as its record, judged by the table like any turn (the PASS
-/// precondition, rows (a)-(g)). When the facts cannot establish that order the attempt stays covered (fail closed) and
-/// the note says why. Without F, the other-reason CancelRun is a record after an end the driver observed
-/// (`observed_state`), else the turn's cancel.
+/// transaction), had ended: `Cancel::AfterEnd` with the CancelRun as its record, judged by the table like any turn
+/// (the PASS precondition, rows (a)-(g)). Otherwise the CancelRun covers it (F, else the turn's own cancel
+/// `Cancel::Other`); when the facts cannot establish the order it stays covered (fail closed) and the note says why.
 pub fn attempt_cancel(
     fault: Option<&Fault>,
     other: Option<&str>,
-    observed_state: Option<&str>,
     row: &Value,
     order: CancelOrder,
 ) -> (Option<Cancel>, Option<String>) {
-    let Some(f) = fault else {
-        if matches!(observed_state, Some("SETTLED" | "FAILED")) {
-            // Normal CancelRun after this attempt's end is retained as a record without manufacturing its terminal.
-            return (other.map(|why| Cancel::AfterEnd(why.to_owned())), None);
+    let (covered, which, record) = match (fault, other) {
+        (Some(f), _) if row["attempt_id"] == f.attempt.as_str() => {
+            return (Some(Cancel::Fault(f.clone())), None);
         }
-        return (template_cancel(None, other), None);
+        (Some(f), _) => (
+            Cancel::Fault(f.clone()),
+            "the fault CancelRun",
+            format!("after {}", f.cite()),
+        ),
+        (None, Some(why)) => (
+            Cancel::Other(why.to_owned()),
+            "the driver's CancelRun",
+            format!("({why})"),
+        ),
+        (None, None) => return (None, None),
     };
-    let covered = Some(Cancel::Fault(f.clone()));
-    if row["attempt_id"] == f.attempt.as_str() {
-        return (covered, None);
-    }
+    let covered = Some(covered);
     let ended = matches!(
         row["state"].as_str(),
         Some("SETTLED" | "FAILED" | "CANCELLED")
@@ -2501,8 +2507,7 @@ pub fn attempt_cancel(
             if row["cancel_requested"].as_i64() == Some(0) {
                 (
                     Some(Cancel::AfterEnd(format!(
-                        "ended at seq {terminal}, before the fault CancelRun at seq {cancel} after {}",
-                        f.cite()
+                        "ended at seq {terminal}, before {which} at seq {cancel} {record}"
                     ))),
                     None,
                 )
@@ -2510,8 +2515,8 @@ pub fn attempt_cancel(
                 (
                     covered,
                     Some(format!(
-                        "ended at seq {terminal} before the fault CancelRun at seq {cancel}, but cancel_requested is \
-                         {}: order not established, covered",
+                        "ended at seq {terminal} before {which} at seq {cancel}, but cancel_requested is {}: order \
+                         not established, covered",
                         row["cancel_requested"]
                     )),
                 )
@@ -2528,24 +2533,19 @@ pub fn attempt_cancel(
         ),
         (_, None) => (
             covered,
-            Some(
-                "no run.cancel_requested event of the fault CancelRun: order not established, covered"
-                    .to_owned(),
-            ),
+            Some(format!(
+                "no run.cancel_requested event of {which}: order not established, covered"
+            )),
         ),
     }
 }
 
 /// The class of an attempt's assertions that need the agent's output (markers, tool pairs, the result file): after F
-/// when F's CancelRun covers the attempt, or when another cancel stopped the run before the attempt ended.
-pub fn agent_output_class(
-    cancel: Option<&Cancel>,
-    other_cancel: bool,
-    observed_state: &str,
-) -> Class {
-    let fault = matches!(cancel, Some(Cancel::Fault(_)));
-    let unsettled = observed_state != "SETTLED" && observed_state != "FAILED";
-    if fault || (other_cancel && unsettled) {
+/// when the run's CancelRun covers the attempt ([`attempt_cancel`]: F's, or the driver's other-reason one that stopped
+/// it before its end), else a fact before it. The product's order decides, never the driver's last observed state
+/// (S2D2-RCA-006).
+pub fn agent_output_class(cancel: Option<&Cancel>) -> Class {
+    if matches!(cancel, Some(Cancel::Fault(_) | Cancel::Other(_))) {
         Class::NeedsAgentOutputAfterF
     } else {
         Class::PreFFact
@@ -2566,18 +2566,43 @@ pub fn terminal_seq(project: &Path, attempt: &str) -> R<Option<i64>> {
         .as_i64())
 }
 
-/// The seq of the run's `run.cancel_requested` event committed by the driver's fault CancelRun (host_io::cancel's
-/// command ids `c-t01405-fault-<n>`, named in the event's payload), if any.
-pub fn fault_cancel_seq(project: &Path, run_id: &str) -> R<Option<i64>> {
+/// The seq of the run's first `run.cancel_requested` event committed by a CancelRun of the driver tagged one of `tags`
+/// (host_io::cancel's command ids `c-<tag>-<n>`, named in the event's payload), if any.
+pub fn driver_cancel_seq(project: &Path, run_id: &str, tags: &[&str]) -> R<Option<i64>> {
+    let named = tags
+        .iter()
+        .map(|tag| {
+            format!(
+                "json_extract(payload_json, '$.command_id') LIKE {}",
+                quoted(&format!("c-{tag}-%"))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
     Ok(rows(
         project,
         &format!(
-            "SELECT min(seq) AS s FROM events WHERE run_id = {} AND kind = 'run.cancel_requested' \
-        AND json_extract(payload_json, '$.command_id') LIKE 'c-t01405-fault-%'",
+            "SELECT min(seq) AS s FROM events WHERE run_id = {} AND kind = 'run.cancel_requested' AND ({named})",
             quoted(run_id)
         ),
     )?[0]["s"]
         .as_i64())
+}
+
+/// The seq of the run's `run.cancel_requested` event committed by the driver's fault CancelRun (tag `t01405-fault`).
+pub fn fault_cancel_seq(project: &Path, run_id: &str) -> R<Option<i64>> {
+    driver_cancel_seq(project, run_id, &["t01405-fault"])
+}
+
+/// The seq of the run's `run.cancel_requested` event committed by the driver's other-reason CancelRun of the normal run
+/// ([`follow`]'s tags: the cancel trigger `t01405-done`, a staffing refusal `t01405-staffing`, the deadline
+/// `t01405-late`).
+pub fn other_cancel_seq(project: &Path, run_id: &str) -> R<Option<i64>> {
+    driver_cancel_seq(
+        project,
+        run_id,
+        &["t01405-done", "t01405-staffing", "t01405-late"],
+    )
 }
 
 /// Whether an attempt's own raw log has content, and the name of the first file that has (the facts
@@ -2712,8 +2737,7 @@ mod tests {
             cancel_seq: s,
         };
         let row = |id: &str, state: &str, marked: i64| json!({"attempt_id": id, "pid": 7, "state": state, "cancel_requested": marked});
-        let map =
-            |r: &Value, o: CancelOrder| attempt_cancel(Some(&f), None, r["state"].as_str(), r, o);
+        let map = |r: &Value, o: CancelOrder| attempt_cancel(Some(&f), None, r, o);
         let fault = Some(Cancel::Fault(f.clone()));
         // F's own attempt, whenever it ended.
         for o in [
@@ -2771,36 +2795,15 @@ mod tests {
                 "{r}: {note:?}"
             );
         }
-        // Without F: the other-reason CancelRun is a record after an end the driver saw, else the turn's cancel.
-        let other = |state: Option<&str>| {
-            attempt_cancel(
-                None,
-                Some("the three turns SETTLED"),
-                state,
-                &row("A-dev-1", "SETTLED", 0),
-                CancelOrder::default(),
-            )
-        };
+        // Without F the other-reason CancelRun is ordered by the same product facts (S2D2-RCA-006, its own test).
+        let other =
+            |r: &Value, o: CancelOrder| attempt_cancel(None, Some("the three turns SETTLED"), r, o);
+        assert!(matches!(
+            other(&row("A-dev-1", "SETTLED", 0), order(Some(10), Some(50))),
+            (Some(Cancel::AfterEnd(_)), None)
+        ));
         assert_eq!(
-            other(Some("SETTLED")),
-            (
-                Some(Cancel::AfterEnd("the three turns SETTLED".into())),
-                None
-            )
-        );
-        assert_eq!(
-            other(Some("FAILED")),
-            (
-                Some(Cancel::AfterEnd("the three turns SETTLED".into())),
-                None
-            )
-        );
-        assert_eq!(
-            other(Some("RUNNING")),
-            (Some(Cancel::Other("the three turns SETTLED".into())), None)
-        );
-        assert_eq!(
-            other(None),
+            other(&row("A-dev-1", "CANCELLED", 1), order(Some(60), Some(50))),
             (Some(Cancel::Other("the three turns SETTLED".into())), None)
         );
         assert_eq!(template_cancel(Some(&f), Some("x")), fault);
@@ -2808,7 +2811,8 @@ mod tests {
 
     /// S2D2-RCA-006: without F, the other-reason CancelRun's scope comes from the product's own events as F's does, never
     /// from the driver's last observed state (stale: run 2's Pi QA attempt reached its terminal at seq 596, the round
-    /// closed at 829 and the driver's CancelRun committed at 838, while the driver had last seen it RUNNING).
+    /// closed at 829 and the driver's CancelRun committed at 838, while the driver had last seen it RUNNING; the observed
+    /// state is no input of the mapping any more).
     #[test]
     fn s2d1_006_without_a_fault_the_cancel_scope_is_the_products_order_not_the_observed_state() {
         let why = "the first verification round closed";
@@ -2817,11 +2821,10 @@ mod tests {
             terminal_seq: t,
             cancel_seq: c,
         };
-        // The RCA's case: ended at 596, the driver's CancelRun at 838, the driver last saw RUNNING.
+        // The RCA's case: ended at 596, the driver's CancelRun at 838.
         let (cancel, note) = attempt_cancel(
             None,
             Some(why),
-            Some("RUNNING"),
             &row("SETTLED", 0),
             order(Some(596), Some(838)),
         );
@@ -2833,61 +2836,44 @@ mod tests {
             ),
             other => panic!("the RCA's case: {other:?}"),
         }
-        // A stale SETTLED never makes an attempt the CancelRun cancelled a record after its end.
-        for observed in [Some("SETTLED"), Some("FAILED"), Some("RUNNING"), None] {
-            assert_eq!(
-                attempt_cancel(
-                    None,
-                    Some(why),
-                    observed,
-                    &row("CANCELLED", 1),
-                    order(Some(900), Some(838))
-                ),
-                (Some(Cancel::Other(why.into())), None),
-                "{observed:?}"
-            );
-            assert_eq!(
-                attempt_cancel(
-                    None,
-                    Some(why),
-                    observed,
-                    &row("RUNNING", 1),
-                    order(None, Some(838))
-                ),
-                (Some(Cancel::Other(why.into())), None),
-                "{observed:?}"
-            );
-            // Order not established from the facts: the turn's cancel (fail closed), and the note says why.
-            for (r, o, needle) in [
-                (
-                    row("SETTLED", 1),
-                    order(Some(596), Some(838)),
-                    "cancel_requested",
-                ),
-                (row("SETTLED", 0), order(None, Some(838)), "attempt.moved"),
-                (
-                    row("SETTLED", 0),
-                    order(Some(596), None),
-                    "run.cancel_requested",
-                ),
-            ] {
-                let (cancel, note) = attempt_cancel(None, Some(why), observed, &r, o);
-                assert_eq!(cancel, Some(Cancel::Other(why.into())), "{observed:?} {r}");
-                assert!(
-                    note.as_deref().is_some_and(|n| n.contains(needle)),
-                    "{observed:?} {r}: {note:?}"
-                );
-            }
-        }
-        // No cancel at all: none.
+        // Cancelled by it: ended after it, or not ended at all.
         assert_eq!(
             attempt_cancel(
                 None,
-                None,
-                Some("RUNNING"),
-                &row("SETTLED", 0),
-                order(Some(596), None)
+                Some(why),
+                &row("CANCELLED", 1),
+                order(Some(900), Some(838))
             ),
+            (Some(Cancel::Other(why.into())), None)
+        );
+        assert_eq!(
+            attempt_cancel(None, Some(why), &row("RUNNING", 1), order(None, Some(838))),
+            (Some(Cancel::Other(why.into())), None)
+        );
+        // Order not established from the facts: the turn's cancel (fail closed), and the note says why.
+        for (r, o, needle) in [
+            (
+                row("SETTLED", 1),
+                order(Some(596), Some(838)),
+                "cancel_requested",
+            ),
+            (row("SETTLED", 0), order(None, Some(838)), "attempt.moved"),
+            (
+                row("SETTLED", 0),
+                order(Some(596), None),
+                "run.cancel_requested",
+            ),
+        ] {
+            let (cancel, note) = attempt_cancel(None, Some(why), &r, o);
+            assert_eq!(cancel, Some(Cancel::Other(why.into())), "{r}");
+            assert!(
+                note.as_deref().is_some_and(|n| n.contains(needle)),
+                "{r}: {note:?}"
+            );
+        }
+        // No cancel at all: none.
+        assert_eq!(
+            attempt_cancel(None, None, &row("SETTLED", 0), order(Some(596), None)),
             (None, None)
         );
     }
@@ -2900,23 +2886,12 @@ mod tests {
         let after_end =
             Cancel::AfterEnd("ended at seq 596, before the driver's CancelRun at seq 838".into());
         let other = Cancel::Other("the first verification round closed".into());
-        for observed in ["RUNNING", "SETTLED", "FAILED", ""] {
-            assert_eq!(
-                agent_output_class(Some(&after_end), true, observed),
-                Class::PreFFact,
-                "{observed}"
-            );
-            assert_eq!(
-                agent_output_class(Some(&other), true, observed),
-                Class::NeedsAgentOutputAfterF,
-                "{observed}"
-            );
-            assert_eq!(
-                agent_output_class(None, false, observed),
-                Class::PreFFact,
-                "{observed}"
-            );
-        }
+        assert_eq!(agent_output_class(Some(&after_end)), Class::PreFFact);
+        assert_eq!(
+            agent_output_class(Some(&other)),
+            Class::NeedsAgentOutputAfterF
+        );
+        assert_eq!(agent_output_class(None), Class::PreFFact);
     }
 
     #[tokio::test]
