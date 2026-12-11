@@ -18,6 +18,7 @@ QA_ARGV=['test','-p','hoh-app','--locked','--test','verification_live','--','--i
 FAKE_CARGO=r"""import json,os,subprocess,sys
 args=sys.argv[1:]
 facts={'fd9_open':os.path.exists('/proc/self/fd/9'),'path_head':os.environ.get('PATH','').split(':')[:2],
+       'path':os.environ.get('PATH','').split(':'),
        'tmpdir':os.environ.get('TMPDIR'),'names':sorted(k for k in os.environ if k.startswith(('HOH_AGENT_SNAPSHOT','PI_','NODE_','DISABLE_','CODEX_MANAGED_','LD_'))),
        'hoh':sorted(k for k in os.environ if k.startswith('HOH_'))}
 with open(os.environ['CALLS'],'a') as f:f.write(json.dumps({'argv':args,'env':{k:v for k,v in os.environ.items() if k.startswith('HOH_LIVE')},'facts':facts})+'\n')
@@ -703,6 +704,29 @@ class AdapterLiveS2d0(Harness):
         self.assertIn('HOH_A\nB',record['env_removed_hoh'])
         blob=(self.ev/'agent-snapshot.json').read_text()+(self.ev/'test-results.jsonl').read_text()+p.stdout+p.stderr
         self.assertNotIn('VALUE-NL',blob,'names only, never values')
+
+class AdapterLiveS2d1(Harness):
+    """S2-d1 (S2D2-RCA-002, docs/adr/ADR-045.md decision 2 as CR-061 amends it): E-live's PATH is the snapshot's two
+    directories, then the inherited PATH without the repository's own development tool directories
+    (.hoh-dev/{venv,runtime/node,tooling}/bin under the repository the script runs from, which the development shell's
+    env.sh puts first): their entries are removed, every other entry stays in its order, and the removed entries are
+    recorded in agent-snapshot.json."""
+    def test_014_05_s2d1_002_e_live_path_drops_the_repositorys_own_dev_entries_and_records_them(self):
+        dev=[self.root/'.hoh-dev'/d for d in ('venv/bin','runtime/node/bin','tooling/bin')]
+        # Near misses stay: the venv itself, a sibling, another repository's venv, a relative spelling.
+        near=[self.root/'.hoh-dev/venv',self.root/'.hoh-dev/venv/bin2',self.root/'other/.hoh-dev/venv/bin']
+        for d in dev+near:d.mkdir(parents=True)
+        inherited=[str(dev[0]),str(self.bin),str(near[0]),str(dev[1])+'/',str(self.tools),str(near[1]),
+                   '.hoh-dev/tooling/bin',str(dev[2]),str(near[2]),'',str(dev[0])]
+        removed=[str(dev[0]),str(dev[1])+'/',str(dev[2]),str(dev[0])]
+        kept=[e for e in inherited if e not in removed]
+        p,_,_=self.run_script(env={'PATH':':'.join(inherited)},verdicts=QA_BLOCKED)
+        self.assertEqual(p.returncode,3,p.stderr)
+        calls=self.all_calls();self.assertEqual(len(calls),8)
+        for call in calls:
+            self.assertEqual(call['facts']['path'],[str(self.snap/'bin'),str(self.snap/'node/bin')]+kept)
+        record=json.loads((self.ev/'agent-snapshot.json').read_text())
+        self.assertEqual(record['path_removed'],removed)
 
 # Appended to the stand-in cargo: the scenario FAKE_HOLD names (its directory is FAKE_HOLD_DIR) reports that it runs,
 # with its TMPDIR, its ignored INT/QUIT and its stdin. On release or cooperative TERM it writes into its TMPDIR
