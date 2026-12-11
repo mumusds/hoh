@@ -824,8 +824,13 @@ async fn finish(
         stdout: identity(&stdout),
         stderr: identity(&stderr),
     };
-    let spawned =
-        Process::spawn_with_stdin(command(), config, &hoh_core::spawn::Direct::plain(), stdin);
+    let spawned = Process::spawn_with_stdin(
+        command(),
+        config,
+        &hoh_core::spawn::Direct::plain(),
+        stdin,
+        None,
+    );
     let (exit_code, timed_out, command_started) = match spawned {
         Ok(mut process) => {
             // An adoption that failed leaves the command outside the attempt's cgroup: it must not run (M3LD-01).

@@ -2884,7 +2884,14 @@ fn codex_sandbox_check_in(launcher: &Path, env: &ProbeEnv, base: &Path) -> Sandb
                 ("CODEX_HOME", codex_home.as_os_str()),
                 ("HOME", home.as_os_str()),
             ];
-            match logged(launcher, &args, env, true, &vars) {
+            match logged(
+                launcher,
+                &args,
+                env,
+                true,
+                &vars,
+                Some(crate::process::AGENT_HOH_KEEP),
+            ) {
                 Err(ProbeError::TimedOut { .. }) => {
                     SandboxCheck::Unknown("the check timed out".to_owned())
                 }
@@ -3436,13 +3443,26 @@ fn run_ok(program: &Path, args: &[&str], env: &ProbeEnv) -> Result<Captured, Pro
 
 /// Run a probe command with no stdin in its own process group; kill the group if it outlives the timeout.
 fn run(program: &Path, args: &[&str], env: &ProbeEnv) -> Result<Captured, ProbeError> {
-    logged(program, args, env, false, &[])
+    logged(
+        program,
+        args,
+        env,
+        false,
+        &[],
+        Some(crate::process::AGENT_HOH_KEEP),
+    )
 }
 
 /// Run a native status command (no model call) as [`run`] does, keeping stdout and stderr: some CLIs write their
-/// conclusion to stderr (`codex login status`).
-pub fn run_status(program: &Path, args: &[&str], env: &ProbeEnv) -> Result<Captured, ProbeError> {
-    logged(program, args, env, true, &[])
+/// conclusion to stderr (`codex login status`). Agent callers pass `Some(crate::process::AGENT_HOH_KEEP)`;
+/// non-agent tools use `None` to retain their original inheritance.
+pub fn run_status(
+    program: &Path,
+    args: &[&str],
+    env: &ProbeEnv,
+    inherited_hoh: Option<&[&str]>,
+) -> Result<Captured, ProbeError> {
+    logged(program, args, env, true, &[], inherited_hoh)
 }
 
 /// [`capture`], written down in `env.log`; `vars` are set for the command on top of the probe's environment.
@@ -3452,9 +3472,10 @@ fn logged(
     env: &ProbeEnv,
     stderr: bool,
     vars: &[(&str, &OsStr)],
+    inherited_hoh: Option<&[&str]>,
 ) -> Result<Captured, ProbeError> {
     let started = Instant::now();
-    let result = capture(program, args, env, stderr, vars);
+    let result = capture(program, args, env, stderr, vars, inherited_hoh);
     if let Some(log) = &env.log
         && let Ok(mut records) = log.lock()
     {
@@ -3475,6 +3496,7 @@ fn capture(
     env: &ProbeEnv,
     keep_stderr: bool,
     vars: &[(&str, &OsStr)],
+    inherited_hoh: Option<&[&str]>,
 ) -> Result<Captured, ProbeError> {
     let failed = |detail: String| ProbeError::Failed {
         argv: argv(program, args),
@@ -3496,8 +3518,10 @@ fn capture(
     let at = program.parent().unwrap_or(program);
     let spawn = || {
         between("spawning", at);
+        let mut command = Command::new(program);
+        crate::process::prepare_environment(&mut command, inherited_hoh);
         env.spawner.helper(
-            Command::new(program)
+            command
                 .args(args)
                 .env("PATH", &env.path)
                 .envs(vars.iter().copied())
@@ -3927,7 +3951,12 @@ mod tests {
             "sleep 30 < /dev/null > /dev/null 2>&1 & echo $! > '{0}.tmp' && mv '{0}.tmp' '{0}'; echo v",
             member.display()
         );
-        let out = run_status(Path::new("/bin/sh"), &["-c", &script], &env)?;
+        let out = run_status(
+            Path::new("/bin/sh"),
+            &["-c", &script],
+            &env,
+            Some(crate::process::AGENT_HOH_KEEP),
+        )?;
         assert!(out.status.success(), "{:?}", out.status);
         let pid: i32 = std::fs::read_to_string(&member)?.trim().parse()?;
         // Gone, or a zombie its new parent has not reaped yet: its exit is done either way.
@@ -5511,7 +5540,14 @@ mod tests {
             } else {
                 beyond.clone()
             };
-            match logged(sh, &["-c", &script], &env, keep_stderr, &[]) {
+            match logged(
+                sh,
+                &["-c", &script],
+                &env,
+                keep_stderr,
+                &[],
+                Some(crate::process::AGENT_HOH_KEEP),
+            ) {
                 Err(ProbeError::Failed { detail, .. }) => {
                     assert!(detail.contains("more output"), "{detail}")
                 }
@@ -6892,7 +6928,12 @@ mod tests {
             // The wait for its output fails once the command has written its pid.
             POLL_FAILS.with(|f| *f.borrow_mut() = Some(pidfile.clone()));
             let started = Instant::now();
-            let result = run_status(Path::new("/bin/sh"), &["-c", &script], &env);
+            let result = run_status(
+                Path::new("/bin/sh"),
+                &["-c", &script],
+                &env,
+                Some(crate::process::AGENT_HOH_KEEP),
+            );
             POLL_FAILS.with(|f| *f.borrow_mut() = None);
             assert!(
                 matches!(
@@ -6938,7 +6979,7 @@ mod tests {
             cancel: None,
             spawner: hoh_core::spawn::Direct::shared(),
         };
-        let result = run_status(&launcher, &[], &env);
+        let result = run_status(&launcher, &[], &env, Some(crate::process::AGENT_HOH_KEEP));
         let pid = std::fs::read_to_string(&pidfile)?.trim().parse::<u32>()?;
         // A look that fails is not "gone" (M2T07R-1050).
         let left = !gone(pid);

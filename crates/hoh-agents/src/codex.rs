@@ -911,11 +911,16 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
         .args(&args)
         .envs(gate.env.iter().map(|(k, v)| (k, v)))
         .current_dir(&turn.launch.cwd);
-    let mut process =
-        crate::process::Process::spawn(command, config, &*turn.spawner).map_err(|e| Refused {
-            code: "SPAWN".to_owned(),
-            detail: e.to_string(),
-        })?;
+    let mut process = crate::process::Process::spawn(
+        command,
+        config,
+        &*turn.spawner,
+        Some(crate::process::AGENT_HOH_KEEP),
+    )
+    .map_err(|e| Refused {
+        code: "SPAWN".to_owned(),
+        detail: e.to_string(),
+    })?;
     let pid = process.pid();
     let (open, opened) = oneshot::channel::<()>();
     let cancel = std::sync::Arc::new(tokio::sync::Notify::new());

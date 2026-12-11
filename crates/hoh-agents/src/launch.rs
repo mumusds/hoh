@@ -31,8 +31,13 @@ pub enum Facts {
 }
 
 /// The stdout of `launcher args`, which must succeed.
-pub fn stdout_of(launcher: &Path, args: &[&str], env: &ProbeEnv) -> Result<String, String> {
-    let out = probe::run_status(launcher, args, env).map_err(|e| e.to_string())?;
+pub fn stdout_of(
+    launcher: &Path,
+    args: &[&str],
+    env: &ProbeEnv,
+    inherited_hoh: Option<&[&str]>,
+) -> Result<String, String> {
+    let out = probe::run_status(launcher, args, env, inherited_hoh).map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!(
             "{} {} exited with {}",
@@ -48,16 +53,31 @@ pub fn stdout_of(launcher: &Path, args: &[&str], env: &ProbeEnv) -> Result<Strin
 pub fn read(agent: Agent, launcher: &Path, env: &ProbeEnv) -> Result<Facts, String> {
     Ok(match agent {
         Agent::Claude => Facts::Claude {
-            help: stdout_of(launcher, &["--help"], env)?,
+            help: stdout_of(
+                launcher,
+                &["--help"],
+                env,
+                Some(crate::process::AGENT_HOH_KEEP),
+            )?,
         },
         Agent::Codex => {
             // The transports `codex --help` lists, read as the probe reads them (M1R-03); app-server's schema names the
             // methods of both directions, and the adapter uses it only if they have everything a turn uses, as the probe
             // decides (M1T07R-15, M1R-04).
-            let top = stdout_of(launcher, &["--help"], env)?;
+            let top = stdout_of(
+                launcher,
+                &["--help"],
+                env,
+                Some(crate::process::AGENT_HOH_KEEP),
+            )?;
             let listed = |name: &str| crate::adapter::lists_command(&top, name);
             let app_server_help = match listed("app-server") {
-                true => Some(stdout_of(launcher, &["app-server", "--help"], env)?),
+                true => Some(stdout_of(
+                    launcher,
+                    &["app-server", "--help"],
+                    env,
+                    Some(crate::process::AGENT_HOH_KEEP),
+                )?),
                 false => None,
             };
             // An App Server that cannot start on stdio is not used whatever its schema says, so its schema is not asked
@@ -80,8 +100,19 @@ pub fn read(agent: Agent, launcher: &Path, env: &ProbeEnv) -> Result<Facts, Stri
             // Without an exec subcommand the exec fallback has no help, so it cannot start (codex::exec_args).
             let (exec_help, exec_resume_help) = match listed("exec") {
                 true => (
-                    stdout_of(launcher, &["exec", "--help"], env)?,
-                    stdout_of(launcher, &["exec", "resume", "--help"], env).ok(),
+                    stdout_of(
+                        launcher,
+                        &["exec", "--help"],
+                        env,
+                        Some(crate::process::AGENT_HOH_KEEP),
+                    )?,
+                    stdout_of(
+                        launcher,
+                        &["exec", "resume", "--help"],
+                        env,
+                        Some(crate::process::AGENT_HOH_KEEP),
+                    )
+                    .ok(),
                 ),
                 false => (String::new(), None),
             };
@@ -95,7 +126,12 @@ pub fn read(agent: Agent, launcher: &Path, env: &ProbeEnv) -> Result<Facts, Stri
             }
         }
         Agent::Pi => Facts::Pi {
-            help: stdout_of(launcher, &["--help"], env)?,
+            help: stdout_of(
+                launcher,
+                &["--help"],
+                env,
+                Some(crate::process::AGENT_HOH_KEEP),
+            )?,
         },
     })
 }

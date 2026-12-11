@@ -430,7 +430,12 @@ fn probe_capture_strips_inherited_hoh() -> R {
         cancel: None,
         spawner: observer.clone(),
     };
-    let result = probe::run_status(&fake(dir.path())?, &["--version"], &env);
+    let result = probe::run_status(
+        &fake(dir.path())?,
+        &["--version"],
+        &env,
+        Some(hoh_agents::process::AGENT_HOH_KEEP),
+    );
     assert!(result.is_err(), "fake must refuse");
     assert_eq!(observer.calls.load(Ordering::SeqCst), 1);
     Ok(())

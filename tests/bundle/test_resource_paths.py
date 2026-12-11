@@ -5,12 +5,20 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# Include every bare development-tool/contract filename, including nested schemas and SQL assets.
+DEV_FILENAMES = {"BUNDLE-MANIFEST.json", "KIT_VERSION"}
+DEV_FILENAMES.update(path.name for folder in ("tools", "contracts")
+                     for path in (ROOT / folder).rglob("*")
+                     if path.is_file() and "__pycache__" not in path.parts)
 DEV_PATH = re.compile(
     r"(?<![\w/-])(?:"
     r"CONTRACT(?:\.md)?(?![\w-])|AGENTS\.md|CLAUDE\.md|LAUNCH_PROMPT\.md|RESUME_PROMPT\.md|goal\.md|"
     r"\.hoh-dev(?:/[\w./*-]*)?|"
     r"(?:docs|contracts|tools|scripts|crates|research|tests)/[\w./*-]*|"
-    r"resources/(?:templates|prompts)/[\w./*-]*"
+    r"resources/(?:templates|prompts)/[\w./*-]*|"
+    r"(?:ADR|CR)-\d+|"
+    + "(?:" + "|".join(re.escape(name) for name in sorted(DEV_FILENAMES, key=lambda name: (-len(name), name)))
+    + r")(?![\w.-])"
     r")"
 )
 

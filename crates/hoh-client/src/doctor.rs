@@ -76,7 +76,7 @@ fn tool(name: &str, env: &ProbeEnv, minimum: Option<(u64, u64)>) -> Tool {
         };
     };
     // Only a version known to be too old is incompatible; one that cannot be read is unknown (M1T07R-03).
-    let (version, unread) = match probe::run_status(&path, &["--version"], env) {
+    let (version, unread) = match probe::run_status(&path, &["--version"], env, None) {
         Ok(out) if out.status.success() => (
             String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -124,16 +124,21 @@ fn tool(name: &str, env: &ProbeEnv, minimum: Option<(u64, u64)>) -> Tool {
 /// The three plugins and whether `pi list --no-approve` lists them (ADR-015 decision 6).
 fn plugins(pi: Option<&str>, env: &ProbeEnv) -> Vec<Plugin> {
     let listed = pi.and_then(|launcher| {
-        probe::run_status(Path::new(launcher), &["list", "--no-approve"], env)
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| {
-                format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                )
-            })
+        probe::run_status(
+            Path::new(launcher),
+            &["list", "--no-approve"],
+            env,
+            Some(hoh_agents::process::AGENT_HOH_KEEP),
+        )
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
     });
     let config: Value = serde_json::from_str(PLUGINS).unwrap_or(Value::Null);
     config["plugins"]

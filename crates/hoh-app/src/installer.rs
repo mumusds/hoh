@@ -102,7 +102,8 @@ fn systemctl(program: &Path, args: &[&str], path: &OsStr) -> Result<String, Stri
     };
     let mut argv = vec!["--user"];
     argv.extend_from_slice(args);
-    let out = hoh_agents::probe::run_status(program, &argv, &env).map_err(|e| e.to_string())?;
+    let out =
+        hoh_agents::probe::run_status(program, &argv, &env, None).map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {

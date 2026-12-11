@@ -1895,7 +1895,12 @@ fn a_status_command_is_captured_on_both_streams_and_bounded() -> R {
     let log: RunLog = Default::default();
     let mut env = env_for(&dir);
     env.log = Some(log.clone());
-    let out = run_status(&path, &["login", "status"], &env)?;
+    let out = run_status(
+        &path,
+        &["login", "status"],
+        &env,
+        Some(hoh_agents::process::AGENT_HOH_KEEP),
+    )?;
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(out.stdout, b"out-text\n");
     assert_eq!(out.stderr, b"err-text\n");
@@ -1911,7 +1916,12 @@ fn a_status_command_is_captured_on_both_streams_and_bounded() -> R {
     )?;
     env.timeout = Duration::from_millis(500);
     let started = std::time::Instant::now();
-    let hung = run_status(&slow, &["login", "status"], &env);
+    let hung = run_status(
+        &slow,
+        &["login", "status"],
+        &env,
+        Some(hoh_agents::process::AGENT_HOH_KEEP),
+    );
     assert!(matches!(hung, Err(ProbeError::TimedOut { .. })), "{hung:?}");
     assert!(
         started.elapsed() < Duration::from_secs(5),
@@ -1971,7 +1981,12 @@ fn output_held_open_past_the_limit_by_an_escaped_helper_times_out() -> R {
     env.timeout = Duration::from_secs(2);
     env.log = Some(log.clone());
     let started = std::time::Instant::now();
-    let held = run_status(&path, &["login", "status"], &env);
+    let held = run_status(
+        &path,
+        &["login", "status"],
+        &env,
+        Some(hoh_agents::process::AGENT_HOH_KEEP),
+    );
     let took = started.elapsed();
     // Its group, only while the helper that wrote this is still the process of that number.
     if let Ok(stat) = std::fs::read(&pidfile) {
@@ -2027,7 +2042,12 @@ fn a_shared_deadline_bounds_commands_run_one_after_another() -> R {
     env.deadline = Some(started + Duration::from_secs(1));
     let log: RunLog = Default::default();
     env.log = Some(log.clone());
-    let first = run_status(&slow, &["login", "status"], &env);
+    let first = run_status(
+        &slow,
+        &["login", "status"],
+        &env,
+        Some(hoh_agents::process::AGENT_HOH_KEEP),
+    );
     assert!(
         matches!(
             first,
@@ -2040,7 +2060,12 @@ fn a_shared_deadline_bounds_commands_run_one_after_another() -> R {
     );
     // Once the deadline has passed, a command is not started at all, and says so (M1T07R-08).
     for _ in 0..2 {
-        let late = run_status(&slow, &["login", "status"], &env);
+        let late = run_status(
+            &slow,
+            &["login", "status"],
+            &env,
+            Some(hoh_agents::process::AGENT_HOH_KEEP),
+        );
         assert!(
             matches!(late, Err(ProbeError::NotStarted { .. })),
             "{late:?}"
@@ -2077,7 +2102,12 @@ fn a_busy_launcher_is_not_started_past_the_shared_deadline() -> R {
     env.log = Some(log.clone());
     let started = std::time::Instant::now();
     env.deadline = Some(started + Duration::from_millis(300));
-    let result = run_status(&path, &["login", "status"], &env);
+    let result = run_status(
+        &path,
+        &["login", "status"],
+        &env,
+        Some(hoh_agents::process::AGENT_HOH_KEEP),
+    );
     let took = started.elapsed();
     release.join().map_err(|_| "release thread")?;
     assert!(

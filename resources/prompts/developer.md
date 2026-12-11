@@ -59,7 +59,7 @@
 - issues：剩余风险、已知限制、未运行检查、范围外发现，每项含severity与证据路径。
 - status：COMPLETED=候选已冻结且自测记录完整（不代表accepted）；FAILED=修复上限后仍无法实现；BLOCKED=缺写租约、规格、认证或工具等前提；INCOMPLETE=预算耗尽，写出续跑点与工作区状态。
 
-## 在HoH Runtime中运行（ADR-028）
+## 在HoH Runtime中运行
 - 任务上下文开头的身份头给出run_id、task_id、attempt_id、role、role_epoch、输出文件与自测记录目录；每个输出逐项一致。
 - TaskResult写成输出文件的一行JSON（每行一个对象），最后一条TaskResult形态的行决定结果；它无效或缺失时需要纠正。
 - 给出COMPLETED之前提交全部改动：Runtime在COMPLETED之后冻结工作区的HEAD（spec、环境描述与检查计划一并绑定）；未提交或未跟踪的文件使冻结被拒，计一次纠正。candidate_id写null即可。

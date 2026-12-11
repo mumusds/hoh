@@ -80,7 +80,12 @@ pub(super) async fn run(
     let (stdout, stderr) = logs(turn);
     let mut command = Command::new(&turn.launch.program);
     command.args(&args).current_dir(&turn.launch.cwd);
-    let mut process = match Process::spawn(command, config(turn), &*turn.spawner) {
+    let mut process = match Process::spawn(
+        command,
+        config(turn),
+        &*turn.spawner,
+        Some(crate::process::AGENT_HOH_KEEP),
+    ) {
         Ok(p) => p,
         Err(e) => {
             finish(
