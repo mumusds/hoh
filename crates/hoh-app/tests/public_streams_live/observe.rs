@@ -300,8 +300,12 @@ impl Observation {
         self.exec_identity(Identity::read(root, image.path, "watcher"));
     }
 
-    /// The exec-time read's identity of the root's first K1 exe.
+    /// The exec-time read's identity of the root's first K1 exe. An empty cmdline is the moment of the execve when the
+    /// kernel shows the new exe before it has set the new argument area: no identity yet, the next read takes it.
     fn exec_identity(&mut self, identity: Identity) {
+        if identity.cmdline.is_empty() {
+            return;
+        }
         self.k1_seen = true;
         self.identity = Some(identity);
     }
