@@ -388,7 +388,15 @@ static KEYS: LazyLock<BTreeMap<String, Result<std::sync::Arc<keys::Table>, Strin
 
 /// The reviewed keys of `family` (embedded, sha256-checked, parsed), or why they cannot be read.
 pub fn family_keys(family: &Family) -> Result<keys::Table, String> {
-    resolve(&family.reviewed_keys).and_then(keys::Table::parse)
+    let keys = resolve(&family.reviewed_keys).and_then(keys::Table::parse)?;
+    // ADR-043 decision 3: an authorization and its reviewed table name the same family.
+    if keys.family != family.id {
+        return Err(format!(
+            "{} names family {}, not {}",
+            family.reviewed_keys.path, keys.family, family.id
+        ));
+    }
+    Ok(keys)
 }
 
 /// The reviewed keys of this build's family `id`: what the runtime guard of a channel granted for it checks every

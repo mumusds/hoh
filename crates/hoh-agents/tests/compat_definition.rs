@@ -138,8 +138,9 @@ fn expected_outside_src(workspace: &Path) -> Result<BTreeSet<String>, Box<dyn st
     )?;
     out.extend(
         protocol
-            .into_iter()
-            .filter(|name| name.ends_with("/known-frames.json")),
+            .iter()
+            .filter(|name| name.ends_with("/known-frames.json"))
+            .cloned(),
     );
     let table: serde_json::Value =
         serde_json::from_slice(&std::fs::read(workspace.join(FAMILIES))?)?;
@@ -158,6 +159,31 @@ fn expected_outside_src(workspace: &Path) -> Result<BTreeSet<String>, Box<dyn st
             }
         }
     }
+    // ADR-043 decision 2 / CR049-208: new unregistered family definitions must fail, even when no table entry
+    // refers to them. Keep the on-disk walk independent of the embedded definition list. A reference recording
+    // remains a reference, not a product embedding: collect paths from the whole table, not only embedded members.
+    let mut named = BTreeSet::new();
+    let mut pending = vec![&table];
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::Object(object) => {
+                if let Some(path) = object.get("path").and_then(serde_json::Value::as_str) {
+                    named.insert(path);
+                }
+                pending.extend(object.values());
+            }
+            serde_json::Value::Array(values) => pending.extend(values),
+            _ => {}
+        }
+    }
+    let unreferenced: Vec<&String> = protocol
+        .iter()
+        .filter(|name| name.starts_with("tests/fixtures/protocol/families/"))
+        .filter(|name| !named.contains(name.as_str()))
+        .collect();
+    if !unreferenced.is_empty() {
+        return Err(format!("unreferenced family definitions: {unreferenced:?}").into());
+    }
     Ok(out)
 }
 
@@ -175,6 +201,27 @@ fn test_027_01_low12_definition_refuses_unreferenced_family_files() -> R {
         .expect_err("an unreferenced family definition must be refused")
         .to_string();
     assert!(why.contains(extra), "{why}");
+    Ok(())
+}
+
+/// A table-named recording is already registered, but ADR-043 keeps recording originals out of product embeddings.
+#[test]
+fn test_027_01_low12_definition_keeps_named_recordings_out_of_embeddings() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("low12-recording-")
+        .tempdir()?;
+    let protocol = dir.path().join("tests/fixtures/protocol");
+    std::fs::create_dir_all(protocol.join("families/reference"))?;
+    let recording = "tests/fixtures/protocol/families/reference/recording.json";
+    std::fs::write(dir.path().join(recording), "{}")?;
+    let mut table: serde_json::Value =
+        serde_json::from_slice(hoh_agents::compat::embedded(FAMILIES).ok_or("embedded families")?)?;
+    table["families"][0]["reference_versions"][0]["recordings"]
+        .as_array_mut()
+        .ok_or("recordings")?
+        .push(serde_json::json!({"path": recording, "sha256": sha256(b"{}")}));
+    std::fs::write(protocol.join("families.json"), serde_json::to_vec(&table)?)?;
+    assert!(!expected_outside_src(dir.path())?.contains(recording));
     Ok(())
 }
 
