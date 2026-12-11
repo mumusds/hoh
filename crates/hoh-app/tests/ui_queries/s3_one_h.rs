@@ -2463,7 +2463,7 @@ const STORE_NEGATIVES: [(&str, &str); 5] = [
 ];
 
 /// The original six-entry table, used on both sides of the port boundary.
-fn other_store_access(body: &str) -> Vec<String> {
+pub(super) fn other_store_access(body: &str) -> Vec<String> {
     let mut wrong = Vec::new();
     for other in [
         ".store",
