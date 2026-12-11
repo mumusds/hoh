@@ -13,9 +13,10 @@ use super::judge::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 /// How often the watcher reads the root's exe before its first K1 exe (S2D2-RCA-001: the identity at exec time,
@@ -25,45 +26,164 @@ pub const EXEC_POLL: Duration = Duration::from_millis(1);
 /// `/proc/<pid>/stat` and the observation set's maps).
 pub const CLOSURE_EVERY: Duration = Duration::from_millis(20);
 
-/// `(ppid, starttime)` of `pid` from `/proc/<pid>/stat`, or none when it is gone.
-pub fn stat(pid: u32) -> Option<(u32, u64)> {
-    let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let rest = hoh_agents::identity::after_command_name(&raw)?;
+/// The leftover and leak looks (`procs::processes_in`, `driver::marked`) hold this shared, one look at a time. A test of
+/// this binary that makes a non-dumpable process of this uid (a problem of any look that meets it, DC-S2D1-PROCREAD)
+/// holds it exclusively while that process lives, so no look of another test meets it. Nothing of the live check takes
+/// it exclusively.
+static LOOKS: RwLock<()> = RwLock::new(());
+
+/// A shared hold of [`LOOKS`] for one look.
+pub fn look() -> RwLockReadGuard<'static, ()> {
+    LOOKS.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The observer's reads of `/proc` (DC-S2D1-PROCREAD): a seam, so that a test can make any one of them fail;
+/// [`Procfs`] reads the kernel's.
+pub trait Reads {
+    /// The pids `/proc` lists (`Err`: the listing, or one of its entries, could not be read).
+    fn pids(&self) -> Result<Vec<u32>, String>;
+    /// The bytes of `/proc/<pid>/<file>` (stat, status, cmdline, environ, maps).
+    fn read(&self, pid: u32, file: &str) -> io::Result<Vec<u8>>;
+    /// The target of the link `/proc/<pid>/<link>` (exe, cwd).
+    fn link(&self, pid: u32, link: &str) -> io::Result<PathBuf>;
+}
+
+/// The kernel's `/proc`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Procfs;
+
+impl Reads for Procfs {
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        let mut pids = Vec::new();
+        for entry in std::fs::read_dir("/proc")
+            .map_err(|e| format!("process_observation: /proc unreadable: {e}"))?
+        {
+            let entry = entry
+                .map_err(|e| format!("process_observation: an entry of /proc unreadable: {e}"))?;
+            if let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) {
+                pids.push(pid);
+            }
+        }
+        Ok(pids)
+    }
+
+    fn read(&self, pid: u32, file: &str) -> io::Result<Vec<u8>> {
+        std::fs::read(format!("/proc/{pid}/{file}"))
+    }
+
+    fn link(&self, pid: u32, link: &str) -> io::Result<PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/{link}"))
+    }
+}
+
+/// The fields of `/proc/<pid>/stat` the observer uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    pub state: char,
+    pub ppid: u32,
+    pub start: u64,
+}
+
+/// `pid`'s stat by `reads`. Stub (fix round 2 red): none on any failure, as `stat` read it.
+pub fn stat_by(reads: &impl Reads, pid: u32) -> Result<Option<Stat>, String> {
+    let Ok(raw) = reads.read(pid, "stat") else {
+        return Ok(None);
+    };
+    let Some(rest) = hoh_agents::identity::after_command_name(&raw) else {
+        return Ok(None);
+    };
     let fields: Vec<&str> = rest.split_whitespace().collect();
     // After the command name: state(0) ppid(1) ... starttime is field 22 of the line, index 19 here.
-    Some((fields.get(1)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+    let parsed = (|| {
+        Some(Stat {
+            state: fields.first()?.chars().next()?,
+            ppid: fields.get(1)?.parse().ok()?,
+            start: fields.get(19)?.parse().ok()?,
+        })
+    })();
+    Ok(parsed)
+}
+
+/// [`stat_by`] of the kernel's `/proc`.
+pub fn stat_read(pid: u32) -> Result<Option<Stat>, String> {
+    stat_by(&Procfs, pid)
+}
+
+/// `(ppid, starttime)` of `pid` from `/proc/<pid>/stat`, or none when it is gone.
+pub fn stat(pid: u32) -> Option<(u32, u64)> {
+    stat_read(pid).ok().flatten().map(|s| (s.ppid, s.start))
+}
+
+/// Whether `pid` with `start` is alive and no zombie, by `reads`. Stub (fix round 2 red): false on any failure.
+pub fn alive_by(reads: &impl Reads, pid: u32, start: u64) -> Result<bool, String> {
+    Ok(stat_by(reads, pid)?.is_some_and(|s| s.state != 'Z' && s.start == start))
+}
+
+/// [`alive_by`] of the kernel's `/proc`.
+pub fn alive_read(pid: u32, start: u64) -> Result<bool, String> {
+    alive_by(&Procfs, pid, start)
 }
 
 /// Whether `pid` with `start` is alive and not a zombie.
 pub fn alive(pid: u32, start: u64) -> bool {
-    let Ok(raw) = std::fs::read(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some(rest) = hoh_agents::identity::after_command_name(&raw) else {
-        return false;
-    };
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    fields.first().is_some_and(|s| *s != "Z")
-        && fields.get(19).and_then(|s| s.parse::<u64>().ok()) == Some(start)
+    alive_read(pid, start) == Ok(true)
+}
+
+/// One read of `/proc/<pid>/<what>` of the process `pid` started at `start`. Stub (fix round 2 red): `maps_read`'s
+/// rule today: none on ENOENT, ESRCH or a pid with no stat, no start time read.
+pub fn proc_read<T>(
+    reads: &impl Reads,
+    pid: u32,
+    start: u64,
+    what: &str,
+    read: io::Result<T>,
+) -> Result<Option<T>, String> {
+    const ESRCH: i32 = 3;
+    let _ = (reads, start);
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(ESRCH)
+                || stat(pid).is_none() =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(format!(
+            "process_observation: /proc/{pid}/{what} unreadable: {e}"
+        )),
+    }
+}
+
+/// Whether `pid` (started at `start`), whose `/proc` entry could not be read, may be one of this test's turns'
+/// processes. Stub (fix round 2 red): never (an unreadable process is left out today).
+pub fn may_be_ours(pid: u32, start: u64) -> Result<bool, String> {
+    let _ = (pid, start);
+    Ok(false)
 }
 
 /// `root` and every process descending from it, from one scan of /proc.
 pub fn tree(root: u32) -> Vec<u32> {
-    tree_parents(root).into_iter().map(|(pid, _)| pid).collect()
+    family_by(&Procfs, root)
+        .0
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect()
 }
 
-/// [`tree`] with each process's parent (`root`'s own included).
-pub fn tree_parents(root: u32) -> Vec<(u32, u32)> {
-    let mut parent = BTreeMap::new();
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for e in entries.flatten() {
-            if let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok())
-                && let Some((ppid, _)) = stat(pid)
-            {
-                parent.insert(pid, ppid);
+/// One scan of `/proc` by `reads`: `root` and every process descending from it, each with its stat, and the problems
+/// of the scan. Stub (fix round 2 red): `tree_parents` today: a failed listing or stat is left out, `root` is always in
+/// it.
+fn family_by(reads: &impl Reads, root: u32) -> (Vec<(u32, Stat)>, Vec<String>) {
+    let mut stats = BTreeMap::new();
+    if let Ok(pids) = reads.pids() {
+        for pid in pids {
+            if let Ok(Some(s)) = stat_by(reads, pid) {
+                stats.insert(pid, s);
             }
         }
     }
+    let parent: BTreeMap<u32, u32> = stats.iter().map(|(pid, s)| (*pid, s.ppid)).collect();
     let mut out = vec![root];
     let mut grew = true;
     while grew {
@@ -75,9 +195,16 @@ pub fn tree_parents(root: u32) -> Vec<(u32, u32)> {
             }
         }
     }
-    out.into_iter()
-        .map(|pid| (pid, parent.get(&pid).copied().unwrap_or(0)))
-        .collect()
+    let none = Stat {
+        state: '?',
+        ppid: 0,
+        start: 0,
+    };
+    let family = out
+        .into_iter()
+        .map(|pid| (pid, stats.get(&pid).copied().unwrap_or(none)))
+        .collect();
+    (family, Vec::new())
 }
 
 /// `pid`, its parent, its parent's parent, ... up to `root` (S2D2-RCA-007: the derivation chain). `Err` with the part
@@ -124,24 +251,14 @@ fn complete(cmdline: &[u8], area: Option<usize>) -> bool {
         || (cmdline[first.len()..].iter().all(|b| *b == 0) && cmdline.len() >= least)
 }
 
-/// What a sample makes of its read of `/proc/<pid>/maps` (S2D1-R-200): the kernel's bytes; none when the process has
-/// gone, its maps with it (its /proc entry gone, ENOENT; the process gone, ESRCH; or its pid no process any more); any
-/// other error is a problem of the observation, never a skip.
-fn maps_read(pid: u32, read: std::io::Result<Vec<u8>>) -> Result<Option<Vec<u8>>, String> {
-    const ESRCH: i32 = 3;
-    match read {
-        Ok(maps) => Ok(Some(maps)),
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                || e.raw_os_error() == Some(ESRCH)
-                || stat(pid).is_none() =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(format!(
-            "process_observation: /proc/{pid}/maps unreadable: {e}"
-        )),
-    }
+/// What a sample makes of its read of `/proc/<pid>/maps` (S2D1-R-200): [`proc_read`]'s.
+fn maps_read(
+    reads: &impl Reads,
+    pid: u32,
+    start: u64,
+    read: io::Result<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, String> {
+    proc_read(reads, pid, start, "maps", read)
 }
 
 /// One process of the observation set as the samples saw it (S2D2-RCA-007).
@@ -212,9 +329,16 @@ fn resolved(image: Mapped) -> Mapped {
     }
 }
 
-/// The names (and, for the two claude switches only, whether the value is `1`) of `pid`'s environment.
-fn environ_facts(pid: u32) -> Option<(Vec<String>, BTreeMap<&'static str, bool>)> {
-    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+/// The names of an environment and, for the two claude switches only, whether the value is `1`.
+type EnvironFacts = (Vec<String>, BTreeMap<&'static str, bool>);
+
+/// The names (and, for the two claude switches only, whether the value is `1`) of `pid`'s environment, by `reads`.
+/// Stub (fix round 2 red): none on any failure, as `environ_facts` read it.
+fn environ_by(reads: &impl Reads, pid: u32, start: u64) -> Result<Option<EnvironFacts>, String> {
+    let _ = start;
+    let Ok(raw) = reads.read(pid, "environ") else {
+        return Ok(None);
+    };
     let mut names = Vec::new();
     let mut switches = BTreeMap::new();
     for entry in raw.split(|b| *b == 0).filter(|e| !e.is_empty()) {
@@ -230,22 +354,34 @@ fn environ_facts(pid: u32) -> Option<(Vec<String>, BTreeMap<&'static str, bool>)
         }
         names.push(name);
     }
-    Some((names, switches))
+    Ok(Some((names, switches)))
 }
 
 impl Observation {
     /// One sample of `root`'s tree. `agent` selects the neutralisation facts read; `gate` is the hoh binary under test
     /// (`canonicalize(CARGO_BIN_EXE_hoh)`, never the host's own exe, S2D-R-401).
     pub fn sample(&mut self, root: u32, agent: &str, classes: &Classes, gate: &Path) {
-        let family = tree_parents(root);
-        let parents: BTreeMap<u32, u32> = family.iter().copied().collect();
+        self.sample_by(&Procfs, root, agent, classes, gate);
+    }
+
+    /// [`Observation::sample`] by `reads`.
+    pub fn sample_by(
+        &mut self,
+        reads: &impl Reads,
+        root: u32,
+        agent: &str,
+        classes: &Classes,
+        gate: &Path,
+    ) {
+        let (family, _) = family_by(reads, root);
+        let parents: BTreeMap<u32, u32> = family.iter().map(|(pid, s)| (*pid, s.ppid)).collect();
         let mut any = false;
-        for (pid, ppid) in family {
-            let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
+        for (pid, Stat { ppid, start, .. }) in family {
+            let Ok(link) = reads.link(pid, "exe") else {
                 continue;
             };
             any = true;
-            let argv0 = std::fs::read(format!("/proc/{pid}/cmdline")).ok().map(|c| {
+            let argv0 = reads.read(pid, "cmdline").ok().map(|c| {
                 String::from_utf8_lossy(c.split(|b| *b == 0).next().unwrap_or_default())
                     .into_owned()
             });
@@ -286,10 +422,12 @@ impl Observation {
                 // closure sample that reaches the K1 exe first would take it under another name, S2D2-RCA-001).
                 if exe_class == Ok(ExeClass::K1) && !self.k1_seen && !self.exec_time {
                     self.k1_seen = true;
-                    self.identity = Some(Identity::read(pid, exe.clone(), "sample"));
+                    self.identity = Identity::read_by(reads, pid, start, exe.clone(), "sample")
+                        .ok()
+                        .flatten();
                 }
                 if exe_class == Ok(ExeClass::K1)
-                    && let Some((names, switches)) = environ_facts(pid)
+                    && let Ok(Some((names, switches))) = environ_by(reads, pid, start)
                 {
                     if agent == "claude" {
                         let both = switches.len() == 2 && switches.values().all(|v| *v);
@@ -305,7 +443,7 @@ impl Observation {
                 }
             }
             let mut images = vec![(exe_image, exe_class.clone())];
-            match maps_read(pid, std::fs::read(format!("/proc/{pid}/maps"))) {
+            match maps_read(reads, pid, start, reads.read(pid, "maps")) {
                 Ok(maps) => images.extend(
                     executable_maps(maps.unwrap_or_default())
                         .into_iter()
@@ -315,11 +453,7 @@ impl Observation {
                             (m, class)
                         }),
                 ),
-                Err(problem) => {
-                    if !self.problems.contains(&problem) {
-                        self.problems.push(problem);
-                    }
-                }
+                Err(problem) => self.problem(problem),
             }
             for (image, class) in images {
                 if !image.deleted && image.path == gate {
@@ -352,7 +486,20 @@ impl Observation {
     /// One exec-time read of the root (S2D2-RCA-001): at its first K1 exe, the identity with the cmdline as the kernel
     /// shows it then, before the program can rewrite its title. The gate's own image is not K1.
     pub fn exec_poll(&mut self, root: u32, agent: &str, classes: &Classes, gate: &Path) {
-        let Ok(link) = std::fs::read_link(format!("/proc/{root}/exe")) else {
+        self.exec_poll_by(&Procfs, root, agent, classes, gate);
+    }
+
+    /// [`Observation::exec_poll`] by `reads`.
+    pub fn exec_poll_by(
+        &mut self,
+        reads: &impl Reads,
+        root: u32,
+        agent: &str,
+        classes: &Classes,
+        gate: &Path,
+    ) {
+        let start = self.expected.map_or(0, |(_, start)| start);
+        let Ok(link) = reads.link(root, "exe") else {
             return;
         };
         let image = resolved(image_name(&link));
@@ -362,7 +509,16 @@ impl Observation {
         {
             return;
         }
-        self.exec_identity(Identity::read(root, image.path, "watcher"));
+        if let Ok(Some(identity)) = Identity::read_by(reads, root, start, image.path, "watcher") {
+            self.exec_identity(identity);
+        }
+    }
+
+    /// Push `problem` unless the observation has it already (a sample every 20 ms meets the same one again).
+    fn problem(&mut self, problem: String) {
+        if !self.problems.contains(&problem) {
+            self.problems.push(problem);
+        }
     }
 
     /// The exec-time read's identity of the root's first K1 exe, taken only from a complete argument area
@@ -538,15 +694,23 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// `pid`'s cmdline and start time now, its exe `exe` as just read.
-    pub fn read(pid: u32, exe: PathBuf, by: &'static str) -> Identity {
-        Identity {
+    /// `pid`'s cmdline and start time now, its exe `exe` as just read, by `reads`. Stub (fix round 2 red): as
+    /// `Identity::read` today: the start time read again, an unreadable cmdline empty.
+    pub fn read_by(
+        reads: &impl Reads,
+        pid: u32,
+        start: u64,
+        exe: PathBuf,
+        by: &'static str,
+    ) -> Result<Option<Identity>, String> {
+        let _ = start;
+        Ok(Some(Identity {
             by,
             pid,
-            start: stat(pid).map(|(_, s)| s),
+            start: stat_by(reads, pid)?.map(|s| s.start),
             exe,
-            cmdline: std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default(),
-        }
+            cmdline: reads.read(pid, "cmdline").unwrap_or_default(),
+        }))
     }
 
     /// The cmdline's NUL-separated fields (the kernel ends the last with a NUL).
@@ -786,6 +950,19 @@ impl Watcher {
         gate: &Path,
         area: Option<usize>,
     ) -> Watcher {
+        Watcher::start_by(Procfs, root, start, agent, classes, gate, area)
+    }
+
+    /// [`Watcher::start`] by `reads`.
+    pub fn start_by(
+        reads: impl Reads + Send + 'static,
+        root: u32,
+        start: u64,
+        agent: &str,
+        classes: &Classes,
+        gate: &Path,
+        area: Option<usize>,
+    ) -> Watcher {
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
         let (flag, done, agent, classes, gate) = (
@@ -803,12 +980,12 @@ impl Watcher {
                 ..Observation::default()
             };
             let mut next = Instant::now();
-            while !flag.load(Ordering::SeqCst) && alive(root, start) {
+            while !flag.load(Ordering::SeqCst) && alive_by(&reads, root, start) == Ok(true) {
                 if !o.k1_seen {
-                    o.exec_poll(root, &agent, &classes, &gate);
+                    o.exec_poll_by(&reads, root, &agent, &classes, &gate);
                 }
                 if Instant::now() >= next {
-                    o.sample(root, &agent, &classes, &gate);
+                    o.sample_by(&reads, root, &agent, &classes, &gate);
                     next = Instant::now() + CLOSURE_EVERY;
                 }
                 std::thread::sleep(if o.k1_seen { CLOSURE_EVERY } else { EXEC_POLL });
@@ -913,7 +1090,7 @@ pub fn merge_user_config_derived(rows: impl IntoIterator<Item = (String, Value)>
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// S2D2-RCA-010: a deleted image is recorded as deleted, never hashed at whatever its path holds now.
@@ -1348,12 +1525,19 @@ mod tests {
     }
 
     /// S2D1-R-200: a failed read of a process's maps is a problem of the observation unless the process has gone (its
-    /// maps went with it); never a silent skip.
+    /// maps went with it); never a silent skip. Fix round 2 (S2D1-R-401): a pid with no stat after the error is no proof
+    /// that the error was the process's end.
     #[test]
     fn s2d1_fix1_200_a_maps_read_error_is_a_problem_unless_the_process_has_gone() {
         use std::io::{Error, ErrorKind};
         let me = std::process::id();
-        let denied = maps_read(me, Err(Error::from(ErrorKind::PermissionDenied)));
+        let start = stat_read(me).unwrap().unwrap().start;
+        let denied = maps_read(
+            &Procfs,
+            me,
+            start,
+            Err(Error::from(ErrorKind::PermissionDenied)),
+        );
         assert!(
             denied
                 .as_ref()
@@ -1361,21 +1545,34 @@ mod tests {
                     && p.contains(&format!("/proc/{me}/maps"))),
             "{denied:?}"
         );
-        assert!(maps_read(me, Err(Error::other("a read cut short"))).is_err());
-        // The process gone: its /proc entry (ENOENT) or the process (ESRCH), or any error once its pid is no process.
+        assert!(maps_read(&Procfs, me, start, Err(Error::other("a read cut short"))).is_err());
+        // The process gone: its /proc entry (ENOENT) or the process (ESRCH).
         assert_eq!(
-            maps_read(me, Err(Error::from(ErrorKind::NotFound))),
+            maps_read(&Procfs, me, start, Err(Error::from(ErrorKind::NotFound))),
             Ok(None)
         );
-        assert_eq!(maps_read(me, Err(Error::from_raw_os_error(3))), Ok(None));
+        assert_eq!(
+            maps_read(&Procfs, me, start, Err(Error::from_raw_os_error(3))),
+            Ok(None)
+        );
         let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         let gone = ended.id();
+        let gone_start = stat_read(gone).unwrap().unwrap().start;
         ended.wait().unwrap();
-        assert_eq!(
-            maps_read(gone, Err(Error::from(ErrorKind::PermissionDenied))),
-            Ok(None)
+        // Fix round 2 (S2D1-R-401): EACCES of a pid that has no stat afterwards stays a problem (was `Ok(None)`).
+        assert!(
+            maps_read(
+                &Procfs,
+                gone,
+                gone_start,
+                Err(Error::from(ErrorKind::PermissionDenied))
+            )
+            .is_err()
         );
-        assert_eq!(maps_read(me, Ok(b"x".to_vec())), Ok(Some(b"x".to_vec())));
+        assert_eq!(
+            maps_read(&Procfs, me, start, Ok(b"x".to_vec())),
+            Ok(Some(b"x".to_vec()))
+        );
     }
 
     /// The E2' inputs of the RCA's Pi turn that hold (S2D2-RCA-001): the title-rewritten cmdline of `attempts.pid` (its
@@ -2092,6 +2289,526 @@ mod tests {
             o.images.keys().all(|(_, c)| c == "K2" || c == "K4b"),
             "{:?}",
             o.images
+        );
+    }
+
+    /// The kernel's /proc but for the reads named here (DC-S2D1-PROCREAD's reader seam): `(pid, file)` -> the errno
+    /// it answers instead, or the bytes; `listing` makes the listing of /proc fail with that problem.
+    #[derive(Debug, Default)]
+    struct Faulty {
+        errors: BTreeMap<(u32, String), i32>,
+        bytes: BTreeMap<(u32, String), Vec<u8>>,
+        listing: Option<String>,
+    }
+
+    impl Faulty {
+        fn error(pid: u32, file: &str, errno: i32) -> Faulty {
+            Faulty {
+                errors: [((pid, file.to_owned()), errno)].into(),
+                ..Faulty::default()
+            }
+        }
+
+        fn bytes(pid: u32, file: &str, bytes: &[u8]) -> Faulty {
+            Faulty {
+                bytes: [((pid, file.to_owned()), bytes.to_vec())].into(),
+                ..Faulty::default()
+            }
+        }
+    }
+
+    impl Reads for Faulty {
+        fn pids(&self) -> Result<Vec<u32>, String> {
+            match &self.listing {
+                Some(problem) => Err(problem.clone()),
+                None => Procfs.pids(),
+            }
+        }
+
+        fn read(&self, pid: u32, file: &str) -> io::Result<Vec<u8>> {
+            if let Some(errno) = self.errors.get(&(pid, file.to_owned())) {
+                return Err(io::Error::from_raw_os_error(*errno));
+            }
+            if let Some(bytes) = self.bytes.get(&(pid, file.to_owned())) {
+                return Ok(bytes.clone());
+            }
+            Procfs.read(pid, file)
+        }
+
+        fn link(&self, pid: u32, link: &str) -> io::Result<PathBuf> {
+            if let Some(errno) = self.errors.get(&(pid, link.to_owned())) {
+                return Err(io::Error::from_raw_os_error(*errno));
+            }
+            Procfs.link(pid, link)
+        }
+    }
+
+    const EPERM: i32 = 1;
+    const ENOENT: i32 = 2;
+    const ESRCH: i32 = 3;
+    const EIO: i32 = 5;
+    const EACCES: i32 = 13;
+
+    /// The python3 that makes itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`: its /proc exe, maps, environ and cwd
+    /// answer EACCES to this uid, as ssh-agent's do), says `ready <prctl's result>` and waits on its stdin.
+    const NONDUMPABLE: &str = "import ctypes, sys\n\
+                               rc = ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)\n\
+                               print('ready', rc, flush=True)\n\
+                               sys.stdin.read()\n";
+
+    /// [`LOOKS`] held exclusively: no look of another test runs while this test's non-dumpable process lives (drop
+    /// it after the process is reaped).
+    pub type Unseen = std::sync::RwLockWriteGuard<'static, ()>;
+
+    fn unseen() -> Unseen {
+        LOOKS.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A non-dumpable python3 ([`NONDUMPABLE`]) with `env` added to its environment, working in `cwd`; it ends when
+    /// the test closes its stdin. Its pid is checked unreadable (EACCES on its exe), the premise of every test using it.
+    /// [`LOOKS`] is held ([`Unseen`]) from before its start: a look of this test runs unlocked (`*_scan`).
+    pub fn nondumpable(env: &[(&str, &str)], cwd: &Path) -> (std::process::Child, Unseen) {
+        use std::io::{BufRead as _, BufReader};
+        let unseen = unseen();
+        let mut child = std::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-c", NONDUMPABLE])
+            .envs(env.iter().copied())
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready 0\n", "prctl(PR_SET_DUMPABLE, 0) failed");
+        let exe = std::fs::read_link(format!("/proc/{}/exe", child.id()));
+        assert_eq!(
+            exe.as_ref().map_err(io::Error::raw_os_error),
+            Err(Some(EACCES)),
+            "premise: a non-dumpable process's exe is unreadable to this uid"
+        );
+        (child, unseen)
+    }
+
+    /// A python3 (dumpable, `attempts.pid` of the test) whose child is a non-dumpable python3 ([`NONDUMPABLE`]):
+    /// `(root, its pid, the child's pid, LOOKS held)`. Both end when the test closes the root's stdin.
+    fn nondumpable_descendant() -> (std::process::Child, u32, u32, Unseen) {
+        use std::io::{BufRead as _, BufReader};
+        let unseen = unseen();
+        let script = "import subprocess, sys\n\
+                      c = subprocess.Popen(['/usr/bin/python3', '-I', '-c', sys.argv[1]], stdin=subprocess.PIPE, \
+                      stdout=subprocess.PIPE)\n\
+                      rc = c.stdout.readline().split()[1].decode()\n\
+                      print('ready', c.pid, rc, flush=True)\n\
+                      sys.stdin.read()\n\
+                      c.stdin.close(); c.wait()\n";
+        let mut root = std::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-c", script, NONDUMPABLE])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(root.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let fields: Vec<&str> = ready.split_whitespace().collect();
+        assert_eq!(
+            (fields.first(), fields.get(2)),
+            (Some(&"ready"), Some(&"0")),
+            "{ready:?}"
+        );
+        let child: u32 = fields[1].parse().unwrap();
+        let exe = std::fs::read_link(format!("/proc/{child}/exe"));
+        assert_eq!(
+            exe.as_ref().map_err(io::Error::raw_os_error),
+            Err(Some(EACCES)),
+            "premise: a non-dumpable process's exe is unreadable to this uid"
+        );
+        let id = root.id();
+        (root, id, child, unseen)
+    }
+
+    /// Classes under which python3 is K2 and perl is K4b (no snapshot).
+    fn s2d1_fix2_classes(snapshot: &str) -> Classes {
+        Classes {
+            snapshot: PathBuf::from(snapshot),
+            owned: Vec::new(),
+            home: PathBuf::from("/nonexistent-home"),
+            xdg_config: PathBuf::from("/nonexistent-home/.config"),
+            xdg_cache: PathBuf::from("/nonexistent-home/.cache"),
+            extensions: Vec::new(),
+        }
+    }
+
+    fn s2d1_fix2_verdict_problems(o: &Observation) -> Vec<String> {
+        o.problems(
+            "codex",
+            Path::new("/nonexistent-snapshot"),
+            Path::new("/x"),
+            Path::new("/y"),
+            &GateFacts::default(),
+        )
+    }
+
+    /// S2D1-R-300 (DC-S2D1-PROCREAD test 1): a live descendant that made itself non-dumpable answers EACCES on its exe;
+    /// the sample reports a problem naming its pid and `exe`, never drops it in silence.
+    #[test]
+    fn s2d1_fix2_300_a_non_dumpable_descendant_is_a_problem_naming_its_pid_and_exe() {
+        let (mut root, pid, child, _unseen) = nondumpable_descendant();
+        let mut o = Observation::default();
+        o.sample(
+            pid,
+            "codex",
+            &s2d1_fix2_classes("/nonexistent-snapshot"),
+            Path::new("/nonexistent-gate"),
+        );
+        drop(root.stdin.take());
+        root.wait().unwrap();
+        let named = |p: &String| p.contains(&format!("/proc/{child}/exe"));
+        assert!(o.problems.iter().any(named), "{:?}", o.problems);
+        assert!(
+            s2d1_fix2_verdict_problems(&o).iter().any(named),
+            "the verdict's problems: {:?}",
+            s2d1_fix2_verdict_problems(&o)
+        );
+        // The root itself, readable, is sampled as before.
+        assert_eq!(o.samples, 1);
+        assert!(o.procs.contains_key(&pid), "{:?}", o.procs);
+    }
+
+    /// DC-S2D1-PROCREAD test 2 (P1, P2; S2D1-R-401): the classifier's GONE is ENOENT or ESRCH, or another start time
+    /// read after the read (another process holds the pid); EACCES, EPERM, EIO are problems naming the pid, the file and
+    /// the error, also when the process has no stat right after; the stat read after it failing is that problem.
+    #[test]
+    fn s2d1_fix2_401_the_classifier_takes_only_enoent_esrch_or_another_start_time_for_gone() {
+        let me = std::process::id();
+        let start = stat_read(me).unwrap().unwrap().start;
+        let read = |errno: i32| -> io::Result<Vec<u8>> { Err(io::Error::from_raw_os_error(errno)) };
+        assert_eq!(
+            proc_read(&Procfs, me, start, "maps", read(ENOENT)),
+            Ok(None)
+        );
+        assert_eq!(proc_read(&Procfs, me, start, "maps", read(ESRCH)), Ok(None));
+        for errno in [EACCES, EPERM, EIO] {
+            let got = proc_read(&Procfs, me, start, "maps", read(errno));
+            assert!(
+                got.as_ref()
+                    .is_err_and(|p| p.starts_with("process_observation: ")
+                        && p.contains(&format!("/proc/{me}/maps"))
+                        && p.contains(&format!("os error {errno}"))),
+                "errno {errno}: {got:?}"
+            );
+        }
+        // P2: another start time after the read is another process: GONE, its error or its value not this one's.
+        assert_eq!(
+            proc_read(&Procfs, me, start + 1, "maps", read(EACCES)),
+            Ok(None)
+        );
+        assert_eq!(
+            proc_read(&Procfs, me, start + 1, "maps", Ok(b"x".to_vec())),
+            Ok(None)
+        );
+        assert_eq!(
+            proc_read(&Procfs, me, start, "maps", Ok(b"x".to_vec())),
+            Ok(Some(b"x".to_vec()))
+        );
+        // EACCES and then no stat (the process ended and was reaped): still a problem.
+        let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let gone = ended.id();
+        let gone_start = stat_read(gone).unwrap().unwrap().start;
+        ended.wait().unwrap();
+        let after = proc_read(&Procfs, gone, gone_start, "maps", read(EACCES));
+        assert!(
+            after
+                .as_ref()
+                .is_err_and(|p| p.contains(&format!("/proc/{gone}/maps"))),
+            "{after:?}"
+        );
+        // The stat read after it fails (EIO): that is the problem, for an error and for a value alike.
+        let faulty = Faulty::error(me, "stat", EIO);
+        for got in [
+            proc_read(&faulty, me, start, "maps", read(EACCES)),
+            proc_read(&faulty, me, start, "maps", Ok(b"x".to_vec())),
+        ] {
+            assert!(
+                got.as_ref()
+                    .is_err_and(|p| p.contains(&format!("/proc/{me}/stat"))),
+                "{got:?}"
+            );
+        }
+    }
+
+    /// DC-S2D1-PROCREAD test 3, audit rows 1-4 and 12: a stat read that fails other than gone, or a stat without its
+    /// fields, is a problem; `alive_by` says so instead of "not alive"; a sample whose scan cannot read the listing of
+    /// /proc or another process's stat (it may be a descendant) has that problem.
+    #[test]
+    fn s2d1_fix2_p3_a_stat_or_a_listing_that_cannot_be_read_is_a_problem() {
+        let me = std::process::id();
+        let start = stat_read(me).unwrap().unwrap().start;
+        assert_eq!(stat_by(&Faulty::error(me, "stat", ENOENT), me), Ok(None));
+        assert_eq!(stat_by(&Faulty::error(me, "stat", ESRCH), me), Ok(None));
+        for faulty in [
+            Faulty::error(me, "stat", EIO),
+            Faulty::error(me, "stat", EACCES),
+            Faulty::bytes(me, "stat", b"1 (x) R"),
+            Faulty::bytes(me, "stat", b""),
+        ] {
+            let got = stat_by(&faulty, me);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|p| p.contains(&format!("/proc/{me}/stat"))),
+                "{faulty:?}: {got:?}"
+            );
+        }
+        assert_eq!(alive_by(&Procfs, me, start), Ok(true));
+        assert_eq!(alive_by(&Procfs, me, start + 1), Ok(false));
+        assert!(alive_by(&Faulty::error(me, "stat", EIO), me, start).is_err());
+        // The scan: an unreadable listing, an unreadable stat of another process.
+        let mut child = std::process::Command::new("/usr/bin/perl")
+            .args(["-e", "<STDIN>"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let classes = s2d1_fix2_classes("/nonexistent-snapshot");
+        let gate = Path::new("/nonexistent-gate");
+        let mut listing = Observation::default();
+        listing.sample_by(
+            &Faulty {
+                listing: Some("process_observation: /proc unreadable: injected".into()),
+                ..Faulty::default()
+            },
+            pid,
+            "codex",
+            &classes,
+            gate,
+        );
+        let mut other = Observation::default();
+        other.sample_by(&Faulty::error(1, "stat", EIO), pid, "codex", &classes, gate);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(
+            listing
+                .problems
+                .iter()
+                .any(|p| p.contains("/proc unreadable: injected")),
+            "{:?}",
+            listing.problems
+        );
+        assert!(
+            other.problems.iter().any(|p| p.contains("/proc/1/stat")),
+            "{:?}",
+            other.problems
+        );
+    }
+
+    /// A perl waiting on its stdin, K1 under the snapshot /usr/bin, and its start time.
+    fn s2d1_fix2_k1_root() -> (std::process::Child, u32, u64, Classes) {
+        let child = std::process::Command::new("/usr/bin/perl")
+            .args(["-e", "<STDIN>"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = stat_read(pid).unwrap().unwrap().start;
+        (child, pid, start, s2d1_fix2_classes("/usr/bin"))
+    }
+
+    /// DC-S2D1-PROCREAD test 3, audit rows 5, 7, 9, 10, 11: the K1 root's environ unreadable, or empty while it runs,
+    /// is a problem (no switch, no NODE_OPTIONS fact from it); its cmdline unreadable records `unreadable: <kind>` as
+    /// argv0 and is a problem, so is it for the identity; the exec-time read's exe or cmdline unreadable is a problem
+    /// and takes no identity.
+    #[test]
+    fn s2d1_fix2_p3_the_roots_environ_cmdline_and_exec_time_reads_are_problems_when_unreadable() {
+        let (mut child, pid, start, classes) = s2d1_fix2_k1_root();
+        let gate = Path::new("/nonexistent-gate");
+        let sampled = |reads: &Faulty| {
+            let mut o = Observation::default();
+            o.sample_by(reads, pid, "claude", &classes, gate);
+            o
+        };
+        let denied = sampled(&Faulty::error(pid, "environ", EACCES));
+        let empty = sampled(&Faulty::bytes(pid, "environ", b""));
+        let cmdline = sampled(&Faulty::error(pid, "cmdline", EIO));
+        let polled = |reads: &Faulty| {
+            let mut o = Observation {
+                expected: Some((pid, start)),
+                exec_time: true,
+                ..Observation::default()
+            };
+            o.exec_poll_by(reads, pid, "claude", &classes, gate);
+            o
+        };
+        let exe = polled(&Faulty::error(pid, "exe", EACCES));
+        let identity = polled(&Faulty::error(pid, "cmdline", EIO));
+        let whole = polled(&Faulty::default());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let has = |o: &Observation, file: &str| {
+            o.problems
+                .iter()
+                .any(|p| p.contains(&format!("/proc/{pid}/{file}")))
+        };
+        assert!(has(&denied, "environ"), "{:?}", denied.problems);
+        assert_eq!((denied.switches, denied.node_env), (None, None));
+        assert!(has(&empty, "environ"), "{:?}", empty.problems);
+        assert_eq!((empty.switches, empty.node_env), (None, None));
+        assert!(has(&cmdline, "cmdline"), "{:?}", cmdline.problems);
+        let argv0 = cmdline.procs.get(&pid).map(|p| p.argv0.clone());
+        assert!(
+            argv0
+                .as_ref()
+                .is_some_and(|a| a.len() == 1 && a[0].starts_with("unreadable: ")),
+            "{argv0:?}"
+        );
+        assert!(has(&exe, "exe"), "{:?}", exe.problems);
+        assert!(exe.identity.is_none() && !exe.k1_seen);
+        assert!(has(&identity, "cmdline"), "{:?}", identity.problems);
+        assert!(identity.identity.is_none() && !identity.k1_seen);
+        // The same reads without a failure: the identity, no problem.
+        assert!(whole.problems.is_empty(), "{:?}", whole.problems);
+        assert_eq!(whole.identity.as_ref().map(|i| i.start), Some(Some(start)));
+    }
+
+    /// DC-S2D1-PROCREAD test 3, audit row 12: a watcher whose root's stat cannot be read ends with that problem, never
+    /// as if the root had ended.
+    #[test]
+    fn s2d1_fix2_p3_a_watcher_whose_roots_stat_cannot_be_read_ends_with_the_problem() {
+        let (mut child, pid, start, classes) = s2d1_fix2_k1_root();
+        let watcher = Watcher::start_by(
+            Faulty::error(pid, "stat", EIO),
+            pid,
+            start,
+            "claude",
+            &classes,
+            Path::new("/nonexistent-gate"),
+            None,
+        );
+        let ended = set_within(&watcher.ended(), Duration::from_secs(5));
+        let o = watcher.join();
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(ended, "the watcher ends");
+        assert!(
+            o.problems
+                .iter()
+                .any(|p| p.contains(&format!("/proc/{pid}/stat"))),
+            "{:?}",
+            o.problems
+        );
+    }
+
+    /// S2D1-R-400 (DC-S2D1-PROCREAD test 5, P5): a K2 or K4b process with a non-UTF-8 mapping, a K4a image and
+    /// config dir that are no UTF-8, an identity whose exe is no UTF-8: `json()`, `user_config_derived()` and
+    /// `Identity::json()` return the paths rendered lossy, never panic.
+    #[test]
+    fn s2d1_fix2_400_paths_that_are_no_utf8_render_lossy_in_every_record() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let (sampled, _, lib) = s2d1_fix1_200_sampled("/nonexistent-snapshot");
+        let bad = |p: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(p));
+        let mut k4a = Observation::default();
+        k4a.images.insert(
+            (
+                Mapped::new(bad(b"/h/.pi/agent/x-\xff.so"), false),
+                "K4a".to_owned(),
+            ),
+            ("0".repeat(64), Some(bad(b"/h/.pi/agent-\xfe")), vec![7]),
+        );
+        let identity = Identity {
+            by: "watcher",
+            pid: 7,
+            start: Some(9),
+            exe: bad(b"/s/snap-\xff/bin/node"),
+            cmdline: b"node\0".to_vec(),
+        };
+        let attempt = |what: &'static str, f: &dyn Fn() -> Value| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| what)
+        };
+        let records = [
+            attempt("Observation::json", &|| sampled.json()),
+            attempt("Observation::user_config_derived", &|| {
+                json!(k4a.user_config_derived("pi"))
+            }),
+            attempt("Identity::json", &|| identity.json()),
+        ];
+        let panicked: Vec<&str> = records
+            .iter()
+            .filter_map(|r| r.as_ref().err().copied())
+            .collect();
+        assert!(panicked.is_empty(), "panicked: {panicked:?}");
+        let [Ok(images), Ok(rows), Ok(identity)] = records else {
+            unreachable!()
+        };
+        let lossy = lib.to_string_lossy().into_owned();
+        assert!(
+            images["images"]
+                .as_array()
+                .is_some_and(|i| i.iter().any(|m| m["path"] == lossy.as_str())),
+            "{lossy}: {images:#}"
+        );
+        assert_eq!(rows[0]["path"], "/h/.pi/agent/x-\u{FFFD}.so", "{rows:#}");
+        assert_eq!(rows[0]["config_dir"], "/h/.pi/agent-\u{FFFD}", "{rows:#}");
+        assert_eq!(identity["exe"], "/s/snap-\u{FFFD}/bin/node", "{identity:#}");
+    }
+
+    /// S2D1-R-401 (DC-S2D1-PROCREAD test 6; agy's probe `maps_after_exit_is_ok_none=true`): a non-dumpable child's maps
+    /// read answers EACCES; the child then exits and is reaped; that read is still a problem, not "gone".
+    #[test]
+    fn s2d1_fix2_401_a_maps_read_refused_before_the_process_exits_stays_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, _unseen) = nondumpable(&[], dir.path());
+        let pid = child.id();
+        let start = stat_read(pid).unwrap().unwrap().start;
+        let refused = std::fs::read(format!("/proc/{pid}/maps"));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(
+            refused.as_ref().map_err(io::Error::raw_os_error).err(),
+            Some(Some(EACCES)),
+            "premise: the maps read is refused"
+        );
+        let got = maps_read(&Procfs, pid, start, refused);
+        assert!(
+            got.as_ref()
+                .is_err_and(|p| p.contains(&format!("/proc/{pid}/maps"))),
+            "{got:?}"
+        );
+    }
+
+    /// S2D1-R-402 (DC-S2D1-PROCREAD test 7, P6; kills RM2-B1, sample() dropping maps_read's Err): a maps read that
+    /// fails with EIO reaches the observation's problems and the verdict's.
+    #[test]
+    fn s2d1_fix2_402_sample_pushes_a_maps_read_problem_into_the_observation() {
+        let mut child = std::process::Command::new("/usr/bin/perl")
+            .args(["-e", "<STDIN>"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut o = Observation::default();
+        o.sample_by(
+            &Faulty::error(pid, "maps", EIO),
+            pid,
+            "codex",
+            &s2d1_fix2_classes("/nonexistent-snapshot"),
+            Path::new("/nonexistent-gate"),
+        );
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let named = |p: &String| p.contains(&format!("/proc/{pid}/maps"));
+        assert_eq!(
+            o.problems.iter().filter(|p| named(p)).count(),
+            1,
+            "{:?}",
+            o.problems
+        );
+        assert!(
+            s2d1_fix2_verdict_problems(&o).iter().any(named),
+            "{:?}",
+            s2d1_fix2_verdict_problems(&o)
         );
     }
 }
