@@ -6,8 +6,10 @@
 //!    invalid file before touching disk.
 //! 2. Edit only `ui.keybindings` via `toml_edit`, preserving every other byte, table, key and comment across inline
 //!    arrays, multi-line arrays and `[[ui.keybindings]]` array-of-tables forms (decision Q7).
-//! 3. Re-parse the edited text with `config::parse`, verify every field other than `ui.keybindings` equals the prior
-//!    configuration, verify `ui.keybindings` matches the intended bindings, and run the caller's keymap validator.
+//! 3. Run the caller's keymap validator on the intended bindings before the typed re-parse, so an unknown scope is
+//!    `InvalidKeymap` with that binding's action, scope and key. Then re-parse the edited text with `config::parse`
+//!    (load-time refusal of unknown values is unchanged), verify `ui.keybindings` matches the intended bindings, and
+//!    verify every other field equals the prior configuration.
 //! 4. Write to a same-directory temp file (`config.toml.ui-save.<pid>-<rand>-<seq>.tmp`) inside `.hoh/` (ensuring
 //!    `.hoh/` via `state_dir::ensure`), apply the original file mode and `fsync` the temp file; then, holding the
 //!    writers' lock, re-read the target file's digest and refuse on any mismatch with `d0` (removing the temp file and
@@ -445,6 +447,9 @@ fn verify_edited_config<E, F>(
 where
     F: FnOnce(&[Keybinding]) -> Result<(), E>,
 {
+    // Before the typed parse: an unknown scope is not in the schema, and the refusal must carry
+    // the action, the scope and the key (REQ-016). Load-time refusal stays on `config::parse`.
+    validate(intended_bindings).map_err(UiSaveError::InvalidKeymap)?;
     let new_config = parse(new_text).map_err(|err| {
         UiSaveError::VerificationFailed(format!("edited config failed to parse: {err}"))
     })?;
@@ -460,7 +465,6 @@ where
             "editing ui.keybindings altered another configuration field".to_owned(),
         ));
     }
-    validate(&new_config.ui.keybindings).map_err(UiSaveError::InvalidKeymap)?;
     Ok(new_config)
 }
 
