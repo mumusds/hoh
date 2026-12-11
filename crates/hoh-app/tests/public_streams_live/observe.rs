@@ -8,7 +8,7 @@
 
 #![allow(dead_code)]
 
-use super::judge::{Classes, ExeClass, Mapped, executable_maps};
+use super::judge::{Classes, ExeClass, Mapped, executable_maps, image_name};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -65,8 +65,8 @@ pub fn tree(root: u32) -> Vec<u32> {
 #[derive(Debug, Default)]
 pub struct Observation {
     pub samples: usize,
-    /// realpath -> (class, sha256, the pids it was seen in).
-    pub images: BTreeMap<PathBuf, (String, String, Vec<u32>)>,
+    /// realpath (or, deleted, the path as named) -> (class, sha256, the pids it was seen in).
+    pub images: BTreeMap<Mapped, (String, String, Vec<u32>)>,
     pub problems: Vec<String>,
     /// The first sample whose root exe was K1.
     pub k1_seen: bool,
@@ -83,9 +83,26 @@ fn sha256_file(path: &Path) -> String {
     hoh_core::objects::hash_file(path).map_or_else(|e| format!("unreadable: {e}"), |(sha, _)| sha)
 }
 
-/// The sha256 recorded for an image.
+/// The sha256 recorded for an image: a deleted one is not hashed (its path now holds another file or none,
+/// S2D2-RCA-010).
 pub fn image_sha256(image: &Mapped) -> String {
-    sha256_file(&image.path)
+    if image.deleted {
+        "deleted: not hashed".to_owned()
+    } else {
+        sha256_file(&image.path)
+    }
+}
+
+/// An image's realpath, unless deleted (then the path as the kernel named it: another file may be there now).
+fn resolved(image: Mapped) -> Mapped {
+    if image.deleted {
+        image
+    } else {
+        Mapped::new(
+            std::fs::canonicalize(&image.path).unwrap_or(image.path),
+            false,
+        )
+    }
 }
 
 /// The names (and, for the two claude switches only, whether the value is `1`) of `pid`'s environment.
@@ -116,11 +133,17 @@ impl Observation {
         let pids = tree(root);
         let mut any = false;
         for pid in pids {
-            let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
+            let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
                 continue;
             };
             any = true;
-            let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+            let exe_image = resolved(image_name(&link));
+            // A deleted exe is named as the kernel names it: it is never the implementation or the gate.
+            let exe = if exe_image.deleted {
+                link
+            } else {
+                exe_image.path.clone()
+            };
             if pid == root {
                 if exe == gate {
                     if self.k1_seen {
@@ -153,29 +176,25 @@ impl Observation {
                     }
                 }
             }
-            let mut images = vec![exe];
+            let mut images = vec![exe_image];
             if let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) {
-                images.extend(
-                    executable_maps(&maps)
-                        .into_iter()
-                        .map(|m| std::fs::canonicalize(&m.path).unwrap_or(m.path)),
-                );
+                images.extend(executable_maps(&maps).into_iter().map(resolved));
             }
             for image in images {
-                if image == gate {
+                if !image.deleted && image.path == gate {
                     continue;
                 }
-                let class = classes.of(&image);
+                let class = classes.of(&image.path);
                 let entry = self
                     .images
                     .entry(image.clone())
-                    .or_insert_with(|| (format!("{class:?}"), sha256_file(&image), Vec::new()));
+                    .or_insert_with(|| (format!("{class:?}"), image_sha256(&image), Vec::new()));
                 if !entry.2.contains(&pid) {
                     entry.2.push(pid);
                 }
                 if class == ExeClass::K4a {
                     self.user_config_derived
-                        .push(json!({"path": image, "pid": pid}));
+                        .push(json!({"path": image.path, "deleted": image.deleted, "pid": pid}));
                 }
             }
         }
@@ -200,16 +219,15 @@ impl Observation {
         if !self.k1_seen {
             out.push("implementation_not_observed: no exe inside the snapshot".to_owned());
         }
-        for (path, (class, _, pids)) in &self.images {
+        for (image, (class, _, pids)) in &self.images {
+            let path = format!(
+                "{}{}",
+                image.path.display(),
+                if image.deleted { " (deleted)" } else { "" }
+            );
             match class.as_str() {
-                "K0" | "K4b" => out.push(format!(
-                    "exe_unclassified: {} in {pids:?} ({class})",
-                    path.display()
-                )),
-                "K3" => out.push(format!(
-                    "agent_snapshot_escape: {} in {pids:?}",
-                    path.display()
-                )),
+                "K0" | "K4b" => out.push(format!("exe_unclassified: {path} in {pids:?} ({class})")),
+                "K3" => out.push(format!("agent_snapshot_escape: {path} in {pids:?}")),
                 _ => {}
             }
         }
@@ -249,7 +267,7 @@ impl Observation {
     pub fn json(&self) -> Value {
         json!({
             "samples": self.samples,
-            "images": self.images.iter().map(|(p, (c, s, pids))| json!({"path": p, "class": c, "sha256": s, "pids": pids}))
+            "images": self.images.iter().map(|(m, (c, s, pids))| json!({"path": m.path, "deleted": m.deleted, "class": c, "sha256": s, "pids": pids}))
                 .collect::<Vec<_>>(),
             "k1_seen": self.k1_seen,
             "identity": self.identity.as_ref().map(|(e, a)| json!({"exe": e, "argv1": a})),

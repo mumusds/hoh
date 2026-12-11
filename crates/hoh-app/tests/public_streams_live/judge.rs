@@ -719,25 +719,46 @@ impl Mapped {
     }
 }
 
-/// The image a `/proc/<pid>/exe` link names.
+/// The image a `/proc/<pid>/exe` link or a maps path field names: the kernel's ` (deleted)` mark taken off the path and
+/// kept as `deleted` (S2D2-RCA-010).
 pub fn image_name(link: &Path) -> Mapped {
-    Mapped::new(link, false)
+    use std::os::unix::ffi::OsStrExt as _;
+    match link.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(path) => Mapped::new(std::ffi::OsStr::from_bytes(path), true),
+        None => Mapped::new(link, false),
+    }
 }
 
-/// The executable, path-named mappings of a `/proc/<pid>/maps` text (permissions with `x`).
+/// The executable mappings with a path of a `/proc/<pid>/maps` text (permissions with `x`): the path is the whole field
+/// after the inode, spaces included, and the kernel's ` (deleted)` mark is `deleted` (S2D2-RCA-010).
 pub fn executable_maps(maps: &str) -> Vec<Mapped> {
     let mut out: Vec<Mapped> = maps
         .lines()
         .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let perms = fields.nth(1)?;
-            let path = fields.nth(3)?;
-            (perms.contains('x') && path.starts_with('/')).then(|| Mapped::new(path, false))
+            let (fields, path) = leading_fields(line, 5)?;
+            (fields[1].contains('x') && path.starts_with('/')).then(|| image_name(Path::new(path)))
         })
         .collect();
     out.sort();
     out.dedup();
     out
+}
+
+/// The first `n` space-separated fields of a maps line (address, permissions, offset, device, inode) and the rest of the
+/// line after the spaces that follow them (the path field, empty when there is none).
+fn leading_fields(line: &str, n: usize) -> Option<(Vec<&str>, &str)> {
+    let mut rest = line;
+    let mut fields = Vec::with_capacity(n);
+    for _ in 0..n {
+        rest = rest.trim_start_matches(' ');
+        let end = rest.find(' ').unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        fields.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    Some((fields, rest.trim_start_matches(' ')))
 }
 
 /// Decision 5: a session's `cli_version` is the snapshot's `version_line` or its `semver`, byte for byte.
