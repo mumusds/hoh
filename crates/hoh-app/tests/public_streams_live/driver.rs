@@ -1497,10 +1497,11 @@ pub async fn cancel_turn(
         observe_cleanup(&mut own, |p| super::procs::left_after(p, &sleeps, &world_of(project)).map(|left| left.is_empty()).map_err(|e| e.to_string())).await;
         if let Some(w) = watcher.take() { observation = w.join(); }
         let cleanup = own.followed.get(&attempt).and_then(|f| f.cleanup);
-        // A cleanup look that failed is a problem of the turn (audit row 28), never dropped.
-        let looks = own.followed.get(&attempt).map(|f| f.cleanup_problems.join("; ")).unwrap_or_default();
-        if !looks.is_empty() {
-            checks.push(("left_after_look", Class::ProductAction, Err(looks)));
+        // A cleanup look that failed proved nothing (audit row 28): without a later look that proved the group gone within
+        // the bound, its problems are the turn's (FAIL); with one, they are recorded (`cleanup_look_problems`).
+        let looks = own.followed.get(&attempt).map(|f| f.cleanup_problems.clone()).unwrap_or_default();
+        if !looks.is_empty() && !cleanup.is_some_and(turn::Cleanup::holds) {
+            checks.push(("left_after_look", Class::ProductAction, Err(looks.join("; "))));
         }
         let _ = drained(project).await;
         attempt_rows = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
@@ -1552,6 +1553,7 @@ pub async fn cancel_turn(
             "pid":pid,"start":start,"accepted":accepted,"answers":answers,"cancel":format!("{:?}",facts.cancel),
             "cancel_seq":judged.cancel_seq,"read_at_cancel":judged.read,
             "raw_file":facts.raw_file,"raw_log":facts.raw_log,"gone_after_ms":cleanup.and_then(|c| c.gone_after).map(|d|d.as_millis()),
+            "cleanup_look_problems":looks,
             "ladder":ladder,"reconnect":reconnected,"open_tool_had_gap":open_tool && gap,"observation":observation.json(),
             "identity":observation.identity_json("claude", &snap.implementation("claude"), &snap.node(), &gate_facts),
             "user_config_derived":observation.user_config_derived("claude")}))
@@ -1725,6 +1727,7 @@ fn judge_check(
                 "fault_scope": scope, "raw_log": wrote,
                 "pid": f.pid, "start": f.start, "before_reads": f.before.len(), "faults": f.faults.iter().map(|x| json!({"rule": x.rule.id,
                 "tag": x.rule.tag.as_str(), "at": x.at})).collect::<Vec<_>>(), "after_stop": f.after_stop, "reconnect": f.reconnect,
+                "cleanup_look_problems": f.cleanup_problems,
                 "observation": f.observation.json(), "identity": f.observation.identity_json(agent, &snap.implementation(agent),
                 &snap.node(), &observe::GateFacts::read(&observe::gate_record(project, &f.attempt), &snap.implementation(agent))),
                 "parts": parts.len(), "log": log.file_name().map(|n| n.to_string_lossy().into_owned())}));
@@ -2291,8 +2294,9 @@ pub fn judge_attempt(
             )
         }),
     );
-    // A cleanup look that failed is a problem of the attempt (audit row 28), never dropped.
-    if !f.cleanup_problems.is_empty() {
+    // A cleanup look that failed proved nothing (audit row 28): without a later look that proved the group gone within
+    // the bound, its problems are the attempt's (FAIL); with one, they are recorded (`cleanup_look_problems`).
+    if !f.cleanup_problems.is_empty() && !f.cleanup.is_some_and(turn::Cleanup::holds) {
         push(
             "left_after_look",
             Class::ProductAction,
@@ -2838,7 +2842,8 @@ pub async fn observe_cleanup(
 /// (S2C-R-304): gone within 16 s of it is proven with its delay, a group still there after 16 s is not gone, and one
 /// still there before then is sampled again. The sampling ends when every group has its proof or the 16 s passed (a
 /// group with none then is not gone), and at once without a CancelRun. Whether it ended. A look that failed is "not
-/// clear" at that sample and its problem is kept in `cleanup_problems` (once), which the judge fails (audit row 28).
+/// clear" at that sample (it proves nothing; the next sample looks again) and its problem is kept in `cleanup_problems`
+/// (once): the judge fails it unless a later look proved the group gone within the bound (audit row 28).
 pub fn cleanup_round(
     watch: &mut Watch,
     now: Instant,
@@ -4211,7 +4216,8 @@ mod tests {
     }
 
     /// DC-S2D1-PROCREAD test 3, audit row 28 (P1 wiring): a cleanup look that fails is "not gone" at that sample and
-    /// its problem is kept; the judge fails the attempt on it (`left_after_look`, a product action), never drops it.
+    /// its problem is kept; the judge fails the attempt on it (`left_after_look`, a product action) unless a later look
+    /// proved the group gone within the bound.
     #[test]
     fn s2d1_fix2_p3_a_failed_cleanup_look_is_a_problem_of_the_attempt() {
         let now = Instant::now();
@@ -4242,7 +4248,7 @@ mod tests {
             ..Followed::default()
         };
         let look = s2d1_fix2_check(&s2d1_fix2_judged(dir.path(), "R-1", &f), "left_after_look");
-        assert_eq!(look, Some((Class::ProductAction, Err(problem))));
+        assert_eq!(look, Some((Class::ProductAction, Err(problem.clone()))));
         let clean = Followed {
             attempt: "R-1/T/attempt-1".into(),
             ..Followed::default()
@@ -4253,6 +4259,36 @@ mod tests {
                 "left_after_look"
             ),
             None
+        );
+        // A later look proved the group gone within the bound: the failed looks proved nothing, they do not decide.
+        let proven = Followed {
+            attempt: "R-1/T/attempt-1".into(),
+            cleanup: Some(turn::Cleanup {
+                gone_after: Some(Duration::from_secs(1)),
+            }),
+            cleanup_problems: vec![problem.clone()],
+            ..Followed::default()
+        };
+        assert_eq!(
+            s2d1_fix2_check(
+                &s2d1_fix2_judged(dir.path(), "R-1", &proven),
+                "left_after_look"
+            ),
+            None
+        );
+        // Sampled past the bound with no proof: the failed looks are why.
+        let unproven = Followed {
+            attempt: "R-1/T/attempt-1".into(),
+            cleanup: Some(turn::Cleanup { gone_after: None }),
+            cleanup_problems: vec![problem.clone()],
+            ..Followed::default()
+        };
+        assert_eq!(
+            s2d1_fix2_check(
+                &s2d1_fix2_judged(dir.path(), "R-1", &unproven),
+                "left_after_look"
+            ),
+            Some((Class::ProductAction, Err(problem.clone())))
         );
     }
 
