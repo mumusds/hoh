@@ -1205,6 +1205,49 @@ fn test_012_03_copy_65kib_unwritable_dir_and_removed_ignore_rule() -> R {
     Ok(())
 }
 
+/// DC-T05S5A-MEM G2 (GUARD, MEM-4): `y` on an inline public message (one event, no segment) exports its public text,
+/// read again from the host at copy time: the file's bytes and sha256 are the message's; the draft and the anchors stay;
+/// no OSC or DCS byte is written.
+#[test]
+fn s5a_fix2_copy_of_an_inline_message_matches_its_public_text() -> R {
+    let fixture = Fixture::new("mouse = false\n")?;
+    let text = "内联 inline public text 第一行\nsecond line e\u{301} 结束\n".repeat(40);
+    let (block, _) = fixture.message("inline", &text)?;
+    let event = fixture
+        .events()?
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "public.message")
+        .ok_or("the message")?;
+    assert_eq!(
+        event.payload["text"].as_str(),
+        Some(text.as_str()),
+        "an inline message: {}",
+        event.payload
+    );
+    let mut tui = fixture.open("inline-copy")?;
+    tui.draft_and_list()?;
+    tui.select(&block)?;
+    tui.key(b"\r")?;
+    tui.screen_until("the body", |s| s.contains("第一行"))?;
+    let kept = tui.kept()?;
+    tui.key(b"y")?;
+    let copied = tui.screen_until("the receipt", |s| s.contains("copied to file"))?;
+    tui.same(&kept, "after the copy")?;
+    let want = sha256(text.as_bytes());
+    assert!(copied.contains(&format!("sha256 {want}")), "{copied}");
+    let files = fixture.exports()?;
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(
+        std::fs::read(&files[0])?,
+        text.as_bytes(),
+        "the public text"
+    );
+    no_osc_or_dcs(&tui.pty.output());
+    assert_eq!(tui.detach()?, Some(0));
+    Ok(())
+}
+
 /// AC-012-03: `ui.clipboard = "osc52"` is refused: at start the product client exits 78 before it draws anything;
 /// set while it runs, `y` re-reads it and refuses in place with no file. No OSC or DCS byte in either capture.
 #[test]

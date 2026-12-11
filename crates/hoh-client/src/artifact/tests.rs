@@ -968,6 +968,8 @@ fn s5a_q3_probe_reads_the_total_from_content_range() -> R {
             &[],
             br#"{"code":"ARTIFACT_NOT_FOUND","message":"gone","details":{"reason":"missing_file"}}"#,
         ),
+        // S5AF-R-205: a 206 for another range than bytes 0-0 does not give the total.
+        range_206(&sha, Some("bytes 5-9/100"), b"a"),
     ])?;
     let host = stub.host();
     assert_eq!(super::probe_length(&host, "obj", &sha)?, 100);
@@ -987,5 +989,9 @@ fn s5a_q3_probe_reads_the_total_from_content_range() -> R {
         ReaderErrorKind::UnexpectedResponse
     );
     assert_eq!(refused("missing"), ReaderErrorKind::NotFound);
+    assert_eq!(
+        refused("a Content-Range that is not bytes 0-0"),
+        ReaderErrorKind::UnexpectedResponse
+    );
     Ok(())
 }
