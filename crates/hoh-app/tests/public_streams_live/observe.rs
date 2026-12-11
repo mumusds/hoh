@@ -16,7 +16,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How often the watcher reads the root's exe before its first K1 exe (S2D2-RCA-001: the identity at exec time,
+/// before the agent's code can rewrite its arguments).
+pub const EXEC_POLL: Duration = Duration::from_millis(1);
+/// The least time between two closure samples of the watcher (S2D2-RCA-008: short processes; one sample reads every
+/// `/proc/<pid>/stat` and the observation set's maps).
+pub const CLOSURE_EVERY: Duration = Duration::from_millis(20);
 
 /// `(ppid, starttime)` of `pid` from `/proc/<pid>/stat`, or none when it is gone.
 pub fn stat(pid: u32) -> Option<(u32, u64)> {
@@ -231,6 +238,10 @@ impl Observation {
                     if agent == "pi" && names.iter().any(|n| n == "PI_MANAGED_INSTALL_ROOT") {
                         self.managed_root_seen = true;
                     }
+                    let node_env = names
+                        .iter()
+                        .any(|n| n == "NODE_OPTIONS" || n == "NODE_PATH");
+                    self.node_env = Some(self.node_env.unwrap_or(false) || node_env);
                 }
             }
             let mut images = vec![(exe_image, exe_class.clone())];
@@ -267,6 +278,23 @@ impl Observation {
         if any {
             self.samples += 1;
         }
+    }
+
+    /// One exec-time read of the root (S2D2-RCA-001): at its first K1 exe, the identity with the cmdline as the kernel
+    /// shows it then, before the program can rewrite its title. The gate's own image is not K1.
+    pub fn exec_poll(&mut self, root: u32, agent: &str, classes: &Classes, gate: &Path) {
+        let Ok(link) = std::fs::read_link(format!("/proc/{root}/exe")) else {
+            return;
+        };
+        let image = resolved(image_name(&link));
+        if image.deleted
+            || image.path == gate
+            || image_class(classes, agent, &image, None) != Ok(ExeClass::K1)
+        {
+            return;
+        }
+        self.k1_seen = true;
+        self.identity = Some(Identity::read(root, image.path, "watcher"));
     }
 
     /// Decision 1's verdict inputs: K0/K3/K4b executable mappings, no sample, no K1 exe, the implementation identity
@@ -344,8 +372,9 @@ impl Observation {
             .collect()
     }
 
-    /// Which proof of the implementation identity held (decision 1 row ①): E1 (`exe` is the implementation), E2 as the
-    /// kernel shows it (exe C''s node, argv[1] the implementation). `Err` with what was seen otherwise.
+    /// Which proof of the implementation identity held (decision 1 row ① as CR-061 amends it): E1 (`exe` is the
+    /// implementation), E2-kernel (exe C''s node, argv[1] the implementation, as the kernel shows them), else E2' (pi
+    /// only, [`e2_prime`]). `Err` with what was seen and every E2' clause that does not hold otherwise.
     pub fn proof(
         &self,
         agent: &str,
@@ -353,7 +382,6 @@ impl Observation {
         node: &Path,
         gate: &GateFacts,
     ) -> Result<Proof, String> {
-        let _ = gate;
         let Some(identity) = &self.identity else {
             return Err("no identity sample".to_owned());
         };
@@ -371,10 +399,23 @@ impl Observation {
         if identity.exe == node
             && argv1.and_then(|a| std::fs::canonicalize(a).ok()).as_deref() == Some(implementation)
         {
-            Ok(Proof::E2Kernel)
-        } else {
-            Err(seen)
+            return Ok(Proof::E2Kernel);
         }
+        e2_prime(
+            identity,
+            self.expected,
+            self.node_env,
+            gate,
+            implementation,
+            node,
+        )
+        .map(|()| Proof::E2GateRecord)
+        .map_err(|clauses| {
+            format!(
+                "{seen}: not E2-kernel, and E2' does not hold: {}",
+                clauses.join("; ")
+            )
+        })
     }
 
     /// The identity record the verdict keeps: the proof that held (or none and why), and every input of both proofs.
@@ -588,12 +629,65 @@ pub fn e2_prime(
     implementation: &Path,
     node: &Path,
 ) -> Result<(), Vec<String>> {
-    let _ = (identity, expected, node_env, gate, implementation, node);
-    Err(vec!["E2' is not implemented".to_owned()])
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut out = Vec::new();
+    match expected {
+        None => out.push("attempts.pid is not known".to_owned()),
+        Some((pid, start)) => {
+            if identity.pid != pid {
+                out.push(format!(
+                    "the sample's pid {} is not attempts.pid {pid}",
+                    identity.pid
+                ));
+            }
+            if identity.start != Some(start) {
+                out.push(format!(
+                    "the sample's start time {:?} is not {start}, attempts.pid's when the driver first saw it",
+                    identity.start
+                ));
+            }
+        }
+    }
+    if identity.exe != node {
+        out.push(format!(
+            "exe {} is not {}",
+            identity.exe.display(),
+            node.display()
+        ));
+    }
+    // The title rewrite's shape: a non-empty first field, then NUL bytes only, over at least the original
+    // [node, implementation] area (Pi 1.8.0's process.title zero-fills the whole argument area).
+    let first = identity.cmdline.iter().position(|b| *b == 0);
+    let least =
+        node.as_os_str().as_bytes().len() + 1 + implementation.as_os_str().as_bytes().len() + 1;
+    if first.is_none_or(|at| at == 0) {
+        out.push("the cmdline's first field is empty".to_owned());
+    }
+    if first.is_some_and(|at| identity.cmdline[at..].iter().any(|b| *b != 0)) {
+        out.push("the cmdline has a byte other than NUL after its first field".to_owned());
+    }
+    if identity.cmdline.len() < least {
+        out.push(format!(
+            "the cmdline has {} bytes, fewer than the {least} of [node, implementation]",
+            identity.cmdline.len()
+        ));
+    }
+    if let Err(gate) = gate.verified("E2", implementation) {
+        out.extend(gate);
+    }
+    match node_env {
+        Some(false) => {}
+        Some(true) => out.push("NODE_OPTIONS or NODE_PATH is in the root's environment".to_owned()),
+        None => out.push("the root's environment names were never read at a K1 sample".to_owned()),
+    }
+    if out.is_empty() { Ok(()) } else { Err(out) }
 }
 
-/// One attempt's observer (S2D2-RCA-001, -008): a thread that samples the observation set from the moment
-/// `attempts.pid` is known until it is stopped or the root (pid and start time) is gone, at the follow loop's cadence.
+/// One attempt's observer (S2D2-RCA-001, -008): a thread that, from the moment `attempts.pid` is known, reads the
+/// root's exe every [`EXEC_POLL`] until its first K1 exe (taking the identity there, with the cmdline as the kernel
+/// shows it then) and samples the observation set every [`CLOSURE_EVERY`], until it is stopped or the root (pid and
+/// start time) is gone. No ptrace, no signal: reads of `/proc` only. Its limit (ADR-045 decision 1): a process that
+/// starts and ends between two samples is not seen; a PASS of the closure is "no escape observed".
 #[derive(Debug)]
 pub struct Watcher {
     stop: Arc<AtomicBool>,
@@ -615,9 +709,16 @@ impl Watcher {
                 expected: Some((root, start)),
                 ..Observation::default()
             };
+            let mut next = Instant::now();
             while !flag.load(Ordering::SeqCst) && alive(root, start) {
-                o.sample(root, &agent, &classes, &gate);
-                std::thread::sleep(Duration::from_millis(250));
+                if !o.k1_seen {
+                    o.exec_poll(root, &agent, &classes, &gate);
+                }
+                if Instant::now() >= next {
+                    o.sample(root, &agent, &classes, &gate);
+                    next = Instant::now() + CLOSURE_EVERY;
+                }
+                std::thread::sleep(if o.k1_seen { CLOSURE_EVERY } else { EXEC_POLL });
             }
             o
         });
@@ -643,6 +744,18 @@ impl Watcher {
             },
         }
     }
+}
+
+impl Drop for Watcher {
+    /// A watcher dropped unjoined (an error path) stops its thread.
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The attempt's gate record (the product's `gate.jsonl` in its log directory, crates/hoh-app/src/host/product.rs).
+pub fn gate_record(project: &Path, attempt: &str) -> PathBuf {
+    hoh_core::layout::attempt_logs(project, attempt).join("gate.jsonl")
 }
 
 /// `observations.processes.user_config_derived`: row ④'s records of every `(attempt, family, observation)`, per family.
@@ -1216,13 +1329,24 @@ mod tests {
         assert_eq!(record["node_options_or_node_path"], false, "{record:#}");
         assert_eq!(record["gate"]["records"][0]["plan"], "E2", "{record:#}");
         assert_eq!(record["gate"]["driver_stat"]["ino"], stamp.1, "{record:#}");
-        // Neither held: implementation_outside_snapshot lists the E2' clauses that do not hold.
+        // Neither held: implementation_outside_snapshot lists every E2' clause that does not hold.
         let problems = prime.problems("pi", &root, &implementation, &node, &none);
         assert!(
             problems
                 .iter()
                 .any(|p| p.starts_with("implementation_outside_snapshot")
-                    && p.contains("0 verified records")
+                    && p.contains("0 verified records")),
+            "{problems:?}"
+        );
+        let mut wrong = gate.clone();
+        wrong.records[0].as_mut().unwrap()["plan"] = json!("E1");
+        wrong.stamp = None;
+        let problems = prime.problems("pi", &root, &implementation, &node, &wrong);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("implementation_outside_snapshot")
+                    && p.contains("plan")
                     && p.contains("driver's stat")),
             "{problems:?}"
         );

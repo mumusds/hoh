@@ -350,6 +350,9 @@ pub struct Followed {
     pub failure: Option<String>,
     pub cancel_requested: bool,
     pub observation: Observation,
+    /// The attempt's watcher while it runs (S2D2-RCA-001, -008); `watched` once one was started.
+    pub watcher: Option<observe::Watcher>,
+    pub watched: bool,
     /// Fault frames read before any stop, and the ones read after it (`after_stop`, never evidence).
     pub faults: Vec<Fault>,
     pub after_stop: Vec<Value>,
@@ -971,9 +974,18 @@ async fn follow(
                     f.pid = Some(pid);
                     f.start = observe::stat(pid).map(|(_, s)| s);
                 }
-                if f.state == "RUNNING" {
-                    f.observation.sample(pid, &agent, classes, gate);
+                if f.state == "RUNNING"
+                    && !f.watched
+                    && let Some(start) = f.start
+                {
+                    f.watcher = Some(observe::Watcher::start(pid, start, &agent, classes, gate));
+                    f.watched = true;
                 }
+            }
+            if f.state != "RUNNING"
+                && let Some(watcher) = f.watcher.take()
+            {
+                f.observation = watcher.join();
             }
             // A role's state for the cancel trigger: a FAILED or BLOCKED attempt stays its state, else its latest.
             let state = states.entry(role.clone()).or_insert_with(String::new);
@@ -1098,6 +1110,12 @@ async fn follow(
         super::procs::left_after(pid, &[], &world).is_ok_and(|left| left.is_empty())
     })
     .await;
+    // The watchers of the attempts still RUNNING when the loop ended.
+    for f in watch.followed.values_mut() {
+        if let Some(watcher) = f.watcher.take() {
+            f.observation = watcher.join();
+        }
+    }
     for (attempt, handle) in reconnects {
         let seen = handle.join().unwrap_or_else(
             |_| json!({"error": "the reconnect thread panicked", "not_observed": true}),
@@ -1271,6 +1289,7 @@ pub async fn cancel_turn(
         seed(project, &run_id, CANCEL_TASK, CANCEL_PROMPT)?;
         let until = Instant::now() + CANCEL_TOOL;
         let mut observation = Observation::default();
+        let mut watcher: Option<observe::Watcher> = None;
         let mut offsets = BTreeMap::new();
         let mut frames = BTreeMap::new();
         let mut sleeps = Vec::new();
@@ -1301,7 +1320,9 @@ pub async fn cancel_turn(
                 pid = a["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
                 if let Some(p) = pid {
                     start = start.or_else(|| observe::stat(p).map(|(_, s)| s));
-                    if a["state"] == "RUNNING" { observation.sample(p, "claude", classes, gate); }
+                    if a["state"] == "RUNNING" && watcher.is_none() && let Some(s) = start {
+                        watcher = Some(observe::Watcher::start(p, s, "claude", classes, gate));
+                    }
                 }
                 let native_cancel = native_cancel_seen(project, &attempt)?;
                 for fault in observed_faults(project, &attempt, "claude", &mut offsets, &mut frames) {
@@ -1356,6 +1377,7 @@ pub async fn cancel_turn(
             own.followed.insert(attempt.clone(), Followed { pid, ..Followed::default() });
         }
         observe_cleanup(&mut own, |p| super::procs::left_after(p, &sleeps, &world_of(project)).is_ok_and(|left| left.is_empty())).await;
+        if let Some(w) = watcher.take() { observation = w.join(); }
         let cleanup = own.followed.get(&attempt).and_then(|f| f.cleanup);
         let _ = drained(project).await;
         attempt_rows = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
@@ -1395,7 +1417,8 @@ pub async fn cancel_turn(
         if matches!(facts.cancel, Some(Cancel::Fault(_))) {
             checks.push(("controlled_cancel_observation", Class::NeedsAgentOutputAfterF, Err("fault arrived before controlled tool/reconnect observation".into())));
         }
-        let problems = observation.problems("claude", &snap.root, &snap.implementation("claude"), &snap.node(), &observe::GateFacts::default());
+        let gate_facts = observe::GateFacts::read(&observe::gate_record(project, &attempt), &snap.implementation("claude"));
+        let problems = observation.problems("claude", &snap.root, &snap.implementation("claude"), &snap.node(), &gate_facts);
         checks.push(("closure", Class::ProductAction, if problems.is_empty() {Ok(())} else {Err(problems.join("; "))}));
         if facts.cancel.is_some() {
             let state=rows(project,&format!("SELECT state FROM runs WHERE run_id = {}",quoted(&run_id)))?;
@@ -1407,6 +1430,7 @@ pub async fn cancel_turn(
             "cancel_seq":judged.cancel_seq,"read_at_cancel":judged.read,
             "raw_file":facts.raw_file,"raw_log":facts.raw_log,"gone_after_ms":cleanup.and_then(|c| c.gone_after).map(|d|d.as_millis()),
             "ladder":ladder,"reconnect":reconnected,"open_tool_had_gap":open_tool && gap,"observation":observation.json(),
+            "identity":observation.identity_json("claude", &snap.implementation("claude"), &snap.node(), &gate_facts),
             "user_config_derived":observation.user_config_derived("claude")}))
     }.await;
     let record = result.unwrap_or_else(|e| {
@@ -1578,7 +1602,9 @@ fn judge_check(
                 "fault_scope": scope, "raw_log": wrote,
                 "pid": f.pid, "start": f.start, "before_reads": f.before.len(), "faults": f.faults.iter().map(|x| json!({"rule": x.rule.id,
                 "tag": x.rule.tag.as_str(), "at": x.at})).collect::<Vec<_>>(), "after_stop": f.after_stop, "reconnect": f.reconnect,
-                "observation": f.observation.json(), "parts": parts.len(), "log": log.file_name().map(|n| n.to_string_lossy().into_owned())}));
+                "observation": f.observation.json(), "identity": f.observation.identity_json(agent, &snap.implementation(agent),
+                &snap.node(), &observe::GateFacts::read(&observe::gate_record(project, &f.attempt), &snap.implementation(agent))),
+                "parts": parts.len(), "log": log.file_name().map(|n| n.to_string_lossy().into_owned())}));
             // Raw evidence: the reads.
             let reads = raw.join("reads");
             std::fs::create_dir_all(&reads)?;
@@ -2107,12 +2133,15 @@ pub fn judge_attempt(
         compat_holds(manifest, snap, agent),
     );
     // 7. Neutralisation and closure.
+    let implementation = snap.implementation(agent);
+    let gate_facts =
+        observe::GateFacts::read(&observe::gate_record(project, &f.attempt), &implementation);
     let problems = f.observation.problems(
         agent,
         &snap.root,
-        &snap.implementation(agent),
+        &implementation,
         &snap.node(),
-        &observe::GateFacts::default(),
+        &gate_facts,
     );
     push(
         "closure",
