@@ -1395,7 +1395,7 @@ pub async fn cancel_turn(
         if matches!(facts.cancel, Some(Cancel::Fault(_))) {
             checks.push(("controlled_cancel_observation", Class::NeedsAgentOutputAfterF, Err("fault arrived before controlled tool/reconnect observation".into())));
         }
-        let problems = observation.problems("claude", &snap.root, &snap.implementation("claude"), &snap.node());
+        let problems = observation.problems("claude", &snap.root, &snap.implementation("claude"), &snap.node(), &observe::GateFacts::default());
         checks.push(("closure", Class::ProductAction, if problems.is_empty() {Ok(())} else {Err(problems.join("; "))}));
         if facts.cancel.is_some() {
             let state=rows(project,&format!("SELECT state FROM runs WHERE run_id = {}",quoted(&run_id)))?;
@@ -2107,9 +2107,13 @@ pub fn judge_attempt(
         compat_holds(manifest, snap, agent),
     );
     // 7. Neutralisation and closure.
-    let problems =
-        f.observation
-            .problems(agent, &snap.root, &snap.implementation(agent), &snap.node());
+    let problems = f.observation.problems(
+        agent,
+        &snap.root,
+        &snap.implementation(agent),
+        &snap.node(),
+        &observe::GateFacts::default(),
+    );
     push(
         "closure",
         Class::ProductAction,
