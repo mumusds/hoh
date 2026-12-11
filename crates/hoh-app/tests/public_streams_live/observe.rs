@@ -275,6 +275,12 @@ impl Observation {
         out
     }
 
+    /// Row ④'s records of this observation for `family`.
+    pub fn user_config_derived(&self, family: &str) -> Vec<Value> {
+        let _ = family;
+        self.user_config_derived.clone()
+    }
+
     pub fn json(&self) -> Value {
         json!({
             "samples": self.samples,
@@ -288,6 +294,18 @@ impl Observation {
             "problems": self.problems,
         })
     }
+}
+
+/// `observations.processes.user_config_derived`: row ④'s records of every `(attempt, family, observation)`, per family.
+pub fn user_config_derived_by_family(observed: &[(&str, &str, &Observation)]) -> Value {
+    let mut out = serde_json::Map::new();
+    for (_, family, o) in observed {
+        let rows = out.entry((*family).to_owned()).or_insert_with(|| json!([]));
+        if let Some(rows) = rows.as_array_mut() {
+            rows.extend(o.user_config_derived(family));
+        }
+    }
+    Value::Object(out)
 }
 
 #[cfg(test)]
@@ -359,6 +377,158 @@ mod tests {
             "{in_k1:?}"
         );
         assert_eq!(memfd(&k2), Vec::<String>::new());
+    }
+
+    /// A perl that forks a child which execs perl again under the argv[0] `s2d1-007-child`; `ready` once the child
+    /// runs. Both end when the test closes their stdin.
+    fn s2d1_007_tree() -> (std::process::Child, u32) {
+        use std::io::{BufRead as _, BufReader};
+        let script = r#"$| = 1; my $p = fork; die "fork" unless defined $p;
+            if ($p == 0) { exec { "/usr/bin/perl" } "s2d1-007-child", "-e", q{$| = 1; print "ready $$\n"; <STDIN>}; die "exec" }
+            waitpid($p, 0)"#;
+        let mut child = std::process::Command::new("/usr/bin/perl")
+            .args(["-e", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let grandchild = ready
+            .trim()
+            .strip_prefix("ready ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        (child, grandchild)
+    }
+
+    /// Row ④ (S2D2-RCA-007): `/usr/bin/perl` is K4a here (the config directory stands at `/usr/bin`).
+    fn s2d1_007_classes() -> Classes {
+        Classes {
+            snapshot: PathBuf::from("/nonexistent-snapshot"),
+            owned: Vec::new(),
+            home: PathBuf::from("/nonexistent-home"),
+            xdg_config: PathBuf::from("/usr/bin"),
+            xdg_cache: PathBuf::from("/nonexistent-home/.cache"),
+            extensions: Vec::new(),
+        }
+    }
+
+    fn s2d1_007_observed(samples: usize) -> (Observation, u32, u32) {
+        let (mut child, grandchild) = s2d1_007_tree();
+        let mut o = Observation::default();
+        for _ in 0..samples {
+            o.sample(
+                child.id(),
+                "pi",
+                &s2d1_007_classes(),
+                Path::new("/nonexistent-gate"),
+            );
+        }
+        let root = child.id();
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        (o, root, grandchild)
+    }
+
+    /// S2D2-RCA-007: one K4a row per (family, path, sha256) however many samples saw it, with its sha256, its config
+    /// directory and every process it ran in (pid, ppid, argv[0], the chain up to `attempts.pid`); and every classified
+    /// image of the observation carries the same process facts.
+    #[test]
+    fn s2d1_007_k4a_is_one_row_per_path_and_sha256_with_its_processes() {
+        let (o, root, grandchild) = s2d1_007_observed(3);
+        let rows = o.user_config_derived("pi");
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        let row = &rows[0];
+        assert_eq!(row["family"], "pi", "{row:#}");
+        assert_eq!(row["path"], "/usr/bin/perl", "{row:#}");
+        assert_eq!(row["deleted"], false, "{row:#}");
+        assert_eq!(row["config_dir"], "/usr/bin", "{row:#}");
+        assert_eq!(
+            row["sha256"],
+            json!(sha256_file(Path::new("/usr/bin/perl"))),
+            "{row:#}"
+        );
+        let processes = row["processes"].as_array().cloned().unwrap_or_default();
+        let of = |pid: u32| {
+            processes
+                .iter()
+                .find(|p| p["pid"] == pid)
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        assert_eq!(processes.len(), 2, "{row:#}");
+        assert_eq!(of(root)["chain"], json!([root]), "{row:#}");
+        assert_eq!(of(root)["argv0"], json!(["/usr/bin/perl"]), "{row:#}");
+        assert_eq!(of(grandchild)["ppid"], json!(root), "{row:#}");
+        assert_eq!(
+            of(grandchild)["chain"],
+            json!([grandchild, root]),
+            "{row:#}"
+        );
+        assert_eq!(
+            of(grandchild)["argv0"],
+            json!(["s2d1-007-child"]),
+            "{row:#}"
+        );
+        // Every classified image (libc, K2, included) names its processes with the same facts.
+        let images = o.json()["images"].as_array().cloned().unwrap_or_default();
+        assert!(images.len() > 1, "{images:#?}");
+        for image in &images {
+            let processes = image["processes"].as_array().cloned().unwrap_or_default();
+            assert!(
+                !processes.is_empty()
+                    && processes.iter().all(|p| p["pid"].is_u64()
+                        && p["ppid"].is_u64()
+                        && p["argv0"].as_array().is_some_and(|a| !a.is_empty())
+                        && p["chain"]
+                            .as_array()
+                            .is_some_and(|c| c.last() == Some(&json!(root)))),
+                "{image:#}"
+            );
+        }
+        // Row ④'s records are no longer part of each turn's observation.
+        assert!(o.json().get("user_config_derived").is_none());
+    }
+
+    /// S2D2-RCA-007: `observations.processes.user_config_derived` is per family, one row per (path, sha256) across the
+    /// family's attempts, each process naming its attempt.
+    #[test]
+    fn s2d1_007_user_config_derived_is_per_family_across_attempts() {
+        let (first, root1, _) = s2d1_007_observed(2);
+        let (second, root2, _) = s2d1_007_observed(1);
+        let all = user_config_derived_by_family(&[
+            ("a-1", "pi", &first),
+            ("a-2", "pi", &second),
+            ("a-3", "claude", &first),
+        ]);
+        let pi = all["pi"].as_array().cloned().unwrap_or_default();
+        assert_eq!(pi.len(), 1, "{all:#}");
+        let processes = pi[0]["processes"].as_array().cloned().unwrap_or_default();
+        assert_eq!(processes.len(), 4, "{all:#}");
+        assert!(
+            processes
+                .iter()
+                .any(|p| p["attempt"] == "a-1" && p["pid"] == root1),
+            "{all:#}"
+        );
+        assert!(
+            processes
+                .iter()
+                .any(|p| p["attempt"] == "a-2" && p["pid"] == root2),
+            "{all:#}"
+        );
+        let claude = all["claude"].as_array().cloned().unwrap_or_default();
+        assert_eq!(claude.len(), 1, "{all:#}");
+        assert_eq!(claude[0]["family"], "claude", "{all:#}");
+        assert_eq!(
+            all.as_object().map(serde_json::Map::len),
+            Some(2),
+            "{all:#}"
+        );
     }
 
     #[test]
