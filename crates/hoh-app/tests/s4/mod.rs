@@ -537,3 +537,54 @@ impl<'a> S4Hold<'a> {
         pty::focus_role_checked(pty, rows, cols, role, &|| self.check())
     }
 }
+
+#[cfg(test)]
+mod parked_tests {
+    use super::{R, parked, world::World};
+    use serde_json::json;
+
+    /// FLK3639-R-200 (review round 1): [`parked`] is polled while a fake appends to `parked.jsonl`, whose records carry
+    /// frames written as they are (`ensure_ascii=False`), so a snapshot can end at a page boundary inside a multibyte
+    /// character, where decoding the whole of it fails before the cut at the last LF. The bytes are cut first: the
+    /// records before the last LF are returned, and a finished line that is not UTF-8 is an error.
+    #[test]
+    fn parked_reads_only_the_records_a_fake_finished() -> R {
+        let world = World::new()?;
+        let log = world.fakes().join("parked.jsonl");
+        let first = json!({"attempt_id": "p/T/attempt-1", "gate": "hold-1"});
+        let second =
+            json!({"attempt_id": "p/T/attempt-2", "gate": "hold-2", "prompt": "中".repeat(4096)});
+        let text = format!("{first}\n{second}\n");
+        let bytes = text.as_bytes();
+        let cut = (4096..bytes.len())
+            .step_by(4096)
+            .find(|&at| std::str::from_utf8(&bytes[..at]).is_err())
+            .expect("a page boundary inside a character");
+        // Read inside the fake's write of the second record.
+        std::fs::write(&log, &bytes[..cut])?;
+        assert_eq!(
+            parked(&world)?,
+            [("p/T/attempt-1".to_owned(), first.clone())]
+                .into_iter()
+                .collect()
+        );
+        // Its write finished.
+        std::fs::write(&log, bytes)?;
+        assert_eq!(
+            parked(&world)?,
+            [
+                ("p/T/attempt-1".to_owned(), first),
+                ("p/T/attempt-2".to_owned(), second)
+            ]
+            .into_iter()
+            .collect()
+        );
+        // A finished line that is not UTF-8 is an error, never a record left out.
+        std::fs::write(
+            &log,
+            b"{\"attempt_id\":\"p/T/attempt-1\"}\n{\"attempt_id\":\"\xff\"}\n",
+        )?;
+        assert!(parked(&world).is_err());
+        Ok(())
+    }
+}

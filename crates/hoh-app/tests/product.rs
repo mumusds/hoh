@@ -4952,6 +4952,48 @@ fn received_reads_only_the_lines_the_fake_finished() -> R {
     Ok(())
 }
 
+/// FLK3639-R-200 (review round 1): the fake writes the prompt as it is (`ensure_ascii=False`), so a snapshot can end
+/// at a page boundary inside a multibyte character of the line it is writing. [`received`] reads the bytes up to the
+/// last LF and decodes only those: the lines the fake finished are messages whichever way the next one is cut (a read
+/// that decoded the whole snapshot found no line here, the finished one included), and a finished line that is not
+/// UTF-8 is an error.
+#[test]
+fn received_keeps_the_finished_lines_when_the_next_is_cut_inside_a_character() -> R {
+    let world = World::new()?;
+    let d = world.bin().join("codex.d");
+    std::fs::create_dir_all(d.join("log.7"))?;
+    std::fs::write(d.join("marker.7"), "p/T-1/attempt-1\n")?;
+    let log = d.join("log.7/received.jsonl");
+    let text = format!(
+        "{{\"method\":\"initialize\"}}\n{{\"method\":\"turn/start\",\"params\":{{\"input\":\"{}\"}}}}\n",
+        "中".repeat(4096)
+    );
+    let bytes = text.as_bytes();
+    let cut = (4096..bytes.len())
+        .step_by(4096)
+        .find(|&at| std::str::from_utf8(&bytes[..at]).is_err())
+        .expect("a page boundary inside a character");
+    // Read inside the fake's write of turn/start.
+    std::fs::write(&log, &bytes[..cut])?;
+    assert_eq!(
+        received(&world, "codex", "T-1/attempt-1", "method")?,
+        ["initialize"]
+    );
+    // Its write finished.
+    std::fs::write(&log, bytes)?;
+    assert_eq!(
+        received(&world, "codex", "T-1/attempt-1", "method")?,
+        ["initialize", "turn/start"]
+    );
+    // A finished line that is not UTF-8 is an error, never a line left out.
+    std::fs::write(
+        &log,
+        b"{\"method\":\"initialize\"}\n{\"method\":\"\xff\"}\n",
+    )?;
+    assert!(received(&world, "codex", "T-1/attempt-1", "method").is_err());
+    Ok(())
+}
+
 /// Wait until attempt `attempt_id`'s gate recorded that it verified its agent and execed it, for at most 60 s.
 async fn gate_verified(project: &Path, attempt_id: &str) -> R {
     let end = Instant::now() + Duration::from_secs(60);

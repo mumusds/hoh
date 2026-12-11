@@ -3534,4 +3534,48 @@ mod log_tests {
         assert!(world.log("turns.jsonl").is_err());
         Ok(())
     }
+
+    /// The first page boundary of `bytes` that ends inside one of its multibyte characters, as a snapshot of a fake's
+    /// write can: the kernel publishes the write page by page, and the fakes write their Chinese as it is
+    /// (`ensure_ascii=False`). None: the text has no such boundary.
+    fn cut_inside_a_character(bytes: &[u8]) -> Option<usize> {
+        (4096..bytes.len())
+            .step_by(4096)
+            .find(|&at| std::str::from_utf8(&bytes[..at]).is_err())
+    }
+
+    /// FLK3639-R-200 (review round 1): a snapshot can end inside a multibyte character, where decoding the whole of it
+    /// fails before the cut at the last LF. The bytes are cut first: the records before the last LF are returned, and a
+    /// finished line that is not UTF-8 is an error, as one that is not JSON is.
+    #[test]
+    fn log_decodes_only_what_precedes_the_last_lf() -> R {
+        let world = world()?;
+        let log = world.fakes().join("commander.jsonl");
+        let row = format!(
+            "{{\"event\":\"start\"}}\n{{\"event\":\"end\",\"prompt\":\"{}\"}}\n",
+            "中".repeat(4096)
+        );
+        let bytes = row.as_bytes();
+        assert!(
+            row.lines()
+                .all(|line| serde_json::from_str::<Value>(line).is_ok()),
+            "the record is JSON"
+        );
+        let cut = cut_inside_a_character(bytes).expect("a page boundary inside a character");
+        std::fs::write(&log, &bytes[..cut])?;
+        assert_eq!(world.log("commander.jsonl")?, [json!({"event": "start"})]);
+        // Its write finished.
+        std::fs::write(&log, bytes)?;
+        assert_eq!(
+            world.log("commander.jsonl")?,
+            [
+                json!({"event": "start"}),
+                json!({"event": "end", "prompt": "中".repeat(4096)})
+            ]
+        );
+        // A finished line that is not UTF-8 is an error, never a record left out.
+        std::fs::write(&log, b"{\"event\":\"start\"}\n{\"event\":\"\xff\"}\n")?;
+        assert!(world.log("commander.jsonl").is_err());
+        Ok(())
+    }
 }
