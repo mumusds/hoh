@@ -12,7 +12,8 @@
         inherited HOH_* names no scenario gets) before PATH changes. Prints the snapshot path, its use lock, and the
         space-separated names of the inherited variables E-live removes, each on its own line, then one inherited
         HOH_* name per line (every name but HOH_LIVE_*). A name that cannot be one line is not printed: the result
-        is FAIL `preflight: hoh_name_unrepresentable` and no scenario runs (S2D-RCA-007, S2D0-R-200). Exit 0 bound,
+        is FAIL `preflight: hoh_name_unrepresentable` and no scenario runs (S2D-RCA-007, S2D0-R-200). The PATH entries
+        E-live drops (`elive-path`) are recorded as `path_removed`. Exit 0 bound,
         3 BLOCKED (no agent snapshot for this check), 1 FAIL (agent_snapshot_modified,
         agent_snapshot_candidate_mismatch); the reason is in agent-snapshot.json.
 
@@ -27,6 +28,11 @@
         After bind, before any scenario (S2D-RCA-009): the steer companion's longest host socket under the scenarios'
         TMPDIR must fit the host's limit. Exit 0 when it does; otherwise 1, with the binding's result in
         agent-snapshot.json set to FAIL `preflight: companion_socket_path_too_long` (every live row FAIL, no scenario).
+
+    adapter_live.py elive-path
+        After bind, before PATH changes (S2D2-RCA-002, decision 2 as CR-061 amends it): prints the inherited PATH without
+        the repository's own development tool directories (DEV_PATH_DIRS under the repository the script runs from),
+        with no newline after it; adapter-live.sh puts the snapshot's two directories before it.
 
     adapter_live.py lock [--fd 9]
         LOCK_SH on the inherited descriptor (adapter-live.sh opens the use lock on fd 9 first); the lock stays with the
@@ -91,6 +97,21 @@ def preflight(out: Path, tmpdir: str) -> int:
     write_json(out / 'agent-snapshot.json', record)
     print(f"adapter-live: FAIL: {record['result']['reason']}", file=sys.stderr)
     return 1
+
+# E-live's PATH (decision 2 as CR-061 amends it; S2D2-RCA-002): the repository's own development tool directories,
+# which the development shell's .hoh-dev/env.sh puts first on PATH, are no part of the user's PATH the agents run on (a
+# venv's python3 there loaded its own packages into the agents' tool calls).
+DEV_PATH_DIRS = ('.hoh-dev/venv/bin', '.hoh-dev/runtime/node/bin', '.hoh-dev/tooling/bin')
+
+def elive_path(path: str, root: Path) -> tuple[str, list[str]]:
+    """`path` without the entries of DEV_PATH_DIRS under `root` (the repository the script runs from), and the entries
+    removed, in their order: an absolute entry whose realpath is one of those three directories' realpath. Every other
+    entry (relative and empty ones included) stays as it is, in its order."""
+    dev = {os.path.realpath(root / d) for d in DEV_PATH_DIRS}
+    kept, removed = [], []
+    for entry in path.split(os.pathsep):
+        (removed if os.path.isabs(entry) and os.path.realpath(entry) in dev else kept).append(entry)
+    return os.pathsep.join(kept), removed
 
 def removed_names(env: dict) -> list[str]:
     return sorted(n for n in env if (n.startswith('PI_') and n not in KEPT) or n.startswith('CODEX_MANAGED_')
@@ -230,6 +251,7 @@ def bind(out: Path, env: dict) -> int:
     path, binding, probes, why = chosen(env)
     record = {'binding': binding, 'snapshot': None, 'user_path': {a: user_version(a, env.get('PATH', '')) for a in AGENTS},
               'env_removed': removed_names(env), 'env_removed_hoh': removed_hoh_names(env),
+              'path_removed': elive_path(env.get('PATH', ''), Path.cwd())[1],
               'verify': {'before': None, 'after': None}, 'result': None}
     code = 0
     if path is None:
@@ -648,7 +670,7 @@ def share_lock(fd: int) -> int:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('step', choices=['locate', 'bind', 'preflight', 'post', 'lock'])
+    p.add_argument('step', choices=['locate', 'bind', 'preflight', 'post', 'lock', 'elive-path'])
     p.add_argument('--out', type=Path)
     p.add_argument('--tmpdir', help="preflight: the scenarios' TMPDIR")
     p.add_argument('--fd', type=int, default=9, help='lock: the inherited descriptor to take LOCK_SH on')
@@ -657,6 +679,9 @@ def main(argv=None) -> int:
         return share_lock(a.fd)
     if a.step == 'locate':
         return locate(dict(os.environ))
+    if a.step == 'elive-path':
+        sys.stdout.buffer.write(os.fsencode(elive_path(os.environ.get('PATH', ''), Path.cwd())[0]))
+        return 0
     if a.out is None:
         p.error(f'{a.step} needs --out')
     if a.step == 'preflight':
