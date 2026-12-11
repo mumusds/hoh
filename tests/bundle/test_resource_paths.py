@@ -30,6 +30,10 @@ def development_references(text):
 
 
 class ProductResourcePaths(unittest.TestCase):
+    def test_guard_allows_generic_project_filenames(self):
+        self.assertEqual(development_references(
+            "请阅读用户项目中的 README.md、Cargo.toml、main.rs 和 lib.rs。"), [])
+
     def test_046_01_053_03_prompts_and_skills_have_no_development_repo_paths(self):
         hits = []
         files = sorted(path for folder in ("prompts", "skills")

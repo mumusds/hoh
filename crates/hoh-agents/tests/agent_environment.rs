@@ -440,3 +440,67 @@ fn probe_capture_strips_inherited_hoh() -> R {
     assert_eq!(observer.calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+// S2E-R-200: both host transports must select the agent inheritance policy at codex::start.
+#[tokio::test]
+async fn codex_start_strips_inherited_hoh_and_applies_gate_environment_in_order() -> R {
+    if !child("codex_start_strips_inherited_hoh_and_applies_gate_environment_in_order")? {
+        return Ok(());
+    }
+    let world = World::new()?;
+    let attempt = world
+        .attempt_in("codex", "env", "session", "scripted")
+        .await?;
+    for app in [false, true] {
+        for helpers in [false, true] {
+            let observer = EnvironmentProbe::new(true, helpers);
+            let turn = codex_turn(world.dir.path(), observer.clone(), app)?;
+            assert_eq!(
+                codex::transport(&turn),
+                if app {
+                    hoh_agents::compat::Transport::AppServer
+                } else {
+                    hoh_agents::compat::Transport::Exec
+                }
+            );
+            let refused = codex::start(&attempt, &turn, &gate(world.dir.path(), helpers)?)
+                .err()
+                .ok_or("fake must refuse")?;
+            assert_eq!(refused.code, "SPAWN");
+            assert!(
+                refused.detail.contains("S2E names observed"),
+                "fake observation must finish before refusal"
+            );
+            assert_eq!(observer.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+    Ok(())
+}
+
+// S2E-R-200: the sandbox probe has its own logged/capture call, separate from run_status.
+#[test]
+fn codex_sandbox_check_strips_inherited_hoh() -> R {
+    if !child("codex_sandbox_check_strips_inherited_hoh")? {
+        return Ok(());
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("s2e-sandbox-env-")
+        .tempdir()?;
+    let observer = EnvironmentProbe::new(false, false);
+    let env = probe::ProbeEnv {
+        path: "/usr/bin:/bin".into(),
+        fixture_root: None,
+        timeout: Duration::from_secs(5),
+        log: None,
+        deadline: None,
+        cancel: None,
+        spawner: observer.clone(),
+    };
+    let result = probe::codex_sandbox_check(&fake(dir.path())?, &env);
+    assert!(
+        matches!(result, probe::SandboxCheck::Unknown(ref detail) if detail.contains("S2E names observed")),
+        "fake observation must finish before refusal"
+    );
+    assert_eq!(observer.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
