@@ -2999,6 +2999,13 @@ async fn cr044_host_recovers_a_live_projection_sql_failure_after_ready() -> R {
     Ok(())
 }
 
+// S1's ApproveSpec reuses world/approval.rs through the module path other binaries already
+// declare (recovery.rs). The persistence scan refuses #[path] and include!, tests included.
+#[cfg(debug_assertions)]
+mod pty;
+#[cfg(debug_assertions)]
+mod world;
+
 mod ui_queries {
     use super::*;
     mod cr044_cost;
