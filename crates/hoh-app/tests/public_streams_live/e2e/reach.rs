@@ -1131,19 +1131,26 @@ fn raw_logs_of(project: &Path, attempt: &str) -> Value {
 /// (a scripted agent is no snapshot) is what a scripted turn gives; turn::judge_turns on the rows it feeds: PASS.
 /// The closure problems a scripted claude gives (observe.rs `Observation::problems`; S2C3-R-103): its executables are
 /// not the snapshot's (`implementation_not_observed`), so neither its update switches (`neutralisation`), and each image
-/// outside the system's directories is unclassified (`exe_unclassified ... (K4b)`, the interpreter a runner installs
-/// elsewhere); both of the first two, and nothing else: no missing sample, no snapshot escape, no gate after an exec.
+/// outside the system's directories is unclassified. Only the scripted Python interpreter on the CI runner may
+/// explain K4b; both of the first two, and nothing else: no missing sample, no snapshot escape, no gate after an exec.
 fn scripted_closure(why: &str) -> R {
     const NOT_OBSERVED: &str = "implementation_not_observed: no exe inside the snapshot";
     const SWITCHES: &str =
         "neutralisation: claude's DISABLE_AUTOUPDATER and DISABLE_UPDATES are not both 1";
+    // GitHub Actions setup-python installs the scripted agent's interpreter under this runner-owned prefix.
+    // Local /usr interpreters are K2. No other K4b executable explains a scripted agent's closure failure.
+    const SCRIPTED_RUNNER_PYTHON: &str = "/opt/hostedtoolcache/Python/";
     let problems: Vec<&str> = why.split("; ").collect();
     let other: Vec<&&str> = problems
         .iter()
         .filter(|p| {
             **p != NOT_OBSERVED
                 && **p != SWITCHES
-                && !(p.starts_with("exe_unclassified: ") && p.ends_with(" (K4b)"))
+                && !p
+                    .strip_prefix("exe_unclassified: ")
+                    .and_then(|line| line.strip_suffix(" (K4b)"))
+                    .and_then(|line| line.split_once(" in ["))
+                    .is_some_and(|(path, _)| path.starts_with(SCRIPTED_RUNNER_PYTHON))
         })
         .collect();
     ensure!(
@@ -1161,7 +1168,7 @@ fn low11_fix1_r200_scripted_closure_refuses_another_k4b_executable() -> R {
         "{own}; exe_unclassified: /opt/hostedtoolcache/Python/3.12.8/x64/bin/python in [4242] (K4b)"
     );
     scripted_closure(&runner)?;
-    // The reviewer's crafted path; assemble the home prefix so this synthetic negative is portable.
+    // The reviewer's synthetic executable path is data only; this test never opens it.
     let evil = ["", "home", "ai", "dev", "evil", "payload"].join("/");
     for base in [own, runner.as_str()] {
         for path in [evil.as_str(), "/opt/hostedtoolcache/Python-evil/bin/python"] {
