@@ -666,6 +666,12 @@ pub async fn run(
         seed(&project, &run_id, TASK, &markers.task())?;
         let watch = follow(&host, &info, &project, &run_id, snap, &classes, &gate).await?;
         let drained = drained(&project).await;
+        // P4 (S2D1-R-301): the product ends the fault-cancelled run on its own step after the drain, and the judge reads
+        // the store only after the host's shutdown, when nothing moves it any more: wait here, while the host runs, for
+        // the run's terminal state within the bound. The judge's run_terminal reads it again and requires CANCELLED.
+        if watch.fault_cancel.is_some() {
+            let _ = run_cancelled(&project, &run_id, CLEANUP, "fault-cancelled run").await?;
+        }
         // After reads: the turns ended and their pids gone.
         let mut after = BTreeMap::new();
         for (attempt, f) in &watch.followed {
@@ -698,14 +704,17 @@ pub async fn run(
         .as_deref()
         .map(host_io::kill_marked)
         .unwrap_or_default();
-    // Every turn's process gone: none carries the project's marker any more.
+    // Every turn's process gone: none carries the project's marker any more, and the scan that shows it read every
+    // process that may be a turn's (an unreadable one is a problem, so not cleared; DC-S2D1-PROCREAD audit row 23).
+    let mut cleared_problems = Vec::new();
     let cleared = project_id.as_deref().is_some_and(|id| {
         let until = Instant::now() + GONE;
         loop {
-            let (left, _) = marked(id);
-            if left.is_empty() {
+            let (left, problems) = marked(id);
+            if left.is_empty() && problems.is_empty() {
                 break true;
             }
+            cleared_problems = problems;
             if Instant::now() > until {
                 break false;
             }
@@ -720,8 +729,10 @@ pub async fn run(
     observations["commander_turns"] = json!(commander_turns.load(Ordering::SeqCst));
     observations["killed_after_stop"] = json!(killed);
     observations["cleared"] = json!(cleared);
+    observations["cleared_problems"] = json!(cleared_problems);
     observations["raw_logs"] = kept;
-    observations["snapshot"] = json!({"root": snap.root, "snapshot_id": snap.id()});
+    observations["snapshot"] =
+        json!({"root": snap.root.to_string_lossy(), "snapshot_id": snap.id()});
     let verdict = match outcome {
         Ok((run_id, watch, drained, after, cancel_turn)) => {
             match judge_check(
@@ -762,10 +773,10 @@ pub async fn after_read(
     run_id: &str,
     f: &Followed,
 ) -> R<(bool, i64, Value, Vec<Value>)> {
-    let gone = f
-        .pid
-        .zip(f.start)
-        .is_none_or(|(p, s)| !observe::alive(p, s));
+    let gone = match f.pid.zip(f.start) {
+        Some((p, s)) => !observe::alive_read(p, s)?,
+        None => true,
+    };
     let (_, run) = exchange(host, "GET", &format!("/v1/runs/{run_id}"), None).await?;
     let h = run["watermark"].as_i64().unwrap_or(0);
     let items = {
@@ -804,26 +815,45 @@ pub fn marked(project_id: &str) -> (Vec<u32>, Vec<String>) {
     marked_scan(project_id)
 }
 
-/// [`marked`]'s scan, unlocked (a test that holds `LOOKS` itself). Stub (fix round 2 red): an unreadable environment
-/// is left out, no problem.
+/// [`marked`]'s scan, unlocked (a test that holds `LOOKS` itself). Every read through the classifier (P1): a listing
+/// or a stat that fails is a problem; an environment that cannot be read is a problem unless the process provably is
+/// not a turn's ([`observe::may_be_ours`]); a process gone is not left.
 pub fn marked_scan(project_id: &str) -> (Vec<u32>, Vec<String>) {
+    use observe::Reads as _;
     let marker = format!("{}={project_id}/", hoh_app::host::ATTEMPT_ENV);
-    let left = std::fs::read_dir("/proc")
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-                .filter(|pid| *pid != std::process::id())
-                .filter(|pid| {
-                    std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| {
-                        env.split(|b| *b == 0)
-                            .any(|v| v.starts_with(marker.as_bytes()))
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    (left, Vec::new())
+    let (mut left, mut problems) = (Vec::new(), Vec::new());
+    let pids = match observe::Procfs.pids() {
+        Ok(pids) => pids,
+        Err(problem) => return (left, vec![problem]),
+    };
+    for pid in pids.into_iter().filter(|pid| *pid != std::process::id()) {
+        let start = match observe::stat_read(pid) {
+            Ok(Some(stat)) => stat.start,
+            Ok(None) => continue,
+            Err(problem) => {
+                problems.push(problem);
+                continue;
+            }
+        };
+        let environ = observe::Procfs.read(pid, "environ");
+        match observe::proc_read(&observe::Procfs, pid, start, "environ", environ) {
+            Ok(Some(env)) => {
+                if env
+                    .split(|b| *b == 0)
+                    .any(|v| v.starts_with(marker.as_bytes()))
+                {
+                    left.push(pid);
+                }
+            }
+            Ok(None) => {}
+            Err(problem) => match observe::may_be_ours(pid, start) {
+                Ok(false) => {}
+                Ok(true) => problems.push(problem),
+                Err(why) => problems.push(format!("{problem}; {why}")),
+            },
+        }
+    }
+    (left, problems)
 }
 
 /// The turns' raw logs copied into `into/<attempt>/`: each one's name, size and sha256.
@@ -874,31 +904,62 @@ pub async fn run_cancelled(
     bound: Duration,
     what: &str,
 ) -> R<Result<(), String>> {
-    use hoh_core::lifecycle::Lifecycle as _;
     let until = Instant::now() + bound;
     loop {
-        let state = rows(
-            project,
-            &format!("SELECT state FROM runs WHERE run_id = {}", quoted(run_id)),
-        )?[0]["state"]
-            .clone();
-        let terminal = state
-            .as_str()
-            .and_then(hoh_core::protocol::RunState::parse)
-            .is_some_and(hoh_core::protocol::RunState::is_terminal);
-        if terminal || Instant::now() >= until {
-            return Ok(if state == "CANCELLED" {
-                Ok(())
-            } else if terminal {
-                Err(format!("{what} terminal is {state}"))
-            } else {
-                Err(format!(
-                    "{what} terminal is {state}: not terminal within {bound:?}"
-                ))
-            });
+        if let Some(verdict) = run_cancelled_read(project, run_id, until, bound, what)? {
+            return Ok(verdict);
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// [`run_cancelled`] for a caller with no runtime (the judge, DC-S2D1-PROCREAD P4: `judge_attempt`'s fault-cancel
+/// read, S2D1-R-301): the same reads every [`POLL`], the thread sleeping between them.
+pub fn run_cancelled_blocking(
+    project: &Path,
+    run_id: &str,
+    bound: Duration,
+    what: &str,
+) -> R<Result<(), String>> {
+    let until = Instant::now() + bound;
+    loop {
+        if let Some(verdict) = run_cancelled_read(project, run_id, until, bound, what)? {
+            return Ok(verdict);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// One read of [`run_cancelled`]'s poll: its verdict once the run's state is terminal or `until` passed, else `None`.
+fn run_cancelled_read(
+    project: &Path,
+    run_id: &str,
+    until: Instant,
+    bound: Duration,
+    what: &str,
+) -> R<Option<Result<(), String>>> {
+    use hoh_core::lifecycle::Lifecycle as _;
+    let state = rows(
+        project,
+        &format!("SELECT state FROM runs WHERE run_id = {}", quoted(run_id)),
+    )?[0]["state"]
+        .clone();
+    let terminal = state
+        .as_str()
+        .and_then(hoh_core::protocol::RunState::parse)
+        .is_some_and(hoh_core::protocol::RunState::is_terminal);
+    if terminal || Instant::now() >= until {
+        return Ok(Some(if state == "CANCELLED" {
+            Ok(())
+        } else if terminal {
+            Err(format!("{what} terminal is {state}"))
+        } else {
+            Err(format!(
+                "{what} terminal is {state}: not terminal within {bound:?}"
+            ))
+        }));
+    }
+    Ok(None)
 }
 
 pub fn staffing_binding(project: &Path, run: &str, role: &str) -> R<Option<Value>> {
@@ -976,7 +1037,7 @@ pub async fn counted_read(
     )?;
     Ok((still[0]["state"] == "RUNNING"
         && still[0]["pid"].as_u64() == Some(u64::from(pid))
-        && observe::alive(pid, start))
+        && observe::alive_read(pid, start)?)
     .then_some((h, run, items)))
 }
 
@@ -1020,7 +1081,7 @@ async fn follow(
             if let Some(pid) = a["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) {
                 if f.pid != Some(pid) {
                     f.pid = Some(pid);
-                    f.start = observe::stat(pid).map(|(_, s)| s);
+                    f.start = observe::stat_read(pid)?.map(|s| s.start);
                 }
                 if f.state == "RUNNING"
                     && !f.watched
@@ -1069,7 +1130,7 @@ async fn follow(
             // A counted before-read (decision 6, "结束前后读").
             if f.state == "RUNNING"
                 && let (Some(pid), Some(start)) = (f.pid, f.start)
-                && observe::alive(pid, start)
+                && observe::alive_read(pid, start)?
             {
                 if let Some(read) =
                     counted_read(host, project, run_id, &attempt, pid, start).await?
@@ -1373,7 +1434,9 @@ pub async fn cancel_turn(
                 followed.clone_from(&attempt);
                 pid = a["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
                 if let Some(p) = pid {
-                    start = start.or_else(|| observe::stat(p).map(|(_, s)| s));
+                    if start.is_none() {
+                        start = observe::stat_read(p)?.map(|s| s.start);
+                    }
                     if a["state"] == "RUNNING" && watcher.is_none() && let Some(s) = start {
                         let area = observe::argument_area("claude", &snap.node(), &snap.implementation("claude"));
                         watcher = Some(observe::Watcher::start(p, s, "claude", classes, gate, area));
@@ -1434,6 +1497,11 @@ pub async fn cancel_turn(
         observe_cleanup(&mut own, |p| super::procs::left_after(p, &sleeps, &world_of(project)).map(|left| left.is_empty()).map_err(|e| e.to_string())).await;
         if let Some(w) = watcher.take() { observation = w.join(); }
         let cleanup = own.followed.get(&attempt).and_then(|f| f.cleanup);
+        // A cleanup look that failed is a problem of the turn (audit row 28), never dropped.
+        let looks = own.followed.get(&attempt).map(|f| f.cleanup_problems.join("; ")).unwrap_or_default();
+        if !looks.is_empty() {
+            checks.push(("left_after_look", Class::ProductAction, Err(looks)));
+        }
         let _ = drained(project).await;
         attempt_rows = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
         let after = public_parts(project, &attempt)?;
@@ -2223,25 +2291,21 @@ pub fn judge_attempt(
             )
         }),
     );
+    // A cleanup look that failed is a problem of the attempt (audit row 28), never dropped.
+    if !f.cleanup_problems.is_empty() {
+        push(
+            "left_after_look",
+            Class::ProductAction,
+            Err(f.cleanup_problems.join("; ")),
+        );
+    }
+    // P4 (S2D1-R-301): the product ends the fault-cancelled run on its own step after the drain: polled until terminal
+    // within the bound, then CANCELLED required.
     if scope.fault_cancel.is_some() {
-        let state = rows(
-            project,
-            &format!(
-                "SELECT state FROM runs WHERE run_id = {}",
-                quoted(scope.run_id)
-            ),
-        )?;
         push(
             "run_terminal",
             Class::ProductAction,
-            if state[0]["state"] == "CANCELLED" {
-                Ok(())
-            } else {
-                Err(format!(
-                    "fault-cancelled run terminal is {}",
-                    state[0]["state"]
-                ))
-            },
+            run_cancelled_blocking(project, scope.run_id, CLEANUP, "fault-cancelled run")?,
         );
     }
     drop(push);
@@ -2452,7 +2516,7 @@ pub async fn main() -> R {
     };
     let (finalized, fate) = turn::finalize_check(verdict, stopped, cleared);
     verdict = finalized;
-    verdict["observations"]["world"] = json!(world);
+    verdict["observations"]["world"] = json!(world.to_string_lossy());
     if matches!(fate, WorldFate::Remove) {
         let removed = std::fs::remove_dir_all(&world);
         verdict["observations"]["world_removed"] = json!(removed.is_ok());
@@ -2773,8 +2837,8 @@ pub async fn observe_cleanup(
 /// with a pid and no proof yet is sampled against ONE CancelRun Instant, `watch.cancel_at`, never a later one
 /// (S2C-R-304): gone within 16 s of it is proven with its delay, a group still there after 16 s is not gone, and one
 /// still there before then is sampled again. The sampling ends when every group has its proof or the 16 s passed (a
-/// group with none then is not gone), and at once without a CancelRun. Whether it ended. Stub (fix round 2 red): a
-/// look that failed is "not clear", its problem dropped.
+/// group with none then is not gone), and at once without a CancelRun. Whether it ended. A look that failed is "not
+/// clear" at that sample and its problem is kept in `cleanup_problems` (once), which the judge fails (audit row 28).
 pub fn cleanup_round(
     watch: &mut Watch,
     now: Instant,
@@ -2786,7 +2850,12 @@ pub fn cleanup_round(
     let elapsed = now.saturating_duration_since(at);
     let open = |f: &Followed| f.pid.is_some() && f.cleanup.is_none();
     for f in watch.followed.values_mut().filter(|f| open(f)) {
-        let clear = clear(f.pid.unwrap_or_default()).unwrap_or(false);
+        let clear = clear(f.pid.unwrap_or_default()).unwrap_or_else(|problem| {
+            if !f.cleanup_problems.contains(&problem) {
+                f.cleanup_problems.push(problem);
+            }
+            false
+        });
         f.cleanup = turn::cleanup_sample(elapsed, clear);
     }
     let ended = elapsed > GONE || !watch.followed.values().any(open);
