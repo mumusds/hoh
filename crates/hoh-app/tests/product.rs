@@ -270,6 +270,61 @@ impl hoh_app::host::HostHooks for RefusedRunDir {
     }
 }
 
+/// Read a verifier task's attempts, their `{a}/RUNNING` and `{a}/handoff` counts, and the foreign-event count
+/// between those two events in ONE SQLite read snapshot (FLK3639-R-400), asserting the iff and interval invariants
+/// (FLK3639-R-100, R-103) for every attempt.
+fn assert_verifier_attempts_one_snapshot(
+    project: &Path,
+    role: &str,
+    task: &str,
+) -> R<Vec<(String, i64, i64)>> {
+    let raw = query(
+        project,
+        &format!(
+            "SELECT coalesce(json_group_array(json_object(\
+                'attempt_id', a.attempt_id, \
+                'running', (SELECT count(*) FROM events WHERE event_id = a.attempt_id || '/RUNNING'), \
+                'delivered', (SELECT count(*) FROM events WHERE event_id = a.attempt_id || '/handoff'), \
+                'foreign', (\
+                    SELECT count(*) FROM events \
+                    WHERE seq BETWEEN \
+                        (SELECT min(seq) FROM events WHERE event_id IN (a.attempt_id || '/handoff', a.attempt_id || '/RUNNING')) \
+                        AND \
+                        (SELECT max(seq) FROM events WHERE event_id IN (a.attempt_id || '/handoff', a.attempt_id || '/RUNNING')) \
+                    AND substr(event_id, 1, length(a.attempt_id) + 1) <> a.attempt_id || '/'\
+                )\
+            )), '[]') \
+            FROM (SELECT attempt_id FROM attempts WHERE task_id = '{task}' ORDER BY attempt_id) a"
+        ),
+    )?;
+    let rows: Vec<Value> = serde_json::from_str(&raw)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let a = row["attempt_id"]
+            .as_str()
+            .ok_or("missing attempt_id")?
+            .to_owned();
+        let running = row["running"].as_i64().ok_or("missing running")?;
+        let delivered = row["delivered"].as_i64().ok_or("missing delivered")?;
+        let foreign = row["foreign"].as_i64().ok_or("missing foreign")?;
+        assert!(a.starts_with(&format!("{task}/attempt-")), "{role}: {a}");
+        assert_eq!(
+            delivered, running,
+            "{role}: {a}: RUNNING events {running}, handoff events {delivered}: an attempt that reached \
+             RUNNING delivered its handoff, and only such an attempt did"
+        );
+        if running == 1 {
+            assert_eq!(
+                foreign, 0,
+                "{role}: {a}: an event that is not this attempt's own lies between its RUNNING and its \
+                 handoff delivery"
+            );
+        }
+        out.push((a, running, delivered));
+    }
+    Ok(out)
+}
+
 /// The query of attempt `attempt_id`'s state and failure reason once it ended.
 fn ended(attempt_id: &str) -> String {
     format!(
@@ -1422,36 +1477,7 @@ async fn a_developers_completed_result_is_frozen_accepted_and_settled_in_one_com
                  AND json_extract(payload_json, '$.handoff_id') = '{handoff}' ORDER BY seq LIMIT 1"
             ))?;
             assert!(by.starts_with(&format!("{task}/attempt-")), "{role}: by {by}");
-            let attempts = state(&format!(
-                "SELECT group_concat(attempt_id, ' ') FROM attempts WHERE task_id = '{task}'"
-            ))?;
-            for a in attempts.split_whitespace() {
-                assert!(a.starts_with(&format!("{task}/attempt-")), "{role}: {a}");
-                let running = state(&format!(
-                    "SELECT count(*) FROM events WHERE event_id = '{a}/RUNNING'"
-                ))?;
-                let delivered = state(&format!(
-                    "SELECT count(*) FROM events WHERE event_id = '{a}/handoff'"
-                ))?;
-                assert_eq!(
-                    delivered, running,
-                    "{role}: {a}: RUNNING events {running}, handoff events {delivered}: an attempt that reached \
-                     RUNNING delivered its handoff, and only such an attempt did"
-                );
-                if running == "1" {
-                    assert_eq!(
-                        state(&format!(
-                            "SELECT count(*) FROM events WHERE seq BETWEEN \
-                             (SELECT min(seq) FROM events WHERE event_id IN ('{a}/handoff', '{a}/RUNNING')) AND \
-                             (SELECT max(seq) FROM events WHERE event_id IN ('{a}/handoff', '{a}/RUNNING')) \
-                             AND substr(event_id, 1, length('{a}/')) <> '{a}/'"
-                        ))?,
-                        "0",
-                        "{role}: {a}: an event that is not this attempt's own lies between its RUNNING and its \
-                         handoff delivery"
-                    );
-                }
-            }
+            assert_verifier_attempts_one_snapshot(&project, role, &task)?;
             let object = state(&format!(
                 "SELECT a.path FROM handoffs h JOIN artifacts a ON a.artifact_id = h.package_artifact_id \
                  WHERE h.handoff_id = '{handoff}'"
@@ -7077,47 +7103,28 @@ async fn a_verifier_attempts_legitimate_start_commit_is_observed_in_one_snapshot
             hold.reached.load(std::sync::atomic::Ordering::SeqCst),
             "QA attempt-2 never reached AfterAck"
         );
-        let attempts = state(&format!(
-            "SELECT group_concat(attempt_id, ' ') FROM attempts WHERE task_id = '{task}'"
-        ))?;
-        for a in attempts.split_whitespace() {
-            assert!(a.starts_with(&format!("{task}/attempt-")), "qa: {a}");
-            let running = state(&format!(
-                "SELECT count(*) FROM events WHERE event_id = '{a}/RUNNING'"
-            ))?;
-            if a.ends_with("/attempt-2") {
-                assert_eq!(running, "0", "held attempt-2 must not be RUNNING before release");
-                hold.release.store(true, std::sync::atomic::Ordering::SeqCst);
-                until(
-                    &project,
-                    &format!("SELECT count(*) FROM events WHERE event_id = '{a}/RUNNING'"),
-                    "1",
-                    limit,
-                )
-                .await?;
-            }
-            let delivered = state(&format!(
-                "SELECT count(*) FROM events WHERE event_id = '{a}/handoff'"
-            ))?;
-            assert_eq!(
-                delivered, running,
-                "qa: {a}: RUNNING events {running}, handoff events {delivered}: an attempt that reached \
-                 RUNNING delivered its handoff, and only such an attempt did"
-            );
-            if running == "1" {
-                assert_eq!(
-                    state(&format!(
-                        "SELECT count(*) FROM events WHERE seq BETWEEN \
-                         (SELECT min(seq) FROM events WHERE event_id IN ('{a}/handoff', '{a}/RUNNING')) AND \
-                         (SELECT max(seq) FROM events WHERE event_id IN ('{a}/handoff', '{a}/RUNNING')) \
-                         AND substr(event_id, 1, length('{a}/')) <> '{a}/'"
-                    ))?,
-                    "0",
-                    "qa: {a}: an event that is not this attempt's own lies between its RUNNING and its \
-                     handoff delivery"
-                );
-            }
-        }
+        // Before attempt-2 commits, one read snapshot observes it consistently as (0, 0).
+        let before = assert_verifier_attempts_one_snapshot(&project, "qa", &task)?;
+        let a2 = format!("{task}/attempt-2");
+        assert!(
+            before.iter().any(|(a, r, d)| a == &a2 && *r == 0 && *d == 0),
+            "expected held attempt-2 as (0, 0) in pre-commit snapshot: {before:?}"
+        );
+        // Release attempt-2 so its legitimate RUNNING+handoff commit lands, then observe it as (1, 1).
+        hold.release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        until(
+            &project,
+            &format!("SELECT count(*) FROM events WHERE event_id = '{a2}/RUNNING'"),
+            "1",
+            limit,
+        )
+        .await?;
+        let after = assert_verifier_attempts_one_snapshot(&project, "qa", &task)?;
+        assert!(
+            after.iter().any(|(a, r, d)| a == &a2 && *r == 1 && *d == 1),
+            "expected committed attempt-2 as (1, 1) in post-commit snapshot: {after:?}"
+        );
         R::Ok(())
     }
     .await;

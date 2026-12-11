@@ -229,9 +229,14 @@ async fn test_017_02_steer_boundaries_live() -> R {
     }
 }
 
-/// Parse JSONL records from a raw log snapshot (FLK3639-R-401).
+/// Parse only complete LF-terminated JSONL records from a raw log snapshot (FLK3639-R-401).
+/// A trailing partial frame without LF is ignored until the next poll completes it;
+/// any complete line that is not valid UTF-8/JSON still fails strictly.
 fn complete_jsonl_frames(raw: &[u8]) -> R<Vec<Value>> {
-    Ok(raw
+    let Some(end) = raw.iter().rposition(|b| *b == b'\n') else {
+        return Ok(Vec::new());
+    };
+    Ok(raw[..end]
         .split(|b| *b == b'\n')
         .filter(|b| !b.is_empty())
         .map(serde_json::from_slice::<Value>)
