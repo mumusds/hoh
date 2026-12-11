@@ -146,23 +146,14 @@ fn start_facts(world: &world::World) -> R<(Vec<serde_json::Value>, Vec<serde_jso
 }
 
 /// The last record of each attempt in the scripted agents' `parked.jsonl`: a park, or the `left`
-/// record of the gate it parked at (R-102). A last line without its newline is still being
-/// appended and is not a record yet; any complete line must parse.
+/// record of the gate it parked at (R-102). Read as [`world::appended_records`], while a fake may be
+/// appending: a last line without its newline is not a record yet; any complete line must parse.
 fn parked(world: &world::World) -> R<std::collections::BTreeMap<String, serde_json::Value>> {
-    let text = match std::fs::read_to_string(world.fakes().join("parked.jsonl")) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
-    };
     let mut parks = std::collections::BTreeMap::new();
-    for line in text
-        .split_inclusive('\n')
-        .filter(|line| line.ends_with('\n'))
-    {
-        let park: serde_json::Value = serde_json::from_str(line)?;
+    for park in world::appended_records(&world.fakes().join("parked.jsonl"))? {
         let attempt = park["attempt_id"]
             .as_str()
-            .ok_or_else(|| format!("park without attempt_id: {line}"))?
+            .ok_or_else(|| format!("park without attempt_id: {park}"))?
             .to_owned();
         parks.insert(attempt, park);
     }
