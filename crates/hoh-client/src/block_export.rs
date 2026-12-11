@@ -342,7 +342,7 @@ fn run_git(
             input: input.map(Vec::from),
         }),
     };
-    let captured = run_status(&git, &full_args, &env).map_err(|e| e.to_string())?;
+    let captured = run_status(&git, &full_args, &env, None).map_err(|e| e.to_string())?;
     Ok(GitOutput {
         code: captured.status.code(),
         stdout: captured.stdout,

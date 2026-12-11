@@ -54,7 +54,12 @@ pub(super) fn prepare(
         Agent::Claude => Prepared::Claude(claude::Turn {
             launch: claude::Launch {
                 program: launcher.to_path_buf(),
-                help: launch::stdout_of(launcher, &["--help"], env)?,
+                help: launch::stdout_of(
+                    launcher,
+                    &["--help"],
+                    env,
+                    Some(hoh_agents::process::AGENT_HOH_KEEP),
+                )?,
                 cwd: work.to_path_buf(),
                 profile: hoh_agents::Profile::Plain,
                 partial: false,
@@ -111,7 +116,12 @@ pub(super) fn prepare(
         Agent::Pi => Prepared::Pi(pi::Turn {
             launch: pi::Launch {
                 program: launcher.to_path_buf(),
-                help: launch::stdout_of(launcher, &["--help"], env)?,
+                help: launch::stdout_of(
+                    launcher,
+                    &["--help"],
+                    env,
+                    Some(hoh_agents::process::AGENT_HOH_KEEP),
+                )?,
                 cwd: work.to_path_buf(),
                 skills: Vec::new(),
                 session_dir: work.join("..").join("pi-sessions"),
@@ -206,7 +216,7 @@ async fn one(
         // (M1T07R-10), and past the preparation limit it is not started.
         let git = probe::find_on_path("git", &env.path).ok_or("git is not installed")?;
         let work_arg = work.display().to_string();
-        launch::stdout_of(&git, &["-C", &work_arg, "init", "-q"], env)?;
+        launch::stdout_of(&git, &["-C", &work_arg, "init", "-q"], env, None)?;
         let prepared = prepare(
             agent,
             &launcher,

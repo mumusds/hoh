@@ -570,7 +570,12 @@ pub async fn run(
         ..Config::default()
     };
     // The substrate reads stdout and stderr from the start: nothing Pi writes can be missed or block it.
-    let mut process = match Process::spawn(command, config, &*turn.spawner) {
+    let mut process = match Process::spawn(
+        command,
+        config,
+        &*turn.spawner,
+        Some(crate::process::AGENT_HOH_KEEP),
+    ) {
         Ok(p) => p,
         Err(e) => {
             finish(
@@ -743,8 +748,13 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
         skip: Some(SKIP),
         ..Config::default()
     };
-    let mut process = Process::spawn(command, config, &*turn.spawner)
-        .map_err(|e| refused("SPAWN", e.to_string()))?;
+    let mut process = Process::spawn(
+        command,
+        config,
+        &*turn.spawner,
+        Some(crate::process::AGENT_HOH_KEEP),
+    )
+    .map_err(|e| refused("SPAWN", e.to_string()))?;
     let pid = process.pid();
     let (open, opened) = tokio::sync::oneshot::channel::<()>();
     let cancel = Arc::new(tokio::sync::Notify::new());

@@ -259,7 +259,15 @@ pub(super) fn read_only(
     const NAME: &str = "read_only_workspace";
     let launcher = Path::new(&entry.launcher_path);
     let probe = entry.capabilities.get(NAME).copied().flatten();
-    let help = || hoh_agents::launch::stdout_of(launcher, &["--help"], env).ok();
+    let help = || {
+        hoh_agents::launch::stdout_of(
+            launcher,
+            &["--help"],
+            env,
+            Some(hoh_agents::process::AGENT_HOH_KEEP),
+        )
+        .ok()
+    };
     let builder = match agent {
         Agent::Codex => Some(entry.transport == Transport::AppServer),
         Agent::Claude => help().map(|h| hoh_agents::claude::read_only_missing(&h).is_none()),

@@ -449,8 +449,12 @@ pub async fn run(
     command
         .args(argv.args.iter().map(OsString::from))
         .current_dir(&turn.launch.cwd);
-    let mut process = match Process::spawn(command, config(turn, &stdout, &stderr), &*turn.spawner)
-    {
+    let mut process = match Process::spawn(
+        command,
+        config(turn, &stdout, &stderr),
+        &*turn.spawner,
+        Some(crate::process::AGENT_HOH_KEEP),
+    ) {
         Ok(p) => p,
         Err(e) => {
             finish(
@@ -601,7 +605,13 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
         deadline: None,
         ..config(turn, &stdout, &stderr)
     };
-    let mut process = Process::spawn(command, config, &*turn.spawner).map_err(|e| Refused {
+    let mut process = Process::spawn(
+        command,
+        config,
+        &*turn.spawner,
+        Some(crate::process::AGENT_HOH_KEEP),
+    )
+    .map_err(|e| Refused {
         code: "SPAWN".to_owned(),
         detail: e.to_string(),
     })?;

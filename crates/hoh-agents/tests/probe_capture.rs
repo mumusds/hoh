@@ -39,7 +39,12 @@ fn an_escaped_helper_holding_the_output_leaves_nothing_in_the_probe()
     let before = (count("/proc/self/fd"), count("/proc/self/task"));
     let mut results = Vec::new();
     for _ in 0..5 {
-        results.push(run_status(Path::new("/bin/sh"), &["-c", &script], &env));
+        results.push(run_status(
+            Path::new("/bin/sh"),
+            &["-c", &script],
+            &env,
+            Some(hoh_agents::process::AGENT_HOH_KEEP),
+        ));
     }
     let after = (count("/proc/self/fd"), count("/proc/self/task"));
     for stat in std::fs::read(&pids)
