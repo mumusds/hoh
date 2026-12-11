@@ -677,15 +677,7 @@ impl Classes {
         if user_install.iter().any(|d| under(d)) {
             return ExeClass::K3;
         }
-        let config = [
-            h.join(".pi/agent"),
-            h.join(".claude"),
-            h.join(".codex"),
-            self.xdg_config.clone(),
-            self.xdg_cache.clone(),
-        ];
-        // Row ④ also holds the extension-owned roots declared for this family only (CR-061: pi's `~/.pi-lens`).
-        if config.iter().any(|d| under(d)) || self.extension_root(agent, path).is_some() {
+        if self.config_dir(agent, path).is_some() {
             return ExeClass::K4a;
         }
         let system = [
@@ -702,6 +694,22 @@ impl Classes {
             return ExeClass::K2;
         }
         ExeClass::K4b
+    }
+
+    /// Row ④'s directory that holds `path` in a turn of `agent`, if one does: a configuration directory, or (CR-061) an
+    /// extension-owned root declared for this family only (pi's `~/.pi-lens`). Not a class by itself: rows ①-③ first.
+    pub fn config_dir(&self, agent: &str, path: &Path) -> Option<PathBuf> {
+        let h = &self.home;
+        [
+            h.join(".pi/agent"),
+            h.join(".claude"),
+            h.join(".codex"),
+            self.xdg_config.clone(),
+            self.xdg_cache.clone(),
+        ]
+        .into_iter()
+        .find(|d| path.starts_with(d))
+        .or_else(|| self.extension_root(agent, path).map(Path::to_path_buf))
     }
 
     /// The extension-owned root declared for `agent`'s family that holds `path`, if one does.
