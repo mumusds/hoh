@@ -35,7 +35,7 @@ pub fn stdout_of(
     launcher: &Path,
     args: &[&str],
     env: &ProbeEnv,
-    inherited_hoh: Option<&[&str]>,
+    inherited_hoh: crate::process::InheritedHoh<'_>,
 ) -> Result<String, String> {
     let out = probe::run_status(launcher, args, env, inherited_hoh).map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -57,7 +57,7 @@ pub fn read(agent: Agent, launcher: &Path, env: &ProbeEnv) -> Result<Facts, Stri
                 launcher,
                 &["--help"],
                 env,
-                Some(crate::process::AGENT_HOH_KEEP),
+                crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
             )?,
         },
         Agent::Codex => {
@@ -68,7 +68,7 @@ pub fn read(agent: Agent, launcher: &Path, env: &ProbeEnv) -> Result<Facts, Stri
                 launcher,
                 &["--help"],
                 env,
-                Some(crate::process::AGENT_HOH_KEEP),
+                crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
             )?;
             let listed = |name: &str| crate::adapter::lists_command(&top, name);
             let app_server_help = match listed("app-server") {
@@ -76,7 +76,7 @@ pub fn read(agent: Agent, launcher: &Path, env: &ProbeEnv) -> Result<Facts, Stri
                     launcher,
                     &["app-server", "--help"],
                     env,
-                    Some(crate::process::AGENT_HOH_KEEP),
+                    crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
                 )?),
                 false => None,
             };
@@ -104,13 +104,13 @@ pub fn read(agent: Agent, launcher: &Path, env: &ProbeEnv) -> Result<Facts, Stri
                         launcher,
                         &["exec", "--help"],
                         env,
-                        Some(crate::process::AGENT_HOH_KEEP),
+                        crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
                     )?,
                     stdout_of(
                         launcher,
                         &["exec", "resume", "--help"],
                         env,
-                        Some(crate::process::AGENT_HOH_KEEP),
+                        crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
                     )
                     .ok(),
                 ),
@@ -130,7 +130,7 @@ pub fn read(agent: Agent, launcher: &Path, env: &ProbeEnv) -> Result<Facts, Stri
                 launcher,
                 &["--help"],
                 env,
-                Some(crate::process::AGENT_HOH_KEEP),
+                crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
             )?,
         },
     })

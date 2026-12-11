@@ -43,7 +43,7 @@ fn an_escaped_helper_holding_the_output_leaves_nothing_in_the_probe()
             Path::new("/bin/sh"),
             &["-c", &script],
             &env,
-            Some(hoh_agents::process::AGENT_HOH_KEEP),
+            hoh_agents::process::InheritedHoh::AgentKeepOnly(hoh_agents::process::AGENT_HOH_KEEP),
         ));
     }
     let after = (count("/proc/self/fd"), count("/proc/self/task"));

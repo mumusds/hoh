@@ -128,9 +128,14 @@ pub fn status(
             None => return Err(None),
         },
     };
-    probe::run_status(launcher, &args, env, Some(crate::process::AGENT_HOH_KEEP))
-        .map(|out| (out, provider.clone()))
-        .map_err(Some)
+    probe::run_status(
+        launcher,
+        &args,
+        env,
+        crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
+    )
+    .map(|out| (out, provider.clone()))
+    .map_err(Some)
 }
 
 /// What logging in takes when `agent`'s status command says it is not logged in; `None` when it says it is, says

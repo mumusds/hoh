@@ -458,8 +458,12 @@ fn scope_on(env: &hoh_agents::probe::ProbeEnv) -> Result<Scope, String> {
     };
     // Why there is no version names its cause (package G2): not started, timed out or failed, each with what it was.
     let said = |why: String| format!("systemd-run --version {why} ({})", systemd_run.display());
-    let version = match hoh_agents::probe::run_status(&systemd_run, &["--version"], &bounded, None)
-    {
+    let version = match hoh_agents::probe::run_status(
+        &systemd_run,
+        &["--version"],
+        &bounded,
+        hoh_agents::process::InheritedHoh::PlainInheritUnchanged,
+    ) {
         Err(hoh_agents::probe::ProbeError::NotStarted { .. }) => {
             return Err(said(
                 "was not started: the shared time limit of the checks was already used up"
@@ -587,7 +591,7 @@ pub fn unit_for(project: &Path, env: &hoh_agents::probe::ProbeEnv) -> Result<Uni
             &name,
         ],
         &bounded,
-        None,
+        hoh_agents::process::InheritedHoh::PlainInheritUnchanged,
     )
     .map_err(|e| format!("systemctl --user show {name}: {e}"))?;
     let text = String::from_utf8_lossy(&shown.stdout).into_owned();
@@ -715,7 +719,12 @@ fn supervised(
         };
         let mut argv = vec!["--user"];
         argv.extend_from_slice(args);
-        hoh_agents::probe::run_status(&unit.systemctl, &argv, &bounded, None)
+        hoh_agents::probe::run_status(
+            &unit.systemctl,
+            &argv,
+            &bounded,
+            hoh_agents::process::InheritedHoh::PlainInheritUnchanged,
+        )
     };
     let show = |props: &str| {
         systemctl(&["show", "-p", props, &unit.name])
@@ -731,7 +740,7 @@ fn supervised(
             timeout: left().max(Duration::from_millis(100)),
             ..env.clone()
         },
-        None,
+        hoh_agents::process::InheritedHoh::PlainInheritUnchanged,
     );
     drop(starting);
     let refused = match started {
@@ -752,7 +761,7 @@ fn supervised(
                 &unit.systemctl,
                 &["--user", "show", "-p", "Job,ActiveState", &unit.name],
                 &asked,
-                None,
+                hoh_agents::process::InheritedHoh::PlainInheritUnchanged,
             )
             .ok()
             .filter(|out| out.status.success())

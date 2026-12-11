@@ -264,7 +264,7 @@ pub(super) fn read_only(
             launcher,
             &["--help"],
             env,
-            Some(hoh_agents::process::AGENT_HOH_KEEP),
+            hoh_agents::process::InheritedHoh::AgentKeepOnly(hoh_agents::process::AGENT_HOH_KEEP),
         )
         .ok()
     };

@@ -438,7 +438,7 @@ async fn the_driver_writes_what_the_request_builders_give() {
         command,
         crate::process::Config::default(),
         &hoh_core::spawn::Direct::plain(),
-        None,
+        crate::process::InheritedHoh::PlainInheritUnchanged,
     )
     .expect("fake");
     let prompt = client[3]["params"]["input"][0]["text"]
