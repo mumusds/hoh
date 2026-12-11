@@ -263,6 +263,11 @@ impl Table {
             }
             for (tag, variant) in &spec.variants {
                 self.spec_problems(&format!("{path}[{tag}]"), variant, depth + 1, out);
+                // T11S1C-301: a $shared variant is only checked for reference validity here. Loading does not
+                // yet require its resolved spec to map this discriminator. check_object resolves it and still
+                // reports an unmapped discriminator as Unreviewed; loading such a table grants no exception to
+                // the runtime check. None of the shipped tables uses a $shared variant. This conservative limit
+                // is documented rather than relaxing the runtime guard.
                 if !variant.mapped.contains_key(key) && variant.shared.is_none() {
                     out.push(format!(
                         "{path}[{tag}]: the discriminator {key:?} is not mapped"

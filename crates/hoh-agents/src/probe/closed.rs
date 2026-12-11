@@ -251,6 +251,10 @@ pub(super) fn facts(table: &Table, notifications: &Value, work: &Work) -> Schema
     let index = match Index::of(notifications, work) {
         Ok(index) => index,
         Err(why) => {
+            // T11S1C-302: an unreadable index has no family hits, so selection records ADR-043 decision 1's
+            // fixed _unselected/family_selection NOT_RUN, just as zero matches do. SchemaFacts does not carry
+            // a separate selection error; the index reason is retained only for display_decision_absent below.
+            // Do not interpret the empty hit set as evidence that the schema was successfully compared.
             return SchemaFacts {
                 display: displays(table, |_| {
                     (
