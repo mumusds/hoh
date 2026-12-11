@@ -853,6 +853,26 @@ pub async fn drained(project: &Path) -> Value {
     }
 }
 
+/// The run's terminal state, as the cancel turn requires it CANCELLED.
+pub async fn run_cancelled(
+    project: &Path,
+    run_id: &str,
+    bound: Duration,
+    what: &str,
+) -> R<Result<(), String>> {
+    let _ = bound;
+    let state = rows(
+        project,
+        &format!("SELECT state FROM runs WHERE run_id = {}", quoted(run_id)),
+    )?[0]["state"]
+        .clone();
+    Ok(if state == "CANCELLED" {
+        Ok(())
+    } else {
+        Err(format!("{what} terminal is {state}"))
+    })
+}
+
 pub fn staffing_binding(project: &Path, run: &str, role: &str) -> R<Option<Value>> {
     Ok(rows(project, &format!("SELECT state, blocked_reason, missing_json FROM role_bindings WHERE run_id = {} AND role = {}", quoted(run), quoted(role)))?
         .as_array().and_then(|rows| rows.first().cloned()))
@@ -2939,6 +2959,109 @@ mod tests {
             attempt_cancel(None, None, &row("SETTLED", 0), order(Some(596), None)),
             (None, None)
         );
+    }
+
+    /// S2D1-R-102: a driver CancelRun that left no run.cancel_requested event (refused: the run was already terminal, or
+    /// the request failed) cancelled nothing: an attempt that had ended and that nothing marked is judged after its end,
+    /// with the note; an unended or a marked one stays the turn's cancel (fail closed), with the note.
+    #[test]
+    fn s2d1_fix1_102_without_a_cancel_event_an_ended_unmarked_attempt_is_after_end_with_the_note() {
+        let why = "the run is COMPLETED";
+        let row = |state: &str, marked: i64| json!({"attempt_id": "A-qa-1", "pid": 7, "state": state, "cancel_requested": marked});
+        let order = |t: Option<i64>| CancelOrder {
+            terminal_seq: t,
+            cancel_seq: None,
+        };
+        for state in ["SETTLED", "FAILED", "CANCELLED"] {
+            for t in [Some(596), None] {
+                let (cancel, note) = attempt_cancel(None, Some(why), &row(state, 0), order(t));
+                assert!(
+                    matches!(&cancel, Some(Cancel::AfterEnd(record)) if record.contains(why)),
+                    "{state} {t:?}: {cancel:?}"
+                );
+                assert!(
+                    note.as_deref()
+                        .is_some_and(|n| n.contains("run.cancel_requested")),
+                    "{state} {t:?}: {note:?}"
+                );
+            }
+        }
+        for (r, t) in [
+            (row("RUNNING", 0), None),
+            (row("PREPARED", 0), None),
+            (row("SETTLED", 1), Some(596)),
+            (row("FAILED", 1), None),
+        ] {
+            let (cancel, note) = attempt_cancel(None, Some(why), &r, order(t));
+            assert_eq!(cancel, Some(Cancel::Other(why.into())), "{r}");
+            assert!(
+                note.as_deref()
+                    .is_some_and(|n| n.contains("run.cancel_requested")),
+                "{r}: {note:?}"
+            );
+        }
+    }
+
+    /// S2D1-R-100: `drained` waits for the attempts only, and the product ends a cancel on its next step after them, so
+    /// the run may still be CANCEL_REQUESTED then; the cancel turn reads the run's state every POLL until it is terminal
+    /// or the bound has passed, then requires CANCELLED: another terminal state fails at once, a state still not
+    /// terminal at the bound fails naming it.
+    #[tokio::test]
+    async fn s2d1_fix1_100_the_cancel_turn_waits_for_the_runs_terminal_state_within_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().to_path_buf();
+        std::fs::create_dir_all(project.join(".hoh")).unwrap();
+        host_io::exec(
+            &project,
+            "CREATE TABLE runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL); INSERT INTO runs VALUES \
+             ('R-late', 'CANCEL_REQUESTED'), ('R-failed', 'FAILED'), ('R-stuck', 'CANCEL_REQUESTED');",
+        )
+        .unwrap();
+        // The product's next step, 1.5 s after the drain: CANCEL_REQUESTED -> CANCELLED.
+        let late = {
+            let project = project.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                host_io::exec(
+                    &project,
+                    "UPDATE runs SET state = 'CANCELLED' WHERE run_id = 'R-late';",
+                )
+                .map_err(|e| e.to_string())
+            })
+        };
+        let began = Instant::now();
+        let held = run_cancelled(&project, "R-late", Duration::from_secs(60), "cancel run")
+            .await
+            .unwrap();
+        let waited = began.elapsed();
+        late.join().unwrap().unwrap();
+        assert_eq!(held, Ok(()), "after {waited:?}");
+        // Another terminal state: at once.
+        let began = Instant::now();
+        let failed = run_cancelled(&project, "R-failed", Duration::from_secs(60), "cancel run")
+            .await
+            .unwrap();
+        let at_once = began.elapsed();
+        assert!(
+            failed
+                .as_ref()
+                .is_err_and(|e| e.contains("cancel run") && e.contains("\"FAILED\"")),
+            "{failed:?}"
+        );
+        assert!(at_once < Duration::from_secs(10), "{at_once:?}");
+        // Not terminal at the bound: the state named, after the bound.
+        let began = Instant::now();
+        let stuck = run_cancelled(&project, "R-stuck", Duration::from_secs(1), "cancel run")
+            .await
+            .unwrap();
+        let bounded = began.elapsed();
+        assert!(
+            stuck
+                .as_ref()
+                .is_err_and(|e| e.contains("\"CANCEL_REQUESTED\"")),
+            "{stuck:?}"
+        );
+        assert!(bounded >= Duration::from_secs(1), "{bounded:?}");
     }
 
     /// S2D2-RCA-006: the class of the assertions that need the agent's output follows the attempt's cancel scope (the
