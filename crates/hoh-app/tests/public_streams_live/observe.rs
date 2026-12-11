@@ -80,7 +80,9 @@ pub fn tree_parents(root: u32) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// `pid`, its parent, its parent's parent, ... up to `root` (S2D2-RCA-007: the derivation chain).
+/// `pid`, its parent, its parent's parent, ... up to `root` (S2D2-RCA-007: the derivation chain). `Err` with the part
+/// found when it does not end at `root` (a parent missing from the scan, or a loop): no chain, a problem of the
+/// observation, never taken as a whole one (S2D1-R-202).
 fn chain(parents: &BTreeMap<u32, u32>, root: u32, pid: u32) -> Result<Vec<u32>, Vec<u32>> {
     let mut out = vec![pid];
     let mut at = pid;
@@ -90,16 +92,30 @@ fn chain(parents: &BTreeMap<u32, u32>, root: u32, pid: u32) -> Result<Vec<u32>, 
                 out.push(*up);
                 at = *up;
             }
-            _ => break,
+            _ => return Err(out),
         }
     }
     Ok(out)
 }
 
-/// What a sample makes of the read of `/proc/<pid>/maps`.
+/// What a sample makes of its read of `/proc/<pid>/maps` (S2D1-R-200): the kernel's bytes; none when the process has
+/// gone, its maps with it (its /proc entry gone, ENOENT; the process gone, ESRCH; or its pid no process any more); any
+/// other error is a problem of the observation, never a skip.
 fn maps_read(pid: u32, read: std::io::Result<Vec<u8>>) -> Result<Option<Vec<u8>>, String> {
-    let _ = pid;
-    Ok(read.ok())
+    const ESRCH: i32 = 3;
+    match read {
+        Ok(maps) => Ok(Some(maps)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(ESRCH)
+                || stat(pid).is_none() =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(format!(
+            "process_observation: /proc/{pid}/maps unreadable: {e}"
+        )),
+    }
 }
 
 /// One process of the observation set as the samples saw it (S2D2-RCA-007).
@@ -205,9 +221,15 @@ impl Observation {
                 String::from_utf8_lossy(c.split(|b| *b == 0).next().unwrap_or_default())
                     .into_owned()
             });
+            let problems = &mut self.problems;
             let process = self.procs.entry(pid).or_insert_with(|| Proc {
                 ppid,
-                chain: chain(&parents, root, pid).unwrap_or_else(|partial| partial),
+                chain: chain(&parents, root, pid).unwrap_or_else(|partial| {
+                    problems.push(format!(
+                        "process_observation: pid {pid}'s chain {partial:?} does not end at attempts.pid {root}"
+                    ));
+                    partial
+                }),
                 argv0: Vec::new(),
             });
             if let Some(argv0) = argv0
@@ -255,12 +277,21 @@ impl Observation {
                 }
             }
             let mut images = vec![(exe_image, exe_class.clone())];
-            if let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) {
-                images.extend(executable_maps(&maps).into_iter().map(|m| {
-                    let m = resolved(m);
-                    let class = image_class(classes, agent, &m, Some(exe_class.clone()));
-                    (m, class)
-                }));
+            match maps_read(pid, std::fs::read(format!("/proc/{pid}/maps"))) {
+                Ok(maps) => images.extend(
+                    executable_maps(maps.unwrap_or_default())
+                        .into_iter()
+                        .map(|m| {
+                            let m = resolved(m);
+                            let class = image_class(classes, agent, &m, Some(exe_class.clone()));
+                            (m, class)
+                        }),
+                ),
+                Err(problem) => {
+                    if !self.problems.contains(&problem) {
+                        self.problems.push(problem);
+                    }
+                }
             }
             for (image, class) in images {
                 if !image.deleted && image.path == gate {
