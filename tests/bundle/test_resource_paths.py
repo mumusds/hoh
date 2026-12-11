@@ -45,3 +45,12 @@ class ProductResourcePaths(unittest.TestCase):
                           ".hoh/attempts/attempt/result.jsonl", "本轮任务上下文的输出 Schema"):
             with self.subTest(reference=reference):
                 self.assertEqual(development_references(reference), [])
+
+    def test_guard_rejects_development_ids_and_bare_kit_filenames(self):
+        names = {"ADR-028", "CR-001", "agent_task.py", "run_check.py", "release_gate.py",
+                 "protocol.schema.json", "BUNDLE-MANIFEST.json", "KIT_VERSION"}
+        names.update(path.name for folder in ("tools", "contracts")
+                     for path in (ROOT / folder).rglob("*") if path.is_file() and "__pycache__" not in path.parts)
+        for reference in sorted(names):
+            with self.subTest(reference=reference):
+                self.assertTrue(development_references(f"请读取 `{reference}`。"), reference)
