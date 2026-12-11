@@ -18,11 +18,11 @@ pub fn processes_in(dir: &Path) -> R<Vec<u32>> {
 
 /// [`processes_in`]'s scan, unlocked (a test that holds `LOOKS` itself). Every read through the classifier
 /// (DC-S2D1-PROCREAD P1, audit row 14): the listing of /proc or a stat failing is an error, never "none"; a working
-/// directory that cannot be read is an error naming the pid unless the process provably is not a turn's
-/// (`observe::may_be_ours`: another real uid, or older than this test); a process gone is not in `dir`.
+/// directory that cannot be read is an error naming the pid (every such pid of the scan) unless the process provably is
+/// not a turn's (`observe::may_be_ours`: another real uid, or older than this test); a process gone is not in `dir`.
 pub fn processes_in_scan(dir: &Path) -> R<Vec<u32>> {
     use super::observe::{self, Procfs, Reads as _};
-    let mut found = Vec::new();
+    let (mut found, mut problems) = (Vec::new(), Vec::new());
     for pid in Procfs.pids()? {
         let Some(stat) = observe::stat_read(pid)? else {
             continue;
@@ -36,12 +36,16 @@ pub fn processes_in_scan(dir: &Path) -> R<Vec<u32>> {
             Ok(None) => {}
             Err(problem) => {
                 if observe::may_be_ours(pid, stat.start)? {
-                    return Err(problem.into());
+                    problems.push(problem);
                 }
             }
         }
     }
-    Ok(found)
+    if problems.is_empty() {
+        Ok(found)
+    } else {
+        Err(problems.join("; ").into())
+    }
 }
 
 /// `(state, ppid, pgrp)` of `pid` from /proc, zombies included; `None` only when its stat is gone (ENOENT, or ESRCH
@@ -158,6 +162,20 @@ pub async fn clear_by(
 mod tests {
     use super::*;
 
+    /// `look` polled as the cleanup polls it, at most 5 s: a look that meets an unreadable process of this uid started
+    /// after this test (another session's sudo, another test binary's non-dumpable fixture) is incomplete (`Err`) and
+    /// proves nothing, so it is taken again; the last result when none completes.
+    fn completed<T>(mut look: impl FnMut() -> R<T>) -> R<T> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let got = look();
+            if got.is_ok() || Instant::now() > until {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn procs_stat_of_this_process_is_some_and_a_missing_pid_is_none() {
         assert!(stat_of(std::process::id()).unwrap().is_some());
@@ -170,9 +188,9 @@ mod tests {
     #[test]
     fn procs_left_after_an_empty_world_keeps_a_missing_leader_until_the_kernel_says_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let left = left_after(u32::MAX, &[], dir.path()).unwrap();
+        let left = completed(|| left_after(u32::MAX, &[], dir.path())).unwrap();
         assert_eq!(left, vec![u32::MAX], "{left:?}");
-        assert!(processes_in(dir.path()).unwrap().is_empty());
+        assert!(completed(|| processes_in(dir.path())).unwrap().is_empty());
     }
 
     #[test]
@@ -219,7 +237,7 @@ mod tests {
             .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let readable = processes_in(&dir).map_err(|e| e.to_string());
+        let readable = completed(|| processes_in(&dir)).map_err(|e| e.to_string());
         let (mut hidden, _unseen) = super::super::observe::tests::nondumpable(&[], &dir);
         let unreadable = processes_in_scan(&dir).map_err(|e| e.to_string());
         let (shown_pid, hidden_pid) = (shown.id(), hidden.id());
