@@ -4897,7 +4897,7 @@ fn received(world: &World, agent: &str, attempt_id: &str, field: &str) -> R<Vec<
             continue;
         }
         let log = d.join(format!("log.{pid}/received.jsonl"));
-        for line in appended_lines(&std::fs::read_to_string(log).unwrap_or_default()) {
+        for line in appended_lines(&appended_text(&log)?) {
             let message: Value = serde_json::from_str(line)?;
             lines.push(message[field].as_str().unwrap_or_default().to_owned());
         }
@@ -4905,8 +4905,25 @@ fn received(world: &World, agent: &str, attempt_id: &str, field: &str) -> R<Vec<
     Ok(lines)
 }
 
-/// The lines of a text read from a file another process appends to, as a poll may catch it: those that end with their
-/// LF. What follows the last LF is a line its writer has not finished (FLAKE-38) and is no message yet: left out.
+/// The text of a file another process appends to, as a poll may catch it: its bytes up to the last LF, decoded only
+/// there. A snapshot can end at a page boundary inside a line or inside a multibyte character of it (the fake writes
+/// the prompt as it is), so the whole of it is never decoded: that fails on the cut and loses the finished lines
+/// (FLK3639-R-200). What follows the last LF is a line its writer has not finished (FLAKE-38). No file yet: none.
+fn appended_text(path: &Path) -> R<String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |at| at + 1);
+    Ok(std::str::from_utf8(&bytes[..end])?.to_owned())
+}
+
+/// The lines of [`appended_text`]: those that end with their LF. What follows the last LF is a line its writer has
+/// not finished (FLAKE-38) and is no message yet: left out.
 fn appended_lines(text: &str) -> impl Iterator<Item = &str> {
     let end = text.rfind('\n').map_or(0, |at| at + 1);
     text[..end].lines()

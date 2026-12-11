@@ -1251,6 +1251,30 @@ mod sealed_fake {
 
 pub use sealed_fake::FakeAgentText;
 
+/// The JSON-lines records of a file another process appends to, read while its writer runs. Its bytes are read first
+/// and kept up to the last LF: the kernel publishes one `write(2)` page by page, so a snapshot can end at a page
+/// boundary, inside a line or inside a multibyte character (the fakes write `ensure_ascii=False`), and decoding the
+/// whole snapshot would fail on that cut (FLK3639-R-200). Only what precedes the last LF is text: a line without its
+/// LF is not a record yet and is left out; a finished line is parsed, and one that is not UTF-8 or not JSON fails. No
+/// file yet: none. [`World::log`] and every other reader of the fakes' JSON-lines logs go through here.
+pub fn appended_records(path: &Path) -> R<Vec<Value>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |at| at + 1);
+    let text = std::str::from_utf8(&bytes[..end])?;
+    Ok(text
+        .split_inclusive('\n')
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?)
+}
+
 /// A test's world: see the module's head. Its directory is under /tmp, short, as a host's socket path needs.
 #[derive(Debug)]
 pub struct World {
@@ -2023,17 +2047,11 @@ impl World {
     /// message a codex App Server fake read, with its marker, and a thread request's params); none yet: empty. A fake
     /// appends one record per `write(2)`, which the kernel publishes page by page, so a poll can read the log with its
     /// last record cut at a page boundary: a line without its LF is not a record yet (FLAKE-38's audit); a finished
-    /// line is parsed, and one that is not JSON fails.
+    /// line is parsed, and one that is not JSON fails. The bytes are cut at the last LF before any text is decoded
+    /// ([`appended_records`]): the fakes write their Chinese as it is (`ensure_ascii=False`), so the cut can end
+    /// inside a multibyte character (FLK3639-R-200).
     pub fn log(&self, name: &str) -> R<Vec<Value>> {
-        match std::fs::read_to_string(self.fakes().join(name)) {
-            Ok(text) => Ok(text
-                .split_inclusive('\n')
-                .filter(|l| l.ends_with('\n') && !l.trim().is_empty())
-                .map(serde_json::from_str)
-                .collect::<Result<_, _>>()?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e.into()),
-        }
+        appended_records(&self.fakes().join(name))
     }
 
     /// `hoh args…` in the project with the world's environment only; stdin from /dev/null.

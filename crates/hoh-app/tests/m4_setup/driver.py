@@ -166,8 +166,16 @@ class Setup:
         return [e for e in self.events if e['kind'] == kind and (run is None or e.get('run_id') == run)]
 
     def fixture_rows(self, name):
+        # The scripted agents append to these files while a poll reads them (developer.jsonl, step 13): the bytes are
+        # cut at the last LF before any text is decoded, as a snapshot can end inside a line or inside a multibyte
+        # character (FLK3639-R-200). A line without its LF is not a record yet; a finished one must parse.
         path = self.root / name
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        if not path.exists():
+            return []
+        data = path.read_bytes()
+        end = data.rfind(b'\n') + 1
+        # LF only: str.splitlines() would also split on U+2028/U+2029 inside JSON strings.
+        return [json.loads(line) for line in data[:end].decode('utf-8').split('\n') if line.strip()]
 
     def tasks(self, run):
         page = self.get(f'/v1/runs/{run}/tasks?limit=500')
