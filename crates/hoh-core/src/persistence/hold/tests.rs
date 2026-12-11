@@ -816,6 +816,224 @@ fn has_struct_literal(text: &str, ident: &str) -> bool {
     false
 }
 
+/// M4T06S1-200: comments and argument literals cannot supply an item's opening brace.
+#[test]
+fn test_013_04_low12_item_boundaries_are_rust_tokens() {
+    let item = "struct Row /* { */ { field: u8 }";
+    assert_eq!(braced_item(item, "struct Row"), Some(item));
+}
+
+#[test]
+fn test_013_04_low12_function_body_ignores_comment_braces() {
+    let function = "fn build(/* { */ input: u8) -> Self { Self {} }";
+    assert_eq!(body(function, "build"), Some(function));
+}
+
+#[test]
+fn test_013_04_low12_struct_literal_recognises_comment_separators() {
+    assert!(has_struct_literal(
+        "InsertRow /* gap */ { kind: value }",
+        "InsertRow"
+    ));
+    assert!(has_struct_literal(
+        "r#InsertRow\n/* gap */ { kind: value }",
+        "InsertRow"
+    ));
+}
+
+fn low12_writer_edit(base: &[(PathBuf, String)], from: &str, to: &str) -> Vec<(PathBuf, String)> {
+    let mut sources = base.to_vec();
+    let (_, writer) = sources
+        .iter_mut()
+        .find(|(path, _)| path.ends_with("persistence/writer.rs"))
+        .expect("writer.rs");
+    assert_eq!(writer.matches(from).count(), 1, "unique writer anchor");
+    *writer = writer.replacen(from, to, 1);
+    sources
+}
+
+/// The new negative forms and the old text guard's refusals share one fixture set (low12's superset check).
+fn low12_event_negatives(
+    base: &[(PathBuf, String)],
+) -> Vec<(&'static str, Vec<(PathBuf, String)>)> {
+    let mut out = Vec::new();
+    for (name, text) in [
+        (
+            "commented_literal",
+            "fn bypass() { InsertRow /* gap */ { kind: value }; }",
+        ),
+        (
+            "raw_ident_literal",
+            "fn bypass() { r#InsertRow /* gap */ { kind: value }; }",
+        ),
+        ("literal", "fn bypass() { InsertRow { kind: value }; }"),
+        ("literal_in_comment", "/* InsertRow { kind: value } */"),
+        (
+            "literal_in_string",
+            "const TEXT: &str = \"InsertRow { kind: value }\";",
+        ),
+        (
+            "raw_kind",
+            "fn bypass() { NewEvent { kind: \"unregistered\" }; }",
+        ),
+        (
+            "sql",
+            "const SQL: &str = \"INSERT INTO events(project_id) VALUES (?1)\";",
+        ),
+        ("alias", "type Renamed<'a> = InsertRow<'a>;"),
+        ("use_as", "use self::InsertRow as Renamed;"),
+        (
+            "second_impl",
+            "impl<'a> InsertRow<'a> { fn another() -> Self { Self { kind: value } } }",
+        ),
+    ] {
+        let mut sources = base.to_vec();
+        sources
+            .iter_mut()
+            .find(|(p, _)| p.ends_with("persistence/writer.rs"))
+            .expect("writer.rs")
+            .1
+            .push_str(&format!("\n{text}\n"));
+        out.push((name, sources));
+    }
+    out.push((
+        "extra_field",
+        low12_writer_edit(
+            base,
+            "    kind: InsertKind,",
+            "    kind: InsertKind,\n    alternate: &'a str,",
+        ),
+    ));
+    out
+}
+
+#[test]
+fn test_013_04_low12_event_guard_refuses_commented_constructions() -> R {
+    let base = product_sources()?;
+    assert!(scan_event_write_guard(&base).is_empty());
+    for (name, sources) in low12_event_negatives(&base).into_iter().take(2) {
+        assert!(
+            !scan_event_write_guard(&sources).is_empty(),
+            "missed {name}"
+        );
+    }
+    Ok(())
+}
+
+/// T06S1-F1-RESID: each independent bypass gets its own failure, not a combined mutant.
+#[test]
+fn test_013_04_low12_insert_row_has_only_reviewed_fields() -> R {
+    let base = product_sources()?;
+    let (_, sources) = low12_event_negatives(&base).pop().expect("extra_field");
+    assert!(
+        !scan_event_write_guard(&sources).is_empty(),
+        "extra field accepted"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_013_04_low12_insert_row_has_only_one_impl() -> R {
+    let base = product_sources()?;
+    let (_, sources) = low12_event_negatives(&base)
+        .into_iter()
+        .find(|(name, _)| *name == "second_impl")
+        .expect("second_impl");
+    assert!(
+        !scan_event_write_guard(&sources).is_empty(),
+        "second impl accepted"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_013_04_low12_insert_row_cannot_be_renamed() -> R {
+    let base = product_sources()?;
+    let mut missed = Vec::new();
+    for (name, sources) in low12_event_negatives(&base)
+        .into_iter()
+        .filter(|(name, _)| ["alias", "use_as"].contains(name))
+    {
+        if scan_event_write_guard(&sources).is_empty() {
+            missed.push(name);
+        }
+    }
+    assert!(missed.is_empty(), "renames accepted: {missed:?}");
+    Ok(())
+}
+
+fn low12_registry_edit(base: &[(PathBuf, String)], from: &str, to: &str) -> Vec<(PathBuf, String)> {
+    let mut sources = base.to_vec();
+    let (_, kinds) = sources
+        .iter_mut()
+        .find(|(path, _)| path.ends_with("src/kinds.rs"))
+        .expect("kinds.rs");
+    assert_eq!(kinds.matches(from).count(), 1, "unique registry anchor");
+    *kinds = kinds.replacen(from, to, 1);
+    sources
+}
+
+#[test]
+fn test_013_04_low12_all_count_check_is_one_unconditional_item() -> R {
+    let base = product_sources()?;
+    assert!(scan_registry_guard(&base).is_empty());
+    let text = &base
+        .iter()
+        .find(|(p, _)| p.ends_with("src/kinds.rs"))
+        .expect("kinds.rs")
+        .1;
+    let start = text
+        .find("        const _: () = assert!(")
+        .expect("ALL check");
+    let end = start + text[start..].find("        );").expect("ALL check end") + "        );".len();
+    let count = &text[start..end];
+    let mut missed = Vec::new();
+    for (name, replacement) in [
+        ("nested", format!("fn unused() {{ {count} }}")),
+        ("disabled", format!("#[cfg(any())]\n{count}")),
+        ("duplicate", format!("{count}\n{count}")),
+    ] {
+        let sources = low12_registry_edit(&base, count, &replacement);
+        if scan_registry_guard(&sources).is_empty() {
+            missed.push(name);
+        }
+    }
+    assert!(missed.is_empty(), "ALL checks accepted: {missed:?}");
+    Ok(())
+}
+
+#[test]
+fn test_013_04_low12_public_registry_rule_matches_every_token() -> R {
+    let base = product_sources()?;
+    let anchor = "SpecChanged => (\"spec.changed\", &[Layer::Project]),";
+    let mut missed = Vec::new();
+    for (name, replacement) in [
+        (
+            "wire",
+            "SpecChanged => (\"unregistered.wire\", &[Layer::Project]),",
+        ),
+        (
+            "layer",
+            "SpecChanged => (\"spec.changed\", &[Layer::Agent]),",
+        ),
+        (
+            "duplicate",
+            "SpecChanged => (\"spec.changed\", &[Layer::Project]), SpecChanged => (\"spec.changed\", &[Layer::Project]),",
+        ),
+        (
+            "middle_tokens",
+            "SpecChanged => (\"spec.changed\", &[Layer::Project]), unexpected_tokens",
+        ),
+    ] {
+        let sources = low12_registry_edit(&base, anchor, replacement);
+        if scan_registry_guard(&sources).is_empty() {
+            missed.push(name);
+        }
+    }
+    assert!(missed.is_empty(), "public rules accepted: {missed:?}");
+    Ok(())
+}
+
 /// Scan `sources` for event-write bypasses:
 /// 1. Any `INSERT [OR ...] INTO events` or `REPLACE INTO events` outside `persistence/writer.rs::insert`.
 /// 2. `struct NewEvent`'s `kind` field not typed `ProducedEventKind`.
