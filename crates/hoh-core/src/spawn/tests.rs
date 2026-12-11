@@ -168,11 +168,11 @@ fn a_helper_whose_pidfd_cannot_be_had_has_its_group_killed_and_is_reaped() -> R 
         );
     }
     assert!(member_gone, "the member outlived the wrapping failure");
-    // Reaped by the spawn's error path: this test process, its parent, sees no child of that number any more.
-    assert!(
-        !std::path::Path::new(&format!("/proc/{leader}")).exists(),
-        "the leader was not reaped"
-    );
+    // Reaped by the spawn's error path: this test process, its parent, sees no child of that number any more. Waited
+    // for, not read at once: the path's closing wait reaps the leader within END_WAIT, or, when the kernel had not got
+    // to the SIGKILL by then, the reaper thread it makes instead does a moment later. At once was true only in the
+    // first case, so under load it failed a correct path (DC-FLAKE39-INJECT).
+    assert!(reaped(leader), "the leader was not reaped");
     Ok(())
 }
 
