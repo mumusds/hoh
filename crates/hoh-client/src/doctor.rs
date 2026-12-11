@@ -76,7 +76,12 @@ fn tool(name: &str, env: &ProbeEnv, minimum: Option<(u64, u64)>) -> Tool {
         };
     };
     // Only a version known to be too old is incompatible; one that cannot be read is unknown (M1T07R-03).
-    let (version, unread) = match probe::run_status(&path, &["--version"], env, None) {
+    let (version, unread) = match probe::run_status(
+        &path,
+        &["--version"],
+        env,
+        hoh_agents::process::InheritedHoh::PlainInheritUnchanged,
+    ) {
         Ok(out) if out.status.success() => (
             String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -128,7 +133,7 @@ fn plugins(pi: Option<&str>, env: &ProbeEnv) -> Vec<Plugin> {
             Path::new(launcher),
             &["list", "--no-approve"],
             env,
-            Some(hoh_agents::process::AGENT_HOH_KEEP),
+            hoh_agents::process::InheritedHoh::AgentKeepOnly(hoh_agents::process::AGENT_HOH_KEEP),
         )
         .ok()
         .filter(|out| out.status.success())

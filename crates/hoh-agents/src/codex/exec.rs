@@ -84,7 +84,7 @@ pub(super) async fn run(
         command,
         config(turn),
         &*turn.spawner,
-        Some(crate::process::AGENT_HOH_KEEP),
+        crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
     ) {
         Ok(p) => p,
         Err(e) => {

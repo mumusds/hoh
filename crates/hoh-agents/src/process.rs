@@ -279,10 +279,18 @@ fn prepare_child_signals() -> io::Result<()> {
 /// Product attempt markers and verification helpers are explicit command edits, never inherited.
 pub const AGENT_HOH_KEEP: &[&str] = &["HOH_AGENT_TEST_CONFIG"];
 
-/// Select agent inheritance at the spawn primitive. `None` is for non-agent tools/checks and leaves their
-/// environment untouched. Explicit caller edits, including removals, take precedence over inherited names.
-pub(crate) fn prepare_environment(command: &mut Command, inherited_hoh: Option<&[&str]>) {
-    let Some(keep) = inherited_hoh else {
+/// The caller's policy for inherited HoH context at the process boundary.
+#[derive(Clone, Copy, Debug)]
+pub enum InheritedHoh<'a> {
+    /// Agent CLI: keep only the listed inherited `HOH_*` names; remove all others.
+    AgentKeepOnly(&'a [&'a str]),
+    /// Plain tool or check: inherit the environment unchanged.
+    PlainInheritUnchanged,
+}
+
+/// Apply the inheritance policy. Explicit caller edits, including removals, take precedence over inherited names.
+pub(crate) fn prepare_environment(command: &mut Command, inherited_hoh: InheritedHoh<'_>) {
+    let InheritedHoh::AgentKeepOnly(keep) = inherited_hoh else {
         return;
     };
     let explicit: Vec<_> = command
@@ -310,13 +318,14 @@ pub(crate) fn prepare_environment(command: &mut Command, inherited_hoh: Option<&
 
 impl Process {
     /// Start `command` with piped stdio in a new process group, through `spawner` (docs/adr/ADR-031.md, 设计修正 2:
-    /// the host's direct spawner or a client's gate). Agent callers pass `Some(AGENT_HOH_KEEP)`; non-agent callers
-    /// pass `None` to retain their environment. Must be called within a Tokio runtime with IO and time enabled.
+    /// the host's direct spawner or a client's gate). Agent callers pass `InheritedHoh::AgentKeepOnly(AGENT_HOH_KEEP)`;
+    /// non-agent callers pass `InheritedHoh::PlainInheritUnchanged` to retain their environment.
+    /// Must be called within a Tokio runtime with IO and time enabled.
     pub fn spawn(
         command: Command,
         config: Config,
         spawner: &dyn hoh_core::spawn::Spawner,
-        inherited_hoh: Option<&[&str]>,
+        inherited_hoh: InheritedHoh<'_>,
     ) -> io::Result<Process> {
         Self::spawn_with_stdin(command, config, spawner, Stdio::piped(), inherited_hoh)
     }
@@ -327,7 +336,7 @@ impl Process {
         mut config: Config,
         spawner: &dyn hoh_core::spawn::Spawner,
         stdin: Stdio,
-        inherited_hoh: Option<&[&str]>,
+        inherited_hoh: InheritedHoh<'_>,
     ) -> io::Result<Process> {
         prepare_environment(&mut command, inherited_hoh);
         prepare_child_signals()?;
@@ -1243,7 +1252,7 @@ mod tests {
                 ..Config::default()
             },
             &hoh_core::spawn::Direct::plain(),
-            None,
+            InheritedHoh::PlainInheritUnchanged,
         )?;
         let closed = tokio::time::timeout(Duration::from_secs(1), async {
             while receiver.recv().await.is_some() {}
@@ -1465,7 +1474,7 @@ mod tests {
                 ..Config::default()
             },
             &hoh_core::spawn::Direct::plain(),
-            None,
+            InheritedHoh::PlainInheritUnchanged,
         )?;
         let mut lines = Vec::new();
         let report = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1516,7 +1525,7 @@ mod tests {
             command,
             Config::default(),
             &hoh_core::spawn::Direct::plain(),
-            None,
+            InheritedHoh::PlainInheritUnchanged,
         )?;
         let leader = Pid::from_raw(p.pid() as i32).ok_or("a pid")?;
         // Held while the leader is still unreaped (it runs until it is stopped): the cleanup below signals the process
@@ -1594,7 +1603,7 @@ mod tests {
             command,
             Config::default(),
             &hoh_core::spawn::Direct::plain(),
-            None,
+            InheritedHoh::PlainInheritUnchanged,
         )?;
         let leader = Pid::from_raw(p.pid() as i32).ok_or("a pid")?;
         // Held while the leader is still unreaped (it runs until it is stopped): the cleanup below signals the process
@@ -1660,7 +1669,7 @@ mod tests {
                 ..Config::default()
             },
             &hoh_core::spawn::Direct::plain(),
-            None,
+            InheritedHoh::PlainInheritUnchanged,
         )?;
         let mut frames = Vec::new();
         let mut exit = None;
@@ -1708,7 +1717,7 @@ mod tests {
                 ..Config::default()
             },
             &hoh_core::spawn::Direct::plain(),
-            None,
+            InheritedHoh::PlainInheritUnchanged,
         )?;
         match tokio::time::timeout(Duration::from_secs(10), p.next()).await? {
             Some(Event::Frame(_)) => {}
@@ -2056,7 +2065,7 @@ print(json.dumps({'method':'turn/completed','params':{}}), flush=True)\n",
                 ..Config::default()
             },
             &hoh_core::spawn::Direct::plain(),
-            None,
+            InheritedHoh::PlainInheritUnchanged,
         )?;
         let drain = tokio::spawn(async move {
             let mut parts = Vec::new();

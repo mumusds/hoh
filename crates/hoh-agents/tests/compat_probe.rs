@@ -1899,7 +1899,7 @@ fn a_status_command_is_captured_on_both_streams_and_bounded() -> R {
         &path,
         &["login", "status"],
         &env,
-        Some(hoh_agents::process::AGENT_HOH_KEEP),
+        hoh_agents::process::InheritedHoh::AgentKeepOnly(hoh_agents::process::AGENT_HOH_KEEP),
     )?;
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(out.stdout, b"out-text\n");
@@ -1920,7 +1920,7 @@ fn a_status_command_is_captured_on_both_streams_and_bounded() -> R {
         &slow,
         &["login", "status"],
         &env,
-        Some(hoh_agents::process::AGENT_HOH_KEEP),
+        hoh_agents::process::InheritedHoh::AgentKeepOnly(hoh_agents::process::AGENT_HOH_KEEP),
     );
     assert!(matches!(hung, Err(ProbeError::TimedOut { .. })), "{hung:?}");
     assert!(
@@ -1985,7 +1985,7 @@ fn output_held_open_past_the_limit_by_an_escaped_helper_times_out() -> R {
         &path,
         &["login", "status"],
         &env,
-        Some(hoh_agents::process::AGENT_HOH_KEEP),
+        hoh_agents::process::InheritedHoh::AgentKeepOnly(hoh_agents::process::AGENT_HOH_KEEP),
     );
     let took = started.elapsed();
     // Its group, only while the helper that wrote this is still the process of that number.
@@ -2046,7 +2046,7 @@ fn a_shared_deadline_bounds_commands_run_one_after_another() -> R {
         &slow,
         &["login", "status"],
         &env,
-        Some(hoh_agents::process::AGENT_HOH_KEEP),
+        hoh_agents::process::InheritedHoh::AgentKeepOnly(hoh_agents::process::AGENT_HOH_KEEP),
     );
     assert!(
         matches!(
@@ -2064,7 +2064,7 @@ fn a_shared_deadline_bounds_commands_run_one_after_another() -> R {
             &slow,
             &["login", "status"],
             &env,
-            Some(hoh_agents::process::AGENT_HOH_KEEP),
+            hoh_agents::process::InheritedHoh::AgentKeepOnly(hoh_agents::process::AGENT_HOH_KEEP),
         );
         assert!(
             matches!(late, Err(ProbeError::NotStarted { .. })),
@@ -2106,7 +2106,7 @@ fn a_busy_launcher_is_not_started_past_the_shared_deadline() -> R {
         &path,
         &["login", "status"],
         &env,
-        Some(hoh_agents::process::AGENT_HOH_KEEP),
+        hoh_agents::process::InheritedHoh::AgentKeepOnly(hoh_agents::process::AGENT_HOH_KEEP),
     );
     let took = started.elapsed();
     release.join().map_err(|_| "release thread")?;

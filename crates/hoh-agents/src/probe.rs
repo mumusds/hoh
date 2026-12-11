@@ -2890,7 +2890,7 @@ fn codex_sandbox_check_in(launcher: &Path, env: &ProbeEnv, base: &Path) -> Sandb
                 env,
                 true,
                 &vars,
-                Some(crate::process::AGENT_HOH_KEEP),
+                crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
             ) {
                 Err(ProbeError::TimedOut { .. }) => {
                     SandboxCheck::Unknown("the check timed out".to_owned())
@@ -3449,18 +3449,19 @@ fn run(program: &Path, args: &[&str], env: &ProbeEnv) -> Result<Captured, ProbeE
         env,
         false,
         &[],
-        Some(crate::process::AGENT_HOH_KEEP),
+        crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
     )
 }
 
 /// Run a native status command (no model call) as [`run`] does, keeping stdout and stderr: some CLIs write their
-/// conclusion to stderr (`codex login status`). Agent callers pass `Some(crate::process::AGENT_HOH_KEEP)`;
-/// non-agent tools use `None` to retain their original inheritance.
+/// conclusion to stderr (`codex login status`). Agent callers select
+/// `crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP)`;
+/// non-agent tools select `crate::process::InheritedHoh::PlainInheritUnchanged`.
 pub fn run_status(
     program: &Path,
     args: &[&str],
     env: &ProbeEnv,
-    inherited_hoh: Option<&[&str]>,
+    inherited_hoh: crate::process::InheritedHoh<'_>,
 ) -> Result<Captured, ProbeError> {
     logged(program, args, env, true, &[], inherited_hoh)
 }
@@ -3472,7 +3473,7 @@ fn logged(
     env: &ProbeEnv,
     stderr: bool,
     vars: &[(&str, &OsStr)],
-    inherited_hoh: Option<&[&str]>,
+    inherited_hoh: crate::process::InheritedHoh<'_>,
 ) -> Result<Captured, ProbeError> {
     let started = Instant::now();
     let result = capture(program, args, env, stderr, vars, inherited_hoh);
@@ -3496,7 +3497,7 @@ fn capture(
     env: &ProbeEnv,
     keep_stderr: bool,
     vars: &[(&str, &OsStr)],
-    inherited_hoh: Option<&[&str]>,
+    inherited_hoh: crate::process::InheritedHoh<'_>,
 ) -> Result<Captured, ProbeError> {
     let failed = |detail: String| ProbeError::Failed {
         argv: argv(program, args),
@@ -3955,7 +3956,7 @@ mod tests {
             Path::new("/bin/sh"),
             &["-c", &script],
             &env,
-            Some(crate::process::AGENT_HOH_KEEP),
+            crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
         )?;
         assert!(out.status.success(), "{:?}", out.status);
         let pid: i32 = std::fs::read_to_string(&member)?.trim().parse()?;
@@ -5546,7 +5547,7 @@ mod tests {
                 &env,
                 keep_stderr,
                 &[],
-                Some(crate::process::AGENT_HOH_KEEP),
+                crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
             ) {
                 Err(ProbeError::Failed { detail, .. }) => {
                     assert!(detail.contains("more output"), "{detail}")
@@ -6932,7 +6933,7 @@ mod tests {
                 Path::new("/bin/sh"),
                 &["-c", &script],
                 &env,
-                Some(crate::process::AGENT_HOH_KEEP),
+                crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
             );
             POLL_FAILS.with(|f| *f.borrow_mut() = None);
             assert!(
@@ -6979,7 +6980,12 @@ mod tests {
             cancel: None,
             spawner: hoh_core::spawn::Direct::shared(),
         };
-        let result = run_status(&launcher, &[], &env, Some(crate::process::AGENT_HOH_KEEP));
+        let result = run_status(
+            &launcher,
+            &[],
+            &env,
+            crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
+        );
         let pid = std::fs::read_to_string(&pidfile)?.trim().parse::<u32>()?;
         // A look that fails is not "gone" (M2T07R-1050).
         let left = !gone(pid);

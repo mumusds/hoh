@@ -434,7 +434,7 @@ fn probe_capture_strips_inherited_hoh() -> R {
         &fake(dir.path())?,
         &["--version"],
         &env,
-        Some(hoh_agents::process::AGENT_HOH_KEEP),
+        hoh_agents::process::InheritedHoh::AgentKeepOnly(hoh_agents::process::AGENT_HOH_KEEP),
     );
     assert!(result.is_err(), "fake must refuse");
     assert_eq!(observer.calls.load(Ordering::SeqCst), 1);

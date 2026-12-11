@@ -829,7 +829,7 @@ async fn finish(
         config,
         &hoh_core::spawn::Direct::plain(),
         stdin,
-        None,
+        hoh_agents::process::InheritedHoh::PlainInheritUnchanged,
     );
     let (exit_code, timed_out, command_started) = match spawned {
         Ok(mut process) => {

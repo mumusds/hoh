@@ -574,7 +574,7 @@ pub async fn run(
         command,
         config,
         &*turn.spawner,
-        Some(crate::process::AGENT_HOH_KEEP),
+        crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -752,7 +752,7 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
         command,
         config,
         &*turn.spawner,
-        Some(crate::process::AGENT_HOH_KEEP),
+        crate::process::InheritedHoh::AgentKeepOnly(crate::process::AGENT_HOH_KEEP),
     )
     .map_err(|e| refused("SPAWN", e.to_string()))?;
     let pid = process.pid();
