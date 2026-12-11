@@ -226,7 +226,9 @@ impl Observation {
                     }
                     continue;
                 }
-                if exe_class == Ok(ExeClass::K1) && !self.k1_seen {
+                // Outside a watcher the first K1 sample takes the identity; inside one only its exec-time read does (a
+                // closure sample that reaches the K1 exe first would take it under another name, S2D2-RCA-001).
+                if exe_class == Ok(ExeClass::K1) && !self.k1_seen && !self.exec_time {
                     self.k1_seen = true;
                     self.identity = Some(Identity::read(pid, exe.clone(), "sample"));
                 }
