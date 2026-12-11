@@ -304,6 +304,55 @@ fn s5a_fix2_mem2_selected_stream_cannot_grow_past_the_budget() {
     );
 }
 
+#[test]
+fn s5a_fix2_mem2_the_selected_block_gives_back_its_highest_parts_while_a_load_pins_the_rest() {
+    // MEM-2 (the selected block's own bytes, mutant "anchor pieces not trimmed"): another block's load in progress
+    // pins 3 MiB, then the selected block streams 2 MiB of inline parts (within the bound on its own). The list has
+    // no other block to take bytes from, so the selected block's cached parts leave from the highest offset: the
+    // bytes held stay within 4 MiB, its lowest parts stay cached and every part stays named.
+    let host = Arc::new(Host::gated());
+    let mut blocks = Blocks::new(host.clone());
+    let big = 3 * 1024 * 1024;
+    host.object("seg", vec![b's'; big]);
+    let refs = json!({"seq": 1, "project_id": "p", "run_id": "R", "kind": "public.message",
+        "payload": {"block_id": "big", "speaker": "assistant", "stream": "text", "first_offset": 0,
+            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": big, "mime": "text/plain"}]}});
+    add(&mut blocks, &host, &refs);
+    blocks.select("big");
+    blocks.open();
+    blocks.poll();
+    assert!(
+        matches!(blocks.body_load("big"), Some(BodyLoad::Loading { .. })),
+        "big is loading"
+    );
+    let text = "x".repeat(PART);
+    for i in 0..128i64 {
+        add(
+            &mut blocks,
+            &host,
+            &part(i + 2, Some("R"), "sel", (i as u64) * PART as u64, &text),
+        );
+        if i == 0 {
+            blocks.select("sel");
+        }
+    }
+    let loading = matches!(blocks.body_load("big"), Some(BodyLoad::Loading { .. }));
+    let held = blocks.held();
+    let cached = blocks.cached_offsets("sel");
+    let named = blocks.piece_offsets("sel").len();
+    host.give(64);
+    assert!(loading, "big's load still pins its bytes");
+    assert!(held.bytes <= MAX_CACHED_BODY_BYTES, "{held:?}");
+    let lowest: Vec<u64> = (0..cached.len() as u64).map(|i| i * PART as u64).collect();
+    assert!(
+        !cached.is_empty() && cached.len() < 128,
+        "some parts left: {}",
+        cached.len()
+    );
+    assert_eq!(cached, lowest, "the highest offsets left first");
+    assert_eq!(named, 128, "every part named");
+}
+
 fn selected_of(blocks: &Blocks) -> Option<String> {
     blocks.anchor().map(|a| a.block_id.clone())
 }
