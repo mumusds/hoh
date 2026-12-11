@@ -724,6 +724,115 @@ fn test_023_01_cr056_pins_registry_count() -> R {
     )
 }
 
+/// CR056-R-106: `sql` as a product constant in `inputs.rs`, a file with no budget exemption.
+fn cr056_r106_refused(case: &str, sql: &str) -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "inputs.rs")?
+        .push_str(&format!("\nconst CR056_R106: &str = {sql:?};\n"));
+    cr056_refusal(case, &all, "private budget access in inputs.rs")
+}
+
+#[test]
+fn test_023_01_cr056_r106_n11_qualified_star() -> R {
+    cr056_r106_refused("N11", "SELECT b.* FROM budgets b WHERE b.scope_id = ?1")
+}
+
+#[test]
+fn test_023_01_cr056_r106_n12_star_and_column() -> R {
+    cr056_r106_refused("N12", "SELECT *, kind FROM budgets WHERE scope_id = ?1")
+}
+
+#[test]
+fn test_023_01_cr056_r106_n13_schema_qualified_table() -> R {
+    cr056_r106_refused("N13", "SELECT * FROM main.budgets WHERE scope_id = ?1")
+}
+
+#[test]
+fn test_023_01_cr056_r106_n14_quoted_table() -> R {
+    cr056_r106_refused("N14", "SELECT * FROM \"budgets\" WHERE scope_id = ?1")
+}
+
+#[test]
+fn test_023_01_cr056_r106_n15_joined_table() -> R {
+    cr056_r106_refused(
+        "N15",
+        "SELECT * FROM runs r JOIN budgets b ON b.scope_id = r.run_id",
+    )
+}
+
+#[test]
+fn test_023_01_cr056_r106_n17_comma_joined_table() -> R {
+    cr056_r106_refused(
+        "N17",
+        "SELECT * FROM runs r, budgets b WHERE b.scope_id = r.run_id",
+    )
+}
+
+/// CR056-R-106 positive control: a star over another table whose budgets subquery names no amount stays accepted.
+#[test]
+fn test_023_01_cr056_r106_p3_star_of_another_table() -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "inputs.rs")?.push_str(
+        "\nconst CR056_R106: &str = \"SELECT * FROM runs WHERE run_id IN (SELECT scope_id FROM budgets)\";\n",
+    );
+    audit(&all)?;
+    println!("CR056 P3: accepted");
+    Ok(())
+}
+
+/// CR056-R-106: `#[cfg(test)]` on a brace-less match arm or enum variant removes that element only, never the next
+/// braced product element.
+#[test]
+fn test_023_01_cr056_r106_cfg_test_list_element_ends_at_its_comma() -> R {
+    let source = r#"fn arm(x: u8) -> &'static str {
+    match x {
+        #[cfg(test)]
+        0 => "test arm",
+        1 => { "SELECT limit_value FROM budgets" }
+        _ => "after arm",
+    }
+}
+enum Example {
+    #[cfg(test)]
+    OnlyInTests,
+    Product { reserved_value: f64 },
+    #[cfg(test)]
+    #[allow(dead_code)]
+    AlsoInTests(u8, u8),
+    Last { after: u8 },
+}
+"#;
+    let kept = product(source)?;
+    for text in [
+        "SELECT limit_value FROM budgets",
+        "after arm",
+        "Product { reserved_value",
+        "Last { after",
+    ] {
+        assert!(kept.contains(text), "product text {text:?} missing: {kept}");
+    }
+    for text in ["test arm", "OnlyInTests", "AlsoInTests"] {
+        assert!(
+            !kept.contains(text),
+            "test element {text:?} retained: {kept}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_023_01_cr056_r106_n16_product_arm_after_cfg_test_arm() -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "inputs.rs")?.push_str(
+        "\nfn bypass(x: u8) -> &'static str {\n    match x {\n        #[cfg(test)]\n        0 => \"test arm\",\n        1 => { \"SELECT limit_value FROM budgets\" }\n        _ => \"\",\n    }\n}\n",
+    );
+    cr056_refusal(
+        "N16",
+        &all,
+        "private budget access in inputs.rs: limit_value",
+    )
+}
+
 fn source_extra_registry_use(all: &mut [(String, String)]) -> R {
     cr056_source(all, "query_sql/read_sql.rs")?
         .push_str("\nconst EXTRA: ReadSql = ReadSql::BudgetAmounts;\n");
