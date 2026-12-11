@@ -8,8 +8,9 @@ so Rust (not Python escape decoding) defines the compared bytes. The source walk
 only accepts the mechanical forms of this slice and fails on other SQL arguments.
 The writer's evidence_where split is resolved at both callers, including prepare.
 An already-converted baseline is also supported: every S2a variant must already
-exist there and retain its bytes; variants added by another slice are reported
-separately and must be checked by that slice's comparison script.
+exist there and retain its bytes; variants added by another slice are counted,
+the count must equal --outside N (BATCH10-R-101), and they must be checked by that
+slice's comparison script.
 This is diagnostic evidence, not an acceptance gate or a general Rust parser.
 """
 import argparse
@@ -274,8 +275,12 @@ def prepared_reader(before, after, headers):
     return True
 
 
-def compare_variants(values, used, rechecking):
-    """Initial conversion covers every addition; a recheck covers only existing S2a names."""
+def compare_variants(values, used, rechecking, outside=None):
+    """Initial conversion covers every addition; a recheck covers only existing S2a names.
+
+    BATCH10-R-101: a recheck asserts how many variants other slices added (OUTSIDE S2a), so an
+    addition no script compares fails this run too; an initial conversion adds none of them.
+    """
     old, new = [{k for k in side if k.startswith('variant:')} for side in values]
     assert old <= new, f'existing variants removed: {old - new}'
     for key in old:
@@ -283,8 +288,11 @@ def compare_variants(values, used, rechecking):
     added = new - old
     if rechecking:
         assert used <= old, f'S2a recheck introduced variants: {used - old}'
+        assert outside is not None, 'OUTSIDE S2a: a recheck must state the expected count (--outside N)'
     else:
         assert used == added, f'added variants not exactly converted statements: {used ^ added}'
+    if outside is not None:
+        assert len(added - used) == outside, f'OUTSIDE S2a: {len(added - used)} added variants, expected {outside}'
     return added
 
 
@@ -295,7 +303,7 @@ def compare_preparation(old, new, read, *, s3=False):
         assert read(old, path) == read(new, path), f'trusted preparation/register changed: {path}'
 
 
-def compare(old, new, *, s3=False):
+def compare(old, new, *, s3=False, outside=None):
     registries = [show(c, 'query_sql/read_sql.rs') for c in (old, new)]
     # No RouteSql conversions in this family; the Registered path and its source stay identical.
     compare_preparation(old, new, show, s3=s3)
@@ -353,10 +361,10 @@ def compare(old, new, *, s3=False):
             assert left == right, f'{name}: SQL differs: {left!r} != {right!r}'
             print(f'PASS {name}: bytes={len(left)} sha256={hashlib.sha256(left).hexdigest()} preparation={a.preparation} loops={a.loops} old={a.via} new={b.via}/{b.expr if b.expr.startswith("ReadSql::") else "literal"}')
         used = {ks[1] for _, _, _, ks in prepared if ks[1].startswith('variant:')}
-        new_variants = compare_variants(values, used, rechecking)
+        new_variants = compare_variants(values, used, rechecking, outside)
         if rechecking:
             print(f'PASS: {len(prepared)} statement sites, {len(used)} existing ReadSql variants, seven modules; writer split included')
-            print(f'OUTSIDE S2a: {len(new_variants)} added variants; compare with the owning slice script')
+            print(f'PASS OUTSIDE S2a: {len(new_variants)} added variants, as stated; compare with the owning slice script')
         else:
             print(f'PASS: {len(prepared)} statement sites, {len(new_variants)} added ReadSql variants, seven modules; writer split included')
     finally:
@@ -369,10 +377,11 @@ def main():
     parser.add_argument('old_commit')
     parser.add_argument('new_commit')
     parser.add_argument('--s3', action='store_true', help='S3 comparison: skip only read_handle.rs whole-file equality (G2 part 4 pins it)')
+    parser.add_argument('--outside', type=int, help='recheck: the expected number of ReadSql variants added outside S2a (asserted; required)')
     args = parser.parse_args()
     commits = [subprocess.check_output(['git', 'rev-parse', '--verify', c + '^{commit}'], cwd=ROOT, text=True).strip() for c in (args.old_commit, args.new_commit)]
     print(f'old={commits[0]} new={commits[1]}')
-    compare(*commits, s3=args.s3)
+    compare(*commits, s3=args.s3, outside=args.outside)
 
 
 if __name__ == '__main__':
