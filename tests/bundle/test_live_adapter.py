@@ -703,7 +703,7 @@ class AdapterLiveS2d1(Harness):
         dev=[self.root/'.hoh-dev'/d for d in ('venv/bin','runtime/node/bin','tooling/bin')]
         # Near misses stay: the venv itself, a sibling, another repository's venv, a relative spelling.
         near=[self.root/'.hoh-dev/venv',self.root/'.hoh-dev/venv/bin2',self.root/'other/.hoh-dev/venv/bin']
-        for d in dev+near:d.mkdir(parents=True)
+        for d in dev+near:d.mkdir(parents=True,exist_ok=True)  # near[0] is dev[0]'s parent
         inherited=[str(dev[0]),str(self.bin),str(near[0]),str(dev[1])+'/',str(self.tools),str(near[1]),
                    '.hoh-dev/tooling/bin',str(dev[2]),str(near[2]),'',str(dev[0])]
         removed=[str(dev[0]),str(dev[1])+'/',str(dev[2]),str(dev[0])]
