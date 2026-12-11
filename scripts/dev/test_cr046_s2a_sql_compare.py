@@ -82,16 +82,17 @@ class IntegratedBaseline(unittest.TestCase):
         a = h | {'variant:A': b'SELECT 2'}
         b = a | {'variant:B': b'SELECT 3'}
         self.assertEqual(compare.compare_variants([h, a], {'variant:A'}, False), {'variant:A'})
-        self.assertEqual(compare.compare_variants([a, b], {'variant:A'}, True), {'variant:B'})
-        for values, used, rechecking in [
-            ([h, b], {'variant:A'}, False),  # An initial conversion cannot leave an addition unchecked.
-            ([a, b], {'variant:A', 'variant:B'}, True),  # A recheck cannot introduce a new S2a name.
-            ([a, h], {'variant:H'}, True),  # An existing variant cannot disappear.
-            ([a, a | {'variant:A': b'SELECT 4'}], {'variant:A'}, True),
-            ([a, a | {'variant:H': b'SELECT 4'}], {'variant:A'}, True),
+        self.assertEqual(compare.compare_variants([a, b], {'variant:A'}, True, outside=1), {'variant:B'})
+        # BATCH10-R-101: each recheck states its true OUTSIDE count, so only the named defect can refuse it.
+        for values, used, rechecking, outside, reason in [
+            ([h, b], {'variant:A'}, False, None, 'not exactly converted'),  # No addition left unchecked.
+            ([a, b], {'variant:A', 'variant:B'}, True, 0, 'introduced'),  # A recheck cannot introduce an S2a name.
+            ([a, h], {'variant:H'}, True, 0, 'removed'),  # An existing variant cannot disappear.
+            ([a, a | {'variant:A': b'SELECT 4'}], {'variant:A'}, True, 0, 'changed'),
+            ([a, a | {'variant:H': b'SELECT 4'}], {'variant:A'}, True, 0, 'changed'),
         ]:
-            with self.subTest(used=used, rechecking=rechecking), self.assertRaises(AssertionError):
-                compare.compare_variants(values, used, rechecking)
+            with self.subTest(used=used, rechecking=rechecking), self.assertRaisesRegex(AssertionError, reason):
+                compare.compare_variants(values, used, rechecking, outside)
 
     def test_batch10_r101_recheck_asserts_the_outside_count(self):
         h = {'variant:H': b'SELECT 1'}
