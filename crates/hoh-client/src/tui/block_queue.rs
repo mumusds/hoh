@@ -236,6 +236,42 @@ mod tests {
     }
 
     #[test]
+    fn s5a_fix2_m02_a_job_after_two_panics_still_runs() {
+        // S5AMEM-R-104 / Codex M02: a job that panics ends only itself. After two panicking jobs (one per worker) a job
+        // enqueued later still runs, and the workers end when the queue is empty (no worker count leaked by a panic).
+        let queue = BlockQueue::new();
+        let panicked = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let panicked = panicked.clone();
+            queue.submit(
+                1,
+                Box::new(move || {
+                    panicked.fetch_add(1, Ordering::SeqCst);
+                    panic!("s5a_fix2_m02: an injected block job panic");
+                }),
+            );
+        }
+        until("both panicking jobs ran", || {
+            panicked.load(Ordering::SeqCst) == 2
+        });
+        until("the workers of the panicked jobs end", || {
+            queue.workers() == 0
+        });
+        let ran = Arc::new(AtomicUsize::new(0));
+        let flag = ran.clone();
+        queue.submit(
+            1,
+            Box::new(move || {
+                flag.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        until("a job enqueued after the panics runs", || {
+            ran.load(Ordering::SeqCst) == 1
+        });
+        until("its worker ends", || queue.workers() == 0);
+    }
+
+    #[test]
     fn s5a_fix1_r102_jobs_of_an_older_generation_are_dropped_from_the_queue() {
         // DC-T05S5A-FIX1 rule 2: a reset drops the queued jobs of the older generation; the job a worker runs ends,
         // and nothing older is taken after it.

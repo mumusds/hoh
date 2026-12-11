@@ -1049,9 +1049,8 @@ fn test_012_04_app_sequence_keeps_identity_through_the_wiring() {
         now.grapheme_offset, 1,
         "clamped to the last grapheme boundary"
     );
-    // The notice is a transcript row at the end, and selecting the block scrolled the view to it (DC-T05S5A-FIX1
-    // rule 4): a frame tall enough for the whole transcript shows both.
-    let shown = draw(&app, 120, 400).join("\n");
+    // The notice is seen in the frame drawn after the event (FIX1-Q-NOTICE): the selected block's own rows say it.
+    let shown = draw(&app, 120, 50).join("\n");
     assert!(
         shown.contains("已钳到最后字素 1"),
         "the clamp is said:\n{shown}"
@@ -1098,7 +1097,7 @@ fn test_012_04_app_sequence_keeps_identity_through_the_wiring() {
         Some("blk-msg"),
         "the nearest predecessor by seq, not the successor"
     );
-    let shown = draw(&app, 120, 400).join("\n");
+    let shown = draw(&app, 120, 50).join("\n");
     assert!(shown.contains("不可恢复"), "the notice is said:\n{shown}");
     assert!(app.take_requests().is_empty());
 }
@@ -1235,6 +1234,25 @@ fn s5a_focus_rows_carry_their_block_and_take_the_block_keys_and_clicks() {
     assert_eq!(app.block_view_ids(), ["blk-msg", "blk-tool"]);
     app.key(key(KeyCode::Down));
     assert_eq!(selected(&app).as_deref(), Some("blk-msg"));
+    // S5AF-R-203: the selected block's Focus row starts with the `> ` mark; the other block's row does not.
+    let mut terminal = Terminal::new(TestBackend::new(120, 32)).expect("terminal");
+    terminal.draw(|f| app.draw_at(f, EPOCH)).expect("draw");
+    let pane = focus_pane(&app);
+    let first = |id: &str| {
+        let hits = app.frame_body.borrow().hits.clone();
+        let (rect, _) = hits
+            .iter()
+            .find(|(rect, hit)| hit == id && rect.x == pane.x)
+            .unwrap_or_else(|| panic!("{id}'s Focus row in the hit map"));
+        let buffer = terminal.backend().buffer();
+        format!(
+            "{}{}",
+            buffer[(rect.x, rect.y)].symbol(),
+            buffer[(rect.x + 1, rect.y)].symbol()
+        )
+    };
+    assert_eq!(first("blk-msg"), "> ", "the selected Focus row is marked");
+    assert_ne!(first("blk-tool"), "> ", "another Focus row is not");
     app.key(key(KeyCode::Down));
     app.key(key(KeyCode::Down));
     assert_eq!(
@@ -1500,3 +1518,4 @@ fn s5a_q3_a_focus_block_unseen_in_the_workspace_probes_its_length_only_when_open
 }
 
 mod fix1;
+mod fix2;

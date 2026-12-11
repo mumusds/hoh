@@ -1380,6 +1380,22 @@ fn debug_sse_last_event_id() -> Option<i64> {
     None
 }
 
+/// A one-shot replay of committed events (M4-T05 S5a DC-T05S5A-MEM MEM-3): red-commit stub, built in the
+/// implementation commit (tests only in the red commit).
+#[cfg(test)]
+pub(crate) fn replay_seqs(
+    _host: &HostInfo,
+    _run_id: Option<&str>,
+    _seqs: &[u64],
+    _deadline: Instant,
+    _take: &mut dyn FnMut(&Value) -> Result<(), crate::block_cache::ReaderError>,
+) -> Result<(), crate::block_cache::ReaderError> {
+    Err(crate::block_cache::ReaderError {
+        kind: crate::block_cache::ReaderErrorKind::Transport,
+        detail: "replay_seqs: not built yet (red commit)".to_owned(),
+    })
+}
+
 /// One frame of an event stream: an event, or the host's replay boundary.
 #[derive(Debug, PartialEq)]
 pub enum Frame {
@@ -2621,5 +2637,182 @@ pub(crate) mod tests {
             (rebuilt["status"].clone(), rebuilt["code"].clone()),
             (Value::Null, Value::Null)
         );
+    }
+
+    /// An event stream of the test's own: it writes down the request head it reads, answers with `frames` as one
+    /// chunked SSE body, and keeps the stream open (silent) until the test ends.
+    struct Replayer {
+        _dir: tempfile::TempDir,
+        socket: PathBuf,
+        head: std::sync::Arc<std::sync::Mutex<String>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Replayer {
+        fn start(frames: &[String]) -> R<Replayer> {
+            let dir = tempfile::Builder::new()
+                .prefix("s5a-fix2-replay-")
+                .tempdir()?;
+            let socket = dir.path().join("api.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+            listener.set_nonblocking(true)?;
+            let head = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (head_in, stop_in) = (head.clone(), stop.clone());
+            let mut body = Vec::new();
+            for frame in frames {
+                body.extend_from_slice(format!("{:x}\r\n{frame}\r\n", frame.len()).as_bytes());
+            }
+            let thread = std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop_in.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut buf = Vec::new();
+                            let mut byte = [0u8; 1];
+                            while !buf.ends_with(b"\r\n\r\n") {
+                                match stream.read(&mut byte) {
+                                    Ok(1) => buf.push(byte[0]),
+                                    _ => break,
+                                }
+                            }
+                            *head_in
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                String::from_utf8_lossy(&buf).into_owned();
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                            );
+                            let _ = stream.write_all(&body);
+                            held.push(stream);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Ok(Replayer {
+                _dir: dir,
+                socket,
+                head,
+                stop,
+                thread: Some(thread),
+            })
+        }
+
+        fn host(&self) -> HostInfo {
+            HostInfo {
+                pid: std::process::id(),
+                socket: self.socket.clone(),
+                token: "t-replay".to_owned(),
+            }
+        }
+
+        fn head(&self) -> String {
+            self.head
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Drop for Replayer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn sse_event(seq: u64, text: &str) -> String {
+        let event = json!({"seq": seq, "project_id": "p", "run_id": "R", "kind": "public.message",
+            "payload": {"block_id": "b", "first_offset": 0, "text": text}});
+        format!("id: {seq}\ndata: {event}\n\n")
+    }
+
+    #[test]
+    fn s5a_fix2_mem3_an_event_reread_takes_seq_only_and_sends_no_debug_last_event_id() -> R {
+        // DC-T05S5A-MEM MEM-3 (T7): a part read again is one events stream of its own Run after seq - 1 (the
+        // project's scope for a run-less event), its own seq taken and the others skipped, and no debug
+        // `Last-Event-ID` (the host would answer 409 when it disagrees with `after`).
+        for (run, path) in [
+            (Some("R"), "GET /v1/events?run_id=R&after=4 HTTP/1.1"),
+            (None, "GET /v1/events?after=4 HTTP/1.1"),
+        ] {
+            let stub = Replayer::start(&[sse_event(5, "five"), sse_event(6, "six")])?;
+            let mut taken = Vec::new();
+            let result = replay_seqs(
+                &stub.host(),
+                run,
+                &[5],
+                Instant::now() + Duration::from_secs(5),
+                &mut |event: &Value| {
+                    taken.push(
+                        event["payload"]["text"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Ok(()), "{run:?}");
+            assert_eq!(taken, ["five"], "{run:?}: only seq 5 is taken");
+            let head = stub.head();
+            assert!(head.starts_with(path), "{run:?}: {head}");
+            assert!(
+                !head.to_ascii_lowercase().contains("last-event-id"),
+                "{run:?}: no Last-Event-ID: {head}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn s5a_fix2_mem3_a_reread_ends_by_upto_or_by_its_deadline() -> R {
+        // S5AMEM-R-100 (T6b): a replay whose boundary `: upto H` has passed the needed seq without it fails NotFound;
+        // an event past the needed seq fails NotFound; a boundary below the needed seq keeps reading, and a stream that
+        // stays silent ends at the deadline as Timeout. None hangs.
+        use crate::block_cache::ReaderErrorKind;
+        let cases: [(&str, Vec<String>, ReaderErrorKind); 4] = [
+            (
+                "upto past the seq",
+                vec![": upto 9\n\n".to_owned()],
+                ReaderErrorKind::NotFound,
+            ),
+            (
+                "an event past the seq",
+                vec![sse_event(6, "six")],
+                ReaderErrorKind::NotFound,
+            ),
+            (
+                "upto below the seq, then silence",
+                vec![": upto 3\n\n".to_owned()],
+                ReaderErrorKind::Timeout,
+            ),
+            ("a silent stream", Vec::new(), ReaderErrorKind::Timeout),
+        ];
+        for (case, frames, want) in cases {
+            let stub = Replayer::start(&frames)?;
+            let started = Instant::now();
+            let result = replay_seqs(
+                &stub.host(),
+                Some("R"),
+                &[5],
+                Instant::now() + Duration::from_millis(600),
+                &mut |_: &Value| Ok(()),
+            );
+            assert_eq!(result.map_err(|e| e.kind), Err(want), "{case}");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{case}: ended by its own rule, not a hang"
+            );
+        }
+        Ok(())
     }
 }
