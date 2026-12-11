@@ -978,7 +978,11 @@ async fn follow(
                     && !f.watched
                     && let Some(start) = f.start
                 {
-                    f.watcher = Some(observe::Watcher::start(pid, start, &agent, classes, gate));
+                    let area =
+                        observe::argument_area(&agent, &snap.node(), &snap.implementation(&agent));
+                    f.watcher = Some(observe::Watcher::start(
+                        pid, start, &agent, classes, gate, area,
+                    ));
                     f.watched = true;
                 }
             }
@@ -1321,7 +1325,8 @@ pub async fn cancel_turn(
                 if let Some(p) = pid {
                     start = start.or_else(|| observe::stat(p).map(|(_, s)| s));
                     if a["state"] == "RUNNING" && watcher.is_none() && let Some(s) = start {
-                        watcher = Some(observe::Watcher::start(p, s, "claude", classes, gate));
+                        let area = observe::argument_area("claude", &snap.node(), &snap.implementation("claude"));
+                        watcher = Some(observe::Watcher::start(p, s, "claude", classes, gate, area));
                     }
                 }
                 let native_cancel = native_cancel_seen(project, &attempt)?;

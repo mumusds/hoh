@@ -98,6 +98,15 @@ fn chain(parents: &BTreeMap<u32, u32>, root: u32, pid: u32) -> Result<Vec<u32>, 
     Ok(out)
 }
 
+/// The least bytes of `agent`'s complete argument area at its exec (S2D1-R-101): pi's (E2, a script run by node)
+/// holds at least `[node, implementation]`, each NUL-ended; an E1 family's identity takes nothing from its arguments.
+pub fn argument_area(agent: &str, node: &Path, implementation: &Path) -> Option<usize> {
+    use std::os::unix::ffi::OsStrExt as _;
+    (agent == "pi").then(|| {
+        node.as_os_str().as_bytes().len() + 1 + implementation.as_os_str().as_bytes().len() + 1
+    })
+}
+
 /// What a sample makes of its read of `/proc/<pid>/maps` (S2D1-R-200): the kernel's bytes; none when the process has
 /// gone, its maps with it (its /proc entry gone, ENOENT; the process gone, ESRCH; or its pid no process any more); any
 /// other error is a problem of the observation, never a skip.
@@ -152,6 +161,8 @@ pub struct Observation {
     pub node_env: Option<bool>,
     /// A watcher's observation: the identity comes from the exec-time read ([`Observation::exec_poll`]) only.
     pub exec_time: bool,
+    /// The least bytes of a complete argument area of the root's exec ([`argument_area`]; S2D1-R-101).
+    pub area: Option<usize>,
     /// claude: both switches read as `1` at least once, never otherwise.
     pub switches: Option<bool>,
     /// pi: `PI_MANAGED_INSTALL_ROOT` was among the names of a K1 sample.
@@ -745,8 +756,16 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Start watching `root` (`attempts.pid`, started at `start`) of a turn of `agent`.
-    pub fn start(root: u32, start: u64, agent: &str, classes: &Classes, gate: &Path) -> Watcher {
+    /// Start watching `root` (`attempts.pid`, started at `start`) of a turn of `agent`, whose exec's complete argument
+    /// area holds at least `area` bytes ([`argument_area`]).
+    pub fn start(
+        root: u32,
+        start: u64,
+        agent: &str,
+        classes: &Classes,
+        gate: &Path,
+        area: Option<usize>,
+    ) -> Watcher {
         let stop = Arc::new(AtomicBool::new(false));
         let (flag, agent, classes, gate) = (
             stop.clone(),
@@ -758,6 +777,7 @@ impl Watcher {
             let mut o = Observation {
                 expected: Some((root, start)),
                 exec_time: true,
+                area,
                 ..Observation::default()
             };
             let mut next = Instant::now();
@@ -1656,8 +1676,9 @@ mod tests {
     }
 
     /// S2D2-RCA-001, -008: from `attempts.pid` on, the watcher reads the root's exe every millisecond until its first K1
-    /// exe and takes the identity there, before the program can rewrite its title (here perl's `$0`, 0.3 s after its
-    /// exec, as Pi 1.8.0's `process.title` is); it samples the observation set far more often than the follow loop.
+    /// exe and takes the identity there, before the program can rewrite its title (here perl's `$0`, 2 s after its exec,
+    /// as Pi 1.8.0's `process.title` is: a margin a loaded machine keeps, S2D1-R-101); it samples the observation set far
+    /// more often than the follow loop.
     #[test]
     fn s2d1_001_the_watcher_takes_the_identity_at_exec_time_and_samples_often() {
         use std::io::{BufRead as _, BufReader, Write as _};
@@ -1666,7 +1687,7 @@ mod tests {
         let script = std::fs::canonicalize(dir.path()).unwrap().join("impl.pl");
         std::fs::write(
             &script,
-            "select(undef, undef, undef, 0.3); $0 = \"pi\"; $| = 1; print \"ready\\n\"; <STDIN>;\n",
+            "select(undef, undef, undef, 2); $0 = \"pi\"; $| = 1; print \"ready\\n\"; <STDIN>;\n",
         )
         .unwrap();
         // The gate's stage (dash, waiting for `go`), then the exec of the "node" (perl) with the implementation.
@@ -1690,7 +1711,8 @@ mod tests {
             extensions: Vec::new(),
         };
         let began = std::time::Instant::now();
-        let watcher = Watcher::start(pid, start, "pi", &classes, Path::new("/usr/bin/dash"));
+        let area = argument_area("pi", Path::new("/usr/bin/perl"), &script);
+        let watcher = Watcher::start(pid, start, "pi", &classes, Path::new("/usr/bin/dash"), area);
         std::thread::sleep(Duration::from_millis(100));
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(b"go\n").unwrap();
@@ -1795,6 +1817,71 @@ mod tests {
             Some(identity(b"/s/snap-1/node/bin/node\0/s/snap-1/pi/cli.js\0"))
         );
         assert!(o.k1_seen);
+    }
+
+    /// S2D1-R-101: the exec-time read takes the identity only from a complete argument area: a non-empty first field
+    /// and, for pi, a non-empty argv[1] (the kernel's `[node, implementation, ...]`) or the title rewrite's shape over the
+    /// whole `[node, implementation]` area; never a cmdline whose first field is empty (the execve window, all NUL) nor
+    /// `<argv[0]>` with nothing after it. An E1 family's identity is its exe: a non-empty first field is complete.
+    #[test]
+    fn s2d1_fix1_101_the_exec_time_read_takes_the_identity_only_from_a_complete_argument_area() {
+        let (node, implementation) = ("/s/snap-1/node/bin/node", "/s/snap-1/pi/cli.js");
+        let pi = argument_area("pi", Path::new(node), Path::new(implementation));
+        assert_eq!(pi, Some(node.len() + 1 + implementation.len() + 1));
+        for agent in ["claude", "codex"] {
+            assert_eq!(
+                argument_area(agent, Path::new(node), Path::new(implementation)),
+                None
+            );
+        }
+        let least = pi.unwrap_or_default();
+        let taken = |area: Option<usize>, cmdline: &[u8]| {
+            let mut o = Observation {
+                exec_time: true,
+                area,
+                ..Observation::default()
+            };
+            o.exec_identity(Identity {
+                by: "watcher",
+                pid: 7,
+                start: Some(9),
+                exe: PathBuf::from(node),
+                cmdline: cmdline.to_vec(),
+            });
+            assert_eq!(o.identity.is_some(), o.k1_seen, "{cmdline:?}");
+            o.k1_seen
+        };
+        let fields = |args: &[&str]| {
+            let mut out = args.join("\0").into_bytes();
+            out.push(0);
+            out
+        };
+        let padded = |head: &[u8], len: usize| {
+            let mut out = head.to_vec();
+            out.resize(len, 0);
+            out
+        };
+        let argv0 = fields(&[node]);
+        for (cmdline, complete) in [
+            (fields(&[node, implementation, "--mode", "rpc"]), true),
+            (padded(b"pi", least + 11), true),
+            (padded(b"pi", least), true),
+            (Vec::new(), false),
+            (argv0.clone(), false),
+            (padded(&argv0, argv0.len() + 3), false),
+            (padded(b"", least + 11), false),
+            (padded(b"pi", least - 1), false),
+        ] {
+            assert_eq!(taken(pi, &cmdline), complete, "pi: {cmdline:?}");
+        }
+        for (cmdline, complete) in [
+            (argv0, true),
+            (fields(&["claude", "-p"]), true),
+            (Vec::new(), false),
+            (padded(b"", 40), false),
+        ] {
+            assert_eq!(taken(None, &cmdline), complete, "E1: {cmdline:?}");
+        }
     }
 
     #[test]
