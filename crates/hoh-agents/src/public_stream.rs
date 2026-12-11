@@ -10,6 +10,7 @@ use crate::compat::public::keys;
 use hoh_core::public_output::{PublicKind, PublicPart, PublicUsage};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Claude,
@@ -98,13 +99,13 @@ impl TextStreamState {
                 == self.received_digest.clone().finalize())
         .then(|| &text[n..])
     }
-    /// Takes raw text of this block and returns what may be published now, redacted, and whether redaction altered it:
-    /// it carries a `[redacted]` marker. The bytes a marker stands for are suppressed, also when they arrive later; a
+    /// Takes raw text of this block and returns what may be published now, redacted, and the byte ranges of its introduced
+    /// `[redacted]` markers. The bytes a marker stands for are suppressed, also when they arrive later; a
     /// redacted line's newline is published unaltered. `end`: no more text follows, so the unterminated tail is
     /// published too.
-    fn push(&mut self, raw: &str, end: bool) -> (String, bool) {
+    fn push(&mut self, raw: &str, end: bool) -> (String, Vec<Range<usize>>) {
         let mut out = String::new();
-        let mut changed = false;
+        let mut markers = Vec::new();
         self.tail.push_str(raw);
         if let Some(last) = self.tail.rfind('\n') {
             let rest = self.tail.split_off(last + 1);
@@ -116,22 +117,18 @@ impl TextStreamState {
             } else if self.line_published {
                 // The rest of a line whose start was published early: what was published cannot be recalled.
                 if line_contains_secret(head) {
-                    out.push_str("[redacted]\n");
-                    changed = true;
+                    push_marker(&mut out, &mut markers);
+                    out.push('\n');
                 } else {
                     out.push_str(head);
                 }
             } else {
                 // The batch path's function on the whole line: identical output for an identical line.
-                let (clean, more) = redact(head);
-                out.push_str(&clean);
-                changed |= more;
+                redact_into(head, &mut out, &mut markers);
             }
             self.line_published = false;
             self.line_redacted = false;
-            let (clean, more) = redact(others);
-            out.push_str(&clean);
-            changed |= more;
+            redact_into(others, &mut out, &mut markers);
         }
         if self.line_redacted {
             self.tail.clear();
@@ -139,20 +136,16 @@ impl TextStreamState {
             let tail = std::mem::take(&mut self.tail);
             if self.line_published {
                 if line_contains_secret(&tail) {
-                    out.push_str("[redacted]");
-                    changed = true;
+                    push_marker(&mut out, &mut markers);
                 } else {
                     out.push_str(&tail);
                 }
             } else {
-                let (clean, more) = redact(&tail);
-                out.push_str(&clean);
-                changed |= more;
+                redact_into(&tail, &mut out, &mut markers);
             }
         } else if self.tail.len() >= COALESCE_BYTES + WITHHELD_WINDOW {
             if line_contains_secret(&self.tail) {
-                out.push_str("[redacted]");
-                changed = true;
+                push_marker(&mut out, &mut markers);
                 self.line_redacted = true;
                 self.tail.clear();
             } else {
@@ -170,7 +163,7 @@ impl TextStreamState {
             self.line_redacted = false;
             self.tail.clear();
         }
-        (out, changed)
+        (out, markers)
     }
     fn holds_text(&self) -> bool {
         !self.tail.is_empty()
@@ -201,6 +194,32 @@ struct UnmappedSummary {
     last_offset: u64,
     count: u64,
     emitted: u64,
+}
+
+/// A normalised part keeps redaction provenance until its final segment boundaries are known. No public
+/// contract carries these internal ranges; sealing the part discards them after computing each segment's flag.
+struct RedactedPart {
+    public: PublicPart,
+    markers: Vec<Range<usize>>,
+}
+impl std::ops::Deref for RedactedPart {
+    type Target = PublicPart;
+    fn deref(&self) -> &Self::Target {
+        &self.public
+    }
+}
+impl std::ops::DerefMut for RedactedPart {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.public
+    }
+}
+impl From<PublicPart> for RedactedPart {
+    fn from(public: PublicPart) -> Self {
+        Self {
+            public,
+            markers: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -351,14 +370,14 @@ impl Normalizer {
         self.decide(hold::Verdict::Withheld(why));
     }
     /// A gap on `block` at receive `offset` for `reason`, after what the block published.
-    fn block_gap(&self, block: &str, offset: u64, reason: &str) -> PublicPart {
+    fn block_gap(&self, block: &str, offset: u64, reason: &str) -> RedactedPart {
         let mut p = self.part_already_redacted(
             format!("gap/{offset}/{reason}/{block}"),
             block.to_owned(),
             offset,
             PublicKind::Gap,
             String::new(),
-            false,
+            Vec::new(),
         );
         p.first_offset = self.streams.get(block).map_or(0, |s| s.pub_offset);
         p.activity = Some(reason.into());
@@ -366,11 +385,11 @@ impl Normalizer {
     }
     /// Taints the streamed text under `key`: its held tail and pending text are dropped unpublished, and a gap goes on
     /// each of its blocks (on `key` itself while it has none yet). Nothing for a key already tainted.
-    fn taint(&mut self, key: &str, offset: u64) -> Vec<PublicPart> {
+    fn taint(&mut self, key: &str, offset: u64) -> Vec<RedactedPart> {
         self.taint_for(key, offset, UNREVIEWED)
     }
     /// [`Self::taint`] with the gaps' `reason`.
-    fn taint_for(&mut self, key: &str, offset: u64, reason: &'static str) -> Vec<PublicPart> {
+    fn taint_for(&mut self, key: &str, offset: u64, reason: &'static str) -> Vec<RedactedPart> {
         if self.is_tainted(key) {
             return Vec::new();
         }
@@ -415,7 +434,7 @@ impl Normalizer {
     /// attempt's end writes the block's one gap from it (hoh-core `public::withheld`, in the end's transaction, also for
     /// a registration an aborted drain could not store: `Store::keep_unwritten_public`). A decided answer's part goes on
     /// the same block at its item/completed.
-    fn register_held(&mut self, id: &str, phase: &str, offset: u64) -> PublicPart {
+    fn register_held(&mut self, id: &str, phase: &str, offset: u64) -> RedactedPart {
         let block = format!("message/{id}");
         let mut p = self.part_already_redacted(
             format!("withheld/{offset}/{phase}/{block}"),
@@ -423,7 +442,7 @@ impl Normalizer {
             offset,
             PublicKind::Diagnostic,
             String::new(),
-            false,
+            Vec::new(),
         );
         p.activity = Some(hold::WITHHELD.into());
         p
@@ -446,7 +465,7 @@ impl Normalizer {
         key: String,
         offset: u64,
         item: &Value,
-    ) -> Vec<PublicPart> {
+    ) -> Vec<RedactedPart> {
         let block = format!("message/{id}");
         let mut out = Vec::new();
         self.flush_pending_text(&mut out);
@@ -603,7 +622,7 @@ impl Normalizer {
         frame: &Value,
         offset: u64,
         findings: &[keys::Finding],
-    ) -> Vec<PublicPart> {
+    ) -> Vec<RedactedPart> {
         if self.mode == Mode::Pi
             && frame["type"] == "message_start"
             && frame["message"]["role"] == "assistant"
@@ -631,7 +650,7 @@ impl Normalizer {
             }
         }
         if unnamed {
-            gaps.push(gap(self.mode, offset, UNREVIEWED));
+            gaps.push(gap(self.mode, offset, UNREVIEWED).into());
         }
         let mut out = Vec::new();
         self.flush_pending_text(&mut out);
@@ -646,9 +665,9 @@ impl Normalizer {
         offset: u64,
         kind: PublicKind,
         text: String,
-    ) -> PublicPart {
-        let (text, redacted) = redact(&text);
-        self.part_already_redacted(id, block, offset, kind, text, redacted)
+    ) -> RedactedPart {
+        let (text, markers) = redact(&text);
+        self.part_already_redacted(id, block, offset, kind, text, markers)
     }
     fn part_already_redacted(
         &self,
@@ -657,32 +676,35 @@ impl Normalizer {
         offset: u64,
         kind: PublicKind,
         text: String,
-        redacted: bool,
-    ) -> PublicPart {
-        PublicPart {
-            native_stream: self.mode.name().into(),
-            native_item_id: id,
-            part: 0,
-            received_offset: offset,
-            block_key: block,
-            stream: "text".into(),
-            first_offset: 0,
-            kind,
-            speaker: (kind == PublicKind::Message).then(|| "assistant".into()),
-            name: None,
-            text,
-            activity: None,
-            model: None,
-            usage: None,
-            redacted,
-            complete: false,
-            frame_kind: None,
-            count: None,
-            input_id: None,
+        markers: Vec<Range<usize>>,
+    ) -> RedactedPart {
+        RedactedPart {
+            public: PublicPart {
+                native_stream: self.mode.name().into(),
+                native_item_id: id,
+                part: 0,
+                received_offset: offset,
+                block_key: block,
+                stream: "text".into(),
+                first_offset: 0,
+                kind,
+                speaker: (kind == PublicKind::Message).then(|| "assistant".into()),
+                name: None,
+                text,
+                activity: None,
+                model: None,
+                usage: None,
+                redacted: !markers.is_empty(),
+                complete: false,
+                frame_kind: None,
+                count: None,
+                input_id: None,
+            },
+            markers,
         }
     }
     /// Complete non-delta text block (e.g. Claude assistant content block): never slices from another block's offset.
-    fn complete_text(&self, id: String, block: String, offset: u64, text: &str) -> PublicPart {
+    fn complete_text(&self, id: String, block: String, offset: u64, text: &str) -> RedactedPart {
         let mut p = self.part(id, block, offset, PublicKind::Message, text.into());
         p.first_offset = 0;
         p.complete = true;
@@ -696,9 +718,9 @@ impl Normalizer {
         raw_chunk: &str,
         end: bool,
         complete: bool,
-    ) -> Option<PublicPart> {
+    ) -> Option<RedactedPart> {
         let state = self.streams.entry(meta.block.clone()).or_default();
-        let (clean, redacted) = state.push(raw_chunk, end);
+        let (clean, markers) = state.push(raw_chunk, end);
         if clean.is_empty() && !complete {
             return None;
         }
@@ -710,7 +732,7 @@ impl Normalizer {
             meta.offset,
             PublicKind::Message,
             clean,
-            redacted,
+            markers,
         );
         p.part = meta.part;
         p.model = meta.model;
@@ -718,7 +740,7 @@ impl Normalizer {
         p.complete = complete;
         Some(p)
     }
-    fn flush_pending_text(&mut self, out: &mut Vec<PublicPart>) {
+    fn flush_pending_text(&mut self, out: &mut Vec<RedactedPart>) {
         if let Some(pending) = self.pending_text.take() {
             out.extend(self.emit_stream_chunk(
                 StreamMeta {
@@ -736,7 +758,7 @@ impl Normalizer {
     }
     /// The stream ends (process end, cancel or abandon) with blocks still open: their held tails are published,
     /// redacted as the batch path would, never complete (DC-M4T09b, M4T09R-305).
-    fn flush_held_tails(&mut self, out: &mut Vec<PublicPart>) {
+    fn flush_held_tails(&mut self, out: &mut Vec<RedactedPart>) {
         self.flush_pending_text(out);
         let open: Vec<String> = self
             .streams
@@ -768,7 +790,7 @@ impl Normalizer {
         offset: u64,
         delta: &str,
         now: Instant,
-        out: &mut Vec<PublicPart>,
+        out: &mut Vec<RedactedPart>,
     ) {
         if self.is_tainted(&block) {
             return;
@@ -819,7 +841,7 @@ impl Normalizer {
         &mut self,
         meta: StreamMeta,
         final_text: &str,
-        out: &mut Vec<PublicPart>,
+        out: &mut Vec<RedactedPart>,
     ) {
         if self
             .pending_text
@@ -868,12 +890,12 @@ impl Normalizer {
         {
             self.flush_pending_text(&mut out);
         }
-        out
+        segments(out)
     }
     pub fn flush_text(&mut self) -> Vec<PublicPart> {
         let mut out = Vec::new();
         self.flush_pending_text(&mut out);
-        out
+        segments(out)
     }
     /// The stream ended: pending and held text (redacted per DC-M4T09b) and the aggregated diagnostics.
     pub fn flush(&mut self) -> Vec<PublicPart> {
@@ -897,7 +919,7 @@ impl Normalizer {
                     offset,
                     PublicKind::Diagnostic,
                     String::new(),
-                    false,
+                    Vec::new(),
                 );
                 p.activity = Some(activity);
                 p.frame_kind = Some(kind);
@@ -906,7 +928,7 @@ impl Normalizer {
                 out.push(p);
             }
         }
-        out
+        segments(out)
     }
     /// The diagnostic of an unmapped `frame` aggregated per (attempt, frame kind): its first occurrence at once, with
     /// `text` (the unsupported channel's reason, else none), the running count at the stream's end ([`Self::flush`]).
@@ -916,7 +938,7 @@ impl Normalizer {
         frame: &Value,
         offset: u64,
         text: &str,
-    ) -> Vec<PublicPart> {
+    ) -> Vec<RedactedPart> {
         let kind = frame_kind(self.mode, frame);
         let entry = self
             .unmapped
@@ -962,10 +984,10 @@ impl Normalizer {
         now: Instant,
     ) -> (Vec<PublicPart>, Option<hold::Verdict>) {
         let mut out = self.flush_due(now);
-        out.extend(self.feed_frame(frame, offset, now));
+        out.extend(segments(self.feed_frame(frame, offset, now)));
         (out, self.verdict.take())
     }
-    fn feed_frame(&mut self, frame: &Value, offset: u64, now: Instant) -> Vec<PublicPart> {
+    fn feed_frame(&mut self, frame: &Value, offset: u64, now: Instant) -> Vec<RedactedPart> {
         // DC-S2BP-ONE-VERDICT: a judged agentMessage completion has published nothing until a path below decides it.
         self.verdict = (self.judges()
             && frame["method"] == "item/completed"
@@ -1034,7 +1056,7 @@ impl Normalizer {
     /// A frame DC-S2BP-REUSE refuses: nothing of it is published; it is counted in the [`hold::ID_REUSED`] diagnostic
     /// (per frame kind) and each block it would write is tainted with that gap (once; a block whose id is no safe
     /// discriminant is not named: its gap goes to the receive offset, as [`Self::reject`]'s).
-    fn id_reused(&mut self, f: &Value, offset: u64) -> Vec<PublicPart> {
+    fn id_reused(&mut self, f: &Value, offset: u64) -> Vec<RedactedPart> {
         let mut out = self.record_unmapped(hold::ID_REUSED, f, offset, hold::ID_REUSED_TEXT);
         let (streams, others) = self.blocks(f, offset);
         let mut unnamed = false;
@@ -1047,12 +1069,12 @@ impl Normalizer {
             }
         }
         if unnamed {
-            out.push(gap(self.mode, offset, hold::ID_REUSED));
+            out.push(gap(self.mode, offset, hold::ID_REUSED).into());
         }
         out
     }
     /// A frame of a mapping channel: the guard of its reviewed keys, then the mode's mapping.
-    fn feed_mapped(&mut self, frame: &Value, offset: u64, now: Instant) -> Vec<PublicPart> {
+    fn feed_mapped(&mut self, frame: &Value, offset: u64, now: Instant) -> Vec<RedactedPart> {
         if let Some(table) = self.keys.clone() {
             let findings = table.check(frame);
             if findings
@@ -1118,7 +1140,7 @@ impl Normalizer {
             parts
         }
     }
-    fn claude(&mut self, f: &Value, offset: u64, handled: &mut bool) -> Vec<PublicPart> {
+    fn claude(&mut self, f: &Value, offset: u64, handled: &mut bool) -> Vec<RedactedPart> {
         let kind = f["type"].as_str().unwrap_or("");
         let id = f["uuid"]
             .as_str()
@@ -1241,7 +1263,7 @@ impl Normalizer {
         app: bool,
         now: Instant,
         handled: &mut bool,
-    ) -> Vec<PublicPart> {
+    ) -> Vec<RedactedPart> {
         let method = f[if app { "method" } else { "type" }]
             .as_str()
             .unwrap_or("");
@@ -1543,7 +1565,13 @@ impl Normalizer {
         }
         out
     }
-    fn pi(&mut self, f: &Value, offset: u64, now: Instant, handled: &mut bool) -> Vec<PublicPart> {
+    fn pi(
+        &mut self,
+        f: &Value,
+        offset: u64,
+        now: Instant,
+        handled: &mut bool,
+    ) -> Vec<RedactedPart> {
         let kind = f["type"].as_str().unwrap_or("");
         let id = if kind == "message_update" {
             format!("receive/{offset}")
@@ -1871,25 +1899,31 @@ fn line_contains_secret(line: &str) -> bool {
 }
 /// The one redaction function of both the batch and the streaming path (DC-M4T09b): a line with a secret keyword is
 /// replaced whole.
-fn redact(text: &str) -> (String, bool) {
-    let mut changed = false;
-    let clean = text
-        .split_inclusive('\n')
-        .map(|line| {
-            if line_contains_secret(line) {
-                changed = true;
-                if line.ends_with('\n') {
-                    "[redacted]\n"
-                } else {
-                    "[redacted]"
-                }
-            } else {
-                line
-            }
-        })
-        .collect();
-    (clean, changed)
+fn redact(text: &str) -> (String, Vec<Range<usize>>) {
+    let mut clean = String::new();
+    let mut markers = Vec::new();
+    redact_into(text, &mut clean, &mut markers);
+    (clean, markers)
 }
+/// Append at the current output byte offset, including when streaming joined several redacted units.
+fn redact_into(text: &str, clean: &mut String, markers: &mut Vec<Range<usize>>) {
+    for line in text.split_inclusive('\n') {
+        if line_contains_secret(line) {
+            push_marker(clean, markers);
+            if line.ends_with('\n') {
+                clean.push('\n');
+            }
+        } else {
+            clean.push_str(line);
+        }
+    }
+}
+fn push_marker(clean: &mut String, markers: &mut Vec<Range<usize>>) {
+    let start = clean.len();
+    clean.push_str("[redacted]");
+    markers.push(start..clean.len());
+}
+
 pub mod hold;
 #[cfg(test)]
 mod hold_tests;
@@ -2315,12 +2349,16 @@ pub(crate) fn gap(mode: Mode, offset: u64, reason: &str) -> PublicPart {
         String::new(),
     );
     p.activity = Some(reason.into());
-    p
+    p.public
 }
 /// Parts larger than one segment split on UTF-8 boundaries.
-fn segments(parts: Vec<PublicPart>) -> Vec<PublicPart> {
+fn segments(parts: Vec<RedactedPart>) -> Vec<PublicPart> {
     let mut out = Vec::new();
-    for part in parts {
+    for RedactedPart {
+        public: part,
+        markers,
+    } in parts
+    {
         if part.text.len() <= 1 << 20 {
             out.push(part);
             continue;
@@ -2336,6 +2374,9 @@ fn segments(parts: Vec<PublicPart>) -> Vec<PublicPart> {
             split.native_item_id = format!("{}/segment/{segment}", part.native_item_id);
             split.first_offset += offset as u64;
             split.text = part.text[offset..end].into();
+            split.redacted = markers
+                .iter()
+                .any(|marker| marker.start < end && offset < marker.end);
             split.complete = part.complete && end == part.text.len();
             out.push(split);
             offset = end;
@@ -2365,7 +2406,7 @@ pub(crate) fn publish(
 ) -> impl Future<Output = Result<(), &'static str>> + '_ {
     let mut unsent = Unsent {
         loss: &sender.loss,
-        parts: segments(parts).into_iter(),
+        parts: segments(parts.into_iter().map(Into::into).collect()).into_iter(),
     };
     async move {
         for part in unsent.parts.by_ref() {
@@ -2378,7 +2419,7 @@ pub(crate) fn publish(
 pub(crate) fn try_publish(sender: &Publisher, parts: Vec<PublicPart>) {
     let mut unsent = Unsent {
         loss: &sender.loss,
-        parts: segments(parts).into_iter(),
+        parts: segments(parts.into_iter().map(Into::into).collect()).into_iter(),
     };
     for part in unsent.parts.by_ref() {
         if !sender.try_send(part) {
