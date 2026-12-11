@@ -1153,6 +1153,37 @@ fn scripted_closure(why: &str) -> R {
     Ok(())
 }
 
+#[test]
+fn low11_fix1_r200_scripted_closure_refuses_another_k4b_executable() -> R {
+    let own = "implementation_not_observed: no exe inside the snapshot; neutralisation: claude's DISABLE_AUTOUPDATER and DISABLE_UPDATES are not both 1";
+    scripted_closure(own)?;
+    let runner = format!(
+        "{own}; exe_unclassified: /opt/hostedtoolcache/Python/3.12.8/x64/bin/python in [4242] (K4b)"
+    );
+    scripted_closure(&runner)?;
+    // The reviewer's crafted path; assemble the home prefix so this synthetic negative is portable.
+    let evil = ["", "home", "ai", "dev", "evil", "payload"].join("/");
+    for base in [own, runner.as_str()] {
+        for path in [evil.as_str(), "/opt/hostedtoolcache/Python-evil/bin/python"] {
+            let why = format!("{base}; exe_unclassified: {path} in [4242] (K4b)");
+            ensure!(
+                scripted_closure(&why).is_err(),
+                "another K4b executable was accepted: {path}"
+            );
+        }
+        for other in [
+            "exe_unclassified: /scratch/payload in [4242] (K0)",
+            "agent_snapshot_escape: /user/bin/payload in [4242] (K3)",
+        ] {
+            ensure!(
+                scripted_closure(&format!("{base}; {other}")).is_err(),
+                "non-scripted closure accepted"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn cancel_judged(project: &Path, observed: driver::CancelObserved) -> R {
     let driver::CancelObserved {
         mut facts,

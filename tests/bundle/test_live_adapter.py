@@ -5,7 +5,7 @@ native sessions of its bindings is ever a PASS; TEST-021-07 is v1 only: not run 
 under v1. No agent and no cargo is ever run: every program the script finds is this test's own, the registered agent
 snapshot C' included (a directory of fake launchers with a stand-in `tools/agent_snapshot.py verify`; docs/adr/ADR-045.md
 decisions 2, 3, 5-7: the binding, the use lock, E-live, TEST-014-05's row and the doctor post-assertion)."""
-import hashlib,json,os,re,shlex,shutil,signal,subprocess,sys,tempfile,time,unittest
+import fcntl,hashlib,json,os,re,shlex,shutil,signal,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from helpers import ROOT,install_m4_stand_in,own_python
 
@@ -109,7 +109,7 @@ class Harness(unittest.TestCase):
         self.bin=self.root/'bin';self.bin.mkdir();self.tools=self.root/'tools';self.tools.mkdir()
         # Only the tools the script uses, and none of the system's PATH: an agent installed there is never found.
         # `env` removes inherited HOH_* names that are not shell identifiers (S2D0-R-200).
-        for tool in ['dirname','basename','mkdir','rm','id','mktemp','flock','cp','env']:
+        for tool in ['dirname','basename','mkdir','rm','id','mktemp','flock','cp','env','sleep']:
             found=shutil.which(tool,path='/usr/bin:/bin');self.assertIsNotNone(found,tool);os.symlink(found,self.tools/tool)
         (self.tools/'agent_snapshot.py').write_text(FAKE_SNAPSHOT_TOOL)
         (self.root/'cargo.py').write_text(FAKE_CARGO)
@@ -697,14 +697,21 @@ class AdapterLiveS2d0(Harness):
 # TMPDIR as a scenario still running after the script was interrupted would, and reports whether it could.
 HOLD_CARGO=r"""
 if os.environ.get('FAKE_HOLD')==agent:
-    import time
+    import signal,time
     hold=os.environ['FAKE_HOLD_DIR']
+    terminated=False
+    def term(sig,frame):
+        global terminated
+        open(os.path.join(hold,'term'),'w').close()
+        if os.environ.get('FAKE_IGNORE_TERM')!='1':terminated=True
+    signal.signal(signal.SIGTERM,term)
     ignored=int(next(l for l in open('/proc/self/status') if l.startswith('SigIgn:')).split()[1],16)
     open(os.path.join(hold,'facts.json'),'w').write(json.dumps({'tmpdir':os.environ['TMPDIR'],'stdin':os.readlink('/proc/self/fd/0'),
-        'int_ignored':bool(ignored&1<<1),'quit_ignored':bool(ignored&1<<2)}))
+        'int_ignored':bool(ignored&1<<1),'quit_ignored':bool(ignored&1<<2),
+        'pid':os.getpid(),'pgid':os.getpgrp(),'ppid':os.getppid(),'fd9_open':os.path.exists('/proc/self/fd/9')}))
     open(os.path.join(hold,'ready'),'w').close()
     deadline=time.monotonic()+30
-    while not os.path.exists(os.path.join(hold,'release')) and time.monotonic()<deadline:time.sleep(0.05)
+    while not terminated and not os.path.exists(os.path.join(hold,'release')) and time.monotonic()<deadline:time.sleep(0.05)
     try:
         open(os.path.join(os.environ['TMPDIR'],'late-write'),'w').write('written after the signal')
         wrote='wrote'
@@ -722,7 +729,8 @@ class AdapterLiveInterrupted(Harness):
         """The script starts with the signals it handles at their default dispositions, whatever its runner ignores
         (nohup ignores HUP, an asynchronous list INT and QUIT): bash can neither trap nor reset a signal ignored on
         entry, so an inherited SIG_IGN would test the runner instead of the script."""
-        for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT,signal.SIGQUIT):signal.signal(sig,signal.SIG_DFL)
+        for sig in (signal.SIGHUP,signal.SIGINT,signal.SIGQUIT,signal.SIGTERM,signal.SIGUSR1,signal.SIGUSR2,
+                    signal.SIGALRM,signal.SIGVTALRM,signal.SIGXCPU,signal.SIGXFSZ):signal.signal(sig,signal.SIG_DFL)
     def wait_for(self,path:Path,seconds=30):
         deadline=time.monotonic()+seconds
         while not path.exists():
@@ -764,6 +772,196 @@ class AdapterLiveInterrupted(Harness):
                 # the script's stdin, not the /dev/null an asynchronous list gets by default.
                 self.assertFalse(facts['int_ignored'] or facts['quit_ignored'],facts)
                 self.assertTrue(facts['stdin'].startswith('pipe:'),facts['stdin'])
+
+    @staticmethod
+    def process(pid):
+        """Identity and group only; never read a process's environment."""
+        try:
+            fields=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+            return {'pid':pid,'ppid':int(fields[1]),'pgid':int(fields[2]),'start':fields[19]}
+        except (OSError,ValueError):return None
+    def same_process(self,record):
+        now=self.process(record['pid'])
+        return now is not None and now['start']==record['start']
+    def signal_owned(self,record,sig):
+        self.assertTrue(self.same_process(record),'signal target must match its recorded pid and start time')
+        os.kill(record['pid'],sig)
+    def group_members(self,pgid):
+        return [s for p in Path('/proc').iterdir() if p.name.isdigit()
+                and (s:=self.process(int(p.name))) is not None and s['pgid']==pgid]
+    def lock_state(self):
+        with (self.root/'snaps/.locks'/f'{SNAPSHOT_ID}.lock').open('a') as f:
+            try:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:return 'busy'
+            return 'free'
+    def held_run(self,sig=None,formal=False,ignore_term=False):
+        """One fake scenario, with identities recorded before signalling and exact-owner cleanup even on red."""
+        from common import terminate_group
+        with (self.root/'cargo.py').open('a') as f:f.write(HOLD_CARGO)
+        # The production handler's polling tool, from the same restricted system-tool PATH as Harness.
+        hold=self.root/'hold-contract';hold.mkdir()
+        env=self.script_env(verdicts=QA_BLOCKED)|{'FAKE_HOLD':'claude','FAKE_HOLD_DIR':str(hold),
+                                                'FAKE_IGNORE_TERM':str(int(ignore_term))}
+        with (hold/'stderr').open('w') as err:
+            p=subprocess.Popen([shutil.which('bash'),str(self.root/'scripts/product/adapter-live.sh')],
+                               stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=err,env=env,
+                               start_new_session=True,preexec_fn=self.handled_signals_at_default)
+        script=self.process(p.pid);owned=[script];formal_thread=None
+        try:
+            self.wait_for(hold/'ready')
+            facts=json.loads((hold/'facts.json').read_text())
+            for pid in (facts['ppid'],facts['pid']):
+                entry=self.process(pid)
+                self.assertIsNotNone(entry,'the held fake scenario must still exist')
+                if entry not in owned:owned.append(entry)
+            children=[x for x in self.group_members(script['pgid']) if x['ppid']==p.pid]
+            # Includes the new separate group too; the script has no other child during its wait.
+            if facts['pgid']!=script['pgid']:
+                children=[x for x in self.group_members(facts['pgid']) if x['ppid']==p.pid]
+            time.sleep(.2)
+            waiting={'alive':p.poll() is None,'calls':len(self.all_calls()),
+                     'results':(self.ev/'test-results.jsonl').exists()}
+            start=time.monotonic();lock_samples=[]
+            if sig is None:(hold/'release').touch()
+            elif formal:
+                self.assertTrue(self.same_process(script))
+                self.assertEqual(os.getpgid(p.pid),p.pid)
+                # Exactly run_check's TERM-to-group, then KILL after up to two seconds.
+                formal_thread=threading.Thread(target=terminate_group,args=(p,))
+                formal_thread.start()
+            else:self.signal_owned(script,sig)
+            deadline=start+1.5
+            while p.poll() is None and time.monotonic()<deadline:
+                members=self.group_members(facts['pgid'])
+                if members:lock_samples.append(self.lock_state())
+                time.sleep(.01)
+            elapsed=time.monotonic()-start
+            remaining=[x for x in self.group_members(facts['pgid']) if x['pid']!=p.pid]
+            result={'rc':p.poll(),'elapsed':elapsed,'remaining':remaining,'facts':facts,'children':children,
+                    'waiting':waiting,'tmpdir_kept':Path(facts['tmpdir']).is_dir(),'locks':lock_samples,
+                    'stderr':(hold/'stderr').read_text(),'results':(self.ev/'test-results.jsonl').exists()}
+            # No second signal can reach a reused group: keep its leader unreaped until terminate_group returns.
+            if formal_thread:formal_thread.join(timeout=3)
+            return result
+        finally:
+            (hold/'release').touch()
+            if formal_thread:formal_thread.join(timeout=3)
+            for record in reversed(owned):
+                if self.same_process(record):
+                    try:self.signal_owned(record,signal.SIGKILL)
+                    except ProcessLookupError:pass
+            p.wait(timeout=5);p.stdin.close()
+            end=time.monotonic()+5
+            while any(self.same_process(x) for x in owned) and time.monotonic()<end:time.sleep(.01)
+            self.assertFalse(any(self.same_process(x) for x in owned),'the fixture left an owned process behind')
+    def assert_group_ended(self,sig,formal=False):
+        r=self.held_run(sig,formal=formal,ignore_term=True)
+        self.assertFalse(r['remaining'],'I1: a process of the held scenario survives the interrupted script')
+        self.assertIsNotNone(r['rc'],'I5: the script must exit within 1.5 s')
+        self.assertLessEqual(r['elapsed'],1.5,'I5: bounded interrupt handling')
+        self.assertEqual(r['rc'],128+sig,'I6: signal-specific exit status')
+        self.assertFalse(r['results'],'I6: an interrupted run cannot publish a pass')
+        self.assertEqual(r['facts']['pgid'],r['facts']['ppid'],'M1: scenario pid equals its pgid')
+        self.assertEqual([x['pid'] for x in r['children']],[r['facts']['pgid']],'M3: only the scenario is a child')
+        self.assertFalse(r['facts']['fd9_open'],'I2: the lock fd must not reach the scenario')
+        self.assertTrue(r['locks'],'I2: observe the held group during the TERM grace')
+        self.assertEqual(set(r['locks']),{'busy'},'I2: the use lock outlives the scenario group')
+        self.assertIn('ended after KILL',r['stderr'],'M2: a TERM-ignoring fake reaches the KILL step')
+        self.assertNotRegex(r['stderr'],r'\[\d+\]|Terminated|Killed|Done','M1: no job notices in stderr')
+    def assert_tmpdir_kept(self,sig):
+        r=self.held_run(sig)
+        self.assertTrue(r['tmpdir_kept'],'I3: interrupted scenario TMPDIR was removed')
+        self.assertIn(f"kept the E-live TMPDIR {r['facts']['tmpdir']} ",r['stderr'],'I3: exact TMPDIR must be named')
+        self.assertIn(f"pgid={r['facts']['pgid']}",r['stderr'],'I3: scenario pgid must be named')
+        self.assertIn('ended after TERM',r['stderr'],'I3: the ending must be named')
+    def test_053_05_low11_fix1_i1_pid_hup_ends_the_scenario_group(self):
+        self.assert_group_ended(signal.SIGHUP)
+    def test_053_05_low11_fix1_i1_pid_int_ends_the_scenario_group(self):
+        self.assert_group_ended(signal.SIGINT)
+    def test_053_05_low11_fix1_i1_pid_quit_ends_the_scenario_group(self):
+        self.assert_group_ended(signal.SIGQUIT)
+    def test_053_05_low11_fix1_i1_pid_term_ends_the_scenario_group(self):
+        self.assert_group_ended(signal.SIGTERM)
+    def test_053_05_low11_fix1_i1_pid_usr1_ends_the_scenario_group(self):
+        self.assert_group_ended(signal.SIGUSR1)
+    def test_053_05_low11_fix1_i1_pid_usr2_ends_the_scenario_group(self):
+        self.assert_group_ended(signal.SIGUSR2)
+    def test_053_05_low11_fix1_i1_pid_alrm_ends_the_scenario_group(self):
+        self.assert_group_ended(signal.SIGALRM)
+    def test_053_05_low11_fix1_i1_pid_vtalrm_ends_the_scenario_group(self):
+        self.assert_group_ended(signal.SIGVTALRM)
+    def test_053_05_low11_fix1_i1_pid_xcpu_ends_the_scenario_group(self):
+        self.assert_group_ended(signal.SIGXCPU)
+    def test_053_05_low11_fix1_i1_pid_xfsz_ends_the_scenario_group(self):
+        self.assert_group_ended(signal.SIGXFSZ)
+    def test_053_05_low11_fix1_i1_formal_termination_ends_the_scenario_group(self):
+        self.assert_group_ended(signal.SIGTERM,formal=True)
+    def test_053_05_low11_fix1_i3_hup_keeps_and_names_the_tmpdir_and_group(self):
+        self.assert_tmpdir_kept(signal.SIGHUP)
+    def test_053_05_low11_fix1_i3_int_keeps_and_names_the_tmpdir_and_group(self):
+        self.assert_tmpdir_kept(signal.SIGINT)
+    def test_053_05_low11_fix1_i3_quit_keeps_and_names_the_tmpdir_and_group(self):
+        self.assert_tmpdir_kept(signal.SIGQUIT)
+    def test_053_05_low11_fix1_i3_term_keeps_and_names_the_tmpdir_and_group(self):
+        self.assert_tmpdir_kept(signal.SIGTERM)
+    def test_053_05_low11_fix1_i3_usr1_keeps_and_names_the_tmpdir_and_group(self):
+        self.assert_tmpdir_kept(signal.SIGUSR1)
+    def test_053_05_low11_fix1_i3_usr2_keeps_and_names_the_tmpdir_and_group(self):
+        self.assert_tmpdir_kept(signal.SIGUSR2)
+    def test_053_05_low11_fix1_i3_alrm_keeps_and_names_the_tmpdir_and_group(self):
+        self.assert_tmpdir_kept(signal.SIGALRM)
+    def test_053_05_low11_fix1_i3_vtalrm_keeps_and_names_the_tmpdir_and_group(self):
+        self.assert_tmpdir_kept(signal.SIGVTALRM)
+    def test_053_05_low11_fix1_i3_xcpu_keeps_and_names_the_tmpdir_and_group(self):
+        self.assert_tmpdir_kept(signal.SIGXCPU)
+    def test_053_05_low11_fix1_i3_xfsz_keeps_and_names_the_tmpdir_and_group(self):
+        self.assert_tmpdir_kept(signal.SIGXFSZ)
+    def test_053_05_low11_fix1_i4_waits_before_the_next_scenario_and_post(self):
+        r=self.held_run()
+        self.assertTrue(r['waiting']['alive'],'I4: the script exited while its first scenario held')
+        self.assertEqual(r['waiting']['calls'],1,'I4: a later scenario started before the held one ended')
+        self.assertFalse(r['waiting']['results'],'I4: post wrote results before the held scenario ended')
+        self.assertFalse(r['tmpdir_kept'],'normal completion removes the exact TMPDIR')
+    def test_053_05_low11_fix1_i6_hup_returns_128_plus_signal(self):
+        r=self.held_run(signal.SIGHUP)
+        self.assertEqual(r["rc"],128+signal.SIGHUP,"I6: signal-specific exit status")
+        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+    def test_053_05_low11_fix1_i6_int_returns_128_plus_signal(self):
+        r=self.held_run(signal.SIGINT)
+        self.assertEqual(r["rc"],128+signal.SIGINT,"I6: signal-specific exit status")
+        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+    def test_053_05_low11_fix1_i6_quit_returns_128_plus_signal(self):
+        r=self.held_run(signal.SIGQUIT)
+        self.assertEqual(r["rc"],128+signal.SIGQUIT,"I6: signal-specific exit status")
+        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+    def test_053_05_low11_fix1_i6_term_returns_128_plus_signal(self):
+        r=self.held_run(signal.SIGTERM)
+        self.assertEqual(r["rc"],128+signal.SIGTERM,"I6: signal-specific exit status")
+        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+    def test_053_05_low11_fix1_i6_usr1_returns_128_plus_signal(self):
+        r=self.held_run(signal.SIGUSR1)
+        self.assertEqual(r["rc"],128+signal.SIGUSR1,"I6: signal-specific exit status")
+        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+    def test_053_05_low11_fix1_i6_usr2_returns_128_plus_signal(self):
+        r=self.held_run(signal.SIGUSR2)
+        self.assertEqual(r["rc"],128+signal.SIGUSR2,"I6: signal-specific exit status")
+        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+    def test_053_05_low11_fix1_i6_alrm_returns_128_plus_signal(self):
+        r=self.held_run(signal.SIGALRM)
+        self.assertEqual(r["rc"],128+signal.SIGALRM,"I6: signal-specific exit status")
+        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+    def test_053_05_low11_fix1_i6_vtalrm_returns_128_plus_signal(self):
+        r=self.held_run(signal.SIGVTALRM)
+        self.assertEqual(r["rc"],128+signal.SIGVTALRM,"I6: signal-specific exit status")
+        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+    def test_053_05_low11_fix1_i6_xcpu_returns_128_plus_signal(self):
+        r=self.held_run(signal.SIGXCPU)
+        self.assertEqual(r["rc"],128+signal.SIGXCPU,"I6: signal-specific exit status")
+        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+    def test_053_05_low11_fix1_i6_xfsz_returns_128_plus_signal(self):
+        r=self.held_run(signal.SIGXFSZ)
+        self.assertEqual(r["rc"],128+signal.SIGXFSZ,"I6: signal-specific exit status")
+        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
 
 class AdapterLiveResultsFile(Harness):
     """S2C-R-107: post appends its rows after the bytes test-results.jsonl already has (S2D-R-306); when those bytes do
