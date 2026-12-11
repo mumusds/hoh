@@ -128,6 +128,8 @@ pub struct Observation {
     /// Whether NODE_OPTIONS or NODE_PATH was among the names of the root's environment at a K1 sample (`None`: never
     /// read; E2' clause ④).
     pub node_env: Option<bool>,
+    /// A watcher's observation: the identity comes from the exec-time read ([`Observation::exec_poll`]) only.
+    pub exec_time: bool,
     /// claude: both switches read as `1` at least once, never otherwise.
     pub switches: Option<bool>,
     /// pi: `PI_MANAGED_INSTALL_ROOT` was among the names of a K1 sample.
@@ -707,6 +709,7 @@ impl Watcher {
         let handle = std::thread::spawn(move || {
             let mut o = Observation {
                 expected: Some((root, start)),
+                exec_time: true,
                 ..Observation::default()
             };
             let mut next = Instant::now();
@@ -1438,6 +1441,49 @@ mod tests {
             "{} samples in {elapsed:?}",
             o.samples
         );
+    }
+
+    /// S2D2-RCA-001 (slot2's whole run 2: the watcher's own closure sample reached the first K1 exe before its exec-time
+    /// read and took the identity, `by` "sample"): in a watcher only the exec-time read takes the identity; a closure
+    /// sample of a K1 root takes none and does not mark the first K1 exe.
+    #[test]
+    fn s2d1_001_in_a_watcher_only_the_exec_time_read_takes_the_identity() {
+        let mut child = std::process::Command::new("/usr/bin/perl")
+            .args(["-e", "<STDIN>"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (_, start) = stat(pid).unwrap();
+        let classes = Classes {
+            snapshot: PathBuf::from("/usr/bin"),
+            owned: Vec::new(),
+            home: PathBuf::from("/nonexistent-home"),
+            xdg_config: PathBuf::from("/nonexistent-home/.config"),
+            xdg_cache: PathBuf::from("/nonexistent-home/.cache"),
+            extensions: Vec::new(),
+        };
+        let gate = Path::new("/nonexistent-gate");
+        let mut o = Observation {
+            expected: Some((pid, start)),
+            exec_time: true,
+            ..Observation::default()
+        };
+        o.sample(pid, "pi", &classes, gate);
+        let after_sample = (o.identity.clone(), o.k1_seen, o.samples);
+        o.exec_poll(pid, "pi", &classes, gate);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(
+            (after_sample.0.map(|i| i.by), after_sample.1, after_sample.2),
+            (None, false, 1)
+        );
+        let identity = o.identity.expect("the exec-time read's identity");
+        assert_eq!(
+            (identity.by, identity.pid, identity.exe.as_path()),
+            ("watcher", pid, Path::new("/usr/bin/perl"))
+        );
+        assert!(o.k1_seen);
     }
 
     #[test]
