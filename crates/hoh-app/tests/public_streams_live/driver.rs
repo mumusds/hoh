@@ -853,24 +853,41 @@ pub async fn drained(project: &Path) -> Value {
     }
 }
 
-/// The run's terminal state, as the cancel turn requires it CANCELLED.
+/// The run's state once it is terminal (the product's run lifecycle: a state with no successor), read every [`POLL`]
+/// for at most `bound` (S2D1-R-100: [`drained`] waits for the attempts only, and the product ends a cancel on its next
+/// step after them): `Ok(())` when CANCELLED; another terminal state at once, or a state still not terminal at the
+/// bound, `Err` naming it.
 pub async fn run_cancelled(
     project: &Path,
     run_id: &str,
     bound: Duration,
     what: &str,
 ) -> R<Result<(), String>> {
-    let _ = bound;
-    let state = rows(
-        project,
-        &format!("SELECT state FROM runs WHERE run_id = {}", quoted(run_id)),
-    )?[0]["state"]
-        .clone();
-    Ok(if state == "CANCELLED" {
-        Ok(())
-    } else {
-        Err(format!("{what} terminal is {state}"))
-    })
+    use hoh_core::lifecycle::Lifecycle as _;
+    let until = Instant::now() + bound;
+    loop {
+        let state = rows(
+            project,
+            &format!("SELECT state FROM runs WHERE run_id = {}", quoted(run_id)),
+        )?[0]["state"]
+            .clone();
+        let terminal = state
+            .as_str()
+            .and_then(hoh_core::protocol::RunState::parse)
+            .is_some_and(hoh_core::protocol::RunState::is_terminal);
+        if terminal || Instant::now() >= until {
+            return Ok(if state == "CANCELLED" {
+                Ok(())
+            } else if terminal {
+                Err(format!("{what} terminal is {state}"))
+            } else {
+                Err(format!(
+                    "{what} terminal is {state}: not terminal within {bound:?}"
+                ))
+            });
+        }
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 pub fn staffing_binding(project: &Path, run: &str, role: &str) -> R<Option<Value>> {
@@ -1446,8 +1463,8 @@ pub async fn cancel_turn(
         let problems = observation.problems("claude", &snap.root, &snap.implementation("claude"), &snap.node(), &gate_facts);
         checks.push(("closure", Class::ProductAction, if problems.is_empty() {Ok(())} else {Err(problems.join("; "))}));
         if facts.cancel.is_some() {
-            let state=rows(project,&format!("SELECT state FROM runs WHERE run_id = {}",quoted(&run_id)))?;
-            checks.push(("run_terminal",Class::ProductAction,if state[0]["state"]=="CANCELLED" {Ok(())} else {Err(format!("cancel run terminal is {}",state[0]["state"]))}));
+            // The product ends the cancel on its next step after the drain: its terminal state within CLEANUP (S2D1-R-100).
+            checks.push(("run_terminal",Class::ProductAction,run_cancelled(project, &run_id, CLEANUP, "cancel run").await?));
         }
         facts.assertions = turn::turn_assertions(turn::started(pid, facts.raw_log), facts.cancel.as_ref(), std::mem::take(&mut checks), reconnected.as_ref(), cleanup);
         Ok(json!({"run_id":run_id,"attempt":attempt,"attempt_rows":attempt_rows,"role_binding":facts.staffing,
@@ -2614,6 +2631,17 @@ pub fn attempt_cancel(
                 row["state"]
             )),
         ),
+        // No event of the driver's CancelRun (refused: the run was already terminal, or the request failed): it cancelled
+        // nothing, so an attempt that had ended and that nothing marked is judged after its end (S2D1-R-102).
+        (_, None) if fault.is_none() && ended && row["cancel_requested"].as_i64() == Some(0) => (
+            Some(Cancel::AfterEnd(format!(
+                "ended ({}) and not marked; {which} {record} committed no run.cancel_requested event",
+                row["state"]
+            ))),
+            Some(format!(
+                "no run.cancel_requested event of {which}: the attempt had ended and was not marked, judged after its end"
+            )),
+        ),
         (_, None) => (
             covered,
             Some(format!(
@@ -2942,7 +2970,7 @@ mod tests {
             ),
             (row("SETTLED", 0), order(None, Some(838)), "attempt.moved"),
             (
-                row("SETTLED", 0),
+                row("SETTLED", 1),
                 order(Some(596), None),
                 "run.cancel_requested",
             ),
