@@ -3302,6 +3302,10 @@ impl App {
         for line in self.blocks.take_notes() {
             self.note(line);
         }
+        // The block a notice names comes into view: its notice is drawn under its first row (FIX1-Q-NOTICE).
+        if let Some(id) = self.blocks.take_reveal() {
+            self.reveal_block(&id);
+        }
     }
 
     /// The content blocks of the current view, in the order its rows show them (M4-T05 S5a).
@@ -6204,6 +6208,7 @@ impl App {
                 last.insert(id, i);
             }
         }
+        let mut first = std::collections::BTreeSet::<&str>::new();
         for (i, row) in self.messages.iter().enumerate() {
             match row.block.as_deref().filter(|id| last.contains_key(id)) {
                 Some(id) => {
@@ -6216,6 +6221,16 @@ impl App {
                         id: id.to_owned(),
                         text: format!("{mark}{}", row.text),
                     });
+                    // The notice naming this block is under its first row, which a notice scrolls into view
+                    // (FIX1-Q-NOTICE).
+                    if first.insert(id)
+                        && let Some(notice) = self.blocks.notice_for(id)
+                    {
+                        blocks.push(BodyBlock::Owned {
+                            id: id.to_owned(),
+                            text: format!("  {notice}"),
+                        });
+                    }
                     if last.get(id) == Some(&i) {
                         let room = blocks::Room {
                             width,
