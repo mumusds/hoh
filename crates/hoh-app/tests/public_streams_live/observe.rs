@@ -81,27 +81,54 @@ impl Reads for Procfs {
 pub struct Stat {
     pub state: char,
     pub ppid: u32,
+    /// The kernel's per-process flags (`PF_*`).
+    pub flags: u32,
     pub start: u64,
 }
 
-/// `pid`'s stat by `reads`. Stub (fix round 2 red): none on any failure, as `stat` read it.
+/// `PF_EXITING`: the process is in `do_exit` (set before its memory is released).
+const PF_EXITING: u32 = 0x4;
+
+/// Whether a read of `/proc/<pid>/...` failed because the process has gone (DC-S2D1-PROCREAD P1, S2D1-R-401): ENOENT
+/// (reaped) or ESRCH (a read racing the reap). Nothing else is: EACCES, EPERM or EIO hit a process that was there.
+fn gone(e: &io::Error) -> bool {
+    const ESRCH: i32 = 3;
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(ESRCH)
+}
+
+/// The problem of a read of `/proc/<pid>/<what>` that failed other than [`gone`]: the pid, the file, the error kind.
+fn unreadable(pid: u32, what: &str, e: &io::Error) -> String {
+    format!(
+        "process_observation: /proc/{pid}/{what} unreadable ({:?}): {e}",
+        e.kind()
+    )
+}
+
+/// `pid`'s stat by `reads` (P1): `Ok(None)` only when it has gone ([`gone`]); a read that fails otherwise, or a stat
+/// without its state, ppid and start time, is the problem.
 pub fn stat_by(reads: &impl Reads, pid: u32) -> Result<Option<Stat>, String> {
-    let Ok(raw) = reads.read(pid, "stat") else {
-        return Ok(None);
+    let raw = match reads.read(pid, "stat") {
+        Ok(raw) => raw,
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(unreadable(pid, "stat", &e)),
     };
-    let Some(rest) = hoh_agents::identity::after_command_name(&raw) else {
-        return Ok(None);
-    };
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // After the command name: state(0) ppid(1) ... starttime is field 22 of the line, index 19 here.
-    let parsed = (|| {
+    let parsed = hoh_agents::identity::after_command_name(&raw).and_then(|rest| {
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // After the command name: state(0) ppid(1) pgrp(2) session(3) tty_nr(4) tpgid(5) flags(6) ... starttime is
+        // field 22 of the line, index 19 here.
         Some(Stat {
             state: fields.first()?.chars().next()?,
             ppid: fields.get(1)?.parse().ok()?,
+            flags: fields.get(6)?.parse().ok()?,
             start: fields.get(19)?.parse().ok()?,
         })
-    })();
-    Ok(parsed)
+    });
+    parsed.map(Some).ok_or_else(|| {
+        format!(
+            "process_observation: /proc/{pid}/stat has no state, ppid and start time: {:?}",
+            String::from_utf8_lossy(&raw)
+        )
+    })
 }
 
 /// [`stat_by`] of the kernel's `/proc`.
@@ -109,12 +136,15 @@ pub fn stat_read(pid: u32) -> Result<Option<Stat>, String> {
     stat_by(&Procfs, pid)
 }
 
-/// `(ppid, starttime)` of `pid` from `/proc/<pid>/stat`, or none when it is gone.
+/// `(ppid, starttime)` of `pid` from `/proc/<pid>/stat`, or none when it is gone or its stat cannot be read. Harness
+/// only (audit row 1: e2e/reach.rs's wait loop, which fails at its own deadline, and tests): every verdict-feeding read
+/// is [`stat_read`].
 pub fn stat(pid: u32) -> Option<(u32, u64)> {
     stat_read(pid).ok().flatten().map(|s| (s.ppid, s.start))
 }
 
-/// Whether `pid` with `start` is alive and no zombie, by `reads`. Stub (fix round 2 red): false on any failure.
+/// Whether `pid` with `start` is alive and no zombie, by `reads` (P1, P2): `Ok(false)` when it has gone or another
+/// process holds the pid; a stat that cannot be read is the problem, never "not alive".
 pub fn alive_by(reads: &impl Reads, pid: u32, start: u64) -> Result<bool, String> {
     Ok(stat_by(reads, pid)?.is_some_and(|s| s.state != 'Z' && s.start == start))
 }
@@ -124,13 +154,19 @@ pub fn alive_read(pid: u32, start: u64) -> Result<bool, String> {
     alive_by(&Procfs, pid, start)
 }
 
-/// Whether `pid` with `start` is alive and not a zombie.
+/// Whether `pid` with `start` is alive and not a zombie; a stat that cannot be read is "no". Tests only: every
+/// verdict-feeding read is [`alive_read`].
 pub fn alive(pid: u32, start: u64) -> bool {
     alive_read(pid, start) == Ok(true)
 }
 
-/// One read of `/proc/<pid>/<what>` of the process `pid` started at `start`. Stub (fix round 2 red): `maps_read`'s
-/// rule today: none on ENOENT, ESRCH or a pid with no stat, no start time read.
+/// The one classifier of a read `read` of `/proc/<pid>/<what>` of the process `pid` started at `start`
+/// (DC-S2D1-PROCREAD P1, P2). `Ok(Some)`: the value. `Ok(None)`, GONE: the read failed with ENOENT or ESRCH
+/// ([`gone`]), or the stat read after it shows another start time (another process holds the pid: neither its value
+/// nor its error is this process's). `Err` naming the pid, the file and the error kind otherwise: an EACCES, EPERM or
+/// EIO stays a problem when the process has no stat right after it (the read hit a live process it could not see,
+/// S2D1-R-401), and a stat read after it that fails is the problem. A value read before the process ended (no stat
+/// right after it) is its value: the scan saw that pid with `start`.
 pub fn proc_read<T>(
     reads: &impl Reads,
     pid: u32,
@@ -138,28 +174,44 @@ pub fn proc_read<T>(
     what: &str,
     read: io::Result<T>,
 ) -> Result<Option<T>, String> {
-    const ESRCH: i32 = 3;
-    let _ = (reads, start);
-    match read {
-        Ok(value) => Ok(Some(value)),
-        Err(e)
-            if e.kind() == io::ErrorKind::NotFound
-                || e.raw_os_error() == Some(ESRCH)
-                || stat(pid).is_none() =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(format!(
-            "process_observation: /proc/{pid}/{what} unreadable: {e}"
-        )),
+    if read.as_ref().is_err_and(gone) {
+        return Ok(None);
     }
+    if stat_by(reads, pid)?.is_some_and(|s| s.start != start) {
+        return Ok(None);
+    }
+    read.map(Some).map_err(|e| unreadable(pid, what, &e))
 }
 
-/// Whether `pid` (started at `start`), whose `/proc` entry could not be read, may be one of this test's turns'
-/// processes. Stub (fix round 2 red): never (an unreadable process is left out today).
+/// The real uid of `pid` (started at `start`) from `/proc/<pid>/status` (readable for any process), through
+/// [`proc_read`]; `None` when it has gone.
+fn real_uid(pid: u32, start: u64) -> Result<Option<String>, String> {
+    let Some(status) = proc_read(&Procfs, pid, start, "status", Procfs.read(pid, "status"))? else {
+        return Ok(None);
+    };
+    String::from_utf8_lossy(&status)
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().next())
+        .map(|uid| Some(uid.to_owned()))
+        .ok_or_else(|| format!("process_observation: /proc/{pid}/status has no Uid line"))
+}
+
+/// Whether `pid` (started at `start`), one of whose `/proc` reads was refused, may be one of this test's turns'
+/// processes (the audit's note A): not when it provably is not, that is, it started before this test process (no turn's
+/// process is older than the test that made its project) or its real uid is not this process's (the turns run as this
+/// uid; a setuid program keeps the real uid, so it stays a candidate). Its own reads go through [`proc_read`]: one that
+/// fails is the problem; gone is "may be" (the refused read hit a live process).
 pub fn may_be_ours(pid: u32, start: u64) -> Result<bool, String> {
-    let _ = (pid, start);
-    Ok(false)
+    let me = std::process::id();
+    let mine = stat_read(me)?
+        .ok_or_else(|| format!("process_observation: /proc/{me}/stat (this test) has gone"))?;
+    if start < mine.start {
+        return Ok(false);
+    }
+    let ours = real_uid(me, mine.start)?
+        .ok_or_else(|| format!("process_observation: /proc/{me}/status (this test) has gone"))?;
+    Ok(real_uid(pid, start)?.is_none_or(|uid| uid == ours))
 }
 
 /// `root` and every process descending from it, from one scan of /proc.
@@ -171,20 +223,31 @@ pub fn tree(root: u32) -> Vec<u32> {
         .collect()
 }
 
-/// One scan of `/proc` by `reads`: `root` and every process descending from it, each with its stat, and the problems
-/// of the scan. Stub (fix round 2 red): `tree_parents` today: a failed listing or stat is left out, `root` is always in
-/// it.
+/// One scan of `/proc` by `reads`: `root` (while it has a stat) and every process descending from it, each with the
+/// stat the scan read (its start time is its identity for P2), and the problems of the scan (P1): a listing that fails
+/// (then `root` is read on its own), a stat that fails other than gone (that process may be a descendant).
 fn family_by(reads: &impl Reads, root: u32) -> (Vec<(u32, Stat)>, Vec<String>) {
+    let mut problems = Vec::new();
+    let pids = reads.pids().unwrap_or_else(|problem| {
+        problems.push(problem);
+        vec![root]
+    });
     let mut stats = BTreeMap::new();
-    if let Ok(pids) = reads.pids() {
-        for pid in pids {
-            if let Ok(Some(s)) = stat_by(reads, pid) {
+    for pid in pids {
+        match stat_by(reads, pid) {
+            Ok(Some(s)) => {
                 stats.insert(pid, s);
             }
+            Ok(None) => {}
+            Err(problem) => problems.push(problem),
         }
     }
     let parent: BTreeMap<u32, u32> = stats.iter().map(|(pid, s)| (*pid, s.ppid)).collect();
-    let mut out = vec![root];
+    let mut out: Vec<u32> = stats
+        .contains_key(&root)
+        .then_some(root)
+        .into_iter()
+        .collect();
     let mut grew = true;
     while grew {
         grew = false;
@@ -195,16 +258,11 @@ fn family_by(reads: &impl Reads, root: u32) -> (Vec<(u32, Stat)>, Vec<String>) {
             }
         }
     }
-    let none = Stat {
-        state: '?',
-        ppid: 0,
-        start: 0,
-    };
     let family = out
         .into_iter()
-        .map(|pid| (pid, stats.get(&pid).copied().unwrap_or(none)))
+        .filter_map(|pid| Some((pid, *stats.get(&pid)?)))
         .collect();
-    (family, Vec::new())
+    (family, problems)
 }
 
 /// `pid`, its parent, its parent's parent, ... up to `root` (S2D2-RCA-007: the derivation chain). `Err` with the part
@@ -332,13 +390,24 @@ fn resolved(image: Mapped) -> Mapped {
 /// The names of an environment and, for the two claude switches only, whether the value is `1`.
 type EnvironFacts = (Vec<String>, BTreeMap<&'static str, bool>);
 
-/// The names (and, for the two claude switches only, whether the value is `1`) of `pid`'s environment, by `reads`.
-/// Stub (fix round 2 red): none on any failure, as `environ_facts` read it.
+/// The names (and, for the two claude switches only, whether the value is `1`) of `pid`'s environment, by `reads`
+/// through [`proc_read`]. Its content is required: an empty environment of a process still running is a problem, never
+/// "no NODE_OPTIONS"; a zombie's, or an exiting process's after its memory went (`PF_EXITING`), reads empty: GONE.
 fn environ_by(reads: &impl Reads, pid: u32, start: u64) -> Result<Option<EnvironFacts>, String> {
-    let _ = start;
-    let Ok(raw) = reads.read(pid, "environ") else {
+    let Some(raw) = proc_read(reads, pid, start, "environ", reads.read(pid, "environ"))? else {
         return Ok(None);
     };
+    if raw.is_empty() {
+        let running = stat_by(reads, pid)?
+            .is_some_and(|s| s.start == start && s.state != 'Z' && s.flags & PF_EXITING == 0);
+        return if running {
+            Err(format!(
+                "process_observation: /proc/{pid}/environ is empty while the process runs"
+            ))
+        } else {
+            Ok(None)
+        };
+    }
     let mut names = Vec::new();
     let mut switches = BTreeMap::new();
     for entry in raw.split(|b| *b == 0).filter(|e| !e.is_empty()) {
@@ -373,18 +442,39 @@ impl Observation {
         classes: &Classes,
         gate: &Path,
     ) {
-        let (family, _) = family_by(reads, root);
+        let (family, scan) = family_by(reads, root);
+        for problem in scan {
+            self.problem(problem);
+        }
         let parents: BTreeMap<u32, u32> = family.iter().map(|(pid, s)| (*pid, s.ppid)).collect();
         let mut any = false;
         for (pid, Stat { ppid, start, .. }) in family {
-            let Ok(link) = reads.link(pid, "exe") else {
-                continue;
+            // R-300: an exe that cannot be read is a problem naming the pid, never a process left out in silence.
+            let link = match proc_read(reads, pid, start, "exe", reads.link(pid, "exe")) {
+                Ok(Some(link)) => link,
+                Ok(None) => continue,
+                Err(problem) => {
+                    self.problem(problem);
+                    continue;
+                }
             };
             any = true;
-            let argv0 = reads.read(pid, "cmdline").ok().map(|c| {
-                String::from_utf8_lossy(c.split(|b| *b == 0).next().unwrap_or_default())
-                    .into_owned()
-            });
+            // A diagnostic field: an unreadable cmdline is recorded as such and is a problem.
+            let cmdline = reads.read(pid, "cmdline");
+            let kind = cmdline.as_ref().err().map(io::Error::kind);
+            let argv0 = match proc_read(reads, pid, start, "cmdline", cmdline) {
+                Ok(c) => c.map(|c| {
+                    String::from_utf8_lossy(c.split(|b| *b == 0).next().unwrap_or_default())
+                        .into_owned()
+                }),
+                Err(problem) => {
+                    self.problem(problem);
+                    Some(kind.map_or_else(
+                        || "unreadable: its stat".to_owned(),
+                        |k| format!("unreadable: {k:?}"),
+                    ))
+                }
+            };
             let problems = &mut self.problems;
             let process = self.procs.entry(pid).or_insert_with(|| Proc {
                 ppid,
@@ -420,15 +510,26 @@ impl Observation {
                 }
                 // Outside a watcher the first K1 sample takes the identity; inside one only its exec-time read does (a
                 // closure sample that reaches the K1 exe first would take it under another name, S2D2-RCA-001).
+                // K1 is seen with its identity only: a root gone before it was read is not seen yet.
                 if exe_class == Ok(ExeClass::K1) && !self.k1_seen && !self.exec_time {
-                    self.k1_seen = true;
-                    self.identity = Identity::read_by(reads, pid, start, exe.clone(), "sample")
-                        .ok()
-                        .flatten();
+                    match Identity::read_by(reads, pid, start, exe.clone(), "sample") {
+                        Ok(Some(identity)) => {
+                            self.k1_seen = true;
+                            self.identity = Some(identity);
+                        }
+                        Ok(None) => {}
+                        Err(problem) => self.problem(problem),
+                    }
                 }
-                if exe_class == Ok(ExeClass::K1)
-                    && let Ok(Some((names, switches))) = environ_by(reads, pid, start)
-                {
+                let environ = if exe_class == Ok(ExeClass::K1) {
+                    environ_by(reads, pid, start).unwrap_or_else(|problem| {
+                        self.problem(problem);
+                        None
+                    })
+                } else {
+                    None
+                };
+                if let Some((names, switches)) = environ {
                     if agent == "claude" {
                         let both = switches.len() == 2 && switches.values().all(|v| *v);
                         self.switches = Some(self.switches.unwrap_or(true) && both);
@@ -444,15 +545,12 @@ impl Observation {
             }
             let mut images = vec![(exe_image, exe_class.clone())];
             match maps_read(reads, pid, start, reads.read(pid, "maps")) {
-                Ok(maps) => images.extend(
-                    executable_maps(maps.unwrap_or_default())
-                        .into_iter()
-                        .map(|m| {
-                            let m = resolved(m);
-                            let class = image_class(classes, agent, &m, Some(exe_class.clone()));
-                            (m, class)
-                        }),
-                ),
+                Ok(Some(maps)) => images.extend(executable_maps(maps).into_iter().map(|m| {
+                    let m = resolved(m);
+                    let class = image_class(classes, agent, &m, Some(exe_class.clone()));
+                    (m, class)
+                })),
+                Ok(None) => {}
                 Err(problem) => self.problem(problem),
             }
             for (image, class) in images {
@@ -498,9 +596,18 @@ impl Observation {
         classes: &Classes,
         gate: &Path,
     ) {
-        let start = self.expected.map_or(0, |(_, start)| start);
-        let Ok(link) = reads.link(root, "exe") else {
-            return;
+        let start = match self.expected {
+            Some((pid, start)) if pid == root => start,
+            _ => match stat_by(reads, root) {
+                Ok(Some(s)) => s.start,
+                Ok(None) => return,
+                Err(problem) => return self.problem(problem),
+            },
+        };
+        let link = match proc_read(reads, root, start, "exe", reads.link(root, "exe")) {
+            Ok(Some(link)) => link,
+            Ok(None) => return,
+            Err(problem) => return self.problem(problem),
         };
         let image = resolved(image_name(&link));
         if image.deleted
@@ -509,8 +616,10 @@ impl Observation {
         {
             return;
         }
-        if let Ok(Some(identity)) = Identity::read_by(reads, root, start, image.path, "watcher") {
-            self.exec_identity(identity);
+        match Identity::read_by(reads, root, start, image.path, "watcher") {
+            Ok(Some(identity)) => self.exec_identity(identity),
+            Ok(None) => {}
+            Err(problem) => self.problem(problem),
         }
     }
 
@@ -601,8 +710,9 @@ impl Observation {
             .iter()
             .filter(|((_, class), _)| class == "K4a")
             .map(|((image, _), (sha256, config_dir, pids))| {
-                json!({"family": family, "path": image.path, "deleted": image.deleted, "sha256": sha256,
-                    "config_dir": config_dir, "processes": self.processes(pids)})
+                json!({"family": family, "path": image.path.to_string_lossy(), "deleted": image.deleted,
+                    "sha256": sha256, "config_dir": config_dir.as_deref().map(Path::to_string_lossy),
+                    "processes": self.processes(pids)})
             })
             .collect()
     }
@@ -671,7 +781,7 @@ impl Observation {
     pub fn json(&self) -> Value {
         json!({
             "samples": self.samples,
-            "images": self.images.iter().map(|((m, c), (s, _, pids))| json!({"path": m.path, "deleted": m.deleted, "class": c, "sha256": s, "processes": self.processes(pids)}))
+            "images": self.images.iter().map(|((m, c), (s, _, pids))| json!({"path": m.path.to_string_lossy(), "deleted": m.deleted, "class": c, "sha256": s, "processes": self.processes(pids)}))
                 .collect::<Vec<_>>(),
             "k1_seen": self.k1_seen,
             "identity": self.identity.as_ref().map(Identity::json),
@@ -694,8 +804,8 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// `pid`'s cmdline and start time now, its exe `exe` as just read, by `reads`. Stub (fix round 2 red): as
-    /// `Identity::read` today: the start time read again, an unreadable cmdline empty.
+    /// `pid`'s cmdline now through [`proc_read`] (P1, P2: the start time `start` checked after it is the identity's),
+    /// its exe `exe` as just read, by `reads`: `Ok(None)` when it has gone, a cmdline that cannot be read the problem.
     pub fn read_by(
         reads: &impl Reads,
         pid: u32,
@@ -703,13 +813,13 @@ impl Identity {
         exe: PathBuf,
         by: &'static str,
     ) -> Result<Option<Identity>, String> {
-        let _ = start;
-        Ok(Some(Identity {
+        let cmdline = proc_read(reads, pid, start, "cmdline", reads.read(pid, "cmdline"))?;
+        Ok(cmdline.map(|cmdline| Identity {
             by,
             pid,
-            start: stat_by(reads, pid)?.map(|s| s.start),
+            start: Some(start),
             exe,
-            cmdline: reads.read(pid, "cmdline").unwrap_or_default(),
+            cmdline,
         }))
     }
 
@@ -723,7 +833,7 @@ impl Identity {
     pub fn json(&self) -> Value {
         let text = |b: Option<&[u8]>| b.map(|b| String::from_utf8_lossy(b).into_owned());
         let first = self.field(0).map_or(0, <[u8]>::len);
-        json!({"by": self.by, "pid": self.pid, "start": self.start, "exe": self.exe,
+        json!({"by": self.by, "pid": self.pid, "start": self.start, "exe": self.exe.to_string_lossy(),
                "argv0": text(self.field(0)), "argv1": text(self.field(1)), "cmdline_bytes": self.cmdline.len(),
                "nul_after_first_field": self.cmdline.get(first..).is_some_and(|rest| rest.iter().all(|b| *b == 0))})
     }
@@ -980,7 +1090,16 @@ impl Watcher {
                 ..Observation::default()
             };
             let mut next = Instant::now();
-            while !flag.load(Ordering::SeqCst) && alive_by(&reads, root, start) == Ok(true) {
+            while !flag.load(Ordering::SeqCst) {
+                // A root whose stat cannot be read ends the watch with that problem, never as if it had ended.
+                match alive_by(&reads, root, start) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(problem) => {
+                        o.problem(problem);
+                        break;
+                    }
+                }
                 if !o.k1_seen {
                     o.exec_poll_by(&reads, root, &agent, &classes, &gate);
                 }
@@ -2671,6 +2790,46 @@ pub(super) mod tests {
         // The same reads without a failure: the identity, no problem.
         assert!(whole.problems.is_empty(), "{:?}", whole.problems);
         assert_eq!(whole.identity.as_ref().map(|i| i.start), Some(Some(start)));
+    }
+
+    /// Audit row 5's exit window: a process in `do_exit` (`PF_EXITING`) whose memory went reads an empty environ while
+    /// its state is not yet `Z`; that empty read is GONE, not a problem (a running one's is, see the test above).
+    #[test]
+    fn s2d1_fix2_p3_an_exiting_roots_empty_environ_is_gone() {
+        let (mut child, pid, start, classes) = s2d1_fix2_k1_root();
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+        let close = stat.iter().rposition(|b| *b == b')').unwrap();
+        let mut fields: Vec<String> = String::from_utf8_lossy(&stat[close + 2..])
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        fields[6] = (fields[6].parse::<u32>().unwrap() | PF_EXITING).to_string();
+        let exiting = [&stat[..close + 2], fields.join(" ").as_bytes()].concat();
+        let reads = Faulty {
+            bytes: [
+                ((pid, "environ".to_owned()), Vec::new()),
+                ((pid, "stat".to_owned()), exiting),
+            ]
+            .into(),
+            ..Faulty::default()
+        };
+        let got = environ_by(&reads, pid, start);
+        let mut o = Observation::default();
+        o.sample_by(
+            &reads,
+            pid,
+            "claude",
+            &classes,
+            Path::new("/nonexistent-gate"),
+        );
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(got, Ok(None));
+        assert!(
+            !o.problems.iter().any(|p| p.contains("environ")),
+            "{:?}",
+            o.problems
+        );
     }
 
     /// DC-S2D1-PROCREAD test 3, audit row 12: a watcher whose root's stat cannot be read ends with that problem, never

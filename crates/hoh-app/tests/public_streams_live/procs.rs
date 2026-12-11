@@ -1,7 +1,7 @@
-//! Process observers of the cancel step: the same functions as crates/hoh-agents/tests/live/mod.rs (processes by
-//! working directory and ancestry, a tool's process and group after a cancel, zombies included, and a deadline judged
-//! after each scan), copied because a test binary of hoh-app cannot include another crate's test module without
-//! `#[path]`.
+//! Process observers of the cancel step: the functions of crates/hoh-agents/tests/live/mod.rs (processes by working
+//! directory and ancestry, a tool's process and group after a cancel, zombies included, and a deadline judged after
+//! each scan), copied because a test binary of hoh-app cannot include another crate's test module without `#[path]`;
+//! `processes_in` reads /proc through the live check's classifier (DC-S2D1-PROCREAD).
 
 use hoh_agents::identity::{after_command_name, group_empty, group_left};
 use std::path::Path;
@@ -16,21 +16,29 @@ pub fn processes_in(dir: &Path) -> R<Vec<u32>> {
     processes_in_scan(dir)
 }
 
-/// [`processes_in`]'s scan, unlocked (a test that holds `LOOKS` itself). The listing of /proc failing is an error,
-/// never "none". Stub (fix round 2 red): an entry whose working directory cannot be read is left out (another user's,
-/// or gone; ADR-022 decision 10, convention v2).
+/// [`processes_in`]'s scan, unlocked (a test that holds `LOOKS` itself). Every read through the classifier
+/// (DC-S2D1-PROCREAD P1, audit row 14): the listing of /proc or a stat failing is an error, never "none"; a working
+/// directory that cannot be read is an error naming the pid unless the process provably is not a turn's
+/// (`observe::may_be_ours`: another real uid, or older than this test); a process gone is not in `dir`.
 pub fn processes_in_scan(dir: &Path) -> R<Vec<u32>> {
+    use super::observe::{self, Procfs, Reads as _};
     let mut found = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
-        let Some(pid) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
+    for pid in Procfs.pids()? {
+        let Some(stat) = observe::stat_read(pid)? else {
             continue;
         };
-        if std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd.starts_with(dir)) {
-            found.push(pid);
+        match observe::proc_read(&Procfs, pid, stat.start, "cwd", Procfs.link(pid, "cwd")) {
+            Ok(Some(cwd)) => {
+                if cwd.starts_with(dir) {
+                    found.push(pid);
+                }
+            }
+            Ok(None) => {}
+            Err(problem) => {
+                if observe::may_be_ours(pid, stat.start)? {
+                    return Err(problem.into());
+                }
+            }
         }
     }
     Ok(found)
