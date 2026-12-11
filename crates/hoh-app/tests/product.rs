@@ -1390,28 +1390,48 @@ async fn a_developers_completed_result_is_frozen_accepted_and_settled_in_one_com
                 ))?,
                 format!("runtime:{role}:DELIVERED")
             );
-            // The attempt whose start delivered it: the first of its task to get as far as RUNNING, in whose commit
-            // its delivery and its move to RUNNING were written together, nothing of another commit between them.
+            // The attempt whose start delivered it: the first of its task to deliver, got as far as RUNNING. And every
+            // attempt of the task (FLK3639-R-100): an attempt that got as far as RUNNING delivered the handoff, and only
+            // such an attempt did. `{a}/RUNNING` exists iff `{a}/handoff` exists (ADR-028 decision 9), and between the
+            // two lies no event that is not {a}'s own (another attempt's, or the run's). Persisted facts, read once the
+            // message is ACKED: nothing here depends on timing, and a later attempt's delivery cannot hide an attempt
+            // that reached RUNNING without delivering (review round 1's mutant M36-3, which the delivery attempt alone
+            // let through).
             let by = state(&format!(
                 "SELECT json_extract(payload_json, '$.attempt_id') FROM events WHERE kind = 'handoff.delivered' \
                  AND json_extract(payload_json, '$.handoff_id') = '{handoff}' ORDER BY seq LIMIT 1"
             ))?;
             assert!(by.starts_with(&format!("{task}/attempt-")), "{role}: by {by}");
-            assert_eq!(
-                state(&format!("SELECT count(*) FROM events WHERE event_id IN ('{by}/handoff', '{by}/RUNNING')"))?,
-                "2",
-                "{role}: {by}'s delivery and its RUNNING"
-            );
-            assert_eq!(
-                state(&format!(
-                    "SELECT count(*) FROM events WHERE seq BETWEEN \
-                     (SELECT min(seq) FROM events WHERE event_id IN ('{by}/handoff', '{by}/RUNNING')) AND \
-                     (SELECT max(seq) FROM events WHERE event_id IN ('{by}/handoff', '{by}/RUNNING')) \
-                     AND substr(event_id, 1, length('{by}/')) <> '{by}/'"
-                ))?,
-                "0",
-                "{role}: {by}'s delivery is not in its RUNNING commit"
-            );
+            let attempts = state(&format!(
+                "SELECT group_concat(attempt_id, ' ') FROM attempts WHERE task_id = '{task}'"
+            ))?;
+            for a in attempts.split_whitespace() {
+                assert!(a.starts_with(&format!("{task}/attempt-")), "{role}: {a}");
+                let running = state(&format!(
+                    "SELECT count(*) FROM events WHERE event_id = '{a}/RUNNING'"
+                ))?;
+                let delivered = state(&format!(
+                    "SELECT count(*) FROM events WHERE event_id = '{a}/handoff'"
+                ))?;
+                assert_eq!(
+                    delivered, running,
+                    "{role}: {a}: RUNNING events {running}, handoff events {delivered}: an attempt that reached \
+                     RUNNING delivered its handoff, and only such an attempt did"
+                );
+                if running == "1" {
+                    assert_eq!(
+                        state(&format!(
+                            "SELECT count(*) FROM events WHERE seq BETWEEN \
+                             (SELECT min(seq) FROM events WHERE event_id IN ('{a}/handoff', '{a}/RUNNING')) AND \
+                             (SELECT max(seq) FROM events WHERE event_id IN ('{a}/handoff', '{a}/RUNNING')) \
+                             AND substr(event_id, 1, length('{a}/')) <> '{a}/'"
+                        ))?,
+                        "0",
+                        "{role}: {a}: an event that is not this attempt's own lies between its RUNNING and its \
+                         handoff delivery"
+                    );
+                }
+            }
             let object = state(&format!(
                 "SELECT a.path FROM handoffs h JOIN artifacts a ON a.artifact_id = h.package_artifact_id \
                  WHERE h.handoff_id = '{handoff}'"
