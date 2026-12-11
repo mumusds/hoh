@@ -87,28 +87,77 @@ if binding="$(python3 scripts/product/adapter_live.py bind --out "$out")"; then
   fi
   bound=1
 fi
-# On a normal exit the E-live TMPDIR is removed by its exact path. A TERM, HUP or INT ends the script at once while a
-# scenario, which runs in the background so the signal is taken at once, may still write in it: then it is kept and
-# named, never removed (S2C-R-106).
-interrupted=""
+# DC-LIVE-INTR: hold the use lock until the scenario's group drains, bounded on interrupt to 1.4 s from handler
+# entry (a leftover at that deadline is named). Normal completion also drains and fails any leftover group (M5).
+# M4: descendants that leave this group (setsid by a host or agent) are outside this group-kill guarantee, as with
+# run_check's group kill; the TMPDIR retained after an interrupt remains available for their late writes.
+interrupted="" scenario_pid="" ending="no running scenario" keep_reason=""
 cleanup() {
   if [[ -z "$livetmp" ]]; then
     return 0
-  elif [[ -n "$interrupted" ]]; then
-    printf 'adapter-live: interrupted by SIG%s: kept the E-live TMPDIR %s (a scenario may still write in it)\n' \
-      "$interrupted" "$livetmp" >&2
+  elif [[ -n "$interrupted" || -n "$keep_reason" ]]; then
+    printf 'adapter-live: %s: kept the E-live TMPDIR %s (pgid=%s; %s)\n' \
+      "${keep_reason:-interrupted by SIG$interrupted}" "$livetmp" "${scenario_pid:-none}" "$ending" >&2
   else
     rm -rf -- "$livetmp"
   fi
 }
+# Linux's kill -0 sees an unreaped zombie too. wait only reaps S, not all of S's descendants.
+group_pids() {
+  local entry stat tail pid
+  local -a fields
+  for entry in /proc/[0-9]*/stat; do
+    IFS= read -r stat < "$entry" 2>/dev/null || continue
+    tail="${stat##*) }"
+    read -r -a fields <<< "$tail"
+    if [[ "${fields[2]:-}" == "$scenario_pid" ]]; then
+      pid="${entry%/stat}"
+      printf '%s ' "${pid##*/}"
+    fi
+  done
+}
+stop_scenario() {
+  local term_until="$1" drain_until="$2"
+  kill -TERM -- "-$scenario_pid" 2>/dev/null || true
+  ending="ended after TERM"
+  while kill -0 -- "-$scenario_pid" 2>/dev/null && (( ${EPOCHREALTIME/./} < term_until )); do
+    sleep 0.05
+  done
+  if kill -0 -- "-$scenario_pid" 2>/dev/null; then
+    ending="ended after KILL"
+    kill -KILL -- "-$scenario_pid" 2>/dev/null || true
+  fi
+  wait "$scenario_pid" 2>/dev/null || true
+  # M2': keep fd 9 until the whole group disappears, including adopted zombies, within the caller's bound.
+  while kill -0 -- "-$scenario_pid" 2>/dev/null && (( ${EPOCHREALTIME/./} < drain_until )); do
+    sleep 0.01
+  done
+  if kill -0 -- "-$scenario_pid" 2>/dev/null; then
+    ending="not empty after ${ending#ended after }"
+    printf 'adapter-live: scenario group %s not empty at exit: %s\n' "$scenario_pid" "$(group_pids)" >&2
+    return 1
+  fi
+}
 interrupt() {
+  local started="${EPOCHREALTIME/./}"
+  trap '' HUP INT QUIT TERM USR1 USR2 ALRM VTALRM XCPU XFSZ
   interrupted="$1"
+  if [[ -n "$scenario_pid" ]]; then
+    stop_scenario "$((started + 900000))" "$((started + 1400000))" || true
+  fi
   exit "$2"
 }
 trap cleanup EXIT
-trap 'interrupt TERM 143' TERM
 trap 'interrupt HUP 129' HUP
 trap 'interrupt INT 130' INT
+trap 'interrupt QUIT 131' QUIT
+trap 'interrupt TERM 143' TERM
+trap 'interrupt USR1 138' USR1
+trap 'interrupt USR2 140' USR2
+trap 'interrupt ALRM 142' ALRM
+trap 'interrupt VTALRM 154' VTALRM
+trap 'interrupt XCPU 152' XCPU
+trap 'interrupt XFSZ 153' XFSZ
 if [[ "$bound" == 1 ]]; then
   # Drop every listed name from a child and refuse unless nothing but HOH_LIVE_* remains. A name the line split, or
   # one `env --unset` cannot apply, must not reach a scenario.
@@ -128,7 +177,8 @@ if [[ "$bound" == 1 ]]; then
   export PATH="$snapshot/bin:$snapshot/node/bin:$PATH"
   export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 PI_SKIP_VERSION_CHECK=1 PI_OFFLINE=1 PI_TELEMETRY=0
   # The TMPDIR is short and outside the evidence directory, whatever --out is (S2D-RCA-009): under the live base the
-  # live tests' worlds use (XDG_CACHE_HOME, else HOME/.cache; never the system /tmp), removed by its exact path on exit.
+  # live tests' worlds use (XDG_CACHE_HOME, else HOME/.cache; never the system /tmp). Normal exit removes the exact
+  # path; an interrupt first ends the running scenario's group, then keeps and names the directory (DC-LIVE-INTR).
   # The preflight fails every live row before any scenario when the steer companion's host socket would not fit in it.
   livebase="${XDG_CACHE_HOME:-$HOME/.cache}/hoh-live"
   mkdir -p "$livebase"
@@ -188,9 +238,9 @@ live() {
     # Only this driver owns run_check's evidence context. A scenario may start an inner host whose agents run fixture
     # checks directly; none may inherit the outer evidence directory or its candidate/check identity. Keep the live
     # profile here for the scenario's team selection; the product's agent gate strips it before native turns start.
-    # The scenario runs in the background and the script waits for it with `wait`, so a TERM or HUP is taken at once
-    # (S2C-R-106). It is otherwise what a foreground scenario was: INT and QUIT reach it (bash ignores both in an
-    # asynchronous list) and it reads the script's stdin, not /dev/null.
+    # Job control only for this launch gives the scenario its own group (pgid = $!). The parent's builtin wait
+    # takes trapped signals immediately; the handler owns that group. Keep stdin and close the use-lock fd.
+    set -m
     (
       trap - INT QUIT
       unset HOH_EVIDENCE_DIR HOH_CHECK_ID HOH_CANDIDATE_ID HOH_SPEC_SHA256 HOH_CANDIDATE_FILE HOH_CHECK_RECORD_ID
@@ -214,7 +264,31 @@ live() {
           --locked --test "$binary" -- --ignored --exact "$name" --nocapture
       fi
     ) 9>&- <&0 > "$out/$agent-live.log" 2>&1 &
-    wait "$!" || true
+    scenario_pid=$!
+    set +m
+    wait "$scenario_pid" || true
+    if kill -0 -- "-$scenario_pid" 2>/dev/null; then
+      local started="${EPOCHREALTIME/./}" leftover drained=1
+      leftover="leftover scenario group $scenario_pid: $(group_pids)"
+      printf 'adapter-live: %s\n' "$leftover" >&2
+      # M5: up to 1 s for TERM, then up to 2 s for KILL/drain. A leftover is a scenario failure even if it drains.
+      stop_scenario "$((started + 1000000))" "$((started + 3000000))" || drained=0
+      python3 - "$verdict" "$agent" "$leftover" <<'PYFAIL'
+import json, sys
+from pathlib import Path
+path, agent, reason = sys.argv[1:]
+record = {"status": "FAIL", "detail": reason, "sessions": []}
+if agent == "publicstreams":
+    record["fields"] = {field: {"status": "FAIL", "row": "A", "reasons": [reason], "cause": None}
+                        for field in ("claude", "codex", "pi", "cancel")}
+Path(path).write_text(json.dumps(record) + "\n")
+PYFAIL
+      if [[ "$drained" == 0 ]]; then
+        keep_reason="$leftover"
+        exit 1
+      fi
+    fi
+    scenario_pid=""
   fi
 }
 live claude claude_live claude_live_turns_resume_and_cancel
