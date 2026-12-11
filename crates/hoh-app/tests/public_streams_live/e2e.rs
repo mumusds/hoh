@@ -20,6 +20,7 @@ use super::driver::{self, AttemptJudged, AttemptScope, CancelOrder, Followed, Sn
 use super::faults::{Rule, Tag};
 use super::host_io::{self, R};
 use super::judge::{self, Part};
+use super::observe;
 use super::turn;
 use super::verdict::{Fault, Probe, Row, Seen, Status};
 use hoh_app::host::Host;
@@ -498,6 +499,17 @@ fn judge_case(
         "no part beyond the raw log's first frame: the test would not reach the offsets"
     );
     provenance(project, &id, case, whole, &judged)?;
+    // E2''s gate-record inputs (CR-061) as the driver's reader reads the product's own gate.jsonl: the scripted agents
+    // are scripts, so one verified E2 record of the agent's implementation whose stamp is the driver's own stat.
+    let implementation = snap.implementation(case.agent);
+    let gate = observe::GateFacts::read(&observe::gate_record(project, &id), &implementation);
+    ensure!(
+        gate.verified("E2", &implementation).is_ok()
+            && gate.verified("E1", &implementation).is_err(),
+        "the product's gate.jsonl as E2' reads it: {:?} {}",
+        gate.verified("E2", &implementation),
+        gate.json()
+    );
     fault_ordinal(&id, &judged)?;
     Ok(Read {
         case,
