@@ -786,7 +786,10 @@ pub fn image_name(link: &Path) -> Mapped {
 
 /// The executable mappings with a path of a `/proc/<pid>/maps` text (permissions with `x`): the path is the whole field
 /// after the inode, spaces included, and the kernel's ` (deleted)` mark is `deleted` (S2D2-RCA-010).
-pub fn executable_maps(maps: &str) -> Vec<Mapped> {
+pub fn executable_maps(maps: impl AsRef<[u8]>) -> Vec<Mapped> {
+    let Ok(maps) = std::str::from_utf8(maps.as_ref()) else {
+        return Vec::new();
+    };
     let mut out: Vec<Mapped> = maps
         .lines()
         .filter_map(|line| {
@@ -1134,6 +1137,56 @@ mod tests {
             image_name(Path::new("/opt/a b/x")),
             Mapped::new("/opt/a b/x", false)
         );
+    }
+
+    /// S2D1-R-200: a maps text is the kernel's bytes; a path that is no UTF-8 is a path all the same (built from its
+    /// bytes), and every other line of the same maps is still read.
+    #[test]
+    fn s2d1_fix1_200_executable_maps_read_the_bytes_of_a_path_that_is_no_utf8() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let maps = b"7f00-7f01 r-xp 00000000 08:01 12                         /opt/a\xffb/lib x.so\n\
+                     7f01-7f02 r-xp 00000000 00:01 13                         /memfd:bad\xfename (deleted)\n\
+                     7f02-7f03 r-xp 00000000 08:01 14                         /usr/lib/libc.so.6\n";
+        let path = |bytes: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+        assert_eq!(
+            executable_maps(&maps[..]),
+            vec![
+                Mapped::new(path(b"/memfd:bad\xfename"), true),
+                Mapped::new(path(b"/opt/a\xffb/lib x.so"), false),
+                Mapped::new("/usr/lib/libc.so.6", false),
+            ]
+        );
+    }
+
+    /// S2D1-R-203: the class table compares path components, so a path that is not absolute or that has a `..` or `.`
+    /// component could match a directory it is not under; such a path is K4b (the kernel's realpaths have none).
+    #[test]
+    fn s2d1_fix1_203_a_path_not_absolute_or_with_dot_components_is_k4b() {
+        let c = s2d1_classes();
+        for path in [
+            "/h/.pi-lens/../evil",
+            "/h/.pi-lens/../.local/bin/evil",
+            "/h/.pi-lens/./bin/marksman",
+            "/s/snap-1/../evil",
+            "/s/snap-1/./node/bin/node",
+            "/h/.cache/hoh-live/t014-05-x/../../../usr/bin/x",
+            "/usr/lib/../../opt/x",
+            "h/.pi-lens/bin/marksman",
+            "s/snap-1/node/bin/node",
+            "",
+        ] {
+            assert_eq!(c.of("pi", Path::new(path)), ExeClass::K4b, "{path:?}");
+        }
+        // The same paths without such a component keep their class.
+        assert_eq!(
+            c.of("pi", Path::new("/h/.pi-lens/bin/marksman")),
+            ExeClass::K4a
+        );
+        assert_eq!(
+            c.of("pi", Path::new("/s/snap-1/node/bin/node")),
+            ExeClass::K1
+        );
+        assert_eq!(c.of("pi", Path::new("/h/.pi-lens/bin/..x")), ExeClass::K4a);
     }
 
     fn s2d1_classes() -> Classes {

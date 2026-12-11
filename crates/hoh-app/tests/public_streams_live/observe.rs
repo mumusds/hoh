@@ -81,7 +81,7 @@ pub fn tree_parents(root: u32) -> Vec<(u32, u32)> {
 }
 
 /// `pid`, its parent, its parent's parent, ... up to `root` (S2D2-RCA-007: the derivation chain).
-fn chain(parents: &BTreeMap<u32, u32>, root: u32, pid: u32) -> Vec<u32> {
+fn chain(parents: &BTreeMap<u32, u32>, root: u32, pid: u32) -> Result<Vec<u32>, Vec<u32>> {
     let mut out = vec![pid];
     let mut at = pid;
     while at != root {
@@ -93,7 +93,13 @@ fn chain(parents: &BTreeMap<u32, u32>, root: u32, pid: u32) -> Vec<u32> {
             _ => break,
         }
     }
-    out
+    Ok(out)
+}
+
+/// What a sample makes of the read of `/proc/<pid>/maps`.
+fn maps_read(pid: u32, read: std::io::Result<Vec<u8>>) -> Result<Option<Vec<u8>>, String> {
+    let _ = pid;
+    Ok(read.ok())
 }
 
 /// One process of the observation set as the samples saw it (S2D2-RCA-007).
@@ -201,7 +207,7 @@ impl Observation {
             });
             let process = self.procs.entry(pid).or_insert_with(|| Proc {
                 ppid,
-                chain: chain(&parents, root, pid),
+                chain: chain(&parents, root, pid).unwrap_or_else(|partial| partial),
                 argv0: Vec::new(),
             });
             if let Some(argv0) = argv0
@@ -1053,6 +1059,243 @@ mod tests {
             Some(2),
             "{all:#}"
         );
+    }
+
+    /// A perl (`attempts.pid`) whose child forks a grandchild that execs perl under the argv[0] `s2d1-202-leaf`: root ->
+    /// mid -> leaf, `(root, mid, leaf)`; the leaf answers `ready <leaf> <mid>` once it runs. All end when the test closes
+    /// the root's stdin (the leaf reads it; the mid waits for the leaf, the root for the mid).
+    fn s2d1_fix1_202_tree() -> (std::process::Child, u32, u32, u32) {
+        use std::io::{BufRead as _, BufReader};
+        let script = r#"$| = 1; my $mid = fork; die "fork" unless defined $mid;
+            if ($mid == 0) {
+                my $leaf = fork; die "fork" unless defined $leaf;
+                if ($leaf == 0) { exec { "/usr/bin/perl" } "s2d1-202-leaf", "-e", q{$| = 1; print "ready $$ ", getppid(), "\n"; <STDIN>}; die "exec" }
+                waitpid($leaf, 0); exit 0
+            }
+            waitpid($mid, 0)"#;
+        let mut root = std::process::Command::new("/usr/bin/perl")
+            .args(["-e", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(root.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let pids: Vec<u32> = ready
+            .split_whitespace()
+            .skip(1)
+            .map(|p| p.parse().unwrap())
+            .collect();
+        assert_eq!(
+            (ready.starts_with("ready "), pids.len()),
+            (true, 2),
+            "{ready:?}"
+        );
+        let id = root.id();
+        (root, id, pids[1], pids[0])
+    }
+
+    /// S2D1-R-202 (RM-B4: a chain of one step survived the one-hop tree): in a real two-hop tree every process's chain
+    /// is whole, from the process up to `attempts.pid`, in the observation and in row ④'s records.
+    #[test]
+    fn s2d1_fix1_202_a_two_hop_descendants_chain_goes_up_to_the_root() {
+        let (mut child, root, mid, leaf) = s2d1_fix1_202_tree();
+        let mut o = Observation::default();
+        o.sample(
+            root,
+            "pi",
+            &s2d1_007_classes(),
+            Path::new("/nonexistent-gate"),
+        );
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let chain_of = |pid: u32| o.procs.get(&pid).map(|p| p.chain.clone());
+        assert_eq!(chain_of(leaf), Some(vec![leaf, mid, root]), "{:?}", o.procs);
+        assert_eq!(chain_of(mid), Some(vec![mid, root]), "{:?}", o.procs);
+        assert_eq!(chain_of(root), Some(vec![root]), "{:?}", o.procs);
+        assert_eq!(o.procs.get(&leaf).map(|p| p.ppid), Some(mid));
+        assert!(o.problems.is_empty(), "{:?}", o.problems);
+        let rows = o.user_config_derived("pi");
+        let leaf_row = rows
+            .iter()
+            .flat_map(|r| r["processes"].as_array().cloned().unwrap_or_default())
+            .find(|p| p["pid"] == leaf);
+        assert_eq!(
+            leaf_row.map(|p| p["chain"].clone()),
+            Some(json!([leaf, mid, root])),
+            "{rows:#?}"
+        );
+    }
+
+    /// S2D1-R-202: a derivation chain that does not end at `attempts.pid` (a parent missing from the scan, or a loop) is
+    /// no chain: `Err` with the part found (the sample records it as a problem), never taken as a whole chain.
+    #[test]
+    fn s2d1_fix1_202_a_chain_that_does_not_end_at_the_root_is_a_problem() {
+        let parents = |pairs: &[(u32, u32)]| pairs.iter().copied().collect::<BTreeMap<u32, u32>>();
+        assert_eq!(
+            chain(&parents(&[(30, 20), (20, 10), (10, 1)]), 10, 30),
+            Ok(vec![30, 20, 10])
+        );
+        assert_eq!(chain(&parents(&[(10, 1)]), 10, 10), Ok(vec![10]));
+        assert_eq!(chain(&parents(&[(30, 20)]), 10, 30), Err(vec![30, 20]));
+        assert_eq!(
+            chain(&parents(&[(30, 20), (20, 30)]), 10, 30),
+            Err(vec![30, 20])
+        );
+        assert_eq!(chain(&parents(&[]), 10, 30), Err(vec![30]));
+    }
+
+    /// A python3 that maps, executable, a memfd named `s2d1-200-bad<0xff>name` (no UTF-8), a memfd named
+    /// `s2d1-200-good` and the file `lib` (whose name is no UTF-8); `ready` once mapped. It ends when the test closes
+    /// its stdin.
+    fn s2d1_fix1_200_mapper(lib: &Path) -> std::process::Child {
+        use std::io::{BufRead as _, BufReader};
+        let script = "import os, mmap, sys\n\
+                      a = os.memfd_create(b's2d1-200-bad\\xffname'); os.write(a, bytes(4096))\n\
+                      b = os.memfd_create(b's2d1-200-good'); os.write(b, bytes(4096))\n\
+                      f = open(sys.argv[1], 'rb')\n\
+                      m = [mmap.mmap(fd, 4096, prot=mmap.PROT_READ | mmap.PROT_EXEC) for fd in (a, b, f.fileno())]\n\
+                      print('ready', flush=True)\n\
+                      sys.stdin.read()\n";
+        let mut child = std::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-c", script])
+            .arg(lib)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        child
+    }
+
+    /// One sample of the mapper (python3 a K1 process when `snapshot` is `/usr`, else a K2 one), its observation and
+    /// the realpath of `lib`.
+    fn s2d1_fix1_200_sampled(snapshot: &str) -> (Observation, u32, PathBuf) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let lib = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join(std::ffi::OsStr::from_bytes(b"lib-\xff.so"));
+        std::fs::write(&lib, vec![0u8; 4096]).unwrap();
+        let mut child = s2d1_fix1_200_mapper(&lib);
+        let classes = Classes {
+            snapshot: PathBuf::from(snapshot),
+            owned: Vec::new(),
+            home: PathBuf::from("/nonexistent-home"),
+            xdg_config: PathBuf::from("/nonexistent-home/.config"),
+            xdg_cache: PathBuf::from("/nonexistent-home/.cache"),
+            extensions: Vec::new(),
+        };
+        let mut o = Observation::default();
+        o.sample(
+            child.id(),
+            "codex",
+            &classes,
+            Path::new("/nonexistent-gate"),
+        );
+        let pid = child.id();
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        (o, pid, lib)
+    }
+
+    fn s2d1_fix1_200_problems(o: &Observation) -> Vec<String> {
+        o.problems(
+            "codex",
+            Path::new("/usr"),
+            Path::new("/x"),
+            Path::new("/y"),
+            &GateFacts::default(),
+        )
+    }
+
+    /// S2D1-R-200 (the reviewer's probe F2 as a test): a memfd whose name is no UTF-8 inside a K1 process is FAIL like
+    /// any anonymous code there, and it does not hide the process's other executable mappings.
+    #[test]
+    fn s2d1_fix1_200_a_memfd_named_in_no_utf8_inside_a_k1_process_is_fail() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let (o, pid, _) = s2d1_fix1_200_sampled("/usr");
+        let memfd: Vec<String> = s2d1_fix1_200_problems(&o)
+            .into_iter()
+            .filter(|p| p.contains("/memfd:s2d1-200-"))
+            .collect();
+        assert_eq!(memfd.len(), 2, "{memfd:?}");
+        for name in [
+            "/memfd:s2d1-200-bad\u{FFFD}name (deleted)",
+            "/memfd:s2d1-200-good (deleted)",
+        ] {
+            assert!(
+                memfd.iter().any(|p| p
+                    .starts_with(&format!("exe_unclassified: {name} in [{pid}]"))
+                    && p.contains("inside a K1 process")),
+                "{name}: {memfd:?}"
+            );
+        }
+        // The image is the kernel's bytes, not a lossy copy.
+        assert!(
+            o.images.keys().any(|(m, _)| m.deleted
+                && m.path.as_os_str().as_bytes() == b"/memfd:s2d1-200-bad\xffname"),
+            "{:?}",
+            o.images.keys()
+        );
+    }
+
+    /// S2D1-R-200 (the reviewer's probe F2 as a test): a mapped file whose path is no UTF-8 is classified by that path
+    /// (here K4b: a temporary directory), named by its bytes.
+    #[test]
+    fn s2d1_fix1_200_a_mapped_path_in_no_utf8_is_classified() {
+        let (o, pid, lib) = s2d1_fix1_200_sampled("/nonexistent-snapshot");
+        assert!(
+            o.images
+                .contains_key(&(Mapped::new(&lib, false), "K4b".to_owned())),
+            "{:?}",
+            o.images.keys()
+        );
+        let problems = s2d1_fix1_200_problems(&o);
+        let named = format!("exe_unclassified: {} in [{pid}] (K4b)", lib.display());
+        assert!(problems.contains(&named), "{named}: {problems:?}");
+        // python3 is K2 here, so its memfds take its class: no problem of theirs.
+        assert!(
+            !problems.iter().any(|p| p.contains("/memfd:s2d1-200-")),
+            "{problems:?}"
+        );
+    }
+
+    /// S2D1-R-200: a failed read of a process's maps is a problem of the observation unless the process has gone (its
+    /// maps went with it); never a silent skip.
+    #[test]
+    fn s2d1_fix1_200_a_maps_read_error_is_a_problem_unless_the_process_has_gone() {
+        use std::io::{Error, ErrorKind};
+        let me = std::process::id();
+        let denied = maps_read(me, Err(Error::from(ErrorKind::PermissionDenied)));
+        assert!(
+            denied
+                .as_ref()
+                .is_err_and(|p| p.starts_with("process_observation: ")
+                    && p.contains(&format!("/proc/{me}/maps"))),
+            "{denied:?}"
+        );
+        assert!(maps_read(me, Err(Error::other("a read cut short"))).is_err());
+        // The process gone: its /proc entry (ENOENT) or the process (ESRCH), or any error once its pid is no process.
+        assert_eq!(
+            maps_read(me, Err(Error::from(ErrorKind::NotFound))),
+            Ok(None)
+        );
+        assert_eq!(maps_read(me, Err(Error::from_raw_os_error(3))), Ok(None));
+        let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let gone = ended.id();
+        ended.wait().unwrap();
+        assert_eq!(
+            maps_read(gone, Err(Error::from(ErrorKind::PermissionDenied))),
+            Ok(None)
+        );
+        assert_eq!(maps_read(me, Ok(b"x".to_vec())), Ok(Some(b"x".to_vec())));
     }
 
     /// The E2' inputs of the RCA's Pi turn that hold (S2D2-RCA-001): the title-rewritten cmdline of `attempts.pid` (its
