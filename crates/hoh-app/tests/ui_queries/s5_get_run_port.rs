@@ -41,7 +41,7 @@ fn words(source: &str) -> Vec<&str> {
 
 /// Deliberately small shape checks over the pinned file; the digest covers every byte.
 fn port_shape_problems(port: &str) -> Vec<String> {
-    let mut wrong = Vec::new();
+    let mut wrong = super::s3_one_h::other_store_access(port);
     let tokens = words(port);
     if tokens.contains(&"mod") {
         wrong.push("G5: the port file declares a module".into());
@@ -58,7 +58,9 @@ fn port_shape_problems(port: &str) -> Vec<String> {
     let implements_copying = tokens.windows(3).any(|part| {
         matches!(part[0], "Clone" | "Copy") && part[1] == "for" && part[2] == "GetRunPort"
     });
-    if derives_copying || implements_copying {
+    // Whole-file words also cover conditional derives and intervening comments.
+    let contains_copying = tokens.contains(&"Clone") || tokens.contains(&"Copy");
+    if derives_copying || implements_copying || contains_copying {
         wrong.push("G5: the port file permits Clone or Copy".into());
     }
     let fields = port
