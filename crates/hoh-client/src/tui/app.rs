@@ -2680,18 +2680,21 @@ impl App {
                         .map(str::to_owned)
                         .or_else(|| run.project_id.clone())
                         .unwrap_or_default();
-                    let run_id = event["run_id"]
-                        .as_str()
-                        .filter(|r| !r.is_empty())
-                        .unwrap_or(&run.run_id)
-                        .to_owned();
+                    let own_run = event["run_id"].as_str().filter(|r| !r.is_empty());
+                    let run_id = own_run.unwrap_or(&run.run_id).to_owned();
                     let kind = event["kind"].as_str().unwrap_or_default();
                     if kind == "plan.imported" {
                         self.blocks
                             .observe_plan(&project, Some(&run_id), seq, &event["payload"]);
                     } else {
-                        self.blocks
-                            .observe(&project, Some(&run_id), seq, kind, &event["payload"]);
+                        self.blocks.observe_event(
+                            &project,
+                            Some(&run_id),
+                            own_run,
+                            seq,
+                            kind,
+                            &event["payload"],
+                        );
                     }
                 }
                 return false;
@@ -2915,9 +2918,17 @@ impl App {
                     }
                 }
             } else {
+                // An inline part is read again from its own Run's events (S5AMEM-R-101).
+                let own_run = event["run_id"].as_str().filter(|r| !r.is_empty());
                 let block = event["seq"].as_i64().and_then(|seq| {
-                    self.blocks
-                        .observe(&project, run_id.as_deref(), seq, &kind, &event["payload"])
+                    self.blocks.observe_event(
+                        &project,
+                        run_id.as_deref(),
+                        own_run,
+                        seq,
+                        &kind,
+                        &event["payload"],
+                    )
                 });
                 let id = self.note_row(line);
                 if let Some(row) = self.messages.iter_mut().rev().find(|row| row.id == id) {
