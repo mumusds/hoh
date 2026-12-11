@@ -727,6 +727,53 @@ class AdapterLiveS2d1(Harness):
             self.assertEqual(call['facts']['path'],[str(self.snap/'bin'),str(self.snap/'node/bin')]+kept)
         record=json.loads((self.ev/'agent-snapshot.json').read_text())
         self.assertEqual(record['path_removed'],removed)
+    def test_014_05_s2d1_fix1_201_in_a_linked_worktree_e_live_path_drops_the_main_checkouts_dev_entries_too(self):
+        """S2D1-R-201: the script runs from a linked worktree whose shell sourced the main checkout's env.sh; the main
+        checkout (the parent of `git rev-parse --git-common-dir`) has the same three exact directories removed, by
+        realpath, besides the worktree's own; near misses of either stay."""
+        git=shutil.which('git',path='/usr/bin:/bin');self.assertIsNotNone(git)
+        genv=dict(os.environ)|{'GIT_CONFIG_GLOBAL':'/dev/null','GIT_CONFIG_NOSYSTEM':'1'}
+        t=tempfile.TemporaryDirectory(prefix='hoh-adapter-live-main-');self.addCleanup(t.cleanup)
+        main=Path(t.name)/'main';staged=Path(t.name)/'staged'
+        def run(*args):subprocess.run([git,*args],env=genv,check=True,capture_output=True,timeout=60)
+        run('init','-q',str(main))
+        run('-C',str(main),'-c','user.name=t','-c','user.email=t@example.invalid','commit','-q','--allow-empty','--no-verify','-m','base')
+        run('-C',str(main),'worktree','add','-q','--detach',str(staged))
+        # The script's directory becomes that linked worktree, as hoh-wt/<name> is of the main checkout.
+        shutil.copy(staged/'.git',self.root/'.git');run('-C',str(self.root),'worktree','repair')
+        os.symlink(git,self.tools/'git')
+        dev=[main/'.hoh-dev'/d for d in ('venv/bin','runtime/node/bin','tooling/bin')]
+        own=[self.root/'.hoh-dev'/d for d in ('venv/bin','runtime/node/bin','tooling/bin')]
+        near=[main/'.hoh-dev/venv',main/'.hoh-dev/venv/bin2',main/'other/.hoh-dev/venv/bin',Path(t.name)/'.hoh-dev/venv/bin']
+        for d in dev+own+near:d.mkdir(parents=True,exist_ok=True)
+        inherited=[str(dev[0]),str(self.bin),str(own[0]),str(near[0]),str(dev[1])+'/',str(self.tools),str(near[1]),
+                   str(dev[2]),str(near[2]),str(own[2]),str(near[3]),'.hoh-dev/venv/bin','']
+        removed=[str(dev[0]),str(own[0]),str(dev[1])+'/',str(dev[2]),str(own[2])]
+        kept=[e for e in inherited if e not in removed]
+        p,_,_=self.run_script(env={'PATH':':'.join(inherited)},verdicts=QA_BLOCKED)
+        self.assertEqual(p.returncode,3,p.stderr)
+        calls=self.all_calls();self.assertEqual(len(calls),8)
+        for call in calls:
+            self.assertEqual(call['facts']['path'],[str(self.snap/'bin'),str(self.snap/'node/bin')]+kept)
+        record=json.loads((self.ev/'agent-snapshot.json').read_text())
+        self.assertEqual(record['path_removed'],removed)
+    def test_014_05_s2d1_fix1_204_e_live_path_ends_with_the_snapshot_when_nothing_else_is_inherited(self):
+        """S2D1-R-204: when every inherited entry is one E-live removes, the scenarios' PATH is the snapshot's two
+        directories alone: no empty last entry (POSIX reads it as the current directory)."""
+        venv=self.root/'.hoh-dev/venv';venv.mkdir(parents=True);os.symlink(self.bin,venv/'bin')
+        tooling=self.root/'.hoh-dev/tooling';tooling.mkdir(parents=True);os.symlink(self.tools,tooling/'bin')
+        # The scenarios find what they run in the snapshot's node/bin (here links to the stand-ins).
+        for name in ('cargo','python3'):os.symlink(self.bin/name,self.snap/'node/bin'/name)
+        for tool in self.tools.iterdir():
+            if tool.name!='agent_snapshot.py':os.symlink(tool,self.snap/'node/bin'/tool.name)
+        inherited=[str(venv/'bin'),str(tooling/'bin')]
+        p,_,_=self.run_script(env={'PATH':':'.join(inherited)},verdicts=QA_BLOCKED)
+        self.assertEqual(p.returncode,3,p.stderr)
+        calls=self.all_calls();self.assertEqual(len(calls),8)
+        for call in calls:
+            self.assertEqual(call['facts']['path'],[str(self.snap/'bin'),str(self.snap/'node/bin')])
+        record=json.loads((self.ev/'agent-snapshot.json').read_text())
+        self.assertEqual(record['path_removed'],inherited)
 
 # Appended to the stand-in cargo: the scenario FAKE_HOLD names (its directory is FAKE_HOLD_DIR) reports that it runs,
 # with its TMPDIR, its ignored INT/QUIT and its stdin. On release or cooperative TERM it writes into its TMPDIR
