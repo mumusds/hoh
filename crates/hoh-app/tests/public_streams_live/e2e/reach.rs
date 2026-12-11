@@ -588,6 +588,7 @@ fn classes_of(world: &World) -> R<Classes> {
         xdg_config: home.join(".config"),
         xdg_cache: home.join(".cache"),
         home,
+        extensions: Vec::new(),
     })
 }
 
