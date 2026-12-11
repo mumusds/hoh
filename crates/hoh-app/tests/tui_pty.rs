@@ -13412,3 +13412,58 @@ fn test_016_03_keys_completion_focus_save_restart_restore() -> R {
 fn test_016_03_mode_order_and_ui_saves_preserve_host_identity() -> R {
     keyboard::keybindings::test_016_03_mode_order_and_ui_saves_preserve_host_identity()
 }
+
+#[test]
+fn test_016_01_stream_refuses_sgr_38_5_6_semicolon() -> R {
+    keyboard::stream::test_016_01_stream_refuses_sgr_38_5_6_semicolon()
+}
+
+#[test]
+fn test_016_01_stream_refuses_sgr_38_5_6_colon() -> R {
+    keyboard::stream::test_016_01_stream_refuses_sgr_38_5_6_colon()
+}
+
+#[test]
+fn test_016_01_stream_refuses_sgr_90() -> R {
+    keyboard::stream::test_016_01_stream_refuses_sgr_90()
+}
+
+#[test]
+fn test_016_01_stream_refuses_sgr_100() -> R {
+    keyboard::stream::test_016_01_stream_refuses_sgr_100()
+}
+
+#[test]
+fn test_016_01_stream_refuses_select_then_reset() -> R {
+    keyboard::stream::test_016_01_stream_refuses_select_then_reset()
+}
+
+#[test]
+fn test_016_01_stream_refuses_every_other_colour_sgr_and_mouse_enable() -> R {
+    keyboard::stream::test_016_01_stream_refuses_every_other_colour_sgr_and_mouse_enable()
+}
+
+#[test]
+fn test_016_01_stream_allows_reset_noncolour_mouse_disable_and_osc() -> R {
+    keyboard::stream::test_016_01_stream_allows_reset_noncolour_mouse_disable_and_osc()
+}
+
+#[test]
+fn test_016_01_ctrl_r_recalls_without_send_then_explicit_enter_submits() -> R {
+    keyboard::s3a::test_016_01_ctrl_r_recalls_without_send_then_explicit_enter_submits()
+}
+
+#[test]
+fn test_016_01_ctrl_r_escape_restores_the_draft_and_sends_nothing() -> R {
+    keyboard::s3a::test_016_01_ctrl_r_escape_restores_the_draft_and_sends_nothing()
+}
+
+#[test]
+fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_only_attaches() -> R {
+    keyboard::s3a::test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_only_attaches()
+}
+
+#[test]
+fn test_016_01_each_explicit_control_is_one_command() -> R {
+    keyboard::s3a::test_016_01_each_explicit_control_is_one_command()
+}

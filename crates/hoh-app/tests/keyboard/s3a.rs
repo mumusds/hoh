@@ -1,0 +1,354 @@
+//! TEST-016-01 S3a PTY clauses. Product client, scripted host, not live agents.
+//! NO_COLOR=1, ui.mouse=false, ui.icons=ascii, 80×32. Each test checks its whole byte stream.
+
+use super::pty;
+use super::stream;
+use super::*;
+use std::time::Instant;
+
+const S3A_ROWS: u16 = 32;
+const S3A_COLS: u16 = 80;
+
+fn shown(client: &Client) -> R<String> {
+    pty::snapshot(&client.pty.output(), S3A_ROWS, S3A_COLS)
+}
+
+fn stream_ok(client: &Client) -> R {
+    stream::require(&client.pty.output())
+}
+
+fn kind_count(fixture: &Fixture, kind: &str) -> R<usize> {
+    Ok(fixture
+        .command_rows()?
+        .iter()
+        .filter(|row| row["kind"] == kind)
+        .count())
+}
+
+fn write_history(fixture: &Fixture) -> R {
+    std::fs::write(
+        fixture.world.project().join(".hoh/input-history.jsonl"),
+        "{\"text\":\"旧稿乙\"}\n",
+    )?;
+    Ok(())
+}
+
+fn prefix(id: &str) -> &str {
+    &id[..id.len().min(8)]
+}
+
+/// Menu Enter exits or queues a control. `send` would wait for a frame the exit never draws.
+fn confirm_menu(client: &mut Client) -> R {
+    client.deliver(b"\r")?;
+    let end = Instant::now() + WAIT;
+    loop {
+        if client.child.0.try_wait()?.is_some() || !client.command_log()?.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            return Err("menu produced neither exit nor control".into());
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn wait_kind(fixture: &Fixture, kind: &str, want: usize) -> R {
+    let end = Instant::now() + WAIT;
+    loop {
+        let got = kind_count(fixture, kind)?;
+        if got == want {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            return Err(format!("{kind} count is {got}, wanted {want}").into());
+        }
+        std::thread::yield_now();
+    }
+}
+
+pub(crate) fn test_016_01_ctrl_r_recalls_without_send_then_explicit_enter_submits() -> R {
+    let fixture = Fixture::s3a()?;
+    write_history(&fixture)?;
+    let send_before = kind_count(&fixture, "SendInput")?;
+    let mut client = fixture.open_s3a("s3a-ctrl-r")?;
+    client.send("甲".as_bytes())?;
+    client.escaped()?;
+    assert_eq!(client.draft()?, "甲");
+    client.send(b"\x12")?;
+    assert_eq!(client.draft()?, "甲", "an empty query does not preview");
+    client.send("乙".as_bytes())?;
+    assert_eq!(
+        client.draft()?,
+        "旧稿乙",
+        "the query previews 旧稿乙 and does not send"
+    );
+    client.no_bound_commands()?;
+    fixture.untouched()?;
+    assert_eq!(kind_count(&fixture, "SendInput")?, send_before);
+    client.send(b"\r")?;
+    client.no_bound_commands()?;
+    fixture.untouched()?;
+    assert_eq!(client.draft()?, "旧稿乙");
+    assert_eq!(kind_count(&fixture, "SendInput")?, send_before);
+    client.send(b"\r")?;
+    client.bound_count(1)?;
+    fixture.sent("旧稿乙", 1)?;
+    assert_eq!(kind_count(&fixture, "SendInput")?, send_before + 1);
+    client.close()?;
+    stream_ok(&client)?;
+    Ok(())
+}
+
+pub(crate) fn test_016_01_ctrl_r_escape_restores_the_draft_and_sends_nothing() -> R {
+    let fixture = Fixture::s3a()?;
+    write_history(&fixture)?;
+    let send_before = kind_count(&fixture, "SendInput")?;
+    let mut client = fixture.open_s3a("s3a-ctrl-r-esc")?;
+    client.send("甲".as_bytes())?;
+    client.escaped()?;
+    client.send(b"\x12")?;
+    assert_eq!(client.draft()?, "甲", "an empty query does not preview");
+    client.send("乙".as_bytes())?;
+    assert_eq!(
+        client.draft()?,
+        "旧稿乙",
+        "Esc is reached only after the preview"
+    );
+    client.escaped()?;
+    assert_eq!(client.draft()?, "甲", "Esc restores the draft");
+    client.no_bound_commands()?;
+    fixture.untouched()?;
+    assert_eq!(kind_count(&fixture, "SendInput")?, send_before);
+    client.close()?;
+    stream_ok(&client)?;
+    Ok(())
+}
+
+pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_only_attaches() -> R {
+    let fixture = Fixture::s3a()?;
+    let mut problems = Vec::new();
+    let resume_before = kind_count(&fixture, "ResumeRun")?;
+    let pause_before = kind_count(&fixture, "PauseRun")?;
+    let cancel_before = kind_count(&fixture, "CancelRun")?;
+    let tasks_before = fixture.world.query("SELECT count(*) FROM tasks")?;
+    let attempts_before = fixture.world.query("SELECT count(*) FROM attempts")?;
+    let a_sql = format!(
+        "SELECT state || ' ' || revision FROM runs WHERE run_id={}",
+        quote(&fixture.run)
+    );
+    let a_row = fixture.world.query(&a_sql)?;
+    let b_state_sql = format!(
+        "SELECT state FROM runs WHERE run_id={}",
+        quote(&fixture.run_b)
+    );
+    let mut client = fixture.open_s3a("s3a-resume")?;
+    client.send("甲".as_bytes())?;
+    client.escaped()?;
+    if client.draft()? != "甲" {
+        problems.push(format!("draft before /resume is {:?}", client.draft()?));
+    }
+    let attached_status = shown(&client)?
+        .lines()
+        .find(|line| line.contains("事件"))
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    // The editor is the command line, so typing /resume consumes 甲.
+    // AC-016-01's draft-甲 clause (甲 byte-identical while the picker is open,
+    // after Esc and after reopening) needs a palette entry that opens this same
+    // selector without editing the editor. That entry and its test are S3b.
+    // This slash path: after Enter the command line is consumed (editor empty)
+    // and the editor stays byte-identical through open, Esc and reopen until B
+    // is chosen.
+    client.send("\u{7f}/resume\r".as_bytes())?;
+    let opened = shown(&client)?;
+    if !opened.contains("选择 Run") {
+        problems.push(format!("picker did not open:\n{opened}"));
+    }
+    let b8 = prefix(&fixture.run_b);
+    if !opened.contains(b8) {
+        problems.push(format!("B {b8} is not listed:\n{opened}"));
+    }
+    let a8 = prefix(&fixture.run);
+    if !opened.contains(&format!("run {a8}")) {
+        problems.push(format!("not still attached to A ({a8}):\n{opened}"));
+    }
+    let draft = client.draft()?;
+    if !draft.is_empty() {
+        problems.push(format!("editor after Enter is {draft:?}, expected empty"));
+    }
+    let posts = client.posts()?;
+    if !posts.is_empty() {
+        problems.push(format!("POST before a choice: {posts:?}"));
+    }
+    for (kind, before) in [
+        ("ResumeRun", resume_before),
+        ("PauseRun", pause_before),
+        ("CancelRun", cancel_before),
+    ] {
+        let now = kind_count(&fixture, kind)?;
+        if now != before {
+            problems.push(format!("{kind} before a choice: {before} -> {now}"));
+        }
+    }
+    let a_now = fixture.world.query(&a_sql)?;
+    if a_now != a_row {
+        problems.push(format!("A's run row changed: {a_row:?} -> {a_now:?}"));
+    }
+    client.escaped()?;
+    let closed = shown(&client)?;
+    if closed.contains("选择 Run") {
+        problems.push(format!("Esc did not close the picker:\n{closed}"));
+    }
+    if attached_status.is_empty() || !closed.contains(attached_status.as_str()) {
+        problems.push(format!(
+            "after Esc the status is not A's {attached_status:?}:\n{closed}"
+        ));
+    }
+    let draft_after = client.draft()?;
+    if !draft_after.is_empty() {
+        problems.push(format!(
+            "editor after Esc is {draft_after:?}, expected empty"
+        ));
+    }
+    client.send("/resume\r".as_bytes())?;
+    let reopened = client.draft()?;
+    if !reopened.is_empty() {
+        problems.push(format!(
+            "editor after reopen is {reopened:?}, expected empty"
+        ));
+    }
+    let mut picked = false;
+    for _ in 0..8 {
+        let screen = shown(&client)?;
+        if screen.contains(&format!("> {b8}")) {
+            picked = true;
+            break;
+        }
+        client.send(b"\x1b[B")?;
+    }
+    if !picked {
+        problems.push(format!("could not select B {b8}:\n{}", shown(&client)?));
+    }
+    let before_choice = client.draft()?;
+    if !before_choice.is_empty() {
+        problems.push(format!(
+            "editor before choosing B is {before_choice:?}, expected empty"
+        ));
+    }
+    client.send(b"\r")?;
+    let attached = pty::screen_until(&client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
+        screen.contains(&format!("run {b8}"))
+            && !screen.contains("选择 Run")
+            && !screen.contains("S1 keyboard fixture")
+    })
+    .unwrap_or_else(|error| error.to_string());
+    if !attached.contains(&format!("run {b8}")) {
+        problems.push(format!("choosing B did not attach:\n{attached}"));
+    }
+    if attached.contains(&format!("run {a8}")) {
+        problems.push(format!("still showing A's run id:\n{attached}"));
+    }
+    if attached.contains("S1 keyboard fixture") || attached.contains("不另作假设") {
+        problems.push(format!("A's snapshot is still on screen:\n{attached}"));
+    }
+    let b_state = fixture.world.query(&b_state_sql)?;
+    if b_state != "INCOMPLETE" {
+        problems.push(format!("B's state is {b_state}, expected INCOMPLETE"));
+    }
+    for (kind, before) in [
+        ("ResumeRun", resume_before),
+        ("PauseRun", pause_before),
+        ("CancelRun", cancel_before),
+    ] {
+        let now = kind_count(&fixture, kind)?;
+        if now != before {
+            problems.push(format!("{kind} after choosing B: {before} -> {now}"));
+        }
+    }
+    let tasks_now = fixture.world.query("SELECT count(*) FROM tasks")?;
+    let attempts_now = fixture.world.query("SELECT count(*) FROM attempts")?;
+    if tasks_now != tasks_before {
+        problems.push(format!("tasks {tasks_before} -> {tasks_now}"));
+    }
+    if attempts_now != attempts_before {
+        problems.push(format!("attempts {attempts_before} -> {attempts_now}"));
+    }
+    client.close()?;
+    if let Err(error) = stream_ok(&client) {
+        problems.push(error.to_string());
+    }
+    if !problems.is_empty() {
+        return Err(problems.join("\n").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn test_016_01_each_explicit_control_is_one_command() -> R {
+    let fixture = Fixture::s3a()?;
+    let resume_before = kind_count(&fixture, "ResumeRun")?;
+    let pause_before = kind_count(&fixture, "PauseRun")?;
+    let cancel_before = kind_count(&fixture, "CancelRun")?;
+
+    let mut client = fixture.open_s3a("s3a-controls")?;
+    client.send("甲".as_bytes())?;
+    client.escaped()?;
+    client.send(b"\x03")?;
+    assert_eq!(
+        client.draft()?,
+        "",
+        "the first Ctrl+C only clears the draft"
+    );
+    assert!(
+        !shown(&client)?.contains("取消任务"),
+        "a non-empty Ctrl+C does not open the menu: {}",
+        shown(&client)?
+    );
+    client.no_bound_commands()?;
+    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before);
+    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_before);
+    client.send(b"\x03")?;
+    let menu = shown(&client)?;
+    for label in ["脱离", "暂停", "取消任务"] {
+        assert!(menu.contains(label), "{menu}");
+    }
+    client.send(b"\x1b[B")?;
+    assert!(shown(&client)?.contains("> 暂停"), "{}", shown(&client)?);
+    confirm_menu(&mut client)?;
+    wait_kind(&fixture, "PauseRun", pause_before + 1)?;
+    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_before);
+    assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
+    client.fence()?;
+    client.send(b"\x03")?;
+    client.send(b"\x1b[B")?;
+    client.send(b"\x1b[B")?;
+    assert!(
+        shown(&client)?.contains("> 取消任务"),
+        "{}",
+        shown(&client)?
+    );
+    confirm_menu(&mut client)?;
+    wait_kind(&fixture, "CancelRun", cancel_before + 1)?;
+    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before + 1);
+    assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
+    client.fence()?;
+    client.close()?;
+    stream_ok(&client)?;
+
+    let pause_after = kind_count(&fixture, "PauseRun")?;
+    let cancel_after = kind_count(&fixture, "CancelRun")?;
+    let mut detach = fixture.open_s3a("s3a-detach")?;
+    detach.send("甲".as_bytes())?;
+    detach.escaped()?;
+    detach.send(b"\x03")?;
+    detach.send(b"\x03")?;
+    assert!(shown(&detach)?.contains("> 脱离"), "{}", shown(&detach)?);
+    confirm_menu(&mut detach)?;
+    detach.no_bound_commands()?;
+    detach.finish_exit(0)?;
+    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_after);
+    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_after);
+    assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
+    stream_ok(&detach)?;
+    Ok(())
+}
