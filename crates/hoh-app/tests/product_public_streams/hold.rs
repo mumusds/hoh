@@ -643,6 +643,14 @@ pub(super) async fn client_sse(host: &Host, run: &str) -> R<String> {
 async fn read_sse_stream<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> R<String> {
     use tokio::io::AsyncReadExt as _;
     let mut raw = Vec::new();
+    let mut head_end = None;
+    let mut chunked = false;
+    let mut chunk_remaining = 0usize;
+    let mut expect_chunk_crlf = false;
+    let mut chunk_eof = false;
+    let mut body_buf = Vec::new();
+    let mut decoded = Vec::new();
+
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut buf = [0u8; 16384];
         loop {
@@ -650,22 +658,117 @@ async fn read_sse_stream<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> R<S
             if n == 0 {
                 break;
             }
-            raw.extend_from_slice(&buf[..n]);
-            if raw.windows(6).any(|w| w == b": upto") {
-                break;
+            if head_end.is_none() {
+                raw.extend_from_slice(&buf[..n]);
+                let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = std::str::from_utf8(&raw[..pos])?;
+                let status = head.lines().next().unwrap_or_default();
+                if !status.starts_with("HTTP/1.1 200") {
+                    return Err(format!("SSE: {status}").into());
+                }
+                chunked = head.lines().any(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+                });
+                body_buf.extend_from_slice(&raw[pos + 4..]);
+                head_end = Some(pos);
+            } else {
+                body_buf.extend_from_slice(&buf[..n]);
             }
-            if raw.windows(4).any(|w| w == b"\r\n\r\n") && !raw.starts_with(b"HTTP/1.1 200") {
+
+            drain_sse_body(
+                &mut body_buf,
+                chunked,
+                &mut chunk_remaining,
+                &mut expect_chunk_crlf,
+                &mut chunk_eof,
+                &mut decoded,
+            )?;
+            if chunk_eof || decoded.windows(6).any(|w| w == b": upto") {
                 break;
             }
         }
-        Ok::<(), std::io::Error>(())
+        R::Ok(())
     })
     .await??;
-    let raw = String::from_utf8(raw)?;
-    if !raw.starts_with("HTTP/1.1 200") {
-        return Err(format!("SSE: {}", raw.lines().next().unwrap_or_default()).into());
+
+    if head_end.is_none() {
+        let head = String::from_utf8_lossy(&raw);
+        return Err(format!("SSE: {}", head.lines().next().unwrap_or_default()).into());
     }
-    Ok(raw)
+    let end = complete_sse_prefix_len(&decoded);
+    Ok(String::from_utf8(decoded[..end].to_vec())?)
+}
+
+fn drain_sse_body(
+    body_buf: &mut Vec<u8>,
+    chunked: bool,
+    chunk_remaining: &mut usize,
+    expect_chunk_crlf: &mut bool,
+    chunk_eof: &mut bool,
+    decoded: &mut Vec<u8>,
+) -> R {
+    if !chunked {
+        decoded.extend_from_slice(body_buf);
+        body_buf.clear();
+        return Ok(());
+    }
+    loop {
+        if *chunk_eof {
+            break;
+        }
+        if *expect_chunk_crlf {
+            if body_buf.len() < 2 {
+                break;
+            }
+            if &body_buf[..2] != b"\r\n" {
+                return Err("SSE chunked: missing CRLF after chunk".into());
+            }
+            body_buf.drain(..2);
+            *expect_chunk_crlf = false;
+        }
+        if *chunk_remaining > 0 {
+            if body_buf.is_empty() {
+                break;
+            }
+            let take = (*chunk_remaining).min(body_buf.len());
+            decoded.extend_from_slice(&body_buf[..take]);
+            body_buf.drain(..take);
+            *chunk_remaining -= take;
+            if *chunk_remaining == 0 {
+                *expect_chunk_crlf = true;
+            }
+            continue;
+        }
+        let Some(pos) = body_buf.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let line = std::str::from_utf8(&body_buf[..pos])?;
+        let hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|e| format!("SSE chunked: bad chunk size {hex:?}: {e}"))?;
+        body_buf.drain(..pos + 2);
+        if size == 0 {
+            *chunk_eof = true;
+            break;
+        }
+        *chunk_remaining = size;
+    }
+    Ok(())
+}
+
+fn complete_sse_prefix_len(decoded: &[u8]) -> usize {
+    let lf = decoded
+        .windows(2)
+        .rposition(|w| w == b"\n\n")
+        .map_or(0, |i| i + 2);
+    let crlf = decoded
+        .windows(4)
+        .rposition(|w| w == b"\r\n\r\n")
+        .map_or(0, |i| i + 4);
+    lf.max(crlf)
 }
 
 /// Every surface a client reads for `run` (its SSE stream, getRun, its inputs, its timeline) holds no piece of
