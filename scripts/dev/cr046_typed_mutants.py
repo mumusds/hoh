@@ -217,8 +217,26 @@ assert any(p['group']=='SWITCH' for p in PAIRS)
 assert len({(p['form'],p['site']) for p in PAIRS}) == len(PAIRS)
 
 
+# N9 belongs to the app handler. Historical S2/S3 inventories remain unchanged.
+APP_FORMS = {
+    'N9-second-projection': ('E0382', 'the second projection consumes an already moved GetRunPort',
+        '    if false {\n'
+        '        let _ = port.projection(String::new()).await;\n'
+        '        let _ = port.projection(String::new()).await;\n'
+        '        return StatusCode::NO_CONTENT.into_response();\n'
+        '    }\n'),
+    'N9-clone': ('E0599', 'GetRunPort has no clone method', '    let _ = port.clone();\n'),
+    'NOOP-handler': (0, 'a no-op validates the get_run insertion point', '    let _typed_s5_noop = ();\n'),
+}
+APP_PAIRS = [dict(form=form, site='handler', group='CONTROL/RESIDUAL' if code == 0 else 'SWITCH',
+                  reason=reason, expected={'s5': code}, allowed_refusals={'s5': [code]})
+             for form, (code, reason, _) in APP_FORMS.items()]
+
+
 def snippet(pair, tree):
     if 'legacy' in pair: return pair['legacy']['text']
+    if pair['site'] == 'handler': return APP_FORMS[pair['form']][2]
+    if tree == 's5': tree = 's3'
     form, site = pair['form'], pair['site']
     handle = SITES[site][2 if tree == 's2' else 3]
     if site=='ui_aux': return '\nconst _: () = ();\n'
@@ -244,6 +262,22 @@ def snippet(pair, tree):
 
 def inject(export, pair, text):
     if 'legacy' in pair: return inject_legacy(export,pair,text)
+    if pair['site'] == 'handler':
+        rel = 'crates/hoh-app/src/host/http.rs'
+        path = export / rel
+        old = path.read_text()
+        anchor = '\nasync fn get_run('
+        if old.count(anchor) != 1: raise RuntimeError('N9: get_run anchor is not unique')
+        start = old.index(anchor)
+        opening = old.index(' {', start) + 2
+        at = old.index('\n', opening) + 1
+        changed = old[:at] + text + old[at:]
+        path.write_text(changed)
+        first = old[:at].count('\n') + 1
+        spans = [dict(file=rel, first=first, last=first + text.count('\n') - 1)]
+        patch = ''.join(difflib.unified_diff(old.splitlines(True), changed.splitlines(True),
+                                            fromfile='a/' + rel, tofile='b/' + rel))
+        return spans, patch
     rel, function = SITES[pair['site']][:2]
     path = export / PERSISTENCE / rel
     old = path.read_text()
@@ -322,11 +356,16 @@ def refusal_text(error):
     """
     form, code, message = error.get('form'), error['code'], error['message']
     site, tree = error.get('site'), error.get('tree')
+    if form in ('N9-second-projection', 'N9-clone'):
+        if site != 'handler' or tree != 's5': return False
+        if form == 'N9-second-projection':
+            return code == 'E0382' and message == 'use of moved value: `port`'
+        return code == 'E0599' and message == 'no method named `clone` found for struct `GetRunPort` in the current scope'
     handles = {'root': '&Connection' if tree == 's2' else "&GetRunTx<'_>",
                'degraded': '&dyn Reads', 'questions': '&dyn Reads',
                'route': '&dyn RouteReads', 'counted': 'usize'}
-    handle = handles.get(site) if tree in ('s2', 's3') else None
-    if form and form.startswith('ONEH-') and site and tree in ('s2', 's3'):
+    handle = handles.get(site) if tree in ('s2', 's3', 's5') else None
+    if form and form.startswith('ONEH-') and site and tree in ('s2', 's3', 's5'):
         file = site.split(':', 1)[0]
         handle = {'team.rs': '&dyn Reads', 'snapshot.rs': '&dyn Reads',
                   'ui_projection.rs': '&dyn RouteReads', 'ui_task.rs': '&dyn RouteReads',
@@ -514,7 +553,7 @@ def inject_legacy(export,pair,text):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root',type=Path,default=Path.cwd())
-    parser.add_argument('--tree',choices=('s2','s3'),required=True)
+    parser.add_argument('--tree',choices=('s2','s3','s5'),required=True)
     parser.add_argument('--commit',required=True)
     parser.add_argument('--temp-parent',type=Path,required=True)
     parser.add_argument('--temp-prefix',default='typed-s3-',help='task/session prefix for owned mktemp exports')
@@ -529,6 +568,11 @@ def main():
     selected=set(args.pairs.split(',')) if args.pairs else None
     rows=[]
     pairs=PAIRS+legacy_pairs(root)
+    if args.tree == 's5':
+        # S5 changes only the app port: all core cases retain their S3 expectations.
+        pairs = [dict(pair, **{key: dict(pair[key], s5=pair[key]['s3'])
+                              for key in ('expected', 'allowed_refusals', 'runtime_expected', 'text_expected')
+                              if key in pair}) for pair in pairs] + APP_PAIRS
     keys={p['form']+'/'+p['site'] for p in pairs}
     if len(keys)!=len(pairs): parser.error('duplicate (form, site) in the probe data')
     if selected and not selected<=keys: parser.error('unknown selected pairs: '+', '.join(sorted(selected-keys)))
@@ -539,9 +583,11 @@ def main():
         slug=re.sub(r'[^A-Za-z0-9_.-]', '_', pair['form']+'-'+pair['site'])
         export=Path(subprocess.check_output(['mktemp','-d','-p',str(args.temp_parent),args.temp_prefix+'XXXXXX'],text=True).strip())
         identity=(export.stat().st_dev,export.stat().st_ino)
-        record=dict(pair,tree=args.tree,commit=rev,started_at=stamp,export=str(export),s2_text=snippet(pair,'s2'),s3_text=snippet(pair,'s3'))
-        record['expected_rc']={t:0 if pair['expected'][t] in (0,'G2-part5') else 101 for t in ('s2','s3')}
-        record['text_diff']=''.join(difflib.unified_diff(record['s2_text'].splitlines(True),record['s3_text'].splitlines(True),fromfile='S2',tofile='S3'))
+        record=dict(pair,tree=args.tree,commit=rev,started_at=stamp,export=str(export),
+                    **{tree+'_text': snippet(pair,tree) for tree in pair['expected']})
+        record['expected_rc']={t:0 if pair['expected'][t] in (0,'G2-part5') else 101 for t in pair['expected']}
+        if 's2_text' in record and 's3_text' in record:
+            record['text_diff']=''.join(difflib.unified_diff(record['s2_text'].splitlines(True),record['s3_text'].splitlines(True),fromfile='S2',tofile='S3'))
         # Registration happens before exporting or running a process. Only this exact directory is cleaned.
         with (out/'owned-directories.jsonl').open('a') as f: f.write(json.dumps(record)+'\n')
         try:
@@ -554,7 +600,7 @@ def main():
                 record['read_sql_absence'] = dict(read_sql_absence(export, name), tree=args.tree, commit=rev)
             spans,patch=inject(export,pair,record[args.tree+'_text']); record['insertion_spans']=spans
             stem=slug; (out/(stem+'.patch')).write_text(patch)
-            argv=['python3',str(root/'scripts/product/m4measure'),'shared','--','cargo','check','--locked','--offline','-p','hoh-core','--lib','--message-format=json']
+            argv=['python3',str(root/'scripts/product/m4measure'),'shared','--','cargo','check','--locked','--offline','-p','hoh-app' if pair['site']=='handler' else 'hoh-core','--lib','--message-format=json']
             log=out/(stem+'.log'); record['argv']=argv
             with log.open('x') as f:
                 result=subprocess.run(argv,cwd=export,env=dict(os.environ,CARGO_TARGET_DIR=str(export/'target'),PYTHONDONTWRITEBYTECODE='1'),stdout=f,stderr=subprocess.STDOUT,timeout=180)
@@ -583,7 +629,7 @@ def main():
                     runtime_match=caught==pair['runtime_expected'][args.tree]
                     record.update(runtime_observed=site,runtime_record=str(args.r1_runtime),runtime_log=observed['log'],runtime_verdict='MATCH' if runtime_match else 'MISMATCH')
                     record['match'] &= runtime_match
-                    if args.tree == 's3':
+                    if args.tree in ('s3', 's5'):
                         text_site = observed['text_sites'][pair['site']]
                         text_log = root / text_site['log']
                         if hashlib.sha256(text_log.read_bytes()).hexdigest() != text_site['log_sha256']:
@@ -616,7 +662,7 @@ def main():
         with (out/'results.jsonl').open('a') as f: f.write(json.dumps(record)+'\n')
         print(json.dumps({k:record.get(k) for k in ('form','site','group','rc','verdict','harness_failure')}),flush=True)
     (out/'table.json').write_text(json.dumps(rows,indent=2)+'\n')
-    (out/'run.json').write_text(json.dumps({'script_sha256':hashlib.sha256(script_source).hexdigest(),'commit':rev,'tree':args.tree,'pairs':len(rows),'deferred':DEFERRED,'mismatches':sum(not r['match'] for r in rows)},indent=2)+'\n')
+    (out/'run.json').write_text(json.dumps({'script_sha256':hashlib.sha256(script_source).hexdigest(),'commit':rev,'tree':args.tree,'pairs':len(rows),'deferred':[] if args.tree == 's5' else DEFERRED,'mismatches':sum(not r['match'] for r in rows)},indent=2)+'\n')
     return int(not rows or any(not r['match'] for r in rows))
 
 
