@@ -5369,6 +5369,11 @@ impl App {
         self.pending_focus_read = self.focus_query();
     }
 
+    /// The Focus, when it is open, reads its slice again (a renewed connection reset the block state: S5AF-R-209).
+    pub(crate) fn read_focus_again(&mut self) {
+        self.request_focus_read();
+    }
+
     /// The read-only Focus timeline query owed after this frame, taken once.
     pub fn take_pending_focus_read(&mut self) -> Option<crate::focus::FocusQuery> {
         self.pending_focus_read.take()
