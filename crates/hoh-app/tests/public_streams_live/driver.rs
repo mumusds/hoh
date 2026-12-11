@@ -1911,12 +1911,7 @@ pub fn judge_attempt(
         &parts,
         scope.fault_cancel.filter(|_| fault),
     );
-    let unsettled = f.state != "SETTLED" && f.state != "FAILED";
-    let output = if fault || (other_cancel && unsettled) {
-        Class::NeedsAgentOutputAfterF
-    } else {
-        Class::PreFFact
-    };
+    let output = agent_output_class(scope.cancel, other_cancel, &f.state);
     let mut push = |name: &'static str, class: Class, result: Result<(), String>| {
         checks.push((name, class, result));
     };
@@ -2541,6 +2536,22 @@ pub fn attempt_cancel(
     }
 }
 
+/// The class of an attempt's assertions that need the agent's output (markers, tool pairs, the result file): after F
+/// when F's CancelRun covers the attempt, or when another cancel stopped the run before the attempt ended.
+pub fn agent_output_class(
+    cancel: Option<&Cancel>,
+    other_cancel: bool,
+    observed_state: &str,
+) -> Class {
+    let fault = matches!(cancel, Some(Cancel::Fault(_)));
+    let unsettled = observed_state != "SETTLED" && observed_state != "FAILED";
+    if fault || (other_cancel && unsettled) {
+        Class::NeedsAgentOutputAfterF
+    } else {
+        Class::PreFFact
+    }
+}
+
 /// The seq of an attempt's terminal `attempt.moved` (to SETTLED, FAILED or CANCELLED), if any.
 pub fn terminal_seq(project: &Path, attempt: &str) -> R<Option<i64>> {
     Ok(rows(
@@ -2793,6 +2804,119 @@ mod tests {
             (Some(Cancel::Other("the three turns SETTLED".into())), None)
         );
         assert_eq!(template_cancel(Some(&f), Some("x")), fault);
+    }
+
+    /// S2D2-RCA-006: without F, the other-reason CancelRun's scope comes from the product's own events as F's does, never
+    /// from the driver's last observed state (stale: run 2's Pi QA attempt reached its terminal at seq 596, the round
+    /// closed at 829 and the driver's CancelRun committed at 838, while the driver had last seen it RUNNING).
+    #[test]
+    fn s2d1_006_without_a_fault_the_cancel_scope_is_the_products_order_not_the_observed_state() {
+        let why = "the first verification round closed";
+        let row = |state: &str, marked: i64| json!({"attempt_id": "A-qa-1", "pid": 7, "state": state, "cancel_requested": marked});
+        let order = |t: Option<i64>, c: Option<i64>| CancelOrder {
+            terminal_seq: t,
+            cancel_seq: c,
+        };
+        // The RCA's case: ended at 596, the driver's CancelRun at 838, the driver last saw RUNNING.
+        let (cancel, note) = attempt_cancel(
+            None,
+            Some(why),
+            Some("RUNNING"),
+            &row("SETTLED", 0),
+            order(Some(596), Some(838)),
+        );
+        assert_eq!(note, None);
+        match cancel {
+            Some(Cancel::AfterEnd(record)) => assert!(
+                record.contains("seq 596") && record.contains("seq 838") && record.contains(why),
+                "{record}"
+            ),
+            other => panic!("the RCA's case: {other:?}"),
+        }
+        // A stale SETTLED never makes an attempt the CancelRun cancelled a record after its end.
+        for observed in [Some("SETTLED"), Some("FAILED"), Some("RUNNING"), None] {
+            assert_eq!(
+                attempt_cancel(
+                    None,
+                    Some(why),
+                    observed,
+                    &row("CANCELLED", 1),
+                    order(Some(900), Some(838))
+                ),
+                (Some(Cancel::Other(why.into())), None),
+                "{observed:?}"
+            );
+            assert_eq!(
+                attempt_cancel(
+                    None,
+                    Some(why),
+                    observed,
+                    &row("RUNNING", 1),
+                    order(None, Some(838))
+                ),
+                (Some(Cancel::Other(why.into())), None),
+                "{observed:?}"
+            );
+            // Order not established from the facts: the turn's cancel (fail closed), and the note says why.
+            for (r, o, needle) in [
+                (
+                    row("SETTLED", 1),
+                    order(Some(596), Some(838)),
+                    "cancel_requested",
+                ),
+                (row("SETTLED", 0), order(None, Some(838)), "attempt.moved"),
+                (
+                    row("SETTLED", 0),
+                    order(Some(596), None),
+                    "run.cancel_requested",
+                ),
+            ] {
+                let (cancel, note) = attempt_cancel(None, Some(why), observed, &r, o);
+                assert_eq!(cancel, Some(Cancel::Other(why.into())), "{observed:?} {r}");
+                assert!(
+                    note.as_deref().is_some_and(|n| n.contains(needle)),
+                    "{observed:?} {r}: {note:?}"
+                );
+            }
+        }
+        // No cancel at all: none.
+        assert_eq!(
+            attempt_cancel(
+                None,
+                None,
+                Some("RUNNING"),
+                &row("SETTLED", 0),
+                order(Some(596), None)
+            ),
+            (None, None)
+        );
+    }
+
+    /// S2D2-RCA-006: the class of the assertions that need the agent's output follows the attempt's cancel scope (the
+    /// product's order), not the driver's last observed state: an attempt that ended before the driver's CancelRun is
+    /// judged on its facts before it (pre-F), one the CancelRun stopped needs output after it.
+    #[test]
+    fn s2d1_006_the_output_class_follows_the_cancel_scope_not_the_observed_state() {
+        let after_end =
+            Cancel::AfterEnd("ended at seq 596, before the driver's CancelRun at seq 838".into());
+        let other = Cancel::Other("the first verification round closed".into());
+        for observed in ["RUNNING", "SETTLED", "FAILED", ""] {
+            assert_eq!(
+                agent_output_class(Some(&after_end), true, observed),
+                Class::PreFFact,
+                "{observed}"
+            );
+            assert_eq!(
+                agent_output_class(Some(&other), true, observed),
+                Class::NeedsAgentOutputAfterF,
+                "{observed}"
+            );
+            assert_eq!(
+                agent_output_class(None, false, observed),
+                Class::PreFFact,
+                "{observed}"
+            );
+        }
     }
 
     #[tokio::test]
