@@ -45,7 +45,7 @@ S2-d run 2（2026-12-10）是 TEST-014-05 的第一次 live 运行，publicstrea
 4. **匿名可执行映射**：`/memfd:<name>` 按所属进程判定。作为某个进程的 exe 时 FAIL；在 K1 进程里时 FAIL，直到登记（移交表新增一行）；其他情况取所属进程 exe 的类别。
 5. **maps 的路径**：路径取 inode 之后的整段，含空格。` (deleted)` 单独记为 `deleted`；标为 deleted 的映像不做 realpath，也不按路径计算哈希，sha256 记为 `deleted: not hashed`。
    - maps 按字节读取和解析，非 UTF-8 的路径与 memfd 名按字节保留（S2D1-R-200）。
-   - 读取出错时，只有进程已消失（ENOENT、ESRCH，或该 pid 已不是进程）才不记；其他错误记为 `process_observation`，不跳过。
+   - 读取出错时，只有进程已消失才不记；其他错误记为 `process_observation`，不跳过。是否已消失按第 8 条的分类规则判断。
    - 不是绝对路径、或含 `.`/`..` 分量的路径，一律按 ⑥ K4b（S2D1-R-203）。
 6. **决定 2，E-live 的 PATH**：`<C'>/bin`、`<C'>/node/bin` 之后接继承的 PATH，但先去掉仓库自己的 `.hoh-dev/{venv,runtime/node,tooling}/bin`：
    - 这三个目录按脚本所在仓库的根解析；脚本所在仓库是链接工作树时，还按它的主检出（`git rev-parse --path-format=absolute --git-common-dir` 的父目录）解析同样三个目录（S2D1-R-201）；
@@ -54,6 +54,12 @@ S2-d run 2（2026-12-10）是 TEST-014-05 的第一次 live 运行，publicstrea
    - 去掉的条目按序记进 `agent-snapshot.json` 的 `path_removed`；
    - 去掉之后什么也不剩时，PATH 就是 `<C'>/bin:<C'>/node/bin`，末尾不接空条目（空条目即当前目录，S2D1-R-204）。
 7. **决定 6 第 7 项、判定表 detail、移交表**：按上述各条同步。移交表“用户配置派生的进程”一行写明 `~/.pi-lens` 的登记和 `ty` 的处理；新增一行“K1 进程里的匿名可执行映射”。
+8. **`/proc` 读取的分类与产品状态的轮询**（审查修复轮 2，lead 的 DC-S2D1-PROCREAD；S2D1-R-300、R-301、R-400、R-401、R-402）。ADR-045 决定 1 “`/proc` 读取的分类”“产品自己推进的状态要轮询”“记录里的路径”三条写明细节。
+   - live 检查里每一次决定判定的 `/proc` 读取都经过同一个分类器：只有 ENOENT、ESRCH，或读取之后的 stat 显示另一个起始时间，才算进程已消失。EACCES、EPERM、EIO 等错误即使随后进程退出也记为问题；“该 pid 已不是进程”不再算已消失。
+   - 根进程仍在运行时 environ 为空记为问题。argv[0] 读不出时记 `unreadable: <种类>`，并记问题。
+   - 泄漏检查与遗留检查读不出的进程记为问题，除非它可证明不是回合的进程（真实 uid 不同，或起始早于本测试）。
+   - 故障取消的 run 的终态改为轮询，driver 在 host 停止前先等它。
+   - 记录里的路径有损转换为字符串。
 
 ## E2′ 不再证明什么
 
@@ -74,15 +80,24 @@ E2′ 的每一条都是必要条件，每条单独不成立都有自己的测�
 唯一的例外是没有故障、驱动的 CancelRun 也没有留下 `run.cancel_requested` 事件的情形（S2D1-R-102）：例如 run 已经终态，命令被拒；或者请求失败。这时 CancelRun 没有取消任何东西，已结束且未被标记（`cancel_requested` 为 0）的 Attempt 按 AfterEnd 判定，并附说明。基线原本按观察到的 SETTLED/FAILED 也判为 AfterEnd；现在改按产品事实判定。未结束或已被标记的 Attempt 仍按“被覆盖”处理。
 
 修复轮 1 另外加了几道失败即关闭（fail-closed）的防线：
-- maps 读取出错且进程仍在时记为问题（S2D1-R-200）；
+- maps 读取出错且进程仍在时记为问题（S2D1-R-200；修复轮 2 起“已消失”只按第 8 条的分类判断）；
 - 派生链不终止于根时记为问题（S2D1-R-202）；
 - 含 `.`/`..` 的路径判 K4b（S2D1-R-203）；
 - 身份只从完整的参数区取（S2D1-R-101）。
+
+修复轮 2（第 8 条）又加了几道：
+- 读不出的 exe、cmdline、environ、stat、`/proc` 列表记为问题；
+- 泄漏检查与遗留检查中，读不出且可能属于回合的进程记为问题；
+- 清理采样的失败记为 `left_after_look`；
+- 监视线程读不出根进程 stat 时带着问题结束；
+- K1 只在取到身份时才算见到。
+
+故障取消的 run 的终态改为轮询，只消除误判 FAIL，仍要求 CANCELLED。泄漏检查与遗留检查的候选收窄（审计表附注 A：真实 uid 不同、或起始早于本测试的进程不算候选）只排除可证明不属于回合的进程。
 
 这些都只会让检查更严。
 
 ## 验证
 
-- 每一项先写测试，确认失败原因正确，再实现。测试名、红绿记录与变异见 `.hoh-dev/self-tests/m4t11/s2d1/items.md`，审查修复轮 1 的见 `.hoh-dev/self-tests/m4t11/s2d1/fix1/items.md`。
+- 每一项先写测试，确认失败原因正确，再实现。测试名、红绿记录与变异见 `.hoh-dev/self-tests/m4t11/s2d1/items.md`，审查修复轮 1 的见 `.hoh-dev/self-tests/m4t11/s2d1/fix1/items.md`，修复轮 2 的见 `.hoh-dev/self-tests/m4t11/s2d1/fix2/items.md`，`/proc` 读取与产品状态读取的逐行清单见同目录的 `proc-reads.md`。
 - E2′ 读取的 `gate.jsonl` 由 DC-S2C-E2E 的端到端测试在产品真实写出的文件上核对，包括记录的路径、计划以及与驱动 stat 的一致性。
 - live 验证是 S2-d run 3（本 CR 之后、所有者处理 `ty` 之后）。在此之前，本 CR 只有自测，不是验收。
