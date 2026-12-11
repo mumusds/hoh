@@ -693,8 +693,8 @@ class AdapterLiveS2d0(Harness):
         self.assertNotIn('VALUE-NL',blob,'names only, never values')
 
 # Appended to the stand-in cargo: the scenario FAKE_HOLD names (its directory is FAKE_HOLD_DIR) reports that it runs,
-# with its TMPDIR, its ignored INT/QUIT and its stdin, waits for the test's release (30 s at most), then writes into its
-# TMPDIR as a scenario still running after the script was interrupted would, and reports whether it could.
+# with its TMPDIR, its ignored INT/QUIT and its stdin. On release or cooperative TERM it writes into its TMPDIR
+# and reports whether it could; the TERM-ignoring variant holds until released or killed. No real agent runs.
 HOLD_CARGO=r"""
 if os.environ.get('FAKE_HOLD')==agent:
     import signal,time
@@ -748,7 +748,7 @@ def stat(pid):
     try:
         f=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
         return {'pid':pid,'state':f[0],'start':f[19],'pgid':int(f[2])}
-    except FileNotFoundError:return None
+    except (FileNotFoundError,ProcessLookupError):return None
 def same(r):
     now=stat(r['pid']);return now is not None and now['start']==r['start']
 def send(r,sig):
@@ -825,9 +825,9 @@ finally:
 """
 
 class AdapterLiveInterrupted(Harness):
-    """S2C-R-106: a TERM or HUP ends the script at once while a scenario may still write in the E-live TMPDIR; the
-    script keeps that directory and names it on stderr instead of removing it. A normal exit still removes it by its
-    exact path (test_017_02_s2d0_the_scenarios_tmpdir_is_short_and_check_owned_whatever_the_evidence_directory)."""
+    """S2C-R-106 / DC-LIVE-INTR: interrupts drain the scenario group before releasing its use lock, keep and name
+    the E-live TMPDIR, and preserve its late writes during TERM handling. A normal exit waits and removes the exact
+    path (test_017_02_s2d0_the_scenarios_tmpdir_is_short_and_check_owned_whatever_the_evidence_directory)."""
     @staticmethod
     def handled_signals_at_default():
         """The script starts with the signals it handles at their default dispositions, whatever its runner ignores
@@ -852,10 +852,11 @@ class AdapterLiveInterrupted(Harness):
                     p=subprocess.Popen([shutil.which('bash'),str(self.root/'scripts/product/adapter-live.sh')],
                                        stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=err,env=env,
                                        preexec_fn=self.handled_signals_at_default)
+                script=self.process(p.pid)
                 rc=None
                 try:
                     self.wait_for(hold/'ready')
-                    os.kill(p.pid,sig)
+                    self.signal_owned(script,sig)
                     try:
                         rc=p.wait(timeout=10)
                     except subprocess.TimeoutExpired:
@@ -863,7 +864,7 @@ class AdapterLiveInterrupted(Harness):
                 finally:
                     (hold/'release').touch()
                     self.wait_for(hold/'done')
-                    if p.poll() is None:p.kill()
+                    if p.poll() is None:self.signal_owned(script,signal.SIGKILL)
                     p.wait(timeout=10);p.stdin.close()
                 facts=json.loads((hold/'facts.json').read_text());tmpdir=Path(facts['tmpdir'])
                 stderr=(hold/'stderr').read_text()
@@ -912,16 +913,19 @@ class AdapterLiveInterrupted(Harness):
                                start_new_session=True,preexec_fn=self.handled_signals_at_default)
         script=self.process(p.pid);owned=[script];formal_thread=None
         try:
-            self.wait_for(hold/'ready')
+            ready_until=time.monotonic()+30
+            while not (hold/'ready').exists():
+                self.assertIsNone(p.poll(),'I4: the script exited before the held scenario was released')
+                self.assertLess(time.monotonic(),ready_until,'the fake scenario did not become ready')
+                time.sleep(.01)
             facts=json.loads((hold/'facts.json').read_text())
             for pid in (facts['ppid'],facts['pid']):
                 entry=self.process(pid)
                 self.assertIsNotNone(entry,'the held fake scenario must still exist')
                 if entry not in owned:owned.append(entry)
-            children=[x for x in self.group_members(script['pgid']) if x['ppid']==p.pid]
-            # Includes the new separate group too; the script has no other child during its wait.
-            if facts['pgid']!=script['pgid']:
-                children=[x for x in self.group_members(facts['pgid']) if x['ppid']==p.pid]
+            # M3 counts every child of the script, including children outside the scenario's group.
+            children=[x for entry in Path('/proc').iterdir() if entry.name.isdigit()
+                      and (x:=self.process(int(entry.name))) is not None and x['ppid']==p.pid]
             time.sleep(.2)
             waiting={'alive':p.poll() is None,'calls':len(self.all_calls()),
                      'results':(self.ev/'test-results.jsonl').exists()}
@@ -937,14 +941,17 @@ class AdapterLiveInterrupted(Harness):
             deadline=start+1.5
             while p.poll() is None and time.monotonic()<deadline:
                 members=self.group_members(facts['pgid'])
-                if members:lock_samples.append(self.lock_state())
+                if members:
+                    state=self.lock_state()
+                    # A group can end between the first read and acquiring the lock; check it again after acquisition.
+                    if state=='busy' or self.group_members(facts['pgid']):lock_samples.append(state)
                 time.sleep(.01)
             elapsed=time.monotonic()-start
             remaining=[x for x in self.group_members(facts['pgid']) if x['pid']!=p.pid]
             result={'rc':p.poll(),'elapsed':elapsed,'remaining':remaining,'facts':facts,'children':children,
-                    'waiting':waiting,'tmpdir_kept':Path(facts['tmpdir']).is_dir(),'locks':lock_samples,
-                    'stderr':(hold/'stderr').read_text(),'results':(self.ev/'test-results.jsonl').exists()}
-            # No second signal can reach a reused group: keep its leader unreaped until terminate_group returns.
+                    'waiting':waiting,'calls_after':len(self.all_calls()),'tmpdir_kept':Path(facts['tmpdir']).is_dir(),'locks':lock_samples,
+                    'stderr':(hold/'stderr').read_text(),'scenario_log':(self.ev/'claude-live.log').read_text(),'results':(self.ev/'test-results.jsonl').exists()}
+            # Let the formal helper finish its own ladder before fixture cleanup.
             if formal_thread:formal_thread.join(timeout=3)
             return result
         finally:
@@ -971,7 +978,7 @@ class AdapterLiveInterrupted(Harness):
         self.assertTrue(r['locks'],'I2: observe the held group during the TERM grace')
         self.assertEqual(set(r['locks']),{'busy'},'I2: the use lock outlives the scenario group')
         self.assertIn('ended after KILL',r['stderr'],'M2: a TERM-ignoring fake reaches the KILL step')
-        self.assertNotRegex(r['stderr'],r'\[\d+\]|Terminated|Killed|Done','M1: no job notices in stderr')
+        self.assertNotRegex(r['stderr']+r['scenario_log'],r'\[\d+\]|Terminated|Killed|Done','M1: no job notices in stderr')
     def assert_tmpdir_kept(self,sig):
         r=self.held_run(sig)
         self.assertTrue(r['tmpdir_kept'],'I3: interrupted scenario TMPDIR was removed')
@@ -1026,6 +1033,7 @@ class AdapterLiveInterrupted(Harness):
         self.assertEqual(r['waiting']['calls'],1,'I4: a later scenario started before the held one ended')
         self.assertFalse(r['waiting']['results'],'I4: post wrote results before the held scenario ended')
         self.assertFalse(r['tmpdir_kept'],'normal completion removes the exact TMPDIR')
+        self.assertEqual(r['calls_after'],8,'I4: all eight scenarios run after the held one is released')
     def test_053_05_low11_fix1_i6_hup_returns_128_plus_signal(self):
         r=self.held_run(signal.SIGHUP)
         self.assertEqual(r["rc"],128+signal.SIGHUP,"I6: signal-specific exit status")
