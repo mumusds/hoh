@@ -895,6 +895,11 @@ pub(crate) struct Blocks {
     /// A line said in place in one block's rows (MEM-6: a search refused), until another is said or another block is
     /// selected.
     told: Option<(String, String)>,
+    /// The latest notice and the block it names (FIX1-Q-NOTICE: the clamped block, or the block selected after an
+    /// unrecoverable one): drawn under that block's first row until another block is selected.
+    notice: Option<(String, String)>,
+    /// A block a notice named since the last [`Blocks::take_reveal`]: the view scrolls to it.
+    reveal: Option<String>,
 }
 
 /// What waits in the one wait list (S5AMEM-R-105): a body's load (its resolution, else its first page), a copy, or a
@@ -1087,6 +1092,8 @@ impl Blocks {
             drawn: std::cell::Cell::new(None),
             follow_match: false,
             told: None,
+            notice: None,
+            reveal: None,
         }
     }
 
@@ -1188,6 +1195,9 @@ impl Blocks {
             }
             if self.told.as_ref().is_some_and(|(told, _)| *told == id) {
                 self.told = None;
+            }
+            if self.notice.as_ref().is_some_and(|(named, _)| *named == id) {
+                self.notice = None;
             }
             let reader = self.list.reader_mut();
             reader.bodies.remove(&id);
@@ -1406,8 +1416,36 @@ impl Blocks {
         std::mem::take(&mut self.jobs)
     }
 
+    /// The notices go to the transcript, and the latest is drawn under the first row of the block it names, which the
+    /// view scrolls to (FIX1-Q-NOTICE): the clamped block, or the block selected after an unrecoverable one.
     fn notices(&mut self, notices: &[Notice]) {
-        self.notes.extend(notices.iter().map(notice_line));
+        for notice in notices {
+            let line = notice_line(notice);
+            let named = match notice {
+                Notice::AnchorClamped { block_id, .. } => Some(block_id.clone()),
+                Notice::AnchorUnrecoverable {
+                    fallback_block_id, ..
+                } => fallback_block_id.clone(),
+            };
+            if let Some(block_id) = named {
+                self.reveal = Some(block_id.clone());
+                self.notice = Some((block_id, line.clone()));
+            }
+            self.notes.push(line);
+        }
+    }
+
+    /// The notice drawn under `block_id`'s first row, if one names it (FIX1-Q-NOTICE).
+    pub(crate) fn notice_for(&self, block_id: &str) -> Option<&str> {
+        self.notice
+            .as_ref()
+            .filter(|(named, _)| named == block_id)
+            .map(|(_, line)| line.as_str())
+    }
+
+    /// The block a notice named since the last call, taken once: the view scrolls to it.
+    pub(crate) fn take_reveal(&mut self) -> Option<String> {
+        self.reveal.take()
     }
 
     /// Sets a block-state filter (tests: the TUI sets none, so a copy the block state refuses needs one).
@@ -1791,6 +1829,13 @@ impl Blocks {
         if self.knows(block_id) {
             if self.told.as_ref().is_some_and(|(told, _)| told != block_id) {
                 self.told = None;
+            }
+            if self
+                .notice
+                .as_ref()
+                .is_some_and(|(named, _)| named != block_id)
+            {
+                self.notice = None;
             }
             self.act(BlockAction::Select(block_id.to_owned()));
         }
