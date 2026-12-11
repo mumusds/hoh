@@ -217,8 +217,16 @@ impl Helper {
         let pidfd = match open(pid) {
             Ok(fd) => fd,
             Err(e) => {
-                let _ = kill_process_group(pid, Signal::KILL);
-                let _ = child.kill();
+                // A test's seam (DC-FLAKE39-INJECT), in test builds only: with it set this path does not kill, so its
+                // closing wait meets a child that is alive by construction. A build that is not a test always kills.
+                #[cfg(test)]
+                let kill_now = !tests::child_outlives_the_closing_wait();
+                #[cfg(not(test))]
+                let kill_now = true;
+                if kill_now {
+                    let _ = kill_process_group(pid, Signal::KILL);
+                    let _ = child.kill();
+                }
                 let end = Instant::now() + bound;
                 // A wait that consumed its status ends its registration.
                 let mut reaped = false;
@@ -232,7 +240,14 @@ impl Helper {
                 // group's id, then reaps it, so it never stays a zombie of this process (CLT-1258, CLN4-54); with no
                 // thread for it, it does until this process ends (a stated residual), and its registration goes with the
                 // thread's closure (nobody will wait for it).
-                if !reaped && matches!(child.try_wait(), Ok(None)) {
+                // The seam's child, exited before this wait (a probe killed it in the pidfd seam), goes to that thread with
+                // its status unconsumed, as one still running does; the wait itself is the product's.
+                #[cfg(test)]
+                let exited_unconsumed =
+                    tests::child_outlives_the_closing_wait() && exited_already(pid);
+                #[cfg(not(test))]
+                let exited_unconsumed = false;
+                if !reaped && (exited_unconsumed || matches!(child.try_wait(), Ok(None))) {
                     let _ = spawn_thread(move || reap_child_later(child, registration));
                 }
                 return Err(e);
@@ -464,6 +479,19 @@ fn exited<'a>(id: impl Fn() -> WaitId<'a>) -> bool {
             _ => return false,
         }
     }
+}
+
+/// The seam's question (DC-FLAKE39-INJECT, test builds only): has the child `pid` exited, its status not consumed?
+/// Asked without waiting, unlike [`exited`].
+#[cfg(test)]
+fn exited_already(pid: Pid) -> bool {
+    matches!(
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG
+        ),
+        Ok(Some(_))
+    )
 }
 
 /// The wrapping failure's reaper: keep the unreaped leader's group identity until its after-exit cleanup. Its
