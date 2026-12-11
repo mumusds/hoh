@@ -1727,7 +1727,7 @@ impl Events {
     }
 }
 
-/// The body of a refused stream open: chunked, by its length, or to its end (a read failure there keeps what came).
+/// The body of a refused stream open: chunked, by its length, or to its end; read errors reach the caller.
 fn refusal_body(reader: &mut impl BufRead, head: &ResponseHead) -> std::io::Result<Vec<u8>> {
     let mut body = Vec::new();
     if head.chunked {
@@ -1742,7 +1742,7 @@ fn refusal_body(reader: &mut impl BufRead, head: &ResponseHead) -> std::io::Resu
         body.resize(length, 0);
         reader.read_exact(&mut body)?;
     } else {
-        let _ = reader.read_to_end(&mut body);
+        reader.read_to_end(&mut body)?;
     }
     Ok(body)
 }
