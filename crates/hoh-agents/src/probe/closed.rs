@@ -1543,6 +1543,26 @@ mod tests {
         assert!(closed(&file).0.is_empty());
     }
 
+    /// T11S1C-300: the depth limit, independently of the probe's step budget (M13).
+    #[test]
+    fn test_027_01_low12_normalised_refuses_depth_65_but_accepts_64() {
+        fn nested(depth: usize) -> Value {
+            (0..depth).fold(
+                json!({"type": "string"}),
+                |inner, _| json!({"type": "array", "items": inner}),
+            )
+        }
+        let boundary = nested(64);
+        assert_eq!(
+            normalised(&boundary, 0, &Work::new(VALIDATION_BUDGET, None)),
+            Ok(boundary)
+        );
+        assert_eq!(
+            normalised(&nested(65), 0, &Work::new(VALIDATION_BUDGET, None)),
+            Err("a schema nested deeper than 64".to_owned())
+        );
+    }
+
     /// The 0.166.0 export with `edit` applied, and what the closed comparison makes of it.
     fn mutant(edit: impl Fn(&mut Value)) -> (Vec<String>, Option<(Truth, String)>) {
         let mut file = export("0.166.0");

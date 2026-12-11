@@ -161,6 +161,23 @@ fn expected_outside_src(workspace: &Path) -> Result<BTreeSet<String>, Box<dyn st
     Ok(out)
 }
 
+/// T11S1C-105(d), ADR-043 decision 2 / CR049-208: an unregistered definition is refused even if no family names it.
+#[test]
+fn test_027_01_low12_definition_refuses_unreferenced_family_files() -> R {
+    let dir = tempfile::Builder::new().prefix("low12-family-").tempdir()?;
+    let protocol = dir.path().join("tests/fixtures/protocol");
+    std::fs::create_dir_all(protocol.join("families/unused"))?;
+    std::fs::write(protocol.join("families.json"), r#"{"families":[]}"#)?;
+    assert!(expected_outside_src(dir.path()).is_ok());
+    let extra = "tests/fixtures/protocol/families/unused/unreviewed.json";
+    std::fs::write(dir.path().join(extra), "{}")?;
+    let why = expected_outside_src(dir.path())
+        .expect_err("an unreferenced family definition must be refused")
+        .to_string();
+    assert!(why.contains(extra), "{why}");
+    Ok(())
+}
+
 #[test]
 fn every_hash_the_family_table_records_is_its_files() -> R {
     // The family table binds each file it names (reviewed definitions, fixtures, registries, provenance and the
