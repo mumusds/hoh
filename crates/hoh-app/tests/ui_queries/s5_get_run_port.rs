@@ -220,6 +220,48 @@ fn s5_g5_each_negative_reports_its_own_reason() {
     }
 }
 
+// TS5-R-200: punctuation in a comment must not hide a copying derive from G5.
+#[test]
+fn s5_g5_derive_clone_before_semicolon_comment_is_refused() {
+    let port = format!("#[derive(Clone)]\n// comment with ; punctuation\n{SHAPE}");
+    let problems = port_shape_problems(&port);
+    assert_eq!(problems, ["G5: the port file permits Clone or Copy"]);
+    println!("G5 NEGATIVE derive-clone-before-semicolon-comment: REFUSED {problems:?}");
+}
+
+#[test]
+fn s5_g5_derive_clone_before_brace_comment_is_refused() {
+    let port = format!("#[derive(Clone)]\n// comment with }} punctuation\n{SHAPE}");
+    let problems = port_shape_problems(&port);
+    assert_eq!(problems, ["G5: the port file permits Clone or Copy"]);
+    println!("G5 NEGATIVE derive-clone-before-brace-comment: REFUSED {problems:?}");
+}
+
+// TS5-R-200: a conditional derive carries the same copying capability.
+#[test]
+fn s5_g5_cfg_attr_derive_clone_is_refused() {
+    let port = format!("#[cfg_attr(debug_assertions, derive(Clone))]\n{SHAPE}");
+    let problems = port_shape_problems(&port);
+    assert_eq!(problems, ["G5: the port file permits Clone or Copy"]);
+    println!("G5 NEGATIVE cfg-attr-derive-clone: REFUSED {problems:?}");
+}
+
+// TS5-R-201: an untraced reader in from_ref must have its own shape refusal.
+#[test]
+fn s5_g5_from_ref_store_reader_without_read_call_is_refused() {
+    let port = SHAPE.replace(
+        "fn from_ref(shared: &Arc<Shared>) -> Self {",
+        "fn from_ref(shared: &Arc<Shared>) -> Self { let _reader = shared.store.reader();",
+    );
+    assert_eq!(port.matches("read(").count(), 1);
+    let problems = port_shape_problems(&port);
+    assert_eq!(
+        problems,
+        ["another store path: .store", "another store path: reader()"]
+    );
+    println!("G5 NEGATIVE from-ref-store-reader-without-read-call: REFUSED {problems:?}");
+}
+
 #[test]
 fn s5_g5_product_negatives_are_refused_by_the_pinned_checks() -> R {
     let host_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/host");
