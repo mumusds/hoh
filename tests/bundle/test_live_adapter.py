@@ -720,6 +720,110 @@ if os.environ.get('FAKE_HOLD')==agent:
     open(os.path.join(hold,'done'),'w').write(wrote)
 """
 
+
+# A scenario with one TERM-ignoring member. The private subreaper below owns that member once the scenario exits;
+# withholding its waitpid makes the post-KILL zombie deterministic, without changing the unittest runner's reaping.
+ORPHAN_CARGO=r"""
+if agent=='claude':
+    import signal,time
+    hold=os.environ['FAKE_ORPHAN_DIR']
+    child=os.fork()
+    if child==0:
+        signal.signal(signal.SIGTERM,signal.SIG_IGN)
+        fields=open('/proc/self/stat').read().rsplit(')',1)[1].split()
+        open(os.path.join(hold,'member.json'),'w').write(json.dumps({'pid':os.getpid(),'start':fields[19],
+            'pgid':os.getpgrp(),'tmpdir':os.environ['TMPDIR']}))
+        open(os.path.join(hold,'ready'),'w').close()
+        while True:time.sleep(.05)
+    while not os.path.exists(os.path.join(hold,'ready')):time.sleep(.005)
+    if os.environ['FAKE_ORPHAN_MODE']!='normal':
+        while True:time.sleep(.05)
+"""
+
+SUBREAPER_RUN=r"""import ctypes,fcntl,json,os,signal,subprocess,sys,time
+from pathlib import Path
+script,hold,lock,mode=sys.argv[1:];hold=Path(hold)
+assert ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0)==0,'PR_SET_CHILD_SUBREAPER failed'
+def stat(pid):
+    try:
+        f=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+        return {'pid':pid,'state':f[0],'start':f[19],'pgid':int(f[2])}
+    except FileNotFoundError:return None
+def same(r):
+    now=stat(r['pid']);return now is not None and now['start']==r['start']
+def send(r,sig):
+    if same(r):
+        try:os.kill(r['pid'],sig)
+        except ProcessLookupError:pass
+def group_exists(pgid):
+    try:os.killpg(pgid,0);return True
+    except ProcessLookupError:return False
+for sig in (signal.SIGHUP,signal.SIGINT,signal.SIGQUIT,signal.SIGTERM,signal.SIGUSR1,signal.SIGUSR2,
+            signal.SIGALRM,signal.SIGVTALRM,signal.SIGXCPU,signal.SIGXFSZ):signal.signal(sig,signal.SIG_DFL)
+member=None;watcher=None;owned=[];p=None;reaped=False
+try:
+    with (hold/'stderr').open('w') as err:
+        p=subprocess.Popen(['/bin/bash',script],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=err,
+                           start_new_session=True)
+    owner=stat(p.pid);owned.append(owner)
+    until=time.monotonic()+10
+    while not (hold/'ready').exists():
+        assert time.monotonic()<until,'fake member never became ready'
+        time.sleep(.005)
+    member=json.loads((hold/'member.json').read_text());owned.append(member)
+    # Record every descendant before any signal; cleanup never targets an unrecorded or reused pid.
+    for path in Path('/proc').iterdir():
+        if path.name.isdigit():
+            r=stat(int(path.name))
+            if r and r['pgid'] in (owner['pgid'],member['pgid']) and r not in owned:owned.append(r)
+    watcher=os.fork()
+    if watcher==0:
+        with open(lock,'a') as stream:
+            fcntl.flock(stream,fcntl.LOCK_EX)
+            (hold/'lock.json').write_text(json.dumps({'group_exists':group_exists(member['pgid'])}))
+        os._exit(0)
+    owned.append(stat(watcher))
+    began=time.monotonic()
+    if mode!='normal':send(owner,signal.SIGTERM)
+    died=None;watchdog=False
+    while p.poll() is None:
+        now=time.monotonic();state=stat(member['pid'])
+        # Only the nominated member has a delayed reap. Reap other adopted children normally, or a TERM-killed
+        # stand-in cargo would create a second, unintended held zombie in the same group.
+        for r in owned:
+            if r and r['pid'] not in (p.pid,member['pid'],watcher):
+                child=stat(r['pid'])
+                if child and child['start']==r['start'] and child['state']=='Z':
+                    try:os.waitpid(r['pid'],os.WNOHANG)
+                    except ChildProcessError:pass
+        if state and state['state']=='Z':
+            if died is None:died=now
+            if mode!='deadline' and now-died>=.3 and not reaped:
+                os.waitpid(member['pid'],0);reaped=True
+        if now-began>5:
+            watchdog=True;send(owner,signal.SIGKILL);p.wait(timeout=2);break
+        time.sleep(.005)
+    elapsed=time.monotonic()-began
+    # Observe before cleanup and before releasing a deliberately withheld zombie.
+    until=time.monotonic()+2
+    while not (hold/'lock.json').exists():
+        assert time.monotonic()<until,'lock watcher did not finish'
+        time.sleep(.005)
+    result={'rc':p.returncode,'elapsed':elapsed,'watchdog':watchdog,'member':member,
+            'remaining':group_exists(member['pgid']),'lock':json.loads((hold/'lock.json').read_text()),
+            'stderr':(hold/'stderr').read_text(),'tmpdir_kept':Path(member['tmpdir']).is_dir(),
+            'zombie_observed':died is not None,'reaped_before_exit':reaped}
+    print(json.dumps(result),flush=True)
+finally:
+    for r in reversed(owned):
+        if r:send(r,signal.SIGKILL)
+    if p:p.wait(timeout=2)
+    # All remaining children belong to this private helper, including adopted grandchildren.
+    while True:
+        try:os.waitpid(-1,0)
+        except ChildProcessError:break
+"""
+
 class AdapterLiveInterrupted(Harness):
     """S2C-R-106: a TERM or HUP ends the script at once while a scenario may still write in the E-live TMPDIR; the
     script keeps that directory and names it on stderr instead of removing it. A normal exit still removes it by its
@@ -962,6 +1066,44 @@ class AdapterLiveInterrupted(Harness):
         r=self.held_run(signal.SIGXFSZ)
         self.assertEqual(r["rc"],128+signal.SIGXFSZ,"I6: signal-specific exit status")
         self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+
+    def orphan_run(self,mode):
+        with (self.root/'cargo.py').open('a') as f:f.write(ORPHAN_CARGO)
+        hold=self.root/'orphan';hold.mkdir()
+        env=self.script_env(verdicts=QA_BLOCKED)|{'FAKE_ORPHAN_DIR':str(hold),'FAKE_ORPHAN_MODE':mode}
+        helper=self.root/'subreaper.py';helper.write_text(SUBREAPER_RUN)
+        result=subprocess.run([sys.executable,str(helper),str(self.root/'scripts/product/adapter-live.sh'),str(hold),
+                               str(self.root/'snaps/.locks'/f'{SNAPSHOT_ID}.lock'),mode],
+                              env=env,capture_output=True,text=True,timeout=20)
+        self.assertEqual(result.returncode,0,result.stderr)
+        return json.loads(result.stdout)
+    def test_053_05_low11_fix1_i2_lock_waits_for_delayed_zombie_reap(self):
+        r=self.orphan_run('delay')
+        self.assertFalse(r['lock']['group_exists'],'I2: lock released while the scenario group still existed')
+        self.assertTrue(r['zombie_observed'],'the subreaper must observe the unreaped member')
+        self.assertTrue(r['reaped_before_exit'],'M2 prime: drain waits for the delayed reap')
+        self.assertEqual(r['rc'],143,'I6: TERM status')
+        self.assertFalse(r['remaining'],'I1: the group drained before exit')
+    def test_053_05_low11_fix1_i5_deadline_names_an_unreaped_member(self):
+        r=self.orphan_run('deadline')
+        self.assertFalse(r['watchdog'],'I5: the drain must have a deadline')
+        self.assertLessEqual(r['elapsed'],1.5,'I5: handler ends before the formal KILL')
+        self.assertEqual(r['rc'],143,'I6: TERM status')
+        self.assertRegex(r['stderr'],rf"scenario group {r['member']['pgid']} not empty at exit: .*\b{r['member']['pid']}\b",
+                         'M2 prime: the deadline leftover must be named')
+        self.assertTrue(r['zombie_observed'],'the member is dead but deliberately unreaped')
+        self.assertTrue(r['remaining'],'the fixture withholds the reap until the script exits')
+        self.assertTrue(r['tmpdir_kept'],'I3: keep the interrupted TMPDIR')
+    def test_053_05_low11_fix1_m5_normal_exit_drains_and_fails_a_leftover_group(self):
+        r=self.orphan_run('normal')
+        self.assertFalse(r['remaining'],'M5: a successful scenario left its sleeper running')
+        self.assertFalse(r['lock']['group_exists'],'M5: normal exit releases the lock only after the drain')
+        self.assertIn(f"scenario group {r['member']['pgid']}",r['stderr'],'M5: stderr names the leftover group')
+        rows=[json.loads(line) for line in (self.ev/'test-results.jsonl').read_text().splitlines()]
+        row=next(row for row in rows if row['test_id']=='TEST-025-04')
+        self.assertEqual(row['status'],'FAIL','M5: leaving a group cannot pass')
+        self.assertIn(f"leftover scenario group {r['member']['pgid']}",row['detail'],'M5: failure names the group')
+        self.assertEqual(r['rc'],1,'M5: scenario failure uses the existing nonzero result path')
 
 class AdapterLiveResultsFile(Harness):
     """S2C-R-107: post appends its rows after the bytes test-results.jsonl already has (S2D-R-306); when those bytes do
