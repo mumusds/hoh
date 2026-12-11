@@ -448,6 +448,9 @@ struct Reveal {
     from_end: usize,
     /// Question rows above the window, consumed by a scroll before the document.
     question_overflow: usize,
+    /// The block whose notice this frame drew under its first row (S5AF2-R-200): a notice of another block is one row
+    /// the next frame adds.
+    noticed: Option<String>,
 }
 
 impl Laid {
@@ -785,6 +788,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         room,
         from_end,
         question_overflow,
+        noticed: None,
     };
     for (line, owner) in scrollable
         .into_iter()
@@ -3306,6 +3310,10 @@ impl App {
         if let Some(id) = self.blocks.take_reveal() {
             self.reveal_block(&id);
         }
+        // A notice that names no block is pinned by the editor, in view whatever the scroll (S5AF2-R-200).
+        if let Some(line) = self.blocks.take_unplaced() {
+            self.input_notice(&line);
+        }
     }
 
     /// The content blocks of the current view, in the order its rows show them (M4-T05 S5a).
@@ -3356,7 +3364,9 @@ impl App {
 
     /// Scroll the main pane so `block_id`'s rows are in its window, laid out as the last frame was (DC-T05S5A-FIX1
     /// rule 4): its first row at the top when it is above, its last row at the bottom when it is below (its first
-    /// when it is taller than the window). The draft is untouched; a block the main pane does not show changes nothing.
+    /// when it is taller than the window). A notice of the block that frame did not draw yet is counted: one more row
+    /// under its first, so the next frame shows it (S5AF2-R-200). The draft is untouched; a block the main pane does
+    /// not show changes nothing.
     fn reveal_block(&mut self, block_id: &str) {
         let frame = self.frame_body.borrow();
         let (reveal, doc) = (&frame.reveal, frame.doc_len);
@@ -3370,14 +3380,21 @@ impl App {
             return;
         };
         let last = rows.next_back().unwrap_or(first);
+        let added = usize::from(
+            self.blocks.notice_for(block_id).is_some()
+                && reveal.noticed.as_deref() != Some(block_id),
+        );
         let (room, shown_from_end, overflow) =
             (reveal.room, reveal.from_end, reveal.question_overflow);
         drop(frame);
         if room == 0 {
             return;
         }
+        // The window as that frame showed it; the notice row goes inside the block, so its rows and the document
+        // grow by it while the window keeps its place.
         let end = doc.saturating_sub(shown_from_end);
         let start = end.saturating_sub(room);
+        let (last, doc) = (last + added, doc + added);
         let max_from_end = doc.saturating_sub(room);
         let from_end = if first < start || last + 1 - first > room {
             doc.saturating_sub(first + room)
@@ -5547,6 +5564,7 @@ impl App {
             }
         };
         let mut out = Vec::new();
+        let mut first = std::collections::BTreeSet::<&str>::new();
         for (i, (text, id)) in rows.iter().enumerate() {
             match id.as_deref() {
                 Some(id) => {
@@ -5556,6 +5574,13 @@ impl App {
                         ""
                     };
                     out.push(owned(id, format!("{mark}{text}")));
+                    // The notice naming this block is under its first row, as in the Workspace (FIX1-Q-NOTICE,
+                    // S5AF2-R-200).
+                    if first.insert(id)
+                        && let Some(notice) = self.blocks.notice_for(id)
+                    {
+                        out.push(owned(id, format!("  {notice}")));
+                    }
                     if last.get(id) == Some(&i) && expand(id) {
                         // The main pane's width, or the detail pane's (56 columns, plan_frame).
                         let width = match self.pane.get() {
@@ -6526,7 +6551,8 @@ impl App {
         let _pin = self.pin_draw_now(None);
         let area = frame.area();
         self.drawn.set((area.width, area.height));
-        let planned = self.plan_frame(area);
+        let mut planned = self.plan_frame(area);
+        planned.reveal.noticed = self.blocks.notice_named().map(str::to_owned);
         *self.frame_body.borrow_mut() = planned;
         let class = self.frame_body.borrow().class;
         match class {
