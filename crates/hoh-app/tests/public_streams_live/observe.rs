@@ -770,6 +770,8 @@ pub fn e2_prime(
 #[derive(Debug)]
 pub struct Watcher {
     stop: Arc<AtomicBool>,
+    /// Set by the thread as its last act (S2D1-R-103: its end is observable, a stop or the root's end is bounded).
+    ended: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<Observation>>,
 }
 
@@ -785,8 +787,10 @@ impl Watcher {
         area: Option<usize>,
     ) -> Watcher {
         let stop = Arc::new(AtomicBool::new(false));
-        let (flag, agent, classes, gate) = (
+        let ended = Arc::new(AtomicBool::new(false));
+        let (flag, done, agent, classes, gate) = (
             stop.clone(),
+            ended.clone(),
             agent.to_owned(),
             classes.clone(),
             gate.to_owned(),
@@ -809,12 +813,19 @@ impl Watcher {
                 }
                 std::thread::sleep(if o.k1_seen { CLOSURE_EVERY } else { EXEC_POLL });
             }
+            done.store(true, Ordering::SeqCst);
             o
         });
         Watcher {
             stop,
+            ended,
             handle: Some(handle),
         }
+    }
+
+    /// The flag the thread sets as its last act: whether it has ended (it outlives a dropped watcher).
+    pub fn ended(&self) -> Arc<AtomicBool> {
+        self.ended.clone()
     }
 
     /// Ask the thread to stop after its current read.
@@ -1900,6 +1911,125 @@ mod tests {
         ] {
             assert_eq!(taken(None, &cmdline), complete, "E1: {cmdline:?}");
         }
+    }
+
+    /// A perl that waits on its stdin (it ends when the test closes it): the root of S2D1-R-103's watchers, with its pid
+    /// and start time, and classes under which it is K1.
+    fn s2d1_fix1_103_root() -> (std::process::Child, u32, u64, Classes) {
+        let child = std::process::Command::new("/usr/bin/perl")
+            .args(["-e", "<STDIN>"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (_, start) = stat(pid).unwrap();
+        let classes = Classes {
+            snapshot: PathBuf::from("/usr/bin"),
+            owned: Vec::new(),
+            home: PathBuf::from("/nonexistent-home"),
+            xdg_config: PathBuf::from("/nonexistent-home/.config"),
+            xdg_cache: PathBuf::from("/nonexistent-home/.cache"),
+            extensions: Vec::new(),
+        };
+        (child, pid, start, classes)
+    }
+
+    /// Whether `flag` is set within `bound` (read every 10 ms).
+    fn set_within(flag: &AtomicBool, bound: Duration) -> bool {
+        let until = Instant::now() + bound;
+        while !flag.load(Ordering::SeqCst) {
+            if Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// S2D1-R-103 (RA1b: a watcher dropped unjoined no longer stopped its thread, and no test saw it): a watcher dropped
+    /// on an error path ends its thread within a bound while its root still runs.
+    #[test]
+    fn s2d1_fix1_103_a_watcher_dropped_unjoined_ends_its_thread_within_a_bound() {
+        let (mut child, pid, start, classes) = s2d1_fix1_103_root();
+        let watcher = Watcher::start(
+            pid,
+            start,
+            "claude",
+            &classes,
+            Path::new("/nonexistent-gate"),
+            None,
+        );
+        let ended = watcher.ended();
+        std::thread::sleep(Duration::from_millis(100));
+        let ran = !ended.load(Ordering::SeqCst);
+        drop(watcher);
+        let stopped = set_within(&ended, Duration::from_secs(5));
+        let root_alive = alive(pid, start);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(ran, "the watcher of a live root runs");
+        assert!(root_alive, "the root still ran when the thread ended");
+        assert!(
+            stopped,
+            "a watcher dropped unjoined ends its thread within 5 s"
+        );
+    }
+
+    /// S2D1-R-103 (RA1 was caught only by a hang): a stopped watcher's thread ends within a bound while its root still
+    /// runs, and the join returns its observation.
+    #[test]
+    fn s2d1_fix1_103_a_stopped_watcher_ends_within_a_bound() {
+        let (mut child, pid, start, classes) = s2d1_fix1_103_root();
+        let watcher = Watcher::start(
+            pid,
+            start,
+            "claude",
+            &classes,
+            Path::new("/nonexistent-gate"),
+            None,
+        );
+        let ended = watcher.ended();
+        std::thread::sleep(Duration::from_millis(100));
+        watcher.stop();
+        let stopped = set_within(&ended, Duration::from_secs(5));
+        let root_alive = alive(pid, start);
+        // The root ends before the join, so a thread that ignores its stop flag still ends (no hang).
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let o = watcher.join();
+        assert!(root_alive, "the root still ran when the thread ended");
+        assert!(stopped, "a stopped watcher ends its thread within 5 s");
+        assert!(o.samples > 0, "{o:?}");
+    }
+
+    /// S2D1-R-103 (RA2: a loop that checked only that the pid exists survived): a watcher ends by itself when its root
+    /// is gone: another process under the root's pid (another start time), or the root ended and not yet reaped (a
+    /// zombie, whose /proc entry is still there).
+    #[test]
+    fn s2d1_fix1_103_a_watcher_ends_by_itself_when_its_root_is_gone() {
+        let (mut child, pid, start, classes) = s2d1_fix1_103_root();
+        let gate = Path::new("/nonexistent-gate");
+        let other = Watcher::start(pid, start + 1, "claude", &classes, gate, None);
+        let other_ended = set_within(&other.ended(), Duration::from_secs(5));
+        let watcher = Watcher::start(pid, start, "claude", &classes, gate, None);
+        let ended = watcher.ended();
+        std::thread::sleep(Duration::from_millis(100));
+        let ran = !ended.load(Ordering::SeqCst);
+        // The root reads EOF and exits; this test, its parent, has not reaped it yet.
+        drop(child.stdin.take());
+        let zombie_ended = set_within(&ended, Duration::from_secs(5));
+        let zombie = stat(pid).is_some_and(|(_, s)| s == start) && !alive(pid, start);
+        child.wait().unwrap();
+        assert!(
+            other_ended,
+            "another start time is another process: the watcher ends at once"
+        );
+        assert!(ran, "the watcher of a live root runs");
+        assert!(zombie, "the root was a zombie, its /proc entry still there");
+        assert!(
+            zombie_ended,
+            "the watcher of a root that ended ends within 5 s, unjoined and unstopped"
+        );
     }
 
     #[test]
