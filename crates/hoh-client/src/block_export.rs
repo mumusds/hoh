@@ -993,6 +993,37 @@ pub fn export_parts(
     })
 }
 
+/// Export a block's public plain text that `feed` reads when the export runs (M4-T05 S5a DC-T05S5A-MEM MEM-4):
+/// `clipboard` is checked before anything is read, then `feed` hands the text in body order, a page at a time, to the
+/// export file; the bytes must be UTF-8 across the pieces. No piece is kept beyond the page being written.
+pub fn export_read(
+    project: &Path,
+    spawner: Arc<dyn Spawner>,
+    clipboard: &str,
+    mut feed: impl FnMut(&mut dyn FnMut(&[u8]) -> Result<(), ExportError>) -> Result<(), ExportError>,
+) -> Result<ExportReceipt, ExportError> {
+    export_stream_with_fault(project, spawner, clipboard, &|_| Ok(()), |emit| {
+        let mut decoder = Utf8PageDecoder::new();
+        let mut scratch = String::new();
+        let utf8 = |e| match e {
+            crate::block_cache::Utf8PageError::Invalid { offset }
+            | crate::block_cache::Utf8PageError::Truncated { offset } => {
+                ExportError::InvalidUtf8 { offset }
+            }
+        };
+        feed(&mut |page: &[u8]| {
+            scratch.clear();
+            decoder.push(page, &mut scratch).map_err(utf8)?;
+            if !scratch.is_empty() {
+                emit(scratch.as_bytes())?;
+            }
+            Ok(())
+        })?;
+        decoder.finish().map_err(utf8)?;
+        Ok(())
+    })
+}
+
 /// Lists the entries of the held directory descriptor (`getdents64` on that descriptor, so it
 /// is the directory this process holds, whatever stands at its path by now). `.` and `..` are
 /// left out.

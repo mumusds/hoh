@@ -49,10 +49,11 @@ fn s5a_fix1_r100_a_streamed_block_keeps_only_its_latest_version() {
 }
 
 #[test]
-fn s5a_fix1_r100_facts_leave_with_their_block_and_count_in_the_byte_bound() {
-    // DC-T05S5A-FIX1 rule 3: 1010 inline blocks of 16 KiB. A fact leaves with its block's descriptor, and the bytes
-    // the blocks keep count against the list's 4 MiB: never more facts than descriptors, never more than 4 MiB held.
-    // The selected block stays.
+fn s5a_fix1_r100_facts_leave_with_their_descriptor_at_the_descriptor_bound() {
+    // DC-T05S5A-FIX1 rule 3 as DC-T05S5A-MEM narrowed it (S5AMEM-R-110 e): 1010 inline blocks of 16 KiB. At the
+    // descriptor bound (1000) the descriptors farthest from the selected block leave, and a fact leaves with its
+    // descriptor: never more facts than descriptors. Bytes alone never drop a descriptor (MEM-2); the bytes the blocks
+    // keep stay within the list's 4 MiB. The selected block stays.
     let mut blocks = Blocks::default();
     let body = "x".repeat(16 * 1024);
     blocks.observe(
@@ -681,12 +682,19 @@ fn s5a_fix1_r101_a_mixed_body_above_4_mib_is_copied_piece_by_piece() {
     app.poll_blocks();
     let jobs = app.take_block_jobs();
     assert_eq!(ids(&jobs), ["mixed"], "one copy: {jobs:?}");
-    let shown = format!("{jobs:?}");
-    let (text, segment) = (
-        shown.find("prefix").expect("the inline piece"),
-        shown.find("\"big\"").expect("the segment"),
+    // DC-T05S5A-MEM MEM-4: the inline piece by reference (seq 1, its 7 bytes at 0) before the segment at 7, and no
+    // body byte in the job; the export oracle of the content is s5a_fix2_mem4_copy_exports_every_part_at_run_time.
+    let Job::Copy { source, .. } = &jobs[0] else {
+        panic!("a copy: {jobs:?}");
+    };
+    assert!(
+        matches!(&source.pieces[..], [Piece::Inline(inline), Piece::Segment(segment)]
+            if inline.offset == 0 && inline.len == 7
+                && matches!(inline.source, super::super::blocks::Source::Part { seq: 1, .. })
+                && segment.first_offset == 7 && segment.artifact_id == "big"),
+        "in offset order: {jobs:?}"
     );
-    assert!(text < segment, "in offset order: {shown}");
+    assert_eq!(jobs[0].body_bytes(), 0, "no body byte in the job");
 }
 
 #[test]

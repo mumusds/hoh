@@ -492,6 +492,7 @@ fn s5a_fix2_mem4_copy_exports_every_part_at_run_time() {
         panic!("a copy job: {jobs:?}");
     };
     let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join(".hoh/exports")).expect("exports");
     let lines = super::super::blocks::run_copy(
         dir.path(),
         host.as_ref(),
