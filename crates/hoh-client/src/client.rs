@@ -1589,6 +1589,15 @@ impl Events {
     pub fn next_frame(&mut self) -> std::io::Result<Option<Frame>> {
         loop {
             if let Some(end) = self.pending.windows(2).position(|w| w == b"\n\n") {
+                // A frame above the bound is refused even when it came in chunks each within it.
+                if let Some(limit) = self.limit
+                    && end + 2 > limit
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("an event frame above {limit} bytes"),
+                    ));
+                }
                 let block: Vec<u8> = self.pending.drain(..end + 2).collect();
                 let text = String::from_utf8_lossy(&block);
                 let data: String = text
@@ -2874,6 +2883,42 @@ pub(crate) mod tests {
                 !head.to_ascii_lowercase().contains("last-event-id"),
                 "{run:?}: no Last-Event-ID: {head}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn s5a_fix2_r108_a_reread_frame_above_the_replay_batch_is_refused() -> R {
+        // S5AMEM-R-108 (c): one frame longer than the host's replay batch (1 MiB) is refused as UnexpectedResponse,
+        // never buffered further, whether it comes as one chunk or as two chunks each within the bound.
+        use crate::block_cache::ReaderErrorKind;
+        let frame = sse_event(5, &"x".repeat(REPLAY_FRAME_BYTES + 1024));
+        let half = frame.len() / 2;
+        for (case, frames) in [
+            ("one chunk", vec![frame.clone()]),
+            (
+                "two chunks",
+                vec![frame[..half].to_owned(), frame[half..].to_owned()],
+            ),
+        ] {
+            let stub = Replayer::start(&frames)?;
+            let mut taken = 0;
+            let result = replay_seqs(
+                &stub.host(),
+                Some("R"),
+                &[5],
+                Instant::now() + Duration::from_secs(5),
+                &mut |_: &Value| {
+                    taken += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                result.map_err(|e| e.kind),
+                Err(ReaderErrorKind::UnexpectedResponse),
+                "{case}"
+            );
+            assert_eq!(taken, 0, "{case}: nothing taken");
         }
         Ok(())
     }
