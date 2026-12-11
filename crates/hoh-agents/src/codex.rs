@@ -902,6 +902,9 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
         detail: e.to_string(),
     })?;
     let mut command = std::process::Command::new(&gate.program);
+    for name in &gate.env_remove {
+        command.env_remove(name);
+    }
     command
         .args(gate.argv())
         .arg(&turn.launch.program)

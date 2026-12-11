@@ -718,6 +718,9 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
     }
     let (stdout, stderr) = (turn.logs.join("stdout.jsonl"), turn.logs.join("stderr.log"));
     let mut command = Command::new(&gate.program);
+    for name in &gate.env_remove {
+        command.env_remove(name);
+    }
     command
         .args(gate.argv())
         .arg(&launch.program)

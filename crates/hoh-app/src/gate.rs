@@ -4,7 +4,7 @@
 //!
 //! It reads stdin one byte at a time up to a line feed, so nothing after the line is consumed. If the line is `go`, it
 //! execs the program in its own place: the same pid, process group, attempt marker and cgroup. The environment is
-//! inherited except for the enclosing development check's evidence context (see [`agent_environment`]),
+//! inherited after stripping enclosing HoH context (see [`agent_environment`]),
 //! with every signal back to its default action and none blocked, whatever the gate inherited (a parent that ignores
 //! SIGINT, as a shell's background job does, would otherwise make the agent deaf to its native cancel, M2T07R-203).
 //! At the end of its input, or for any other line, it exits 0 and the agent never runs.
@@ -554,9 +554,18 @@ pub fn exec(verified: &Verified, args: &[OsString]) -> std::io::Error {
     command.exec()
 }
 
-/// An agent turn is not the enclosing development check. In particular, a fixture command run by the agent must
-/// not find the parent's evidence sink or candidate identity in its environment. Inner Runtime checks assign their
-/// own context when they execute the frozen plan; ordinary configuration and HOH_ATTEMPT_ID stay inherited.
+const AGENT_KEPT_HOH: [&str; 4] = [
+    "HOH_ATTEMPT_ID",
+    "HOH_RUN_CHECK",
+    "HOH_ASK",
+    "HOH_AGENT_TEST_CONFIG",
+];
+
+/// An agent turn inherits no enclosing HoH context except the host's attempt marker and verification helpers.
+/// The host replaces inherited HOH_* values with this attempt's own before starting the gate; this second boundary
+/// keeps only HOH_ATTEMPT_ID, HOH_RUN_CHECK, HOH_ASK and the scripted agents' HOH_AGENT_TEST_CONFIG. Inner Runtime
+/// checks assign their own evidence context when they execute the frozen plan. Non-HoH configuration is inherited
+/// (ADR-045 decision 2, S2D-RCA-007P).
 fn agent_environment(command: &mut std::process::Command) {
     for name in [
         "HOH_EVIDENCE_DIR",
@@ -572,6 +581,15 @@ fn agent_environment(command: &mut std::process::Command) {
         "HOH_AGENT_SNAPSHOT",
     ] {
         command.env_remove(name);
+    }
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"HOH_")
+            && !name
+                .to_str()
+                .is_some_and(|name| AGENT_KEPT_HOH.contains(&name))
+        {
+            command.env_remove(name);
+        }
     }
 }
 
