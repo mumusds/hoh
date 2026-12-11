@@ -4,6 +4,7 @@
 //! committed watermark, never from a handler, so a client that disconnects cannot lose or hasten one.
 
 use super::HostHooks;
+use super::get_run_port::{GetRunPort, GetRunRead};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, Request, State};
@@ -20,7 +21,7 @@ type ConnectionPeer =
     futures_util::future::Shared<futures_util::future::BoxFuture<'static, super::origin::Peer>>;
 use hoh_core::persistence::{
     CommandOutcome, EventRow, FileTeam, Input, Intent, NewEvent, NewOutbox, PersistError, Reader,
-    RunTarget, Store, SubmitCommand, TeamChange, sse_event_json,
+    RunProjection, RunTarget, Store, SubmitCommand, TeamChange, sse_event_json,
 };
 use hoh_core::protocol::{self, Command, CommandBody, RunState};
 use serde_json::{Value, json};
@@ -1720,7 +1721,7 @@ tokio::task_local! {
 
 /// `GET /v1/runs/{run_id}` (openapi `getRun`): the run with the watermark it was read at.
 async fn get_run(
-    State(shared): State<Arc<Shared>>,
+    State(port): State<GetRunPort>,
     run_id: Result<UrlPath<String>, axum::extract::rejection::PathRejection>,
 ) -> Response {
     // A run id that is not text names no run (openapi getRun answers 404, M2T12R-03).
@@ -1735,127 +1736,127 @@ async fn get_run(
     };
     #[cfg(debug_assertions)]
     let traced = run_id.clone();
-    let answer = get_run_answer(shared, run_id);
+    let answer = get_run_answer(port, run_id);
     #[cfg(debug_assertions)]
     let answer = GET_RUN_TRACED.scope(traced, answer);
     answer.await
 }
 
 /// getRun's answer for run `run_id`.
-async fn get_run_answer(shared: Arc<Shared>, run_id: String) -> Response {
-    let wanted = run_id.clone();
-    match read(&shared, move |reader| reader.run_projection(&wanted)).await {
-        Ok(Some((
-            run,
-            team,
-            acceptance,
-            result,
-            watermark,
-            questions,
-            degraded,
-            active_roles,
-            open_questions,
-            readiness,
-            trace,
-            regression,
-            ui,
-            live,
-            progress,
-            activity,
-            status,
-        ))) => {
-            let label = serde_json::from_value::<RunState>(json!(run.state)).map_or_else(
-                |_| run.state.clone(),
-                |s| hoh_core::lifecycle::label(s).to_owned(),
-            );
-            // The run's result as of the watermark, what `hoh attach --output json` prints (docs/adr/ADR-031.md
-            // decision 12): the fields of its run.result, exit_code null while it ends no client, with its label and
-            // revision.
-            let mut shown = json!(result);
-            shown["label"] = json!(label);
-            shown["revision"] = json!(run.revision);
-            // What holds its attempts' termination proofs, as this host sees it when asked (DC-FLAKE35): not part of
-            // the snapshot at the watermark; an attempt that no longer starts or runs at the watermark is dropped,
-            // decided in getRun's one read transaction (DCF35-INT-1).
-            let proof_held = shared
-                .held
-                .of_run(&run_id, |attempt| live.iter().any(|id| id == attempt));
-            (
-            StatusCode::OK,
-            axum::Json(json!({
-                "run_id": run.run_id,
-                "state": run.state,
-                "revision": run.revision,
-                "watermark": watermark,
-                "projection": {
-                    "mode": run.mode,
-                    // The latest candidate's acceptance summary (docs/adr/ADR-029.md decision 5).
-                    "acceptance": {
-                        "candidate_id": acceptance.candidate.as_ref().map(|c| c.candidate_id.clone()),
-                        "candidate_state": acceptance.candidate.as_ref().map(|c| c.state.clone()),
-                        "spec_revision": acceptance.spec_revision,
-                        "accepted": acceptance.accepted,
-                        "passing": acceptance.passing,
-                        "total": acceptance.total,
-                    },
-                    // docs/adr/ADR-022.md decision 18.
-                    "team": team.members,
-                    "team_revision": team.team_revision,
-                    "active_roles": active_roles,
-                    "resume_state": run.resume_state,
-                    "blocked_reason": run.blocked_reason,
-                    // CANCEL_REQUESTED is shown as CANCELLING (REQ-043 behaviour 3, ADR-021 decision 8h).
-                    "label": label,
-                    "result": shown,
-                    // Its open questions, what a client lists on exit 3 and the TUI shows (docs/adr/ADR-031.md
-                    // decision 6).
-                    "questions": questions.iter().map(hoh_core::persistence::questions::Question::json)
-                        .collect::<Vec<_>>(),
-                    // Its specification revision's open questions with their blocking mark (REQ-031 behaviour 6):
-                    // not answerable questions, so apart from `questions` (docs/adr/ADR-035.md decision 1).
-                    "open_questions": open_questions.iter().map(hoh_core::persistence::SpecQuestion::json)
-                        .collect::<Vec<_>>(),
-                    // Its readiness now under its revision (REQ-031 behaviour 1; null without a specification).
-                    "readiness": readiness.as_ref().map(|r| json!({
-                        "state": if r.is_ready() { "READY" } else { "NOT_READY" },
-                        "reasons": r.reasons().iter().map(hoh_core::readiness::Reason::json).collect::<Vec<_>>(),
-                    })),
-                    // Its attempts tracked by the degraded /proc scan, with why (docs/adr/ADR-021.md decision 8d,
-                    // M2T06R-560; a free object, no CR).
-                    "degraded_tracking": degraded.iter()
-                        .map(|d| json!({"attempt_id": d.attempt_id, "reason": d.reason}))
-                        .collect::<Vec<_>>(),
-                    // What holds its attempts' termination proofs now (docs/adr/ADR-021.md decision 8d, DC-FLAKE35
-                    // option 3; a free object, no CR): [{attempt_id, since, observed_at, holders, more}].
-                    "proof_held": proof_held,
-                    // Its requirement trace (REQ-032; docs/adr/ADR-039.md decision 2; a free object, no CR).
-                    "trace": trace,
-                    // Its latest candidate's regression judgement against its baseline (REQ-028; docs/adr/ADR-039.md
-                    // decision 8; a free object).
-                    "regression": regression,
-                    // Same-watermark UI projection (CR-028 §2/C3, CR-044 CR044-104).
-                    "ui": ui,
-                    // Requirement progress (CR-028 §3, AC-014-02). `complete` is not a field of this object.
-                    "progress": progress,
-                    // Classified activity and usage (CR-028 §3 item 6, AC-014-04). Sibling of the
-                    // closed ui and progress objects. `last_activity` inside ui stays the raw fact.
-                    "activity": activity,
-                    // Statusline and status-page same-H facts (CR-028 §3, AC-014-01, AC-014-03, AC-011-04).
-                    "status": status,
-                },
-            })),
-        )
-            .into_response()
-        }
-        Ok(None) => error(
+async fn get_run_answer(port: GetRunPort, run_id: String) -> Response {
+    match port.projection(run_id.clone()).await {
+        GetRunRead::Found {
+            projection,
+            proof_held,
+        } => render_get_run(projection, proof_held),
+        GetRunRead::Missing => error(
             StatusCode::NOT_FOUND,
             "RUN_NOT_FOUND",
             format!("run {run_id} does not exist"),
             false,
             None,
         ),
-        Err(e) => store_error(&shared, &run_id, e).await,
+        GetRunRead::Refused(response) => response,
     }
+}
+
+/// Render the projection using only its data and the host's in-memory proof observation.
+fn render_get_run(projection: Box<RunProjection>, proof_held: Value) -> Response {
+    let (
+        run,
+        team,
+        acceptance,
+        result,
+        watermark,
+        questions,
+        degraded,
+        active_roles,
+        open_questions,
+        readiness,
+        trace,
+        regression,
+        ui,
+        _,
+        progress,
+        activity,
+        status,
+    ) = *projection;
+    let label = serde_json::from_value::<RunState>(json!(run.state)).map_or_else(
+        |_| run.state.clone(),
+        |s| hoh_core::lifecycle::label(s).to_owned(),
+    );
+    // The run's result as of the watermark, what `hoh attach --output json` prints (docs/adr/ADR-031.md
+    // decision 12): the fields of its run.result, exit_code null while it ends no client, with its label and
+    // revision.
+    let mut shown = json!(result);
+    shown["label"] = json!(label);
+    shown["revision"] = json!(run.revision);
+    (
+    StatusCode::OK,
+    axum::Json(json!({
+        "run_id": run.run_id,
+        "state": run.state,
+        "revision": run.revision,
+        "watermark": watermark,
+        "projection": {
+            "mode": run.mode,
+            // The latest candidate's acceptance summary (docs/adr/ADR-029.md decision 5).
+            "acceptance": {
+                "candidate_id": acceptance.candidate.as_ref().map(|c| c.candidate_id.clone()),
+                "candidate_state": acceptance.candidate.as_ref().map(|c| c.state.clone()),
+                "spec_revision": acceptance.spec_revision,
+                "accepted": acceptance.accepted,
+                "passing": acceptance.passing,
+                "total": acceptance.total,
+            },
+            // docs/adr/ADR-022.md decision 18.
+            "team": team.members,
+            "team_revision": team.team_revision,
+            "active_roles": active_roles,
+            "resume_state": run.resume_state,
+            "blocked_reason": run.blocked_reason,
+            // CANCEL_REQUESTED is shown as CANCELLING (REQ-043 behaviour 3, ADR-021 decision 8h).
+            "label": label,
+            "result": shown,
+            // Its open questions, what a client lists on exit 3 and the TUI shows (docs/adr/ADR-031.md
+            // decision 6).
+            "questions": questions.iter().map(hoh_core::persistence::questions::Question::json)
+                .collect::<Vec<_>>(),
+            // Its specification revision's open questions with their blocking mark (REQ-031 behaviour 6):
+            // not answerable questions, so apart from `questions` (docs/adr/ADR-035.md decision 1).
+            "open_questions": open_questions.iter().map(hoh_core::persistence::SpecQuestion::json)
+                .collect::<Vec<_>>(),
+            // Its readiness now under its revision (REQ-031 behaviour 1; null without a specification).
+            "readiness": readiness.as_ref().map(|r| json!({
+                "state": if r.is_ready() { "READY" } else { "NOT_READY" },
+                "reasons": r.reasons().iter().map(hoh_core::readiness::Reason::json).collect::<Vec<_>>(),
+            })),
+            // Its attempts tracked by the degraded /proc scan, with why (docs/adr/ADR-021.md decision 8d,
+            // M2T06R-560; a free object, no CR).
+            "degraded_tracking": degraded.iter()
+                .map(|d| json!({"attempt_id": d.attempt_id, "reason": d.reason}))
+                .collect::<Vec<_>>(),
+            // What holds its attempts' termination proofs now (docs/adr/ADR-021.md decision 8d, DC-FLAKE35
+            // option 3; a free object, no CR): [{attempt_id, since, observed_at, holders, more}].
+            "proof_held": proof_held,
+            // Its requirement trace (REQ-032; docs/adr/ADR-039.md decision 2; a free object, no CR).
+            "trace": trace,
+            // Its latest candidate's regression judgement against its baseline (REQ-028; docs/adr/ADR-039.md
+            // decision 8; a free object).
+            "regression": regression,
+            // Same-watermark UI projection (CR-028 §2/C3, CR-044 CR044-104).
+            "ui": ui,
+            // Requirement progress (CR-028 §3, AC-014-02). `complete` is not a field of this object.
+            "progress": progress,
+            // Classified activity and usage (CR-028 §3 item 6, AC-014-04). Sibling of the
+            // closed ui and progress objects. `last_activity` inside ui stays the raw fact.
+            "activity": activity,
+            // Statusline and status-page same-H facts (CR-028 §3, AC-014-01, AC-014-03, AC-011-04).
+            "status": status,
+        },
+    })),
+)
+    .into_response()
 }
 
 #[derive(serde::Deserialize)]

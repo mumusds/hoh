@@ -17,6 +17,7 @@ mod cgroup;
 mod completion;
 mod discovery;
 mod drafting;
+mod get_run_port;
 mod object_gc;
 pub mod requests;
 mod verifying;
