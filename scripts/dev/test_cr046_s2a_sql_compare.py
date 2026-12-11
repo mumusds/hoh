@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Diagnostic regressions for ADR-044's statement/preparation comparison."""
+import sys
 import unittest
 
 import cr046_s2a_sql_compare as compare
@@ -91,6 +92,33 @@ class IntegratedBaseline(unittest.TestCase):
         ]:
             with self.subTest(used=used, rechecking=rechecking), self.assertRaises(AssertionError):
                 compare.compare_variants(values, used, rechecking)
+
+    def test_batch10_r101_recheck_asserts_the_outside_count(self):
+        h = {'variant:H': b'SELECT 1'}
+        a = h | {'variant:A': b'SELECT 2'}
+        b = a | {'variant:B': b'SELECT 3'}
+        # A recheck that only printed its OUTSIDE count passed with any number of foreign additions.
+        with self.assertRaisesRegex(AssertionError, 'OUTSIDE'):
+            compare.compare_variants([a, b], {'variant:A'}, True)
+        self.assertEqual(compare.compare_variants([a, b], {'variant:A'}, True, outside=1), {'variant:B'})
+        for wrong in (0, 2):
+            with self.subTest(outside=wrong), self.assertRaisesRegex(AssertionError, 'OUTSIDE'):
+                compare.compare_variants([a, b], {'variant:A'}, True, outside=wrong)
+        # An initial conversion has no foreign additions; a stated count must be zero.
+        self.assertEqual(compare.compare_variants([h, a], {'variant:A'}, False, outside=0), {'variant:A'})
+        with self.assertRaisesRegex(AssertionError, 'OUTSIDE'):
+            compare.compare_variants([h, a], {'variant:A'}, False, outside=1)
+
+    def test_batch10_r101_command_line_passes_the_outside_count(self):
+        seen = {}
+        original, argv = compare.compare, sys.argv
+        compare.compare = lambda old, new, **kw: seen.update(kw)
+        sys.argv = ['cr046_s2a_sql_compare.py', 'HEAD', 'HEAD', '--outside', '3']
+        try:
+            compare.main()
+        finally:
+            compare.compare, sys.argv = original, argv
+        self.assertEqual(seen.get('outside'), 3)
 
 
 if __name__ == '__main__':
