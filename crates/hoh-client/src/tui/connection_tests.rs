@@ -31,6 +31,8 @@ enum Mode {
     RefuseButHealthy,
     /// A host that serves run R: getRun, the runs, an event stream (`: upto 5`, then held open), `{}` otherwise.
     Serve,
+    /// An event stream that stays up (chunked, `: upto 5`, then held open); getRun answered 403, `{}` otherwise.
+    HoldStream,
 }
 
 /// The run getRun answers for R.
@@ -185,6 +187,20 @@ fn answer(line: &str, mode: Mode) -> (Vec<u8>, bool) {
         )
     };
     let health = line == "GET /healthz";
+    if mode == Mode::HoldStream && line.starts_with("GET /v1/events") {
+        let frame = ": upto 5\n\n";
+        return (
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{frame}\r\n",
+                frame.len()
+            )
+            .into_bytes(),
+            true,
+        );
+    }
+    if mode == Mode::HoldStream && line == "GET /v1/runs/R" {
+        return refused();
+    }
     match mode {
         Mode::Refuse => refused(),
         Mode::RefuseButHealthy if !health => refused(),
@@ -656,4 +672,116 @@ fn s5a2_a_stale_connection_is_named_keeps_the_draft_and_only_the_palette_reconne
         "the renewal is said:\n{}",
         shown.join("\n")
     );
+}
+
+#[test]
+fn s5a_fix2_s5af_r204_an_open_stream_ends_when_another_request_is_answered_403() -> R {
+    // S5AF-R-204: the stream reader looks at the connection between frames; when another request with its token is
+    // answered 403, the stream that is up stops too (Got::Down) and its reader ends.
+    let (dir, project) = project()?;
+    let host = Stub::start(dir.path().join("hold.sock"), "t-hold", Mode::HoldStream)?;
+    let conn = Conn::new(&project, host.host());
+    let link = conn.link("R");
+    let first = link.events.recv_timeout(Duration::from_secs(5))?;
+    assert!(matches!(first, Got::Up), "the stream is up");
+    let caught = link.events.recv_timeout(Duration::from_secs(5))?;
+    assert!(matches!(caught, Got::Caught(5)), "its replay boundary");
+    assert_eq!(
+        conn.get("/v1/runs/R")?.status,
+        403,
+        "another request is refused"
+    );
+    let down = link.events.recv_timeout(Duration::from_secs(5))?;
+    assert!(matches!(down, Got::Down), "the open stream stops");
+    assert!(
+        matches!(
+            link.events.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ),
+        "its reader ends"
+    );
+    assert_eq!(
+        host.seen()
+            .iter()
+            .filter(|s| s.starts_with("GET /v1/events"))
+            .count(),
+        1,
+        "the stream is not opened again: {:?}",
+        host.seen()
+    );
+    Ok(())
+}
+
+#[test]
+fn s5a_fix2_s5af_r206_finding_the_host_again_on_a_stale_connection_reads_nothing() -> R {
+    // S5AF-R-206: after a request was answered 403, finding the host again (the path of a request that got no answer)
+    // answers AUTH_STALE and reads neither host.json nor the host it names.
+    let (dir, project) = project()?;
+    let old = Stub::start(dir.path().join("old.sock"), "t-old", Mode::Refuse)?;
+    let new = Stub::start(dir.path().join("new.sock"), "t-new", Mode::Serve)?;
+    new.announce(&project)?;
+    let conn = Conn::new(&project, old.host());
+    assert_eq!(conn.get("/v1/runs/R")?.status, 403);
+    let found = conn.connection.find_again();
+    assert!(
+        matches!(&found, Err(f) if f.code == "AUTH_STALE"),
+        "a stale connection does not look for its host: {found:?}"
+    );
+    assert_eq!(
+        new.seen(),
+        Vec::<String>::new(),
+        "the host host.json names heard nothing"
+    );
+    assert_eq!(
+        conn.host().token,
+        "t-old",
+        "the connection keeps its host until a reconnect"
+    );
+    Ok(())
+}
+
+#[test]
+fn s5a_fix2_s5af_r209_a_reconnect_reads_the_focus_slice_again() -> R {
+    // S5AF-R-209: the reconnect resets the block state; an open Focus reads its slice again, so its rows get their
+    // blocks back without changing the Focus target.
+    let (dir, project) = project()?;
+    let old = Stub::start(dir.path().join("old.sock"), "t-old", Mode::Refuse)?;
+    let new = Stub::start(dir.path().join("new.sock"), "t-new", Mode::Serve)?;
+    new.announce(&project)?;
+    let conn = Conn::new(&project, old.host());
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    app.projection(&json!({
+        "state": "RUNNING", "revision": 2, "watermark": 60,
+        "projection": {"mode": "AUTO", "active_roles": ["developer"], "team": [
+            {"role": "developer", "agent": "claude", "role_epoch": 1, "session_id": "S1"}]}
+    }));
+    app.event(
+        &json!({"seq": 20, "project_id": "p1", "run_id": "R", "kind": "attempt.created",
+        "payload": {"attempt_id": "A1", "task_id": "T1", "state": "PREPARED", "session_id": "S1"}}),
+    );
+    let team = super::actions::Action::named("team").ok_or("the team action")?;
+    let row = super::actions::ACTIONS
+        .iter()
+        .position(|a| *a == team)
+        .ok_or("the team row")?;
+    app.key(ctrl('p'));
+    for _ in 0..row {
+        app.key(key(KeyCode::Down));
+    }
+    app.key(key(KeyCode::Enter));
+    app.key(key(KeyCode::Enter));
+    assert!(
+        app.take_pending_focus_read().is_some(),
+        "the developer's Focus reads its slice"
+    );
+    assert_eq!(conn.get("/v1/runs/R")?.status, 403);
+    let mut link = None;
+    reconnect(&mut app, &conn, &mut link)?;
+    assert!(
+        app.take_pending_focus_read().is_some(),
+        "after the reconnect the Focus reads its slice again"
+    );
+    drop(link);
+    Ok(())
 }

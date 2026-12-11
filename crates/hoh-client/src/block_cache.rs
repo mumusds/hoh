@@ -484,6 +484,16 @@ impl<R: PageReader> BlockList<R> {
         self.entries.values().map(Entry::held).sum()
     }
 
+    /// Bytes reserved by the loads in progress (tests).
+    #[cfg(test)]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| matches!(e.load, Load::Loading(_)))
+            .map(|e| e.body_len)
+            .sum()
+    }
+
     /// Every descriptor dropped since the last call (at the descriptor bound, for room, or marked
     /// unrecoverable), taken once: the caller drops what it keeps for them.
     pub fn take_dropped(&mut self) -> Vec<String> {

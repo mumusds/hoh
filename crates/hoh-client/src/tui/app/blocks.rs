@@ -40,6 +40,20 @@ pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
     fn immediate(&self) -> bool {
         false
     }
+    /// The committed events `seqs` (increasing) of `run_id` (the project's scope for None), each handed to `take` in
+    /// seq order (DC-T05S5A-MEM MEM-3): red-commit stub (tests only), built in the implementation commit.
+    #[cfg(test)]
+    fn replay(
+        &self,
+        _run_id: Option<&str>,
+        _seqs: &[u64],
+        _take: &mut dyn FnMut(&Value) -> Result<(), ReaderError>,
+    ) -> Result<(), ReaderError> {
+        Err(ReaderError {
+            kind: ReaderErrorKind::Transport,
+            detail: "replay: not built yet (red commit)".to_owned(),
+        })
+    }
 }
 
 /// The product's segments: `GET /v1/artifacts/{artifact_id}` with one byte Range ([`get_range`]) from the host the
@@ -338,6 +352,24 @@ pub(crate) enum JobDone {
 
 #[cfg(test)]
 impl Job {
+    /// The bytes of body text a job carries (tests).
+    pub(crate) fn body_bytes(&self) -> usize {
+        match self {
+            Job::Resolve { .. } => 0,
+            Job::Copy { source, .. } => match source {
+                CopySource::Text(text) => text.len(),
+                CopySource::Segments(_) => 0,
+                CopySource::Parts(parts) => parts
+                    .iter()
+                    .map(|p| match p {
+                        crate::block_export::ExportPart::Text { text, .. } => text.len(),
+                        crate::block_export::ExportPart::Segment(_) => 0,
+                    })
+                    .sum(),
+            },
+        }
+    }
+
     /// The block a job is for (tests).
     pub(crate) fn block_id(&self) -> &str {
         &self.tag().block_id
@@ -387,8 +419,11 @@ pub(crate) struct Held {
     pub(crate) descriptors: usize,
     /// Bodies bound in the page reader, one per block version.
     pub(crate) versions: usize,
-    /// Bytes held: inline text of the facts and of the reader's bindings, and every loaded body.
+    /// Bytes held: inline text of the facts and of the reader's bindings, every loaded body, the reservations of the
+    /// loads in progress and the body bytes of the queued copies.
     pub(crate) bytes: usize,
+    /// The list's ledger (`BlockList::body_bytes`).
+    pub(crate) ledger: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -508,6 +543,30 @@ fn window(body: &str, from: usize, width: usize, rows: usize) -> (Vec<String>, u
     (out, taken)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most row starts one page step held at once (DC-T05S5A-MEM MEM-7).
+    static ROW_STARTS_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn note_row_starts(n: usize) {
+    #[cfg(test)]
+    ROW_STARTS_KEPT.with(|cell| cell.set(cell.get().max(n)));
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+/// The most row starts a page step held at once since [`reset_row_starts_kept`] (tests).
+#[cfg(test)]
+pub(crate) fn row_starts_kept() -> usize {
+    ROW_STARTS_KEPT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_row_starts_kept() {
+    ROW_STARTS_KEPT.with(|cell| cell.set(0));
+}
+
 /// The grapheme index where each row of `body` starts when it is cut at `width` cells from its start (the grid the
 /// page steps keep to).
 fn row_starts(body: &str, width: usize) -> Vec<usize> {
@@ -530,6 +589,7 @@ fn row_starts(body: &str, width: usize) -> Vec<usize> {
         }
         cells += w;
     }
+    note_row_starts(starts.len());
     starts
 }
 
@@ -782,12 +842,38 @@ impl Blocks {
             .filter_map(|id| self.list.state().loaded_body(id))
             .map(str::len)
             .sum();
+        let copies: usize = self.jobs.iter().map(Job::body_bytes).sum();
         Held {
             facts: self.facts.len(),
             descriptors: self.list.descriptor_count(),
             versions: self.list.reader().bodies.len(),
-            bytes: facts + bound + loaded,
+            bytes: facts + bound + loaded + self.list.reserved_bytes() + copies,
+            ledger: self.list.body_bytes(),
         }
+    }
+
+    /// The offsets of `block_id`'s pieces (tests).
+    #[cfg(test)]
+    pub(crate) fn piece_offsets(&self, block_id: &str) -> Vec<u64> {
+        self.facts
+            .get(block_id)
+            .map(|f| f.pieces.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// The offsets of `block_id`'s inline pieces whose text is held (tests).
+    #[cfg(test)]
+    pub(crate) fn cached_offsets(&self, block_id: &str) -> Vec<u64> {
+        self.facts
+            .get(block_id)
+            .map(|f| {
+                f.pieces
+                    .iter()
+                    .filter(|(_, p)| matches!(p, Piece::Text { .. }))
+                    .map(|(o, _)| *o)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The notices owed to the transcript (clamps, an unrecoverable block), taken once.
@@ -1688,6 +1774,20 @@ pub(crate) fn run_job(
             JobDone::Copied { tag, lines }
         }
     }
+}
+
+/// A copy job's export (DC-T05S5A-MEM MEM-4): red-commit stub (tests only), built in the implementation commit.
+#[cfg(test)]
+pub(crate) fn run_copy(
+    _project: &std::path::Path,
+    _fetch: &dyn SegmentFetch,
+    _spawner: Arc<dyn hoh_core::spawn::Spawner>,
+    _source: &CopySource,
+) -> Vec<String> {
+    vec![
+        "status error".to_owned(),
+        "export failed: run_copy not built yet (red commit)".to_owned(),
+    ]
 }
 
 /// `ui.clipboard` read again at copy time (lead ruling Q6 b): a value other than `file` is refused in place, before
