@@ -180,7 +180,7 @@ async fn test_017_02_steer_boundaries_live() -> R {
         let logs=hoh_app::host::product::attempt_logs(&project,attempt);
         let before=std::fs::read(logs.join("app-server.stdout.jsonl"))?;
         std::fs::write(out.join("before-tool-release.jsonl"),&before)?;
-        let frames=before.split(|b|*b==b'\n').filter(|b|!b.is_empty()).map(serde_json::from_slice::<Value>).collect::<Result<Vec<_>,_>>()?;
+        let frames = complete_jsonl_frames(&before)?;
         // The native turn/steer response proves the request reached Codex before this still-held turn completed.
         if frames.iter().any(|v|v["method"]=="turn/completed") || frames.iter().filter(|v|v["result"]["turnId"].is_string()).count()!=1 {
             return Err("no unique native steer ACK before turn completion".into());
@@ -227,4 +227,42 @@ async fn test_017_02_steer_boundaries_live() -> R {
             if blocked_auth { Ok(()) } else { Err(error) }
         }
     }
+}
+
+/// Parse JSONL records from a raw log snapshot (FLK3639-R-401).
+fn complete_jsonl_frames(raw: &[u8]) -> R<Vec<Value>> {
+    Ok(raw
+        .split(|b| *b == b'\n')
+        .filter(|b| !b.is_empty())
+        .map(serde_json::from_slice::<Value>)
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+#[test]
+fn complete_jsonl_frames_ignores_unterminated_tail_and_rejects_complete_bad_line() -> R {
+    // Half frame at the end (no trailing LF, including a truncated multibyte UTF-8 sequence) is not parsed;
+    // when the next poll completes the line with LF, it is read whole.
+    let mut partial = br#"{"result":{"turnId":"t1"}}"#.to_vec();
+    partial.push(b'\n');
+    partial.extend_from_slice(br#"{"method":"turn/completed","note":""#);
+    partial.extend_from_slice(&"中".as_bytes()[..2]);
+    let first = complete_jsonl_frames(&partial)?;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["result"]["turnId"], "t1");
+
+    // Next poll appends the rest of the frame and its terminating LF.
+    partial.extend_from_slice(&"中".as_bytes()[2..]);
+    partial.extend_from_slice(b"\"}\n");
+    let second = complete_jsonl_frames(&partial)?;
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[1]["method"], "turn/completed");
+    assert_eq!(second[1]["note"], "中");
+
+    // A snapshot with no LF at all yields no frames yet.
+    assert!(complete_jsonl_frames(br#"{"partial":true"#)?.is_empty());
+
+    // Complete bad JSON or bad UTF-8 lines still fail strictly.
+    assert!(complete_jsonl_frames(b"NOT-JSON\n").is_err());
+    assert!(complete_jsonl_frames(&[0xff, b'\n']).is_err());
+    Ok(())
 }
