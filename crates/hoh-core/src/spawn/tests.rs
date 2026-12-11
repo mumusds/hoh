@@ -259,6 +259,17 @@ fn a_helper_let_go_before_it_was_reaped_is_ended_and_reaped() -> R {
 
 #[test]
 fn a_child_the_wrapping_failure_did_not_reap_in_time_is_reaped_by_a_thread_of_its_own() -> R {
+    in_a_child(
+        "spawn::tests::child_the_wrapping_failure_did_not_reap_in_time_is_reaped_by_a_thread_of_its_own",
+    )
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_the_wrapping_failure_did_not_reap_in_time_is_reaped_by_a_thread_of_its_own() -> R {
+    if !in_child() {
+        return Ok(());
+    }
     // A2, the wrapping failure (CLT-1258): the pidfd cannot be had and the child is not reaped within the bound (here
     // none); it is handed to a reaper thread of its own, never dropped as a zombie of this process.
     let mut child_pid = None;
@@ -291,6 +302,29 @@ fn a_child_the_wrapping_failure_did_not_reap_in_time_is_reaped_by_a_thread_of_it
     assert!(
         gone,
         "the child the wrapping failure let go of stayed a zombie"
+    );
+    // Which of the two ended it, the closing wait or that thread, is the kernel's timing: a killed child is reaped by
+    // the wait when the kernel got to the SIGKILL first, as under load, so by timing the start above exercised no
+    // thread at all; what it catches is a path that kills nothing (the child lives on). The same start under the seam
+    // (DC-FLAKE39-INJECT) meets a child alive at the closing wait by construction, so the thread is made for certain,
+    // and a closing wait that blocks on that child instead (M39-6) never returns: the 60 s bound of the child process
+    // this test runs in fails it. (That process also keeps the seam's process-wide flag from any other test's start.)
+    let (command, held) = child_held_on_stdin()?;
+    let (refused, pid) = refused_while_the_child_outlives_the_closing_wait(command)?;
+    assert!(refused.is_err());
+    kill_the_child(pid)?;
+    drop(held);
+    let pid = i32::try_from(pid)?;
+    let gone = reaped(pid);
+    if !gone {
+        let _ = rustix::process::waitpid(
+            rustix::process::Pid::from_raw(pid),
+            rustix::process::WaitOptions::NOHANG,
+        );
+    }
+    assert!(
+        gone,
+        "the child the seam's start let go of stayed a zombie: no thread of its own reaped it"
     );
     Ok(())
 }
@@ -405,6 +439,7 @@ fn the_wrapping_failure_reaper_ends_members_after_the_leader_exits() -> R {
 
 static NO_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NOT_EXITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CHILD_OUTLIVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The thread construction's injection point: no `hoh-reap` thread can be made.
 pub(super) fn no_thread() -> bool {
@@ -414,6 +449,14 @@ pub(super) fn no_thread() -> bool {
 /// `reap_later`'s injection point: it sees no exit.
 pub(super) fn not_exited() -> bool {
     NOT_EXITED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `Helper::spawn_by`'s injection point (DC-FLAKE39-INJECT): the pidfd failure's kill path neither kills its child
+/// nor lets its closing wait reap one that exited, so the child outlives that wait by construction and the path
+/// hands it to a reaper thread, or with no thread lets its closure go, for certain. Set only around one start, in a
+/// process of the test's own: the flag is process-wide.
+pub(super) fn child_outlives_the_closing_wait() -> bool {
+    CHILD_OUTLIVES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 fn registered(pid: u32) -> Option<Registered> {
@@ -711,6 +754,58 @@ fn on_a_thread_that_exits<T: Send + 'static>(start: impl FnOnce() -> T + Send + 
         .map_err(|_| "the helper thread panicked".into())
 }
 
+/// A child that ends only when it is killed or its stdin closes: `read` on a socket whose other end the caller holds
+/// and drops when done. The seam's starts use it in place of a `sleep`: a child with a clock of its own ends by that
+/// clock, so a wait that blocks on it returns, and nothing would show that it blocked.
+fn child_held_on_stdin() -> R<(Command, std::os::unix::net::UnixStream)> {
+    let (theirs, held) = std::os::unix::net::UnixStream::pair()?;
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "read x"])
+        .stdin(std::process::Stdio::from(OwnedFd::from(theirs)))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    Ok((command, held))
+}
+
+/// [`Helper::spawn_by`] through the pidfd failure's kill path with the seam set: the pidfd refused (EMFILE), bound
+/// zero (no wait before the closing one), on a thread that exits. The seam is cleared as soon as the start returned,
+/// a panic included. The start's answer and the child's pid.
+fn refused_while_the_child_outlives_the_closing_wait(
+    command: Command,
+) -> R<(io::Result<Helper>, u32)> {
+    CHILD_OUTLIVES.store(true, std::sync::atomic::Ordering::SeqCst);
+    let answer = on_a_thread_that_exits(|| {
+        let mut command = command;
+        let seen = std::sync::Mutex::new(0u32);
+        let refused = Helper::spawn_by(
+            &mut command,
+            &|pid| {
+                *seen.lock().unwrap_or_else(PoisonError::into_inner) =
+                    pid.as_raw_pid().unsigned_abs();
+                Err(io::Error::from_raw_os_error(24))
+            },
+            Duration::ZERO,
+        );
+        (
+            refused,
+            seen.into_inner().unwrap_or_else(PoisonError::into_inner),
+        )
+    });
+    CHILD_OUTLIVES.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (refused, pid) = answer?;
+    Ok((refused, pid))
+}
+
+/// What the kill path does when it kills: SIGKILL the process group of the child `pid`, a group of its own.
+fn kill_the_child(pid: u32) -> R<()> {
+    kill_process_group(
+        Pid::from_raw(i32::try_from(pid)?).ok_or("the child's pid")?,
+        Signal::KILL,
+    )?;
+    Ok(())
+}
+
 #[test]
 fn a_start_whose_pidfd_cannot_be_opened_stays_registered_until_its_reaper_thread_waits() -> R {
     in_a_child("spawn::tests::child_a_start_whose_pidfd_cannot_be_opened_stays_registered")
@@ -725,26 +820,15 @@ fn child_a_start_whose_pidfd_cannot_be_opened_stays_registered() -> R {
     become_subreaper()?;
     let gate = Arc::new(Gate::default());
     hold::set(Some(gate.hook(hold::Point::ChildSeen)));
-    let pid = on_a_thread_that_exits(|| {
-        let seen = std::sync::Mutex::new(0u32);
-        let refused = Helper::spawn_by(
-            Command::new("sleep")
-                .arg("0.2")
-                .stderr(std::process::Stdio::null()),
-            &|pid| {
-                *seen.lock().unwrap_or_else(PoisonError::into_inner) =
-                    pid.as_raw_pid().unsigned_abs();
-                Err(io::Error::from_raw_os_error(24))
-            },
-            Duration::ZERO,
-        );
-        (
-            refused.is_err(),
-            seen.into_inner().unwrap_or_else(PoisonError::into_inner),
-        )
-    })?;
-    let (refused, pid) = pid;
-    assert!(refused);
+    // Under the seam the closing wait met this child alive, so its reaper thread exists for certain
+    // (DC-FLAKE39-INJECT, FLK3639-R-101: before, the kernel could process the kill path's own SIGKILL before that
+    // wait, which then consumed the status and made no thread, and the premise below was the kernel's timing).
+    // The test ends the child now, as that path would have before its wait.
+    let (command, held) = child_held_on_stdin()?;
+    let (refused, pid) = refused_while_the_child_outlives_the_closing_wait(command)?;
+    assert!(refused.is_err());
+    kill_the_child(pid)?;
+    drop(held);
     // Its reaper thread saw it exit and is held before its wait.
     assert!(gate.reached(), "reap_child_later never saw it exit");
     assert!(
@@ -859,54 +943,27 @@ fn child_a_registration_goes_when_nobody_will_wait() -> R {
         reaped_by_a_pass(pid, what);
         Ok(())
     };
-    // [`taken`] for a child that was killed (the pidfd failure's kill path, `Helper::spawn_by`): whether it exited
-    // before that path's closing wait, which then consumes its status, or after it, is the kernel's timing, never a
-    // premise of the test (FLAKE-39: the pre-pr failure of 2026-12-10 demanded a zombie 10 s after a start whose
-    // child that wait may have reaped). Gone: nothing is left for a pass. A zombie on the main thread's list: [`taken`]
-    // from its premise on.
-    let taken_killed = |pid: u32, what: &str| -> R {
-        assert!(registered(pid).is_none(), "{what}: still registered");
-        match zombie_or_gone_on_main_list(pid) {
-            Some(true) => reaped_by_a_pass(pid, what),
-            Some(false) => assert_eq!(
-                reap(),
-                Pass::NoCandidate,
-                "{what}: a pass found a zombie to reap"
-            ),
-            None => return Err(format!(
-                "{what}: neither gone nor a zombie on the main thread's list within 10 s: {} {}",
-                std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default(),
-                on_main_list(pid)
-            )
-            .into()),
-        }
-        Ok(())
-    };
     // No pidfd and no reaper thread: the thread's closure goes, with the registration (a child still running then:
-    // a zombie for the next pass).
+    // a zombie for the next pass). Under the seam (DC-FLAKE39-INJECT) the child outlives the kill path's closing wait
+    // by construction: that path neither killed it nor could reap it, so no wait before [`taken`] consumed its
+    // status, and nothing of what follows is the kernel's timing. Before (FLAKE-39, the pre-pr failure of 2026-12-10)
+    // the start's own kill and closing wait could consume the status, the test accepted both outcomes, and a closing
+    // wait that blocks (M39-6) went undetected (FLK3639-R-102).
     NO_THREAD.store(true, std::sync::atomic::Ordering::SeqCst);
-    let pid = on_a_thread_that_exits(|| {
-        let seen = std::sync::Mutex::new(0u32);
-        let _ = Helper::spawn_by(
-            Command::new("sleep")
-                .arg("30")
-                .stderr(std::process::Stdio::null()),
-            &|pid| {
-                *seen.lock().unwrap_or_else(PoisonError::into_inner) =
-                    pid.as_raw_pid().unsigned_abs();
-                Err(io::Error::from_raw_os_error(24))
-            },
-            Duration::ZERO,
-        );
-        seen.into_inner().unwrap_or_else(PoisonError::into_inner)
-    })?;
+    let (command, held) = child_held_on_stdin()?;
+    let answer = refused_while_the_child_outlives_the_closing_wait(command);
     NO_THREAD.store(false, std::sync::atomic::Ordering::SeqCst);
-    taken_killed(pid, "no reaper thread")?;
-    // FLAKE-39: the same start whose child had exited by the closing wait. A killed process exits when the kernel gets
-    // to it, not when the kill path's `try_wait` runs: a zombie by then has its status consumed by that wait, and the
-    // registration goes with it. Forced here (killed, and seen exit without consuming its status, in the pidfd seam,
-    // before the kill path runs); met by timing in 1 of 9000 starts at a load of 2, and the pre-pr run of 2026-12-10
-    // had 16 sessions loading the machine.
+    let (refused, pid) = answer?;
+    assert!(refused.is_err());
+    // What the kill path does when it kills: the child is a zombie for the next pass.
+    kill_the_child(pid)?;
+    drop(held);
+    taken(pid, "no reaper thread")?;
+    // FLAKE-39: the same start without the seam, its child exited by the closing wait: the one place that accepts
+    // "gone". A killed process exits when the kernel gets to it, not when the kill path's `try_wait` runs: a zombie by
+    // then has its status consumed by that wait, and the registration goes with it. Forced here (killed, and seen exit
+    // without consuming its status, in the pidfd seam, before the kill path runs); met by timing in 1 of 9000 starts
+    // at a load of 2, and the pre-pr run of 2026-12-10 had 16 sessions loading the machine.
     NO_THREAD.store(true, std::sync::atomic::Ordering::SeqCst);
     let pid = on_a_thread_that_exits(|| {
         let seen = std::sync::Mutex::new(0u32);
