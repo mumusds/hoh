@@ -31,8 +31,9 @@
 
     adapter_live.py elive-path
         After bind, before PATH changes (S2D2-RCA-002, decision 2 as CR-061 amends it): prints the inherited PATH without
-        the repository's own development tool directories (DEV_PATH_DIRS under the repository the script runs from),
-        with no newline after it; adapter-live.sh puts the snapshot's two directories before it.
+        the repository's own development tool directories (DEV_PATH_DIRS under the repository the script runs from and,
+        when that is a linked worktree, under its main checkout: S2D1-R-201), with no newline after it; adapter-live.sh
+        puts the snapshot's two directories before it (and nothing after them when it is empty: S2D1-R-204).
 
     adapter_live.py lock [--fd 9]
         LOCK_SH on the inherited descriptor (adapter-live.sh opens the use lock on fd 9 first); the lock stays with the
@@ -103,11 +104,27 @@ def preflight(out: Path, tmpdir: str) -> int:
 # venv's python3 there loaded its own packages into the agents' tool calls).
 DEV_PATH_DIRS = ('.hoh-dev/venv/bin', '.hoh-dev/runtime/node/bin', '.hoh-dev/tooling/bin')
 
+def dev_roots(root: Path) -> list[Path]:
+    """The repositories whose DEV_PATH_DIRS E-live drops (S2D1-R-201): `root`, the repository the script runs from, and
+    its main checkout, the parent of `git rev-parse --git-common-dir`, when that is another directory (`root` is a linked
+    worktree, whose shell may have sourced the main checkout's .hoh-dev/env.sh). `root` alone without git or a
+    checkout."""
+    main = None
+    try:
+        p = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], cwd=root,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        common = os.fsdecode(p.stdout.rstrip(b'\n')) if p.returncode == 0 else ''
+        if common and os.path.realpath(Path(common).parent) != os.path.realpath(root):
+            main = Path(common).parent
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return [root] if main is None else [root, main]
+
 def elive_path(path: str, root: Path) -> tuple[str, list[str]]:
-    """`path` without the entries of DEV_PATH_DIRS under `root` (the repository the script runs from), and the entries
-    removed, in their order: an absolute entry whose realpath is one of those three directories' realpath. Every other
-    entry (relative and empty ones included) stays as it is, in its order."""
-    dev = {os.path.realpath(root / d) for d in DEV_PATH_DIRS}
+    """`path` without the entries of DEV_PATH_DIRS under `root` (the repository the script runs from) and under its main
+    checkout ([`dev_roots`]), and the entries removed, in their order: an absolute entry whose realpath is one of those
+    directories' realpath. Every other entry (relative and empty ones included) stays as it is, in its order."""
+    dev = {os.path.realpath(r / d) for r in dev_roots(root) for d in DEV_PATH_DIRS}
     kept, removed = [], []
     for entry in path.split(os.pathsep):
         (removed if os.path.isabs(entry) and os.path.realpath(entry) in dev else kept).append(entry)
