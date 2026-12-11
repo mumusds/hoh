@@ -630,13 +630,18 @@ async fn test_011_05_s2bp_a_cancelled_held_final_answer_is_never_published_throu
 
 /// The run's SSE stream as a client reads it (`GET /v1/events?run_id=`), up to the replay's `: upto H` mark.
 pub(super) async fn client_sse(host: &Host, run: &str) -> R<String> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", host.port)).await?;
     let request = format!(
         "GET /v1/events?run_id={run} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-HoH-Token: {}\r\n\r\n",
         host.port, host.token
     );
     stream.write_all(request.as_bytes()).await?;
+    read_sse_stream(&mut stream).await
+}
+
+async fn read_sse_stream<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> R<String> {
+    use tokio::io::AsyncReadExt as _;
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut buf = [0u8; 16384];
@@ -1496,4 +1501,68 @@ async fn test_011_05_s2bp_fix2_r302_an_exec_fallback_turn_on_0_174_0_answers_wit
     host.shutdown().await;
     world.stop_fakes()?;
     outcome
+}
+
+fn chunked_wire(chunks: &[&[u8]]) -> Vec<u8> {
+    let mut out =
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+            .to_vec();
+    for c in chunks {
+        out.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+        out.extend_from_slice(c);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    out
+}
+
+#[tokio::test]
+async fn test_011_05_flake40_sse_reader_decodes_chunk_split_data_line() -> R {
+    // FLAKE-40: a chunk boundary inside a `data: ` line must be decoded before callers split lines,
+    // `: upto` must match on the decoded stream even if split across chunks, and a complete event
+    // with invalid JSON must still fail strict JSON parsing.
+    let wire = chunked_wire(&[
+        b"id: 1\ndata: {\"kind\":\"adapter.item\",\"text\":\"split ",
+        b"across chunk\"}\n\n: up",
+        b"to 1\n\n",
+    ]);
+    let sse = read_sse_stream(&mut std::io::Cursor::new(wire)).await?;
+    let events: Vec<Value> = sse
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["text"], "split across chunk");
+
+    // A complete event that is not valid JSON must still be returned and fail parsing.
+    let bad_wire = chunked_wire(&[b"id: 2\ndata: {not valid json}\n\n: upto 2\n\n"]);
+    let bad_sse = read_sse_stream(&mut std::io::Cursor::new(bad_wire)).await?;
+    let parsed: Result<Vec<Value>, _> = bad_sse
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(serde_json::from_str)
+        .collect();
+    assert!(
+        parsed.is_err(),
+        "complete invalid-JSON event must still fail"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_011_05_flake40_sse_reader_drops_incomplete_trailing_event() -> R {
+    // FLAKE-40: an SSE event ends at a blank line; an incomplete trailing event without a blank
+    // line terminator must not be returned to callers.
+    let wire =
+        chunked_wire(&[b"id: 1\ndata: {\"seq\":1}\n\nid: 2\ndata: {\"seq\":2,\"cut\":\"abc"]);
+    let sse = read_sse_stream(&mut std::io::Cursor::new(wire)).await?;
+    let events: Vec<Value> = sse
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["seq"], 1);
+    Ok(())
 }
