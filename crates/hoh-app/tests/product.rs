@@ -228,6 +228,15 @@ impl BudgetWindow {
 /// machine (`host::verifying::prepare`: RUN_DIR_REFUSED, transient). Nothing started, so the handoff it was to deliver
 /// in its RUNNING commit stays PENDING; the task's next attempt is dispatched again and delivers it (docs/adr/ADR-028.md
 /// decisions 9 and 10; ADR-020 decision 3). Nothing is done for a project whose id the test has not given yet.
+/// Holds a matching attempt at `AfterAck` until the test releases it, so a deterministic test can place that
+/// attempt's legitimate `RUNNING`+`handoff` commit across an observation boundary (FLK3639-R-400).
+#[derive(Debug)]
+struct HoldAttempt {
+    attempt: String,
+    reached: std::sync::atomic::AtomicBool,
+    release: std::sync::atomic::AtomicBool,
+}
+
 #[derive(Debug)]
 struct RefusedRunDir {
     /// Where verifiers' run directories go: the host's own `runs`.
@@ -235,10 +244,22 @@ struct RefusedRunDir {
     /// The end of the attempt's id.
     attempt: String,
     project: std::sync::Mutex<Option<String>>,
+    hold: Option<std::sync::Arc<HoldAttempt>>,
 }
 
 impl hoh_app::host::HostHooks for RefusedRunDir {
     fn runner_of(&self, point: hoh_app::host::RunnerPoint, attempt_id: &str) {
+        if let Some(hold) = &self.hold
+            && point == hoh_app::host::RunnerPoint::AfterAck
+            && attempt_id.ends_with(&hold.attempt)
+        {
+            hold.reached
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let end = Instant::now() + Duration::from_secs(40);
+            while !hold.release.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         if point != hoh_app::host::RunnerPoint::AfterAck || !attempt_id.ends_with(&self.attempt) {
             return;
         }
@@ -1270,6 +1291,7 @@ async fn a_developers_completed_result_is_frozen_accepted_and_settled_in_one_com
         runs: hoh_app::verify::rundir::root(Some(world.commander_dir().as_path())),
         attempt: "/task/reviewer/attempt-1".to_owned(),
         project: std::sync::Mutex::new(None),
+        hold: None,
     });
     let mut config = world.config();
     config.hooks = fault.clone();
@@ -6968,6 +6990,141 @@ async fn test_017_02_unstarted_input_survives_product_prompt_budget_refusal() ->
         R::Ok(())
     }
     .await;
+    host.shutdown().await;
+    world.stop_fakes()?;
+    outcome
+}
+
+/// FLK3639-R-400 red test: a legitimate verifier retry's atomic `RUNNING`+`handoff` commit can land between two
+/// separate `state()` calls when the test reads `{a}/RUNNING` and `{a}/handoff` on separate SQLite connections.
+/// Two runtime workers + the existing `AfterAck` hook pause QA attempt-2, then release it between the two reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verifier_attempts_legitimate_start_commit_is_observed_in_one_snapshot() -> R {
+    let world = World::new()?;
+    world.claude(None)?;
+    let project = world.project();
+    let spec =
+        "{\"requirements\": [{\"id\": \"REQ-001\", \"acceptance\": [{\"id\": \"AC-001-01\"}]}]}\n";
+    git(&project, &["init", "-q"])?;
+    let spec = common::spec::write(&project, &serde_json::from_str(spec)?, "unit")?;
+    for (path, text) in [
+        ("src/lib.rs", "pub fn a() {}\n"),
+        ("docs/spec/index.json", spec.as_str()),
+        ("tests/check-plan.json", "{\"checks\": {}}\n"),
+    ] {
+        let file = project.join(path);
+        std::fs::create_dir_all(file.parent().ok_or("no parent")?)?;
+        std::fs::write(file, text)?;
+    }
+    git(&project, &["add", "."])?;
+    git(&project, &["commit", "-q", "-m", "first"])?;
+    world.bind_installed()?;
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(spec.as_bytes());
+    let sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let hold = std::sync::Arc::new(HoldAttempt {
+        attempt: "/task/qa/attempt-2".to_owned(),
+        reached: std::sync::atomic::AtomicBool::new(false),
+        release: std::sync::atomic::AtomicBool::new(false),
+    });
+    let fault = std::sync::Arc::new(RefusedRunDir {
+        runs: hoh_app::verify::rundir::root(Some(world.commander_dir().as_path())),
+        attempt: "/task/reviewer/attempt-1".to_owned(),
+        project: std::sync::Mutex::new(None),
+        hold: Some(hold.clone()),
+    });
+    let mut config = world.config();
+    config.hooks = fault.clone();
+    let host = start_when_free(config).await?;
+    let outcome = async {
+        let run_id = started(&host, &project, "s1").await?;
+        *fault.project.lock().map_err(|e| e.to_string())? = Some(query(
+            &project,
+            &format!("SELECT project_id FROM runs WHERE run_id = '{run_id}'"),
+        )?);
+        exec(
+            &project,
+            &format!(
+                "INSERT INTO specs(spec_id, project_id, sha256, revision) \
+                 SELECT 'sv', project_id, '{sha}', 7 FROM runs WHERE run_id = '{run_id}';
+                 UPDATE runs SET state = 'RUNNING', spec_id = 'sv' WHERE run_id = '{run_id}';
+                 INSERT INTO requirements(requirement_id, spec_id, title, required_release) VALUES ('REQ-001', 'sv', 'r', 1);
+                 INSERT INTO acceptance_criteria(ac_id, requirement_id, spec_id, body, check_id) VALUES
+                   ('AC-001-01', 'REQ-001', 'sv', 'it works', 'unit');
+                 INSERT INTO tasks(task_id, run_id, spec_id, state, revision, role, writer, created_seq, cost_estimate) \
+                   VALUES ('T-RESULT', '{run_id}', 'sv', 'READY', 1, 'developer', 1, \
+                   (SELECT coalesce(max(created_seq), 0) + 1 FROM tasks), 1);
+                 INSERT INTO task_requirements(task_id, requirement_id, spec_id) VALUES ('T-RESULT', 'REQ-001', 'sv');"
+            ),
+        )?;
+        let limit = Duration::from_secs(60);
+        until(&project, &ended("T-RESULT/attempt-1"), "SETTLED/", limit).await?;
+        let state = |sql: &str| query(&project, sql);
+        let candidate = state("SELECT candidate_id || '/' || state || '/' || spec_sha256 FROM candidates")?;
+        let id = candidate.split('/').next().ok_or("no candidate")?;
+        let round = format!("{id}/round/1");
+        let task = format!("{round}/task/qa");
+        let handoff = format!("{round}/verify/qa");
+        until(
+            &project,
+            &format!("SELECT state FROM outbox WHERE message_id = '{handoff}'"),
+            "ACKED",
+            limit,
+        )
+        .await?;
+        let end = Instant::now() + Duration::from_secs(40);
+        while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            hold.reached.load(std::sync::atomic::Ordering::SeqCst),
+            "QA attempt-2 never reached AfterAck"
+        );
+        let attempts = state(&format!(
+            "SELECT group_concat(attempt_id, ' ') FROM attempts WHERE task_id = '{task}'"
+        ))?;
+        for a in attempts.split_whitespace() {
+            assert!(a.starts_with(&format!("{task}/attempt-")), "qa: {a}");
+            let running = state(&format!(
+                "SELECT count(*) FROM events WHERE event_id = '{a}/RUNNING'"
+            ))?;
+            if a.ends_with("/attempt-2") {
+                assert_eq!(running, "0", "held attempt-2 must not be RUNNING before release");
+                hold.release.store(true, std::sync::atomic::Ordering::SeqCst);
+                until(
+                    &project,
+                    &format!("SELECT count(*) FROM events WHERE event_id = '{a}/RUNNING'"),
+                    "1",
+                    limit,
+                )
+                .await?;
+            }
+            let delivered = state(&format!(
+                "SELECT count(*) FROM events WHERE event_id = '{a}/handoff'"
+            ))?;
+            assert_eq!(
+                delivered, running,
+                "qa: {a}: RUNNING events {running}, handoff events {delivered}: an attempt that reached \
+                 RUNNING delivered its handoff, and only such an attempt did"
+            );
+            if running == "1" {
+                assert_eq!(
+                    state(&format!(
+                        "SELECT count(*) FROM events WHERE seq BETWEEN \
+                         (SELECT min(seq) FROM events WHERE event_id IN ('{a}/handoff', '{a}/RUNNING')) AND \
+                         (SELECT max(seq) FROM events WHERE event_id IN ('{a}/handoff', '{a}/RUNNING')) \
+                         AND substr(event_id, 1, length('{a}/')) <> '{a}/'"
+                    ))?,
+                    "0",
+                    "qa: {a}: an event that is not this attempt's own lies between its RUNNING and its \
+                     handoff delivery"
+                );
+            }
+        }
+        R::Ok(())
+    }
+    .await;
+    hold.release
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     host.shutdown().await;
     world.stop_fakes()?;
     outcome
