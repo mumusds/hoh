@@ -8,7 +8,7 @@
 
 #![allow(dead_code)]
 
-use super::judge::{Classes, ExeClass, Mapped, executable_maps, image_name};
+use super::judge::{Classes, ExeClass, Mapped, executable_maps, image_class, image_name};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -65,8 +65,9 @@ pub fn tree(root: u32) -> Vec<u32> {
 #[derive(Debug, Default)]
 pub struct Observation {
     pub samples: usize,
-    /// realpath (or, deleted, the path as named) -> (class, sha256, the pids it was seen in).
-    pub images: BTreeMap<Mapped, (String, String, Vec<u32>)>,
+    /// (realpath (or, deleted, the path as named), class) -> (sha256, the pids it was seen in). The class is part of the
+    /// key: anonymous code is classed by its process (CR-061), so one memfd name may have two classes.
+    pub images: BTreeMap<(Mapped, String), (String, Vec<u32>)>,
     pub problems: Vec<String>,
     /// The first sample whose root exe was K1.
     pub k1_seen: bool,
@@ -138,6 +139,7 @@ impl Observation {
             };
             any = true;
             let exe_image = resolved(image_name(&link));
+            let exe_class = image_class(classes, agent, &exe_image, None);
             // A deleted exe is named as the kernel names it: it is never the implementation or the gate.
             let exe = if exe_image.deleted {
                 link
@@ -153,7 +155,7 @@ impl Observation {
                     }
                     continue;
                 }
-                if classes.of(agent, &exe) == ExeClass::K1 && !self.k1_seen {
+                if exe_class == Ok(ExeClass::K1) && !self.k1_seen {
                     self.k1_seen = true;
                     let argv1 = std::fs::read(format!("/proc/{pid}/cmdline"))
                         .ok()
@@ -164,7 +166,7 @@ impl Observation {
                         });
                     self.identity = Some((exe.clone(), argv1));
                 }
-                if classes.of(agent, &exe) == ExeClass::K1
+                if exe_class == Ok(ExeClass::K1)
                     && let Some((names, switches)) = environ_facts(pid)
                 {
                     if agent == "claude" {
@@ -176,23 +178,29 @@ impl Observation {
                     }
                 }
             }
-            let mut images = vec![exe_image];
+            let mut images = vec![(exe_image, exe_class.clone())];
             if let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) {
-                images.extend(executable_maps(&maps).into_iter().map(resolved));
+                images.extend(executable_maps(&maps).into_iter().map(|m| {
+                    let m = resolved(m);
+                    let class = image_class(classes, agent, &m, Some(exe_class.clone()));
+                    (m, class)
+                }));
             }
-            for image in images {
+            for (image, class) in images {
                 if !image.deleted && image.path == gate {
                     continue;
                 }
-                let class = classes.of(agent, &image.path);
+                let label = class
+                    .as_ref()
+                    .map_or_else(|why| format!("unclassified: {why}"), |c| format!("{c:?}"));
                 let entry = self
                     .images
-                    .entry(image.clone())
-                    .or_insert_with(|| (format!("{class:?}"), image_sha256(&image), Vec::new()));
-                if !entry.2.contains(&pid) {
-                    entry.2.push(pid);
+                    .entry((image.clone(), label))
+                    .or_insert_with(|| (image_sha256(&image), Vec::new()));
+                if !entry.1.contains(&pid) {
+                    entry.1.push(pid);
                 }
-                if class == ExeClass::K4a {
+                if class == Ok(ExeClass::K4a) {
                     self.user_config_derived
                         .push(json!({"path": image.path, "deleted": image.deleted, "pid": pid}));
                 }
@@ -219,7 +227,7 @@ impl Observation {
         if !self.k1_seen {
             out.push("implementation_not_observed: no exe inside the snapshot".to_owned());
         }
-        for (image, (class, _, pids)) in &self.images {
+        for ((image, class), (_, pids)) in &self.images {
             let path = format!(
                 "{}{}",
                 image.path.display(),
@@ -228,6 +236,9 @@ impl Observation {
             match class.as_str() {
                 "K0" | "K4b" => out.push(format!("exe_unclassified: {path} in {pids:?} ({class})")),
                 "K3" => out.push(format!("agent_snapshot_escape: {path} in {pids:?}")),
+                c if c.starts_with("unclassified") => {
+                    out.push(format!("exe_unclassified: {path} in {pids:?} ({class})"));
+                }
                 _ => {}
             }
         }
@@ -267,7 +278,7 @@ impl Observation {
     pub fn json(&self) -> Value {
         json!({
             "samples": self.samples,
-            "images": self.images.iter().map(|(m, (c, s, pids))| json!({"path": m.path, "deleted": m.deleted, "class": c, "sha256": s, "pids": pids}))
+            "images": self.images.iter().map(|((m, c), (s, pids))| json!({"path": m.path, "deleted": m.deleted, "class": c, "sha256": s, "pids": pids}))
                 .collect::<Vec<_>>(),
             "k1_seen": self.k1_seen,
             "identity": self.identity.as_ref().map(|(e, a)| json!({"exe": e, "argv1": a})),
@@ -406,7 +417,7 @@ mod tests {
             "{problems:?}"
         );
         assert!(
-            o.images.values().all(|(c, _, _)| c == "K2" || c == "K4b"),
+            o.images.keys().all(|(_, c)| c == "K2" || c == "K4b"),
             "{:?}",
             o.images
         );

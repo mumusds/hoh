@@ -658,7 +658,6 @@ pub struct Classes {
 impl Classes {
     /// The class of `path` (already a realpath) in a turn of `agent`.
     pub fn of(&self, agent: &str, path: &Path) -> ExeClass {
-        let _ = agent;
         let under = |d: &Path| path.starts_with(d);
         if under(&self.snapshot) {
             return ExeClass::K1;
@@ -685,7 +684,8 @@ impl Classes {
             self.xdg_config.clone(),
             self.xdg_cache.clone(),
         ];
-        if config.iter().any(|d| under(d)) {
+        // Row ④ also holds the extension-owned roots declared for this family only (CR-061: pi's `~/.pi-lens`).
+        if config.iter().any(|d| under(d)) || self.extension_root(agent, path).is_some() {
             return ExeClass::K4a;
         }
         let system = [
@@ -702,6 +702,14 @@ impl Classes {
             return ExeClass::K2;
         }
         ExeClass::K4b
+    }
+
+    /// The extension-owned root declared for `agent`'s family that holds `path`, if one does.
+    pub fn extension_root(&self, agent: &str, path: &Path) -> Option<&Path> {
+        self.extensions
+            .iter()
+            .find(|(family, root)| family == agent && path.starts_with(root))
+            .map(|(_, root)| root.as_path())
     }
 }
 
@@ -724,20 +732,38 @@ impl Mapped {
 
 /// The extension-owned roots the live check declares (owner decision 2, CR-061), `(family, root)` under `home`.
 pub fn extension_roots(home: &Path) -> Vec<(String, PathBuf)> {
-    let _ = home;
-    Vec::new()
+    vec![("pi".to_owned(), home.join(".pi-lens"))]
 }
 
-/// The class of one executable image of a process: a path's by [`Classes::of`]; `owner` is the class of the process's
-/// exe (`None`: the image is the exe itself). `Err` is FAIL `exe_unclassified` with why.
+/// Whether `image` is anonymous code: the kernel names a memfd mapping `/memfd:<name> (deleted)`, a name, not a path.
+pub fn anonymous(image: &Mapped) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    image.deleted && image.path.as_os_str().as_bytes().starts_with(b"/memfd:")
+}
+
+/// The class of one executable image of a process: a path's by [`Classes::of`]; anonymous code by its owning process
+/// (owner decision 2, CR-061): as the process's exe (`owner` `None`) FAIL, inside a K1 process FAIL until registered,
+/// otherwise the owning process's exe class (`owner`, `Err` when that exe is itself unclassified). `Err` is FAIL
+/// `exe_unclassified` with why.
 pub fn image_class(
     classes: &Classes,
     agent: &str,
     image: &Mapped,
     owner: Option<Result<ExeClass, String>>,
 ) -> Result<ExeClass, String> {
-    let _ = owner;
-    Ok(classes.of(agent, &image.path))
+    if !anonymous(image) {
+        return Ok(classes.of(agent, &image.path));
+    }
+    match owner {
+        None => Err("anonymous code as a process's exe".to_owned()),
+        Some(Ok(ExeClass::K1)) => {
+            Err("anonymous code inside a K1 process (not registered)".to_owned())
+        }
+        Some(Ok(class)) => Ok(class),
+        Some(Err(why)) => Err(format!(
+            "anonymous code inside a process whose exe is unclassified ({why})"
+        )),
+    }
 }
 
 /// The image a `/proc/<pid>/exe` link or a maps path field names: the kernel's ` (deleted)` mark taken off the path and
