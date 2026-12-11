@@ -399,6 +399,38 @@ fn call_within(
     Ok((status, value))
 }
 
+/// One HTTP exchange with the same request bytes as [`call`], sent by the approval fixture's python under a
+/// root-owned sudo boundary (ADR-038). The host then judges that peer, not this test process's ancestors.
+fn call_as_user(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> R<(u16, Value)> {
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-HoH-Token: {token}\r\nConnection: close\r\n"
+    );
+    if !body.is_empty() {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    request.push_str("\r\n");
+    request.push_str(&body);
+    // The fixture's `R` is `Box<dyn Error>` (pty). This module's `R` also requires Send + Sync.
+    let (status, raw) = crate::world::approval::request(false, &port.to_string(), &request)
+        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.to_string().into() })?;
+    let value = if raw.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&raw)?
+    };
+    Ok((status, value))
+}
+
 /// A run command `kind` at `revision` (one more try at the revision a fresh getRun reads after a STALE_REVISION): every
 /// exchange, the last one deciding.
 fn command(
@@ -920,6 +952,7 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
 
     // The approved specification, through the product host in the release environment shape: StartRun (BLOCKED on
     // runtime:no_spec), ApproveSpec, then CancelRun of that run (the fixture holds no Run that could work).
+    // ApproveSpec goes through the approval fixture. StartRun and CancelRun stay on `call` (no approval authority).
     let mut first = spawn_host(&project, &home, &root.path().join("host-a.stderr"), None)?;
     let approval = (|| -> R<Value> {
         let (port, token) = announced(&project, &mut first)?;
@@ -938,7 +971,7 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
             let body = json!({"schema_version": "1.0", "command_id": "t10s1-approve", "idempotency_key": "t10s1-approve",
                 "expected_revision": got["revision"], "run_id": owner_id, "kind": "ApproveSpec",
                 "payload": {"spec_sha256": spec_sha256, "decision": "APPROVE_ONLY"}});
-            let (status, answer) = call(port, &token, "POST", "/v1/commands", Some(&body))?;
+            let (status, answer) = call_as_user(port, &token, "POST", "/v1/commands", Some(&body))?;
             json!({"status": status, "body": answer})
         };
         let revision = revision_of(port, &token, &owner_id)?;
