@@ -280,6 +280,17 @@ fn assert_verifier_attempts_one_snapshot(
     role: &str,
     task: &str,
 ) -> R<Vec<(String, i64, i64)>> {
+    assert_verifier_attempts_one_snapshot_with_hook(project, role, task, || Ok(()))
+}
+
+/// Same as [`assert_verifier_attempts_one_snapshot`], invoking `after_first_observation` once right after the
+/// reader's first database observation and before it returns (FLK3639-R-500).
+fn assert_verifier_attempts_one_snapshot_with_hook(
+    project: &Path,
+    role: &str,
+    task: &str,
+    after_first_observation: impl FnOnce() -> R<()>,
+) -> R<Vec<(String, i64, i64)>> {
     let raw = query(
         project,
         &format!(
@@ -299,6 +310,7 @@ fn assert_verifier_attempts_one_snapshot(
             FROM (SELECT attempt_id FROM attempts WHERE task_id = '{task}' ORDER BY attempt_id) a"
         ),
     )?;
+    after_first_observation()?;
     let rows: Vec<Value> = serde_json::from_str(&raw)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -7105,23 +7117,38 @@ async fn a_verifier_attempts_legitimate_start_commit_is_observed_in_one_snapshot
             hold.reached.load(std::sync::atomic::Ordering::SeqCst),
             "QA attempt-2 never reached AfterAck"
         );
-        // Before attempt-2 commits, one read snapshot observes it consistently as (0, 0).
-        let before = assert_verifier_attempts_one_snapshot(&project, "qa", &task)?;
+        // Release attempt-2 from the helper's hook right after its first DB observation and wait there for its
+        // legitimate RUNNING+handoff commit (FLK3639-R-500): a single-snapshot reader has already read (0, 0) in one
+        // statement and stays consistent, whereas a split reader observes (0, 1) and fails.
         let a2 = format!("{task}/attempt-2");
+        let mut hook_called = false;
+        let before = assert_verifier_attempts_one_snapshot_with_hook(&project, "qa", &task, || {
+            hook_called = true;
+            hold.release
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let deadline = Instant::now() + limit;
+            loop {
+                if query(
+                    &project,
+                    &format!("SELECT count(*) FROM events WHERE event_id = '{a2}/RUNNING'"),
+                )? == "1"
+                {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!("timed out waiting for {a2}/RUNNING after release").into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })?;
+        assert!(
+            hook_called,
+            "expected after_first_observation hook to be called"
+        );
         assert!(
             before.iter().any(|(a, r, d)| a == &a2 && *r == 0 && *d == 0),
             "expected held attempt-2 as (0, 0) in pre-commit snapshot: {before:?}"
         );
-        // Release attempt-2 so its legitimate RUNNING+handoff commit lands, then observe it as (1, 1).
-        hold.release
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        until(
-            &project,
-            &format!("SELECT count(*) FROM events WHERE event_id = '{a2}/RUNNING'"),
-            "1",
-            limit,
-        )
-        .await?;
         let after = assert_verifier_attempts_one_snapshot(&project, "qa", &task)?;
         assert!(
             after.iter().any(|(a, r, d)| a == &a2 && *r == 1 && *d == 1),
