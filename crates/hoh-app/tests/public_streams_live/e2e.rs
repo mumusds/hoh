@@ -463,8 +463,17 @@ fn judge_case(
         u64::try_from(after.1)?,
         &after.2["projection"]["ui"]["last_activity"],
     )?;
-    let (cancel, _) =
-        driver::attempt_cancel(None, Some(SETTLED), Some(&followed.state), &row, order);
+    // The order against the run's CancelRun from the product's own event (S2D2-RCA-006): the judge's reads come last,
+    // after the run's cancel.
+    let order = CancelOrder {
+        cancel_seq: driver::other_cancel_seq(project, run)?,
+        ..order
+    };
+    ensure!(
+        order.cancel_seq.is_some(),
+        "no run.cancel_requested of the run's CancelRun"
+    );
+    let (cancel, _) = driver::attempt_cancel(None, Some(SETTLED), &row, order);
     let judged = driver::attempt_checks(
         project,
         &whole.manifest,
@@ -624,7 +633,6 @@ fn scope<'a>(
         cancel,
         order,
         fault_cancel: None,
-        other_cancel: true,
     }
 }
 
@@ -686,8 +694,7 @@ fn verdict_of(project: &Path, run: &str, read: Read) -> R {
     };
     let template =
         driver::turn_template(project, run, case.role, case.agent, Probe::LoggedIn, &watch)?;
-    let (cancel, _) =
-        driver::attempt_cancel(None, Some(SETTLED), Some(&followed.state), &row, order);
+    let (cancel, _) = driver::attempt_cancel(None, Some(SETTLED), &row, order);
     let facts = driver::followed_facts(
         &template,
         &row,
@@ -909,7 +916,7 @@ async fn arbiter_with(
         host,
         &project,
         run,
-        "t01405-fault",
+        "t01405-done",
         "TEST-014-05 e2e: the turns settled",
     )
     .await;
@@ -972,7 +979,7 @@ async fn arbiter_with(
     // The cancelled run's rows: its state and the cancel's events.
     match (
         driver::run_state(&project, run),
-        driver::fault_cancel_seq(&project, run),
+        driver::other_cancel_seq(&project, run),
     ) {
         (Ok((state, _)), Ok(Some(_))) if state == "CANCELLED" => {}
         other => problems.push(format!("the cancelled run's rows: {other:?}")),
