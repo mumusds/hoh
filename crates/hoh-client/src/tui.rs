@@ -2057,8 +2057,9 @@ fn reconnect(app: &mut App, conn: &Conn, link: &mut Option<Link>) -> Result<(), 
         Snapshot::Runs(runs) => app.list(&runs),
     }
     // The renewed connection starts the block state again; the stream read again gives its blocks back
-    // (DC-T05S5A-FIX1 rule 2).
+    // (DC-T05S5A-FIX1 rule 2), and an open Focus reads its slice again (S5AF-R-209).
     app.reset_blocks();
+    app.read_focus_again();
     app.set_connection(None);
     // The stream last: after the snapshot.
     drop(link.take());
