@@ -1581,6 +1581,33 @@ fn palette_before_last(tui: &mut Tui) -> R {
     tui.key(b"\r")
 }
 
+/// Waits, at most 5 s, until every thread of `pid` is stopped: each task listed in /proc/<pid>/task has state `T` in
+/// its /proc/<tid>/stat (S5AF2-R-203).
+fn stopped(pid: u32) -> R {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut all = true;
+        for entry in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+            let tid: u32 = entry?
+                .file_name()
+                .to_string_lossy()
+                .parse()
+                .map_err(|_| "a task id")?;
+            if pty::proc_state(tid)? != Some('T') {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            return Err(format!("hoh ({pid}) did not stop within 5 s").into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// AC-012-03, the 403 clause (lead ruling Q2; fixture 独立认证403变体): the attached client stopped, its host stopped
 /// and started again on the same socket path with another token while the client keeps the old one, a counting proxy
 /// in front of the new host, the client continued. The stream's next open is answered 403: the whole connection is
@@ -1601,6 +1628,9 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     let kept = tui.kept()?;
     let old = host_token(&fixture.root())?;
     pty::signal(tui.hoh()?, Signal::STOP)?;
+    // The stop is delivered asynchronously: the host is restarted only once every thread of hoh is stopped, so its
+    // stream reader cannot meet the restart's missing socket and find the new host before the proxy (S5AF2-R-203).
+    stopped(tui.hoh()?.0.id())?;
     let proxy = fixture
         .restart()
         .and_then(|()| Proxy::start(&fixture.root(), &old));

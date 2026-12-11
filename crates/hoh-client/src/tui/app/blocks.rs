@@ -35,6 +35,10 @@ pub(super) const EXPANDED_LINES: usize = 12;
 /// What a block says while one copy of it is outstanding and another is asked for (MEM-5).
 const COPY_IN_PROGRESS: &str = "复制进行中";
 
+/// The line a copy ends with when its block changed (a newer version) before its file was written (DC-T05S5A-COPY
+/// C2): a new `y` copies the version shown now.
+const COPY_CANCELLED: &str = "复制已取消：块已更新，请重新复制";
+
 /// Where the bytes of a block's body come from again: the host's Range route and events replay in the product, a fake
 /// in the tests.
 pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
@@ -708,24 +712,42 @@ impl Job {
 
 /// What a copy exports: the block's public plain text, whole, never from the display cache (DC-T05S5A-FIX1 rule 7).
 /// It names the block and its pieces in offset order by reference only (DC-T05S5A-MEM MEM-4): the job reads every
-/// piece when it runs.
+/// piece when it runs. `len` is the body's length as the block's descriptor says when the copy captured its source
+/// (DC-T05S5A-COPY C3): the pieces must cover it exactly and the export must hold exactly that many bytes (C4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CopySource {
     pub(crate) block_id: String,
     pub(crate) pieces: Vec<Piece>,
+    pub(crate) len: u64,
 }
 
 #[cfg(test)]
 impl CopySource {
-    /// A copy source of `block_id`'s `pieces` whose body is `len` bytes (tests; red-commit scaffold: the expected
-    /// length is not kept yet).
+    /// A copy source of `block_id`'s `pieces` whose body is `len` bytes (tests).
     pub(crate) fn new(block_id: &str, pieces: Vec<Piece>, len: u64) -> Self {
-        let _ = len;
         Self {
             block_id: block_id.to_owned(),
             pieces,
+            len,
         }
     }
+}
+
+/// A block's one outstanding copy (DC-T05S5A-COPY C1): the version it was asked on and where it is.
+#[derive(Debug, Clone)]
+struct CopyRecord {
+    seq: u64,
+    state: CopyState,
+}
+
+#[derive(Debug, Clone)]
+enum CopyState {
+    /// The block needs its resolution of `seq` first: it is queued or out.
+    Resolving,
+    /// The source is captured (C3) and the copy waits in the wait list for a slot.
+    Waiting(CopySource),
+    /// Its job is out and holds a slot until its receipt.
+    Running,
 }
 
 /// What a job brought back, with its job's tag.
@@ -880,16 +902,15 @@ pub(crate) struct Blocks {
     facts: BTreeMap<String, Fact>,
     /// A resolution that failed (evidence or task route), shown as the block's error view until a retry.
     unresolved: BTreeMap<String, LoadError>,
-    /// Blocks whose resolution job is out.
-    resolving: BTreeSet<String>,
+    /// The resolution jobs out, by block and the version each is for (a stale one may still be out beside the
+    /// current one).
+    resolving: BTreeSet<(String, u64)>,
     /// Result lines of the last copy of a block (receipt or refusal).
     results: BTreeMap<String, Vec<String>>,
     /// A search asked before its block's body was loaded: run once it is.
     pending_search: Option<(String, String)>,
-    /// A copy asked before its block's body source was resolved: run once it is.
-    pending_copy: BTreeSet<String>,
-    /// Blocks whose copy job is out.
-    copying: BTreeSet<String>,
+    /// Each block's one outstanding copy (DC-T05S5A-COPY C1); the wait list holds only its place.
+    copies: BTreeMap<String, CopyRecord>,
     /// Reads (a resolution, a length probe or a body's pages) and copies that wait for one of the two slots, oldest
     /// first (DC-T05S5A-FIX1 rule 1).
     waiting: Vec<Wait>,
@@ -913,6 +934,9 @@ pub(crate) struct Blocks {
     notice: Option<(String, String)>,
     /// A block a notice named since the last [`Blocks::take_reveal`]: the view scrolls to it.
     reveal: Option<String>,
+    /// A notice that names no block (an unrecoverable block with no fallback, S5AF2-R-200) since the last
+    /// [`Blocks::take_unplaced`]: the App pins it by the editor.
+    unplaced: Option<String>,
 }
 
 /// What waits in the one wait list (S5AMEM-R-105): a body's load (its resolution, else its first page), a copy, or a
@@ -1094,8 +1118,7 @@ impl Blocks {
             resolving: BTreeSet::new(),
             results: BTreeMap::new(),
             pending_search: None,
-            pending_copy: BTreeSet::new(),
-            copying: BTreeSet::new(),
+            copies: BTreeMap::new(),
             waiting: Vec::new(),
             jobs: Vec::new(),
             notes: Vec::new(),
@@ -1107,6 +1130,7 @@ impl Blocks {
             told: None,
             notice: None,
             reveal: None,
+            unplaced: None,
         }
     }
 
@@ -1151,7 +1175,7 @@ impl Blocks {
             "failed"
         } else if self.waits(&id) {
             "waiting"
-        } else if self.resolving.contains(&id) || fact.is_some_and(|f| f.need.is_some()) {
+        } else if self.resolves(&id) || fact.is_some_and(|f| f.need.is_some()) {
             "resolving"
         } else if fact.is_some_and(Fact::binary) {
             "loaded"
@@ -1168,6 +1192,13 @@ impl Blocks {
         self.waiting
             .iter()
             .any(|w| matches!(w, Wait::Load(id) if id == block_id))
+    }
+
+    /// Whether the resolution of `block_id`'s current version is out.
+    fn resolves(&self, block_id: &str) -> bool {
+        self.facts
+            .get(block_id)
+            .is_some_and(|f| self.resolving.contains(&(block_id.to_owned(), f.seq)))
     }
 
     fn tag(&self, block_id: &str, fact: &Fact) -> Tag {
@@ -1196,7 +1227,15 @@ impl Blocks {
             self.facts.remove(&id);
             self.unresolved.remove(&id);
             self.results.remove(&id);
-            self.pending_copy.remove(&id);
+            // Its copy ends with it, silently (no block is left to say it in); a job out keeps its slot until its
+            // receipt (C5).
+            if self
+                .copies
+                .get(&id)
+                .is_some_and(|r| !matches!(r.state, CopyState::Running))
+            {
+                self.copies.remove(&id);
+            }
             self.waiting
                 .retain(|w| !matches!(w, Wait::Load(x) | Wait::Copy(x) if *x == id));
             if self
@@ -1388,43 +1427,10 @@ impl Blocks {
         }
     }
 
-    /// DC-T05S5A-COPY C5 over the copy bookkeeping as it is (tests; red-commit scaffold): a block has at most one
-    /// outstanding copy, and a copy waiting for its resolution has that resolution queued or out.
-    #[cfg(test)]
-    pub(crate) fn copy_check(&self) -> Result<(), String> {
-        for id in &self.pending_copy {
-            if !(self.resolving.contains(id) || self.waiting.contains(&Wait::Load(id.clone()))) {
-                return Err(format!(
-                    "the copy of {id} waits for a resolution neither queued nor out"
-                ));
-            }
-        }
-        let mut seen = BTreeSet::new();
-        let queued = self.waiting.iter().filter_map(|w| match w {
-            Wait::Copy(id) => Some(id),
-            _ => None,
-        });
-        for id in self.pending_copy.iter().chain(&self.copying).chain(queued) {
-            if !seen.insert(id) {
-                return Err(format!("{id} has more than one outstanding copy"));
-            }
-        }
-        Ok(())
-    }
-
-    /// The outstanding copies (tests; red-commit scaffold).
+    /// The number of outstanding copies (tests).
     #[cfg(test)]
     pub(crate) fn copy_records(&self) -> usize {
-        let queued = self.waiting.iter().filter_map(|w| match w {
-            Wait::Copy(id) => Some(id),
-            _ => None,
-        });
-        self.pending_copy
-            .iter()
-            .chain(&self.copying)
-            .chain(queued)
-            .collect::<BTreeSet<_>>()
-            .len()
+        self.copies.len()
     }
 
     /// The offsets of `block_id`'s pieces (tests).
@@ -1479,12 +1485,26 @@ impl Blocks {
                     fallback_block_id, ..
                 } => fallback_block_id.clone(),
             };
-            if let Some(block_id) = named {
-                self.reveal = Some(block_id.clone());
-                self.notice = Some((block_id, line.clone()));
+            match named {
+                Some(block_id) => {
+                    self.reveal = Some(block_id.clone());
+                    self.notice = Some((block_id, line.clone()));
+                }
+                None => self.unplaced = Some(line.clone()),
             }
             self.notes.push(line);
         }
+    }
+
+    /// The block the notice names, if any: the frame that draws it under that block's first row records it, so a
+    /// reveal knows whether that row is laid out yet (S5AF2-R-200).
+    pub(crate) fn notice_named(&self) -> Option<&str> {
+        self.notice.as_ref().map(|(named, _)| named.as_str())
+    }
+
+    /// A notice that names no block since the last call, taken once (S5AF2-R-200).
+    pub(crate) fn take_unplaced(&mut self) -> Option<String> {
+        self.unplaced.take()
     }
 
     /// The notice drawn under `block_id`'s first row, if one names it (FIX1-Q-NOTICE).
@@ -1730,6 +1750,13 @@ impl Blocks {
         }
         self.forget_dropped();
         self.trim();
+        // C2: the block's copy record is re-checked at this event (a newer version ends it in the block).
+        let queued = self.waiting.len();
+        self.advance_copy(&block_id);
+        if self.waiting.len() > queued {
+            self.serve();
+        }
+        self.checked();
         Some(block_id)
     }
 
@@ -1850,13 +1877,19 @@ impl Blocks {
                 provisional: true,
             },
         );
+        self.checked();
         self.knows(&block_id).then_some(block_id)
     }
 
     /// Slots taken now: page jobs handed to the queue, resolutions (evidence, task, length probes) and copies out.
     /// Together never more than two (DC-T05S5A-FIX1 rule 1; S5AMEM-R-105).
     fn in_flight_now(&self) -> usize {
-        self.list.reader().running() + self.resolving.len() + self.copying.len()
+        let copies = self
+            .copies
+            .values()
+            .filter(|r| matches!(r.state, CopyState::Running))
+            .count();
+        self.list.reader().running() + self.resolving.len() + copies
     }
 
     /// The one wait list, served from its head (S5AMEM-R-105): each entry starts when it can (a free slot, room in the
@@ -1903,6 +1936,7 @@ impl Blocks {
             self.act(BlockAction::Expand);
         }
         self.load(&id);
+        self.checked();
     }
 
     /// Read the selected block again after a failure; nothing when it did not fail.
@@ -1915,6 +1949,7 @@ impl Blocks {
         {
             self.load(&id);
         }
+        self.checked();
     }
 
     /// Whether the body of `block_id` still needs something: its resolution, else its read. A loaded or loading body,
@@ -1925,7 +1960,7 @@ impl Blocks {
             return false;
         };
         if fact.need.is_some() {
-            return !self.resolving.contains(block_id);
+            return !self.resolves(block_id);
         }
         !fact.binary()
             && matches!(
@@ -1965,7 +2000,7 @@ impl Blocks {
             }
             let tag = self.tag(block_id, fact);
             self.unresolved.remove(block_id);
-            self.resolving.insert(block_id.to_owned());
+            self.resolving.insert((block_id.to_owned(), fact.seq));
             self.jobs.push(Job::Resolve { tag, need });
             return true;
         }
@@ -2074,7 +2109,7 @@ impl Blocks {
     }
 
     /// The body of `block_id` at version `seq` is loaded (MEM-1 takeover): the reader keeps no binding and no cached
-    /// text of it; then what waited for it runs (a search, a copy).
+    /// text of it; then a search that waited for it runs (a copy never waits for a body: C3).
     fn loaded(&mut self, block_id: &str, seq: u64, notices: &[Notice]) {
         let reader = self.list.reader_mut();
         reader.unbind(block_id, seq);
@@ -2094,9 +2129,6 @@ impl Blocks {
                 self.pending_search = Some((id, query));
             }
         }
-        if self.pending_copy.remove(block_id) {
-            self.copy_block(block_id);
-        }
     }
 
     pub(crate) fn fold(&mut self) {
@@ -2111,6 +2143,7 @@ impl Blocks {
         };
         self.act(BlockAction::Fullscreen);
         self.load(&id);
+        self.checked();
     }
 
     /// Esc: leave exactly one block action layer. False when there was none.
@@ -2147,6 +2180,7 @@ impl Blocks {
             self.pending_search = Some((id.clone(), query.to_owned()));
             self.load(&id);
         }
+        self.checked();
     }
 
     pub(crate) fn next_match(&mut self, forward: bool) {
@@ -2214,21 +2248,14 @@ impl Blocks {
         true
     }
 
-    /// Whether a copy of `block_id` is outstanding: waiting for its resolution, in the wait list, or out (MEM-5).
-    fn copy_outstanding(&self, block_id: &str) -> bool {
-        self.copying.contains(block_id)
-            || self.pending_copy.contains(block_id)
-            || self.waiting.contains(&Wait::Copy(block_id.to_owned()))
-    }
-
     /// Copy the selected block's public plain text to a file under `.hoh/exports` (CR-028 section 4). A copy the block
-    /// state does not ask for is refused in the block, never a silent no-op (DC-T05S5A-FIX1 rule 7); while one copy of
-    /// the block is outstanding another asks nothing and the block says so (MEM-5).
+    /// state does not ask for is refused in the block, never a silent no-op (DC-T05S5A-FIX1 rule 7); while the block's
+    /// copy record exists another asks nothing and the block says so (MEM-5, DC-T05S5A-COPY C1).
     pub(crate) fn copy(&mut self) {
         let Some(id) = self.anchored() else {
             return;
         };
-        if self.copy_outstanding(&id) {
+        if self.copies.contains_key(&id) {
             self.results.insert(id, vec![COPY_IN_PROGRESS.to_owned()]);
             return;
         }
@@ -2244,41 +2271,172 @@ impl Blocks {
                 );
             }
         }
+        self.checked();
     }
 
-    /// A copy of `block_id`: after its resolution when it needs one, else at the tail of the wait list (S5AMEM-R-105).
+    /// A copy of `block_id` at its current version: one record (C1), resolving first when the block needs it, else
+    /// with its source captured at the tail of the wait list (S5AMEM-R-105).
     fn copy_block(&mut self, block_id: &str) {
-        let Some(fact) = self.facts.get(block_id) else {
+        let Some(seq) = self.facts.get(block_id).map(|f| f.seq) else {
             return;
         };
-        if fact.need.is_some() {
-            self.pending_copy.insert(block_id.to_owned());
-            self.load(block_id);
+        self.results.remove(block_id);
+        self.copies.insert(
+            block_id.to_owned(),
+            CopyRecord {
+                seq,
+                state: CopyState::Resolving,
+            },
+        );
+        self.advance_copy(block_id);
+        self.serve();
+    }
+
+    /// The one re-check of `block_id`'s copy record against its block (DC-T05S5A-COPY C2, C3, C5), run at every
+    /// transition and block event. A block gone ends its record silently; a block at another version than the record's
+    /// ends it in the block with [`COPY_CANCELLED`] (never retargeted). A resolving record captures its source once
+    /// its block needs no resolution (the pieces by reference and the descriptor's length) and takes its place at the
+    /// tail of the wait list; while the block still needs it, its resolution is queued unless it is queued or out. A
+    /// running record is moved only by its receipt. The caller serves the wait list.
+    fn advance_copy(&mut self, block_id: &str) {
+        let Some(record) = self.copies.get(block_id) else {
             return;
+        };
+        if matches!(record.state, CopyState::Running) {
+            return;
+        }
+        let seq = record.seq;
+        let resolving = matches!(record.state, CopyState::Resolving);
+        let Some(fact) = self.facts.get(block_id).filter(|_| self.knows(block_id)) else {
+            self.end_copy(block_id, false);
+            return;
+        };
+        if fact.seq != seq {
+            self.end_copy(block_id, true);
+            return;
+        }
+        if !resolving {
+            return;
+        }
+        if fact.need.is_some() {
+            if !self.resolves(block_id) && !self.waits(block_id) {
+                self.waiting.push(Wait::Load(block_id.to_owned()));
+            }
+            return;
+        }
+        let Some(len) = self.list.body_len(block_id) else {
+            self.end_copy(block_id, false);
+            return;
+        };
+        let source = CopySource {
+            block_id: block_id.to_owned(),
+            pieces: fact.pieces.values().cloned().collect(),
+            len: len as u64,
+        };
+        if let Some(record) = self.copies.get_mut(block_id) {
+            record.state = CopyState::Waiting(source);
         }
         let wait = Wait::Copy(block_id.to_owned());
         if !self.waiting.contains(&wait) {
             self.waiting.push(wait);
         }
-        self.serve();
     }
 
-    /// A waiting copy leaves the wait list for a slot: its job names the block's pieces in offset order by reference
-    /// only, whatever the body's size, never the display cache (rule 7, MEM-4). False while no slot is free.
+    /// `block_id`'s copy record ends: it leaves the wait list, and with `visible` the block says the copy was cancelled
+    /// (C2).
+    fn end_copy(&mut self, block_id: &str, visible: bool) {
+        if self.copies.remove(block_id).is_none() {
+            return;
+        }
+        let wait = Wait::Copy(block_id.to_owned());
+        self.waiting.retain(|w| *w != wait);
+        if visible {
+            self.results
+                .insert(block_id.to_owned(), vec![COPY_CANCELLED.to_owned()]);
+        }
+    }
+
+    /// The copy records' invariant (DC-T05S5A-COPY C5): a resolving record's block is at its version and still needs
+    /// its resolution, which is in the wait list or out for that version; a waiting record is in the wait list; a
+    /// running one is not; and every copy in the wait list has a waiting record. One record per block is the map's.
+    pub(crate) fn copy_check(&self) -> Result<(), String> {
+        for (id, record) in &self.copies {
+            let queued = self.waiting.contains(&Wait::Copy(id.clone()));
+            match record.state {
+                CopyState::Resolving => {
+                    let fact = self.facts.get(id);
+                    if !fact.is_some_and(|f| f.seq == record.seq && f.need.is_some()) {
+                        return Err(format!(
+                            "the copy of {id} at seq {} resolves a block not at that version or needing nothing",
+                            record.seq
+                        ));
+                    }
+                    if !(self.waits(id) || self.resolving.contains(&(id.clone(), record.seq))) {
+                        return Err(format!(
+                            "the copy of {id} waits for a resolution neither queued nor out"
+                        ));
+                    }
+                    if queued {
+                        return Err(format!("the resolving copy of {id} is in the wait list"));
+                    }
+                }
+                CopyState::Waiting(_) if !queued => {
+                    return Err(format!("the waiting copy of {id} is not in the wait list"));
+                }
+                CopyState::Running if queued => {
+                    return Err(format!(
+                        "the running copy of {id} is still in the wait list"
+                    ));
+                }
+                CopyState::Waiting(_) | CopyState::Running => {}
+            }
+        }
+        for wait in &self.waiting {
+            if let Wait::Copy(id) = wait
+                && !self
+                    .copies
+                    .get(id)
+                    .is_some_and(|r| matches!(r.state, CopyState::Waiting(_)))
+            {
+                return Err(format!("a copy of {id} waits with no waiting record"));
+            }
+        }
+        Ok(())
+    }
+
+    /// C5 in debug builds: the copy records' invariant holds when a call into the blocks returns.
+    fn checked(&self) {
+        debug_assert_eq!(self.copy_check(), Ok(()), "DC-T05S5A-COPY C5");
+    }
+
+    /// A waiting copy leaves the wait list for a slot (C2: re-checked at its version first): its job carries the
+    /// source it captured, references only, whatever the body's size, never the display cache (rule 7, MEM-4). False
+    /// while no slot is free.
     fn start_copy(&mut self, block_id: &str) -> bool {
-        let Some(fact) = self.facts.get(block_id) else {
+        let Some(seq) = self
+            .copies
+            .get(block_id)
+            .filter(|r| matches!(r.state, CopyState::Waiting(_)))
+            .map(|r| r.seq)
+        else {
+            return true;
+        };
+        let Some(fact) = self.facts.get(block_id).filter(|f| f.seq == seq) else {
+            self.advance_copy(block_id);
             return true;
         };
         if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
             return false;
         }
-        let source = CopySource {
-            block_id: block_id.to_owned(),
-            pieces: fact.pieces.values().cloned().collect(),
-        };
         let tag = self.tag(block_id, fact);
+        let Some(record) = self.copies.get_mut(block_id) else {
+            return true;
+        };
+        let CopyState::Waiting(source) = std::mem::replace(&mut record.state, CopyState::Running)
+        else {
+            return true;
+        };
         self.results.remove(block_id);
-        self.copying.insert(block_id.to_owned());
         self.jobs.push(Job::Copy { tag, source });
         true
     }
@@ -2305,7 +2463,6 @@ impl Blocks {
                 } => {
                     self.settled += 1;
                     self.list.reader_mut().unbind(&block_id, seq);
-                    self.pending_copy.remove(&block_id);
                     // Only a reclaimed object of the selected block is unrecoverable (lead ruling Q9); any other
                     // failure stays in its own block with retry and return (LOW7-R-107).
                     if let LoadError::Reader(err) = &error
@@ -2318,14 +2475,18 @@ impl Blocks {
                         self.results.remove(&block_id);
                         self.list.reader_mut().cached.remove(&block_id);
                     }
+                    // A failed load moves the block's copy record in the same step (C5).
+                    self.advance_copy(&block_id);
                 }
                 LoadEvent::Discarded { block_id, seq, .. } => {
                     self.list.reader_mut().unbind(&block_id, seq);
+                    self.advance_copy(&block_id);
                 }
             }
         }
         self.forget_dropped();
         self.serve();
+        self.checked();
         changed
     }
 
@@ -2342,14 +2503,17 @@ impl Blocks {
                 tag: Tag { block_id, seq, .. },
                 result,
             } => {
-                self.resolving.remove(&block_id);
-                // A result for a version since replaced, or for a block its own event gave meanwhile, is dropped.
+                self.resolving.remove(&(block_id.clone(), seq));
+                // A result for a version since replaced, or for a block its own event gave meanwhile, is dropped; the
+                // block's copy record moves in the same step (C5).
                 let Some(fact) = self
                     .facts
                     .get_mut(&block_id)
                     .filter(|f| f.seq == seq && f.need.is_some())
                 else {
+                    self.advance_copy(&block_id);
                     self.serve();
+                    self.checked();
                     return;
                 };
                 match result {
@@ -2386,6 +2550,14 @@ impl Blocks {
                             })
                             .collect();
                         let len = fact.body_len();
+                        self.list.set_body_len(
+                            &block_id,
+                            seq,
+                            usize::try_from(len).unwrap_or(usize::MAX),
+                        );
+                        // C3: a copy waiting for this answer captures its source now, before any trim can take the
+                        // row's text out of the cache.
+                        self.advance_copy(&block_id);
                         let reader = self.list.reader_mut();
                         reader.cached.remove(&block_id);
                         if len <= MAX_CACHED_BODY_BYTES as u64 {
@@ -2393,14 +2565,9 @@ impl Blocks {
                                 reader.cache(&block_id, seq, offset, text);
                             }
                         }
-                        let len = usize::try_from(len).unwrap_or(usize::MAX);
-                        self.list.set_body_len(&block_id, seq, len);
                         self.retain(&block_id);
                         self.forget_dropped();
                         self.trim();
-                        if self.pending_copy.remove(&block_id) {
-                            self.copy_block(&block_id);
-                        }
                         // Its follow-up load goes to the tail of the wait list (S5AMEM-R-105).
                         if self.is_expanded(&block_id)
                             || self.fullscreen() == Some(block_id.as_str())
@@ -2413,7 +2580,8 @@ impl Blocks {
                         }
                     }
                     Err(error) => {
-                        self.pending_copy.remove(&block_id);
+                        // The copy ends; the block's error view says why (Enter retries the read).
+                        self.end_copy(&block_id, false);
                         self.unresolved.insert(block_id, LoadError::Reader(error));
                     }
                 }
@@ -2423,21 +2591,29 @@ impl Blocks {
                 tag: Tag { block_id, seq, .. },
                 lines,
             } => {
-                // A receipt frees the block's copy slot whatever its version; it is shown only on the version it
-                // copied (S5AMEM-R-103).
-                self.copying.remove(&block_id);
-                if self.facts.get(&block_id).is_some_and(|f| f.seq == seq) {
-                    self.results.insert(block_id, lines);
-                } else if self
-                    .results
+                // A receipt ends its record and frees its slot whatever its version; it is shown only on the version
+                // it copied (S5AMEM-R-103), and a block since updated says the copy was cancelled (C2).
+                let own = self
+                    .copies
                     .get(&block_id)
-                    .is_some_and(|l| l.len() == 1 && l[0] == COPY_IN_PROGRESS)
-                {
-                    self.results.remove(&block_id);
+                    .is_some_and(|r| r.seq == seq && matches!(r.state, CopyState::Running));
+                if own {
+                    self.copies.remove(&block_id);
+                }
+                match self.facts.get(&block_id).map(|f| f.seq) {
+                    Some(now) if now == seq => {
+                        self.results.insert(block_id, lines);
+                    }
+                    Some(_) if own => {
+                        self.results
+                            .insert(block_id, vec![COPY_CANCELLED.to_owned()]);
+                    }
+                    _ => {}
                 }
                 self.serve();
             }
         }
+        self.checked();
     }
 
     fn error(&self, block_id: &str) -> Option<LoadError> {
@@ -2517,11 +2693,9 @@ impl Blocks {
             rows.extend(stale_line(error));
         } else if self.waits(block_id) {
             rows.push("  等待读取槽位（同时最多 2 个读取）".to_owned());
-        } else if matches!(fact.need, Some(Need::Probe { .. }))
-            && !self.resolving.contains(block_id)
-        {
+        } else if matches!(fact.need, Some(Need::Probe { .. })) && !self.resolves(block_id) {
             rows.push("  未读取 · Enter 展开（先探测长度）".to_owned());
-        } else if self.resolving.contains(block_id) || fact.need.is_some() {
+        } else if self.resolves(block_id) || fact.need.is_some() {
             rows.push("  解析中（只读查询）".to_owned());
         } else if fact.binary() {
             // The metadata and the download action are among the identity lines; no byte of it is shown.
@@ -2603,6 +2777,10 @@ impl Blocks {
             fact.kind.as_str(),
             crate::tui::fold::visible(&id)
         ));
+        // The notice naming the block is under its first row here too (FIX1-Q-NOTICE, S5AF2-R-200).
+        if let Some(notice) = self.notice_for(&id) {
+            rows.extend(cut(&format!("  {notice}")));
+        }
         // Lay the rest out once with one body row, then give the body every row the others leave.
         let error = self.error(&id);
         let probe = self.content(&id, fact, error.as_ref(), Room { rows: 1, ..room });
@@ -2666,7 +2844,10 @@ pub(crate) fn run_job(
 /// A copy job's export (MEM-4): `ui.clipboard` read again at copy time (lead ruling Q6 b; a value other than `file`
 /// is refused in place, before any read or file), then every piece of the body read now, in offset order, one page at
 /// a time: inline parts from the events again (a cached one too, Q3), a task row as it is now (Q8), segments by Range.
-/// Nothing is written to the terminal but the receipt's or the refusal's text.
+/// Never an empty or short success (DC-T05S5A-COPY C4): pieces that do not cover the source's length exactly are
+/// refused before any read, and an export of another byte count than that length is refused before its file is
+/// published (a task row read now at another length than it was resolved at, too). Nothing is written to the terminal
+/// but the receipt's or the refusal's text.
 pub(crate) fn run_copy(
     project: &std::path::Path,
     fetch: &dyn SegmentFetch,
@@ -2687,9 +2868,24 @@ pub(crate) fn run_copy(
     };
     let mut pieces = source.pieces.clone();
     pieces.sort_by_key(Piece::offset);
-    let result = copy_order(project, &pieces).and_then(|()| {
+    let result = copy_order(project, &pieces, source.len).and_then(|()| {
         crate::block_export::export_read(project, spawner, &clipboard, |emit| {
-            copy_pieces(fetch, &source.block_id, &pieces, emit)
+            let mut count = 0u64;
+            copy_pieces(fetch, &source.block_id, &pieces, &mut |page: &[u8]| {
+                count = count.saturating_add(page.len() as u64);
+                emit(page)
+            })?;
+            if count == source.len {
+                Ok(())
+            } else {
+                Err(crate::block_export::ExportError::Io {
+                    path: project.join(".hoh/exports"),
+                    message: format!(
+                        "the copy read {count} bytes, the block's body is {} bytes",
+                        source.len
+                    ),
+                })
+            }
         })
     });
     crate::block_export::export_status_view(&result)
@@ -2698,10 +2894,12 @@ pub(crate) fn run_copy(
         .collect()
 }
 
-/// A copy's pieces continue from offset 0 with no gap, and none is a segment registered as binary.
+/// A copy's pieces continue from offset 0 with no gap, none is a segment registered as binary, and they end exactly at
+/// the body's length `len` (C4: no references, or too few, is no success).
 fn copy_order(
     project: &std::path::Path,
     pieces: &[Piece],
+    len: u64,
 ) -> Result<(), crate::block_export::ExportError> {
     let mut expected = 0u64;
     for piece in pieces {
@@ -2725,6 +2923,14 @@ fn copy_order(
             });
         }
         expected = expected.saturating_add(piece.len());
+    }
+    if expected != len {
+        return Err(crate::block_export::ExportError::Io {
+            path: project.join(".hoh/exports"),
+            message: format!(
+                "the copy's pieces cover {expected} bytes, the block's body is {len} bytes"
+            ),
+        });
     }
     Ok(())
 }
