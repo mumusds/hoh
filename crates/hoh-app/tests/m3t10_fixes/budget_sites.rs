@@ -105,6 +105,60 @@ fn masked(source: &str, literals: bool) -> Vec<u8> {
     out
 }
 
+/// The first words of items and statements. `#[cfg(test)]` before anything else annotates a list element (a match arm,
+/// an enum variant, a field), which also ends at its comma (CR056-R-106).
+const ITEM_STARTS: &[&str] = &[
+    "pub",
+    "fn",
+    "mod",
+    "impl",
+    "const",
+    "static",
+    "struct",
+    "enum",
+    "union",
+    "type",
+    "use",
+    "trait",
+    "extern",
+    "unsafe",
+    "async",
+    "let",
+    "macro_rules",
+];
+
+/// The first word of `code` at `at`, after whitespace and any further attributes.
+fn first_word(code: &[u8], mut at: usize) -> &[u8] {
+    loop {
+        while code.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        if code.get(at) != Some(&b'#') || code.get(at + 1) != Some(&b'[') {
+            break;
+        }
+        let mut depth = 0;
+        while at < code.len() {
+            match code[at] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        at += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+    }
+    let end = code[at..]
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(code.len(), |n| at + n);
+    &code[at..end]
+}
+
 fn product(source: &str) -> R<String> {
     let code = masked(source, true);
     let mut kept = masked(source, false);
@@ -132,6 +186,8 @@ fn product(source: &str) -> R<String> {
         }
         let start = at;
         at = end;
+        let word = first_word(&code, end);
+        let element = !ITEM_STARTS.iter().any(|item| item.as_bytes() == word);
         let mut nesting = Vec::new();
         while at < code.len() {
             let b = code[at];
@@ -149,6 +205,7 @@ fn product(source: &str) -> R<String> {
                     }
                 }
                 b';' if nesting.is_empty() => break,
+                b',' if element && nesting.is_empty() => break,
                 _ => {}
             }
         }
@@ -156,6 +213,32 @@ fn product(source: &str) -> R<String> {
         kept[start..at].fill(b' ');
     }
     Ok(String::from_utf8(kept)?)
+}
+
+/// CR056-R-106: a star select list reads every amount without naming one. With the identifier quotes removed, refuse the
+/// schema-qualified table, and a `*` in the select list of a statement that reads budgets by FROM, JOIN or a comma.
+fn star_budget_read(text: &str) -> Option<String> {
+    let sql: String = text
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '"' | '`' | '[' | ']'))
+        .collect();
+    if sql.contains("main.budgets") {
+        return Some("main.budgets".to_owned());
+    }
+    for table in ["frombudgets", "joinbudgets", ",budgets"] {
+        for (at, _) in sql.match_indices(table) {
+            // The select list of this statement: from its nearest SELECT, never across a statement end.
+            let Some(select) = sql[..at].rfind("select") else {
+                continue;
+            };
+            let list = &sql[select..at];
+            if list.contains('*') && !list.contains(';') {
+                return Some(format!("star read of budgets ({table})"));
+            }
+        }
+    }
+    None
 }
 
 fn audit(sources: &[(String, String)]) -> R {
@@ -267,6 +350,9 @@ fn audit(sources: &[(String, String)]) -> R {
                     !text.to_ascii_lowercase().contains(forbidden),
                     "private budget access in {name}: {forbidden}"
                 );
+            }
+            if let Some(form) = star_budget_read(&text) {
+                panic!("private budget access in {name}: {form}");
             }
         }
         let n = text.matches(".task_stop(").count();
