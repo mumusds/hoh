@@ -35,14 +35,24 @@ S2-d run 2（2026-12-10）是 TEST-014-05 的第一次 live 运行，publicstrea
      - ③ `gate.jsonl` 里恰有一条 `verified` 记录，其 `plan` 是 `E2`，`implementation.path` 是 `<C'>/<implementation_relpath>`；文件中没有 `exec_failed` 记录，每一行都是记录；该记录的 dev/ino/ctime_sec/ctime_nsec 等于驱动自己对 C' 只读文件的 stat；
      - ④ 根进程在 K1 样本上读到过环境变量名，且其中没有 `NODE_OPTIONS`、`NODE_PATH`。
    - 三种证明都不成立时，判 `implementation_outside_snapshot`，detail 列出 E2′ 不成立的子句。E1 不变。
-2. **决定 1 的观察方式**：从 `attempts.pid` 已知起，每个 Attempt 一个线程，每约 1 ms 读一次 `/proc/<pid>/{exe,cmdline,stat}`，直到第一次出现 K1 exe，在那一刻取身份。此后每约 20 ms 采样一次观察集合，直到被叫停或根进程（pid 加起始时间）消失。线程只读 `/proc`，不用 ptrace，不发信号。**采样的极限**：闭包 PASS 只表示没有观察到逃逸，不证明逃逸不存在。
-3. **决定 1 ④ 行**：加入“声明给某一家的扩展自有根”。这一项只有 pi 家的 `~/.pi-lens`，只对 pi 家的回合有效，与 ④ 一样排在 K0、K3 之后；`$HOME` 下不加别的目录。④ 的记录改为每个 (家, 路径, sha256) 一行，带 sha256、`deleted`、所属配置目录，以及进程表（pid、ppid、argv[0]、到 `attempts.pid` 的派生链）。记录放在 `observations.processes.user_config_derived.<家>`。每个被分类映像所在的进程都记录 ppid、argv[0] 和派生链。
+2. **决定 1 的观察方式**：从 `attempts.pid` 已知起，每个 Attempt 一个线程，从一开始就每约 20 ms 采样一次观察集合；在第一次出现 K1 exe 之前，它另外每约 1 ms 读一次 `/proc/<pid>/{exe,cmdline,stat}`，在第一次 K1 exe 时取身份。
+   - 身份只从完整的参数区取（S2D1-R-101）：首字段非空；pi 另需 argv[1] 非空，或者 cmdline 是覆盖整个 `[node, 实现]` 参数区的改名形状。
+   - cmdline 读出为空是 execve 的瞬间：内核已换上新 exe，还没设好新的参数区。这样的读数和其他不完整的读数都不取，下一次再读。
+   - 线程运行到被叫停，或根进程（pid 加起始时间，僵尸也算）消失为止，结束时置结束标志（S2D1-R-103）。
+   - 线程只读 `/proc`，不用 ptrace，不发信号。
+   - **采样的极限**：闭包 PASS 只表示没有观察到逃逸，不证明逃逸不存在。
+3. **决定 1 ④ 行**：加入“声明给某一家的扩展自有根”。这一项只有 pi 家的 `~/.pi-lens`，只对 pi 家的回合有效，与 ④ 一样排在 K0、K3 之后；`$HOME` 下不加别的目录。④ 的记录改为每个 (家, 路径, sha256) 一行，带 sha256、`deleted`、所属配置目录，以及进程表（pid、ppid、argv[0]、到 `attempts.pid` 的派生链）。记录放在 `observations.processes.user_config_derived.<家>`。每个被分类映像所在的进程都记录 ppid、argv[0] 和派生链。派生链不终止于 `attempts.pid` 时（扫描里缺父进程或成环），不当作完整的链，记为观察的问题 `process_observation`（S2D1-R-202）。
 4. **匿名可执行映射**：`/memfd:<name>` 按所属进程判定。作为某个进程的 exe 时 FAIL；在 K1 进程里时 FAIL，直到登记（移交表新增一行）；其他情况取所属进程 exe 的类别。
 5. **maps 的路径**：路径取 inode 之后的整段，含空格。` (deleted)` 单独记为 `deleted`；标为 deleted 的映像不做 realpath，也不按路径计算哈希，sha256 记为 `deleted: not hashed`。
+   - maps 按字节读取和解析，非 UTF-8 的路径与 memfd 名按字节保留（S2D1-R-200）。
+   - 读取出错时，只有进程已消失（ENOENT、ESRCH，或该 pid 已不是进程）才不记；其他错误记为 `process_observation`，不跳过。
+   - 不是绝对路径、或含 `.`/`..` 分量的路径，一律按 ⑥ K4b（S2D1-R-203）。
 6. **决定 2，E-live 的 PATH**：`<C'>/bin`、`<C'>/node/bin` 之后接继承的 PATH，但先去掉仓库自己的 `.hoh-dev/{venv,runtime/node,tooling}/bin`：
-   - 这三个目录按脚本所在仓库的根解析；去掉的是 realpath 等于其一的绝对条目，只针对这三个，不按模式匹配；
+   - 这三个目录按脚本所在仓库的根解析；脚本所在仓库是链接工作树时，还按它的主检出（`git rev-parse --path-format=absolute --git-common-dir` 的父目录）解析同样三个目录（S2D1-R-201）；
+   - 去掉的是 realpath 与其中之一精确相等的绝对条目，只针对这几个确切目录，不按模式匹配；
    - 其余条目原样按序保留；
-   - 去掉的条目按序记进 `agent-snapshot.json` 的 `path_removed`。
+   - 去掉的条目按序记进 `agent-snapshot.json` 的 `path_removed`；
+   - 去掉之后什么也不剩时，PATH 就是 `<C'>/bin:<C'>/node/bin`，末尾不接空条目（空条目即当前目录，S2D1-R-204）。
 7. **决定 6 第 7 项、判定表 detail、移交表**：按上述各条同步。移交表“用户配置派生的进程”一行写明 `~/.pi-lens` 的登记和 `ty` 的处理；新增一行“K1 进程里的匿名可执行映射”。
 
 ## E2′ 不再证明什么
@@ -61,8 +71,18 @@ E2′ 不再证明内核看到的 argv[1] 是 `<C'>/<implementation_relpath>`。
 
 E2′ 的每一条都是必要条件，每条单独不成立都有自己的测试。没有故障时 CancelRun 的定序与有故障时规则相同：产品事实无法定序时按“被取消覆盖”处理，并附说明。这在过去依据过时状态判为 AfterEnd 的情形下更严，不是放宽。
 
+唯一的例外是没有故障、驱动的 CancelRun 也没有留下 `run.cancel_requested` 事件的情形（S2D1-R-102）：例如 run 已经终态，命令被拒；或者请求失败。这时 CancelRun 没有取消任何东西，已结束且未被标记（`cancel_requested` 为 0）的 Attempt 按 AfterEnd 判定，并附说明。基线原本按观察到的 SETTLED/FAILED 也判为 AfterEnd；现在改按产品事实判定。未结束或已被标记的 Attempt 仍按“被覆盖”处理。
+
+修复轮 1 另外加了几道失败即关闭（fail-closed）的防线：
+- maps 读取出错且进程仍在时记为问题（S2D1-R-200）；
+- 派生链不终止于根时记为问题（S2D1-R-202）；
+- 含 `.`/`..` 的路径判 K4b（S2D1-R-203）；
+- 身份只从完整的参数区取（S2D1-R-101）。
+
+这些都只会让检查更严。
+
 ## 验证
 
-- 每一项先写测试，确认失败原因正确，再实现。测试名、红绿记录与变异见 `.hoh-dev/self-tests/m4t11/s2d1/items.md`。
+- 每一项先写测试，确认失败原因正确，再实现。测试名、红绿记录与变异见 `.hoh-dev/self-tests/m4t11/s2d1/items.md`，审查修复轮 1 的见 `.hoh-dev/self-tests/m4t11/s2d1/fix1/items.md`。
 - E2′ 读取的 `gate.jsonl` 由 DC-S2C-E2E 的端到端测试在产品真实写出的文件上核对，包括记录的路径、计划以及与驱动 stat 的一致性。
 - live 验证是 S2-d run 3（本 CR 之后、所有者处理 `ty` 之后）。在此之前，本 CR 只有自测，不是验收。

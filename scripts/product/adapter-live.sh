@@ -21,7 +21,7 @@
 # another: every live row FAIL, exit 1. The use lock (never
 # inherited by a scenario) is held from before the first verify until the verify after the last scenario. Then it records each agent's login status, and runs the
 # scenarios in E-live: PATH starts with <C'>/bin:<C'>/node/bin, then the inherited PATH without the repository's own
-# .hoh-dev/{venv,runtime/node,tooling}/bin entries (recorded as path_removed), the updaters switched off, the inherited PI_* (but
+# .hoh-dev/{venv,runtime/node,tooling}/bin entries, its main checkout's too in a linked worktree (recorded as path_removed), the updaters switched off, the inherited PI_* (but
 # PI_CODING_AGENT_DIR), CODEX_MANAGED_*, NODE_PATH, NODE_OPTIONS and LD_* removed, TMPDIR a short directory of its own
 # under ${XDG_CACHE_HOME:-$HOME/.cache}/hoh-live (adapter_live.py preflight: the steer companion's host socket fits).
 # adapter_live.py post then verifies the snapshot again (a change makes every live row FAIL), checks every session's
@@ -176,9 +176,11 @@ if [[ "$bound" == 1 ]]; then
   # tool directories (S2D2-RCA-002: bind recorded the entries it drops), its updaters off, the inherited names that would
   # redirect it removed (names only are recorded, in agent-snapshot.json), a TMPDIR of the check's own.
   for name in $removed; do unset "$name"; done
-  # The x keeps a trailing newline of the last entry, which the command substitution would strip.
+  # The x keeps a trailing newline of the last entry, which the command substitution would strip. Nothing left is
+  # nothing appended: an empty last entry would be the current directory (S2D1-R-204).
   elive_path="$(python3 scripts/product/adapter_live.py elive-path && printf x)"
-  export PATH="$snapshot/bin:$snapshot/node/bin:${elive_path%x}"
+  elive_path="${elive_path%x}"
+  export PATH="$snapshot/bin:$snapshot/node/bin${elive_path:+:$elive_path}"
   export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 PI_SKIP_VERSION_CHECK=1 PI_OFFLINE=1 PI_TELEMETRY=0
   # The TMPDIR is short and outside the evidence directory, whatever --out is (S2D-RCA-009): under the live base the
   # live tests' worlds use (XDG_CACHE_HOME, else HOME/.cache; never the system /tmp). Normal exit removes the exact
