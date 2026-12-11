@@ -10185,7 +10185,11 @@ class T10S1ControlObjects(unittest.TestCase):
     team.configured, has none); rule O, the objects the control Runs' own new events name by the product's fields
     (team.binding_blocked's probe_artifact_id and probe_sha256, crates/hoh-core/src/persistence/staffing.rs; resource.pinned's
     bundle_sha256, resources.rs) are counted apart from the artifacts readback and their ui_object_* rows from the
-    index digest. Synthetic stores of T10S1ReadbackExclusion; not the fixture, not the candidate host."""
+    index digest. Synthetic stores of T10S1ReadbackExclusion; not the fixture, not the candidate host. Fix round 4: an
+    unnamed object the size of a probe, with its ui_object_metadata row, is still the artifacts invariant and an
+    index-digest change (T10S1-R-501); a NULL artifact_id and a NULL object_sha256 stay when control objects exist
+    (T10S1-R-502); a team.binding_* event with probe_artifact_id set and probe_sha256 missing or null fails
+    control.objects.<id> (T10S1-R-503)."""
     maxDiff=None
     NOTICE=OutboxInvariants.NOTICE;write=OutboxInvariants.write;settle=OutboxInvariants.settle
     UI=T10S1ReadbackExclusion.UI;control=T10S1ReadbackExclusion.control;run_all=T10S1ReadbackExclusion.run_all
@@ -10381,5 +10385,99 @@ class T10S1ControlObjects(unittest.TestCase):
         self.event(db,30,'CTL','team.binding_blocked',{'probe_artifact_id':'0'*64+':nowhere','probe_sha256':'0'*64})
         (bad,_facts),_ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
         self.assertEqual(self.fields(bad),[('BACKFILL_INVARIANT','control.objects.'+'0'*64+':nowhere')])
+    def test_s1_fix4_an_object_the_size_of_a_probe_with_metadata_still_fails(self):
+        # T10S1-R-501 (rule O, no match by size): an object no control event names, whose byte size equals a probe
+        # object's and which has a ui_object_metadata row, is still BACKFILL_INVARIANT on the artifacts readback
+        # (rows, bytes, digest, artifacts_by_bytes, references) and still changes the index digest against the kill
+        # clone. Excluding ui_object_metadata by bytes, or artifacts by bytes, would hide it.
+        import candidate_readback
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db);self.control(db,seq=7);expected=self.named(project,db)
+        probe=self.PROBES[0]
+        extra=probe.replace(b'codex',b'c0dex',1)
+        self.assertEqual(len(extra),len(probe));self.assertNotEqual(extra,probe)
+        sha,path,size=self.put(project,extra);self.register(db,sha,path,size,metadata=True)
+        self.assertEqual(size,expected[0]['bytes']);self.assertEqual(size,60)
+        (bad,facts),ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+        got={b['field']:(b['expected'],b['actual']) for b in bad if b['field'].startswith(('artifacts','references'))}
+        self.assertEqual(got['artifacts.rows'],(1,2))
+        self.assertEqual(got[f'artifacts_by_bytes.{size}'],(None,1))
+        self.assertEqual(got[f'references.unreferenced_by_bytes.{size}'],(None,1))
+        self.assertEqual(got['artifacts.bytes'],(len(self.FIXTURE_OBJECT),len(self.FIXTURE_OBJECT)+size))
+        self.assertEqual({b['code'] for b in bad},{'BACKFILL_INVARIANT'})
+        self.assertEqual(sorted(got),sorted(['artifacts.bytes','artifacts.digest','artifacts.rows',
+            f'artifacts_by_bytes.{size}',f'references.unreferenced_by_bytes.{size}']))
+        self.assertEqual(facts['control']['objects'],expected)
+        kill_helper,kill_project,kill_db,kill_readback=self.store()
+        kill_before,_=candidate_readback.outbox_before(kill_helper,kill_db,kill_readback)
+        self.settle(kill_db)
+        (kill_bad,_kill_facts),kill_ix,_=self.run_all(kill_helper,kill_project,kill_db,kill_readback,kill_before)
+        self.assertEqual(kill_bad,[])
+        self.assertNotEqual(ix['digest'],kill_ix['digest'])
+        self.assertEqual(ix['tables']['ui_object_metadata']['rows'],kill_ix['tables']['ui_object_metadata']['rows']+1)
+        self.assertNotEqual(ix['tables']['ui_object_metadata']['sha256'],kill_ix['tables']['ui_object_metadata']['sha256'])
+    def test_s1_fix4_a_null_artifact_id_and_a_null_object_sha256_are_kept_with_control_objects(self):
+        # T10S1-R-502 (rule N at the two outside() sites the NULL-run_id test never reaches): with control objects,
+        # artifacts_by_bytes excludes by artifact_id and index_digest by object_sha256. Each NOT IN keeps a row whose
+        # column is NULL. artifact_id is a TEXT PRIMARY KEY without NOT NULL (001_initial.sql), so a NULL id is a real
+        # row; object_sha256 is NOT NULL in the product schema and NULL here only in this relaxed copy, to pin the
+        # statement. A bare NOT IN drops either row.
+        import candidate_readback
+        from unittest import mock
+        helper,project,db,_readback=self.store()
+        self.settle(db);self.control(db,seq=7);expected=self.named(project,db)
+        runs=frozenset({'CTL'});arts=frozenset(o['artifact_id'] for o in expected if o['artifact_id'])
+        self.assertTrue(arts)
+        objects=project/'.hoh/objects'
+        apart=candidate_readback.fixture_fields(helper,db,objects,self.H,mode='--readonly',control_runs=runs,
+                                                control_artifacts=arts)
+        ix_apart=candidate_readback.index_digest(helper,db,self.H,mode='--readonly',control_runs=runs)
+        data=b'null-id';sha,path,size=self.put(project,data)
+        self.assertNotIn(size,{o['bytes'] for o in expected})
+        self.write(db,"INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime) VALUES "
+                      f"(NULL,'{sha}','{path}',{size},'application/json')",
+                   "INSERT INTO ui_object_metadata(object_sha256,bytes) VALUES (NULL,1)")
+        seen=[];real=candidate_readback.select
+        def spy(h,d,sql,*a,**k):
+            seen.append(sql);return real(h,d,sql,*a,**k)
+        with mock.patch.object(candidate_readback,'select',spy):
+            now=candidate_readback.fixture_fields(helper,db,objects,self.H,mode='--readonly',control_runs=runs,
+                                                  control_artifacts=arts)
+            ix=candidate_readback.index_digest(helper,db,self.H,mode='--readonly',control_runs=runs)
+        self.assertEqual(now['artifacts']['rows'],apart['artifacts']['rows']+1)
+        self.assertNotIn(str(size),apart['artifacts_by_bytes'])
+        self.assertEqual(now['artifacts_by_bytes'].get(str(size)),1)
+        self.assertEqual(ix['tables']['ui_object_metadata']['rows'],ix_apart['tables']['ui_object_metadata']['rows']+1)
+        self.assertNotEqual(ix['tables']['ui_object_metadata']['sha256'],ix_apart['tables']['ui_object_metadata']['sha256'])
+        self.assertTrue(any('artifact_id IS NULL OR artifact_id NOT IN (' in s for s in seen))
+        self.assertTrue(any('object_sha256 IS NULL OR object_sha256 NOT IN (' in s for s in seen))
+        guarded=re.compile(r'\(([\w.]+) IS NULL OR \1 NOT IN \(')
+        for sql in seen:
+            if 'artifact_id NOT IN (' in sql or 'object_sha256 NOT IN (' in sql:
+                self.assertEqual(len(guarded.findall(sql)),sql.count('NOT IN ('),sql)
+    def test_s1_fix4_a_binding_event_without_probe_sha256_fails_control_objects(self):
+        # T10S1-R-503: a team.binding_* event with probe_artifact_id set and probe_sha256 missing or null must fail
+        # control.objects.<id> (docs/m4-fixture-verification.md: probe_sha256 equals that row's sha256). Skipping the
+        # claim when the field is absent leaves bad empty. The object stays listed: its row and file still match.
+        import candidate_readback
+        cases=(('team.binding_blocked','missing'),('team.binding_blocked','null'),
+               ('team.binding_change_pending','null'),('team.binding_fallback','missing'))
+        for kind,how in cases:
+            with self.subTest(kind=kind,how=how):
+                helper,project,db,readback=self.store()
+                before,_=candidate_readback.outbox_before(helper,db,readback)
+                self.settle(db);self.control(db,seq=7)
+                sha,path,size=self.put(project,f'{{"probe":"{kind}-{how}"}}'.encode())
+                artifact=self.register(db,sha,path,size)
+                payload={'probe_artifact_id':artifact}
+                if how=='null':payload['probe_sha256']=None
+                self.event(db,10,'CTL',kind,payload)
+                (bad,facts),_ix,_=self.run_all(helper,project,db,readback,before,control_runs=frozenset({'CTL'}))
+                self.assertEqual(self.fields(bad),[('BACKFILL_INVARIANT',f'control.objects.{artifact}')],(kind,how,bad))
+                claim=next(b for b in bad if b['field']==f'control.objects.{artifact}')
+                self.assertEqual(claim['expected'],{'seq':10,'sha256':None},(kind,how))
+                self.assertEqual(claim['actual'],sha,(kind,how))
+                self.assertEqual([o['artifact_id'] for o in facts['control']['objects']],[artifact],(kind,how))
 
 if __name__=='__main__':unittest.main()
