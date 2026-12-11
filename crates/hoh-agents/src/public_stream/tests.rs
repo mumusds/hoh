@@ -2592,3 +2592,118 @@ fn test_011_05_low10_t09r601_701_exact_byte_window_exercises_early_publication()
         }
     }
 }
+
+// T09R-600 / AC-011-05: provenance belongs to the marker bytes introduced by redaction, per segment.
+async fn low10_segment_flags(raw: &str, clean: &str, flags: &[bool]) {
+    for (mode, version) in [
+        (Mode::Claude, "2.1.318"),
+        (Mode::CodexExec, "0.166.0"),
+        (Mode::CodexAppServer, "0.166.0"),
+        (Mode::Pi, "1.6.0"),
+    ] {
+        for streaming in [false, true] {
+            if streaming && mode != Mode::CodexAppServer {
+                continue;
+            }
+            let mut normalizer = admitted_coalescing(mode, version);
+            let mut parts = Vec::new();
+            if streaming {
+                parts.extend(normalizer.feed(
+                    &json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":raw}}),
+                    0,
+                ));
+            }
+            let frame = match mode {
+                Mode::Claude => json!({"type":"assistant","uuid":"u","message":{
+                    "id":"m","content":[{"type":"text","text":raw}]}}),
+                Mode::CodexExec => json!({"type":"item.completed","item":{
+                    "id":"m","type":"agent_message","text":raw}}),
+                Mode::CodexAppServer => json!({"method":"item/completed","params":{"item":{
+                    "id":"m","type":"agentMessage","text":raw}}}),
+                Mode::Pi => json!({"type":"message_end","message":{
+                    "role":"assistant","responseId":"m","content":[{"type":"text","text":raw}]}}),
+            };
+            parts.extend(normalizer.feed(&frame, 1));
+            parts.extend(normalizer.flush());
+            let (sender, mut receiver) = channel(mode, &admission(mode, version));
+            let send = async move {
+                publish(&sender, parts)
+                    .await
+                    .expect("receiver drains every segment");
+            };
+            let receive = async {
+                let mut out = Vec::new();
+                while let Some(pending) = receiver.recv().await {
+                    receiver.loss.settled();
+                    if pending.part.kind == PublicKind::Message && !pending.part.text.is_empty() {
+                        out.push(pending.part);
+                    }
+                }
+                out
+            };
+            let ((), out) = tokio::join!(send, receive);
+            let joined: String = out.iter().map(|p| p.text.as_str()).collect();
+            assert!(
+                joined == clean,
+                "{mode:?}, streaming={streaming}: all text and marker bytes preserved"
+            );
+            let mut offset = 0;
+            for part in &out {
+                assert_eq!(
+                    part.first_offset, offset,
+                    "{mode:?}: contiguous UTF-8 byte offsets"
+                );
+                assert!(part.text.len() <= 1 << 20, "segment cap");
+                offset += part.text.len() as u64;
+            }
+            assert_eq!(
+                out.iter().map(|p| p.redacted).collect::<Vec<_>>(),
+                flags,
+                "{mode:?}, streaming={streaming}: only segments overlapping introduced marker bytes are redacted"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_011_05_low10_t09r600_marker_only_in_first_segment() {
+    let tail = "b\n".repeat(1 << 20);
+    low10_segment_flags(
+        &format!("password=synthetic\n{tail}"),
+        &format!("[redacted]\n{tail}"),
+        &[true, false, false],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_011_05_low10_t09r600_straddling_marker_flags_both_segments() {
+    let prefix = "a\n".repeat(((1 << 20) - 4) / 2);
+    let tail = "b\n".repeat(1 << 19);
+    low10_segment_flags(
+        &format!("{prefix}password=synthetic\n{tail}"),
+        &format!("{prefix}[redacted]\n{tail}"),
+        &[true, true, false],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_011_05_low10_t09r600_agent_literal_is_not_an_introduced_marker() {
+    let tail = "b\n".repeat(1 << 19);
+    low10_segment_flags(
+        &format!("[redacted]\n{tail}"),
+        &format!("[redacted]\n{tail}"),
+        &[false, false],
+    )
+    .await;
+    // The literal lies wholly in segment 2; segment 1 carries the only introduced marker.
+    let padding = format!("{}a", "a\n".repeat(((1 << 20) - "[redacted]\n".len()) / 2));
+    assert_eq!("[redacted]\n".len() + padding.len(), 1 << 20);
+    low10_segment_flags(
+        &format!("password=synthetic\n{padding}[redacted]\n{tail}"),
+        &format!("[redacted]\n{padding}[redacted]\n{tail}"),
+        &[true, false, false],
+    )
+    .await;
+}
