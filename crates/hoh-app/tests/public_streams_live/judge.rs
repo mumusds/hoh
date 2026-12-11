@@ -656,8 +656,20 @@ pub struct Classes {
 }
 
 impl Classes {
-    /// The class of `path` (already a realpath) in a turn of `agent`.
+    /// The class of `path` (already a realpath) in a turn of `agent`. A path that is not absolute, or that has a `.` or
+    /// `..` component, is no realpath: the component prefixes below could place it under a directory it is not in, so
+    /// it is K4b (S2D1-R-203; the kernel's paths and realpaths have neither).
     pub fn of(&self, agent: &str, path: &Path) -> ExeClass {
+        use std::os::unix::ffi::OsStrExt as _;
+        if !path.is_absolute()
+            || path
+                .as_os_str()
+                .as_bytes()
+                .split(|b| *b == b'/')
+                .any(|c| c == b"." || c == b"..")
+        {
+            return ExeClass::K4b;
+        }
         let under = |d: &Path| path.starts_with(d);
         if under(&self.snapshot) {
             return ExeClass::K1;
@@ -785,16 +797,17 @@ pub fn image_name(link: &Path) -> Mapped {
 }
 
 /// The executable mappings with a path of a `/proc/<pid>/maps` text (permissions with `x`): the path is the whole field
-/// after the inode, spaces included, and the kernel's ` (deleted)` mark is `deleted` (S2D2-RCA-010).
+/// after the inode, spaces included, and the kernel's ` (deleted)` mark is `deleted` (S2D2-RCA-010). The text is the
+/// kernel's bytes: a path that is no UTF-8 is built from its bytes, and no line hides the others (S2D1-R-200).
 pub fn executable_maps(maps: impl AsRef<[u8]>) -> Vec<Mapped> {
-    let Ok(maps) = std::str::from_utf8(maps.as_ref()) else {
-        return Vec::new();
-    };
+    use std::os::unix::ffi::OsStrExt as _;
     let mut out: Vec<Mapped> = maps
-        .lines()
+        .as_ref()
+        .split(|b| *b == b'\n')
         .filter_map(|line| {
             let (fields, path) = leading_fields(line, 5)?;
-            (fields[1].contains('x') && path.starts_with('/')).then(|| image_name(Path::new(path)))
+            (fields[1].contains(&b'x') && path.starts_with(b"/"))
+                .then(|| image_name(Path::new(std::ffi::OsStr::from_bytes(path))))
         })
         .collect();
     out.sort();
@@ -804,19 +817,22 @@ pub fn executable_maps(maps: impl AsRef<[u8]>) -> Vec<Mapped> {
 
 /// The first `n` space-separated fields of a maps line (address, permissions, offset, device, inode) and the rest of the
 /// line after the spaces that follow them (the path field, empty when there is none).
-fn leading_fields(line: &str, n: usize) -> Option<(Vec<&str>, &str)> {
+fn leading_fields(line: &[u8], n: usize) -> Option<(Vec<&[u8]>, &[u8])> {
+    fn after_spaces(s: &[u8]) -> &[u8] {
+        &s[s.iter().position(|b| *b != b' ').unwrap_or(s.len())..]
+    }
     let mut rest = line;
     let mut fields = Vec::with_capacity(n);
     for _ in 0..n {
-        rest = rest.trim_start_matches(' ');
-        let end = rest.find(' ').unwrap_or(rest.len());
+        rest = after_spaces(rest);
+        let end = rest.iter().position(|b| *b == b' ').unwrap_or(rest.len());
         if end == 0 {
             return None;
         }
         fields.push(&rest[..end]);
         rest = &rest[end..];
     }
-    Some((fields, rest.trim_start_matches(' ')))
+    Some((fields, after_spaces(rest)))
 }
 
 /// Decision 5: a session's `cli_version` is the snapshot's `version_line` or its `semver`, byte for byte.
