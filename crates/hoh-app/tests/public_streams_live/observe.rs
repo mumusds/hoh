@@ -297,8 +297,13 @@ impl Observation {
         {
             return;
         }
+        self.exec_identity(Identity::read(root, image.path, "watcher"));
+    }
+
+    /// The exec-time read's identity of the root's first K1 exe.
+    fn exec_identity(&mut self, identity: Identity) {
         self.k1_seen = true;
-        self.identity = Some(Identity::read(root, image.path, "watcher"));
+        self.identity = Some(identity);
     }
 
     /// Decision 1's verdict inputs: K0/K3/K4b executable mappings, no sample, no K1 exe, the implementation identity
@@ -1484,6 +1489,32 @@ mod tests {
         assert_eq!(
             (identity.by, identity.pid, identity.exe.as_path()),
             ("watcher", pid, Path::new("/usr/bin/perl"))
+        );
+        assert!(o.k1_seen);
+    }
+
+    /// S2D2-RCA-001 (slot3's repeat 10: an identity with no argv[1]): right after an execve the kernel shows the new exe
+    /// before it has set the new argument area, so `/proc/<pid>/cmdline` reads empty for a moment; the exec-time read
+    /// takes no identity then and reads again.
+    #[test]
+    fn s2d1_001_the_exec_time_read_takes_no_identity_from_an_empty_cmdline() {
+        let identity = |cmdline: &[u8]| Identity {
+            by: "watcher",
+            pid: 7,
+            start: Some(9),
+            exe: PathBuf::from("/s/snap-1/node/bin/node"),
+            cmdline: cmdline.to_vec(),
+        };
+        let mut o = Observation {
+            exec_time: true,
+            ..Observation::default()
+        };
+        o.exec_identity(identity(b""));
+        assert_eq!((o.identity.is_none(), o.k1_seen), (true, false));
+        o.exec_identity(identity(b"/s/snap-1/node/bin/node\0/s/snap-1/pi/cli.js\0"));
+        assert_eq!(
+            o.identity,
+            Some(identity(b"/s/snap-1/node/bin/node\0/s/snap-1/pi/cli.js\0"))
         );
         assert!(o.k1_seen);
     }
