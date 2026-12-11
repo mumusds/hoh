@@ -6,7 +6,11 @@
 pub(crate) mod click;
 pub(super) mod keybindings;
 pub(crate) mod paste;
+#[allow(dead_code)]
+pub(crate) mod s3a;
 pub(crate) mod sgr;
+#[allow(dead_code)]
+pub(crate) mod stream;
 pub(crate) mod tmux;
 pub(crate) mod transport;
 
@@ -34,6 +38,9 @@ struct Fixture {
     _team: Arc<Team>,
     world: World,
     run: String,
+    /// Set by [`Fixture::s3a`]: a second run in the same project, left INCOMPLETE.
+    #[allow(dead_code)]
+    run_b: String,
     attempt: Vec<Value>,
     commands: Vec<Value>,
 }
@@ -55,16 +62,44 @@ impl Fixture {
     }
 
     fn with_ui(ui: &str) -> R<Self> {
+        Self::start(ui, false)
+    }
+
+    /// TEST-016-01: Run A RUNNING, Run B INCOMPLETE, mouse off, ASCII icons.
+    #[allow(dead_code)]
+    fn s3a() -> R<Self> {
+        Self::start("[ui]\nmouse = false\nicons = \"ascii\"\n", true)
+    }
+
+    fn start(ui: &str, second_incomplete: bool) -> R<Self> {
         transport::enforce_if_matrix();
         // Parent is TMPDIR when the shell sets it (docs/24: do not hardcode a home path).
         let dir = tempfile::Builder::new().prefix("m4t07-s3b-").tempdir()?;
         let world = World::in_directory(dir, "p")?;
         world.configure(&world::TEAM, ui)?;
         world.commit_project(&world::fixture_spec())?;
+        let primary = Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen = primary.clone();
         let team = Team::holding(
-            |turn| {
+            move |turn| {
                 if turn.state != "CREATED" {
                     return Vec::new();
+                }
+                let mut slot = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let is_first = match slot.as_deref() {
+                    None => {
+                        *slot = Some(turn.run_id.clone());
+                        true
+                    }
+                    Some(id) => id == turn.run_id,
+                };
+                drop(slot);
+                // A2: B is started and staffed before A. The writer slot is 1, and the
+                // scripted commander gets a turn only after staff, so B's CREATED turn
+                // ends INCOMPLETE before A is staffed. A later turn would wait behind
+                // A's developer.
+                if second_incomplete && is_first {
+                    return vec![world::transition("INCOMPLETE")];
                 }
                 let mut steps = vec![json!({"kind":"record_assumption",
                     "statement":"fixture 默认：沿用项目已批准的规格，不另作假设",
@@ -91,22 +126,38 @@ impl Fixture {
             _team: team,
             world,
             run: String::new(),
+            run_b: String::new(),
             attempt: Vec::new(),
             commands: Vec::new(),
         };
         fixture.world.seed_spec()?;
-        let (status, body) = fixture.runtime.block_on(world::exchange(
-            fixture.host.as_ref().ok_or("host")?,
-            "POST",
-            "/v1/commands",
-            Some(
-                &json!({"schema_version":"1.0","command_id":"s1-start","idempotency_key":"s1-start",
-                "expected_revision":0,"kind":"StartRun","run_id":null,
-                "payload":{"goal":"S1 keyboard fixture","mode":"BUILD","interactive":true}}),
-            ),
-        ))?;
-        assert_eq!(status, 202, "{body}");
-        fixture.run = body["run_id"].as_str().ok_or("run_id")?.to_owned();
+        if second_incomplete {
+            fixture.run_b = fixture.start_run("s3a-b-start", "S3a-B-only")?;
+            // The scripted host gives the Commander a turn only after the run is staffed.
+            fixture.world.staff(&fixture.run_b)?;
+            fixture.world.wait(
+                &format!(
+                    "SELECT state FROM runs WHERE run_id={}",
+                    quote(&fixture.run_b)
+                ),
+                "INCOMPLETE",
+                WAIT,
+            )?;
+            fixture.run = fixture.start_run("s1-start", "S1 keyboard fixture")?;
+        } else {
+            let (status, body) = fixture.runtime.block_on(world::exchange(
+                fixture.host.as_ref().ok_or("host")?,
+                "POST",
+                "/v1/commands",
+                Some(
+                    &json!({"schema_version":"1.0","command_id":"s1-start","idempotency_key":"s1-start",
+                    "expected_revision":0,"kind":"StartRun","run_id":null,
+                    "payload":{"goal":"S1 keyboard fixture","mode":"BUILD","interactive":true}}),
+                ),
+            ))?;
+            assert_eq!(status, 202, "{body}");
+            fixture.run = body["run_id"].as_str().ok_or("run_id")?.to_owned();
+        }
         fixture.world.staff(&fixture.run)?;
         fixture.world.wait(&format!(
             "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id=a.task_id WHERE t.run_id={} AND t.role='developer' AND a.state='RUNNING'",
@@ -115,6 +166,38 @@ impl Fixture {
         fixture.commands = fixture.command_rows()?;
         fixture.untouched()?;
         Ok(fixture)
+    }
+
+    /// StartRun for a new run. One retry on 409 uses the body's current_revision.
+    fn start_run(&self, command_id: &str, goal: &str) -> R<String> {
+        let mut revision = 0_i64;
+        for _ in 0..2 {
+            let (status, body) = self.runtime.block_on(world::exchange(
+                self.host.as_ref().ok_or("host")?,
+                "POST",
+                "/v1/commands",
+                Some(&json!({
+                    "schema_version": "1.0",
+                    "command_id": command_id,
+                    "idempotency_key": command_id,
+                    "expected_revision": revision,
+                    "kind": "StartRun",
+                    "run_id": null,
+                    "payload": {"goal": goal, "mode": "BUILD", "interactive": true}
+                })),
+            ))?;
+            if status == 202 {
+                return Ok(body["run_id"].as_str().ok_or("run_id")?.to_owned());
+            }
+            if status == 409 {
+                revision = body["current_revision"]
+                    .as_i64()
+                    .ok_or_else(|| format!("StartRun 409 without current_revision: {body}"))?;
+                continue;
+            }
+            return Err(format!("StartRun {status}: {body}").into());
+        }
+        Err("StartRun still conflicting".into())
     }
 
     fn attempt_rows(&self) -> R<Vec<Value>> {
@@ -167,6 +250,11 @@ impl Fixture {
         Client::open(&self.world, &self.run, label)
     }
 
+    #[allow(dead_code)]
+    fn open_s3a(&self, label: &str) -> R<Client> {
+        Client::open_s3a(&self.world, &self.run, label)
+    }
+
     fn sent(&self, text: &str, count: usize) -> R {
         self.world
             .wait(
@@ -209,7 +297,21 @@ impl Client {
         label: &str,
         tap: Option<&std::path::Path>,
     ) -> R<Self> {
-        let pty = Pty::new(ROWS, COLS)?;
+        Self::open_in(world, run, label, tap, ROWS, COLS, &[])
+    }
+
+    /// `extra` is added to the application's environment (S3a passes NO_COLOR). Below 100 columns
+    /// the top bar clips the run id, so the ready needle is its first eight characters.
+    fn open_in(
+        world: &World,
+        run: &str,
+        label: &str,
+        tap: Option<&std::path::Path>,
+        rows: u16,
+        cols: u16,
+        extra: &[(&str, &str)],
+    ) -> R<Self> {
+        let pty = Pty::new(rows, cols)?;
         let baseline = pty.stty()?;
         let draft = world.root().join(format!("{label}.draft.json"));
         let bound = world.root().join(format!("{label}.commands.jsonl"));
@@ -227,6 +329,7 @@ impl Client {
                 trace: &trace,
                 tap,
             },
+            extra,
         )?;
         let child_start =
             hoh_agents::identity::start_id(launched.child.0.id())?.ok_or("outer start time")?;
@@ -245,9 +348,22 @@ impl Client {
             status_file: launched.status_file,
             supervision: launched.supervision,
         };
-        client.pty.wait_for(&format!("run {run}"), 0, WAIT)?;
+        let needle = if cols >= 100 {
+            format!("run {run}")
+        } else {
+            format!("run {}", &run[..run.len().min(8)])
+        };
+        client.pty.wait_for(&needle, 0, WAIT).map_err(|error| {
+            let screen = pty::snapshot(&client.pty.output(), rows, cols).unwrap_or_default();
+            format!("{error}\n{screen}")
+        })?;
         client.fence()?;
         Ok(client)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn open_s3a(world: &World, run: &str, label: &str) -> R<Self> {
+        Self::open_in(world, run, label, None, 32, 80, &[("NO_COLOR", "1")])
     }
 }
 

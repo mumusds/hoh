@@ -520,3 +520,292 @@ fn s1_204_statusline_committed_warning_applies_the_saved_statusline() {
     );
     assert_eq!(app.statusline, "minimal");
 }
+
+fn seeded() -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix("t08s3a-client-")
+        .tempdir()
+        .unwrap();
+    std::fs::create_dir(dir.path().join(".hoh")).unwrap();
+    std::fs::write(
+        dir.path().join(hoh_core::config::FILE),
+        "config_version = \"1.0\"\n# keep me\n[team.developer]\nmodel = \"kept-model\"\n[ui]\nmouse = false\nmode_cycle = ['BUILD', 'PLAN']\n[budget]\nmax_iterations = 7\n",
+    )
+    .unwrap();
+    dir
+}
+
+fn kb(action: &str, scope: &str, key: &str) -> hoh_core::config::Keybinding {
+    hoh_core::config::Keybinding {
+        action: action.into(),
+        scope: scope.into(),
+        key: key.into(),
+    }
+}
+
+fn binding_rows(map: &crate::keymap::Keymap) -> Vec<(String, String, String)> {
+    map.effective_bindings()
+        .iter()
+        .map(|binding| {
+            (
+                binding.action.clone(),
+                binding.scope.as_str().to_owned(),
+                binding.key.canonical_name(),
+            )
+        })
+        .collect()
+}
+
+/// One refused `update_keybindings`. The effective map and the file bytes stay as they were.
+fn refuse(
+    dir: &std::path::Path,
+    app: &App,
+    bindings: &[hoh_core::config::Keybinding],
+) -> crate::keymap::KeymapError {
+    let before_map = app.keymap.clone();
+    let before_rows = binding_rows(&app.keymap);
+    let path = dir.join(hoh_core::config::FILE);
+    let before_bytes = std::fs::read(&path).unwrap();
+    let err = match hoh_core::config::ui_save::update_keybindings(dir, bindings, |bindings| {
+        app.keymap.validate_overrides(bindings).map(|_| ())
+    }) {
+        Err(hoh_core::config::ui_save::UiSaveError::InvalidKeymap(err)) => err,
+        other => panic!("expected InvalidKeymap, got {other:?}"),
+    };
+    assert_eq!(app.keymap, before_map);
+    assert_eq!(binding_rows(&app.keymap), before_rows);
+    assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+    err
+}
+
+fn save_ok(dir: &std::path::Path, app: &App, bindings: &[hoh_core::config::Keybinding]) {
+    hoh_core::config::ui_save::update_keybindings(dir, bindings, |bindings| {
+        app.keymap.validate_overrides(bindings).map(|_| ())
+    })
+    .unwrap_or_else(|err| panic!("legal save refused: {err}"));
+    let reloaded = App::open(dir);
+    assert!(
+        reloaded.configuration_error.is_none(),
+        "{:?}",
+        reloaded.configuration_error
+    );
+    let expected = super::super::actions::keymap(bindings).expect("legal table");
+    assert_eq!(binding_rows(&reloaded.keymap), binding_rows(&expected));
+    let text = std::fs::read_to_string(dir.join(hoh_core::config::FILE)).unwrap();
+    assert!(text.contains("# keep me"), "{text}");
+    assert!(text.contains("kept-model"), "{text}");
+    assert!(text.contains("max_iterations = 7"), "{text}");
+}
+
+#[test]
+fn test_016_02_same_scope_same_key_is_refused_and_the_save_is_wholly_rejected() {
+    let dir = seeded();
+    let app = App::open(dir.path());
+    let err = refuse(
+        dir.path(),
+        &app,
+        &[kb("list.search", "list", "c"), kb("help", "list", "c")],
+    );
+    let details = err.details_json();
+    assert_eq!(details["a"]["action"], "list.search");
+    assert_eq!(details["a"]["scope"], "list");
+    assert_eq!(details["a"]["key"], "c");
+    assert_eq!(details["b"]["action"], "help");
+    assert_eq!(details["b"]["scope"], "list");
+    assert_eq!(details["b"]["key"], "c");
+}
+
+#[test]
+fn test_016_02_global_overlapping_editor_is_refused_and_the_save_is_wholly_rejected() {
+    let dir = seeded();
+    let app = App::open(dir.path());
+    let err = refuse(
+        dir.path(),
+        &app,
+        &[kb("history.search", "editor", "Ctrl+P")],
+    );
+    let details = err.details_json();
+    assert_eq!(details["a"]["action"], "palette.open");
+    assert_eq!(details["a"]["scope"], "global");
+    assert_eq!(details["a"]["key"], "Ctrl+P");
+    assert_eq!(details["b"]["action"], "history.search");
+    assert_eq!(details["b"]["scope"], "editor");
+    assert_eq!(details["b"]["key"], "Ctrl+P");
+}
+
+#[test]
+fn test_016_02_unknown_key_action_and_scope_are_refused_with_exact_details() {
+    let dir = seeded();
+    let app = App::open(dir.path());
+    let unknown_key = refuse(dir.path(), &app, &[kb("help", "list", "F99")]).details_json();
+    assert_eq!(unknown_key["kind"], "unknown_key");
+    assert_eq!(unknown_key["action"], "help");
+    assert_eq!(unknown_key["scope"], "list");
+    assert_eq!(unknown_key["key"], "F99");
+    assert!(
+        unknown_key["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("unknown key \"F99\"")),
+        "{unknown_key}"
+    );
+    let unknown_action =
+        refuse(dir.path(), &app, &[kb("not.an.action", "list", "c")]).details_json();
+    assert_eq!(unknown_action["kind"], "unknown_action");
+    assert_eq!(unknown_action["action"], "not.an.action");
+    assert_eq!(unknown_action["scope"], "list");
+    assert_eq!(unknown_action["key"], "c");
+    let unknown_scope = refuse(dir.path(), &app, &[kb("help", "sidebar", "c")]).details_json();
+    assert_eq!(unknown_scope["kind"], "unknown_scope");
+    assert_eq!(unknown_scope["action"], "help");
+    assert_eq!(unknown_scope["scope"], "sidebar");
+    assert_eq!(unknown_scope["key"], "c");
+}
+
+#[test]
+fn test_016_02_reserved_keys_are_refused_in_every_scope() {
+    let dir = seeded();
+    let app = App::open(dir.path());
+    for key in ["Ctrl+C", "Esc", "Enter", "Ctrl+J"] {
+        for scope in ["global", "editor", "list", "dialog"] {
+            let details = refuse(dir.path(), &app, &[kb("help", scope, key)]).details_json();
+            assert_eq!(details["kind"], "reserved_key", "{key} {scope}: {details}");
+            assert_eq!(details["action"], "help", "{details}");
+            assert_eq!(details["scope"], scope, "{details}");
+            assert_eq!(details["key"], key, "{details}");
+        }
+    }
+}
+
+#[test]
+fn test_016_02_editor_and_list_may_share_a_key_and_ctrl_o_rebind_is_allowed() {
+    let shared = seeded();
+    let app = App::open(shared.path());
+    save_ok(
+        shared.path(),
+        &app,
+        &[
+            kb("list.search", "list", "Ctrl+K"),
+            kb("history.search", "editor", "Ctrl+K"),
+        ],
+    );
+    let rebound = seeded();
+    let app = App::open(rebound.path());
+    save_ok(
+        rebound.path(),
+        &app,
+        &[kb("palette.open", "global", "Ctrl+O")],
+    );
+}
+
+#[test]
+fn test_016_02_a_map_with_no_palette_entry_is_refused() {
+    let dir = seeded();
+    let app = App::open(dir.path());
+    let details = refuse(dir.path(), &app, &[kb("palette.open", "list", "Ctrl+O")]).details_json();
+    assert_eq!(details["kind"], "missing_palette_global_key");
+    assert_eq!(details["action"], "palette.open");
+    assert_eq!(details["scope"], "global");
+    assert!(details.get("key").is_none(), "{details}");
+}
+
+#[test]
+fn test_016_02_every_default_action_is_reachable_from_the_palette() {
+    let dir = seeded();
+    let mut failures = Vec::new();
+    for (index, action) in ACTIONS.iter().copied().enumerate() {
+        let mut app = App::open(dir.path());
+        // A1: each palette action is observed where it has an effect. AnchorNext
+        // pins and advances only on an attached run that already has a resolved
+        // block. Skipping the action leaves the anchor unpinned at offset 0.
+        if matches!(action, Action::AnchorNext) {
+            app.attach("R-anchor", "RUNNING");
+            assert!(
+                app.event(&serde_json::json!({
+                    "seq": 4,
+                    "project_id": "proj-anchor",
+                    "kind": "public.activity",
+                    "payload": {"block_id": "attempt-1/public/activity/turn"}
+                })),
+                "the block event was not folded"
+            );
+            assert!(
+                !app.anchor_pinned && app.anchor_offset == 0,
+                "the fixture must not pin before AnchorNext"
+            );
+        }
+        let label = action.spec().label;
+        app.key(ctrl('p'));
+        for _ in 0..index {
+            app.key(key(KeyCode::Down));
+        }
+        let shown = screen(&app, 120, 40).join("\n");
+        let marker = format!("> {label} ");
+        if !shown.contains(&marker) {
+            failures.push(format!("{label}: palette row missing:\n{shown}"));
+            continue;
+        }
+        let before_mode = app.mode().to_owned();
+        app.key(key(KeyCode::Enter));
+        let requests = app.take_requests();
+        if !requests.is_empty() {
+            failures.push(format!("{label}: queued {requests:?}"));
+        }
+        let ran = match action {
+            Action::Timeline => app.timeline_active(),
+            Action::Workspace => app.view == View::Workspace && !app.split,
+            Action::Team => app.stack.contains(&Layer::Team),
+            Action::Focus | Action::FocusSession => app.stack.contains(&Layer::Focus),
+            Action::Split => app.split,
+            Action::Status => app.status_page,
+            Action::TeamSummary => app.team_collapsed,
+            Action::BaselineDetail => app.stack.contains(&Layer::Baseline),
+            Action::TaskDrawer => drawer_refused(&app, DrawerKind::Task),
+            Action::IssueDrawer => drawer_refused(&app, DrawerKind::Issue),
+            Action::EvidenceDrawer => drawer_refused(&app, DrawerKind::Evidence),
+            Action::StatuslineCycle => app.statusline == "custom",
+            Action::PaletteOpen => app.palette.is_some(),
+            Action::KeybindingsEdit => {
+                app.binding_dialog.is_some()
+                    && screen(&app, 120, 40).join("\n").contains("键位设置")
+            }
+            Action::KeybindingsReset => screen(&app, 120, 40).join("\n").contains("键位已保存"),
+            Action::ModeCycle => app.mode() != before_mode,
+            Action::HistorySearch => app.search.is_some(),
+            Action::AnchorNext => {
+                app.anchor_pinned
+                    && app.anchor_offset == 1
+                    && app.anchor_identity.as_deref() == Some("attempt-1/public/activity/turn")
+                    && screen(&app, 120, 40)
+                        .join("\n")
+                        .contains("锚 attempt-1/public/activity/turn/1")
+            }
+            Action::ListSearch => {
+                app.stack.contains(&Layer::ListSearch)
+                    && screen(&app, 120, 40).join("\n").contains("列表搜索")
+            }
+            Action::Help => !app.exchanges.is_empty(),
+            Action::FocusNext => app.stack.contains(&Layer::Body),
+        };
+        if !ran {
+            failures.push(format!(
+                "{label}: Enter did not run it:\n{}",
+                screen(&app, 120, 40).join("\n")
+            ));
+        }
+        if !matches!(action, Action::PaletteOpen) && app.palette.is_some() {
+            failures.push(format!("{label}: palette stayed open"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+fn drawer_refused(app: &App, kind: DrawerKind) -> bool {
+    app.pending_drawer_read.is_none()
+        && app.drawer.as_ref().is_some_and(|drawer| {
+            drawer.read.kind == kind
+                && drawer.page.as_ref().is_some_and(|page| {
+                    page.as_ref()
+                        .is_err_and(|error| error.contains("没有附着的 Run"))
+                })
+        })
+}

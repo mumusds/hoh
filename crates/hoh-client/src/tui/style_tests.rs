@@ -1245,6 +1245,58 @@ fn test_016_04_g_cut_rows_keep_to_the_frame_and_to_ascii() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// TEST-016-04 (h): Timeline's navigation hint is an icon plus a label. ASCII draws `Up/Down` and
+/// `-`; the colour set still draws `↑↓`. Entered through the real palette, not a test-only helper,
+/// and not one of the frames (a)–(g) already cover.
+#[test]
+fn test_016_04_h_timeline_ascii_nav_has_icon_and_label() {
+    let dir = tempfile::Builder::new()
+        .prefix("t08s3a-style-")
+        .tempdir()
+        .unwrap();
+    let row = super::actions::ACTIONS
+        .iter()
+        .position(|action| *action == super::actions::Action::Timeline)
+        .expect("timeline row");
+    let mut failures = Vec::new();
+    for width in WIDTHS {
+        let mut app = attached(dir.path(), PLAIN);
+        palette(&mut app, row);
+        if !app.timeline_active() {
+            failures.push(format!("width {width}: palette did not enter Timeline"));
+            continue;
+        }
+        let shot = shoot(&app, "timeline-ascii", PLAIN, width);
+        let Some(hint) = shot
+            .rows()
+            .into_iter()
+            .find(|line| line.contains("Up/Down 选择"))
+        else {
+            failures.push(format!(
+                "width {width}: no row contains Up/Down 选择:\n{}",
+                shot.rows().join("\n")
+            ));
+            continue;
+        };
+        if !hint.contains("- Esc 工作区") {
+            failures.push(format!("width {width}: {hint:?}"));
+        }
+        if hint.contains('↑') || hint.contains('·') {
+            failures.push(format!("width {width}: ascii hint drew a glyph: {hint:?}"));
+        }
+    }
+    let mut app = attached(dir.path(), COLOUR);
+    palette(&mut app, row);
+    let colour = shoot(&app, "timeline-colour", COLOUR, 80);
+    if !colour.rows().iter().any(|line| line.contains("↑↓ 选择")) {
+        failures.push(format!(
+            "colour frame has no ↑↓ 选择:\n{}",
+            colour.rows().join("\n")
+        ));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// The Chinese UI copy's characters: CJK ideographs, CJK symbols and punctuation, fullwidth forms.
 fn chinese_text(c: char) -> bool {
     matches!(u32::from(c), 0x4E00..=0x9FFF | 0x3000..=0x303F | 0xFF00..=0xFFEF)

@@ -936,15 +936,27 @@ pub(super) struct LaunchPaths<'a> {
     pub tap: Option<&'a Path>,
 }
 
-pub(super) fn launch(world: &World, pty: &Pty, run: &str, paths: LaunchPaths<'_>) -> R<Launched> {
+pub(super) fn launch(
+    world: &World,
+    pty: &Pty,
+    run: &str,
+    paths: LaunchPaths<'_>,
+    extra: &[(&str, &str)],
+) -> R<Launched> {
     let kind = ACTIVE.with(|k| k.get());
     if matches!(kind, Kind::Direct) {
-        return launch_direct(world, pty, run, paths);
+        return launch_direct(world, pty, run, paths, extra);
     }
-    launch_wrapped(kind, world, pty, run, paths)
+    launch_wrapped(kind, world, pty, run, paths, extra)
 }
 
-fn launch_direct(world: &World, pty: &Pty, run: &str, paths: LaunchPaths<'_>) -> R<Launched> {
+fn launch_direct(
+    world: &World,
+    pty: &Pty,
+    run: &str,
+    paths: LaunchPaths<'_>,
+    extra: &[(&str, &str)],
+) -> R<Launched> {
     let pidfile = world.root().join(format!("{}.pid", paths.label));
     let mut more: Vec<(String, std::ffi::OsString)> = vec![
         ("HOH_PIDFILE".into(), pidfile.as_os_str().to_owned()),
@@ -954,6 +966,9 @@ fn launch_direct(world: &World, pty: &Pty, run: &str, paths: LaunchPaths<'_>) ->
     ];
     for (k, v) in debug_env(paths.draft, paths.bound, paths.keys, paths.trace) {
         more.push((k, std::ffi::OsString::from(v)));
+    }
+    for (k, v) in extra {
+        more.push(((*k).to_owned(), std::ffi::OsString::from(*v)));
     }
     let refs: Vec<(&str, &std::ffi::OsStr)> = more
         .iter()
@@ -987,6 +1002,7 @@ fn launch_wrapped(
     pty: &Pty,
     run: &str,
     paths: LaunchPaths<'_>,
+    extra: &[(&str, &str)],
 ) -> R<Launched> {
     let mut sup = Supervision {
         temp: OwnedTemp::new()?,
@@ -1011,6 +1027,9 @@ fn launch_wrapped(
         return Err("a pane tap needs a tmux path".into());
     }
     env.extend(debug_env(draft, bound, keys, trace));
+    for (k, v) in extra {
+        env.push(((*k).to_owned(), (*v).to_owned()));
+    }
     if !kind.tmux() {
         env.push(("TERM".into(), "xterm-256color".into()));
     }

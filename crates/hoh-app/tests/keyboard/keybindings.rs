@@ -175,6 +175,14 @@ pub(crate) fn test_016_03_keys_completion_focus_save_restart_restore() -> R {
     let palette = shown(&client)?;
     assert!(palette.contains("命令面板") && palette.contains("Ctrl+O"));
     client.escaped()?;
+    // TEST-016-03 tail (Q7, A2): one Ctrl+F opens list search. list.search is
+    // list-scoped, so focus the list first (the same Tab this test already uses)
+    // and press Ctrl+F once. Tab then Ctrl+F is the accepted fallback.
+    client.send(b"\t")?;
+    assert!(shown(&client)?.contains("焦点 list"), "{}", shown(&client)?);
+    client.send(b"\x06")?;
+    assert!(shown(&client)?.contains("列表搜索"), "{}", shown(&client)?);
+    client.escaped()?;
     client.no_bound_commands()?;
     fixture.untouched()?;
     choose(&mut client, b"\x0f", "恢复默认键位")?;
