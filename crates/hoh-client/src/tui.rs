@@ -1723,10 +1723,14 @@ fn pump_blocks(
     }
     for job in app.take_block_jobs() {
         let (done, run) = (done.clone(), run.clone());
+        // A job that panics still answers, as a failure, and frees its slot (S5AMEM-R-104).
+        let panicked = job.panicked();
         queue.submit(
             job.tag().generation,
             Box::new(move || {
-                let _ = done.send(run(job));
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)))
+                    .unwrap_or(panicked);
+                let _ = done.send(answer);
             }),
         );
         changed = true;

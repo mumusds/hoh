@@ -3,7 +3,7 @@
 //! keyboard actions go through the action registry, the clicks through S3c's routing table, and the bodies through
 //! the S2 bounded list over a fake segment source (fixture, no host). `s5a_*` are the slice's self-tests;
 //! `test_012_04_app_sequence_*` is TEST-012-04's App-level case. No test_012_01_* or test_012_03_* name here (F17).
-use super::blocks::{Job, JobDone, Need, Piece, SegmentFetch};
+use super::blocks::{InlineRef, Job, JobDone, Need, Piece, SegmentFetch, Source};
 use super::*;
 use crate::artifact::BodySegment;
 use crate::block_action::{ActionLayer, BlockKind};
@@ -113,10 +113,78 @@ fn workspace(dir: &std::path::Path) -> (App, Arc<Fake>) {
     (app, fake)
 }
 
+thread_local! {
+    /// Every event [`event`] gave the App on this test's thread: a copy job's references are read back from them, as
+    /// the host's events give them (DC-T05S5A-MEM R-110 c).
+    static EVENTS: std::cell::RefCell<Vec<serde_json::Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn event(app: &mut App, seq: i64, kind: &str, payload: serde_json::Value) {
-    app.event(
-        &json!({"seq": seq, "project_id": "p1", "run_id": "R", "kind": kind, "payload": payload}),
+    let event =
+        json!({"seq": seq, "project_id": "p1", "run_id": "R", "kind": kind, "payload": payload});
+    EVENTS.with(|events| events.borrow_mut().push(event.clone()));
+    app.event(&event);
+}
+
+/// The text a copy job's inline reference names, read back from the test's own events (a task row: the harness's own
+/// row, as `answer_jobs` resolves it), with the reference's first_offset, length and sha256 checked against it
+/// (DC-T05S5A-MEM R-110 c).
+fn referenced_text(block_id: &str, inline: &InlineRef) -> String {
+    use sha2::Digest as _;
+    let text = match &inline.source {
+        Source::Part { seq, .. } | Source::Payload { seq, .. } => {
+            let event = EVENTS
+                .with(|events| {
+                    events
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|e| {
+                            e["seq"].as_u64() == Some(*seq)
+                                && crate::block_kinds::classify(
+                                    e["kind"].as_str().unwrap_or_default(),
+                                    &e["payload"],
+                                )
+                                .is_some_and(|kind| {
+                                    crate::block_kinds::block_identity(
+                                        "p1",
+                                        e["seq"].as_i64().unwrap_or_default(),
+                                        kind,
+                                        &e["payload"],
+                                    ) == block_id
+                                })
+                        })
+                        .cloned()
+                })
+                .unwrap_or_else(|| panic!("{block_id}: the test gave event {seq}"));
+            if matches!(inline.source, Source::Part { .. }) {
+                assert_eq!(
+                    event["payload"]["first_offset"].as_u64().unwrap_or(0),
+                    inline.offset,
+                    "{block_id}: the reference's first_offset"
+                );
+                event["payload"]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{block_id}: event {seq} carries text"))
+                    .to_owned()
+            } else {
+                assert_eq!(inline.offset, 0, "{block_id}: a payload body starts at 0");
+                serde_json::to_string_pretty(&event["payload"]).expect("payload")
+            }
+        }
+        Source::Task { task_id, .. } => format!("X task {task_id} RUNNING X"),
+    };
+    assert_eq!(
+        text.len() as u64,
+        inline.len,
+        "{block_id}: the reference's length"
     );
+    let sha: String = sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(sha, inline.sha256, "{block_id}: the reference's sha256");
+    text
 }
 
 /// One block of each ruled kind, in seq order 1..=6: message, tool, handoff, decision, evidence, task.
@@ -246,23 +314,24 @@ fn answer_jobs(app: &mut App, copied: &mut Vec<(String, String)>) -> usize {
                     tag.block_id
                 ),
                 Job::Copy { tag, source } => {
-                    let text = match source {
-                        super::blocks::CopySource::Text(text) => text,
-                        super::blocks::CopySource::Segments(segments) => segments
-                            .iter()
-                            .map(|s| s.artifact_id.clone())
-                            .collect::<Vec<_>>()
-                            .join(","),
-                        super::blocks::CopySource::Parts(parts) => parts
-                            .iter()
-                            .map(|p| match p {
-                                crate::block_export::ExportPart::Text { text, .. } => text.clone(),
-                                crate::block_export::ExportPart::Segment(s) => {
-                                    s.artifact_id.clone()
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join(","),
+                    // The job names references only (DC-T05S5A-MEM MEM-4): inline text is read back from the test's
+                    // own events, a segment is named by its artifact id.
+                    assert_eq!(source.block_id, tag.block_id);
+                    let parts: Vec<String> = source
+                        .pieces
+                        .iter()
+                        .map(|p| match p {
+                            Piece::Inline(inline) => referenced_text(&tag.block_id, inline),
+                            Piece::Segment(s) => s.artifact_id.clone(),
+                            Piece::Text { .. } => {
+                                panic!("{}: a copy job carries no text", tag.block_id)
+                            }
+                        })
+                        .collect();
+                    let text = if source.pieces.iter().all(|p| matches!(p, Piece::Inline(_))) {
+                        parts.concat()
+                    } else {
+                        parts.join(",")
                     };
                     copied.push((tag.block_id.clone(), text));
                     JobDone::Copied {
@@ -912,8 +981,10 @@ fn s5a_a_body_above_4_mib_names_the_bound_and_copy_still_streams() {
     app.key(key(KeyCode::Char('y')));
     let jobs = app.blocks.take_jobs();
     assert!(
-        matches!(&jobs[..], [Job::Copy { tag, source: super::blocks::CopySource::Segments(s) }]
-            if tag.block_id == "blk-big" && s.len() == 2 && s[1].first_offset == 1048576),
+        matches!(&jobs[..], [job @ Job::Copy { tag, source }]
+            if tag.block_id == "blk-big"
+                && matches!(&source.pieces[..], [Piece::Segment(_), Piece::Segment(s)] if s.first_offset == 1048576)
+                && job.body_bytes() == 0),
         "{jobs:?}"
     );
 }

@@ -20,19 +20,23 @@ use crate::block_action::{
 };
 use crate::block_cache::{
     BlockList, BodyLoad, BodyRequest, LoadError, LoadEvent, PageReader, PageRequest, ReaderError,
-    ReaderErrorKind, RequestId,
+    ReaderErrorKind, Refusal, RequestId,
 };
 use crate::client::HostInfo;
 use crate::tui::block_queue::BlockQueue;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 /// Rows of a body an in-list expansion shows at once at most (lead ruling Q16: at most one pane).
 pub(super) const EXPANDED_LINES: usize = 12;
 
-/// Where the bytes of one artifact segment come from: the host's Range route in the product, a fake in the tests.
+/// What a block says while one copy of it is outstanding and another is asked for (MEM-5).
+const COPY_IN_PROGRESS: &str = "复制进行中";
+
+/// Where the bytes of a block's body come from again: the host's Range route and events replay in the product, a fake
+/// in the tests.
 pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
     /// Bytes `start..=end` of `segment`'s object, checked against its sha256 (ETag) and Content-Range.
     fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError>;
@@ -41,36 +45,84 @@ pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
         false
     }
     /// The committed events `seqs` (increasing) of `run_id` (the project's scope for None), each handed to `take` in
-    /// seq order (DC-T05S5A-MEM MEM-3): red-commit stub (tests only), built in the implementation commit.
-    #[cfg(test)]
+    /// seq order (DC-T05S5A-MEM MEM-3: an inline part read again). A source without the events route (the tests'
+    /// segment fakes) answers it as a transport failure.
     fn replay(
         &self,
-        _run_id: Option<&str>,
-        _seqs: &[u64],
-        _take: &mut dyn FnMut(&Value) -> Result<(), ReaderError>,
+        run_id: Option<&str>,
+        seqs: &[u64],
+        take: &mut dyn FnMut(&Value) -> Result<(), ReaderError>,
     ) -> Result<(), ReaderError> {
+        let _ = (run_id, seqs, take);
         Err(ReaderError {
             kind: ReaderErrorKind::Transport,
-            detail: "replay: not built yet (red commit)".to_owned(),
+            detail: "no events route to read the part again".to_owned(),
+        })
+    }
+    /// The current row of `task_id` in `GET /v1/runs/{run_id}/tasks` as its public JSON text (a copy of a task block,
+    /// lead ruling Q8). A source without the tasks route answers it as a transport failure.
+    fn task_row(&self, run_id: &str, task_id: &str) -> Result<String, ReaderError> {
+        let _ = (run_id, task_id);
+        Err(ReaderError {
+            kind: ReaderErrorKind::Transport,
+            detail: "no tasks route to read the row again".to_owned(),
         })
     }
 }
 
-/// The product's segments: `GET /v1/artifacts/{artifact_id}` with one byte Range ([`get_range`]) from the host the
-/// shell's connection found last (stopped while it is stale, M4-T05 S5a-2).
+/// The product's sources from the host the shell's connection found last (stopped while it is stale, M4-T05 S5a-2):
+/// `GET /v1/artifacts/{artifact_id}` with one byte Range ([`get_range`]), `GET /v1/events` read again by seq
+/// ([`crate::client::replay_seqs`], within the client's `WAIT`) and the tasks route.
 #[derive(Debug)]
 pub(crate) struct HostFetch(pub(crate) Arc<crate::connection::Connection>);
 
 impl SegmentFetch for HostFetch {
     fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
-        get_range(
-            &self.0.host(),
-            &segment.artifact_id,
-            &segment.sha256,
-            start,
-            end,
-        )
-        .map_err(|failure| failure.reader())
+        AtHost(self.0.host()).range(segment, start, end)
+    }
+
+    fn replay(
+        &self,
+        run_id: Option<&str>,
+        seqs: &[u64],
+        take: &mut dyn FnMut(&Value) -> Result<(), ReaderError>,
+    ) -> Result<(), ReaderError> {
+        AtHost(self.0.host()).replay(run_id, seqs, take)
+    }
+
+    fn task_row(&self, run_id: &str, task_id: &str) -> Result<String, ReaderError> {
+        AtHost(self.0.host()).task_row(run_id, task_id)
+    }
+}
+
+/// The sources of one host (a job's: [`run_job`]).
+#[derive(Debug)]
+struct AtHost(HostInfo);
+
+impl SegmentFetch for AtHost {
+    fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
+        get_range(&self.0, &segment.artifact_id, &segment.sha256, start, end)
+            .map_err(|failure| failure.reader())
+    }
+
+    fn replay(
+        &self,
+        run_id: Option<&str>,
+        seqs: &[u64],
+        take: &mut dyn FnMut(&Value) -> Result<(), ReaderError>,
+    ) -> Result<(), ReaderError> {
+        let deadline = std::time::Instant::now() + crate::client::WAIT;
+        crate::client::replay_seqs(&self.0, run_id, seqs, deadline, take)
+    }
+
+    fn task_row(&self, run_id: &str, task_id: &str) -> Result<String, ReaderError> {
+        resolve_task(&self.0, run_id, task_id).and_then(|(pieces, _)| match pieces.first() {
+            Some(Piece::Text { text, .. }) => Ok(text.clone()),
+            _ => Err(ReaderError {
+                kind: ReaderErrorKind::UnexpectedResponse,
+                detail: format!("task {task_id} has no row text"),
+            }),
+        })
     }
 }
 
@@ -98,11 +150,35 @@ impl SegmentFetch for NoHost {
     }
 }
 
-/// One stretch of a block's public body: text the event carried inline (at most 16 KiB), or a sealed segment read by
-/// Range.
+/// Where an inline piece's text is read again from (DC-T05S5A-MEM MEM-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// The `text` of the public event at `seq` of its own Run `run_id` (None: a run-less event, read in the project's
+    /// scope; S5AMEM-R-101).
+    Part { run_id: Option<String>, seq: u64 },
+    /// The pretty-printed payload of the event at `seq` (a handoff, a decision).
+    Payload { run_id: Option<String>, seq: u64 },
+    /// The row of `task_id` in the tasks route of `run_id`: resolved again when its text is dropped (lead ruling Q8).
+    Task { run_id: String, task_id: String },
+}
+
+/// An inline piece by reference (MEM-1): its place in the body, the sha256 of its text computed when it arrived, and
+/// where it is read again from. The text itself is held only by the page reader's cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlineRef {
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
+    pub(crate) sha256: String,
+    pub(crate) source: Source,
+}
+
+/// One stretch of a block's public body. A block's facts, the reader's bindings and the copy jobs hold references
+/// only: inline text the events carried (at most 16 KiB each, [`Piece::Inline`]) or a sealed segment read by Range.
+/// [`Piece::Text`] is a resolution's answer (a task row), taken into the reader's cache when it is applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Piece {
     Text { offset: u64, text: String },
+    Inline(InlineRef),
     Segment(BodySegment),
 }
 
@@ -110,6 +186,7 @@ impl Piece {
     fn offset(&self) -> u64 {
         match self {
             Piece::Text { offset, .. } => *offset,
+            Piece::Inline(inline) => inline.offset,
             Piece::Segment(segment) => segment.first_offset,
         }
     }
@@ -117,24 +194,56 @@ impl Piece {
     fn len(&self) -> u64 {
         match self {
             Piece::Text { text, .. } => text.len() as u64,
+            Piece::Inline(inline) => inline.len,
             Piece::Segment(segment) => segment.len,
         }
     }
 }
 
-/// The page reader of the Workspace's blocks (the [`PageReader`] contract of S2): inline pieces are answered at once,
-/// a page that needs a segment is a job of the blocks' one queue (DC-T05S5A-FIX1 rule 1), which ends with that one
-/// answer. The reader belongs to one block-state generation: a reset replaces it, and the answers of its jobs still
-/// running go to dropped receivers (rule 2).
+/// The lowercase hex sha256 of `text`.
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// One block's cached inline text: the block version it belongs to and its pieces' text by offset.
+type Cached = (u64, BTreeMap<u64, String>);
+
+/// The page reader of the Workspace's blocks (the [`PageReader`] contract of S2) and the one holder of their cached
+/// inline text (DC-T05S5A-MEM MEM-1). A page whose bytes are all cached is answered at once; any other page (a
+/// segment, an inline part whose text was dropped) is registered and waits for a slot in the blocks' one wait list
+/// (S5AMEM-R-105): when it leaves it, [`BodyReader::submit`] hands it to the blocks' one queue as a job that carries
+/// its page's cached slices only and reads the rest, then answers once. The reader belongs to one block-state
+/// generation: a reset replaces it, and the answers of its jobs still running go to dropped receivers.
 #[derive(Debug)]
 pub(crate) struct BodyReader {
     fetch: Arc<dyn SegmentFetch>,
     queue: BlockQueue,
     generation: u64,
-    /// The pieces of each body being read, its block's latest version only, bound while its pages are read (rule 3).
+    /// The references of each body being read, its block's latest version only, bound while its pages are read.
     bodies: BTreeMap<String, (u64, Vec<Piece>)>,
+    /// The cached inline text of each block, of its latest version.
+    cached: BTreeMap<String, Cached>,
     ready: BTreeMap<RequestId, Result<Vec<u8>, ReaderError>>,
     pending: BTreeMap<RequestId, Receiver<Result<Vec<u8>, ReaderError>>>,
+    /// Pages registered and not yet handed to the queue: each waits in the blocks' wait list.
+    deferred: BTreeMap<RequestId, PageRequest>,
+    /// Pages registered since the blocks last took them, oldest first.
+    fresh: Vec<RequestId>,
+}
+
+/// What one page job reads: its page of a body, the references it spans and its cached slices.
+#[derive(Debug)]
+struct PageJob {
+    block_id: String,
+    pieces: Vec<Piece>,
+    /// The cached bytes of the page's inline pieces, by the piece's offset, cut to the page.
+    slices: BTreeMap<u64, Vec<u8>>,
+    start: u64,
+    end: u64,
 }
 
 impl BodyReader {
@@ -144,19 +253,22 @@ impl BodyReader {
             queue,
             generation,
             bodies: BTreeMap::new(),
+            cached: BTreeMap::new(),
             ready: BTreeMap::new(),
             pending: BTreeMap::new(),
+            deferred: BTreeMap::new(),
+            fresh: Vec::new(),
         }
     }
 
-    /// The pieces of `block_id` at version `seq`, by increasing offset, for the read that starts now. They replace any
-    /// earlier version's.
+    /// The references of `block_id` at version `seq`, by increasing offset, for the read that starts now. They
+    /// replace any earlier version's.
     fn bind(&mut self, block_id: &str, seq: u64, mut pieces: Vec<Piece>) {
         pieces.sort_by_key(Piece::offset);
         self.bodies.insert(block_id.to_owned(), (seq, pieces));
     }
 
-    /// The read of `block_id` at version `seq` ended: its pieces are not kept here.
+    /// The read of `block_id` at version `seq` ended: its references are not kept here.
     fn unbind(&mut self, block_id: &str, seq: u64) {
         if self
             .bodies
@@ -166,18 +278,284 @@ impl BodyReader {
             self.bodies.remove(block_id);
         }
     }
+
+    /// The cached text of `block_id`'s piece at `offset` for version `seq`.
+    fn cache(&mut self, block_id: &str, seq: u64, offset: u64, text: String) {
+        let entry = self
+            .cached
+            .entry(block_id.to_owned())
+            .or_insert_with(|| (seq, BTreeMap::new()));
+        entry.0 = seq;
+        entry.1.insert(offset, text);
+    }
+
+    /// The bytes of `block_id`'s cached text.
+    fn cached_bytes(&self, block_id: &str) -> usize {
+        self.cached
+            .get(block_id)
+            .map_or(0, |(_, texts)| texts.values().map(String::len).sum())
+    }
+
+    /// Page jobs handed to the queue and not yet answered: each takes one of the two slots.
+    fn running(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// The pages registered since the last call, oldest first: the blocks put them at the tail of their wait list.
+    fn take_fresh(&mut self) -> Vec<RequestId> {
+        std::mem::take(&mut self.fresh)
+    }
+
+    /// Whether `id` is a registered page still waiting for a slot.
+    fn defers(&self, id: RequestId) -> bool {
+        self.deferred.contains_key(&id)
+    }
+
+    /// The job of a page: its references and its cached slices, or why it cannot be read.
+    fn page_job(&self, request: &PageRequest) -> Result<PageJob, ReaderError> {
+        let Some(pieces) = self
+            .bodies
+            .get(&request.block_id)
+            .filter(|(seq, _)| *seq == request.seq)
+            .map(|(_, pieces)| pieces)
+        else {
+            return Err(ReaderError {
+                kind: ReaderErrorKind::NotFound,
+                detail: format!(
+                    "no body registered for {} at seq {}",
+                    request.block_id, request.seq
+                ),
+            });
+        };
+        let (start, end) = (request.offset as u64, (request.offset + request.len) as u64);
+        let pieces: Vec<Piece> = pieces
+            .iter()
+            .filter(|p| p.offset() < end && p.offset().saturating_add(p.len()) > start)
+            .cloned()
+            .collect();
+        let texts = self
+            .cached
+            .get(&request.block_id)
+            .filter(|(seq, _)| *seq == request.seq)
+            .map(|(_, texts)| texts);
+        let mut slices = BTreeMap::new();
+        for piece in &pieces {
+            if let (Piece::Inline(inline), Some(text)) =
+                (piece, texts.and_then(|t| t.get(&piece.offset())))
+            {
+                let (lo, hi) = (
+                    start.max(inline.offset),
+                    end.min(inline.offset + inline.len),
+                );
+                let bytes = text.as_bytes();
+                if let Some(slice) =
+                    bytes.get((lo - inline.offset) as usize..(hi - inline.offset) as usize)
+                {
+                    slices.insert(inline.offset, slice.to_vec());
+                }
+            }
+        }
+        Ok(PageJob {
+            block_id: request.block_id.clone(),
+            pieces,
+            slices,
+            start,
+            end,
+        })
+    }
+
+    /// Hands the registered page `id` to the queue as one job; false when it is no longer registered. A page whose
+    /// body is gone (its version replaced, its block dropped) is answered at once, without a slot.
+    fn submit(&mut self, id: RequestId) -> bool {
+        let Some(request) = self.deferred.remove(&id) else {
+            return false;
+        };
+        let job = match self.page_job(&request) {
+            Ok(job) => job,
+            Err(error) => {
+                self.ready.insert(id, Err(error));
+                return true;
+            }
+        };
+        let fetch = self.fetch.clone();
+        let (tx, rx) = mpsc::channel();
+        // A job the queue drops (closed, or of an older generation) drops its sender: the page fails as unanswered.
+        // A job that panics answers as a transport failure (S5AMEM-R-104).
+        self.queue.submit(
+            self.generation,
+            Box::new(move || {
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    read_page(fetch.as_ref(), &job)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(ReaderError {
+                        kind: ReaderErrorKind::Transport,
+                        detail: "the block job panicked".to_owned(),
+                    })
+                });
+                let _ = tx.send(answer);
+            }),
+        );
+        self.pending.insert(id, rx);
+        true
+    }
+
+    /// Answers the registered page `id` at once with `error` (its body is gone); false when it is not registered.
+    fn refuse(&mut self, id: RequestId) -> bool {
+        let Some(request) = self.deferred.remove(&id) else {
+            return false;
+        };
+        self.ready.insert(
+            id,
+            Err(ReaderError {
+                kind: ReaderErrorKind::NotFound,
+                detail: format!("the body of {} is no longer read", request.block_id),
+            }),
+        );
+        true
+    }
+
+    /// Whether the registered page `id` still has its body bound.
+    fn bound(&self, id: RequestId) -> bool {
+        self.deferred.get(&id).is_some_and(|request| {
+            self.bodies
+                .get(&request.block_id)
+                .is_some_and(|(seq, _)| *seq == request.seq)
+        })
+    }
 }
 
-/// Bytes `[start, end)` of a body made of `pieces` (sorted by offset): no gap, no overlap, a binary segment refused.
-fn read_pieces(
+/// The text of `inline` from a replayed `event`, checked against what its block recorded when it arrived: the event's
+/// block identity, its `first_offset`, its text's length and sha256 (MEM-3). Anything else is `BindingMismatch`.
+fn replayed_text(block_id: &str, inline: &InlineRef, event: &Value) -> Result<String, ReaderError> {
+    let seq = event["seq"].as_i64().unwrap_or(-1);
+    let mismatch = |what: String| ReaderError {
+        kind: ReaderErrorKind::BindingMismatch,
+        detail: format!("event {seq} read again for {block_id}: {what}"),
+    };
+    let (kind, payload) = (
+        event["kind"].as_str().unwrap_or_default(),
+        &event["payload"],
+    );
+    let identity = crate::block_kinds::classify(kind, payload).map(|kind| {
+        crate::block_kinds::block_identity(
+            event["project_id"].as_str().unwrap_or_default(),
+            seq,
+            kind,
+            payload,
+        )
+    });
+    if identity.as_deref() != Some(block_id) {
+        return Err(mismatch(format!("it names block {identity:?}")));
+    }
+    let (offset, text) = match &inline.source {
+        Source::Part { .. } => (
+            payload["first_offset"].as_u64().unwrap_or(0),
+            payload["text"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| mismatch("it carries no inline text".to_owned()))?,
+        ),
+        Source::Payload { .. } => (0, serde_json::to_string_pretty(payload).unwrap_or_default()),
+        Source::Task { .. } => return Err(mismatch("a task row is not an event".to_owned())),
+    };
+    if offset != inline.offset {
+        return Err(mismatch(format!(
+            "its offset is {offset}, not {}",
+            inline.offset
+        )));
+    }
+    if text.len() as u64 != inline.len || sha256_hex(&text) != inline.sha256 {
+        return Err(mismatch(format!(
+            "its text ({} bytes) is not the {} bytes of sha256 {} recorded",
+            text.len(),
+            inline.len,
+            inline.sha256
+        )));
+    }
+    Ok(text)
+}
+
+/// The text of the inline pieces `inlines` (one block's) read again: one events stream per Run they name, each read
+/// forward from its first seq, every part checked (MEM-3). A task row is read from the tasks route: as it is now for a
+/// copy (lead ruling Q8), the row the block resolved for a page (`strict`).
+fn read_inlines(
     fetch: &dyn SegmentFetch,
-    pieces: &[Piece],
-    start: u64,
-    end: u64,
-) -> Result<Vec<u8>, ReaderError> {
+    block_id: &str,
+    inlines: &[&InlineRef],
+    strict: bool,
+) -> Result<BTreeMap<u64, String>, ReaderError> {
+    let mut texts = BTreeMap::new();
+    let mut runs: BTreeMap<Option<String>, Vec<&InlineRef>> = BTreeMap::new();
+    for inline in inlines {
+        match &inline.source {
+            Source::Part { run_id, .. } | Source::Payload { run_id, .. } => {
+                runs.entry(run_id.clone()).or_default().push(inline);
+            }
+            Source::Task { run_id, task_id } => {
+                let row = fetch.task_row(run_id, task_id)?;
+                if strict && (row.len() as u64 != inline.len || sha256_hex(&row) != inline.sha256) {
+                    return Err(ReaderError {
+                        kind: ReaderErrorKind::BindingMismatch,
+                        detail: format!("task {task_id}'s row changed since it was resolved"),
+                    });
+                }
+                texts.insert(inline.offset, row);
+            }
+        }
+    }
+    for (run_id, mut refs) in runs {
+        refs.sort_by_key(|r| match r.source {
+            Source::Part { seq, .. } | Source::Payload { seq, .. } => seq,
+            Source::Task { .. } => 0,
+        });
+        let seqs: Vec<u64> = refs
+            .iter()
+            .filter_map(|r| match r.source {
+                Source::Part { seq, .. } | Source::Payload { seq, .. } => Some(seq),
+                Source::Task { .. } => None,
+            })
+            .collect();
+        let mut next = 0;
+        fetch.replay(run_id.as_deref(), &seqs, &mut |event| {
+            let inline = refs.get(next).ok_or_else(|| ReaderError {
+                kind: ReaderErrorKind::UnexpectedResponse,
+                detail: format!("event {} was not asked for", event["seq"]),
+            })?;
+            texts.insert(inline.offset, replayed_text(block_id, inline, event)?);
+            next += 1;
+            Ok(())
+        })?;
+        if next != refs.len() {
+            return Err(ReaderError {
+                kind: ReaderErrorKind::NotFound,
+                detail: format!("{} of {} parts were read again", next, refs.len()),
+            });
+        }
+    }
+    Ok(texts)
+}
+
+/// Bytes `[start, end)` of a page job's body: its cached slices as they are, its other inline pieces read again, its
+/// segments by Range; no gap, no overlap, a binary segment refused.
+fn read_page(fetch: &dyn SegmentFetch, job: &PageJob) -> Result<Vec<u8>, ReaderError> {
+    let missing: Vec<&InlineRef> = job
+        .pieces
+        .iter()
+        .filter_map(|p| match p {
+            Piece::Inline(inline) if !job.slices.contains_key(&inline.offset) => Some(inline),
+            _ => None,
+        })
+        .collect();
+    let reread = if missing.is_empty() {
+        BTreeMap::new()
+    } else {
+        read_inlines(fetch, &job.block_id, &missing, true)?
+    };
+    let (start, end) = (job.start, job.end);
     let mut out = Vec::with_capacity(usize::try_from(end - start).unwrap_or(0));
     let mut covered = start;
-    for piece in pieces {
+    for piece in &job.pieces {
         let (first, last) = (piece.offset(), piece.offset().saturating_add(piece.len()));
         let (lo, hi) = (start.max(first), end.min(last));
         if lo >= hi {
@@ -189,11 +567,27 @@ fn read_pieces(
                 detail: format!("the body's pieces do not continue at offset {covered}"),
             });
         }
+        let cut = |bytes: &[u8]| -> Result<Vec<u8>, ReaderError> {
+            bytes
+                .get((lo - first) as usize..(hi - first) as usize)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| ReaderError {
+                    kind: ReaderErrorKind::UnexpectedResponse,
+                    detail: format!("the piece at offset {first} is shorter than its length"),
+                })
+        };
         match piece {
-            Piece::Text { text, .. } => {
-                let bytes = text.as_bytes();
-                out.extend_from_slice(&bytes[(lo - first) as usize..(hi - first) as usize]);
-            }
+            Piece::Text { text, .. } => out.extend(cut(text.as_bytes())?),
+            Piece::Inline(inline) => match job.slices.get(&inline.offset) {
+                Some(slice) => out.extend_from_slice(slice),
+                None => {
+                    let text = reread.get(&inline.offset).ok_or_else(|| ReaderError {
+                        kind: ReaderErrorKind::NotFound,
+                        detail: format!("the part at offset {first} was not read again"),
+                    })?;
+                    out.extend(cut(text.as_bytes())?);
+                }
+            },
             Piece::Segment(segment) if !segment.text => {
                 return Err(ReaderError {
                     kind: ReaderErrorKind::NotText,
@@ -220,47 +614,31 @@ fn read_pieces(
 
 impl PageReader for BodyReader {
     fn start(&mut self, request: &PageRequest) {
-        if self.ready.contains_key(&request.id) || self.pending.contains_key(&request.id) {
+        if self.ready.contains_key(&request.id)
+            || self.pending.contains_key(&request.id)
+            || self.deferred.contains_key(&request.id)
+        {
             return;
         }
-        let Some(pieces) = self
-            .bodies
-            .get(&request.block_id)
-            .filter(|(seq, _)| *seq == request.seq)
-            .map(|(_, pieces)| pieces.clone())
-        else {
-            self.ready.insert(
-                request.id,
-                Err(ReaderError {
-                    kind: ReaderErrorKind::NotFound,
-                    detail: format!(
-                        "no body registered for {} at seq {}",
-                        request.block_id, request.seq
-                    ),
-                }),
-            );
-            return;
+        let job = match self.page_job(request) {
+            Ok(job) => job,
+            Err(error) => {
+                self.ready.insert(request.id, Err(error));
+                return;
+            }
         };
-        let (start, end) = (request.offset as u64, (request.offset + request.len) as u64);
-        let inline = pieces
+        let cached = job
+            .pieces
             .iter()
-            .filter(|p| p.offset() < end && p.offset().saturating_add(p.len()) > start)
-            .all(|p| matches!(p, Piece::Text { .. }));
-        if inline || self.fetch.immediate() {
-            let answer = read_pieces(self.fetch.as_ref(), &pieces, start, end);
+            .all(|p| matches!(p, Piece::Inline(inline) if job.slices.contains_key(&inline.offset)));
+        if cached || self.fetch.immediate() {
+            let answer = read_page(self.fetch.as_ref(), &job);
             self.ready.insert(request.id, answer);
             return;
         }
-        let fetch = self.fetch.clone();
-        let (tx, rx) = mpsc::channel();
-        // A job the queue drops (closed, or of an older generation) drops its sender: the page fails as unanswered.
-        self.queue.submit(
-            self.generation,
-            Box::new(move || {
-                let _ = tx.send(read_pieces(fetch.as_ref(), &pieces, start, end));
-            }),
-        );
-        self.pending.insert(request.id, rx);
+        // Not answerable from the cache: it waits for a slot at the tail of the blocks' wait list (S5AMEM-R-105).
+        self.deferred.insert(request.id, request.clone());
+        self.fresh.push(request.id);
     }
 
     fn poll(&mut self, id: RequestId) -> Option<Result<Vec<u8>, ReaderError>> {
@@ -328,13 +706,13 @@ impl Job {
     }
 }
 
-/// What a copy exports: the block's public plain text, whole, from its pieces and never from the display cache
-/// (DC-T05S5A-FIX1 rule 7): inline text only, segments only, or both in offset order.
+/// What a copy exports: the block's public plain text, whole, never from the display cache (DC-T05S5A-FIX1 rule 7).
+/// It names the block and its pieces in offset order by reference only (DC-T05S5A-MEM MEM-4): the job reads every
+/// piece when it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CopySource {
-    Text(String),
-    Segments(Vec<BodySegment>),
-    Parts(Vec<crate::block_export::ExportPart>),
+pub(crate) struct CopySource {
+    pub(crate) block_id: String,
+    pub(crate) pieces: Vec<Piece>,
 }
 
 /// What a job brought back, with its job's tag.
@@ -350,23 +728,44 @@ pub(crate) enum JobDone {
     },
 }
 
+impl Job {
+    /// The answer a job gives when it panics (S5AMEM-R-104): a resolution fails as a transport failure, a copy says
+    /// its export failed. Either frees its slot.
+    pub(crate) fn panicked(&self) -> JobDone {
+        let detail = "the block job panicked";
+        match self {
+            Job::Resolve { tag, .. } => JobDone::Resolved {
+                tag: tag.clone(),
+                result: Err(ReaderError {
+                    kind: ReaderErrorKind::Transport,
+                    detail: detail.to_owned(),
+                }),
+            },
+            Job::Copy { tag, .. } => JobDone::Copied {
+                tag: tag.clone(),
+                lines: vec![
+                    "status error".to_owned(),
+                    format!("export failed: {detail}"),
+                ],
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 impl Job {
     /// The bytes of body text a job carries (tests).
     pub(crate) fn body_bytes(&self) -> usize {
         match self {
             Job::Resolve { .. } => 0,
-            Job::Copy { source, .. } => match source {
-                CopySource::Text(text) => text.len(),
-                CopySource::Segments(_) => 0,
-                CopySource::Parts(parts) => parts
-                    .iter()
-                    .map(|p| match p {
-                        crate::block_export::ExportPart::Text { text, .. } => text.len(),
-                        crate::block_export::ExportPart::Segment(_) => 0,
-                    })
-                    .sum(),
-            },
+            Job::Copy { source, .. } => source
+                .pieces
+                .iter()
+                .map(|p| match p {
+                    Piece::Text { text, .. } => text.len(),
+                    Piece::Inline(_) | Piece::Segment(_) => 0,
+                })
+                .sum(),
         }
     }
 
@@ -419,8 +818,8 @@ pub(crate) struct Held {
     pub(crate) descriptors: usize,
     /// Bodies bound in the page reader, one per block version.
     pub(crate) versions: usize,
-    /// Bytes held: inline text of the facts and of the reader's bindings, every loaded body, the reservations of the
-    /// loads in progress and the body bytes of the queued copies.
+    /// Bytes held: inline text wherever it is (the facts, the reader's bindings and its cache), every loaded body,
+    /// the reservations of the loads in progress and the body bytes of the queued copies.
     pub(crate) bytes: usize,
     /// The list's ledger (`BlockList::body_bytes`).
     pub(crate) ledger: usize,
@@ -431,7 +830,8 @@ struct Fact {
     kind: BlockKind,
     run_id: Option<String>,
     seq: u64,
-    /// The body's pieces by offset; a streamed block's later part at the same offset replaces the earlier.
+    /// The body's pieces by offset, references only (MEM-1); a streamed block's later part at the same offset
+    /// replaces the earlier.
     pieces: BTreeMap<u64, Piece>,
     need: Option<Need>,
     /// The candidate identity of a resolved evidence block (`evidence_identity_view`).
@@ -492,13 +892,27 @@ pub(crate) struct Blocks {
     drawn: std::cell::Cell<Option<(u64, Drawn)>>,
     /// The window of the selected block follows the search's current match until a page step moves it.
     follow_match: bool,
+    /// A line said in place in one block's rows (MEM-6: a search refused), until another is said or another block is
+    /// selected.
+    told: Option<(String, String)>,
 }
 
-/// What waits for a slot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What waits in the one wait list (S5AMEM-R-105): a body's load (its resolution, else its first page), a copy, or a
+/// page the cache cannot answer.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Wait {
     Load(String),
     Copy(String),
+    Page(RequestId),
+}
+
+/// What became of an attempt to load a body from its cached inline text.
+enum Whole {
+    /// Its pieces are not all cached inline text.
+    NotCached,
+    Loaded,
+    /// The bound has no room for it now (S5AMEM-R-106).
+    NoRoom,
 }
 
 impl Default for Blocks {
@@ -567,15 +981,25 @@ pub(crate) fn reset_row_starts_kept() {
     ROW_STARTS_KEPT.with(|cell| cell.set(0));
 }
 
-/// The grapheme index where each row of `body` starts when it is cut at `width` cells from its start (the grid the
-/// page steps keep to).
-fn row_starts(body: &str, width: usize) -> Vec<usize> {
+/// The grid the page steps keep to: the rows of `body` cut at `width` cells from its start. Returns the grapheme
+/// index of the last `keep` row starts at or before `upto` (oldest first) and of the body's last row start, keeping
+/// no more than those while it scans (DC-T05S5A-MEM MEM-7).
+fn row_window(body: &str, width: usize, upto: usize, keep: usize) -> (VecDeque<usize>, usize) {
     use unicode_segmentation::UnicodeSegmentation as _;
-    let width = width.max(1);
-    let (mut starts, mut cells) = (vec![0usize], 0usize);
+    let (width, keep) = (width.max(1), keep.max(1));
+    let (mut window, mut last, mut cells) = (VecDeque::from([0usize]), 0usize, 0usize);
+    let mut row = |start: usize, window: &mut VecDeque<usize>| {
+        last = start;
+        if start <= upto {
+            if window.len() == keep {
+                window.pop_front();
+            }
+            window.push_back(start);
+        }
+    };
     for (i, g) in body.graphemes(true).enumerate() {
         if g == "\n" || g == "\r\n" {
-            starts.push(i + 1);
+            row(i + 1, &mut window);
             cells = 0;
             continue;
         }
@@ -584,13 +1008,14 @@ fn row_starts(body: &str, width: usize) -> Vec<usize> {
             .map(crate::tui::editor::cells)
             .sum();
         if cells > 0 && cells + w > width {
-            starts.push(i);
+            row(i, &mut window);
             cells = 0;
         }
         cells += w;
     }
-    note_row_starts(starts.len());
-    starts
+    // The window and the last row start are what is kept.
+    note_row_starts(window.len() + 1);
+    (window, last)
 }
 
 /// The window of the selected block drawn last: where it started, its width, its rows and the graphemes they took.
@@ -661,6 +1086,7 @@ impl Blocks {
             settled,
             drawn: std::cell::Cell::new(None),
             follow_match: false,
+            told: None,
         }
     }
 
@@ -676,8 +1102,9 @@ impl Blocks {
     }
 
     /// Another Run attached, or the connection renewed (DC-T05S5A-FIX1 rule 2): the block state starts again (list,
-    /// facts, selection, expansion, fullscreen, search, queued jobs), the queue drops the queued jobs of the older
-    /// generation, and an answer of that generation is dropped when it comes. The fetch and the queue stay.
+    /// facts, cached text, selection, expansion, fullscreen, search, waiting and queued jobs, outstanding copies), the
+    /// queue drops the queued jobs of the older generation, and an answer of that generation is dropped when it comes.
+    /// The fetch and the queue stay.
     pub(crate) fn reset(&mut self) {
         let generation = self.generation + 1;
         self.queue.drop_older(generation);
@@ -732,19 +1159,18 @@ impl Blocks {
         }
     }
 
-    /// The inline bytes a fact keeps: they count against the list's byte bound (rule 3).
-    fn retained(fact: &Fact) -> usize {
-        fact.pieces
-            .values()
-            .map(|p| match p {
-                Piece::Text { text, .. } => text.len(),
-                Piece::Segment(_) => 0,
-            })
-            .sum()
+    /// The block's cached inline text counts in the list's ledger beside its body (MEM-1).
+    fn retain(&mut self, block_id: &str) {
+        let Some(seq) = self.facts.get(block_id).map(|f| f.seq) else {
+            return;
+        };
+        let bytes = self.list.reader().cached_bytes(block_id);
+        self.list.set_retained(block_id, seq, bytes);
     }
 
-    /// Whatever the blocks keep for a descriptor the list dropped leaves with it (rule 3). A job out for it still
-    /// counts in flight until its answer comes (and is dropped).
+    /// Whatever the blocks keep for a descriptor the list dropped at the descriptor bound leaves with it. A job out for
+    /// it still counts in flight until its answer comes (and is dropped); a page of it still waiting is answered at
+    /// once when the wait list reaches it.
     fn forget_dropped(&mut self) {
         for id in self.list.take_dropped() {
             self.facts.remove(&id);
@@ -760,8 +1186,88 @@ impl Blocks {
             {
                 self.pending_search = None;
             }
-            self.list.reader_mut().bodies.remove(&id);
+            if self.told.as_ref().is_some_and(|(told, _)| *told == id) {
+                self.told = None;
+            }
+            let reader = self.list.reader_mut();
+            reader.bodies.remove(&id);
+            reader.cached.remove(&id);
         }
+    }
+
+    /// The blocks whose bytes the list dropped (MEM-2): their cached text goes too, and a task row neither cached nor
+    /// loaded is resolved again on its next open (lead ruling Q8). Their descriptors, facts and references stay.
+    fn release(&mut self) {
+        for id in self.list.take_released() {
+            self.list.reader_mut().cached.remove(&id);
+            self.restore_task(&id);
+        }
+    }
+
+    /// A task block whose row text is neither cached nor loaded needs its row again (lead ruling Q8).
+    fn restore_task(&mut self, block_id: &str) {
+        let loaded = matches!(self.list.body_load(block_id), Some(BodyLoad::Loaded));
+        let reader = self.list.reader();
+        let Some(fact) = self.facts.get_mut(block_id) else {
+            return;
+        };
+        let task = fact.pieces.values().find_map(|p| match p {
+            Piece::Inline(InlineRef {
+                offset,
+                source: Source::Task { run_id, task_id },
+                ..
+            }) => Some((*offset, run_id.clone(), task_id.clone())),
+            _ => None,
+        });
+        let Some((offset, run_id, task_id)) = task else {
+            return;
+        };
+        let cached = reader
+            .cached
+            .get(block_id)
+            .is_some_and(|(seq, texts)| *seq == fact.seq && texts.contains_key(&offset));
+        if !loaded && !cached {
+            fact.pieces.clear();
+            fact.need = Some(Need::Task { run_id, task_id });
+        }
+    }
+
+    /// After a call into the list: what it released or dropped, and the pages it registered, which go to the tail of
+    /// the wait list (S5AMEM-R-105).
+    fn after_list(&mut self) {
+        self.release();
+        self.forget_dropped();
+        let fresh = self.list.reader_mut().take_fresh();
+        self.waiting.extend(fresh.into_iter().map(Wait::Page));
+    }
+
+    /// MEM-2: the ledger back within 4 MiB after the blocks kept more. Other blocks lose their bytes first, in S2's
+    /// eviction order (the list's trim); then the anchor's cached pieces go, the highest offset first. A load in
+    /// progress keeps its pieces (they are pinned) and the anchor's loaded body stays (it is within the bound).
+    fn trim(&mut self) {
+        self.list.trim();
+        self.after_list();
+        if self.list.body_bytes() <= MAX_CACHED_BODY_BYTES {
+            return;
+        }
+        let Some(id) = self.anchor().map(|a| a.block_id.clone()) else {
+            return;
+        };
+        if matches!(self.list.body_load(&id), Some(BodyLoad::Loading { .. })) {
+            return;
+        }
+        while self.list.body_bytes() > MAX_CACHED_BODY_BYTES {
+            let reader = self.list.reader_mut();
+            let Some((_, texts)) = reader.cached.get_mut(&id) else {
+                break;
+            };
+            if texts.pop_last().is_none() {
+                reader.cached.remove(&id);
+                break;
+            }
+            self.retain(&id);
+        }
+        self.restore_task(&id);
     }
 
     pub(crate) fn knows(&self, block_id: &str) -> bool {
@@ -820,10 +1326,17 @@ impl Blocks {
             pieces
                 .map(|p| match p {
                     Piece::Text { text, .. } => text.len(),
-                    Piece::Segment(_) => 0,
+                    Piece::Inline(_) | Piece::Segment(_) => 0,
                 })
                 .sum()
         };
+        let cached: usize = self
+            .list
+            .reader()
+            .cached
+            .keys()
+            .map(|id| self.list.reader().cached_bytes(id))
+            .sum();
         let facts: usize = self
             .facts
             .values()
@@ -847,7 +1360,7 @@ impl Blocks {
             facts: self.facts.len(),
             descriptors: self.list.descriptor_count(),
             versions: self.list.reader().bodies.len(),
-            bytes: facts + bound + loaded + self.list.reserved_bytes() + copies,
+            bytes: cached + facts + bound + loaded + self.list.reserved_bytes() + copies,
             ledger: self.list.body_bytes(),
         }
     }
@@ -864,16 +1377,23 @@ impl Blocks {
     /// The offsets of `block_id`'s inline pieces whose text is held (tests).
     #[cfg(test)]
     pub(crate) fn cached_offsets(&self, block_id: &str) -> Vec<u64> {
-        self.facts
+        let fact_text = self.facts.get(block_id).into_iter().flat_map(|f| {
+            f.pieces
+                .iter()
+                .filter(|(_, p)| matches!(p, Piece::Text { .. }))
+                .map(|(o, _)| *o)
+        });
+        let cached = self
+            .list
+            .reader()
+            .cached
             .get(block_id)
-            .map(|f| {
-                f.pieces
-                    .iter()
-                    .filter(|(_, p)| matches!(p, Piece::Text { .. }))
-                    .map(|(o, _)| *o)
-                    .collect()
-            })
-            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|(_, texts)| texts.keys().copied());
+        let mut offsets: Vec<u64> = fact_text.chain(cached).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        offsets
     }
 
     /// The notices owed to the transcript (clamps, an unrecoverable block), taken once.
@@ -918,10 +1438,29 @@ impl Blocks {
         kind: &str,
         payload: &Value,
     ) -> Option<String> {
+        self.observe_event(project_id, run_id, run_id, seq, kind, payload)
+    }
+
+    /// [`Blocks::observe`] with the Run the block's reads route to (`route_run`: the event's own Run, else the
+    /// attached one) apart from the event's own Run (`own_run`, None for a run-less event): an inline part is read
+    /// again from the events of its own Run, the project's scope for a run-less one (S5AMEM-R-101).
+    pub(crate) fn observe_event(
+        &mut self,
+        project_id: &str,
+        route_run: Option<&str>,
+        own_run: Option<&str>,
+        seq: i64,
+        kind: &str,
+        payload: &Value,
+    ) -> Option<String> {
         let block_kind = crate::block_kinds::classify(kind, payload)?;
         let seq_u = u64::try_from(seq).ok()?;
         let block_id = crate::block_kinds::block_identity(project_id, seq, block_kind, payload);
-        let run_id = run_id
+        let run_id = route_run
+            .filter(|r| !r.is_empty())
+            .or_else(|| payload["run_id"].as_str())
+            .map(str::to_owned);
+        let own_run = own_run
             .filter(|r| !r.is_empty())
             .or_else(|| payload["run_id"].as_str())
             .map(str::to_owned);
@@ -932,6 +1471,9 @@ impl Blocks {
         {
             return Some(block_id);
         }
+        // MEM-1 give-back: the loaded body of the version this one replaces gives its inline ranges back to the cache
+        // before the newer version drops it, so the block opens again without a host read.
+        self.give_back(&block_id);
         // A fact from a Focus descriptor is replaced whole: the event carries the lengths the descriptor did not.
         let mut fact = match self.facts.remove(&block_id) {
             Some(fact) if !fact.provisional => fact,
@@ -955,17 +1497,24 @@ impl Blocks {
         if fact.run_id.is_none() {
             fact.run_id = run_id;
         }
+        let reader = self.list.reader_mut();
         match block_kind {
             BlockKind::Message | BlockKind::Tool => {
                 let first = payload["first_offset"].as_u64().unwrap_or(0);
                 if let Some(text) = payload["text"].as_str() {
                     fact.pieces.insert(
                         first,
-                        Piece::Text {
+                        Piece::Inline(InlineRef {
                             offset: first,
-                            text: text.to_owned(),
-                        },
+                            len: text.len() as u64,
+                            sha256: sha256_hex(text),
+                            source: Source::Part {
+                                run_id: own_run,
+                                seq: seq_u,
+                            },
+                        }),
                     );
+                    reader.cache(&block_id, seq_u, first, text.to_owned());
                 } else if let Some(refs) = payload["refs"].as_array() {
                     let mut offset = first;
                     for r in refs {
@@ -1003,6 +1552,9 @@ impl Blocks {
                                 text,
                             }),
                         );
+                        if let Some((_, texts)) = reader.cached.get_mut(&block_id) {
+                            texts.remove(&offset);
+                        }
                         offset = offset.saturating_add(bytes);
                     }
                 }
@@ -1010,6 +1562,7 @@ impl Blocks {
             BlockKind::Evidence => {
                 fact.pieces.clear();
                 fact.identity.clear();
+                reader.cached.remove(&block_id);
                 fact.need = Some(Need::Evidence {
                     run_id: fact.run_id.clone().unwrap_or_default(),
                     evidence_id: payload["evidence_id"]
@@ -1029,6 +1582,7 @@ impl Blocks {
             BlockKind::Task if block_id.starts_with("entity:task:") => {
                 fact.pieces.clear();
                 fact.identity.clear();
+                reader.cached.remove(&block_id);
                 fact.need = Some(Need::Task {
                     run_id: fact.run_id.clone().unwrap_or_default(),
                     task_id: block_id["entity:task:".len()..].to_owned(),
@@ -1037,16 +1591,33 @@ impl Blocks {
             // Handoff, decision and a whole plan: the event's own public payload is the body.
             _ => {
                 fact.pieces.clear();
+                reader.cached.remove(&block_id);
+                let text = serde_json::to_string_pretty(payload).unwrap_or_default();
                 fact.pieces.insert(
                     0,
-                    Piece::Text {
+                    Piece::Inline(InlineRef {
                         offset: 0,
-                        text: serde_json::to_string_pretty(payload).unwrap_or_default(),
-                    },
+                        len: text.len() as u64,
+                        sha256: sha256_hex(&text),
+                        source: Source::Payload {
+                            run_id: own_run,
+                            seq: seq_u,
+                        },
+                    }),
                 );
+                reader.cache(&block_id, seq_u, 0, text);
             }
         }
-        let body_len = usize::try_from(fact.body_len()).unwrap_or(usize::MAX);
+        // The cached text is of the block's latest version; a body longer than the bound keeps none of it: S5a never
+        // draws it and a copy reads every part again (S5AMEM-R-107).
+        let body_len = fact.body_len();
+        if let Some(entry) = reader.cached.get_mut(&block_id) {
+            entry.0 = seq_u;
+        }
+        if body_len > MAX_CACHED_BODY_BYTES as u64 {
+            reader.cached.remove(&block_id);
+        }
+        let body_len = usize::try_from(body_len).unwrap_or(usize::MAX);
         self.list.upsert(
             BlockDescriptor {
                 block_id: block_id.clone(),
@@ -1059,14 +1630,50 @@ impl Blocks {
         // The same version a Focus descriptor gave first: its length is known now (an unread body only).
         self.list.set_body_len(&block_id, seq_u, body_len);
         self.unresolved.remove(&block_id);
-        // The fact is kept only while the list keeps the block, and its inline bytes count against the list's bound.
+        // The fact is kept while the list keeps the block (its descriptor leaves only at the descriptor bound), and its
+        // cached bytes count in the list's ledger.
         if self.list.state().descriptor(&block_id).is_some() {
-            let retained = Self::retained(&fact);
             self.facts.insert(block_id.clone(), fact);
-            self.list.set_retained(&block_id, seq_u, retained);
+            self.retain(&block_id);
+        } else {
+            self.list.reader_mut().cached.remove(&block_id);
         }
         self.forget_dropped();
+        self.trim();
         Some(block_id)
+    }
+
+    /// MEM-1 give-back: before a newer version of a loaded block is taken, the loaded body's inline ranges go back to
+    /// the cache (sliced: still one copy once the newer version drops the loaded body in the same call).
+    fn give_back(&mut self, block_id: &str) {
+        if !matches!(self.list.body_load(block_id), Some(BodyLoad::Loaded)) {
+            return;
+        }
+        let (Some(fact), Some(body)) = (
+            self.facts.get(block_id),
+            self.list.state().loaded_body(block_id),
+        ) else {
+            return;
+        };
+        let slices: Vec<(u64, String)> = fact
+            .pieces
+            .values()
+            .filter_map(|p| match p {
+                Piece::Inline(inline) => {
+                    let (from, to) = (
+                        usize::try_from(inline.offset).ok()?,
+                        usize::try_from(inline.offset.checked_add(inline.len)?).ok()?,
+                    );
+                    body.get(from..to)
+                        .map(|text| (inline.offset, text.to_owned()))
+                }
+                Piece::Text { .. } | Piece::Segment(_) => None,
+            })
+            .collect();
+        let seq = fact.seq;
+        for (offset, text) in slices {
+            self.list.reader_mut().cache(block_id, seq, offset, text);
+        }
     }
 
     /// A committed `plan.imported` (DC-T05S5A-FIX1 rule 6): one task block per task of its payload
@@ -1156,18 +1763,25 @@ impl Blocks {
         self.knows(&block_id).then_some(block_id)
     }
 
-    /// Jobs out now: the bounded list's pages, the resolutions (evidence, task, length probes) and the copies.
-    /// Together never more than two (DC-T05S5A-FIX1 rule 1).
+    /// Slots taken now: page jobs handed to the queue, resolutions (evidence, task, length probes) and copies out.
+    /// Together never more than two (DC-T05S5A-FIX1 rule 1; S5AMEM-R-105).
     fn in_flight_now(&self) -> usize {
-        self.list.in_flight().len() + self.resolving.len() + self.copying.len()
+        self.list.reader().running() + self.resolving.len() + self.copying.len()
     }
 
-    /// Start what waited for a slot, oldest first, while a slot is free.
-    fn start_waiting(&mut self) {
-        while self.in_flight_now() < MAX_IN_FLIGHT_PAGES && !self.waiting.is_empty() {
-            match self.waiting.remove(0) {
-                Wait::Load(id) => self.load(&id),
-                Wait::Copy(id) => self.copy_block(&id),
+    /// The one wait list, served from its head (S5AMEM-R-105): each entry starts when it can (a free slot, room in the
+    /// bound); one that cannot keeps its place and never blocks the entries behind it (S5AMEM-R-106).
+    fn serve(&mut self) {
+        let mut tried = BTreeSet::new();
+        while let Some(wait) = self.waiting.iter().find(|w| !tried.contains(*w)).cloned() {
+            tried.insert(wait.clone());
+            let started = match &wait {
+                Wait::Load(id) => self.start_load(id),
+                Wait::Copy(id) => self.start_copy(id),
+                Wait::Page(id) => self.start_page(*id),
+            };
+            if started {
+                self.waiting.retain(|w| *w != wait);
             }
         }
     }
@@ -1175,6 +1789,9 @@ impl Blocks {
     /// Select `block_id` (a click, or Up/Down through the view's order). The folding of every block is kept.
     pub(crate) fn select(&mut self, block_id: &str) {
         if self.knows(block_id) {
+            if self.told.as_ref().is_some_and(|(told, _)| told != block_id) {
+                self.told = None;
+            }
             self.act(BlockAction::Select(block_id.to_owned()));
         }
     }
@@ -1203,53 +1820,186 @@ impl Blocks {
         }
     }
 
-    /// Start what the body of `block_id` needs: its resolution, else its first page. A loaded or loading body is
-    /// left as it is; a body above the cache bound is not read (its rows name the bound, lead ruling Q7).
-    fn load(&mut self, block_id: &str) {
+    /// Whether the body of `block_id` still needs something: its resolution, else its read. A loaded or loading body,
+    /// a resolution out, a binary body or a body above the cache bound (its rows name the bound, lead ruling Q7) needs
+    /// nothing.
+    fn wants_load(&self, block_id: &str) -> bool {
         let Some(fact) = self.facts.get(block_id) else {
-            return;
+            return false;
         };
-        let resolve = fact.need.is_some() && !self.resolving.contains(block_id);
-        let page = fact.need.is_none()
-            && !fact.binary()
+        if fact.need.is_some() {
+            return !self.resolving.contains(block_id);
+        }
+        !fact.binary()
             && matches!(
                 self.list.body_load(block_id),
                 Some(BodyLoad::Idle | BodyLoad::Failed(_))
             )
-            && fact.body_len() <= MAX_CACHED_BODY_BYTES as u64;
-        if (resolve || page) && self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
-            // Two jobs are out: this one waits for a slot, first in first out (rule 1; lead ruling Q3).
-            if !self.waits(block_id) {
-                self.waiting.push(Wait::Load(block_id.to_owned()));
-            }
+            && fact.body_len() <= MAX_CACHED_BODY_BYTES as u64
+    }
+
+    /// Start what the body of `block_id` needs. An inline body whose every part is cached is loaded in this call (no
+    /// page, no slot: MEM-1); anything else goes to the tail of the wait list, which is then served (S5AMEM-R-105).
+    fn load(&mut self, block_id: &str) {
+        if !self.wants_load(block_id) {
             return;
         }
-        self.waiting
-            .retain(|w| !matches!(w, Wait::Load(id) if id == block_id));
+        if matches!(self.load_whole(block_id), Whole::Loaded) {
+            return;
+        }
+        if !self.waits(block_id) {
+            self.waiting.push(Wait::Load(block_id.to_owned()));
+        }
+        self.serve();
+    }
+
+    /// A waiting load leaves the wait list: its resolution goes out, else its body is loaded from the cache or its
+    /// first page is asked for. False when it keeps waiting: no slot, no room (S5AMEM-R-106) or two bodies loading.
+    fn start_load(&mut self, block_id: &str) -> bool {
+        if !self.wants_load(block_id) {
+            return true;
+        }
+        let Some(fact) = self.facts.get(block_id) else {
+            return true;
+        };
         if let Some(need) = fact.need.clone() {
-            if resolve {
-                let tag = self.tag(block_id, fact);
-                self.unresolved.remove(block_id);
-                self.resolving.insert(block_id.to_owned());
-                self.jobs.push(Job::Resolve { tag, need });
+            if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
+                return false;
             }
-            return;
+            let tag = self.tag(block_id, fact);
+            self.unresolved.remove(block_id);
+            self.resolving.insert(block_id.to_owned());
+            self.jobs.push(Job::Resolve { tag, need });
+            return true;
         }
-        if !page {
-            return;
+        match self.load_whole(block_id) {
+            Whole::Loaded => return true,
+            Whole::NoRoom => return false,
+            Whole::NotCached => {}
         }
-        // The pieces are bound for this read only (rule 3).
+        if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
+            return false;
+        }
+        let Some(fact) = self.facts.get(block_id) else {
+            return true;
+        };
+        // The references are bound for this read only (MEM-1: no text in the binding).
         let (seq, pieces) = (fact.seq, fact.pieces.values().cloned().collect());
         self.list.reader_mut().bind(block_id, seq, pieces);
-        match self.list.request_body(block_id) {
+        let started = match self.list.request_body(block_id) {
             BodyRequest::Loaded { notices } => {
                 self.list.reader_mut().unbind(block_id, seq);
                 self.notices(&notices);
+                true
             }
-            BodyRequest::Started { .. } | BodyRequest::Loading { .. } => {}
-            BodyRequest::Refused(_) => self.list.reader_mut().unbind(block_id, seq),
+            BodyRequest::Started { .. } | BodyRequest::Loading { .. } => true,
+            BodyRequest::Refused(Refusal::NoRoom { .. } | Refusal::InFlightLimit) => {
+                self.list.reader_mut().unbind(block_id, seq);
+                false
+            }
+            BodyRequest::Refused(_) => {
+                self.list.reader_mut().unbind(block_id, seq);
+                true
+            }
+        };
+        self.after_list();
+        started
+    }
+
+    /// A waiting page leaves the wait list for a slot as one job; a page whose body is gone is answered at once.
+    fn start_page(&mut self, id: RequestId) -> bool {
+        let reader = self.list.reader_mut();
+        if !reader.defers(id) {
+            return true;
         }
-        self.forget_dropped();
+        if !reader.bound(id) {
+            return reader.refuse(id);
+        }
+        if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
+            return false;
+        }
+        self.list.reader_mut().submit(id)
+    }
+
+    /// The body of `block_id` from its cached inline text, in this call (MEM-1: no page, no slot, one settled read for
+    /// the debug record): the list makes room for it and the loaded body takes the cached text over.
+    fn load_whole(&mut self, block_id: &str) -> Whole {
+        let Some(fact) = self
+            .facts
+            .get(block_id)
+            .filter(|f| f.need.is_none() && !f.binary())
+        else {
+            return Whole::NotCached;
+        };
+        let seq = fact.seq;
+        let Some(texts) = self
+            .list
+            .reader()
+            .cached
+            .get(block_id)
+            .filter(|(cached, _)| *cached == seq)
+            .map(|(_, texts)| texts)
+        else {
+            return Whole::NotCached;
+        };
+        let mut end = 0u64;
+        for piece in fact.pieces.values() {
+            match piece {
+                Piece::Inline(inline)
+                    if inline.offset == end
+                        && texts
+                            .get(&inline.offset)
+                            .is_some_and(|t| t.len() as u64 == inline.len) =>
+                {
+                    end += inline.len;
+                }
+                _ => return Whole::NotCached,
+            }
+        }
+        let id = block_id.to_owned();
+        let built = self.list.load_whole(block_id, seq, |reader: &BodyReader| {
+            reader
+                .cached
+                .get(&id)
+                .map(|(_, texts)| texts.values().map(String::as_str).collect())
+                .unwrap_or_default()
+        });
+        match built {
+            Ok(notices) => {
+                self.settled += 1;
+                self.after_list();
+                self.loaded(block_id, seq, &notices);
+                Whole::Loaded
+            }
+            Err(Refusal::NoRoom { .. }) => Whole::NoRoom,
+            Err(_) => Whole::NotCached,
+        }
+    }
+
+    /// The body of `block_id` at version `seq` is loaded (MEM-1 takeover): the reader keeps no binding and no cached
+    /// text of it; then what waited for it runs (a search, a copy).
+    fn loaded(&mut self, block_id: &str, seq: u64, notices: &[Notice]) {
+        let reader = self.list.reader_mut();
+        reader.unbind(block_id, seq);
+        if reader
+            .cached
+            .get(block_id)
+            .is_some_and(|(cached, _)| *cached == seq)
+        {
+            reader.cached.remove(block_id);
+        }
+        self.list.set_retained(block_id, seq, 0);
+        self.notices(notices);
+        if let Some((id, query)) = self.pending_search.take() {
+            if id == block_id && self.anchored().as_deref() == Some(id.as_str()) {
+                self.act(BlockAction::Search(query));
+            } else if id != block_id {
+                self.pending_search = Some((id, query));
+            }
+        }
+        if self.pending_copy.remove(block_id) {
+            self.copy_block(block_id);
+        }
     }
 
     pub(crate) fn fold(&mut self) {
@@ -1275,12 +2025,22 @@ impl Blocks {
         true
     }
 
-    /// The full-text search of the selected block: run now when its body is loaded, else once it is.
+    /// The full-text search of the selected block: run now when its body is loaded, else once it is. A body above the
+    /// cache bound is not searchable in S5a: the block says so in place, and nothing waits for it (MEM-6, Q7).
     pub(crate) fn search_for(&mut self, query: &str) {
         let Some(id) = self.anchored() else {
             return;
         };
         if query.is_empty() {
+            return;
+        }
+        if self
+            .facts
+            .get(&id)
+            .is_some_and(|f| f.need.is_none() && f.body_len() > MAX_CACHED_BODY_BYTES as u64)
+        {
+            self.pending_search = None;
+            self.told = Some((id, "搜索不可用：正文超过 4 MiB 缓存上限（S5b）".to_owned()));
             return;
         }
         self.follow_match = true;
@@ -1313,7 +2073,8 @@ impl Blocks {
 
     /// PageUp/PageDown inside the selected expanded or fullscreen block, by the window the last frame drew (rule 4):
     /// forward to the grapheme after its last row (never past the body's last row), back by as many rows of the body's
-    /// row grid. False when the block is neither expanded nor fullscreen (the list scrolls).
+    /// row grid. The grid is scanned keeping one window of row starts, not one per body row (MEM-7). False when the
+    /// block is neither expanded nor fullscreen (the list scrolls).
     pub(crate) fn page(&mut self, forward: bool) -> bool {
         let Some(id) = self.anchored() else {
             return false;
@@ -1334,15 +2095,12 @@ impl Blocks {
         else {
             return true;
         };
-        let grid = row_starts(body, drawn.width);
         let target = if forward {
-            let last = grid.last().copied().unwrap_or(0);
+            let (_, last) = row_window(body, drawn.width, drawn.start, 1);
             (drawn.start + drawn.taken).min(last).max(drawn.start)
         } else {
-            let at = grid
-                .partition_point(|start| *start <= drawn.start)
-                .saturating_sub(1);
-            grid[at.saturating_sub(drawn.rows.max(1))]
+            let (window, _) = row_window(body, drawn.width, drawn.start, drawn.rows.max(1) + 1);
+            window.front().copied().unwrap_or(0)
         };
         let offset = self.anchor().map_or(0, |a| a.grapheme_offset);
         // `0 - n`, not `-n`: a negation's overflow check names `isize::MIN`, a constant the UI glyph inventory's MIR
@@ -1359,12 +2117,24 @@ impl Blocks {
         true
     }
 
+    /// Whether a copy of `block_id` is outstanding: waiting for its resolution, in the wait list, or out (MEM-5).
+    fn copy_outstanding(&self, block_id: &str) -> bool {
+        self.copying.contains(block_id)
+            || self.pending_copy.contains(block_id)
+            || self.waiting.contains(&Wait::Copy(block_id.to_owned()))
+    }
+
     /// Copy the selected block's public plain text to a file under `.hoh/exports` (CR-028 section 4). A copy the block
-    /// state does not ask for is refused in the block, never a silent no-op (DC-T05S5A-FIX1 rule 7).
+    /// state does not ask for is refused in the block, never a silent no-op (DC-T05S5A-FIX1 rule 7); while one copy of
+    /// the block is outstanding another asks nothing and the block says so (MEM-5).
     pub(crate) fn copy(&mut self) {
         let Some(id) = self.anchored() else {
             return;
         };
+        if self.copy_outstanding(&id) {
+            self.results.insert(id, vec![COPY_IN_PROGRESS.to_owned()]);
+            return;
+        }
         match self.act(BlockAction::Copy) {
             Some(BlockEffect::RequestCopy(request)) => self.copy_block(&request.block_id),
             _ => {
@@ -1379,6 +2149,7 @@ impl Blocks {
         }
     }
 
+    /// A copy of `block_id`: after its resolution when it needs one, else at the tail of the wait list (S5AMEM-R-105).
     fn copy_block(&mut self, block_id: &str) {
         let Some(fact) = self.facts.get(block_id) else {
             return;
@@ -1388,62 +2159,37 @@ impl Blocks {
             self.load(block_id);
             return;
         }
-        if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
-            // Two jobs are out: the copy waits for a slot, first in first out, once per block (rule 1).
-            let wait = Wait::Copy(block_id.to_owned());
-            if !self.waiting.contains(&wait) {
-                self.waiting.push(wait);
-            }
-            return;
+        let wait = Wait::Copy(block_id.to_owned());
+        if !self.waiting.contains(&wait) {
+            self.waiting.push(wait);
         }
-        // The pieces in offset order, whatever the body's size, never the display cache (rule 7).
-        let pieces: Vec<&Piece> = fact.pieces.values().collect();
-        let source = if pieces.iter().all(|p| matches!(p, Piece::Text { .. })) {
-            let mut text = String::new();
-            for piece in &pieces {
-                if let Piece::Text { text: part, .. } = piece {
-                    text.push_str(part);
-                }
-            }
-            CopySource::Text(text)
-        } else if pieces.iter().all(|p| matches!(p, Piece::Segment(_))) {
-            CopySource::Segments(
-                pieces
-                    .iter()
-                    .filter_map(|p| match p {
-                        Piece::Segment(segment) => Some(segment.clone()),
-                        Piece::Text { .. } => None,
-                    })
-                    .collect(),
-            )
-        } else {
-            CopySource::Parts(
-                pieces
-                    .iter()
-                    .map(|p| match p {
-                        Piece::Text { offset, text } => crate::block_export::ExportPart::Text {
-                            offset: *offset,
-                            text: text.clone(),
-                        },
-                        Piece::Segment(segment) => {
-                            crate::block_export::ExportPart::Segment(segment.clone())
-                        }
-                    })
-                    .collect(),
-            )
-        };
+        self.serve();
+    }
+
+    /// A waiting copy leaves the wait list for a slot: its job names the block's pieces in offset order by reference
+    /// only, whatever the body's size, never the display cache (rule 7, MEM-4). False while no slot is free.
+    fn start_copy(&mut self, block_id: &str) -> bool {
         let Some(fact) = self.facts.get(block_id) else {
-            return;
+            return true;
+        };
+        if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
+            return false;
+        }
+        let source = CopySource {
+            block_id: block_id.to_owned(),
+            pieces: fact.pieces.values().cloned().collect(),
         };
         let tag = self.tag(block_id, fact);
         self.results.remove(block_id);
         self.copying.insert(block_id.to_owned());
         self.jobs.push(Job::Copy { tag, source });
+        true
     }
 
     /// Answers of the reader: bodies loaded or failed. True when something changed.
     pub(crate) fn poll(&mut self) -> bool {
         let events = self.list.poll();
+        self.after_list();
         let changed = !events.is_empty();
         for event in events {
             match event {
@@ -1453,18 +2199,7 @@ impl Blocks {
                     notices,
                 } => {
                     self.settled += 1;
-                    self.list.reader_mut().unbind(&block_id, seq);
-                    self.notices(&notices);
-                    if let Some((id, query)) = self.pending_search.take() {
-                        if id == block_id && self.anchored().as_deref() == Some(id.as_str()) {
-                            self.act(BlockAction::Search(query));
-                        } else if id != block_id {
-                            self.pending_search = Some((id, query));
-                        }
-                    }
-                    if self.pending_copy.remove(&block_id) {
-                        self.copy_block(&block_id);
-                    }
+                    self.loaded(&block_id, seq, &notices);
                 }
                 LoadEvent::Failed {
                     block_id,
@@ -1484,6 +2219,7 @@ impl Blocks {
                         self.act(BlockAction::MarkUnrecoverable(block_id.clone()));
                         self.facts.remove(&block_id);
                         self.results.remove(&block_id);
+                        self.list.reader_mut().cached.remove(&block_id);
                     }
                 }
                 LoadEvent::Discarded { block_id, seq, .. } => {
@@ -1492,7 +2228,7 @@ impl Blocks {
             }
         }
         self.forget_dropped();
-        self.start_waiting();
+        self.serve();
         changed
     }
 
@@ -1516,23 +2252,59 @@ impl Blocks {
                     .get_mut(&block_id)
                     .filter(|f| f.seq == seq && f.need.is_some())
                 else {
-                    self.start_waiting();
+                    self.serve();
                     return;
                 };
                 match result {
                     Ok((pieces, identity)) => {
-                        fact.need = None;
+                        let need = fact.need.take();
                         fact.provisional = false;
                         fact.identity = identity;
-                        fact.pieces = pieces.into_iter().map(|p| (p.offset(), p)).collect();
-                        let len = usize::try_from(fact.body_len()).unwrap_or(usize::MAX);
-                        let retained = Self::retained(fact);
+                        // A row's text goes to the cache; the fact keeps its reference (MEM-1).
+                        let mut texts = Vec::new();
+                        fact.pieces = pieces
+                            .into_iter()
+                            .map(|piece| match piece {
+                                Piece::Text { offset, text } => {
+                                    let source = match &need {
+                                        Some(Need::Task { run_id, task_id }) => Source::Task {
+                                            run_id: run_id.clone(),
+                                            task_id: task_id.clone(),
+                                        },
+                                        _ => Source::Payload {
+                                            run_id: fact.run_id.clone(),
+                                            seq,
+                                        },
+                                    };
+                                    let inline = InlineRef {
+                                        offset,
+                                        len: text.len() as u64,
+                                        sha256: sha256_hex(&text),
+                                        source,
+                                    };
+                                    texts.push((offset, text));
+                                    (offset, Piece::Inline(inline))
+                                }
+                                other => (other.offset(), other),
+                            })
+                            .collect();
+                        let len = fact.body_len();
+                        let reader = self.list.reader_mut();
+                        reader.cached.remove(&block_id);
+                        if len <= MAX_CACHED_BODY_BYTES as u64 {
+                            for (offset, text) in texts {
+                                reader.cache(&block_id, seq, offset, text);
+                            }
+                        }
+                        let len = usize::try_from(len).unwrap_or(usize::MAX);
                         self.list.set_body_len(&block_id, seq, len);
-                        self.list.set_retained(&block_id, seq, retained);
+                        self.retain(&block_id);
                         self.forget_dropped();
+                        self.trim();
                         if self.pending_copy.remove(&block_id) {
                             self.copy_block(&block_id);
                         }
+                        // Its follow-up load goes to the tail of the wait list (S5AMEM-R-105).
                         if self.is_expanded(&block_id)
                             || self.fullscreen() == Some(block_id.as_str())
                             || self
@@ -1548,17 +2320,25 @@ impl Blocks {
                         self.unresolved.insert(block_id, LoadError::Reader(error));
                     }
                 }
-                self.start_waiting();
+                self.serve();
             }
             JobDone::Copied {
-                tag: Tag { block_id, .. },
+                tag: Tag { block_id, seq, .. },
                 lines,
             } => {
+                // A receipt frees the block's copy slot whatever its version; it is shown only on the version it
+                // copied (S5AMEM-R-103).
                 self.copying.remove(&block_id);
-                if self.facts.contains_key(&block_id) {
+                if self.facts.get(&block_id).is_some_and(|f| f.seq == seq) {
                     self.results.insert(block_id, lines);
+                } else if self
+                    .results
+                    .get(&block_id)
+                    .is_some_and(|l| l.len() == 1 && l[0] == COPY_IN_PROGRESS)
+                {
+                    self.results.remove(&block_id);
                 }
-                self.start_waiting();
+                self.serve();
             }
         }
     }
@@ -1582,6 +2362,7 @@ impl Blocks {
         let error = self.error(block_id);
         let mut rows = Vec::new();
         if !self.is_expanded(block_id) {
+            rows.extend(self.told_line(block_id));
             if let Some(error) = &error {
                 let view = crate::block_ui::block_error_view(block_id, None, error);
                 let label = view
@@ -1609,6 +2390,14 @@ impl Blocks {
         rows
     }
 
+    /// The line said in place in `block_id`'s rows, if any (MEM-6).
+    fn told_line(&self, block_id: &str) -> Option<String> {
+        self.told
+            .as_ref()
+            .filter(|(told, _)| told == block_id)
+            .map(|(_, line)| format!("  {line}"))
+    }
+
     fn content(
         &self,
         block_id: &str,
@@ -1616,7 +2405,8 @@ impl Blocks {
         error: Option<&LoadError>,
         room: Room,
     ) -> Vec<String> {
-        let mut rows: Vec<String> = fact.identity.iter().map(|l| format!("  {l}")).collect();
+        let mut rows: Vec<String> = self.told_line(block_id).into_iter().collect();
+        rows.extend(fact.identity.iter().map(|l| format!("  {l}")));
         if let Some(error) = error {
             let candidate = fact
                 .identity
@@ -1769,32 +2559,20 @@ pub(crate) fn run_job(
                     "status error".to_owned(),
                     "没有项目，无法复制到文件".to_owned(),
                 ],
-                Some(project) => copy_lines(project, host, spawner, &source),
+                Some(project) => run_copy(project, &AtHost(host.clone()), spawner, &source),
             };
             JobDone::Copied { tag, lines }
         }
     }
 }
 
-/// A copy job's export (DC-T05S5A-MEM MEM-4): red-commit stub (tests only), built in the implementation commit.
-#[cfg(test)]
+/// A copy job's export (MEM-4): `ui.clipboard` read again at copy time (lead ruling Q6 b; a value other than `file`
+/// is refused in place, before any read or file), then every piece of the body read now, in offset order, one page at
+/// a time: inline parts from the events again (a cached one too, Q3), a task row as it is now (Q8), segments by Range.
+/// Nothing is written to the terminal but the receipt's or the refusal's text.
 pub(crate) fn run_copy(
-    _project: &std::path::Path,
-    _fetch: &dyn SegmentFetch,
-    _spawner: Arc<dyn hoh_core::spawn::Spawner>,
-    _source: &CopySource,
-) -> Vec<String> {
-    vec![
-        "status error".to_owned(),
-        "export failed: run_copy not built yet (red commit)".to_owned(),
-    ]
-}
-
-/// `ui.clipboard` read again at copy time (lead ruling Q6 b): a value other than `file` is refused in place, before
-/// any file, and nothing is written to the terminal but the refusal's text.
-fn copy_lines(
     project: &std::path::Path,
-    host: &HostInfo,
+    fetch: &dyn SegmentFetch,
     spawner: Arc<dyn hoh_core::spawn::Spawner>,
     source: &CopySource,
 ) -> Vec<String> {
@@ -1810,21 +2588,111 @@ fn copy_lines(
             .collect();
         }
     };
-    let result = match source {
-        CopySource::Text(text) => {
-            crate::block_export::export_plain_text(project, spawner, &clipboard, text)
-        }
-        CopySource::Segments(segments) => {
-            crate::block_export::export_segments(project, host, spawner, &clipboard, segments)
-        }
-        CopySource::Parts(parts) => {
-            crate::block_export::export_parts(project, host, spawner, &clipboard, parts)
-        }
-    };
+    let mut pieces = source.pieces.clone();
+    pieces.sort_by_key(Piece::offset);
+    let result = copy_order(project, &pieces).and_then(|()| {
+        crate::block_export::export_read(project, spawner, &clipboard, |emit| {
+            copy_pieces(fetch, &source.block_id, &pieces, emit)
+        })
+    });
     crate::block_export::export_status_view(&result)
         .lines()
         .map(crate::tui::fold::visible)
         .collect()
+}
+
+/// A copy's pieces continue from offset 0 with no gap, and none is a segment registered as binary.
+fn copy_order(
+    project: &std::path::Path,
+    pieces: &[Piece],
+) -> Result<(), crate::block_export::ExportError> {
+    let mut expected = 0u64;
+    for piece in pieces {
+        if let Piece::Segment(segment) = piece
+            && !segment.text
+        {
+            return Err(crate::block_export::ExportError::NotText {
+                detail: format!(
+                    "segment {} is registered as binary and cannot be exported as plain text",
+                    segment.artifact_id
+                ),
+            });
+        }
+        if piece.offset() != expected {
+            return Err(crate::block_export::ExportError::Io {
+                path: project.join(".hoh/exports"),
+                message: format!(
+                    "segments are not contiguous at offset {expected} (got {})",
+                    piece.offset()
+                ),
+            });
+        }
+        expected = expected.saturating_add(piece.len());
+    }
+    Ok(())
+}
+
+/// Reads `pieces` (in offset order) and hands their text to `emit` a page at a time: consecutive inline parts up to
+/// one page of text per events read, each segment page by page.
+fn copy_pieces(
+    fetch: &dyn SegmentFetch,
+    block_id: &str,
+    pieces: &[Piece],
+    emit: &mut dyn FnMut(&[u8]) -> Result<(), crate::block_export::ExportError>,
+) -> Result<(), crate::block_export::ExportError> {
+    use crate::block_action::MAX_PAGE_BYTES;
+    let fail = |error: ReaderError| {
+        crate::block_export::ExportError::Artifact(crate::artifact::ArtifactFailure::new(
+            error.kind,
+            error.detail,
+        ))
+    };
+    let mut i = 0;
+    while let Some(piece) = pieces.get(i) {
+        match piece {
+            Piece::Text { text, .. } => {
+                for chunk in text.as_bytes().chunks(MAX_PAGE_BYTES) {
+                    emit(chunk)?;
+                }
+                i += 1;
+            }
+            Piece::Segment(segment) => {
+                let mut at = 0u64;
+                while at < segment.len {
+                    let len = (MAX_PAGE_BYTES as u64).min(segment.len - at);
+                    let page = fetch.range(segment, at, at + len - 1).map_err(fail)?;
+                    emit(&page)?;
+                    at += len;
+                }
+                i += 1;
+            }
+            Piece::Inline(_) => {
+                let mut group: Vec<&InlineRef> = Vec::new();
+                let mut bytes = 0u64;
+                while let Some(Piece::Inline(inline)) = pieces.get(i) {
+                    if !group.is_empty() && bytes + inline.len > MAX_PAGE_BYTES as u64 {
+                        break;
+                    }
+                    bytes += inline.len;
+                    group.push(inline);
+                    i += 1;
+                }
+                let texts = read_inlines(fetch, block_id, &group, false).map_err(fail)?;
+                for inline in group {
+                    let text = texts.get(&inline.offset).ok_or_else(|| {
+                        fail(ReaderError {
+                            kind: ReaderErrorKind::NotFound,
+                            detail: format!("the part at offset {} was not read", inline.offset),
+                        })
+                    })?;
+                    for chunk in text.as_bytes().chunks(MAX_PAGE_BYTES) {
+                        emit(chunk)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The evidence record of `evidence_id`, bound to its own candidate (never a same-named file of another one) and to

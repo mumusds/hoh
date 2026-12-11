@@ -18,11 +18,13 @@
 //!   on failure, version change or descriptor drop). A body longer than the bound is refused
 //!   ([`Refusal::BodyTooLarge`]); windowed display of such bodies is later-slice work. The bytes
 //!   a caller keeps for a block's latest version besides ([`BlockList::set_retained`]: the
-//!   Workspace's inline text, M4-T05 S5a DC-T05S5A-FIX1 rule 3) count against the same bound:
-//!   a block counts the larger of its retained bytes and its loaded or loading body (the same
-//!   text of the same version), and the descriptors farthest from the anchor that are neither
-//!   the anchor nor in the viewport are dropped, retained bytes with them, until the bound holds
-//!   ([`BlockList::take_dropped`] names every dropped descriptor);
+//!   Workspace's cached inline text, M4-T05 S5a DC-T05S5A-MEM MEM-1) count against the same
+//!   bound: a block counts the SUM of its retained bytes and its loaded or loading body
+//!   ([`BlockList::body_bytes`] is the one ledger). [`BlockList::trim`] brings the ledger back
+//!   within the bound after the caller kept more (MEM-2): bytes leave, never identity (a
+//!   descriptor leaves only at [`MAX_CACHED_DESCRIPTORS`]); [`BlockList::take_released`] names
+//!   every block whose retained bytes or loaded body were dropped. A body the caller has whole
+//!   ([`BlockList::load_whole`]) is loaded in one call, its retained bytes taken over;
 //! - at most [`MAX_IN_FLIGHT_PAGES`] page requests outstanding, one per body being loaded;
 //! - every page at most [`MAX_PAGE_BYTES`]: the list asks for `min(MAX_PAGE_BYTES, rest)` bytes
 //!   and fails the load on a longer, shorter or failed page ([`LoadError`]); nothing of a failed
@@ -45,12 +47,15 @@
 //! discarded. The reader keeps the [`PageReader`] contract: keyed by request id, every request
 //! answered exactly once, its own timeout one failed answer.
 //!
-//! Eviction order, used when a body request needs room: first bodies of blocks outside the
-//! viewport, then viewport bodies, the anchor's body last; within each class the block farthest
-//! from the anchor's list position first, and on equal distance the later block first. A request
-//! may evict only bodies that come before its own block in this order, so loading an off-screen
-//! body never evicts a viewport or anchor body, and the anchor's body is never evicted for another
-//! block: such a request gets [`Refusal::NoRoom`] and evicts nothing. Eviction keeps the anchor
+//! Eviction order, used when a body request needs room and by [`BlockList::trim`]: first blocks
+//! outside the viewport, then viewport blocks, the anchor last; within each class the block
+//! farthest from the anchor's list position first, and on equal distance the later block first.
+//! A victim loses its loaded body and its retained bytes; a body being loaded is never a victim.
+//! A request may evict only blocks that come before its own block in this order, so loading an
+//! off-screen body never evicts a viewport or anchor body, and the anchor's body is never evicted
+//! for another block: such a request gets [`Refusal::NoRoom`] and evicts nothing. When the
+//! anchor's own request still lacks room, its own retained bytes are released last (its load
+//! reads them again). [`BlockList::trim`] never takes the anchor. Eviction keeps the anchor
 //! `(block_id, grapheme_offset)` untouched; an evicted body is [`BodyLoad::Idle`] again and is
 //! fetched anew when the caller requests it on return, so no server fact is lost.
 //!
@@ -419,11 +424,11 @@ struct Entry {
 }
 
 impl Entry {
-    /// The bytes this block counts against [`MAX_CACHED_BODY_BYTES`]: its retained bytes, or its loaded or loading
-    /// body when that is longer (the same text of the same version).
+    /// The bytes this block counts against [`MAX_CACHED_BODY_BYTES`]: its loaded or loading body plus its retained
+    /// bytes (M4-T05 S5a DC-T05S5A-MEM MEM-1: one ledger, every holder counted).
     fn held(&self) -> usize {
         match self.load {
-            Load::Loaded | Load::Loading(_) => self.body_len.max(self.retained),
+            Load::Loaded | Load::Loading(_) => self.body_len.saturating_add(self.retained),
             Load::Idle | Load::Failed(_) => self.retained,
         }
     }
@@ -440,6 +445,8 @@ pub struct BlockList<R> {
     next_request: RequestId,
     /// Descriptors dropped since the last [`BlockList::take_dropped`].
     dropped: Vec<String>,
+    /// Blocks whose retained bytes or loaded body were dropped since the last [`BlockList::take_released`].
+    released: Vec<String>,
 }
 
 enum PageStep {
@@ -457,6 +464,7 @@ impl<R: PageReader> BlockList<R> {
             in_flight: Vec::new(),
             next_request: 1,
             dropped: Vec::new(),
+            released: Vec::new(),
         }
     }
 
@@ -477,9 +485,9 @@ impl<R: PageReader> BlockList<R> {
         self.entries.len()
     }
 
-    /// Body bytes held or reserved: loaded bodies plus bodies being loaded, and the bytes retained
-    /// for them ([`BlockList::set_retained`], each block counted once), at most
-    /// [`MAX_CACHED_BODY_BYTES`] but for the anchor's and the viewport's own retained bytes.
+    /// The ledger: body bytes held or reserved (loaded bodies plus bodies being loaded) plus the
+    /// bytes retained besides them ([`BlockList::set_retained`]). At most
+    /// [`MAX_CACHED_BODY_BYTES`] once [`BlockList::trim`] ran and the anchor's retained bytes fit.
     pub fn body_bytes(&self) -> usize {
         self.entries.values().map(Entry::held).sum()
     }
@@ -500,23 +508,105 @@ impl<R: PageReader> BlockList<R> {
         std::mem::take(&mut self.dropped)
     }
 
-    /// Sets the bytes the caller keeps for `block_id` at version `seq` (M4-T05 S5a DC-T05S5A-FIX1
-    /// rule 3): they count against [`MAX_CACHED_BODY_BYTES`], and the descriptors farthest from
-    /// the anchor that are neither the anchor nor in the viewport are dropped until the bound
-    /// holds (which may be `block_id` itself). False, and nothing changed, for another version or
-    /// an unknown block.
+    /// Every block whose retained bytes or loaded body were dropped since the last call (by
+    /// [`BlockList::trim`] or for a request's room), taken once: the caller drops what it keeps
+    /// for them.
+    pub fn take_released(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.released)
+    }
+
+    /// Sets the bytes the caller keeps for `block_id` at version `seq` (M4-T05 S5a DC-T05S5A-MEM
+    /// MEM-1): they count against [`MAX_CACHED_BODY_BYTES`] beside its body; [`BlockList::trim`]
+    /// brings the ledger back within the bound. False, and nothing changed, for another version
+    /// or an unknown block.
     pub fn set_retained(&mut self, block_id: &str, seq: u64, bytes: usize) -> bool {
         match self.entries.get_mut(block_id) {
-            Some(entry) if entry.seq == seq => entry.retained = bytes,
-            _ => return false,
+            Some(entry) if entry.seq == seq => {
+                entry.retained = bytes;
+                true
+            }
+            _ => false,
         }
+    }
+
+    /// Brings the ledger within [`MAX_CACHED_BODY_BYTES`] (M4-T05 S5a DC-T05S5A-MEM MEM-2): blocks
+    /// that hold bytes, are not being loaded and are not the anchor lose their loaded body and
+    /// their retained bytes, in eviction order, until the bound holds or none is left. Their
+    /// descriptors stay; [`BlockList::take_released`] names them. The anchor's bytes are the
+    /// caller's to drop last.
+    pub fn trim(&mut self) {
         while self.body_bytes() > MAX_CACHED_BODY_BYTES {
-            let Some(victim) = self.byte_victim() else {
+            let positions = self.positions();
+            let reference = self.reference(&positions);
+            let Some(victim) = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.held() > 0 && !matches!(e.load, Load::Loading(_)))
+                .map(|(id, _)| (self.eviction_key(id, &positions, reference), id))
+                .filter(|(key, _)| key.0 < 2)
+                .min()
+                .map(|(_, id)| id.clone())
+            else {
                 break;
             };
-            self.drop_descriptor(&victim);
+            self.release(&victim);
         }
-        true
+    }
+
+    /// `block_id` loses its loaded body and its retained bytes; named in [`BlockList::take_released`].
+    fn release(&mut self, block_id: &str) {
+        let Some(entry) = self.entries.get_mut(block_id) else {
+            return;
+        };
+        let loaded = matches!(entry.load, Load::Loaded);
+        if loaded {
+            entry.load = Load::Idle;
+        }
+        entry.retained = 0;
+        if loaded {
+            self.state
+                .apply(BlockAction::EvictBody(block_id.to_owned()));
+        }
+        self.released.push(block_id.to_owned());
+    }
+
+    /// Loads `block_id`'s whole body at version `seq` in this call, from text the caller already
+    /// has (M4-T05 S5a DC-T05S5A-MEM MEM-1: an inline body whose every part is cached): room is
+    /// made for the body less the block's retained bytes, which the loaded body takes over (its
+    /// retained bytes become 0), then `text` builds the body from the reader. Returns the state's
+    /// notices (none for a body already loaded); refused, with nothing changed and `text` not
+    /// called, for another version ([`Refusal::UnknownBlock`]), a load in progress
+    /// ([`Refusal::InFlightLimit`]), a body above the bound or no room.
+    pub fn load_whole(
+        &mut self,
+        block_id: &str,
+        seq: u64,
+        text: impl FnOnce(&R) -> String,
+    ) -> Result<Vec<Notice>, Refusal> {
+        let Some(entry) = self.entries.get(block_id).filter(|e| e.seq == seq) else {
+            return Err(Refusal::UnknownBlock);
+        };
+        match entry.load {
+            Load::Loaded => return Ok(Vec::new()),
+            Load::Loading(_) => return Err(Refusal::InFlightLimit),
+            Load::Idle | Load::Failed(_) => {}
+        }
+        let (body_len, retained) = (entry.body_len, entry.retained);
+        if body_len > MAX_CACHED_BODY_BYTES {
+            return Err(Refusal::BodyTooLarge { body_len });
+        }
+        self.make_room(block_id, body_len.saturating_sub(retained), false)?;
+        let text = text(&self.reader);
+        let outcome = self.state.apply(BlockAction::LoadBody {
+            block_id: block_id.to_owned(),
+            seq,
+            text,
+        });
+        if let Some(entry) = self.entries.get_mut(block_id) {
+            entry.load = Load::Loaded;
+            entry.retained = 0;
+        }
+        Ok(outcome.notices)
     }
 
     /// Outstanding page requests in slot order, at most [`MAX_IN_FLIGHT_PAGES`]: each body load
@@ -684,7 +774,7 @@ impl<R: PageReader> BlockList<R> {
         if self.in_flight.len() >= MAX_IN_FLIGHT_PAGES {
             return BodyRequest::Refused(Refusal::InFlightLimit);
         }
-        let evicted = match self.make_room(block_id, body_len) {
+        let evicted = match self.make_room(block_id, body_len, true) {
             Ok(evicted) => evicted,
             Err(refusal) => return BodyRequest::Refused(refusal),
         };
@@ -839,20 +929,6 @@ impl<R: PageReader> BlockList<R> {
             .map(|(_, id)| id.clone())
     }
 
-    /// Cached descriptor to drop for bytes: the first in eviction order among blocks that are
-    /// neither the anchor nor in the viewport and hold bytes.
-    fn byte_victim(&self) -> Option<String> {
-        let positions = self.positions();
-        let reference = self.reference(&positions);
-        self.entries
-            .iter()
-            .filter(|(_, e)| e.held() > 0)
-            .map(|(id, _)| (self.eviction_key(id, &positions, reference), id))
-            .filter(|(key, _)| key.0 == 0)
-            .min()
-            .map(|(_, id)| id.clone())
-    }
-
     fn drop_descriptor(&mut self, block_id: &str) {
         self.state
             .apply(BlockAction::EvictDescriptor(block_id.to_owned()));
@@ -864,57 +940,49 @@ impl<R: PageReader> BlockList<R> {
         }
     }
 
-    /// Evicts loaded bodies before `block_id` in eviction order until `needed` bytes fit, or
-    /// evicts nothing and refuses.
-    fn make_room(&mut self, block_id: &str, needed: usize) -> Result<Vec<String>, Refusal> {
-        // The block's own retained bytes already count (rule 3 of M4-T05 S5a DC-T05S5A-FIX1).
-        let needed = needed.saturating_sub(self.entries.get(block_id).map_or(0, |e| e.retained));
+    /// Evicts the blocks before `block_id` in eviction order (their loaded bodies and retained
+    /// bytes; never a body being loaded) until `needed` bytes fit, or evicts nothing and refuses.
+    /// With `own`, the anchor's own retained bytes are released last when the others free too
+    /// little (its load reads them again).
+    fn make_room(
+        &mut self,
+        block_id: &str,
+        needed: usize,
+        own: bool,
+    ) -> Result<Vec<String>, Refusal> {
         let free = MAX_CACHED_BODY_BYTES.saturating_sub(self.body_bytes());
         if needed <= free {
             return Ok(Vec::new());
         }
         let positions = self.positions();
         let reference = self.reference(&positions);
-        let own = self.eviction_key(block_id, &positions, reference);
+        let own_key = self.eviction_key(block_id, &positions, reference);
         let mut candidates: Vec<_> = self
             .entries
             .iter()
-            .filter(|(id, e)| id.as_str() != block_id && matches!(e.load, Load::Loaded))
+            .filter(|(id, e)| {
+                id.as_str() != block_id && e.held() > 0 && !matches!(e.load, Load::Loading(_))
+            })
             .map(|(id, e)| {
                 (
                     self.eviction_key(id, &positions, reference),
                     id.clone(),
-                    e.body_len.saturating_sub(e.retained),
+                    e.held(),
                 )
             })
-            .filter(|(key, _, gain)| *key < own && *gain > 0)
+            .filter(|(key, _, _)| *key < own_key)
             .collect();
         candidates.sort();
-        // Then whole descriptors with retained bytes, off screen and before this block in eviction
-        // order: their bytes leave with them.
-        let mut descriptors: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|(id, e)| id.as_str() != block_id && e.retained > 0)
-            .map(|(id, e)| {
-                (
-                    self.eviction_key(id, &positions, reference),
-                    id.clone(),
-                    e.retained,
-                )
-            })
-            .filter(|(key, _, _)| key.0 == 0 && *key < own)
-            .collect();
-        descriptors.sort();
-        let reclaimable: usize = candidates
-            .iter()
-            .chain(&descriptors)
-            .map(|(_, _, len)| *len)
-            .sum();
-        if free + reclaimable < needed {
+        let own_retained = if own && own_key.0 == 2 {
+            self.entries.get(block_id).map_or(0, |e| e.retained)
+        } else {
+            0
+        };
+        let reclaimable: usize = candidates.iter().map(|(_, _, len)| *len).sum();
+        if free + reclaimable + own_retained < needed {
             return Err(Refusal::NoRoom {
                 needed,
-                available: free + reclaimable,
+                available: free + reclaimable + own_retained,
             });
         }
         let mut freed = free;
@@ -923,19 +991,18 @@ impl<R: PageReader> BlockList<R> {
             if freed >= needed {
                 break;
             }
-            self.state.apply(BlockAction::EvictBody(id.clone()));
-            if let Some(entry) = self.entries.get_mut(&id) {
-                entry.load = Load::Idle;
+            if self
+                .entries
+                .get(&id)
+                .is_some_and(|e| matches!(e.load, Load::Loaded))
+            {
+                evicted.push(id.clone());
             }
+            self.release(&id);
             freed += len;
-            evicted.push(id);
         }
-        for (_, id, len) in descriptors {
-            if freed >= needed {
-                break;
-            }
-            self.drop_descriptor(&id);
-            freed += len;
+        if freed < needed {
+            self.release(block_id);
         }
         Ok(evicted)
     }

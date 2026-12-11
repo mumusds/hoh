@@ -244,10 +244,21 @@ pub(crate) fn exchange(
 
 /// The next chunk of a chunked body; empty at its end.
 fn chunk(reader: &mut BufReader<UnixStream>) -> std::io::Result<Vec<u8>> {
+    chunk_within(reader, usize::MAX)
+}
+
+/// [`chunk`], refusing (`InvalidData`) a chunk above `max` bytes before reading it.
+fn chunk_within(reader: &mut BufReader<UnixStream>, max: usize) -> std::io::Result<Vec<u8>> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16)
         .map_err(|_| std::io::Error::other("an unreadable chunk size"))?;
+    if size > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("a chunk of {size} bytes, above {max}"),
+        ));
+    }
     let mut data = vec![0; size];
     reader.read_exact(&mut data)?;
     let mut end = [0; 2];
@@ -1380,20 +1391,87 @@ fn debug_sse_last_event_id() -> Option<i64> {
     None
 }
 
-/// A one-shot replay of committed events (M4-T05 S5a DC-T05S5A-MEM MEM-3): red-commit stub, built in the
-/// implementation commit (tests only in the red commit).
-#[cfg(test)]
+/// The host's replay batch bound (crates/hoh-app/src/host/http.rs `MAX_SSE_BYTES`): a re-read frame longer than it is
+/// refused, never buffered further (M4-T05 S5a DC-T05S5A-MEM revision 2, R2-6 c).
+const REPLAY_FRAME_BYTES: usize = 1 << 20;
+
+/// Reads the committed events `seqs` (increasing) again (M4-T05 S5a DC-T05S5A-MEM MEM-3, S5AMEM-R-100/R-101): one
+/// events stream of `run_id` (the project's scope for None) after the first seq - 1, with no debug `Last-Event-ID`.
+/// Each needed event is handed to `take` in seq order; the frames of other seqs are skipped and not kept. It ends when
+/// every seq is read; an event past the next needed seq, or `: upto H` with H at or past it, is `NotFound`; nothing
+/// by `deadline` is `Timeout`; a stream that ends or fails is `Transport`; a frame above the host's replay batch is
+/// `UnexpectedResponse`.
 pub(crate) fn replay_seqs(
-    _host: &HostInfo,
-    _run_id: Option<&str>,
-    _seqs: &[u64],
-    _deadline: Instant,
-    _take: &mut dyn FnMut(&Value) -> Result<(), crate::block_cache::ReaderError>,
+    host: &HostInfo,
+    run_id: Option<&str>,
+    seqs: &[u64],
+    deadline: Instant,
+    take: &mut dyn FnMut(&Value) -> Result<(), crate::block_cache::ReaderError>,
 ) -> Result<(), crate::block_cache::ReaderError> {
-    Err(crate::block_cache::ReaderError {
-        kind: crate::block_cache::ReaderErrorKind::Transport,
-        detail: "replay_seqs: not built yet (red commit)".to_owned(),
-    })
+    use crate::block_cache::{ReaderError, ReaderErrorKind};
+    let Some(&first) = seqs.first() else {
+        return Ok(());
+    };
+    let error = |kind, detail: String| ReaderError { kind, detail };
+    let after = i64::try_from(first.saturating_sub(1)).map_err(|_| {
+        error(
+            ReaderErrorKind::UnexpectedResponse,
+            format!("event {first} is past the stream's cursor"),
+        )
+    })?;
+    let wait = deadline.saturating_duration_since(Instant::now()).min(WAIT);
+    let mut events = match Events::open_with(host, run_id, after, None, wait) {
+        Ok(events) => events,
+        Err(OpenFailure::Io(e)) => return Err(crate::artifact::fail_io(e).reader()),
+        Err(OpenFailure::Status { status, body }) => {
+            return Err(crate::artifact::failure_status(status, &body, false).reader());
+        }
+    };
+    events.limit = Some(REPLAY_FRAME_BYTES);
+    let missing = |seq: u64| {
+        error(
+            ReaderErrorKind::NotFound,
+            format!("event {seq} is not in the replay"),
+        )
+    };
+    let mut next = 0;
+    while let Some(&want) = seqs.get(next) {
+        if Instant::now() >= deadline {
+            return Err(error(
+                ReaderErrorKind::Timeout,
+                format!("event {want} did not come within the read's deadline"),
+            ));
+        }
+        match events.next_frame() {
+            Ok(Some(Frame::Event(event))) => match event["seq"].as_u64() {
+                Some(seq) if seq < want => {}
+                Some(seq) if seq == want => {
+                    take(&event)?;
+                    next += 1;
+                }
+                _ => return Err(missing(want)),
+            },
+            Ok(Some(Frame::Upto(upto))) => {
+                if u64::try_from(upto).is_ok_and(|upto| upto >= want) {
+                    return Err(missing(want));
+                }
+            }
+            Ok(None) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(error(ReaderErrorKind::UnexpectedResponse, e.to_string()));
+            }
+            Err(e) => {
+                return Err(error(ReaderErrorKind::Transport, e.to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why an event stream did not open: an I/O failure, or the host's status and body.
+enum OpenFailure {
+    Io(std::io::Error),
+    Status { status: u16, body: Vec<u8> },
 }
 
 /// One frame of an event stream: an event, or the host's replay boundary.
@@ -1409,6 +1487,8 @@ pub enum Frame {
 pub struct Events {
     reader: BufReader<UnixStream>,
     pending: Vec<u8>,
+    /// The most bytes one frame may take (a re-read's stream, [`replay_seqs`]); none for the shell's own stream.
+    limit: Option<usize>,
 }
 
 impl Events {
@@ -1423,36 +1503,46 @@ impl Events {
         run_id: Option<&str>,
         after: i64,
     ) -> Result<Events, StreamOpenError> {
-        crate::connection::admit(host).map_err(StreamOpenError::io)?;
-        let mut stream = connect(host, Duration::from_secs(1)).map_err(StreamOpenError::io)?;
+        Self::open_with(host, run_id, after, debug_sse_last_event_id(), WAIT).map_err(|failure| {
+            match failure {
+                OpenFailure::Io(e) => StreamOpenError::io(e),
+                OpenFailure::Status { status, body } => parse_stream_open(status, &body),
+            }
+        })
+    }
+
+    /// Opens `/v1/events` of `run_id` (the project's for None) after `after`, sending `last_event_id` when given and
+    /// waiting at most `head_wait` for the response head.
+    fn open_with(
+        host: &HostInfo,
+        run_id: Option<&str>,
+        after: i64,
+        last_event_id: Option<i64>,
+        head_wait: Duration,
+    ) -> Result<Events, OpenFailure> {
+        crate::connection::admit(host).map_err(OpenFailure::Io)?;
+        let mut stream = connect(host, Duration::from_secs(1)).map_err(OpenFailure::Io)?;
         stream
             .set_read_timeout(Some(Duration::from_millis(200)))
-            .map_err(StreamOpenError::io)?;
+            .map_err(OpenFailure::Io)?;
         let path = match run_id {
             Some(run_id) => format!("/v1/events?run_id={}&after={after}", encode(run_id)),
             None => format!("/v1/events?after={after}"),
         };
         stream
-            .write_all(&request(
-                host,
-                "GET",
-                &path,
-                None,
-                debug_sse_last_event_id(),
-                &[],
-            ))
-            .map_err(StreamOpenError::io)?;
+            .write_all(&request(host, "GET", &path, None, last_event_id, &[]))
+            .map_err(OpenFailure::Io)?;
         stream
-            .set_read_timeout(Some(WAIT))
-            .map_err(StreamOpenError::io)?;
+            .set_read_timeout(Some(head_wait.max(Duration::from_millis(1))))
+            .map_err(OpenFailure::Io)?;
         let mut reader = BufReader::new(stream);
-        let head = head(&mut reader).map_err(StreamOpenError::io)?;
+        let head = head(&mut reader).map_err(OpenFailure::Io)?;
         crate::connection::answered(host, head.status);
         if head.status != 200 {
             let mut body = Vec::new();
             if head.chunked {
                 loop {
-                    let data = chunk(&mut reader).map_err(StreamOpenError::io)?;
+                    let data = chunk(&mut reader).map_err(OpenFailure::Io)?;
                     if data.is_empty() {
                         break;
                     }
@@ -1460,19 +1550,23 @@ impl Events {
                 }
             } else if let Some(length) = head.length {
                 body.resize(length, 0);
-                reader.read_exact(&mut body).map_err(StreamOpenError::io)?;
+                reader.read_exact(&mut body).map_err(OpenFailure::Io)?;
             } else {
                 let _ = reader.read_to_end(&mut body);
             }
-            return Err(parse_stream_open(head.status, &body));
+            return Err(OpenFailure::Status {
+                status: head.status,
+                body,
+            });
         }
         reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(200)))
-            .map_err(StreamOpenError::io)?;
+            .map_err(OpenFailure::Io)?;
         Ok(Events {
             reader,
             pending: Vec::new(),
+            limit: None,
         })
     }
 
@@ -1527,7 +1621,15 @@ impl Events {
                     }
                 };
             }
-            match chunk(&mut self.reader) {
+            if let Some(limit) = self.limit
+                && self.pending.len() > limit
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("an event frame above {limit} bytes"),
+                ));
+            }
+            match chunk_within(&mut self.reader, self.limit.unwrap_or(usize::MAX)) {
                 Ok(data) if data.is_empty() => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -1751,6 +1853,7 @@ pub(crate) mod tests {
         }
         let (reader, _theirs) = fed(&body, true)?;
         let mut events = Events {
+            limit: None,
             reader,
             pending: Vec::new(),
         };
@@ -1779,6 +1882,7 @@ pub(crate) mod tests {
         }
         let (reader, theirs) = fed(&body, true)?;
         let mut events = Events {
+            limit: None,
             reader,
             pending: Vec::new(),
         };
@@ -1809,6 +1913,7 @@ pub(crate) mod tests {
         }
         let (reader, _theirs) = fed(&body, true)?;
         let mut events = Events {
+            limit: None,
             reader,
             pending: Vec::new(),
         };
