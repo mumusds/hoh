@@ -107,6 +107,23 @@ pub fn argument_area(agent: &str, node: &Path, implementation: &Path) -> Option<
     })
 }
 
+/// Whether `cmdline` is a complete argument area (S2D1-R-101): its first field is not empty and, with `area` (pi's
+/// [`argument_area`]), argv[1] is not empty (the kernel's `[node, implementation, ...]`) or the cmdline has the title
+/// rewrite's shape, NUL only after its first field, over at least `area` bytes. Without `area` (an E1 family, whose
+/// identity is its exe) a non-empty first field is complete.
+fn complete(cmdline: &[u8], area: Option<usize>) -> bool {
+    let mut fields = cmdline.split(|b| *b == 0);
+    let first = fields.next().unwrap_or_default();
+    if first.is_empty() {
+        return false;
+    }
+    let Some(least) = area else {
+        return true;
+    };
+    fields.next().is_some_and(|argv1| !argv1.is_empty())
+        || (cmdline[first.len()..].iter().all(|b| *b == 0) && cmdline.len() >= least)
+}
+
 /// What a sample makes of its read of `/proc/<pid>/maps` (S2D1-R-200): the kernel's bytes; none when the process has
 /// gone, its maps with it (its /proc entry gone, ENOENT; the process gone, ESRCH; or its pid no process any more); any
 /// other error is a problem of the observation, never a skip.
@@ -348,10 +365,11 @@ impl Observation {
         self.exec_identity(Identity::read(root, image.path, "watcher"));
     }
 
-    /// The exec-time read's identity of the root's first K1 exe. An empty cmdline is the moment of the execve when the
-    /// kernel shows the new exe before it has set the new argument area: no identity yet, the next read takes it.
+    /// The exec-time read's identity of the root's first K1 exe, taken only from a complete argument area
+    /// ([`complete`]). An empty cmdline is the moment of the execve when the kernel shows the new exe before it has set
+    /// the new argument area; any other incomplete one (S2D1-R-101) is no identity either: the next read takes it.
     fn exec_identity(&mut self, identity: Identity) {
-        if identity.cmdline.is_empty() {
+        if !complete(&identity.cmdline, self.area) {
             return;
         }
         self.k1_seen = true;
