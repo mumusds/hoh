@@ -746,7 +746,7 @@ enum CopyState {
     Resolving,
     /// The source is captured (C3) and the copy waits in the wait list for a slot.
     Waiting(CopySource),
-    /// Its job is out and holds a slot until its receipt.
+    /// Its job is out; an update can end this record while the job keeps its slot until its receipt.
     Running,
 }
 
@@ -905,12 +905,17 @@ pub(crate) struct Blocks {
     /// The resolution jobs out, by block and the version each is for (a stale one may still be out beside the
     /// current one).
     resolving: BTreeSet<(String, u64)>,
+    /// A task row trimmed immediately after resolution waits at this byte count (S5AF3-R-100). Selection or
+    /// an explicit retry clears it; released budget permits another attempt. A copy may still resolve its source.
+    resolution_budget: BTreeMap<String, usize>,
     /// Result lines of the last copy of a block (receipt or refusal).
     results: BTreeMap<String, Vec<String>>,
     /// A search asked before its block's body was loaded: run once it is.
     pending_search: Option<(String, String)>,
     /// Each block's one outstanding copy (DC-T05S5A-COPY C1); the wait list holds only its place.
     copies: BTreeMap<String, CopyRecord>,
+    /// Jobs already out own their slots by their full identity, even after an update ends their copy record (C2).
+    copy_jobs: Vec<Tag>,
     /// Reads (a resolution, a length probe or a body's pages) and copies that wait for one of the two slots, oldest
     /// first (DC-T05S5A-FIX1 rule 1).
     waiting: Vec<Wait>,
@@ -1116,9 +1121,11 @@ impl Blocks {
             facts: BTreeMap::new(),
             unresolved: BTreeMap::new(),
             resolving: BTreeSet::new(),
+            resolution_budget: BTreeMap::new(),
             results: BTreeMap::new(),
             pending_search: None,
             copies: BTreeMap::new(),
+            copy_jobs: Vec::new(),
             waiting: Vec::new(),
             jobs: Vec::new(),
             notes: Vec::new(),
@@ -1226,16 +1233,11 @@ impl Blocks {
         for id in self.list.take_dropped() {
             self.facts.remove(&id);
             self.unresolved.remove(&id);
+            self.resolution_budget.remove(&id);
             self.results.remove(&id);
             // Its copy ends with it, silently (no block is left to say it in); a job out keeps its slot until its
             // receipt (C5).
-            if self
-                .copies
-                .get(&id)
-                .is_some_and(|r| !matches!(r.state, CopyState::Running))
-            {
-                self.copies.remove(&id);
-            }
+            self.copies.remove(&id);
             self.waiting
                 .retain(|w| !matches!(w, Wait::Load(x) | Wait::Copy(x) if *x == id));
             if self
@@ -1581,6 +1583,7 @@ impl Blocks {
         {
             return Some(block_id);
         }
+        self.resolution_budget.remove(&block_id);
         // MEM-1 give-back: the loaded body of the version this one replaces gives its inline ranges back to the cache
         // before the newer version drops it, so the block opens again without a host read.
         self.give_back(&block_id);
@@ -1884,12 +1887,7 @@ impl Blocks {
     /// Slots taken now: page jobs handed to the queue, resolutions (evidence, task, length probes) and copies out.
     /// Together never more than two (DC-T05S5A-FIX1 rule 1; S5AMEM-R-105).
     fn in_flight_now(&self) -> usize {
-        let copies = self
-            .copies
-            .values()
-            .filter(|r| matches!(r.state, CopyState::Running))
-            .count();
-        self.list.reader().running() + self.resolving.len() + copies
+        self.list.reader().running() + self.resolving.len() + self.copy_jobs.len()
     }
 
     /// The one wait list, served from its head (S5AMEM-R-105): each entry starts when it can (a free slot, room in the
@@ -1912,6 +1910,7 @@ impl Blocks {
     /// Select `block_id` (a click, or Up/Down through the view's order). The folding of every block is kept.
     pub(crate) fn select(&mut self, block_id: &str) {
         if self.knows(block_id) {
+            self.resolution_budget.remove(block_id);
             if self.told.as_ref().is_some_and(|(told, _)| told != block_id) {
                 self.told = None;
             }
@@ -1935,16 +1934,18 @@ impl Blocks {
         if !self.is_expanded(&id) {
             self.act(BlockAction::Expand);
         }
+        self.resolution_budget.remove(&id);
         self.load(&id);
         self.checked();
     }
 
-    /// Read the selected block again after a failure; nothing when it did not fail.
+    /// Read the selected block again after a failure or a budget wait; nothing for an untouched healthy block.
     pub(crate) fn retry(&mut self) {
         let Some(id) = self.anchored() else {
             return;
         };
-        if self.unresolved.contains_key(&id)
+        if self.resolution_budget.remove(&id).is_some()
+            || self.unresolved.contains_key(&id)
             || matches!(self.list.body_load(&id), Some(BodyLoad::Failed(_)))
         {
             self.load(&id);
@@ -1995,10 +1996,23 @@ impl Blocks {
             return true;
         };
         if let Some(need) = fact.need.clone() {
+            let copying = self
+                .copies
+                .get(block_id)
+                .is_some_and(|record| matches!(record.state, CopyState::Resolving));
+            if !copying
+                && self
+                    .resolution_budget
+                    .get(block_id)
+                    .is_some_and(|held| self.list.body_bytes() >= *held)
+            {
+                return false;
+            }
             if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
                 return false;
             }
             let tag = self.tag(block_id, fact);
+            self.resolution_budget.remove(block_id);
             self.unresolved.remove(block_id);
             self.resolving.insert((block_id.to_owned(), fact.seq));
             self.jobs.push(Job::Resolve { tag, need });
@@ -2297,14 +2311,11 @@ impl Blocks {
     /// ends it in the block with [`COPY_CANCELLED`] (never retargeted). A resolving record captures its source once
     /// its block needs no resolution (the pieces by reference and the descriptor's length) and takes its place at the
     /// tail of the wait list; while the block still needs it, its resolution is queued unless it is queued or out. A
-    /// running record is moved only by its receipt. The caller serves the wait list.
+    /// running record also ends on an update, while its job keeps its own slot. The caller serves the wait list.
     fn advance_copy(&mut self, block_id: &str) {
         let Some(record) = self.copies.get(block_id) else {
             return;
         };
-        if matches!(record.state, CopyState::Running) {
-            return;
-        }
         let seq = record.seq;
         let resolving = matches!(record.state, CopyState::Resolving);
         let Some(fact) = self.facts.get(block_id).filter(|_| self.knows(block_id)) else {
@@ -2358,7 +2369,8 @@ impl Blocks {
 
     /// The copy records' invariant (DC-T05S5A-COPY C5): a resolving record's block is at its version and still needs
     /// its resolution, which is in the wait list or out for that version; a waiting record is in the wait list; a
-    /// running one is not; and every copy in the wait list has a waiting record. One record per block is the map's.
+    /// running one has a job out and is not queued; every queued copy has a waiting record. One record per block
+    /// is the map's; an old job whose record ended still holds its slot until its own receipt.
     pub(crate) fn copy_check(&self) -> Result<(), String> {
         for (id, record) in &self.copies {
             let queued = self.waiting.contains(&Wait::Copy(id.clone()));
@@ -2387,6 +2399,14 @@ impl Blocks {
                     return Err(format!(
                         "the running copy of {id} is still in the wait list"
                     ));
+                }
+                CopyState::Running
+                    if !self
+                        .copy_jobs
+                        .iter()
+                        .any(|tag| tag.block_id == *id && tag.seq == record.seq) =>
+                {
+                    return Err(format!("the running copy of {id} has no job out"));
                 }
                 CopyState::Waiting(_) | CopyState::Running => {}
             }
@@ -2425,10 +2445,10 @@ impl Blocks {
             self.advance_copy(block_id);
             return true;
         };
-        if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
+        let tag = self.tag(block_id, fact);
+        if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES || self.copy_jobs.contains(&tag) {
             return false;
         }
-        let tag = self.tag(block_id, fact);
         let Some(record) = self.copies.get_mut(block_id) else {
             return true;
         };
@@ -2437,6 +2457,7 @@ impl Blocks {
             return true;
         };
         self.results.remove(block_id);
+        self.copy_jobs.push(tag.clone());
         self.jobs.push(Job::Copy { tag, source });
         true
     }
@@ -2568,6 +2589,16 @@ impl Blocks {
                         self.retain(&block_id);
                         self.forget_dropped();
                         self.trim();
+                        // The resolved task row did not fit. Keep its follow-up waiting instead of resolving
+                        // the same version again at the same budget on every answer/poll (S5AF3-R-100).
+                        if self
+                            .facts
+                            .get(&block_id)
+                            .is_some_and(|fact| matches!(fact.need, Some(Need::Task { .. })))
+                        {
+                            self.resolution_budget
+                                .insert(block_id.clone(), self.list.body_bytes());
+                        }
                         // Its follow-up load goes to the tail of the wait list (S5AMEM-R-105).
                         if self.is_expanded(&block_id)
                             || self.fullscreen() == Some(block_id.as_str())
@@ -2587,21 +2618,22 @@ impl Blocks {
                 }
                 self.serve();
             }
-            JobDone::Copied {
-                tag: Tag { block_id, seq, .. },
-                lines,
-            } => {
-                // A receipt ends its record and frees its slot whatever its version; it is shown only on the version
-                // it copied (S5AMEM-R-103), and a block since updated says the copy was cancelled (C2).
-                let own = self
-                    .copies
-                    .get(&block_id)
-                    .is_some_and(|r| r.seq == seq && matches!(r.state, CopyState::Running));
+            JobDone::Copied { tag, lines } => {
+                // The job frees only its own slot, independently of the record already ended by an update (C2).
+                // An old receipt cannot remove a fresh record or show its result on another version.
+                let known = self.copy_jobs.contains(&tag);
+                self.copy_jobs.retain(|job| job != &tag);
+                let Tag { block_id, seq, .. } = tag;
+                let own = known
+                    && self
+                        .copies
+                        .get(&block_id)
+                        .is_some_and(|r| r.seq == seq && matches!(r.state, CopyState::Running));
                 if own {
                     self.copies.remove(&block_id);
                 }
                 match self.facts.get(&block_id).map(|f| f.seq) {
-                    Some(now) if now == seq => {
+                    Some(now) if known && now == seq => {
                         self.results.insert(block_id, lines);
                     }
                     Some(_) if own => {

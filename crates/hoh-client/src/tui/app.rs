@@ -1824,6 +1824,8 @@ pub struct App {
     reconnect_pending: bool,
     /// A local editor/guard notice, shown only when no submission refusal is pinned.
     input_hint: Option<String>,
+    /// A block notice with no fallback block, pinned independently of refusal and local input hints (S5AF3-R-201).
+    unplaced_block_notice: Option<String>,
     /// The refused submission's same-read tail is dropped, not typed (M4T02S4-104).
     drop_tail: bool,
     /// The Workspace's team summary shows one row instead of its role rows (CTO Q14).
@@ -1961,6 +1963,7 @@ impl App {
             auth: None,
             reconnect_pending: false,
             input_hint: None,
+            unplaced_block_notice: None,
             drop_tail: false,
             team_collapsed: false,
             baseline_scroll: 0,
@@ -2341,6 +2344,7 @@ impl App {
     /// older generation are dropped when they come. The draft is untouched.
     pub(crate) fn reset_blocks(&mut self) {
         self.blocks.reset();
+        self.unplaced_block_notice = None;
         self.block_query = None;
         self.pop_layer(Layer::BlockSearch);
     }
@@ -3312,7 +3316,7 @@ impl App {
         }
         // A notice that names no block is pinned by the editor, in view whatever the scroll (S5AF2-R-200).
         if let Some(line) = self.blocks.take_unplaced() {
-            self.input_notice(&line);
+            self.unplaced_block_notice = Some(line);
         }
     }
 
@@ -4899,6 +4903,7 @@ impl App {
     fn submit_pending(&mut self, raw: String) {
         self.refusal = None;
         self.input_hint = None;
+        self.unplaced_block_notice = None;
         self.drop_tail = false;
         self.slash = None;
         self.pop_layer(Layer::Slash);
@@ -6295,6 +6300,9 @@ impl App {
                 "提交中{}",
                 self.look.icon(Icon::Ellipsis)
             )));
+        }
+        if let Some(notice) = &self.unplaced_block_notice {
+            blocks.push(BodyBlock::Pinned(notice.clone()));
         }
         if let Some(refusal) = self.refusal.as_ref().or(self.input_hint.as_ref()) {
             blocks.push(BodyBlock::Pinned(refusal.clone()));
