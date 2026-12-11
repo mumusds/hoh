@@ -226,7 +226,9 @@ def control_objects(helper, db, m, control_runs, mode, objects=None):
         artifact, sha = payload.get(by_id) if by_id else None, payload.get(by_sha)
         if isinstance(artifact, str) and artifact:
             key, field = ('artifact', artifact), by_id
-            if sha is not None:
+            # probe_sha256 must equal the artifacts row (docs/m4-fixture-verification.md). Missing or null is not
+            # that sha256: still claim it, so the mismatch is control.objects.<id> (T10S1-R-503).
+            if by_sha:
                 claims.append((artifact, sha, seq))
         elif isinstance(sha, str) and sha:
             key, field = ('sha256', sha), by_sha
