@@ -778,7 +778,7 @@ fn strip_cfg_items(text: &str, cfgs: &[&str]) -> String {
 
 /// Extract a named item's full text (`struct Name { ... }`, `enum Name { ... }`, `impl... Name... { ... }`), found in
 /// code: never in a literal or comment.
-fn braced_item<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
+fn legacy_braced_item<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
     let start = code_find(text, needle)?;
     let open = start + text[start..].find('{')?;
     let close = matching_brace(text, open)?;
@@ -787,7 +787,7 @@ fn braced_item<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
 
 /// The body of function `name` in `text` (from its `fn` to the matching close brace), found in code: never in a
 /// literal or comment.
-fn body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+fn legacy_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let start = code_find(text, &format!("fn {name}("))?;
     let open = start + text[start..].find('{')?;
     let close = matching_brace(text, open)?;
@@ -795,7 +795,7 @@ fn body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// Whether `text` contains a struct-literal construction `ident { ... }` (ignoring `struct ident`).
-fn has_struct_literal(text: &str, ident: &str) -> bool {
+fn legacy_has_struct_literal(text: &str, ident: &str) -> bool {
     let mut cursor = 0;
     while let Some(rel) = text[cursor..].find(ident) {
         let at = cursor + rel;
@@ -814,6 +814,143 @@ fn has_struct_literal(text: &str, ident: &str) -> bool {
         }
     }
     false
+}
+
+// low12 keeps the original text checks as a conservative backstop: even their comment/literal refusals must
+// remain refusals. The token pass below adds coverage; it does not replace a legacy refusal with an acceptance.
+
+/// An item starting with `needle` tokens, through its body. Delimiters in comments/literals or in an argument group
+/// cannot open its body (M4T06S1-200). Return the original byte slice, for the existing SQL and field checks.
+fn braced_item<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
+    let tokens = rust_tokens(text);
+    let head = rust_tokens(needle);
+    if head.is_empty() {
+        return None;
+    }
+    let start = tokens
+        .windows(head.len())
+        .position(|window| window.iter().map(|t| t.tok).eq(head.iter().map(|t| t.tok)))?;
+    let mut open = start + head.len();
+    while let Some(token) = tokens.get(open) {
+        match token.tok {
+            Tok::Punct('{') => {
+                let close = group_end(&tokens, open)?;
+                return Some(&text[tokens[start].at..=tokens[close].at]);
+            }
+            Tok::Punct('(' | '[') => open = group_end(&tokens, open)? + 1,
+            Tok::Punct(';') => return None,
+            _ => open += 1,
+        }
+    }
+    None
+}
+
+fn body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    braced_item(text, &format!("fn {name}"))
+}
+
+/// Struct construction in code, including comments between the name and brace and raw identifiers. The old text
+/// scan is still run separately, so ignoring comments/literals here never relaxes the event-write guard.
+fn has_struct_literal(text: &str, ident: &str) -> bool {
+    let tokens = rust_tokens(text);
+    tokens.iter().enumerate().any(|(k, token)| {
+        if token.tok != Tok::Ident(ident)
+            || tokens.get(k + 1).map(|t| t.tok) != Some(Tok::Punct('{'))
+        {
+            return false;
+        }
+        let mut start = k;
+        while start >= 3
+            && tokens[start - 1].tok == Tok::Punct(':')
+            && tokens[start - 2].tok == Tok::Punct(':')
+            && matches!(tokens[start - 3].tok, Tok::Ident(_))
+        {
+            start -= 3;
+        }
+        !(start > 0
+            && (matches!(tokens[start - 1].tok, Tok::Ident("struct" | "impl"))
+                || (start > 1
+                    && tokens[start - 1].tok == Tok::Punct('>')
+                    && tokens[start - 2].tok == Tok::Punct('-'))))
+    })
+}
+
+/// T06S1-F1-RESID: pin the release row's whole field list and sole constructor, and refuse renaming either row or
+/// kind through a type alias or a use. A changed row shape must be reviewed here, not hidden in an extra field/impl.
+fn insert_row_shape_problems(path: &Path, release: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let tokens = rust_tokens(release);
+    for (i, token) in tokens.iter().enumerate() {
+        if !matches!(token.tok, Tok::Ident("type" | "use")) {
+            continue;
+        }
+        let tail = &tokens[i + 1..];
+        let end = tail
+            .iter()
+            .position(|t| t.tok == Tok::Punct(';'))
+            .unwrap_or(tail.len());
+        if tail[..end]
+            .iter()
+            .any(|t| matches!(t.tok, Tok::Ident("InsertRow" | "InsertKind")))
+        {
+            wrong.push(format!(
+                "{}: InsertRow/InsertKind alias or import",
+                path.display()
+            ));
+        }
+    }
+    if !path.ends_with("persistence/writer.rs") {
+        return wrong;
+    }
+    let expected_row = shape_of(
+        "struct InsertRow<'a> {
+        project_id: &'a str, event_id: &'a str, run_id: Option<&'a str>,
+        kind: InsertKind, payload: &'a serde_json::Value, intent: Intent,
+    }",
+    );
+    if braced_item(release, "struct InsertRow")
+        .map(shape_of)
+        .as_deref()
+        != Some(&expected_row)
+    {
+        wrong.push(format!(
+            "{}: release InsertRow fields differ from the reviewed row",
+            path.display()
+        ));
+    }
+    let expected_impl = shape_of(
+        "impl<'a> InsertRow<'a> {
+        fn produced(event: &'a NewEvent) -> Self {
+            Self {
+                project_id: &event.project_id, event_id: &event.event_id,
+                run_id: event.run_id.as_deref(), kind: InsertKind::Produced(event.kind),
+                payload: &event.payload, intent: event.intent,
+            }
+        }
+    }",
+    );
+    let mut implementations = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if token.tok != Tok::Ident("impl") {
+            continue;
+        }
+        let Some(open) = (i + 1..tokens.len()).find(|&j| tokens[j].tok == Tok::Punct('{')) else {
+            continue;
+        };
+        if tokens[i + 1..open]
+            .iter()
+            .any(|t| t.tok == Tok::Ident("InsertRow"))
+        {
+            implementations.push(group_end(&tokens, open).map(|end| token_shape(&tokens[i..=end])));
+        }
+    }
+    if implementations != [Some(expected_impl)] {
+        wrong.push(format!(
+            "{}: release InsertRow must have exactly its reviewed produced impl",
+            path.display()
+        ));
+    }
+    wrong
 }
 
 /// M4T06S1-200: comments and argument literals cannot supply an item's opening brace.
@@ -1046,6 +1183,25 @@ fn test_013_04_low12_public_registry_rule_matches_every_token() -> R {
 ///    `#[cfg(debug_assertions)]`/`#[cfg(test)]` items (including inside `persistence/writer.rs` and
 ///    `persistence/mod.rs`), or anywhere in other production files.
 fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
+    let mut wrong = scan_event_write_guard_with(sources, false);
+    wrong.extend(scan_event_write_guard_with(sources, true));
+    wrong.sort();
+    wrong.dedup();
+    wrong
+}
+
+fn scan_event_write_guard_with(sources: &[(PathBuf, String)], tokens: bool) -> Vec<String> {
+    let braced_item = if tokens {
+        braced_item
+    } else {
+        legacy_braced_item
+    };
+    let body = if tokens { body } else { legacy_body };
+    let has_struct_literal = if tokens {
+        has_struct_literal
+    } else {
+        legacy_has_struct_literal
+    };
     let mut violations = Vec::new();
     let insert_sql_re = regex::Regex::new(
         r#"(?i)\b(?:INSERT(?:\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?|REPLACE)\s+INTO\s+(?:["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?\s*\.\s*)?["`\[]?EVENTS\b"#,
@@ -1082,6 +1238,9 @@ fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
     let mut saw_insert_row = false;
     for (path, text) in sources {
         let release = strip_cfg_debug_items(text);
+        if tokens {
+            violations.extend(insert_row_shape_problems(path, &release));
+        }
         let allowed = (path.ends_with("persistence/writer.rs"))
             .then(|| body(text, "insert"))
             .flatten();
@@ -1932,6 +2091,11 @@ fn referenced_variants(sources: &[(PathBuf, String)]) -> std::collections::BTree
 ///    and nothing invokes its `@impl` rule.
 /// 3. No product source names a variant `ALL` does not register ([`referenced_variants`]).
 fn scan_registry_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
+    scan_registry_guard_with(sources, true)
+}
+
+/// `strict = false` is the pre-low12 checker, used only to prove refusal-set inclusion on identical fixtures.
+fn scan_registry_guard_with(sources: &[(PathBuf, String)], strict: bool) -> Vec<String> {
     const NAME: &str = "define_produced_event_kinds";
     let mut violations = Vec::new();
     let registered: std::collections::BTreeSet<String> = ProducedEventKind::ALL
@@ -1978,7 +2142,7 @@ fn scan_registry_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
             if name == NAME {
                 definitions.push(at(k));
                 definition = Some((k, close));
-                check_registry_definition(body, &|j| at(k + 4 + j), &mut violations);
+                check_registry_definition(body, &|j| at(k + 4 + j), &mut violations, strict);
             } else if body.iter().any(|t| t.tok == Tok::Ident(NAME)) {
                 violations.push(format!(
                     "{}: another macro_rules! body ({name}) names {NAME}: no forwarding macro",
@@ -2073,6 +2237,7 @@ fn check_registry_definition(
     body: &[Token<'_>],
     at: &dyn Fn(usize) -> String,
     violations: &mut Vec<String>,
+    strict: bool,
 ) {
     for (j, token) in body.iter().enumerate() {
         if matches!(token.tok, Tok::Ident("cfg" | "cfg_attr")) {
@@ -2161,9 +2326,73 @@ fn check_registry_definition(
             at(from)
         ));
     }
+    if strict {
+        // M4T06S1-201: the exact count assertion is one top-level const, with no gate and no trailing item.
+        // A copy nested in an unused fn, or a duplicate assertion, cannot satisfy this check.
+        let counts: Vec<usize> = transcriber
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, pair)| {
+                (pair[0].tok == Tok::Ident("const") && pair[1].tok == Tok::Ident("_")).then_some(i)
+            })
+            .collect();
+        let exact = match counts.as_slice() {
+            [i] => {
+                let mut depth = 0isize;
+                for token in &transcriber[..*i] {
+                    match token.tok {
+                        Tok::Punct('(' | '[' | '{') => depth += 1,
+                        Tok::Punct(')' | ']' | '}') => depth -= 1,
+                        _ => {}
+                    }
+                }
+                depth == 1
+                    && *i > 0
+                    && transcriber[*i - 1].tok == Tok::Punct('}')
+                    && token_shape(&transcriber[*i..transcriber.len() - 1]) == count_check
+            }
+            _ => false,
+        };
+        if !exact {
+            violations.push(format!(
+                "{}: the ALL count check must be exactly one unconditional top-level item",
+                at(from)
+            ));
+        }
+    }
     // The public rule: the @impl rule with the registry's arms and its own `extra:` list, nothing else.
     let &(_, _, from, to) = public_rules[0];
     let transcriber = &body[from + 1..to];
+    if strict {
+        // M4T06S1-202: compare the whole rule, including each wire literal and layer list, with the registry this
+        // candidate compiled. Head/tail agreement alone must not hide extra code or changed/repeated entries.
+        let rows = ProducedEventKind::ALL
+            .iter()
+            .map(|kind| {
+                let layers = kind
+                    .class()
+                    .iter()
+                    .map(|layer| format!("Layer::{layer:?}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{kind:?} => ({:?}, &[{layers}]),", kind.as_str())
+            })
+            .collect::<String>();
+        let expected = format!(
+            "$crate::define_produced_event_kinds!(@impl $enum_name [{rows}] [ $( $( $extra ),+ )? ]);"
+        );
+        let expected = rust_tokens(&expected);
+        if !transcriber
+            .iter()
+            .map(|t| t.tok)
+            .eq(expected.iter().map(|t| t.tok))
+        {
+            violations.push(format!(
+                "{}: the public rule differs from the whole compiled registry",
+                at(from)
+            ));
+        }
+    }
     let head = shape_of("$crate::define_produced_event_kinds!(@impl $enum_name [");
     let tail = shape_of("] [ $( $( $extra ),+ )? ]);");
     let shape = token_shape(transcriber);
@@ -2251,7 +2480,7 @@ fn every_events_insert_is_the_insert_function() -> R {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence/writer.rs"),
     )?;
     assert_eq!(
-        body(&writer, "insert").map(|b| b.matches("INSERT INTO events").count()),
+        legacy_body(&writer, "insert").map(|b| b.matches("INSERT INTO events").count()),
         Some(1)
     );
     Ok(())
@@ -4725,10 +4954,10 @@ fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
                     out.push(format!("{name}: \"{lit}\" outside trace/facts.rs"));
                 }
             }
-            if body(text, "export").is_none_or(|b| calls(b, "result_facts") == 0) {
+            if legacy_body(text, "export").is_none_or(|b| calls(b, "result_facts") == 0) {
                 out.push(format!("{name}: export does not call result_facts"));
             }
-            let labelled = body(text, "labelled_nodes").unwrap_or_default();
+            let labelled = legacy_body(text, "labelled_nodes").unwrap_or_default();
             for f in ["result_facts", "evidence_facts"] {
                 if calls(labelled, f) == 0 {
                     out.push(format!("{name}: labelled_nodes does not call {f}"));
@@ -4837,7 +5066,7 @@ fn s2_fix3_chain_facts_have_one_derivation() -> R {
     guard_rejects(&in_trace, "trace.rs", "\"PASS\" outside trace/facts.rs");
     // labelled_nodes labels evidence by its own rule.
     let no_call = sources_with(&base, "hoh-core/src/trace.rs", &|t| {
-        let Some(b) = body(t, "labelled_nodes") else {
+        let Some(b) = legacy_body(t, "labelled_nodes") else {
             return t.to_owned();
         };
         t.replacen(b, &b.replace("evidence_facts(", "evidence_rule("), 1)
@@ -5073,5 +5302,100 @@ fn guard_testmod_hold_walker_returns_the_classifier_error_and_reads_its_product_
         got, expect,
         "hold reads a different set than the classifier"
     );
+    Ok(())
+}
+
+/// low12's binding rule: the new refusal set contains the old set, including historical text false positives.
+#[test]
+fn test_013_04_low12_event_refusals_are_a_superset_on_identical_fixtures() -> R {
+    let base = product_sources()?;
+    assert!(scan_event_write_guard_with(&base, false).is_empty());
+    assert!(scan_event_write_guard(&base).is_empty());
+    let mut old_refusals = 0;
+    let mut new_refusals = 0;
+    for (name, sources) in low12_event_negatives(&base) {
+        let old = scan_event_write_guard_with(&sources, false);
+        let new = scan_event_write_guard(&sources);
+        old_refusals += usize::from(!old.is_empty());
+        new_refusals += usize::from(!new.is_empty());
+        println!(
+            "EVENT_SUPERSET {name}: old_refused={} new_refused={}",
+            !old.is_empty(),
+            !new.is_empty()
+        );
+        assert!(
+            old.iter().all(|message| new.contains(message)),
+            "lost a legacy refusal for {name}"
+        );
+        assert!(!new.is_empty(), "new negative missed: {name}");
+    }
+    assert!(old_refusals > 0 && new_refusals > old_refusals);
+    Ok(())
+}
+
+#[test]
+fn test_013_04_low12_registry_refusals_are_a_superset_on_identical_fixtures() -> R {
+    let base = product_sources()?;
+    assert!(scan_registry_guard_with(&base, false).is_empty());
+    assert!(scan_registry_guard(&base).is_empty());
+    let text = &base
+        .iter()
+        .find(|(p, _)| p.ends_with("src/kinds.rs"))
+        .expect("kinds.rs")
+        .1;
+    let start = text
+        .find("        const _: () = assert!(")
+        .expect("ALL check");
+    let end = start + text[start..].find("        );").expect("ALL check end") + "        );".len();
+    let count = &text[start..end];
+    let mut cases = Vec::new();
+    for (name, replacement) in [
+        ("removed", String::new()),
+        ("disabled", format!("#[cfg(any())]\n{count}")),
+        ("nested", format!("fn unused() {{ {count} }}")),
+        ("duplicate", format!("{count}\n{count}")),
+    ] {
+        cases.push((name, low12_registry_edit(&base, count, &replacement)));
+    }
+    let anchor = "SpecChanged => (\"spec.changed\", &[Layer::Project]),";
+    for (name, replacement) in [
+        (
+            "wire",
+            "SpecChanged => (\"unregistered.wire\", &[Layer::Project]),",
+        ),
+        (
+            "layer",
+            "SpecChanged => (\"spec.changed\", &[Layer::Agent]),",
+        ),
+        (
+            "middle_tokens",
+            "SpecChanged => (\"spec.changed\", &[Layer::Project]), unexpected_tokens",
+        ),
+        (
+            "cfg",
+            "#[cfg(any())] SpecChanged => (\"spec.changed\", &[Layer::Project]),",
+        ),
+    ] {
+        cases.push((name, low12_registry_edit(&base, anchor, replacement)));
+    }
+    let mut old_refusals = 0;
+    let mut new_refusals = 0;
+    for (name, sources) in cases {
+        let old = scan_registry_guard_with(&sources, false);
+        let new = scan_registry_guard(&sources);
+        old_refusals += usize::from(!old.is_empty());
+        new_refusals += usize::from(!new.is_empty());
+        println!(
+            "REGISTRY_SUPERSET {name}: old_refused={} new_refused={}",
+            !old.is_empty(),
+            !new.is_empty()
+        );
+        assert!(
+            old.iter().all(|message| new.contains(message)),
+            "lost a legacy refusal for {name}"
+        );
+        assert!(!new.is_empty(), "new negative missed: {name}");
+    }
+    assert!(old_refusals > 0 && new_refusals > old_refusals);
     Ok(())
 }
