@@ -8,7 +8,9 @@
 
 #![allow(dead_code)]
 
-use super::judge::{Classes, ExeClass, Mapped, executable_maps, image_class, image_name};
+use super::judge::{
+    Classes, ExeClass, Mapped, anonymous, executable_maps, image_class, image_name,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +39,11 @@ pub fn alive(pid: u32, start: u64) -> bool {
 
 /// `root` and every process descending from it, from one scan of /proc.
 pub fn tree(root: u32) -> Vec<u32> {
+    tree_parents(root).into_iter().map(|(pid, _)| pid).collect()
+}
+
+/// [`tree`] with each process's parent (`root`'s own included).
+pub fn tree_parents(root: u32) -> Vec<(u32, u32)> {
     let mut parent = BTreeMap::new();
     if let Ok(entries) = std::fs::read_dir("/proc") {
         for e in entries.flatten() {
@@ -58,16 +65,49 @@ pub fn tree(root: u32) -> Vec<u32> {
             }
         }
     }
+    out.into_iter()
+        .map(|pid| (pid, parent.get(&pid).copied().unwrap_or(0)))
+        .collect()
+}
+
+/// `pid`, its parent, its parent's parent, ... up to `root` (S2D2-RCA-007: the derivation chain).
+fn chain(parents: &BTreeMap<u32, u32>, root: u32, pid: u32) -> Vec<u32> {
+    let mut out = vec![pid];
+    let mut at = pid;
+    while at != root {
+        match parents.get(&at) {
+            Some(up) if !out.contains(up) => {
+                out.push(*up);
+                at = *up;
+            }
+            _ => break,
+        }
+    }
     out
 }
+
+/// One process of the observation set as the samples saw it (S2D2-RCA-007).
+#[derive(Debug, Clone, Default)]
+pub struct Proc {
+    pub ppid: u32,
+    /// The process, its parent, ... up to `attempts.pid`.
+    pub chain: Vec<u32>,
+    /// Every argv[0] it showed, in order (an exec or a title rewrite changes it).
+    pub argv0: Vec<String>,
+}
+
+/// What an observation keeps of one image: its sha256, row ④'s directory for a K4a image, the pids it was seen in.
+pub type ImageFacts = (String, Option<PathBuf>, Vec<u32>);
 
 /// One attempt's observation over its RUNNING time.
 #[derive(Debug, Default)]
 pub struct Observation {
     pub samples: usize,
-    /// (realpath (or, deleted, the path as named), class) -> (sha256, the pids it was seen in). The class is part of the
-    /// key: anonymous code is classed by its process (CR-061), so one memfd name may have two classes.
-    pub images: BTreeMap<(Mapped, String), (String, Vec<u32>)>,
+    /// (realpath (or, deleted, the path as named), class) -> its facts. The class is part of the key: anonymous code is
+    /// classed by its process (CR-061), so one memfd name may have two classes.
+    pub images: BTreeMap<(Mapped, String), ImageFacts>,
+    /// Every process of the observation set (S2D2-RCA-007).
+    pub procs: BTreeMap<u32, Proc>,
     pub problems: Vec<String>,
     /// The first sample whose root exe was K1.
     pub k1_seen: bool,
@@ -77,7 +117,6 @@ pub struct Observation {
     pub switches: Option<bool>,
     /// pi: `PI_MANAGED_INSTALL_ROOT` was among the names of a K1 sample.
     pub managed_root_seen: bool,
-    pub user_config_derived: Vec<Value>,
 }
 
 fn sha256_file(path: &Path) -> String {
@@ -131,13 +170,28 @@ impl Observation {
     /// One sample of `root`'s tree. `agent` selects the neutralisation facts read; `gate` is the hoh binary under test
     /// (`canonicalize(CARGO_BIN_EXE_hoh)`, never the host's own exe, S2D-R-401).
     pub fn sample(&mut self, root: u32, agent: &str, classes: &Classes, gate: &Path) {
-        let pids = tree(root);
+        let family = tree_parents(root);
+        let parents: BTreeMap<u32, u32> = family.iter().copied().collect();
         let mut any = false;
-        for pid in pids {
+        for (pid, ppid) in family {
             let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
                 continue;
             };
             any = true;
+            let argv0 = std::fs::read(format!("/proc/{pid}/cmdline")).ok().map(|c| {
+                String::from_utf8_lossy(c.split(|b| *b == 0).next().unwrap_or_default())
+                    .into_owned()
+            });
+            let process = self.procs.entry(pid).or_insert_with(|| Proc {
+                ppid,
+                chain: chain(&parents, root, pid),
+                argv0: Vec::new(),
+            });
+            if let Some(argv0) = argv0
+                && !process.argv0.contains(&argv0)
+            {
+                process.argv0.push(argv0);
+            }
             let exe_image = resolved(image_name(&link));
             let exe_class = image_class(classes, agent, &exe_image, None);
             // A deleted exe is named as the kernel names it: it is never the implementation or the gate.
@@ -193,16 +247,19 @@ impl Observation {
                 let label = class
                     .as_ref()
                     .map_or_else(|why| format!("unclassified: {why}"), |c| format!("{c:?}"));
+                // Row ④'s directory: anonymous code's is its process's exe's (it is K4a only by that exe).
+                let config_dir = (class == Ok(ExeClass::K4a))
+                    .then(|| {
+                        classes
+                            .config_dir(agent, if anonymous(&image) { &exe } else { &image.path })
+                    })
+                    .flatten();
                 let entry = self
                     .images
                     .entry((image.clone(), label))
-                    .or_insert_with(|| (image_sha256(&image), Vec::new()));
-                if !entry.1.contains(&pid) {
-                    entry.1.push(pid);
-                }
-                if class == Ok(ExeClass::K4a) {
-                    self.user_config_derived
-                        .push(json!({"path": image.path, "deleted": image.deleted, "pid": pid}));
+                    .or_insert_with(|| (image_sha256(&image), config_dir, Vec::new()));
+                if !entry.2.contains(&pid) {
+                    entry.2.push(pid);
                 }
             }
         }
@@ -227,7 +284,7 @@ impl Observation {
         if !self.k1_seen {
             out.push("implementation_not_observed: no exe inside the snapshot".to_owned());
         }
-        for ((image, class), (_, pids)) in &self.images {
+        for ((image, class), (_, _, pids)) in &self.images {
             let path = format!(
                 "{}{}",
                 image.path.display(),
@@ -275,22 +332,38 @@ impl Observation {
         out
     }
 
-    /// Row ④'s records of this observation for `family`.
+    /// The process facts of `pids` (pid, ppid, argv[0], the chain up to `attempts.pid`).
+    fn processes(&self, pids: &[u32]) -> Vec<Value> {
+        pids.iter()
+            .map(|pid| {
+                let p = self.procs.get(pid).cloned().unwrap_or_default();
+                json!({"pid": pid, "ppid": p.ppid, "argv0": p.argv0, "chain": p.chain})
+            })
+            .collect()
+    }
+
+    /// Row ④'s records of this observation for `family`: one per K4a image (path and sha256), with its configuration
+    /// directory and its processes (S2D2-RCA-007).
     pub fn user_config_derived(&self, family: &str) -> Vec<Value> {
-        let _ = family;
-        self.user_config_derived.clone()
+        self.images
+            .iter()
+            .filter(|((_, class), _)| class == "K4a")
+            .map(|((image, _), (sha256, config_dir, pids))| {
+                json!({"family": family, "path": image.path, "deleted": image.deleted, "sha256": sha256,
+                    "config_dir": config_dir, "processes": self.processes(pids)})
+            })
+            .collect()
     }
 
     pub fn json(&self) -> Value {
         json!({
             "samples": self.samples,
-            "images": self.images.iter().map(|((m, c), (s, pids))| json!({"path": m.path, "deleted": m.deleted, "class": c, "sha256": s, "pids": pids}))
+            "images": self.images.iter().map(|((m, c), (s, _, pids))| json!({"path": m.path, "deleted": m.deleted, "class": c, "sha256": s, "processes": self.processes(pids)}))
                 .collect::<Vec<_>>(),
             "k1_seen": self.k1_seen,
             "identity": self.identity.as_ref().map(|(e, a)| json!({"exe": e, "argv1": a})),
             "switches_are_1": self.switches,
             "pi_managed_install_root_in_env": self.managed_root_seen,
-            "user_config_derived": self.user_config_derived,
             "problems": self.problems,
         })
     }
@@ -298,11 +371,53 @@ impl Observation {
 
 /// `observations.processes.user_config_derived`: row ④'s records of every `(attempt, family, observation)`, per family.
 pub fn user_config_derived_by_family(observed: &[(&str, &str, &Observation)]) -> Value {
+    merge_user_config_derived(observed.iter().flat_map(|(attempt, family, o)| {
+        o.user_config_derived(family)
+            .into_iter()
+            .map(|row| ((*attempt).to_owned(), row))
+    }))
+}
+
+/// Row ④'s `(attempt, record)`s merged per family: one record per (family, path, sha256), its processes from every
+/// attempt, each naming its attempt (S2D2-RCA-007).
+pub fn merge_user_config_derived(rows: impl IntoIterator<Item = (String, Value)>) -> Value {
+    let mut merged: BTreeMap<(String, String, String), Value> = BTreeMap::new();
+    for (attempt, mut row) in rows {
+        let processes: Vec<Value> = row["processes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                let mut p = p.clone();
+                p["attempt"] = json!(attempt);
+                p
+            })
+            .collect();
+        let key = (
+            row["family"].as_str().unwrap_or_default().to_owned(),
+            row["path"].to_string(),
+            row["sha256"].to_string(),
+        );
+        match merged.get_mut(&key) {
+            Some(kept) => {
+                if let Some(kept) = kept["processes"].as_array_mut() {
+                    kept.extend(processes);
+                }
+            }
+            None => {
+                row["processes"] = json!(processes);
+                merged.insert(key, row);
+            }
+        }
+    }
     let mut out = serde_json::Map::new();
-    for (_, family, o) in observed {
-        let rows = out.entry((*family).to_owned()).or_insert_with(|| json!([]));
-        if let Some(rows) = rows.as_array_mut() {
-            rows.extend(o.user_config_derived(family));
+    for ((family, _, _), row) in merged {
+        if let Some(rows) = out
+            .entry(family)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+        {
+            rows.push(row);
         }
     }
     Value::Object(out)

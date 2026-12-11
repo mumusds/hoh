@@ -1406,7 +1406,8 @@ pub async fn cancel_turn(
             "pid":pid,"start":start,"accepted":accepted,"answers":answers,"cancel":format!("{:?}",facts.cancel),
             "cancel_seq":judged.cancel_seq,"read_at_cancel":judged.read,
             "raw_file":facts.raw_file,"raw_log":facts.raw_log,"gone_after_ms":cleanup.and_then(|c| c.gone_after).map(|d|d.as_millis()),
-            "ladder":ladder,"reconnect":reconnected,"open_tool_had_gap":open_tool && gap,"observation":observation.json()}))
+            "ladder":ladder,"reconnect":reconnected,"open_tool_had_gap":open_tool && gap,"observation":observation.json(),
+            "user_config_derived":observation.user_config_derived("claude")}))
     }.await;
     let record = result.unwrap_or_else(|e| {
         facts.cause = format!("the cancel turn stopped: {e}");
@@ -1634,6 +1635,29 @@ fn judge_check(
         )?,
     )?;
     observations["turns"] = Value::Object(turn_obs);
+    // Row ④'s records, one per (family, path, sha256) across the attempts, the cancel turn's included (S2D2-RCA-007).
+    let mut user_config_derived: Vec<(String, Value)> = Vec::new();
+    for f in watch.followed.values() {
+        user_config_derived.extend(
+            f.observation
+                .user_config_derived(&f.agent)
+                .into_iter()
+                .map(|row| (f.attempt.clone(), row)),
+        );
+    }
+    let cancel_attempt = cancel_turn.record["attempt"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if let Some(Value::Array(rows)) = cancel_turn
+        .record
+        .as_object_mut()
+        .and_then(|r| r.remove("user_config_derived"))
+    {
+        user_config_derived.extend(rows.into_iter().map(|row| (cancel_attempt.clone(), row)));
+    }
+    observations["processes"] =
+        json!({"user_config_derived": observe::merge_user_config_derived(user_config_derived)});
     observations["cancel"] = cancel_turn.record;
     observations["run_id"] = json!(run_id);
     observations["drained"] = drained;
