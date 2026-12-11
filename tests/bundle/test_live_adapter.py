@@ -223,6 +223,18 @@ class AdapterLiveQa(Harness):
         # The snapshot's two names have a statement of their own (S2D-F-101): never on the check variables' line.
         self.assertRegex(shell,r'(?m)^\s+unset HOH_AGENT_SNAPSHOT_ROOT HOH_AGENT_SNAPSHOT$')
 
+    def test_agent_kept_hoh_names_are_exactly_the_attempt_contract(self):
+        # S2E-R3-EVL02: the fixed removal list and this exact keep-list have separate drift checks.
+        rust=(ROOT/'crates/hoh-app/src/gate.rs').read_text()
+        kept=re.search(r'(?m)^const AGENT_KEPT_HOH: \[&str; (\d+)\] = \[([^\]]*)\];',rust)
+        self.assertIsNotNone(kept,'missing named agent keep-list outside agent_environment')
+        names=re.findall(r'"([^"]+)"',kept.group(2))
+        self.assertEqual(sorted(names),sorted([
+            'HOH_ATTEMPT_ID','HOH_RUN_CHECK','HOH_ASK','HOH_AGENT_TEST_CONFIG']))
+        self.assertEqual(int(kept.group(1)),len(names))
+        function=rust.split('fn agent_environment(',1)[1].split('\n}',1)[0]
+        self.assertIn('AGENT_KEPT_HOH.contains(&name)',function)
+
     def test_each_scenario_has_its_own_evidence_directory(self):
         # EVL-01: identical relative artifact names must survive all eight scenarios.
         p,results,_=self.run_script(verdicts={'qa':passed()})

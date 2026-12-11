@@ -1210,18 +1210,28 @@ impl ProductExecutor {
             Path::new(&identity.launcher_path),
             Path::new(&identity.implementation_path),
         );
-        Ok(GateCommand {
-            program: self.gate.clone(),
-            args: vec!["__gate".into()],
-            env_remove: Vec::new(),
-            env: std::iter::once((super::ATTEMPT_ENV.into(), work.marker().into()))
+        let env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+            std::iter::once((super::ATTEMPT_ENV.into(), work.marker().into()))
                 .chain(work.helpers.iter().flat_map(|h| {
                     [
                         ("HOH_RUN_CHECK".into(), h.run_check.clone().into_os_string()),
                         ("HOH_ASK".into(), h.ask.clone().into_os_string()),
                     ]
                 }))
-                .collect(),
+                .collect();
+        let env_remove = std::env::vars_os()
+            .map(|(name, _)| name)
+            .filter(|name| {
+                name.as_encoded_bytes().starts_with(b"HOH_")
+                    && name != "HOH_AGENT_TEST_CONFIG"
+                    && !env.iter().any(|(set, _)| set == name)
+            })
+            .collect();
+        Ok(GateCommand {
+            program: self.gate.clone(),
+            args: vec!["__gate".into()],
+            env_remove,
+            env,
             expect: Some(Expect {
                 agent,
                 identity: identity.clone(),
