@@ -8,7 +8,7 @@
 
 #![allow(dead_code)]
 
-use super::judge::{Classes, ExeClass, executable_maps};
+use super::judge::{Classes, ExeClass, Mapped, executable_maps};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -83,6 +83,11 @@ fn sha256_file(path: &Path) -> String {
     hoh_core::objects::hash_file(path).map_or_else(|e| format!("unreadable: {e}"), |(sha, _)| sha)
 }
 
+/// The sha256 recorded for an image.
+pub fn image_sha256(image: &Mapped) -> String {
+    sha256_file(&image.path)
+}
+
 /// The names (and, for the two claude switches only, whether the value is `1`) of `pid`'s environment.
 fn environ_facts(pid: u32) -> Option<(Vec<String>, BTreeMap<&'static str, bool>)> {
     let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
@@ -153,7 +158,7 @@ impl Observation {
                 images.extend(
                     executable_maps(&maps)
                         .into_iter()
-                        .map(|p| std::fs::canonicalize(&p).unwrap_or(p)),
+                        .map(|m| std::fs::canonicalize(&m.path).unwrap_or(m.path)),
                 );
             }
             for image in images {
@@ -259,6 +264,18 @@ impl Observation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S2D2-RCA-010: a deleted image is recorded as deleted, never hashed at whatever its path holds now.
+    #[test]
+    fn s2d1_010_a_deleted_image_is_not_hashed_at_its_paths_current_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib now.so");
+        std::fs::write(&file, b"the file at the path now").unwrap();
+        let now = image_sha256(&Mapped::new(&file, false));
+        let gone = image_sha256(&Mapped::new(&file, true));
+        assert_eq!(now.len(), 64, "{now}");
+        assert_eq!(gone, "deleted: not hashed");
+    }
 
     #[test]
     fn observe_this_process_is_its_own_tree_root_and_alive() {

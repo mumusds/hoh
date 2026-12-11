@@ -702,15 +702,37 @@ impl Classes {
     }
 }
 
+/// An executable image as the kernel names it (a `/proc/<pid>/maps` path field or a `/proc/<pid>/exe` link): its path,
+/// and whether the kernel marks it deleted (` (deleted)`: the file at that path now is not the one mapped).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Mapped {
+    pub path: PathBuf,
+    pub deleted: bool,
+}
+
+impl Mapped {
+    pub fn new(path: impl Into<PathBuf>, deleted: bool) -> Mapped {
+        Mapped {
+            path: path.into(),
+            deleted,
+        }
+    }
+}
+
+/// The image a `/proc/<pid>/exe` link names.
+pub fn image_name(link: &Path) -> Mapped {
+    Mapped::new(link, false)
+}
+
 /// The executable, path-named mappings of a `/proc/<pid>/maps` text (permissions with `x`).
-pub fn executable_maps(maps: &str) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = maps
+pub fn executable_maps(maps: &str) -> Vec<Mapped> {
+    let mut out: Vec<Mapped> = maps
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let perms = fields.nth(1)?;
             let path = fields.nth(3)?;
-            (perms.contains('x') && path.starts_with('/')).then(|| PathBuf::from(path))
+            (perms.contains('x') && path.starts_with('/')).then(|| Mapped::new(path, false))
         })
         .collect();
     out.sort();
@@ -1003,7 +1025,37 @@ mod tests {
         // Only executable path mappings are classified; git's read-only pack is data (S2D-R-557).
         assert_eq!(
             executable_maps(maps),
-            vec![PathBuf::from("/usr/lib/libc.so.6")]
+            vec![Mapped::new("/usr/lib/libc.so.6", false)]
+        );
+    }
+
+    /// S2D2-RCA-010: a mapping's path is the whole path field (spaces included), and the kernel's ` (deleted)` mark is
+    /// kept as a fact of its own, not as part of the path and never dropped; an exe link is read the same way.
+    #[test]
+    fn s2d1_010_executable_maps_keep_the_whole_path_and_the_deleted_mark() {
+        let maps = "7f00-7f01 r-xp 00000000 08:01 12                         /opt/my tools/lib x.so\n\
+                    7f01-7f02 r-xp 00000000 08:01 13                         /usr/lib/libgone.so.1 (deleted)\n\
+                    7f02-7f03 r-xp 00000000 00:01 14                         /memfd:doublemapper (deleted)\n\
+                    7f03-7f04 r-xp 00000000 08:01 15                         /usr/lib/libc.so.6\n\
+                    7f04-7f05 r--p 00000000 08:01 16                         /data/with space.pack\n\
+                    7f05-7f06 r-xp 00000000 00:00 0 \n\
+                    7f06-7f07 r-xp 00000000 00:00 0                          [vdso]\n";
+        assert_eq!(
+            executable_maps(maps),
+            vec![
+                Mapped::new("/memfd:doublemapper", true),
+                Mapped::new("/opt/my tools/lib x.so", false),
+                Mapped::new("/usr/lib/libc.so.6", false),
+                Mapped::new("/usr/lib/libgone.so.1", true),
+            ]
+        );
+        assert_eq!(
+            image_name(Path::new("/opt/a b/x (deleted)")),
+            Mapped::new("/opt/a b/x", true)
+        );
+        assert_eq!(
+            image_name(Path::new("/opt/a b/x")),
+            Mapped::new("/opt/a b/x", false)
         );
     }
 
