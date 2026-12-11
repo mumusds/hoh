@@ -3158,6 +3158,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn s5a_fix4_r102_trickle_refusal_to_eof_answers_timeout() -> R {
+        // Codex rv3_c04 / C6: a 503 with no length and no chunk framing trickles past the absolute deadline.
+        // The watchdog is independent of the product deadline; even its removal fails in bounded time.
+        use crate::block_cache::ReaderErrorKind;
+        let dir = tempfile::Builder::new().prefix("t05s5af4-").tempdir()?;
+        let socket = dir.path().join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .expect("write timeout");
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).ok() != Some(1) {
+                    return;
+                }
+                request.push(byte[0]);
+            }
+            if stream
+                .write_all(b"HTTP/1.1 503 Busy\r\nConnection: close\r\n\r\n")
+                .is_err()
+            {
+                return;
+            }
+            for _ in 0..80 {
+                std::thread::sleep(Duration::from_millis(25));
+                if stream.write_all(b"x").is_err() {
+                    return;
+                }
+            }
+        });
+        let host = HostInfo {
+            pid: std::process::id(),
+            socket,
+            token: "scripted-fixture".to_owned(),
+        };
+        let (result, elapsed, delivered) = within(Duration::from_secs(5), move || {
+            let before = Instant::now();
+            let mut delivered = 0;
+            let answer = replay_seqs(
+                &host,
+                None,
+                &[5],
+                before + Duration::from_millis(300),
+                &mut |_| {
+                    delivered += 1;
+                    Ok(())
+                },
+            );
+            (answer.map_err(|e| e.kind), before.elapsed(), delivered)
+        });
+        server.join().expect("server joined");
+        assert_eq!(
+            result,
+            Err(ReaderErrorKind::Timeout),
+            "EOF-delimited refusal must propagate its read timeout ({elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "deadline plus one read quantum: {elapsed:?}"
+        );
+        assert_eq!(delivered, 0);
+        Ok(())
+    }
+
+    #[test]
     fn s5a_fix3_mr100b_a_silent_reread_ends_by_its_deadline_within_a_watchdog() -> R {
         // MR-100b (DC-T05S5A-COPY test 7): a stream that stays silent ends at the re-read's deadline as Timeout; the
         // watchdog makes a re-read without its deadline fail this test in 10 s instead of hanging its cell.
