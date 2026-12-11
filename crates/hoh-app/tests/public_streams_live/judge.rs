@@ -632,7 +632,7 @@ pub fn last_activity_holds(run: &[Activity], h: u64, projected: &Value) -> Resul
 }
 
 /// Decision 1's process class of an executable mapping, by the first row that matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExeClass {
     K1,
     K0,
@@ -651,11 +651,14 @@ pub struct Classes {
     pub home: PathBuf,
     pub xdg_config: PathBuf,
     pub xdg_cache: PathBuf,
+    /// Extension-owned roots declared for one agent family (`(agent, root)`), K4a for that family only.
+    pub extensions: Vec<(String, PathBuf)>,
 }
 
 impl Classes {
-    /// The class of `path` (already a realpath).
-    pub fn of(&self, path: &Path) -> ExeClass {
+    /// The class of `path` (already a realpath) in a turn of `agent`.
+    pub fn of(&self, agent: &str, path: &Path) -> ExeClass {
+        let _ = agent;
         let under = |d: &Path| path.starts_with(d);
         if under(&self.snapshot) {
             return ExeClass::K1;
@@ -717,6 +720,24 @@ impl Mapped {
             deleted,
         }
     }
+}
+
+/// The extension-owned roots the live check declares (owner decision 2, CR-061), `(family, root)` under `home`.
+pub fn extension_roots(home: &Path) -> Vec<(String, PathBuf)> {
+    let _ = home;
+    Vec::new()
+}
+
+/// The class of one executable image of a process: a path's by [`Classes::of`]; `owner` is the class of the process's
+/// exe (`None`: the image is the exe itself). `Err` is FAIL `exe_unclassified` with why.
+pub fn image_class(
+    classes: &Classes,
+    agent: &str,
+    image: &Mapped,
+    owner: Option<Result<ExeClass, String>>,
+) -> Result<ExeClass, String> {
+    let _ = owner;
+    Ok(classes.of(agent, &image.path))
 }
 
 /// The image a `/proc/<pid>/exe` link or a maps path field names: the kernel's ` (deleted)` mark taken off the path and
@@ -1027,6 +1048,7 @@ mod tests {
             home: PathBuf::from("/h"),
             xdg_config: PathBuf::from("/h/.config"),
             xdg_cache: PathBuf::from("/h/.cache"),
+            extensions: Vec::new(),
         };
         for (path, class) in [
             ("/s/snap-1/node/bin/node", ExeClass::K1),
@@ -1038,7 +1060,7 @@ mod tests {
             ("/usr/lib/x86_64-linux-gnu/libc.so.6", ExeClass::K2),
             ("/opt/thing/bin/x", ExeClass::K4b),
         ] {
-            assert_eq!(c.of(Path::new(path)), class, "{path}");
+            assert_eq!(c.of("pi", Path::new(path)), class, "{path}");
         }
         let maps = "7f00-7f01 r-xp 00000000 08:01 12 /usr/lib/libc.so.6\n\
                     7f01-7f02 r--p 00000000 08:01 13 /h/.cache/hoh-live/t014-05-x/candidate/.git/objects/pack/p.pack\n\
@@ -1077,6 +1099,101 @@ mod tests {
         assert_eq!(
             image_name(Path::new("/opt/a b/x")),
             Mapped::new("/opt/a b/x", false)
+        );
+    }
+
+    fn s2d1_classes() -> Classes {
+        Classes {
+            snapshot: PathBuf::from("/s/snap-1"),
+            owned: vec![PathBuf::from("/h/.cache/hoh-live/t014-05-x")],
+            home: PathBuf::from("/h"),
+            xdg_config: PathBuf::from("/h/.config"),
+            xdg_cache: PathBuf::from("/h/.cache"),
+            extensions: vec![
+                ("pi".to_owned(), PathBuf::from("/h/.pi-lens")),
+                ("pi".to_owned(), PathBuf::from("/h/.local/bin/ext")),
+                (
+                    "pi".to_owned(),
+                    PathBuf::from("/h/.cache/hoh-live/t014-05-x/ext"),
+                ),
+            ],
+        }
+    }
+
+    /// Owner decision 2 (2026-12-11, CR-061; S2D2-RCA-003): `~/.pi-lens` is an extension-owned root classed K4a for the
+    /// pi family only, after K0 and K3 as row ④ is; nothing else under `$HOME` is added.
+    #[test]
+    fn s2d1_005_pi_lens_is_k4a_for_the_pi_family_only_after_k0_and_k3() {
+        let c = s2d1_classes();
+        let k = |agent: &str, path: &str| c.of(agent, Path::new(path));
+        assert_eq!(k("pi", "/h/.pi-lens/bin/marksman"), ExeClass::K4a);
+        assert_eq!(k("pi", "/h/.pi-lens/node_modules/x/y.node"), ExeClass::K4a);
+        for agent in ["claude", "codex"] {
+            assert_eq!(
+                k(agent, "/h/.pi-lens/bin/marksman"),
+                ExeClass::K4b,
+                "{agent}"
+            );
+        }
+        // A path component, never a string prefix; nothing else under $HOME.
+        assert_eq!(k("pi", "/h/.pi-lensx/bin/marksman"), ExeClass::K4b);
+        assert_eq!(k("pi", "/h/.local/share/uv/tools/ty/bin/ty"), ExeClass::K4b);
+        // K3 and K0 first.
+        assert_eq!(k("pi", "/h/.local/bin/ext/tool"), ExeClass::K3);
+        assert_eq!(
+            k("pi", "/h/.cache/hoh-live/t014-05-x/ext/tool"),
+            ExeClass::K0
+        );
+        // Unchanged rows.
+        assert_eq!(k("pi", "/h/.pi/agent/extensions/x.node"), ExeClass::K4a);
+        assert_eq!(k("claude", "/usr/lib/libc.so.6"), ExeClass::K2);
+        // The live check declares exactly this one root.
+        assert_eq!(
+            extension_roots(Path::new("/h")),
+            vec![("pi".to_owned(), PathBuf::from("/h/.pi-lens"))]
+        );
+    }
+
+    /// Owner decision 2 (CR-061; S2D2-RCA-005): an anonymous executable mapping (`/memfd:<name> (deleted)`) has no path
+    /// to class; it is classed by its owning process: as a process's exe it is FAIL, inside a K1 process FAIL (until
+    /// registered), otherwise the owning process's exe class. A path's class does not depend on its process.
+    #[test]
+    fn s2d1_005_an_anonymous_mapping_is_classed_by_its_owning_process() {
+        let c = s2d1_classes();
+        let memfd = Mapped::new("/memfd:doublemapper", true);
+        let class = |owner: Option<Result<ExeClass, String>>| image_class(&c, "pi", &memfd, owner);
+        assert!(
+            class(None).is_err_and(|why| why.contains("exe")),
+            "{:?}",
+            class(None)
+        );
+        assert!(
+            class(Some(Ok(ExeClass::K1))).is_err_and(|why| why.contains("K1")),
+            "{:?}",
+            class(Some(Ok(ExeClass::K1)))
+        );
+        assert!(class(Some(Err("memfd exe".into()))).is_err());
+        for owner in [
+            ExeClass::K0,
+            ExeClass::K3,
+            ExeClass::K4a,
+            ExeClass::K2,
+            ExeClass::K4b,
+        ] {
+            assert_eq!(class(Some(Ok(owner))), Ok(owner), "{owner:?}");
+        }
+        // A named path keeps its own class whatever its process.
+        let lib = Mapped::new("/usr/lib/libc.so.6", false);
+        assert_eq!(
+            image_class(&c, "pi", &lib, Some(Ok(ExeClass::K1))),
+            Ok(ExeClass::K2)
+        );
+        assert_eq!(image_class(&c, "pi", &lib, None), Ok(ExeClass::K2));
+        // A memfd-like name inside a real directory is a path.
+        let named = Mapped::new("/h/.pi-lens/memfd:x", false);
+        assert_eq!(
+            image_class(&c, "pi", &named, Some(Ok(ExeClass::K1))),
+            Ok(ExeClass::K4a)
         );
     }
 

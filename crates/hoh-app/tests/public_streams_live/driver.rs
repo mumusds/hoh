@@ -624,6 +624,7 @@ pub async fn run(
         home: home.clone(),
         xdg_config: xdg("XDG_CONFIG_HOME", ".config"),
         xdg_cache: xdg("XDG_CACHE_HOME", ".cache"),
+        extensions: judge::extension_roots(&home),
     };
     let mut config = HostConfig::product_with(
         &project,

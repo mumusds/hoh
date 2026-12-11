@@ -153,7 +153,7 @@ impl Observation {
                     }
                     continue;
                 }
-                if classes.of(&exe) == ExeClass::K1 && !self.k1_seen {
+                if classes.of(agent, &exe) == ExeClass::K1 && !self.k1_seen {
                     self.k1_seen = true;
                     let argv1 = std::fs::read(format!("/proc/{pid}/cmdline"))
                         .ok()
@@ -164,7 +164,7 @@ impl Observation {
                         });
                     self.identity = Some((exe.clone(), argv1));
                 }
-                if classes.of(&exe) == ExeClass::K1
+                if classes.of(agent, &exe) == ExeClass::K1
                     && let Some((names, switches)) = environ_facts(pid)
                 {
                     if agent == "claude" {
@@ -184,7 +184,7 @@ impl Observation {
                 if !image.deleted && image.path == gate {
                     continue;
                 }
-                let class = classes.of(&image.path);
+                let class = classes.of(agent, &image.path);
                 let entry = self
                     .images
                     .entry(image.clone())
@@ -295,6 +295,61 @@ mod tests {
         assert_eq!(gone, "deleted: not hashed");
     }
 
+    /// Owner decision 2 (CR-061; S2D2-RCA-005): a sample classes a real anonymous executable mapping
+    /// (`/memfd:<name> (deleted)`) by the process that maps it: inside a K1 process FAIL, inside a K2 one K2.
+    #[test]
+    fn s2d1_005_a_sample_classes_a_memfd_mapping_by_its_owning_process() {
+        use std::io::{BufRead as _, BufReader};
+        let script = "import os, mmap, sys\n\
+                      fd = os.memfd_create('s2d1-005')\n\
+                      os.write(fd, bytes(4096))\n\
+                      m = mmap.mmap(fd, 4096, prot=mmap.PROT_READ | mmap.PROT_EXEC)\n\
+                      print('ready', flush=True)\n\
+                      sys.stdin.read()\n";
+        let mut child = std::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        let classes = |snapshot: &str| Classes {
+            snapshot: PathBuf::from(snapshot),
+            owned: Vec::new(),
+            home: PathBuf::from("/nonexistent-home"),
+            xdg_config: PathBuf::from("/nonexistent-home/.config"),
+            xdg_cache: PathBuf::from("/nonexistent-home/.cache"),
+            extensions: Vec::new(),
+        };
+        let gate = Path::new("/nonexistent-gate");
+        // python3 under the "snapshot" (/usr): a K1 process.
+        let mut k1 = Observation::default();
+        k1.sample(child.id(), "codex", &classes("/usr"), gate);
+        // python3 a system binary: a K2 process.
+        let mut k2 = Observation::default();
+        k2.sample(child.id(), "codex", &classes("/nonexistent-snapshot"), gate);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let memfd = |o: &Observation| -> Vec<String> {
+            o.problems("codex", Path::new("/usr"), Path::new("/x"), Path::new("/y"))
+                .into_iter()
+                .filter(|p| p.contains("/memfd:s2d1-005"))
+                .collect()
+        };
+        let in_k1 = memfd(&k1);
+        assert!(
+            in_k1.len() == 1
+                && in_k1[0].starts_with("exe_unclassified: /memfd:s2d1-005 (deleted)")
+                && in_k1[0].contains("inside a K1 process"),
+            "{in_k1:?}"
+        );
+        assert_eq!(memfd(&k2), Vec::<String>::new());
+    }
+
     #[test]
     fn observe_this_process_is_its_own_tree_root_and_alive() {
         let me = std::process::id();
@@ -319,6 +374,7 @@ mod tests {
             home: PathBuf::from("/nonexistent-home"),
             xdg_config: PathBuf::from("/nonexistent-home/.config"),
             xdg_cache: PathBuf::from("/nonexistent-home/.cache"),
+            extensions: Vec::new(),
         };
         let mut o = Observation::default();
         o.sample(
