@@ -715,6 +715,19 @@ pub(crate) struct CopySource {
     pub(crate) pieces: Vec<Piece>,
 }
 
+#[cfg(test)]
+impl CopySource {
+    /// A copy source of `block_id`'s `pieces` whose body is `len` bytes (tests; red-commit scaffold: the expected
+    /// length is not kept yet).
+    pub(crate) fn new(block_id: &str, pieces: Vec<Piece>, len: u64) -> Self {
+        let _ = len;
+        Self {
+            block_id: block_id.to_owned(),
+            pieces,
+        }
+    }
+}
+
 /// What a job brought back, with its job's tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JobDone {
@@ -1373,6 +1386,45 @@ impl Blocks {
             bytes: cached + facts + bound + loaded + self.list.reserved_bytes() + copies,
             ledger: self.list.body_bytes(),
         }
+    }
+
+    /// DC-T05S5A-COPY C5 over the copy bookkeeping as it is (tests; red-commit scaffold): a block has at most one
+    /// outstanding copy, and a copy waiting for its resolution has that resolution queued or out.
+    #[cfg(test)]
+    pub(crate) fn copy_check(&self) -> Result<(), String> {
+        for id in &self.pending_copy {
+            if !(self.resolving.contains(id) || self.waiting.contains(&Wait::Load(id.clone()))) {
+                return Err(format!(
+                    "the copy of {id} waits for a resolution neither queued nor out"
+                ));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let queued = self.waiting.iter().filter_map(|w| match w {
+            Wait::Copy(id) => Some(id),
+            _ => None,
+        });
+        for id in self.pending_copy.iter().chain(&self.copying).chain(queued) {
+            if !seen.insert(id) {
+                return Err(format!("{id} has more than one outstanding copy"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The outstanding copies (tests; red-commit scaffold).
+    #[cfg(test)]
+    pub(crate) fn copy_records(&self) -> usize {
+        let queued = self.waiting.iter().filter_map(|w| match w {
+            Wait::Copy(id) => Some(id),
+            _ => None,
+        });
+        self.pending_copy
+            .iter()
+            .chain(&self.copying)
+            .chain(queued)
+            .collect::<BTreeSet<_>>()
+            .len()
     }
 
     /// The offsets of `block_id`'s pieces (tests).

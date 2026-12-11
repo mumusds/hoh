@@ -9,15 +9,15 @@ use sha2::Digest as _;
 use std::sync::Condvar;
 
 /// A pane of 120 columns and an expansion of twelve rows.
-const ROOM: Room = Room {
+pub(super) const ROOM: Room = Room {
     width: 120,
     rows: 12,
 };
 
 /// The largest inline part of a public event (hoh-core public.rs INLINE).
-const PART: usize = 16 * 1024;
+pub(super) const PART: usize = 16 * 1024;
 
-fn sha(text: &str) -> String {
+pub(super) fn sha(text: &str) -> String {
     sha2::Sha256::digest(text.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -25,7 +25,13 @@ fn sha(text: &str) -> String {
 }
 
 /// A committed public message part, as the host's event stream carries it: of Run R unless `run` is None.
-fn part(seq: i64, run: Option<&str>, block: &str, offset: u64, text: &str) -> serde_json::Value {
+pub(super) fn part(
+    seq: i64,
+    run: Option<&str>,
+    block: &str,
+    offset: u64,
+    text: &str,
+) -> serde_json::Value {
     let mut event = json!({"seq": seq, "project_id": "p", "kind": "public.message",
         "payload": {"block_id": block, "speaker": "assistant", "stream": "text", "first_offset": offset,
             "text": text, "sha256": sha(text), "complete": false}});
@@ -37,13 +43,13 @@ fn part(seq: i64, run: Option<&str>, block: &str, offset: u64, text: &str) -> se
 
 /// A permit counter: a gated read waits for one.
 #[derive(Debug, Default)]
-struct Gate {
+pub(super) struct Gate {
     permits: Mutex<usize>,
     given: Condvar,
 }
 
 impl Gate {
-    fn take(&self) {
+    pub(super) fn take(&self) {
         let mut permits = self.permits.lock().expect("gate");
         while *permits == 0 {
             permits = self.given.wait(permits).expect("gate");
@@ -51,7 +57,7 @@ impl Gate {
         *permits -= 1;
     }
 
-    fn give(&self, n: usize) {
+    pub(super) fn give(&self, n: usize) {
         *self.permits.lock().expect("gate") += n;
         self.given.notify_all();
     }
@@ -60,14 +66,16 @@ impl Gate {
 /// The host as the block reads see it: committed events (replayed by seq, filtered by Run as the host's stream is)
 /// and artifact objects (by Range). Answers at once, or, gated, on a worker once a permit is given.
 #[derive(Debug, Default)]
-struct Host {
-    events: Mutex<Vec<serde_json::Value>>,
+pub(super) struct Host {
+    pub(super) events: Mutex<Vec<serde_json::Value>>,
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     /// Every replay asked: its Run filter and the seqs it needed.
     replays: Mutex<Vec<(Option<String>, Vec<u64>)>>,
     /// Every Range read: the object.
     reads: Mutex<Vec<String>>,
     gate: Option<Gate>,
+    /// The tasks route: each task's current row (M4-T05 S5a fix round 3).
+    pub(super) rows: Mutex<BTreeMap<String, String>>,
 }
 
 impl Host {
@@ -78,27 +86,35 @@ impl Host {
         }
     }
 
-    fn post(&self, event: &serde_json::Value) {
+    pub(super) fn post(&self, event: &serde_json::Value) {
         self.events.lock().expect("host").push(event.clone());
     }
 
-    fn object(&self, id: &str, bytes: Vec<u8>) {
+    pub(super) fn object(&self, id: &str, bytes: Vec<u8>) {
         self.objects
             .lock()
             .expect("host")
             .insert(id.to_owned(), bytes);
     }
 
-    fn replays(&self) -> Vec<(Option<String>, Vec<u64>)> {
+    pub(super) fn replays(&self) -> Vec<(Option<String>, Vec<u64>)> {
         self.replays.lock().expect("host").clone()
     }
 
-    fn reads(&self) -> Vec<String> {
+    pub(super) fn reads(&self) -> Vec<String> {
         self.reads.lock().expect("host").clone()
     }
 
     fn give(&self, n: usize) {
         self.gate.as_ref().expect("a gated host").give(n);
+    }
+
+    /// The tasks route's current row of `task_id`.
+    pub(super) fn row(&self, task_id: &str, text: &str) {
+        self.rows
+            .lock()
+            .expect("host")
+            .insert(task_id.to_owned(), text.to_owned());
     }
 }
 
@@ -155,10 +171,19 @@ impl SegmentFetch for Host {
         }
         Ok(())
     }
+
+    fn task_row(&self, _run_id: &str, task_id: &str) -> Result<String, ReaderError> {
+        self.rows
+            .lock()
+            .expect("host")
+            .get(task_id)
+            .cloned()
+            .ok_or_else(|| failure(ReaderErrorKind::NotFound, "the task has no row"))
+    }
 }
 
 /// Posts `event` to the host and gives it to the blocks, as the stream would.
-fn add(blocks: &mut Blocks, host: &Host, event: &serde_json::Value) -> Option<String> {
+pub(super) fn add(blocks: &mut Blocks, host: &Host, event: &serde_json::Value) -> Option<String> {
     host.post(event);
     blocks.observe(
         event["project_id"].as_str().unwrap_or_default(),
@@ -170,7 +195,7 @@ fn add(blocks: &mut Blocks, host: &Host, event: &serde_json::Value) -> Option<St
 }
 
 /// Polls the blocks until `done`, 20 s at most.
-fn settle(blocks: &mut Blocks, what: &str, done: impl Fn(&Blocks) -> bool) {
+pub(super) fn settle(blocks: &mut Blocks, what: &str, done: impl Fn(&Blocks) -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !done(blocks) {
         assert!(Instant::now() < end, "{what}");

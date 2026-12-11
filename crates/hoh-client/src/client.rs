@@ -2965,4 +2965,145 @@ pub(crate) mod tests {
         }
         Ok(())
     }
+
+    /// Runs `replay` on a thread of its own and waits at most `budget` for it (DC-T05S5A-COPY MR-100b): a re-read that
+    /// never ends fails its test in bounded time, not by the cell's timeout.
+    fn within<T: Send + 'static>(
+        budget: Duration,
+        replay: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(replay());
+        });
+        match rx.recv_timeout(budget) {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the re-read did not end within {budget:?}")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the re-read's thread ended without an answer")
+            }
+        }
+    }
+
+    #[test]
+    fn s5a_fix3_r102_a_trickling_chunk_ends_at_the_deadline_as_timeout() -> R {
+        // S5AF2-R-102 (Codex probe rv2_c03) and DC-T05S5A-COPY C6: the re-read's deadline bounds every socket read,
+        // a chunk's body too. One event's chunk trickles in, 30 bytes every 80 ms (about 1.6 s); with a 300 ms
+        // deadline the answer is Timeout within the deadline and one read quantum (the stream's 200 ms), never Ok.
+        use crate::block_cache::ReaderErrorKind;
+        let dir = tempfile::Builder::new().prefix("s5a-fix3-c6-").tempdir()?;
+        let socket = dir.path().join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        let frame = sse_event(5, &"x".repeat(500));
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => buf.push(byte[0]),
+                    _ => return,
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                frame.len()
+            );
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            for slice in frame.as_bytes().chunks(30) {
+                if stream.write_all(slice).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            let _ = stream.write_all(b"\r\n");
+        });
+        let host = HostInfo {
+            pid: std::process::id(),
+            socket,
+            token: "t-replay".to_owned(),
+        };
+        let (result, elapsed) = within(Duration::from_secs(10), move || {
+            let before = Instant::now();
+            let result = replay_seqs(
+                &host,
+                None,
+                &[5],
+                before + Duration::from_millis(300),
+                &mut |_: &Value| Ok(()),
+            );
+            (result.map_err(|e| e.kind), before.elapsed())
+        });
+        let _ = server.join();
+        assert_eq!(
+            result,
+            Err(ReaderErrorKind::Timeout),
+            "the deadline applies within a chunk ({elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "within the deadline and one read quantum: {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn s5a_fix3_mr100b_a_silent_reread_ends_by_its_deadline_within_a_watchdog() -> R {
+        // MR-100b (DC-T05S5A-COPY test 7): a stream that stays silent ends at the re-read's deadline as Timeout; the
+        // watchdog makes a re-read without its deadline fail this test in 10 s instead of hanging its cell.
+        use crate::block_cache::ReaderErrorKind;
+        let stub = Replayer::start(&[])?;
+        let host = stub.host();
+        let (result, elapsed) = within(Duration::from_secs(10), move || {
+            let before = Instant::now();
+            let result = replay_seqs(
+                &host,
+                Some("R"),
+                &[5],
+                before + Duration::from_millis(300),
+                &mut |_: &Value| Ok(()),
+            );
+            (result.map_err(|e| e.kind), before.elapsed())
+        });
+        assert_eq!(result, Err(ReaderErrorKind::Timeout), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        drop(stub);
+        Ok(())
+    }
+
+    #[test]
+    fn s5a_fix3_m06_a_reread_takes_every_needed_seq_and_sends_its_token() -> R {
+        // Codex M06 (the replay ends at the first needed event), killed until now only by probe rv2_c01: the re-read of
+        // seqs 5 and 7 takes both (6 is skipped) and carries the host's token.
+        let stub = Replayer::start(&[
+            sse_event(5, "five"),
+            sse_event(6, "skip"),
+            sse_event(7, "seven"),
+        ])?;
+        let mut taken = Vec::new();
+        let result = replay_seqs(
+            &stub.host(),
+            Some("R"),
+            &[5, 7],
+            Instant::now() + Duration::from_secs(5),
+            &mut |event: &Value| {
+                taken.push(event["seq"].as_u64().unwrap_or_default());
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(taken, [5, 7], "both needed seqs are taken");
+        assert!(
+            stub.head().contains("X-HoH-Token: t-replay\r\n"),
+            "the token is sent"
+        );
+        Ok(())
+    }
 }
