@@ -361,6 +361,8 @@ pub struct Followed {
     pub reconnect: Option<Value>,
     /// Fault-cancelled turns: whether the group was gone within 16 s (S2C-R-101). `None` when no fault cancel.
     pub cleanup: Option<turn::Cleanup>,
+    /// The problems of the cleanup's looks that failed (DC-S2D1-PROCREAD P1): each one a FAIL of the attempt.
+    pub cleanup_problems: Vec<String>,
 }
 
 /// The first frames of `path` not yet read (complete lines only), with their byte offsets.
@@ -700,7 +702,7 @@ pub async fn run(
     let cleared = project_id.as_deref().is_some_and(|id| {
         let until = Instant::now() + GONE;
         loop {
-            let left = marked(id);
+            let (left, _) = marked(id);
             if left.is_empty() {
                 break true;
             }
@@ -795,10 +797,18 @@ pub fn manifest_value(manifest: Option<&[u8]>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Processes carrying the project's attempt marker (name and project id compared only).
-pub fn marked(project_id: &str) -> Vec<u32> {
+/// Processes carrying the project's attempt marker (name and project id compared only), and the problems of the scan:
+/// [`marked_scan`] as one look ([`observe::look`]).
+pub fn marked(project_id: &str) -> (Vec<u32>, Vec<String>) {
+    let _look = observe::look();
+    marked_scan(project_id)
+}
+
+/// [`marked`]'s scan, unlocked (a test that holds `LOOKS` itself). Stub (fix round 2 red): an unreadable environment
+/// is left out, no problem.
+pub fn marked_scan(project_id: &str) -> (Vec<u32>, Vec<String>) {
     let marker = format!("{}={project_id}/", hoh_app::host::ATTEMPT_ENV);
-    std::fs::read_dir("/proc")
+    let left = std::fs::read_dir("/proc")
         .map(|entries| {
             entries
                 .flatten()
@@ -812,7 +822,8 @@ pub fn marked(project_id: &str) -> Vec<u32> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (left, Vec::new())
 }
 
 /// The turns' raw logs copied into `into/<attempt>/`: each one's name, size and sha256.
@@ -1148,7 +1159,9 @@ async fn follow(
     // All groups are sampled together against ONE CancelRun Instant, before joining any reconnect thread.
     let world = std::fs::canonicalize(world_of(project)).unwrap_or_else(|_| world_of(project));
     observe_cleanup(&mut watch, |pid| {
-        super::procs::left_after(pid, &[], &world).is_ok_and(|left| left.is_empty())
+        super::procs::left_after(pid, &[], &world)
+            .map(|left| left.is_empty())
+            .map_err(|e| e.to_string())
     })
     .await;
     // The watchers of the attempts still RUNNING when the loop ended.
@@ -1418,7 +1431,7 @@ pub async fn cancel_turn(
         if pid.is_some() {
             own.followed.insert(attempt.clone(), Followed { pid, ..Followed::default() });
         }
-        observe_cleanup(&mut own, |p| super::procs::left_after(p, &sleeps, &world_of(project)).is_ok_and(|left| left.is_empty())).await;
+        observe_cleanup(&mut own, |p| super::procs::left_after(p, &sleeps, &world_of(project)).map(|left| left.is_empty()).map_err(|e| e.to_string())).await;
         if let Some(w) = watcher.take() { observation = w.join(); }
         let cleanup = own.followed.get(&attempt).and_then(|f| f.cleanup);
         let _ = drained(project).await;
@@ -2747,7 +2760,10 @@ pub fn seen_of(ok: bool, why: &str, fault: bool, other_cancel: bool, class: Clas
 
 /// Samples the process groups of `watch`'s followed attempts (`clear(pid)`: the group is gone) every 100 ms until
 /// [`cleanup_round`] says the sampling ended.
-pub async fn observe_cleanup(watch: &mut Watch, mut clear: impl FnMut(u32) -> bool) {
+pub async fn observe_cleanup(
+    watch: &mut Watch,
+    mut clear: impl FnMut(u32) -> Result<bool, String>,
+) {
     while !cleanup_round(watch, Instant::now(), &mut clear) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -2757,15 +2773,21 @@ pub async fn observe_cleanup(watch: &mut Watch, mut clear: impl FnMut(u32) -> bo
 /// with a pid and no proof yet is sampled against ONE CancelRun Instant, `watch.cancel_at`, never a later one
 /// (S2C-R-304): gone within 16 s of it is proven with its delay, a group still there after 16 s is not gone, and one
 /// still there before then is sampled again. The sampling ends when every group has its proof or the 16 s passed (a
-/// group with none then is not gone), and at once without a CancelRun. Whether it ended.
-pub fn cleanup_round(watch: &mut Watch, now: Instant, mut clear: impl FnMut(u32) -> bool) -> bool {
+/// group with none then is not gone), and at once without a CancelRun. Whether it ended. Stub (fix round 2 red): a
+/// look that failed is "not clear", its problem dropped.
+pub fn cleanup_round(
+    watch: &mut Watch,
+    now: Instant,
+    mut clear: impl FnMut(u32) -> Result<bool, String>,
+) -> bool {
     let Some(at) = watch.cancel_at else {
         return true;
     };
     let elapsed = now.saturating_duration_since(at);
     let open = |f: &Followed| f.pid.is_some() && f.cleanup.is_none();
     for f in watch.followed.values_mut().filter(|f| open(f)) {
-        f.cleanup = turn::cleanup_sample(elapsed, clear(f.pid.unwrap_or_default()));
+        let clear = clear(f.pid.unwrap_or_default()).unwrap_or(false);
+        f.cleanup = turn::cleanup_sample(elapsed, clear);
     }
     let ended = elapsed > GONE || !watch.followed.values().any(open);
     if ended {
@@ -3121,7 +3143,7 @@ mod tests {
                 ..Followed::default()
             },
         );
-        observe_cleanup(&mut watch, |_| true).await;
+        observe_cleanup(&mut watch, |_| Ok(true)).await;
         assert_eq!(
             watch.followed["A1"].cleanup.map(|c| c.gone_after),
             Some(None),
@@ -3915,14 +3937,14 @@ mod tests {
         };
         // A group still there 17 s after the CancelRun: the window ended, not gone.
         let mut late = watch_at(Duration::from_secs(17), &[Some(7)]);
-        assert!(cleanup_round(&mut late, now, |_| false));
+        assert!(cleanup_round(&mut late, now, |_| Ok(false)));
         assert_eq!(
             late.followed["A0"].cleanup.map(|c| c.gone_after),
             Some(None)
         );
         // Still there 1 s after it: sampled again, no proof yet.
         let mut early = watch_at(Duration::from_secs(1), &[Some(7), None]);
-        assert!(!cleanup_round(&mut early, now, |_| false));
+        assert!(!cleanup_round(&mut early, now, |_| Ok(false)));
         assert!(early.followed["A0"].cleanup.is_none());
         // Gone 2 s after it: proven with that delay; the pid-less attempt is never sampled.
         let mut seen = Vec::new();
@@ -3931,7 +3953,7 @@ mod tests {
             now + Duration::from_secs(1),
             |pid| {
                 seen.push(pid);
-                true
+                Ok(true)
             }
         ));
         assert_eq!(seen, vec![7]);
@@ -4007,5 +4029,197 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0][0].frames, vec![r401_fault("A-cancel")]);
         assert_eq!(turns[0][0].assertions.len(), 1);
+    }
+
+    /// A project whose store has the tables the judge reads (runs, sessions, attempts) and the runs `runs`.
+    fn s2d1_fix2_judge_project(runs: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".hoh")).unwrap();
+        let values = runs
+            .iter()
+            .map(|(run, state)| format!("({}, {})", quoted(run), quoted(state)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        host_io::exec(
+            dir.path(),
+            &format!(
+                "CREATE TABLE runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL); \
+                 CREATE TABLE sessions (session_id TEXT, native_id TEXT); \
+                 CREATE TABLE attempts (attempt_id TEXT, session_id TEXT); INSERT INTO runs VALUES {values};"
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// The judge's checks of the followed attempt `f` of the run `run`, F (a fault frame of `f`) its cancel.
+    fn s2d1_fix2_judged(project: &Path, run: &str, f: &Followed) -> Checks {
+        let fault = Fault {
+            family: Family::Claude,
+            rule: faults::Rule {
+                id: "quota",
+                tag: faults::Tag::Quota,
+            },
+            attempt: f.attempt.clone(),
+            at: "stdout.jsonl:1@0".into(),
+        };
+        let cancel = Cancel::Fault(fault.clone());
+        let snap = Snapshot {
+            root: PathBuf::from("/s/snap-1"),
+            registration: Value::Null,
+        };
+        judge_attempt(
+            project,
+            &Value::Null,
+            &snap,
+            &[],
+            f,
+            None,
+            &AttemptScope {
+                run_id: run,
+                agent: "claude",
+                default_family: Family::Claude,
+                reply: "",
+                files: &[],
+                result_file: None,
+                cancel: Some(&cancel),
+                order: CancelOrder::default(),
+                fault_cancel: Some(&fault),
+            },
+            (Vec::new(), Vec::new()),
+        )
+        .unwrap()
+        .checks
+    }
+
+    fn s2d1_fix2_check(checks: &Checks, name: &str) -> Option<(Class, Result<(), String>)> {
+        checks
+            .iter()
+            .find(|(n, _, _)| *n == name)
+            .map(|(_, class, result)| (*class, result.clone()))
+    }
+
+    /// S2D1-R-301 (DC-S2D1-PROCREAD test 4, P4): the product ends the fault-cancelled run on its own step after the
+    /// drain; the judge polls the run's state until terminal within the bound, so a run that becomes CANCELLED 1.5 s
+    /// later holds run_terminal, and another terminal state still fails it.
+    #[test]
+    fn s2d1_fix2_301_the_judge_waits_for_the_fault_cancelled_runs_terminal_state() {
+        let dir =
+            s2d1_fix2_judge_project(&[("R-late", "CANCEL_REQUESTED"), ("R-failed", "FAILED")]);
+        let project = dir.path().to_path_buf();
+        let late = {
+            let project = project.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                host_io::exec(
+                    &project,
+                    "UPDATE runs SET state = 'CANCELLED' WHERE run_id = 'R-late';",
+                )
+                .map_err(|e| e.to_string())
+            })
+        };
+        let f = Followed {
+            attempt: "R-late/T/attempt-1".into(),
+            ..Followed::default()
+        };
+        let began = Instant::now();
+        let held = s2d1_fix2_judged(&project, "R-late", &f);
+        let waited = began.elapsed();
+        late.join().unwrap().unwrap();
+        assert_eq!(
+            s2d1_fix2_check(&held, "run_terminal"),
+            Some((Class::ProductAction, Ok(()))),
+            "after {waited:?}"
+        );
+        let failed = s2d1_fix2_judged(&project, "R-failed", &f);
+        let terminal = s2d1_fix2_check(&failed, "run_terminal");
+        assert!(
+            terminal
+                .as_ref()
+                .is_some_and(|(_, r)| r.as_ref().is_err_and(|e| e.contains("\"FAILED\""))),
+            "{terminal:?}"
+        );
+    }
+
+    /// DC-S2D1-PROCREAD test 3, audit row 28 (P1 wiring): a cleanup look that fails is "not gone" at that sample and
+    /// its problem is kept; the judge fails the attempt on it (`left_after_look`, a product action), never drops it.
+    #[test]
+    fn s2d1_fix2_p3_a_failed_cleanup_look_is_a_problem_of_the_attempt() {
+        let now = Instant::now();
+        let mut watch = Watch {
+            cancel_at: Some(now - Duration::from_secs(1)),
+            ..Watch::default()
+        };
+        watch.followed.insert(
+            "A0".into(),
+            Followed {
+                pid: Some(7),
+                ..Followed::default()
+            },
+        );
+        let problem = "process_observation: /proc/9/cwd unreadable (PermissionDenied)".to_owned();
+        assert!(!cleanup_round(&mut watch, now, |_| Err(problem.clone())));
+        assert!(!cleanup_round(&mut watch, now, |_| Err(problem.clone())));
+        assert!(
+            watch.followed["A0"].cleanup.is_none(),
+            "not gone, sampled again"
+        );
+        assert_eq!(watch.followed["A0"].cleanup_problems, vec![problem.clone()]);
+        // The judge's verdict input.
+        let dir = s2d1_fix2_judge_project(&[("R-1", "CANCELLED")]);
+        let f = Followed {
+            attempt: "R-1/T/attempt-1".into(),
+            cleanup_problems: vec![problem.clone()],
+            ..Followed::default()
+        };
+        let look = s2d1_fix2_check(&s2d1_fix2_judged(dir.path(), "R-1", &f), "left_after_look");
+        assert_eq!(look, Some((Class::ProductAction, Err(problem))));
+        let clean = Followed {
+            attempt: "R-1/T/attempt-1".into(),
+            ..Followed::default()
+        };
+        assert_eq!(
+            s2d1_fix2_check(
+                &s2d1_fix2_judged(dir.path(), "R-1", &clean),
+                "left_after_look"
+            ),
+            None
+        );
+    }
+
+    /// DC-S2D1-PROCREAD test 3, audit rows 22-23 (the environ-based leak check): a live process that may be the turns'
+    /// (this uid, started after this test) whose environment cannot be read is a problem, not "not marked"; a readable
+    /// marked one is left; a process that cannot be the turns' (pid 1: another uid, older than this test) is neither.
+    #[test]
+    fn s2d1_fix2_p3_an_unreadable_process_in_the_leak_check_is_a_problem() {
+        let project_id = format!("s2d1-fix2-leak-{}", std::process::id());
+        let marker = format!("{project_id}/attempt-1");
+        let dir = tempfile::tempdir().unwrap();
+        let (mut hidden, _unseen) =
+            observe::tests::nondumpable(&[(hoh_app::host::ATTEMPT_ENV, &marker)], dir.path());
+        let mut shown = Command::new("/usr/bin/perl")
+            .args(["-e", "<STDIN>"])
+            .env(hoh_app::host::ATTEMPT_ENV, &marker)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (left, problems) = marked_scan(&project_id);
+        let (hidden_pid, shown_pid) = (hidden.id(), shown.id());
+        drop(hidden.stdin.take());
+        drop(shown.stdin.take());
+        hidden.wait().unwrap();
+        shown.wait().unwrap();
+        assert!(left.contains(&shown_pid), "{left:?}");
+        assert!(!left.contains(&hidden_pid), "{left:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains(&format!("/proc/{hidden_pid}/environ"))),
+            "{problems:?}"
+        );
+        assert!(
+            !problems.iter().any(|p| p.contains("/proc/1/")),
+            "{problems:?}"
+        );
     }
 }

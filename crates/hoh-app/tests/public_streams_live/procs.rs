@@ -9,10 +9,17 @@ use std::time::{Duration, Instant};
 
 pub type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// Processes whose working directory is inside `dir` (a tool run that outlived its turn, in any process group). The
-/// listing of /proc failing is an error, never "none"; an entry whose working directory cannot be read is left out
-/// (another user's, or gone; ADR-022 decision 10, convention v2).
+/// Processes whose working directory is inside `dir` (a tool run that outlived its turn, in any process group):
+/// [`processes_in_scan`] as one look (`observe::look`).
 pub fn processes_in(dir: &Path) -> R<Vec<u32>> {
+    let _look = super::observe::look();
+    processes_in_scan(dir)
+}
+
+/// [`processes_in`]'s scan, unlocked (a test that holds `LOOKS` itself). The listing of /proc failing is an error,
+/// never "none". Stub (fix round 2 red): an entry whose working directory cannot be read is left out (another user's,
+/// or gone; ADR-022 decision 10, convention v2).
+pub fn processes_in_scan(dir: &Path) -> R<Vec<u32>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let Some(pid) = entry?
@@ -189,5 +196,40 @@ mod tests {
                 "a check that holds inside the bound is kept"
             );
         });
+    }
+
+    /// DC-S2D1-PROCREAD test 3, audit row 14 (the leftover check): a live process of this uid, started after this test,
+    /// whose working directory cannot be read (non-dumpable) makes the look fail naming it, never "not in the
+    /// directory"; a readable one in the directory is found.
+    #[test]
+    fn s2d1_fix2_p3_an_unreadable_working_directory_fails_the_leftover_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let mut shown = std::process::Command::new("/usr/bin/perl")
+            .args(["-e", "<STDIN>"])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let readable = processes_in(&dir).map_err(|e| e.to_string());
+        let (mut hidden, _unseen) = super::super::observe::tests::nondumpable(&[], &dir);
+        let unreadable = processes_in_scan(&dir).map_err(|e| e.to_string());
+        let (shown_pid, hidden_pid) = (shown.id(), hidden.id());
+        drop(hidden.stdin.take());
+        drop(shown.stdin.take());
+        hidden.wait().unwrap();
+        shown.wait().unwrap();
+        assert!(
+            readable
+                .as_ref()
+                .is_ok_and(|found| found.contains(&shown_pid)),
+            "{readable:?}"
+        );
+        assert!(
+            unreadable
+                .as_ref()
+                .is_err_and(|e| e.contains(&format!("/proc/{hidden_pid}/cwd"))),
+            "{unreadable:?}"
+        );
     }
 }
