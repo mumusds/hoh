@@ -19,6 +19,26 @@ fn built() -> &'static Table {
     table().expect("this build's family table")
 }
 
+/// T11S1C-105(a), ADR-043 decision 3: the authorization's family and the reviewed table are the same family.
+#[test]
+fn test_027_01_low12_reviewed_keys_belong_to_the_requested_family() {
+    for family in &built().families {
+        assert_eq!(family_keys(family).expect("shipped keys").family, family.id);
+        for other in &built().families {
+            if other.id == family.id {
+                continue;
+            }
+            let mut swapped = family.clone();
+            // Keep the real referenced bytes and their valid digest: the identity check must be independent.
+            swapped.reviewed_keys = other.reviewed_keys.clone();
+            let Err(why) = family_keys(&swapped) else {
+                panic!("accepted keys for {} under {}", other.id, family.id);
+            };
+            assert!(why.contains(&family.id) && why.contains(&other.id), "{why}");
+        }
+    }
+}
+
 fn statuses(cases: &[CaseResult]) -> Vec<(String, SuiteStatus)> {
     cases.iter().map(|c| (c.case.clone(), c.status)).collect()
 }
