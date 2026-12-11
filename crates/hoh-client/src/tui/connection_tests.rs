@@ -33,6 +33,10 @@ enum Mode {
     Serve,
     /// An event stream that stays up (chunked, `: upto 5`, then held open); getRun answered 403, `{}` otherwise.
     HoldStream,
+    /// As `Serve`, and the timeline of R is a page of one message block with an artifact ref (S5AF2-R-202).
+    ServeSlice,
+    /// As `Serve`, and the timeline of R is an empty page (S5AF2-R-202).
+    ServeEmptySlice,
 }
 
 /// The run getRun answers for R.
@@ -200,6 +204,22 @@ fn answer(line: &str, mode: Mode) -> (Vec<u8>, bool) {
     }
     if mode == Mode::HoldStream && line == "GET /v1/runs/R" {
         return refused();
+    }
+    if matches!(mode, Mode::ServeSlice | Mode::ServeEmptySlice)
+        && line.starts_with("GET /v1/runs/R/timeline")
+    {
+        let items = if mode == Mode::ServeSlice {
+            json!([{"seq": 30, "event_id": "e30", "kind": "public.message", "level": "agent",
+                "role": "developer", "role_epoch": 1, "session_id": "S1", "attempt_id": "A1", "run_id": "R",
+                "block_id": "blk-slice", "summary": "SLICE-SUM",
+                "refs": [{"type": "artifact", "id": "art-slice", "sha256": "a".repeat(64)}]}])
+        } else {
+            json!([])
+        };
+        return json_reply(
+            "200 OK",
+            json!({"watermark": 60, "items": items, "next_cursor": null}),
+        );
     }
     match mode {
         Mode::Refuse => refused(),
@@ -783,5 +803,120 @@ fn s5a_fix2_s5af_r209_a_reconnect_reads_the_focus_slice_again() -> R {
         "after the reconnect the Focus reads its slice again"
     );
     drop(link);
+    Ok(())
+}
+
+/// The developer's Focus opened on `app` (attached to R) through the palette, its first slice read taken: the steps of
+/// `s5a_fix2_s5af_r209_a_reconnect_reads_the_focus_slice_again`.
+fn focus_open(app: &mut App) -> R {
+    app.projection(&json!({
+        "state": "RUNNING", "revision": 2, "watermark": 60,
+        "projection": {"mode": "AUTO", "active_roles": ["developer"], "team": [
+            {"role": "developer", "agent": "claude", "role_epoch": 1, "session_id": "S1"}]}
+    }));
+    app.event(
+        &json!({"seq": 20, "project_id": "p1", "run_id": "R", "kind": "attempt.created",
+        "payload": {"attempt_id": "A1", "task_id": "T1", "state": "PREPARED", "session_id": "S1"}}),
+    );
+    let team = super::actions::Action::named("team").ok_or("the team action")?;
+    let row = super::actions::ACTIONS
+        .iter()
+        .position(|a| *a == team)
+        .ok_or("the team row")?;
+    app.key(ctrl('p'));
+    for _ in 0..row {
+        app.key(key(KeyCode::Down));
+    }
+    app.key(key(KeyCode::Enter));
+    app.key(key(KeyCode::Enter));
+    assert!(
+        app.take_pending_focus_read().is_some(),
+        "the developer's Focus reads its slice"
+    );
+    Ok(())
+}
+
+#[test]
+fn s5a_fix3_r202_agy_m05_a_failed_reconnect_with_the_focus_open_reads_no_slice() -> R {
+    // S5AF2-R-202, mutant AGY-M05 (a failed reconnect still schedules the Focus's read): the snapshot is refused, the
+    // connection stays stale and the open Focus asks for nothing.
+    let (dir, project) = project()?;
+    let old = Stub::start(dir.path().join("old.sock"), "t-old", Mode::Refuse)?;
+    let still = Stub::start(
+        dir.path().join("still.sock"),
+        "t-still",
+        Mode::RefuseButHealthy,
+    )?;
+    still.announce(&project)?;
+    let conn = Conn::new(&project, old.host());
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    focus_open(&mut app)?;
+    assert_eq!(conn.get("/v1/runs/R")?.status, 403);
+    let mut link = None;
+    let refused = reconnect(&mut app, &conn, &mut link);
+    assert!(refused.is_err(), "the snapshot was refused: {refused:?}");
+    assert!(conn.refused().is_some(), "still stale");
+    assert!(
+        app.take_pending_focus_read().is_none(),
+        "a failed reconnect schedules no Focus read"
+    );
+    drop(link);
+    Ok(())
+}
+
+#[test]
+fn s5a_fix3_r202_a_reconnect_reads_the_focus_slice_again_end_to_end() -> R {
+    // S5AF2-R-202 (S5AF-R-209 end to end; mutant R202-M1: apply_focus_view registers no descriptor): after a
+    // reconnect the Focus's slice is read through load_focus_view with the new host's token and applied. A slice
+    // with a block makes it a content block again, named by its Focus row; an empty slice leaves the Focus without
+    // blocks; a slice the client cannot read is shown as the Focus's error. None panics.
+    for (mode, case) in [
+        (Mode::ServeSlice, "a slice"),
+        (Mode::ServeEmptySlice, "an empty slice"),
+        (Mode::Serve, "an unreadable slice"),
+    ] {
+        let (dir, project) = project()?;
+        let old = Stub::start(dir.path().join("old.sock"), "t-old", Mode::Refuse)?;
+        let new = Stub::start(dir.path().join("new.sock"), "t-new", mode)?;
+        new.announce(&project)?;
+        let conn = Conn::new(&project, old.host());
+        let mut app = app_in(dir.path());
+        app.attach("R", "RUNNING");
+        focus_open(&mut app)?;
+        assert_eq!(conn.get("/v1/runs/R")?.status, 403);
+        let mut link = None;
+        reconnect(&mut app, &conn, &mut link)?;
+        let query = app
+            .take_pending_focus_read()
+            .ok_or("the Focus reads its slice again")?;
+        load_focus_view(&mut app, &conn, &query);
+        let seen = new.seen();
+        assert!(
+            seen.iter()
+                .any(|s| s.starts_with("GET /v1/runs/R/timeline") && s.ends_with(" own-token")),
+            "{case}: the slice is read with the new host's token: {seen:?}"
+        );
+        match mode {
+            Mode::ServeSlice => {
+                assert!(
+                    app.blocks().knows("blk-slice"),
+                    "{case}: a content block again"
+                );
+                assert_eq!(app.block_view_ids(), ["blk-slice"], "{case}");
+            }
+            Mode::ServeEmptySlice => {
+                assert!(app.block_view_ids().is_empty(), "{case}");
+            }
+            _ => {
+                let shown = screen(&app, 120, 50).join("\n");
+                assert!(
+                    shown.contains("未能读取"),
+                    "{case}: the error is shown:\n{shown}"
+                );
+            }
+        }
+        drop(link);
+    }
     Ok(())
 }
