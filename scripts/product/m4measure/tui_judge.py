@@ -25,18 +25,19 @@ detach_clause: done_when "writer忙时脱离≤1s" (lead ruling Q11): 5 distinct
 start_identity: lead ruling R-106: the reader of each sample's start_mono_ns is the outer timer (input) or the load
     agent (event), never the renderer; the timer, the renderer and the agent are three processes (S2A-R-101); the
     round's clocks pass clock_check, for both kinds (DC-T10S2A-CLOCKS).
-clock_check: the round's one clock verdict (below), returned as is by start_identity and detach_clause.
+clock_check: start_identity and detach_clause return only a failing verdict unchanged. On PASS each judges its samples.
 record_problems: the shape of m4/tui/record.json's `record` (collect.subrecord(evidence, 'tui', record, raw)): the
     round's roles, the load agent included, and a clocks key for every required source of them.
 
 The round's clock sources (DC-T10S2A-CLOCKS): required_clock_sources(readers) is ROUND_CLOCK_SOURCES (the driver,
 the counting proxy, the lock poller) and 'agent' when the round declares a load agent (readers['agent'] a valid
 {pid, start_time}; absent or null: none; anything else OBSERVATION_INVALID), never the keys `clocks` has.
-clock_check(clocks, readers) is the one verdict start_identity and detach_clause both return: every required source
-carries a clock {boot_id, time_ns} equal to the driver's; a source not required may be absent or null, but a clock it
-carries must be the driver's too; else CLOCK_IDENTITY with `required` and the names absent (required, no key), null
-(required, null), invalid (not two non-empty strings, a non-string name, or `clocks` not a dict) and differs (a valid
-clock not the driver's): absent and null fail alike and are told apart.
+clock_check(clocks, readers) compares only the (boot_id, time_ns) pair of non-empty strings, ignoring extra metadata.
+Every required source must carry the driver's clock. An optional source may carry the same clock, be absent or be null.
+On PASS, `sources` lists all sources carrying clocks in name order. CLOCK_IDENTITY reports `required` and four lists
+of names. Missing required keys go in `absent` and required keys with null values go in `null`. The `invalid` list names
+sources with malformed clocks or non-string keys, or 'clocks' if the table is not a dict. The `differs` list names
+sources with valid clocks unequal to the driver's.
 
 Facts only: no file, process or clock access. The caller verifies each raw file (collect.checked_file) and passes what
 it read. Each evaluator returns derive.result(): PASS only when the facts prove every obligation the docstring names; a
@@ -422,7 +423,7 @@ def _cache_clause(facts):
 
 # -- DC-T10S2A-CLOCKS: the round's clock sources, one verdict ---------------------------------------------------------
 def clock_check(clocks: dict, readers: dict) -> dict:
-    """DC-T10S2A-CLOCKS D2, the round's one clock verdict, which start_identity and detach_clause return as is (D3).
+    """DC-T10S2A-CLOCKS D2. Both callers return a FAIL unchanged. On PASS they continue with their samples (D3).
     Each name of required_clock_sources(readers) and each name `clocks` carries is one of: absent (required, no key),
     null (required, null), invalid (neither null nor a clock {boot_id, time_ns} of two non-empty strings; a non-string
     name; 'clocks' when `clocks` is not a dict), differs (a valid clock not the driver's (boot_id, time_ns); with no
