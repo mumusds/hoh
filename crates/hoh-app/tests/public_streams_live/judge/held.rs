@@ -958,3 +958,440 @@ fn low19_member_the_product_writes_id_not_shown_for_an_unsafe_item_id() {
         "the judge refused the product's (id not shown) diagnostic"
     );
 }
+
+/// LOW19 fix 1: a `commandExecution` item of id `id` in 0.174.0's reviewed shape (the product's hold tests' tool).
+fn tool_item(id: &str, command: &str) -> Value {
+    json!({"type": "commandExecution", "id": id, "command": command, "cwd": "/w", "processId": null,
+        "source": "agent", "status": "completed", "commandActions": [], "aggregatedOutput": command,
+        "exitCode": 0, "durationMs": 3, "startedAtMs": 1, "completedAtMs": 2})
+}
+/// LOW19 fix 1: a `reasoning` item of id `id`, a type the product's `blocks` names no block for.
+fn reasoning_item(id: &str, text: &str) -> Value {
+    json!({"type": "reasoning", "id": id, "summary": [text], "content": []})
+}
+/// LOW19 fix 1: the frames of `kind` the judge counts under `activity` for the product's `parts` of `raw`.
+fn counted_in(raw: &[u8], parts: &[Part], activity: &str, kind: &str) -> Vec<u64> {
+    let log = super::native::Log::new(super::native::Family::CodexHeld, raw);
+    let guard = super::native::guard_of(V2, raw).expect("guard");
+    let stream: Vec<&Part> = parts.iter().collect();
+    log.counted(activity, kind, &stream, &guard)
+}
+const REUSED: &str = "final_answer_item_id_reused";
+const STARTED_TOOL: &str = "item/started/commandExecution";
+const REUSED_TOOL_SUMMARY: &str =
+    "diagnostic/final_answer_item_id_reused/item/started/commandExecution/summary/2";
+
+/// LOW19-R-100 S01 (the ruled case, DC-S2C-SEQ as S2C2-FIX1-GUARD-RR rules it): two non-identical tool frames reuse a
+/// completed answer's id; the first taints `tool/ans` with its reuse gap, the second gets none and the product counts
+/// both. The judge counts both and accepts the product's parts.
+#[test]
+fn low19_fix1_s01_a_tainted_blocks_second_reused_frame_is_counted() {
+    let mut frames = answer("ans", Some(hide()));
+    frames.push(started(tool_item("ans", "cat a.txt")));
+    frames.push(started(tool_item("ans", "cat b.txt")));
+    let raw = raw_of(&frames);
+    let parts = v2(&raw, false);
+    assert!(
+        parts
+            .iter()
+            .any(|p| p.native_item_id == REUSED_TOOL_SUMMARY),
+        "the product counts both reused frames: {parts:#?}"
+    );
+    assert_eq!(counted_in(&raw, &parts, REUSED, STARTED_TOOL), vec![4, 5]);
+    assert_eq!(seq_follows_raw_order_by(&parts, &[V2], |_| &raw), Ok(()));
+    assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new());
+}
+
+/// LOW19-R-100 S03: the answer's block is already tainted by its completion's `unreviewed_native_shape` gap; two
+/// reused deltas follow and the product writes no reuse gap on either. The judge counts both.
+#[test]
+fn low19_fix1_s03_a_block_tainted_by_an_unreviewed_gap_counts_both_reused_deltas() {
+    let mut bad_done = message("ans", "hello", Some("final_answer"), Value::Null);
+    bad_done["unreviewedExtra"] = json!("X");
+    let frames = vec![
+        started(message("ans", "", Some("final_answer"), Value::Null)),
+        completed(bad_done),
+        delta("ans", "reused 1"),
+        delta("ans", "reused 2"),
+    ];
+    let raw = raw_of(&frames);
+    let parts = v2(&raw, false);
+    assert!(
+        !parts
+            .iter()
+            .any(|p| p.kind == "public.gap" && p.activity.as_deref() == Some(REUSED)),
+        "the product writes no reuse gap on a tainted block: {parts:#?}"
+    );
+    assert_eq!(
+        counted_in(&raw, &parts, REUSED, "item/agentMessage/delta"),
+        vec![2, 3]
+    );
+    assert_eq!(seq_follows_raw_order_by(&parts, &[V2], |_| &raw), Ok(()));
+    assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new());
+}
+
+/// LOW19-R-100 (a) with an id that is no safe discriminant: the completion's `unreviewed_native_shape` gap goes to the
+/// receive offset without a block (`gap/1/unreviewed_native_shape`), the block is tainted all the same, and the two
+/// reused deltas get no reuse gap. The judge reads the unnamed gap's frame for its block and counts both (with the
+/// end gap the attempt's end writes on the never-completed held answer).
+#[test]
+fn low19_fix1_s03_an_unnamed_gap_taints_its_frames_block() {
+    let id = "a".repeat(129);
+    let mut bad_done = message(&id, "hello", Some("final_answer"), Value::Null);
+    bad_done["unreviewedExtra"] = json!("X");
+    let frames = vec![
+        started(message(&id, "", Some("final_answer"), Value::Null)),
+        completed(bad_done),
+        delta(&id, "reused 1"),
+        delta(&id, "reused 2"),
+    ];
+    let raw = raw_of(&frames);
+    let mut parts = v2(&raw, false);
+    let gaps: Vec<&str> = parts
+        .iter()
+        .filter(|p| p.kind == "public.gap")
+        .map(|p| p.native_item_id.as_str())
+        .collect();
+    assert_eq!(gaps, vec!["gap/1/unreviewed_native_shape"], "{parts:#?}");
+    // The unnamed gap is on no block: the attempt's end writes the registration's withheld gap (hoh-core `withheld`).
+    let last = parts.iter().map(|p| p.seq).max().expect("parts");
+    parts.push(end_gap(&registration(&parts), last + 1));
+    assert_eq!(
+        counted_in(&raw, &parts, REUSED, "item/agentMessage/delta"),
+        vec![2, 3]
+    );
+    assert_eq!(seq_follows_raw_order_by(&parts, &[V2], |_| &raw), Ok(()));
+}
+
+/// Two held answers `ans1` and `ans2`, then a tool frame reusing each id: two untainted blocks, each with its gap.
+fn two_reused_blocks() -> (Vec<u8>, Vec<Part>) {
+    let mut frames = answer("ans1", Some(hide()));
+    frames.extend(answer("ans2", Some(hide())));
+    frames.push(started(tool_item("ans1", "cat a.txt")));
+    frames.push(started(tool_item("ans2", "cat b.txt")));
+    let raw = raw_of(&frames);
+    let parts = v2(&raw, false);
+    (raw, parts)
+}
+
+/// LOW19-R-100 S05: the product writes a reuse gap on each of two untainted blocks (`tool/ans1`, `tool/ans2`). Without
+/// the second block's gap the summary's count is not the frames the parts account for: refused, as on c2be3026.
+#[test]
+fn low19_fix1_s05_an_untainted_blocks_reused_frame_without_its_gap_is_refused() {
+    let (raw, parts) = two_reused_blocks();
+    assert_eq!(counted_in(&raw, &parts, REUSED, STARTED_TOOL), vec![8, 9]);
+    assert_eq!(seq_follows_raw_order_by(&parts, &[V2], |_| &raw), Ok(()));
+    let forged: Vec<Part> = parts
+        .iter()
+        .filter(|p| !(p.kind == "public.gap" && p.native_item_id.ends_with("/tool/ans2")))
+        .cloned()
+        .collect();
+    assert_eq!(forged.len() + 1, parts.len(), "one gap dropped");
+    assert!(
+        seq_follows_raw_order_by(&forged, &[V2], |_| &raw).is_err(),
+        "the second untainted block's reused frame was counted without its gap"
+    );
+}
+
+/// LOW19-R-100 S06: both untainted blocks' reuse gaps dropped: refused, as on c2be3026.
+#[test]
+fn low19_fix1_s06_untainted_blocks_reused_frames_without_any_gap_are_refused() {
+    let (raw, parts) = two_reused_blocks();
+    let forged: Vec<Part> = parts
+        .iter()
+        .filter(|p| p.kind != "public.gap")
+        .cloned()
+        .collect();
+    assert_eq!(forged.len() + 2, parts.len(), "two gaps dropped");
+    assert!(
+        seq_follows_raw_order_by(&forged, &[V2], |_| &raw).is_err(),
+        "untainted blocks' reused frames were counted without their gaps"
+    );
+}
+
+/// LOW19-R-100 S07, exemption (b): a `reasoning` item names no block (public_stream.rs `blocks`), so the product's
+/// `id_reused` taints nothing and writes no reuse gap; it counts both reused frames. The judge counts both.
+#[test]
+fn low19_fix1_s07_a_blockless_kinds_reused_frames_are_counted_without_a_gap() {
+    let mut frames = answer("ans1", Some(hide()));
+    frames.extend(answer("ans2", Some(hide())));
+    frames.push(started(reasoning_item("ans1", "r1")));
+    frames.push(started(reasoning_item("ans2", "r2")));
+    let raw = raw_of(&frames);
+    let parts = v2(&raw, false);
+    assert!(
+        !parts
+            .iter()
+            .any(|p| p.kind == "public.gap" && p.activity.as_deref() == Some(REUSED)),
+        "the product writes no reuse gap for a block-less kind: {parts:#?}"
+    );
+    assert_eq!(
+        counted_in(&raw, &parts, REUSED, "item/started/reasoning"),
+        vec![8, 9]
+    );
+    assert_eq!(seq_follows_raw_order_by(&parts, &[V2], |_| &raw), Ok(()));
+    assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new());
+}
+
+/// The frames of S09 and S11: `first` (a frame the guard rejects, naming `id`), a clean tool frame of the same id, then
+/// a held answer `ans` and two tool frames reusing it (offsets 6 and 7).
+fn guard_rejected_then_tool(first: Value, id: &str) -> (Vec<u8>, Vec<Part>) {
+    let mut frames = vec![first, started(tool_item(id, "echo hi"))];
+    frames.extend(answer("ans", Some(hide())));
+    frames.push(started(tool_item("ans", "cat a.txt")));
+    frames.push(started(tool_item("ans", "cat b.txt")));
+    let raw = raw_of(&frames);
+    let parts = v2(&raw, false);
+    (raw, parts)
+}
+
+/// LOW19-R-103 S09: the product records an agentMessage item/started's class only when the guard passes it
+/// (public_stream.rs `codex`); a guard-rejected start leaves its id unknown, so a later tool frame of that id is mapped,
+/// not reused. The judge counts only the two frames reusing `ans`.
+#[test]
+fn low19_fix1_s09_a_guard_rejected_message_start_does_not_make_a_later_tool_reused() {
+    let mut bad = message("m1", "", Some("final_answer"), Value::Null);
+    bad["unreviewedExtra"] = json!("X");
+    let (raw, parts) = guard_rejected_then_tool(started(bad), "m1");
+    assert!(
+        parts
+            .iter()
+            .any(|p| p.native_item_id == REUSED_TOOL_SUMMARY),
+        "the product counts two reused frames: {parts:#?}"
+    );
+    assert_eq!(counted_in(&raw, &parts, REUSED, STARTED_TOOL), vec![6, 7]);
+    assert_eq!(seq_follows_raw_order_by(&parts, &[V2], |_| &raw), Ok(()));
+}
+
+/// LOW19-R-103 S10: a guard-rejected commentary start of `m2`, then a clean final-answer start of `m2`: the product
+/// holds `m2` from the clean frame on (the rejected one recorded nothing), so neither is reused. Only the frame that
+/// reuses the completed `ans` (offset 7; offset 6 repeats `ans`'s own start) is counted.
+#[test]
+fn low19_fix1_s10_a_guard_rejected_commentary_start_does_not_make_a_clean_start_reused() {
+    let mut bad = message("m2", "", Some("commentary"), Value::Null);
+    bad["unreviewedExtra"] = json!("X");
+    let mut frames = vec![
+        started(bad),
+        started(message("m2", "", Some("final_answer"), Value::Null)),
+    ];
+    frames.extend(answer("ans", Some(hide())));
+    frames.push(started(message(
+        "ans",
+        "",
+        Some("final_answer"),
+        Value::Null,
+    )));
+    frames.push(started(message(
+        "ans",
+        "x",
+        Some("final_answer"),
+        Value::Null,
+    )));
+    let raw = raw_of(&frames);
+    let parts = v2(&raw, false);
+    let reuse_gaps: Vec<Option<u64>> = parts
+        .iter()
+        .filter(|p| p.kind == "public.gap" && p.activity.as_deref() == Some(REUSED))
+        .map(|p| p.received_offset)
+        .collect();
+    assert_eq!(
+        reuse_gaps,
+        vec![Some(7)],
+        "the product reuses at 7 only: {parts:#?}"
+    );
+    assert_eq!(
+        counted_in(&raw, &parts, REUSED, "item/started/agentMessage"),
+        vec![7]
+    );
+}
+
+/// LOW19-R-103 S11: a guard-rejected delta of `m3` records nothing (the product's delta mapping runs only behind a
+/// passing guard), so a later tool frame of `m3` is mapped, not reused.
+#[test]
+fn low19_fix1_s11_a_guard_rejected_delta_does_not_make_a_later_tool_reused() {
+    let mut bad = delta("m3", "hi");
+    bad["params"]["unreviewedExtra"] = json!("X");
+    let (raw, parts) = guard_rejected_then_tool(bad, "m3");
+    assert!(
+        parts
+            .iter()
+            .any(|p| p.native_item_id == REUSED_TOOL_SUMMARY),
+        "the product counts two reused frames: {parts:#?}"
+    );
+    assert_eq!(counted_in(&raw, &parts, REUSED, STARTED_TOOL), vec![6, 7]);
+    assert_eq!(seq_follows_raw_order_by(&parts, &[V2], |_| &raw), Ok(()));
+}
+
+/// LOW19-R-103 S12: the reuse check runs before the guard, so a reused frame is never `unreviewed_native_shape`, also
+/// when it carries an unreviewed key and, its block already tainted, no reuse gap (offset 5). Only the two other
+/// unreviewed tool frames (6, 7) are counted there.
+#[test]
+fn low19_fix1_s12_a_reused_frame_with_an_unreviewed_key_is_not_counted_as_unreviewed() {
+    let mut frames = answer("ans", Some(hide()));
+    frames.push(started(tool_item("ans", "cat a.txt")));
+    let mut bad_reused = tool_item("ans", "cat b.txt");
+    bad_reused["unreviewedExtra"] = json!("X");
+    frames.push(started(bad_reused));
+    for (id, command) in [("t1", "cat c.txt"), ("t2", "cat d.txt")] {
+        let mut bad = tool_item(id, command);
+        bad["unreviewedExtra"] = json!("X");
+        frames.push(started(bad));
+    }
+    let raw = raw_of(&frames);
+    let parts = v2(&raw, false);
+    assert!(
+        parts.iter().any(|p| p.native_item_id
+            == "diagnostic/unreviewed_native_shape/item/started/commandExecution/summary/2"),
+        "the product counts two unreviewed frames: {parts:#?}"
+    );
+    assert_eq!(
+        counted_in(&raw, &parts, "unreviewed_native_shape", STARTED_TOOL),
+        vec![6, 7]
+    );
+    assert_eq!(counted_in(&raw, &parts, REUSED, STARTED_TOOL), vec![4, 5]);
+    assert_eq!(seq_follows_raw_order_by(&parts, &[V2], |_| &raw), Ok(()));
+}
+
+/// The product's parts for an answer `ans` completed with `moderation`, and its unrecognised diagnostic.
+fn unrecognised_parts(moderation: Value) -> (Vec<u8>, Vec<Part>, Part) {
+    let raw = raw_of(&unrecognised(moderation));
+    let parts = v2(&raw, false);
+    let d = parts
+        .iter()
+        .find(|p| p.native_item_id == "diagnostic/final_answer_display_unrecognised/ans")
+        .unwrap_or_else(|| panic!("the product's diagnostic: {parts:#?}"))
+        .clone();
+    (raw, parts, d)
+}
+/// An edit of a diagnostic's body.
+type Edit<'a> = &'a dyn Fn(&str) -> String;
+/// `parts` with the diagnostic `d`'s body edited.
+fn with_body(parts: &[Part], d: &Part, edit: Edit) -> Vec<Part> {
+    parts
+        .iter()
+        .cloned()
+        .map(|mut p| {
+            if p.seq == d.seq {
+                p.text = edit(&p.text);
+            }
+            p
+        })
+        .collect()
+}
+/// The product template's fixed tail after the reason clause (public_stream.rs `publish_held`).
+const UNRECOGNISED_TAIL: &str = "；按 block 处理，原文不公开（CR-054）";
+/// `body` with `text` added at the end of its reason clause, before the template's fixed tail.
+fn in_reason(body: &str, text: &str) -> String {
+    let at = body.rfind(UNRECOGNISED_TAIL).expect("the template's tail");
+    format!("{}{text}{}", &body[..at], &body[at..])
+}
+
+/// LOW19-R-102 S13: the product's own diagnostic for `display.version = 2` (hold_tests.rs's unreviewed version): the
+/// number 2 is in the envelope's family `codex-app-server-v2`, never in the reason clause. Accepted.
+#[test]
+fn low19_fix1_s13_the_products_diagnostic_for_version_2_is_accepted() {
+    let (raw, parts, d) = unrecognised_parts(
+        json!({"moderated": true, "display": {"mode": "show", "version": 2, "trustedContacts": "check"}}),
+    );
+    assert!(
+        d.text
+            .contains("原因：moderation/display/version: an unreviewed version")
+    );
+    assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new());
+}
+
+/// LOW19-R-102 S14: a numeric leaf 54 (in the envelope's `CR-054`, never in the reason clause): accepted.
+#[test]
+fn low19_fix1_s14_the_products_diagnostic_with_a_numeric_54_is_accepted() {
+    let (raw, parts, d) = unrecognised_parts(
+        json!({"moderated": true, "display": {"mode": "block", "version": 1, "extra": 54}}),
+    );
+    assert!(d.text.contains("（CR-054）"));
+    assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new());
+}
+
+/// LOW19-R-101 S16: a string leaf "42" copied as `rev 42`, inside the reason clause or after the template's tail, is
+/// refused (no `rev <decimal>` is scrubbed); the product's own body is accepted.
+#[test]
+fn low19_fix1_s16_a_digit_leaf_leaked_as_rev_42_is_refused() {
+    let (raw, parts, d) = unrecognised_parts(
+        json!({"moderated": true, "display": {"mode": "S2C2_MODE", "version": 1, "secret": "42"}}),
+    );
+    assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new());
+    let inside = with_body(&parts, &d, &|t| in_reason(t, " rev 42"));
+    assert!(
+        refused(&inside, &raw, &[V2]),
+        "a reason clause carrying '42' as 'rev 42' was accepted"
+    );
+    let after = with_body(&parts, &d, &|t| format!("{t} rev 42"));
+    assert!(
+        refused(&after, &raw, &[V2]),
+        "a body carrying '42' as 'rev 42' after the tail was accepted"
+    );
+}
+
+/// LOW19-R-101 S17b: a string leaf "1" copied as `version 1` is refused, inside the reason clause or after the tail.
+#[test]
+fn low19_fix1_s17b_a_digit_leaf_leaked_as_version_1_is_refused() {
+    let (raw, parts, d) = unrecognised_parts(
+        json!({"moderated": true, "display": {"mode": "S2C2_MODE", "version": 1, "secret": "1"}}),
+    );
+    let cases: [(&str, Edit); 2] = [
+        ("inside the reason", &|t| in_reason(t, " version 1")),
+        ("after the tail", &|t| format!("{t} version 1")),
+    ];
+    for (case, edit) in cases {
+        assert!(
+            refused(&with_body(&parts, &d, edit), &raw, &[V2]),
+            "{case}: a body carrying '1' as 'version 1' was accepted"
+        );
+    }
+}
+
+/// LOW19-R-101, R-102: the envelope around the reason clause is the product's template exactly (family, the mapping's
+/// revision, the shown id, the fixed tail), and every moderation leaf but the words show, hide and block is refused
+/// inside the reason clause: a string, a number and a boolean.
+#[test]
+fn low19_fix1_the_envelope_is_exact_and_a_leaf_in_the_reason_clause_is_refused() {
+    let (raw, parts, d) =
+        unrecognised_parts(json!({"moderated": true, "display": {"mode": "S2C2_MODE",
+        "version": 1, "secret": "S2C2_SECRET", "count": 7}}));
+    assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new());
+    let cases: [(&str, Edit); 10] = [
+        ("a string leaf", &|t| in_reason(t, " S2C2_SECRET")),
+        ("a number leaf", &|t| in_reason(t, " 7")),
+        ("a boolean leaf", &|t| in_reason(t, " true")),
+        ("another revision", &|t| {
+            t.replacen(" rev 1；", " rev 2；", 1)
+        }),
+        ("a non-canonical revision", &|t| {
+            t.replacen(" rev 1；", " rev 01；", 1)
+        }),
+        ("another id", &|t| {
+            t.replacen("；消息 ans；", "；消息 other；", 1)
+        }),
+        ("text before the envelope", &|t| format!("x{t}")),
+        ("text after the tail", &|t| format!("{t}x")),
+        ("no tail", &|t| t.replacen(UNRECOGNISED_TAIL, "", 1)),
+        ("an empty reason", &|t| {
+            let start = t.find("原因：").expect("reason") + "原因：".len();
+            let end = t.rfind(UNRECOGNISED_TAIL).expect("tail");
+            format!("{}{}", &t[..start], &t[end..])
+        }),
+    ];
+    for (case, edit) in cases {
+        let edited = with_body(&parts, &d, edit);
+        assert_ne!(
+            edited.iter().find(|p| p.seq == d.seq).map(|p| &p.text),
+            Some(&d.text),
+            "{case}: the edit changed nothing"
+        );
+        assert!(refused(&edited, &raw, &[V2]), "{case}: accepted");
+    }
+    let shown = with_body(&parts, &d, &|t| in_reason(t, " show hide block"));
+    assert_eq!(
+        judged(&shown, &raw, &[V2]),
+        Vec::<String>::new(),
+        "the words show, hide and block are the product's own"
+    );
+}
