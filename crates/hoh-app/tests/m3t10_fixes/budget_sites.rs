@@ -694,6 +694,32 @@ fn star_budget_read_sql(sql: &str) -> Option<String> {
     None
 }
 
+/// CR056-R-106: a star select list reads every amount without naming one. With the identifier quotes removed, refuse the
+/// schema-qualified table, and a `*` in the select list of a statement that reads budgets by FROM, JOIN or a comma.
+fn legacy_star_budget_read(text: &str) -> Option<String> {
+    let sql: String = text
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '"' | '`' | '[' | ']'))
+        .collect();
+    if sql.contains("main.budgets") {
+        return Some("main.budgets".to_owned());
+    }
+    for table in ["frombudgets", "joinbudgets", ",budgets"] {
+        for (at, _) in sql.match_indices(table) {
+            // The select list of this statement: from its nearest SELECT, never across a statement end.
+            let Some(select) = sql[..at].rfind("select") else {
+                continue;
+            };
+            let list = &sql[select..at];
+            if list.contains('*') && !list.contains(';') {
+                return Some(format!("star read of budgets ({table})"));
+            }
+        }
+    }
+    None
+}
+
 /// CR056-R-106 / LOW13-R-100 / LOW13-R-101: a star select list reads every amount without naming
 /// one. Normalize each SQL string literal in `product_source` (lower-case, Rust `\n`/`\t`/`\r`
 /// escapes and line-continuations to whitespace, SQL comments removed, quotes/brackets/parens as
@@ -701,8 +727,9 @@ fn star_budget_read_sql(sql: &str) -> Option<String> {
 /// SELECT query scope at any subquery depth where `budgets` is read (after `FROM`, `JOIN`, a
 /// comma, or `<schema>.`) and a star projection (`*` or `<alias>.*`) appears in its select list.
 ///
-/// Stated limit: SQL assembled at compile time or runtime by `format!` / `concat!` pieces is
-/// outside a text guard.
+/// Stated limit: SQL pieces assembled across separate items or at runtime stay outside a text
+/// guard; adjacent literal pieces of one call (e.g. `concat!`/`format!`) are refused by
+/// [`legacy_star_budget_read`].
 fn star_budget_read(product_source: &str) -> Option<String> {
     rust_string_literals(product_source)
         .into_iter()
@@ -819,7 +846,9 @@ fn audit(sources: &[(String, String)]) -> R {
                     "private budget access in {name}: {forbidden}"
                 );
             }
-            if let Some(form) = star_budget_read(&product_text) {
+            if let Some(form) =
+                star_budget_read(&product_text).or_else(|| legacy_star_budget_read(&text))
+            {
                 panic!("private budget access in {name}: {form}");
             }
         }
