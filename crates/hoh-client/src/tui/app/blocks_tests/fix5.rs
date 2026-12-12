@@ -5,15 +5,15 @@ use super::*;
 use crate::tui::icons::IconSet;
 use crate::tui::style::Look;
 
-type UsageJob = (std::path::PathBuf, IconSet);
+type UsageJob = std::path::PathBuf;
 
 fn take_usage_job(app: &mut App) -> Option<UsageJob> {
     app.take_usage_request()
 }
 
-fn finish_usage_job(app: &mut App, (root, icons): UsageJob, at: u64) {
-    let line = exports_usage_line(&root, icons);
-    app.exports_usage_done(line, at);
+fn finish_usage_job(app: &mut App, root: UsageJob, at: u64) {
+    let usage = count_exports_usage(&root);
+    app.exports_usage_done(usage, at);
 }
 
 fn project_with_temp_export(icons: &str) -> tempfile::TempDir {

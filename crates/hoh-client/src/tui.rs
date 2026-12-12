@@ -1743,21 +1743,21 @@ fn pump_blocks(
 fn pump_usage(
     app: &mut App,
     queue: &block_queue::BlockQueue,
-    done: &std::sync::mpsc::Sender<String>,
-    results: &std::sync::mpsc::Receiver<String>,
+    done: &std::sync::mpsc::Sender<app::ExportsUsageResult>,
+    results: &std::sync::mpsc::Receiver<app::ExportsUsageResult>,
 ) -> bool {
     let mut changed = false;
-    while let Ok(line) = results.try_recv() {
-        app.exports_usage_done(line, statusline::now_epoch_secs());
+    while let Ok(usage) = results.try_recv() {
+        app.exports_usage_done(usage, statusline::now_epoch_secs());
         changed = true;
     }
-    if let Some((root, icons)) = app.take_usage_request() {
+    if let Some(root) = app.take_usage_request() {
         let done = done.clone();
         // Not of a block generation: a reset never drops it.
         queue.submit(
             u64::MAX,
             Box::new(move || {
-                let _ = done.send(app::exports_usage_line(&root, icons));
+                let _ = done.send(app::count_exports_usage(&root));
             }),
         );
     }
@@ -1791,7 +1791,7 @@ fn event_loop(
     // One queue for every block job, two workers at most; closed when this loop returns, never joined (ADR-041 S4).
     let block_queue = block_queue::BlockQueue::new();
     let _close_blocks = block_queue::CloseOnDrop(block_queue.clone());
-    let (usage_done, usage_results) = std::sync::mpsc::channel::<String>();
+    let (usage_done, usage_results) = std::sync::mpsc::channel::<app::ExportsUsageResult>();
     app.set_block_queue(block_queue.clone());
     let block_run: BlockRun = {
         let connection = conn.connection.clone();
