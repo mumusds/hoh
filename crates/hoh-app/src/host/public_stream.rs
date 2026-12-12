@@ -2893,20 +2893,101 @@ mod tests {
             drain_received(&store, &mut receiver, "a", 1, "p", "r")
                 .await
                 .expect("drain");
-            let diagnostics = store
-                .reader()
-                .expect("reader")
-                .events("r")
-                .expect("events")
-                .into_iter()
+            let events = store.reader().expect("reader").events("r").expect("events");
+            let diagnostics: Vec<_> = events
+                .iter()
+                .filter(|(kind, payload)| {
+                    kind == "runner.diagnostic"
+                        && payload["reason"] == "public_storage_backpressure"
+                })
+                .collect();
+            assert_eq!(
+                diagnostics.len(),
+                2,
+                "C5SSE-R-355: Busy followed by non-Busy fallback must record one backpressure diagnostic per group member (2), got {}",
+                diagnostics.len()
+            );
+            for (_, payload) in &diagnostics {
+                assert_eq!(
+                    payload["attempt_id"], "a",
+                    "C5SSE-R-355: backpressure diagnostic must carry attempt_id"
+                );
+                assert_eq!(
+                    payload["role_epoch"], 1,
+                    "C5SSE-R-355: backpressure diagnostic must carry role_epoch"
+                );
+                let blocked_ms = payload["blocked_ms"]
+                    .as_u64()
+                    .expect("C5SSE-R-355: backpressure diagnostic must carry numeric blocked_ms");
+                assert!(
+                    (50..60_000).contains(&blocked_ms),
+                    "C5SSE-R-355: blocked_ms must reflect the 50ms Busy backoff and be plausible, got {blocked_ms}"
+                );
+            }
+            let stored_items: Vec<&str> = events
+                .iter()
+                .filter(|(kind, _)| kind == "public.message")
+                .filter_map(|(_, payload)| payload["native_item_id"].as_str())
+                .collect();
+            assert_eq!(
+                stored_items,
+                vec!["r355-0", "r355-1"],
+                "C5SSE-R-355: every part of the group must be stored after fallback"
+            );
+        }
+
+        /// LOW17-R-100: a group that falls back on a non-`Busy` error without hitting `Busy` first
+        /// must record 0 `public_storage_backpressure` diagnostics and still store every part.
+        #[tokio::test]
+        async fn test_064_05_c5sse_r355_non_busy_fallback_without_busy_records_zero_backpressure() {
+            #[derive(Debug)]
+            struct StorageOnce(std::sync::atomic::AtomicUsize);
+            impl hoh_core::persistence::FaultHooks for StorageOnce {
+                fn before_commit(&self) -> Result<(), PersistError> {
+                    if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Err(PersistError::Storage("non-busy group failure".into()))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+            let dir = tempfile::tempdir().expect("dir");
+            let hooks = Arc::new(StorageOnce(std::sync::atomic::AtomicUsize::new(0)));
+            let (store, _path) = open_store(&dir, hooks).await;
+            let (publisher, mut receiver) = open_channel();
+            publisher
+                .send(message("r355-neg-0", "body 0"))
+                .await
+                .expect("queued");
+            publisher
+                .send(message("r355-neg-1", "body 1"))
+                .await
+                .expect("queued");
+            drop(publisher);
+            drain_received(&store, &mut receiver, "a", 1, "p", "r")
+                .await
+                .expect("drain");
+            let events = store.reader().expect("reader").events("r").expect("events");
+            let diagnostics = events
+                .iter()
                 .filter(|(kind, payload)| {
                     kind == "runner.diagnostic"
                         && payload["reason"] == "public_storage_backpressure"
                 })
                 .count();
-            assert!(
-                diagnostics >= 1,
-                "C5SSE-R-355: Busy followed by non-Busy fallback must record backpressure diagnostic, got {diagnostics}"
+            assert_eq!(
+                diagnostics, 0,
+                "LOW17-R-100: non-Busy fallback without Busy must record 0 backpressure diagnostics, got {diagnostics}"
+            );
+            let stored_items: Vec<&str> = events
+                .iter()
+                .filter(|(kind, _)| kind == "public.message")
+                .filter_map(|(_, payload)| payload["native_item_id"].as_str())
+                .collect();
+            assert_eq!(
+                stored_items,
+                vec!["r355-neg-0", "r355-neg-1"],
+                "LOW17-R-100: every part of the group must be stored after non-Busy fallback"
             );
         }
 

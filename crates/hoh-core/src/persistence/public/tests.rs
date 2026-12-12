@@ -1874,6 +1874,11 @@ async fn test_064_05_group_counts_every_row_change_of_shared_object_parts() -> R
         "shared-object per-part row count changed from 7 to {per_part_rows} \
          (first part changed {first_part_rows} rows); recalibrate the 500-row boundary if intentional"
     );
+    assert_eq!(
+        first_part_rows, 8,
+        "shared-object first-part row count changed from 8 (1 registration + 7 per-part) to {first_part_rows}; \
+         recalibrate the 500-row boundary if intentional"
+    );
     let reg_rows = first_part_rows - per_part_rows;
     let within_parts = ((500 - reg_rows) / per_part_rows) as usize; // (500 - 1) / 7 = 71 -> 498 rows
     let over_parts = (500 / per_part_rows + 1) as usize; // 500 / 7 + 1 = 72 -> 504 rows
@@ -2061,6 +2066,53 @@ fn test_064_05_live_index_writes_go_through_the_meter() -> R {
     Ok(())
 }
 
+/// LOW17-R-154: pins `native_group`'s `unmetered_rows > 0` runtime backstop. A `TEMP` trigger on the
+/// test's own connection makes one group-path statement change one extra row outside the write meter;
+/// `native_group` must refuse with `PersistError::BatchLimit { unmetered_rows > 0, .. }` and commit nothing.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_05_group_backstop_refuses_unmetered_rows() -> R {
+    let (_dir, _store, path) = open_attempt()?;
+    let before_parts = table_count(&path, "public_native_parts")?;
+    let before_events = table_count(&path, "events")?;
+    let mut conn = Connection::open(&path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE unmetered_sink(x INTEGER);
+         CREATE TEMP TRIGGER unmetered_bump AFTER INSERT ON public_native_parts
+         BEGIN
+             INSERT INTO unmetered_sink VALUES(1);
+         END;",
+    )?;
+    let ctx = crate::persistence::writer::Ctx::quiet();
+    let result = super::native_group(&mut conn, "a", 1, &[inline_part("unmetered-0")], &ctx);
+    match result {
+        Err(crate::persistence::PersistError::BatchLimit { unmetered_rows, .. }) => {
+            assert!(
+                unmetered_rows > 0,
+                "LOW17-R-154: expected unmetered_rows > 0, got {unmetered_rows}"
+            );
+        }
+        other => {
+            return Err(format!(
+                "LOW17-R-154: expected BatchLimit with unmetered_rows > 0, got {other:?}"
+            )
+            .into());
+        }
+    }
+    assert_eq!(
+        table_count(&path, "public_native_parts")?,
+        before_parts,
+        "LOW17-R-154: refused group must not commit public_native_parts"
+    );
+    assert_eq!(
+        table_count(&path, "events")?,
+        before_events,
+        "LOW17-R-154: refused group must not commit events"
+    );
+    Ok(())
+}
+
 /// Every SQL text literal of a Rust source: what `"..."` holds, escapes kept as written.
 #[cfg(debug_assertions)]
 fn sql_literals(source: &str) -> Vec<String> {
@@ -2125,15 +2177,26 @@ fn group_path_sql() -> R<Vec<String>> {
         include_str!("../writer.rs"),
         "insert",
     )?));
-    // C5SSE-R-400: also EXPLAIN hold::stopped (called by writer::insert) and ui::insert_live statements.
+    // C5SSE-R-400: also EXPLAIN hold::stopped (called by writer::insert).
+    // `ui::insert_live` runs registered `StmtId` statements only, whose plans are covered by
+    // `query_sql::tests::registered_query_plans_use_declared_identity_and_range_searches`.
     texts.push(format!(
         "SELECT state FROM main.runs WHERE run_id = ?1 AND {}",
         super::super::hold::not_held("?1")
     ));
-    texts.extend(sql_literals(function_text(
-        include_str!("../ui.rs"),
-        "insert_live",
-    )?));
+    for id in [
+        crate::persistence::query_sql::StmtId::UiIndexSchemaReady,
+        crate::persistence::query_sql::StmtId::GenerationCreate,
+        crate::persistence::query_sql::StmtId::LiveBoundaryInvalidate,
+        crate::persistence::query_sql::StmtId::LiveGenerationAdvance,
+    ] {
+        assert!(
+            crate::persistence::query_sql::REGISTER
+                .iter()
+                .any(|entry| entry.id == id),
+            "ui::insert_live statement {id:?} must be registered in query_sql::REGISTER"
+        );
+    }
     Ok(texts)
 }
 
@@ -2277,7 +2340,11 @@ async fn test_064_05_group_cost_does_not_grow_with_the_history() -> R {
             })?
             .collect::<Result<_, _>>()?;
         for detail in details {
-            if detail.starts_with("SCAN ") && detail != "SCAN CONSTANT ROW" {
+            // SQLite labels a min/max loop over an unindexed table `SEARCH <alias>` with no ` USING `
+            // (LOW17-R-150), so flag both unindexed `SCAN ` and bare `SEARCH ` lines.
+            let unindexed_scan = detail.starts_with("SCAN ") && detail != "SCAN CONSTANT ROW";
+            let unindexed_search = detail.starts_with("SEARCH ") && !detail.contains(" USING ");
+            if unindexed_scan || unindexed_search {
                 scans.push(format!(
                     "{detail} in {}",
                     sql.split_whitespace().collect::<Vec<_>>().join(" ")
