@@ -329,6 +329,10 @@ DESCRIPTORS = 1000
 BODY_BYTES = 4194304
 CLAUSES = ('input', 'event', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
 RECORD_KEYS = ('gate', 'mode', 'clauses', 'detach', 'identities', 'clocks', 'seconds', 'failures')
+# DC-T10S2A-CLOCKS D1, D3, written out: the round's clock sources (the driver, the counting proxy, the lock poller; the
+# load agent too when the round declares one) and the roles m4/tui/record.json declares.
+ROUND_SOURCES = ('driver', 'proxy', 'lock_poller')
+RECORD_IDENTITIES = ('timer', 'renderer', 'host', 'agent')
 VIEWS = ('workspace', 'focus')
 MARKERS = ('first', 'middle', 'last')
 
@@ -424,14 +428,17 @@ def detach_samples(n=5):
     return [detach_sample(enter=(10 + 5 * k) * S) for k in range(n)]
 
 
-DETACH_CLOCKS = {'driver': CLOCK, 'lock_poller': CLOCK, 'proxy': CLOCK}
+DETACH_CLOCKS = {'driver': CLOCK, 'lock_poller': CLOCK, 'proxy': CLOCK}   # every source of a round without a load agent
+AGENT_CLOCKS = dict(DETACH_CLOCKS, agent=dict(CLOCK))                      # every source of a round with one
+OTHER_NS = dict(CLOCK, time_ns='time:[4026532999]')                         # the same boot, another time namespace
 
 
 def starts(kind, reader, n=3):
     return [{'kind': kind, 'id': f'80x24/{k}', 'start_reader': reader} for k in range(n)]
 
 
-READERS = {'timer': TIMER, 'renderer': TUI, 'agent': AGENT}
+READERS = {'timer': TIMER, 'renderer': TUI, 'agent': AGENT}   # a round that declares a load agent
+NO_AGENT = {'timer': TIMER, 'renderer': TUI}                  # a round that declares none
 
 
 class T10S2TuiJudge(unittest.TestCase):
@@ -541,6 +548,17 @@ class T10S2TuiJudge(unittest.TestCase):
         got = self.rss([tick(t) for t in range(10 * S, 70 * S + 1, I)])
         self.assertEqual((self.reason(got), got['phase'], got['max_gap_ns']), (('FAIL', 'RSS_COVERAGE'), 'idle', 10 * S), got)
 
+    def test_s2_rss_interior_gap_above_200_ms_fails_coverage(self):
+        # S2A-R-304, kills X12 (only the head and tail gaps checked): with the window's start and end covered, a gap
+        # between two ticks inside it is held to the same 200 ms; exactly 200 ms passes, 200 ms + 1 ns fails.
+        idle = [tick(t) for t in range(80 * S, 90 * S + 1, I)]
+        active = [t for t in range(10 * S, 70 * S + 1, I) if t != 30 * S]   # 29.9 s .. 30.1 s: 200 ms
+        self.assertEqual(self.rss([tick(t) for t in active] + idle)['status'], 'PASS')
+        moved = [t + 1 if t == 30 * S + I else t for t in active]        # 29.9 s .. 30.1 s + 1 ns
+        got = self.rss([tick(t) for t in moved] + idle)
+        self.assertEqual((self.reason(got), got['phase'], got['max_gap_ns'], got['limit_gap_ns']),
+                         (('FAIL', 'RSS_COVERAGE'), 'active', 2 * I + 1, 2 * I), got)
+
     def test_s2_rss_window_ends_are_inclusive_to_the_nanosecond(self):
         # Kills N07 (a tick 1 ns after a window's end counted) and N05 (a tick at a window's start not counted): a tick
         # at a window's start or end is inside it; 1 ns before its start or after its end it is outside.
@@ -589,6 +607,41 @@ class T10S2TuiJudge(unittest.TestCase):
             with self.subTest(bad=bad):
                 got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches() + [bad]})
                 self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
+
+    def test_s2_a_search_reach_without_its_hit_keys_is_observation_invalid(self):
+        # S2A-R-301 (kills the old rule, X17's alternative): a search is a miss only when frame_mono_ns, row and text are
+        # all PRESENT and null; a reach that lacks any of them (all three or some) lost its observation, which is no
+        # product miss: OBSERVATION_INVALID. A page reach keeps its rule (no hit is OBSERVATION_INVALID).
+        keys = ('frame_mono_ns', 'row', 'text')
+        for dropped in [keys] + [(k,) for k in keys] + [(a, b) for a in keys for b in keys if a < b]:
+            for base in (missed_search('middle', 'focus'), reach('middle', 'focus', 'search')):
+                with self.subTest(dropped=dropped, hit=base['text'] is not None):
+                    bad = {k: v for k, v in base.items() if k not in dropped}
+                    got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches() + [bad]})
+                    self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
+        got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches() + [missed_search('middle', 'focus')]})
+        self.assertEqual((self.reason(got), got['marker'], got['view'], got['via']),
+                         (('FAIL', 'MARKER_UNREACHED'), 'middle', 'focus', 'search'), got)
+        page_miss = {k: v for k, v in missed_search('first', 'focus').items() if k not in keys}
+        got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches() + [dict(page_miss, via='page')]})
+        self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
+
+    def test_s2_a_malformed_reach_after_a_missed_search_is_observation_invalid(self):
+        # S2A-R-304, kills X09 (the first miss returned at once): every reach is read before a miss is reported, so a
+        # malformed reach after a missed search is OBSERVATION_INVALID, never MARKER_UNREACHED.
+        bad = dict(reach('last', 'focus', 'search'), row=-1)
+        got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches() + [missed_search('middle', 'focus'), bad]})
+        self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
+
+    def test_s2_an_early_search_frame_fails_even_when_another_search_hit(self):
+        # S2A-R-304, kills X16 (an early search not counted as a miss when another search hit): a search whose frame
+        # came at or before its action fails MARKER_UNREACHED although every marker has a counted search hit.
+        for frame in (1 * S - 1, 1 * S):
+            with self.subTest(frame=frame):
+                early = reach('middle', 'focus', 'search', action=1 * S, frame=frame)
+                got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches() + [early]})
+                self.assertEqual((self.reason(got), got['marker'], got['view'], got['via'], got['missed_searches'], got['early']),
+                                 (('FAIL', 'MARKER_UNREACHED'), 'middle', 'focus', 'search', 1, 1), got)
 
     def test_s2_marker_text_is_the_literal_protocol_marker(self):
         # S2A-R-110, kills N19 (the producer's prefix changed): plan P4's literal M4T10-FIRST-<nonce>, -MIDDLE-, -LAST-,
@@ -853,17 +906,17 @@ class T10S2TuiJudge(unittest.TestCase):
 
     # -- P11 (Q11)
     def test_s3_detach_above_one_second_fails(self):
-        self.assertEqual(tui_judge.detach_clause(detach_samples(), DETACH_CLOCKS)['status'], 'PASS')
+        self.assertEqual(tui_judge.detach_clause(detach_samples(), DETACH_CLOCKS, NO_AGENT)['status'], 'PASS')
         at_limit = detach_samples()
         at_limit[2] = detach_sample(enter=20 * S, took=S)   # "≤1s": inclusive
-        got = tui_judge.detach_clause(at_limit, DETACH_CLOCKS)
+        got = tui_judge.detach_clause(at_limit, DETACH_CLOCKS, NO_AGENT)
         self.assertEqual((got['status'], got['max_ns']), ('PASS', S), got)
         for sample in (detach_sample(enter=20 * S, took=S + 1),
                        detach_sample(enter=20 * S, took=300 * MS, restore=S + 1)):   # the later of exit and restore
             with self.subTest(sample=sample):
                 samples = detach_samples()
                 samples[2] = sample
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
                 self.assertEqual((self.reason(got), got['sample'], got['duration_ns']), (('FAIL', 'DETACH_LATENCY'), 2, S + 1), got)
 
     def test_s3_detach_without_the_lock_held_is_observation_invalid(self):
@@ -877,7 +930,7 @@ class T10S2TuiJudge(unittest.TestCase):
             with self.subTest(kw=kw):
                 samples = detach_samples()
                 samples[2] = detach_sample(enter=enter, **kw)
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
                 self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'OBSERVATION_INVALID'), 2), got)
 
     def test_s3_detach_that_sent_pause_or_cancel_fails(self):
@@ -887,30 +940,32 @@ class T10S2TuiJudge(unittest.TestCase):
             with self.subTest(commands=commands):
                 samples = detach_samples()
                 samples[4] = detach_sample(enter=30 * S, commands=commands)
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
                 self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'DETACH_COMMAND'), 4), got)
 
     def test_s3_fewer_detach_samples_than_ruled_fail(self):
         for n in (0, 4, 6):
             with self.subTest(n=n):
-                got = tui_judge.detach_clause(detach_samples(n), DETACH_CLOCKS)
+                got = tui_judge.detach_clause(detach_samples(n), DETACH_CLOCKS, NO_AGENT)
                 self.assertEqual((self.reason(got), got['count'], got['required']), (('FAIL', 'DETACH_SAMPLE_COUNT'), n, 5), got)
 
     def test_s2_detach_times_on_another_clock_fail_clock_identity(self):
         for clocks in (dict(DETACH_CLOCKS, lock_poller=dict(CLOCK, boot_id='b2')), dict(DETACH_CLOCKS, proxy=None),
                        {'lock_poller': CLOCK}):
             with self.subTest(clocks=clocks):
-                self.assertEqual(self.reason(tui_judge.detach_clause(detach_samples(), clocks)), ('FAIL', 'CLOCK_IDENTITY'))
+                self.assertEqual(self.reason(tui_judge.detach_clause(detach_samples(), clocks, NO_AGENT)), ('FAIL', 'CLOCK_IDENTITY'))
 
     def test_s3_detach_needs_the_clock_of_every_source(self):
         # S2A-R-106: the clock identities of the driver, the proxy and the lock poller each present and all equal (the
         # agent's too when the round has one); the driver's alone, or one source missing, is CLOCK_IDENTITY.
-        for clocks in ({'driver': CLOCK}, {'driver': CLOCK, 'proxy': CLOCK}, {'driver': CLOCK, 'lock_poller': CLOCK},
-                       {'proxy': CLOCK, 'lock_poller': CLOCK}, dict(DETACH_CLOCKS, agent=None),
-                       dict(DETACH_CLOCKS, agent=dict(CLOCK, boot_id='b2'))):
+        # DC-T10S2A-CLOCKS D3: the round declares its load agent in `readers` (READERS, the last two rows and the PASS),
+        # which makes 'agent' a required source; a null agent clock fails because it is required, not as an entry.
+        for readers, clocks in ((NO_AGENT, {'driver': CLOCK}), (NO_AGENT, {'driver': CLOCK, 'proxy': CLOCK}),
+                                (NO_AGENT, {'driver': CLOCK, 'lock_poller': CLOCK}), (NO_AGENT, {'proxy': CLOCK, 'lock_poller': CLOCK}),
+                                (READERS, dict(DETACH_CLOCKS, agent=None)), (READERS, dict(DETACH_CLOCKS, agent=dict(CLOCK, boot_id='b2')))):
             with self.subTest(clocks=clocks):
-                self.assertEqual(self.reason(tui_judge.detach_clause(detach_samples(), clocks)), ('FAIL', 'CLOCK_IDENTITY'))
-        self.assertEqual(tui_judge.detach_clause(detach_samples(), dict(DETACH_CLOCKS, agent=dict(CLOCK)))['status'], 'PASS')
+                self.assertEqual(self.reason(tui_judge.detach_clause(detach_samples(), clocks, readers)), ('FAIL', 'CLOCK_IDENTITY'))
+        self.assertEqual(tui_judge.detach_clause(detach_samples(), dict(DETACH_CLOCKS, agent=dict(CLOCK)), READERS)['status'], 'PASS')
 
     def test_s3_detach_end_points_come_after_the_enter(self):
         # S2A-R-106: the TUI's exit and the screen's restore each come after t_enter; the later of the two hid an end
@@ -922,22 +977,31 @@ class T10S2TuiJudge(unittest.TestCase):
             with self.subTest(exit_ns=exit_ns, restore_ns=restore_ns):
                 samples = detach_samples()
                 samples[2] = dict(detach_sample(enter=enter), exit_mono_ns=exit_ns, restore_mono_ns=restore_ns)
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
                 self.assertEqual(self.reason(got), (want, None if want == 'PASS' else 'CLOCK_ORDER'), got)
                 if want == 'FAIL':
                     self.assertEqual(got['sample'], 2, got)
+
+    def test_s3_detach_exit_and_restore_both_at_the_enter_fail_clock_order(self):
+        # S2A-R-304, kills X13 (both end points equal to the Enter accepted): an exit and a restore at the Enter's own
+        # instant are not after it: CLOCK_ORDER, as either one alone.
+        enter = 20 * S
+        samples = detach_samples()
+        samples[2] = dict(detach_sample(enter=enter), exit_mono_ns=enter, restore_mono_ns=enter)
+        got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
+        self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'CLOCK_ORDER'), 2), got)
 
     def test_s3_detach_samples_are_distinct_observations(self):
         # S2A-R-107: five copies of one sample are one observation (Codex's repeated: PASS, samples=5). Each sample
         # carries its own id and its fresh TUI's (pid, start_time); an equal id or an equal TUI is DETACH_SAMPLE_DUPLICATE.
         one = detach_sample(enter=10 * S)
-        got = tui_judge.detach_clause([copy.deepcopy(one) for _ in range(5)], DETACH_CLOCKS)
+        got = tui_judge.detach_clause([copy.deepcopy(one) for _ in range(5)], DETACH_CLOCKS, NO_AGENT)
         self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'DETACH_SAMPLE_DUPLICATE'), 1), got)
         for key in ('id', 'tui'):
             with self.subTest(same=key):
                 samples = detach_samples()
                 samples[3][key] = copy.deepcopy(samples[1][key])
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
                 self.assertEqual((self.reason(got), got['sample'], got['of'], got['same']),
                                  (('FAIL', 'DETACH_SAMPLE_DUPLICATE'), 3, 1, key), got)
         # Without its id or its TUI identity a sample is no observation of its own.
@@ -945,8 +1009,25 @@ class T10S2TuiJudge(unittest.TestCase):
                        lambda s: s.update(tui=None), lambda s: s.update(tui={'pid': 0, 'start_time': 1})):
             samples = detach_samples()
             change(samples[2])
-            got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+            got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
             self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'SAMPLE_INVALID'), 2), got)
+
+    def test_s3_detach_a_reused_pid_with_another_start_time_is_another_tui(self):
+        # S2A-R-304, kills X07 (a duplicate by pid alone): a TUI is (pid, start_time), so a later TUI that got an earlier
+        # one's pid back is another process and its sample counts: five samples, PASS.
+        samples = detach_samples()
+        samples[3]['tui'] = {'pid': samples[1]['tui']['pid'], 'start_time': samples[1]['tui']['start_time'] + 1}
+        got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
+        self.assertEqual((got['status'], got['samples']), ('PASS', 5), got)
+
+    def test_s3_detach_samples_with_equal_enter_times_both_count(self):
+        # S2A-R-304, kills X18 (samples merged on equal times): a sample is its own id and its own TUI, not its times;
+        # two samples of distinct id and TUI with the same Enter instant both count: five samples, PASS.
+        samples = detach_samples()
+        samples[3] = dict(detach_sample(enter=samples[1]['enter_mono_ns']), id='detach@again',
+                          tui={'pid': 4321, 'start_time': 98765})
+        got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
+        self.assertEqual((got['status'], got['samples']), ('PASS', 5), got)
 
     def test_s3_detach_counts_one_logical_sendinput_by_command_id(self):
         # Strict reading 3 refined: exactly one logical SendInput, the one outstanding at t_enter (by command id);
@@ -956,23 +1037,23 @@ class T10S2TuiJudge(unittest.TestCase):
         own = command('SendInput', send_id(enter))
         samples = detach_samples()
         samples[2] = detach_sample(enter=enter, commands=[own, dict(own), dict(own)])
-        self.assertEqual(tui_judge.detach_clause(samples, DETACH_CLOCKS)['status'], 'PASS')
+        self.assertEqual(tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)['status'], 'PASS')
         for commands in ([own, command('SendInput', 'send-other')], [command('SendInput', 'send-other')],
                          [own, command('PauseRun', send_id(enter))]):
             with self.subTest(commands=commands):
                 samples = detach_samples()
                 samples[2] = detach_sample(enter=enter, commands=commands)
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
                 self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'DETACH_COMMAND'), 2), got)
         for commands in (['SendInput'], [{'name': 'SendInput'}], [command('SendInput', '')], [command('', send_id(enter))]):
             with self.subTest(commands=commands):
                 samples = detach_samples()
                 samples[2] = detach_sample(enter=enter, commands=commands)
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
                 self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'SAMPLE_INVALID'), 2), got)
         samples = detach_samples()
         samples[2] = detach_sample(enter=enter, send={'start_mono_ns': enter - MS, 'response_mono_ns': None})   # no id
-        got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+        got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
         self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'OBSERVATION_INVALID'), 2), got)
 
     def test_s3_detach_busy_proof_is_inclusive_at_both_ends(self):
@@ -982,7 +1063,7 @@ class T10S2TuiJudge(unittest.TestCase):
         samples = detach_samples()
         samples[2] = detach_sample(enter=enter, took=took, lock={'held_from_mono_ns': enter, 'held_until_mono_ns': enter + took},
                                    send={'command_id': send_id(enter), 'start_mono_ns': enter, 'response_mono_ns': None})
-        self.assertEqual(tui_judge.detach_clause(samples, DETACH_CLOCKS)['status'], 'PASS')
+        self.assertEqual(tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)['status'], 'PASS')
 
     # -- R-106
     def test_s2_roles_of_one_process_fail_role_identity(self):
@@ -998,17 +1079,18 @@ class T10S2TuiJudge(unittest.TestCase):
             with self.subTest(kind=kind, roles=roles):
                 got = tui_judge.start_identity(kind, starts(kind, reader), readers, same)
                 self.assertEqual((self.reason(got), got['roles']), (('FAIL', 'ROLE_IDENTITY'), roles), got)
-        # The input kind needs no agent: absent, it conflicts with nothing.
+        # The input kind needs no agent: absent, it conflicts with nothing (DC-T10S2A-CLOCKS D3: its clocks are then the
+        # driver's, the proxy's and the lock poller's).
         readers = {k: v for k, v in READERS.items() if k != 'agent'}
-        self.assertEqual(tui_judge.start_identity('input', starts('input', TIMER), readers, {'driver': CLOCK})['status'], 'PASS')
+        self.assertEqual(tui_judge.start_identity('input', starts('input', TIMER), readers, DETACH_CLOCKS)['status'], 'PASS')
 
     def test_s2_input_without_samples_is_observation_invalid(self):
         # Kills N26 (an empty input list accepted): no input sample proves no start reader.
-        got = tui_judge.start_identity('input', [], READERS, {'driver': CLOCK})
+        got = tui_judge.start_identity('input', [], READERS, AGENT_CLOCKS)
         self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
 
     def test_s2_input_start_read_by_another_process_fails_start_reader(self):
-        clocks = {'driver': CLOCK}
+        clocks = AGENT_CLOCKS   # DC-T10S2A-CLOCKS D3: READERS declares the agent, so its clock is the round's too
         self.assertEqual(tui_judge.start_identity('input', starts('input', TIMER), READERS, clocks)['status'], 'PASS')
         got = tui_judge.start_identity('input', starts('input', TUI), READERS, clocks)
         self.assertEqual((self.reason(got), got['why']), (('FAIL', 'RENDERER_CLOCK'), 'start'), got)
@@ -1018,26 +1100,159 @@ class T10S2TuiJudge(unittest.TestCase):
                 self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'START_READER'), 2), got)
 
     def test_s2_event_start_on_another_boot_fails_clock_identity(self):
-        same = {'driver': CLOCK, 'agent': dict(CLOCK)}
+        same = AGENT_CLOCKS   # DC-T10S2A-CLOCKS D3: every source of the round, not the agent's and the driver's alone
         self.assertEqual(tui_judge.start_identity('event', starts('event', AGENT), READERS, same)['status'], 'PASS')
         for agent in (dict(CLOCK, boot_id='other-boot'), dict(CLOCK, time_ns='time:[1]'), None, {'boot_id': '', 'time_ns': ''}):
             with self.subTest(agent=agent):
-                got = tui_judge.start_identity('event', starts('event', AGENT), READERS, {'driver': CLOCK, 'agent': agent})
+                got = tui_judge.start_identity('event', starts('event', AGENT), READERS, dict(AGENT_CLOCKS, agent=agent))
                 self.assertEqual(self.reason(got), ('FAIL', 'CLOCK_IDENTITY'), got)
         got = tui_judge.start_identity('event', starts('event', TIMER), READERS, same)   # the driver, not the emitter
         self.assertEqual(self.reason(got), ('FAIL', 'START_READER'), got)
         self.assertEqual(self.reason(tui_judge.start_identity('event', [], READERS, same)), ('FAIL', 'OBSERVATION_INVALID'))
+
+    # -- DC-T10S2A-CLOCKS: the round's clock sources declared from its roles, checked once
+    def clock_fail(self, required, absent=(), null=(), invalid=(), differs=()):
+        return derive.result('FAIL', 'CLOCK_IDENTITY', required=list(required), absent=list(absent), null=list(null),
+                             invalid=list(invalid), differs=list(differs))
+
+    def both(self, clocks, readers):
+        """start_identity('input') and detach_clause on ONE clocks table and ONE readers dict, each on facts that pass
+        otherwise (the timer read every start; five distinct detach samples); neither changes them."""
+        before = copy.deepcopy((clocks, readers))
+        start = tui_judge.start_identity('input', starts('input', TIMER), readers, clocks)
+        detach = tui_judge.detach_clause(detach_samples(), clocks, readers)
+        self.assertEqual((clocks, readers), before)
+        return start, detach
+
+    def test_s2_a_declared_agent_needs_its_clock_in_start_and_detach(self):
+        # DC-T10S2A-CLOCKS test 1, S2A-R-300 (Codex's matrix, facts.log l.35-50, 209-215): a load agent declared in
+        # readers makes 'agent' a required clock source of the round; its key missing passed start_identity('input') and
+        # detach_clause. One shared clocks table per row, given to both evaluators.
+        required = ROUND_SOURCES + ('agent',)
+        for name, readers, clocks, want in (
+                ('agent declared, no agent key', READERS, dict(DETACH_CLOCKS), self.clock_fail(required, absent=['agent'])),
+                ('agent declared, agent null', READERS, dict(DETACH_CLOCKS, agent=None), self.clock_fail(required, null=['agent'])),
+                ('agent in another time namespace', READERS, dict(DETACH_CLOCKS, agent=OTHER_NS),
+                 self.clock_fail(required, differs=['agent'])),
+                ('no agent declared, three sources', NO_AGENT, dict(DETACH_CLOCKS), None),
+                ('all four consistent', READERS, dict(AGENT_CLOCKS), None)):
+            with self.subTest(row=name):
+                start, detach = self.both(clocks, readers)
+                if want is None:
+                    self.assertEqual((start['status'], detach['status']), ('PASS', 'PASS'), (start, detach))
+                else:
+                    self.assertEqual(start, want)
+                    self.assertEqual(detach, want)
+
+    def test_s2_input_start_with_no_clocks_fails_clock_identity(self):
+        # DC-T10S2A-CLOCKS test 2, S2A-R-300 (start_identity('input') accepted an empty clocks table): the input kind
+        # has the round's sources too; none given is CLOCK_IDENTITY naming each required source absent.
+        got = tui_judge.start_identity('input', starts('input', TIMER), NO_AGENT, {})
+        self.assertEqual(got, self.clock_fail(ROUND_SOURCES, absent=['driver', 'lock_poller', 'proxy']))
+        got = tui_judge.start_identity('input', starts('input', TIMER), READERS, {})
+        self.assertEqual(got, self.clock_fail(ROUND_SOURCES + ('agent',), absent=['agent', 'driver', 'lock_poller', 'proxy']))
+
+    def test_s2_event_start_needs_every_source_not_only_agent_and_driver(self):
+        # DC-T10S2A-CLOCKS test 3, S2A-R-300 (the event kind compared agent and driver only): with the agent's clock
+        # equal to the driver's, a missing proxy is absent=['proxy'] and a null lock poller null=['lock_poller'].
+        required = ROUND_SOURCES + ('agent',)
+        for clocks, want in (({'driver': CLOCK, 'agent': dict(CLOCK), 'lock_poller': CLOCK}, self.clock_fail(required, absent=['proxy'])),
+                             (dict(AGENT_CLOCKS, lock_poller=None), self.clock_fail(required, null=['lock_poller'])),
+                             ({'driver': CLOCK, 'agent': dict(CLOCK)}, self.clock_fail(required, absent=['lock_poller', 'proxy']))):
+            with self.subTest(clocks=clocks):
+                self.assertEqual(tui_judge.start_identity('event', starts('event', AGENT), READERS, clocks), want)
+
+    def test_s2_a_malformed_agent_declaration_is_observation_invalid(self):
+        # DC-T10S2A-CLOCKS test 4 (D1): readers['agent'] absent or null declares no load agent; present but not a
+        # {pid, start_time} identity it is OBSERVATION_INVALID in both evaluators, never "no agent".
+        for agent in ({'pid': 'x', 'start_time': 8000}, {'pid': 0, 'start_time': 8000}, {'pid': 400}, [400, 8000], 'agent',
+                      True, {'pid': 400, 'start_time': '8000'}):
+            with self.subTest(agent=agent):
+                for got in self.both(dict(DETACH_CLOCKS), dict(NO_AGENT, agent=agent)):
+                    self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
+        for readers in (NO_AGENT, dict(NO_AGENT, agent=None)):
+            with self.subTest(readers=readers):
+                start, detach = self.both(dict(DETACH_CLOCKS), readers)
+                self.assertEqual((start['status'], detach['status']), ('PASS', 'PASS'), (start, detach))
+
+    def test_s2_clock_check_tells_absent_null_invalid_and_differs_apart(self):
+        # DC-T10S2A-CLOCKS D1, D2: ROUND_CLOCK_SOURCES is the one declaration (DETACH_CLOCK_SOURCES is gone);
+        # required_clock_sources adds 'agent' only when the round declares one, whatever keys clocks has; clock_check
+        # classifies every required or carried name: absent and null fail alike and are told apart, a malformed clock or
+        # a non-string name is invalid, a valid clock other than the driver's differs; a source not required may be
+        # absent or null, but a clock it carries must be the driver's (the sampler's too). Names sorted, each cut to 80
+        # characters, at most 10 a list.
+        self.assertEqual(tui_judge.ROUND_CLOCK_SOURCES, ROUND_SOURCES)
+        self.assertFalse(hasattr(tui_judge, 'DETACH_CLOCK_SOURCES'))
+        for readers, want in ((NO_AGENT, ROUND_SOURCES), (dict(NO_AGENT, agent=None), ROUND_SOURCES),
+                              (READERS, ROUND_SOURCES + ('agent',))):
+            with self.subTest(readers=readers):
+                self.assertEqual(tui_judge.required_clock_sources(readers), want)
+        self.assertEqual(tui_judge.clock_check(AGENT_CLOCKS, READERS), derive.result('PASS', sources=['agent', 'driver', 'lock_poller', 'proxy']))
+        self.assertEqual(tui_judge.clock_check(dict(DETACH_CLOCKS, sampler=CLOCK, agent=None), NO_AGENT),
+                         derive.result('PASS', sources=['driver', 'lock_poller', 'proxy', 'sampler']))
+        required = ROUND_SOURCES + ('agent',)
+        mixed = {'driver': CLOCK, 'proxy': None, 'lock_poller': {'boot_id': 'b'}, 7: CLOCK, 'sampler': OTHER_NS,
+                 'extra': {'boot_id': '', 'time_ns': 'time:[1]'}, 'unused': None}
+        for clocks, readers, want in (
+                ('clocks', READERS, self.clock_fail(required, invalid=['clocks'])),
+                (None, NO_AGENT, self.clock_fail(ROUND_SOURCES, invalid=['clocks'])),
+                ([CLOCK], NO_AGENT, self.clock_fail(ROUND_SOURCES, invalid=['clocks'])),
+                (mixed, READERS, self.clock_fail(required, absent=['agent'], null=['proxy'], invalid=['7', 'extra', 'lock_poller'],
+                                                 differs=['sampler'])),
+                (dict(DETACH_CLOCKS, agent=OTHER_NS), NO_AGENT, self.clock_fail(ROUND_SOURCES, differs=['agent'])),
+                (dict(DETACH_CLOCKS, sampler=dict(CLOCK, boot_id='b2')), NO_AGENT, self.clock_fail(ROUND_SOURCES, differs=['sampler'])),
+                (dict(AGENT_CLOCKS, driver=None), READERS,
+                 self.clock_fail(required, null=['driver'], differs=['agent', 'lock_poller', 'proxy'])),
+                (dict(AGENT_CLOCKS, driver=OTHER_NS), READERS, self.clock_fail(required, differs=['agent', 'lock_poller', 'proxy']))):
+            with self.subTest(clocks=clocks, readers=readers):
+                self.assertEqual(tui_judge.clock_check(clocks, readers), want)
+        many = {f'{k:02d}' + 'x' * 90: {'boot_id': 'b'} for k in range(12)}
+        got = tui_judge.clock_check(dict(DETACH_CLOCKS, **many), NO_AGENT)
+        self.assertEqual(got['invalid'], [f'{k:02d}' + 'x' * 78 for k in range(10)], got)
+        for readers in (dict(NO_AGENT, agent={'pid': 400}), None, [READERS]):
+            with self.subTest(readers=readers):
+                self.assertEqual(self.reason(tui_judge.clock_check(DETACH_CLOCKS, readers)), ('FAIL', 'OBSERVATION_INVALID'))
+
+    def test_s2_start_and_detach_give_one_clock_verdict(self):
+        # DC-T10S2A-CLOCKS test 7 (D2, D3): every evaluator that takes clocks gives clock_check's verdict, with its
+        # lists, for the same (clocks, readers): start_identity('input') and detach_clause over the rows of tests 1-4
+        # and D2; a PASS of clock_check leaves both to their other obligations (here all met: PASS).
+        rows = [(READERS, dict(DETACH_CLOCKS)), (READERS, dict(DETACH_CLOCKS, agent=None)),
+                (READERS, dict(DETACH_CLOCKS, agent=OTHER_NS)), (NO_AGENT, dict(DETACH_CLOCKS)), (READERS, dict(AGENT_CLOCKS)),
+                (NO_AGENT, {}), (READERS, {}), (READERS, {'driver': CLOCK, 'agent': dict(CLOCK), 'lock_poller': CLOCK}),
+                (READERS, dict(AGENT_CLOCKS, lock_poller=None)), (dict(NO_AGENT, agent={'pid': 'x', 'start_time': 8000}), dict(DETACH_CLOCKS)),
+                (dict(NO_AGENT, agent=None), dict(DETACH_CLOCKS, agent=OTHER_NS)), (NO_AGENT, dict(DETACH_CLOCKS, proxy=OTHER_NS)),
+                (READERS, None), (NO_AGENT, dict(DETACH_CLOCKS, sampler={'boot_id': 'b'})), (READERS, dict(AGENT_CLOCKS, driver=None))]
+        for readers, clocks in rows:
+            with self.subTest(readers=readers, clocks=clocks):
+                check = tui_judge.clock_check(clocks, readers)
+                start, detach = self.both(clocks, readers)
+                if check['status'] == 'PASS':
+                    self.assertEqual((start['status'], detach['status']), ('PASS', 'PASS'), (start, detach))
+                else:
+                    self.assertEqual(start, check)
+                    self.assertEqual(detach, check)
+
+    def test_s2_a_proxy_on_another_clock_differs_in_both_evaluators(self):
+        # S2A-R-304, kills X14 (the proxy's clock required but never compared): a proxy in another time namespace is
+        # CLOCK_IDENTITY with differs=['proxy'], in start_identity and in detach_clause alike.
+        want = self.clock_fail(ROUND_SOURCES, differs=['proxy'])
+        for got in self.both(dict(DETACH_CLOCKS, proxy=OTHER_NS), NO_AGENT):
+            self.assertEqual(got, want)
 
     # -- m4/tui/record.json
     def record(self):
         clauses = {k: derive.result('NOT_RUN', 'NOT_DELIVERED') for k in CLAUSES}
         clauses.update(markers=tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches()}),
                        anchors=tui_judge.anchor_clause(anchors()), cache=tui_judge.cache_clause(cache([page('body', 0, MS)])),
-                       start_identity=tui_judge.start_identity('input', starts('input', TUI), READERS, {'driver': CLOCK}))
+                       start_identity=tui_judge.start_identity('input', starts('input', TUI), NO_AGENT, DETACH_CLOCKS))
+        # DC-T10S2A-CLOCKS D3: the identities declare the load agent (null: none in this round) and the clocks carry a
+        # key for every required source of those identities.
         return {'gate': False, 'mode': 'component', 'clauses': clauses,
-                'detach': tui_judge.detach_clause(detach_samples(), DETACH_CLOCKS),
-                'identities': {'timer': TIMER, 'renderer': TUI, 'host': None},
-                'clocks': {'driver': CLOCK, 'sampler': CLOCK, 'agent': None},
+                'detach': tui_judge.detach_clause(detach_samples(), DETACH_CLOCKS, NO_AGENT),
+                'identities': {'timer': TIMER, 'renderer': TUI, 'host': None, 'agent': None},
+                'clocks': {'driver': CLOCK, 'proxy': CLOCK, 'lock_poller': CLOCK, 'sampler': CLOCK, 'agent': None},
                 'seconds': {'attach': 1.25, 'session': 0}, 'failures': []}
 
     def test_s2_tui_record_shape_binds_through_collect(self):
@@ -1093,6 +1308,88 @@ class T10S2TuiJudge(unittest.TestCase):
                         r['clauses'][clause + 's'] = value
                     self.assertTrue(tui_judge.record_problems(r), r)
 
+    def test_s2_tui_record_identities_are_the_literal_contract(self):
+        # DC-T10S2A-CLOCKS test 5 (D3): the record declares the round's roles, the load agent included (null: no load
+        # agent in this round). RECORD_IDENTITIES is pinned as the literal ('timer', 'renderer', 'host', 'agent'), never
+        # read from tui_judge; each identity dropped or renamed, or the agent's malformed, is a problem.
+        self.assertEqual(sorted(tui_judge.RECORD_IDENTITIES), sorted(RECORD_IDENTITIES))
+        record = self.record()
+        self.assertEqual(sorted(record['identities']), sorted(RECORD_IDENTITIES))
+        self.assertEqual(tui_judge.record_problems(record), [])
+        for key in RECORD_IDENTITIES:
+            for change in ('drop', 'rename'):
+                with self.subTest(key=key, change=change):
+                    r = self.record()
+                    value = r['identities'].pop(key)
+                    if change == 'rename':
+                        r['identities'][key + 's'] = value
+                    self.assertTrue(tui_judge.record_problems(r), r)
+        for agent in (AGENT, None):
+            r = self.record()
+            r['identities']['agent'] = agent
+            self.assertEqual(tui_judge.record_problems(r), [], agent)
+        for agent in ({'pid': 'x', 'start_time': 8000}, [400, 8000], {'pid': 400}):
+            with self.subTest(agent=agent):
+                r = self.record()
+                r['identities']['agent'] = agent
+                self.assertTrue(any(p.startswith('identities') for p in tui_judge.record_problems(r)), tui_judge.record_problems(r))
+
+    def test_s2_tui_record_clocks_have_every_required_source(self):
+        # DC-T10S2A-CLOCKS test 5 (D3): clocks has a key for every source in required_clock_sources of the record's
+        # identities (the agent's identity decides 'agent'), each a clock or null. A missing key is a shape problem
+        # naming it; a required key with an explicit null is none (the evaluators fail it).
+        r = self.record()
+        r['identities']['agent'] = AGENT
+        self.assertEqual(tui_judge.record_problems(r), [])   # the fixture's 'agent': None key: present, null
+        del r['clocks']['agent']
+        self.assertEqual(tui_judge.record_problems(r), ['clocks: missing key agent'])
+        r['identities']['agent'] = None   # no load agent declared: the agent's clock is not required
+        self.assertEqual(tui_judge.record_problems(r), [])
+        for source in ROUND_SOURCES:
+            for agent in (None, AGENT):
+                with self.subTest(missing=source, agent=agent):
+                    r = self.record()
+                    r['identities']['agent'] = agent
+                    del r['clocks'][source]
+                    problems = tui_judge.record_problems(r)
+                    self.assertIn(f'clocks: missing key {source}', problems)
+        r = self.record()
+        r['identities']['agent'] = AGENT
+        r['clocks'] = dict.fromkeys(ROUND_SOURCES + ('agent',))   # every required key, each null
+        self.assertEqual(tui_judge.record_problems(r), [])
+
+    def test_s2_tui_record_seconds_of_any_integer_size_give_a_list(self):
+        # S2A-R-302: Python's json reads an integer of any size, and math.isfinite(10**309) raised OverflowError instead
+        # of record_problems giving a list. An integer is finite (only checked non-negative); a float is checked finite.
+        for value, ok in ((10**309, True), (0, True), (1e308, True), (-10**309, False), (-1, False), (float('inf'), False)):
+            with self.subTest(digits=len(str(value)), sign=str(value)[:1], ok=ok):
+                r = self.record()
+                r['seconds']['huge'] = value
+                r = json.loads(json.dumps(r))
+                problems = tui_judge.record_problems(r)
+                self.assertEqual(problems == [], ok, problems)
+
+    def test_s2_non_finite_inside_nested_lists_fails(self):
+        # S2A-R-304, kills X08 (a list inside a list not scanned): a NaN or an infinity in a list nested in a list is
+        # OBSERVATION_INVALID for every evaluator, as anywhere else in its input.
+        for bad in (float('nan'), float('inf')):
+            nested = [[1, [bad]]]
+            rs = reaches()
+            rs[0]['detail'] = nested
+            facts = anchors()
+            facts['edits'][0]['notes'] = nested
+            calls = {'rss': lambda: self.rss([dict(t, extra=nested) if k == 3 else t for k, t in enumerate(ticks())]),
+                     'markers': lambda: tui_judge.marker_clause({'nonce': NONCE, 'reaches': rs}),
+                     'anchors': lambda: tui_judge.anchor_clause(facts),
+                     'cache': lambda: tui_judge.cache_clause(cache([page('body', 0, MS, extra=nested)])),
+                     'start': lambda: tui_judge.start_identity('input', [dict(s, extra=nested) for s in starts('input', TIMER)],
+                                                               NO_AGENT, DETACH_CLOCKS)}
+            for name, call in calls.items():
+                with self.subTest(bad=bad, evaluator=name):
+                    got = call()
+                    self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
+                    self.assertIn('non-finite', got['error'], got)
+
     def test_s2_non_finite_numbers_fail_records_and_facts(self):
         # S2A-R-109: NaN and the infinities (which Python's json reads and writes) are no observation. record_problems
         # names one anywhere in the record (Codex: seconds NaN or inf gave []); every evaluator fails
@@ -1116,7 +1413,7 @@ class T10S2TuiJudge(unittest.TestCase):
                      'markers': lambda: tui_judge.marker_clause({'nonce': NONCE, 'reaches': rs}),
                      'anchors': lambda: tui_judge.anchor_clause(facts),
                      'cache': lambda: tui_judge.cache_clause(cache([page('body', 0, MS, headers=bad)])),
-                     'detach': lambda: tui_judge.detach_clause(samples, DETACH_CLOCKS),
+                     'detach': lambda: tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT),
                      'start': lambda: tui_judge.start_identity('input', starts_nan, READERS, {'driver': CLOCK})}
             for name, call in calls.items():
                 with self.subTest(bad=bad, evaluator=name):
