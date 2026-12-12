@@ -865,9 +865,42 @@ fn children_verdict(
            "limit": CHILD_LIMIT})
 }
 
-/// The argv judged for one polled process: the last cmdline read, else `fallback` (git's trace2 start of that pid).
+/// Arguments joined by one NUL and no trailing NUL. A `/proc` cmdline read torn inside an argument has no NUL
+/// after the cut, so a trailing NUL would stop that partial argument being a prefix of the complete one.
+fn nul_joined(argv: &Value) -> Option<Vec<u8>> {
+    let args = argv.as_array()?;
+    let mut bytes = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(arg.as_str()?.as_bytes());
+    }
+    Some(bytes)
+}
+
+/// The argv judged for one polled process (T10S1-CI-TORN).
+///
+/// No read: `fallback` (git's trace2 start of that pid). Every read a byte-prefix of the NUL-joined longest read:
+/// that longest argv. Reads that are not prefixes of one another: `None`, and the fallback is not used.
 fn selected_argv(reads: &[Value], fallback: Option<Value>) -> Option<Value> {
-    reads.last().cloned().or(fallback)
+    if reads.is_empty() {
+        return fallback;
+    }
+    let mut joined = Vec::with_capacity(reads.len());
+    for read in reads {
+        joined.push(nul_joined(read)?);
+    }
+    let longest_at = joined
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, bytes)| bytes.len())
+        .map(|(index, _)| index)?;
+    let longest = &joined[longest_at];
+    joined
+        .iter()
+        .all(|bytes| longest.starts_with(bytes))
+        .then(|| reads[longest_at].clone())
 }
 
 /// The cancel workspace record's git reads (crates/hoh-app/src/host/control.rs `git` and `workspace_within`): the
@@ -1144,8 +1177,9 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
         &trace2,
         records.as_array().map_or(&[][..], Vec::as_slice),
     );
-    // Each process the watcher saw in the window, with the argv judged: `selected_argv` (the last cmdline read),
-    // else git's own trace2 start of that pid; and every git the stream names.
+    // Each process the watcher saw in the window, with the argv `selected_argv` judged: the longest cmdline read
+    // when every read is a byte-prefix of it, nothing when the reads are not prefixes of one another, or git's own
+    // trace2 start of that pid when no cmdline was read; and every git the stream names.
     let traced_argv = |pid: &Value| {
         trace2
             .0
