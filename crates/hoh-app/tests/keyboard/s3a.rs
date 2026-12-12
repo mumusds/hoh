@@ -4,7 +4,7 @@
 use super::pty;
 use super::stream;
 use super::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const S3A_ROWS: u16 = 32;
 const S3A_COLS: u16 = 80;
@@ -64,6 +64,71 @@ fn wait_kind(fixture: &Fixture, kind: &str, want: usize) -> R {
         }
         std::thread::yield_now();
     }
+}
+
+fn posts_of(client: &Client, kind: &str) -> R<usize> {
+    Ok(client
+        .posts()?
+        .iter()
+        .filter(|line| line.as_str() == kind)
+        .count())
+}
+
+/// `client.posts()` of each kind stays at `want` for `limit`. A second trace of the same
+/// kind that lands in the window fails the count (DC-T08S3A-EFFECT E4).
+fn assert_posts_hold(client: &Client, pairs: &[(&str, usize)], limit: Duration) -> R {
+    let end = Instant::now() + limit;
+    loop {
+        let posts = client.posts()?;
+        for (kind, want) in pairs {
+            let got = posts.iter().filter(|line| line.as_str() == *kind).count();
+            if got != *want {
+                return Err(format!("{kind} posts {got}, wanted {want}: {posts:?}").into());
+            }
+        }
+        if Instant::now() >= end {
+            return Ok(());
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Harness POST, not a TUI key. One REPLY on `run_id`. A 409 retries with the body's revision.
+fn post_reply(fixture: &Fixture, run_id: &str, command_id: &str, text: &str) -> R {
+    let revision_sql = format!("SELECT revision FROM runs WHERE run_id={}", quote(run_id));
+    let mut revision: i64 = fixture.world.query(&revision_sql)?.parse()?;
+    let host = fixture.host.as_ref().ok_or("host")?;
+    for _ in 0..3 {
+        let (status, body) = fixture.runtime.block_on(super::world::exchange(
+            host,
+            "POST",
+            "/v1/commands",
+            Some(&serde_json::json!({
+                "schema_version": "1.0",
+                "command_id": command_id,
+                "idempotency_key": command_id,
+                "expected_revision": revision,
+                "kind": "SendInput",
+                "run_id": run_id,
+                "payload": {
+                    "text": text,
+                    "target_role": null,
+                    "input_kind": "REPLY"
+                }
+            })),
+        ))?;
+        if status == 202 {
+            return Ok(());
+        }
+        if status == 409 {
+            revision = body["current_revision"]
+                .as_i64()
+                .ok_or_else(|| format!("SendInput 409 without current_revision: {body}"))?;
+            continue;
+        }
+        return Err(format!("SendInput {status}: {body}").into());
+    }
+    Err("SendInput still conflicting".into())
 }
 
 pub(crate) fn test_016_01_ctrl_r_recalls_without_send_then_explicit_enter_submits() -> R {
@@ -205,6 +270,11 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
             "after Esc the status is not A's {attached_status:?}:\n{closed}"
         ));
     }
+    if closed.contains("run.result") {
+        problems.push(format!(
+            "A's view already shows the B-only event run.result:\n{closed}"
+        ));
+    }
     let draft_after = client.draft()?;
     if !draft_after.is_empty() {
         problems.push(format!(
@@ -239,12 +309,18 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
     client.send(b"\r")?;
     let attached = pty::screen_until(&client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
         screen.contains(&format!("run {b8}"))
+            && screen.contains("run.result")
             && !screen.contains("选择 Run")
             && !screen.contains("S1 keyboard fixture")
     })
     .unwrap_or_else(|error| error.to_string());
     if !attached.contains(&format!("run {b8}")) {
         problems.push(format!("choosing B did not attach:\n{attached}"));
+    }
+    if !attached.contains("run.result") {
+        problems.push(format!(
+            "choosing B did not show B's run.result:\n{attached}"
+        ));
     }
     if attached.contains(&format!("run {a8}")) {
         problems.push(format!("still showing A's run id:\n{attached}"));
@@ -273,6 +349,48 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
     }
     if attempts_now != attempts_before {
         problems.push(format!("attempts {attempts_before} -> {attempts_now}"));
+    }
+    // Harness POST to running A, after the switch. The TUI does not send it.
+    // B's history has no input.queued; a link that stayed on A would paint it.
+    let queued_sql = format!(
+        "SELECT count(*) FROM events WHERE run_id={} AND kind='input.queued'",
+        quote(&fixture.run)
+    );
+    match fixture.world.query(&queued_sql).and_then(|before| {
+        let before: usize = before.parse()?;
+        post_reply(&fixture, &fixture.run, "S3AONLYA", "S3AONLYA")?;
+        fixture
+            .world
+            .wait(&queued_sql, &(before + 1).to_string(), WAIT)?;
+        client.fence()?;
+        client.fence()?;
+        shown(&client)
+    }) {
+        Ok(screen) => {
+            if screen.contains("input.queued") {
+                problems.push(format!(
+                    "A-only input.queued appeared after the switch to B:\n{screen}"
+                ));
+            }
+            if !screen.contains("run.result") {
+                problems.push(format!("B-only run.result left the view:\n{screen}"));
+            }
+            if !screen.contains(&format!("run {b8}")) {
+                problems.push(format!("the view left run {b8} after A's event:\n{screen}"));
+            }
+        }
+        Err(error) => problems.push(format!("A-only probe: {error}")),
+    }
+    for (kind, before) in [
+        ("ResumeRun", resume_before),
+        ("PauseRun", pause_before),
+        ("CancelRun", cancel_before),
+    ] {
+        match kind_count(&fixture, kind) {
+            Ok(now) if now == before => {}
+            Ok(now) => problems.push(format!("{kind} after the A-only probe: {before} -> {now}")),
+            Err(error) => problems.push(format!("{kind} after the A-only probe: {error}")),
+        }
     }
     client.close()?;
     if let Err(error) = stream_ok(&client) {
@@ -319,6 +437,13 @@ pub(crate) fn test_016_01_each_explicit_control_is_one_command() -> R {
     assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_before);
     assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
     client.fence()?;
+    // The duplicate job traces after the accepted POST. Hold across that window.
+    assert_posts_hold(
+        &client,
+        &[("PauseRun", 1), ("CancelRun", 0), ("ResumeRun", 0)],
+        Duration::from_secs(2),
+    )?;
+    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before + 1);
     client.send(b"\x03")?;
     client.send(b"\x1b[B")?;
     client.send(b"\x1b[B")?;
@@ -332,11 +457,24 @@ pub(crate) fn test_016_01_each_explicit_control_is_one_command() -> R {
     assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before + 1);
     assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
     client.fence()?;
+    client.fence()?;
+    assert_posts_hold(
+        &client,
+        &[("PauseRun", 1), ("CancelRun", 1), ("ResumeRun", 0)],
+        Duration::from_secs(2),
+    )?;
+    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before + 1);
+    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_before + 1);
+    assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
     client.close()?;
     stream_ok(&client)?;
+    assert_eq!(posts_of(&client, "PauseRun")?, 1);
+    assert_eq!(posts_of(&client, "CancelRun")?, 1);
+    assert_eq!(posts_of(&client, "ResumeRun")?, 0);
+    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before + 1);
+    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_before + 1);
+    assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
 
-    let pause_after = kind_count(&fixture, "PauseRun")?;
-    let cancel_after = kind_count(&fixture, "CancelRun")?;
     let mut detach = fixture.open_s3a("s3a-detach")?;
     detach.send("甲".as_bytes())?;
     detach.escaped()?;
@@ -346,8 +484,11 @@ pub(crate) fn test_016_01_each_explicit_control_is_one_command() -> R {
     confirm_menu(&mut detach)?;
     detach.no_bound_commands()?;
     detach.finish_exit(0)?;
-    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_after);
-    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_after);
+    assert_eq!(posts_of(&detach, "PauseRun")?, 0);
+    assert_eq!(posts_of(&detach, "CancelRun")?, 0);
+    assert_eq!(posts_of(&detach, "ResumeRun")?, 0);
+    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before + 1);
+    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_before + 1);
     assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
     stream_ok(&detach)?;
     Ok(())
