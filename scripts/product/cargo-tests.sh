@@ -25,6 +25,7 @@ if [[ "$1" == integration ]]; then
     export HOH_EVIDENCE_DIR
     echo "integration diagnostics: $HOH_EVIDENCE_DIR" >&2
   fi
+  obtained=0
   integration_exit() {
     local original=$? final=0 step=0
     trap - EXIT
@@ -35,10 +36,14 @@ if [[ "$1" == integration ]]; then
       "${m4[@]}" verdict --final; step=$?
       [[ "$step" == 0 || "$step" == 78 ]] || final=1
     fi
-    "${m4[@]}" derive; step=$?
-    [[ "$final" != 0 ]] || final=$step
-    "${m4[@]}" collect --evidence "$HOH_EVIDENCE_DIR"; step=$?
-    [[ "$step" == 0 ]] || final=1
+    # LOW18-R-157: derive and collect only after THIS execution obtained its identity. A refused start leaves the
+    # evidence directory byte-identical (an old marker is not rewritten under itself).
+    if [[ "$obtained" == 1 ]]; then
+      "${m4[@]}" derive; step=$?
+      [[ "$final" != 0 ]] || final=$step
+      "${m4[@]}" collect --evidence "$HOH_EVIDENCE_DIR"; step=$?
+      [[ "$step" == 0 ]] || final=1
+    fi
     rm -f "$log"
     # Cargo/format failures outrank admission; NO_TESTS retains its established code 3.
     if [[ "$original" == 3 ]]; then final=3
@@ -46,7 +51,11 @@ if [[ "$1" == integration ]]; then
     exit "$final"
   }
   trap integration_exit EXIT
-  "${m4[@]}" begin
+  if "${m4[@]}" begin; then
+    obtained=1
+  else
+    exit 1
+  fi
   reference_rc=0
   if [[ "$wrapped" == 1 ]]; then
     "${m4[@]}" reference || reference_rc=$?

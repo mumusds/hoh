@@ -34,9 +34,10 @@ gets no pidfd and no signal. Should the wrapper and the guardian both die, the w
 user manager end the workload (the lock files are then free, the workload bounded by its scope).
 """
 from __future__ import annotations
-import errno, math, os, select, shlex, shutil, signal, subprocess, time
+import errno, math, os, select, shlex, signal, stat, subprocess, time
 from pathlib import Path
 from proc import Gated, alive_as, cgroup_of, start_time
+from fixture import disk
 
 import deadline
 import owned
@@ -315,6 +316,9 @@ class Manifest:
         # M4T03R1-006: the paths no registered root may be or hold (the wrapper's hello): the checkout, the wrapper's
         # --out, the evidence directory and the fixture root; nor may a root lie inside one of them but the checkout.
         self.protected_paths = {k: str(v) for k, v in (protected_paths or {}).items() if v}
+        # A restored describe() that has no protected_paths key is a legacy manifest: fail closed (DC-LOW18-ROOTS).
+        # An absent attribute (Manifest.__new__ in older fixtures) is not legacy.
+        self.legacy_manifest = False
         self.processes: list[dict] = []   # {pid, start, role, fd}
         self.cgroups: list[dict] = []     # {path, ino, role}
         self.units: list[dict] = []       # {name, runtime_dir, role}
@@ -334,15 +338,34 @@ class Manifest:
         return norm
 
     def root_refusal(self, path: str) -> str | None:
-        """Why the registered root `path` must never be removed (M4T03R1-006), or None: it is a protected path or holds
-        one, or it lies inside one other than the checkout (whose target/ holds the tests' scratch roots)."""
+        """Why the registered root `path` must never be removed (DC-LOW18-ROOTS), or None.
+
+        Deny by default. A removable root is a direct child of the project-disk parent, named with a product call-site
+        prefix (`m4-release-<exec>-` from release.root, `m4spec-` from Private, both under disk.DISK_PARENT), or the
+        same kind of child of the integration fixture's `m4t03-r1-integ-*` directory (that copy's own disk parent).
+        A root that is, holds, or lies inside any protected path is refused too; the checkout is not an exception.
+        Comparison is on resolved paths, so a sibling prefix, a symlink and `..` do not sneak in."""
         root = Path(path).resolve()
+        # Protected paths first: a root that is, holds, or lies inside one is refused even when it also misses the
+        # allow-list, and the reason names that path (M4T03R1-006). is_relative_to is true of a path and itself, and
+        # false of a sibling whose name only shares a prefix.
         for name, value in sorted(self.protected_paths.items()):
             guarded = Path(value).resolve()
-            if root == guarded or root in guarded.parents:
+            if root == guarded or (guarded != root and guarded.is_relative_to(root)):
                 return f'root {path} is or holds the protected {name} {value}'
-            if name != 'checkout' and guarded in root.parents:
+            if root.is_relative_to(guarded):
                 return f'root {path} lies inside the protected {name} {value}'
+        parent = disk.DISK_PARENT.resolve()
+        prefixes = ('m4-release-', 'm4spec-')
+        # Direct child of the project-disk parent: release.root and Private in this checkout.
+        direct = root.parent == parent and root.name.startswith(prefixes)
+        # IntegrationDispatch copies this package into <DISK_PARENT>/m4t03-r1-integ-*/repo, so that copy's
+        # disk.DISK_PARENT is the integ directory and release.root is created as its direct child. No other
+        # grandchild is an allowed parent (a sibling worktree is not).
+        integ = (root.parent.parent == parent and root.parent.name.startswith('m4t03-r1-integ-')
+                 and root.name.startswith(prefixes))
+        if not (direct or integ):
+            return f'root {path} is not inside an allowed scratch parent'
         return None
 
     def register(self, item: dict) -> dict:
@@ -412,6 +435,17 @@ class Manifest:
             refusal = self.root_refusal(rec['path'])
             if refusal:
                 raise ValueError(f'{refusal}: never registered')
+            # DC-LOW18-ROOTS: bind (st_dev, st_ino) through O_DIRECTORY|O_NOFOLLOW. The client payload stays
+            # {kind, path, group}; the identity lives only on this row.
+            try:
+                fd = os.open(rec['path'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError as exc:
+                raise ValueError(f'root {item["path"]} is not a directory that can be recorded: {exc}') from exc
+            try:
+                st = os.fstat(fd)
+            finally:
+                os.close(fd)
+            rec['dev'], rec['ino'] = st.st_dev, st.st_ino
             self.roots.append(rec)
         else:
             raise ValueError(f'unknown registration kind {kind!r}')
@@ -436,6 +470,8 @@ class Manifest:
                for b in cgs if b.get('group') != group):
             raise ValueError('cgroup overlaps an object outside the group')
         m = Manifest(self.real_env, self.protected, self.protected_paths)
+        # A legacy manifest stays fail-closed in the group subset (DC-LOW18-ROOTS): the snapshot is that manifest.
+        m.legacy_manifest = getattr(self, 'legacy_manifest', False)
         for kind in ('processes', 'cgroups', 'units', 'scopes', 'roots'):
             rows = [dict(r) for r in getattr(self, kind) if r.get('group') == group]
             for r in rows if kind == 'processes' else []:
@@ -461,7 +497,10 @@ class Manifest:
     def restore(real_env: dict, described: dict) -> 'Manifest':
         """A manifest rebuilt from a persisted describe() (the wrapper's own cleanup after its guardian died): every
         process is reopened by pid and start time, so one that ended in between gets no pidfd."""
+        # A key that is absent (a manifest persisted before protected_paths) is legacy and fail-closed. A present
+        # empty mapping means the paths are known. Manifest.__init__ cannot tell those apart from a missing argument.
         m = Manifest(real_env, described.get('protected', []), described.get('protected_paths'))
+        m.legacy_manifest = 'protected_paths' not in described
         for p in described.get('processes', []):
             m.processes.append({**p, 'fd': pidfd_for(int(p['pid']), str(p['start']))})
         m.cgroups = [dict(c) for c in described.get('cgroups', [])]
@@ -723,7 +762,7 @@ class Manifest:
             for r in self.roots:
                 if interrupted():
                     return aborted()
-                removed = self.remove_registered_root(r['path'])
+                removed = self.remove_registered_root(r)
                 steps['roots'].append({'path': r['path'], 'result': removed})
                 if removed not in ('removed', 'absent'):
                     problems.append(f'root {r["path"]}: {removed}')
@@ -901,7 +940,7 @@ class Manifest:
                 for r in self.roots:
                     if interrupted():
                         return aborted()
-                    removed = self.remove_registered_root(r['path'])
+                    removed = self.remove_registered_root(r)
                     steps['roots'].append({'path': r['path'], 'result': removed})
                     if removed not in ('removed', 'absent'):
                         problems.append(f'root {r["path"]}: {removed}')
@@ -913,11 +952,18 @@ class Manifest:
         return {'ok': not problems, 'problems': problems, 'steps': steps,
                 'elapsed_s': round(time.monotonic() - t0, 3)}
 
-    def remove_registered_root(self, path: str) -> str:
-        """remove_root, unless the root is on a protected path (M4T03R1-006): a row that reached the manifest without
-        registration's check (a manifest persisted before it) is refused here too and kept."""
+    def remove_registered_root(self, row) -> str:
+        """remove_root for one manifest row (DC-LOW18-ROOTS). A legacy manifest, a missing identity, a protected path
+        or a path outside the scratch allow-list keeps the directory and is not a successful removal."""
+        path = row['path'] if isinstance(row, dict) else str(row)
+        if getattr(self, 'legacy_manifest', False):
+            return 'not_proven: legacy manifest has no protected_paths'
         refusal = self.root_refusal(path)
-        return f'refused: {refusal}' if refusal else remove_root(Path(path))
+        if refusal:
+            return f'refused: {refusal}'
+        if not isinstance(row, dict) or row.get('dev') is None or row.get('ino') is None:
+            return 'not_proven: root has no identity'
+        return remove_root(Path(path), (row['dev'], row['ino']))
 
     @staticmethod
     def not_loaded(state: dict) -> bool:
@@ -946,22 +992,109 @@ def send(fd: int | None, sig) -> str:
         return 'denied'
 
 
-def remove_root(path: Path) -> str:
-    """Remove one registered test root, giving back the permissions a private manager took from its directories."""
-    if not path.exists():
-        return 'absent'
-    for dirpath, dirnames, _files in os.walk(path):
-        for d in dirnames:
-            p = os.path.join(dirpath, d)
-            if not os.path.islink(p):
-                try:
-                    os.chmod(p, 0o700)
-                except OSError:
-                    pass
+def _list_dirfd(fd: int) -> list[str]:
+    """Names in a directory we already hold. os.listdir has no dir_fd; the /proc link is that descriptor."""
+    return [n for n in os.listdir(f'/proc/self/fd/{fd}') if n not in ('.', '..')]
+
+
+def _one_mount(fd: int, dev: int) -> bool:
+    """False when any directory entry is on another device. Nothing is deleted while this is still running."""
+    for name in _list_dirfd(fd):
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except OSError:
+            return False
+        if st.st_dev != dev:
+            return False
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError:
+                return False
+            try:
+                if not _one_mount(child, dev):
+                    return False
+            finally:
+                os.close(child)
+    return True
+
+
+def _rm_fd(fd: int) -> None:
+    """Delete the contents of `fd`. The directory itself is left to the caller, which re-checks it through its parent."""
+    for name in _list_dirfd(fd):
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                _rm_fd(child)
+            finally:
+                os.close(child)
+            try:
+                os.chmod(name, 0o700, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                pass
+            os.rmdir(name, dir_fd=fd)
+        else:
+            try:
+                os.chmod(name, 0o700, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                pass
+            os.unlink(name, dir_fd=fd)
+
+
+def remove_root(path: Path, identity=None) -> str:
+    """Remove one registered test root by the inode bound at registration (DC-LOW18-ROOTS).
+
+    The root is opened O_DIRECTORY|O_NOFOLLOW and fstat'd. Contents are removed through that descriptor, never by
+    walking the path again. The directory itself is removed only after its parent's descriptor still names the same
+    inode. A missing identity, a mismatch, or another mount inside the tree keeps the root."""
+    if identity is None:
+        return 'not_proven: root has no identity'
     try:
-        os.chmod(path, 0o700)
-        shutil.rmtree(path)
+        want = (int(identity[0]), int(identity[1]))
+    except (TypeError, ValueError, IndexError):
+        return 'not_proven: root has no identity'
+    path = Path(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return 'absent'
+    except OSError as exc:
+        return f'not_proven: {exc}'
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != want:
+            return 'not_proven: root identity changed'
+        if not _one_mount(fd, st.st_dev):
+            return 'not_proven: mount boundary inside the root'
+        try:
+            os.fchmod(fd, 0o700)  # the inode we hold, not whatever the path names now
+        except OSError:
+            pass
+        _rm_fd(fd)
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != want:
+            return 'not_proven: root identity changed'
+    except OSError as exc:
+        return f'error: {exc}'
+    finally:
+        os.close(fd)
+    parent = path.parent
+    try:
+        pfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        return f'not_proven: {exc}'
+    try:
+        try:
+            st = os.stat(path.name, dir_fd=pfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return 'absent'
+        if (st.st_dev, st.st_ino) != want or not stat.S_ISDIR(st.st_mode):
+            return 'not_proven: root identity changed'
+        os.rmdir(path.name, dir_fd=pfd)
         return 'removed'
     except OSError as exc:
         return f'error: {exc}'
+    finally:
+        os.close(pfd)
 

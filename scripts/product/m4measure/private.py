@@ -577,7 +577,7 @@ class Private:
                                        f'outer scope cgroup {self.cgroup} gone only {gone.late:.3f} s after its bound')
         st = os.lstat(self.root) if self.root.exists() else None
         if st and (st.st_dev, st.st_ino) == self.root_id:
-            out['root'] = lifecycle.remove_root(self.root)
+            out['root'] = lifecycle.remove_root(self.root, self.root_id)
             if out['root'] not in ('removed', 'absent'):
                 out['problems'].append(f'root {self.root}: {out["root"]}')
         out['ok'] = not out['problems']
