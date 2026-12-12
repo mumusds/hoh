@@ -7111,7 +7111,7 @@ async fn a_verifier_attempts_legitimate_start_commit_is_observed_in_one_snapshot
         // reader observes (0, 1) or post-commit (1, 1) and fails.
         let a2 = format!("{task}/attempt-2");
         let hook_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        {
+        let _hook = {
             let hook_called = std::sync::Arc::clone(&hook_called);
             let hold = std::sync::Arc::clone(&hold);
             let hook_project = project.clone();
@@ -7136,8 +7136,8 @@ async fn a_verifier_attempts_legitimate_start_commit_is_observed_in_one_snapshot
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-            });
-        }
+            })
+        };
         let before = assert_verifier_attempts_one_snapshot(&project, "qa", &task)?;
         assert!(
             hook_called.load(std::sync::atomic::Ordering::SeqCst),
@@ -7179,7 +7179,7 @@ fn query_after_next_query_hook_runs_once_after_statement_and_propagates_error() 
 
     // Installed hook: runs once, AFTER the statement (so `first` still sees 'before'), may call `query` itself.
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    {
+    let _hook = {
         let calls = std::sync::Arc::clone(&calls);
         let hook_project = project.clone();
         after_next_query(&project, move || {
@@ -7187,8 +7187,8 @@ fn query_after_next_query_hook_runs_once_after_statement_and_propagates_error() 
             exec(&hook_project, "UPDATE t SET v = 'after'")?;
             assert_eq!(query(&hook_project, "SELECT v FROM t")?, "after");
             Ok(())
-        });
-    }
+        })
+    };
     let first = query(&project, "SELECT v FROM t")?;
     assert_eq!(first, "before");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -7197,7 +7197,7 @@ fn query_after_next_query_hook_runs_once_after_statement_and_propagates_error() 
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // Hook error propagates as `query`'s error and the hook is still consumed.
-    after_next_query(&project, || Err("boom from hook".into()));
+    let _hook2 = after_next_query(&project, || Err("boom from hook".into()));
     let err = query(&project, "SELECT v FROM t").expect_err("hook error must propagate");
     assert!(
         err.to_string().contains("boom from hook"),
@@ -7302,6 +7302,36 @@ fn flk3639_r700_owner_panic_before_query_leaves_no_pending_callback() -> R {
         count.load(std::sync::atomic::Ordering::SeqCst),
         0,
         "owner panic left a stale hook reachable by a later query at the same path"
+    );
+    Ok(())
+}
+
+#[test]
+fn flk3639_r700_older_guard_drop_does_not_remove_newer_registration() -> R {
+    let p = flk3639_r700_project()?;
+    let first_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let second_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_first = first_count.clone();
+    let older_guard = after_next_query(p.path(), move || {
+        seen_first.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    let seen_second = second_count.clone();
+    let _newer_guard = after_next_query(p.path(), move || {
+        seen_second.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    drop(older_guard);
+    assert_eq!(query(p.path(), "SELECT v FROM t")?, "before");
+    assert_eq!(
+        first_count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "older replaced hook must not run"
+    );
+    assert_eq!(
+        second_count.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "dropping an older guard must not remove a newer registration for the same path"
     );
     Ok(())
 }

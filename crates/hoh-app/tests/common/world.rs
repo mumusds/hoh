@@ -761,20 +761,59 @@ pub fn db(project: &Path) -> PathBuf {
 
 type QueryHook = Box<dyn FnOnce() -> R<()> + Send>;
 
-fn query_hooks() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, QueryHook>> {
+struct QueryHookEntry {
+    id: u64,
+    hook: QueryHook,
+}
+
+static NEXT_HOOK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn query_hooks() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, QueryHookEntry>> {
     static HOOKS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, QueryHook>>,
+        std::sync::Mutex<std::collections::HashMap<PathBuf, QueryHookEntry>>,
     > = std::sync::OnceLock::new();
     HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Scope guard returned by [`after_next_query`]. Dropping it removes this registration if it is still pending; a
+/// consumed hook or a newer registration for the same path is left untouched (FLK3639-R-700).
+#[must_use = "dropping the guard cancels the pending query hook"]
+pub struct QueryHookGuard {
+    project: PathBuf,
+    id: u64,
+}
+
+impl Drop for QueryHookGuard {
+    fn drop(&mut self) {
+        let mut hooks = query_hooks().lock().unwrap_or_else(|e| e.into_inner());
+        if hooks.get(&self.project).is_some_and(|e| e.id == self.id) {
+            hooks.remove(&self.project);
+        }
+    }
+}
+
 /// Install a one-shot hook for `project` that [`query`] removes and invokes once right after its next successful SQL
-/// statement returns, propagating any error (FLK3639-R-600, DC-FLK3639-ENTRY).
-pub fn after_next_query(project: &Path, hook: impl FnOnce() -> R<()> + Send + 'static) {
+/// statement returns, propagating any error (FLK3639-R-600, DC-FLK3639-ENTRY). Dropping the returned guard removes
+/// this registration if it has not yet been consumed (FLK3639-R-700).
+pub fn after_next_query(
+    project: &Path,
+    hook: impl FnOnce() -> R<()> + Send + 'static,
+) -> QueryHookGuard {
+    let id = NEXT_HOOK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     query_hooks()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(project.to_path_buf(), Box::new(hook));
+        .insert(
+            project.to_path_buf(),
+            QueryHookEntry {
+                id,
+                hook: Box::new(hook),
+            },
+        );
+    QueryHookGuard {
+        project: project.to_path_buf(),
+        id,
+    }
 }
 
 /// The first column of the first row `sql` gives, as text ("" for none or NULL).
@@ -792,12 +831,12 @@ pub fn query(project: &Path, sql: &str) -> R<String> {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
     }
     let result = String::from_utf8(out.stdout)?.trim().to_owned();
-    let hook = query_hooks()
+    let entry = query_hooks()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(project);
-    if let Some(hook) = hook {
-        hook()?;
+    if let Some(entry) = entry {
+        (entry.hook)()?;
     }
     Ok(result)
 }
