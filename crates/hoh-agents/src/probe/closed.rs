@@ -2479,7 +2479,7 @@ mod tests {
         assert_eq!(truth, Truth::Yes, "{why}");
         // Leaf path plus the member name and `MessagePhase`: 64 followed definitions, depth 64.
         // Cap is `(REF_DEPTH + 2)` full leaf paths: the chain itself (a triangle of shorter
-        // prefixes) is about half of that. It does not fit `children` copies — 4_000 × ~16 KiB
+        // prefixes) is about half of that. It does not fit `children` copies — 4_000 x ~16 KiB
         // is ~64 MiB, and the cap is about 1 MiB.
         let byte_cap = (REF_DEPTH + 2) * path_len;
         // One waiting frame per followed definition and one cursor at the wide node.
@@ -2522,7 +2522,7 @@ mod tests {
     fn test_011_05_low16_r201_a_comb_is_normalised_once() {
         // LOW16-R-201. `normalised` spends one step per schema node and one per keyword. A comb
         // is `2` steps per `items` wrapper, `2` for the properties object and one per boolean
-        // leaf. The round-1 walk normalises that comb once (60 × 60_000 → 60_122, plus 106 steps
+        // leaf. The round-1 walk normalises that comb once (60 x 60_000 → 60_122, plus 106 steps
         // for the rest of this recorded file: 60_228). Normalising again at every wrapper is
         // about `spine * leaves` steps (3_723_952 at this size) and still under the 4_000_000
         // budget, so the verdict stays yes while the cost does not. The walk spends exactly

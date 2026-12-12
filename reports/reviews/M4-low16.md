@@ -80,6 +80,11 @@ to `== one + 106`). Mutants mA, mA2, mA3 (order), mB, mC, mE (depth), mD (`seen`
 - Evidence: `.hoh-dev/m4-low16/review-claude-evidence/`, `.hoh-dev/m4-low16/review2-claude-evidence/`; developer logs
   `.hoh-dev/self-tests/m4-low16/` of the worktree (moved to `.hoh-dev/worktree-evidence/m4-low16/` after the merge).
 - Record commit: bundle and pre-pr, see the PR.
+- Record-time fix (lead, comment-only, no review round): the first pre-pr on the record commit failed
+  `ui_glyph_inventory` because two new test comments in `probe/closed.rs` used the non-ASCII sign U+00D7, which the
+  inventory counts as a hoh-agents glyph; both became ASCII `x` (no code or test change). The same pre-pr also failed
+  `tui_pty` `lifecycle::test_015_04_signal_plus_io_keeps_the_signal_code` once under five concurrent pre-prs (the TUI
+  is not touched by this package; FLAKE-50 in the lead backlog). Bundle and pre-pr re-run on the fix commit.
 
 ## Commits (cite by subject)
 
@@ -94,3 +99,4 @@ to `== one + 106`). Mutants mA, mA2, mA3 (order), mB, mC, mE (depth), mD (`seen`
   (REQ-011, REQ-027)
 - M4: low16 fix2: one path per definition and one normalisation (LOW16-R-200..203) (REQ-011, REQ-027)
 - M4: low16 review record (REQ-011, REQ-027, REQ-042)
+- M4: low16 ASCII signs in two test comments for the UI glyph inventory (REQ-011)
