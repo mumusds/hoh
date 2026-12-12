@@ -11092,5 +11092,104 @@ class Low18(unittest.TestCase):
         self.assertIsInstance(span,list,regs[-1])
         self.assertGreaterEqual(span[1]-span[0],0.05,regs[-1])
 
+    def test_low18_r200_a_dangling_and_an_outside_symlink_are_removed_with_the_root(self):
+        # LOW18-R-200: chmod(dir_fd=, follow_symlinks=False) raises ValueError on a symlink (Python 3.14) and that
+        # exception leaves remove_root. The root, dangling link included, is removed; the outside target stays.
+        outside=tmpdir(self)/'kept';outside.write_text('untouched');ino=outside.stat().st_ino
+        root=self._allow('r200')
+        (root/'dangling').symlink_to('no-such-low18-r200')
+        (root/'out').symlink_to(outside)
+        m=self.manifest();m.register({'kind':'root','path':str(root),'group':'release'})
+        proof=m.cleanup(time.monotonic()+10)
+        self.assertEqual(proof['steps']['roots'][0]['result'],'removed',proof)
+        self.assertTrue(proof['ok'],proof)
+        self.assertFalse(root.exists())
+        self.assertTrue(outside.is_file() and outside.stat().st_ino==ino and outside.read_text()=='untouched')
+
+    def test_low18_r200_rm_fd_unlinks_fifo_socket_symlink_file_and_dir(self):
+        # LOW18-R-200: no exception leaves _rm_fd for an entry made without privileges. Unlink needs only the parent.
+        import socket
+        outside=tmpdir(self)/'kept-dir';outside.mkdir();(outside/'secret').write_text('stay')
+        root=self._allow('r200b')
+        (root/'file').write_text('f');(root/'file').chmod(0o000)
+        os.mkfifo(root/'fifo')
+        sock=socket.socket(socket.AF_UNIX);self.addCleanup(sock.close);sock.bind(str(root/'sock'))
+        (root/'dangling').symlink_to('missing')
+        (root/'out').symlink_to(outside)
+        (root/'dir').mkdir();(root/'dir'/'inner').write_text('i')
+        fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            lifecycle._rm_fd(fd)
+        finally:
+            os.close(fd)
+        self.assertEqual(sorted(os.listdir(root)),[])
+        self.assertEqual((outside/'secret').read_text(),'stay')
+
+    def _restore_modes(self,*paths):
+        def restore(paths=paths):
+            for d in paths:
+                try:os.chmod(d,0o700)
+                except OSError:pass
+        self.addCleanup(restore)
+
+    def test_low18_r201_nested_0o500_and_0o000_directories_are_removed(self):
+        # LOW18-R-201: a 0o500 subdirectory is entered before it is made writable, so unlinking its file raises
+        # PermissionError and the root stays. A 0o000 directory nested under it is removed in the same pass.
+        plain=self._allow('r201')
+        sub=plain/'ro500';sub.mkdir();(sub/'file').write_text('inner');sub.chmod(0o500)
+        self._restore_modes(sub,plain)
+        m=self.manifest();m.register({'kind':'root','path':str(plain),'group':'release'})
+        proof=m.cleanup(time.monotonic()+10)
+        self.assertEqual(proof['steps']['roots'][0]['result'],'removed',proof)
+        self.assertTrue(proof['ok'],proof)
+        self.assertFalse(plain.exists())
+        root=self._allow('r201n')
+        outer=root/'ro500';outer.mkdir();(outer/'file').write_text('inner')
+        deep=outer/'ro000';deep.mkdir();(deep/'file').write_text('deep')
+        deep.chmod(0o000);outer.chmod(0o500)
+        self._restore_modes(deep,outer,root)
+        m2=self.manifest();m2.register({'kind':'root','path':str(root),'group':'release'})
+        proof=m2.cleanup(time.monotonic()+10)
+        self.assertEqual(proof['steps']['roots'][0]['result'],'removed',proof)
+        self.assertTrue(proof['ok'],proof)
+        self.assertFalse(root.exists())
+
+    def test_low18_r201_an_fchmod_failure_keeps_the_root_and_reports_not_proven(self):
+        # LOW18-R-201: fchmod of the opened child failing leaves the root, reports not proven, and does not raise.
+        from unittest.mock import patch
+        root=self._allow('r201f');sub=root/'child';sub.mkdir();(sub/'keep').write_text('x')
+        m=self.manifest();m.register({'kind':'root','path':str(root),'group':'release'})
+        root_ino=root.stat().st_ino
+        real=os.fchmod
+        def fail_child(fd,mode):
+            if os.fstat(fd).st_ino!=root_ino:
+                raise OSError(13,'fchmod refused')
+            return real(fd,mode)
+        with patch.object(lifecycle.os,'fchmod',fail_child):
+            proof=m.cleanup(time.monotonic()+10)
+        self.assertTrue(proof['steps']['roots'][0]['result'].startswith('not_proven'),proof)
+        self.assertFalse(proof['ok'],proof)
+        self.assertTrue(root.is_dir() and (sub/'keep').is_file())
+
+    def test_low18_r251_root_refusal_resolves_a_symlinked_ancestor_and_an_unresolved_protected_path(self):
+        # LOW18-R-251: register resolves before it calls root_refusal. A direct call still resolves a symlinked
+        # ancestor and an unresolved protected path; skipping .resolve() inside root_refusal would allow both.
+        from fixture import disk
+        m=self.manifest();m.protected_paths={'checkout':str(ROOT)}
+        anc=disk.DISK_PARENT/f'm4t03-r1-integ-low18g2-{os.getpid()}'
+        anc.symlink_to(ROOT)
+        self.addCleanup(lambda p=anc: p.unlink() if p.is_symlink() else None)
+        via=m.root_refusal(str(anc/'m4spec-fake'))
+        self.assertIsNotNone(via,'symlinked ancestor resolved inside the checkout')
+        self.assertIn('protected',via);self.assertIn('checkout',via)
+        real=self._allow('r251')
+        alias=disk.DISK_PARENT/f'm4spec-low18g2-{os.getpid()}-alias'
+        alias.symlink_to(real)
+        self.addCleanup(lambda p=alias: p.unlink() if p.is_symlink() else None)
+        m.protected_paths={'evidence':str(alias)}
+        held=m.root_refusal(str(real.resolve()))
+        self.assertIsNotNone(held,'unresolved protected path')
+        self.assertIn('protected',held);self.assertIn('evidence',held)
+
 
 if __name__=='__main__':unittest.main()

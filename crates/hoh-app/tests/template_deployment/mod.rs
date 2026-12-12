@@ -1517,4 +1517,50 @@ mod birth_order {
             "{DIAG}{START}103 fork( <unfinished ...>\n{CONNECT}{END}103 <... fork resumed>) = 102\n"
         ));
     }
+
+    // LOW18-R-252. A signal before the creating call's unfinished line is the first appearance, so the
+    // connect does not inherit. Moving first_line below the "--- " filter lets this connect through.
+    #[test]
+    fn signal_before_unfinished_line() {
+        reject(format!("{DIAG}{SIGNAL}{START}{CONNECT}{END}"));
+    }
+
+    // LOW18-R-250. CLONE_FILES shares the live table. A sibling that opens or changes an fd while
+    // clone3 is in flight must not have that fd deleted by retain(changed < birth.start).
+    #[test]
+    fn clone3_files_sibling_socket_then_sibling_connect() {
+        accept(format!(
+            "{SHARE}\
+             101 clone3({{flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD, stack=0x0}}, 88 <unfinished ...>\n\
+             103 socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC, NETLINK_SOCK_DIAG) = 7\n\
+             101 <... clone3 resumed>) = 102\n\
+             {}",
+            CONNECT.replace("102 ", "103 ")
+        ));
+    }
+
+    #[test]
+    fn clone3_files_early_child_wipes_sibling_socket() {
+        accept(format!(
+            "{SHARE}\
+             101 clone3({{flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD, stack=0x0}}, 88 <unfinished ...>\n\
+             103 socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC, NETLINK_SOCK_DIAG) = 7\n\
+             102 close(99) = 0\n\
+             101 <... clone3 resumed>) = 102\n\
+             {}",
+            CONNECT.replace("102 ", "103 ")
+        ));
+    }
+
+    #[test]
+    fn clone3_files_sibling_fcntl_wipes_parent_socket() {
+        accept(format!(
+            "{DIAG}{SHARE}\
+             101 clone3({{flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD, stack=0x0}}, 88 <unfinished ...>\n\
+             103 fcntl(7, F_SETFD, FD_CLOEXEC) = 0\n\
+             101 <... clone3 resumed>) = 102\n\
+             {}",
+            CONNECT.replace("102 ", "101 ")
+        ));
+    }
 }
