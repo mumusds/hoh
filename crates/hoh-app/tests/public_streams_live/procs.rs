@@ -238,12 +238,11 @@ mod tests {
             .spawn()
             .unwrap();
         let readable = completed(|| processes_in(&dir)).map_err(|e| e.to_string());
-        let (mut hidden, _unseen) = super::super::observe::tests::nondumpable(&[], &dir);
+        let hidden = super::super::observe::tests::nondumpable(&[], &dir);
         let unreadable = processes_in_scan(&dir).map_err(|e| e.to_string());
         let (shown_pid, hidden_pid) = (shown.id(), hidden.id());
-        drop(hidden.stdin.take());
+        drop(hidden);
         drop(shown.stdin.take());
-        hidden.wait().unwrap();
         shown.wait().unwrap();
         assert!(
             readable
