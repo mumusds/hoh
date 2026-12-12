@@ -7,6 +7,16 @@ from helpers import ROOT
 sys.path.insert(0,str(ROOT/'scripts/dev'))
 import m4_r0_spike as spike  # noqa: E402
 
+# M4T03F1-107: the lock, header and migration-name checks run against the production copies too, the ones the
+# preparation command and release_build run (scripts/product/m4measure/fixture/build.py and prepare.py, imported as
+# prepare imports its own build), not only against the superseded spike's.
+FIXTURE=ROOT/'scripts/product/m4measure/fixture'
+sys.path.insert(0,str(FIXTURE))
+try:
+    import prepare  # noqa: E402
+finally:
+    sys.path.remove(str(FIXTURE))
+
 LOCK_PIN='''version = 4
 
 [[package]]
@@ -66,31 +76,57 @@ class PinFiles(unittest.TestCase):
         self.assertEqual(spike.PIN['sql_002_sha256'],'950b4e57403d8fca46625ff9def64987f0494134e1884b60d266ccab7174865b')
         self.assertEqual(spike.PIN['cargo_lock_sha256'],'1e745cf42c9f5b03d83a425ebfd93b11e0bae5d1c68174ec42e9f025db0d0098')
 
-class Locks(unittest.TestCase):
+class LockChecks:
+    """The lock comparison's cases; `mod` is the module under test and `error` its exception."""
     def test_equal_entries_pass_and_the_own_package_is_skipped(self):
-        self.assertEqual(spike.compare_locks(helper_lock(),LOCK_PIN),['cc 1.9.0','libsqlite3-sys 0.39.1','shlex 2.0.1'])
+        self.assertEqual(self.mod.compare_locks(helper_lock(),LOCK_PIN),['cc 1.9.0','libsqlite3-sys 0.39.1','shlex 2.0.1'])
     def test_a_checksum_version_or_dependency_difference_fails(self):
         for old,new,why in [('checksum = "bb"','checksum = "bx"','checksum'),('version = "2.0.1"','version = "2.0.2"','not in the pin'),
-                            (' "cc",\n]',' "cc",\n "pkg-config",\n]','dependencies')]:
-            with self.subTest(why=why),self.assertRaisesRegex(spike.SpikeError,why):
-                spike.compare_locks(helper_lock().replace(old,new,1),LOCK_PIN)
+                            (' "cc",\n]',' "cc",\n "pkg-config",\n]','dependencies'),
+                            ('source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "bb"',
+                             'source = "git+https://example.invalid/libsqlite3-sys"\nchecksum = "bb"','source')]:
+            with self.subTest(why=why),self.assertRaisesRegex(self.error,why):
+                self.mod.compare_locks(helper_lock().replace(old,new,1),LOCK_PIN)
     def test_a_lock_without_libsqlite3_sys_fails(self):
         lock=helper_lock().split('[[package]]\nname = "libsqlite3-sys"')[0]
-        with self.assertRaisesRegex(spike.SpikeError,'no libsqlite3-sys'):spike.compare_locks(lock,LOCK_PIN)
+        with self.assertRaisesRegex(self.error,'no libsqlite3-sys'):self.mod.compare_locks(lock,LOCK_PIN)
     def test_the_tracked_helper_lock_matches_the_pinned_entries_it_names(self):
         lock=(ROOT/'scripts/product/m4measure/sqlite-helper/Cargo.lock').read_text()
-        names={n for n,_ in spike.lock_packages(lock)}
+        names={n for n,_ in self.mod.lock_packages(lock)}
         self.assertEqual(names,{'m4-sqlite','libsqlite3-sys','cc','find-msvc-tools','shlex','pkg-config','vcpkg'})
         # The candidate's Cargo.lock still equals the pin's (docs/adr/ADR-042.md decision 6); the spike checks the pin's.
-        self.assertIn('libsqlite3-sys 0.39.1',spike.compare_locks(lock,(ROOT/'Cargo.lock').read_text()))
+        self.assertIn('libsqlite3-sys 0.39.1',self.mod.compare_locks(lock,(ROOT/'Cargo.lock').read_text()))
 
-class Readback(unittest.TestCase):
+class Locks(LockChecks,unittest.TestCase):
+    mod=spike;error=spike.SpikeError
+
+class ProductionLocks(LockChecks,unittest.TestCase):
+    """M4T03F1-107: fixture/build.py, the copy the preparation command and release_build run."""
+    mod=prepare.build;error=prepare.build.BuildError
+
+class NameChecks:
+    """The migration-name and header checks; `created_names`, `header_source_id` and `error` are the copies under test."""
     SQL='CREATE TABLE ui_a(x);\nCREATE UNIQUE INDEX ui_b ON ui_a(x) WHERE x=1;\ncreate index IF NOT EXISTS ui_c on ui_a(x);'
+    def test_created_names(self):
+        self.assertEqual(self.created_names(self.SQL),{'ui_a','ui_b','ui_c'})
+        self.assertEqual(self.created_names('CREATE VIEW ui_v AS SELECT 1;\nCREATE TRIGGER ui_t AFTER INSERT ON ui_a BEGIN SELECT 1; END;'),
+                         {'ui_v','ui_t'})
+    def test_source_id_is_read_from_one_definition(self):
+        self.assertEqual(self.header_source_id('#define SQLITE_SOURCE_ID      "2026-10-16 abc"\n'),'2026-10-16 abc')
+        for text in ('','#define SQLITE_SOURCE_ID "a"\n#define SQLITE_SOURCE_ID "b"\n'):
+            with self.subTest(text=text),self.assertRaises(self.error):self.header_source_id(text)
+
+class ProductionNames(NameChecks,unittest.TestCase):
+    """M4T03F1-107: prepare.py's created_names and build.py's header_source_id, the copies the preparation runs."""
+    created_names=staticmethod(prepare.created_names);header_source_id=staticmethod(prepare.build.header_source_id)
+    error=prepare.build.BuildError
+
+class Readback(NameChecks,unittest.TestCase):
+    created_names=staticmethod(spike.created_names);header_source_id=staticmethod(spike.header_source_id)
+    error=spike.SpikeError
     def good(self):
         return {'user_version':2,'journal_mode':'wal','max_seq':7,'schema':[['table','events','events']],
                 'tables':{'events':7,'runs':1}}
-    def test_created_names(self):
-        self.assertEqual(spike.created_names(self.SQL),{'ui_a','ui_b','ui_c'})
     def test_a_002_store_passes(self):
         spike.check_readback(self.good(),{'ui_a'},{'watermark':7,'at_least':{'runs':1}})
     def test_each_departure_fails(self):
@@ -98,9 +134,6 @@ class Readback(unittest.TestCase):
                            ({'journal_mode':'delete'},'journal_mode'),({'max_seq':6},'watermark'),({'tables':{'runs':0}},'runs')]:
             with self.subTest(why=why),self.assertRaisesRegex(spike.SpikeError,why):
                 spike.check_readback({**self.good(),**change},{'ui_b'},{'watermark':7,'at_least':{'runs':1}})
-    def test_source_id_is_read_from_one_definition(self):
-        self.assertEqual(spike.header_source_id('#define SQLITE_SOURCE_ID      "2026-10-16 abc"\n'),'2026-10-16 abc')
-        with self.assertRaises(spike.SpikeError):spike.header_source_id('')
 
 class Extrapolation(unittest.TestCase):
     def test_each_component_scales_by_its_own_ratio(self):
