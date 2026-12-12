@@ -1456,6 +1456,46 @@ fn test_023_01_low13_r101_rust_line_continuation() -> R {
     )
 }
 
+#[test]
+fn test_023_01_low13_lc1_concat_star_from_budgets() -> R {
+    cr056_r106_raw_refused(
+        "LOW13-LC-1-concat-star-from-budgets",
+        "\nconst LOW13_LC1: &str = concat!(\"SELECT * \", \"FROM budgets\");\n",
+    )
+}
+
+#[test]
+fn test_023_01_low13_lc1_concat_qualified_star_from_budgets() -> R {
+    cr056_r106_raw_refused(
+        "LOW13-LC-1-concat-qualified-star-from-budgets",
+        "\nconst LOW13_LC1: &str = concat!(\"SELECT b.* \", \"FROM budgets b\");\n",
+    )
+}
+
+#[test]
+fn test_023_01_low13_lc1_concat_qualified_star_main_budgets() -> R {
+    cr056_r106_raw_refused(
+        "LOW13-LC-1-concat-qualified-star-main-budgets",
+        "\nconst LOW13_LC1: &str = concat!(\"SELECT b.* \", \"FROM main.\", \"budgets b\");\n",
+    )
+}
+
+#[test]
+fn test_023_01_low13_lc1_format_star_from_budgets() -> R {
+    cr056_r106_raw_refused(
+        "LOW13-LC-1-format-star-from-budgets",
+        "\nfn low13_lc1() -> String { format!(\"SELECT * {}\", \"FROM budgets\") }\n",
+    )
+}
+
+#[test]
+fn test_023_01_low13_lc1_format_qualified_star_join_budgets() -> R {
+    cr056_r106_raw_refused(
+        "LOW13-LC-1-format-qualified-star-join-budgets",
+        "\nfn low13_lc1() -> String { format!(\"SELECT b.* FROM runs r {}\", \"JOIN budgets b ON b.scope_id = r.run_id\") }\n",
+    )
+}
+
 /// LOW13-R-102: `#[cfg(test)] fn helper<A, B>()` has a depth-0 comma in its generic parameter list
 /// and must not end prematurely before its body; the following product item must stay in product
 /// text. Kills `R4_miss_fn` and `R7_drop_element_flag`.
