@@ -33,6 +33,7 @@ mod completion;
 mod context;
 mod control;
 mod decide;
+mod event_page;
 mod evidence;
 mod evidence_page;
 // CR-047: the debug-only statement trace of getRun's read connection (DC-CR046d).
@@ -74,6 +75,7 @@ mod ui_projection;
 mod ui_task;
 pub use artifact_lookup::ArtifactRecord;
 pub use commands::{sse_event_bytes, sse_event_json};
+pub use event_page::{EventFilter, EventPage};
 pub use evidence_page::{EvidenceAcceptanceRow, EvidenceArtifactRef, EvidenceItem, EvidencePage};
 #[cfg(debug_assertions)]
 pub use get_run_trace::{
@@ -3408,6 +3410,11 @@ impl Reader {
         ui_task::ui_task_in(&self.conn, run_id, watermark)
     }
 
+    /// CR-062 committed protocol Events for a single Run or the run-less project scope.
+    pub fn event_page(&self, filter: &EventFilter) -> Result<EventPage, QueryError> {
+        event_page::query(&self.conn, filter)
+    }
+
     /// Typed Timeline query (`/v1/timeline` or `/v1/runs/{run_id}/timeline`, CR-028 §2).
     pub fn timeline_page(
         &self,
@@ -3438,6 +3445,19 @@ impl Reader {
         cursor: Option<&str>,
     ) -> Result<InputsPage, QueryError> {
         input_page::query(&self.conn, run_id, watermark, limit, cursor)
+    }
+
+    /// CR-062. With an input ID, read its state at the caller's latest applied seq.
+    pub fn inputs_page_filtered(
+        &self,
+        run_id: &str,
+        watermark: Option<i64>,
+        limit: usize,
+        cursor: Option<&str>,
+        input_id: Option<&str>,
+    ) -> Result<InputsPage, QueryError> {
+        input_page::query_filtered(&self.conn, run_id, watermark, limit, cursor, input_id)
+            .map(|(page, _)| page)
     }
 
     /// Registered artifact metadata joined with tombstone and text classification (CR-028 §2).

@@ -4220,3 +4220,957 @@ fn await_quiescent_allows_only_the_running_attempts_of_its_running_roles() -> R 
     assert_eq!(running.differences(&strict).len(), 2);
     Ok(())
 }
+
+// CR-062, AC-064-01: exercise the public HTTP routes against committed and indexed facts.
+async fn tx_commit(
+    host: &Host,
+    id: &str,
+    run: Option<&str>,
+    kind: hoh_core::kinds::ProducedEventKind,
+    payload: Value,
+) -> R<i64> {
+    use hoh_core::persistence::{Commit, Intent, NewEvent};
+    let committed = host
+        .store()
+        .commit(Commit {
+            events: vec![NewEvent {
+                project_id: host.project_id.clone(),
+                event_id: id.into(),
+                run_id: run.map(str::to_owned),
+                kind,
+                payload,
+                intent: Intent::Progress,
+            }],
+            ..Default::default()
+        })
+        .await?;
+    Ok(committed.event_seqs[0])
+}
+
+async fn tx_get(host: &Host, path: &str, status: u16, schema: &str) -> R<Value> {
+    let reply = call(&To::Tcp(host.port), "GET", path, &host.token, &[]).await?;
+    assert_eq!(reply.status, status, "{path}");
+    let value = reply.json()?;
+    conforms(
+        &openapi_schema(&format!("/components/schemas/{schema}"))?,
+        &value,
+    )?;
+    Ok(value)
+}
+
+async fn tx_timeline(
+    host: &Host,
+    path: &str,
+    desc: bool,
+    h: i64,
+    interleave: &mut usize,
+) -> R<Vec<Value>> {
+    use hoh_core::kinds::ProducedEventKind as K;
+    let order = if desc { "desc" } else { "asc" };
+    let mut query = format!("{path}&order={order}&watermark={h}");
+    let mut rows = Vec::new();
+    for _ in 0..20 {
+        let page = tx_get(host, &query, 200, "TimelinePage").await?;
+        assert_eq!(page["watermark"], h);
+        let items = page["items"].as_array().ok_or("items")?;
+        assert!(items.len() <= 2);
+        rows.extend_from_slice(items);
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            assert!(page["next_cursor"].is_null());
+            return Ok(rows);
+        };
+        let project = path.starts_with("/v1/timeline?");
+        let other = if desc { "asc" } else { "desc" };
+        let bad = tx_get(
+            host,
+            &format!("{path}&order={other}&cursor={cursor}"),
+            if project { 400 } else { 404 },
+            "Error",
+        )
+        .await?;
+        assert_eq!(
+            bad["code"],
+            if project {
+                "QUERY_INVALID"
+            } else {
+                "BAD_REQUEST"
+            }
+        );
+        if project {
+            assert_eq!(bad["details"]["param"], "cursor");
+        }
+        *interleave += 1;
+        tx_commit(
+            host,
+            &format!("late-{interleave}"),
+            Some("r1"),
+            K::SessionStart,
+            json!({"role":"developer","role_epoch":7,"session_id":"S"}),
+        )
+        .await?;
+        // The cursor alone must retain H, even after another matching commit.
+        query = format!("{path}&order={order}&cursor={cursor}");
+    }
+    Err("Timeline cursor did not advance".into())
+}
+
+#[tokio::test]
+async fn t10tx_timeline_desc_h13_union_is_exact() -> R {
+    use hoh_core::kinds::ProducedEventKind as K;
+    let dir = tempfile::tempdir()?;
+    let host = Host::start(config(dir.path())).await?;
+    seed_runs(&host, dir.path(), &["r1".into()])?;
+    python(
+        &db(dir.path()),
+        r#"import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as c:
+    c.execute("INSERT INTO sessions VALUES('S','codex','developer',NULL,NULL,'fixture','{}')")
+"#,
+        "",
+    )?;
+    let target = json!({"role_epoch":7,"session_id":"S"});
+    let other = json!({"role_epoch":9,"session_id":"X"});
+    let ordinary = json!({"role":"developer","role_epoch":7,"session_id":"S"});
+    let prepared = |from: &Value, to: &Value| json!({"role":"developer","role_epoch":to["role_epoch"],"from":from,"to":to});
+    let mut seqs = Vec::new();
+    // Session, H13 session, from, to, both, and an inadmissible cross-side tuple.
+    for (n, (kind, payload)) in [
+        (K::PublicMessage, ordinary.clone()),
+        (K::HandoffPrepared, prepared(&target, &other)),
+        (K::SessionStart, ordinary.clone()),
+        (K::HandoffPrepared, prepared(&other, &target)),
+        (K::HandoffPrepared, prepared(&target, &target)),
+        (
+            K::HandoffPrepared,
+            prepared(
+                &json!({"role_epoch":9,"session_id":"S"}),
+                &json!({"role_epoch":7,"session_id":"X"}),
+            ),
+        ),
+        (K::PublicMessage, ordinary.clone()),
+        (K::SessionStart, ordinary),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        seqs.push(tx_commit(&host, &format!("h13-{n}"), Some("r1"), kind, payload).await?);
+    }
+    let h = seqs[7];
+    let mut interleave = 0;
+    for (route, selector, indices) in [
+        ("/v1/timeline", "session_id=S", vec![1, 2, 3, 4, 5, 6]),
+        ("/v1/timeline", "role_epoch=7", vec![1, 2, 3, 4, 5, 6]),
+        (
+            "/v1/timeline",
+            "session_id=S&role_epoch=7",
+            vec![1, 2, 3, 4, 6],
+        ),
+        (
+            "/v1/runs/r1/timeline",
+            "session_id=S&role_epoch=7",
+            vec![1, 2, 3, 4, 6],
+        ),
+    ] {
+        let path = format!(
+            "{route}?limit=2&{selector}&after_seq={}&before_seq={}",
+            seqs[0], seqs[7]
+        );
+        let mut asc = tx_timeline(&host, &path, false, h, &mut interleave).await?;
+        let expected: Vec<_> = indices.into_iter().map(|i| json!(seqs[i])).collect();
+        assert_eq!(
+            asc.iter().map(|row| row["seq"].clone()).collect::<Vec<_>>(),
+            expected
+        );
+        asc.reverse();
+        assert_eq!(
+            tx_timeline(&host, &path, true, h, &mut interleave).await?,
+            asc
+        );
+    }
+    let path = "/v1/timeline?limit=2&session_id=S";
+    let desc = tx_timeline(&host, path, true, h, &mut interleave).await?;
+    assert_eq!(desc.len(), 8);
+    assert_eq!(desc[0]["seq"], h);
+    assert_eq!(desc[7]["seq"], seqs[0]);
+    let bad = tx_get(&host, "/v1/timeline?order=DESC", 400, "Error").await?;
+    assert_eq!(bad["details"]["param"], "order");
+    assert_eq!(
+        tx_get(&host, "/v1/runs/r1/timeline?order=other", 404, "Error").await?["code"],
+        "BAD_REQUEST"
+    );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn t10tx_input_state_by_id_uses_latest_applied_seq() -> R {
+    use hoh_core::kinds::ProducedEventKind as K;
+    let dir = tempfile::tempdir()?;
+    let host = Host::start(config(dir.path())).await?;
+    seed_runs(&host, dir.path(), &["r1".into(), "r2".into()])?;
+    tx_commit(
+        &host,
+        "other",
+        Some("r1"),
+        K::InputQueued,
+        json!({"input_id":"x"}),
+    )
+    .await?;
+    let birth = tx_commit(
+        &host,
+        "accept",
+        Some("r1"),
+        K::InputAccepted,
+        json!({"input_id":"i/2","kind":"STEER","role_epoch":7,"target_role":"developer"}),
+    )
+    .await?;
+    let h0 = tx_commit(
+        &host,
+        "queued",
+        Some("r1"),
+        K::InputQueued,
+        json!({"input_id":"i/2"}),
+    )
+    .await?;
+    let applied = tx_commit(
+        &host,
+        "delivery",
+        Some("r1"),
+        K::InputDelivered,
+        json!({"input_id":"i/2","boundary":"turn","attempt_id":"r1/a"}),
+    )
+    .await?;
+    let later = tx_commit(
+        &host,
+        "apply",
+        Some("r1"),
+        K::InputApplied,
+        json!({"input_id":"i/2"}),
+    )
+    .await?;
+    let rejected = tx_commit(
+        &host,
+        "reject",
+        None,
+        K::InputRejected,
+        json!({"run_id":"r1","input_id":"i3","reason":"stale"}),
+    )
+    .await?;
+    let path = "/v1/runs/r1/inputs";
+    for (h, state) in [(applied, "DELIVERED"), (h0, "QUEUED"), (later, "APPLIED")] {
+        let by_id = tx_get(
+            &host,
+            &format!("{path}?input_id=i%2F2&limit=1&watermark={h}"),
+            200,
+            "Page",
+        )
+        .await?;
+        assert_eq!(by_id["watermark"], h);
+        assert!(by_id["next_cursor"].is_null());
+        let full = tx_get(&host, &format!("{path}?watermark={h}"), 200, "Page").await?;
+        assert_eq!(by_id["items"], json!([full["items"][1]]));
+        let row = &by_id["items"][0];
+        assert_eq!(row["input_id"], "i/2");
+        assert_eq!(row["accept_seq"], birth);
+        assert_eq!(row["last_seq"], h);
+        assert_eq!(row["state"], state);
+        if h == applied {
+            assert_eq!(row["boundary"], "turn");
+            assert_eq!(row["attempt_id"], "r1/a");
+        }
+    }
+    let project = tx_get(&host, &format!("{path}?input_id=i3"), 200, "Page").await?;
+    assert_eq!(project["watermark"], rejected);
+    assert_eq!(project["items"][0]["rejection_reason"], "stale");
+    for query in [
+        format!("{path}?input_id=i%2F2&watermark={}", birth - 1),
+        format!("{path}?input_id=missing"),
+        "/v1/runs/r2/inputs?input_id=i3".into(),
+    ] {
+        let empty = tx_get(&host, &query, 200, "Page").await?;
+        assert_eq!(empty["items"], json!([]));
+        assert!(empty["next_cursor"].is_null());
+    }
+    let first = tx_get(&host, &format!("{path}?limit=1"), 200, "Page").await?;
+    let cursor = first["next_cursor"].as_str().ok_or("history cursor")?;
+    for query in [
+        format!("limit=1&input_id=i%2F2&cursor={cursor}"),
+        "input_id=".into(),
+        "input_id=x&input_id=y".into(),
+        format!("input_id=x&watermark={}", rejected + 1),
+    ] {
+        assert_eq!(
+            tx_get(&host, &format!("{path}?{query}"), 404, "Error").await?["code"],
+            "BAD_REQUEST"
+        );
+    }
+    assert_eq!(host.store().reader()?.max_seq()?, rejected);
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+// CR-062 E, AC-005-01, AC-064-01/02. Count bytes on the socket, including
+// escaping, array separators and the actual cursor (not a placeholder).
+const TX_PAGE_BYTES: usize = 256 * 1024;
+const TX_RUN: &str = "/v1/runs/r1/events";
+const TX_PROJECT: &str = "/v1/project/events";
+
+async fn tx_page(host: &Host, path: &str) -> R<Value> {
+    let reply = call(&To::Tcp(host.port), "GET", path, &host.token, &[]).await?;
+    assert_eq!(reply.status, 200, "{path}");
+    assert_eq!(reply.header("content-type"), Some("application/json"));
+    let page = reply.json()?;
+    conforms(&openapi_schema("/components/schemas/EventPage")?, &page)?;
+    let n = page["items"].as_array().ok_or("items")?.len();
+    assert!(n <= 500);
+    assert_eq!(reply.body.len(), page.to_string().len());
+    if reply.body.len() > TX_PAGE_BYTES {
+        assert_eq!(n, 1);
+        assert_eq!(page["oversize"], true);
+        let mut plain = page.clone();
+        plain.as_object_mut().ok_or("page")?.remove("oversize");
+        assert!(plain.to_string().len() > TX_PAGE_BYTES);
+    } else {
+        assert!(page.get("oversize").is_none());
+    }
+    Ok(page)
+}
+
+fn tx_seqs(page: &Value) -> R<Vec<i64>> {
+    page["items"]
+        .as_array()
+        .ok_or("EventPage items")?
+        .iter()
+        .map(|e| e["seq"].as_i64().ok_or_else(|| "Event seq".into()))
+        .collect()
+}
+
+async fn tx_bad(host: &Host, path: &str, param: &str) -> R {
+    let project = path.starts_with(TX_PROJECT);
+    let error = tx_get(host, path, if project { 400 } else { 404 }, "Error").await?;
+    if project {
+        assert_eq!(error["code"], "QUERY_INVALID", "{path}");
+        assert_eq!(error["details"]["param"], param, "{path}");
+    } else {
+        assert_eq!(error["code"], "BAD_REQUEST", "{path}");
+    }
+    Ok(())
+}
+
+async fn tx_route_contract(host: &Host, project: bool) -> R {
+    let path = if project { TX_PROJECT } else { TX_RUN };
+    let api: Value = serde_json::from_str(include_str!("../../../contracts/openapi.json"))?;
+    let route = path.replace("r1", "{run_id}");
+    let op = &api["paths"][&route]["get"];
+    assert_eq!(
+        op["operationId"],
+        if project {
+            "listProjectEvents"
+        } else {
+            "listRunEvents"
+        }
+    );
+    let mut names = std::collections::BTreeSet::new();
+    for p in op["parameters"].as_array().ok_or("parameters")? {
+        let param = match p["$ref"].as_str() {
+            Some(r) => api.pointer(&r[1..]).ok_or("parameter reference")?,
+            None => p,
+        };
+        assert!(names.insert(param["name"].as_str().ok_or("parameter name")?));
+    }
+    let mut expected = std::collections::BTreeSet::from([
+        "after_seq",
+        "before_seq",
+        "cursor",
+        "kinds",
+        "limit",
+        "order",
+        "watermark",
+    ]);
+    if !project {
+        expected.extend(["run_id", "attempt_id"]);
+    }
+    assert_eq!(names, expected);
+    let responses = &op["responses"];
+    assert_eq!(responses.as_object().ok_or("responses")?.len(), 5);
+    assert_eq!(
+        responses["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/EventPage"
+    );
+    assert_eq!(
+        responses["410"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/CursorExpiredError"
+    );
+    assert_eq!(responses["403"]["$ref"], "#/components/responses/Forbidden");
+    for status in ["503", if project { "400" } else { "404" }] {
+        assert_eq!(responses[status]["$ref"], "#/components/responses/Error");
+    }
+    let denied = send(&To::Tcp(host.port), "GET", path, None, &[], &[])
+        .await?
+        .ok_or("no response")?;
+    assert_eq!(denied.status, 403);
+    conforms(
+        &openapi_schema("/components/schemas/Error")?,
+        &denied.json()?,
+    )?;
+    assert_eq!(denied.json()?["code"], "FORBIDDEN");
+    for (q, param) in [
+        ("limit=0", "limit"),
+        ("limit=501", "limit"),
+        ("limit=x", "limit"),
+        ("limit=1&limit=1", "limit"),
+        ("kinds=", "kinds"),
+        ("kinds=,a", "kinds"),
+        ("kinds=a,,b", "kinds"),
+        ("kinds=a%2C", "kinds"),
+        ("kinds=%FF", "kinds"),
+        ("order=DESC", "order"),
+        ("watermark=-1", "watermark"),
+        ("watermark=9223372036854775807", "watermark"),
+        ("after_seq=-1", "after_seq"),
+        ("before_seq=x", "before_seq"),
+        ("cursor=", "cursor"),
+        ("cursor=bad", "cursor"),
+        ("run_id=r1", "run_id"),
+    ] {
+        tx_bad(host, &format!("{path}?{q}"), param).await?;
+    }
+    Ok(())
+}
+
+// Exercise both unavailable-index cases in the same real host. Only the
+// derived index metadata is fault-injected, leaving the committed log intact.
+async fn tx_generation(host: &Host, root: &Path, path: &str) -> R {
+    let first = tx_page(host, &format!("{path}?limit=1")).await?;
+    let h = first["watermark"].as_i64().ok_or("watermark")?;
+    let cursor = first["next_cursor"]
+        .as_str()
+        .ok_or("expected another page")?;
+    let next = format!("{path}?limit=1&cursor={cursor}");
+    #[cfg(debug_assertions)]
+    {
+        host.store().debug_rebuild_ui_index(true).await?;
+        let expired = tx_get(host, &next, 410, "CursorExpiredError").await?;
+        assert_eq!(expired["code"], "CURSOR_EXPIRED");
+        assert_eq!(expired["snapshot_watermark"], h);
+        let new = tx_page(host, &format!("{path}?limit=1&watermark={h}")).await?;
+        assert_eq!(first["items"], new["items"]);
+    }
+    let generation = host
+        .store()
+        .reader()?
+        .ui_serving_index_status(h)?
+        .generation;
+    let update = |change: &str| {
+        python(
+            &db(root),
+            &format!(
+                "import sqlite3,sys\nwith sqlite3.connect(sys.argv[1]) as c:\n c.execute('UPDATE ui_index_generations SET {change} WHERE generation={generation}')"
+            ),
+            "",
+        )
+    };
+    for change in [
+        "indexed_through=indexed_through-1",
+        "active=0,index_ready=0",
+    ] {
+        update(change)?;
+        let unavailable = tx_get(host, path, 503, "Error").await?;
+        assert_eq!(unavailable["code"], "DB_BUSY");
+        assert_eq!(unavailable["details"]["reason"], "index_rebuilding");
+        assert!(unavailable.get("items").is_none());
+        let old = format!("{path}?watermark={}", h - 1);
+        if change.starts_with("indexed") {
+            assert_eq!(tx_page(host, &old).await?["watermark"], h - 1);
+        } else {
+            assert_eq!(
+                tx_get(host, &old, 503, "Error").await?["details"]["reason"],
+                "index_rebuilding"
+            );
+        }
+        tx_bad(host, &format!("{next}x"), "cursor").await?;
+    }
+    update(&format!("active=1,index_ready=1,indexed_through={h}"))?;
+    assert_eq!(tx_page(host, path).await?["watermark"], h);
+    Ok(())
+}
+
+// The writer uses a fixed-width timestamp. Size a real committed event with
+// a known wire length, then verify that length against the returned bytes.
+async fn tx_sized(host: &Host, target: usize) -> R<i64> {
+    use hoh_core::kinds::ProducedEventKind::PublicMessage;
+    use hoh_core::persistence::{EventRow, sse_event_json};
+    let seq = host.store().reader()?.max_seq()? + 1;
+    let event = EventRow {
+        seq,
+        project_id: host.project_id.clone(),
+        event_id: format!("size-{seq}"),
+        run_id: Some("r1".into()),
+        kind: "public.message".into(),
+        created_at: hoh_core::time::now_rfc3339(),
+        payload: json!({"text":"界\n\"","pad":""}),
+    };
+    let extra = target - sse_event_json(&event).to_string().len();
+    let mut payload = event.payload;
+    payload["pad"] = json!("x".repeat(extra));
+    assert_eq!(
+        tx_commit(host, &event.event_id, Some("r1"), PublicMessage, payload).await?,
+        seq
+    );
+    Ok(seq)
+}
+
+async fn tx_byte_boundary(host: &Host) -> R {
+    for bytes in [TX_PAGE_BYTES - 1, TX_PAGE_BYTES, TX_PAGE_BYTES + 1] {
+        let after = host.store().reader()?.max_seq()?;
+        let h = after + 2;
+        let envelope = json!({"items":[],"watermark":h,"next_cursor":null})
+            .to_string()
+            .len();
+        tx_sized(host, 1024).await?;
+        tx_sized(host, bytes - envelope - 1024 - 1).await?;
+        let url = format!("{TX_RUN}?after_seq={after}&watermark={h}");
+        let page = tx_page(host, &url).await?;
+        eprintln!(
+            "two-item EventPage {bytes} bytes, first page {} bytes",
+            page.to_string().len()
+        );
+        if bytes <= TX_PAGE_BYTES {
+            assert_eq!(tx_seqs(&page)?, [after + 1, h]);
+            assert!(page["next_cursor"].is_null());
+            assert_eq!(page.to_string().len(), bytes);
+        } else {
+            assert_eq!(tx_seqs(&page)?, [after + 1]);
+            let cursor = page["next_cursor"]
+                .as_str()
+                .ok_or("missing byte continuation")?;
+            let last = tx_page(host, &format!("{url}&cursor={cursor}")).await?;
+            assert_eq!(tx_seqs(&last)?, [h]);
+            assert!(last["next_cursor"].is_null());
+            assert_eq!(envelope + 1025 + last["items"][0].to_string().len(), bytes);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn t10tx_run_events_page_contract() -> R {
+    use hoh_core::kinds::ProducedEventKind as K;
+    use hoh_core::persistence::{Commit, Intent, NewEvent};
+    let dir = tempfile::tempdir()?;
+    let host = Host::start(config(dir.path())).await?;
+    seed_runs(&host, dir.path(), &["r1".into(), "r2".into()])?;
+    let start = host.store().reader()?.max_seq()?;
+    assert_eq!(
+        tx_page(&host, TX_RUN).await?,
+        json!({"items":[],"next_cursor":null,"watermark":start})
+    );
+    tx_route_contract(&host, false).await?;
+    assert_eq!(
+        tx_get(&host, "/v1/runs/missing/events", 404, "Error").await?["code"],
+        "RUN_NOT_FOUND"
+    );
+    for id in ["", "r2%2Fa"] {
+        tx_bad(&host, &format!("{TX_RUN}?attempt_id={id}"), "attempt_id").await?;
+    }
+
+    let a = json!({"attempt_id":"r1/a"});
+    let mut seq = vec![];
+    for (n, (scope, kind, payload)) in [
+        (Some("r1"), K::PublicMessage, a.clone()),
+        (Some("r1"), K::RunModeChangePending, json!({})),
+        (Some("r1"), K::PublicMessage, a.clone()),
+        (None, K::PublicMessage, json!({})),
+        (Some("r2"), K::PublicMessage, json!({"attempt_id":"r2/a"})),
+        (Some("r1"), K::PublicMessage, json!({})),
+        (Some("r1"), K::AdapterError, a.clone()),
+        (Some("r1"), K::SessionStart, a.clone()),
+        (Some("r1"), K::RunModeChanged, json!({})),
+        (Some("r1"), K::AdapterError, a.clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        seq.push(tx_commit(&host, &format!("scope-{n}"), scope, kind, payload).await?);
+    }
+    let h = seq[9];
+    let path = format!("{TX_RUN}?limit=1");
+    let first = tx_page(&host, &path).await?;
+    assert_eq!(tx_seqs(&first)?, [seq[0]]);
+    assert_eq!(first["watermark"], h);
+    let cursor = first["next_cursor"].as_str().ok_or("no Run cursor")?;
+    tx_commit(
+        &host,
+        "late",
+        Some("r1"),
+        K::RunModeChangePending,
+        json!({}),
+    )
+    .await?;
+    let next = format!("{path}&cursor={cursor}");
+    let second = tx_page(&host, &next).await?;
+    assert_eq!(second["watermark"], h);
+    assert_eq!(tx_seqs(&second)?, [seq[1]]);
+    assert_eq!(second, tx_page(&host, &next).await?);
+    for mismatch in [
+        "order=desc",
+        "kinds=public.message",
+        "attempt_id=r1%2Fa",
+        "after_seq=1",
+        "before_seq=2",
+        "watermark=0",
+    ] {
+        tx_bad(&host, &format!("{next}&{mismatch}"), "cursor").await?;
+    }
+    for bad in [
+        next.replace("limit=1", "limit=2"),
+        next.replacen("r1", "r2", 1),
+        format!("{next}x"),
+        format!("{TX_PROJECT}?limit=1&cursor={cursor}"),
+    ] {
+        tx_bad(&host, &bad, "cursor").await?;
+    }
+
+    for (filter, ids) in [
+        ("", vec![0, 1, 2, 5, 6, 7, 8, 9]),
+        ("attempt_id=r1%2Fa", vec![0, 2, 6, 7, 9]),
+        (
+            "kinds=public.message,adapter.error,public.message",
+            vec![0, 2, 5, 6, 9],
+        ),
+        (
+            "kinds=adapter.error%2Cpublic.message&attempt_id=r1%2Fa",
+            vec![0, 2, 6, 9],
+        ),
+    ] {
+        for desc in [false, true] {
+            let order = if desc { "desc" } else { "asc" };
+            let query = format!(
+                "{TX_RUN}?{filter}&after_seq={}&before_seq={h}&watermark={h}&order={order}&limit=2",
+                seq[0]
+            );
+            let mut want: Vec<_> = ids
+                .iter()
+                .filter(|&&i| i != 0 && i != 9)
+                .map(|&i| seq[i])
+                .collect();
+            if desc {
+                want.reverse();
+            }
+            let mut url = query.clone();
+            for (n, chunk) in want.chunks(2).enumerate() {
+                let page = tx_page(&host, &url).await?;
+                assert_eq!(page["watermark"], h);
+                assert_eq!(tx_seqs(&page)?, chunk, "{query}");
+                if 2 * (n + 1) < want.len() {
+                    url = format!(
+                        "{query}&cursor={}",
+                        page["next_cursor"].as_str().ok_or("missing next page")?
+                    );
+                } else {
+                    assert!(page["next_cursor"].is_null());
+                }
+            }
+        }
+    }
+    for q in [
+        "watermark=0",
+        "before_seq=0",
+        "after_seq=9223372036854775807",
+        "kinds=unknown",
+        "attempt_id=missing",
+    ] {
+        let empty = tx_page(&host, &format!("{TX_RUN}?{q}")).await?;
+        assert!(tx_seqs(&empty)?.is_empty() && empty["next_cursor"].is_null());
+    }
+
+    // Sparse pending-mode recovery (Q-a) must seek straight across a long
+    // unrelated suffix, even with limit=1. Also exercise exact 499/500/501.
+    let after = host.store().reader()?.max_seq()?;
+    let events = (0..800)
+        .map(|n| NewEvent {
+            project_id: host.project_id.clone(),
+            event_id: format!("range-{n}"),
+            run_id: Some("r1".into()),
+            kind: K::PublicMessage,
+            payload: json!({}),
+            intent: Intent::Progress,
+        })
+        .collect();
+    host.store()
+        .commit(Commit {
+            events,
+            ..Default::default()
+        })
+        .await?;
+    for (suffix, size) in [("", 100), ("&limit=499", 499), ("&limit=500", 500)] {
+        let page = tx_page(&host, &format!("{TX_RUN}?after_seq={after}{suffix}")).await?;
+        assert_eq!(
+            tx_seqs(&page)?,
+            (after + 1..=after + size).collect::<Vec<_>>()
+        );
+        assert!(page["next_cursor"].is_string());
+    }
+    let mode =
+        format!("{TX_RUN}?order=desc&limit=1&kinds=run.mode_changed,run.mode_change_pending");
+    assert_eq!(tx_seqs(&tx_page(&host, &mode).await?)?, [after]);
+    assert_eq!(
+        tx_seqs(&tx_page(&host, &format!("{mode}&watermark={h}")).await?)?,
+        [seq[8]]
+    );
+    tx_byte_boundary(&host).await?;
+    tx_generation(&host, dir.path(), TX_RUN).await?;
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn t10tx_project_events_page_contract() -> R {
+    use hoh_core::kinds::ProducedEventKind as K;
+    let dir = tempfile::tempdir()?;
+    let host = Host::start(config(dir.path())).await?;
+    seed_runs(&host, dir.path(), &["r1".into()])?;
+    let after = host.store().reader()?.max_seq()?;
+    let path = format!("{TX_PROJECT}?after_seq={after}");
+    assert_eq!(
+        tx_page(&host, &path).await?,
+        json!({"items":[],"next_cursor":null,"watermark":after})
+    );
+    tx_route_contract(&host, true).await?;
+    tx_bad(&host, &format!("{path}&attempt_id=r1%2Fa"), "attempt_id").await?;
+    let a = tx_commit(&host, "a", None, K::PublicMessage, json!({"run_id":"r1"})).await?;
+    tx_commit(&host, "b", Some("r1"), K::PublicMessage, json!({})).await?;
+    let c = tx_commit(&host, "c", None, K::AdapterError, json!({})).await?;
+    let h = tx_commit(&host, "d", None, K::PublicMessage, json!({})).await?;
+    assert_eq!(tx_seqs(&tx_page(&host, &path).await?)?, [a, c, h]);
+    assert_eq!(
+        tx_seqs(&tx_page(&host, &format!("{path}&before_seq={h}&order=desc")).await?)?,
+        [c, a]
+    );
+    let query = format!("{path}&order=desc&limit=1&kinds=public.message,absent");
+    let first = tx_page(&host, &query).await?;
+    assert_eq!(first["watermark"], h);
+    assert_eq!(tx_seqs(&first)?, [h]);
+    assert!(first["items"][0]["run_id"].is_null());
+    let cursor = first["next_cursor"].as_str().ok_or("no project cursor")?;
+    tx_commit(&host, "late", None, K::PublicMessage, json!({})).await?;
+    let next = format!("{query}&cursor={cursor}");
+    let last = tx_page(&host, &next).await?;
+    assert_eq!(last["watermark"], h);
+    assert_eq!(tx_seqs(&last)?, [a]);
+    assert!(last["items"][0]["run_id"].is_null());
+    assert!(last["next_cursor"].is_null());
+    for bad in [
+        next.replace("desc", "asc"),
+        next.replace("public.message", "adapter.error"),
+        next.replace("limit=1", "limit=2"),
+        format!("{next}x"),
+        format!("{next}&watermark=0"),
+        next.replace(TX_PROJECT, TX_RUN),
+    ] {
+        tx_bad(&host, &bad, "cursor").await?;
+    }
+    tx_generation(&host, dir.path(), TX_PROJECT).await?;
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn t10tx_oversize_event_is_alone_on_its_page() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = Host::start(config(dir.path())).await?;
+    seed_runs(&host, dir.path(), &["r1".into()])?;
+    let start = host.store().reader()?.max_seq()?;
+    let mut original = vec![];
+    // CR062-R-100: in particular, exercise all three original counterexamples
+    // (262143/4/5-byte Events when the envelope is 45 bytes).
+    for bytes in [
+        262188,
+        262189,
+        262190,
+        TX_PAGE_BYTES - 1,
+        TX_PAGE_BYTES,
+        TX_PAGE_BYTES + 1,
+    ] {
+        let after = host.store().reader()?.max_seq()?;
+        let h = after + 1;
+        let envelope = json!({"items":[],"watermark":h,"next_cursor":null})
+            .to_string()
+            .len();
+        tx_sized(&host, bytes - envelope).await?;
+        let mut page = tx_page(&host, &format!("{TX_RUN}?after_seq={after}&watermark={h}")).await?;
+        assert_eq!(tx_seqs(&page)?, [h]);
+        assert!(page["next_cursor"].is_null());
+        assert_eq!(
+            page.as_object_mut().ok_or("page")?.remove("oversize"),
+            (bytes > TX_PAGE_BYTES).then_some(json!(true))
+        );
+        assert_eq!(page.to_string().len(), bytes);
+        let event = &page["items"][0];
+        assert_eq!(event.to_string().len(), bytes - envelope);
+        eprintln!(
+            "Event {} bytes, page {bytes} bytes before flag",
+            event.to_string().len()
+        );
+        original.push(event.clone());
+    }
+    // Real cursor overhead can make an otherwise ordinary Event oversize.
+    // All six must still arrive intact, individually, followed by a small item.
+    let end = tx_sized(&host, 1024).await?;
+    let base = format!("{TX_RUN}?after_seq={start}");
+    let mut url = base.clone();
+    for event in original {
+        let page = tx_page(&host, &url).await?;
+        assert_eq!(page["oversize"], true);
+        assert!(page["items"][0] == event, "event {} changed", event["seq"]);
+        let cursor = page["next_cursor"]
+            .as_str()
+            .ok_or("dropped following Event")?;
+        url = format!("{base}&cursor={cursor}");
+    }
+    let last = tx_page(&host, &url).await?;
+    assert_eq!(tx_seqs(&last)?, [end]);
+    assert!(last["next_cursor"].is_null());
+    assert!(last.get("oversize").is_none());
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+// Keep the original data bytes here: parsing and reserializing would mask
+// differences in field order or escaping between the two transports.
+async fn tx_sse_data(host: &Host, after: i64, count: usize) -> R<Vec<String>> {
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", host.port)).await?;
+    tcp.write_all(&request_bytes(
+        &To::Tcp(host.port),
+        "GET",
+        &format!("/v1/events?after={after}"),
+        Some(&host.token),
+        &[],
+        &[],
+    ))
+    .await?;
+    let mut buf = [0; 8192];
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n = tcp.read(&mut buf).await?;
+            if n == 0 {
+                return Err("SSE ended early".into());
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(reply) = parse(&raw)? {
+                assert_eq!(reply.status, 200);
+                let text = String::from_utf8_lossy(&reply.body);
+                let data: Vec<_> = text
+                    .split("\n\n")
+                    .take_while(|b| !b.is_empty())
+                    .filter_map(|b| {
+                        b.lines()
+                            .find_map(|l| l.strip_prefix("data: "))
+                            .filter(|s| serde_json::from_str::<Value>(s).is_ok())
+                            .map(str::to_owned)
+                    })
+                    .collect();
+                if data.len() >= count {
+                    return Ok(data);
+                }
+            }
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn t10tx_event_page_items_equal_the_sse_events() -> R {
+    use hoh_core::kinds::ProducedEventKind as K;
+    let dir = tempfile::tempdir()?;
+    let host = Host::start(config(dir.path())).await?;
+    seed_runs(&host, dir.path(), &["r1".into()])?;
+    let after = host.store().reader()?.max_seq()?;
+    tx_commit(
+        &host,
+        "pub",
+        Some("r1"),
+        K::PublicMessage,
+        json!({"attempt_id":"r1/a","text":"雪\n\"\\","extra":[1,null,true]}),
+    )
+    .await?;
+    tx_commit(
+        &host,
+        "project",
+        None,
+        K::AdapterError,
+        json!({"error":"audit-only","message":"public"}),
+    )
+    .await?;
+    tx_commit(
+        &host,
+        "agent",
+        Some("r1"),
+        K::AdapterError,
+        json!({"error":"audit-only","attempt_id":"r1/a"}),
+    )
+    .await?;
+    let data = tx_sse_data(&host, after, 3).await?;
+    assert_eq!(data.len(), 3);
+    for (path, ids) in [(TX_RUN, vec![0, 2]), (TX_PROJECT, vec![1])] {
+        let reply = call(
+            &To::Tcp(host.port),
+            "GET",
+            &format!("{path}?after_seq={after}"),
+            &host.token,
+            &[],
+        )
+        .await?;
+        assert_eq!(reply.status, 200, "{path}");
+        conforms(
+            &openapi_schema("/components/schemas/EventPage")?,
+            &reply.json()?,
+        )?;
+        let wire = String::from_utf8(reply.body)?;
+        let expected = ids
+            .iter()
+            .map(|&i: &usize| data[i].as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(wire.contains(&format!("\"items\":[{expected}]")), "{wire}");
+        assert!(!wire.contains("audit-only"));
+        assert!(wire.contains("raw_audit_only"));
+    }
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+// Two fresh projects can have identical Run ids, query, seqs and generation.
+// Neither route may accept the other project's position as its own.
+#[tokio::test]
+async fn t10tx_event_cursor_binds_the_host_project() -> R {
+    use hoh_core::kinds::ProducedEventKind::PublicMessage;
+    let left = tempfile::tempdir()?;
+    let right = tempfile::tempdir()?;
+    let a = Host::start(config(left.path())).await?;
+    let b = Host::start(config(right.path())).await?;
+    assert_ne!(a.project_id, b.project_id);
+    for (host, dir) in [(&a, left.path()), (&b, right.path())] {
+        seed_runs(host, dir, &["r1".into()])?;
+        for (id, run) in [("p", None), ("r", Some("r1"))] {
+            for i in 0..2 {
+                tx_commit(host, &format!("{id}{i}"), run, PublicMessage, json!({})).await?;
+            }
+        }
+    }
+    for scope in [TX_PROJECT, TX_RUN] {
+        let path = format!("{scope}?kinds=public.message&limit=1");
+        let first = tx_page(&a, &path).await?;
+        let other = tx_page(&b, &path).await?;
+        assert_eq!(first["watermark"], other["watermark"]);
+        assert_eq!(tx_seqs(&first)?, tx_seqs(&other)?);
+        let cursor = first["next_cursor"].as_str().ok_or("missing cursor")?;
+        let next = format!("{path}&cursor={cursor}");
+        assert_eq!(tx_seqs(&tx_page(&a, &next).await?)?.len(), 1);
+        tx_bad(&b, &next, "cursor").await?;
+    }
+    assert!(a.shutdown().await);
+    assert!(b.shutdown().await);
+    Ok(())
+}
