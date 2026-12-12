@@ -180,7 +180,8 @@ class Guardian:
         self.lock_fds = fds
         self.hello = msg
         self.runner_cgroup = cgroup_of(int(runner['pid']))
-        self.manifest = lifecycle.Manifest(msg['real_env'], [cgroup_of(os.getpid()), self.runner_cgroup])
+        self.manifest = lifecycle.Manifest(msg['real_env'], [cgroup_of(os.getpid()), self.runner_cgroup],
+                                           msg.get('protected_paths'))
         self.sample_start = time.monotonic()
         me = identity(os.getpid())
         root = scopes.manager_root(me['cgroup'])
@@ -248,6 +249,19 @@ class Guardian:
         return {'ok': True, **self.teardown_ack}
 
     def teardown_worker(self, snapshot, group, deadline):
+        """The group stop and its record. Whatever ends it, teardown_proof is set (M4T03R1-005): an exception after the
+        stop is a failed teardown recorded now, not a teardown the CLI waits for until the segment deadline."""
+        try:
+            self.teardown_pass(snapshot, group, deadline)
+        except Exception as exc:  # noqa: BLE001 -- failure evidence, never a successful teardown claim
+            with self.state_lock:
+                if self.teardown_proof is None:
+                    proof = {'ok': False, 'reason': 'TEARDOWN_WORKER_ERROR', 'steps': {},
+                             'problems': [f'{type(exc).__name__}: {exc}'], **self.teardown_ack, 'finished': now()}
+                    self.record(lambda: write_json(self.state / 'teardown.json', proof))
+                    self.teardown_proof = proof
+
+    def teardown_pass(self, snapshot, group, deadline):
         held = self.cleanup_gate.acquire(blocking=False)
         try:
             if not held:
@@ -258,9 +272,11 @@ class Guardian:
                 except Exception as exc:  # failure evidence, never a successful cleanup claim
                     proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'steps': {}}
         finally:
-            snapshot.close()
-            if held:
-                self.cleanup_gate.release()
+            try:
+                snapshot.close()
+            finally:  # the full cleanup waits for this gate: it is given back whatever close() does (M4T03R1-005)
+                if held:
+                    self.cleanup_gate.release()
         with self.state_lock:
             if self.teardown_cancel.is_set():
                 proof.update(ok=False, reason=(self.trigger or {}).get('reason', 'cleanup_triggered'))
@@ -284,7 +300,8 @@ class Guardian:
             ends = [u.get('stopped_mono') for u in (proof.get('steps') or {}).get('units', []) if u.get('role') == 'slice']
             proof['envelope'] = {'end_mono': ends[-1] if ends else None,
                                  'slices': [{'cgroup': e['cgroup'], 'ended': e['ended']} for e in self.envelopes]}
-            objects = [dict(r, kind=k) for k, rows in described.items() if k != 'protected' for r in rows]
+            objects = [dict(r, kind=k) for k, rows in described.items() if k not in ('protected', 'protected_paths')
+                       for r in rows]
             proof.update(self.teardown_ack, finished=now(), objects=objects, manifest=described,
                          elapsed_s=time.monotonic()-self.teardown_ack['teardown_started_mono'])
             try:

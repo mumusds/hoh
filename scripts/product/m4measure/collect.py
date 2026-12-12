@@ -55,8 +55,10 @@ def subrecord(evidence: Path, name: str, record: dict, raw: list[Path]) -> Path:
     return out
 
 
-def begin(evidence: Path) -> dict:
-    """One execution identity shared by all writers; a copied record is never a record of this run."""
+def begin(evidence: Path, start: bool = False) -> dict:
+    """One execution identity shared by all writers; a copied record is never a record of this run. `start` is the
+    execution's own beginning (`m4measure begin`, cargo-tests.sh): without HOH_M4_EXEC_ID a marker already there is an
+    earlier execution's, never joined (M4T03R1-106); the writers after it meet at the marker it wrote."""
     evidence = Path(evidence)
     evidence.mkdir(parents=True, exist_ok=True)
     marker = evidence / '.m4-run.json'
@@ -66,6 +68,9 @@ def begin(evidence: Path) -> dict:
         run = json.loads(marker.read_text())
         if expected and run['exec_id'] != expected:
             raise CollectError('old execution identity in evidence directory')
+        if start and not expected:
+            raise CollectError('old execution marker in evidence directory: a run without HOH_M4_EXEC_ID starts in a '
+                               'fresh evidence directory')
         return run
     if any((evidence / 'm4').glob('*/record.json')) or any((evidence / 'm4/phases').glob('*.json')) or any((evidence / 'm4/sse').glob('*.json')):
         raise CollectError('old run records without this execution identity')

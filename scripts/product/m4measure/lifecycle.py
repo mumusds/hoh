@@ -308,10 +308,13 @@ def send_child(child: subprocess.Popen, sig) -> str:
 
 
 class Manifest:
-    def __init__(self, real_env: dict, protected: list[str] | tuple = ()):
+    def __init__(self, real_env: dict, protected: list[str] | tuple = (), protected_paths: dict | None = None):
         self.real_env = real_env
         # The cgroups of the guardian and the runner: no registered cgroup may contain them.
         self.protected = [cgroup_path(c) for c in protected if c]
+        # M4T03R1-006: the paths no registered root may be or hold (the wrapper's hello): the checkout, the wrapper's
+        # --out, the evidence directory and the fixture root; nor may a root lie inside one of them but the checkout.
+        self.protected_paths = {k: str(v) for k, v in (protected_paths or {}).items() if v}
         self.processes: list[dict] = []   # {pid, start, role, fd}
         self.cgroups: list[dict] = []     # {path, ino, role}
         self.units: list[dict] = []       # {name, runtime_dir, role}
@@ -329,6 +332,18 @@ class Manifest:
             if c == norm or c.startswith(inner) or (ident is not None and ident in (cgroup_id(a) for a in above)):
                 raise ValueError(f'cgroup {path} contains {c} (the guardian or the runner): it is never registered')
         return norm
+
+    def root_refusal(self, path: str) -> str | None:
+        """Why the registered root `path` must never be removed (M4T03R1-006), or None: it is a protected path or holds
+        one, or it lies inside one other than the checkout (whose target/ holds the tests' scratch roots)."""
+        root = Path(path).resolve()
+        for name, value in sorted(self.protected_paths.items()):
+            guarded = Path(value).resolve()
+            if root == guarded or root in guarded.parents:
+                return f'root {path} is or holds the protected {name} {value}'
+            if name != 'checkout' and guarded in root.parents:
+                return f'root {path} lies inside the protected {name} {value}'
+        return None
 
     def register(self, item: dict) -> dict:
         kind = item.get('kind')
@@ -383,12 +398,20 @@ class Manifest:
             if existing:  # the intent registered before the scope existed, now with its cgroup
                 if existing['cgroup'] and existing['cgroup'] != rec['cgroup']:
                     raise ValueError(f'scope {rec["name"]} already registered with cgroup {existing["cgroup"]}')
+                if existing.get('group') != item.get('group'):
+                    # M4T03R1-004: a row keeps the group of its first registration, none included, so no re-registration
+                    # moves the work scope into the release group past group_snapshot's alias check (or out of it).
+                    raise ValueError(f'scope {rec["name"]}: an object cannot change its registered group '
+                                     f'({existing.get("group")!r} -> {item.get("group")!r})')
                 existing.update({k: v for k, v in rec.items() if v is not None})
                 rec = existing
             else:
                 self.scopes.append(rec)
         elif kind == 'root':
             rec = {'path': str(Path(item['path']).resolve())}
+            refusal = self.root_refusal(rec['path'])
+            if refusal:
+                raise ValueError(f'{refusal}: never registered')
             self.roots.append(rec)
         else:
             raise ValueError(f'unknown registration kind {kind!r}')
@@ -412,7 +435,7 @@ class Manifest:
         if any(overlaps(a['path'], b['path']) for a in cgs if a.get('group') == group
                for b in cgs if b.get('group') != group):
             raise ValueError('cgroup overlaps an object outside the group')
-        m = Manifest(self.real_env, self.protected)
+        m = Manifest(self.real_env, self.protected, self.protected_paths)
         for kind in ('processes', 'cgroups', 'units', 'scopes', 'roots'):
             rows = [dict(r) for r in getattr(self, kind) if r.get('group') == group]
             for r in rows if kind == 'processes' else []:
@@ -431,13 +454,14 @@ class Manifest:
     def describe(self) -> dict:
         strip = lambda rows: [{k: v for k, v in r.items() if k != 'fd'} for r in rows]  # noqa: E731
         return {'processes': strip(self.processes), 'cgroups': strip(self.cgroups), 'units': self.units,
-                'scopes': self.scopes, 'roots': self.roots, 'protected': self.protected}
+                'scopes': self.scopes, 'roots': self.roots, 'protected': self.protected,
+                'protected_paths': self.protected_paths}
 
     @staticmethod
     def restore(real_env: dict, described: dict) -> 'Manifest':
         """A manifest rebuilt from a persisted describe() (the wrapper's own cleanup after its guardian died): every
         process is reopened by pid and start time, so one that ended in between gets no pidfd."""
-        m = Manifest(real_env, described.get('protected', []))
+        m = Manifest(real_env, described.get('protected', []), described.get('protected_paths'))
         for p in described.get('processes', []):
             m.processes.append({**p, 'fd': pidfd_for(int(p['pid']), str(p['start']))})
         m.cgroups = [dict(c) for c in described.get('cgroups', [])]
@@ -699,7 +723,7 @@ class Manifest:
             for r in self.roots:
                 if interrupted():
                     return aborted()
-                removed = remove_root(Path(r['path']))
+                removed = self.remove_registered_root(r['path'])
                 steps['roots'].append({'path': r['path'], 'result': removed})
                 if removed not in ('removed', 'absent'):
                     problems.append(f'root {r["path"]}: {removed}')
@@ -813,6 +837,7 @@ class Manifest:
                         problems.append(f'attempt cgroup {c["path"]} still populated after product cancel')
                 else:
                     action['after'] = state
+                action['ended_mono'] = time.monotonic()  # M4T03R1-008: when `after` was read
                 actions.append(action)
             steps['product_cancel'] = {'result': 'done', 'cgroups': actions}
 
@@ -850,7 +875,8 @@ class Manifest:
                 end.sleep(0.05)
             done = fd is None or ended(fd)
             row = {'pid': p['pid'], 'start': p['start'], 'role': p.get('role', ''), 'signals': signals,
-                   'result': 'ended' if fd is not None and done else ('alive' if not done else 'not_held')}
+                   'result': 'ended' if fd is not None and done else ('alive' if not done else 'not_held'),
+                   'ended_mono': time.monotonic()}  # M4T03R1-008: when `result` was read
             steps['processes'].append(row)
             if not done:
                 problems.append(f'process {row["pid"]} ({row["role"]}) did not end')
@@ -875,7 +901,7 @@ class Manifest:
                 for r in self.roots:
                     if interrupted():
                         return aborted()
-                    removed = remove_root(Path(r['path']))
+                    removed = self.remove_registered_root(r['path'])
                     steps['roots'].append({'path': r['path'], 'result': removed})
                     if removed not in ('removed', 'absent'):
                         problems.append(f'root {r["path"]}: {removed}')
@@ -886,6 +912,12 @@ class Manifest:
             problems.append(f'the group teardown completed {round(verified.late or 0, 3)} s after its deadline')
         return {'ok': not problems, 'problems': problems, 'steps': steps,
                 'elapsed_s': round(time.monotonic() - t0, 3)}
+
+    def remove_registered_root(self, path: str) -> str:
+        """remove_root, unless the root is on a protected path (M4T03R1-006): a row that reached the manifest without
+        registration's check (a manifest persisted before it) is refused here too and kept."""
+        refusal = self.root_refusal(path)
+        return f'refused: {refusal}' if refusal else remove_root(Path(path))
 
     @staticmethod
     def not_loaded(state: dict) -> bool:

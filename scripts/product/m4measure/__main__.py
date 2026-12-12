@@ -310,7 +310,7 @@ def cmd_release(a):
 def cmd_begin(a):
     import collect
     try:
-        collect.begin(evidence_path(a))
+        collect.begin(evidence_path(a), start=True)
         return 0
     except (collect.CollectError, OSError, ValueError) as exc:
         say(f'FAIL: {exc}')

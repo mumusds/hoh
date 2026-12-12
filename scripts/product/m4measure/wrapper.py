@@ -46,6 +46,7 @@ import owned
 from deadline import Deadline, now as clock_now
 
 PKG = Path(__file__).resolve().parent
+CHECKOUT = Path(__file__).resolve().parents[3]  # the checkout this wrapper runs from (M4T03R1-006)
 WORK_S = 3000.0
 CLEANUP_S = 3300.0
 PROOF_S = 30.0
@@ -385,9 +386,15 @@ def exclusive(a, argv: list[str], say) -> int:
         rec['released'] = held.close()  # nothing started: no workload, no guardian
         return finish(1, result='FAIL', reason='DECLARED_BINDING', detail=str(exc))
     reserve = PROOF_S  # C5/component bound only; formal runs require the measured value.
+    # M4T03R1-006: the paths no registered root may be or hold, handed to the guardian in the hello.
+    rec['protected_paths'] = {'checkout': str(CHECKOUT), 'out': str(out.resolve()),
+                              **({'evidence': str(Path(os.environ['HOH_EVIDENCE_DIR']).resolve())}
+                                 if os.environ.get('HOH_EVIDENCE_DIR') else {})}
     if a.formal or getattr(a, 'feasibility', False):
         try:
             ref = phases.reference(Path(a.environment))
+            if isinstance(ref.get('fixture_root'), str) and ref['fixture_root']:
+                rec['protected_paths']['fixture_root'] = ref['fixture_root']
             if a.formal:
                 reserve = ref.get('wrapper_reserve_seconds')
                 if isinstance(reserve, bool) or not isinstance(reserve, int) or not 0 < reserve < CLEANUP_S-WORK_S:
@@ -436,6 +443,7 @@ def measured(a, argv, say, rec, ls, held, exec_id, out, t_start, reserve, declar
                  'locks': {r['lock']: {'path': r['path'], 'dev': r['dev'], 'ino': r['ino']} for r in held.records},
                  'deadlines': deadlines, 'fixture': not ls.gate, 'barrier': a.barrier, 'cpus': a.cpus,
                  'declared_cgroups': declared, 'declared_bindings': rec.get('declared_bindings') or {},
+                 'protected_paths': rec.get('protected_paths') or {},
                  'real_env': {k: real_env[k] for k in ('XDG_RUNTIME_DIR', 'PATH', 'HOME') if k in real_env}}
         reply = client.request(sock, hello, fds=[held.slot_fd, held.measure_fd])
         if not reply.get('ok'):
