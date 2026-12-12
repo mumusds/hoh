@@ -654,22 +654,29 @@ def isolated() -> tuple[dict[str, str], Path]:
 
 
 def case(rec, name: str, scenario: str, run, notes: str, env_overrides: list[str]) -> list[dict]:
-    """Run one case against a fresh fake provider, save it, then run the closure's after_save check.
+    """Run one case against a fresh fake provider, save it, then run the report check the run returned.
 
     FIX1-LIM-1: pi() used to judge the child's isolation report inside the closure, before this save,
-    so a PiIsolationError kept none of that case's frames. The report check is `run.after_save` and
-    runs only after save returns. version() still checks before any case; it records no frames.
-    A check that raises leaves the saved frames in the recording (record_agent then abandon()s the
-    unpublished staging, which keeps them)."""
+    so a PiIsolationError kept none of that case's frames. The check is the optional seventh value of
+    the run's result (LOW16-R-107: passed with the result, not stored on the closure) and runs only
+    after save returns. version() still checks before any case; it records no frames. A check that
+    raises leaves the saved frames in the recording (record_agent then abandon()s the unpublished
+    staging, which keeps them)."""
     provider = FakeProvider(SCENARIOS[scenario])
     try:
-        argv, sent, out, err, rc, how = run(provider.url)
+        outcome = run(provider.url)
     finally:
         provider.close()
+    if len(outcome) == 7:
+        argv, sent, out, err, rc, how, after = outcome
+    elif len(outcome) == 6:
+        argv, sent, out, err, rc, how = outcome
+        after = None
+    else:
+        raise RuntimeError(f'{name}: a case run returned {len(outcome)} values, not 6 or 7')
     extra = {'mode': 'fake-provider', 'env_overrides': env_overrides,
              'provider': {'scenario': scenario, 'answers': SCENARIOS[scenario], 'requests': provider.log}}
     saved = rec.save(name, argv, sent, out, err, rc, notes, extra, stop=how)
-    after = getattr(run, 'after_save', None)
     if after is not None:
         after()
     return saved
@@ -883,12 +890,12 @@ def pi(rec) -> None:
                                    until='agent_settled', timeout=120, env=env)
         # FIX1-LIM-1: case() saves first, then this check. A missing report is still PiIsolationError,
         # after the frames are on disk. version() is unchanged and still checks before any case.
+        # LOW16-R-107: the check is returned with the result, not stored on this closure.
         def after_save():
             record.pi_reports_checked(iso, [])  # ids, no_new_privs, read-only ~/.pi and environment
-        run.after_save = after_save
         shown = ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', '--mode', 'rpc', '--session-dir', '<temp>/pi-sessions',
                  '--provider', 'fake', '--model', 'fake-model']
-        return shown, p.sent, p.out, p.err, p.returncode, how
+        return shown, p.sent, p.out, p.err, p.returncode, how, after_save
 
     def no_key(url: str):
         iso, env = entry.isolation()  # an empty agent dir: no models.json, settings or auth; no key variables
@@ -899,9 +906,8 @@ def pi(rec) -> None:
                                    until='response', timeout=60, env=env)
         def after_save():
             record.pi_reports_checked(iso, [])  # FIX1-LIM-1: after case() saves; same check as run()
-        no_key.after_save = after_save
         return ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', '--mode', 'rpc', '--session-dir', '<temp>/pi-sessions'], \
-            p.sent, p.out, p.err, p.returncode, how
+            p.sent, p.out, p.err, p.returncode, how, after_save
 
     bound = "<C'> (the agent snapshot)" if SNAPSHOT is not None else '~/.pi'
     shown = ['PI_CODING_AGENT_DIR=<fresh task dir> holding only models.json', 'PI_OFFLINE=1', 'PI_SKIP_VERSION_CHECK=1',

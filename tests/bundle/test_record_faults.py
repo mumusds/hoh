@@ -257,7 +257,7 @@ class PiEntry(unittest.TestCase):
             Path(argv[i+2]).write_text(json.dumps(good_report(argv[i+1],argv[i+5:],argv[i+3],argv[i+4])))
             seen['models']=json.loads((Path(seen['spec']['env']['PI_CODING_AGENT_DIR'])/'models.json').read_text())
             return Done(),faults.record.Stopped('exited')
-        with patch.object(faults.record,'pi_session',session):shown,sent,out,err,rc,how=runs[0][1]('http://127.0.0.1:9')
+        with patch.object(faults.record,'pi_session',session):shown,sent,out,err,rc,how,after=runs[0][1]('http://127.0.0.1:9')
         argv=seen['argv'];i=argv.index(faults.record.PI_HELPER);entry=(self.d/'home/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js').resolve()
         self.assertEqual(argv[:i+1],['setpriv','--no-new-privs','--',sys.executable,'-I','-c',faults.record.PI_HELPER])
         self.assertEqual(argv[i+3:],[str((self.d/'node/bin/node').resolve()),str(entry),'--mode','rpc','--session-dir',str(seen['cwd']/'pi-sessions'),'--provider','fake','--model','fake-model'])
@@ -268,14 +268,15 @@ class PiEntry(unittest.TestCase):
         self.assertNotEqual(env['HOME'],os.environ.get('HOME'));self.assertEqual(seen['env']['XDG_RUNTIME_DIR'],'/run/user/1')  # systemd-run still reaches the bus
         self.assertEqual(seen['models']['providers']['fake']['baseUrl'],'http://127.0.0.1:9')
         self.assertEqual(shown[:2],['<node>','<pi-coding-agent>/dist/bundle/cli.js']);self.assertEqual(how,'exited')
+        # LOW16-R-101: the good report's check is the value returned with the run, and it returns.
+        self.assertIsNone(after())
         def no_report(argv,cwd,msgs,until,abort_on=None,timeout=120,env=None,settle=0):return Done(),faults.record.Stopped('exited')
-        # FIX1-LIM-1: the closure returns, and the missing report is PiIsolationError from after_save
-        # (case() runs that only after save). The assertion is not dropped.
+        # FIX1-LIM-1: the closure returns, and the missing report is PiIsolationError from the check
+        # returned with the run (case() runs that only after save). The assertion is not dropped.
         with patch.object(faults.record,'pi_session',no_report):
-            runs[1][1]('http://127.0.0.1:9')
-        after=getattr(runs[1][1],'after_save',None)
-        self.assertIsNotNone(after)
-        with self.assertRaises(faults.record.PiIsolationError):after()
+            missing=runs[1][1]('http://127.0.0.1:9')
+        self.assertEqual(len(missing),7)
+        with self.assertRaises(faults.record.PiIsolationError):missing[6]()
     def test_low16_fix1_lim_1_a_pi_isolation_failure_keeps_the_saved_case_frames(self):
         # FIX1-LIM-1: case() must save this case's frames before the pi report check. A missing
         # report is still PiIsolationError. Both the provider run and the no-key run.
@@ -298,11 +299,23 @@ class PiEntry(unittest.TestCase):
             sent=b'{}\n';out=b'';err=b'';returncode=0
         def no_report(argv,cwd,msgs,until,abort_on=None,timeout=120,env=None,settle=0):
             return Done(),faults.record.Stopped('exited')
+        def good_session(argv,cwd,msgs,until,abort_on=None,timeout=120,env=None,settle=0):
+            i=argv.index(faults.record.PI_HELPER)
+            Path(argv[i+2]).write_text(json.dumps(good_report(argv[i+1],argv[i+5:],argv[i+3],argv[i+4])))
+            return Done(),faults.record.Stopped('exited')
         for index in (0,7):
-            with self.subTest(index=index):
+            with self.subTest(index=index,report='missing'):
                 rec=Rec(self.d/f'fix1-{index}')
                 name,scenario,run,notes,env_overrides=captured[index]
                 with patch.object(faults.record,'pi_session',no_report),self.assertRaises(faults.record.PiIsolationError):
+                    faults.case(rec,name,scenario,run,notes,env_overrides)
+                self.assertEqual(rec.saved,[name])
+                self.assertTrue((rec.dest/name/'stdout.jsonl').is_file())
+            # LOW16-R-101: a good report's check returns, after the frames are saved.
+            with self.subTest(index=index,report='good'):
+                rec=Rec(self.d/f'fix1-good-{index}')
+                name,scenario,run,notes,env_overrides=captured[index]
+                with patch.object(faults.record,'pi_session',good_session):
                     faults.case(rec,name,scenario,run,notes,env_overrides)
                 self.assertEqual(rec.saved,[name])
                 self.assertTrue((rec.dest/name/'stdout.jsonl').is_file())
