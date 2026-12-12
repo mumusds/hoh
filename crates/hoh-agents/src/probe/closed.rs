@@ -964,6 +964,40 @@ mod tests {
     }
 
     #[test]
+    fn test_011_05_low16_s2b3_r351_a_decision_nested_in_a_ref_or_on_item_completed_is_seen() {
+        // S2B3-R-351: a decision member that is not a top-level agentMessage name is still the
+        // decision exec drops when it sits in a reviewed member's $ref definition (MessagePhase)
+        // or on ItemCompletedNotification. An unsupported keyword on that definition leaves the
+        // absence unproved. Computed together so one failure shows all three current verdicts.
+        let mut nested = export("0.166.0");
+        nested["definitions"]["MessagePhase"]["properties"] =
+            json!({"moderation": {"type": "null"}});
+        let (nested_truth, nested_why) = display(&nested);
+        let mut note = export("0.166.0");
+        note["definitions"]["ItemCompletedNotification"]["properties"]["moderation"] =
+            json!({"type": "null"});
+        let (note_truth, note_why) = display(&note);
+        let mut opaque = export("0.166.0");
+        opaque["definitions"]["MessagePhase"]["not"] = json!({});
+        let (opaque_truth, opaque_why) = display(&opaque);
+        assert_eq!(
+            (nested_truth, note_truth, opaque_truth),
+            (Truth::No, Truth::No, Truth::Unknown),
+            "nested={nested_truth:?} {nested_why}; note={note_truth:?} {note_why}; opaque={opaque_truth:?} {opaque_why}"
+        );
+        assert!(
+            nested_why.contains("moderation") && nested_why.contains("MessagePhase"),
+            "{nested_why}"
+        );
+        assert!(
+            note_why.contains("moderation")
+                && (note_why.contains("ItemCompletedNotification")
+                    || note_why.contains("item/completed")),
+            "{note_why}"
+        );
+    }
+
+    #[test]
     fn test_011_05_s2b3_fix2_350_display_decision_absent_reads_only_a_closed_object_variant() {
         // S2B3-R-350: the rule reads the agentMessage variant's `properties` only, so the variant must be an object
         // schema with no keyword but type "object", properties, required (names of its properties) and annotations
