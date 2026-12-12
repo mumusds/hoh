@@ -1175,6 +1175,43 @@ class T10S2TuiJudge(unittest.TestCase):
                 start, detach = self.both(dict(DETACH_CLOCKS), readers)
                 self.assertEqual((start['status'], detach['status']), ('PASS', 'PASS'), (start, detach))
 
+    def test_s2_falsy_or_incomplete_agent_is_observation_invalid_in_start_and_detach(self):
+        # S2A-R-400 (Y02): only an absent or null declaration means no load agent.
+        want = ('FAIL', 'OBSERVATION_INVALID')
+        for agent in ({}, [], False, 0, {'start_time': 8000}):
+            with self.subTest(agent=agent):
+                start, detach = self.both(dict(DETACH_CLOCKS), dict(NO_AGENT, agent=agent))
+                self.assertEqual((self.reason(start), self.reason(detach)), (want, want), (start, detach))
+
+    def test_s2_clock_identity_ignores_extra_metadata(self):
+        # S2A-R-401 (Y06): only (boot_id, time_ns) identifies the clock.
+        clocks = dict(DETACH_CLOCKS, lock_poller=dict(CLOCK, source='readback'))
+        self.assertEqual(tui_judge.clock_check(clocks, NO_AGENT),
+                         derive.result('PASS', sources=['driver', 'lock_poller', 'proxy']))
+
+    def test_s2_empty_clock_fields_are_invalid_even_when_all_clocks_match(self):
+        # S2A-R-401 (Y13): an empty field makes the clock invalid before any comparison with the driver.
+        for field in ('boot_id', 'time_ns'):
+            with self.subTest(field=field):
+                clocks = dict(DETACH_CLOCKS, proxy=dict(CLOCK, **{field: ''}))
+                self.assertEqual(tui_judge.clock_check(clocks, NO_AGENT),
+                                 self.clock_fail(ROUND_SOURCES, invalid=['proxy']))
+        clocks = {name: dict(CLOCK, time_ns='') for name in AGENT_CLOCKS}
+        self.assertEqual(tui_judge.clock_check(clocks, READERS),
+                         self.clock_fail(ROUND_SOURCES + ('agent',), invalid=['agent', 'driver', 'lock_poller', 'proxy']))
+
+    def test_s2_clock_errors_sort_before_the_ten_name_limit_and_cut_at_80(self):
+        # S2A-R-402 (Y04): the last two names received belong at the front of the diagnostic.
+        clocks = dict(DETACH_CLOCKS)
+        clocks.update({f'{k:02d}' + 'x' * 90: {} for k in reversed(range(12))})
+        first_ten = [f'{k:02d}' + 'x' * 78 for k in range(10)]
+        self.assertEqual(tui_judge.clock_check(clocks, NO_AGENT), self.clock_fail(ROUND_SOURCES, invalid=first_ten))
+
+    def test_s2_clock_sources_include_the_optional_equal_agent(self):
+        # S2A-R-402 (Y07): PASS lists every clock carried, even when the round declares no load agent.
+        self.assertEqual(tui_judge.clock_check(AGENT_CLOCKS, NO_AGENT),
+                         derive.result('PASS', sources=['agent', 'driver', 'lock_poller', 'proxy']))
+
     def test_s2_clock_check_tells_absent_null_invalid_and_differs_apart(self):
         # DC-T10S2A-CLOCKS D1, D2: ROUND_CLOCK_SOURCES is the one declaration (DETACH_CLOCK_SOURCES is gone);
         # required_clock_sources adds 'agent' only when the round declares one, whatever keys clocks has; clock_check
