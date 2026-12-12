@@ -1655,10 +1655,11 @@ async fn test_011_05_flake40_sse_reader_decodes_chunk_split_data_line() -> R {
 
 #[tokio::test]
 async fn test_011_05_flake40_sse_reader_drops_incomplete_trailing_event() -> R {
-    // FLAKE-40: an SSE event ends at a blank line; an incomplete trailing event without a blank
-    // line terminator must not be returned to callers.
-    let wire =
-        chunked_wire(&[b"id: 1\ndata: {\"seq\":1}\n\nid: 2\ndata: {\"seq\":2,\"cut\":\"abc"]);
+    // FLAKE-40: an SSE event ends at a blank line; an incomplete trailing event after the replay
+    // mark without a blank line terminator must not be returned to callers.
+    let wire = chunked_wire(&[
+        b"id: 1\ndata: {\"seq\":1}\n\n: upto 1\n\nid: 2\ndata: {\"seq\":2,\"cut\":\"abc",
+    ]);
     let sse = read_sse_stream(&mut std::io::Cursor::new(wire)).await?;
     let events: Vec<Value> = sse
         .lines()
@@ -1667,5 +1668,106 @@ async fn test_011_05_flake40_sse_reader_drops_incomplete_trailing_event() -> R {
         .collect::<Result<_, _>>()?;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["seq"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_011_05_flake40_sse_reader_errors_on_final_chunk_before_replay_mark() -> R {
+    // FLAKE40-R-100: a zero-size final chunk before a complete `: upto <digits>` replay mark must
+    // fail rather than returning a truncated replay as success.
+    let wire = chunked_wire(&[b"id: 1\ndata: {\"seq\":1}\n\n"]);
+    let err = read_sse_stream(&mut std::io::Cursor::new(wire))
+        .await
+        .expect_err("final chunk before replay mark must fail");
+    assert!(
+        err.to_string().contains("replay mark"),
+        "error should name the missing replay mark: {err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_011_05_flake40_sse_reader_errors_on_eof_mid_event_before_replay_mark() -> R {
+    // FLAKE40-R-100: EOF in the middle of an event before the replay mark must fail.
+    let mut wire =
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+            .to_vec();
+    let body = b"id: 1\ndata: {\"seq\":1}\n\nid: 2\ndata: {\"seq\":2,\"cut\":\"abc";
+    wire.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+    wire.extend_from_slice(body);
+    let err = read_sse_stream(&mut std::io::Cursor::new(wire))
+        .await
+        .expect_err("EOF mid-event before replay mark must fail");
+    assert!(
+        err.to_string().contains("replay mark"),
+        "error should name the missing replay mark: {err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_011_05_flake40_sse_reader_ignores_upto_inside_data_line() -> R {
+    // FLAKE40-R-100: `: upto` inside a `data:` line is payload text, not a line-anchored replay
+    // mark; ending after it without a real mark must fail.
+    let wire = chunked_wire(&[b"id: 1\ndata: {\"text\":\": upto 9\"}\n\n"]);
+    let err = read_sse_stream(&mut std::io::Cursor::new(wire))
+        .await
+        .expect_err("`: upto` inside a data line must not satisfy the replay mark");
+    assert!(
+        err.to_string().contains("replay mark"),
+        "error should name the missing replay mark: {err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_011_05_flake40_sse_reader_observes_split_replay_mark_and_all_events_without_eof() -> R
+{
+    // FLAKE40-R-101: with a live-open stream (no EOF, no final chunk), `: upto <digits>` split
+    // across chunks and reads must be matched on decoded bytes and all complete events before it
+    // must be returned.
+    use tokio::io::AsyncWriteExt as _;
+    let (mut writer, mut reader) = tokio::io::duplex(4096);
+    let mut part1 =
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+            .to_vec();
+    let c1 = b"id: 1\ndata: {\"seq\":1,\"text\":\"first\"}\n\n";
+    let c2 = b"id: 2\ndata: {\"seq\":2,\"text\":\"second\"}\n\n: up";
+    let c3 = b"to 2\n\n";
+    for c in [c1.as_slice(), c2.as_slice()] {
+        part1.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+        part1.extend_from_slice(c);
+        part1.extend_from_slice(b"\r\n");
+    }
+    let mut part2 = Vec::new();
+    part2.extend_from_slice(format!("{:x}\r\n", c3.len()).as_bytes());
+    part2.extend_from_slice(c3);
+    part2.extend_from_slice(b"\r\n");
+
+    let feeder = tokio::spawn(async move {
+        writer.write_all(&part1).await?;
+        writer.flush().await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        writer.write_all(&part2).await?;
+        writer.flush().await?;
+        // Keep the writer alive until the reader returns so EOF is never observed.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        std::io::Result::Ok(())
+    });
+
+    let sse = read_sse_stream(&mut reader).await?;
+    feeder.abort();
+    let events: Vec<Value> = sse
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        events.len(),
+        2,
+        "all complete events must be returned: {sse}"
+    );
+    assert_eq!(events[0]["seq"], 1);
+    assert_eq!(events[1]["seq"], 2);
     Ok(())
 }
