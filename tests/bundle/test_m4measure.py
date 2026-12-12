@@ -1365,6 +1365,35 @@ def alive(pid,start):
         f=proc.stat_fields(pid);return f[19]==start and f[0]!='Z'
     except (OSError,IndexError):return False
 
+def proc_state(pid,start):
+    """The /proc state letter of the process (pid, start); None once that process is gone (no pid, or another start)."""
+    try:
+        f=proc.stat_fields(pid)
+    except (OSError,IndexError):return None
+    return f[0] if f[19]==start else None
+
+def outliving(ids,until):
+    """The processes of `ids` (pid, start) still alive, each as (pid, start, its /proc state)."""
+    return [(pid,start,proc_state(pid,start)) for pid,start in ids if alive(pid,start)]
+
+class Outliving(unittest.TestCase):
+    """FLAKE-15 / S4FIX1-NOTE-3: the check after a cleanup's proof waits, up to its bound, for a process whose end lags
+    the proof, and reports one that outlives the bound, with its /proc state, at the bound and not later."""
+    def child(self,argv):
+        p=subprocess.Popen(argv);self.addCleanup(lambda:p.poll() is None and (p.kill(),p.wait()))
+        wait_for(lambda:proc_state(p.pid,locks.start_time(p.pid)) is not None,5,'child')
+        return p,(p.pid,locks.start_time(p.pid))
+    def test_flake15_a_process_whose_exit_lags_the_proof_is_waited_for_within_the_bound(self):
+        p,ident=self.child(['sleep','0.3'])
+        t=time.monotonic();left=outliving([ident],t+5)
+        self.assertEqual(left,[],'a process ending 0.3 s later is waited for, not read once')
+        self.assertLess(time.monotonic()-t,5)
+    def test_flake15_a_process_that_outlives_the_bound_is_reported_with_its_state_at_the_bound(self):
+        p,ident=self.child(['sleep','600'])
+        t=time.monotonic();left=outliving([ident],t+0.5);took=time.monotonic()-t
+        self.assertEqual([x[:2] for x in left],[ident]);self.assertIn(left[0][2],('S','R'),left)
+        self.assertGreaterEqual(took,0.5,'polled until the bound');self.assertLess(took,3,'reported at the bound')
+
 def transient_scope(cgroup):
     """Whether a cgroup path ends in a transient scope systemd-run made for a command without --unit: systemd 256+ names
     it run-p<pid>-i<invocation>.scope, 255 run-r<hex>.scope, older run-u<n>.scope (CI runners lag this machine)."""
@@ -1488,7 +1517,7 @@ class Cleanup(unittest.TestCase):
         send=lifecycle.send_child(g.child,signal.SIGKILL);g.child.wait(timeout=10)
         self.assertEqual(send,'signalled');self.assertTrue(all(alive(*i) for i in ids))
         t=time.monotonic();r=self.m.cleanup(time.monotonic()+10)
-        self.assertTrue(r['ok'],r);self.assertFalse(any(alive(*i) for i in ids),ids);self.assertLess(time.monotonic()-t,8)
+        self.assertTrue(r['ok'],r);self.assertEqual(outliving(ids,t+8),[],ids);self.assertLess(time.monotonic()-t,8)
         row=r['steps']['scopes'][0];self.assertIn(row['result'],('removed','empty'),row)
         self.assertEqual(row['actions'][0]['SIGTERM']['signalled'],2,row);self.assertEqual(row['actions'][1],{'cgroup.kill':'killed'},row)
     @unittest.skipUnless(os.environ.get('XDG_RUNTIME_DIR') and Path(os.environ.get('XDG_RUNTIME_DIR',''),'systemd/private').exists() or os.environ.get('CI'),
