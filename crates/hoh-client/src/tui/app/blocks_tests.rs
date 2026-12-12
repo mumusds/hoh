@@ -1593,6 +1593,7 @@ mod fix2;
 mod fix3;
 
 mod fix4;
+mod fix5;
 
 #[test]
 fn s5a_rebase_block_chrome_uses_icons_without_rewriting_public_text() {
