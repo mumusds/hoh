@@ -111,11 +111,14 @@ class Guardian:
                 return {'ok': False, 'error': 'cleanup started: nothing more is registered'}
             if (msg.get('item') or {}).get('kind') == 'slice':
                 return self.register_envelope(msg['item'])
+            # M4T03R1-009: a group unit's registration asks its manager here, in the serve loop (up to SYSTEMCTL_S); the
+            # loop's span in it is recorded, so a sampling gap it caused (observation_gap) is matched to it.
+            began = time.monotonic()
             try:
                 rec = self.manifest.register(msg['item'])
             except (ValueError, KeyError) as exc:
                 return {'ok': False, 'error': str(exc)}
-            self.log('register', item=rec)
+            self.log('register', item=rec, serve_loop_mono=[began, time.monotonic()])
             if not self.persist_soon():  # C5FIX-357: kept and cleaned up here, but acknowledged only once durable
                 return {'ok': False, 'error': 'registered here, but the manifest could not be persisted (retried; this '
                                               'guardian ends it at its cleanup)'}
