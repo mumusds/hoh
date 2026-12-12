@@ -59,9 +59,11 @@ pub const UNRECOGNISED: &str = "final_answer_display_unrecognised";
 const ID_NOT_SHOWN: &str = "(id not shown)";
 /// The holding family's id, which the unrecognised decision's diagnostic names in its body.
 const HELD_FAMILY: &str = "codex-app-server-v2";
-/// DC-S2C-SEQ: the aggregated diagnostics of the product's exceptional paths that write a gap with the same activity
-/// on the frames they count (reject's, `id_reused`'s, the restricted stream's `taint_for`; a block already tainted
-/// gets none, which is why the guard's own verdict, [`guard_of`], decides `unreviewed_native_shape`).
+/// DC-S2C-SEQ: exceptional paths that write a gap on frames they count. `unreviewed_native_shape` is decided by
+/// [`guard_of`] (a tainted block's later frame has no gap). `final_answer_item_id_reused` is counted per frame
+/// ([`Log::reused_offsets`]: `record_unmapped` counts every reused frame, while `taint_for` writes a gap only the
+/// first time a block is tainted — S2C2-FIX1-GUARD-RR). `streamed_answer_display_restricted` stays first-or-gap: a
+/// block already tainted is not recorded again, so the product and the gap agree.
 const GAPPED: [&str; 3] = [
     "unreviewed_native_shape",
     "final_answer_item_id_reused",
@@ -196,8 +198,12 @@ pub struct Frame {
     /// phase label the product's `hold::class_of` gives it: an agentMessage item/started by its `phase` ([`phase_label`]),
     /// an agentMessage delta (`unstarted`). A streamed (commentary, partial_answer) message opens nothing.
     pub opens: Option<(String, &'static str)>,
-    /// DC-S2C-HELD's extension: every string value inside an agentMessage completion's `moderation` member, which the
-    /// unrecognised decision's diagnostic must not carry.
+    /// The product's `hold::class_of` of an agentMessage `item/started`, kept after [`Log::new`] clears `opens` on a
+    /// later frame that names the same id (the reuse state machine reads it; S2C2-FIX1-GUARD-RR).
+    pub hold_class: Option<hoh_agents::public_stream::hold::Hold>,
+    /// DC-S2C-HELD's extension: every string, number and boolean leaf inside an agentMessage completion's
+    /// `moderation` member. The unrecognised decision's diagnostic must not carry one, except the exact words
+    /// `show`, `hide` and `block` (S2C2-FIX1-MEMBER).
     pub moderation_values: Vec<String>,
 }
 impl Frame {
@@ -217,6 +223,7 @@ impl Frame {
             unmapped_activity: false,
             names: None,
             opens: None,
+            hold_class: None,
             moderation_values: Vec::new(),
         }
     }
@@ -498,7 +505,10 @@ impl Log {
     /// revision (`rev <decimal>`) and `<id>`, and contains no string value of the frame's `moderation` member other than
     /// `block` (HoH's own treatment of an unrecognised decision, which the body names: the doc's 无类别拦截通知). That it
     /// comes with the same message's uncategorised `final_answer_blocked` notice, once, is judged over the attempt's parts
-    /// (judge.rs `unrecognised_pairs`).
+    /// (judge.rs `unrecognised_pairs`). A leaf of `moderation` (string, number or boolean; null skipped) must not
+    /// appear in the body, except the exact words `show`, `hide` and `block` (the product's own why names those
+    /// paths, and the body names the treatment `block`). A digit-only leaf is sought in the body with each
+    /// `rev <decimal>` token removed, so the mapping revision is not read as a copied version.
     fn unrecognised_holds(&self, p: &Part, f: &Frame) -> bool {
         let Some(item) = f.names.as_deref() else {
             return false;
@@ -524,10 +534,7 @@ impl Log {
             && p.text.contains(HELD_FAMILY)
             && revision
             && p.text.contains(shown)
-            && !f
-                .moderation_values
-                .iter()
-                .any(|v| !v.is_empty() && v != "block" && p.text.contains(v.as_str()))
+            && !leaks_member(&f.moderation_values, &p.text)
     }
     /// DC-S2C-SEQ: the offsets, in raw order, of the frames of kind `kind` the product counts in the aggregated
     /// diagnostic `activity` (`diagnostic/<activity>/<kind>/first|summary/<count>`), by this table and the attempt's
@@ -537,8 +544,9 @@ impl Log {
     /// frame the guard rejects (`guard`: [`guard_of`] the granted family) that carries no gap of a reused id (that check
     /// comes first); `private_or_unmapped_native_frame` every frame the guard reports only as unreviewed by its family,
     /// and every frame it passes that the table maps to nothing (no item, usage or activity), that registers no held
-    /// message, and that carries no gap of an exceptional path; the other exceptional paths' activities ([`GAPPED`])
-    /// the frames carrying their gap and their first entry's.
+    /// message, and that carries no gap of an exceptional path; `final_answer_item_id_reused` every frame the product's
+    /// reuse state machine refuses ([`Self::reused_offsets`], per frame, including one whose block was already
+    /// tainted and so has no gap); the other [`GAPPED`] activities the frames carrying their gap and their first entry's.
     pub fn counted(
         &self,
         activity: &str,
@@ -559,6 +567,11 @@ impl Log {
             .iter()
             .find(|p| p.kind == "public.diagnostic" && p.native_item_id == first)
             .and_then(|p| p.received_offset);
+        // S2C2-FIX1-GUARD-RR: reuse is counted by the product's state machine, not by the first entry or a gap.
+        // A second rejected frame of an already-tainted block has no gap and would otherwise fail closed.
+        if activity == "final_answer_item_id_reused" && self.family == Family::CodexHeld {
+            return self.reused_offsets(kind);
+        }
         let held = self.family == Family::CodexHeld;
         let opened: BTreeSet<&str> = self
             .frames
@@ -607,6 +620,97 @@ impl Log {
             })
             .map(|f| f.offset)
             .collect()
+    }
+    /// Offsets of frames of `kind` that `hold::reuse` refuses, walked in raw order over every frame including ones
+    /// the judge's dedup marks suppressed. The product inserts a digest into its processed set only for a frame it
+    /// maps, so two identical frames that were both refused are both counted; a duplicate of a mapped frame is not.
+    /// The digest is this table's `dedup_key` (`method` + params), which is the preimage of the product's digest, so
+    /// equality matches without rebuilding a frame value. State updates that the product applies only after a mapped
+    /// return (the first agentMessage class, an unstarted delta, `item/completed` terminal, `turn/completed`
+    /// withholding) are applied here the same way. `hold::reuse` is not called: a reconstructed value is not the frame.
+    fn reused_offsets(&self, kind: &str) -> Vec<u64> {
+        use hoh_agents::public_stream::hold::{self, Hold};
+        let mut ids: std::collections::BTreeMap<String, Hold> = std::collections::BTreeMap::new();
+        let mut processed: BTreeSet<String> = BTreeSet::new();
+        let mut out = Vec::new();
+        for f in &self.frames {
+            if f.unread.is_some() {
+                continue;
+            }
+            if f.native_kind == "turn/completed" {
+                for hold in ids.values_mut() {
+                    if matches!(hold, Hold::Held(_)) {
+                        *hold = Hold::Done;
+                    }
+                }
+                continue;
+            }
+            let Some(id) = f.names.as_deref() else {
+                continue;
+            };
+            let started =
+                f.native_kind == "item/started" || f.native_kind.starts_with("item/started/");
+            let completed =
+                f.native_kind == "item/completed" || f.native_kind.starts_with("item/completed/");
+            let delta = f.native_kind == "item/agentMessage/delta";
+            if !started && !completed && !delta {
+                continue;
+            }
+            let message =
+                delta || f.hold_class.is_some() || f.native_kind.ends_with("/agentMessage");
+            let digest = (started || completed)
+                .then(|| f.dedup_key.clone())
+                .flatten();
+            let verdict = match ids.get(id).copied() {
+                Some(Hold::Completed) if digest.as_ref().is_some_and(|d| processed.contains(d)) => {
+                    hold::Reuse::Repeated
+                }
+                Some(Hold::Completed) => hold::Reuse::Reused,
+                Some(Hold::Other) if message => hold::Reuse::Reused,
+                Some(Hold::Other) if started => hold::Reuse::Repeated,
+                Some(Hold::Streamed | Hold::Held(_) | Hold::Done) if !message => {
+                    hold::Reuse::Reused
+                }
+                Some(Hold::Streamed) if started => {
+                    if f.hold_class == Some(Hold::Streamed) {
+                        hold::Reuse::Repeated
+                    } else {
+                        ids.insert(id.to_owned(), Hold::Completed);
+                        hold::Reuse::Reused
+                    }
+                }
+                Some(Hold::Held(_) | Hold::Done) if started => hold::Reuse::Repeated,
+                Some(_) => hold::Reuse::Mapped,
+                None => {
+                    if started && !message {
+                        ids.insert(id.to_owned(), Hold::Other);
+                    }
+                    hold::Reuse::Mapped
+                }
+            };
+            if let (hold::Reuse::Mapped, Some(digest)) = (verdict, digest) {
+                processed.insert(digest);
+            }
+            if verdict == hold::Reuse::Reused && f.native_kind == kind {
+                out.push(f.offset);
+            }
+            if verdict != hold::Reuse::Mapped {
+                continue;
+            }
+            if started && message && !ids.contains_key(id) {
+                ids.insert(
+                    id.to_owned(),
+                    f.hold_class.unwrap_or(Hold::Held("phase_missing")),
+                );
+            }
+            if delta {
+                ids.entry(id.to_owned()).or_insert(Hold::Held("unstarted"));
+            }
+            if completed {
+                ids.insert(id.to_owned(), Hold::Completed);
+            }
+        }
+        out
     }
     pub fn ended(&self, p: &Part) -> bool {
         if !self.identity_holds(p) {
@@ -669,14 +773,51 @@ fn phase_label(item: &Value) -> Option<&'static str> {
         Some(_) => Some("phase_unknown"),
     }
 }
-/// Every string value at any depth of `v`.
-fn string_values(v: &Value, out: &mut Vec<String>) {
+/// Every string, number and boolean leaf of `v` (null skipped). Numbers and bools use their JSON rendering.
+fn leaf_values(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::String(s) => out.push(s.clone()),
-        Value::Array(items) => items.iter().for_each(|i| string_values(i, out)),
-        Value::Object(members) => members.values().for_each(|m| string_values(m, out)),
-        _ => {}
+        Value::Number(n) => out.push(n.to_string()),
+        Value::Bool(b) => out.push(b.to_string()),
+        Value::Array(items) => items.iter().for_each(|i| leaf_values(i, out)),
+        Value::Object(members) => members.values().for_each(|m| leaf_values(m, out)),
+        Value::Null => {}
     }
+}
+/// True when a moderation leaf other than the exact words `show`, `hide` and `block` appears in `body`.
+/// A digit-only leaf is sought after each `rev <decimal>` token is removed (the mapping revision). A body that
+/// copies a version equal to that revision and nothing else is not distinguished from the revision itself.
+fn leaks_member(values: &[String], body: &str) -> bool {
+    let scrubbed = scrub_revision(body);
+    values.iter().any(|v| {
+        if v.is_empty() || matches!(v.as_str(), "show" | "hide" | "block") {
+            return false;
+        }
+        let hay = if v.bytes().all(|b| b.is_ascii_digit()) {
+            scrubbed.as_str()
+        } else {
+            body
+        };
+        hay.contains(v.as_str())
+    })
+}
+fn scrub_revision(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(i) = rest.find("rev ") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + "rev ".len()..];
+        // A revision token is ASCII digits, so the char count is the byte length.
+        let n = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if n > 0 {
+            rest = &after[n..];
+        } else {
+            out.push_str("rev ");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 pub fn decimal(s: &str) -> Option<u64> {
     let n = s.parse::<u64>().ok()?;
@@ -743,6 +884,7 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
         unmapped_activity: true,
         names: None,
         opens: None,
+        hold_class: None,
         moderation_values: Vec::new(),
     };
     let receive = format!("receive/{offset}");
@@ -884,9 +1026,10 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
                     out.names = Some(native.into());
                     if kind == "item/started" && ty == "agentMessage" {
                         out.opens = phase_label(it).map(|label| (native.into(), label));
+                        out.hold_class = Some(hoh_agents::public_stream::hold::class_of(it));
                     }
                     if done && ty == "agentMessage" {
-                        string_values(&it["moderation"], &mut out.moderation_values);
+                        leaf_values(&it["moderation"], &mut out.moderation_values);
                     }
                 }
                 if matches!(ty, "agentMessage" | "agent_message") {

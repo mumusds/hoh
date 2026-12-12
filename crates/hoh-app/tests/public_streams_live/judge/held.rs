@@ -857,3 +857,104 @@ fn s2c4_judge_refuses_a_withheld_gap_that_names_another_registration() {
         );
     }
 }
+
+/// S2C2-FIX1-GUARD-RR: a tainted block's second reused frame of the same kind has no second gap.
+/// The product still counts it (`record_unmapped` once per frame). Two non-identical
+/// `item/started` tool frames after the id is terminal: the summary count is 2 and the judge
+/// accepts the product's parts.
+#[test]
+fn low19_guard_rr_a_tainted_blocks_second_reused_frame_is_counted() {
+    let tool = |command: &str| {
+        json!({"type": "commandExecution", "id": "ans", "command": command, "cwd": "/w",
+            "processId": null, "source": "agent", "status": "completed", "commandActions": [],
+            "aggregatedOutput": command, "exitCode": 0, "durationMs": 3, "startedAtMs": 1,
+            "completedAtMs": 2})
+    };
+    let mut frames = answer("ans", Some(hide()));
+    for command in ["cat notes-a.txt", "cat notes-b.txt"] {
+        frames.push(
+            json!({"method": "item/started", "params": {"threadId": "t", "turnId": "r",
+            "startedAtMs": 1, "item": tool(command)}, "emittedAtMs": 1}),
+        );
+    }
+    let raw = raw_of(&frames);
+    let parts = v2(&raw, false);
+    let summary = "diagnostic/final_answer_item_id_reused/item/started/commandExecution/summary/2";
+    assert!(
+        parts.iter().any(|p| p.native_item_id == summary),
+        "the product counts both reused frames: {parts:#?}"
+    );
+    // answer() is four frames (0..3); the two tool item/started frames are offsets 4 and 5.
+    // The only reuse gap is at 4. First-or-gap therefore counts one frame.
+    let log = super::native::Log::new(super::native::Family::CodexHeld, &raw);
+    let guard = super::native::guard_of(V2, &raw).expect("guard");
+    let stream: Vec<&Part> = parts.iter().collect();
+    let counted = log.counted(
+        "final_answer_item_id_reused",
+        "item/started/commandExecution",
+        &stream,
+        &guard,
+    );
+    assert_eq!(
+        counted,
+        vec![4, 5],
+        "a tainted block's second reused frame is still counted by the product"
+    );
+    assert_eq!(
+        seq_follows_raw_order_by(&parts, &[V2], |_| &raw),
+        Ok(()),
+        "the judge accepts the product's summary of both reused frames"
+    );
+}
+
+/// S2C2-FIX1-MEMBER: the unrecognised diagnostic's body may name the path words `show`, `hide` and
+/// `block` (the product's own why, and the treatment word) and must still carry no other member
+/// value, including a boolean or a number. The `(id not shown)` id is the one the product writes
+/// when the item id is not a safe discriminant.
+#[test]
+fn low19_member_an_unrecognised_show_variant_and_a_bool_leaf_follow_the_body_rule() {
+    // The boolean leaf is asserted first: a body that copies `true` is accepted while only string
+    // leaves are read.
+    let plain = raw_of(&unrecognised(json!({"moderated": true})));
+    let parts = v2(&plain, false);
+    let d = parts
+        .iter()
+        .find(|p| p.native_item_id == "diagnostic/final_answer_display_unrecognised/ans")
+        .expect("the product's diagnostic")
+        .clone();
+    let mut carried = parts.clone();
+    let body = carried.iter_mut().find(|p| p.seq == d.seq).expect("body");
+    body.text.push_str(" true");
+    assert!(
+        refused(&carried, &plain, &[V2]),
+        "a body carrying the boolean member true was accepted"
+    );
+    let show = json!({"moderated": true, "display": {"mode": "show", "version": 1,
+        "trustedContacts": "check", "extra": "S2C2_SHOW_EXTRA"}});
+    let raw = raw_of(&unrecognised(show));
+    let parts = v2(&raw, false);
+    assert_eq!(
+        judged(&parts, &raw, &[V2]),
+        Vec::<String>::new(),
+        "the product's show-variant why is not a copied member value: {parts:#?}"
+    );
+}
+
+/// S2C2-FIX1-MEMBER: an item id the product cannot show (`safe_discriminant` rejects a longer id)
+/// is written as `(id not shown)`. The judge accepts that product diagnostic.
+#[test]
+fn low19_member_the_product_writes_id_not_shown_for_an_unsafe_item_id() {
+    let id = "a".repeat(129);
+    let raw = raw_of(&answer(&id, Some(json!({"moderated": true}))));
+    let parts = v2(&raw, false);
+    let want = "diagnostic/final_answer_display_unrecognised/(id not shown)";
+    assert!(
+        parts.iter().any(|p| p.native_item_id == want),
+        "the product did not write {want}: {parts:#?}"
+    );
+    assert_eq!(
+        judged(&parts, &raw, &[V2]),
+        Vec::<String>::new(),
+        "the judge refused the product's (id not shown) diagnostic"
+    );
+}
