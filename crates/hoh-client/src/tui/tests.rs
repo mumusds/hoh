@@ -9096,7 +9096,7 @@ fn s5_a_failure_refuses_the_submission_it_names() {
 
 /// The palette rows the S5 registry must give, in order, written from CR-028 §4 and CTO Q13/Q14
 /// (the first five keep ADR-041 decision 2's order), not read from the registry.
-const S5_PALETTE: [&str; 30] = [
+const S5_PALETTE: [&str; 31] = [
     "工作区",
     "团队",
     "聚焦",
@@ -9126,6 +9126,8 @@ const S5_PALETTE: [&str; 30] = [
     "下一处",
     "上一处",
     "重试",
+    // M4-T08 S3b (CTO ruling G2): `/resume`'s run selector from the palette, before the reconnect row.
+    "附着 Run /resume",
     // M4-T05 S5a-2 (lead ruling Q2): the stale connection's reconnect, before the Timeline row.
     "重新连接",
     "Timeline 时间线",
@@ -9164,8 +9166,9 @@ fn s5_row_of(action: super::actions::Action) -> usize {
         Action::BlockNext => 25,
         Action::BlockPrev => 26,
         Action::BlockRetry => 27,
-        Action::Reconnect => 28,
-        Action::Timeline => 29,
+        Action::Resume => 28,
+        Action::Reconnect => 29,
+        Action::Timeline => 30,
     }
 }
 

@@ -868,6 +868,11 @@ const PALETTE_EFFECTS: &[(&str, &str, &str)] = &[
         "the block's rows, expanded, layers, fullscreen, copy records, and load state",
     ),
     (
+        "resume",
+        "a run attached, a run not ended listed, draft 甲, no selector",
+        "run selector and draft",
+    ),
+    (
         "connection.reconnect",
         "connection stale (403)",
         "reconnect_pending",
@@ -1019,6 +1024,7 @@ fn expected_work(action: Action) -> Vec<String> {
         | Action::BlockFullscreen
         | Action::BlockNext
         | Action::BlockPrev
+        | Action::Resume
         | Action::Timeline => Vec::new(),
     }
 }
@@ -1140,6 +1146,19 @@ fn prepare_effect(app: &mut App, action: Action) {
                 "the fixture must fold the failed task block with its 读取失败 marker"
             );
         }
+        Action::Resume => {
+            // CTO ruling G2: the row opens `/resume`'s selector over the runs not ended, the draft untouched.
+            app.attach("R-resume-a", "RUNNING");
+            app.list(&[
+                resume_listed("R-resume-a", "RUNNING", "2026-11-01T00:00:00Z"),
+                resume_listed("R-resume-b", "INCOMPLETE", "2026-11-02T00:00:00Z"),
+            ]);
+            typed(app, "甲");
+            assert!(
+                app.picker.is_none() && app.editor_text() == "甲",
+                "the fixture must hold the draft with no selector open"
+            );
+        }
         Action::Reconnect => {
             app.set_connection(Some("403"));
             assert!(
@@ -1252,6 +1271,12 @@ fn effect_observable(app: &App, action: Action) -> String {
             app.blocks.fullscreen(),
             app.blocks.copy_records(),
             retry_load_word(app)
+        ),
+        Action::Resume => format!(
+            "picker={} layer={} draft={:?}",
+            app.picker.is_some(),
+            app.stack.contains(&Layer::RunPicker),
+            app.editor_text()
         ),
         Action::Reconnect => format!("reconnect_pending={}", app.reconnect_pending),
         Action::Timeline => format!(
@@ -1372,6 +1397,14 @@ fn test_016_02_every_default_action_is_reachable_from_the_palette() {
                     && app.blocks.copy_records() == 0
                     && retry_load_is(&app, "resolving")
             }
+            Action::Resume => {
+                app.stack.contains(&Layer::RunPicker)
+                    && app.editor_text() == "甲"
+                    && app.picker.as_ref().is_some_and(|picker| {
+                        !picker.leaves && picker.runs.iter().any(|run| run.run_id == "R-resume-b")
+                    })
+                    && screen(&app, 120, 40).join("\n").contains("选择 Run")
+            }
             Action::Reconnect => app.reconnect_pending,
         };
         if !ran {
@@ -1392,6 +1425,14 @@ fn test_016_02_every_default_action_is_reachable_from_the_palette() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A run as list_runs gives it (docs/adr/ADR-031.md decision 13).
+fn resume_listed(run_id: &str, state: &str, created_at: &str) -> serde_json::Value {
+    serde_json::json!({
+        "run_id": run_id, "state": state, "label": state, "mode": "AUTO", "revision": 1,
+        "resume_state": null, "blocked_reason": null, "created_at": created_at, "goal": null,
+    })
 }
 
 fn drawer_refused(app: &App, kind: DrawerKind) -> bool {

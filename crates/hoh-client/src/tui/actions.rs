@@ -42,6 +42,7 @@ pub(crate) enum Action {
     BlockNext,
     BlockPrev,
     BlockRetry,
+    Resume,
     Reconnect,
     Timeline,
 }
@@ -75,6 +76,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     Action::BlockNext,
     Action::BlockPrev,
     Action::BlockRetry,
+    Action::Resume,
     Action::Reconnect,
     Action::Timeline,
 ];
@@ -146,6 +148,9 @@ impl Action {
             Self::BlockNext => ("list.next", "下一处", Scope::List, &[(Scope::List, "n")]),
             Self::BlockPrev => ("list.prev", "上一处", Scope::List, &[(Scope::List, "N")]),
             Self::BlockRetry => ("list.retry", "重试", Scope::List, &[]),
+            // M4-T08 S3b, CTO ruling G2: `/resume`'s run selector without the command line, so the draft stays; a
+            // palette row, no default key, before the two rows the tests keep last (reconnect, then Timeline).
+            Self::Resume => ("resume", "附着 Run /resume", Scope::Global, &[]),
             // M4-T05 S5a-2, lead ruling Q2: the stale connection's only way back; a palette row, no default key.
             Self::Reconnect => ("connection.reconnect", "重新连接", Scope::Global, &[]),
             Self::FocusNext => (

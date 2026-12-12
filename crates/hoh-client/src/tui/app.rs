@@ -2416,6 +2416,14 @@ impl App {
         self.stack.retain(|open| *open != layer);
     }
 
+    /// `/resume`'s selector of the runs not ended for the submission `id`: Esc closes it, Enter attaches the run chosen.
+    /// The slash command and the palette's `resume` row (CTO ruling G2) open it the same way; neither edits the draft.
+    fn open_resume(&mut self, id: &str) {
+        if !self.open_picker(false, Some(id.to_owned())) {
+            self.outcome(id, Outcome::error("没有可附着的 Run", "没有可附着的 Run。"));
+        }
+    }
+
     /// Open attach's selector (docs/adr/ADR-031.md decision 12): Esc leaves the shell.
     pub fn pick(&mut self) {
         if !self.open_picker(true, None) {
@@ -4850,14 +4858,7 @@ impl App {
             "/plan" => self.choose_mode(&id, "PLAN"),
             "/build" => self.choose_mode(&id, "BUILD"),
             "/auto" => self.choose_mode(&id, "AUTO"),
-            "/resume" => {
-                if !self.open_picker(false, Some(id.clone())) {
-                    self.outcome(
-                        &id,
-                        Outcome::error("没有可附着的 Run", "没有可附着的 Run。"),
-                    );
-                }
-            }
+            "/resume" => self.open_resume(&id),
             "/status" | "/help" | "/team" | "/model" => self.information(&id, command),
             _ if command.split_whitespace().next() == Some("/statusline") => {
                 self.apply_statusline_command(&id, command);
@@ -5763,6 +5764,10 @@ impl App {
             Action::BlockNext => self.blocks.next_match(true),
             Action::BlockPrev => self.blocks.next_match(false),
             Action::BlockRetry => self.blocks.retry(),
+            Action::Resume => {
+                let id = self.open_exchange("/resume");
+                self.open_resume(&id);
+            }
             Action::Reconnect => self.reconnect_pending = true,
             Action::Help => {
                 let id = self.open_exchange("/help");
