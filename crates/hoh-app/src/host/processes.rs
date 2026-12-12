@@ -1188,6 +1188,11 @@ mod dumpable_scan {
             "DC-FLAKE35's decoys and an attempt's own non-dumpable orphan, each test holding the binary-wide lock \
              (DCF35R-403) and ending them by pid and start time (DCF35R-606)",
         ),
+        (
+            "hoh-app/tests/public_streams_live/observe.rs",
+            "DC-S2D1-PROCREAD's non-dumpable fixtures (S2D1-R-300, R-401, the leak and leftover tests), each holding \
+             observe::LOOKS exclusively while it lives and ended by closing its stdin and waiting",
+        ),
     ];
 
     fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
