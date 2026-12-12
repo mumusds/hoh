@@ -295,7 +295,9 @@ pub(super) fn facts(table: &Table, notifications: &Value, work: &Work) -> Schema
         .filter_map(|id| table.family(id))
         .map(|family| (family.id.clone(), compare(family, notifications, work)))
         .collect();
-    let display = displays(table, |rule| display_decision(rule, &index));
+    let display = displays(table, |rule| {
+        display_decision(rule, &index, notifications, work)
+    });
     SchemaFacts {
         hits,
         closed,
@@ -330,9 +332,19 @@ fn displays(
 /// `rule.thread_item_type`, read only from a closed object variant ([`Index::members_of`], S2B3-R-350, DC-S2BP-CLOSED:
 /// any keyword that could add or allow a member the rule does not read leaves it unknown). A decision member present: no (the transport
 /// drops a decision the implementation makes); otherwise a member outside the reviewed ones, or no single such
-/// variant: unknown; only reviewed members: yes. The members are compared by name only; what a reviewed member's
-/// definition holds is the App Server's `schema_closed`.
-fn display_decision(rule: &DisplayDecision, index: &Index) -> (Truth, String) {
+/// variant: unknown. Only reviewed members would be yes, and then only when no decision member is a property name
+/// anywhere in those members' normalised subgraphs or on the one `item/completed` notification (S2B3-R-351: a `$ref`
+/// is followed, so a decision nested in `MessagePhase` or on `ItemCompletedNotification` is seen). A schema that
+/// walk cannot normalise, an unresolved reference, or several `item/completed` branches is unknown: absence is not
+/// proved. A missing `item/completed` branch is not a decision. Nested property names that are not decision members
+/// are not unreviewed here; that comparison stays the App Server's `schema_closed`. Compared values (defaults,
+/// enums) are not walked.
+fn display_decision(
+    rule: &DisplayDecision,
+    index: &Index,
+    file: &Value,
+    work: &Work,
+) -> (Truth, String) {
     let item = &rule.thread_item_type;
     let variants = match index.members_of(item) {
         Some(Ok(variants)) => variants,
@@ -378,12 +390,154 @@ fn display_decision(rule: &DisplayDecision, index: &Index) -> (Truth, String) {
             ),
         );
     }
+    match nested_display_decision(rule, properties, index, file, work) {
+        Err(why) => {
+            return (
+                Truth::Unknown,
+                format!("ThreadItem {item}'s reviewed subgraph was not read: {why}"),
+            );
+        }
+        Ok(Some((decision, path))) => {
+            return (
+                Truth::No,
+                format!(
+                    "ThreadItem {item} carries the final-answer display decision {decision:?} nested at {path}, which codex exec drops ({}): \
+                     a hidden or blocked answer's text would be published",
+                    rule.evidence
+                ),
+            );
+        }
+        Ok(None) => {}
+    }
     (
         Truth::Yes,
         format!(
             "ThreadItem {item} has only reviewed members {members:?}: no display decision to drop"
         ),
     )
+}
+
+/// S2B3-R-351, only on the path that would otherwise be yes: a decision member as a property name inside a reviewed
+/// member's normalised schema (references followed) or inside the one `item/completed` branch. `Ok(None)` when none is
+/// there. `Err` when the walk cannot normalise a schema it has to read.
+fn nested_display_decision(
+    rule: &DisplayDecision,
+    properties: &Map<String, Value>,
+    index: &Index,
+    file: &Value,
+    work: &Work,
+) -> Result<Option<(String, String)>, String> {
+    let decisions: BTreeSet<&str> = rule.decision_members.iter().map(String::as_str).collect();
+    let mut seen = BTreeSet::new();
+    for (name, schema) in properties {
+        if let Some(found) = scan_schema(schema, name, &decisions, file, &mut seen, work)? {
+            return Ok(Some(found));
+        }
+    }
+    match index.methods.get("item/completed").map(Vec::as_slice) {
+        None => {}
+        Some([branch]) => {
+            if let Some(found) =
+                scan_schema(branch, "item/completed", &decisions, file, &mut seen, work)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        Some(branches) => {
+            return Err(format!(
+                "ServerNotification.json lists item/completed in {} branches",
+                branches.len()
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// `schema` normalised once, then [`walk_normalised`].
+fn scan_schema(
+    schema: &Value,
+    path: &str,
+    decisions: &BTreeSet<&str>,
+    file: &Value,
+    seen: &mut BTreeSet<String>,
+    work: &Work,
+) -> Result<Option<(String, String)>, String> {
+    let node = normalised(schema, 0, work)?;
+    walk_normalised(&node, path, decisions, file, seen, work)
+}
+
+/// Property names of a normalised schema. A decision name is `(name, path)` with `path` naming the definition that
+/// held it (`phase/MessagePhase`, `item/completed/ItemCompletedNotification`). References are followed once each.
+/// Compared values are not walked.
+fn walk_normalised(
+    node: &Value,
+    path: &str,
+    decisions: &BTreeSet<&str>,
+    file: &Value,
+    seen: &mut BTreeSet<String>,
+    work: &Work,
+) -> Result<Option<(String, String)>, String> {
+    let Some(object) = node.as_object() else {
+        return Ok(None);
+    };
+    for (key, value) in object {
+        match read_of(key) {
+            Some(Read::Names) => {
+                let Some(props) = value.as_object() else {
+                    return Err(format!(
+                        "{key} is {}, not a map of schemas",
+                        json_type(value)
+                    ));
+                };
+                for (name, schema) in props {
+                    if decisions.contains(name.as_str()) {
+                        return Ok(Some((name.clone(), path.to_owned())));
+                    }
+                    if let Some(found) = walk_normalised(schema, path, decisions, file, seen, work)?
+                    {
+                        return Ok(Some(found));
+                    }
+                }
+            }
+            Some(Read::One) => {
+                if let Some(found) = walk_normalised(value, path, decisions, file, seen, work)? {
+                    return Ok(Some(found));
+                }
+            }
+            Some(Read::List) => {
+                for member in value.as_array().into_iter().flatten() {
+                    if let Some(found) = walk_normalised(member, path, decisions, file, seen, work)?
+                    {
+                        return Ok(Some(found));
+                    }
+                }
+            }
+            Some(Read::Ref) => {
+                let name = value
+                    .as_str()
+                    .and_then(|r| r.strip_prefix("#/definitions/"))
+                    .ok_or_else(|| format!("an unsupported reference {value}"))?;
+                // ThreadItem's variants are already read by [`Index::members_of`]. Re-normalising them
+                // rejects `$comment`, `readOnly` and `writeOnly`, which [`closed_object`] allows on a
+                // variant (S2B3-R-350) and [`normalised`] does not. Their property schemas are walked
+                // from `properties`; ItemCompletedNotification's own properties are still walked.
+                if name == "ThreadItem" || !seen.insert(name.to_owned()) {
+                    continue;
+                }
+                let def = file
+                    .get("definitions")
+                    .and_then(|defs| defs.get(name))
+                    .ok_or_else(|| format!("an unresolved reference #/definitions/{name}"))?;
+                let where_ = format!("{path}/{name}");
+                if let Some(found) = scan_schema(def, &where_, decisions, file, seen, work)? {
+                    return Ok(Some(found));
+                }
+            }
+            Some(Read::Compared) => {}
+            None => return Err(format!("an unsupported keyword {key:?}")),
+        }
+    }
+    Ok(None)
 }
 
 /// DC-S2BP-CLOSED extended to the `ThreadItem` node's base object (S2BP-R-400, review B2's probe P3): its own members
