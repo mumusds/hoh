@@ -1373,8 +1373,13 @@ def proc_state(pid,start):
     return f[0] if f[19]==start else None
 
 def outliving(ids,until):
-    """The processes of `ids` (pid, start) still alive, each as (pid, start, its /proc state)."""
-    return [(pid,start,proc_state(pid,start)) for pid,start in ids if alive(pid,start)]
+    """The processes of `ids` (pid, start) still alive at the monotonic time `until`, each as (pid, start, its /proc
+    state): read every 10 ms from the first read on, so an end that lags the caller's proof is waited for, and a process
+    that outlives `until` is reported then, not later."""
+    while True:
+        left=[(pid,start,proc_state(pid,start)) for pid,start in ids if alive(pid,start)]
+        if not left or time.monotonic()>=until:return left
+        time.sleep(0.01)
 
 class Outliving(unittest.TestCase):
     """FLAKE-15 / S4FIX1-NOTE-3: the check after a cleanup's proof waits, up to its bound, for a process whose end lags
@@ -1517,6 +1522,11 @@ class Cleanup(unittest.TestCase):
         send=lifecycle.send_child(g.child,signal.SIGKILL);g.child.wait(timeout=10)
         self.assertEqual(send,'signalled');self.assertTrue(all(alive(*i) for i in ids))
         t=time.monotonic();r=self.m.cleanup(time.monotonic()+10)
+        # FLAKE-15 / S4FIX1-NOTE-3: the proof is the scope's cgroup (removed, or populated 0). A killed member leaves it
+        # at its last switch-out and is reaped after that by its parent or subreaper, so under load one read at once
+        # after the proof found a member still alive (2026-12-04, zombies already counted as ended). The members are
+        # read until the test's own 8 s bound instead: over 300 runs at load 2.3-6.6 (half with the members starved on
+        # one busy CPU) the cleanup took 0.501-0.559 s and every member was gone or a zombie at the first read.
         self.assertTrue(r['ok'],r);self.assertEqual(outliving(ids,t+8),[],ids);self.assertLess(time.monotonic()-t,8)
         row=r['steps']['scopes'][0];self.assertIn(row['result'],('removed','empty'),row)
         self.assertEqual(row['actions'][0]['SIGTERM']['signalled'],2,row);self.assertEqual(row['actions'][1],{'cgroup.kill':'killed'},row)
