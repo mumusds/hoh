@@ -273,12 +273,12 @@ fixture 在族表中声明的族、transport、参考版本与 sha256，再回�
   `complete=false`），无法指名块时在接收位置记一条 gap；块的标识若不是安全判别值（超过 128 字节或含控制字符），也不用它
   指名，gap 同样记在接收位置（T11S1E-106）。流式文本块因此被“污染”（标识不安全时同样如此）：尚未发布的保留尾部与待合并
   文本直接丢弃，之后的增量与最终快照都不再发布，该块永不完整；此前已发布的前缀保留。
-  同一流式块若已被先前被拒的帧污染，后一帧再指向它时仍记一条 `unreviewed_native_shape` 诊断，但不再加第二条
-  `public.gap`（该键已污染时 taint 返回空；块已经不完整，已发布前缀保留）（T11S1E-109）。非流式块仍是每一条被拒帧各一条
+  同一流式块若已被先前被拒的帧污染，同一 frame_kind 的后一被拒帧不再另写一条 `unreviewed_native_shape` part，只计入该 `(attempt, frame_kind)` 聚合（流结束时汇总 count）（T11S1E-109），也不再加第二条
+  `public.gap`（该键已污染时 taint 返回空；块已经不完整，已发布前缀保留）。非流式块仍是每一条被拒帧各一条
   gap。这只说明 gap 的条数，不改变污染本身，也不覆盖非流式块。Claude 的 `uuid` 与 assistant 文本块的 `message.id`
   按块键读取，但不是受审 `required` 成员（T11S1E-107）：`uuid` 不是字符串时块键回落到 `receive/{offset}`；assistant
   文本没有 `message.id` 时用 `message/{uuid}/{uuid}/text/{i}`。缺席本身不是缺少 required 的诊断，也不因此记 gap。
-  已经出现、但不是安全判别值的 id 仍按 T11S1E-106 处理（不用它指名，gap 记在接收位置），那不是这条缺席回落。
+  被拒帧上已经出现、但不是安全判别值的 id 仍按 T11S1E-106 处理（不用它指名，gap 记在接收位置），那不是这条缺席回落。
   工具调用的 `id` 与 `tool_use_id` 仍是 required，不在这条回落里。
 - 族登记表既不审查、也未登记为不投影的帧（例如没有 subtype 的 Claude `result`）在映射之前就被拦下，只得
   `private_or_unmapped_native_frame` 诊断，不再投影。登记为不投影的帧（如 Claude `keep_alive`、`stream_event`）以及映射
@@ -449,7 +449,7 @@ schema 导出 332 个文件（0.171.0 为 331，多 `v2/StartupGatewayOAuthChang
   `ThreadItem` 的 `agentMessage` 变体；`reviewed_members` 为 0.166.0 的成员 delivery、id、memoryCitation、phase、questions、
   text、type，`decision_members` 为 `moderation`；依据即上述源码与 hash）。用例由同一实现的 App Server schema 判定，不比较版本
   字符串：只有受审成员 → PASS；含 `moderation` → FAIL（exec 丢弃该决定）；有其他未受审成员、找不到唯一 `agentMessage` 变体或没有
-  schema → NOT_RUN。按成员名比较；受审成员定义内部的变化由 App Server 的 `schema_closed` 负责。变体只按封闭的对象 schema
+  schema → NOT_RUN。受审成员子图里或唯一的 `item/completed` 上嵌着判定成员则 FAIL；子图读不了、`item/completed` 有多个分支或预算耗尽则 NOT_RUN。不走读只出现在 `required` 里的名字、被比较的值，以及 `ThreadItem` 定义本身。变体只按封闭的对象 schema
   读取（S2B3-R-350，修复轮 2）：`type` 恰为 `"object"`、`properties` 是映射、`required`（若有）只列其中的名字，此外只允许值既非
   schema 也非实例的注解（`title`、`description`、`$comment`、`readOnly`、`writeOnly`）；任何其他关键字（`allOf`、`anyOf`、
   `oneOf`、`$ref`、`additionalProperties`、`patternProperties`、`not`、`if`/`then`/`else`、`dependencies`、`default`、
