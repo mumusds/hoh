@@ -1151,6 +1151,109 @@ mod tests {
         );
     }
 
+    /// `MessagePhase` replaced by a chain of `n` definitions `C0 → … → C{n-1}` (`C{n-1}` is a string).
+    /// `phase` is `{anyOf: [$ref MessagePhase, null]}`, so the walk follows `n + 1` definitions.
+    fn ref_chain(n: usize) -> Value {
+        let mut file = export("0.166.0");
+        let defs = file["definitions"].as_object_mut().expect("definitions");
+        defs.insert(
+            "MessagePhase".to_owned(),
+            json!({"$ref": "#/definitions/C0"}),
+        );
+        for i in 0..n {
+            let next = if i + 1 == n {
+                json!({"type": "string"})
+            } else {
+                json!({"$ref": format!("#/definitions/C{}", i + 1)})
+            };
+            defs.insert(format!("C{i}"), next);
+        }
+        file
+    }
+
+    /// The display verdict, on a thread whose stack is the platform default (`Builder` sets no
+    /// `stack_size`): the size the host's `hoh-schema` thread has.
+    fn verdict_on_default_stack(file: Value) -> (Truth, String) {
+        std::thread::Builder::new()
+            .name("hoh-schema-probe".to_owned())
+            .spawn(move || display(&file))
+            .expect("spawn")
+            .join()
+            .expect("the walk returns a verdict")
+    }
+
+    #[test]
+    fn test_011_05_low16_r100_a_long_ref_chain_ends_in_a_verdict_on_the_default_stack() {
+        // LOW16-R-100. The nested walk used to recurse once per followed `$ref` (`walk_normalised`
+        // → `scan_schema` → `walk_normalised`) while `normalised`'s depth restarted at 0, so a chain
+        // was not capped by REF_DEPTH. A chain the pre-filters accept must end in a verdict here,
+        // never abort the process. Longer than REF_DEPTH followed definitions is unproved.
+        let long = ref_chain(5_000);
+        let text = serde_json::to_vec(&long).expect("serialise");
+        let values = json_values(&text);
+        assert!(
+            values <= MAX_SCHEMA_VALUES,
+            "values {values} exceed {MAX_SCHEMA_VALUES}"
+        );
+        draft7_well_formed(&long, &Work::new(VALIDATION_BUDGET, None)).expect("draft-07");
+        let (truth, why) = verdict_on_default_stack(long);
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        assert!(
+            why.contains("longer than") || why.contains(&REF_DEPTH.to_string()),
+            "{why}"
+        );
+        // One past the bound (MessagePhase + 64 links = 65 followed definitions). Removing the
+        // bound makes this Yes. Exactly the bound (63 links) is still read and stays yes.
+        let (over, over_why) = verdict_on_default_stack(ref_chain(64));
+        assert_eq!(over, Truth::Unknown, "{over_why}");
+        let (at, at_why) = verdict_on_default_stack(ref_chain(63));
+        assert_eq!(at, Truth::Yes, "{at_why}");
+    }
+
+    #[test]
+    fn test_011_05_low16_r104_a_self_and_a_mutual_reference_under_a_reviewed_member_terminates() {
+        // LOW16-R-104. A reviewed member (phase → MessagePhase) that names itself, and one that
+        // names a definition which names it back, both finish. The mutual case that also carries
+        // the decision is no; the two without it are yes. Dropping the visited set turns the
+        // self-reference into an unbounded chain (unknown, or it does not return).
+        let mut self_ref = export("0.166.0");
+        self_ref["definitions"]["MessagePhase"]["oneOf"]
+            .as_array_mut()
+            .expect("oneOf")
+            .push(json!({"$ref": "#/definitions/MessagePhase"}));
+        let (self_truth, self_why) = display(&self_ref);
+        let mut mutual = export("0.166.0");
+        mutual["definitions"]["HohA"] = json!({
+            "anyOf": [
+                {"$ref": "#/definitions/MessagePhase"},
+                {"type": "object", "properties": {"moderation": {"type": "null"}}}
+            ]
+        });
+        mutual["definitions"]["MessagePhase"]["oneOf"]
+            .as_array_mut()
+            .expect("oneOf")
+            .push(json!({"$ref": "#/definitions/HohA"}));
+        let (mutual_truth, mutual_why) = display(&mutual);
+        let mut clean = export("0.166.0");
+        clean["definitions"]["HohA"] = json!({
+            "anyOf": [
+                {"$ref": "#/definitions/MessagePhase"},
+                {"type": "null"}
+            ]
+        });
+        clean["definitions"]["MessagePhase"]["oneOf"]
+            .as_array_mut()
+            .expect("oneOf")
+            .push(json!({"$ref": "#/definitions/HohA"}));
+        let (clean_truth, clean_why) = display(&clean);
+        assert_eq!(
+            (self_truth, mutual_truth, clean_truth),
+            (Truth::Yes, Truth::No, Truth::Yes),
+            "self={self_truth:?} {self_why}; mutual={mutual_truth:?} {mutual_why}; clean={clean_truth:?} {clean_why}"
+        );
+        assert!(mutual_why.contains("moderation"), "{mutual_why}");
+    }
+
     #[test]
     fn test_011_05_s2b3_fix2_350_display_decision_absent_reads_only_a_closed_object_variant() {
         // S2B3-R-350: the rule reads the agentMessage variant's `properties` only, so the variant must be an object
