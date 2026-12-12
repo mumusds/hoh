@@ -7204,3 +7204,102 @@ fn query_after_next_query_hook_runs_once_after_statement_and_propagates_error() 
     assert_eq!(query(&project, "SELECT v FROM t")?, "after");
     Ok(())
 }
+
+fn flk3639_r700_project() -> R<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir_all(dir.path().join(".hoh"))?;
+    exec(
+        dir.path(),
+        "CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('before');",
+    )?;
+    Ok(dir)
+}
+
+#[test]
+#[allow(clippy::let_unit_value)]
+fn flk3639_r700_hook_project_isolation() -> R {
+    let p = flk3639_r700_project()?;
+    let q = flk3639_r700_project()?;
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    let _hook = after_next_query(p.path(), move || {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    let qpath = q.path().to_path_buf();
+    std::thread::spawn(move || assert_eq!(query(&qpath, "SELECT v FROM t").unwrap(), "before"))
+        .join()
+        .unwrap();
+    assert_eq!(
+        count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "another project consumed the hook"
+    );
+    assert_eq!(query(p.path(), "SELECT v FROM t")?, "before");
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::let_unit_value)]
+fn flk3639_r700_hook_panic_in_body_is_consumed() -> R {
+    let p = flk3639_r700_project()?;
+    let _hook = after_next_query(p.path(), || panic!("flk3639_r700 expected hook panic"));
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _ = query(p.path(), "SELECT v FROM t");
+        })
+        .is_err()
+    );
+    assert_eq!(query(p.path(), "SELECT v FROM t")?, "before");
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::let_unit_value)]
+fn flk3639_r700_early_return_leaves_no_pending_callback() -> R {
+    let p = flk3639_r700_project()?;
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let result: R = (|| {
+        let seen = count.clone();
+        let _hook = after_next_query(p.path(), move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        query(p.path(), "SELECT no_such_column FROM t")?;
+        Ok(())
+    })();
+    assert!(result.is_err());
+    assert_eq!(query(p.path(), "SELECT v FROM t")?, "before");
+    assert_eq!(
+        count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "early return left a stale hook reachable by a later query at the same path"
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::let_unit_value)]
+fn flk3639_r700_owner_panic_before_query_leaves_no_pending_callback() -> R {
+    let p = flk3639_r700_project()?;
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _hook = after_next_query(p.path(), move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+            panic!("flk3639_r700 expected owner panic");
+        })
+        .is_err()
+    );
+    assert_eq!(query(p.path(), "SELECT v FROM t")?, "before");
+    assert_eq!(
+        count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "owner panic left a stale hook reachable by a later query at the same path"
+    );
+    Ok(())
+}
