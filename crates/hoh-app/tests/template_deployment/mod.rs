@@ -1184,3 +1184,75 @@ fn connect_audit_follows_fd_duplication_close_range_exec_and_clone_files() -> R 
     }
     Ok(())
 }
+
+#[test]
+fn connect_audit_takes_the_childs_table_at_its_first_line_and_keeps_it_at_the_return_line() -> R {
+    // M4L3-200: strace 6.19 usually prints a child's first calls (posix_spawn's dup2/execve/close in a CLONE_VM|
+    // CLONE_VFORK child) before its parent's clone/fork return line. The child's table is the parent's at the child's
+    // first line; the return line never overwrites what the child did since.
+    let diag_cloexec = "101 socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC, NETLINK_SOCK_DIAG) = 7\n";
+    let diag_plain = "101 socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG) = 7\n";
+    let spawn = "101 clone3({flags=CLONE_VM|CLONE_VFORK|CLONE_CLEAR_SIGHAND, exit_signal=SIGCHLD, \
+                 stack=0x7f0000000000, stack_size=0x9000}, 88 <unfinished ...>\n";
+    let spawned = "101 <... clone3 resumed>) = 102\n";
+    let clone = "101 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD <unfinished ...>\n";
+    let cloned = "101 <... clone resumed>, child_tidptr=0x7f0000000a10) = 102\n";
+    let fork = "101 fork( <unfinished ...>\n";
+    let forked = "101 <... fork resumed>) = 102\n";
+    let thread = "101 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD, stack=0x0}, 88 \
+                  <unfinished ...>\n";
+    let threaded = "101 <... clone3 resumed>) = 102\n";
+    let child_stdio = "102 dup2(3, 0) = 0\n";
+    let child_exec = "102 execve(\"/bin/true\", [\"true\"], 0x7fff /* 1 vars */) = 0\n";
+    let child_route = "102 socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC, NETLINK_ROUTE) = 8\n";
+    let child_diag_9 = "102 socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG) = 9\n";
+    let connect_7 =
+        "101 connect(7, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12) = 0\n";
+    let child_connect_7 =
+        "102 connect(7, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12) = 0\n";
+    let child_connect_9 =
+        "102 connect(9, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12) = 0\n";
+
+    // Every vector is judged, then every wrong verdict is named.
+    let mut wrong = Vec::new();
+    // Admitted: in the real order the child inherits the parent's table at its first line and keeps its own fds.
+    for trace in [
+        format!("{diag_plain}{spawn}{child_stdio}{child_exec}{spawned}{child_connect_7}"),
+        format!("{diag_cloexec}{spawn}{child_stdio}{spawned}{child_connect_7}"),
+        format!("{diag_cloexec}{clone}{child_stdio}{cloned}{child_connect_7}"),
+        format!("{diag_cloexec}{fork}{child_stdio}{forked}{child_connect_7}"),
+        // The child's own SOCK_DIAG socket opened before the return line survives that line.
+        format!("{spawn}{child_diag_9}{spawned}{child_connect_9}"),
+        format!("{diag_cloexec}{fork}{child_diag_9}{forked}{child_connect_9}"),
+        // The existing order (return line first) is unchanged.
+        format!(
+            "{diag_plain}101 clone3({{flags=CLONE_VM|CLONE_VFORK, exit_signal=SIGCHLD}}, 88) = 102\n\
+                 {child_stdio}{child_exec}{child_connect_7}"
+        ),
+    ] {
+        match audit(&trace) {
+            Ok(1) => {}
+            other => wrong.push(format!("refused or miscounted ({other:?}): {trace}")),
+        }
+    }
+
+    // Refused: what the child did before the return line stands; the parent's table does not come back over it.
+    for trace in [
+        format!("{diag_cloexec}{spawn}{child_stdio}{child_exec}{spawned}{child_connect_7}"),
+        format!("{diag_cloexec}{clone}102 close(7) = 0\n{cloned}{child_connect_7}"),
+        format!("{diag_cloexec}{fork}{child_route}102 dup2(8, 7) = 7\n{forked}{child_connect_7}"),
+        format!("{diag_plain}{fork}102 close_range(3, ~0U, 0) = 0\n{forked}{child_connect_7}"),
+        // A thread sharing the table (CLONE_FILES) closes fd 7 before its creator's return line: gone for both.
+        format!("{diag_cloexec}{thread}102 close(7) = 0\n{threaded}{connect_7}"),
+        // A socket the parent opens after the child's first line is not the child's.
+        format!(
+            "{fork}{child_stdio}101 <... fork resumed>) = 102\n{diag_cloexec}{child_connect_7}"
+        ),
+    ] {
+        if audit(&trace).is_ok() {
+            wrong.push(format!("allowed: {trace}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
