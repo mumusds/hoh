@@ -12,6 +12,18 @@ fn judge_turns(facts: &[Vec<TurnFacts>]) -> Vec<Verdict> {
     super::super::parity::exported(&names, &v).unwrap();
     v
 }
+
+/// S2C-R-550: a direct `verdict::verdict` never crosses to adapter_live.py. `judge_turns` above is the shadow;
+/// this wrapper is the same hook for one turn. It must not be named `verdict` (`use super::*` would hide the module).
+fn parity_verdict(turn: &Turn, upstream: Option<&Verdict>) -> Verdict {
+    let v = super::super::verdict::verdict(turn, upstream);
+    super::super::parity::exported(
+        &[(turn.name.clone(), turn.family.agent().to_owned())],
+        std::slice::from_ref(&v),
+    )
+    .unwrap();
+    v
+}
 fn controlled() -> TurnFacts {
     let mut f = TurnFacts::new("cancel", "claude", Family::Claude, Probe::LoggedIn);
     f.attempt =
@@ -46,7 +58,7 @@ fn fix2_turn_unknown_probe_and_staffing_refusal_p6a_a2_a2c() {
             assert_eq!(f.turn().probe, probe);
             let got = judge_turns(&[vec![f.clone()]]);
             assert_eq!(
-                got[0].row,
+                got[0].row(),
                 match probe {
                     Probe::Unknown => verdict::Row::G,
                     Probe::Missing => verdict::Row::D,
@@ -54,7 +66,7 @@ fn fix2_turn_unknown_probe_and_staffing_refusal_p6a_a2_a2c() {
                 }
             );
             f.prior_frames = vec![fault(Family::Claude)];
-            assert_eq!(judge_turns(&[vec![f]])[0].row, verdict::Row::D);
+            assert_eq!(judge_turns(&[vec![f]])[0].row(), verdict::Row::D);
         }
     }
     assert!(
@@ -75,13 +87,13 @@ fn fix2_turn_foreign_auth_never_latches_claude_a1() {
     let mut f = controlled();
     f.prior_frames = vec![fault(Family::Pi)];
     assert!(f.turn().latch.is_none());
-    assert_eq!(judge_turns(&[vec![f.clone()]])[0].status, Status::Pass);
+    assert_eq!(judge_turns(&[vec![f.clone()]])[0].status(), Status::Pass);
     f.prior_frames = vec![fault(Family::Claude)];
     assert!(
         f.turn().latch.is_none(),
         "a started turn is not a pre-start latch refusal"
     );
-    assert_eq!(judge_turns(&[vec![f.clone()]])[0].status, Status::Pass);
+    assert_eq!(judge_turns(&[vec![f.clone()]])[0].status(), Status::Pass);
     f.attempt = None;
     f.staffing = Some(json!({"blocked_reason":"BLOCKED_AUTH"}));
     assert_eq!(f.turn().latch, Some(fault(Family::Claude)));
@@ -99,12 +111,12 @@ fn fix2_turn_rule5_uses_verdict_pass_including_cancelled_p6c() {
     let mut missing = TurnFacts::new("claude", "claude", Family::Claude, Probe::Missing);
     missing.staffing = Some(json!({"blocked_reason":"BLOCKED_AUTH"}));
     assert_eq!(
-        judge_turns(&[vec![missing.clone()]])[0].row,
+        judge_turns(&[vec![missing.clone()]])[0].row(),
         verdict::Row::D
     );
     let got = judge_turns(&[vec![missing.clone()], vec![cancel.clone()]]);
-    assert_eq!(got[0].row, verdict::Row::B);
-    assert_eq!(got[1].status, Status::Pass);
+    assert_eq!(got[0].row(), verdict::Row::B);
+    assert_eq!(got[1].status(), Status::Pass);
     let mut failed = cancel;
     failed.assertions = vec![Assertion::new(
         "prefix",
@@ -112,22 +124,26 @@ fn fix2_turn_rule5_uses_verdict_pass_including_cancelled_p6c() {
         Seen::Fails("changed".into()),
     )];
     assert_eq!(
-        judge_turns(&[vec![missing], vec![failed]])[0].row,
+        judge_turns(&[vec![missing], vec![failed]])[0].row(),
         verdict::Row::D
     );
 }
 #[test]
 fn fix2_turn_controlled_cancel_keeps_real_terminal_and_record_p6b() {
     let f = controlled();
-    assert_eq!(judge_turns(&[vec![f.clone()]])[0].status, Status::Pass);
+    assert_eq!(judge_turns(&[vec![f.clone()]])[0].status(), Status::Pass);
     for state in ["RUNNING", "SETTLED", "FAILED"] {
         let mut bad = f.clone();
         bad.attempt.as_mut().unwrap()["state"] = json!(state);
-        assert_eq!(judge_turns(&[vec![bad]])[0].status, Status::Fail, "{state}");
+        assert_eq!(
+            judge_turns(&[vec![bad]])[0].status(),
+            Status::Fail,
+            "{state}"
+        );
     }
     let mut bad = f;
     bad.attempt.as_mut().unwrap()["cancel_requested"] = json!(0);
-    assert_eq!(judge_turns(&[vec![bad]])[0].row, verdict::Row::A);
+    assert_eq!(judge_turns(&[vec![bad]])[0].row(), verdict::Row::A);
 }
 #[test]
 fn fix2_fault_intake_composition_ra_m9_site() {
@@ -179,15 +195,15 @@ fn fix2_assertion_composition_n2_site_n2_judge_reconnect_and_cleanup() {
             );
             let got = judge_turns(&[vec![f.clone()]])[0].clone();
             assert_eq!(
-                got.status,
+                got.status(),
                 if cleanup.is_some_and(|d| d <= Duration::from_secs(16)) {
                     Status::Pass
                 } else {
                     Status::Fail
                 }
             );
-            if got.status == Status::Fail {
-                assert_eq!(got.row, verdict::Row::A);
+            if got.status() == Status::Fail {
+                assert_eq!(got.row(), verdict::Row::A);
             }
             f.assertions = turn_assertions(
                 true,
@@ -198,7 +214,7 @@ fn fix2_assertion_composition_n2_site_n2_judge_reconnect_and_cleanup() {
                     gone_after: Some(Duration::from_secs(1)),
                 }),
             );
-            assert_eq!(judge_turns(&[vec![f]])[0].row, verdict::Row::A);
+            assert_eq!(judge_turns(&[vec![f]])[0].row(), verdict::Row::A);
         }
     }
 }
@@ -224,7 +240,7 @@ fn fix2_assertion_faults_do_not_hide_product_actions() {
             gone_after: Some(Duration::from_secs(1)),
         }),
     );
-    assert_eq!(judge_turns(&[vec![f.clone()]])[0].row, verdict::Row::E);
+    assert_eq!(judge_turns(&[vec![f.clone()]])[0].row(), verdict::Row::E);
     f.assertions = turn_assertions(
         true,
         f.cancel.as_ref(),
@@ -232,7 +248,7 @@ fn fix2_assertion_faults_do_not_hide_product_actions() {
         None,
         Some(Cleanup { gone_after: None }),
     );
-    assert_eq!(judge_turns(&[vec![f]])[0].row, verdict::Row::A);
+    assert_eq!(judge_turns(&[vec![f]])[0].row(), verdict::Row::A);
 }
 #[test]
 fn fix2_finalize_composition_ra_m1_site_n1_site() {
@@ -288,7 +304,10 @@ fn fix2_cancel_reconnect_remains_mandatory_while_normal_short_turn_can_end() {
             gone_after: Some(Duration::from_secs(1)),
         }),
     );
-    assert_eq!(judge_turns(&[vec![cancel.clone()]])[0].row, verdict::Row::A);
+    assert_eq!(
+        judge_turns(&[vec![cancel.clone()]])[0].row(),
+        verdict::Row::A
+    );
     let mut normal = cancel;
     normal.cancel = None;
     normal.attempt.as_mut().unwrap()["state"] = json!("SETTLED");
@@ -299,7 +318,7 @@ fn fix2_cancel_reconnect_remains_mandatory_while_normal_short_turn_can_end() {
         Some(&json!({"not_observed":true})),
         None,
     );
-    assert_eq!(judge_turns(&[vec![normal]])[0].status, Status::Pass);
+    assert_eq!(judge_turns(&[vec![normal]])[0].status(), Status::Pass);
 }
 
 #[test]
@@ -322,7 +341,7 @@ fn fix2_any_staffing_refusal_returns_before_wait() {
             facts.turn().outcome,
             Outcome::RefusedBeforeStart { login: false, .. }
         ));
-        assert_eq!(judge_turns(&[vec![facts]])[0].row, verdict::Row::G);
+        assert_eq!(judge_turns(&[vec![facts]])[0].row(), verdict::Row::G);
     }
     assert!(
         staffing_refusal(Some(
@@ -393,21 +412,21 @@ fn fix3_every_attempt_row_counts_obs_retry_r400() {
         ],
     );
     let v = judge_turns(std::slice::from_ref(&r1));
-    assert_eq!(v[0].status, Status::Fail, "R1: {v:?}");
+    assert_eq!(v[0].status(), Status::Fail, "R1: {v:?}");
     // The retry is (a) by itself: alone it would have passed.
-    let second = verdict::verdict(&r1[1].turn(), None);
+    let second = parity_verdict(&r1[1].turn(), None);
     assert_eq!(
-        (second.status, second.row),
+        (second.status(), second.row()),
         (Status::Fail, verdict::Row::A),
         "{second:?}"
     );
     assert!(
-        second.reasons[0].starts_with("second_attempt: attempt A-rv-2 is attempt 2"),
+        second.reasons()[0].starts_with("second_attempt: attempt A-rv-2 is attempt 2"),
         "{second:?}"
     );
     let mut alone = r1[1].clone();
     alone.earlier.clear();
-    assert_eq!(judge_turns(&[vec![alone]])[0].status, Status::Pass);
+    assert_eq!(judge_turns(&[vec![alone]])[0].status(), Status::Pass);
     // R2: inside a fault cancel the first attempt ended PROTOCOL_* after its own quota frame: (c), never (e); the
     // retry covered by the same CancelRun is no (a) input of its own.
     let quota = quota_on("A-dev-1");
@@ -441,13 +460,13 @@ fn fix3_every_attempt_row_counts_obs_retry_r400() {
     );
     let v = judge_turns(std::slice::from_ref(&r2));
     assert_eq!(
-        (v[0].status, v[0].row),
+        (v[0].status(), v[0].row()),
         (Status::Fail, verdict::Row::C),
         "R2: {v:?}"
     );
-    let covered = verdict::verdict(&r2[1].turn(), None);
+    let covered = parity_verdict(&r2[1].turn(), None);
     assert_eq!(
-        (covered.status, covered.row),
+        (covered.status(), covered.row()),
         (Status::Blocked, verdict::Row::E),
         "{covered:?}"
     );
@@ -455,7 +474,7 @@ fn fix3_every_attempt_row_counts_obs_retry_r400() {
     let mut allowed = r2.clone();
     allowed[0].attempt =
         Some(json!({"attempt_id":"A-dev-1","pid":21,"state":"FAILED","failure_reason":"is_error"}));
-    assert_eq!(judge_turns(&[allowed])[0].row, verdict::Row::E);
+    assert_eq!(judge_turns(&[allowed])[0].row(), verdict::Row::E);
     // The fault on the retry itself is no cover for it: the second attempt arose outside a fault cancel.
     let late = quota_on("A-dev-2");
     base.cancel = Some(Cancel::Fault(late.clone()));
@@ -477,9 +496,9 @@ fn fix3_every_attempt_row_counts_obs_retry_r400() {
         ],
     );
     let v = judge_turns(std::slice::from_ref(&own));
-    assert_eq!(v[0].status, Status::Fail, "{v:?}");
+    assert_eq!(v[0].status(), Status::Fail, "{v:?}");
     assert_eq!(
-        verdict::verdict(&own[1].turn(), None).row,
+        parity_verdict(&own[1].turn(), None).row(),
         verdict::Row::A,
         "the retry is outside any fault cancel"
     );
@@ -518,7 +537,7 @@ fn fix3_a_retry_kept_from_starting_or_latched_is_judged_by_the_table_r400() {
     assert!(matches!(kept[1].turn().outcome, Outcome::NotStarted { .. }));
     let v = judge_turns(std::slice::from_ref(&kept));
     assert_eq!(
-        (v[0].status, v[0].row),
+        (v[0].status(), v[0].row()),
         (Status::Blocked, verdict::Row::E),
         "{v:?}"
     );
@@ -528,11 +547,11 @@ fn fix3_a_retry_kept_from_starting_or_latched_is_judged_by_the_table_r400() {
     other.earlier.clear();
     let v = judge_turns(&[vec![other]]);
     assert_eq!(
-        (v[0].status, v[0].row),
+        (v[0].status(), v[0].row()),
         (Status::Fail, verdict::Row::G),
         "{v:?}"
     );
-    assert!(v[0].reasons[0].starts_with("turn_not_started"), "{v:?}");
+    assert!(v[0].reasons()[0].starts_with("turn_not_started"), "{v:?}");
     // The latch: attempt 1's own auth frame, attempt 2 refused before start.
     let auth = fault(Family::Claude);
     let mut base = TurnFacts::new("claude", "claude", Family::Claude, Probe::LoggedIn);
@@ -562,14 +581,14 @@ fn fix3_a_retry_kept_from_starting_or_latched_is_judged_by_the_table_r400() {
         latched[1].turn().latch.map(|f| f.attempt),
         Some("A-dev-1".to_owned())
     );
-    let second = verdict::verdict(&latched[1].turn(), None);
+    let second = parity_verdict(&latched[1].turn(), None);
     assert_eq!(
-        (second.status, second.row),
+        (second.status(), second.row()),
         (Status::Blocked, verdict::Row::D),
         "{second:?}"
     );
     let v = judge_turns(std::slice::from_ref(&latched));
-    assert_eq!(v[0].status, Status::Blocked, "{v:?}");
+    assert_eq!(v[0].status(), Status::Blocked, "{v:?}");
     // A started retry the driver never followed: inside the fault cancel of attempt 1's frame it is (e), never a
     // borrowed PASS; a first attempt never followed, or a retry outside a fault cancel, is (a).
     let late = turn_attempts(
@@ -589,15 +608,15 @@ fn fix3_a_retry_kept_from_starting_or_latched_is_judged_by_the_table_r400() {
             ),
         ],
     );
-    let second = verdict::verdict(&late[1].turn(), None);
+    let second = parity_verdict(&late[1].turn(), None);
     assert_eq!(
-        (second.status, second.row),
+        (second.status(), second.row()),
         (Status::Blocked, verdict::Row::E),
         "{second:?}"
     );
     let v = judge_turns(std::slice::from_ref(&late));
     assert_eq!(
-        (v[0].status, v[0].row),
+        (v[0].status(), v[0].row()),
         (Status::Blocked, verdict::Row::E),
         "{v:?}"
     );
@@ -612,12 +631,12 @@ fn fix3_a_retry_kept_from_starting_or_latched_is_judged_by_the_table_r400() {
     );
     let v = judge_turns(std::slice::from_ref(&first));
     assert_eq!(
-        (v[0].status, v[0].row),
+        (v[0].status(), v[0].row()),
         (Status::Fail, verdict::Row::A),
         "{v:?}"
     );
     assert!(
-        v[0].reasons[0].starts_with("followed: attempt A-dev-1 was not followed"),
+        v[0].reasons()[0].starts_with("followed: attempt A-dev-1 was not followed"),
         "{v:?}"
     );
     let mut outside = late.clone();
@@ -626,7 +645,7 @@ fn fix3_a_retry_kept_from_starting_or_latched_is_judged_by_the_table_r400() {
     }
     let v = judge_turns(std::slice::from_ref(&outside));
     assert_eq!(
-        (v[0].status, v[0].row),
+        (v[0].status(), v[0].row()),
         (Status::Fail, verdict::Row::A),
         "{v:?}"
     );
@@ -690,12 +709,12 @@ fn fix4_a_pidless_attempt_with_its_raw_log_ran_r500() {
     );
     let ran = |v: &[Verdict]| {
         assert_eq!(
-            (v[0].status, v[0].row),
+            (v[0].status(), v[0].row()),
             (Status::Fail, verdict::Row::A),
             "{v:?}"
         );
         assert!(
-            v[0].reasons
+            v[0].reasons()
                 .iter()
                 .any(|r| r.starts_with("pid_recorded: attempt A-qa-1")),
             "{v:?}"
@@ -704,7 +723,7 @@ fn fix4_a_pidless_attempt_with_its_raw_log_ran_r500() {
     let v = judge_turns(&[turn_attempts(qa.clone(), vec![p1.clone()])]);
     ran(&v);
     assert!(
-        v[0].reasons.iter().any(|r| r.starts_with("closure: ")),
+        v[0].reasons().iter().any(|r| r.starts_with("closure: ")),
         "its own checks are kept: {v:?}"
     );
     // The same row under another cancel: (a), never (g).
@@ -737,7 +756,7 @@ fn fix4_a_pidless_attempt_with_its_raw_log_ran_r500() {
         assert!(matches!(kept.turn().outcome, Outcome::NotStarted { .. }));
         let v = judge_turns(&[turn_attempts(qa.clone(), vec![kept])]);
         assert_eq!(
-            (v[0].status, v[0].row),
+            (v[0].status(), v[0].row()),
             (Status::Blocked, verdict::Row::E),
             "kept from starting by the fault cancel: {v:?}"
         );
@@ -745,7 +764,7 @@ fn fix4_a_pidless_attempt_with_its_raw_log_ran_r500() {
     refused.raw_log = false;
     let v = judge_turns(&[vec![refused]]);
     assert_eq!(
-        (v[0].status, v[0].row),
+        (v[0].status(), v[0].row()),
         (Status::Blocked, verdict::Row::D),
         "refused before start with the probe's MISSING: {v:?}"
     );
@@ -771,7 +790,7 @@ fn low11_r402_a_refusal_with_only_a_foreign_auth_frame_latches_nothing() {
         );
         let v = judge_turns(&[vec![refused.clone()]]);
         assert_eq!(
-            (v[0].status, v[0].row),
+            (v[0].status(), v[0].row()),
             (Status::Fail, verdict::Row::B),
             "{foreign:?}: {v:?}"
         );
@@ -780,7 +799,7 @@ fn low11_r402_a_refusal_with_only_a_foreign_auth_frame_latches_nothing() {
     assert_eq!(refused.turn().latch, Some(fault(Family::Claude)));
     let v = judge_turns(&[vec![refused]]);
     assert_eq!(
-        (v[0].status, v[0].row),
+        (v[0].status(), v[0].row()),
         (Status::Blocked, verdict::Row::D),
         "{v:?}"
     );
@@ -792,7 +811,7 @@ fn low11_r402_a_refusal_with_only_a_foreign_auth_frame_latches_nothing() {
 fn low11_r402_a_controlled_cancel_without_an_observed_acceptance_is_row_a() {
     let accepted = controlled();
     assert_eq!(
-        judge_turns(&[vec![accepted.clone()]])[0].status,
+        judge_turns(&[vec![accepted.clone()]])[0].status(),
         Status::Pass
     );
     for seen in [None, Some(false)] {
@@ -807,15 +826,28 @@ fn low11_r402_a_controlled_cancel_without_an_observed_acceptance_is_row_a() {
         assert!(matches!(fails, Some(Seen::Fails(_))), "{seen:?}: {fails:?}");
         let v = judge_turns(&[vec![f]]);
         assert_eq!(
-            (v[0].status, v[0].row),
+            (v[0].status(), v[0].row()),
             (Status::Fail, verdict::Row::A),
             "{seen:?}: {v:?}"
         );
         assert!(
-            v[0].reasons
+            v[0].reasons()
                 .iter()
                 .any(|r| r.starts_with("cancel_accepted: ")),
             "{v:?}"
         );
     }
+}
+
+/// S2C-R-550: `verdict::verdict` in this file bypasses the parity hook (`judge_turns` is shadowed;
+/// these direct calls are not). Only the shadow's own delegation may name it.
+#[test]
+fn low19_r550_direct_verdict_calls_bypass_the_parity_hook() {
+    let src = include_str!("tests.rs");
+    let call = format!("verdict::{}", "verdict(");
+    let n = src.matches(&call).count();
+    assert_eq!(
+        n, 1,
+        "direct verdict::verdict calls bypass parity::exported; only the shadow may call it ({n} sites)"
+    );
 }

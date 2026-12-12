@@ -61,7 +61,7 @@ pub fn verdict_file(names: &[(String, String)], verdicts: &[Verdict]) -> Value {
     let ran: BTreeSet<&str> = names
         .iter()
         .zip(&verdicts)
-        .filter(|(_, v)| v.status == Status::Pass)
+        .filter(|(_, v)| v.status() == Status::Pass)
         .map(|((_, agent), _)| agent.as_str())
         .collect();
     let sessions = ran
@@ -85,12 +85,11 @@ pub fn expected(verdicts: &[Verdict], succeeded: &BTreeSet<String>) -> (Status, 
     let has = |status: Status, rows: &[Row]| {
         verdicts
             .iter()
-            .any(|v| v.status == status && rows.contains(&v.row))
+            .any(|v| v.status() == status && rows.contains(&v.row()))
     };
     let contradicted = verdicts.iter().any(|v| {
-        v.status == Status::Blocked
-            && v.cause
-                .as_ref()
+        v.status() == Status::Blocked
+            && v.cause()
                 .and_then(|c| c.auth_subject.as_ref())
                 .is_some_and(|s| succeeded.contains(s))
     });
@@ -100,7 +99,7 @@ pub fn expected(verdicts: &[Verdict], succeeded: &BTreeSet<String>) -> (Status, 
         (Status::Fail, "b")
     } else if has(Status::Fail, &[Row::C]) {
         (Status::Fail, "c")
-    } else if verdicts.iter().all(|v| v.status == Status::Pass) {
+    } else if verdicts.iter().all(|v| v.status() == Status::Pass) {
         (Status::Pass, "pass")
     } else if has(Status::Blocked, &[Row::D]) {
         (Status::Blocked, "d")
@@ -203,7 +202,7 @@ static UNIT: AtomicUsize = AtomicUsize::new(0);
 /// A unit test's judged fields through the checker when one of them is BLOCKED (the shadowing wrappers' hook). The
 /// case is named after the test's thread (libtest names it after the test).
 pub fn exported(names: &[(String, String)], verdicts: &[Verdict]) -> Result<(), String> {
-    if !verdicts.iter().any(|v| v.status == Status::Blocked) {
+    if !verdicts.iter().any(|v| v.status() == Status::Blocked) {
         return Ok(());
     }
     let test = std::thread::current()
@@ -421,6 +420,9 @@ pub struct Named {
     pub subjects: &'static [&'static str],
     pub alone: (Status, &'static str),
     pub everyone: (Status, &'static str),
+    /// One middle succeeded set (neither empty nor all three) and the (status, row) it names
+    /// (S2C-R-556). Hand-written, so a twin that is wrong only on those six sets fails here.
+    pub middle: (&'static [&'static str], Status, &'static str),
     pub e2e: Option<E2e>,
 }
 
@@ -456,6 +458,7 @@ pub fn named() -> Vec<Named> {
             subjects: &["claude"],
             alone: (Blocked, "d"),
             everyone: (Fail, "b"),
+            middle: (&["claude"], Fail, "b"),
             e2e: Some(E2e::MissingLogin("claude")),
         },
         Named {
@@ -469,6 +472,7 @@ pub fn named() -> Vec<Named> {
             subjects: &["claude"],
             alone: (Blocked, "d"),
             everyone: (Fail, "b"),
+            middle: (&["codex"], Blocked, "d"),
             e2e: None,
         },
         Named {
@@ -482,6 +486,7 @@ pub fn named() -> Vec<Named> {
             subjects: &["claude"],
             alone: (Blocked, "d"),
             everyone: (Fail, "b"),
+            middle: (&["claude", "codex"], Fail, "b"),
             e2e: None,
         },
         Named {
@@ -500,6 +505,7 @@ pub fn named() -> Vec<Named> {
             subjects: &[],
             alone: (Blocked, "e"),
             everyone: (Blocked, "e"),
+            middle: (&["claude"], Blocked, "e"),
             e2e: None,
         },
         Named {
@@ -518,6 +524,7 @@ pub fn named() -> Vec<Named> {
             subjects: &[],
             alone: (Blocked, "e"),
             everyone: (Blocked, "e"),
+            middle: (&["codex", "pi"], Blocked, "e"),
             e2e: None,
         },
         Named {
@@ -536,6 +543,7 @@ pub fn named() -> Vec<Named> {
             subjects: &[],
             alone: (Blocked, "e"),
             everyone: (Blocked, "e"),
+            middle: (&["pi"], Blocked, "e"),
             e2e: None,
         },
         Named {
@@ -549,6 +557,7 @@ pub fn named() -> Vec<Named> {
             subjects: &["claude"],
             alone: (Blocked, "e"),
             everyone: (Fail, "b"),
+            middle: (&["claude", "pi"], Fail, "b"),
             e2e: None,
         },
         Named {
@@ -567,6 +576,7 @@ pub fn named() -> Vec<Named> {
             subjects: &["claude"],
             alone: (Blocked, "e"),
             everyone: (Fail, "b"),
+            middle: (&["codex"], Blocked, "e"),
             e2e: None,
         },
         Named {
@@ -580,6 +590,7 @@ pub fn named() -> Vec<Named> {
             subjects: &["pi"],
             alone: (Blocked, "e"),
             everyone: (Fail, "b"),
+            middle: (&["pi", "codex"], Fail, "b"),
             e2e: None,
         },
         Named {
@@ -596,6 +607,7 @@ pub fn named() -> Vec<Named> {
             subjects: &[],
             alone: (Blocked, "e"),
             everyone: (Blocked, "e"),
+            middle: (&["claude", "codex"], Blocked, "e"),
             e2e: None,
         },
         Named {
@@ -609,6 +621,7 @@ pub fn named() -> Vec<Named> {
             subjects: &["claude"],
             alone: (Fail, "a"),
             everyone: (Fail, "a"),
+            middle: (&["pi"], Fail, "a"),
             e2e: None,
         },
         Named {
@@ -617,6 +630,7 @@ pub fn named() -> Vec<Named> {
             subjects: &[],
             alone: (Pass, "pass"),
             everyone: (Pass, "pass"),
+            middle: (&["claude", "pi"], Pass, "pass"),
             e2e: None,
         },
         Named {
@@ -630,6 +644,7 @@ pub fn named() -> Vec<Named> {
             subjects: &[],
             alone: (Fail, "a"),
             everyone: (Fail, "a"),
+            middle: (&["codex"], Fail, "a"),
             e2e: None,
         },
     ]
@@ -648,8 +663,8 @@ mod tests {
             let verdicts = verdict::verdicts(&c.turns);
             let subjects: BTreeSet<&str> = verdicts
                 .iter()
-                .filter(|v| v.status == Status::Blocked)
-                .filter_map(|v| v.cause.as_ref().and_then(|c| c.auth_subject.as_deref()))
+                .filter(|v| v.status() == Status::Blocked)
+                .filter_map(|v| v.cause().and_then(|c| c.auth_subject.as_deref()))
                 .collect();
             assert_eq!(
                 subjects,
@@ -670,7 +685,38 @@ mod tests {
                 "{}: {verdicts:?}",
                 c.name
             );
-            cases.push(case(c.name, &names_of(&c.turns), &verdicts, c.e2e));
+            // S2C-R-556: one hand-named middle set, not only the value expected() would write for itself.
+            let mid: BTreeSet<String> = c.middle.0.iter().map(|a| (*a).to_owned()).collect();
+            assert!(
+                !mid.is_empty() && mid.len() < AGENTS.len(),
+                "{}: the named middle set is one of the six",
+                c.name
+            );
+            assert_eq!(
+                expected(&verdicts, &mid),
+                (c.middle.1, c.middle.2),
+                "{} middle {mid:?}: {verdicts:?}",
+                c.name
+            );
+            let built = case(c.name, &names_of(&c.turns), &verdicts, c.e2e);
+            let named: BTreeSet<&str> = c.middle.0.iter().copied().collect();
+            let entry = built["expect"]
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter().find(|e| {
+                        let got: BTreeSet<&str> = e["succeeded"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_str())
+                            .collect();
+                        got == named
+                    })
+                })
+                .unwrap_or_else(|| panic!("{}: no expect entry for {mid:?}", c.name));
+            assert_eq!(entry["status"], c.middle.1.as_str(), "{}", c.name);
+            assert_eq!(entry["row"], c.middle.2, "{}", c.name);
+            cases.push(built);
         }
         assert!(cases.len() >= 13, "{}", cases.len());
         through_python(&cases).unwrap();
@@ -786,16 +832,16 @@ mod tests {
         turns.push(turn::turn_attempts(cancel.clone(), vec![cancel]));
         let verdicts = turn::judge_turns(&turns);
         assert_eq!(
-            (verdicts[0].status, verdicts[0].row),
+            (verdicts[0].status(), verdicts[0].row()),
             (Status::Pass, Row::Pass),
             "claude ended before F's CancelRun: {:?}",
             verdicts[0]
         );
         for (i, origin) in [(1, verdict::Origin::Sibling), (2, verdict::Origin::Own)] {
             let v = &verdicts[i];
-            assert_eq!((v.status, v.row), (Status::Blocked, Row::E), "{v:?}");
+            assert_eq!((v.status(), v.row()), (Status::Blocked, Row::E), "{v:?}");
             assert_eq!(
-                v.cause,
+                v.cause().cloned(),
                 Some(verdict::Cause {
                     origin,
                     tag: verdict::CauseTag::Quota,
@@ -805,9 +851,9 @@ mod tests {
                 "{v:?}"
             );
         }
-        assert_eq!(verdicts[3].status, Status::Pass, "{:?}", verdicts[3]);
+        assert_eq!(verdicts[3].status(), Status::Pass, "{:?}", verdicts[3]);
         assert_eq!(
-            verdict::row(&verdicts.iter().map(|v| v.status).collect::<Vec<_>>()),
+            verdict::row(&verdicts.iter().map(|v| v.status()).collect::<Vec<_>>()),
             Status::Blocked
         );
         let names: Vec<(String, String)> = turns
