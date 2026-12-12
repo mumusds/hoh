@@ -650,6 +650,7 @@ async fn read_sse_stream<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> R<S
     let mut chunk_eof = false;
     let mut body_buf = Vec::new();
     let mut decoded = Vec::new();
+    let mut saw_replay_mark = false;
 
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut buf = [0u8; 16384];
@@ -686,7 +687,11 @@ async fn read_sse_stream<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> R<S
                 &mut chunk_eof,
                 &mut decoded,
             )?;
-            if chunk_eof || decoded.windows(6).any(|w| w == b": upto") {
+            if has_complete_replay_mark(&decoded) {
+                saw_replay_mark = true;
+                break;
+            }
+            if chunk_eof {
                 break;
             }
         }
@@ -698,8 +703,35 @@ async fn read_sse_stream<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> R<S
         let head = String::from_utf8_lossy(&raw);
         return Err(format!("SSE: {}", head.lines().next().unwrap_or_default()).into());
     }
+    if !saw_replay_mark {
+        return Err("SSE ended before the replay mark".into());
+    }
     let end = complete_sse_prefix_len(&decoded);
     Ok(String::from_utf8(decoded[..end].to_vec())?)
+}
+
+fn has_complete_replay_mark(decoded: &[u8]) -> bool {
+    const PREFIX: &[u8] = b": upto ";
+    let mut pos = 0usize;
+    while pos < decoded.len() {
+        if decoded[pos..].starts_with(PREFIX) {
+            let digits_start = pos + PREFIX.len();
+            let mut j = digits_start;
+            while j < decoded.len() && decoded[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digits_start
+                && (decoded[j..].starts_with(b"\n\n") || decoded[j..].starts_with(b"\r\n\r\n"))
+            {
+                return true;
+            }
+        }
+        match decoded[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel) => pos += rel + 1,
+            None => break,
+        }
+    }
+    false
 }
 
 fn drain_sse_body(
