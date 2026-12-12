@@ -1084,7 +1084,7 @@
           {
             "name": "kinds",
             "in": "query",
-            "description": "Comma-separated event kinds",
+            "description": "Non-empty comma-separated list of non-empty event kinds; an empty value or an empty item is rejected as an invalid query",
             "schema": {
               "type": "string"
             }
@@ -1113,7 +1113,7 @@
           },
           "404": {
             "$ref": "#/components/responses/Error",
-            "description": "RUN_NOT_FOUND for a missing Run. BAD_REQUEST for an invalid query or cursor, as on Run Timeline."
+            "description": "RUN_NOT_FOUND for a missing Run. BAD_REQUEST for an invalid parameter, a malformed, tampered or mismatched cursor, a future watermark, or an attempt_id of another Run, as on Run Timeline."
           },
           "410": {
             "description": "Expired page generation: 410 CURSOR_EXPIRED with top-level snapshot_watermark.",
@@ -1127,10 +1127,10 @@
           },
           "503": {
             "$ref": "#/components/responses/Error",
-            "description": "DB_BUSY/DB_FULL. While indexed_through < H, return DB_BUSY with details.reason=index_rebuilding, never a partial page."
+            "description": "DB_BUSY/DB_FULL. While rebuilding (no ready serving generation) or while indexed_through < H, return DB_BUSY with details.reason=index_rebuilding, never a partial page."
           }
         },
-        "description": "Only events of the specified Run. Events with run_id=null are excluded. All filters intersect. after_seq and before_seq are exclusive. watermark is inclusive. If omitted on the first page, the host pins its current committed H and returns it. Continuations retain H. The cursor binds scope, filters, order, limit, H and index generation."
+        "description": "Only events of the specified Run. Events with run_id=null are excluded. An attempt_id of another Run is rejected (404 BAD_REQUEST), never answered with an empty page. All filters intersect. after_seq and before_seq are exclusive. watermark is inclusive. If omitted on the first page, the host pins its current committed H and returns it. Continuations retain H. The cursor binds scope, filters, order, limit, H and index generation."
       }
     },
     "/v1/project/events": {
@@ -1174,14 +1174,7 @@
           {
             "name": "kinds",
             "in": "query",
-            "description": "Comma-separated event kinds",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "attempt_id",
-            "in": "query",
+            "description": "Non-empty comma-separated list of non-empty event kinds; an empty value or an empty item is rejected as an invalid query",
             "schema": {
               "type": "string"
             }
@@ -1200,14 +1193,10 @@
           },
           "400": {
             "$ref": "#/components/responses/Error",
-            "description": "QUERY_INVALID with parameter details; malformed/tampered cursor, future watermark and cross-Run filter combinations are rejected."
+            "description": "QUERY_INVALID with parameter details; an invalid parameter, a malformed, tampered or mismatched cursor and a future watermark are rejected."
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error",
-            "description": "As on project Timeline, RUN_NOT_FOUND applies only to an explicitly requested missing Run. This scope has no Run selector."
           },
           "410": {
             "description": "Expired page generation: 410 CURSOR_EXPIRED with top-level snapshot_watermark.",
@@ -1221,7 +1210,7 @@
           },
           "503": {
             "$ref": "#/components/responses/Error",
-            "description": "DB_BUSY/DB_FULL. While indexed_through < H, return DB_BUSY with details.reason=index_rebuilding, never a partial page."
+            "description": "DB_BUSY/DB_FULL. While rebuilding (no ready serving generation) or while indexed_through < H, return DB_BUSY with details.reason=index_rebuilding, never a partial page."
           }
         },
         "description": "Only public events with run_id=null in the host project. All filters intersect. after_seq and before_seq are exclusive. watermark is inclusive. If omitted on the first page, the host pins its current committed H and returns it. Continuations retain H. The cursor binds scope, filters, order, limit, H and index generation."
@@ -1505,7 +1494,7 @@
           "next_cursor",
           "watermark"
         ],
-        "description": "CR-028: fixed H and index generation; cursor binds every filter, seek position and H. Strict seq order, at most requested limit, at most 256 KiB body per page. Complete generation switch expires old page cursors; ordinary restart does not. Query while rebuilding is 503 DB_BUSY/details.reason=index_rebuilding. Truth is not deleted to expire cursors."
+        "description": "CR-028: fixed H and index generation; cursor binds every filter, order, seek position, H and generation. Strict seq order, at most requested limit, at most 256 KiB body per page. Complete generation switch expires old page cursors; ordinary restart does not. Query while rebuilding is 503 DB_BUSY/details.reason=index_rebuilding. Truth is not deleted to expire cursors."
       },
       "CursorExpiredError": {
         "type": "object",
@@ -1939,7 +1928,7 @@
           },
           "oversize": {
             "type": "boolean",
-            "description": "True only when the single serialized Event exceeds 256 KiB."
+            "description": "True if and only if the page holds a single Event whose serialized EventPage (envelope included) exceeds 256 KiB; omitted or false otherwise."
           }
         },
         "required": [
@@ -1947,7 +1936,7 @@
           "next_cursor",
           "watermark"
         ],
-        "description": "CR-062: committed protocol Events, identical to the public data objects sent by streamEvents. At most limit items (maximum 500) and at most 256 KiB per serialized page. If a single serialized Event exceeds 256 KiB, return it alone with oversize=true. Never truncate or drop it. Return the pinned inclusive watermark H on every page and null next_cursor at the end.",
+        "description": "CR-062: committed protocol Events, identical to the public data objects sent by streamEvents. At most limit items (maximum 500) and at most 256 KiB per serialized EventPage (envelope included). If a single Event alone makes its serialized EventPage exceed 256 KiB, return that Event alone with oversize=true. Never truncate or drop it. Return the pinned inclusive watermark H on every page and null next_cursor at the end.",
         "if": {
           "required": [
             "oversize"

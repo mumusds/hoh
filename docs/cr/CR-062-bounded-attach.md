@@ -29,9 +29,9 @@ T10S2-A-01 发现，交互式 TUI 附着从 seq 0 回放，客户端保存的历
 
 两个操作都返回 200 JSON `EventPage {items: [Event], next_cursor, watermark, oversize?}`。每项直接引用 `./protocol.schema.json#/$defs/Event`，与 SSE 的公开 data 对象逐字段相同，沿用同一公开字段处理。末页 `next_cursor=null`，空历史也返回固定水位。
 
-- `limit` 为 1–500，默认 100。`watermark` 是含端点的上界 H，首页省略时由 host 固定并返回当前已提交水位。续页沿用 H。`after_seq`、`before_seq` 均不含端点，`order=asc|desc` 按 seq 严格排序，默认 `asc`。可选 `kinds` 为逗号分隔的种类列表，可选 `attempt_id` 指定 Attempt，各过滤条件取交集。
-- `cursor` 绑定作用域、所有过滤条件、方向、limit、H 和索引 generation。每页条数不超过 limit（上限 500），序列化后不超过 256 KiB。单个 Event 自身序列化超过 256 KiB 时，独占一页并标 `oversize: true`，完整返回，禁止截断或丢弃。客户端须接纳这一项并计入元数据预算。AC-064-02 负载中没有这样的事件，测量中任何超限页仍判 FAIL。
-- 复用 Timeline 的错误体。403 沿用 Forbidden。Run 不存在返回 404 RUN_NOT_FOUND，Run 查询或游标非法返回 404 BAD_REQUEST。项目查询非法沿用 400 QUERY_INVALID 和参数详情，项目 Timeline 的 404 只针对显式指定的缺失 Run，项目级查询没有匹配事件时返回 200 空页。索引 `indexed_through < H` 时返回 503 DB_BUSY、`details.reason=index_rebuilding`，不返回残页。generation 切换后旧游标返回 410 CURSOR_EXPIRED，`snapshot_watermark` 位于顶层，客户端重新取快照。单纯重启不换代。
+- `limit` 为 1–500，默认 100。`watermark` 是含端点的上界 H，首页省略时由 host 固定并返回当前已提交水位。续页沿用 H。`after_seq`、`before_seq` 均不含端点，`order=asc|desc` 按 seq 严格排序，默认 `asc`。可选 `kinds` 为非空的逗号分隔种类列表，空值或空项按非法查询拒绝；可选 `attempt_id` 指定 Attempt，只在 Run 路径上提供（无 Run 的事件不属于任何 Attempt）。各过滤条件取交集。
+- `cursor` 绑定作用域、所有过滤条件、方向、limit、H 和索引 generation。每页条数不超过 limit（上限 500），序列化后的整页（含信封）不超过 256 KiB。单个 Event 使其序列化后的整页（含信封）超过 256 KiB 时，该 Event 独占一页并标 `oversize: true`，完整返回，禁止截断或丢弃；`oversize: true` 当且仅当出现这种页。客户端须接纳这一项并计入元数据预算。AC-064-02 负载中没有这样的事件，测量中任何超限页仍判 FAIL。
+- 复用 Timeline 的错误体。403 沿用 Forbidden。Run 不存在返回 404 RUN_NOT_FOUND；Run 路径上参数或游标非法、未来水位、或 `attempt_id` 属于其他 Run 时返回 404 BAD_REQUEST（与 Run Timeline 相同，不以空页作答）。项目路径没有 Run 选择参数，也没有 `attempt_id`：参数或游标非法、未来水位返回 400 QUERY_INVALID 和参数详情，没有匹配事件时返回 200 空页，不定义 404。索引重建中（尚无就绪服务代）或 `indexed_through < H` 时返回 503 DB_BUSY、`details.reason=index_rebuilding`，不返回残页。generation 切换后旧游标返回 410 CURSOR_EXPIRED，`snapshot_watermark` 位于顶层，客户端重新取快照。单纯重启不换代。
 
 ### T · Timeline 方向和 I · 按 ID 读取输入状态
 
