@@ -2239,16 +2239,47 @@ mod tests {
             }
         }
 
-        /// The host wrote exactly one upper-bound line on its stderr since the test began, naming the count and why
-        /// (C5SSE-R-450).
+        /// The host wrote exactly one upper-bound line on its stderr since the test began, naming the attempt,
+        /// count and why (C5SSE-R-450, C5SSE-R-500).
         fn assert_one_upper_bound_line(count: &str, why: &str) {
             let lines = super::super::take_upper_bound_lines();
             assert_eq!(lines.len(), 1, "one upper-bound line: {lines:?}");
             assert!(
                 lines[0].starts_with("hoh host: ")
+                    && lines[0].contains("of a ended with ")
                     && lines[0].contains(count)
                     && lines[0].contains(&format!("unrecorded_upper_bound={why}")),
-                "the line names the count ({count}) and why ({why}): {lines:?}"
+                "the line names the attempt, count ({count}) and why ({why}): {lines:?}"
+            );
+        }
+
+        /// C5SSE-R-500: pin that `upper_bound_line` writes the attempt id and reason to stderr (kills rv-m4, rv-m8).
+        #[test]
+        fn test_011_05_upper_bound_line_writes_to_stderr() {
+            if std::env::var_os("HOH_TEST_UPPER_BOUND_STDERR_CHILD").is_some() {
+                super::super::upper_bound_line(
+                    "attempt-stderr-pin",
+                    4,
+                    "reconciliation_unavailable",
+                );
+                return;
+            }
+            let out = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args([
+                    "--exact",
+                    "host::public_stream::tests::group_commit::test_011_05_upper_bound_line_writes_to_stderr",
+                    "--nocapture",
+                ])
+                .env("HOH_TEST_UPPER_BOUND_STDERR_CHILD", "1")
+                .output()
+                .expect("spawn child");
+            assert!(out.status.success(), "child failed: {:?}", out.status);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(
+                    "hoh host: the public stream of attempt-stderr-pin ended with unrecorded_parts=4 as an upper bound: unrecorded_upper_bound=reconciliation_unavailable"
+                ),
+                "expected upper-bound line on stderr, got: {stderr:?}"
             );
         }
 
@@ -2823,6 +2854,111 @@ mod tests {
                 stats.enqueue_p95_us,
                 stats.commits
             );
+        }
+
+        /// C5SSE-R-355: a group that hits `Busy` and then a non-`Busy` error falls back one by one and still
+        /// records a `public_storage_backpressure` diagnostic for the blocked duration.
+        #[tokio::test]
+        async fn test_064_05_c5sse_r355_busy_then_non_busy_group_records_backpressure() {
+            #[derive(Debug)]
+            struct BusyThenStorage(std::sync::atomic::AtomicUsize);
+            impl hoh_core::persistence::FaultHooks for BusyThenStorage {
+                fn before_commit(&self) -> Result<(), PersistError> {
+                    match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                        0 => Err(PersistError::Busy("busy once".into())),
+                        1 => Err(PersistError::Storage("non-busy group failure".into())),
+                        _ => Ok(()),
+                    }
+                }
+            }
+            let dir = tempfile::tempdir().expect("dir");
+            let hooks = Arc::new(BusyThenStorage(std::sync::atomic::AtomicUsize::new(0)));
+            let (store, _path) = open_store(&dir, hooks).await;
+            let (publisher, mut receiver) = open_channel();
+            publisher
+                .send(message("r355-0", "body 0"))
+                .await
+                .expect("queued");
+            publisher
+                .send(message("r355-1", "body 1"))
+                .await
+                .expect("queued");
+            drop(publisher);
+            drain_received(&store, &mut receiver, "a", 1, "p", "r")
+                .await
+                .expect("drain");
+            let diagnostics = store
+                .reader()
+                .expect("reader")
+                .events("r")
+                .expect("events")
+                .into_iter()
+                .filter(|(kind, payload)| {
+                    kind == "runner.diagnostic"
+                        && payload["reason"] == "public_storage_backpressure"
+                })
+                .count();
+            assert!(
+                diagnostics >= 1,
+                "C5SSE-R-355: Busy followed by non-Busy fallback must record backpressure diagnostic, got {diagnostics}"
+            );
+        }
+
+        /// C5SSE-R-454: `public_drain_lost` (drain panic) reconciles against the store just like `INTERRUPTED`.
+        #[tokio::test]
+        async fn test_064_05_c5sse_r454_drain_panic_reconciles_committed_parts() {
+            super::super::take_upper_bound_lines();
+            let dir = tempfile::tempdir().expect("dir");
+            let (store, _path) = open_store(&dir, Arc::new(WriterGate::default())).await;
+            let part = message("r454-committed", "body");
+            store
+                .record_public("a", 1, part.clone())
+                .await
+                .expect("committed");
+
+            let (publisher, receiver) = open_channel();
+            publisher.send(part).await.expect("queued");
+            let loss = receiver.loss.clone();
+            let task = tokio::spawn(async move {
+                let _held = receiver;
+                panic!("simulated drain panic");
+                #[allow(unreachable_code)]
+                Ok(())
+            });
+            let gap = drain_of(task, loss).finish(Some(&store)).await;
+            drop(publisher);
+            let gap = gap.expect("end gap");
+            assert_eq!(gap.reason, "public_drain_lost");
+            assert_eq!(
+                gap.unrecorded_parts, 0,
+                "C5SSE-R-454: drain panic must reconcile already-committed parts: {gap:?}"
+            );
+            assert_eq!(gap.unrecorded_upper_bound, None);
+
+            // Without a store, drain panic states reconciliation_unavailable.
+            super::super::take_upper_bound_lines();
+            let (publisher, receiver) = open_channel();
+            publisher
+                .send(message("r454-unavail", "body"))
+                .await
+                .expect("queued");
+            let loss = receiver.loss.clone();
+            let task = tokio::spawn(async move {
+                let _held = receiver;
+                panic!("simulated drain panic");
+                #[allow(unreachable_code)]
+                Ok(())
+            });
+            let gap = drain_of(task, loss).finish(None).await;
+            drop(publisher);
+            let gap = gap.expect("end gap");
+            assert_eq!(gap.reason, "public_drain_lost");
+            assert_eq!(
+                gap.unrecorded_upper_bound.as_deref(),
+                Some("reconciliation_unavailable"),
+                "C5SSE-R-454: drain panic without store must state reconciliation_unavailable: {gap:?}"
+            );
+            assert_one_upper_bound_line("unrecorded_parts=1", "reconciliation_unavailable");
         }
     }
 }

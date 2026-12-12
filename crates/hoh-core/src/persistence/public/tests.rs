@@ -1955,20 +1955,37 @@ async fn test_064_05_group_meters_the_last_activity_fact() -> R {
     Ok(())
 }
 
-/// The name of a top-level `fn` declared on `line`, if any.
+/// The name of a `fn` (top-level or indented method) declared on `line`, if any.
 #[cfg(debug_assertions)]
-fn top_level_fn(line: &str) -> Option<&str> {
-    let rest = ["fn ", "pub fn ", "pub(super) fn ", "pub(crate) fn "]
-        .iter()
-        .find_map(|head| line.strip_prefix(head))?;
+fn fn_decl(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = [
+        "fn ",
+        "pub fn ",
+        "pub(super) fn ",
+        "pub(crate) fn ",
+        "async fn ",
+        "pub async fn ",
+        "pub(super) async fn ",
+        "pub(crate) async fn ",
+    ]
+    .iter()
+    .find_map(|head| trimmed.strip_prefix(head))?;
     rest.split(['(', '<']).next()
 }
 
 /// DC-C5SSE-COUNT keeps every write of the live UI index path on the meter. A public part's event runs
 /// `ui::insert_live`, which writes through the index, the reducer and the baseline facts; a direct
-/// `.execute(` there changes rows the meter does not count, and a group that meets it rolls back for an
-/// unmetered row (twice in fix round 2: the reducer's winners, then the baseline's last-activity fact). Only
-/// the index's rebuild and recovery functions, which no group runs, execute statements directly.
+/// `.execute(` or `.execute_batch(` there changes rows the meter does not count, and a group that meets it
+/// rolls back for an unmetered row (twice in fix round 2: the reducer's winners, then the baseline's
+/// last-activity fact). Only the index's rebuild and recovery functions, which no group runs, execute
+/// statements directly.
+///
+/// Scope & runtime backstop (C5SSE-R-402): this source guard covers top-level functions and indented method
+/// bodies in `ui.rs`, `ui/reducer.rs`, and `ui/baseline.rs` for `.execute(` and `.execute_batch(`. Any
+/// unmetered write in other modules on the group path (e.g. `public.rs`, `writer.rs`, `runner.rs`) is
+/// caught at runtime by `public::native_group`'s `unmetered_rows > 0` check, which rolls back the group
+/// before `COMMIT`.
 #[cfg(debug_assertions)]
 #[test]
 fn test_064_05_live_index_writes_go_through_the_meter() -> R {
@@ -1995,10 +2012,12 @@ fn test_064_05_live_index_writes_go_through_the_meter() -> R {
             .ok_or("empty source")?;
         let mut function = "";
         for line in product.lines() {
-            if let Some(name) = top_level_fn(line) {
+            if let Some(name) = fn_decl(line) {
                 function = name;
             }
-            if line.contains(".execute(") && !outside_the_path.contains(&function) {
+            if (line.contains(".execute(") || line.contains(".execute_batch("))
+                && !outside_the_path.contains(&function)
+            {
                 direct.push(format!("{file}: fn {function}"));
             }
         }
@@ -2073,6 +2092,15 @@ fn group_path_sql() -> R<Vec<String>> {
     texts.extend(sql_literals(function_text(
         include_str!("../writer.rs"),
         "insert",
+    )?));
+    // C5SSE-R-400: also EXPLAIN hold::stopped (called by writer::insert) and ui::insert_live statements.
+    texts.push(format!(
+        "SELECT state FROM main.runs WHERE run_id = ?1 AND {}",
+        super::super::hold::not_held("?1")
+    ));
+    texts.extend(sql_literals(function_text(
+        include_str!("../ui.rs"),
+        "insert_live",
     )?));
     Ok(texts)
 }
@@ -2605,5 +2633,144 @@ async fn test_011_05_flake25_fix1_end_never_completes_a_block_ahead_of_its_body(
         );
         assert_eq!(gap["dropped_bytes"], bytes);
     }
+    Ok(())
+}
+
+/// M4T03I-302: `public::body()` must not repeat `INSERT OR REPLACE INTO ui_object_metadata` with
+/// `datetime('now')` after `runner::register` already wrote the RFC3339 `validated_at` timestamp.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_011_05_m4t03i_302_public_body_keeps_register_metadata_timestamp() -> R {
+    let (_dir, store, path) = open_attempt()?;
+    let big = message_part("m4t03i-302", "x".repeat(65 * 1024));
+    store.record_public("a", 1, big).await?;
+    let conn = Connection::open(&path)?;
+    let validated_at: String = conn.query_row(
+        "SELECT validated_at FROM ui_object_metadata LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        validated_at.contains('T') && validated_at.ends_with('Z'),
+        "M4T03I-302: validated_at should come from runner::register (RFC3339), got {validated_at:?}"
+    );
+    Ok(())
+}
+
+/// C5SSE-R-501: a group whose parts are all already stored skips `writer::commit` (kills mutant rv-m7).
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_05_c5sse_r501_all_stored_group_skips_writer_commit() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state.sqlite");
+    let faults = std::sync::Arc::new(FailCommits::default());
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            faults: faults.clone(),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    store.debug_seed_public_attempt(&path).await?;
+    let p1 = inline_part("r501-a");
+    let p2 = inline_part("r501-b");
+    let first = store
+        .record_public_group("a", 1, vec![p1.clone(), p2.clone()])
+        .await?;
+    assert_eq!(first.len(), 2);
+    faults.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let replay = store.record_public_group("a", 1, vec![p1, p2]).await?;
+    assert_eq!(
+        replay, first,
+        "C5SSE-R-501: replaying an all-stored group must skip writer::commit and return the stored seqs"
+    );
+    Ok(())
+}
+
+/// FLAKE25-R-102: `public::ended()` must only subtract facts that (1) are still in `unwritten` (not evicted),
+/// (2) match the attempt's epoch, and (3) actually landed in `public_native_parts` (kills rm5/rm6/rm7).
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_011_05_flake25_r102_ended_count_guards() -> R {
+    let (_dir, _store, path) = open_attempt()?;
+    let mut conn = Connection::open(&path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let unwritten = super::super::writer::Unwritten::default();
+    // Case 1: same-epoch landed + same-epoch unlanded (in unwritten snapshot, NOT in public_native_parts).
+    let landed = registration("landed", 1);
+    let unlanded = registration("unlanded", 2);
+    let wrong_epoch = registration("wrong-epoch", 3);
+    assert!(landed.is_end_fact() && unlanded.is_end_fact() && wrong_epoch.is_end_fact());
+
+    let mut ctx = crate::persistence::writer::Ctx::quiet();
+    ctx.unwritten = Some(&unwritten);
+    // Commit `landed` and `wrong_epoch` into `public_native_parts` (both exist in DB).
+    super::native(&mut conn, "a", 1, &landed, &ctx)?;
+    super::native(&mut conn, "a", 1, &wrong_epoch, &ctx)?;
+    // Case 1: same-epoch landed + same-epoch unlanded (in unwritten snapshot, NOT in public_native_parts).
+    unwritten.keep("a", 1, vec![landed.clone(), unlanded.clone()]);
+    let _ = unwritten.read("a");
+    let end = crate::public_output::PublicEndGap {
+        reason: "public_storage_interrupted_at_process_end".into(),
+        unrecorded_parts: 2,
+        dropped_bytes: (landed.text.len() + unlanded.text.len()) as u64,
+        ..Default::default()
+    };
+    let tx = conn.transaction()?;
+    let ev = super::ended(&tx, "a", &end, &ctx)?;
+    tx.rollback()?;
+    // Only `landed` (epoch 1, exists in DB) should be subtracted: 2 - 1 = 1 unrecorded.
+    assert_eq!(
+        ev.payload["unrecorded_parts"], 1,
+        "FLAKE25-R-102: unlanded same-epoch fact must stay unrecorded: {}",
+        ev.payload
+    );
+    assert_eq!(
+        ev.payload["dropped_bytes"],
+        unlanded.text.len() as u64,
+        "FLAKE25-R-102: only landed same-epoch bytes are subtracted: {}",
+        ev.payload
+    );
+
+    // Case 2: wrong-epoch landed fact (exists in DB, but unwritten epoch != attempt epoch).
+    let unwritten_wrong = super::super::writer::Unwritten::default();
+    unwritten_wrong.keep("a", 2, vec![wrong_epoch.clone()]);
+    let _ = unwritten_wrong.read("a");
+    let mut ctx_wrong = crate::persistence::writer::Ctx::quiet();
+    ctx_wrong.unwritten = Some(&unwritten_wrong);
+    let end_wrong = crate::public_output::PublicEndGap {
+        reason: "public_storage_interrupted_at_process_end".into(),
+        unrecorded_parts: 1,
+        dropped_bytes: wrong_epoch.text.len() as u64,
+        ..Default::default()
+    };
+    let tx = conn.transaction()?;
+    let ev_wrong = super::ended(&tx, "a", &end_wrong, &ctx_wrong)?;
+    tx.rollback()?;
+    assert_eq!(
+        ev_wrong.payload["unrecorded_parts"], 1,
+        "FLAKE25-R-102: wrong-epoch landed fact must stay unrecorded: {}",
+        ev_wrong.payload
+    );
+
+    // Case 3: eviction before read/ended (unwritten evicted so read_snapshot is empty).
+    let unwritten_ev = super::super::writer::Unwritten::default();
+    unwritten_ev.keep("a", 1, vec![landed.clone(), unlanded.clone()]);
+    let evict: Vec<_> = (0..super::super::writer::UNWRITTEN_MAX)
+        .map(|i| registration(&format!("evict-{i}"), i as u64))
+        .collect();
+    unwritten_ev.keep("other", 1, evict);
+    let _ = unwritten_ev.read("a");
+    let mut ctx_ev = crate::persistence::writer::Ctx::quiet();
+    ctx_ev.unwritten = Some(&unwritten_ev);
+    let tx = conn.transaction()?;
+    let ev_evicted = super::ended(&tx, "a", &end, &ctx_ev)?;
+    tx.rollback()?;
+    assert_eq!(
+        ev_evicted.payload["unrecorded_parts"], 2,
+        "FLAKE25-R-102: evicted unwritten facts must stay unrecorded: {}",
+        ev_evicted.payload
+    );
     Ok(())
 }
