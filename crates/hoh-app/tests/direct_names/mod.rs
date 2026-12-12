@@ -27,6 +27,12 @@ fn s1_keyboard_escape_timing_all_scopes() -> R {
 }
 
 #[test]
+fn fast_pair_retries_late_cr_on_fresh_client() -> R {
+    direct();
+    keyboard::fast_pair_retries_late_cr_on_fresh_client()
+}
+
+#[test]
 fn s1_keyboard_escape_closes_one_layer_and_list_enter_only_opens() -> R {
     direct();
     keyboard::s1_keyboard_escape_closes_one_layer_and_list_enter_only_opens()
