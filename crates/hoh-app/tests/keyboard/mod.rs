@@ -752,6 +752,7 @@ impl Drop for Stopped {
 /// The lone-Esc wait (30 ms, ADR-014 decision 1): the two writes of the 10/20 ms sub-case must
 /// arrive closer together than this.
 const FAST_PAIR_BOUND: Duration = Duration::from_millis(30);
+const MAX_FAST_PAIR_ATTEMPTS: usize = 5;
 
 pub(super) enum EscapeOutcome {
     Conclusive,
@@ -771,16 +772,23 @@ fn fast_pair_outcome(requested: Duration, gap: Duration) -> R<EscapeOutcome> {
     Ok(EscapeOutcome::Conclusive)
 }
 
+/// Each call opens a fresh client. Only a missed timing precondition permits another call.
+/// Errors (including an early CR or failed teardown) and assertion panics propagate immediately.
 pub(super) fn retry_escape_enter(
     label: &str,
     mut attempt: impl FnMut(usize) -> R<EscapeOutcome>,
 ) -> R {
-    match attempt(1)? {
-        EscapeOutcome::Conclusive => Ok(()),
-        EscapeOutcome::Inconclusive(gap) => {
-            Err(format!("{label}: arrival gap {gap:?} is not under {FAST_PAIR_BOUND:?}").into())
+    let mut gaps = Vec::new();
+    for number in 1..=MAX_FAST_PAIR_ATTEMPTS {
+        match attempt(number)? {
+            EscapeOutcome::Conclusive => return Ok(()),
+            EscapeOutcome::Inconclusive(gap) => gaps.push(gap),
         }
     }
+    Err(format!(
+        "{label}: all {MAX_FAST_PAIR_ATTEMPTS} attempts inconclusive, arrival gaps {gaps:?} (must be under {FAST_PAIR_BOUND:?})"
+    )
+    .into())
 }
 
 fn until(deadline: Instant) {
