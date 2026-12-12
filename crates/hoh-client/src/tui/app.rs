@@ -1844,10 +1844,10 @@ pub struct App {
     /// page, and `HOH_DEBUG_TUI_FRAME`'s `TestBackend` redraw render the same `elapsed` snapshot
     /// (FLAKE-26). `None` outside a draw.
     draw_now: std::cell::Cell<Option<u64>>,
-    /// The `.hoh/exports` usage line the last count gave, with the epoch second it was counted at; whether the Status
-    /// page asked for a count; whether one is out (M4-T05 S5a DC-T05S5A-FIX1 rule 5: counted by a job, never by the
-    /// draw).
-    exports_usage: Option<(String, u64)>,
+    /// The `.hoh/exports` usage result the last count gave, with the epoch second it was counted at; formatted with
+    /// the active icon set when drawn (S5ARB-R-100); whether the Status page asked for a count; whether one is out
+    /// (M4-T05 S5a DC-T05S5A-FIX1 rule 5: counted by a job, never by the draw).
+    exports_usage: Option<(ExportsUsageResult, u64)>,
     usage_wanted: bool,
     usage_in_flight: bool,
     /// The main pane the last frame laid out: whether it showed the Focus, its width and height (M4-T05 S5a
@@ -3530,27 +3530,27 @@ impl App {
     /// Runs the exports usage count the Status page asked for, as counted at `at` (epoch seconds; tests).
     #[cfg(test)]
     pub(crate) fn settle_exports_usage(&mut self, at: u64) {
-        if let Some((root, icons)) = self.take_usage_request() {
-            let line = exports_usage_line(&root, icons);
-            self.exports_usage_done(line, at);
+        if let Some(root) = self.take_usage_request() {
+            let usage = count_exports_usage(&root);
+            self.exports_usage_done(usage, at);
         }
     }
 
     /// The project directory whose `.hoh/exports` the Status page asked to count, taken once; none while a count is
     /// out (one job at a time, DC-T05S5A-FIX1 rule 5).
-    pub(crate) fn take_usage_request(&mut self) -> Option<(std::path::PathBuf, IconSet)> {
+    pub(crate) fn take_usage_request(&mut self) -> Option<std::path::PathBuf> {
         if !self.usage_wanted || self.usage_in_flight {
             return None;
         }
         let root = self.root.clone()?;
         self.usage_wanted = false;
         self.usage_in_flight = true;
-        Some((root, self.look.icons))
+        Some(root)
     }
 
     /// A count of `.hoh/exports` came back, counted at epoch second `at`.
-    pub(crate) fn exports_usage_done(&mut self, line: String, at: u64) {
-        self.exports_usage = Some((line, at));
+    pub(crate) fn exports_usage_done(&mut self, usage: ExportsUsageResult, at: u64) {
+        self.exports_usage = Some((usage, at));
         self.usage_in_flight = false;
     }
 
@@ -7377,11 +7377,12 @@ impl App {
         // count is a job's (DC-T05S5A-FIX1 rule 5); the page shows the last one and its age.
         if self.root.is_some() {
             facts.push(match &self.exports_usage {
-                Some((line, at)) => {
+                Some((usage, at)) => {
                     let now = self
                         .draw_now
                         .get()
                         .unwrap_or_else(super::statusline::now_epoch_secs);
+                    let line = format_exports_usage(usage, self.look.icons);
                     format!("{line}（{} 秒前）", now.saturating_sub(*at))
                 }
                 None => "导出 .hoh/exports 统计中".to_owned(),
@@ -7613,11 +7614,20 @@ pub(crate) fn trace_summary_in(trace: &Value, icons: IconSet) -> Option<String> 
     ))
 }
 
-/// The `.hoh/exports` usage line of the Status page: read-only accounting, never a deletion (M4-T05 done_when
-/// "占用诊断"; lead ruling Q6). A job of the blocks' queue runs it (DC-T05S5A-FIX1 rule 5).
-pub(crate) fn exports_usage_line(root: &std::path::Path, icons: IconSet) -> String {
+/// Structured result of counting `.hoh/exports` off the draw thread (S5ARB-R-100).
+pub(crate) type ExportsUsageResult = Result<crate::block_export::ExportsUsage, String>;
+
+/// Counts `.hoh/exports` off the draw thread: read-only accounting, never a deletion (M4-T05 done_when
+/// "占用诊断"; lead ruling Q6; DC-T05S5A-FIX1 rule 5). Returns structured data so the Status page formats
+/// with the active [`IconSet`] at draw time (S5ARB-R-100).
+pub(crate) fn count_exports_usage(root: &std::path::Path) -> ExportsUsageResult {
+    crate::block_export::exports_usage(root).map_err(|error| error.to_string())
+}
+
+/// Formats a cached `.hoh/exports` usage result with the active icon set when drawn (S5ARB-R-100).
+fn format_exports_usage(usage: &ExportsUsageResult, icons: IconSet) -> String {
     let dot = Icon::Dot.glyph(icons);
-    match crate::block_export::exports_usage(root) {
+    match usage {
         Ok(usage) if usage.temp_files > 0 => format!(
             "导出 .hoh/exports {} 个文件 {} 字节 {dot} 临时文件 {} 个 {} 字节",
             usage.file_count, usage.total_bytes, usage.temp_files, usage.temp_bytes
@@ -7628,7 +7638,7 @@ pub(crate) fn exports_usage_line(root: &std::path::Path, icons: IconSet) -> Stri
         ),
         Err(error) => format!(
             "导出 .hoh/exports 无法统计：{}",
-            super::fold::visible(&error.to_string())
+            super::fold::visible(error)
         ),
     }
 }
