@@ -4220,3 +4220,291 @@ fn await_quiescent_allows_only_the_running_attempts_of_its_running_roles() -> R 
     assert_eq!(running.differences(&strict).len(), 2);
     Ok(())
 }
+
+// CR-062, AC-064-01: exercise the public HTTP routes against committed and indexed facts.
+async fn tx_commit(
+    host: &Host,
+    id: &str,
+    run: Option<&str>,
+    kind: hoh_core::kinds::ProducedEventKind,
+    payload: Value,
+) -> R<i64> {
+    use hoh_core::persistence::{Commit, Intent, NewEvent};
+    let committed = host
+        .store()
+        .commit(Commit {
+            events: vec![NewEvent {
+                project_id: host.project_id.clone(),
+                event_id: id.into(),
+                run_id: run.map(str::to_owned),
+                kind,
+                payload,
+                intent: Intent::Progress,
+            }],
+            ..Default::default()
+        })
+        .await?;
+    Ok(committed.event_seqs[0])
+}
+
+async fn tx_get(host: &Host, path: &str, status: u16, schema: &str) -> R<Value> {
+    let reply = call(&To::Tcp(host.port), "GET", path, &host.token, &[]).await?;
+    assert_eq!(reply.status, status, "{path}");
+    let value = reply.json()?;
+    conforms(
+        &openapi_schema(&format!("/components/schemas/{schema}"))?,
+        &value,
+    )?;
+    Ok(value)
+}
+
+async fn tx_timeline(
+    host: &Host,
+    path: &str,
+    desc: bool,
+    h: i64,
+    interleave: &mut usize,
+) -> R<Vec<Value>> {
+    use hoh_core::kinds::ProducedEventKind as K;
+    let order = if desc { "desc" } else { "asc" };
+    let mut query = format!("{path}&order={order}&watermark={h}");
+    let mut rows = Vec::new();
+    for _ in 0..20 {
+        let page = tx_get(host, &query, 200, "TimelinePage").await?;
+        assert_eq!(page["watermark"], h);
+        let items = page["items"].as_array().ok_or("items")?;
+        assert!(items.len() <= 2);
+        rows.extend_from_slice(items);
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            assert!(page["next_cursor"].is_null());
+            return Ok(rows);
+        };
+        let project = path.starts_with("/v1/timeline?");
+        let other = if desc { "asc" } else { "desc" };
+        let bad = tx_get(
+            host,
+            &format!("{path}&order={other}&cursor={cursor}"),
+            if project { 400 } else { 404 },
+            "Error",
+        )
+        .await?;
+        assert_eq!(
+            bad["code"],
+            if project {
+                "QUERY_INVALID"
+            } else {
+                "BAD_REQUEST"
+            }
+        );
+        if project {
+            assert_eq!(bad["details"]["param"], "cursor");
+        }
+        *interleave += 1;
+        tx_commit(
+            host,
+            &format!("late-{interleave}"),
+            Some("r1"),
+            K::SessionStart,
+            json!({"role":"developer","role_epoch":7,"session_id":"S"}),
+        )
+        .await?;
+        // The cursor alone must retain H, even after another matching commit.
+        query = format!("{path}&order={order}&cursor={cursor}");
+    }
+    Err("Timeline cursor did not advance".into())
+}
+
+#[tokio::test]
+async fn t10tx_timeline_desc_h13_union_is_exact() -> R {
+    use hoh_core::kinds::ProducedEventKind as K;
+    let dir = tempfile::tempdir()?;
+    let host = Host::start(config(dir.path())).await?;
+    seed_runs(&host, dir.path(), &["r1".into()])?;
+    python(
+        &db(dir.path()),
+        r#"import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as c:
+    c.execute("INSERT INTO sessions VALUES('S','codex','developer',NULL,NULL,'fixture','{}')")
+"#,
+        "",
+    )?;
+    let target = json!({"role_epoch":7,"session_id":"S"});
+    let other = json!({"role_epoch":9,"session_id":"X"});
+    let ordinary = json!({"role":"developer","role_epoch":7,"session_id":"S"});
+    let prepared = |from: &Value, to: &Value| json!({"role":"developer","role_epoch":to["role_epoch"],"from":from,"to":to});
+    let mut seqs = Vec::new();
+    // Session, H13 session, from, to, both, and an inadmissible cross-side tuple.
+    for (n, (kind, payload)) in [
+        (K::PublicMessage, ordinary.clone()),
+        (K::HandoffPrepared, prepared(&target, &other)),
+        (K::SessionStart, ordinary.clone()),
+        (K::HandoffPrepared, prepared(&other, &target)),
+        (K::HandoffPrepared, prepared(&target, &target)),
+        (
+            K::HandoffPrepared,
+            prepared(
+                &json!({"role_epoch":9,"session_id":"S"}),
+                &json!({"role_epoch":7,"session_id":"X"}),
+            ),
+        ),
+        (K::PublicMessage, ordinary.clone()),
+        (K::SessionStart, ordinary),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        seqs.push(tx_commit(&host, &format!("h13-{n}"), Some("r1"), kind, payload).await?);
+    }
+    let h = seqs[7];
+    let mut interleave = 0;
+    for (route, selector, indices) in [
+        ("/v1/timeline", "session_id=S", vec![1, 2, 3, 4, 5, 6]),
+        ("/v1/timeline", "role_epoch=7", vec![1, 2, 3, 4, 5, 6]),
+        (
+            "/v1/timeline",
+            "session_id=S&role_epoch=7",
+            vec![1, 2, 3, 4, 6],
+        ),
+        (
+            "/v1/runs/r1/timeline",
+            "session_id=S&role_epoch=7",
+            vec![1, 2, 3, 4, 6],
+        ),
+    ] {
+        let path = format!(
+            "{route}?limit=2&{selector}&after_seq={}&before_seq={}",
+            seqs[0], seqs[7]
+        );
+        let mut asc = tx_timeline(&host, &path, false, h, &mut interleave).await?;
+        let expected: Vec<_> = indices.into_iter().map(|i| json!(seqs[i])).collect();
+        assert_eq!(
+            asc.iter().map(|row| row["seq"].clone()).collect::<Vec<_>>(),
+            expected
+        );
+        asc.reverse();
+        assert_eq!(
+            tx_timeline(&host, &path, true, h, &mut interleave).await?,
+            asc
+        );
+    }
+    let path = "/v1/timeline?limit=2&session_id=S";
+    let desc = tx_timeline(&host, path, true, h, &mut interleave).await?;
+    assert_eq!(desc.len(), 8);
+    assert_eq!(desc[0]["seq"], h);
+    assert_eq!(desc[7]["seq"], seqs[0]);
+    let bad = tx_get(&host, "/v1/timeline?order=DESC", 400, "Error").await?;
+    assert_eq!(bad["details"]["param"], "order");
+    assert_eq!(
+        tx_get(&host, "/v1/runs/r1/timeline?order=other", 404, "Error").await?["code"],
+        "BAD_REQUEST"
+    );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn t10tx_input_state_by_id_uses_latest_applied_seq() -> R {
+    use hoh_core::kinds::ProducedEventKind as K;
+    let dir = tempfile::tempdir()?;
+    let host = Host::start(config(dir.path())).await?;
+    seed_runs(&host, dir.path(), &["r1".into(), "r2".into()])?;
+    tx_commit(
+        &host,
+        "other",
+        Some("r1"),
+        K::InputQueued,
+        json!({"input_id":"x"}),
+    )
+    .await?;
+    let birth = tx_commit(
+        &host,
+        "accept",
+        Some("r1"),
+        K::InputAccepted,
+        json!({"input_id":"i/2","kind":"STEER","role_epoch":7,"target_role":"developer"}),
+    )
+    .await?;
+    let h0 = tx_commit(
+        &host,
+        "queued",
+        Some("r1"),
+        K::InputQueued,
+        json!({"input_id":"i/2"}),
+    )
+    .await?;
+    let applied = tx_commit(
+        &host,
+        "delivery",
+        Some("r1"),
+        K::InputDelivered,
+        json!({"input_id":"i/2","boundary":"turn","attempt_id":"r1/a"}),
+    )
+    .await?;
+    let later = tx_commit(
+        &host,
+        "apply",
+        Some("r1"),
+        K::InputApplied,
+        json!({"input_id":"i/2"}),
+    )
+    .await?;
+    let rejected = tx_commit(
+        &host,
+        "reject",
+        None,
+        K::InputRejected,
+        json!({"run_id":"r1","input_id":"i3","reason":"stale"}),
+    )
+    .await?;
+    let path = "/v1/runs/r1/inputs";
+    for (h, state) in [(applied, "DELIVERED"), (h0, "QUEUED"), (later, "APPLIED")] {
+        let by_id = tx_get(
+            &host,
+            &format!("{path}?input_id=i%2F2&limit=1&watermark={h}"),
+            200,
+            "Page",
+        )
+        .await?;
+        assert_eq!(by_id["watermark"], h);
+        assert!(by_id["next_cursor"].is_null());
+        let full = tx_get(&host, &format!("{path}?watermark={h}"), 200, "Page").await?;
+        assert_eq!(by_id["items"], json!([full["items"][1]]));
+        let row = &by_id["items"][0];
+        assert_eq!(row["input_id"], "i/2");
+        assert_eq!(row["accept_seq"], birth);
+        assert_eq!(row["last_seq"], h);
+        assert_eq!(row["state"], state);
+        if h == applied {
+            assert_eq!(row["boundary"], "turn");
+            assert_eq!(row["attempt_id"], "r1/a");
+        }
+    }
+    let project = tx_get(&host, &format!("{path}?input_id=i3"), 200, "Page").await?;
+    assert_eq!(project["watermark"], rejected);
+    assert_eq!(project["items"][0]["rejection_reason"], "stale");
+    for query in [
+        format!("{path}?input_id=i%2F2&watermark={}", birth - 1),
+        format!("{path}?input_id=missing"),
+        "/v1/runs/r2/inputs?input_id=i3".into(),
+    ] {
+        let empty = tx_get(&host, &query, 200, "Page").await?;
+        assert_eq!(empty["items"], json!([]));
+        assert!(empty["next_cursor"].is_null());
+    }
+    let first = tx_get(&host, &format!("{path}?limit=1"), 200, "Page").await?;
+    let cursor = first["next_cursor"].as_str().ok_or("history cursor")?;
+    for query in [
+        format!("limit=1&input_id=i%2F2&cursor={cursor}"),
+        "input_id=".into(),
+        "input_id=x&input_id=y".into(),
+        format!("input_id=x&watermark={}", rejected + 1),
+    ] {
+        assert_eq!(
+            tx_get(&host, &format!("{path}?{query}"), 404, "Error").await?["code"],
+            "BAD_REQUEST"
+        );
+    }
+    assert_eq!(host.store().reader()?.max_seq()?, rejected);
+    assert!(host.shutdown().await);
+    Ok(())
+}
