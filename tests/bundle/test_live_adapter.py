@@ -146,6 +146,14 @@ class Harness(unittest.TestCase):
         # The other live tests' verdicts are given too, so the path under test is the only one that matters.
         caller_files={k: dict(v) for k, v in (files or {}).items()}
         given={a:{'status':'BLOCKED','detail':'fake','sessions':[]} for a in ('claude','codex','pi','commander','steer','publicstreams')}
+        # S2C-R-553: a fieldless publicstreams BLOCKED is (a) unless the detail is one of the driver's three
+        # check-level reasons. The stand-in is the snapshot reason, so a test of another row keeps its exit code
+        # (doctor below is a recomputing PASS for the same reason, S2C-R-202).
+        given['publicstreams'] = {
+            'status': 'BLOCKED',
+            'detail': "no agent snapshot for this check (PATH does not start with <C'>/bin:<C'>/node/bin)",
+            'sessions': [],
+        }
         # A caller that does not supply doctor gets observations that recompute to PASS. No observations would be
         # FAIL (S2C-R-202) and would change every other row's exit code.
         if not verdicts or 'doctor' not in verdicts:
@@ -1443,6 +1451,96 @@ class AdapterLiveRowsFix3(Harness):
                 v=streams(claude='BLOCKED');v['fields']['claude']={'status':'BLOCKED','row':row,'reasons':[],'cause':why}
                 got,detail=self.rows().publicstreams_row(v,set())
                 self.assertEqual(got,expected,detail)
+
+    def test_014_05_low19_r553_a_fieldless_blocked_without_a_check_level_reason_is_fail_a(self):
+        """S2C-R-553: a fieldless BLOCKED or NOT_RUN passes through only for a closed set: the
+        driver's three check-level reasons, and the sentences adapter-live.sh writes before a
+        scenario starts. Any other detail, including a prefix of one of those sentences, is (a),
+        and the detail stays in the fact."""
+        rows = self.rows()
+        accepted = (
+            'running as root',
+            "no agent snapshot for this check (PATH does not start with <C'>/bin:<C'>/node/bin)",
+            "the live state's base /var/cache/hoh-live is under the system temp directory",
+            'claude is not installed',
+            'pi not installed (this check runs on claude, codex and pi)',
+            'codex not installed (this check runs on claude, codex and pi)',
+            'pi codex not installed (this check runs on claude, codex and pi)',
+        )
+        for status in ('BLOCKED', 'NOT_RUN'):
+            for detail in accepted:
+                with self.subTest(status=status, detail=detail):
+                    got, out = rows.publicstreams_row(
+                        {'status': status, 'detail': detail, 'fields': {}, 'sessions': []}, set())
+                    self.assertEqual((got, out), (status, detail))
+            got, out = rows.publicstreams_row(
+                {'status': status, 'detail': 'not a check-level reason', 'fields': {}, 'sessions': []}, set())
+            self.assertEqual(got, 'FAIL', out)
+            self.assertIn('(a)', out)
+            self.assertIn('not a check-level reason', out)
+            self.assertIn('malformed field facts', out)
+            for near in ('claude is not installed today', 'codex not installed', 'running as root.'):
+                with self.subTest(status=status, near=near):
+                    got, out = rows.publicstreams_row(
+                        {'status': status, 'detail': near, 'fields': {}, 'sessions': []}, set())
+                    self.assertEqual(got, 'FAIL', out)
+                    self.assertIn(near, out)
+
+    def test_014_05_low19_r554_a_driver_stopped_fail_keeps_its_detail(self):
+        """S2C-R-554: a fieldless driver-stopped FAIL is (a), and the driver's detail is in that fact."""
+        detail = 'the driver stopped: the host exited before the turns'
+        got, out = self.rows().publicstreams_row(
+            {'status': 'FAIL', 'detail': detail, 'fields': {}, 'sessions': []}, set())
+        self.assertEqual(got, 'FAIL', out)
+        self.assertIn('(a)', out)
+        self.assertIn(detail, out)
+        self.assertIn('malformed field facts', out)
+
+    def test_014_05_low19_r555_own_and_cascade_causes_must_match_the_fields(self):
+        """S2C-R-555: own => the cause agent is the field's family agent; cascade => the upstream
+        field is row (d) with the same tag, agent and auth_subject. Validation only."""
+        rows = self.rows()
+        own = {'status': 'BLOCKED', 'row': 'D', 'reasons': [], 'cause': cause('own', 'latch', 'pi', 'pi')}
+        v = streams(claude='BLOCKED')
+        v['fields']['claude'] = own
+        got, out = rows.publicstreams_row(v, set())
+        self.assertEqual(got, 'FAIL', out)
+        self.assertIn('own cause agent', out)
+        own_e = {'status': 'BLOCKED', 'row': 'E', 'reasons': [], 'cause': cause('own', 'quota', 'claude')}
+        v = streams(codex='BLOCKED')
+        v['fields']['codex'] = own_e
+        got, out = rows.publicstreams_row(v, set())
+        self.assertEqual(got, 'FAIL', out)
+        self.assertIn("not codex's family agent", out)
+        casc = {'status': 'BLOCKED', 'row': 'D', 'reasons': [],
+                'cause': cause('cascade', 'probe_missing', 'claude', 'claude', 'claude')}
+        v = streams(pi='BLOCKED')
+        v['fields']['pi'] = casc
+        got, out = rows.publicstreams_row(v, set())
+        self.assertEqual(got, 'FAIL', out)
+        self.assertIn('not a valid row (d)', out)
+        mismatched = p8a_cascade()
+        mismatched['fields']['pi']['cause'] = cause('cascade', 'latch', 'claude', 'claude', 'claude')
+        got, out = rows.publicstreams_row(mismatched, set())
+        self.assertEqual(got, 'FAIL', out)
+        self.assertIn('does not repeat', out)
+        got, out = rows.publicstreams_row(p8a_cascade(), set())
+        self.assertEqual(got, 'BLOCKED', out)
+        v = streams(claude='BLOCKED')
+        v['fields']['claude'] = {'status': 'BLOCKED', 'row': 'D', 'reasons': [],
+                                 'cause': cause('cascade', 'latch', 'claude', 'claude', 'claude')}
+        got, out = rows.publicstreams_row(v, set())
+        self.assertEqual(got, 'BLOCKED', out)
+        v = streams(claude='BLOCKED')
+        v['fields']['claude'] = {'status': 'BLOCKED', 'row': 'E', 'reasons': [],
+                                 'cause': cause('own', 'quota', 'claude')}
+        got, out = rows.publicstreams_row(v, set())
+        self.assertEqual(got, 'BLOCKED', out)
+        v = streams(cancel='BLOCKED')
+        v['fields']['cancel'] = {'status': 'BLOCKED', 'row': 'D', 'reasons': [],
+                                 'cause': cause('own', 'latch', 'claude', 'claude')}
+        got, out = rows.publicstreams_row(v, set())
+        self.assertEqual(got, 'BLOCKED', out)
 
 
 def claude_frames(*kinds):

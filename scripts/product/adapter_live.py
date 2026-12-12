@@ -336,9 +336,34 @@ ROW_TABLE = (('a', 'FAIL'), ('b', 'FAIL'), ('c', 'FAIL'), ('pass', 'PASS'),
 # DC-S2C-ROWS rev 2: the verdict file's four fields and the closed shapes of each (verdict.rs's typed Verdict as the
 # driver serialises it, driver.rs field_json / cause_json). A field that is none of them fails closed into (a).
 PUBLIC_FIELDS = ('claude', 'codex', 'pi', 'cancel')
+# A field's family agent (cancel is the Claude family's turn). Own causes name this agent.
+FIELD_AGENT = {'claude': 'claude', 'codex': 'codex', 'pi': 'pi', 'cancel': 'claude'}
 FIELD_ROWS = {'PASS': ('Pass',), 'FAIL': ('A', 'B', 'C', 'G'), 'BLOCKED': ('D', 'E')}
 CAUSE_SHAPES = {'D': (('own', 'cascade'), ('probe_missing', 'latch')),
                 'E': (('own', 'sibling'), ('auth', 'quota', 'service'))}
+# A fieldless BLOCKED/NOT_RUN passes through only for a closed set (S2C-R-553): the three reasons
+# driver.rs writes, plus the sentences adapter-live.sh writes before a scenario starts. Exact match.
+# Anything else, including a prefix of one of these, is (a).
+_CHECK_LEVEL = (
+    'running as root',
+    "no agent snapshot for this check (PATH does not start with <C'>/bin:<C'>/node/bin)",
+    'claude is not installed',
+    'pi not installed (this check runs on claude, codex and pi)',
+    'codex not installed (this check runs on claude, codex and pi)',
+    'pi codex not installed (this check runs on claude, codex and pi)',
+)
+_BASE_PREFIX = "the live state's base "
+_BASE_SUFFIX = ' is under the system temp directory'
+
+
+def check_level_detail(detail) -> bool:
+    """True when `detail` is one of the closed check-level reasons (driver.rs or adapter-live.sh)."""
+    if not isinstance(detail, str):
+        return False
+    if detail in _CHECK_LEVEL:
+        return True
+    return (detail.startswith(_BASE_PREFIX) and detail.endswith(_BASE_SUFFIX)
+            and len(detail) > len(_BASE_PREFIX) + len(_BASE_SUFFIX))
 
 
 def decide_row(reasons: dict[str, list[str]]) -> tuple[str, str]:
@@ -350,10 +375,12 @@ def decide_row(reasons: dict[str, list[str]]) -> tuple[str, str]:
     return 'FAIL', '(g) unknown_case'
 
 
-def field_problem(field) -> str | None:
+def field_problem(field, name=None, fields=None, cross=True) -> str | None:
     """DC-S2C-ROWS rev 2 (3): why a publicstreams field is not one of the table's shapes, or None. PASS has row Pass and
     no cause; FAIL a FAIL row and no cause; BLOCKED row D or E and a cause from the closed sets, D with its auth subject
-    (the agent the refusal is about), E with an auth subject exactly when its fault frame is auth, the frame's agent."""
+    (the agent the refusal is about), E with an auth subject exactly when its fault frame is auth, the frame's agent.
+    S2C-R-555, validation only: an own cause's agent is the field's family agent, and a cascade's upstream field is a
+    valid row (d) repeating this cause's tag, agent and auth_subject."""
     if not isinstance(field, dict):
         return 'absent' if field is None else 'not an object'
     status, row, cause = field.get('status'), field.get('row'), field.get('cause')
@@ -382,6 +409,17 @@ def field_problem(field) -> str | None:
         return f'E with tag {tag!r} and auth_subject {subject!r}'
     if subject is not None and subject != agent:
         return f'auth_subject {subject!r} is not the cause agent {agent!r}'
+    if cross and origin == 'own' and name in FIELD_AGENT and agent != FIELD_AGENT[name]:
+        return f"own cause agent {agent!r} is not {name}'s family agent {FIELD_AGENT[name]!r}"
+    if cross and origin == 'cascade' and isinstance(fields, dict):
+        upstream = cause.get('upstream')
+        up = fields.get(upstream) if isinstance(upstream, str) else None
+        if (not isinstance(up, dict) or field_problem(up, cross=False) is not None or up.get('status') != 'BLOCKED'
+                or up.get('row') != 'D'):
+            return f'cascade from {upstream!r} which is not a valid row (d)'
+        uc = up.get('cause') or {}
+        if (uc.get('tag'), uc.get('agent'), uc.get('auth_subject')) != (tag, agent, subject):
+            return f"cascade does not repeat {upstream}'s tag, agent and auth_subject"
     return None
 
 
@@ -556,15 +594,19 @@ def publicstreams_row(verdict: dict, succeeded: set | None = None) -> tuple[str,
     """The four turn fields by the same ordered rows (DC-S2C-ROWS rev 2): each field validated first, and usage note
     (iv)'s contradiction read from the typed cause's auth_subject alone (quota/service (e) have none)."""
     fields = verdict.get('fields') if isinstance(verdict.get('fields'), dict) else {}
-    if verdict.get('status') in ('BLOCKED', 'NOT_RUN') and not fields:
-        # Check-level prerequisites (usage note i) have no turn facts.
-        return verdict['status'], verdict.get('detail', '')
+    detail_text = verdict.get('detail') if isinstance(verdict.get('detail'), str) else ''
+    if verdict.get('status') in ('BLOCKED', 'NOT_RUN') and not fields and check_level_detail(detail_text):
+        # Check-level prerequisites (usage note i) have no turn facts, and only the driver's three reasons.
+        return verdict['status'], detail_text
     facts = {row: [] for row, _ in ROW_TABLE}
-    detail = verdict.get('detail') or 'four public stream fields'
+    detail = detail_text or 'four public stream fields'
+    # A fieldless verdict that is not one of those reasons keeps its detail on the (a) fact (S2C-R-553, S2C-R-554).
+    if not fields and detail_text and verdict.get('status') in ('BLOCKED', 'NOT_RUN', 'FAIL'):
+        facts['a'].append(detail_text)
     # Every field is validated first; a malformed one fails closed and no other fact of it is read.
     valid = {}
     for name in PUBLIC_FIELDS:
-        problem = field_problem(fields.get(name))
+        problem = field_problem(fields.get(name), name, fields)
         if problem:
             facts['a'].append(f'malformed field facts: {name}: {problem}')
         else:
