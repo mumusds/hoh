@@ -42,6 +42,7 @@ pub struct InputsPage {
 }
 
 const ROUTE: &str = "inputs";
+const BIRTH_KINDS: [&str; 3] = ["input.accepted", "input.queued", "input.rejected"];
 /// Maximum birth-event index entries visited per inputs page before returning a window-end
 /// continuation cursor (DC-M4T03S5a Rule 2).
 const INPUT_WINDOW_ENTRIES: usize = 768;
@@ -78,6 +79,17 @@ pub(super) fn query_with_stats(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<(InputsPage, QueryStats), QueryError> {
+    query_filtered(conn, run_id, watermark, limit, cursor, None)
+}
+
+pub(super) fn query_filtered(
+    conn: &Connection,
+    run_id: &str,
+    watermark: Option<i64>,
+    limit: usize,
+    cursor: Option<&str>,
+    input_id: Option<&str>,
+) -> Result<(InputsPage, QueryStats), QueryError> {
     if !(1..=500).contains(&limit) {
         return Err(QueryError::Invalid {
             param: "limit",
@@ -91,7 +103,7 @@ pub(super) fn query_with_stats(
         });
     }
     let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
-    let result = query_in_tx(&tx, run_id, watermark, limit, cursor);
+    let result = query_in_tx(&tx, run_id, watermark, limit, cursor, input_id);
     drop(tx); // A read snapshot has no writer commit hooks.
     result
 }
@@ -102,6 +114,7 @@ fn query_in_tx(
     watermark: Option<i64>,
     limit: usize,
     cursor: Option<&str>,
+    input_id: Option<&str>,
 ) -> Result<(InputsPage, QueryStats), QueryError> {
     let mut stats = QueryStats::default();
     let exists: bool =
@@ -111,7 +124,10 @@ fn query_in_tx(
     }
 
     let current_max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;
-    let digest = query_digest(&json!({"limit": limit}));
+    let digest = match input_id {
+        Some(id) => query_digest(&json!({"limit": limit, "input_id": id})),
+        None => query_digest(&json!({"limit": limit})),
+    };
 
     // Validate cursor binding, watermark upper bound (<= current_max), and position syntax BEFORE
     // checking index readiness so invalid/future-H cursors never masquerade as retryable 503 DB_BUSY.
@@ -204,6 +220,48 @@ fn query_in_tx(
         ));
     }
 
+    // A single identity has at most one birth. Use the same earliest fact as the
+    // history page, including project-scoped rejections, without scanning earlier IDs.
+    if let Some(id) = input_id {
+        let identity = (idx.generation, run_id, id);
+        let mut first: Option<RawInputEvent> = None;
+        for kind in BIRTH_KINDS {
+            if let Some(event) = input_event(conn, identity, kind, (0, h), false, &mut stats)?
+                && first.as_ref().is_none_or(|old| event.seq < old.seq)
+            {
+                first = Some(event);
+            }
+        }
+        let mut items = Vec::new();
+        if let Some(event) = first
+            && event.seq > scan_after
+        {
+            let birth = BirthEntry {
+                seq: event.seq,
+                event_id: event.event_id,
+                kind: event.kind,
+                input_id: id.to_owned(),
+                payload: event.payload,
+            };
+            items.push(reconstruct_input_at_h(
+                conn,
+                run_id,
+                birth,
+                h,
+                idx.generation,
+                &mut stats,
+            )?);
+        }
+        return Ok((
+            InputsPage {
+                items,
+                next_cursor: None,
+                watermark: h,
+            },
+            stats,
+        ));
+    }
+
     // Phase 1: bounded indexed seek window on `events_run_kind(run_id, kind, seq)` over the
     // input birth kinds (run-scoped + Q10 run_id-NULL records), visiting at most
     // `INPUT_WINDOW_ENTRIES` merged entries per page and returning a window-end continuation
@@ -234,9 +292,9 @@ fn query_in_tx(
                         run_id,
                         scan_after,
                         h,
-                        "input.accepted",
-                        "input.queued",
-                        "input.rejected",
+                        BIRTH_KINDS[0],
+                        BIRTH_KINDS[1],
+                        BIRTH_KINDS[2],
                         take_sql
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -349,7 +407,7 @@ fn has_earlier_birth_event(
     cur_seq: i64,
     stats: &mut QueryStats,
 ) -> Result<bool, PersistError> {
-    for kind in ["input.accepted", "input.queued", "input.rejected"] {
+    for kind in BIRTH_KINDS {
         if input_event(
             conn,
             (generation, run_id, input_id),

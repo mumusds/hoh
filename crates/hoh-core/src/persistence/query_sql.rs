@@ -85,6 +85,19 @@ pub(super) enum StmtId {
     TimelineH13ToSession,
     TimelineH13FromEpoch,
     TimelineH13ToEpoch,
+    TimelineProjectDesc,
+    TimelineAttemptDesc,
+    TimelineIterationDesc,
+    TimelineRunDesc,
+    TimelineSessionDesc,
+    TimelineRoleDesc,
+    TimelineEpochDesc,
+    TimelineH13SessionDesc,
+    TimelineH13FromSessionDesc,
+    TimelineH13ToSessionDesc,
+    TimelineH13FromEpochDesc,
+    TimelineH13ToEpochDesc,
+
     GenerationInvalidate,
     UiRunSpec,
     UiProjectBaselineAtH,
@@ -142,7 +155,8 @@ pub(super) static REGISTER: LazyLock<Vec<AccessPath>> = LazyLock::new(|| {
     paths.extend(identities::paths());
     paths.extend(readers::paths());
     paths.extend(fixed_paths());
-    paths.extend(timeline_paths());
+    paths.extend(timeline_paths(false));
+    paths.extend(timeline_paths(true));
     paths
 });
 
@@ -315,7 +329,11 @@ fn fixed_paths() -> Vec<AccessPath> {
     ]
 }
 
-fn timeline_paths() -> Vec<AccessPath> {
+fn timeline_paths(descending: bool) -> Vec<AccessPath> {
+    // Generate both registered statements at initialization. Preserve the exact
+    // ascending SQL (including its implicit ASC) in the measurement register.
+    let order = if descending { " DESC" } else { "" };
+    let direction = |asc, desc| if descending { desc } else { asc };
     let sets = kind_sql_sets();
     let matches = format!(
         "(?5 IS NULL OR i.run_id=?5) AND (?6 IS NULL OR i.attempt_id=?6) \
@@ -343,12 +361,12 @@ fn timeline_paths() -> Vec<AccessPath> {
     // seq frontier is merged by the reader; no SQL predicate scans other identities.
     vec![
         AccessPath {
-            id: StmtId::TimelineProject,
+            id: direction(StmtId::TimelineProject, StmtId::TimelineProjectDesc),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY sqlite_autoindex_ui_event_index_1 \
             JOIN events e ON e.seq=i.seq \
             LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-            WHERE i.generation=?1 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            WHERE i.generation=?1 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "Project window only when no identity filter is supplied",
             indexes: &[
@@ -365,12 +383,12 @@ fn timeline_paths() -> Vec<AccessPath> {
             bound: "after < seq <= H; LIMIT <= TIMELINE_WINDOW_ENTRIES; filters only select payloads inside the window",
         },
         AccessPath {
-            id: StmtId::TimelineAttempt,
+            id: direction(StmtId::TimelineAttempt, StmtId::TimelineAttemptDesc),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_attempt_seq \
                  JOIN events e ON e.seq=i.seq \
                  LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                 WHERE i.generation=?1 AND i.attempt_id=?6 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+                 WHERE i.generation=?1 AND i.attempt_id=?6 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "TimelineAttempt",
             indexes: &[
@@ -387,12 +405,12 @@ fn timeline_paths() -> Vec<AccessPath> {
             bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
         },
         AccessPath {
-            id: StmtId::TimelineIteration,
+            id: direction(StmtId::TimelineIteration, StmtId::TimelineIterationDesc),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_iteration_seq \
                  JOIN events e ON e.seq=i.seq \
                  LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                 WHERE i.generation=?1 AND i.iteration_key=?7 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+                 WHERE i.generation=?1 AND i.iteration_key=?7 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "TimelineIteration",
             indexes: &[
@@ -409,12 +427,12 @@ fn timeline_paths() -> Vec<AccessPath> {
             bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
         },
         AccessPath {
-            id: StmtId::TimelineRun,
+            id: direction(StmtId::TimelineRun, StmtId::TimelineRunDesc),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_run_seq \
                  JOIN events e ON e.seq=i.seq \
                  LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                 WHERE i.generation=?1 AND i.run_id=?5 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+                 WHERE i.generation=?1 AND i.run_id=?5 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "TimelineRun",
             indexes: &[
@@ -431,12 +449,12 @@ fn timeline_paths() -> Vec<AccessPath> {
             bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
         },
         AccessPath {
-            id: StmtId::TimelineSession,
+            id: direction(StmtId::TimelineSession, StmtId::TimelineSessionDesc),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_session_seq \
                  JOIN events e ON e.seq=i.seq \
                  LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                 WHERE i.generation=?1 AND i.session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+                 WHERE i.generation=?1 AND i.session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "TimelineSession",
             indexes: &[
@@ -453,12 +471,12 @@ fn timeline_paths() -> Vec<AccessPath> {
             bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
         },
         AccessPath {
-            id: StmtId::TimelineRole,
+            id: direction(StmtId::TimelineRole, StmtId::TimelineRoleDesc),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_role_seq \
                  JOIN events e ON e.seq=i.seq \
                  LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                 WHERE i.generation=?1 AND i.role=?8 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+                 WHERE i.generation=?1 AND i.role=?8 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "TimelineRole",
             indexes: &[
@@ -475,12 +493,12 @@ fn timeline_paths() -> Vec<AccessPath> {
             bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
         },
         AccessPath {
-            id: StmtId::TimelineEpoch,
+            id: direction(StmtId::TimelineEpoch, StmtId::TimelineEpochDesc),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_epoch_seq \
                  JOIN events e ON e.seq=i.seq \
                  LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                 WHERE i.generation=?1 AND i.role_epoch=?9 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+                 WHERE i.generation=?1 AND i.role_epoch=?9 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "TimelineEpoch",
             indexes: &[
@@ -497,12 +515,12 @@ fn timeline_paths() -> Vec<AccessPath> {
             bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
         },
         AccessPath {
-            id: StmtId::TimelineH13Session,
+            id: direction(StmtId::TimelineH13Session, StmtId::TimelineH13SessionDesc),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_h13_session_seq \
                  JOIN events e ON e.seq=i.seq \
                  LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                 WHERE i.generation=?1 AND i.h13_session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+                 WHERE i.generation=?1 AND i.h13_session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "TimelineH13Session",
             indexes: &[
@@ -519,12 +537,15 @@ fn timeline_paths() -> Vec<AccessPath> {
             bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
         },
         AccessPath {
-            id: StmtId::TimelineH13FromSession,
+            id: direction(
+                StmtId::TimelineH13FromSession,
+                StmtId::TimelineH13FromSessionDesc,
+            ),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_h13_from_session_seq \
                  JOIN events e ON e.seq=i.seq \
                  LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                 WHERE i.generation=?1 AND i.h13_from_session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+                 WHERE i.generation=?1 AND i.h13_from_session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "TimelineH13FromSession",
             indexes: &[
@@ -546,12 +567,15 @@ fn timeline_paths() -> Vec<AccessPath> {
             bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
         },
         AccessPath {
-            id: StmtId::TimelineH13ToSession,
+            id: direction(
+                StmtId::TimelineH13ToSession,
+                StmtId::TimelineH13ToSessionDesc,
+            ),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_h13_to_session_seq \
                  JOIN events e ON e.seq=i.seq \
                  LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                 WHERE i.generation=?1 AND i.h13_to_session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+                 WHERE i.generation=?1 AND i.h13_to_session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "TimelineH13ToSession",
             indexes: &[
@@ -568,12 +592,15 @@ fn timeline_paths() -> Vec<AccessPath> {
             bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
         },
         AccessPath {
-            id: StmtId::TimelineH13FromEpoch,
+            id: direction(
+                StmtId::TimelineH13FromEpoch,
+                StmtId::TimelineH13FromEpochDesc,
+            ),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_h13_from_epoch_seq \
                  JOIN events e ON e.seq=i.seq \
                  LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                 WHERE i.generation=?1 AND i.h13_from_role_epoch=?9 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+                 WHERE i.generation=?1 AND i.h13_from_role_epoch=?9 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "TimelineH13FromEpoch",
             indexes: &[
@@ -595,12 +622,12 @@ fn timeline_paths() -> Vec<AccessPath> {
             bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
         },
         AccessPath {
-            id: StmtId::TimelineH13ToEpoch,
+            id: direction(StmtId::TimelineH13ToEpoch, StmtId::TimelineH13ToEpochDesc),
             sql: format!(
                 "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_h13_to_epoch_seq \
                  JOIN events e ON e.seq=i.seq \
                  LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                 WHERE i.generation=?1 AND i.h13_to_role_epoch=?9 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+                 WHERE i.generation=?1 AND i.h13_to_role_epoch=?9 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq{order} LIMIT ?14"
             ),
             purpose: "TimelineH13ToEpoch",
             indexes: &[
