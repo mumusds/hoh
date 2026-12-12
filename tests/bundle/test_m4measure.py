@@ -1975,10 +1975,24 @@ class Collect(unittest.TestCase):
 
 FIXTURE=PKG/'fixture'
 
+HELPER_STORE_COMMANDS=('readback','select','backup','integrity')
+
 def fixture_db_opens(source):
-    """M4T03F1-108: the m4-sqlite argv list literals of `source` that open a store, and those of them that open it other
-    than with --immutable alone."""
-    return [],[]
+    """M4T03F1-108: the m4-sqlite argv list literals of `source` that open a store (a list holding one of the helper's
+    store subcommands as a string), each as (line, subcommand, its -- flags); and those of them that open it other than
+    with --immutable alone: integrity, any --readonly, or no --immutable. Lists only: an argv built another way is not
+    seen, so the test also requires the known readback to be found."""
+    import ast
+    found,bad=[],[]
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node,ast.List):continue
+        words=[e.value for e in node.elts if isinstance(e,ast.Constant) and isinstance(e.value,str)]
+        command=next((w for w in words if w in HELPER_STORE_COMMANDS),None)
+        if command is None:continue
+        flags=[w for w in words if w.startswith('--')]
+        row=(node.lineno,command,flags);found.append(row)
+        if command=='integrity' or '--readonly' in flags or '--immutable' not in flags:bad.append(row)
+    return found,bad
 
 class FixturePrepare(unittest.TestCase):
     """The preparation command of the prebuilt fixture (docs/adr/ADR-042.md decision 3 "准备命令", slice F1): pure
