@@ -278,17 +278,6 @@ fn assert_verifier_attempts_one_snapshot(
     role: &str,
     task: &str,
 ) -> R<Vec<(String, i64, i64)>> {
-    assert_verifier_attempts_one_snapshot_with_hook(project, role, task, || Ok(()))
-}
-
-/// Same as [`assert_verifier_attempts_one_snapshot`], invoking `after_first_observation` once right after the
-/// reader's first database observation and before it returns (FLK3639-R-500).
-fn assert_verifier_attempts_one_snapshot_with_hook(
-    project: &Path,
-    role: &str,
-    task: &str,
-    after_first_observation: impl FnOnce() -> R<()>,
-) -> R<Vec<(String, i64, i64)>> {
     let raw = query(
         project,
         &format!(
@@ -308,7 +297,6 @@ fn assert_verifier_attempts_one_snapshot_with_hook(
             FROM (SELECT attempt_id FROM attempts WHERE task_id = '{task}' ORDER BY attempt_id) a"
         ),
     )?;
-    after_first_observation()?;
     let rows: Vec<Value> = serde_json::from_str(&raw)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -7115,32 +7103,42 @@ async fn a_verifier_attempts_legitimate_start_commit_is_observed_in_one_snapshot
             hold.reached.load(std::sync::atomic::Ordering::SeqCst),
             "QA attempt-2 never reached AfterAck"
         );
-        // Release attempt-2 from the helper's hook right after its first DB observation and wait there for its
-        // legitimate RUNNING+handoff commit (FLK3639-R-500): a single-snapshot reader has already read (0, 0) in one
-        // statement and stays consistent, whereas a split reader observes (0, 1) and fails.
+        // Release attempt-2 from the shared query layer's one-shot hook right after the reader's first DB statement
+        // returns and wait there for its legitimate RUNNING+handoff commit (FLK3639-R-600, DC-FLK3639-ENTRY): a
+        // single-snapshot reader has already read (0, 0) in one statement and stays consistent, whereas a split
+        // reader observes (0, 1) or post-commit (1, 1) and fails.
         let a2 = format!("{task}/attempt-2");
-        let mut hook_called = false;
-        let before = assert_verifier_attempts_one_snapshot_with_hook(&project, "qa", &task, || {
-            hook_called = true;
-            hold.release
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let deadline = Instant::now() + limit;
-            loop {
-                if query(
-                    &project,
-                    &format!("SELECT count(*) FROM events WHERE event_id = '{a2}/RUNNING'"),
-                )? == "1"
-                {
-                    return Ok(());
+        let hook_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let hook_called = std::sync::Arc::clone(&hook_called);
+            let hold = std::sync::Arc::clone(&hold);
+            let hook_project = project.clone();
+            let a2 = a2.clone();
+            after_next_query(&project, move || {
+                hook_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                hold.release
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let deadline = Instant::now() + limit;
+                loop {
+                    if query(
+                        &hook_project,
+                        &format!("SELECT count(*) FROM events WHERE event_id = '{a2}/RUNNING'"),
+                    )? == "1"
+                    {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(
+                            format!("timed out waiting for {a2}/RUNNING after release").into()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                if Instant::now() >= deadline {
-                    return Err(format!("timed out waiting for {a2}/RUNNING after release").into());
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        })?;
+            });
+        }
+        let before = assert_verifier_attempts_one_snapshot(&project, "qa", &task)?;
         assert!(
-            hook_called,
+            hook_called.load(std::sync::atomic::Ordering::SeqCst),
             "expected after_first_observation hook to be called"
         );
         assert!(
@@ -7160,4 +7158,49 @@ async fn a_verifier_attempts_legitimate_start_commit_is_observed_in_one_snapshot
     host.shutdown().await;
     world.stop_fakes()?;
     outcome
+}
+
+/// Pin `common::world::query` and `after_next_query` semantics (FLK3639-R-600, DC-FLK3639-ENTRY E1):
+/// with no hook installed the result is unchanged; an installed hook runs once after the statement returns (and may
+/// call `query` itself without recursing), and any hook error propagates as `query`'s error.
+#[test]
+fn query_after_next_query_hook_runs_once_after_statement_and_propagates_error() -> R {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().to_path_buf();
+    std::fs::create_dir_all(project.join(".hoh"))?;
+    exec(
+        &project,
+        "CREATE TABLE t(v TEXT); INSERT INTO t(v) VALUES ('before');",
+    )?;
+    // No hook installed: unchanged result.
+    assert_eq!(query(&project, "SELECT v FROM t")?, "before");
+
+    // Installed hook: runs once, AFTER the statement (so `first` still sees 'before'), may call `query` itself.
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let calls = std::sync::Arc::clone(&calls);
+        let hook_project = project.clone();
+        after_next_query(&project, move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            exec(&hook_project, "UPDATE t SET v = 'after'")?;
+            assert_eq!(query(&hook_project, "SELECT v FROM t")?, "after");
+            Ok(())
+        });
+    }
+    let first = query(&project, "SELECT v FROM t")?;
+    assert_eq!(first, "before");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // One-shot: subsequent query sees updated value and does not re-run the hook.
+    assert_eq!(query(&project, "SELECT v FROM t")?, "after");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Hook error propagates as `query`'s error and the hook is still consumed.
+    after_next_query(&project, || Err("boom from hook".into()));
+    let err = query(&project, "SELECT v FROM t").expect_err("hook error must propagate");
+    assert!(
+        err.to_string().contains("boom from hook"),
+        "expected hook error to propagate, got: {err}"
+    );
+    assert_eq!(query(&project, "SELECT v FROM t")?, "after");
+    Ok(())
 }

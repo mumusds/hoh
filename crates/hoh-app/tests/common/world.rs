@@ -759,6 +759,24 @@ pub fn db(project: &Path) -> PathBuf {
     project.join(".hoh/state.db")
 }
 
+type QueryHook = Box<dyn FnOnce() -> R<()> + Send>;
+
+fn query_hooks() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, QueryHook>> {
+    static HOOKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, QueryHook>>,
+    > = std::sync::OnceLock::new();
+    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Install a one-shot hook for `project` that [`query`] removes and invokes once right after its next successful SQL
+/// statement returns, propagating any error (FLK3639-R-600, DC-FLK3639-ENTRY).
+pub fn after_next_query(project: &Path, hook: impl FnOnce() -> R<()> + Send + 'static) {
+    query_hooks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(project.to_path_buf(), Box::new(hook));
+}
+
 /// The first column of the first row `sql` gives, as text ("" for none or NULL).
 pub fn query(project: &Path, sql: &str) -> R<String> {
     let out = Command::new("python3")
@@ -773,7 +791,15 @@ pub fn query(project: &Path, sql: &str) -> R<String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
     }
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    let result = String::from_utf8(out.stdout)?.trim().to_owned();
+    let hook = query_hooks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(project);
+    if let Some(hook) = hook {
+        hook()?;
+    }
+    Ok(result)
 }
 
 /// Run `sql` on the project's database.
