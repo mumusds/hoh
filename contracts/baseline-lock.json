@@ -1,11 +1,11 @@
 {
   "schema_version": "1.1",
   "baseline_id": "HOH-BASELINE-1.1",
-  "revision": 42,
+  "revision": 43,
   "change_policy": "Formal CR + new baseline; never lower required gates to pass",
   "previous": {
     "baseline_id": "HOH-BASELINE-1.1",
-    "lock_sha256": "5d3f9c740ec2d76540cc4bcdc0ae6a5f7355098d5de809f5642aaf8eaea5099c"
+    "lock_sha256": "e898e60717978e706b2be2c13eeff623f5ee137ad819fa84fe796de657cf260f"
   },
   "change_requests": [
     {
@@ -212,6 +212,11 @@
       "id": "CR-060",
       "path": "docs/cr/CR-060-frozen-diff-and-test-sources.md",
       "sha256": "23db0013f0fe132df222307eaa6d211ed5db98ea17fb52c6df62e1d7a0e5c0a2"
+    },
+    {
+      "id": "CR-062",
+      "path": "docs/cr/CR-062-bounded-attach.md",
+      "sha256": "173e8f7a91ab816ba709eb34d77463877e552e6678cce89f6d93c78e477e559a"
     }
   ],
   "files": {
@@ -225,11 +230,11 @@
     "contracts/independent-report.schema.json": "5d241c3689e29d9512402f1606701e2c555888eefcec681fafd64a5a709b1615",
     "contracts/live-session.schema.json": "06ee125373701d6569477be0396e6e11e6b28b7f89903a020f0f241e3ce32793",
     "contracts/native-attempt.schema.json": "34fce4de57f4dcf79a9023d66f546ef75f96a0bbccd569c982e8a4c300a25220",
-    "contracts/openapi.json": "c730995ad6b3c71b35f42fca260c17cd4f6c16eb2119a619fed2da27fd955400",
+    "contracts/openapi.json": "c8e59871f92250d7609bf1e75110701bd1e738244ad2ab3b31bc6533c3504995",
     "contracts/protocol.schema.json": "b26d86f5687bd9adf65c0121d3f3f8a4eaf0a183b0ec4bcc144371e4bfd37447",
     "contracts/release-policy.json": "e54581614356ad310351994a6cdb94bfe5a170f8c9d06d852d92c3e9bbb03204",
     "contracts/release.schema.json": "c482028ebde16055ed00c4e3c2d1a86b27114fae447669c3dab17d1a5eb43ab7",
-    "contracts/requirements.json": "7d663141d50e46398f19920bceb8d01c604230ac77688ae5b6f34f03d982b5f5",
+    "contracts/requirements.json": "efa868d414ec8766db439c2aa2eeb7204e8111681b0fed7035c087d7594f2784",
     "contracts/soak-event.schema.json": "87f1f9590bf2467308e38d9fe00d5a9395f06a887187e58ee4670ce586c25c6b",
     "contracts/spec-review-attempt.schema.json": "5fe268f583117e8fb8a45e15ba26f3ac947b693c737a3127c9f54721931d46de",
     "contracts/spec-review-report.schema.json": "c9945c39dffb13342748abdb31521b743ea4d045d2d2a024c117131e313ba352",
