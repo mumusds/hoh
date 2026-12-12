@@ -1655,3 +1655,77 @@ fn t10s1_timeline_register_matches_the_golden_file() -> R {
     );
     Ok(())
 }
+
+// CR-062 / AC-064-01. Look up by name so the contract test also runs before the
+// variants exist. A reverse seek must have the same index bounds as the forward one.
+#[test]
+fn t10tx_timeline_desc_plans() -> R {
+    let conn = Connection::open_in_memory()?;
+    crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+    let mut checked = 0;
+    for path in REGISTER.iter().filter(|path| {
+        let name = format!("{:?}", path.id);
+        name.starts_with("Timeline") && !name.ends_with("Desc")
+    }) {
+        let name = format!("{:?}Desc", path.id);
+        let reverse = REGISTER
+            .iter()
+            .find(|p| format!("{:?}", p.id) == name)
+            .ok_or_else(|| format!("missing registered {name}"))?;
+        assert_eq!(reverse.indexes, path.indexes);
+        assert_eq!(reverse.searches, path.searches);
+        assert!(
+            reverse.sql.ends_with("ORDER BY i.seq DESC LIMIT ?14"),
+            "{name}"
+        );
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", reverse.sql))?;
+        let args = vec![rusqlite::types::Value::Null; plan.parameter_count()];
+        let details = plan
+            .query_map(params_from_iter(args), |r| r.get::<_, String>(3))?
+            .collect::<Result<Vec<_>, _>>()?;
+        eprintln!("{name} {details:?}");
+        assert_eq!(details, path.searches, "{name}");
+        checked += 1;
+    }
+    assert_eq!(checked, 12);
+    Ok(())
+}
+
+// The HTTP reader entries must lead into the modules checked in full by the
+// CR-044 guard. Refuse ad hoc statements, including those in local helpers.
+#[test]
+fn t10tx_registered_page_reads_only() {
+    let readers = include_str!("../mod.rs");
+    for (entry, call) in [
+        ("timeline_page", "timeline::query(&self.conn,"),
+        (
+            "inputs_page_filtered",
+            "input_page::query_filtered(&self.conn,",
+        ),
+    ] {
+        let body = readers
+            .split_once(&format!("pub fn {entry}("))
+            .unwrap_or_else(|| panic!("missing Reader::{entry}"))
+            .1
+            .split_once('{')
+            .unwrap()
+            .1
+            .split_once('}')
+            .unwrap()
+            .0;
+        let compact = body.split_whitespace().collect::<String>();
+        assert!(
+            compact.starts_with(call) && compact.matches("self.conn").count() == 1,
+            "{entry}"
+        );
+    }
+    for (file, source) in [
+        ("timeline.rs", include_str!("../timeline.rs")),
+        ("input_page.rs", include_str!("../input_page.rs")),
+    ] {
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert!(!unregistered_in(file, production), "{file}");
+        let bypass = format!("{production}\nfn bypass(conn: &Connection) {{ conn.prepare(sql); }}");
+        assert!(unregistered_in(file, &bypass), "{file} missed inline SQL");
+    }
+}
