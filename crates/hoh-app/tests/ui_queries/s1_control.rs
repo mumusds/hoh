@@ -628,7 +628,7 @@ fn watch_children(
         }
         let error_count = errors.len();
         errors.truncate(50);
-        let _ = send.send(json!({"source": "children", "host": {"pid": pid, "start_time": start}, "polls": polls,
+        let _ = send.send(json!({"source": "children", "host": {"pid": pid, "start_time": start, "argv": split_argv(&own)}, "polls": polls,
             "first_ns": first_ns, "last_ns": last_ns, "largest_gap_ns": gap, "host_at_first": host_at_first,
             "host_at_last": host_at_last, "errors": errors, "error_count": error_count,
             "procs": procs.into_values().collect::<Vec<_>>()}));
@@ -879,11 +879,28 @@ fn nul_joined(argv: &Value) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// The argv judged for one polled process (T10S1-CI-TORN).
+/// DC-T10S1-EXECTEAR (D1): `read` is an exec tear between `own` (the host's NUL-joined cmdline) and `complete`
+/// (the NUL-joined target argv) when `len(read) <= len(complete)` and there is `k` with `1 <= k <= len(read)` such
+/// that `read[..k] == own[..k]` and `read[k..] == complete[k..read.len()]`.
+fn is_exec_tear(read: &[u8], complete: &[u8], own: &[u8]) -> bool {
+    read.len() <= complete.len()
+        && (1..=read.len().min(own.len()))
+            .any(|k| read[..k] == own[..k] && read[k..] == complete[k..read.len()])
+}
+
+/// DC-T10S1-EXECTEAR (D1): `read` is consistent with `complete` when it is a byte-prefix of `complete`
+/// (T10S1-CI-TORN) or an exec tear between `own` and `complete`.
+fn consistent_with(read: &[u8], complete: &[u8], own: &[u8]) -> bool {
+    complete.starts_with(read) || is_exec_tear(read, complete, own)
+}
+
+/// The argv judged for one polled process (DC-T10S1-EXECTEAR, extending T10S1-CI-TORN).
 ///
-/// No read: `fallback` (git's trace2 start of that pid). Every read a byte-prefix of the NUL-joined longest read:
-/// that longest argv. Reads that are not prefixes of one another: `None`, and the fallback is not used.
-fn selected_argv(reads: &[Value], fallback: Option<Value>, _own: &[u8]) -> Option<Value> {
+/// No read: `fallback` (git's trace2 start of that pid). Otherwise `A` is the longest read that is not itself an
+/// exec tear, and must be consistent with `fallback` (equal or a byte-prefix of it) when `fallback` is `Some`;
+/// when every read is an exec tear and `fallback` is `Some`, `A` is `fallback`. Returns `Some(A)` when every read
+/// is consistent with `A`, otherwise `None`.
+fn selected_argv(reads: &[Value], fallback: Option<Value>, own: &[u8]) -> Option<Value> {
     if reads.is_empty() {
         return fallback;
     }
@@ -891,16 +908,34 @@ fn selected_argv(reads: &[Value], fallback: Option<Value>, _own: &[u8]) -> Optio
     for read in reads {
         joined.push(nul_joined(read)?);
     }
-    let longest_at = joined
+    let traced = match &fallback {
+        Some(fb) => Some(nul_joined(fb)?),
+        None => None,
+    };
+    let candidate = joined
         .iter()
         .enumerate()
+        .filter(|(_, bytes)| !is_exec_tear(bytes, bytes, own))
         .max_by_key(|(_, bytes)| bytes.len())
-        .map(|(index, _)| index)?;
-    let longest = &joined[longest_at];
+        .map(|(index, _)| index);
+    let (a_value, a_bytes): (&Value, &[u8]) = match candidate {
+        Some(idx) => {
+            if let Some(ref t) = traced
+                && !t.starts_with(&joined[idx])
+            {
+                return None;
+            }
+            (&reads[idx], &joined[idx])
+        }
+        None => match (&fallback, &traced) {
+            (Some(fb), Some(t)) => (fb, t.as_slice()),
+            _ => return None,
+        },
+    };
     joined
         .iter()
-        .all(|bytes| longest.starts_with(bytes))
-        .then(|| reads[longest_at].clone())
+        .all(|bytes| consistent_with(bytes, a_bytes, own))
+        .then(|| a_value.clone())
 }
 
 /// The cancel workspace record's git reads (crates/hoh-app/src/host/control.rs `git` and `workspace_within`): the
@@ -1208,6 +1243,10 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
         })
         .collect();
     let window_ns = probe_run["window"]["mono_ns"].as_u64().unwrap_or(u64::MAX);
+    let host_own = poll
+        .as_ref()
+        .and_then(|p| nul_joined(&p["host"]["argv"]))
+        .unwrap_or_default();
     let in_window: Vec<Value> = poll
         .as_ref()
         .and_then(|p| p["procs"].as_array())
@@ -1219,7 +1258,7 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
             let argv = selected_argv(
                 c["argvs"].as_array().map(Vec::as_slice).unwrap_or(&[]),
                 traced_argv(&c["pid"]),
-                &[],
+                &host_own,
             )
             .unwrap_or_default();
             c["git_read"] = json!(workspace_git_read(&argv));
