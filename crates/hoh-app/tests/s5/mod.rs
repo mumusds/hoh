@@ -771,6 +771,11 @@ fn test_017_04_ambiguous_agent_picker_cancel_and_select() -> R {
 // These direct-PTY keyboard regressions cover T07S1-100, not the complete TEST-015-02
 // four-path/mouse matrix. They reuse S5's two-Claude-role product fixture.
 fn fix1_target_picker_alt_enter(millis: u64) -> R {
+    let label = format!("fix1-picker-alt-{millis}");
+    keyboard::retry_escape_enter(&label, |number| picker_attempt(millis, number, &label))
+}
+
+fn picker_attempt(millis: u64, number: usize, label: &str) -> R<keyboard::EscapeOutcome> {
     struct StopHost<'a> {
         runtime: &'a tokio::runtime::Runtime,
         host: Option<Host>,
@@ -797,15 +802,23 @@ fn fix1_target_picker_alt_enter(millis: u64) -> R {
         host: Some(host),
     };
     let commands = world.rows("SELECT command_id,kind FROM commands ORDER BY rowid")?;
-    let label = format!("fix1-picker-alt-{millis}");
-    let mut c = super::keyboard::Client::open(&world, "R", &label)?;
+    let mut c = super::keyboard::Client::open(&world, "R", label)?;
     c.send("@claude 先写测试\r".as_bytes())?;
     let deadline = std::time::Instant::now() + WAIT;
     while !c.screen()?.contains("选择目标职位") {
         assert!(std::time::Instant::now() < deadline, "picker did not open");
         std::thread::yield_now();
     }
-    c.escape_enter(millis)?;
+    c.escape_enter(millis, number, Duration::ZERO, |c| {
+        check_picker_recovery(c, &world, commands)
+    })
+}
+
+fn check_picker_recovery(
+    c: &mut keyboard::Client,
+    world: &world::World,
+    commands: Vec<serde_json::Value>,
+) -> R {
     let screen = c.screen()?;
     assert!(screen.contains("已返回编辑，未发送"), "{screen}");
     assert!(!screen.contains("选择目标职位"), "{screen}");
@@ -850,7 +863,7 @@ fn fix1_target_picker_alt_enter(millis: u64) -> R {
     assert_eq!(&after[..commands.len()], commands.as_slice());
     assert_eq!(after.len(), commands.len() + 1);
     assert_eq!(after.last().ok_or("command")?["kind"], "SendInput");
-    c.close()
+    Ok(())
 }
 
 #[test]

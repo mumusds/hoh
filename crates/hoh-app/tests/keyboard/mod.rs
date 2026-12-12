@@ -753,6 +753,36 @@ impl Drop for Stopped {
 /// arrive closer together than this.
 const FAST_PAIR_BOUND: Duration = Duration::from_millis(30);
 
+pub(super) enum EscapeOutcome {
+    Conclusive,
+    Inconclusive(Duration),
+}
+
+fn fast_pair_outcome(requested: Duration, gap: Duration) -> R<EscapeOutcome> {
+    if gap < requested {
+        return Err(
+            format!("arrival gap {gap:?} is shorter than the requested {requested:?}").into(),
+        );
+    }
+    // CR-028 section 4, T07S3B-R-203: only two arrivals less than the Esc wait apart qualify.
+    if gap >= FAST_PAIR_BOUND {
+        return Ok(EscapeOutcome::Inconclusive(gap));
+    }
+    Ok(EscapeOutcome::Conclusive)
+}
+
+pub(super) fn retry_escape_enter(
+    label: &str,
+    mut attempt: impl FnMut(usize) -> R<EscapeOutcome>,
+) -> R {
+    match attempt(1)? {
+        EscapeOutcome::Conclusive => Ok(()),
+        EscapeOutcome::Inconclusive(gap) => {
+            Err(format!("{label}: arrival gap {gap:?} is not under {FAST_PAIR_BOUND:?}").into())
+        }
+    }
+}
+
 fn until(deadline: Instant) {
     // The client is either proven stopped (fast case), or ESC was proven read (slow case).
     // This deadline never substitutes for either handshake. No scheduling sleep decides which
@@ -763,13 +793,18 @@ fn until(deadline: Instant) {
 }
 
 impl Client {
-    pub(super) fn escape_enter(&mut self, millis: u64) -> R {
+    pub(super) fn escape_enter(
+        &mut self,
+        millis: u64,
+        attempt: usize,
+        delay_cr_until: Duration,
+        check: impl FnOnce(&mut Self) -> R,
+    ) -> R<EscapeOutcome> {
         let before = self.decoded()?.len();
         if millis == 0 {
             self.send(b"\x1b\r")?;
-            return self.wait_decoded(before, "Enter", 4);
-        }
-        if millis < 30 {
+            self.wait_decoded(before, "Enter", 4)?;
+        } else if millis < 30 {
             self.same_process()?;
             pty::in_input_wait(self.app_pid, WAIT)?;
             let stopped = Stopped::new(self)?;
@@ -781,28 +816,23 @@ impl Client {
             self.pty.send(b"\x1b")?;
             let first_at = transport::wait_app_queued(self.app_pid, first_n, WAIT)?;
             let requested = Duration::from_millis(millis);
-            until(first_at + requested);
+            // Only the retry regression delays CR. The requested gap and its bounds stay fixed.
+            until(first_at + requested.max(delay_cr_until));
             self.pty.send(b"\r")?;
             let second_at = transport::wait_app_queued(self.app_pid, second_n, WAIT)?;
             let gap = second_at.saturating_duration_since(first_at);
-            assert!(
-                gap >= requested,
-                "arrival gap {gap:?} is shorter than the requested {requested:?}"
-            );
-            // The sub-case is two writes less than the 30 ms Esc wait apart (CR-028 section 4):
-            // an arrival gap of 30 ms or more is not that case (T07S3B-R-203).
-            assert!(
-                gap < FAST_PAIR_BOUND,
-                "arrival gap {gap:?} for the requested {requested:?} is not under {FAST_PAIR_BOUND:?}"
-            );
             eprintln!(
-                "S3b {} fast requested={millis}ms arrival_gap={gap:?} queued={second_n}",
+                "S3b {} fast attempt={attempt} requested={millis}ms arrival_gap={gap:?} queued={second_n}",
                 self.label
             );
             drop(stopped);
+            if let late @ EscapeOutcome::Inconclusive(_) = fast_pair_outcome(requested, gap)? {
+                self.close()?;
+                return Ok(late);
+            }
             transport::wait_app_queue_empty(self.app_pid, WAIT)?;
             self.wait_decoded(before, "Enter", 4)?;
-            self.fence()
+            self.fence()?;
         } else {
             self.deliver(b"\x1b")?;
             let read = Instant::now();
@@ -823,8 +853,11 @@ impl Client {
                 read.elapsed()
             );
             self.send(b"\r")?;
-            self.wait_decoded(before + 1, "Enter", 0)
+            self.wait_decoded(before + 1, "Enter", 0)?;
         }
+        check(self)?;
+        self.close()?;
+        Ok(EscapeOutcome::Conclusive)
     }
 
     pub(super) fn screen(&self) -> R<String> {
@@ -849,34 +882,45 @@ impl Client {
     }
 }
 
+fn check_escape_guard(f: &Fixture, c: &mut Client) -> R {
+    c.no_bound_commands()?;
+    assert_eq!(c.draft()?, "甲", "{}: no change/no LF", c.label);
+    f.untouched()?;
+    c.send(b"\r\r\x1b\r\x1b\r\r")?;
+    c.no_bound_commands()?;
+    assert_eq!(c.draft()?, "甲", "{}: repeat guard", c.label);
+    f.untouched()?;
+    assert!(
+        c.screen()?.contains("已返回编辑，未发送"),
+        "{}",
+        c.screen()?
+    );
+    Ok(())
+}
+
 pub(crate) fn s1_keyboard_escape_timing_all_scopes() -> R {
     transport::began("escape-timing");
-    let f = Fixture::new()?;
+    let mut f = Fixture::new()?;
     for scope in ["editor", "list", "palette"] {
         for millis in [50, 100, 500, 0, 10, 20] {
             let label = format!("esc-{scope}-{millis}");
-            let mut c = f.open(&label)?;
-            c.send("甲".as_bytes())?;
-            if scope == "list" {
-                c.palette(1)?;
-            }
-            if scope == "palette" {
-                c.send(b"\x10")?;
-            }
-            c.escape_enter(millis)?;
-            c.no_bound_commands()?;
-            assert_eq!(c.draft()?, "甲", "{label}: no change/no LF");
-            f.untouched()?;
-            c.send(b"\r\r\x1b\r\x1b\r\r")?;
-            c.no_bound_commands()?;
-            assert_eq!(c.draft()?, "甲", "{label}: repeat guard");
-            f.untouched()?;
-            assert!(
-                c.screen()?.contains("已返回编辑，未发送"),
-                "{}",
-                c.screen()?
-            );
-            c.close()?;
+            retry_escape_enter(&label, |number| {
+                if number > 1 {
+                    // Discard the previous client's traces and any host state from the late pair.
+                    f = Fixture::new()?;
+                }
+                let mut c = f.open(&label)?;
+                c.send("甲".as_bytes())?;
+                if scope == "list" {
+                    c.palette(1)?;
+                }
+                if scope == "palette" {
+                    c.send(b"\x10")?;
+                }
+                c.escape_enter(millis, number, Duration::ZERO, |c| {
+                    check_escape_guard(&f, c)
+                })
+            })?;
         }
     }
     transport::finished("escape-timing");
@@ -1302,4 +1346,115 @@ pub(crate) fn run_keyboard_set() -> R {
     s1_keyboard_bounded_paste_discards_tail_then_resumes_keys()?;
     transport::assert_cases()?;
     transport::assert_shift_enter_policy(transport::active_kind())
+}
+
+// FLAKE-42, AC-015-02: exercise the same decision as the PTY cases without a scheduler.
+mod fast_pair_tests {
+    use super::*;
+    use EscapeOutcome::{Conclusive, Inconclusive};
+
+    fn measured(millis: u64) -> R<EscapeOutcome> {
+        fast_pair_outcome(Duration::from_millis(10), Duration::from_millis(millis))
+    }
+
+    #[test]
+    fn late_then_valid_requires_two_attempts() -> R {
+        let mut attempts = Vec::new();
+        retry_escape_enter("late", |number| {
+            attempts.push(number);
+            measured([36, 12][number - 1])
+        })?;
+        assert_eq!(attempts, [1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn five_inconclusive_list_all_gaps_and_never_try_six() {
+        let mut attempts = Vec::new();
+        let error = retry_escape_enter("exhausted", |number| {
+            attempts.push(number);
+            measured(29 + number as u64)
+        })
+        .unwrap_err();
+        assert_eq!(attempts, [1, 2, 3, 4, 5]);
+        let message = error.to_string();
+        assert!(message.contains("exhausted"), "{message}");
+        assert!(
+            message.contains("[30ms, 31ms, 32ms, 33ms, 34ms]"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn fifth_attempt_can_still_be_conclusive() -> R {
+        let mut attempts = Vec::new();
+        retry_escape_enter("last chance", |number| {
+            attempts.push(number);
+            measured(if number == 5 { 29 } else { 30 })
+        })?;
+        assert_eq!(attempts, [1, 2, 3, 4, 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn conclusive_product_failure_stops_immediately() {
+        // Both on attempt one and after a late pair, a product error must be terminal.
+        for failed_at in [1, 2] {
+            let mut attempts = 0;
+            let error = retry_escape_enter("product", |number| {
+                attempts += 1;
+                match measured(if number < failed_at { 36 } else { 10 })? {
+                    late @ Inconclusive(_) => Ok(late),
+                    Conclusive => Err("wrong decoder event".into()),
+                }
+            })
+            .unwrap_err();
+            assert_eq!(attempts, failed_at);
+            assert_eq!(error.to_string(), "wrong decoder event");
+        }
+    }
+
+    #[test]
+    fn shorter_than_requested_stops_immediately() {
+        for failed_at in [1, 2] {
+            let mut attempts = 0;
+            let error = retry_escape_enter("short", |number| {
+                attempts += 1;
+                measured(if number < failed_at { 36 } else { 9 })
+            })
+            .unwrap_err();
+            assert_eq!(attempts, failed_at);
+            assert!(
+                error
+                    .to_string()
+                    .contains("9ms is shorter than the requested 10ms"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[allow(dead_code)] // Registered by direct_names only, outside the four-path matrix.
+pub(crate) fn fast_pair_retries_late_cr_on_fresh_client() -> R {
+    let f = Fixture::new()?;
+    let mut clients = Vec::new();
+    let mut checked = Vec::new();
+    retry_escape_enter("delayed-cr", |number| {
+        let mut c = f.open(&format!("delayed-cr-{number}"))?;
+        clients.push((c.app_pid, c.start.clone()));
+        c.send("甲".as_bytes())?;
+        let delay = if number == 1 {
+            Duration::from_millis(40)
+        } else {
+            Duration::ZERO
+        };
+        c.escape_enter(10, number, delay, |c| {
+            checked.push(number);
+            check_escape_guard(&f, c)
+        })
+    })?;
+    assert_eq!(clients.len(), 2);
+    assert_ne!(clients[0], clients[1]);
+    assert_eq!(checked, [2]);
+    Ok(())
 }
