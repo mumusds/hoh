@@ -159,7 +159,9 @@ try:
                tui_unit=unit, slice=p.records['slice'])
     (d / 'release').write_text(json.dumps({'released_mono_ns': mono()}))
     def stop_driver(why):
-        assert alive_as(int(driver['pid']), str(driver['start_time'])), 'the driver is not the process read back'
+        if not alive_as(int(driver['pid']), str(driver['start_time'])):
+            out['sigterm'] = {'why': why, 'skipped': 'the driver read back has ended'}
+            return
         os.kill(int(driver['pid']), signal.SIGTERM)
         out['sigterm'] = {'why': why, 'mono_ns': mono()}
     try:
@@ -621,6 +623,31 @@ fn t10s2_driver_a_failed_predicate_leaves_no_scope_and_no_process() -> R {
             .is_some_and(|e| e.starts_with("predicate")),
         "{result}"
     );
+    assert_driver_teardown(&run, &result);
+    assert_all_ended(&run);
+    Ok(())
+}
+
+/// Lifetime on the driver's own deadline: the TUI draws no first screen within `--first-screen-s 0`, so the driver
+/// hangs it up, reaps it, stops its proxy, writes `result.json` and exits 1, before the TUI was ever published or
+/// registered (the orchestration's TUI readback ends unread with the driver).
+#[test]
+fn t10s2_driver_a_first_screen_timeout_leaves_no_scope_and_no_process() -> R {
+    let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a"}]}]);
+    let run = component("timeout", &plan, &["--first-screen-s", "0"], "none")?;
+    assert_eq!(run.out["driver_exit"], "1", "{}", run.out);
+    assert_eq!(
+        run.out["readback_error"]["reason"], "DRIVER_IDENTITY_UNREAD",
+        "{}",
+        run.out
+    );
+    let result = run.result()?;
+    assert_eq!(
+        result["ended_by"], "error: the TUI drew no first screen",
+        "{result}"
+    );
+    assert_eq!(result["tui"], Value::Null, "{result}");
+    assert_eq!(result["sent"], json!({}), "{result}");
     assert_driver_teardown(&run, &result);
     assert_all_ended(&run);
     Ok(())
