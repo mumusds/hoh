@@ -63,7 +63,12 @@ REQUEST_KINDS = PAGE_KINDS + ('run', 'events', 'command', 'other')
 DETACH_LIMIT_NS = 1_000_000_000
 DETACH_SAMPLES = 5
 DETACH_COMMAND = 'SendInput'   # the one logical command a detach sample carries: its outstanding SendInput
-DETACH_CLOCK_SOURCES = ('driver', 'proxy', 'lock_poller')   # S2A-R-106: every source of a detach sample's times
+
+# DC-T10S2A-CLOCKS D1 (lead ruling R-106's list): the outer timer (the driver), the counting proxy and the lock poller;
+# the load agent too when the round declares one (required_clock_sources). D2: names listed cut and capped.
+ROUND_CLOCK_SOURCES = ('driver', 'proxy', 'lock_poller')
+CLOCK_NAME_CHARS = 80
+CLOCK_NAMES_LISTED = 10
 
 START_KINDS = ('input', 'event')
 START_ROLES = ('timer', 'renderer', 'agent')   # three processes (S2A-R-101)
@@ -71,7 +76,7 @@ START_ROLES = ('timer', 'renderer', 'agent')   # three processes (S2A-R-101)
 # m4/tui/record.json: the record collect.subrecord(evidence, 'tui', record, raw) binds with the raw sample files.
 TUI_CLAUSES = ('input', 'event', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
 RECORD_KEYS = ('gate', 'mode', 'clauses', 'detach', 'identities', 'clocks', 'seconds', 'failures')
-RECORD_IDENTITIES = ('timer', 'renderer', 'host')
+RECORD_IDENTITIES = ('timer', 'renderer', 'host', 'agent')
 DECISION_STATUSES = ('PASS', 'FAIL', 'NOT_RUN')
 
 _INVALID = (KeyError, TypeError, ValueError, AttributeError, IndexError)
@@ -115,6 +120,22 @@ def _clock(value):
             or not value['boot_id'] or not value['time_ns']:
         return None
     return value['boot_id'], value['time_ns']
+
+
+def required_clock_sources(readers: dict) -> tuple:
+    """DC-T10S2A-CLOCKS D1: ROUND_CLOCK_SOURCES, and 'agent' when the round declares a load agent."""
+    if not isinstance(readers, dict):
+        raise TypeError('readers: role -> {pid, start_time}')
+    agent = readers.get('agent')
+    if agent is None:
+        return ROUND_CLOCK_SOURCES
+    if _identity(agent) is None:
+        raise ValueError("readers['agent']: the load agent {pid, start_time} (pid > 0), or absent or null for none")
+    return ROUND_CLOCK_SOURCES + ('agent',)
+
+
+def _listed(names):
+    return sorted(str(name)[:CLOCK_NAME_CHARS] for name in names)[:CLOCK_NAMES_LISTED]
 
 
 def _guarded(fn, *args):
@@ -232,7 +253,7 @@ def _marker_clause(facts):
         if not isinstance(r, dict) or r.get('marker') not in MARKERS or r.get('view') not in VIEWS or r.get('via') not in VIAS \
                 or not _int(r.get('action_mono_ns')):
             return result('FAIL', 'OBSERVATION_INVALID', error=f'reach {index} malformed')
-        if r['via'] == 'search' and all(r.get(k) is None for k in ('frame_mono_ns', 'row', 'text')):
+        if r['via'] == 'search' and all(k in r and r[k] is None for k in ('frame_mono_ns', 'row', 'text')):
             missed.append(r)   # the search ended without a hit
             continue
         if any(not _int(r.get(k)) for k in ('frame_mono_ns', 'row')) or r['row'] < 0 or not isinstance(r.get('text'), str):
@@ -383,8 +404,38 @@ def _cache_clause(facts):
     return result('PASS', pages=len(pages), max_in_flight=peak, attach_reads=reads)
 
 
+# -- DC-T10S2A-CLOCKS: the round's clock sources, one verdict ---------------------------------------------------------
+def clock_check(clocks: dict, readers: dict) -> dict:
+    """DC-T10S2A-CLOCKS D2: the one clock verdict start_identity and detach_clause return."""
+    return _guarded(_clock_check, clocks, readers)
+
+
+def _clock_check(clocks, readers):
+    required = required_clock_sources(readers)
+    found = {'absent': [], 'null': [], 'invalid': [], 'differs': []}
+    if not isinstance(clocks, dict):
+        found['invalid'].append('clocks')
+    else:
+        driver = _clock(clocks.get('driver'))
+        for name in list(required) + [k for k in clocks if k not in required]:
+            if not isinstance(name, str):
+                found['invalid'].append(name)
+            elif name not in clocks:
+                found['absent'].append(name)   # a required source: a name not required is only iterated when carried
+            elif clocks[name] is None:
+                if name in required:
+                    found['null'].append(name)
+            elif _clock(clocks[name]) is None:
+                found['invalid'].append(name)
+            elif _clock(clocks[name]) != driver:
+                found['differs'].append(name)
+    if any(found.values()):
+        return result('FAIL', 'CLOCK_IDENTITY', required=list(required), **{k: _listed(v) for k, v in found.items()})
+    return result('PASS', sources=sorted(k for k, v in clocks.items() if v is not None))
+
+
 # -- P11: writer-busy detach -----------------------------------------------------------------------------------------
-def detach_clause(samples: list[dict], clocks: dict) -> dict:
+def detach_clause(samples: list[dict], clocks: dict, readers: dict) -> dict:
     """The done_when "writer忙时脱离≤1s" reference samples (lead ruling Q11), each {id (the sample's own), tui {pid,
     start_time} (the fresh TUI of this sample), enter_mono_ns (the Enter on 脱离), exit_mono_ns (the TUI's exit),
     restore_mono_ns (the outer screen's ESC[?1049l), lock {held_from_mono_ns, held_until_mono_ns} (the lock poller's
@@ -404,13 +455,13 @@ def detach_clause(samples: list[dict], clocks: dict) -> dict:
     PauseRun or CancelRun, fails), else DETACH_COMMAND. Each sample's end - Enter <= 1 s (inclusive), else
     DETACH_LATENCY. Exactly DETACH_SAMPLES samples, else DETACH_SAMPLE_COUNT. A reference sample of the release run
     only: a debug run is never judged against the 1 s (done_when "普通debug不以1s抖动判失败")."""
-    return _guarded(_detach_clause, samples, clocks)
+    return _guarded(_detach_clause, samples, clocks, readers)
 
 
-def _detach_clause(samples, clocks):
-    if not isinstance(clocks, dict) or any(_clock(clocks.get(source)) is None for source in DETACH_CLOCK_SOURCES) \
-            or any(_clock(c) != _clock(clocks['driver']) for c in clocks.values()):
-        return result('FAIL', 'CLOCK_IDENTITY', required=list(DETACH_CLOCK_SOURCES))
+def _detach_clause(samples, clocks, readers):
+    check = clock_check(clocks, readers)
+    if check['status'] != 'PASS':
+        return check
     if not isinstance(samples, list):
         raise TypeError('samples: a list')
     durations, ids, tuis = [], {}, {}
@@ -472,8 +523,9 @@ def _start_identity(kind, samples, readers, clocks):
     for a, b in itertools.combinations([role for role in START_ROLES if roles[role] is not None], 2):
         if roles[a] == roles[b]:
             return result('FAIL', 'ROLE_IDENTITY', roles=[a, b], identity=list(roles[a]))
-    if kind == 'event' and (_clock(clocks.get('agent')) is None or _clock(clocks['agent']) != _clock(clocks.get('driver'))):
-        return result('FAIL', 'CLOCK_IDENTITY', kind=kind)
+    check = clock_check(clocks, readers)
+    if check['status'] != 'PASS':
+        return check
     if not isinstance(samples, list) or not samples:
         return result('FAIL', 'OBSERVATION_INVALID', error='no samples')
     for index, s in enumerate(samples):
@@ -495,6 +547,15 @@ def _decision_problem(value):
     if value['status'] == 'PASS':
         return 'a PASS carries no reason' if 'reason' in value else None
     return None if isinstance(reason, str) and reason else f"a {value['status']} needs its reason"
+
+
+def _record_sources(identities):
+    """required_clock_sources of the record's identities, the timer as the driver: the agent's identity decides 'agent'
+    (a malformed one, already a problem of the identities, still requires its clock)."""
+    try:
+        return required_clock_sources({'agent': identities.get('agent') if isinstance(identities, dict) else None})
+    except ValueError:
+        return ROUND_CLOCK_SOURCES + ('agent',)
 
 
 def record_problems(record) -> list[str]:
@@ -532,9 +593,12 @@ def record_problems(record) -> list[str]:
     if not isinstance(clocks, dict) or 'driver' not in clocks \
             or any(not isinstance(k, str) or (v is not None and _clock(v) is None) for k, v in clocks.items()):
         problems.append('clocks: name -> {boot_id, time_ns} or null, driver included')
+    if isinstance(clocks, dict):
+        problems += [f'clocks: missing key {name}' for name in _record_sources(identities) if name not in clocks]
     seconds = record.get('seconds')
     if not isinstance(seconds, dict) or any(not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, (int, float))
-                                            or not math.isfinite(v) or v < 0 for k, v in seconds.items()):
+                                            or (isinstance(v, float) and not math.isfinite(v)) or v < 0
+                                            for k, v in seconds.items()):
         problems.append('seconds: step -> finite non-negative number')
     failures = record.get('failures')
     if not isinstance(failures, list) or any(not isinstance(f, str) for f in failures):
