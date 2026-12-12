@@ -1,0 +1,992 @@
+//! M4-T10 S2-B component tests of the release TUI driver and the counting proxy (plan §4 P1 and P3; docs/adr/ADR-042.md
+//! decision 1, the TUI row). Component evidence with the debug `hoh` and a small project, never gate evidence.
+//!
+//! The integration check (`cargo test --workspace --test '*'`) does not build the `m4_measure` example, and the
+//! persistence scan refuses a `#[path]` module or an `include!`, so these tests build the plain example once with the
+//! cargo that runs them (`cargo build --workspace --locked --offline --example m4_measure`: the workspace's feature
+//! set, so only the example itself compiles) and run it in its roles, `m4_measure tui` and `m4_measure proxy`.
+//!
+//! - Driver tests: an embedded orchestration (python, the measurement's own `private.Private` manager, the
+//!   `tui_path` readbacks and registrations) starts a private user manager and its slice, a small project's host and
+//!   Run with the debug `hoh`, then the driver in its literal scope through `Private.launcher` (taskset 0-3). The
+//!   driver starts `hoh attach <run>` in `hoh-m4-tui-<exec>-1.scope` with the PTY slave as its controlling terminal.
+//!   A plan step with `hold_ms` asks the orchestration to suspend the slave's output (TCOOFF) before the input and
+//!   resume it (TCOON) `hold_ms` later, the resume instant recorded on the same CLOCK_MONOTONIC: an input's effect
+//!   cannot reach the outer screen before it. No test submits (the Run's pending question would take Enter as an
+//!   answer): characters, Ctrl+J, Backspace and the resize only.
+//! - Proxy tests: the proxy in front of a scripted Unix-socket upstream at `<dir>/.hoh/host.sock`.
+//! - Lifetime: a SIGTERM to the driver and a failed required predicate each end with the TUI, its scope, the proxy and
+//!   the driver gone, the socket names restored, the ledger's every duty ended and no process left in the slice.
+//!
+//! Like `m4_client_identity_read_before_release` they need a user manager to create the private manager's scope (CI
+//! runs one).
+
+#![forbid(clippy::disallowed_methods)]
+#![forbid(unsafe_code)]
+
+use serde_json::{Value, json};
+use std::io::{Read as _, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const MS: i64 = 1_000_000;
+
+fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn mono_ns() -> i64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    now.tv_sec * 1_000_000_000 + now.tv_nsec
+}
+
+/// The plain `m4_measure` example, built once by the cargo running this test (its path from cargo's artifact line).
+fn example() -> R<PathBuf> {
+    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let out = Command::new(cargo)
+                .args([
+                    "build",
+                    "--workspace",
+                    "--locked",
+                    "--offline",
+                    "--example",
+                    "m4_measure",
+                    "--message-format=json-render-diagnostics",
+                ])
+                .current_dir(repository())
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("cargo build --example m4_measure: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "cargo build --example m4_measure: {}\n{}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter(|m| {
+                    m["reason"] == "compiler-artifact" && m["target"]["name"] == "m4_measure"
+                })
+                .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+                .ok_or_else(|| "cargo reported no m4_measure executable".to_owned())
+        })
+        .clone()
+        .map_err(Into::into)
+}
+
+// ---- the driver, end to end ----------------------------------------------------------------------------------------
+
+/// One component run at a time: each starts a private manager, a host and a TUI.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// The orchestration (argv: mode root exe hoh repo plan extra action). It prints one JSON line: the readbacks, the
+/// holds it served, the proofs after the driver's exit and after the teardown. The driver's records stay in
+/// `<root>/d`.
+const COMPONENT: &str = r##"
+import json, os, secrets, signal, subprocess, sys, termios, time
+from pathlib import Path
+mode, root, exe, hoh, repo = sys.argv[1:6]
+plan, extra, action = json.loads(sys.argv[6]), json.loads(sys.argv[7]), sys.argv[8]
+sys.path.insert(0, os.path.join(repo, 'scripts/product/m4measure'))
+import lifecycle, owned, private, tui_path
+from private import SetupError
+from proc import alive_as, start_time
+root = Path(root)
+def mono():
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+def own_processes(where):
+    found = []
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            if os.readlink(f'/proc/{pid}/cwd').startswith(str(where)):
+                found.append({'pid': int(pid), 'exe': os.readlink(f'/proc/{pid}/exe')})
+        except OSError:
+            pass
+    return found
+def unit_state(p, unit):
+    return p.show(unit, 'LoadState,ActiveState,SubState')
+out = {'mode': mode, 'holds': []}
+registered = []
+project, home = root / 'p', root / 'home'
+for x in (project, home / 'agents', home / 'run'):
+    x.mkdir(parents=True)
+os.chmod(home / 'run', 0o700)
+for a in ('codex', 'claude', 'pi'):
+    f = home / 'agents' / a
+    f.write_text("#!/bin/sh\necho 'stand-in agent 0.0.0 (hoh PTY tests)'\n")
+    f.chmod(0o755)
+henv = {'HOME': str(home), 'XDG_RUNTIME_DIR': str(home / 'run'), 'PATH': f'{home}/agents:/usr/bin:/bin',
+        'LANG': 'C.UTF-8'}
+host, p, ledger = None, None, None
+try:
+    r = subprocess.run([hoh, '-p', 'm4 tui component', '--detach', '--output', 'json'], cwd=project, env=henv,
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, ('hoh -p', r.returncode, r.stderr[-2000:])
+    run = json.loads(r.stdout)['run_id']
+    hpid = int(json.loads((project / '.hoh/host.json').read_text())['pid'])
+    host = (hpid, start_time(hpid))
+    sock = project / '.hoh/host.sock'
+    host_sock = (sock.stat().st_dev, sock.stat().st_ino)
+    p = private.Private(root, 't2b' + secrets.token_hex(3), register=registered.append)
+    p.start()
+    p.start_slice()
+    d = root / 'd'
+    d.mkdir()
+    (d / 'plan.json').write_text(json.dumps(plan))
+    unit = private.tui_unit(p.exec_id, 1)
+    argv = tui_path.driver_argv(exe=exe, d=d, project=project, run=run, hoh=hoh, unit=unit, slice_name=p.slice,
+                                no_expansion=bool(p.no_expansion()),
+                                extra=('--plan', d / 'plan.json', *extra))
+    ledger = owned.Owned('t10s2b-' + mode)
+    tui_path.scope_duty(p, ledger, unit)
+    rec = p.launcher('tui', argv, project, d, owner=ledger)
+    exit_file = Path(rec['exit_file'])
+    ready = tui_path.ready_readback(p, rec, d, until=exit_file.exists)
+    driver = ready['ready']['driver']
+    out.update(ready=ready['ready'], driver_readback=ready['driver'], proxy_readback=ready['proxy'],
+               tui_unit=unit, slice=p.records['slice'])
+    (d / 'release').write_text(json.dumps({'released_mono_ns': mono()}))
+    def stop_driver(why):
+        assert alive_as(int(driver['pid']), str(driver['start_time'])), 'the driver is not the process read back'
+        os.kill(int(driver['pid']), signal.SIGTERM)
+        out['sigterm'] = {'why': why, 'mono_ns': mono()}
+    try:
+        tui = tui_path.tui_readback(p, d, hoh, until=exit_file.exists)
+        out['tui_readback'] = tui
+    except SetupError as exc:
+        out['readback_error'] = exc.record()
+        tui = None
+        stop_driver('readback')
+    pts = ready['ready']['pty']['path']
+    served = set()
+    end = time.monotonic() + 120
+    while not exit_file.exists() and time.monotonic() < end:
+        for f in sorted(d.glob('hold-*.json')):
+            k = f.name[len('hold-'):-len('.json')]
+            if k in served:
+                continue
+            served.add(k)
+            info = json.loads(f.read_text())
+            fd = os.open(pts, os.O_RDWR | os.O_NOCTTY)
+            try:
+                termios.tcflow(fd, termios.TCOOFF)
+                on = mono()
+                (d / f'hold-{k}.on').write_text('{}')
+                if action == 'sigterm':
+                    time.sleep(0.3)
+                    stop_driver('test')
+                    while not exit_file.exists() and time.monotonic() < end:
+                        time.sleep(0.02)
+                else:
+                    time.sleep(info['hold_ms'] / 1000)
+                released = mono()
+                try:
+                    termios.tcflow(fd, termios.TCOON)
+                except termios.error as exc:
+                    # After the driver's hangup the slave answers EIO: the hold ended with the terminal.
+                    if action != 'sigterm':
+                        raise
+                    out['tcoon_after_hangup'] = str(exc)
+            finally:
+                os.close(fd)
+            (d / f'hold-{k}.off').write_text(json.dumps({'released_mono_ns': released}))
+            out['holds'].append({'k': k, 'id': info['id'], 'on_mono_ns': on, 'released_mono_ns': released})
+        time.sleep(0.02)
+    out['driver_exit'] = exit_file.read_text().strip() if exit_file.exists() else None
+    proxy = ready['proxy']
+    after = {'driver_alive': alive_as(int(driver['pid']), str(driver['start_time'])),
+             'proxy_alive': alive_as(proxy['pid'], proxy['start_time']),
+             'tui_scope': unit_state(p, unit + '.scope'),
+             'host_sock_restored': (sock.stat().st_dev, sock.stat().st_ino) == host_sock,
+             'side_sock_exists': (project / '.hoh/m4px.sock').exists()}
+    if tui is not None:
+        after['tui_alive'] = alive_as(int(tui['tui']['pid']), str(tui['tui']['start_time']))
+    out['after_driver'] = after
+finally:
+    if ledger is not None:
+        out['ledger'] = ledger.close()
+    if p is not None:
+        cg = p.records.get('slice', {}).get('ControlGroup')
+        out['slice_procs'] = private.subtree_pids(cg) if cg and lifecycle.cgroup_id(cg) else []
+        out['closed'] = p.close()
+    if host is not None and alive_as(*host):
+        os.kill(host[0], signal.SIGTERM)
+        end = time.monotonic() + 10
+        while alive_as(*host) and time.monotonic() < end:
+            time.sleep(0.02)
+        if alive_as(*host):
+            os.kill(host[0], signal.SIGKILL)
+    out['host_alive'] = host is not None and alive_as(*host)
+    out['left'] = own_processes(root)
+    print(json.dumps(out, default=str))
+"##;
+
+struct Run {
+    out: Value,
+    dir: PathBuf,
+    _root: tempfile::TempDir,
+}
+
+impl Run {
+    fn result(&self) -> R<Value> {
+        Ok(serde_json::from_slice(&std::fs::read(
+            self.dir.join("result.json"),
+        )?)?)
+    }
+    fn samples(&self, size: &str) -> Vec<Value> {
+        lines(&self.dir.join(format!("samples/tui_input-{size}.jsonl")))
+    }
+    fn frames(&self, size: &str) -> Vec<Value> {
+        lines(&self.dir.join(format!("samples/tui_screen-{size}.jsonl")))
+    }
+    fn hold(&self, id: &str) -> Value {
+        self.out["holds"]
+            .as_array()
+            .and_then(|h| h.iter().find(|h| h["id"] == id))
+            .cloned()
+            .unwrap_or_else(|| panic!("no hold served for {id}: {}", self.out["holds"]))
+    }
+}
+
+fn lines(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+        .collect()
+}
+
+fn component(mode: &str, plan: &Value, extra: &[&str], action: &str) -> R<Run> {
+    let _one = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::Builder::new().prefix("m4t10s2b-").tempdir()?;
+    let output = Command::new("python3")
+        .args(["-c", COMPONENT, mode])
+        .arg(root.path())
+        .arg(example()?)
+        .arg(env!("CARGO_BIN_EXE_hoh"))
+        .arg(repository())
+        .arg(plan.to_string())
+        .arg(serde_json::to_string(extra)?)
+        .arg(action)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("HOH_M4_LOCKS")
+        .env_remove("HOH_M4_GUARDIAN")
+        .env_remove("HOH_M4_EXEC_ID")
+        .env_remove("HOH_M4_OUT")
+        .env_remove("HOH_EVIDENCE_DIR")
+        .stdin(Stdio::null())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    println!("{stdout}");
+    let out: Value = stdout
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str(l).ok())
+        .ok_or_else(|| {
+            format!(
+                "{mode}: no record (exit {:?})\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })?;
+    assert!(
+        output.status.success(),
+        "{mode}: the orchestration failed: {}\n{}",
+        out,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let dir = root.path().join("d");
+    Ok(Run {
+        out,
+        dir,
+        _root: root,
+    })
+}
+
+fn step(key: &str, text: Option<&str>) -> Value {
+    let mut s = json!({"key": key});
+    if let Some(text) = text {
+        s["text"] = json!(text);
+    }
+    s
+}
+
+fn int(value: &Value) -> i64 {
+    value
+        .as_i64()
+        .unwrap_or_else(|| panic!("not an integer: {value}"))
+}
+
+/// Every process the run started has ended and every unit is gone: the TUI, its scope, the proxy, the driver; the
+/// socket names are restored, the ledger proved each duty ended, nothing is left in the slice or the run's root.
+fn assert_all_ended(run: &Run) {
+    let out = &run.out;
+    let after = &out["after_driver"];
+    assert_eq!(after["driver_alive"], false, "{after}");
+    assert_eq!(after["proxy_alive"], false, "{after}");
+    assert_ne!(after["tui_alive"], true, "{after}");
+    let scope = &after["tui_scope"];
+    assert!(
+        scope["LoadState"] == "not-found"
+            || scope["ActiveState"] == "inactive"
+            || scope["ActiveState"] == "failed",
+        "the TUI's scope outlived the driver: {scope}"
+    );
+    assert_eq!(after["host_sock_restored"], true, "{after}");
+    assert_eq!(after["side_sock_exists"], false, "{after}");
+    let rows = out["ledger"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no ledger rows: {out}"));
+    assert!(!rows.is_empty(), "{out}");
+    for row in rows {
+        assert_eq!(row["ended"], true, "a duty not proven ended: {row}");
+    }
+    assert_eq!(out["slice_procs"], json!([]), "{out}");
+    assert_eq!(out["closed"]["ok"], true, "{}", out["closed"]);
+    assert_eq!(out["host_alive"], false);
+    assert_eq!(out["left"], json!([]), "a process of the run is left");
+}
+
+/// The teardown the driver recorded: the TUI hung up and reaped, the proxy stopped by its SIGTERM (exit 0) after
+/// exchanging the socket names back.
+fn assert_driver_teardown(run: &Run, result: &Value) {
+    let teardown = &result["teardown"];
+    assert_eq!(teardown["master_closed"], true, "{teardown}");
+    assert!(teardown["tui"]["pid"].is_u64(), "{teardown}");
+    assert_eq!(teardown["tui"]["killed"], false, "{teardown}");
+    assert_eq!(teardown["proxy"]["exit"], 0, "{teardown}");
+    let proxy = lines(&run.dir.join("proxy.jsonl"));
+    let last = proxy.last().unwrap_or_else(|| panic!("an empty proxy log"));
+    assert_eq!(last["type"], "final", "{last}");
+    assert_eq!(last["swap"]["restored"], true, "{last}");
+    assert!(
+        int(&last["mono_ns"]) <= int(&teardown["proxy"]["ended_mono_ns"]),
+        "the proxy's final line after its reaped end"
+    );
+}
+
+/// DR1: an input's visible time is the read time of the first chunk, read after the write, after which the outer
+/// screen shows the expected draft: never the write's return or a sleep. Output held back for 800 ms makes the
+/// effect reach the PTY master only after its TCOON instant.
+#[test]
+fn t10s2_driver_input_sample_is_closed_loop_on_the_outer_clock() -> R {
+    let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "q", "hold_ms": 800}]}]);
+    let run = component("dr1", &plan, &[], "none")?;
+    let result = run.result()?;
+    assert_eq!(result["ended_by"], "done", "{result}");
+    let samples = run.samples("80x24");
+    assert_eq!(samples.len(), 1, "{samples:?}");
+    let s = &samples[0];
+    let hold = run.hold("80x24/1");
+    assert_eq!(s["id"], "80x24/1");
+    assert_eq!(s["kind"], "input");
+    assert_eq!(s["clock"], "outer_pty");
+    assert_eq!(s["expected"], "> q");
+    assert!(
+        int(&s["start_mono_ns"]) >= int(&hold["on_mono_ns"]),
+        "{s} {hold}"
+    );
+    assert!(
+        int(&s["visible_mono_ns"]) >= int(&hold["released_mono_ns"]),
+        "visible before the output could reach the outer terminal: {s} {hold}"
+    );
+    assert_eq!(
+        int(&s["latency_ns"]),
+        int(&s["visible_mono_ns"]) - int(&s["start_mono_ns"])
+    );
+    assert!(int(&s["latency_ns"]) >= 700 * MS, "{s}");
+    // The timer is the driver (pid, integer start time), never the renderer.
+    let driver = &run.out["ready"]["driver"];
+    assert_eq!(s["timer"], *driver);
+    assert!(driver["start_time"].is_u64());
+    assert_ne!(s["timer"]["pid"], run.out["tui_readback"]["tui"]["pid"]);
+    // The screen record has the frame at the visible instant, of this input.
+    let frames = run.frames("80x24");
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["mono_ns"] == s["visible_mono_ns"] && f["input"] == "80x24/1"),
+        "no frame at the visible instant"
+    );
+    assert_eq!(result["sent"]["80x24"], json!(["80x24/1"]));
+    assert_eq!(result["seen"]["80x24"], json!(["80x24/1"]));
+    for name in ["driver", "proxy"] {
+        let c = &result["clocks"][name];
+        assert!(
+            c["boot_id"].is_string() && c["time_ns"].is_string(),
+            "{name}: {c}"
+        );
+    }
+    assert_all_ended(&run);
+    Ok(())
+}
+
+/// DR2: a resize sample starts just before the TIOCSWINSZ and ends at the first frame of the new size read from the
+/// master (top bar, editor row, status line on the new bottom row), never at the ioctl's return.
+#[test]
+fn t10s2_driver_resize_sample_ends_at_the_first_frame_of_the_new_size() -> R {
+    let plan = json!([{"size": "80x24", "steps": []},
+                      {"size": "180x40", "resize_hold_ms": 800, "steps": [step("char", Some("r"))]}]);
+    let run = component("dr2", &plan, &[], "none")?;
+    let result = run.result()?;
+    assert_eq!(result["ended_by"], "done", "{result}");
+    let samples = run.samples("180x40");
+    let resize = samples
+        .iter()
+        .find(|s| s["id"] == "180x40/1")
+        .unwrap_or_else(|| panic!("no resize sample: {result}"));
+    assert_eq!(resize["input"], "resize");
+    let hold = run.hold("180x40/1");
+    assert!(
+        int(&resize["visible_mono_ns"]) >= int(&hold["released_mono_ns"]),
+        "the resize sample ended before the new size's frame could be read: {resize} {hold}"
+    );
+    let first = run
+        .frames("180x40")
+        .into_iter()
+        .find(|f| int(&f["mono_ns"]) >= int(&hold["released_mono_ns"]))
+        .expect("a 180x40 frame after the resume");
+    assert!(int(&resize["visible_mono_ns"]) >= int(&first["mono_ns"]));
+    // The key after the resize is drawn at the new size's editor row.
+    assert!(
+        samples
+            .iter()
+            .any(|s| s["id"] == "180x40/2" && s["expected"] == "> r"),
+        "{samples:?}"
+    );
+    assert_eq!(result["final_editor"], "> r");
+    assert_all_ended(&run);
+    Ok(())
+}
+
+/// DR3: an input whose effect does not show within its bound is sent, not seen, and never sent again: the next input
+/// starts from the draft the screen shows.
+#[test]
+fn t10s2_driver_an_input_whose_effect_never_shows_is_sent_not_seen() -> R {
+    let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 2500}, step("char", Some("b"))]}]);
+    let run = component("dr3", &plan, &["--bound-ms", "1000"], "none")?;
+    let result = run.result()?;
+    assert_eq!(result["ended_by"], "done", "{result}");
+    assert_eq!(result["sent"]["80x24"], json!(["80x24/1", "80x24/2"]));
+    assert_eq!(result["seen"]["80x24"], json!(["80x24/2"]));
+    let unseen = result["unseen"].as_array().expect("unseen");
+    assert_eq!(unseen.len(), 1, "{result}");
+    assert_eq!(unseen[0]["id"], "80x24/1");
+    let samples = run.samples("80x24");
+    assert!(
+        samples.iter().all(|s| s["id"] != "80x24/1"),
+        "an unseen input has no sample"
+    );
+    assert!(
+        samples
+            .iter()
+            .any(|s| s["id"] == "80x24/2" && s["expected"] == "> ab"),
+        "{samples:?}"
+    );
+    assert_eq!(result["final_editor"], "> ab", "the key was typed once");
+    assert_all_ended(&run);
+    Ok(())
+}
+
+/// DR4: the editor row must EQUAL the expected draft: a key the TUI took twice shows `> abb`, which contains the
+/// expected `> ab` but is a mismatch, so the input is unseen.
+#[test]
+fn t10s2_driver_a_doubled_key_is_seen_as_a_mismatch_not_a_pass() -> R {
+    let plan = json!([{"size": "80x24", "steps": [step("char", Some("a")),
+                                                  {"key": "char", "text": "b", "double": true}]}]);
+    let run = component("dr4", &plan, &["--bound-ms", "1500"], "none")?;
+    let result = run.result()?;
+    assert_eq!(result["ended_by"], "done", "{result}");
+    assert_eq!(result["seen"]["80x24"], json!(["80x24/1"]));
+    let unseen = result["unseen"].as_array().expect("unseen");
+    assert_eq!(unseen.len(), 1, "{result}");
+    assert_eq!(unseen[0]["id"], "80x24/2");
+    assert_eq!(unseen[0]["expected"], "> ab");
+    assert_eq!(unseen[0]["screen_editor"], "> abb");
+    assert_eq!(result["final_editor"], "> abb");
+    assert_all_ended(&run);
+    Ok(())
+}
+
+/// DR5: the TUI runs in its own literal scope `hoh-m4-tui-<exec>-1.scope` in the slice, never in the driver's scope,
+/// as a session leader whose controlling terminal and stdio are the PTY slave, its affinity within 0-3.
+#[test]
+fn t10s2_tui_runs_in_its_own_scope_with_the_pty_as_its_ctty() -> R {
+    let plan = json!([{"size": "80x24", "steps": [step("char", Some("a")), step("char", Some("b")), step("backspace", None)]}]);
+    let run = component("dr5", &plan, &[], "none")?;
+    let out = &run.out;
+    assert!(
+        out.get("readback_error").is_none(),
+        "{}",
+        out["readback_error"]
+    );
+    let read = &out["tui_readback"];
+    let unit = out["tui_unit"].as_str().expect("unit");
+    assert!(
+        unit.starts_with("hoh-m4-tui-t2b") && unit.ends_with("-1"),
+        "{unit}"
+    );
+    let scope = read["scope"]["ControlGroup"]
+        .as_str()
+        .expect("scope cgroup");
+    let process = &read["process"];
+    assert_eq!(read["scope"]["Id"], format!("{unit}.scope"));
+    assert!(scope.ends_with(&format!("/{unit}.scope")), "{scope}");
+    assert_eq!(process["cgroup"], scope);
+    let slice = out["slice"]["ControlGroup"].as_str().expect("slice");
+    assert!(scope.starts_with(&format!("{slice}/")), "{scope} {slice}");
+    let driver = out["driver_readback"]["driver"]["cgroup"]
+        .as_str()
+        .expect("driver cgroup");
+    assert_ne!(
+        process["cgroup"], driver,
+        "the TUI stayed in the driver's scope"
+    );
+    assert!(driver.ends_with("-tui-run.scope"), "{driver}");
+    let pid = int(&read["tui"]["pid"]);
+    assert_eq!(int(&process["session"]), pid);
+    assert_eq!(int(&process["pgrp"]), pid);
+    assert_eq!(process["tpgid"], process["pgrp"]);
+    let rdev = read["tui"]["pty"]["rdev"].as_u64().expect("rdev");
+    let tty = process["tty_nr"].as_u64().expect("tty_nr");
+    // stat(5)'s tty_nr: minor in bits 31-20 and 7-0, major in bits 15-8; glibc's dev_t: minor in 7-0 and 19-12+.
+    let (major, minor) = ((tty >> 8) & 0xfff, (tty & 0xff) | ((tty >> 12) & 0xfff00));
+    let (rmajor, rminor) = (
+        ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff),
+        (rdev & 0xff) | ((rdev >> 12) & !0xff),
+    );
+    assert_eq!(
+        (major, minor),
+        (rmajor, rminor),
+        "the TUI's controlling terminal is not the slave"
+    );
+    let path = read["tui"]["pty"]["path"].clone();
+    assert_eq!(process["fds"], json!([path, path, path]));
+    assert_eq!(read["checks"]["cpus"], true, "{process}");
+    assert_eq!(process["Cpus_allowed_list"], "0-3");
+    assert_eq!(read["tui"]["master_foreground"], read["tui"]["pid"]);
+    let result = run.result()?;
+    assert_eq!(result["ended_by"], "done", "{result}");
+    assert_eq!(
+        result["seen"]["80x24"],
+        json!(["80x24/1", "80x24/2", "80x24/3"])
+    );
+    assert_eq!(result["final_editor"], "> a");
+    assert_driver_teardown(&run, &result);
+    assert_all_ended(&run);
+    Ok(())
+}
+
+/// Lifetime: a SIGTERM to the driver while an input is held ends the run the same way: the TUI hung up, the proxy
+/// stopped, result.json written, exit 143; then nothing is left.
+#[test]
+fn t10s2_driver_sigterm_leaves_no_scope_and_no_process() -> R {
+    let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 5000}]}]);
+    let run = component("sigterm", &plan, &[], "sigterm")?;
+    assert_eq!(run.out["driver_exit"], "143", "{}", run.out);
+    // The slave was hung up by the driver before it exited: the test's TCOON after the exit answers EIO.
+    assert!(run.out["tcoon_after_hangup"].is_string(), "{}", run.out);
+    let result = run.result()?;
+    assert_eq!(result["ended_by"], "signal", "{result}");
+    assert_driver_teardown(&run, &result);
+    assert_all_ended(&run);
+    Ok(())
+}
+
+/// Lifetime: a required input that is not seen fails the driver (exit 1) after the same teardown.
+#[test]
+fn t10s2_driver_a_failed_predicate_leaves_no_scope_and_no_process() -> R {
+    let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "double": true, "require": true}]}]);
+    let run = component("predicate", &plan, &["--bound-ms", "1000"], "none")?;
+    assert_eq!(run.out["driver_exit"], "1", "{}", run.out);
+    let result = run.result()?;
+    assert!(
+        result["ended_by"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("predicate")),
+        "{result}"
+    );
+    assert_driver_teardown(&run, &result);
+    assert_all_ended(&run);
+    Ok(())
+}
+
+// ---- the counting proxy --------------------------------------------------------------------------------------------
+
+/// What the scripted upstream did, on the shared CLOCK_MONOTONIC.
+#[derive(Default)]
+struct Upstream {
+    /// Every byte each connection received, in order.
+    received: Vec<Vec<u8>>,
+    /// Every byte each connection sent.
+    sent: Vec<Vec<u8>>,
+    /// The last write of /slow's body returned at.
+    body_written: Option<i64>,
+}
+
+struct Fake {
+    dir: tempfile::TempDir,
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<Upstream>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A chunked body of `n` bytes in uneven chunks, as wire bytes.
+fn chunked(n: usize) -> (Vec<u8>, Vec<u8>) {
+    let body: Vec<u8> = (0..n)
+        .map(|i| u8::try_from((i * 7 + i / 255) % 251).unwrap_or(0))
+        .collect();
+    let mut wire = Vec::new();
+    let mut at = 0;
+    let mut size = 1;
+    while at < body.len() {
+        let end = (at + size).min(body.len());
+        wire.extend_from_slice(format!("{:x}\r\n", end - at).as_bytes());
+        wire.extend_from_slice(&body[at..end]);
+        wire.extend_from_slice(b"\r\n");
+        at = end;
+        size = size * 3 + 17;
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    (body, wire)
+}
+
+fn serve(mut s: UnixStream, state: &Mutex<Upstream>) {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 65536];
+    let head_end = loop {
+        if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&got[..head_end]).into_owned();
+    let length: usize = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse().unwrap_or(0))
+        })
+        .unwrap_or(0);
+    while got.len() < head_end + length {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+    let mut sent = Vec::new();
+    let mut send = |s: &mut UnixStream, bytes: &[u8]| {
+        let _ = s.write_all(bytes);
+        sent.extend_from_slice(bytes);
+    };
+    if path.starts_with("/slow") {
+        send(&mut s, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n");
+        std::thread::sleep(Duration::from_millis(400));
+        send(&mut s, br#"{"items":[1]}"#);
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .body_written = Some(mono_ns());
+    } else if path.starts_with("/page") {
+        send(&mut s, b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000\r\n\r\n");
+        send(&mut s, &[7u8; 1000]);
+        // Until the client abandons the page.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = s.read(&mut buf);
+    } else if path.starts_with("/chunked") {
+        let (_, wire) = chunked(300_000);
+        send(&mut s, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
+        for piece in wire.chunks(7_001) {
+            send(&mut s, piece);
+        }
+    } else {
+        send(&mut s, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
+    }
+    let mut st = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.received.push(got);
+    st.sent.push(sent);
+}
+
+impl Fake {
+    fn start() -> R<Fake> {
+        let dir = tempfile::Builder::new().prefix("m4t10s2b-px-").tempdir()?;
+        std::fs::create_dir(dir.path().join(".hoh"))?;
+        let listener = UnixListener::bind(dir.path().join(".hoh/host.sock"))?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(Upstream::default()));
+        let (st, sp) = (Arc::clone(&state), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !sp.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let st = Arc::clone(&st);
+                        handlers.push(std::thread::spawn(move || serve(s, &st)));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+        Ok(Fake {
+            dir,
+            stop,
+            state,
+            thread: Some(thread),
+        })
+    }
+    fn project(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Proxy {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Proxy {
+    fn start(project: &Path) -> R<Proxy> {
+        let log = project.join("proxy.jsonl");
+        let ready = project.join("proxy-ready.json");
+        let args: Vec<String> = vec![
+            "--project".into(),
+            project.to_string_lossy().into_owned(),
+            "--log".into(),
+            log.to_string_lossy().into_owned(),
+            "--ready".into(),
+            ready.to_string_lossy().into_owned(),
+            "--parent".into(),
+            std::process::id().to_string(),
+        ];
+        let mut child = Command::new(example()?)
+            .arg("proxy")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let end = mono_ns() + 20_000 * MS;
+        while !ready.exists() {
+            if let Some(status) = child.try_wait()? {
+                return Err(format!("the proxy ended before it was ready: {status}").into());
+            }
+            assert!(mono_ns() < end, "the proxy was not ready within 20 s");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(Proxy { child, log })
+    }
+
+    /// SIGTERM to the proxy (this test's own child), its exit, its log.
+    fn stop(mut self) -> R<Vec<Value>> {
+        rustix::process::kill_process(
+            rustix::process::Pid::from_child(&self.child),
+            rustix::process::Signal::TERM,
+        )?;
+        let status = self.child.wait()?;
+        assert!(status.success(), "the proxy's exit: {status}");
+        Ok(lines(&self.log))
+    }
+}
+
+fn request(project: &Path, raw: &[u8]) -> R<UnixStream> {
+    let mut s = UnixStream::connect(project.join(".hoh/host.sock"))?;
+    s.write_all(raw)?;
+    Ok(s)
+}
+
+fn read_all(mut s: UnixStream) -> R<Vec<u8>> {
+    let mut out = Vec::new();
+    s.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn requests(log: &[Value]) -> Vec<&Value> {
+    log.iter().filter(|l| l["type"] == "request").collect()
+}
+
+/// A page is in flight from its request's first byte to its body's last byte forwarded to the client, never only to
+/// its response head (the CB2 mutant): the upstream holds the body 400 ms after the head.
+#[test]
+fn t10s2_proxy_a_page_is_in_flight_from_its_request_start_to_its_body_end() -> R {
+    let fake = Fake::start()?;
+    let proxy = Proxy::start(fake.project())?;
+    let before = mono_ns();
+    let s = request(
+        fake.project(),
+        b"GET /slow?limit=5&after=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nRange: bytes=0-12\r\n\r\n",
+    )?;
+    let body = read_all(s)?;
+    let got = mono_ns();
+    assert!(body.ends_with(br#"{"items":[1]}"#));
+    let log = proxy.stop()?;
+    let r = requests(&log);
+    assert_eq!(r.len(), 1, "{log:?}");
+    let r = r[0];
+    assert_eq!(r["path"], "/slow");
+    assert_eq!(r["query"], json!({"limit": "5", "after": "0"}));
+    assert_eq!(r["range"], json!([0, 12]));
+    assert_eq!(r["status"], 200);
+    assert_eq!(r["ended_by"], "body");
+    assert_eq!(r["bytes"], 13);
+    assert_eq!(r["items"], 1);
+    let (start, head, end) = (
+        int(&r["start_mono_ns"]),
+        int(&r["headers_mono_ns"]),
+        int(&r["end_mono_ns"]),
+    );
+    let written = fake
+        .state
+        .lock()
+        .unwrap()
+        .body_written
+        .expect("body written");
+    assert!(before <= start && start <= head, "{r}");
+    assert!(end - head >= 300 * MS, "the page ended at its head: {r}");
+    assert!(
+        end >= written && end <= got,
+        "the end is the body's last byte forwarded: {r} {written} {got}"
+    );
+    Ok(())
+}
+
+/// A page the client abandons ends at the client's close: recorded with that end, its status and the bytes forwarded.
+#[test]
+fn t10s2_proxy_records_the_end_of_a_page_the_client_abandoned() -> R {
+    let fake = Fake::start()?;
+    let proxy = Proxy::start(fake.project())?;
+    let mut s = request(
+        fake.project(),
+        b"GET /page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    while got
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .is_none_or(|at| got.len() < at + 4 + 1000)
+    {
+        let n = s.read(&mut buf)?;
+        assert!(n > 0, "the upstream closed early");
+        got.extend_from_slice(&buf[..n]);
+    }
+    let closed = mono_ns();
+    drop(s);
+    std::thread::sleep(Duration::from_millis(200));
+    let log = proxy.stop()?;
+    let r = requests(&log);
+    assert_eq!(r.len(), 1, "{log:?}");
+    let r = r[0];
+    assert_eq!(r["status"], 200, "{r}");
+    assert_eq!(r["ended_by"], "client_close", "{r}");
+    assert_eq!(r["bytes"], 1000, "{r}");
+    let end = r["end_mono_ns"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("no end recorded: {r}"));
+    assert!(
+        end >= closed && end > int(&r["headers_mono_ns"]),
+        "{r} {closed}"
+    );
+    Ok(())
+}
+
+/// Byte transparency: the client receives exactly the upstream's bytes and the upstream exactly the client's.
+#[test]
+fn t10s2_proxy_passes_every_byte_unchanged() -> R {
+    let fake = Fake::start()?;
+    let proxy = Proxy::start(fake.project())?;
+    let body = br#"{"kind":"SendInput","command_id":"m4-c1","payload":{"text":"x"}}"#;
+    let mut raw = format!(
+        "POST /chunked HTTP/1.1\r\nHost: localhost\r\nX-Mixed-Case: Value\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(body);
+    let got = read_all(request(fake.project(), &raw)?)?;
+    let log = proxy.stop()?;
+    let state = fake.state.lock().unwrap();
+    assert_eq!(
+        state.received,
+        vec![raw],
+        "the upstream received other bytes"
+    );
+    assert_eq!(state.sent.len(), 1);
+    assert!(
+        got == state.sent[0],
+        "the client received other bytes ({} vs {})",
+        got.len(),
+        state.sent[0].len()
+    );
+    let r = requests(&log);
+    let (decoded, _) = chunked(300_000);
+    assert_eq!(r[0]["bytes"], decoded.len(), "{}", r[0]);
+    assert_eq!(r[0]["ended_by"], "body");
+    Ok(())
+}
+
+/// Each command's id is the one its body carried: a transport retry of one id is recorded with that id (two
+/// attempts of one command), another command with its own.
+#[test]
+fn t10s2_proxy_records_each_command_id_as_sent() -> R {
+    let fake = Fake::start()?;
+    let proxy = Proxy::start(fake.project())?;
+    for id in ["m4-send-1", "m4-send-1", "m4-send-2"] {
+        let body = format!(
+            r#"{{"kind":"SendInput","command_id":"{id}","run_id":"r","payload":{{"text":"m4in:1"}}}}"#
+        );
+        let raw = format!(
+            "POST /v1/commands HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let got = read_all(request(fake.project(), raw.as_bytes())?)?;
+        assert!(got.ends_with(b"{\"ok\":true}"));
+    }
+    let log = proxy.stop()?;
+    let commands: Vec<Value> = requests(&log)
+        .iter()
+        .map(|r| r["command"].clone())
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            json!({"name": "SendInput", "command_id": "m4-send-1"}),
+            json!({"name": "SendInput", "command_id": "m4-send-1"}),
+            json!({"name": "SendInput", "command_id": "m4-send-2"}),
+        ]
+    );
+    Ok(())
+}

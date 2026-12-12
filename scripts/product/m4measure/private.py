@@ -605,6 +605,12 @@ class ClientStopped(Exception):
     """Raised in a barrier client's wait when its owner stops it (M4T03R23-300): its unit is stopped and unloaded."""
 
 
+def tui_unit(exec_id: str, n: int) -> str:
+    """The TUI's literal scope (ADR-042 decision 1, the TUI row): `hoh-m4-tui-<exec>-<n>`, `.scope` added by
+    systemd-run --scope; the driver starts it, scripts/product/m4measure/tui_path.py reads it back."""
+    raise NotImplementedError('M4-T10 S2-B red')
+
+
 def host_unit(project: Path) -> str:
     return f'hoh-host@{instance(project)}.service'
 
