@@ -599,12 +599,6 @@ fn body(
             name: "public text".into(),
         };
         super::runner::register(tx, std::slice::from_ref(&row))?;
-        let text_kind = if bytes.contains(&0) { "binary" } else { "text" };
-        writer::write_sql(
-            tx,
-            "INSERT OR REPLACE INTO ui_object_metadata(object_sha256,bytes,text_kind,validated_at) VALUES(?1,?2,?3,datetime('now'))",
-            params![row.sha256, sql_number(row.bytes)?, text_kind],
-        )?;
         segments.push(row);
         rest = &rest[end..];
     }
