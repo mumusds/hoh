@@ -19,11 +19,19 @@
 //!   cancels the Run and waits for every input's fate; closes the four streams in order, each claiming its host.log
 //!   `sse.stream_ended` line; writes D/result.json and the sample files. Exit 0 only when its own verdicts all pass
 //!   (a cross-check: scripts/product/m4measure/derive.py decides).
+//! - `m4_measure tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S ...`: the release TUI driver (M4-T10
+//!   S2-B, [`tui`]): the outer terminal of `hoh attach RUN` in its own literal scope, closed-loop input samples on the
+//!   driver's clock, the screen record.
+//! - `m4_measure proxy --project P --log L --ready F --parent PID`: the counting proxy on the TUI's host socket
+//!   ([`proxy`]), started by the TUI driver.
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_methods)]
 
 mod block;
 mod parts;
+mod proxy;
+mod screen;
+mod tui;
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1313,7 +1321,11 @@ fn main() -> std::process::ExitCode {
             .map(|()| 0),
         Some("agent") => Args::parse(&args[1..]).and_then(|a| agent(&a)).map(|()| 0),
         Some("drive") => Args::parse(&args[1..]).and_then(|a| drive(&a)),
-        _ => Err("usage: m4_measure spec-index | agent ... | drive ...".into()),
+        Some("tui") => tui::run(&args[1..]),
+        Some("proxy") => proxy::run(&args[1..]),
+        _ => {
+            Err("usage: m4_measure spec-index | agent ... | drive ... | tui ... | proxy ...".into())
+        }
     };
     match done {
         Ok(0) => std::process::ExitCode::SUCCESS,

@@ -1555,5 +1555,214 @@ class T10S2TuiJudge(unittest.TestCase):
                     self.assertEqual(rows(status), without, status)
 
 
+
+# ---- S2-B: tui_path.py, the release TUI path's launch, readback and facts ------------------------------------------
+import private, tui_path  # noqa: E402
+from private import SetupError  # noqa: E402
+
+
+def proxy_request(**kw):
+    """A request record in the shape `m4_measure proxy` writes (crates/hoh-app/examples/m4_measure/proxy.rs)."""
+    r = {'type': 'request', 'conn': 1, 'seq': 1, 'method': 'GET', 'path': '/v1/artifacts/a1', 'query': {},
+         'range': [0, 1023], 'command': None, 'start_mono_ns': 10 * MS, 'wire_in': 80, 'status': 206,
+         'headers_mono_ns': 11 * MS, 'content_type': 'application/octet-stream', 'end_mono_ns': 12 * MS,
+         'ended_by': 'body', 'bytes': 1024, 'wire_out': 1200, 'frames': 0, 'items': None}
+    r.update(kw)
+    return r
+
+
+def driver_sample(size, k, start, latency, timer):
+    """An input sample in the shape `m4_measure tui` writes (crates/hoh-app/examples/m4_measure/tui.rs)."""
+    return {'kind': 'input', 'size': size, 'id': f'{size}/{k}', 'start_mono_ns': start,
+            'visible_mono_ns': start + latency, 'latency_ns': latency, 'clock': 'outer_pty', 'timer': timer,
+            'input': 'char', 'expected': '> m'}
+
+
+class T10S2BTuiPathFacts(unittest.TestCase):
+    """The proxy's and the driver's records as tui_judge and judge read them (the S2-B shapes)."""
+
+    def test_s2b_requests_are_classified_by_route(self):
+        table = {('GET', '/v1/runs/r1'): 'run', ('GET', '/v1/events'): 'events',
+                 ('POST', '/v1/commands'): 'command', ('GET', '/v1/artifacts/a1'): 'body',
+                 ('GET', '/v1/runs/r1/events'): 'descriptors', ('GET', '/v1/runs/r1/timeline'): 'descriptors',
+                 ('GET', '/v1/timeline'): 'descriptors', ('GET', '/v1/project/events'): 'descriptors',
+                 ('GET', '/v1/runs/r1/inputs'): 'other', ('GET', '/healthz'): 'other',
+                 ('GET', '/v1/artifacts/a1/search'): 'other', ('POST', '/v1/runs/r1'): 'other'}
+        for (method, path), kind in table.items():
+            with self.subTest(method=method, path=path):
+                self.assertEqual(tui_path.classify(method, path), kind)
+
+    def test_s2b_proxy_facts_feed_the_cache_clause(self):
+        lines = [proxy_request(),
+                 proxy_request(seq=2, path='/v1/runs/r1/events', query={'limit': '200', 'after': '0'}, range=None,
+                               status=200, content_type='application/json', items=150, bytes=9000,
+                               start_mono_ns=13 * MS, headers_mono_ns=14 * MS, end_mono_ns=15 * MS),
+                 proxy_request(seq=3, path='/v1/runs/r1', range=None, status=200, start_mono_ns=9 * MS,
+                               headers_mono_ns=9 * MS, end_mono_ns=10 * MS),
+                 {'type': 'sse', 'conn': 2, 'seq': 41, 'id': '41', 'mono_ns': 16 * MS, 'data_bytes': 300,
+                  'text_bytes': 0},
+                 {'type': 'final', 'connections': 3, 'requests': 3}]
+        facts = tui_path.cache_facts(lines, {'start_mono_ns': 8 * MS, 'stable_mono_ns': 20 * MS, 'head_seq': 40})
+        self.assertEqual([r['kind'] for r in facts['requests']], ['body', 'descriptors', 'run'])
+        self.assertEqual(facts['requests'][1]['limit'], 200)
+        self.assertEqual(facts['sse_frames'], [{'seq': 41, 'body_bytes': 0}])
+        self.assertEqual(tui_judge.cache_clause(facts)['status'], 'PASS', tui_judge.cache_clause(facts))
+
+    def test_s2b_an_abandoned_page_is_in_flight_until_its_close(self):
+        # Two pages end by the client's close at 30 ms; a third starting at 20 ms is the third in flight. Ended at
+        # their response heads (11 ms) they would not overlap it.
+        pages = [proxy_request(seq=n, start_mono_ns=10 * MS, headers_mono_ns=11 * MS, end_mono_ns=30 * MS,
+                               ended_by='client_close', bytes=100) for n in (1, 2)]
+        pages.append(proxy_request(seq=3, start_mono_ns=20 * MS, headers_mono_ns=21 * MS, end_mono_ns=22 * MS))
+        attach = {'start_mono_ns': 0, 'stable_mono_ns': 5 * MS, 'head_seq': 0}
+        verdict = tui_judge.cache_clause(tui_path.cache_facts(pages, attach))
+        self.assertEqual((verdict['status'], verdict['reason']), ('FAIL', 'CACHE_IN_FLIGHT'), verdict)
+        at_head = [dict(p, end_mono_ns=p['headers_mono_ns']) for p in pages]
+        self.assertEqual(tui_judge.cache_clause(tui_path.cache_facts(at_head, attach))['status'], 'PASS')
+
+    def test_s2b_command_attempts_are_grouped_by_their_id(self):
+        def post(seq, cid, start):
+            return proxy_request(seq=seq, method='POST', path='/v1/commands', range=None, status=200,
+                                 command={'name': 'SendInput', 'command_id': cid}, start_mono_ns=start,
+                                 headers_mono_ns=start + MS, end_mono_ns=start + 2 * MS)
+        facts = tui_path.command_facts([post(1, 'c1', 10 * MS), post(2, 'c1', 20 * MS), post(3, 'c2', 30 * MS),
+                                        proxy_request(seq=4)])
+        self.assertEqual(facts['commands'], [{'name': 'SendInput', 'command_id': 'c1'},
+                                             {'name': 'SendInput', 'command_id': 'c2'}])
+        self.assertEqual([a['start_mono_ns'] for a in facts['by_id']['c1']['attempts']], [10 * MS, 20 * MS])
+        self.assertEqual(facts['by_id']['c1']['attempts'][0]['response_mono_ns'], 11 * MS)
+
+    def test_s2b_driver_samples_feed_terminal_p95_and_an_unseen_input_is_lost(self):
+        timer, renderer = {'pid': 10, 'start_time': 5}, {'pid': 11, 'start_time': 6}
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / 'samples').mkdir()
+            sent = {}
+            for size in judge.TERMINAL_SIZES:
+                rows = [driver_sample(size, k, k * S, 20 * MS, timer) for k in range(1, 1001)]
+                (d / 'samples' / f'tui_input-{size}.jsonl').write_text(
+                    ''.join(json.dumps(r) + '\n' for r in rows))
+                sent[size] = [r['id'] for r in rows]
+            samples = [s for size in judge.TERMINAL_SIZES for s in tui_path.input_samples(d, size)]
+            verdict = judge.terminal_p95('input', samples, renderer, sent, timer)
+            self.assertEqual(verdict['status'], 'PASS', verdict)
+            sent['80x24'].append('80x24/1001')
+            verdict = judge.terminal_p95('input', samples, renderer, sent, timer)
+            self.assertEqual(verdict['reason'], 'SAMPLE_LOST', verdict)
+
+
+class FakePrivate:
+    """What tui_path reads of a Private: show(), the slice's record, the runtime dir, the guardian registrations."""
+
+    def __init__(self, scope_cgroup):
+        self.exec_id = 'x1'
+        self.runtime = Path('/run/fake')
+        self.records = {'slice': {'ControlGroup': '/s/hoh-m4-x1.slice'}}
+        self.scope_cgroup = scope_cgroup
+        self.registered = []
+
+    def show(self, unit, props):
+        return {'Id': unit + '.scope' if not unit.endswith('.scope') else unit, 'ControlGroup': self.scope_cgroup,
+                'InvocationID': 'i', 'Slice': 'hoh-m4-x1.slice', 'ActiveState': 'active'}
+
+    def register(self, item):
+        self.registered.append(item)
+
+
+class T10S2BTuiPathLaunch(unittest.TestCase):
+    """The TUI's unit name, the driver's argv, the readbacks before the driver may send input."""
+
+    UNIT = 'hoh-m4-tui-x1-1.scope'
+
+    def test_s2b_the_tui_scope_name_is_literal(self):
+        self.assertEqual(private.tui_unit('x1', 1), 'hoh-m4-tui-x1-1')
+
+    def test_s2b_driver_argv_is_the_release_form(self):
+        kw = dict(d=Path('/d'), project=Path('/p'), run='r1', hoh='/b/hoh', unit='hoh-m4-tui-x1-1',
+                  slice_name='hoh-m4-x1.slice')
+        release = tui_path.driver_argv(exe='/b/m4_measure', no_expansion=True, extra=('--plan', Path('/d/plan.json')),
+                                       **kw)
+        self.assertEqual(release, ['/b/m4_measure', 'tui', '--dir', '/d', '--project', '/p', '--run', 'r1', '--hoh',
+                                   '/b/hoh', '--tui-unit', 'hoh-m4-tui-x1-1', '--slice', 'hoh-m4-x1.slice',
+                                   '--no-expansion', '--plan', '/d/plan.json'])
+        self.assertNotIn('--no-expansion', tui_path.driver_argv(exe='/b/m4_measure', no_expansion=False, **kw))
+
+    def test_s2b_stat_tty_nr_decodes_to_the_slave_device(self):
+        for major, minor in ((136, 2), (136, 300), (136, 70000)):
+            encoded = (minor & 0xff) | (major << 8) | ((minor & ~0xff) << 12)
+            self.assertEqual(tui_path.tty_device(encoded), (major, minor))
+
+    def readback(self, scope_cgroup, **process):
+        fields = ['S', '1', '500', '500', str((2 & 0xff) | (136 << 8)), '500'] + ['0'] * 13 + ['77']
+        proc = {'cgroup': scope_cgroup, 'cpus': '0-3', 'exe': '/real/hoh', 'fds': '/dev/pts/2'}
+        proc.update(process)
+        if 'session' in process:
+            fields[3] = str(process['session'])
+        p = FakePrivate(scope_cgroup)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / 'tui.json').write_text(json.dumps({
+                'unit': self.UNIT, 'pid': 500, 'start_time': 77, 'master_foreground': 500,
+                'pty': {'path': '/dev/pts/2', 'rdev': os.makedev(136, 2)}}))
+
+            def readlink(path):
+                return proc['exe'] if path.endswith('/exe') else proc['fds']
+            with mock.patch.object(tui_path, 'stat_fields', lambda pid: fields), \
+                    mock.patch.object(tui_path, 'cgroup_of', lambda pid: proc['cgroup']), \
+                    mock.patch.object(tui_path, 'alive_as', lambda pid, start: start == '77'), \
+                    mock.patch.object(tui_path.private, 'cpus_allowed', lambda pid: proc['cpus']), \
+                    mock.patch.object(tui_path.os, 'readlink', readlink), \
+                    mock.patch.object(tui_path.os.path, 'realpath', lambda path: '/real/hoh'):
+                read = tui_path.tui_readback(p, d, '/b/hoh')
+            return read, p, (d / 'tui-registered.json').exists()
+
+    def test_s2b_tui_readback_registers_the_scope_and_the_process(self):
+        read, p, released = self.readback('/s/hoh-m4-x1.slice/' + self.UNIT)
+        self.assertTrue(all(read['checks'].values()), read['checks'])
+        self.assertEqual([(r['kind'], r['role'], r['group']) for r in p.registered],
+                         [('unit', 'tui', 'release'), ('process', 'tui', 'release')])
+        self.assertEqual(p.registered[0]['name'], self.UNIT)
+        self.assertEqual((p.registered[1]['pid'], p.registered[1]['start']), (500, '77'))
+        self.assertTrue(released)
+
+    def test_s2b_tui_readback_refuses_a_tui_outside_its_scope_or_without_the_slave(self):
+        scope = '/s/hoh-m4-x1.slice/' + self.UNIT
+        cases = {'in_its_scope': {'cgroup': '/s/hoh-m4-x1.slice/hoh-m4-driver-x1-tui-run.scope'},
+                 'cpus': {'cpus': '0-7'}, 'exe': {'exe': '/other/hoh'}, 'stdio_is_slave': {'fds': '/dev/null'},
+                 'session_leader': {'session': 400}}
+        for check, process in cases.items():
+            with self.subTest(check=check):
+                with self.assertRaises(SetupError) as caught:
+                    self.readback(scope, **process)
+                self.assertFalse(caught.exception.detail['checks'][check], caught.exception.detail['checks'])
+        with self.assertRaises(SetupError):
+            self.readback('/s/hoh-m4-x1.slice/hoh-m4-tui-x1-1.scope/../other.scope')
+
+    def test_s2b_ready_readback_registers_the_driver_and_its_proxy(self):
+        class P(FakePrivate):
+            def driver_readback(self, rec, pid):
+                return {'driver': {'pid': pid, 'start_time': '40', 'cgroup': '/s/x/drv.scope'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / 'ready.json').write_text(json.dumps({'driver': {'pid': 300, 'start_time': 40},
+                                                      'proxy': {'process': {'pid': 301, 'start_time': 41}}}))
+            for cgroup, parent, ok in (('/s/x/drv.scope', 300, True), ('/s/x/other.scope', 300, False),
+                                       ('/s/x/drv.scope', 1, False)):
+                with self.subTest(cgroup=cgroup, parent=parent):
+                    p = P('/unused')
+                    with mock.patch.object(tui_path, 'start_time', lambda pid: '41'), \
+                            mock.patch.object(tui_path, 'parent', lambda pid: parent), \
+                            mock.patch.object(tui_path, 'cgroup_of', lambda pid: cgroup), \
+                            mock.patch.object(tui_path.private, 'cpus_allowed', lambda pid: '0-3'):
+                        if ok:
+                            tui_path.ready_readback(p, {}, d)
+                            self.assertEqual(p.registered, [{'kind': 'process', 'pid': 301, 'start': '41',
+                                                             'role': 'tui-proxy', 'group': 'release'}])
+                        else:
+                            with self.assertRaises(SetupError):
+                                tui_path.ready_readback(p, {}, d)
+                            self.assertEqual(p.registered, [])
+
+
 if __name__ == '__main__':
     unittest.main()
