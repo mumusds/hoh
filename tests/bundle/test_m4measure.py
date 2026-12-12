@@ -10784,6 +10784,26 @@ class Low18(unittest.TestCase):
             self.assertIsInstance(row.get('ended_mono'),float,row)
             self.assertTrue(before<=row['ended_mono']<=after,(before,row,after))
 
+    def test_low18_r1_009_a_registration_records_the_serve_loop_span_it_took(self):
+        # M4T03R1-009: a group unit's registration asks its manager (systemctl show, up to 15 s) inside the serve loop,
+        # so a slow answer leaves a sampling gap (observation_gap: NOISE, fail closed). The gap is now a recorded fact:
+        # the register line carries the serve loop's span in the registration, which a gap in noise-samples.jsonl is
+        # matched to. Taking the call off the loop is left to a decision (.hoh-dev/self-tests/m4-low18/items.md).
+        from unittest.mock import patch
+        g=self.guardian();cg=lifecycle.cgroup_of(os.getpid())
+        def slow(self,name,runtime_dir=None,props=lifecycle.PROPS,bound_s=None):
+            time.sleep(0.3);return {'exit':0,'ControlGroup':cg,'InvocationID':'inv-low18','MainPID':'0'}
+        item={'kind':'unit','name':'hoh-m4-low18.service','runtime_dir':'/run/user/0','role':'host','group':'release'}
+        with patch.object(lifecycle.Manifest,'scope_state',slow):
+            reply=g.handle({'op':'register','item':item},[])
+        self.assertTrue(reply['ok'],reply)
+        lines=[json.loads(x) for x in (g.state/'guardian.jsonl').read_text().splitlines()]
+        line=[x for x in lines if x['event']=='register'][-1]
+        span=line.get('serve_loop_mono')
+        self.assertIsInstance(span,list,line)
+        self.assertGreaterEqual(span[1]-span[0],0.3,line)
+        self.assertLessEqual(span[0],line['mono'],line)
+
     def test_low18_r1_106_an_unwrapped_start_never_joins_an_old_execution_marker(self):
         # M4T03R1-106: without HOH_M4_EXEC_ID, `begin` (the execution's start in cargo-tests.sh) took the exec_id of the
         # .m4-run.json an earlier execution left in the evidence directory. The start refuses that marker; this
