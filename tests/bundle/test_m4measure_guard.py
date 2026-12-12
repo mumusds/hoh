@@ -211,6 +211,8 @@ ALLOWLIST = {
     # -- held descriptors (DC-R23c item 5: os.pipe, os.dup, os.pidfd_open, socket.socket too) ------------------------
     'scripts/product/m4measure/private.py:open_gate.opened:held-open:gate':
         "the FIFO's write end, returned through open_gate to its one caller (Private.client), which writes and closes it in the try right after",
+    'scripts/product/m4measure/lifecycle.py:_open_dir:held-open:name':
+        'a directory descriptor returned to _one_mount and _rm_fd, each of which closes it in the finally around the scan or the recursion',
     'scripts/product/m4measure/lifecycle.py:pidfd_for:held-open:pid':
         "a registered process's pidfd, returned into its manifest row; forget_group() and close() close every row's fd",
     'scripts/product/m4measure/lifecycle.py:Manifest.group_snapshot:held-open:r[\'fd\']':

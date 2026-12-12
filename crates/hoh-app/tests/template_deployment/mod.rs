@@ -173,17 +173,19 @@ struct FdTables {
 }
 
 impl FdTables {
-    /// Copy or share the parent's table, then drop every descriptor granted or changed at or after the creating
-    /// call's entry. A sibling that swaps the shared table inside that window therefore authorises nothing, and a
-    /// table taken at the first line is not replaced when the parent returns (M4L3-200, LOW18-R-152/153).
+    /// Copy the parent's table and drop every descriptor granted or changed at or after the creating call's entry.
+    /// A sibling that swaps the shared parent table inside that window therefore authorises nothing on the copy. A
+    /// CLONE_FILES child shares the live table and is not filtered: a descriptor opened during the clone belongs to
+    /// this process (LOW18-R-250). A table taken at the first line is not replaced when the parent returns
+    /// (M4L3-200, LOW18-R-152/153).
     fn inherit(&mut self, birth: Birth) {
         if birth.shared {
             self.share(birth.parent, birth.child);
         } else {
             self.copy_table(birth.parent, birth.child);
+            self.table_mut(birth.child)
+                .retain(|_, fd| fd.changed < birth.start);
         }
-        self.table_mut(birth.child)
-            .retain(|_, fd| fd.changed < birth.start);
     }
 
     /// First appearance of `pid`, a signal line included. Inherit only from a creating call already started and not
