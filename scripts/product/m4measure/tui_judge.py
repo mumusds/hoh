@@ -19,13 +19,24 @@ cache_clause: AC-064-02 "在途页≤2" and "初始不回放百万正文" as a c
     event at or before the attach head (Q6), the head a valid watermark (S2A-R-105).
 detach_clause: done_when "writer忙时脱离≤1s" (lead ruling Q11): 5 distinct samples (own id, own TUI: S2A-R-107), each
     <= 1 s from the Enter on 脱离 to the later of the TUI's exit and the outer screen's restore, both after the Enter, on
-    the clocks of the driver, the proxy and the lock poller (S2A-R-106); each with its busy proof (the writer's lock held
+    the round's clocks (clock_check; S2A-R-106, DC-T10S2A-CLOCKS); each with its busy proof (the writer's lock held
     across the sample, a SendInput outstanding at the Enter), else OBSERVATION_INVALID; no command but that one logical
     SendInput (by command id; strict reading 3 as the lead refined it).
 start_identity: lead ruling R-106: the reader of each sample's start_mono_ns is the outer timer (input) or the load
-    agent on the driver's clock (event: boot_id and time namespace, as derive.evaluate's CLOCK_IDENTITY), never the
-    renderer; the timer, the renderer and the agent are three processes (S2A-R-101).
-record_problems: the shape of m4/tui/record.json's `record` (collect.subrecord(evidence, 'tui', record, raw)).
+    agent (event), never the renderer; the timer, the renderer and the agent are three processes (S2A-R-101); the
+    round's clocks pass clock_check, for both kinds (DC-T10S2A-CLOCKS).
+clock_check: the round's one clock verdict (below), returned as is by start_identity and detach_clause.
+record_problems: the shape of m4/tui/record.json's `record` (collect.subrecord(evidence, 'tui', record, raw)): the
+    round's roles, the load agent included, and a clocks key for every required source of them.
+
+The round's clock sources (DC-T10S2A-CLOCKS): required_clock_sources(readers) is ROUND_CLOCK_SOURCES (the driver,
+the counting proxy, the lock poller) and 'agent' when the round declares a load agent (readers['agent'] a valid
+{pid, start_time}; absent or null: none; anything else OBSERVATION_INVALID), never the keys `clocks` has.
+clock_check(clocks, readers) is the one verdict start_identity and detach_clause both return: every required source
+carries a clock {boot_id, time_ns} equal to the driver's; a source not required may be absent or null, but a clock it
+carries must be the driver's too; else CLOCK_IDENTITY with `required` and the names absent (required, no key), null
+(required, null), invalid (not two non-empty strings, a non-string name, or `clocks` not a dict) and differs (a valid
+clock not the driver's): absent and null fail alike and are told apart.
 
 Facts only: no file, process or clock access. The caller verifies each raw file (collect.checked_file) and passes what
 it read. Each evaluator returns derive.result(): PASS only when the facts prove every obligation the docstring names; a
@@ -123,7 +134,10 @@ def _clock(value):
 
 
 def required_clock_sources(readers: dict) -> tuple:
-    """DC-T10S2A-CLOCKS D1: ROUND_CLOCK_SOURCES, and 'agent' when the round declares a load agent."""
+    """DC-T10S2A-CLOCKS D1, the round's required clock sources from its declared roles: ROUND_CLOCK_SOURCES (the
+    driver, the counting proxy, the lock poller) and 'agent' when the round declares a load agent (readers['agent'] a
+    valid {pid, start_time}). Absent or null: no load agent; anything else raises ValueError (OBSERVATION_INVALID in
+    the evaluators), never "no agent"; `readers` not a dict raises TypeError. Never the keys `clocks` has."""
     if not isinstance(readers, dict):
         raise TypeError('readers: role -> {pid, start_time}')
     agent = readers.get('agent')
@@ -237,10 +251,11 @@ def marker_clause(facts: dict) -> dict:
     every marker needs a counted reach BY SEARCH in Workspace and in Focus, and first and last also a counted reach BY
     PAGING in each view ("末页" to the last, the round trip back to the first); one reach by paging does not stand for
     the search. Else MARKER_UNREACHED naming the marker, view and via. A search for a marker that ends without its hit
-    (frame_mono_ns, row and text all null: no hit; or a frame at or before its action, or another text) fails
-    MARKER_UNREACHED (via search), even when another search reached that marker; a reach by paging that showed
-    something else is only not counted. A malformed reach (a hit with a field missing, a page reach without a hit) is
-    OBSERVATION_INVALID."""
+    (frame_mono_ns, row and text all present and null: no hit; or a frame at or before its action, or another text)
+    fails MARKER_UNREACHED (via search), even when another search reached that marker; a reach by paging that showed
+    something else is only not counted. A malformed reach is OBSERVATION_INVALID: a reach without one of the three hit
+    keys (all three or some: a lost observation is no product miss, S2A-R-301), a hit with a field null or invalid, a
+    page reach without a hit."""
     return _guarded(_marker_clause, facts)
 
 
@@ -280,7 +295,8 @@ def _marker_clause(facts):
 
 def _anchor(value):
     """(block id, grapheme offset, text at that offset) of an anchor {block, grapheme_offset, text, row}; the row is
-    the outer screen's, a diagnostic only (None or absent allowed)."""
+    the outer screen's, a diagnostic only, never compared: absent or null allowed, when given a non-negative integer,
+    else the anchor is malformed (S2A-R-303)."""
     if not isinstance(value, dict) or not _text(value.get('block')) or not _int(value.get('grapheme_offset')) \
             or value['grapheme_offset'] < 0 or not isinstance(value.get('text'), str) \
             or not (value.get('row') is None or (_int(value['row']) and value['row'] >= 0)):
@@ -406,7 +422,15 @@ def _cache_clause(facts):
 
 # -- DC-T10S2A-CLOCKS: the round's clock sources, one verdict ---------------------------------------------------------
 def clock_check(clocks: dict, readers: dict) -> dict:
-    """DC-T10S2A-CLOCKS D2: the one clock verdict start_identity and detach_clause return."""
+    """DC-T10S2A-CLOCKS D2, the round's one clock verdict, which start_identity and detach_clause return as is (D3).
+    Each name of required_clock_sources(readers) and each name `clocks` carries is one of: absent (required, no key),
+    null (required, null), invalid (neither null nor a clock {boot_id, time_ns} of two non-empty strings; a non-string
+    name; 'clocks' when `clocks` is not a dict), differs (a valid clock not the driver's (boot_id, time_ns); with no
+    valid driver clock, every other valid clock), or fine. A source not required may be absent or null (unused), but a
+    clock it carries must be the driver's (round 1's "every entry equal": the sampler's too). Any of the four lists
+    non-empty: FAIL CLOCK_IDENTITY with `required` (list) and the four lists (sorted names, each cut to 80 characters,
+    at most 10 names a list): absent and null fail alike and are told apart. Else PASS with `sources`, the sorted
+    names that carry a clock. A malformed `readers` is OBSERVATION_INVALID."""
     return _guarded(_clock_check, clocks, readers)
 
 
@@ -441,9 +465,9 @@ def detach_clause(samples: list[dict], clocks: dict, readers: dict) -> dict:
     restore_mono_ns (the outer screen's ESC[?1049l), lock {held_from_mono_ns, held_until_mono_ns} (the lock poller's
     contiguous span of the host's write lock), send_input {command_id, start_mono_ns, response_mono_ns or null} (the
     logical SendInput: its command id, its first request's start, its first response), commands [{name, command_id}]
-    (every command request the TUI sent during the sample, transport retries included)}. `clocks`: the clock identity
-    of every source of these times: 'driver', 'proxy' and 'lock_poller' each present, and every entry (the 'agent' too
-    when the round has one) equal, else CLOCK_IDENTITY (S2A-R-106).
+    (every command request the TUI sent during the sample, transport retries included)}. `clocks`, `readers`: the
+    round's clock identities and the roles start_identity gets; the first check is clock_check(clocks, readers), its
+    FAIL returned as is (S2A-R-106, DC-T10S2A-CLOCKS D3: the round's clock sources in the module docstring).
 
     A sample without its id or a valid tui identity, or with a malformed time or command, is SAMPLE_INVALID. Distinct
     observations (S2A-R-107): a sample whose id or TUI identity an earlier sample has is DETACH_SAMPLE_DUPLICATE and is
@@ -504,11 +528,12 @@ def _detach_clause(samples, clocks, readers):
 def start_identity(kind: str, samples: list[dict], readers: dict, clocks: dict) -> dict:
     """Lead ruling R-106: every sample's start_reader {pid, start_time} is the process that read its start_mono_ns.
     input: the outer timer itself (readers['timer']; it reads both ends on one clock), else START_READER. event: the
-    load agent (readers['agent']), whose clock is the driver's: clocks['agent'] and clocks['driver'] both present and
-    equal (boot_id, time namespace; derive.evaluate's CLOCK_IDENTITY), else CLOCK_IDENTITY. The renderer
-    (readers['renderer']) is never a start reader (RENDERER_CLOCK). The timer (the driver), the renderer and the agent
-    (when given; the event kind needs it) are three processes: two of them with one (pid, start_time) is ROLE_IDENTITY
-    (S2A-R-101). No samples is OBSERVATION_INVALID."""
+    load agent (readers['agent']), else START_READER. The renderer (readers['renderer']) is never a start reader
+    (RENDERER_CLOCK). The timer (the driver), the renderer and the agent (when given; the event kind needs it) are
+    three processes: two of them with one (pid, start_time) is ROLE_IDENTITY (S2A-R-101). After these role checks, for
+    both kinds, clock_check(clocks, readers), its FAIL returned as is (DC-T10S2A-CLOCKS D3; the round's clock sources
+    in the module docstring): a declared agent, which the event kind always has, makes 'agent' a required source, its
+    clock the driver's (boot_id, time namespace; derive.evaluate's CLOCK_IDENTITY). No samples is OBSERVATION_INVALID."""
     return _guarded(_start_identity, kind, samples, readers, clocks)
 
 
@@ -563,9 +588,13 @@ def record_problems(record) -> list[str]:
     it has the shape: exactly RECORD_KEYS; gate (bool) and the matching mode (collect.check_mode); clauses: exactly
     TUI_CLAUSES, each a decision (derive.result: status PASS with no reason, or FAIL/NOT_RUN with a reason; a clause
     not yet delivered is NOT_RUN with its reason); detach: a decision (done_when, never a test row); identities: timer,
-    renderer and host, each {pid, start_time} or null; clocks: name -> {boot_id, time_ns} or null, 'driver' included;
-    seconds: step -> finite non-negative number; failures: a list of strings. No NaN or infinity anywhere in it
-    (S2A-R-109: Python's json writes and reads them, strict JSON has none)."""
+    renderer, host and agent (DC-T10S2A-CLOCKS D3: the record declares the round's roles; agent null: no load agent in
+    this round), each {pid, start_time} or null; clocks: name -> {boot_id, time_ns} or null, 'driver' included, with a
+    key for every source in required_clock_sources of the identities (the timer as the driver: identities['agent']
+    decides 'agent'): a missing key is a problem ('clocks: missing key <name>'), an explicit null is no shape problem
+    (the evaluators fail it); seconds: step -> non-negative number, a float finite (an integer of any size is finite:
+    S2A-R-302); failures: a list of strings. No NaN or infinity anywhere in it (S2A-R-109: Python's json writes and
+    reads them, strict JSON has none)."""
     if not isinstance(record, dict):
         return ['record: a JSON object']
     problems = []
