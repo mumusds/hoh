@@ -734,7 +734,8 @@ class Exclusive(unittest.TestCase):
         r=subprocess.run([sys.executable,'-c',launcher,'exclusive','--fixture-locks',str(self.locks),'--wait-cap','2',
                           '--out',str(self.out),'--','bash','-c',work],capture_output=True,text=True,timeout=120)
         rec=self.record()
-        self.assertEqual(rec['cleanup']['declared_rebind'],{'changes':[change],'verdict':'frozen'},(rec['cleanup'],r.stderr))
+        self.assertEqual(rec['cleanup']['declared_rebind'],{'changes':[change],'verdict':'frozen'},
+                         (rec['cleanup'],r.stdout[-2000:],r.stderr[-2000:]))
         self.assertIn('a declared user manager changed after the final verdict',r.stderr)
         self.assertIn(change,r.stderr)
     def test_low18_r1_006_the_wrapper_hands_its_guardian_the_protected_paths(self):
@@ -743,7 +744,7 @@ class Exclusive(unittest.TestCase):
         ev=self.dir/'evidence';ev.mkdir();(ev/'keep').write_text('evidence')
         rc,err=self.dir/'register.rc',self.dir/'register.err'
         item=json.dumps({'kind':'root','path':str(ev),'group':'release'})
-        work=f'{sys.executable} {PKG} register {shlex.quote(item)} 2> {err}; echo $? > {rc}'
+        work=f'{sys.executable} {PKG} register {shlex.quote(item)} > {err} 2>&1; echo $? > {rc}'
         self.wrap('bash','-c',work,env=dict(os.environ,HOH_EVIDENCE_DIR=str(ev)))
         self.assertEqual(rc.read_text().strip(),'1',err.read_text())
         self.assertIn('protected',err.read_text())
@@ -844,12 +845,24 @@ class Exclusive(unittest.TestCase):
               f'open("{info}.part","w").write(json.dumps({{"pid":p.pid,"start":start,"dir":sib}}));os.rename("{info}.part","{info}")\n'
               'time.sleep(6)\n')
         def cleanup():
-            if not info.exists():return
-            m=json.loads(info.read_text())
-            if alive(m['pid'],m['start']):os.kill(m['pid'],signal.SIGKILL)
-            wait_for(lambda:not alive(m['pid'],m['start']),10,'the moved spinner ended')
-            wait_for(lambda:(Path(m['dir'])/'cgroup.events').read_text().find('populated 0')>=0,10,'the sibling is empty')
-            os.rmdir(m['dir'])
+            # Every path (a failure or timeout midway included): the spinner this case started, if it wrote its
+            # identity, is ended; then the planned cgroup, if it was made, is removed once empty (rmdir fails while
+            # populated), within 10 s; what stays is a failure naming it.
+            problems=[]
+            if info.exists():
+                m=json.loads(info.read_text())
+                if alive(m['pid'],m['start']):os.kill(m['pid'],signal.SIGKILL)
+                try:wait_for(lambda:not alive(m['pid'],m['start']),10,'the moved spinner ended')
+                except AssertionError as exc:problems.append(str(exc))
+            if planned.exists():
+                sib=Path(json.loads(planned.read_text())['dir']);end=time.monotonic()+10
+                while True:
+                    try:os.rmdir(sib);break
+                    except FileNotFoundError:break
+                    except OSError as exc:
+                        if time.monotonic()>end:problems.append(f'{sib}: {exc}');break
+                        time.sleep(0.05)
+            if problems:raise AssertionError('; '.join(problems))
         self.addCleanup(cleanup)
         return cpu,code,info,planned,cleanup
     def test_low18_leak_t502_a_case_that_fails_midway_removes_its_sibling_cgroup(self):
