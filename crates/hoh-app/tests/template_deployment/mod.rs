@@ -3,7 +3,7 @@ use crate::{installed, record, text, world};
 use installed::R;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -143,6 +143,20 @@ const CALL_PREFIXES: &[&str] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FdState {
     cloexec: bool,
+    /// Trace line that last granted or changed this descriptor. A descriptor touched at or after a creating call's
+    /// entry is not an inheritance of the table that call started with (LOW18-R-152/153).
+    changed: usize,
+}
+
+/// One creating call whose unfinished line has been seen. `child` is the pid that call returns; it identifies which
+/// newborn may inherit, and it never authorises a table before `start` is reached.
+#[derive(Clone, Copy)]
+struct Birth {
+    parent: u32,
+    child: u32,
+    shared: bool,
+    start: usize,
+    returned: usize,
 }
 
 #[derive(Default)]
@@ -150,52 +164,66 @@ struct FdTables {
     next_id: usize,
     by_pid: BTreeMap<u32, usize>,
     tables: BTreeMap<usize, BTreeMap<i32, FdState>>,
-    /// Each child pid's births in trace order, from `births`: (parent, whether the table is shared by CLONE_FILES).
-    births: BTreeMap<u32, VecDeque<(u32, bool)>>,
-    /// Children whose table was taken at their first line, before the parent's return line (M4L3-200): that line
-    /// then keeps the child's table.
-    early: BTreeMap<u32, u32>,
+    /// Index of the trace line currently being applied.
+    line: usize,
+    /// Children of creating calls that have started and not yet returned, keyed by the child pid.
+    pending: BTreeMap<u32, Birth>,
+    /// Return-line indexes whose child already took its table at the first line (M4L3-200).
+    early: BTreeSet<usize>,
 }
 
 impl FdTables {
-    fn with_births(births: BTreeMap<u32, VecDeque<(u32, bool)>>) -> Self {
-        Self {
-            births,
-            ..Self::default()
-        }
-    }
-
-    fn inherit(&mut self, parent: u32, child: u32, shared: bool) {
-        if shared {
-            self.share(parent, child);
+    /// Copy or share the parent's table, then drop every descriptor granted or changed at or after the creating
+    /// call's entry. A sibling that swaps the shared table inside that window therefore authorises nothing, and a
+    /// table taken at the first line is not replaced when the parent returns (M4L3-200, LOW18-R-152/153).
+    fn inherit(&mut self, birth: Birth) {
+        if birth.shared {
+            self.share(birth.parent, birth.child);
         } else {
-            self.copy_table(parent, child);
+            self.copy_table(birth.parent, birth.child);
         }
+        self.table_mut(birth.child)
+            .retain(|_, fd| fd.changed < birth.start);
     }
 
-    /// A line of `pid` (M4L3-200): strace 6.19 usually prints a child's first calls before its parent's fork/clone
-    /// return line. A child pid seen first here takes its parent's table now, as it was when the child began.
-    fn first_line(&mut self, pid: u32) {
-        if self.by_pid.contains_key(&pid) || self.early.contains_key(&pid) {
-            return;
+    /// First appearance of `pid`, a signal line included. Inherit only from a creating call already started and not
+    /// yet returned that names this pid; any other first appearance starts an empty lifetime a later birth cannot fill.
+    fn first_line(&mut self, pid: u32) -> R {
+        if self.by_pid.contains_key(&pid) {
+            return Ok(());
         }
-        if let Some((parent, shared)) = self.births.get_mut(&pid).and_then(VecDeque::pop_front) {
-            self.inherit(parent, pid, shared);
-            self.early.insert(pid, parent);
+        if let Some(&birth) = self.pending.get(&pid) {
+            if !self.early.insert(birth.returned) {
+                return Err("ambiguous pid reuse before creator return".into());
+            }
+            self.inherit(birth);
+        } else {
+            self.table_id(pid);
         }
+        Ok(())
     }
 
-    /// The parent's fork/clone return line naming `child`: the child's table is taken here unless its first line took
-    /// it already, which this line never overwrites.
-    fn born(&mut self, parent: u32, child: u32, shared: bool) {
-        if self.early.get(&child) == Some(&parent) {
-            self.early.remove(&child);
-            return;
+    /// The parent's fork/clone return line. A child that already took its table keeps it. A pid that appeared with no
+    /// matching in-flight birth is not given one here.
+    fn born(&mut self, parent: u32, child: u32, shared: bool) -> R {
+        let birth = self.pending.remove(&child).unwrap_or(Birth {
+            parent,
+            child,
+            shared,
+            start: self.line,
+            returned: self.line,
+        });
+        if birth.parent != parent || birth.returned != self.line || birth.shared != shared {
+            return Err("ambiguous creating syscall".into());
         }
-        if let Some(queue) = self.births.get_mut(&child) {
-            queue.pop_front();
+        if self.early.remove(&self.line) {
+            return Ok(());
         }
-        self.inherit(parent, child, shared);
+        if self.by_pid.contains_key(&child) {
+            return Err("creating syscall returned a live pid".into());
+        }
+        self.inherit(birth);
+        Ok(())
     }
 
     fn table_id(&mut self, pid: u32) -> usize {
@@ -289,12 +317,12 @@ fn has_ident(text: &str, ident: &str) -> bool {
         .any(|tok| tok == ident)
 }
 
-/// Each child pid's births (parent, CLONE_FILES) in trace order: what a fork/clone/vfork call that returned a child pid
-/// says, its unfinished start joined with its resumed end. A line this cannot read is left to `audit`, which refuses it.
-fn births(trace: &str) -> BTreeMap<u32, VecDeque<(u32, bool)>> {
-    let mut found: BTreeMap<u32, VecDeque<(u32, bool)>> = BTreeMap::new();
-    let mut pending: BTreeMap<u32, String> = BTreeMap::new();
-    for line in trace.lines() {
+/// Index split creating calls by their entry line. The returned pid only identifies the child; it does not let that
+/// child inherit before the unfinished line has been seen. A line this cannot read is left to `audit`.
+fn births(trace: &str) -> BTreeMap<usize, Birth> {
+    let mut found = BTreeMap::new();
+    let mut pending: BTreeMap<u32, (usize, String)> = BTreeMap::new();
+    for (returned, line) in trace.lines().enumerate() {
         let Ok((Some(pid), body)) = trace_line(line) else {
             continue;
         };
@@ -302,22 +330,23 @@ fn births(trace: &str) -> BTreeMap<u32, VecDeque<(u32, bool)>> {
             pending.remove(&pid);
             continue;
         }
-        let call = if let Some(rest) = body.strip_prefix("<... ") {
-            let (Some((_, rest)), Some(start)) =
-                (rest.split_once(" resumed>"), pending.remove(&pid))
-            else {
-                continue;
-            };
-            format!("{start}{rest}")
-        } else if let Some(start) = body
+        if let Some(start) = body
             .strip_suffix(" <unfinished ...>")
             .or_else(|| body.strip_suffix("<unfinished ...>"))
         {
-            pending.insert(pid, start.to_owned());
+            pending.insert(pid, (returned, start.trim_end().to_owned()));
             continue;
-        } else {
-            body.to_owned()
+        }
+        let Some((_, rest)) = body
+            .strip_prefix("<... ")
+            .and_then(|s| s.split_once(" resumed>"))
+        else {
+            continue;
         };
+        let Some((start, entry)) = pending.remove(&pid) else {
+            continue;
+        };
+        let call = format!("{entry}{rest}");
         let Some((name, rest)) = call.split_once('(') else {
             continue;
         };
@@ -334,7 +363,16 @@ fn births(trace: &str) -> BTreeMap<u32, VecDeque<(u32, bool)>> {
             .filter(|&v| v > 0)
         {
             let shared = matches!(name, "clone" | "clone3") && has_ident(args, "CLONE_FILES");
-            found.entry(child).or_default().push_back((pid, shared));
+            found.insert(
+                start,
+                Birth {
+                    parent: pid,
+                    child,
+                    shared,
+                    start,
+                    returned,
+                },
+            );
         }
     }
     found
@@ -342,12 +380,23 @@ fn births(trace: &str) -> BTreeMap<u32, VecDeque<(u32, bool)>> {
 
 fn audit(trace: &str) -> R<usize> {
     let mut count = 0;
-    let mut sockets = FdTables::with_births(births(trace));
+    let mut sockets = FdTables::default();
+    let births = births(trace);
     let mut pending = BTreeMap::new();
     // Threads whose last call strace saw cut off by the thread's exit (pseudo result `= ?`): only that exit may follow.
     let mut exiting = BTreeSet::new();
-    for line in trace.lines() {
+    for (index, line) in trace.lines().enumerate() {
+        sockets.line = index;
         let (pid, body) = trace_line(line)?;
+        // A signal line is a first appearance (LOW18-R-152). Arm a birth only once its unfinished line is reached.
+        if let Some(pid) = pid {
+            sockets.first_line(pid)?;
+        }
+        if let Some(&birth) = births.get(&index)
+            && sockets.pending.insert(birth.child, birth).is_some()
+        {
+            return Err("overlapping creating calls for one pid".into());
+        }
         if body.starts_with("+++ ") {
             // A call its thread did not return from, the exit printed without the call's pseudo result (FLK-15): checked
             // as that result `?` would be, on what strace decoded at its entry. Only with a thread id.
@@ -370,9 +419,6 @@ fn audit(trace: &str) -> R<usize> {
         }
         if body.is_empty() || body.starts_with("--- ") {
             continue;
-        }
-        if let Some(pid) = pid {
-            sockets.first_line(pid);
         }
         let call = if let Some(rest) = body.strip_prefix("<... ") {
             let (name, rest) = rest.split_once(" resumed>").ok_or("undecodable resume")?;
@@ -423,6 +469,7 @@ fn check_call(
     line: &str,
     sockets: &mut FdTables,
 ) -> R<(bool, Option<i64>)> {
+    let changed = sockets.line;
     let invalid = || format!("non-local or undecodable syscall: {line}");
     let (name, rest) = call.split_once('(').ok_or_else(invalid)?;
     let (args, result) = rest.rsplit_once("= ").ok_or_else(invalid)?;
@@ -465,7 +512,7 @@ fn check_call(
                     && *protocol == "NETLINK_SOCK_DIAG"
                 {
                     let cloexec = extra.contains(&"SOCK_CLOEXEC");
-                    table.insert(fd, FdState { cloexec });
+                    table.insert(fd, FdState { cloexec, changed });
                 }
             }
         }
@@ -485,7 +532,13 @@ fn check_call(
                 let inherited = sockets.get(pid, old).is_some();
                 let table = sockets.table_mut(pid);
                 if inherited {
-                    table.insert(new_fd, FdState { cloexec: false });
+                    table.insert(
+                        new_fd,
+                        FdState {
+                            cloexec: false,
+                            changed,
+                        },
+                    );
                 } else {
                     table.remove(&new_fd);
                 }
@@ -504,7 +557,13 @@ fn check_call(
                     let inherited = sockets.get(pid, old).is_some();
                     let table = sockets.table_mut(pid);
                     if inherited {
-                        table.insert(new, FdState { cloexec: false });
+                        table.insert(
+                            new,
+                            FdState {
+                                cloexec: false,
+                                changed,
+                            },
+                        );
                     } else {
                         table.remove(&new);
                     }
@@ -531,7 +590,7 @@ fn check_call(
                 let inherited = sockets.get(pid, old).is_some();
                 let table = sockets.table_mut(pid);
                 if inherited {
-                    table.insert(new, FdState { cloexec });
+                    table.insert(new, FdState { cloexec, changed });
                 } else {
                     table.remove(&new);
                 }
@@ -560,7 +619,7 @@ fn check_call(
                         let inherited = sockets.get(pid, fd).is_some();
                         let table = sockets.table_mut(pid);
                         if inherited {
-                            table.insert(new_fd, FdState { cloexec });
+                            table.insert(new_fd, FdState { cloexec, changed });
                         } else {
                             table.remove(&new_fd);
                         }
@@ -575,7 +634,9 @@ fn check_call(
                             // Ambiguous or interrupted F_SETFD: fail safe toward closing on exec.
                             true
                         };
-                        sockets.table_mut(pid).insert(fd, FdState { cloexec });
+                        sockets
+                            .table_mut(pid)
+                            .insert(fd, FdState { cloexec, changed });
                     }
                 }
                 "F_GETFD" | "F_GETFL" | "F_SETFL" | "F_GETLK" | "F_SETLK" | "F_SETLKW"
@@ -612,6 +673,7 @@ fn check_call(
                 for (&fd, state) in sockets.table_mut(pid).iter_mut() {
                     if in_range(fd) {
                         state.cloexec = true;
+                        state.changed = changed;
                     }
                 }
             } else if !set_cloexec || result.is_none() {
@@ -626,7 +688,7 @@ fn check_call(
                     .filter(|&v| v > 0),
             ) {
                 let shared = matches!(name, "clone" | "clone3") && has_ident(args, "CLONE_FILES");
-                sockets.born(parent, child, shared);
+                sockets.born(parent, child, shared)?;
             }
         }
         "unshare" => {
@@ -1342,6 +1404,7 @@ fn connect_audit_takes_the_childs_table_at_its_first_line_and_keeps_it_at_the_re
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
 // LOW18-R-152/153. Synthetic strace lines in observation order, including PID reuse and
 // a sibling changing the shared parent table while fork is in flight.
 mod birth_order {

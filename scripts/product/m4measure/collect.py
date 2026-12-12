@@ -80,6 +80,10 @@ def begin(evidence: Path, start: bool = False) -> dict:
         with marker.open('x') as f:
             json.dump(run, f)
     except FileExistsError:
+        # The execution's own start lost the exclusive create: another writer owns this marker. Joining it would make
+        # this start a second execution under the winner's identity (LOW18-R-156). Later writers (start=False) rendezvous.
+        if start:
+            raise CollectError('lost the exclusive create of the execution marker: this start is refused') from None
         # Parallel debug subcases meet here. Their common integration parent normally initialized it already.
         for _ in range(100):
             try:

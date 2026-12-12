@@ -117,6 +117,8 @@ class Guardian:
             try:
                 rec = self.manifest.register(msg['item'])
             except (ValueError, KeyError) as exc:
+                # M4T03R1-009 / LOW18-R-160: the span is recorded on the failure path too, so a gap still matches a line.
+                self.log('register', ok=False, error=str(exc), serve_loop_mono=[began, time.monotonic()])
                 return {'ok': False, 'error': str(exc)}
             self.log('register', item=rec, serve_loop_mono=[began, time.monotonic()])
             if not self.persist_soon():  # C5FIX-357: kept and cleaned up here, but acknowledged only once durable
