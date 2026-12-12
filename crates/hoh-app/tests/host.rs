@@ -5140,3 +5140,37 @@ async fn t10tx_event_page_items_equal_the_sse_events() -> R {
     assert!(host.shutdown().await);
     Ok(())
 }
+
+// Two fresh projects can have identical Run ids, query, seqs and generation.
+// Neither route may accept the other project's position as its own.
+#[tokio::test]
+async fn t10tx_event_cursor_binds_the_host_project() -> R {
+    use hoh_core::kinds::ProducedEventKind::PublicMessage;
+    let left = tempfile::tempdir()?;
+    let right = tempfile::tempdir()?;
+    let a = Host::start(config(left.path())).await?;
+    let b = Host::start(config(right.path())).await?;
+    assert_ne!(a.project_id, b.project_id);
+    for (host, dir) in [(&a, left.path()), (&b, right.path())] {
+        seed_runs(host, dir, &["r1".into()])?;
+        for (id, run) in [("p", None), ("r", Some("r1"))] {
+            for i in 0..2 {
+                tx_commit(host, &format!("{id}{i}"), run, PublicMessage, json!({})).await?;
+            }
+        }
+    }
+    for scope in [TX_PROJECT, TX_RUN] {
+        let path = format!("{scope}?kinds=public.message&limit=1");
+        let first = tx_page(&a, &path).await?;
+        let other = tx_page(&b, &path).await?;
+        assert_eq!(first["watermark"], other["watermark"]);
+        assert_eq!(tx_seqs(&first)?, tx_seqs(&other)?);
+        let cursor = first["next_cursor"].as_str().ok_or("missing cursor")?;
+        let next = format!("{path}&cursor={cursor}");
+        assert_eq!(tx_seqs(&tx_page(&a, &next).await?)?.len(), 1);
+        tx_bad(&b, &next, "cursor").await?;
+    }
+    assert!(a.shutdown().await);
+    assert!(b.shutdown().await);
+    Ok(())
+}

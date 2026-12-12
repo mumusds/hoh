@@ -1,12 +1,12 @@
 //! Typed read query handlers: `/v1/timeline`, `/v1/runs/{run_id}/timeline`,
-//! `/v1/runs/{run_id}/evidence`, `/v1/runs/{run_id}/inputs` (CR-028 §2, C3).
+//! `/v1/runs/{run_id}/evidence`, `/v1/runs/{run_id}/inputs` (CR-028 §2, C3) and committed Event pages (CR-062).
 
 use super::http::{Shared, error, no_run, read, store_error};
 use axum::extract::{Path as UrlPath, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use hoh_core::kinds::Layer;
-use hoh_core::persistence::{QueryError, TimelineFilter};
+use hoh_core::persistence::{EventFilter, QueryError, TimelineFilter};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -456,5 +456,71 @@ pub(super) async fn list_inputs(
         Ok(Ok(page)) => (StatusCode::OK, axum::Json(page)).into_response(),
         Ok(Err(err)) => query_error(&shared, &run_id, false, err).await,
         Err(e) => store_error(&shared, &run_id, e).await,
+    }
+}
+
+/// `GET /v1/runs/{run_id}/events` (OpenAPI `listRunEvents`).
+pub(super) async fn list_run_events(
+    State(shared): State<Arc<Shared>>,
+    run_id: Result<UrlPath<String>, axum::extract::rejection::PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let Ok(UrlPath(run_id)) = run_id else {
+        return invalid_query(false, "run_id", "expected a Run id");
+    };
+    if !(1..=160).contains(&run_id.chars().count()) {
+        return invalid_query(false, "run_id", "invalid Run id length");
+    }
+    list_events(&shared, Some(run_id), raw.as_deref()).await
+}
+
+/// `GET /v1/project/events` (OpenAPI `listProjectEvents`).
+pub(super) async fn list_project_events(
+    State(shared): State<Arc<Shared>>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    list_events(&shared, None, raw.as_deref()).await
+}
+
+fn parse_event_filter(
+    project_id: &str,
+    params: &HashMap<String, String>,
+    run_id: Option<String>,
+) -> Result<EventFilter, (&'static str, String)> {
+    Ok(EventFilter {
+        project_id: project_id.to_owned(),
+        run_id,
+        attempt_id: parse_nonempty(params, "attempt_id")?,
+        kinds: parse_nonempty(params, "kinds")?,
+        descending: parse_descending(params)?,
+        after_seq: parse_nonneg_i64(params, "after_seq")?,
+        before_seq: parse_nonneg_i64(params, "before_seq")?,
+        watermark: parse_nonneg_i64(params, "watermark")?,
+        limit: parse_limit(params, 100, 500)?,
+        cursor: parse_nonempty(params, "cursor")?,
+    })
+}
+
+async fn list_events(shared: &Arc<Shared>, run: Option<String>, raw: Option<&str>) -> Response {
+    let project = run.is_none();
+    let params = match parse_raw_query(raw, |key| {
+        matches!(
+            key,
+            "limit" | "cursor" | "watermark" | "order" | "kinds" | "after_seq" | "before_seq"
+        ) || (!project && key == "attempt_id")
+    }) {
+        Ok(p) => p,
+        Err(e) => return invalid_query(project, e.param(), e.message()),
+    };
+    let filter = match parse_event_filter(&shared.project_id, &params, run) {
+        Ok(f) => f,
+        Err((param, msg)) => return invalid_query(project, param, msg),
+    };
+    match read(shared, move |reader| Ok(reader.event_page(&filter))).await {
+        Ok(Ok(page)) => axum::Json(page).into_response(),
+        // A command failure can look up current_revision in a second read.
+        // Event queries need no such read, even on a storage error.
+        Err(e) | Ok(Err(QueryError::Store(e))) => super::http::event_read_error(e),
+        Ok(Err(err)) => query_error(shared, "", project, err).await,
     }
 }

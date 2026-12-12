@@ -190,6 +190,11 @@ fn routes(shared: Arc<Shared>, via: Via) -> Router {
             "/v1/artifacts/{artifact_id}/search",
             get(super::artifact_search::search_artifact),
         )
+        .route(
+            "/v1/runs/{run_id}/events",
+            get(super::query::list_run_events),
+        )
+        .route("/v1/project/events", get(super::query::list_project_events))
         .route("/v1/events", get(stream_events))
         .route("/v1/artifacts/{artifact_id}", get(super::artifacts::get))
         .route("/healthz", get(health))
@@ -722,6 +727,31 @@ fn approval_refused(reason: &str) -> Response {
         })),
     )
         .into_response()
+}
+
+/// Read failures on the committed Event routes have no command revision.
+pub(super) fn event_read_error(e: PersistError) -> Response {
+    log(&e.to_string());
+    let (code, message, retryable) = match e {
+        PersistError::Busy(_) => (
+            "DB_BUSY",
+            "the database stayed locked for the busy timeout",
+            true,
+        ),
+        PersistError::Full(_) => ("DB_FULL", "the database's file system is full", true),
+        _ => (
+            "UNPROCESSABLE",
+            "the store could not read committed events",
+            false,
+        ),
+    };
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        code,
+        message,
+        retryable,
+        None,
+    )
 }
 
 /// A store error as the API answers it (ADR-016): conflicts are 409 with the current revision, a busy or full

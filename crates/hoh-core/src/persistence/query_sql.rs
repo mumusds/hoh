@@ -66,6 +66,15 @@ pub(super) enum StmtId {
     EvidenceFrontier,
     Watermark,
     RunExists,
+    EventScope,
+    EventScopeDesc,
+    EventAttempt,
+    EventAttemptDesc,
+    EventKind,
+    EventKindDesc,
+    EventAttemptKind,
+    EventAttemptKindDesc,
+    EventBySeq,
     IterationRange,
     IterationRun,
     LegacyIterationRun,
@@ -155,6 +164,8 @@ pub(super) static REGISTER: LazyLock<Vec<AccessPath>> = LazyLock::new(|| {
     paths.extend(identities::paths());
     paths.extend(readers::paths());
     paths.extend(fixed_paths());
+    paths.extend(event_paths(false));
+    paths.extend(event_paths(true));
     paths.extend(timeline_paths(false));
     paths.extend(timeline_paths(true));
     paths
@@ -318,6 +329,15 @@ fn kind_sql_sets() -> &'static KindSqlSets {
 fn fixed_paths() -> Vec<AccessPath> {
     vec![
         AccessPath { id: StmtId::Watermark, sql: "SELECT coalesce((SELECT seq FROM events WHERE seq <= 9223372036854775807 ORDER BY seq DESC LIMIT 1),0)".into(), purpose: "Committed project watermark", indexes: &["INTEGER PRIMARY KEY"], equality_keys: &[], searches: &["SEARCH events USING INTEGER PRIMARY KEY (rowid<?)"], bound: "One last-row B-tree seek" },
+        AccessPath {
+            id: StmtId::EventBySeq,
+            sql: "SELECT project_id,event_id,run_id,kind,payload_json,created_at FROM events WHERE seq=?1 AND run_id IS ?2".into(),
+            purpose: "Protocol Event source for one selected position",
+            indexes: &["INTEGER PRIMARY KEY"],
+            equality_keys: &["rowid"],
+            searches: &["SEARCH events USING INTEGER PRIMARY KEY (rowid=?)"],
+            bound: "One primary-key lookup in the page snapshot",
+        },
         AccessPath { id: StmtId::RunExists, sql: "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id=?1)".into(), purpose: "Run existence", indexes: &["sqlite_autoindex_runs_1"], equality_keys: &["run_id"], searches: &["SEARCH runs USING COVERING INDEX sqlite_autoindex_runs_1 (run_id=?)"], bound: "One unique run_id" },
         AccessPath { id: StmtId::IterationRange, sql: "SELECT run_id,close_seq FROM ui_iteration_ranges WHERE generation=?1 AND iteration_key=?2".into(), purpose: "Iteration interval", indexes: &["sqlite_autoindex_ui_iteration_ranges_2"], equality_keys: &["generation", "iteration_key"], searches: &["SEARCH ui_iteration_ranges USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?)"], bound: "One unique generation/iteration_key" },
         AccessPath { id: StmtId::IterationRun, sql: "SELECT run_id FROM ui_iteration_ranges WHERE generation=?1 AND iteration_key=?2 LIMIT 1".into(), purpose: "Iteration ownership", indexes: &["sqlite_autoindex_ui_iteration_ranges_2"], equality_keys: &["generation", "iteration_key"], searches: &["SEARCH ui_iteration_ranges USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?)"], bound: "One unique generation/iteration_key" },
@@ -326,6 +346,80 @@ fn fixed_paths() -> Vec<AccessPath> {
         AccessPath { id: StmtId::TailKind, sql: "SELECT i.seq,e.payload_json FROM ui_event_index i INDEXED BY ui_events_effective_kind_h JOIN events e ON e.seq=i.seq WHERE i.run_id=?1 AND i.kind=?2 AND i.effective=1 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq DESC LIMIT 1".into(), purpose: "Latest effective lifecycle fact for one run/kind", indexes: &["ui_events_effective_kind_h","INTEGER PRIMARY KEY"], equality_keys: &["run_id", "kind", "effective"], searches: &["SEARCH i USING INDEX ui_events_effective_kind_h (run_id=? AND kind=? AND effective=? AND seq<?)","SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"], bound: "Serving generation; effective=1; seq <= H; LIMIT 1" },
         AccessPath { id: StmtId::TailResumed, sql: "SELECT i.seq,e.payload_json FROM ui_event_index i INDEXED BY ui_events_effective_kind_h JOIN events e ON e.seq=i.seq WHERE i.run_id=?1 AND i.kind='run.resumed' AND i.effective=1 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq ASC LIMIT 4".into(), purpose: "Effective run resume following incomplete", indexes: &["ui_events_effective_kind_h","INTEGER PRIMARY KEY"], equality_keys: &["run_id", "kind", "effective"], searches: &["SEARCH i USING INDEX ui_events_effective_kind_h (run_id=? AND kind=? AND effective=? AND seq>? AND seq<?)","SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"], bound: "Serving generation; effective=1; incomplete < seq <= H; LIMIT 4" },
         AccessPath { id: StmtId::TailReconcile, sql: "SELECT payload_json FROM events INDEXED BY events_run_kind WHERE run_id=?1 AND kind='reconcile.run' AND seq<?2 ORDER BY seq DESC LIMIT 1".into(), purpose: "Reconciled resume predecessor", indexes: &["events_run_kind"], equality_keys: &["run_id", "kind"], searches: &["SEARCH events USING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)"], bound: "seq < resume <= H, LIMIT 1 for exact run/kind" },
+    ]
+}
+
+// CR-062. Fetch cheap positions first. The NULL binding of IS ?1 selects
+// exactly the project events through the same index as a named Run.
+fn event_paths(descending: bool) -> Vec<AccessPath> {
+    let order = if descending { "DESC" } else { "ASC" };
+    let direction = |asc, desc| if descending { desc } else { asc };
+    vec![
+        AccessPath {
+            id: direction(StmtId::EventScope, StmtId::EventScopeDesc),
+            sql: format!(
+                "SELECT i.seq FROM ui_event_index i INDEXED BY ui4_events_run_seq \
+                 WHERE i.run_id IS ?1 AND i.generation=?2 AND i.seq>?3 AND i.seq<=?4 \
+                 ORDER BY i.seq {order} LIMIT ?5"
+            ),
+            purpose: "Run or run-less event positions",
+            indexes: &["ui4_events_run_seq"],
+            equality_keys: &["generation", "run_id"],
+            searches: &[
+                "SEARCH i USING COVERING INDEX ui4_events_run_seq (generation=? AND run_id=? AND seq>? AND seq<?)",
+            ],
+            bound: "One generation and scope within (after, through], limit + one position",
+        },
+        AccessPath {
+            id: direction(StmtId::EventAttempt, StmtId::EventAttemptDesc),
+            sql: format!(
+                "SELECT i.seq FROM ui_event_index i INDEXED BY ui4_events_attempt_seq \
+                 WHERE i.attempt_id=?1 AND i.generation=?2 AND i.seq>?3 AND i.seq<=?4 AND i.run_id=?6 \
+                 ORDER BY i.seq {order} LIMIT ?5"
+            ),
+            purpose: "Attempt event positions",
+            indexes: &["ui4_events_attempt_seq"],
+            equality_keys: &["generation", "attempt_id"],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_attempt_seq (generation=? AND attempt_id=? AND seq>? AND seq<?)",
+            ],
+            bound: "One generation and owned Attempt within (after, through], limit + one position",
+        },
+        AccessPath {
+            id: direction(StmtId::EventKind, StmtId::EventKindDesc),
+            sql: format!(
+                "SELECT e.seq FROM events e INDEXED BY events_run_kind \
+                 WHERE e.run_id IS ?1 AND e.kind=?2 AND e.seq>?3 AND e.seq<=?4 \
+                 ORDER BY e.seq {order} LIMIT ?5"
+            ),
+            purpose: "Run or run-less event positions for one exact kind",
+            indexes: &["events_run_kind"],
+            equality_keys: &["run_id", "kind"],
+            searches: &[
+                "SEARCH e USING COVERING INDEX events_run_kind (run_id=? AND kind=? AND seq>? AND seq<?)",
+            ],
+            bound: "One scope and kind within (after, through], limit + one position",
+        },
+        // Keep the kind seek outermost. The inner probe tests membership in
+        // the Attempt by all three keys before LIMIT, even for sparse matches.
+        AccessPath {
+            id: direction(StmtId::EventAttemptKind, StmtId::EventAttemptKindDesc),
+            sql: format!(
+                "SELECT e.seq FROM events e INDEXED BY events_run_kind \
+                 CROSS JOIN ui_event_index i INDEXED BY ui4_events_attempt_seq \
+                 WHERE e.run_id IS ?1 AND e.kind=?2 AND e.seq>?3 AND e.seq<=?4 \
+                 AND i.generation=?6 AND i.attempt_id=?7 AND i.seq=e.seq \
+                 ORDER BY e.seq {order} LIMIT ?5"
+            ),
+            purpose: "One kind intersected with one owned Attempt",
+            indexes: &["events_run_kind", "ui4_events_attempt_seq"],
+            equality_keys: &["run_id", "kind", "generation", "attempt_id", "seq"],
+            searches: &[
+                "SEARCH e USING COVERING INDEX events_run_kind (run_id=? AND kind=? AND seq>? AND seq<?)",
+                "SEARCH i USING COVERING INDEX ui4_events_attempt_seq (generation=? AND attempt_id=? AND seq=?)",
+            ],
+            bound: "One scope/kind range, one exact Attempt probe per candidate, limit + one matching position",
+        },
     ]
 }
 
