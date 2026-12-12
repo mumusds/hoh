@@ -1257,6 +1257,7 @@ fn a_links_get_answered_403_goes_once_more_to_the_host_found_again() -> crate::c
         connection: crate::connection::Connection::open(&project, stale.clone()),
         run_id: "R".to_owned(),
         events,
+        budget: Default::default(),
         stop: Arc::new(AtomicBool::new(false)),
     };
     let reply = link.get("/v1/runs")?;
@@ -6268,6 +6269,7 @@ fn s4_manual_link(dir: &std::path::Path) -> (super::Link, std::sync::mpsc::Sende
         ),
         run_id: "R".to_owned(),
         events,
+        budget: Default::default(),
         stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     (link, send)

@@ -231,6 +231,9 @@ fn answer(line: &str, mode: Mode) -> (Vec<u8>, bool) {
             true,
         ),
         _ if line == "GET /v1/runs/R" => json_reply("200 OK", run_r()),
+        _ if line.starts_with("GET /v1/runs/R/events?") => json_reply("200 OK",json!({
+            "items":if line.contains("kinds=") {json!([])} else {json!([{"seq":5,"project_id":"p","run_id":"R","kind":"public.message","payload":{"block_id":"tail-5","speaker":"assistant","text":"returned-tail"}}])},
+            "next_cursor":null,"watermark":5})),
         _ if line.starts_with("GET /v1/runs?") => {
             json_reply("200 OK", json!({"items": [run_r()], "next_cursor": null}))
         }
@@ -918,5 +921,52 @@ fn s5a_fix3_r202_a_reconnect_reads_the_focus_slice_again_end_to_end() -> R {
         }
         drop(link);
     }
+    Ok(())
+}
+
+#[test]
+fn t10tx_explicit_reconnect_rebuilds_blocks_without_replay() -> R {
+    let (dir, project) = project()?;
+    let old = Stub::start(dir.path().join("expired"), "expired", Mode::Refuse)?;
+    let new = Stub::start(dir.path().join("ready"), "ready", Mode::Serve)?;
+    let conn = Conn::new(&project, old.host());
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    typed(&mut app, "草稿");
+    assert_eq!(conn.get("/v1/runs/R")?.status, 403);
+    new.announce(&project)?;
+    let mut link = None;
+    reconnect(&mut app, &conn, &mut link)?;
+    let link = link.ok_or("no stream")?;
+    let start = Instant::now();
+    loop {
+        take_events(&mut app, &link);
+        let requests = new.seen();
+        if let Some(open) = requests
+            .iter()
+            .position(|p| p.starts_with("GET /v1/events?"))
+        {
+            assert!(
+                requests[open].contains("after=5 "),
+                "wrong cursor: {requests:?}"
+            );
+            assert!(
+                requests[..open]
+                    .iter()
+                    .any(|p| p.starts_with("GET /v1/runs/R/events?") && p.contains("watermark=5")),
+                "no tail: {requests:?}"
+            );
+            if app.block_view_ids().contains(&"tail-5".to_owned()) {
+                break;
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "missing block: {requests:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.editor_text(), "草稿");
+    assert!(screen(&app, 120, 30).join("\n").contains("returned-tail"));
     Ok(())
 }
