@@ -215,30 +215,498 @@ fn product(source: &str) -> R<String> {
     Ok(String::from_utf8(kept)?)
 }
 
-/// CR056-R-106: a star select list reads every amount without naming one. With the identifier quotes removed, refuse the
-/// schema-qualified table, and a `*` in the select list of a statement that reads budgets by FROM, JOIN or a comma.
-fn star_budget_read(text: &str) -> Option<String> {
-    let sql: String = text
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !matches!(c, '"' | '`' | '[' | ']'))
-        .collect();
-    if sql.contains("main.budgets") {
-        return Some("main.budgets".to_owned());
-    }
-    for table in ["frombudgets", "joinbudgets", ",budgets"] {
-        for (at, _) in sql.match_indices(table) {
-            // The select list of this statement: from its nearest SELECT, never across a statement end.
-            let Some(select) = sql[..at].rfind("select") else {
-                continue;
+/// LOW13-R-100 / LOW13-R-101: decode Rust regular string escapes for SQL auditing (`\n`/`\r` to
+/// newline so SQL `--` comments end there and whitespace separates tokens; `\t` and line
+/// continuations `\<newline>[ \t]*` to a space; `\"`, `\'`, `\\` unescaped).
+fn decode_rust_string(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            let Some(ch) = raw[i..].chars().next() else {
+                break;
             };
-            let list = &sql[select..at];
-            if list.contains('*') && !list.contains(';') {
-                return Some(format!("star read of budgets ({table})"));
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'n' | b'r' => {
+                out.push('\n');
+                i += 1;
+            }
+            b't' => {
+                out.push(' ');
+                i += 1;
+            }
+            b'"' => {
+                out.push('"');
+                i += 1;
+            }
+            b'\'' => {
+                out.push('\'');
+                i += 1;
+            }
+            b'\\' => {
+                out.push('\\');
+                i += 1;
+            }
+            b'\n' | b'\r' => {
+                out.push(' ');
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push(' ');
+                i += 1;
             }
         }
     }
+    out
+}
+
+/// Extract the contents of every Rust string literal (regular, raw, byte, c-string) from
+/// `product()` output (where Rust comments and `#[cfg(test)]` items are already blanked out).
+fn rust_string_literals(product_source: &str) -> Vec<String> {
+    let bytes = product_source.as_bytes();
+    let mut literals = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_raw_prefix = bytes[i] == b'r'
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+                || (matches!(bytes[i - 1], b'b' | b'c')
+                    && (i < 2 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'))));
+        if is_raw_prefix && {
+            let mut quote = i + 1;
+            while bytes.get(quote) == Some(&b'#') {
+                quote += 1;
+            }
+            bytes.get(quote) == Some(&b'"')
+        } {
+            let mut quote = i + 1;
+            while bytes.get(quote) == Some(&b'#') {
+                quote += 1;
+            }
+            let hashes = quote - i - 1;
+            let content_start = quote + 1;
+            i = content_start;
+            let mut content_end = bytes.len();
+            while i < bytes.len() {
+                if bytes[i] == b'"'
+                    && bytes
+                        .get(i + 1..i + 1 + hashes)
+                        .is_some_and(|s| s.iter().all(|b| *b == b'#'))
+                {
+                    content_end = i;
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+            literals.push(product_source[content_start..content_end].to_owned());
+        } else if bytes[i] == b'"' {
+            let content_start = i + 1;
+            i = content_start;
+            let mut content_end = bytes.len();
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i = (i + 2).min(bytes.len()),
+                    b'"' => {
+                        content_end = i;
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            literals.push(decode_rust_string(
+                &product_source[content_start..content_end],
+            ));
+        } else if bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\\') {
+            i = (i + 3).min(bytes.len());
+            while i < bytes.len() && bytes[i] != b'\'' {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+        } else if bytes[i] == b'\''
+            && product_source[i + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| bytes.get(i + 1 + c.len_utf8()) == Some(&b'\''))
+        {
+            i += 2 + product_source[i + 1..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+        } else {
+            i += 1;
+        }
+    }
+    literals
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SqlToken {
+    Word(String),
+    QuotedIdent(String),
+    SingleQuoted(String),
+    Star,
+    Dot,
+    Comma,
+    Semi,
+    LParen,
+    RParen,
+    Other,
+}
+
+impl SqlToken {
+    fn keyword(&self) -> Option<&str> {
+        match self {
+            Self::Word(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn table_name(&self) -> Option<&str> {
+        match self {
+            Self::Word(s) | Self::QuotedIdent(s) | Self::SingleQuoted(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Normalize and tokenize SQL for [`star_budget_read`]: ASCII lower-case, SQL `--` line and
+/// `/* */` block comments removed, quotes/brackets/parens as separators, and word-boundary tokens.
+fn tokenize_sql(sql: &str) -> Vec<SqlToken> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"--") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"/*") {
+            i += 2;
+            while i < bytes.len() && !bytes[i..].starts_with(b"*/") {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            let mut value = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        value.push('\'');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    let Some(ch) = sql[i..].chars().next() else {
+                        break;
+                    };
+                    value.push(ch.to_ascii_lowercase());
+                    i += ch.len_utf8();
+                }
+            }
+            tokens.push(SqlToken::SingleQuoted(value));
+            continue;
+        }
+        if b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            let mut value = String::new();
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        value.push(quote as char);
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    let Some(ch) = sql[i..].chars().next() else {
+                        break;
+                    };
+                    value.push(ch.to_ascii_lowercase());
+                    i += ch.len_utf8();
+                }
+            }
+            tokens.push(SqlToken::QuotedIdent(value));
+            continue;
+        }
+        if b == b'[' {
+            i += 1;
+            let mut value = String::new();
+            while i < bytes.len() && bytes[i] != b']' {
+                let Some(ch) = sql[i..].chars().next() else {
+                    break;
+                };
+                value.push(ch.to_ascii_lowercase());
+                i += ch.len_utf8();
+            }
+            if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+            }
+            tokens.push(SqlToken::QuotedIdent(value));
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(SqlToken::Word(sql[start..i].to_ascii_lowercase()));
+            continue;
+        }
+        match b {
+            b'*' => {
+                tokens.push(SqlToken::Star);
+                i += 1;
+            }
+            b'.' => {
+                tokens.push(SqlToken::Dot);
+                i += 1;
+            }
+            b',' => {
+                tokens.push(SqlToken::Comma);
+                i += 1;
+            }
+            b';' => {
+                tokens.push(SqlToken::Semi);
+                i += 1;
+            }
+            b'(' => {
+                tokens.push(SqlToken::LParen);
+                i += 1;
+            }
+            b')' => {
+                tokens.push(SqlToken::RParen);
+                i += 1;
+            }
+            _ => {
+                let Some(ch) = sql[i..].chars().next() else {
+                    break;
+                };
+                i += ch.len_utf8();
+                tokens.push(SqlToken::Other);
+            }
+        }
+    }
+    tokens
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SqlPhase {
+    #[default]
+    None,
+    SelectList,
+    From,
+    AfterFrom,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SelectPrev {
+    #[default]
+    Expr,
+    Start,
+    Dot,
+}
+
+#[derive(Default)]
+struct QueryFrame {
+    phase: SqlPhase,
+    prev_select: SelectPrev,
+    group_depth: usize,
+    has_star: bool,
+    reads_budgets: bool,
+    expect_table: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ParenKind {
+    Subquery,
+    Group,
+}
+
+fn star_budget_read_sql(sql: &str) -> Option<String> {
+    let tokens = tokenize_sql(sql);
+    for window in tokens.windows(3) {
+        if window[0].table_name() == Some("main")
+            && matches!(window[1], SqlToken::Dot)
+            && window[2].table_name() == Some("budgets")
+        {
+            return Some("main.budgets".to_owned());
+        }
+    }
+    let mut frames = vec![QueryFrame::default()];
+    let mut parens = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        match tok {
+            SqlToken::Semi => {
+                if frames.iter().any(|f| f.has_star && f.reads_budgets) {
+                    return Some("star read of budgets".to_owned());
+                }
+                frames.clear();
+                frames.push(QueryFrame::default());
+                parens.clear();
+                continue;
+            }
+            SqlToken::LParen => {
+                let next_is_subquery = matches!(
+                    tokens.get(i + 1).and_then(SqlToken::keyword),
+                    Some("select" | "with")
+                );
+                if next_is_subquery {
+                    if let Some(outer) = frames.last_mut() {
+                        outer.expect_table = false;
+                        if outer.phase == SqlPhase::SelectList && outer.group_depth == 0 {
+                            outer.prev_select = SelectPrev::Expr;
+                        }
+                    }
+                    parens.push(ParenKind::Subquery);
+                    frames.push(QueryFrame::default());
+                } else {
+                    if let Some(frame) = frames.last_mut() {
+                        frame.group_depth += 1;
+                    }
+                    parens.push(ParenKind::Group);
+                }
+                continue;
+            }
+            SqlToken::RParen => {
+                match parens.pop() {
+                    Some(ParenKind::Subquery) => {
+                        if let Some(done) = frames.pop()
+                            && done.has_star
+                            && done.reads_budgets
+                        {
+                            return Some("star read of budgets".to_owned());
+                        }
+                        if frames.is_empty() {
+                            frames.push(QueryFrame::default());
+                        }
+                    }
+                    Some(ParenKind::Group) => {
+                        if let Some(frame) = frames.last_mut() {
+                            frame.group_depth = frame.group_depth.saturating_sub(1);
+                        }
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let Some(frame) = frames.last_mut() else {
+            continue;
+        };
+        if frame.group_depth == 0 && tok.keyword() == Some("select") {
+            if frame.has_star && frame.reads_budgets {
+                return Some("star read of budgets".to_owned());
+            }
+            *frame = QueryFrame {
+                phase: SqlPhase::SelectList,
+                prev_select: SelectPrev::Start,
+                ..QueryFrame::default()
+            };
+        } else if frame.group_depth == 0
+            && matches!(tok.keyword(), Some("union" | "intersect" | "except"))
+        {
+            if frame.has_star && frame.reads_budgets {
+                return Some("star read of budgets".to_owned());
+            }
+            *frame = QueryFrame::default();
+        } else if frame.phase == SqlPhase::SelectList && frame.group_depth == 0 {
+            match tok {
+                SqlToken::Star => {
+                    if matches!(frame.prev_select, SelectPrev::Start | SelectPrev::Dot) {
+                        frame.has_star = true;
+                    }
+                    frame.prev_select = SelectPrev::Expr;
+                }
+                SqlToken::Comma => frame.prev_select = SelectPrev::Start,
+                SqlToken::Dot => frame.prev_select = SelectPrev::Dot,
+                _ if tok.keyword() == Some("from") => {
+                    frame.phase = SqlPhase::From;
+                    frame.expect_table = true;
+                }
+                _ if matches!(tok.keyword(), Some("all" | "distinct"))
+                    && frame.prev_select == SelectPrev::Start => {}
+                _ => frame.prev_select = SelectPrev::Expr,
+            }
+        } else if frame.phase == SqlPhase::From {
+            if frame.group_depth == 0
+                && matches!(
+                    tok.keyword(),
+                    Some("where" | "group" | "having" | "order" | "limit" | "window")
+                )
+            {
+                frame.phase = SqlPhase::AfterFrom;
+                frame.expect_table = false;
+            } else if tok.keyword() == Some("join") || matches!(tok, SqlToken::Comma) {
+                frame.expect_table = true;
+            } else if frame.expect_table {
+                if matches!(tok, SqlToken::Dot) {
+                    // Schema-qualified table (`main.budgets` / `<schema>.budgets`): keep waiting.
+                } else if let Some(name) = tok.table_name() {
+                    if name == "budgets" {
+                        frame.reads_budgets = true;
+                        frame.expect_table = false;
+                    } else if !matches!(tokens.get(i + 1), Some(SqlToken::Dot)) {
+                        frame.expect_table = false;
+                    }
+                } else {
+                    frame.expect_table = false;
+                }
+            }
+        }
+
+        if frame.has_star && frame.reads_budgets {
+            return Some("star read of budgets".to_owned());
+        }
+    }
+    if frames.iter().any(|f| f.has_star && f.reads_budgets) {
+        return Some("star read of budgets".to_owned());
+    }
     None
+}
+
+/// CR056-R-106 / LOW13-R-100 / LOW13-R-101: a star select list reads every amount without naming
+/// one. Normalize each SQL string literal in `product_source` (lower-case, Rust `\n`/`\t`/`\r`
+/// escapes and line-continuations to whitespace, SQL comments removed, quotes/brackets/parens as
+/// separators) and tokenize with word boundaries. Refuse schema-qualified `main.budgets` and any
+/// SELECT query scope at any subquery depth where `budgets` is read (after `FROM`, `JOIN`, a
+/// comma, or `<schema>.`) and a star projection (`*` or `<alias>.*`) appears in its select list.
+///
+/// Stated limit: SQL assembled at compile time or runtime by `format!` / `concat!` pieces is
+/// outside a text guard.
+fn star_budget_read(product_source: &str) -> Option<String> {
+    rust_string_literals(product_source)
+        .into_iter()
+        .find_map(|sql| star_budget_read_sql(&sql))
 }
 
 fn audit(sources: &[(String, String)]) -> R {
@@ -249,10 +717,10 @@ fn audit(sources: &[(String, String)]) -> R {
     let mut consult_stops = std::collections::BTreeMap::new();
     let mut legacy = Vec::new();
     for (name, source) in sources {
-        let text = product(source)?;
+        let product_text = product(source)?;
         // CR-056 rule 2: match the complete identifier before removing whitespace.
         // Strings count too; only product()'s exact cfg(test) items and comments are omitted.
-        let budget_uses = text
+        let budget_uses = product_text
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .filter(|word| *word == "BudgetAmounts")
             .count();
@@ -263,12 +731,12 @@ fn audit(sources: &[(String, String)]) -> R {
             "exclude_unused_holds(",
             "retry::budget_stop(",
         ] {
-            if text.contains(old) {
+            if product_text.contains(old) {
                 legacy.push((name.to_owned(), old));
             }
         }
         // Wrapping calls or SQL across lines must not evade this inventory.
-        let mut text: String = text
+        let mut text: String = product_text
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '\\')
             .collect();
@@ -351,7 +819,7 @@ fn audit(sources: &[(String, String)]) -> R {
                     "private budget access in {name}: {forbidden}"
                 );
             }
-            if let Some(form) = star_budget_read(&text) {
+            if let Some(form) = star_budget_read(&product_text) {
                 panic!("private budget access in {name}: {form}");
             }
         }
@@ -977,6 +1445,120 @@ fn test_023_01_low13_r101_rust_escaped_tabs_and_cr() -> R {
     cr056_r106_raw_refused(
         "LOW13-R-101-rust-escaped-tabs-and-cr",
         "\nconst CR056_R106: &str = \"select\\tb.*\\rfrom\\tbudgets\";\n",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r101_rust_line_continuation() -> R {
+    cr056_r106_raw_refused(
+        "LOW13-R-101-rust-line-continuation",
+        "\nconst CR056_R106: &str = \"SELECT b.* \\\n FROM\\\n  budgets b\";\n",
+    )
+}
+
+/// LOW13-R-102: `#[cfg(test)] fn helper<A, B>()` has a depth-0 comma in its generic parameter list
+/// and must not end prematurely before its body; the following product item must stay in product
+/// text. Kills `R4_miss_fn` and `R7_drop_element_flag`.
+#[test]
+fn test_023_01_low13_r102_cfg_test_generic_fn_with_comma() -> R {
+    let snippet = r#"
+#[cfg(test)]
+fn helper<A, B>(_a: A, _b: B) {
+    let _ = "SELECT limit_value FROM budgets";
+}
+fn after_generic_fn() -> &'static str {
+    "product_after_generic_fn"
+}
+"#;
+    let kept = product(snippet)?;
+    assert!(
+        !kept.contains("limit_value") && !kept.contains("fn helper"),
+        "#[cfg(test)] generic fn leaked into product text: {kept}"
+    );
+    assert!(
+        kept.contains("fn after_generic_fn") && kept.contains("product_after_generic_fn"),
+        "product item after #[cfg(test)] generic fn was swallowed: {kept}"
+    );
+
+    let mut all = sources()?;
+    cr056_source(&mut all, "inputs.rs")?.push_str(snippet);
+    audit(&all)?;
+
+    let mut with_product_leak = sources()?;
+    cr056_source(&mut with_product_leak, "inputs.rs")?.push_str(
+        r#"
+#[cfg(test)]
+fn helper<A, B>(_a: A, _b: B) {
+    let _ = "SELECT limit_value FROM budgets";
+}
+fn after_generic_fn() {
+    let _ = "SELECT reserved_value FROM budgets";
+}
+"#,
+    );
+    cr056_refusal(
+        "LOW13-R-102-generic-fn-after",
+        &with_product_leak,
+        "private budget access in inputs.rs: reserved_value",
+    )
+}
+
+/// LOW13-R-102: a `#[cfg(test)]` item with a two-bound `where` clause has a depth-0 comma before
+/// its body and must be omitted completely while keeping the following product item. Kills
+/// `R7_drop_element_flag`.
+#[test]
+fn test_023_01_low13_r102_cfg_test_item_with_two_bound_where_clause() -> R {
+    let snippet = r#"
+#[cfg(test)]
+impl<T> Helper<T>
+where
+    T: Copy,
+    T: Clone,
+{
+    fn sql() -> &'static str {
+        "SELECT used_value FROM budgets"
+    }
+}
+fn after_where_item() -> &'static str {
+    "product_after_where_item"
+}
+"#;
+    let kept = product(snippet)?;
+    assert!(
+        !kept.contains("used_value") && !kept.contains("Helper<T>"),
+        "#[cfg(test)] where-clause item leaked into product text: {kept}"
+    );
+    assert!(
+        kept.contains("fn after_where_item") && kept.contains("product_after_where_item"),
+        "product item after #[cfg(test)] where-clause item was swallowed: {kept}"
+    );
+
+    let mut all = sources()?;
+    cr056_source(&mut all, "inputs.rs")?.push_str(snippet);
+    audit(&all)?;
+
+    let mut with_product_leak = sources()?;
+    cr056_source(&mut with_product_leak, "inputs.rs")?.push_str(
+        r#"
+#[cfg(test)]
+impl<T> Helper<T>
+where
+    T: Copy,
+    T: Clone,
+{
+    fn sql() -> &'static str {
+        "SELECT used_value FROM budgets"
+    }
+}
+fn after_where_item() {
+    let _ = "SELECT limit_value FROM budgets";
+}
+"#,
+    );
+    cr056_refusal(
+        "LOW13-R-102-where-after",
+        &with_product_leak,
+        "private budget access in inputs.rs: limit_value",
     )
 }
 
