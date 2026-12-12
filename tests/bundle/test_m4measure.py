@@ -7561,6 +7561,7 @@ class R23cWait(unittest.TestCase):
         from unittest import mock
         m=lifecycle.Manifest.__new__(lifecycle.Manifest);m.real_env={};m.processes=[];m.cgroups=[];m.units=[];m.scopes=[]
         clock=[100.0];m.roots=[{'path':'/nonexistent/r23c-root','group':'release'}]
+        m.protected_paths={}  # what __init__ sets when no protected path is declared (M4T03R1-006)
         def late_removal(path):
             clock[0]=130.2;return 'absent'
         with mock.patch('time.monotonic',side_effect=lambda:clock[0]),mock.patch.object(lifecycle,'remove_root',late_removal):
