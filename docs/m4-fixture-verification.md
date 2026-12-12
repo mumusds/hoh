@@ -418,8 +418,8 @@ seen，从不重发：驱动等屏幕安静，从屏幕读回编辑行作为草�
 供 S3-A 的脱离判定。
 
 **生命期。** 驱动启动的每个进程（TUI 及其 scope、代理）都按上文读回并登记；驱动以关闭 master（挂断）结束 TUI，等待子进程，
-再以 SIGTERM 停止代理并收割；收到 SIGTERM/SIGINT/SIGHUP、必需谓词失败（计划步骤的 `require`）或出错时走同一收尾，再写
-`result.json`，以 143 或 1 退出。
+再以 SIGTERM 停止代理并收割；收到 SIGTERM/SIGINT/SIGHUP、必需谓词失败（计划步骤的 `require`）、驱动自己的期限（如第一帧
+`--first-screen-s`）到期或出错时走同一收尾，再写 `result.json`，以 143 或 1 退出。
 
 **组件测试（`m4measure_tui.rs`）。** 集成检查（`cargo test --workspace --test '*'`）不构建 `m4_measure` example，持久化扫描又拒绝
 `#[path]` 模块与 `include!`，所以测试用运行它的 cargo 构建一次普通 example（`cargo build --workspace --locked --offline --example
@@ -437,6 +437,7 @@ m4_measure`，与工作区同一特性集，只编译 example 本身），再以
 | `t10s2_tui_runs_in_its_own_scope_with_the_pty_as_its_ctty` | TUI 在 `hoh-m4-tui-<exec>-1.scope`（slice 内，不是驱动的 scope）、会话首进程、控制终端与 fd 0-2 是 slave、`Cpus_allowed_list` 0-3 | DR5：TUI 留在驱动的 scope 中 |
 | `t10s2_driver_sigterm_leaves_no_scope_and_no_process` | 输入被挂起时向驱动发 SIGTERM：挂断、收割、停止代理、`result.json`、143；之后 TUI、scope、代理、驱动都不在，名字换回，账本每项 ended，slice 中无进程 | 信号时不收尾直接退出 |
 | `t10s2_driver_a_failed_predicate_leaves_no_scope_and_no_process` | 必需输入未看到：同一收尾，退出 1 | 谓词失败时不收尾直接退出 |
+| `t10s2_driver_a_first_screen_timeout_leaves_no_scope_and_no_process` | `--first-screen-s 0`：驱动自己的期限先到，TUI 尚未发布或登记（编排的 TUI 读回随驱动结束而未读到，`DRIVER_IDENTITY_UNREAD`）；同一收尾，`ended_by` 为 `error: the TUI drew no first screen`，退出 1，之后同上全部结束 | 出错时不收尾直接退出 |
 | `t10s2_proxy_a_page_is_in_flight_from_its_request_start_to_its_body_end` | 上游在响应头后 400 ms 才发正文：结束时刻 − 头部时刻 ≥ 300 ms，且在正文写出之后 | CB2 式：结束于响应头 |
 | `t10s2_proxy_records_the_end_of_a_page_the_client_abandoned` | 客户端读到 1000 字节后关闭：`client_close`，结束时刻 ≥ 关闭时刻，字节 1000 | 被放弃页面没有结束时刻 |
 | `t10s2_proxy_passes_every_byte_unchanged` | 300 000 字节的分块响应与请求逐字节一致 | 转发前把响应头改成小写 |
