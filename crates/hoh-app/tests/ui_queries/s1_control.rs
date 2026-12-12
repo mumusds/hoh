@@ -1990,3 +1990,172 @@ fn t10s1_exectear_rejects_read_inconsistent_with_trace2() {
         "read inconsistent with trace2 start argv must return None"
     );
 }
+
+/// DC-T10S1-EXECTEAR amendment 1 (test 1): T present, reads = [strict byte-prefix P of T] -> Some(P).
+/// Kills RM5 ("always T when Some").
+#[test]
+fn t10s1_exectear_amend1_t_present_strict_prefix_returns_prefix() {
+    let own = synthetic_host_own();
+    let full = git_ls_files_argv();
+    let prefix = json!(["git", "--no-optional-locks"]);
+    assert_eq!(
+        selected_argv(std::slice::from_ref(&prefix), Some(full), own),
+        Some(prefix),
+        "strict byte-prefix of T must stay truncated (not upgraded to T)"
+    );
+
+    let abs_full = json!(["/usr/bin/git", "status", "--porcelain", "-z"]);
+    let abs_prefix = json!(["/usr/bin/git", "status"]);
+    assert_eq!(
+        selected_argv(std::slice::from_ref(&abs_prefix), Some(abs_full), own),
+        Some(abs_prefix),
+        "strict byte-prefix of T sharing O[0] must stay truncated (not upgraded to T)"
+    );
+}
+
+/// DC-T10S1-EXECTEAR amendment 1 (test 2): T present, reads = [R] with T a byte-prefix of R -> None.
+/// Kills RM10 ("reversed prefix check").
+#[test]
+fn t10s1_exectear_amend1_t_present_read_longer_than_t_returns_none() {
+    let own = synthetic_host_own();
+    let short_t = json!(["git", "--no-optional-locks"]);
+    let longer_r = git_ls_files_argv();
+    assert_eq!(
+        selected_argv(&[longer_r], Some(short_t), own),
+        None,
+        "read longer than T (even with T a prefix of R) must return None"
+    );
+}
+
+/// DC-T10S1-EXECTEAR amendment 1 (test 3): same first byte as host own O.
+/// Kills the old first-byte filter (is_exec_tear(bytes, bytes, own)).
+#[test]
+fn t10s1_exectear_amend1_same_first_byte_as_host_own() {
+    let cases: [(&[u8], Value, Value); 2] = [
+        (
+            b"/opt/host/bin/hoh\0__host\0--root\0/var/r",
+            json!(["/usr/bin/git", "status", "--porcelain", "-z"]),
+            json!(["/usr/bin/git", "status"]),
+        ),
+        (
+            b"git-host/bin/hoh\0__host\0--root\0/var/r",
+            json!(["git", "status", "--porcelain", "-z"]),
+            json!(["git", "status"]),
+        ),
+    ];
+
+    for (own, full, prefix) in cases {
+        let full_bytes = nul_joined(&full).expect("full bytes");
+        let k = 8.min(full_bytes.len()).min(own.len());
+        let mut tear_bytes = own[..k].to_vec();
+        tear_bytes.extend_from_slice(&full_bytes[k..]);
+        let tear = argv_from_nul_bytes(&tear_bytes);
+
+        // Without T: [A] -> Some(A)
+        assert_eq!(
+            selected_argv(std::slice::from_ref(&full), None, own),
+            Some(full.clone()),
+            "without T, [A] sharing O[0] must return Some(A)"
+        );
+        // Without T: [tear, A] and [A, tear] -> Some(A)
+        assert_eq!(
+            selected_argv(&[tear.clone(), full.clone()], None, own),
+            Some(full.clone()),
+            "without T, [tear, A] sharing O[0] must return Some(A)"
+        );
+        assert_eq!(
+            selected_argv(&[full.clone(), tear.clone()], None, own),
+            Some(full.clone()),
+            "without T, [A, tear] sharing O[0] must return Some(A)"
+        );
+        // Without T: [P] (strict prefix of A, not a prefix of O) -> Some(P)
+        assert_eq!(
+            selected_argv(std::slice::from_ref(&prefix), None, own),
+            Some(prefix.clone()),
+            "without T, [P] sharing O[0] but not a prefix of O must return Some(P)"
+        );
+        // With T = A: [P] -> Some(P), [tear] -> Some(A)
+        assert_eq!(
+            selected_argv(std::slice::from_ref(&prefix), Some(full.clone()), own),
+            Some(prefix),
+            "with T = A, [P] sharing O[0] must return Some(P)"
+        );
+        assert_eq!(
+            selected_argv(&[tear], Some(full.clone()), own),
+            Some(full),
+            "with T = A, [tear] sharing O[0] must return Some(A)"
+        );
+    }
+}
+
+/// DC-T10S1-EXECTEAR amendment 1 (test 4): empty reads are ignored everywhere.
+#[test]
+fn t10s1_exectear_amend1_empty_reads_ignored() {
+    let own = synthetic_host_own();
+    let full = git_ls_files_argv();
+    let tear = json!([
+        "/opt/runner/work/hoh/hoh/target/fsmonitor=false",
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard"
+    ]);
+    let empty = json!([]);
+
+    // [tear, ""] with T -> as [tear] -> Some(T)
+    assert_eq!(
+        selected_argv(&[tear, empty.clone()], Some(full.clone()), own),
+        Some(full.clone()),
+        "[tear, empty] with T must ignore empty and return Some(T)"
+    );
+    // [A, ""] without T -> Some(A)
+    assert_eq!(
+        selected_argv(&[full.clone(), empty.clone()], None, own),
+        Some(full.clone()),
+        "[A, empty] without T must ignore empty and return Some(A)"
+    );
+    // [""] with T -> Some(T)
+    assert_eq!(
+        selected_argv(std::slice::from_ref(&empty), Some(full.clone()), own),
+        Some(full),
+        "[empty] with T must ignore empty and return Some(T)"
+    );
+    // [""] without T -> None
+    assert_eq!(
+        selected_argv(&[empty], None, own),
+        None,
+        "[empty] without T must return None"
+    );
+}
+
+/// DC-T10S1-EXECTEAR amendment 1 (test 5): (b) T absent — pure prefix of O excluded, and uniqueness check.
+///
+/// Proof that two byte-distinct non-empty reads A != B cannot both be consistent with each other under D1:
+/// consistent_with(B, A, O) => len(B) <= len(A), and consistent_with(A, B, O) => len(A) <= len(B), so
+/// len(A) == len(B). Since A != B, neither is a byte-prefix of the other, so both is_exec_tear(B, A, O)
+/// (at some k1) and is_exec_tear(A, B, O) (at some k2) must hold. WLOG k1 <= k2: then
+/// A[..k1] == O[..k1] == B[..k1] and A[k1..] == B[k1..], contradicting A != B.
+/// Ambiguity can still arise when two distinct JSON argv Values have identical NUL-joined bytes
+/// (e.g. ["git", "status"] vs ["git\0status"]); the uniqueness check rejects this as None.
+#[test]
+fn t10s1_exectear_amend1_t_absent_ambiguity_and_pure_o_prefix() {
+    let own = synthetic_host_own();
+
+    // Pure prefix of O alone without T -> None (kills mutant: not excluding pure prefixes of O).
+    let pure_o = argv_from_nul_bytes(&own[..24]);
+    assert_eq!(
+        selected_argv(&[pure_o], None, own),
+        None,
+        "pure prefix of O without T must return None"
+    );
+
+    // Two distinct Value candidates with identical NUL-joined bytes, both consistent with all reads -> None
+    // (kills mutant: (b) without the uniqueness check / first match wins).
+    let split = json!(["git", "status"]);
+    let embedded_nul = json!(["git\0status"]);
+    assert_eq!(
+        selected_argv(&[split, embedded_nul], None, own),
+        None,
+        "two distinct candidates both consistent with all reads must return None"
+    );
+}
