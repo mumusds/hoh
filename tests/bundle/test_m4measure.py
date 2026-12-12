@@ -1965,9 +1965,31 @@ class Collect(unittest.TestCase):
 
 FIXTURE=PKG/'fixture'
 
+def fixture_db_opens(source):
+    """M4T03F1-108: the m4-sqlite argv list literals of `source` that open a store, and those of them that open it other
+    than with --immutable alone."""
+    return [],[]
+
 class FixturePrepare(unittest.TestCase):
     """The preparation command of the prebuilt fixture (docs/adr/ADR-042.md decision 3 "准备命令", slice F1): pure
     checks of its source, no build and no fixture."""
+    def test_m4t03f1_108_the_fixture_root_store_is_opened_only_immutable(self):
+        # M4T03F1-108: m4-sqlite's integrity and select --readonly leave -wal/-shm beside a WAL store (the F1 review's
+        # sidecar probe), --immutable leaves nothing; the fixture root's store opened any other way changes the root.
+        # prepare.py is the one code that opens the root's store: every m4-sqlite call there passes --immutable. The
+        # corpus proves the guard sees the other forms.
+        corpus=[("[root / 'bin/m4-sqlite', 'readback', '--fixture', '--readonly', root / DB]",False),
+                ("[helper, 'integrity', root / DB]",False),
+                ("[root / 'bin/m4-sqlite', 'select', root / DB, 'SELECT 1']",False),
+                ("[root / 'bin/m4-sqlite', 'select', '--immutable', '--readonly', root / DB, 'SELECT 1']",False),
+                ("[root / 'bin/m4-sqlite', 'backup', '--immutable', root / DB, out]",True),
+                ("[root / 'bin/m4-sqlite', 'select', '--immutable', root / DB, 'SELECT 1']",True)]
+        for src,ok in corpus:
+            with self.subTest(src=src):
+                found,bad=fixture_db_opens(src)
+                self.assertEqual((len(found),len(bad)),(1,0 if ok else 1),(found,bad))
+        found,bad=fixture_db_opens((FIXTURE/'prepare.py').read_text())
+        self.assertEqual(bad,[]);self.assertGreaterEqual(len(found),1,'the readback of the root\'s store is found')
     def test_fixture_prepare_imports_stay_in_fixture(self):
         # Every module of fixture/ imports only the standard library and modules of fixture/ itself, and none reaches
         # around that (no sys.path change, no importlib, no __import__).
