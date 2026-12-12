@@ -818,6 +818,13 @@ fn cr056_r106_refused(case: &str, sql: &str) -> R {
     cr056_refusal(case, &all, "private budget access in inputs.rs")
 }
 
+/// LOW13-R-101: raw Rust source appended to `inputs.rs` to test literal newlines and Rust string escapes.
+fn cr056_r106_raw_refused(case: &str, rust_source: &str) -> R {
+    let mut all = sources()?;
+    cr056_source(&mut all, "inputs.rs")?.push_str(rust_source);
+    cr056_refusal(case, &all, "private budget access in inputs.rs")
+}
+
 #[test]
 fn test_023_01_cr056_r106_n11_qualified_star() -> R {
     cr056_r106_refused("N11", "SELECT b.* FROM budgets b WHERE b.scope_id = ?1")
@@ -851,6 +858,125 @@ fn test_023_01_cr056_r106_n17_comma_joined_table() -> R {
     cr056_r106_refused(
         "N17",
         "SELECT * FROM runs r, budgets b WHERE b.scope_id = r.run_id",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r100_derived_join() -> R {
+    cr056_r106_refused(
+        "LOW13-R-100-derived-join",
+        "SELECT b.* FROM (SELECT run_id FROM runs WHERE state = 'RUNNING') r JOIN budgets b ON b.scope_id = r.run_id",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r100_derived_comma() -> R {
+    cr056_r106_refused(
+        "LOW13-R-100-derived-comma",
+        "SELECT b.* FROM (SELECT run_id FROM runs WHERE state = 'RUNNING') r, budgets b WHERE b.scope_id = r.run_id",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r100_scalar_subquery() -> R {
+    cr056_r106_refused(
+        "LOW13-R-100-scalar-subquery",
+        "SELECT b.*, (SELECT state FROM runs WHERE run_id = b.scope_id) FROM budgets b",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r100_ident_selected_join() -> R {
+    cr056_r106_refused(
+        "LOW13-R-100-ident-selected-join",
+        "SELECT b.* FROM runs r JOIN tasks t ON t.run_id = r.run_id AND t.selected = 1 JOIN budgets b ON b.scope_id = r.run_id",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r100_alias_selected() -> R {
+    cr056_r106_refused(
+        "LOW13-R-100-alias-selected",
+        "SELECT *, kind AS selected FROM budgets",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r100_cte_derived_join() -> R {
+    cr056_r106_refused(
+        "LOW13-R-100-cte-derived-join",
+        "WITH b AS (SELECT b.* FROM (SELECT run_id FROM runs) r JOIN budgets b ON b.scope_id = r.run_id) SELECT * FROM b",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r101_sql_block_comment() -> R {
+    cr056_r106_refused(
+        "LOW13-R-101-sql-block-comment",
+        "SELECT * FROM /* keep */ budgets",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r101_sql_block_comment_main() -> R {
+    cr056_r106_refused(
+        "LOW13-R-101-sql-block-comment-main",
+        "SELECT * FROM main./* keep */budgets",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r101_sql_line_comment() -> R {
+    cr056_r106_refused(
+        "LOW13-R-101-sql-line-comment",
+        "SELECT * FROM -- note\n budgets",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r101_sql_line_comment_literal_newline() -> R {
+    cr056_r106_raw_refused(
+        "LOW13-R-101-sql-line-comment-literal-newline",
+        "\nconst CR056_R106: &str = \"SELECT * FROM -- note\n budgets\";\n",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r101_paren_from() -> R {
+    cr056_r106_refused("LOW13-R-101-paren-from", "SELECT * FROM (budgets)")
+}
+
+#[test]
+fn test_023_01_low13_r101_paren_from_join() -> R {
+    cr056_r106_refused(
+        "LOW13-R-101-paren-from-join",
+        "SELECT b.* FROM (budgets b JOIN runs r ON b.scope_id = r.run_id)",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r101_semi_in_literal() -> R {
+    cr056_r106_refused("LOW13-R-101-semi-in-literal", "SELECT *, ';' FROM budgets")
+}
+
+#[test]
+fn test_023_01_low13_r101_single_quoted_table() -> R {
+    cr056_r106_refused("LOW13-R-101-single-quoted-table", "SELECT * FROM 'budgets'")
+}
+
+#[test]
+fn test_023_01_low13_r101_rust_escaped_newlines() -> R {
+    cr056_r106_raw_refused(
+        "LOW13-R-101-rust-escaped-newlines",
+        "\nconst CR056_R106: &str = \"select\\n  b.*\\nfrom\\n  budgets\\n  b\";\n",
+    )
+}
+
+#[test]
+fn test_023_01_low13_r101_rust_escaped_tabs_and_cr() -> R {
+    cr056_r106_raw_refused(
+        "LOW13-R-101-rust-escaped-tabs-and-cr",
+        "\nconst CR056_R106: &str = \"select\\tb.*\\rfrom\\tbudgets\";\n",
     )
 }
 
