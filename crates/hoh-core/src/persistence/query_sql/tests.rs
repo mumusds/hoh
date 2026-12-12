@@ -1729,3 +1729,147 @@ fn t10tx_registered_page_reads_only() {
         assert!(unregistered_in(file, &bypass), "{file} missed inline SQL");
     }
 }
+
+// CR-062 E / AC-064-01. Both IS ? scope probes run with NULL as well as
+// a Run id. A kind must constrain the index seek itself, even with an Attempt.
+#[test]
+fn t10tx_event_page_plans() -> R {
+    use rusqlite::types::Value;
+    let conn = Connection::open_in_memory()?;
+    crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+    let mut checked = 0;
+    for (stem, index, key) in [
+        (
+            "EventScope",
+            "ui4_events_run_seq",
+            "generation=? AND run_id=?",
+        ),
+        (
+            "EventAttempt",
+            "ui4_events_attempt_seq",
+            "generation=? AND attempt_id=?",
+        ),
+        ("EventKind", "events_run_kind", "run_id=? AND kind=?"),
+        ("EventAttemptKind", "events_run_kind", "run_id=? AND kind=?"),
+        ("EventBySeq", "INTEGER PRIMARY KEY", "rowid=?"),
+    ] {
+        for (suffix, order) in [("", "ASC"), ("Desc", "DESC")] {
+            if stem == "EventBySeq" && !suffix.is_empty() {
+                continue;
+            }
+            let name = format!("{stem}{suffix}");
+            let path = REGISTER
+                .iter()
+                .find(|p| format!("{:?}", p.id) == name)
+                .ok_or_else(|| format!("missing registered {name}"))?;
+            if stem != "EventBySeq" {
+                assert!(
+                    path.sql.contains(&format!(".seq {order} LIMIT ?")),
+                    "{name}"
+                );
+            }
+            for project in [false, true] {
+                if project && !matches!(stem, "EventScope" | "EventKind") {
+                    continue;
+                }
+                let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", path.sql))?;
+                let mut args = vec![Value::Integer(1); plan.parameter_count()];
+                if matches!(stem, "EventScope" | "EventKind") {
+                    assert!(path.sql.contains("run_id IS ?1"), "{name}");
+                    args[0] = if project {
+                        Value::Null
+                    } else {
+                        Value::Text("r".into())
+                    };
+                }
+                let details = plan
+                    .query_map(params_from_iter(args), |r| r.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                eprintln!("{name} project={project} {details:?}");
+                assert_eq!(details, path.searches, "{name}");
+                assert!(details.iter().all(|s| s.starts_with("SEARCH ")));
+                let range = if stem == "EventBySeq" {
+                    ""
+                } else {
+                    " AND seq>? AND seq<?"
+                };
+                assert!(
+                    details[0].contains(&format!("{index} ({key}{range})")),
+                    "{name}"
+                );
+                if stem == "EventAttemptKind" {
+                    assert!(details[1].contains(
+                        "ui4_events_attempt_seq (generation=? AND attempt_id=? AND seq=?)"
+                    ));
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 13);
+    Ok(())
+}
+
+// Keep these routes outside getRun's closed RouteSql set. Check the HTTP
+// handoff, the Reader entry and the full page module with the CR-044 guard.
+#[test]
+fn t10tx_registered_event_reads_only() -> R {
+    let readers = include_str!("../mod.rs");
+    let entry = readers
+        .split_once("pub fn event_page(")
+        .ok_or("missing Reader::event_page")?
+        .1
+        .split_once('{')
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0;
+    assert_eq!(
+        entry.split_whitespace().collect::<String>(),
+        "event_page::query(&self.conn,filter)"
+    );
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(base.join("src/persistence/event_page.rs"))?;
+    assert!(!unregistered_in("event_page.rs", &source));
+    for bypass in [
+        "conn.prepare(sql);",
+        "conn.query_row(sql, [], f);",
+        "unknown(conn);",
+    ] {
+        let bad = format!("{source}\nfn bypass(conn: &Connection) {{ {bypass} }}");
+        assert!(unregistered_in("event_page.rs", &bad), "{bypass}");
+    }
+    let host = base.join("../hoh-app/src/host");
+    let http = std::fs::read_to_string(host.join("http.rs"))?
+        .split_whitespace()
+        .collect::<String>();
+    let handlers = std::fs::read_to_string(host.join("query.rs"))?
+        .split_whitespace()
+        .collect::<String>();
+    for (route, name) in [
+        ("/v1/project/events", "list_project_events"),
+        ("/v1/runs/{run_id}/events", "list_run_events"),
+    ] {
+        assert!(http.contains(&format!("route(\"{route}\",get(super::query::{name})")));
+        let handler = handlers
+            .split_once(&format!("asyncfn{name}("))
+            .unwrap()
+            .1
+            .split("asyncfn")
+            .next()
+            .unwrap();
+        assert!(handler.contains("list_events("));
+        assert!(!handler.contains("reader."));
+    }
+    let common = handlers
+        .split_once("asyncfnlist_events(")
+        .unwrap()
+        .1
+        .split("asyncfn")
+        .next()
+        .unwrap();
+    assert!(common.contains("reader.event_page(&filter)"));
+    assert_eq!(common.matches("reader.").count(), 1);
+    Ok(())
+}
