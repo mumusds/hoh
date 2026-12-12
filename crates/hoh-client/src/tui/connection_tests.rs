@@ -325,7 +325,7 @@ fn s5a2_a_403_marks_the_connection_stale_and_no_request_kind_sends_its_token_aga
             run_id: "R".to_owned(),
         }),
     ));
-    let link = conn.link("R");
+    let link = conn.resume("R", false, 5);
     let _ = Port::run(&link);
     let _ = Port::submit(
         &link,
@@ -442,7 +442,7 @@ fn s5a2_reconnect_reads_the_credentials_takes_a_snapshot_and_only_then_opens_the
     let conn = Conn::new(&project, old.host());
     let mut app = app_in(dir.path());
     app.attach("R", "RUNNING");
-    let mut link = Some(conn.link("R"));
+    let mut link = Some(conn.resume("R", false, 5));
     // The reader's own open is answered 403: the connection is stale, and nothing else goes to the old host.
     until("the stream's 403 marks the connection stale", || {
         conn.refused().is_some()
@@ -450,7 +450,7 @@ fn s5a2_reconnect_reads_the_credentials_takes_a_snapshot_and_only_then_opens_the
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(
         old.seen(),
-        vec!["GET /v1/events?run_id=R&after=0 own-token".to_owned()],
+        vec!["GET /v1/events?run_id=R&after=5 own-token".to_owned()],
         "the stream is not opened again with the refused token"
     );
     assert_eq!(
@@ -704,7 +704,7 @@ fn s5a_fix2_s5af_r204_an_open_stream_ends_when_another_request_is_answered_403()
     let (dir, project) = project()?;
     let host = Stub::start(dir.path().join("hold.sock"), "t-hold", Mode::HoldStream)?;
     let conn = Conn::new(&project, host.host());
-    let link = conn.link("R");
+    let link = conn.resume("R", false, 5);
     let first = link.events.recv_timeout(Duration::from_secs(5))?;
     assert!(matches!(first, Got::Up), "the stream is up");
     let caught = link.events.recv_timeout(Duration::from_secs(5))?;

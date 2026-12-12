@@ -1,6 +1,6 @@
 //! `hoh` with a terminal on stdin and stdout: the Workspace shell (REQ-001; ADR-014; docs/adr/ADR-031.md decision 13).
 //! Signals are registered first; bare `hoh` then refuses an invalid configuration (78) and ensures the project's host
-//! on a worker thread while it looks at the signal flags (a host that cannot be had is 69), lists every run, and only
+//! on a worker thread while it looks at the signal flags (a host that cannot be had is 69), reads the first Run page, and only
 //! then changes the terminal, so a SIGTERM, SIGHUP or SIGINT at any point after that restores it. The draw thread waits
 //! for input in poll(2), in short slices, looks at the signal flags between them, reads only what poll said is there
 //! and decodes it itself (`input`). Command HTTP (`POST /v1/commands`) runs on one worker thread ([`worker`]); the
@@ -21,6 +21,7 @@ mod icons;
 mod input;
 #[cfg(test)]
 mod mouse_tests;
+mod pages;
 mod settings;
 mod statusline;
 mod style;
@@ -111,14 +112,15 @@ impl Conn {
         waited(crate::signals::wait(move || get_from(&connection, &path)))
     }
 
-    /// Every run of the host (every page); the client's signal state looked at while it waits.
-    fn runs(&self) -> Result<Vec<Value>, Failure> {
+    /// The first Run page; the client's signal state looked at while it waits.
+    fn runs(&self) -> Result<crate::client::RunsPage, Failure> {
         let host = self.host();
-        crate::signals::wait(move || crate::client::runs(&host))
+        crate::signals::wait(move || crate::client::runs_page(&host, None))
             .unwrap_or_else(|code| Err(Failure::unreachable(format!("收到信号（{code}）"))))
     }
 
     /// One page of persisted input states (`GET /v1/runs/{run_id}/inputs`, CR-028 C3).
+    #[cfg(test)]
     fn inputs_page(
         &self,
         run_id: &str,
@@ -136,36 +138,41 @@ impl Conn {
         }
     }
 
-    /// The link to run `run_id`. A fresh reader replays from seq 0 (REQ-005: attach sees
-    /// events committed before it subscribed; the anchor resolves those folded blocks).
-    /// A reconnect asks for `after = last - 1` so the boundary event is delivered again
-    /// and the shell drops `seq <= last`. The host's `: upto H` after each replay is passed on
-    /// as [`Got::Caught`]: stale ends there, never against getRun's project-wide watermark
-    /// (ADR-041 S4, decision 31).
+    /// Each attachment owns its receiver. Dropping it retires even responses already queued.
     fn bootstrap(&self, run: &Value, project_events: bool) -> Link {
-        self.link_scope(run["run_id"].as_str().unwrap_or_default(), project_events)
+        self.reader(
+            run["run_id"].as_str().unwrap_or_default(),
+            project_events,
+            Some(run.clone()),
+            0,
+        )
     }
-    fn link(&self, run_id: &str) -> Link {
-        self.link_scope(run_id, false)
+    fn resume(&self, run_id: &str, project_events: bool, h: i64) -> Link {
+        self.reader(run_id, project_events, None, h)
     }
-
-    /// Reuse this reader and its Down/Caught/backfill path for a project Timeline.
-    fn link_scope(&self, run_id: &str, project_events: bool) -> Link {
-        self.resume(run_id, project_events, 0)
-    }
-
-    fn resume(&self, run_id: &str, project_events: bool, _watermark: i64) -> Link {
+    fn reader(
+        &self,
+        run_id: &str,
+        project_events: bool,
+        snapshot: Option<Value>,
+        watermark: i64,
+    ) -> Link {
         let (out, events) = std::sync::mpsc::channel();
         let budget = Arc::new(feed::Budget::default());
+        budget.applied.store(watermark, Ordering::Release);
+        budget
+            .first_paint
+            .store(snapshot.is_some() || watermark <= 0, Ordering::Release);
         let send = feed::Sender(out, budget.clone());
         let stop = Arc::new(AtomicBool::new(false));
         {
             let (connection, run_id, stop) =
                 (self.connection.clone(), run_id.to_owned(), stop.clone());
             std::thread::spawn(move || {
-                crate::debug_hold::at("tx-snapshot");
-                crate::debug_hold::at("tx-tail");
-                let mut last = 0i64;
+                let mut h0 = watermark;
+                let mut seed = snapshot;
+                let mut booting = seed.is_some() || h0 <= 0;
+                let generation = connection.generation();
                 let mut up = false;
                 // One debug drop per reader. `remove_var` is unsafe on edition 2024; this flag is the one-shot.
                 let mut drop_armed = true;
@@ -173,13 +180,60 @@ impl Conn {
                 let mut redelivery: Option<i64> = None;
                 let mut trace = received_trace();
                 while !stop.load(Ordering::SeqCst) {
-                    let after = if last > 0 { last.saturating_sub(1) } else { 0 };
+                    if connection.generation() != generation {
+                        let _ = send.send(Got::Down);
+                        return;
+                    }
+                    if booting {
+                        if run_id.is_empty() {
+                            let Ok(page) = crate::client::call(
+                                &connection.host(),
+                                "GET",
+                                "/v1/project/events?order=desc&limit=1",
+                                None,
+                            ) else {
+                                return;
+                            };
+                            h0 = page.json()["watermark"].as_i64().unwrap_or_default();
+                            if page.status != 200 || h0 <= 0 {
+                                if page.status != 200 {
+                                    let _ = send
+                                        .send(Got::Unavailable(format!("HTTP {}", page.status)));
+                                }
+                                std::thread::sleep(Duration::from_millis(500));
+                                continue;
+                            }
+                            send.1.applied.store(h0, Ordering::Release);
+                        } else {
+                            crate::debug_hold::at("tx-snapshot");
+                            let Some(h) =
+                                feed::bootstrap(&connection, &run_id, seed.take(), &send, &stop)
+                            else {
+                                return;
+                            };
+                            h0 = h;
+                            crate::debug_hold::at("tx-tail");
+                        }
+                        booting = false;
+                    }
+                    let last = send.1.applied.load(Ordering::Acquire).max(h0);
+                    let after = h0.max(last.saturating_sub(1));
+                    if stop.load(Ordering::Acquire) || connection.generation() != generation {
+                        return;
+                    }
                     let mut stream = match crate::client::Events::open_scope(
                         &connection.host(),
                         (!project_events).then_some(run_id.as_str()),
                         after,
                     ) {
                         Ok(stream) => stream,
+                        Err(error) if error.status == 410 && !run_id.is_empty() => {
+                            if send.send(Got::Expired(None)).is_err() {
+                                return;
+                            }
+                            booting = true;
+                            continue;
+                        }
                         Err(error)
                             if error.status == 409
                                 || error.status == 410
@@ -197,6 +251,16 @@ impl Conn {
                             }
                             return;
                         }
+                        Err(error) if error.status == 503 => {
+                            if send
+                                .send(Got::Unavailable(format_stream_open(&error)))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
                         Err(_) => {
                             // A failure before the stream has been up is the existing retry, not stale.
                             if up {
@@ -204,7 +268,9 @@ impl Conn {
                                 let _ = send.send(Got::Down);
                             }
                             std::thread::sleep(Duration::from_millis(500));
-                            let _ = connection.find_again();
+                            if !stop.load(Ordering::Acquire) {
+                                let _ = connection.find_again();
+                            }
                             continue;
                         }
                     };
@@ -213,6 +279,7 @@ impl Conn {
                         return;
                     }
                     let mut dropped = false;
+                    let mut backlog = Some(0usize);
                     while !stop.load(Ordering::SeqCst) {
                         // Another request was answered 403: the stream with that token stops too.
                         if connection.refused().is_some() {
@@ -221,6 +288,7 @@ impl Conn {
                         }
                         match stream.next_frame() {
                             Ok(Some(crate::client::Frame::Upto(upto))) => {
+                                backlog = None;
                                 if send.send(Got::Caught(upto)).is_err() {
                                     return;
                                 }
@@ -231,8 +299,20 @@ impl Conn {
                                     use std::io::Write as _;
                                     let _ = writeln!(trace, "{}", event["seq"]);
                                 }
-                                let seq = event["seq"].as_i64().unwrap_or(last);
-                                last = seq.max(last);
+                                let Some(seq) = event["seq"].as_i64().filter(|s| *s > 0) else {
+                                    let _ = send.send(Got::Unreadable("seq".to_owned()));
+                                    return;
+                                };
+                                if let Some(count) = backlog.as_mut() {
+                                    *count += 1;
+                                    if *count > 1000 {
+                                        if send.send(Got::Down).is_err() {
+                                            return;
+                                        }
+                                        booting = true;
+                                        break;
+                                    }
+                                }
                                 if send.send(Got::Event(event)).is_err() {
                                     return;
                                 }
@@ -277,6 +357,12 @@ impl Conn {
             project_events,
         }
     }
+}
+
+fn viewport_rows() -> usize {
+    ratatui::crossterm::terminal::size()
+        .map_or(24, |(_, height)| usize::from(height))
+        .clamp(1, 500)
 }
 
 fn format_stream_open(error: &crate::client::StreamOpenError) -> String {
@@ -333,6 +419,9 @@ fn debug_hold_replay() {
 
 /// What a link's reader thread hands the shell.
 enum Got {
+    Window(Box<feed::Window>),
+    Unavailable(String),
+    Expired(Option<i64>),
     /// An event of the run.
     Event(Value),
     /// An event whose data could not be read, as the error names it (its SSE id): the reader follows no further.
@@ -364,6 +453,7 @@ pub struct Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.budget.close();
     }
 }
 
@@ -589,11 +679,11 @@ pub fn attach(project: &Path, host: HostInfo, run: &Value, state: &State) -> u8 
         }
     };
     let mut app = App::open(project);
-    app.list(&runs);
+    app.list_page(runs, false);
     let link = conn.bootstrap(run, app.timeline_active());
     app.attach(&run_id, &label);
     app.projection(run);
-    load_inputs_history(&mut app, &conn, run);
+    app.mark_stale();
     app.tracking(&run["projection"]["degraded_tracking"]);
     app.proof_held(&run["projection"]["proof_held"]);
     run_with(app, state, &conn, Some(link))
@@ -642,18 +732,18 @@ fn open(state: &State, project: &Path) -> u8 {
     }
     let conn = Conn::new(project, host);
     let mut app = App::open(project);
-    app.list(&runs);
+    app.list_page(runs, false);
     run_with(app, state, &conn, None)
 }
 
-/// The project's host (ensured: found, or started and waited for) and every run of it, while the client looks at its
+/// The project's host (ensured: found, or started and waited for) and the first Run page, while the client looks at its
 /// signal `state` (the design correction, rule 3): a signal ends the wait with its code and the terminal untouched; a
 /// host that cannot be had or read is said on stderr, with its code (69; 78 for a refused location).
-fn connect(project: &Path, state: &State) -> Result<(HostInfo, Vec<Value>), u8> {
+fn connect(project: &Path, state: &State) -> Result<(HostInfo, crate::client::RunsPage), u8> {
     let dir = project.to_path_buf();
     let found = state.wait(move || {
         crate::client::ensure(&dir)
-            .and_then(|host| crate::client::runs(&host).map(|runs| (host, runs)))
+            .and_then(|host| crate::client::runs_page(&host, None).map(|runs| (host, runs)))
     })?;
     found.map_err(|failure| crate::session::fail(&failure))
 }
@@ -753,18 +843,44 @@ fn take_events(app: &mut App, link: &Link) -> bool {
 /// skip it. While stale, an applied run event does not getRun; one refresh follows the catch-up
 /// (ADR-041 S4, decision 31; M4T02S4-101, M4T02S4-205).
 fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -> bool {
+    if link.connection.refused().is_some() {
+        if app.is_stale() {
+            return false;
+        }
+        app.mark_stale();
+        return true;
+    }
     let mut any = settle_stale(app, link, true);
     // A key already in the kernel buffer must not wait behind this batch's getRun.
     if yield_now() {
         return any;
     }
     any |= settle_stale(app, link, false);
+    let start = std::time::Instant::now();
     while let Ok(got) = link.events.try_recv() {
         any = true;
         link.budget.release(&got);
         match got {
+            Got::Window(window) => {
+                link.budget.first_paint.store(true, Ordering::Release);
+                link.budget.caught.store(false, Ordering::Release);
+                link.budget.applied.store(
+                    window.snapshot["watermark"].as_i64().unwrap_or_default(),
+                    Ordering::Release,
+                );
+                app.install_window(*window);
+            }
+            Got::Expired(h) => {
+                app.mark_stale();
+                app.note_expired_snapshot(h);
+            }
+            Got::Unavailable(why) => {
+                app.mark_stale();
+                app.say(format!("暂不可用：{why}"));
+            }
             Got::Up => app.mark_stream_up(),
             Got::Caught(upto) => {
+                link.budget.caught.store(true, Ordering::Release);
                 app.stream_caught_up(upto);
                 app.timeline_caught_up(upto);
             }
@@ -777,6 +893,7 @@ fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -
                 app.say(format!("{why}；之后的事件不再跟随（脱离后重新附着可再试）"));
             }
             Got::Event(event) => {
+                let seq = event["seq"].as_i64().unwrap_or(0);
                 app.timeline_fact(&event);
                 app.timeline_changed();
                 if (!link.project_events || event["run_id"].as_str() == Some(link.run_id.as_str()))
@@ -784,9 +901,10 @@ fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -
                 {
                     app.defer_snapshot_refresh();
                 }
+                link.budget.applied.fetch_max(seq, Ordering::Release);
             }
         }
-        let yielding = yield_now();
+        let yielding = yield_now() || start.elapsed() > Duration::from_millis(25);
         if app.maybe_clear_stale() {
             any = true;
         }
@@ -805,30 +923,22 @@ fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -
 /// True when something changed on screen.
 fn settle_stale(app: &mut App, link: &Link, yielding: bool) -> bool {
     let cleared = app.maybe_clear_stale();
-    if !yielding && !app.is_stale() && app.take_snapshot_refresh() {
+    if !yielding
+        && !link.budget.first_paint.load(Ordering::Acquire)
+        && !app.is_stale()
+        && app.pages.snapshot.is_none()
+        && app.take_snapshot_refresh()
+    {
         refresh_snapshot(app, link);
         return true;
     }
     cleared
 }
 
-/// getRun after a run event: label, projection, inputs page, degraded tracking. Not a POST.
+/// A Run event schedules a refresh. Coalesce while an earlier read is in flight.
 fn refresh_snapshot(app: &mut App, link: &Link) {
-    if let Ok(reply) = link.get(&format!("/v1/runs/{}", crate::client::encode(&link.run_id)))
-        && reply.status == 200
-    {
-        let run = reply.json();
-        if let Some(label) = run["projection"]["label"].as_str() {
-            app.relabel(label);
-        }
-        app.projection(&run);
-        let conn = Conn {
-            connection: link.connection.clone(),
-        };
-        load_inputs_history(app, &conn, &run);
-        app.tracking(&run["projection"]["degraded_tracking"]);
-        app.proof_held(&run["projection"]["proof_held"]);
-    }
+    crate::client::transport("refresh requested");
+    app.pages.refresh(&link.connection, &link.run_id);
 }
 
 /// Pause or Cancel is a submission (M4A-254). The host's line is that exchange's outcome, through
@@ -1133,14 +1243,15 @@ fn attach_to(
         .or(run["state"].as_str())
         .unwrap_or_default()
         .to_owned();
-    *link = Some(conn.link(run_id));
+    drop(link.take());
+    *link = Some(conn.bootstrap(&run, app.timeline_active()));
     app.attach(run_id, &label);
     app.projection(&run);
-    load_inputs_history(app, conn, &run);
+    app.mark_stale();
     app.tracking(&run["projection"]["degraded_tracking"]);
     app.proof_held(&run["projection"]["proof_held"]);
     if let Ok(runs) = conn.runs() {
-        app.list(&runs);
+        app.list_page(runs, false);
     }
     Ok(())
 }
@@ -1176,47 +1287,20 @@ fn load_inputs_history(app: &mut App, conn: &Conn, run: &Value) {
     let limit = inputs_page_limit(
         usize::try_from(page_ref["limit"].as_u64().unwrap_or(100)).unwrap_or(100),
     );
-    let cursor = page_ref["cursor"].as_str();
-    let Ok(page) = conn.inputs_page(run_id, Some(watermark), limit, cursor) else {
-        return;
-    };
-    let _ = app.apply_inputs_first_page(run_id, watermark, limit, &page);
+    app.pages.inputs(
+        &conn.connection,
+        InputsPageRequest {
+            run_id: run_id.to_owned(),
+            watermark,
+            limit,
+            cursor: page_ref["cursor"].as_str().unwrap_or_default().to_owned(),
+        },
+        true,
+    );
 }
 
-/// Fetch one scroll-triggered continuation page at `req.watermark` (CTO Q6).
-/// Ignores pages whose returned watermark differs from `req.watermark`.
-///
-/// A 410 `CURSOR_EXPIRED` keeps the history, says the top-level `snapshot_watermark`,
-/// and refetches getRun plus the first inputs page. Decision 27 treats the paging
-/// identity as invalid, so that refetch runs even when H did not move (ADR-041 S4).
 fn load_next_inputs_page(app: &mut App, conn: &Conn, req: InputsPageRequest) {
-    match conn.inputs_page(
-        &req.run_id,
-        Some(req.watermark),
-        req.limit,
-        Some(&req.cursor),
-    ) {
-        Ok(page) => {
-            let _ = app.apply_inputs_next_page(&req, &page);
-        }
-        Err(failure) => {
-            let expired = failure.status == Some(410) || failure.code == "CURSOR_EXPIRED";
-            app.inputs_page_failed(&req, expired);
-            if expired {
-                // The body's top-level `snapshot_watermark`, or that it is missing. The request's
-                // own H is not a stand-in (M4T02S4-108/201).
-                app.note_expired_snapshot(failure.snapshot_watermark);
-                if let Ok(reply) =
-                    conn.get(&format!("/v1/runs/{}", crate::client::encode(&req.run_id)))
-                    && reply.status == 200
-                {
-                    let run = reply.json();
-                    app.projection(&run);
-                    load_inputs_history(app, conn, &run);
-                }
-            }
-        }
-    }
+    app.pages.inputs(&conn.connection, req, false);
 }
 
 fn endpoint_of(link: &Link) -> worker::Endpoint {
@@ -1833,21 +1917,28 @@ fn event_loop(
             }
             return Ok(End::Signal(sig));
         }
+        if pages::poll(app, conn) {
+            dirty = true;
+        }
         // Changing scope replaces the same S4 reader just as attaching another Run does.
         // Drop its stop owner before starting the replacement; there is no Timeline reader loop.
         let project_events = app.timeline_active();
-        if link
-            .as_ref()
-            .is_some_and(|link| link.project_events != project_events)
-            || (project_events && link.is_none())
+        if link.as_ref().is_some_and(|link| {
+            link.project_events != project_events
+                && !link.budget.first_paint.load(Ordering::Acquire)
+        }) || (project_events && link.is_none())
         {
             let run_id = link
                 .as_ref()
                 .map(|link| link.run_id.clone())
                 .unwrap_or_default();
+            let h = link
+                .as_ref()
+                .filter(|l| !l.budget.first_paint.load(Ordering::Acquire))
+                .map_or(0, |l| l.budget.applied.load(Ordering::Acquire));
             drop(link.take());
             if project_events || !run_id.is_empty() {
-                *link = Some(conn.link_scope(&run_id, project_events));
+                *link = Some(conn.resume(&run_id, project_events, h));
             }
         }
         if let Some(link) = link.as_ref()
@@ -1903,7 +1994,26 @@ fn event_loop(
         // Paint before waiting, so a frame that only changed from SSE is on screen.
         let woke = paint_then_wait(
             &mut decoder,
-            || paint(&mut terminal, app, &mut dirty),
+            || {
+                paint(&mut terminal, app, &mut dirty)?;
+                if let Some(current) = link.as_ref() {
+                    if !app.is_stale()
+                        && current.budget.caught.load(Ordering::Acquire)
+                        && current.budget.first_paint.swap(false, Ordering::AcqRel)
+                    {
+                        crate::client::transport("stable");
+                    }
+                    #[cfg(debug_assertions)]
+                    if std::env::var_os("HOH_DEBUG_TUI_TRANSPORT").is_some() {
+                        crate::client::transport(&format!(
+                            "queue {:?} pages {:?}",
+                            current.budget.counters(),
+                            conn.connection.page_counts()
+                        ));
+                    }
+                }
+                Ok(())
+            },
             |timeout| wait(&stdin, timeout),
         )?;
         let idle = match woke {
@@ -1965,7 +2075,7 @@ fn event_loop(
             dirty = true;
         }
         // Draw the key before a scroll-triggered inputs GET and before the next `take_events`.
-        // Both do synchronous HTTP; an event storm must not delay the detach menu or a PageUp.
+        // The response will be polled after the next input turn.
         paint(&mut terminal, app, &mut dirty)?;
         if let Some(req) = app.take_pending_inputs_page() {
             load_next_inputs_page(app, conn, req);
@@ -2029,7 +2139,7 @@ fn event_loop(
 /// What `connection.reconnect` reads with the credentials it found: the attached run (getRun), else the runs.
 enum Snapshot {
     Run(Value),
-    Runs(Vec<Value>),
+    Runs(crate::client::RunsPage),
 }
 
 /// `connection.reconnect` (M4-T05 S5a-2, lead ruling Q2): the credentials read again (`ensure`), the snapshot taken
@@ -2050,7 +2160,7 @@ fn reconnect(app: &mut App, conn: &Conn, link: &mut Option<Link>) -> Result<(), 
                 Ok(reply) => Err(format!("getRun 答 {}", reply.status)),
                 Err(e) => Err(e.to_string()),
             },
-            None => crate::client::runs(found)
+            None => crate::client::runs_page(found, None)
                 .map(Snapshot::Runs)
                 .map_err(|f| format!("{}：{}", f.code, f.message)),
         })
@@ -2062,28 +2172,23 @@ fn reconnect(app: &mut App, conn: &Conn, link: &mut Option<Link>) -> Result<(), 
             return Err(why);
         }
     };
-    match taken {
-        Snapshot::Run(run) => {
-            if let Some(label) = run["projection"]["label"].as_str() {
-                app.relabel(label);
-            }
-            app.projection(&run);
-            load_inputs_history(app, conn, &run);
-            app.tracking(&run["projection"]["degraded_tracking"]);
-            app.proof_held(&run["projection"]["proof_held"]);
-        }
-        Snapshot::Runs(runs) => app.list(&runs),
-    }
-    // The renewed connection starts the block state again; the stream read again gives its blocks back
-    // (DC-T05S5A-FIX1 rule 2), and an open Focus reads its slice again (S5AF-R-209).
+    drop(link.take());
+    app.pages = pages::Reads::default();
     app.reset_blocks();
     app.read_focus_again();
     app.set_connection(None);
-    // The stream last: after the snapshot.
-    drop(link.take());
     let project_events = app.timeline_active();
-    if run_id.is_some() || project_events {
-        *link = Some(conn.link_scope(run_id.as_deref().unwrap_or_default(), project_events));
+    match taken {
+        Snapshot::Run(run) => {
+            app.mark_stale();
+            *link = Some(conn.bootstrap(&run, project_events));
+        }
+        Snapshot::Runs(runs) => {
+            app.list_page(runs, false);
+            if project_events {
+                *link = Some(conn.resume("", true, 0));
+            }
+        }
     }
     Ok(())
 }
