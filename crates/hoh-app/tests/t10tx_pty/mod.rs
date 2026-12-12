@@ -237,6 +237,10 @@ fn barrier_case(case: &Case<'_>, kind: ProducedEventKind) -> R {
         .iter()
         .position(|s| s == "stable")
         .ok_or("no stable marker")?;
+    assert!(
+        !trace[..stable].iter().any(|s| s == "refresh requested"),
+        "a snapshot was requested before the first stable paint"
+    );
     assert_eq!(
         trace[..stable]
             .iter()
@@ -283,4 +287,52 @@ fn t10tx_snapshot_page_and_live_barriers_share_coverage() -> R {
 #[test]
 fn t10tx_bootstrap_run_event_defers_the_second_getrun() -> R {
     fixture(|case| barrier_case(case, ProducedEventKind::RunWaiting))
+}
+
+/// Force one reconnect at the first live event and leave more than a window
+/// between it and the host's next boundary. The draft must survive the rebase.
+#[test]
+fn t10tx_first_reconnect_resumes_after_the_snapshot_pty() -> R {
+    fixture(|case| {
+        let h = case.append("R", "head", 8, ProducedEventKind::PublicMessage)?;
+        let gate = case.root.join("pause");
+        let trace = case.root.join("transport");
+        std::fs::write(&gate, b"pause")?;
+        let mut session = open_attach_with(
+            case.project,
+            &case.root.join("home"),
+            &[
+                (
+                    "HOH_DEBUG_TUI_TRANSPORT",
+                    trace.to_str().ok_or("trace path")?,
+                ),
+                ("HOH_DEBUG_TUI_LINK_GATE", gate.to_str().ok_or("gate path")?),
+                ("HOH_DEBUG_TUI_DROP_AFTER_SEQ", &(h + 1).to_string()),
+            ],
+        )?;
+        stream(&case.wait(|t| t.iter().any(|s| s == "stable"))?, h);
+        session.pty.send("草稿".as_bytes())?;
+        let first = case.append("R", "drop", 1, ProducedEventKind::PublicMessage)?;
+        assert_eq!(first, h + 1);
+        pty::screen_until(&session.pty, 30, 100, WAIT, |s| {
+            s.contains("草稿") && s.contains("tx-drop-0") && s.contains("stale")
+        })?;
+        let top = case.append("R", "backlog", 1008, ProducedEventKind::PublicMessage)?;
+        std::fs::remove_file(&gate)?;
+        let after = case.wait(|t| t.iter().filter(|s| *s == "stable").count() >= 2)?;
+        let cursors = after
+            .iter()
+            .filter_map(|s| s.strip_prefix("GET /v1/events?run_id=R&after="))
+            .map(str::parse::<i64>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(cursors, [h, h, top]);
+        assert_eq!(after.iter().filter(|s| *s == "GET /v1/runs/R").count(), 2);
+        let shown = pty::screen_until(&session.pty, 30, 100, WAIT, |s| {
+            s.contains("tx-backlog-1007") && !s.contains("stale")
+        })?;
+        assert!(shown.contains("草稿"));
+        assert_eq!(shown.matches("tx-backlog-1007").count(), 1);
+        assert_eq!(session.detach()?, Some(0));
+        Ok(())
+    })
 }

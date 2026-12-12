@@ -228,13 +228,27 @@ pub(crate) fn exchange(
     path: &str,
     extra: &[(&str, &str)],
 ) -> std::io::Result<Exchange> {
-    crate::connection::admit(host)?;
+    let deadline = Instant::now() + WAIT;
+    let page = crate::connection::page(host, deadline)?;
     let mut stream = connect(host, WAIT)?;
     stream.write_all(&request(host, method, path, None, None, extra))?;
     let mut reader = BufReader::new(stream);
     let head = head(&mut reader)?;
     crate::connection::answered(host, head.status);
-    let body = read_body(&mut reader, head.chunked, head.length)?;
+    let body = if let Some(page) = page {
+        let data = read_body(
+            &mut ByDeadline {
+                reader: &mut reader,
+                deadline,
+            },
+            head.chunked,
+            head.length,
+        )?;
+        page.validate(head.status)?;
+        data
+    } else {
+        read_body(&mut reader, head.chunked, head.length)?
+    };
     Ok(Exchange {
         status: head.status,
         headers: head.headers,
@@ -244,21 +258,10 @@ pub(crate) fn exchange(
 
 /// The next chunk of a chunked body; empty at its end.
 fn chunk(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
-    chunk_within(reader, usize::MAX)
-}
-
-/// [`chunk`], refusing (`InvalidData`) a chunk above `max` bytes before reading it.
-fn chunk_within(reader: &mut impl BufRead, max: usize) -> std::io::Result<Vec<u8>> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16)
         .map_err(|_| std::io::Error::other("an unreadable chunk size"))?;
-    if size > max {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("a chunk of {size} bytes, above {max}"),
-        ));
-    }
     let mut data = vec![0; size];
     reader.read_exact(&mut data)?;
     let mut end = [0; 2];
@@ -344,16 +347,58 @@ pub fn call(
     path: &str,
     body: Option<&[u8]>,
 ) -> std::io::Result<Reply> {
-    crate::connection::admit(host)?;
-    let mut stream = connect(host, WAIT)?;
+    request_until(host, method, path, body, Instant::now() + WAIT)
+}
+
+fn request_until(
+    host: &HostInfo,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    deadline: Instant,
+) -> std::io::Result<Reply> {
+    let page = if method == "GET" {
+        crate::connection::page(host, deadline)?
+    } else {
+        crate::connection::admit(host)?;
+        None
+    };
+    let mut stream = connect(
+        host,
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1)),
+    )?;
     if method == "GET" {
         transport(&format!("GET {path}"));
     }
     stream.write_all(&request(host, method, path, body, None, &[]))?;
     let mut reader = BufReader::new(stream);
-    let head = head(&mut reader)?;
+    let mut bounded = ByDeadline {
+        reader: &mut reader,
+        deadline,
+    };
+    let reader: &mut dyn BufRead = if page.is_some() || path.contains("/events?") {
+        &mut bounded
+    } else {
+        bounded.reader
+    };
+    let mut source = reader;
+    let head = head(&mut source)?;
     crate::connection::answered(host, head.status);
-    let body = read_body(&mut reader, head.chunked, head.length)?;
+    let body = read_body(&mut source, head.chunked, head.length)?;
+    if let Some(page) = page {
+        page.validate(head.status)?;
+    }
+    #[cfg(debug_assertions)]
+    if method == "GET"
+        && head.status == 200
+        && std::env::var_os("HOH_DEBUG_TUI_TRANSPORT").is_some()
+        && let Ok(doc) = serde_json::from_slice::<Value>(&body)
+        && let Some(items) = doc["items"].as_array()
+    {
+        transport(&format!("page {} {}", items.len(), body.len()));
+    }
     Ok(Reply {
         status: head.status,
         body,
@@ -1323,34 +1368,53 @@ pub fn inputs_page(
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct RunsPage {
+    pub(crate) items: Vec<Value>,
+    pub(crate) cursor: Option<String>,
+}
+
+pub(crate) fn runs_page(host: &HostInfo, cursor: Option<&str>) -> Result<RunsPage, Failure> {
+    let path = match cursor {
+        Some(cursor) => format!("/v1/runs?limit=500&cursor={}", encode(cursor)),
+        None => "/v1/runs?limit=500".to_owned(),
+    };
+    let page = match call(host, "GET", &path, None) {
+        Ok(reply) if reply.status == 200 => reply.json(),
+        Ok(reply) => {
+            return Err(Failure::unreachable(format!(
+                "the host answered {}",
+                reply.status
+            )));
+        }
+        Err(e) => {
+            return Err(Failure::unreachable(format!(
+                "the host did not answer: {e}"
+            )));
+        }
+    };
+
+    let next = page["next_cursor"]
+        .as_str()
+        .filter(|c| Some(*c) != cursor)
+        .map(str::to_owned);
+    Ok(RunsPage {
+        items: page["items"].as_array().cloned().unwrap_or_default(),
+        cursor: next,
+    })
+}
+
 /// Every run of the host (listRuns, every page; ADR-021 decision 6), newest first: one not ended on a later page counts
 /// as much as one on the first (M2T06R-05).
 pub fn runs(host: &HostInfo) -> Result<Vec<Value>, Failure> {
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let path = match &cursor {
-            Some(cursor) => format!("/v1/runs?limit=500&cursor={}", encode(cursor)),
-            None => "/v1/runs?limit=500".to_owned(),
-        };
-        let page = match call(host, "GET", &path, None) {
-            Ok(reply) if reply.status == 200 => reply.json(),
-            Ok(reply) => {
-                return Err(Failure::unreachable(format!(
-                    "the host answered {}",
-                    reply.status
-                )));
-            }
-            Err(e) => {
-                return Err(Failure::unreachable(format!(
-                    "the host did not answer: {e}"
-                )));
-            }
-        };
-        all.extend(page["items"].as_array().into_iter().flatten().cloned());
-        match page["next_cursor"].as_str() {
-            Some(next) if Some(next) != cursor.as_deref() => cursor = Some(next.to_owned()),
-            _ => return Ok(all),
+        let page = runs_page(host, cursor.as_deref())?;
+        all.extend(page.items);
+        cursor = page.cursor;
+        if cursor.is_none() {
+            return Ok(all);
         }
     }
 }
@@ -1452,18 +1516,10 @@ fn debug_sse_last_event_id() -> Option<i64> {
     None
 }
 
-/// The host's replay batch bound (crates/hoh-app/src/host/http.rs `MAX_SSE_BYTES`): a re-read frame longer than it is
-/// refused, never buffered further (M4-T05 S5a DC-T05S5A-MEM revision 2, R2-6 c).
-const REPLAY_FRAME_BYTES: usize = 1 << 20;
-
-/// Reads the committed events `seqs` (increasing) again (M4-T05 S5a DC-T05S5A-MEM MEM-3, S5AMEM-R-100/R-101): one
-/// events stream of `run_id` (the project's scope for None) after the first seq - 1, with no debug `Last-Event-ID`.
-/// Each needed event is handed to `take` in seq order; the frames of other seqs are skipped and not kept. It ends when
-/// every seq is read; an event past the next needed seq, or `: upto H` with H at or past it, is `NotFound`; nothing
-/// by `deadline` is `Timeout`; a stream that ends or fails is `Transport`; a frame above the host's replay batch is
-/// `UnexpectedResponse`. The deadline bounds every blocking read (the head, each chunk's size line and body) and is
-/// checked again before each event is handed over (DC-T05S5A-COPY C6): bytes that trickle in end it as `Timeout`.
-pub(crate) fn replay_seqs(
+/// R7: re-read only the selected committed Events. A range is exclusive on
+/// both sides and is pinned at the requested identity, even on sparse Runs.
+/// Every read shares the original body job's absolute deadline.
+pub(crate) fn exact_events(
     host: &HostInfo,
     run_id: Option<&str>,
     seqs: &[u64],
@@ -1471,68 +1527,50 @@ pub(crate) fn replay_seqs(
     take: &mut dyn FnMut(&Value) -> Result<(), crate::block_cache::ReaderError>,
 ) -> Result<(), crate::block_cache::ReaderError> {
     use crate::block_cache::{ReaderError, ReaderErrorKind};
-    let Some(&first) = seqs.first() else {
-        return Ok(());
-    };
-    let error = |kind, detail: String| ReaderError { kind, detail };
-    let after = i64::try_from(first.saturating_sub(1)).map_err(|_| {
-        error(
-            ReaderErrorKind::UnexpectedResponse,
-            format!("event {first} is past the stream's cursor"),
-        )
-    })?;
-    let wait = deadline.saturating_duration_since(Instant::now()).min(WAIT);
-    let mut events = match Events::open_with(host, run_id, after, None, wait, Some(deadline)) {
-        Ok(events) => events,
-        Err(OpenFailure::Io(e)) => return Err(crate::artifact::fail_io(e).reader()),
-        Err(OpenFailure::Status { status, body }) => {
-            return Err(crate::artifact::failure_status(status, &body, false).reader());
+    let route = run_id.map_or_else(
+        || "/v1/project/events".to_owned(),
+        |run| format!("/v1/runs/{}/events", encode(run)),
+    );
+    for &seq in seqs {
+        let fail = |kind| ReaderError {
+            kind,
+            detail: format!("event {seq} on the exact page"),
+        };
+        if seq == 0 || seq > i64::MAX as u64 {
+            return Err(fail(ReaderErrorKind::UnexpectedResponse));
         }
-    };
-    events.limit = Some(REPLAY_FRAME_BYTES);
-    let missing = |seq: u64| {
-        error(
-            ReaderErrorKind::NotFound,
-            format!("event {seq} is not in the replay"),
-        )
-    };
-    let late = |want: u64| {
-        error(
-            ReaderErrorKind::Timeout,
-            format!("event {want} did not come within the read's deadline"),
-        )
-    };
-    let mut next = 0;
-    while let Some(&want) = seqs.get(next) {
+        let mut path = format!("{route}?limit=1&watermark={seq}&after_seq={}", seq - 1);
+        if seq < i64::MAX as u64 {
+            path.push_str(&format!("&before_seq={}", seq + 1));
+        }
         if Instant::now() >= deadline {
-            return Err(late(want));
+            return Err(fail(ReaderErrorKind::Timeout));
         }
-        match events.next_frame() {
-            Ok(Some(Frame::Event(event))) => match event["seq"].as_u64() {
-                Some(seq) if seq < want => {}
-                Some(seq) if seq == want => {
-                    if Instant::now() >= deadline {
-                        return Err(late(want));
-                    }
-                    take(&event)?;
-                    next += 1;
-                }
-                _ => return Err(missing(want)),
-            },
-            Ok(Some(Frame::Upto(upto))) => {
-                if u64::try_from(upto).is_ok_and(|upto| upto >= want) {
-                    return Err(missing(want));
-                }
-            }
-            Ok(None) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                return Err(error(ReaderErrorKind::UnexpectedResponse, e.to_string()));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(late(want)),
-            Err(e) => {
-                return Err(error(ReaderErrorKind::Transport, e.to_string()));
-            }
+        let reply = request_until(host, "GET", &path, None, deadline)
+            .map_err(|e| crate::artifact::fail_io(e).reader())?;
+        if reply.status != 200 {
+            return Err(crate::artifact::failure_status(reply.status, &reply.body, false).reader());
         }
+        let page = reply.json();
+        if page["watermark"] != seq
+            || !page["next_cursor"].is_null()
+            || (reply.body.len() > 256 * 1024 && page["oversize"] != true)
+        {
+            return Err(fail(ReaderErrorKind::UnexpectedResponse));
+        }
+        let items = page["items"]
+            .as_array()
+            .ok_or_else(|| fail(ReaderErrorKind::UnexpectedResponse))?;
+        let [event] = items.as_slice() else {
+            return Err(fail(ReaderErrorKind::NotFound));
+        };
+        if event["seq"] != seq || event["run_id"].as_str() != run_id {
+            return Err(fail(ReaderErrorKind::NotFound));
+        }
+        if Instant::now() >= deadline {
+            return Err(fail(ReaderErrorKind::Timeout));
+        }
+        take(event)?;
     }
     Ok(())
 }
@@ -1556,11 +1594,6 @@ pub enum Frame {
 pub struct Events {
     reader: BufReader<UnixStream>,
     pending: Vec<u8>,
-    /// The most bytes one frame may take (a re-read's stream, [`replay_seqs`]); none for the shell's own stream.
-    limit: Option<usize>,
-    /// When every read of a re-read's stream ends (C6): a read past it is `TimedOut`, never `Ok(None)`; none for the
-    /// shell's own stream.
-    deadline: Option<Instant>,
 }
 
 impl Events {
@@ -1575,24 +1608,22 @@ impl Events {
         run_id: Option<&str>,
         after: i64,
     ) -> Result<Events, StreamOpenError> {
-        Self::open_with(host, run_id, after, debug_sse_last_event_id(), WAIT, None).map_err(
-            |failure| match failure {
+        Self::open_with(host, run_id, after, debug_sse_last_event_id(), WAIT).map_err(|failure| {
+            match failure {
                 OpenFailure::Io(e) => StreamOpenError::io(e),
                 OpenFailure::Status { status, body } => parse_stream_open(status, &body),
-            },
-        )
+            }
+        })
     }
 
     /// Opens `/v1/events` of `run_id` (the project's for None) after `after`, sending `last_event_id` when given and
-    /// waiting at most `head_wait` for the response head. With a `deadline` every read of the stream, its head and a
-    /// refusal's body included, ends by it ([`ByDeadline`]).
+    /// waiting at most `head_wait` for the response head.
     fn open_with(
         host: &HostInfo,
         run_id: Option<&str>,
         after: i64,
         last_event_id: Option<i64>,
         head_wait: Duration,
-        deadline: Option<Instant>,
     ) -> Result<Events, OpenFailure> {
         crate::connection::admit(host).map_err(OpenFailure::Io)?;
         let mut stream = connect(host, Duration::from_secs(1)).map_err(OpenFailure::Io)?;
@@ -1611,28 +1642,10 @@ impl Events {
             .set_read_timeout(Some(head_wait.max(Duration::from_millis(1))))
             .map_err(OpenFailure::Io)?;
         let mut reader = BufReader::new(stream);
-        // The head within `head_wait` as before, and within the deadline.
-        let head = match deadline {
-            Some(deadline) => head(&mut ByDeadline {
-                reader: &mut reader,
-                deadline: deadline.min(Instant::now() + head_wait),
-            }),
-            None => head(&mut reader),
-        }
-        .map_err(OpenFailure::Io)?;
+        let head = head(&mut reader).map_err(OpenFailure::Io)?;
         crate::connection::answered(host, head.status);
         if head.status != 200 {
-            let body = match deadline {
-                Some(deadline) => refusal_body(
-                    &mut ByDeadline {
-                        reader: &mut reader,
-                        deadline,
-                    },
-                    &head,
-                ),
-                None => refusal_body(&mut reader, &head),
-            }
-            .map_err(OpenFailure::Io)?;
+            let body = refusal_body(&mut reader, &head).map_err(OpenFailure::Io)?;
             return Err(OpenFailure::Status {
                 status: head.status,
                 body,
@@ -1645,8 +1658,6 @@ impl Events {
         Ok(Events {
             reader,
             pending: Vec::new(),
-            limit: None,
-            deadline,
         })
     }
 
@@ -1669,16 +1680,12 @@ impl Events {
     pub fn next_frame(&mut self) -> std::io::Result<Option<Frame>> {
         loop {
             if let Some(end) = self.pending.windows(2).position(|w| w == b"\n\n") {
-                // A frame above the bound is refused even when it came in chunks each within it.
-                if let Some(limit) = self.limit
-                    && end + 2 > limit
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("an event frame above {limit} bytes"),
-                    ));
-                }
                 let block: Vec<u8> = self.pending.drain(..end + 2).collect();
+                // A single oversize frame is delivered intact. Do not keep its allocation
+                // for the lifetime of this subscription.
+                if self.pending.capacity() > 256 * 1024 && self.pending.len() < 64 * 1024 {
+                    self.pending.shrink_to_fit();
+                }
                 let text = String::from_utf8_lossy(&block);
                 let data: String = text
                     .lines()
@@ -1710,26 +1717,7 @@ impl Events {
                     }
                 };
             }
-            if let Some(limit) = self.limit
-                && self.pending.len() > limit
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("an event frame above {limit} bytes"),
-                ));
-            }
-            let max = self.limit.unwrap_or(usize::MAX);
-            let read = match self.deadline {
-                Some(deadline) => chunk_within(
-                    &mut ByDeadline {
-                        reader: &mut self.reader,
-                        deadline,
-                    },
-                    max,
-                ),
-                None => chunk_within(&mut self.reader, max),
-            };
-            match read {
+            match chunk(&mut self.reader) {
                 Ok(data) if data.is_empty() => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -1737,19 +1725,12 @@ impl Events {
                     ));
                 }
                 Ok(data) => self.pending.extend_from_slice(&data),
-                // A re-read's stream past its deadline ends: a chunk cut by the timeout cannot be read on (C6).
                 Err(e)
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
-                    if self.deadline.is_some() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "the read's deadline passed",
-                        ));
-                    }
                     return Ok(None);
                 }
                 Err(e) => return Err(e),
@@ -1980,10 +1961,8 @@ pub(crate) mod tests {
         }
         let (reader, _theirs) = fed(&body, true)?;
         let mut events = Events {
-            limit: None,
             reader,
             pending: Vec::new(),
-            deadline: None,
         };
         assert_eq!(events.next_frame()?, Some(Frame::Event(json!({"seq": 5}))));
         assert_eq!(events.next_frame()?, Some(Frame::Upto(111)));
@@ -2010,10 +1989,8 @@ pub(crate) mod tests {
         }
         let (reader, theirs) = fed(&body, true)?;
         let mut events = Events {
-            limit: None,
             reader,
             pending: Vec::new(),
-            deadline: None,
         };
         assert_eq!(events.next()?, Some(json!({"seq": 3})));
         assert_eq!(events.next()?, Some(json!({"seq": 4})));
@@ -2042,10 +2019,8 @@ pub(crate) mod tests {
         }
         let (reader, _theirs) = fed(&body, true)?;
         let mut events = Events {
-            limit: None,
             reader,
             pending: Vec::new(),
-            deadline: None,
         };
         assert_eq!(events.next()?, Some(json!({"seq": 6})));
         let error = events
@@ -2874,8 +2849,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// An event stream of the test's own: it writes down the request head it reads, answers with `frames` as one
-    /// chunked SSE body, and keeps the stream open (silent) until the test ends.
+    /// An Event page peer of the test's own: it writes down the request head it reads, answers with `frames` as one
+    /// chunked JSON body, and keeps the stream open (silent) until the test ends.
     struct Replayer {
         _dir: tempfile::TempDir,
         socket: PathBuf,
@@ -2895,10 +2870,7 @@ pub(crate) mod tests {
             let head = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (head_in, stop_in) = (head.clone(), stop.clone());
-            let mut body = Vec::new();
-            for frame in frames {
-                body.extend_from_slice(format!("{:x}\r\n{frame}\r\n", frame.len()).as_bytes());
-            }
+            let frames = frames.to_vec();
             let thread = std::thread::spawn(move || {
                 let mut held = Vec::new();
                 while !stop_in.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2917,10 +2889,46 @@ pub(crate) mod tests {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                                 String::from_utf8_lossy(&buf).into_owned();
-                            let _ = stream.write_all(
-                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
-                            );
-                            let _ = stream.write_all(&body);
+                            let line = String::from_utf8_lossy(&buf);
+                            let h = line
+                                .split("watermark=")
+                                .nth(1)
+                                .and_then(|s| s.split('&').next())
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(5);
+                            let mut items = Vec::new();
+                            let mut silent = frames.is_empty();
+                            for frame in &frames {
+                                if let Some(mark) = frame.strip_prefix(": upto ") {
+                                    silent = mark.trim().parse::<u64>().is_ok_and(|n| n < h);
+                                }
+                                if let Some(data) =
+                                    frame.lines().find_map(|line| line.strip_prefix("data: "))
+                                    && let Ok(mut v) = serde_json::from_str::<Value>(data)
+                                    && v["seq"] == h
+                                {
+                                    if line.starts_with("GET /v1/project/") {
+                                        v["run_id"] = Value::Null;
+                                    }
+                                    items.push(v);
+                                }
+                            }
+                            let _=stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
+                            if !silent {
+                                let mut body =
+                                    json!({"items":items,"watermark":h,"next_cursor":null})
+                                        .to_string();
+                                if frames.iter().map(String::len).sum::<usize>() > 256 * 1024 {
+                                    body.push_str(&" ".repeat(256 * 1024));
+                                }
+                                let chunk = body.len().div_ceil(frames.len().max(1));
+                                for part in body.as_bytes().chunks(chunk) {
+                                    let _ = write!(stream, "{:x}\r\n", part.len());
+                                    let _ = stream.write_all(part);
+                                    let _ = stream.write_all(b"\r\n");
+                                }
+                                let _ = stream.write_all(b"0\r\n\r\n");
+                            }
                             held.push(stream);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2976,12 +2984,18 @@ pub(crate) mod tests {
         // project's scope for a run-less event), its own seq taken and the others skipped, and no debug
         // `Last-Event-ID` (the host would answer 409 when it disagrees with `after`).
         for (run, path) in [
-            (Some("R"), "GET /v1/events?run_id=R&after=4 HTTP/1.1"),
-            (None, "GET /v1/events?after=4 HTTP/1.1"),
+            (
+                Some("R"),
+                "GET /v1/runs/R/events?limit=1&watermark=5&after_seq=4&before_seq=6 HTTP/1.1",
+            ),
+            (
+                None,
+                "GET /v1/project/events?limit=1&watermark=5&after_seq=4&before_seq=6 HTTP/1.1",
+            ),
         ] {
             let stub = Replayer::start(&[sse_event(5, "five"), sse_event(6, "six")])?;
             let mut taken = Vec::new();
-            let result = replay_seqs(
+            let result = exact_events(
                 &stub.host(),
                 run,
                 &[5],
@@ -3013,7 +3027,7 @@ pub(crate) mod tests {
         // S5AMEM-R-108 (c): one frame longer than the host's replay batch (1 MiB) is refused as UnexpectedResponse,
         // never buffered further, whether it comes as one chunk or as two chunks each within the bound.
         use crate::block_cache::ReaderErrorKind;
-        let frame = sse_event(5, &"x".repeat(REPLAY_FRAME_BYTES + 1024));
+        let frame = sse_event(5, &"x".repeat((1 << 20) + 1024));
         let half = frame.len() / 2;
         for (case, frames) in [
             ("one chunk", vec![frame.clone()]),
@@ -3024,7 +3038,7 @@ pub(crate) mod tests {
         ] {
             let stub = Replayer::start(&frames)?;
             let mut taken = 0;
-            let result = replay_seqs(
+            let result = exact_events(
                 &stub.host(),
                 Some("R"),
                 &[5],
@@ -3071,7 +3085,7 @@ pub(crate) mod tests {
         for (case, frames, want) in cases {
             let stub = Replayer::start(&frames)?;
             let started = Instant::now();
-            let result = replay_seqs(
+            let result = exact_events(
                 &stub.host(),
                 Some("R"),
                 &[5],
@@ -3153,7 +3167,7 @@ pub(crate) mod tests {
         };
         let (result, elapsed) = within(Duration::from_secs(10), move || {
             let before = Instant::now();
-            let result = replay_seqs(
+            let result = exact_events(
                 &host,
                 None,
                 &[5],
@@ -3220,7 +3234,7 @@ pub(crate) mod tests {
         let (result, elapsed, delivered) = within(Duration::from_secs(5), move || {
             let before = Instant::now();
             let mut delivered = 0;
-            let answer = replay_seqs(
+            let answer = exact_events(
                 &host,
                 None,
                 &[5],
@@ -3255,7 +3269,7 @@ pub(crate) mod tests {
         let host = stub.host();
         let (result, elapsed) = within(Duration::from_secs(10), move || {
             let before = Instant::now();
-            let result = replay_seqs(
+            let result = exact_events(
                 &host,
                 Some("R"),
                 &[5],
@@ -3280,7 +3294,7 @@ pub(crate) mod tests {
             sse_event(7, "seven"),
         ])?;
         let mut taken = Vec::new();
-        let result = replay_seqs(
+        let result = exact_events(
             &stub.host(),
             Some("R"),
             &[5, 7],

@@ -77,8 +77,8 @@ pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
 }
 
 /// The product's sources from the host the shell's connection found last (stopped while it is stale, M4-T05 S5a-2):
-/// `GET /v1/artifacts/{artifact_id}` with one byte Range ([`get_range`]), `GET /v1/events` read again by seq
-/// ([`crate::client::replay_seqs`], within the client's `WAIT`) and the tasks route.
+/// `GET /v1/artifacts/{artifact_id}` with one byte Range ([`get_range`]), exact Event pages read by seq
+/// ([`crate::client::exact_events`], within the client's `WAIT`) and the tasks route.
 #[derive(Debug)]
 pub(crate) struct HostFetch(pub(crate) Arc<crate::connection::Connection>);
 
@@ -118,7 +118,7 @@ impl SegmentFetch for AtHost {
         take: &mut dyn FnMut(&Value) -> Result<(), ReaderError>,
     ) -> Result<(), ReaderError> {
         let deadline = std::time::Instant::now() + crate::client::WAIT;
-        crate::client::replay_seqs(&self.0, run_id, seqs, deadline, take)
+        crate::client::exact_events(&self.0, run_id, seqs, deadline, take)
     }
 
     fn task_row(&self, run_id: &str, task_id: &str) -> Result<String, ReaderError> {
@@ -487,7 +487,7 @@ fn replayed_text(block_id: &str, inline: &InlineRef, event: &Value) -> Result<St
     Ok(text)
 }
 
-/// The text of the inline pieces `inlines` (one block's) read again: one events stream per Run they name, each read
+/// The text of the inline pieces `inlines` (one block's) read again: exact Event pages for the Run they name, each read
 /// forward from its first seq, every part checked (MEM-3). A task row is read from the tasks route: as it is now for a
 /// copy (lead ruling Q8), the row the block resolved for a page (`strict`).
 fn read_inlines(

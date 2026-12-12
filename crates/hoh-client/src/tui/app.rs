@@ -1617,6 +1617,7 @@ struct Attached {
     input_paging: InputPaging,
     /// The event stream that had been up is down. The editor is not touched.
     stale: bool,
+    catching_up: bool,
     /// The reader has an open stream.
     stream_up: bool,
     /// That open stream's host said `: upto H`: every event of this run up to its reconnect
@@ -1712,6 +1713,9 @@ struct Search {
 
 #[derive(Debug)]
 pub struct App {
+    pub(super) pages: super::pages::Reads,
+    runs_next: Option<String>,
+    pub(super) more_runs: bool,
     /// The style set (NO_COLOR, read once at client start) and `ui.icons` (ADR-041 decision 80).
     look: super::style::Look,
     keymap: crate::keymap::Keymap,
@@ -1899,6 +1903,9 @@ impl App {
             .into_iter()
             .collect();
         App {
+            pages: Default::default(),
+            runs_next: None,
+            more_runs: false,
             look: super::style::Look::default(),
             keymap: super::actions::default_keymap(),
             configuration_error: None,
@@ -2061,6 +2068,56 @@ impl App {
             }
             _ => mode.to_owned(),
         }
+    }
+
+    /// Replace the transcript only after the full, pinned bootstrap has arrived. Neither
+    /// a failed read nor a generation change clears the editor or its local exchanges.
+    pub(super) fn install_window(&mut self, window: super::feed::Window) {
+        let super::feed::Window {
+            events,
+            mode,
+            inputs,
+            snapshot,
+        } = window;
+        let Some(run) = self.run.as_mut().filter(|r| snapshot["run_id"] == r.run_id) else {
+            return;
+        };
+        let run_id = run.run_id.clone();
+        let h = snapshot["watermark"].as_i64().unwrap_or_default();
+        if run.last != 0 {
+            run.events = 0;
+            run.last = 0;
+            run.folded = super::fold::Projection::default();
+            run.input_paging = InputPaging::default();
+            run.attempts.clear();
+            run.task_roles.clear();
+            self.messages.clear();
+            self.reset_blocks();
+        }
+        self.mark_stale();
+        if let Some(run) = self.run.as_mut() {
+            run.catching_up = true;
+        }
+        for event in events {
+            self.timeline_fact(&event);
+            self.event(&event);
+        }
+        self.projection(&snapshot);
+        if let Some(label) = snapshot["projection"]["label"].as_str() {
+            self.relabel(label);
+        }
+        if let Some(run) = self.run.as_mut() {
+            run.pending_mode = mode
+                .as_ref()
+                .filter(|m| m["kind"] == "run.mode_change_pending")
+                .and_then(|m| m["payload"]["to"].as_str())
+                .map(str::to_owned);
+        }
+        if let Some((limit, page)) = inputs {
+            self.apply_inputs_first_page(&run_id, h, limit, &page);
+        }
+        self.tracking(&snapshot["projection"]["degraded_tracking"]);
+        self.proof_held(&snapshot["projection"]["proof_held"]);
     }
 
     pub fn projection(&mut self, value: &Value) {
@@ -2237,6 +2294,7 @@ impl App {
     /// The stream that had been up is down. The draft stays in the editor.
     pub fn mark_stale(&mut self) {
         if let Some(run) = self.run.as_mut() {
+            run.catching_up = false;
             run.stale = true;
             run.stream_up = false;
             run.caught = false;
@@ -2269,6 +2327,7 @@ impl App {
             return false;
         };
         if run.stale && run.stream_up && run.caught {
+            run.catching_up = false;
             run.stale = false;
             return true;
         }
@@ -2295,6 +2354,7 @@ impl App {
 
     /// Bind the shell to run `run_id`, shown as `label`.
     pub fn attach(&mut self, run_id: &str, label: &str) {
+        self.pages = Default::default();
         self.run = Some(Attached {
             snapshot: Value::Null,
             mode: self.mode.clone(),
@@ -2308,6 +2368,7 @@ impl App {
             folded: super::fold::Projection::default(),
             input_paging: InputPaging::default(),
             stale: false,
+            catching_up: false,
             stream_up: false,
             caught: false,
             refresh_pending: false,
@@ -2349,7 +2410,30 @@ impl App {
         self.pop_layer(Layer::BlockSearch);
     }
 
-    /// The project's runs as list_runs gives them (every page): listed those not ended first, each group newest first.
+    pub(super) fn runs_cursor(&self) -> Option<String> {
+        self.runs_next.clone()
+    }
+
+    pub(super) fn list_page(&mut self, page: crate::client::RunsPage, append: bool) {
+        self.runs_next = page.cursor;
+        if append {
+            for run in page.items.iter().map(Listed::of) {
+                if self.runs.iter().any(|r| r.run_id == run.run_id) {
+                    continue;
+                }
+                if let Some(picker) = self.picker.as_mut()
+                    && !run.ended()
+                {
+                    picker.runs.push(run.clone());
+                }
+                self.runs.push(run);
+            }
+        } else {
+            self.list(&page.items);
+        }
+    }
+
+    /// The project's runs as list_runs gives them: listed those not ended first, each group newest first.
     pub fn list(&mut self, items: &[Value]) {
         let mut runs: Vec<Listed> = items.iter().map(Listed::of).collect();
         runs.sort_by(|a, b| {
@@ -2395,7 +2479,10 @@ impl App {
     fn open_picker(&mut self, leaves: bool, exchange_id: Option<String>) -> bool {
         let runs: Vec<Listed> = self.runs.iter().filter(|r| !r.ended()).cloned().collect();
         if runs.is_empty() {
-            return false;
+            if self.runs_next.is_none() {
+                return false;
+            }
+            self.more_runs = true;
         }
         self.picker = Some(Picker {
             runs,
@@ -4561,6 +4648,9 @@ impl App {
         match key.code {
             KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
             KeyCode::Down => {
+                if picker.selected + 1 >= picker.runs.len() && self.runs_next.is_some() {
+                    self.more_runs = true;
+                }
                 picker.selected = (picker.selected + 1).min(picker.runs.len().saturating_sub(1));
             }
             KeyCode::Enter => {
@@ -6702,6 +6792,8 @@ impl App {
                     spans.push(Span::raw(format!(" {dot} ")));
                     let word = if self.auth.is_some() {
                         "认证失效 stale"
+                    } else if run.catching_up {
+                        "载入中"
                     } else {
                         "stale"
                     };

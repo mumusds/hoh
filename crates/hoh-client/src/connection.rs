@@ -12,7 +12,7 @@
 use crate::client::{Failure, HostInfo};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 /// Why a request was not sent: its connection is stale. The error the transport returns carries it.
 #[derive(Debug)]
@@ -45,12 +45,16 @@ pub(crate) fn stale_failure(error: &std::io::Error) -> Failure {
 pub(crate) struct Connection {
     project: PathBuf,
     state: Mutex<State>,
+    available: Condvar,
 }
 
 #[derive(Debug)]
 struct State {
     host: HostInfo,
     refused: Option<String>,
+    generation: u64,
+    active: usize,
+    peak: usize,
 }
 
 impl State {
@@ -83,9 +87,13 @@ impl Connection {
     pub(crate) fn open(project: &Path, host: HostInfo) -> Arc<Connection> {
         let connection = Arc::new(Connection {
             project: project.to_path_buf(),
+            available: Condvar::new(),
             state: Mutex::new(State {
                 host,
                 refused: None,
+                generation: 1,
+                active: 0,
+                peak: 0,
             }),
         });
         let mut open = lock(&OPEN);
@@ -138,7 +146,9 @@ impl Connection {
         let (found, taken) = result?;
         let mut state = lock(&self.state);
         state.host = found;
+        state.generation += 1;
         state.refused = None;
+        self.available.notify_all();
         Ok(taken)
     }
 }
@@ -166,7 +176,90 @@ pub(crate) fn answered(host: &HostInfo, status: u16) {
     for connection in open_connections() {
         let mut state = lock(&connection.state);
         if state.refused.is_none() && state.holds(host) {
+            state.generation += 1;
+            connection.available.notify_all();
             state.refused = Some("host 答 403 FORBIDDEN".to_owned());
         }
+    }
+}
+
+/// One wire request, from before connect through the last byte. A cancelled UI read
+/// keeps its slot until the outstanding HTTP operation actually finishes. The long
+/// lived SSE subscription and command POSTs do not acquire a page slot.
+pub(crate) struct Page {
+    connection: Arc<Connection>,
+    generation: u64,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        let mut state = lock(&self.connection.state);
+        state.active -= 1;
+        self.connection.available.notify_one();
+    }
+}
+
+fn retired() -> std::io::Error {
+    std::io::Error::other(Stale("连接已更改".to_owned()))
+}
+
+impl Page {
+    pub(crate) fn validate(&self, status: u16) -> std::io::Result<()> {
+        if status != 403 && self.generation != self.connection.generation() {
+            return Err(retired());
+        }
+        Ok(())
+    }
+}
+
+impl Connection {
+    pub(crate) fn generation(&self) -> u64 {
+        lock(&self.state).generation
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn page_counts(&self) -> (usize, usize) {
+        let state = lock(&self.state);
+        (state.active, state.peak)
+    }
+}
+
+/// All TUI GET transports meet here, including artifact Range and Timeline detail.
+/// Outside a shell there is no registered Connection and CLI semantics are unchanged.
+pub(crate) fn page(host: &HostInfo, deadline: std::time::Instant) -> std::io::Result<Option<Page>> {
+    admit(host)?;
+    let Some(connection) = open_connections()
+        .into_iter()
+        .find(|c| lock(&c.state).holds(host))
+    else {
+        return Ok(None);
+    };
+    let mut state = lock(&connection.state);
+    let generation = state.generation;
+    loop {
+        if generation != state.generation
+            || !state.holds(host)
+            || (state.refused.is_some() && !RECONNECTING.with(Cell::get))
+        {
+            return Err(retired());
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        if state.active < 2 {
+            state.active += 1;
+            state.peak = state.peak.max(state.active);
+            drop(state);
+            return Ok(Some(Page {
+                connection,
+                generation,
+            }));
+        }
+        state = connection
+            .available
+            .wait_timeout(state, left)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
     }
 }

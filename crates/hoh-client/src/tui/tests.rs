@@ -2265,7 +2265,7 @@ fn an_event_the_link_cannot_read_is_said_with_its_id_and_nothing_after_it_is_fol
             token: "t".to_owned(),
         },
     );
-    let link = conn.link("R");
+    let link = conn.resume("R", false, 5);
     let mut app = app_in(dir.path());
     app.attach("R", "RUNNING");
     let said = |app: &App| {
@@ -5885,6 +5885,7 @@ fn s3_m4t02s3_102_attach_loads_first_page_only() {
     app.attach("R-1", "RUNNING");
     app.projection(&run);
     super::load_inputs_history(&mut app, &conn, &run);
+    super::pages::drain(&mut app, &conn);
 
     stop.store(true, Ordering::SeqCst);
     handle.join().expect("server join");
@@ -5920,6 +5921,7 @@ fn s3_m4t02s3_102_mismatched_watermark_page_is_ignored() {
     app.attach("R-1", "RUNNING");
     app.projection(&run);
     super::load_inputs_history(&mut app, &conn, &run);
+    super::pages::drain(&mut app, &conn);
 
     stop.store(true, Ordering::SeqCst);
     handle.join().expect("server join");
@@ -5988,9 +5990,11 @@ fn s3_m4t02s3_102_scroll_loads_next_page_and_refresh_loads_first_page_only() {
     app.attach("R-1", "RUNNING");
     app.projection(&run_h10);
     super::load_inputs_history(&mut app, &conn, &run_h10);
+    super::pages::drain(&mut app, &conn);
 
     // Same-H refresh keeps scrolled state without extra request.
     super::load_inputs_history(&mut app, &conn, &run_h10);
+    super::pages::drain(&mut app, &conn);
     assert_eq!(seen.lock().expect("seen").len(), 1);
     let s1 = screen(&app, 120, 24).join("\n");
     assert!(s1.contains("in-p1"), "{s1}");
@@ -6005,6 +6009,7 @@ fn s3_m4t02s3_102_scroll_loads_next_page_and_refresh_loads_first_page_only() {
     assert_eq!(req1.cursor, "cur-2");
     assert_eq!(req1.watermark, 10);
     super::load_next_inputs_page(&mut app, &conn, req1);
+    super::pages::drain(&mut app, &conn);
     let s_bad = screen(&app, 120, 24).join("\n");
     assert!(!s_bad.contains("in-bad-scroll"), "{s_bad}");
     assert!(s_bad.contains("in-p1"), "{s_bad}");
@@ -6016,6 +6021,7 @@ fn s3_m4t02s3_102_scroll_loads_next_page_and_refresh_loads_first_page_only() {
         .expect("cursor must remain available after watermark mismatch");
     assert_eq!(req2.cursor, "cur-2");
     super::load_next_inputs_page(&mut app, &conn, req2);
+    super::pages::drain(&mut app, &conn);
     let s2 = screen(&app, 120, 24).join("\n");
     assert!(s2.contains("in-p1") && s2.contains("in-p2"), "{s2}");
     assert!(app.take_pending_inputs_page().is_none());
@@ -6024,6 +6030,7 @@ fn s3_m4t02s3_102_scroll_loads_next_page_and_refresh_loads_first_page_only() {
     let run_h20 = s3_q6_run_json("R-1", 20);
     app.projection(&run_h20);
     super::load_inputs_history(&mut app, &conn, &run_h20);
+    super::pages::drain(&mut app, &conn);
 
     stop.store(true, Ordering::SeqCst);
     handle.join().expect("server join");
@@ -6081,6 +6088,7 @@ fn s3_m4t02s3_102_scrolling_past_1000_keeps_newest_and_shows_eviction_notice() {
     app.attach("R-big", "RUNNING");
     app.projection(&run);
     super::load_inputs_history(&mut app, &conn, &run);
+    super::pages::drain(&mut app, &conn);
     assert_eq!(seen.lock().expect("seen").len(), 1);
 
     for _ in 0..11 {
@@ -6088,6 +6096,7 @@ fn s3_m4t02s3_102_scrolling_past_1000_keeps_newest_and_shows_eviction_notice() {
         app.key(key(KeyCode::PageUp));
         let req = app.take_pending_inputs_page().expect("next scroll page");
         super::load_next_inputs_page(&mut app, &conn, req);
+        super::pages::drain(&mut app, &conn);
     }
 
     stop.store(true, Ordering::SeqCst);
@@ -6137,6 +6146,7 @@ fn reviewer_r2_refresh_must_keep_live_input_beyond_page_one() {
     let first = s3_q6_run_json("R-live", 200);
     app.projection(&first);
     super::load_inputs_history(&mut app, &conn, &first);
+    super::pages::drain(&mut app, &conn);
     app.event(&serde_json::json!({
         "seq": 201, "project_id": "p", "kind": "input.queued",
         "payload": {"input_id": "live-101", "to": "QUEUED", "target_role": "commander", "role_epoch": 1}
@@ -6146,6 +6156,7 @@ fn reviewer_r2_refresh_must_keep_live_input_beyond_page_one() {
     let newer = s3_q6_run_json("R-live", 202);
     app.projection(&newer);
     super::load_inputs_history(&mut app, &conn, &newer);
+    super::pages::drain(&mut app, &conn);
     let after = screen(&app, 180, 40).join("\n");
     stop.store(true, Ordering::SeqCst);
     handle.join().expect("server join");
@@ -6191,10 +6202,12 @@ fn reviewer_r2_expired_cursor_same_h_refresh_must_restart_paging() {
     let snapshot = s3_q6_run_json("R-expired", 10);
     app.projection(&snapshot);
     super::load_inputs_history(&mut app, &conn, &snapshot);
+    super::pages::drain(&mut app, &conn);
     let _ = screen(&app, 120, 24);
     app.key(key(KeyCode::PageUp));
     let req = app.take_pending_inputs_page().expect("first continuation");
     super::load_next_inputs_page(&mut app, &conn, req);
+    super::pages::drain(&mut app, &conn);
     let shown = screen(&app, 120, 24).join("\n");
     assert!(
         shown.contains("分页已过期，快照水位 10"),
