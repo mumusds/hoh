@@ -556,14 +556,70 @@ fn binding_rows(map: &crate::keymap::Keymap) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// One refused `update_keybindings`. The effective map and the file bytes stay as they were.
+/// One effective binding and what `resolve()` returns for it (AC-016-02).
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedBinding {
+    action: String,
+    scope: String,
+    key: String,
+    resolved: Option<String>,
+}
+
+/// `resolve()` of every effective binding, one row per registry action (AC-016-02).
+fn action_resolutions(map: &crate::keymap::Keymap) -> Vec<ResolvedBinding> {
+    let mut rows = Vec::new();
+    for action in ACTIONS {
+        let id = action.spec().id;
+        for binding in map.effective_bindings() {
+            if binding.action == id {
+                rows.push(ResolvedBinding {
+                    action: id.to_owned(),
+                    scope: binding.scope.as_str().to_owned(),
+                    key: binding.key.canonical_name(),
+                    resolved: map.resolve(binding.scope, binding.key).map(str::to_owned),
+                });
+            }
+        }
+    }
+    rows
+}
+
+/// One refused save through the key dialog (`finish_key_save`), starting from a non-default
+/// `list.search` override. `binding_rows` and `resolve()` for every action stay as they were.
 fn refuse(
     dir: &std::path::Path,
-    app: &App,
+    app: &mut App,
     bindings: &[hoh_core::config::Keybinding],
 ) -> crate::keymap::KeymapError {
+    app.keymap
+        .apply_overrides(&[kb("list.search", "list", "Ctrl+F")])
+        .expect("list.search list Ctrl+F is a legal non-default override");
+    if app.binding_dialog.is_none() {
+        choose(app, "keybindings.edit");
+    }
+    assert!(
+        app.binding_dialog.is_some(),
+        "the refusal goes through the open key dialog"
+    );
     let before_map = app.keymap.clone();
     let before_rows = binding_rows(&app.keymap);
+    let before_resolved = action_resolutions(&app.keymap);
+    for row in &before_resolved {
+        assert_eq!(
+            row.resolved.as_deref(),
+            Some(row.action.as_str()),
+            "{} {} {} did not resolve to itself before the refusal",
+            row.action,
+            row.scope,
+            row.key
+        );
+    }
+    let ctrl_f = crate::keys::KeySpec::parse("Ctrl+F").expect("Ctrl+F");
+    assert_eq!(
+        app.keymap.resolve(crate::keymap::Scope::List, ctrl_f),
+        Some("list.search"),
+        "the non-default override must be live before the refusal"
+    );
     let path = dir.join(hoh_core::config::FILE);
     let before_bytes = std::fs::read(&path).unwrap();
     let err = match hoh_core::config::ui_save::update_keybindings(dir, bindings, |bindings| {
@@ -572,9 +628,21 @@ fn refuse(
         Err(hoh_core::config::ui_save::UiSaveError::InvalidKeymap(err)) => err,
         other => panic!("expected InvalidKeymap, got {other:?}"),
     };
-    assert_eq!(app.keymap, before_map);
+    app.finish_key_save(Err(hoh_core::config::ui_save::UiSaveError::InvalidKeymap(
+        err.clone(),
+    )));
+    assert_eq!(app.keymap, before_map, "a refused save changed the keymap");
     assert_eq!(binding_rows(&app.keymap), before_rows);
+    assert_eq!(
+        action_resolutions(&app.keymap),
+        before_resolved,
+        "resolve() changed after a refused save"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+    assert!(
+        app.binding_dialog.is_some(),
+        "a refused save closed the key dialog"
+    );
     err
 }
 
@@ -600,10 +668,10 @@ fn save_ok(dir: &std::path::Path, app: &App, bindings: &[hoh_core::config::Keybi
 #[test]
 fn test_016_02_same_scope_same_key_is_refused_and_the_save_is_wholly_rejected() {
     let dir = seeded();
-    let app = App::open(dir.path());
+    let mut app = App::open(dir.path());
     let err = refuse(
         dir.path(),
-        &app,
+        &mut app,
         &[kb("list.search", "list", "c"), kb("help", "list", "c")],
     );
     let details = err.details_json();
@@ -618,10 +686,10 @@ fn test_016_02_same_scope_same_key_is_refused_and_the_save_is_wholly_rejected() 
 #[test]
 fn test_016_02_global_overlapping_editor_is_refused_and_the_save_is_wholly_rejected() {
     let dir = seeded();
-    let app = App::open(dir.path());
+    let mut app = App::open(dir.path());
     let err = refuse(
         dir.path(),
-        &app,
+        &mut app,
         &[kb("history.search", "editor", "Ctrl+P")],
     );
     let details = err.details_json();
@@ -636,8 +704,8 @@ fn test_016_02_global_overlapping_editor_is_refused_and_the_save_is_wholly_rejec
 #[test]
 fn test_016_02_unknown_key_action_and_scope_are_refused_with_exact_details() {
     let dir = seeded();
-    let app = App::open(dir.path());
-    let unknown_key = refuse(dir.path(), &app, &[kb("help", "list", "F99")]).details_json();
+    let mut app = App::open(dir.path());
+    let unknown_key = refuse(dir.path(), &mut app, &[kb("help", "list", "F99")]).details_json();
     assert_eq!(unknown_key["kind"], "unknown_key");
     assert_eq!(unknown_key["action"], "help");
     assert_eq!(unknown_key["scope"], "list");
@@ -649,12 +717,12 @@ fn test_016_02_unknown_key_action_and_scope_are_refused_with_exact_details() {
         "{unknown_key}"
     );
     let unknown_action =
-        refuse(dir.path(), &app, &[kb("not.an.action", "list", "c")]).details_json();
+        refuse(dir.path(), &mut app, &[kb("not.an.action", "list", "c")]).details_json();
     assert_eq!(unknown_action["kind"], "unknown_action");
     assert_eq!(unknown_action["action"], "not.an.action");
     assert_eq!(unknown_action["scope"], "list");
     assert_eq!(unknown_action["key"], "c");
-    let unknown_scope = refuse(dir.path(), &app, &[kb("help", "sidebar", "c")]).details_json();
+    let unknown_scope = refuse(dir.path(), &mut app, &[kb("help", "sidebar", "c")]).details_json();
     assert_eq!(unknown_scope["kind"], "unknown_scope");
     assert_eq!(unknown_scope["action"], "help");
     assert_eq!(unknown_scope["scope"], "sidebar");
@@ -664,10 +732,10 @@ fn test_016_02_unknown_key_action_and_scope_are_refused_with_exact_details() {
 #[test]
 fn test_016_02_reserved_keys_are_refused_in_every_scope() {
     let dir = seeded();
-    let app = App::open(dir.path());
+    let mut app = App::open(dir.path());
     for key in ["Ctrl+C", "Esc", "Enter", "Ctrl+J"] {
         for scope in ["global", "editor", "list", "dialog"] {
-            let details = refuse(dir.path(), &app, &[kb("help", scope, key)]).details_json();
+            let details = refuse(dir.path(), &mut app, &[kb("help", scope, key)]).details_json();
             assert_eq!(details["kind"], "reserved_key", "{key} {scope}: {details}");
             assert_eq!(details["action"], "help", "{details}");
             assert_eq!(details["scope"], scope, "{details}");
@@ -700,24 +768,125 @@ fn test_016_02_editor_and_list_may_share_a_key_and_ctrl_o_rebind_is_allowed() {
 #[test]
 fn test_016_02_a_map_with_no_palette_entry_is_refused() {
     let dir = seeded();
-    let app = App::open(dir.path());
-    let details = refuse(dir.path(), &app, &[kb("palette.open", "list", "Ctrl+O")]).details_json();
+    let mut app = App::open(dir.path());
+    let details = refuse(
+        dir.path(),
+        &mut app,
+        &[kb("palette.open", "list", "Ctrl+O")],
+    )
+    .details_json();
     assert_eq!(details["kind"], "missing_palette_global_key");
     assert_eq!(details["action"], "palette.open");
     assert_eq!(details["scope"], "global");
     assert!(details.get("key").is_none(), "{details}");
 }
 
-#[test]
-fn test_016_02_every_default_action_is_reachable_from_the_palette() {
-    let dir = seeded();
-    let mut failures = Vec::new();
-    for (index, action) in ACTIONS.iter().copied().enumerate() {
-        let mut app = App::open(dir.path());
-        // A1: each palette action is observed where it has an effect. AnchorNext
-        // pins and advances only on an attached run that already has a resolved
-        // block. Skipping the action leaves the anchor unpinned at offset 0.
-        if matches!(action, Action::AnchorNext) {
+/// DC-T08S3A-EFFECT E1. Registry order. `(id, precondition, observable name)`.
+const PALETTE_EFFECTS: &[(&str, &str, &str)] = &[
+    (
+        "workspace",
+        "team view, split, team and focus layers",
+        "view split layers focus_at",
+    ),
+    ("team", "default workspace", "view and team layer"),
+    ("focus", "team view", "view team layer focus layer focus_at"),
+    ("split", "split off", "split"),
+    ("status", "status page closed", "status page and layer"),
+    ("team.summary", "team summary expanded", "team_collapsed"),
+    ("baseline.detail", "baseline layer absent", "baseline layer"),
+    ("drawer.task", "no drawer", "drawer kind"),
+    ("drawer.issue", "no drawer", "drawer kind"),
+    ("drawer.evidence", "no drawer", "drawer kind"),
+    (
+        "focus.session",
+        "workspace, no focus target",
+        "view focus_at focus layer",
+    ),
+    ("statusline.cycle", "statusline standard", "statusline"),
+    (
+        "palette.open",
+        "palette highlighting its own row",
+        "palette reopened at row 0",
+    ),
+    ("keybindings.edit", "key dialog closed", "binding dialog"),
+    (
+        "keybindings.reset",
+        "list.search bound to Ctrl+F",
+        "list.search key",
+    ),
+    ("mode.cycle", "unattached mode AUTO", "mode"),
+    ("history.search", "not on the timeline", "search"),
+    (
+        "anchor.next",
+        "attached run with an unpinned block",
+        "anchor pin offset identity",
+    ),
+    (
+        "list.search",
+        "list search closed",
+        "list search layer and filter",
+    ),
+    ("help", "no exchange", "exchange count"),
+    (
+        "focus.next",
+        "no body focus",
+        "body layer and focus_visible",
+    ),
+    (
+        "timeline",
+        "focus view, split on",
+        "timeline view split focus layer body",
+    ),
+];
+
+fn bound_key(app: &App, action: &str) -> String {
+    app.keymap
+        .effective_bindings()
+        .iter()
+        .find(|binding| binding.action == action)
+        .map(|binding| binding.key.canonical_name())
+        .unwrap_or_default()
+}
+
+fn drawer_observable(app: &App) -> String {
+    match app.drawer.as_ref() {
+        None => "closed".to_owned(),
+        Some(drawer) => format!(
+            "{:?} unattached={}",
+            drawer.read.kind,
+            drawer.page.as_ref().is_some_and(|page| page.is_err())
+        ),
+    }
+}
+
+/// State in which `action` changes something the palette preamble does not (E1).
+fn prepare_effect(app: &mut App, action: Action) {
+    match action {
+        Action::Workspace => {
+            app.view = View::Team;
+            app.split = true;
+            app.focus_at = Some(0);
+            app.push_layer(Layer::Team);
+            app.push_layer(Layer::Focus);
+        }
+        Action::Focus => {
+            app.view = View::Team;
+            app.push_layer(Layer::Team);
+        }
+        Action::Timeline => {
+            app.view = View::Focus;
+            app.split = true;
+            app.focus_at = Some(0);
+            app.push_layer(Layer::Focus);
+        }
+        Action::KeybindingsReset => {
+            app.keymap
+                .apply_overrides(&[kb("list.search", "list", "Ctrl+F")])
+                .expect("list.search list Ctrl+F is a legal non-default override");
+        }
+        Action::AnchorNext => {
+            // Pins and advances only on an attached run that already has a resolved
+            // block. Skipping the action leaves the anchor unpinned at offset 0.
             app.attach("R-anchor", "RUNNING");
             assert!(
                 app.event(&serde_json::json!({
@@ -733,6 +902,117 @@ fn test_016_02_every_default_action_is_reachable_from_the_palette() {
                 "the fixture must not pin before AnchorNext"
             );
         }
+        Action::Team
+        | Action::Split
+        | Action::Status
+        | Action::TeamSummary
+        | Action::BaselineDetail
+        | Action::TaskDrawer
+        | Action::IssueDrawer
+        | Action::EvidenceDrawer
+        | Action::FocusSession
+        | Action::StatuslineCycle
+        | Action::PaletteOpen
+        | Action::KeybindingsEdit
+        | Action::ModeCycle
+        | Action::HistorySearch
+        | Action::ListSearch
+        | Action::Help
+        | Action::FocusNext => {}
+    }
+}
+
+/// The named observable. A skipped action arm leaves this string unchanged.
+fn effect_observable(app: &App, action: Action) -> String {
+    match action {
+        Action::Workspace => format!(
+            "view={:?} split={} team={} focus_layer={} focus_at={:?}",
+            app.view,
+            app.split,
+            app.stack.contains(&Layer::Team),
+            app.stack.contains(&Layer::Focus),
+            app.focus_at
+        ),
+        Action::Team => format!(
+            "view={:?} team={}",
+            app.view,
+            app.stack.contains(&Layer::Team)
+        ),
+        Action::Focus => format!(
+            "view={:?} team={} focus_layer={} focus_at={:?}",
+            app.view,
+            app.stack.contains(&Layer::Team),
+            app.stack.contains(&Layer::Focus),
+            app.focus_at
+        ),
+        Action::Split => format!("split={}", app.split),
+        Action::Status => format!(
+            "status_page={} status_layer={}",
+            app.status_page,
+            app.stack.contains(&Layer::Status)
+        ),
+        Action::TeamSummary => format!("team_collapsed={}", app.team_collapsed),
+        Action::BaselineDetail => format!("baseline={}", app.stack.contains(&Layer::Baseline)),
+        Action::TaskDrawer | Action::IssueDrawer | Action::EvidenceDrawer => drawer_observable(app),
+        Action::FocusSession => format!(
+            "view={:?} focus_at={:?} focus_layer={}",
+            app.view,
+            app.focus_at,
+            app.stack.contains(&Layer::Focus)
+        ),
+        Action::StatuslineCycle => format!("statusline={}", app.statusline),
+        // Highlighted at its own row before Enter. Only the action reopens the palette at 0;
+        // the preamble clears it, so a skipped arm stays false.
+        Action::PaletteOpen => format!(
+            "reopened_at_0={}",
+            app.palette == Some(0) && app.stack.contains(&Layer::Palette)
+        ),
+        Action::KeybindingsEdit => format!("binding_dialog={}", app.binding_dialog.is_some()),
+        Action::KeybindingsReset => format!("list.search={}", bound_key(app, "list.search")),
+        Action::ModeCycle => format!("mode={}", app.mode()),
+        Action::HistorySearch => format!("search={}", app.search.is_some()),
+        Action::AnchorNext => format!(
+            "pinned={} offset={} identity={:?}",
+            app.anchor_pinned, app.anchor_offset, app.anchor_identity
+        ),
+        Action::ListSearch => format!(
+            "list_search={} filter={}",
+            app.stack.contains(&Layer::ListSearch),
+            app.list_filter.is_some()
+        ),
+        Action::Help => format!("exchanges={}", app.exchanges.len()),
+        Action::FocusNext => format!(
+            "body={} focus_visible={}",
+            app.stack.contains(&Layer::Body),
+            app.focus_visible
+        ),
+        Action::Timeline => format!(
+            "timeline={} view={:?} split={} focus_layer={} body={}",
+            app.timeline_active(),
+            app.view,
+            app.split,
+            app.stack.contains(&Layer::Focus),
+            app.stack.contains(&Layer::Body)
+        ),
+    }
+}
+
+#[test]
+fn test_016_02_every_default_action_is_reachable_from_the_palette() {
+    assert_eq!(
+        PALETTE_EFFECTS.iter().map(|row| row.0).collect::<Vec<_>>(),
+        ACTIONS
+            .iter()
+            .map(|action| action.spec().id)
+            .collect::<Vec<_>>(),
+        "E1 table must list every default action in registry order"
+    );
+    let dir = seeded();
+    let mut failures = Vec::new();
+    for ((index, action), row) in ACTIONS.iter().copied().enumerate().zip(PALETTE_EFFECTS) {
+        let (id, precondition, observable_name) = *row;
+        let mut app = App::open(dir.path());
+        prepare_effect(&mut app, action);
         let label = action.spec().label;
         app.key(ctrl('p'));
         for _ in 0..index {
@@ -744,11 +1024,18 @@ fn test_016_02_every_default_action_is_reachable_from_the_palette() {
             failures.push(format!("{label}: palette row missing:\n{shown}"));
             continue;
         }
+        let before = effect_observable(&app, action);
         let before_mode = app.mode().to_owned();
         app.key(key(KeyCode::Enter));
         let requests = app.take_requests();
         if !requests.is_empty() {
             failures.push(format!("{label}: queued {requests:?}"));
+        }
+        let after = effect_observable(&app, action);
+        if before == after {
+            failures.push(format!(
+                "{id} ({label}) precondition [{precondition}] observable {observable_name} unchanged: {before}"
+            ));
         }
         let ran = match action {
             Action::Timeline => app.timeline_active(),
