@@ -13470,3 +13470,30 @@ fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_only_attaches(
 fn test_016_01_each_explicit_control_is_one_command() -> R {
     keyboard::s3a::test_016_01_each_explicit_control_is_one_command()
 }
+
+// M4-T08 S3b: the palette's /resume entry (G2), the traversal of every registry action (siblings, Q4) and
+// copy/conflict/restore (Q1), registered here like S3a's.
+#[test]
+fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attaches() -> R {
+    keyboard::s3a::s3b::test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attaches()
+}
+
+#[test]
+fn test_016_01_keyboard_traversal_no_colour_sgr_and_mouse_off() -> R {
+    keyboard::s3a::s3b::test_016_01_keyboard_traversal_no_colour_sgr_and_mouse_off()
+}
+
+#[test]
+fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off() -> R {
+    keyboard::s3a::s3b::test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off()
+}
+
+#[test]
+fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mouse_off() -> R {
+    keyboard::s3a::s3b::test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mouse_off()
+}
+
+#[test]
+fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies() -> R {
+    keyboard::s3a::s3b::test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
+}

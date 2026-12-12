@@ -1,0 +1,1329 @@
+//! TEST-016-01 S3b PTY clauses: the palette's `/resume` entry (CTO ruling G2), the keyboard traversal of every action
+//! of the registry (lead rulings Q2, Q3, Q4, Q8, A1; DC-T08S3A-EFFECT E1) and copy, conflict and restore (Q1).
+//! Product client, scripted host, not live agents. NO_COLOR=1, ui.mouse=false, ui.icons=ascii, 80x32. The Split
+//! record alone widens the same terminal to 160 columns, the only width where Split has an effect (three columns at
+//! 160 or more, ADR-041), and narrows it back. Each test checks its whole byte stream with S3a's helper (decision 80)
+//! and closes its client through `Client::close` (the stty check).
+//!
+//! Record format (one JSON object per action, kept in the test and written to `HOH_S1_EVIDENCE/<label>/records.jsonl`
+//! when that directory is given): `id`, `via` (`key <name>` or `palette row <n>`), `state` (the precondition in which
+//! the action has an effect), `observable` (its name), `before` and `after` (its value), `posts` (the client's command
+//! trace added by the action), `commands` (host command rows added) and `effect` (the observable changed to the wanted
+//! value). A missing record, an unchanged observable or an unexpected command fails the test.
+
+use super::*;
+use std::path::Path;
+
+/// The registry as the palette draws it, in order: `(id, label, owner)`. The owner is the sibling test that invokes
+/// the action. [`test_016_01_keyboard_traversal_no_colour_sgr_and_mouse_off`] reads every palette row and fails when
+/// the drawn rows are not exactly these labels in this order, so an action added to the registry without a traversal
+/// record, or a row dropped here, fails.
+const REGISTRY: &[(&str, &str, Part)] = &[
+    ("workspace", "工作区", Part::Views),
+    ("team", "团队", Part::Views),
+    ("focus", "聚焦", Part::Views),
+    ("split", "分屏", Part::Views),
+    ("status", "状态", Part::Views),
+    ("team.summary", "团队摘要 收起/展开", Part::Views),
+    ("baseline.detail", "基线详情", Part::Views),
+    ("drawer.task", "Task 清单", Part::Views),
+    ("drawer.issue", "Issue 清单", Part::Views),
+    ("drawer.evidence", "Evidence 清单", Part::Views),
+    ("focus.session", "聚焦 会话筛选", Part::Views),
+    ("statusline.cycle", "状态行 切换档位", Part::Views),
+    ("palette.open", "打开命令面板", Part::Views),
+    ("keybindings.edit", "键位设置", Part::Views),
+    ("keybindings.reset", "恢复默认键位", Part::Views),
+    ("mode.cycle", "切换模式", Part::Views),
+    ("history.search", "历史搜索", Part::Views),
+    ("anchor.next", "下一个锚点", Part::Views),
+    ("list.search", "列表搜索", Part::Views),
+    ("help", "帮助", Part::Views),
+    ("focus.next", "切换焦点", Part::Views),
+    ("list.expand", "展开", Part::Blocks),
+    ("list.fold", "折叠", Part::Blocks),
+    ("list.fullscreen", "全屏", Part::Blocks),
+    ("list.copy", "复制到文件", Part::Blocks),
+    ("list.next", "下一处", Part::Blocks),
+    ("list.prev", "上一处", Part::Blocks),
+    ("list.retry", "重试", Part::Blocks),
+    ("resume", "附着 Run /resume", Part::Views),
+    ("connection.reconnect", "重新连接", Part::Blocks),
+    ("timeline", "Timeline 时间线", Part::Timeline),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Views,
+    Blocks,
+    Timeline,
+}
+
+/// The traversal fixture's project UI: a comment, mouse off, ASCII icons, and the legal `list.copy = c` of TEST-016-01
+/// (so `keybindings.reset` has an override to clear and the copy key is `c`).
+const UI_C: &str = "# s3b keep this comment\n[ui]\nmouse = false\nicons = \"ascii\"\nmode_cycle = [\"BUILD\", \"PLAN\"]\nkeybindings = [{ action = \"list.copy\", scope = \"list\", key = \"c\" }]\n";
+
+const DOWN: &[u8] = b"\x1b[B";
+const UP: &[u8] = b"\x1b[A";
+const WIDE: u16 = 160;
+
+fn screen_at(client: &Client, cols: u16) -> R<String> {
+    pty::snapshot(&client.pty.output(), S3A_ROWS, cols)
+}
+
+/// The debug record the client rewrites after each draw (`HOH_DEBUG_TUI_DRAFT`): draft, block anchor, layers, load.
+fn debug_record(client: &Client) -> R<Value> {
+    Ok(serde_json::from_slice(&std::fs::read(&client.draft)?)?)
+}
+
+fn evidence_dir(label: &str) -> Option<PathBuf> {
+    std::env::var_os("HOH_S1_EVIDENCE").map(|root| PathBuf::from(root).join(label))
+}
+
+/// A screen kept beside the records when an evidence directory is given (diagnostic only).
+fn keep_screen(label: &str, seq: usize, tag: &str, screen: &str) {
+    if let Some(at) = evidence_dir(label) {
+        let _ = std::fs::create_dir_all(&at);
+        let _ = std::fs::write(at.join(format!("screen-{seq:03}-{tag}.txt")), screen);
+    }
+}
+
+fn registry_row(id: &str) -> R<(usize, &'static str)> {
+    REGISTRY
+        .iter()
+        .position(|(known, _, _)| *known == id)
+        .map(|row| (row, REGISTRY[row].1))
+        .ok_or_else(|| format!("{id} is not in the traversal's registry table").into())
+}
+
+/// The selected palette row's label (`│> label  [keys]`), or None when no palette row is selected on `screen`.
+fn selected_label(screen: &str) -> Option<String> {
+    screen.lines().find_map(|line| {
+        let rest = line.split_once("│> ")?.1;
+        let (label, _) = rest.split_once("  [")?;
+        Some(label.to_owned())
+    })
+}
+
+/// Ctrl+P, then Down `row` times in the same write; the selected row must be `label`; then Enter.
+fn palette_run(client: &mut Client, cols: u16, row: usize, label: &str) -> R {
+    let mut keys = b"\x10".to_vec();
+    for _ in 0..row {
+        keys.extend_from_slice(DOWN);
+    }
+    client.send(&keys)?;
+    let screen = screen_at(client, cols)?;
+    if selected_label(&screen).as_deref() != Some(label) {
+        return Err(format!("palette row {row} is not {label:?}:\n{screen}").into());
+    }
+    client.send(b"\r")
+}
+
+/// Every palette row's label, read by moving the selection from the first row to the last; the palette is closed.
+fn palette_rows(client: &mut Client) -> R<Vec<String>> {
+    client.send(b"\x10")?;
+    let mut rows = Vec::new();
+    for _ in 0..64 {
+        let screen = screen_at(client, S3A_COLS)?;
+        let label =
+            selected_label(&screen).ok_or_else(|| format!("no selected palette row:\n{screen}"))?;
+        if rows.last() == Some(&label) {
+            client.escaped()?;
+            return Ok(rows);
+        }
+        rows.push(label);
+        client.send(DOWN)?;
+    }
+    Err(format!("the palette did not end after 64 rows: {rows:?}").into())
+}
+
+/// The palette's `/resume` row, found by moving the selection; then Enter. Fails when no row carries `/resume`.
+fn palette_resume(client: &mut Client) -> R<usize> {
+    client.send(b"\x10")?;
+    let mut last = None;
+    for row in 0..64 {
+        let screen = screen_at(client, S3A_COLS)?;
+        let label =
+            selected_label(&screen).ok_or_else(|| format!("no selected palette row:\n{screen}"))?;
+        if label.contains("/resume") {
+            client.send(b"\r")?;
+            return Ok(row);
+        }
+        if last.as_ref() == Some(&label) {
+            client.escaped()?;
+            return Err(
+                format!("no palette row carries /resume (the last row is {label:?})").into(),
+            );
+        }
+        last = Some(label);
+        client.send(DOWN)?;
+    }
+    Err("the palette did not end after 64 rows".into())
+}
+
+const PICKER: &str = "选择 Run - Enter 附着 - Esc 返回";
+
+/// G2 (CTO refinement under CR-003 D1; AC-016-01 "/resume未选前A与草稿不变"): the palette's `/resume` row opens the same
+/// run selector as the slash command without touching the editor. 甲 stays byte-identical while the selector is open,
+/// after Esc and after reopening, and after B is chosen; nothing is posted before the choice; choosing B only attaches
+/// B's snapshot and stream: B stays INCOMPLETE and no ResumeRun, PauseRun, CancelRun, Task or Attempt is added.
+pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attaches() -> R {
+    let fixture = Fixture::s3a()?;
+    let mut problems = Vec::new();
+    let commands_before = fixture.command_rows()?;
+    let tasks_before = fixture.world.query("SELECT count(*) FROM tasks")?;
+    let attempts_before = fixture.world.query("SELECT count(*) FROM attempts")?;
+    let a_sql = format!(
+        "SELECT state || ' ' || revision FROM runs WHERE run_id={}",
+        quote(&fixture.run)
+    );
+    let a_row = fixture.world.query(&a_sql)?;
+    let b_state_sql = format!(
+        "SELECT state FROM runs WHERE run_id={}",
+        quote(&fixture.run_b)
+    );
+    let (a8, b8) = (prefix(&fixture.run), prefix(&fixture.run_b));
+    let mut client = fixture.open_s3a("s3b-palette-resume")?;
+    client.send("甲".as_bytes())?;
+    client.escaped()?;
+    let draft = "甲".as_bytes();
+    let draft_is = |client: &Client, when: &str, problems: &mut Vec<String>| -> R {
+        let now = client.draft()?;
+        if now.as_bytes() != draft {
+            problems.push(format!("the draft {when} is {now:?}, expected 甲"));
+        }
+        Ok(())
+    };
+    draft_is(&client, "before the palette", &mut problems)?;
+    let nothing_sent = |client: &Client, when: &str, problems: &mut Vec<String>| -> R {
+        let posts = client.posts()?;
+        if !posts.is_empty() {
+            problems.push(format!("POST {when}: {posts:?}"));
+        }
+        let log = client.command_log()?;
+        if !log.is_empty() {
+            problems.push(format!("bound command {when}: {log}"));
+        }
+        let rows = fixture.command_rows()?;
+        if rows != commands_before {
+            problems.push(format!("host commands {when}: {rows:?}"));
+        }
+        let a_now = fixture.world.query(&a_sql)?;
+        if a_now != a_row {
+            problems.push(format!("A's run row {when}: {a_row:?} -> {a_now:?}"));
+        }
+        Ok(())
+    };
+    let row = palette_resume(&mut client)?;
+    let opened = shown(&client)?;
+    if !opened.contains(PICKER) {
+        problems.push(format!(
+            "the palette row {row} did not open the selector:\n{opened}"
+        ));
+    }
+    if !opened.contains(b8) {
+        problems.push(format!("B {b8} is not listed:\n{opened}"));
+    }
+    if !opened.contains(&format!("run {a8}")) {
+        problems.push(format!("not still attached to A ({a8}):\n{opened}"));
+    }
+    draft_is(&client, "while the selector is open", &mut problems)?;
+    nothing_sent(&client, "before a choice", &mut problems)?;
+    client.escaped()?;
+    let closed = shown(&client)?;
+    if closed.contains(PICKER) {
+        problems.push(format!("Esc did not close the selector:\n{closed}"));
+    }
+    if !closed.contains(&format!("run {a8}")) || closed.contains("run.result") {
+        problems.push(format!("after Esc the view is not A's:\n{closed}"));
+    }
+    draft_is(&client, "after Esc", &mut problems)?;
+    nothing_sent(&client, "after Esc", &mut problems)?;
+    let again = palette_resume(&mut client)?;
+    if again != row {
+        problems.push(format!("the /resume row moved: {row} then {again}"));
+    }
+    if !shown(&client)?.contains(PICKER) {
+        problems.push(format!(
+            "reopening did not open the selector:\n{}",
+            shown(&client)?
+        ));
+    }
+    draft_is(&client, "after reopening", &mut problems)?;
+    let mut picked = false;
+    for _ in 0..8 {
+        if shown(&client)?.contains(&format!("> {b8}")) {
+            picked = true;
+            break;
+        }
+        client.send(DOWN)?;
+    }
+    if !picked {
+        problems.push(format!("could not select B {b8}:\n{}", shown(&client)?));
+    }
+    draft_is(&client, "before choosing B", &mut problems)?;
+    nothing_sent(&client, "before choosing B", &mut problems)?;
+    client.send(b"\r")?;
+    let attached = pty::screen_until(&client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
+        screen.contains(&format!("run {b8}"))
+            && screen.contains("run.result")
+            && !screen.contains(PICKER)
+            && !screen.contains("S1 keyboard fixture")
+    })
+    .unwrap_or_else(|error| error.to_string());
+    if !attached.contains(&format!("run {b8}")) || !attached.contains("run.result") {
+        problems.push(format!(
+            "choosing B did not attach B's snapshot:\n{attached}"
+        ));
+    }
+    if attached.contains(&format!("run {a8}")) || attached.contains("S1 keyboard fixture") {
+        problems.push(format!(
+            "A is still on screen after choosing B:\n{attached}"
+        ));
+    }
+    draft_is(&client, "after choosing B", &mut problems)?;
+    let b_state = fixture.world.query(&b_state_sql)?;
+    if b_state != "INCOMPLETE" {
+        problems.push(format!("B's state is {b_state}, expected INCOMPLETE"));
+    }
+    let posts = client.posts()?;
+    if !posts.is_empty() {
+        problems.push(format!("POST after choosing B: {posts:?}"));
+    }
+    let rows = fixture.command_rows()?;
+    if rows != commands_before {
+        problems.push(format!(
+            "host commands after choosing B (ResumeRun, PauseRun, CancelRun or any other): {rows:?}"
+        ));
+    }
+    for (what, sql, before) in [
+        ("tasks", "SELECT count(*) FROM tasks", &tasks_before),
+        (
+            "attempts",
+            "SELECT count(*) FROM attempts",
+            &attempts_before,
+        ),
+    ] {
+        let now = fixture.world.query(sql)?;
+        if &now != before {
+            problems.push(format!("{what} {before} -> {now}"));
+        }
+    }
+    // The stream follows B (DC-T08S3A-EFFECT E3): an A-only event produced now does not reach the view.
+    let queued_sql = format!(
+        "SELECT count(*) FROM events WHERE run_id={} AND kind='input.queued'",
+        quote(&fixture.run)
+    );
+    match fixture.world.query(&queued_sql).and_then(|before| {
+        let before: usize = before.parse()?;
+        post_reply(&fixture, &fixture.run, "S3BONLYA", "S3BONLYA")?;
+        fixture
+            .world
+            .wait(&queued_sql, &(before + 1).to_string(), WAIT)?;
+        client.fence()?;
+        client.fence()?;
+        shown(&client)
+    }) {
+        Ok(screen) => {
+            if screen.contains("input.queued") || !screen.contains(&format!("run {b8}")) {
+                problems.push(format!(
+                    "the view did not stay on B after A's event:\n{screen}"
+                ));
+            }
+        }
+        Err(error) => problems.push(format!("A-only probe: {error}")),
+    }
+    draft_is(&client, "at the end", &mut problems)?;
+    client.close()?;
+    if let Err(error) = stream_ok(&client) {
+        problems.push(error.to_string());
+    }
+    if !problems.is_empty() {
+        return Err(problems.join("\n").into());
+    }
+    Ok(())
+}
+
+/// The list focus moved Down, then Up, one key at a time until the selected block's id (the debug record's `block`)
+/// starts with `prefix`; its id. The editor is not touched.
+fn select_block(client: &mut Client, prefix: &str) -> R<String> {
+    for direction in [DOWN, UP] {
+        for _ in 0..120 {
+            let now = debug_record(client)?["block"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            if now.starts_with(prefix) {
+                return Ok(now);
+            }
+            client.send(direction)?;
+            let next = debug_record(client)?["block"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            if next == now && !now.is_empty() {
+                break;
+            }
+        }
+    }
+    Err(format!("no block starting with {prefix:?} reached by Down/Up").into())
+}
+
+/// How an action is invoked.
+#[derive(Debug, Clone, Copy)]
+enum Via {
+    /// Its key, as the terminal sends it, and the key's name.
+    Key(&'static [u8], &'static str),
+    /// Its palette row, found by its id in [`REGISTRY`].
+    Palette,
+}
+
+/// One traversal: its fixture, client, terminal width, records and problems.
+struct Walk<'a> {
+    fixture: &'a Fixture,
+    client: Client,
+    label: &'static str,
+    cols: u16,
+    records: Vec<Value>,
+    problems: Vec<String>,
+    screens: usize,
+}
+
+impl<'a> Walk<'a> {
+    fn open(fixture: &'a Fixture, label: &'static str) -> R<Self> {
+        let mut client = fixture.open_s3a(label)?;
+        client.send("甲".as_bytes())?;
+        client.escaped()?;
+        Ok(Self {
+            fixture,
+            client,
+            label,
+            cols: S3A_COLS,
+            records: Vec::new(),
+            problems: Vec::new(),
+            screens: 0,
+        })
+    }
+
+    fn screen(&mut self, tag: &str) -> R<String> {
+        let screen = screen_at(&self.client, self.cols)?;
+        self.screens += 1;
+        keep_screen(self.label, self.screens, tag, &screen);
+        Ok(screen)
+    }
+
+    /// A setup key (not a record).
+    fn key(&mut self, bytes: &[u8]) -> R {
+        self.client.send(bytes)
+    }
+
+    /// Setup: Down, then Up, one key at a time until the selected block's id starts with `prefix` (not a record).
+    fn select(&mut self, prefix: &str) -> R<String> {
+        select_block(&mut self.client, prefix)
+    }
+
+    /// A setup palette row (not a record).
+    fn row(&mut self, id: &str) -> R {
+        let (row, label) = registry_row(id)?;
+        palette_run(&mut self.client, self.cols, row, label)
+    }
+
+    /// Invoke `id` by `via` from the state the caller prepared, then wait (at most WAIT) until `look` gives a value
+    /// `want` accepts. The record says what changed; the action has an effect only when the value changed and is
+    /// wanted. `commands` is the exact list of command kinds the action may add (host rows and the client's trace).
+    #[allow(clippy::too_many_arguments)]
+    fn act(
+        &mut self,
+        id: &'static str,
+        via: Via,
+        state: &str,
+        observable: &str,
+        look: &dyn Fn(&Client) -> R<String>,
+        want: &dyn Fn(&str) -> bool,
+        commands: &[&str],
+    ) -> R {
+        let before = look(&self.client)?;
+        let posts_before = self.client.posts()?.len();
+        let rows_before = self.fixture.command_rows()?.len();
+        let invoked = match via {
+            Via::Key(bytes, name) => self.client.send(bytes).map(|()| format!("key {name}")),
+            Via::Palette => registry_row(id).and_then(|(row, label)| {
+                palette_run(&mut self.client, self.cols, row, label)
+                    .map(|()| format!("palette row {row}"))
+            }),
+        };
+        // An action that cannot be invoked has no record; `finish` names it again.
+        let how = match invoked {
+            Ok(how) => how,
+            Err(error) => {
+                self.problems.push(format!("{id} not invoked: {error}"));
+                self.client.escaped()?;
+                return Ok(());
+            }
+        };
+        let end = Instant::now() + WAIT;
+        let mut after = look(&self.client)?;
+        while !want(&after) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+            after = look(&self.client)?;
+        }
+        let shot = self.screen(id)?;
+        let posts: Vec<String> = self.client.posts()?[posts_before..].to_vec();
+        let added: Vec<String> = self.fixture.command_rows()?[rows_before..]
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap_or("?").to_owned())
+            .collect();
+        let effect = before != after && want(&after);
+        let record = json!({
+            "id": id, "via": how, "state": state, "observable": observable,
+            "before": before, "after": after, "posts": posts, "commands": added, "effect": effect,
+        });
+        if !effect {
+            self.problems.push(format!(
+                "{id} ({how}) in [{state}]: {observable} {before:?} -> {after:?}, no wanted effect:\n{shot}"
+            ));
+        }
+        if posts != commands || added != commands {
+            self.problems.push(format!(
+                "{id} ({how}): posts {posts:?}, host commands {added:?}, want exactly {commands:?}"
+            ));
+        }
+        let draft = self.client.draft()?;
+        if draft != "甲" {
+            self.problems.push(format!(
+                "{id} ({how}) left the draft {draft:?}, expected 甲"
+            ));
+        }
+        self.records.push(record);
+        Ok(())
+    }
+
+    /// Every id of `part` has exactly one record with an effect; the records are kept; the client closes through
+    /// `Client::close`; the whole byte stream passes decision 80's rule. The problems are the test's failure.
+    fn finish(mut self, part: Part) -> R {
+        for (id, _, owner) in REGISTRY {
+            if *owner != part {
+                continue;
+            }
+            let effects = self
+                .records
+                .iter()
+                .filter(|r| r["id"] == *id && r["effect"] == true)
+                .count();
+            if effects != 1 {
+                self.problems.push(format!(
+                    "{id}: {effects} effect records, expected exactly 1"
+                ));
+            }
+        }
+        if let Some(at) = evidence_dir(self.label) {
+            std::fs::create_dir_all(&at)?;
+            let lines: Vec<String> = self.records.iter().map(Value::to_string).collect();
+            std::fs::write(at.join("records.jsonl"), lines.join("\n") + "\n")?;
+        }
+        for record in &self.records {
+            eprintln!("S3b record {}: {record}", self.label);
+        }
+        if self.cols != S3A_COLS {
+            self.problems
+                .push(format!("the terminal is left at {} columns", self.cols));
+        }
+        self.client.close()?;
+        if let Err(error) = stream_ok(&self.client) {
+            self.problems.push(error.to_string());
+        }
+        if self.problems.is_empty() {
+            Ok(())
+        } else {
+            Err(self.problems.join("\n").into())
+        }
+    }
+}
+
+fn has(needle: &'static str) -> impl Fn(&Client) -> R<String> {
+    move |client| Ok(format!("{}", shown(client)?.contains(needle)))
+}
+
+fn is_true(value: &str) -> bool {
+    value == "true"
+}
+
+fn is_false(value: &str) -> bool {
+    value == "false"
+}
+
+/// The top bar's mode field (`模式 BUILD`, `模式 BUILD - 待 PLAN` while the change waits for the writer task).
+fn mode_word(client: &Client) -> R<String> {
+    let screen = shown(client)?;
+    let top = screen.lines().next().unwrap_or("");
+    Ok(top
+        .split_once("模式 ")
+        .and_then(|(_, rest)| rest.split(" |").next())
+        .unwrap_or("")
+        .trim()
+        .to_owned())
+}
+
+/// The Workspace's own anchor line (`锚 <identity>/<offset>`), or empty.
+fn anchor_line(client: &Client) -> R<String> {
+    Ok(shown(client)?
+        .lines()
+        .find(|line| line.trim_start().starts_with("锚 "))
+        .map(|line| line.trim().to_owned())
+        .unwrap_or_default())
+}
+
+/// The traversal of the views, role sessions, drawers, modes and settings (every [`Part::Views`] action), each from a
+/// state in which it has an effect, each with a record (lead rulings Q2, Q8, A1). It first reads every palette row:
+/// the drawn rows must be [`REGISTRY`]'s labels in order. No submission here (Q8: the Ctrl+R test submits once).
+pub(crate) fn test_016_01_keyboard_traversal_no_colour_sgr_and_mouse_off() -> R {
+    let fixture = Fixture::start(UI_C, true)?;
+    let config = fixture.world.project().join(hoh_core::config::FILE);
+    let mut walk = Walk::open(&fixture, "s3b-trav-views")?;
+    let drawn = palette_rows(&mut walk.client)?;
+    let table: Vec<&str> = REGISTRY.iter().map(|(_, label, _)| *label).collect();
+    if drawn != table {
+        walk.problems.push(format!(
+            "the palette rows are not the traversal's table:\n drawn {drawn:?}\n table {table:?}"
+        ));
+    }
+    // palette.open: its key, from the editor with no layer.
+    walk.act(
+        "palette.open",
+        Via::Key(b"\x10", "Ctrl+P"),
+        "editor, no layer",
+        "palette title shown",
+        &has("命令面板 - Up/Down 选择"),
+        &is_true,
+        &[],
+    )?;
+    walk.client.escaped()?;
+    walk.act(
+        "team",
+        Via::Palette,
+        "Workspace",
+        "Team overlay title shown",
+        &has("Enter 聚焦 - Esc 工作区"),
+        &is_true,
+        &[],
+    )?;
+    walk.act(
+        "workspace",
+        Via::Palette,
+        "Team view",
+        "Team overlay title shown",
+        &has("Enter 聚焦 - Esc 工作区"),
+        &is_false,
+        &[],
+    )?;
+    walk.row("team")?;
+    walk.act(
+        "focus",
+        Via::Palette,
+        "Team view",
+        "Focus picker over the Team overlay",
+        &|client| {
+            let screen = shown(client)?;
+            Ok(format!(
+                "picker={} team={}",
+                screen.contains("选择聚焦"),
+                screen.contains("Enter 聚焦 - Esc 工作区")
+            ))
+        },
+        &|value| value == "picker=true team=false",
+        &[],
+    )?;
+    // The developer's role session: choose it in the Focus picker.
+    for _ in 0..8 {
+        if walk.screen("focus-pick")?.contains("> developer") {
+            break;
+        }
+        walk.key(DOWN)?;
+    }
+    walk.key(b"\r")?;
+    walk.act(
+        "focus.session",
+        Via::Palette,
+        "Focus view on the developer's session, unfiltered",
+        "Focus title names 会话筛选",
+        &|client| {
+            let screen = shown(client)?;
+            Ok(format!(
+                "developer={} filtered={}",
+                screen.contains("聚焦 developer"),
+                screen.contains("会话筛选")
+            ))
+        },
+        &|value| value == "developer=true filtered=true",
+        &[],
+    )?;
+    walk.row("workspace")?;
+    // Split has an effect only at 160 columns or more: widen the same terminal for this record.
+    walk.client.pty.resize(S3A_ROWS, WIDE)?;
+    walk.cols = WIDE;
+    walk.client.fence()?;
+    let top_layout = |client: &Client| -> R<String> {
+        let screen = screen_at(client, WIDE)?;
+        let top = screen.lines().next().unwrap_or("").to_owned();
+        Ok(top
+            .split_once("布局 ")
+            .map(|(_, rest)| rest.split_whitespace().next().unwrap_or("").to_owned())
+            .unwrap_or_default())
+    };
+    walk.act(
+        "split",
+        Via::Palette,
+        "Workspace, unsplit, 160 columns",
+        "top bar layout word",
+        &top_layout,
+        &|value| value == "三列",
+        &[],
+    )?;
+    walk.row("workspace")?;
+    walk.client.pty.resize(S3A_ROWS, S3A_COLS)?;
+    walk.cols = S3A_COLS;
+    walk.client.fence()?;
+    walk.act(
+        "status",
+        Via::Palette,
+        "Workspace, status page closed",
+        "status page shown",
+        &has("spec revision"),
+        &is_true,
+        &[],
+    )?;
+    walk.client.escaped()?;
+    walk.act(
+        "team.summary",
+        Via::Palette,
+        "Workspace, team summary expanded (32 rows)",
+        "team summary collapsed",
+        &has("已收起"),
+        &is_true,
+        &[],
+    )?;
+    walk.act(
+        "baseline.detail",
+        Via::Palette,
+        "Workspace, no baseline page",
+        "baseline page title",
+        &has("基线详情 - Up/Down 滚动"),
+        &is_true,
+        &[],
+    )?;
+    walk.client.escaped()?;
+    for (id, title) in [
+        ("drawer.task", "Task 清单 - Up/Down 滚动"),
+        ("drawer.issue", "Issue 清单 - Up/Down 滚动"),
+        ("drawer.evidence", "Evidence 清单 - Up/Down 滚动"),
+    ] {
+        walk.act(
+            id,
+            Via::Palette,
+            "Workspace, no drawer (A attached: one read-only GET)",
+            "drawer title",
+            &move |client| Ok(format!("{}", shown(client)?.contains(title))),
+            &is_true,
+            &[],
+        )?;
+        walk.client.escaped()?;
+    }
+    let before_statusline = std::fs::read_to_string(&config)?;
+    walk.act(
+        "statusline.cycle",
+        Via::Palette,
+        "status line standard",
+        "status line switched notice",
+        &has("状态行已切换：custom"),
+        &is_true,
+        &[],
+    )?;
+    let after_statusline = std::fs::read_to_string(&config)?;
+    if after_statusline == before_statusline
+        || !after_statusline.contains("# s3b keep this comment")
+    {
+        walk.problems.push(format!(
+            "statusline.cycle did not save the ui-only setting with the comment kept:\n{after_statusline}"
+        ));
+    }
+    walk.act(
+        "keybindings.edit",
+        Via::Palette,
+        "no key dialog",
+        "key dialog shown",
+        &has("键位设置"),
+        &is_true,
+        &[],
+    )?;
+    walk.client.escaped()?;
+    walk.act(
+        "mode.cycle",
+        Via::Key(b"\x1b[Z", "Shift+Tab"),
+        "A attached in BUILD, ui.mode_cycle [BUILD, PLAN]",
+        "top bar mode",
+        &mode_word,
+        &|value| value == "BUILD - 待 PLAN" || value == "PLAN",
+        &["SetMode"],
+    )?;
+    walk.act(
+        "history.search",
+        Via::Key(b"\x12", "Ctrl+R"),
+        "editor with 甲, no search",
+        "history search bar",
+        &has("反向搜索："),
+        &is_true,
+        &[],
+    )?;
+    walk.client.escaped()?;
+    walk.act(
+        "anchor.next",
+        Via::Key(b"\x0e", "Ctrl+N"),
+        "editor, anchor not pinned",
+        "Workspace anchor line",
+        &anchor_line,
+        &|value| value.ends_with("/1"),
+        &[],
+    )?;
+    walk.act(
+        "focus.next",
+        Via::Key(b"\t", "Tab"),
+        "editor focus",
+        "focus marker",
+        &has("> 焦点 list"),
+        &is_true,
+        &[],
+    )?;
+    walk.act(
+        "list.search",
+        Via::Key(b"/", "/"),
+        "list focus, no block selected",
+        "list search shown",
+        &has("列表搜索"),
+        &is_true,
+        &[],
+    )?;
+    walk.client.escaped()?;
+    walk.act(
+        "help",
+        Via::Key(b"?", "?"),
+        "list focus, no /help exchange",
+        "/help exchange",
+        &has("你：/help"),
+        &is_true,
+        &[],
+    )?;
+    walk.act(
+        "resume",
+        Via::Palette,
+        "A attached, B INCOMPLETE, no selector",
+        "run selector shown",
+        &has(PICKER),
+        &is_true,
+        &[],
+    )?;
+    walk.client.escaped()?;
+    walk.act(
+        "keybindings.reset",
+        Via::Palette,
+        "list.copy bound to c in the project file",
+        "list.copy override in the project file",
+        &|_| {
+            Ok(format!(
+                "{}",
+                std::fs::read_to_string(&config)?.contains("list.copy")
+            ))
+        },
+        &is_false,
+        &[],
+    )?;
+    let reset = std::fs::read_to_string(&config)?;
+    if !reset.contains("# s3b keep this comment") || !reset.contains("mode_cycle") {
+        walk.problems.push(format!(
+            "keybindings.reset changed more than the key overrides:\n{reset}"
+        ));
+    }
+    walk.finish(Part::Views)
+}
+
+/// The block actions (every [`Part::Blocks`] action) on Run A's task block, each from a state in which it has an
+/// effect (lead rulings Q2, A1): a failed resolution for `list.retry` (the host's socket is closed to the client
+/// while the block opens), a folded block for `list.expand`, an expanded one for `list.fold`, a block search at its
+/// first match for `list.next`, and a selected block whose state a renewed connection starts again for
+/// `connection.reconnect` (DC-T05S5A-FIX1 rule 2).
+pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off() -> R {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::start(UI_C, true)?;
+    let exports = fixture.world.project().join(".hoh/exports");
+    let socket = fixture.world.project().join(".hoh/host.sock");
+    let mut walk = Walk::open(&fixture, "s3b-trav-blocks")?;
+    walk.key(b"\t")?;
+    walk.select("entity:task:")?;
+    walk.screen("selected")?;
+    let load = |client: &Client| -> R<String> {
+        let record = debug_record(client)?;
+        Ok(format!(
+            "load={} failed_marker={}",
+            record["block_load"].as_str().unwrap_or(""),
+            shown(client)?.contains("读取失败")
+        ))
+    };
+    // The resolution fails: the client cannot connect while it opens the block.
+    let mode = std::fs::metadata(&socket)?.permissions().mode();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000))?;
+    let opened = walk.key(b"\r").and_then(|()| {
+        let end = Instant::now() + WAIT;
+        while debug_record(&walk.client)?["block_load"] != "failed" {
+            if Instant::now() > end {
+                return Err("the block's resolution did not fail".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    });
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(mode))?;
+    opened?;
+    walk.key(b" ")?;
+    walk.screen("failed-folded")?;
+    walk.act(
+        "list.retry",
+        Via::Palette,
+        "the selected task block folded after its resolution failed",
+        "load word and 读取失败 marker",
+        &load,
+        &|value| !value.starts_with("load=failed ") && value.ends_with(" failed_marker=false"),
+        &[],
+    )?;
+    let layers =
+        |client: &Client| -> R<String> { Ok(debug_record(client)?["block_layers"].to_string()) };
+    walk.act(
+        "list.expand",
+        Via::Palette,
+        "the selected task block folded",
+        "block layers",
+        &layers,
+        &|value| value == "[\"expand\"]",
+        &[],
+    )?;
+    walk.act(
+        "list.fold",
+        Via::Key(b" ", "Space"),
+        "the selected task block expanded",
+        "block layers",
+        &layers,
+        &|value| value == "[]",
+        &[],
+    )?;
+    walk.act(
+        "list.fullscreen",
+        Via::Key(b"f", "f"),
+        "the selected task block folded, not fullscreen",
+        "block layers",
+        &layers,
+        &|value| value.contains("fullscreen"),
+        &[],
+    )?;
+    walk.client.escaped()?;
+    let copies = {
+        let exports = exports.clone();
+        move |client: &Client| -> R<String> {
+            let files = match std::fs::read_dir(&exports) {
+                Ok(dir) => dir
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".txt"))
+                    .count(),
+                Err(_) => 0,
+            };
+            Ok(format!(
+                "files={files} settled={}",
+                debug_record(client)?["block_settled"]
+            ))
+        }
+    };
+    let copied_from = copies(&walk.client)?;
+    walk.act(
+        "list.copy",
+        Via::Key(b"c", "c (ui.keybindings list.copy list c)"),
+        "the selected task block, no export yet",
+        "export files and settled jobs",
+        &copies,
+        &|value| value.starts_with("files=1 ") && value != copied_from,
+        &[],
+    )?;
+    // A block search for A's run id, which the expanded task row names at least twice: list.next moves forward from
+    // the first match, list.prev back. The search row is drawn in the expansion only.
+    walk.key(b"\r")?;
+    let expanded = Instant::now() + WAIT;
+    while debug_record(&walk.client)?["block_layers"] != json!(["expand"])
+        || debug_record(&walk.client)?["block_load"] == "resolving"
+    {
+        if Instant::now() > expanded {
+            return Err("Enter did not expand the task block for its search".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let query = prefix(&fixture.run).to_owned();
+    walk.key(b"/")?;
+    walk.key(query.as_bytes())?;
+    walk.key(b"\r")?;
+    let at = |client: &Client| -> R<String> {
+        let screen = shown(client)?;
+        Ok(screen
+            .lines()
+            .find_map(|line| {
+                let rest = line.split_once("字节 ")?.1;
+                rest.split_whitespace().next().map(str::to_owned)
+            })
+            .unwrap_or_default())
+    };
+    let first = at(&walk.client)?;
+    walk.screen("search")?;
+    walk.act(
+        "list.next",
+        Via::Key(b"n", "n"),
+        "block search at its first match",
+        "current match byte offset",
+        &at,
+        &|value| value.parse::<u64>().ok() > first.parse::<u64>().ok() && !first.is_empty(),
+        &[],
+    )?;
+    let second = at(&walk.client)?;
+    walk.act(
+        "list.prev",
+        Via::Key(b"N", "N"),
+        "block search at its second match",
+        "current match byte offset",
+        &at,
+        &|value| value.parse::<u64>().ok() < second.parse::<u64>().ok() && !value.is_empty(),
+        &[],
+    )?;
+    walk.act(
+        "connection.reconnect",
+        Via::Palette,
+        "connection up, a block selected with a search",
+        "the block anchor (a renewed connection starts the block state again)",
+        &|client| {
+            Ok(debug_record(client)?["block"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned())
+        },
+        &str::is_empty,
+        &[],
+    )?;
+    walk.finish(Part::Blocks)
+}
+
+/// The Timeline view: the `timeline` action and the view's own fixed keys (lead ruling Q3; `timeline_key`, T06's
+/// view-local table outside the registry), each key a UI record. Keys whose effect needs data this fixture does not
+/// have (a second iteration for `[`/`]`, a body longer than the screen for PageUp/PageDown, a pending read for `R`)
+/// are recorded with their unchanged observable; every key posts nothing and leaves the draft.
+pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mouse_off() -> R {
+    let fixture = Fixture::s3a()?;
+    let mut walk = Walk::open(&fixture, "s3b-trav-timeline")?;
+    walk.act(
+        "timeline",
+        Via::Palette,
+        "Workspace",
+        "Timeline chrome",
+        &has("p Project - i Iteration - a Agent"),
+        &is_true,
+        &[],
+    )?;
+    let whole = |client: &Client| shown(client);
+    let keys: &[(&[u8], &str, bool)] = &[
+        (b"\x1b[H".as_slice(), "Home", true),
+        (b"\x1b[F", "End", true),
+        (b"\x1b[A", "Up", true),
+        (b"\x1b[B", "Down", true),
+        (b"l", "l", true),
+        (b"h", "h", true),
+        (b"\r", "Enter", true),
+        (b"\x1b[6~", "PageDown (detail)", false),
+        (b"\x1b[5~", "PageUp (detail)", false),
+        (b"\x1b", "Esc (detail)", true),
+        (b"i", "i", true),
+        (b"]", "]", false),
+        (b"[", "[", false),
+        (b"a", "a", true),
+        (b"r", "r", true),
+        (b"p", "p", true),
+        (b"R", "R", false),
+        (b"\x1b[6~", "PageDown", false),
+        (b"\x1b[5~", "PageUp", false),
+    ];
+    for (bytes, name, changes) in keys {
+        let before = whole(&walk.client)?;
+        let posts = walk.client.posts()?.len();
+        let rows = fixture.command_rows()?.len();
+        if *bytes == b"\x1b" {
+            walk.client.escaped()?;
+        } else {
+            walk.key(bytes)?;
+        }
+        let after = walk.screen(&format!("timeline-{}", name.replace(' ', "_")))?;
+        let changed = before != after;
+        let record = json!({
+            "id": format!("timeline key {name}"), "via": format!("key {name}"),
+            "state": "Timeline view", "observable": "Timeline screen",
+            "before": before, "after": after, "effect": changed,
+            "posts": walk.client.posts()?[posts..].to_vec(),
+            "commands": fixture.command_rows()?[rows..].to_vec(),
+        });
+        if *changes && !changed {
+            walk.problems.push(format!(
+                "timeline key {name}: the screen did not change:\n{after}"
+            ));
+        }
+        if !after.contains("p Project - i Iteration") && !after.contains("详情 - Esc 返回列表")
+        {
+            walk.problems
+                .push(format!("timeline key {name} left the Timeline:\n{after}"));
+        }
+        if walk.client.posts()?.len() != posts || fixture.command_rows()?.len() != rows {
+            walk.problems
+                .push(format!("timeline key {name} sent a command"));
+        }
+        walk.records.push(record);
+    }
+    walk.client.send(b"\x03")?;
+    let menu = walk.screen("timeline-ctrl-c")?;
+    if !menu.contains("脱离") {
+        walk.problems
+            .push(format!("timeline Ctrl+C did not open the menu:\n{menu}"));
+    }
+    walk.client.escaped()?;
+    walk.client.escaped()?;
+    let left = walk.screen("timeline-esc")?;
+    if left.contains("p Project - i Iteration") {
+        walk.problems
+            .push(format!("Esc did not leave the Timeline:\n{left}"));
+    }
+    if walk.client.draft()? != "甲" {
+        walk.problems
+            .push("the Timeline changed the draft".to_owned());
+    }
+    walk.finish(Part::Timeline)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The `.hoh/exports/*.txt` files, sorted.
+fn export_files(exports: &Path) -> R<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(exports) {
+        Ok(dir) => dir
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<Result<_, _>>()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    files.retain(|path| path.extension().is_some_and(|ext| ext == "txt"));
+    files.sort();
+    Ok(files)
+}
+
+fn settled(client: &Client) -> R<u64> {
+    debug_record(client)?["block_settled"]
+        .as_u64()
+        .ok_or_else(|| "the debug record has no block_settled".into())
+}
+
+/// Press `key` on the selected block and wait (at most WAIT) for its copy's result row; the settled count after. A copy
+/// first clears the block's result rows and may resolve the block before it writes (one settled job each), so only
+/// the result row says the copy itself finished.
+fn copy_with(client: &mut Client, key: &[u8]) -> R<u64> {
+    let before = settled(client)?;
+    client.send(key)?;
+    let end = Instant::now() + WAIT;
+    loop {
+        let now = settled(client)?;
+        if now > before && shown(client)?.contains("copied to file") {
+            client.fence()?;
+            return settled(client);
+        }
+        if Instant::now() > end {
+            return Err(format!(
+                "no copy finished after {:?} (settled {before})",
+                String::from_utf8_lossy(key)
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// TEST-016-01's copy, conflict and restore (lead ruling Q1, on top of T05 S5a's `list.copy`; plan section 3.4):
+/// with `list.copy = c` from the project file, `c` writes the selected task block's public row text to
+/// `.hoh/exports/<sha256>.txt`; binding another list action to `c` in the key dialog is refused as a whole (both
+/// actions, the scope and the key named; the file byte-identical; nothing posted; Run A and B unchanged) and `c` still
+/// copies; restoring the defaults removes only the override (comment, mode_cycle, team and the Prompt file kept, no
+/// ConfigureTeam), after which `c` is unbound and `y` copies.
+pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies() -> R {
+    let fixture = Fixture::start(UI_C, true)?;
+    let project = fixture.world.project();
+    let config = project.join(hoh_core::config::FILE);
+    let exports = project.join(".hoh/exports");
+    let original = std::fs::read_to_string(&config)?;
+    let override_line =
+        "keybindings = [{ action = \"list.copy\", scope = \"list\", key = \"c\" }]\n";
+    if !original.contains(override_line) {
+        return Err(format!("the fixture file has no list.copy override:\n{original}").into());
+    }
+    let prompt_path = project.join(".hoh/prompts/developer.md");
+    std::fs::create_dir_all(prompt_path.parent().ok_or("prompt parent")?)?;
+    let prompt = "# s3b developer Prompt\nKeep this byte for byte.\n";
+    std::fs::write(&prompt_path, prompt)?;
+    let team_sql = "SELECT count(*) FROM commands WHERE kind='ConfigureTeam'";
+    let team_count = fixture.world.query(team_sql)?;
+    let revision_sql = "SELECT max(revision) FROM team_revisions";
+    let revision = fixture.world.query(revision_sql)?;
+    let runs_sql = format!(
+        "SELECT run_id || ' ' || state || ' ' || revision FROM runs WHERE run_id IN ({}, {}) ORDER BY run_id",
+        quote(&fixture.run),
+        quote(&fixture.run_b)
+    );
+    let runs = fixture.world.rows(&runs_sql)?;
+    let commands = fixture.command_rows()?;
+    let mut problems = Vec::new();
+    let mut client = fixture.open_s3a("s3b-copy")?;
+    client.send("甲".as_bytes())?;
+    client.escaped()?;
+    client.send(b"\t")?;
+    let block = select_block(&mut client, "entity:task:")?;
+    let task = block
+        .strip_prefix("entity:task:")
+        .ok_or("the task block's id")?
+        .to_owned();
+
+    // c copies: the file is the task row's public text, named by its sha256.
+    copy_with(&mut client, b"c")?;
+    let files = export_files(&exports)?;
+    let (status, page) = fixture.runtime.block_on(world::exchange(
+        fixture.host.as_ref().ok_or("host")?,
+        "GET",
+        &format!("/v1/runs/{}/tasks?limit=100", fixture.run),
+        None,
+    ))?;
+    let row = page["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["task_id"] == task.as_str()))
+        .cloned()
+        .ok_or_else(|| format!("tasks route {status}: no row {task}: {page}"))?;
+    match files.as_slice() {
+        [file] => {
+            let bytes = std::fs::read(file)?;
+            let copied: Value = serde_json::from_slice(&bytes)?;
+            if copied != row {
+                problems.push(format!("the copy is not the task row:\n{copied}\n{row}"));
+            }
+            let name = format!("{}.txt", sha256_hex(&bytes));
+            if file.file_name().and_then(|n| n.to_str()) != Some(name.as_str()) {
+                problems.push(format!(
+                    "the copy's name is not its sha256: {}",
+                    file.display()
+                ));
+            }
+        }
+        other => problems.push(format!("c made {} export files: {other:?}", other.len())),
+    }
+
+    // A conflicting save: list.fold on c beside list.copy on c, both in the list scope.
+    let (row_edit, label_edit) = registry_row("keybindings.edit")?;
+    palette_run(&mut client, S3A_COLS, row_edit, label_edit)?;
+    client.send(b"list.fold list c")?;
+    client.send(b"\r")?;
+    let refused = shown(&client)?;
+    for needle in ["键位设置", "list.copy", "list.fold", "conflict"] {
+        if !refused.contains(needle) {
+            problems.push(format!("the refusal does not show {needle:?}:\n{refused}"));
+        }
+    }
+    if std::fs::read_to_string(&config)? != original {
+        problems.push(format!(
+            "the refused save changed the file:\n{}",
+            std::fs::read_to_string(&config)?
+        ));
+    }
+    if !client.posts()?.is_empty() || fixture.command_rows()? != commands {
+        problems.push("the refused save sent a command".to_owned());
+    }
+    if fixture.world.rows(&runs_sql)? != runs {
+        problems.push("the refused save changed Run A or B".to_owned());
+    }
+    client.escaped()?;
+    let after_refusal = settled(&client)?;
+    match copy_with(&mut client, b"c") {
+        Ok(now) if now > after_refusal => {}
+        Ok(now) => problems.push(format!(
+            "c after the refusal: settled {after_refusal} -> {now}"
+        )),
+        Err(error) => problems.push(format!("c no longer copies after the refusal: {error}")),
+    }
+    if export_files(&exports)? != files {
+        problems.push("the second copy of the same row is not the same file".to_owned());
+    }
+
+    // Restore the defaults: only the override goes.
+    let (row_reset, label_reset) = registry_row("keybindings.reset")?;
+    palette_run(&mut client, S3A_COLS, row_reset, label_reset)?;
+    let restored = std::fs::read_to_string(&config)?;
+    let expected = original.replacen(override_line, "", 1);
+    if restored != expected {
+        problems.push(format!(
+            "restore changed more than the override:\n{restored}\nexpected:\n{expected}"
+        ));
+    }
+    if std::fs::read_to_string(&prompt_path)? != prompt {
+        problems.push("restore changed the Prompt file".to_owned());
+    }
+    // c is unbound now: nothing is copied.
+    let before_c = settled(&client)?;
+    client.send(b"c")?;
+    client.fence()?;
+    client.fence()?;
+    let after_c = settled(&client)?;
+    if after_c != before_c {
+        problems.push(format!(
+            "c still copies after restore: settled {before_c} -> {after_c}"
+        ));
+    }
+    match copy_with(&mut client, b"y") {
+        Ok(now) if now > after_c => {}
+        Ok(now) => problems.push(format!("y after restore: settled {after_c} -> {now}")),
+        Err(error) => problems.push(format!("y does not copy after restore: {error}")),
+    }
+    if export_files(&exports)? != files {
+        problems.push("y's copy of the same row is not the same file".to_owned());
+    }
+    if client.draft()? != "甲" {
+        problems.push(format!("the draft is {:?}, expected 甲", client.draft()?));
+    }
+    if !client.posts()?.is_empty() || fixture.command_rows()? != commands {
+        problems.push(format!(
+            "a command was sent: posts {:?}, rows {:?}",
+            client.posts()?,
+            fixture.command_rows()?
+        ));
+    }
+    if fixture.world.query(team_sql)? != team_count
+        || fixture.world.query(revision_sql)? != revision
+    {
+        problems.push("a ui-only save made a ConfigureTeam or a team revision".to_owned());
+    }
+    if fixture.world.rows(&runs_sql)? != runs {
+        problems.push("Run A or B changed".to_owned());
+    }
+    client.close()?;
+    if let Err(error) = stream_ok(&client) {
+        problems.push(error.to_string());
+    }
+    if !problems.is_empty() {
+        return Err(problems.join("\n").into());
+    }
+    Ok(())
+}

@@ -6,6 +6,10 @@ use super::stream;
 use super::*;
 use std::time::{Duration, Instant};
 
+/// S3b's clauses (the palette's /resume entry, the traversal, copy/conflict/restore) reuse this module's fixture
+/// helpers (`keyboard/s3a/s3b.rs`).
+pub(crate) mod s3b;
+
 const S3A_ROWS: u16 = 32;
 const S3A_COLS: u16 = 80;
 
