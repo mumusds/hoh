@@ -2692,8 +2692,13 @@ impl App {
                     let run_id = own_run.unwrap_or(&run.run_id).to_owned();
                     let kind = event["kind"].as_str().unwrap_or_default();
                     if kind == "plan.imported" {
-                        self.blocks
-                            .observe_plan(&project, Some(&run_id), seq, &event["payload"]);
+                        self.blocks.observe_plan(
+                            &project,
+                            Some(&run_id),
+                            seq,
+                            &event["payload"],
+                            self.look.icons,
+                        );
                     } else {
                         self.blocks.observe_event(
                             &project,
@@ -2915,8 +2920,13 @@ impl App {
             if kind == "plan.imported" {
                 // One task row per task of the plan, each its task's block (DC-T05S5A-FIX1 rule 6).
                 let tasks = event["seq"].as_i64().map_or_else(Vec::new, |seq| {
-                    self.blocks
-                        .observe_plan(&project, run_id.as_deref(), seq, &event["payload"])
+                    self.blocks.observe_plan(
+                        &project,
+                        run_id.as_deref(),
+                        seq,
+                        &event["payload"],
+                        self.look.icons,
+                    )
                 });
                 self.note_row(line);
                 for (block, text) in tasks {
@@ -3481,7 +3491,7 @@ impl App {
         }
         match refused {
             Some(why) => self.note(format!(
-                "连接认证失效（{why}）：草稿与上次快照保留，不再发送任何请求；在命令面板中选「重新连接」（connection.reconnect）重新读取凭据"
+                "{}：草稿与上次快照保留，不再发送任何请求；在命令面板中选「重新连接」（connection.reconnect）重新读取凭据", Status::Stale.text(&format!("连接认证失效（{why}）"))
             )),
             None => self.note("已重新连接：凭据已重新读取，快照已更新，事件流已恢复".to_owned()),
         }
@@ -3520,22 +3530,22 @@ impl App {
     /// Runs the exports usage count the Status page asked for, as counted at `at` (epoch seconds; tests).
     #[cfg(test)]
     pub(crate) fn settle_exports_usage(&mut self, at: u64) {
-        if let Some(root) = self.take_usage_request() {
-            let line = exports_usage_line(&root);
+        if let Some((root, icons)) = self.take_usage_request() {
+            let line = exports_usage_line(&root, icons);
             self.exports_usage_done(line, at);
         }
     }
 
     /// The project directory whose `.hoh/exports` the Status page asked to count, taken once; none while a count is
     /// out (one job at a time, DC-T05S5A-FIX1 rule 5).
-    pub(crate) fn take_usage_request(&mut self) -> Option<std::path::PathBuf> {
+    pub(crate) fn take_usage_request(&mut self) -> Option<(std::path::PathBuf, IconSet)> {
         if !self.usage_wanted || self.usage_in_flight {
             return None;
         }
         let root = self.root.clone()?;
         self.usage_wanted = false;
         self.usage_in_flight = true;
-        Some(root)
+        Some((root, self.look.icons))
     }
 
     /// A count of `.hoh/exports` came back, counted at epoch second `at`.
@@ -4789,9 +4799,10 @@ impl App {
         if keeps_draft_until_accepted(raw.trim()) {
             // A stale connection sends nothing; the draft stays for after the reconnect (M4-T05 S5a-2).
             if self.auth.is_some() {
-                self.refusal = Some(
-                    "未发送：连接认证失效（stale），草稿保留；在命令面板中选「重新连接」后再按 Enter".to_owned(),
-                );
+                self.refusal = Some(format!(
+                    "未发送：{}，草稿保留；在命令面板中选「重新连接」后再按 Enter",
+                    Status::Stale.text("连接认证失效（stale）")
+                ));
                 return;
             }
             self.submit_pending(raw);
@@ -5598,7 +5609,7 @@ impl App {
                         };
                         out.extend(
                             self.blocks
-                                .rows(id, room)
+                                .rows_in(id, room, self.look.icons)
                                 .into_iter()
                                 .map(|row| owned(id, row)),
                         );
@@ -6187,7 +6198,7 @@ impl App {
             width,
             rows: height.saturating_sub(usize::from(self.focus_visible)),
         };
-        if let Some((id, rows)) = self.blocks.fullscreen_rows(full) {
+        if let Some((id, rows)) = self.blocks.fullscreen_rows(full, self.look.icons) {
             let mut blocks: Vec<BodyBlock> = rows
                 .into_iter()
                 .map(|text| BodyBlock::Owned {
@@ -6271,12 +6282,15 @@ impl App {
                             width,
                             rows: blocks::EXPANDED_LINES.min(height.saturating_sub(2)).max(1),
                         };
-                        blocks.extend(self.blocks.rows(id, room).into_iter().map(|text| {
-                            BodyBlock::Owned {
-                                id: id.to_owned(),
-                                text,
-                            }
-                        }));
+                        blocks.extend(
+                            self.blocks
+                                .rows_in(id, room, self.look.icons)
+                                .into_iter()
+                                .map(|text| BodyBlock::Owned {
+                                    id: id.to_owned(),
+                                    text,
+                                }),
+                        );
                     }
                 }
                 None => blocks.push(BodyBlock::Notice(row.text.clone())),
@@ -6875,11 +6889,12 @@ impl App {
                             frame,
                             body,
                             &format!(
-                                " 块内搜索 · {} · Enter 搜索 · Esc 返回 ",
+                                " 块内搜索 {dot} {} {dot} Enter 搜索 {dot} Esc 返回 ",
                                 super::fold::visible(query.text())
                             ),
                             &["在所选块的全文中查找（只读）".to_owned()],
                             0,
+                            look,
                         );
                     }
                     self.block_query.is_some()
@@ -7600,10 +7615,11 @@ pub(crate) fn trace_summary_in(trace: &Value, icons: IconSet) -> Option<String> 
 
 /// The `.hoh/exports` usage line of the Status page: read-only accounting, never a deletion (M4-T05 done_when
 /// "占用诊断"; lead ruling Q6). A job of the blocks' queue runs it (DC-T05S5A-FIX1 rule 5).
-pub(crate) fn exports_usage_line(root: &std::path::Path) -> String {
+pub(crate) fn exports_usage_line(root: &std::path::Path, icons: IconSet) -> String {
+    let dot = Icon::Dot.glyph(icons);
     match crate::block_export::exports_usage(root) {
         Ok(usage) if usage.temp_files > 0 => format!(
-            "导出 .hoh/exports {} 个文件 {} 字节 · 临时文件 {} 个 {} 字节",
+            "导出 .hoh/exports {} 个文件 {} 字节 {dot} 临时文件 {} 个 {} 字节",
             usage.file_count, usage.total_bytes, usage.temp_files, usage.temp_bytes
         ),
         Ok(usage) => format!(

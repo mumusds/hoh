@@ -24,6 +24,8 @@ use crate::block_cache::{
 };
 use crate::client::HostInfo;
 use crate::tui::block_queue::BlockQueue;
+use crate::tui::icons::{Icon, IconSet};
+use crate::tui::style::Status;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -132,9 +134,14 @@ impl SegmentFetch for AtHost {
 
 /// The line under a block whose read met a 403 or was stopped by the stale connection (M4-T05 S5a-2, lead ruling Q2):
 /// the ASCII error view names `403 AUTH_REQUIRED`; this says it is the connection's state and what to do.
-fn stale_line(error: &LoadError) -> Option<String> {
-    matches!(error, LoadError::Reader(e) if e.kind == ReaderErrorKind::Forbidden)
-        .then(|| "  连接认证失效（stale）· 在命令面板中选「重新连接」，之后 Enter 重试".to_owned())
+fn stale_line(error: &LoadError, icons: IconSet) -> Option<String> {
+    matches!(error, LoadError::Reader(e) if e.kind == ReaderErrorKind::Forbidden).then(|| {
+        format!(
+            "  {} {} 在命令面板中选「重新连接」，之后 Enter 重试",
+            Status::Stale.text("连接认证失效（stale）"),
+            Icon::Dot.glyph(icons)
+        )
+    })
 }
 
 /// No host yet: every segment read fails as a transport failure, never as an empty body.
@@ -1805,7 +1812,9 @@ impl Blocks {
         run_id: Option<&str>,
         seq: i64,
         payload: &Value,
+        icons: IconSet,
     ) -> Vec<(String, String)> {
+        let dot = Icon::Dot.glyph(icons);
         let ids = crate::block_kinds::block_identities(project_id, seq, BlockKind::Task, payload);
         let tasks = payload["tasks"].as_array().cloned().unwrap_or_default();
         let mut rows = Vec::new();
@@ -1820,10 +1829,12 @@ impl Blocks {
                 continue;
             }
             let text = format!(
-                "  任务 {} · {} · {}",
+                "  任务 {} {dot} {} {dot} {}",
                 crate::tui::fold::visible(task["task_id"].as_str().unwrap_or_default()),
                 crate::tui::fold::visible(task["title"].as_str().unwrap_or_default()),
-                crate::tui::fold::visible(task["state"].as_str().unwrap_or_default())
+                crate::tui::style::marked(&crate::tui::fold::visible(
+                    task["state"].as_str().unwrap_or_default()
+                ))
             );
             rows.push((id, text));
         }
@@ -2660,7 +2671,13 @@ impl Blocks {
 
     /// The rows drawn after a block's own rows: a failure's one-line marker when folded, its error view, body window
     /// (in `room`), search position and copy result when expanded. Empty for a folded block that has nothing to say.
+    #[cfg(test)]
     pub(crate) fn rows(&self, block_id: &str, room: Room) -> Vec<String> {
+        self.rows_in(block_id, room, IconSet::Auto)
+    }
+
+    pub(crate) fn rows_in(&self, block_id: &str, room: Room, icons: IconSet) -> Vec<String> {
+        let dot = Icon::Dot.glyph(icons);
         let Some(fact) = self.facts.get(block_id) else {
             return Vec::new();
         };
@@ -2674,8 +2691,8 @@ impl Blocks {
                     .lines()
                     .find_map(|l| l.strip_prefix("error "))
                     .unwrap_or("error");
-                rows.push(format!("  读取失败 {label} · Enter 重试"));
-                rows.extend(stale_line(error));
+                rows.push(format!("  读取失败 {label} {dot} Enter 重试"));
+                rows.extend(stale_line(error, icons));
             }
             rows.extend(
                 self.results
@@ -2687,11 +2704,11 @@ impl Blocks {
             return rows;
         }
         rows.push(format!(
-            "  展开 {} {} · Space 折叠 · Esc 返回",
+            "  展开 {} {} {dot} Space 折叠 {dot} Esc 返回",
             fact.kind.as_str(),
             crate::tui::fold::visible(block_id)
         ));
-        rows.extend(self.content(block_id, fact, error.as_ref(), room));
+        rows.extend(self.content(block_id, fact, error.as_ref(), room, icons));
         rows
     }
 
@@ -2709,7 +2726,9 @@ impl Blocks {
         fact: &Fact,
         error: Option<&LoadError>,
         room: Room,
+        icons: IconSet,
     ) -> Vec<String> {
+        let dot = Icon::Dot.glyph(icons);
         let mut rows: Vec<String> = self.told_line(block_id).into_iter().collect();
         rows.extend(fact.identity.iter().map(|l| format!("  {l}")));
         if let Some(error) = error {
@@ -2722,11 +2741,11 @@ impl Blocks {
                     .lines()
                     .map(|l| format!("  {l}")),
             );
-            rows.extend(stale_line(error));
+            rows.extend(stale_line(error, icons));
         } else if self.waits(block_id) {
             rows.push("  等待读取槽位（同时最多 2 个读取）".to_owned());
         } else if matches!(fact.need, Some(Need::Probe { .. })) && !self.resolves(block_id) {
-            rows.push("  未读取 · Enter 展开（先探测长度）".to_owned());
+            rows.push(format!("  未读取 {dot} Enter 展开（先探测长度）"));
         } else if self.resolves(block_id) || fact.need.is_some() {
             rows.push("  解析中（只读查询）".to_owned());
         } else if fact.binary() {
@@ -2770,18 +2789,18 @@ impl Blocks {
                 _ if len > MAX_CACHED_BODY_BYTES as u64 => rows.push(format!(
                     "  正文 {len} 字节，超过 4 MiB 缓存上限：本版本不在终端分页显示（S5b），y 仍可复制到文件"
                 )),
-                _ => rows.push("  未读取 · Enter 展开".to_owned()),
+                _ => rows.push(format!("  未读取 {dot} Enter 展开")),
             }
         }
         if let Some(search) = self.search().filter(|s| s.block_id() == block_id) {
             rows.push(match search.current_match() {
                 Some(m) => format!(
-                    "  搜索 {} · 字节 {} · n 下一处 · N 上一处",
+                    "  搜索 {} {dot} 字节 {} {dot} n 下一处 {dot} N 上一处",
                     crate::tui::fold::visible(search.query()),
                     m.byte_offset
                 ),
                 None => format!(
-                    "  搜索 {} · 无匹配",
+                    "  搜索 {} {dot} 无匹配",
                     crate::tui::fold::visible(search.query())
                 ),
             });
@@ -2798,14 +2817,19 @@ impl Blocks {
 
     /// The body window of the fullscreen block, with its header, filling `room` (rule 4): the body takes the rows
     /// its header, identity, search and copy lines leave.
-    pub(crate) fn fullscreen_rows(&self, room: Room) -> Option<(String, Vec<String>)> {
+    pub(crate) fn fullscreen_rows(
+        &self,
+        room: Room,
+        icons: IconSet,
+    ) -> Option<(String, Vec<String>)> {
+        let dot = Icon::Dot.glyph(icons);
         let id = self.fullscreen()?.to_owned();
         let fact = self.facts.get(&id)?;
         // Every row is cut to the pane's width here, so the layout lays each as one row and the body window gets
         // exactly the rows the others leave (its rows are already cut to fit).
         let cut = |line: &str| window(line, 0, room.width, usize::MAX).0;
         let mut rows = cut(&format!(
-            "全屏 {} {} · Esc 返回",
+            "全屏 {} {} {dot} Esc 返回",
             fact.kind.as_str(),
             crate::tui::fold::visible(&id)
         ));
@@ -2815,7 +2839,7 @@ impl Blocks {
         }
         // Lay the rest out once with one body row, then give the body every row the others leave.
         let error = self.error(&id);
-        let probe = self.content(&id, fact, error.as_ref(), Room { rows: 1, ..room });
+        let probe = self.content(&id, fact, error.as_ref(), Room { rows: 1, ..room }, icons);
         let others = probe
             .iter()
             .map(|line| cut(line).len())
@@ -2832,6 +2856,7 @@ impl Blocks {
                     rows: body_rows,
                     ..room
                 },
+                icons,
             )
             .iter()
             .flat_map(|line| cut(line)),

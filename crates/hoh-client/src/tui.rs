@@ -1751,13 +1751,13 @@ fn pump_usage(
         app.exports_usage_done(line, statusline::now_epoch_secs());
         changed = true;
     }
-    if let Some(root) = app.take_usage_request() {
+    if let Some((root, icons)) = app.take_usage_request() {
         let done = done.clone();
         // Not of a block generation: a reset never drops it.
         queue.submit(
             u64::MAX,
             Box::new(move || {
-                let _ = done.send(app::exports_usage_line(&root));
+                let _ = done.send(app::exports_usage_line(&root, icons));
             }),
         );
     }
