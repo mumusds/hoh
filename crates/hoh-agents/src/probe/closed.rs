@@ -442,6 +442,9 @@ fn nested_display_decision(
     for (name, schema) in properties.iter().rev() {
         stack.push(Frame::enter(schema.clone(), name.clone(), 0));
     }
+    // LOW16-R-200: how many path bytes and frames are live together. The batch below is the bug.
+    #[cfg(test)]
+    observe_retained(&stack, &[]);
     if let Some(found) = drive(&mut stack, &decisions, file, &mut seen, work)? {
         return Ok(Some(found));
     }
@@ -541,10 +544,72 @@ fn drive(
                     return Ok(Some((frame.name, frame.path)));
                 }
                 stack.push(Frame::enter(frame.schema, frame.path, frame.depth));
+                #[cfg(test)]
+                observe_retained(stack, &[]);
             }
         }
     }
     Ok(None)
+}
+
+/// High-water mark of path bytes and frames [`nested_display_decision`] retains at once (LOW16-R-200).
+/// Counting `path.len()` (not allocator slack) is enough: the defect is one owned copy of the followed
+/// path per child frame, live together. Production builds do not count.
+#[cfg(test)]
+struct WalkAccount {
+    peak_path_bytes: std::cell::Cell<usize>,
+    peak_frames: std::cell::Cell<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WALK_ACCOUNT: WalkAccount = const {
+        WalkAccount {
+            peak_path_bytes: std::cell::Cell::new(0),
+            peak_frames: std::cell::Cell::new(0),
+        }
+    };
+}
+
+#[cfg(test)]
+fn walk_account_reset() {
+    WALK_ACCOUNT.with(|account| {
+        account.peak_path_bytes.set(0);
+        account.peak_frames.set(0);
+    });
+}
+
+#[cfg(test)]
+fn walk_account_observe(path_bytes: usize, frames: usize) {
+    WALK_ACCOUNT.with(|account| {
+        if path_bytes > account.peak_path_bytes.get() {
+            account.peak_path_bytes.set(path_bytes);
+        }
+        if frames > account.peak_frames.get() {
+            account.peak_frames.set(frames);
+        }
+    });
+}
+
+#[cfg(test)]
+fn walk_peak_path_bytes() -> usize {
+    WALK_ACCOUNT.with(|account| account.peak_path_bytes.get())
+}
+
+#[cfg(test)]
+fn walk_peak_frames() -> usize {
+    WALK_ACCOUNT.with(|account| account.peak_frames.get())
+}
+
+/// `extra` is a batch of child frames not yet on `stack`. Both are live at the call.
+#[cfg(test)]
+fn observe_retained(stack: &[Frame], extra: &[Frame]) {
+    let path_bytes = stack
+        .iter()
+        .chain(extra.iter())
+        .map(|frame| frame.path.len())
+        .sum();
+    walk_account_observe(path_bytes, stack.len() + extra.len());
 }
 
 /// Queue `node`'s keywords so the first one is popped next. A non-object (a boolean schema) has none.
@@ -556,6 +621,8 @@ fn push_keywords(node: &Value, path: &str, depth: usize, stack: &mut Vec<Frame>)
     for (key, value) in object {
         frames.push(Frame::keyword(key, value, path, depth));
     }
+    #[cfg(test)]
+    observe_retained(stack, &frames);
     while let Some(frame) = frames.pop() {
         stack.push(frame);
     }
@@ -585,6 +652,9 @@ fn push_keyword(
             for (name, schema) in props {
                 frames.push(Frame::property(name, schema, path, depth));
             }
+            // Every property frame owns its own copy of `path` (LOW16-R-200).
+            #[cfg(test)]
+            observe_retained(stack, &frames);
             while let Some(child) = frames.pop() {
                 stack.push(child);
             }
@@ -592,6 +662,8 @@ fn push_keyword(
         }
         Some(Read::One) => {
             stack.push(Frame::enter(value.clone(), path.clone(), depth));
+            #[cfg(test)]
+            observe_retained(stack, &[]);
             Ok(())
         }
         Some(Read::List) => {
@@ -599,6 +671,9 @@ fn push_keyword(
             for member in value.as_array().into_iter().flatten() {
                 frames.push(Frame::enter(member.clone(), path.clone(), depth));
             }
+            // Every list frame owns its own copy of `path` (LOW16-R-200).
+            #[cfg(test)]
+            observe_retained(stack, &frames);
             while let Some(child) = frames.pop() {
                 stack.push(child);
             }
@@ -626,6 +701,8 @@ fn push_keyword(
                 format!("{path}/{name}"),
                 depth + 1,
             ));
+            #[cfg(test)]
+            observe_retained(stack, &[]);
             Ok(())
         }
         Some(Read::Compared) => Ok(()),
@@ -2291,6 +2368,194 @@ mod tests {
         assert_eq!(
             facts(table(), &file, &Work::new(budget, None)).hits,
             ["codex-app-server-v1"]
+        );
+    }
+
+    /// `MessagePhase` is a chain of 63 definitions with 256-byte names. The last holds `children`
+    /// boolean properties, or that many `anyOf` members when `list`. Returns the leaf's path length:
+    /// `phase/MessagePhase/<name>/…` (one segment per followed definition).
+    fn wide_under_phase(children: usize, list: bool) -> (Value, usize) {
+        let names: Vec<String> = (0..63)
+            .map(|i| format!("{}{:06}", "N".repeat(250), i))
+            .collect();
+        let mut file = export("0.166.0");
+        let defs = file["definitions"].as_object_mut().expect("definitions");
+        defs.insert(
+            "MessagePhase".to_owned(),
+            json!({"$ref": format!("#/definitions/{}", names[0])}),
+        );
+        for (i, name) in names.iter().enumerate() {
+            let node = if i + 1 == names.len() {
+                if list {
+                    json!({"anyOf": vec![Value::Bool(true); children]})
+                } else {
+                    let mut props = serde_json::Map::new();
+                    for j in 0..children {
+                        props.insert(format!("p{j}"), Value::Bool(true));
+                    }
+                    json!({"properties": props})
+                }
+            } else {
+                json!({"$ref": format!("#/definitions/{}", names[i + 1])})
+            };
+            defs.insert(name.clone(), node);
+        }
+        let mut path = String::from("phase/MessagePhase");
+        for name in &names {
+            path.push('/');
+            path.push_str(name);
+        }
+        (file, path.len())
+    }
+
+    /// One shape of [`wide_under_phase`]. The product still says yes (no decision member). The walk
+    /// may retain one path per followed definition — `(REF_DEPTH + 2)` copies of the longest path,
+    /// every ancestor counted at the leaf's length — and one frame per definition plus one child
+    /// cursor. A copy per child is `children` times the leaf path (thousands of times the cap).
+    fn assert_wide_walk_is_linear(children: usize, list: bool) {
+        let (file, path_len) = wide_under_phase(children, list);
+        let text = serde_json::to_vec(&file).expect("serialise");
+        let values = json_values(&text);
+        assert!(
+            values <= MAX_SCHEMA_VALUES,
+            "values {values} exceed {MAX_SCHEMA_VALUES}"
+        );
+        draft7_well_formed(&file, &Work::new(VALIDATION_BUDGET, None)).expect("draft-07");
+        walk_account_reset();
+        let (truth, why) = display(&file);
+        let peak_bytes = walk_peak_path_bytes();
+        let peak_frames = walk_peak_frames();
+        assert_eq!(truth, Truth::Yes, "{why}");
+        // Leaf path plus the member name and `MessagePhase`: 64 followed definitions, depth 64.
+        // Cap is `(REF_DEPTH + 2)` full leaf paths: the chain itself (a triangle of shorter
+        // prefixes) is about half of that. It does not fit `children` copies — 4_000 × ~16 KiB
+        // is ~64 MiB, and the cap is about 1 MiB.
+        let byte_cap = (REF_DEPTH + 2) * path_len;
+        // One waiting frame per followed definition and one cursor at the wide node.
+        let frame_cap = 2 * (REF_DEPTH + 2);
+        assert!(
+            peak_bytes >= path_len && peak_bytes <= byte_cap,
+            "list={list} children={children} path_len={path_len} peak_bytes={peak_bytes} cap={byte_cap} peak_frames={peak_frames}"
+        );
+        assert!(
+            peak_frames >= REF_DEPTH - 4 && peak_frames <= frame_cap,
+            "list={list} children={children} peak_frames={peak_frames} cap={frame_cap} peak_bytes={peak_bytes}"
+        );
+    }
+
+    #[test]
+    fn test_011_05_low16_r200_a_wide_child_list_does_not_keep_a_path_per_child() {
+        // LOW16-R-200. Keyword, property and list frames each own a `path.to_owned()` of the
+        // whole followed chain, and every child is pushed before any is walked. 63 names of 256
+        // bytes make that path ~16 KiB; thousands of children then retain tens of mebibytes of
+        // copies. The counter sums `path.len()` of frames live at one push (no `/proc`). Both
+        // shapes pass `json_values` and `draft7_well_formed`, and the verdict stays yes.
+        assert_wide_walk_is_linear(4_000, false);
+        assert_wide_walk_is_linear(2_000, true);
+    }
+
+    /// `spine` nested `items` around `leaves` boolean properties.
+    fn comb(spine: usize, leaves: usize) -> Value {
+        let mut props = serde_json::Map::new();
+        for j in 0..leaves {
+            props.insert(format!("p{j}"), Value::Bool(true));
+        }
+        let mut node = json!({"properties": props});
+        for _ in 0..spine {
+            node = json!({"items": node});
+        }
+        node
+    }
+
+    #[test]
+    fn test_011_05_low16_r201_a_comb_is_normalised_once() {
+        // LOW16-R-201. `normalised` spends one step per schema node and one per keyword. A comb
+        // is `2` steps per `items` wrapper, `2` for the properties object and one per boolean
+        // leaf. The round-1 walk normalises that comb once (60 × 60_000 → 60_122, plus 106 steps
+        // for the rest of this recorded file: 60_228). Normalising again at every wrapper is
+        // about `spine * leaves` steps (3_723_952 at this size) and still under the 4_000_000
+        // budget, so the verdict stays yes while the cost does not. The cap is one comb plus
+        // 200 steps: twice the measured remainder, and far below a second copy of the leaf.
+        let (spine, leaves) = (60_usize, 60_000_usize);
+        let mut file = export("0.166.0");
+        file["definitions"]["MessagePhase"] = comb(spine, leaves);
+        let prep = Work::new(VALIDATION_BUDGET, None);
+        let index = Index::of(&file, &prep).expect("index");
+        let variants = index
+            .members_of("agentMessage")
+            .expect("variant")
+            .expect("closed");
+        assert_eq!(variants.len(), 1, "one agentMessage variant");
+        let rule = table()
+            .families
+            .iter()
+            .find_map(|family| family.display_decision.clone())
+            .expect("display rule");
+        let work = Work::new(VALIDATION_BUDGET, None);
+        let found = nested_display_decision(&rule, variants[0], &index, &file, &work);
+        let steps = VALIDATION_BUDGET - work.left();
+        let one = u64::try_from(2 * spine + 2 + leaves).expect("comb steps fit");
+        assert_eq!(found, Ok(None), "{found:?}");
+        assert!(
+            steps <= one + 200,
+            "steps {steps}; one normalisation is {one}; a per-level renormalisation is about {}",
+            spine * leaves
+        );
+    }
+
+    /// `MessagePhase` replaced by `schema`. Two definitions sit beside it: one property named
+    /// `moderation`, and one schema `normalised` cannot read (`not`).
+    fn phase_holds(schema: Value) -> Value {
+        let mut file = export("0.166.0");
+        file["definitions"]["HohDecision"] = json!({
+            "properties": {"moderation": {"type": "null"}}
+        });
+        file["definitions"]["HohOpaque"] = json!({"not": {}});
+        file["definitions"]["MessagePhase"] = schema;
+        file
+    }
+
+    #[test]
+    fn test_011_05_low16_r202_the_first_in_walk_order_decides() {
+        // LOW16-R-202. Map iteration order (keywords and property names) and list order are the
+        // depth-first order. The decision member and the unreadable schema are different
+        // definitions; whichever the walk reaches first decides No or Unknown. Reversing every
+        // push, only keywords, or only list members swaps the matching pair.
+        let decision = json!({"$ref": "#/definitions/HohDecision"});
+        let opaque = json!({"$ref": "#/definitions/HohOpaque"});
+        let check = |schema: Value, decides: bool| {
+            let (truth, why) = display(&phase_holds(schema));
+            if decides {
+                assert_eq!(truth, Truth::No, "{why}");
+                assert!(why.contains("moderation"), "{why}");
+            } else {
+                assert_eq!(truth, Truth::Unknown, "{why}");
+                assert!(
+                    why.contains("unsupported keyword") && why.contains("not"),
+                    "{why}"
+                );
+            }
+        };
+        // List order: the first `anyOf` member.
+        check(json!({"anyOf": [decision.clone(), opaque.clone()]}), true);
+        check(json!({"anyOf": [opaque.clone(), decision.clone()]}), false);
+        // Keyword order: `allOf` sorts before `anyOf`.
+        check(
+            json!({"allOf": [decision.clone()], "anyOf": [opaque.clone()]}),
+            true,
+        );
+        check(
+            json!({"allOf": [opaque.clone()], "anyOf": [decision.clone()]}),
+            false,
+        );
+        // Property-name order: `aaa` sorts before `zzz`.
+        check(
+            json!({"properties": {"aaa": decision.clone(), "zzz": opaque.clone()}}),
+            true,
+        );
+        check(
+            json!({"properties": {"aaa": opaque, "zzz": decision}}),
+            false,
         );
     }
 }
