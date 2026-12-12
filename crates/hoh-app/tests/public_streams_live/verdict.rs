@@ -698,7 +698,8 @@ mod tests {
 
     /// S2C-R-551: `status`, `row`, `reasons` and `cause` are private to this module. A sibling can
     /// otherwise clear `cause` on a BLOCKED verdict after `blocked` built it (the private `sealed`
-    /// field already stops a struct literal).
+    /// field already stops a struct literal). A restricted visibility (`pub(super)`, `pub(crate)`,
+    /// `pub(in ...)`) is refused as well (LOW19-R-104).
     #[test]
     fn low19_r551_verdict_fields_are_private_to_the_module() {
         let src = include_str!("verdict.rs");
@@ -711,7 +712,7 @@ mod tests {
         for field in ["status", "row", "reasons", "cause"] {
             let public = body.lines().any(|line| {
                 let t = line.trim();
-                t.starts_with("pub ") && t.contains(&format!("{field}:"))
+                (t.starts_with("pub ") || t.starts_with("pub(")) && t.contains(&format!("{field}:"))
             });
             assert!(
                 !public,
