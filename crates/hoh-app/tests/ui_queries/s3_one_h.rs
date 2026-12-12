@@ -3737,3 +3737,111 @@ async fn hugging(host: &Host, db: &Path) -> R {
         Err(failures.join("\n").into())
     }
 }
+
+fn low14_trace(statements: Vec<String>) -> DebugGetRunTrace {
+    DebugGetRunTrace {
+        statements,
+        ..DebugGetRunTrace::default()
+    }
+}
+
+/// M4T06S2-701: `whole_stream` is ordered multiset equality of the outside statements, not set
+/// membership. A listed statement run again, or two different listed statements swapped, is not
+/// the stream. The exact list order is.
+#[test]
+fn s3_low14_701_a_repeated_listed_statement_is_not_the_ordered_stream() {
+    let outside: Vec<String> = OUTSIDE_INVENTORY
+        .iter()
+        .map(|(_, name)| snapshot_sql(name))
+        .collect::<Result<_, _>>()
+        .expect("outside snapshot");
+    let stream = |sqls: &[String]| {
+        let mut statements = vec!["BEGIN".to_owned()];
+        statements.extend(sqls.iter().cloned());
+        statements.push("COMMIT".to_owned());
+        whole_stream(&[low14_trace(statements)])
+    };
+    let mut failures = Vec::new();
+    if let Err(error) = stream(&outside) {
+        failures.push(format!("listed order must be the stream: {error}"));
+    }
+    let mut repeated = outside.clone();
+    repeated.push(outside[0].clone());
+    if stream(&repeated).is_ok() {
+        failures.push(
+            "M4T06S2-701: a listed statement run again is still the stream (set membership)"
+                .to_owned(),
+        );
+    }
+    let swap_at = outside
+        .windows(2)
+        .position(|pair| pair[0] != pair[1])
+        .expect("two outside statements differ");
+    let mut swapped = outside;
+    swapped.swap(swap_at, swap_at + 1);
+    if stream(&swapped).is_ok() {
+        failures.push(format!(
+            "M4T06S2-701: outside statements out of order (swapped {swap_at}) are still the stream"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// CR046I-800: a same-magnitude integer and float (`56` and `56.0`) are different JSON numbers.
+/// The perturbation generator must emit that pair both ways, and the oracle must judge them apart.
+#[test]
+fn s3_low14_cr046i_800_same_value_integer_and_float_are_different_answers() {
+    let integer = json!({"watermark": 56});
+    let float = json!({"watermark": 56.0});
+    assert_ne!(integer, float, "56 and 56.0 are different JSON numbers");
+    let path = vec![Step::Key("watermark".to_owned())];
+    let shown = |bodies: &[(&str, Value)]| {
+        bodies
+            .iter()
+            .map(|(kind, body)| format!("{kind}={}", body["watermark"]))
+            .collect::<Vec<_>>()
+    };
+    let from_int = perturbations(&integer, &path);
+    let from_float = perturbations(&float, &path);
+    let mut failures = Vec::new();
+    if !from_int
+        .iter()
+        .any(|(kind, body)| *kind == "same-value" && body == &float)
+    {
+        failures.push(format!(
+            "CR046I-800: integer 56 does not perturb to float 56.0: {}",
+            shown(&from_int).join(", ")
+        ));
+    }
+    if !from_float
+        .iter()
+        .any(|(kind, body)| *kind == "same-value" && body == &integer)
+    {
+        failures.push(format!(
+            "CR046I-800: float 56.0 does not perturb to integer 56: {}",
+            shown(&from_float).join(", ")
+        ));
+    }
+    if same_answer(&integer, 200, Some(&float)) {
+        failures.push("CR046I-800: 56 and 56.0 judged the same answer".to_owned());
+    }
+    let mut why = Vec::new();
+    differing(&integer, &float, "", &mut why);
+    if why.is_empty() {
+        failures.push("CR046I-800: differing does not explain 56 against 56.0".to_owned());
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// INT1-05: one blank line between `degraded_tracking` and the doc comment of `run_live_attempts`.
+#[test]
+fn s3_low14_int1_05_blank_line_before_run_live_attempts() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoh-core/src/persistence/commands.rs");
+    let text = std::fs::read_to_string(&path).expect("read commands.rs");
+    let want = "rows.collect::<Result<_, _>>().map_err(sqlite_error)\n}\n\n/// The attempts of run";
+    assert!(
+        text.contains(want),
+        "INT1-05: missing blank line before run_live_attempts"
+    );
+}
