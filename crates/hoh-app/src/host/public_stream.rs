@@ -36,6 +36,7 @@ fn end_gap(
 const FINISH_BUDGET: Duration = Duration::from_secs(1);
 const DRAIN_SHARE: Duration = Duration::from_millis(800);
 const INTERRUPTED: &str = "public_storage_interrupted_at_process_end";
+const DRAIN_LOST: &str = "public_drain_lost";
 /// Pauses before the second and third attempt at a dropped body's gap: all three take well under one quiet period
 /// (M4T09R-300).
 const GAP_RETRY: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(100)];
@@ -104,7 +105,7 @@ impl Drain {
             match tokio::time::timeout(drain_budget, &mut *task).await {
                 Ok(Ok(Ok(()))) => None,
                 Ok(Ok(Err(reason))) => Some(reason),
-                Ok(Err(_)) => Some("public_drain_lost"),
+                Ok(Err(_)) => Some(DRAIN_LOST),
                 Err(_) => {
                     task.abort();
                     let _ = task.await;
@@ -115,7 +116,7 @@ impl Drain {
             None
         };
         let mut upper_bound = None;
-        if reason == Some(INTERRUPTED) {
+        if matches!(reason, Some(INTERRUPTED | DRAIN_LOST)) {
             let keys = self.loss.unsettled_native();
             if !keys.is_empty() {
                 upper_bound = match store {
@@ -318,6 +319,11 @@ async fn store_group(
             }
             Err(_) => {
                 drop(blocked.take());
+                if let Some(since) = since {
+                    for part in &parts {
+                        record_backpressure(store, attempt, epoch, project, run, part, since).await;
+                    }
+                }
                 for item in pending {
                     store_one(store, receiver, attempt, epoch, project, run, item).await;
                 }
@@ -2909,7 +2915,7 @@ mod tests {
         async fn test_064_05_c5sse_r454_drain_panic_reconciles_committed_parts() {
             super::super::take_upper_bound_lines();
             let dir = tempfile::tempdir().expect("dir");
-            let (store, _path) = open_store(&dir, Arc::new(WriterGate::default())).await;
+            let (store, _path) = open_store(&dir, Arc::new(hoh_core::persistence::NoFaults)).await;
             let part = message("r454-committed", "body");
             store
                 .record_public("a", 1, part.clone())
