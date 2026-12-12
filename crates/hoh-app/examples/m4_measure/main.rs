@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_methods)]
 
+mod block;
 mod parts;
 
 use serde_json::{Value, json};
@@ -144,6 +145,30 @@ fn wait_file(path: &Path, limit: Duration) -> R<Value> {
 // ---- agent ---------------------------------------------------------------------------------------------------------
 
 fn agent(args: &Args) -> R {
+    match args.0.get("mode").and_then(|v| v.as_deref()) {
+        Some("block") => {
+            let record = args
+                .0
+                .get("record")
+                .and_then(|v| v.as_deref())
+                .map(Path::new);
+            let response_id = args
+                .0
+                .get("response-id")
+                .and_then(|v| v.as_deref())
+                .unwrap_or("m4_block");
+            return block::run_agent(
+                args.get("kind")?,
+                args.num("bytes")?,
+                args.num("delta-bytes")?,
+                args.get("marker-prefix")?,
+                response_id,
+                record,
+            );
+        }
+        None | Some("load") => {}
+        Some(other) => return Err(format!("unknown --mode {other:?}").into()),
+    }
     let descendant = if args.flag("setsid-descendant") {
         // setsid(1) calls setsid() itself when it is no group leader (a spawned child is not): one pid, its own session.
         let child = std::process::Command::new("setsid")
