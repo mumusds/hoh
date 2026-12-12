@@ -1917,6 +1917,168 @@ async fn m4low4_004_artifact_search_never_blocks_on_a_fifo_renamed_onto_the_path
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn m4low4_101_artifact_search_refuses_intermediate_symlinks_and_marks_eloop_non_retryable()
+-> R {
+    let dir = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+
+    // (1) Intermediate directory symlink pointing outside the project root must be refused via openat(O_NOFOLLOW).
+    let bytes = b"needle behind intermediate symlink";
+    let sha = hoh_core::objects::put(dir.path(), bytes)?.to_string();
+    let escaped_dir = outside.path().join("escaped");
+    std::fs::create_dir_all(&escaped_dir)?;
+    std::fs::write(escaped_dir.join("secret.txt"), bytes)?;
+    let attempts_dir = dir.path().join(".hoh/attempts/m4low4-101");
+    std::fs::create_dir_all(&attempts_dir)?;
+    std::os::unix::fs::symlink(&escaped_dir, attempts_dir.join("link_dir"))?;
+
+    // (2) Regular file swapped for a final symlink right before open -> ELOOP must be retryable=false.
+    let swap_bytes = b"needle before eloop swap";
+    let swap_sha = hoh_core::objects::put(dir.path(), swap_bytes)?.to_string();
+    let swap_rel = ".hoh/attempts/m4low4-101/swap.txt";
+    let swap_file = dir.path().join(swap_rel);
+    std::fs::write(&swap_file, swap_bytes)?;
+    let target_file = attempts_dir.join("target.txt");
+    std::fs::write(&target_file, swap_bytes)?;
+
+    seed_sql(
+        &dir.path().join(".hoh/state.db"),
+        &format!(
+            "INSERT INTO artifacts(artifact_id, sha256, path, bytes, mime) VALUES \
+             ('art-mid-link', '{sha}', '.hoh/attempts/m4low4-101/link_dir/secret.txt', {}, 'text/plain'), \
+             ('art-eloop', '{swap_sha}', '{swap_rel}', {}, 'text/plain');",
+            bytes.len(),
+            swap_bytes.len()
+        ),
+    )?;
+
+    let mid = get(&host, "/v1/artifacts/art-mid-link/search?query=needle").await?;
+    assert_eq!(
+        mid.status,
+        503,
+        "M4LOW4-101: intermediate symlink must be refused, got: {}",
+        String::from_utf8_lossy(&mid.body)
+    );
+    let mid_body = mid.json()?;
+    assert_eq!(mid_body["code"], json!("ARTIFACT_UNREADABLE"));
+    assert_eq!(mid_body["details"]["reason"], json!("io"));
+    assert_eq!(
+        mid_body["retryable"],
+        json!(false),
+        "M4LOW4-101: intermediate symlink ELOOP must be retryable=false"
+    );
+
+    let swap_link = attempts_dir.join("swap.link");
+    std::os::unix::fs::symlink(&target_file, &swap_link)?;
+    host.debug_before_artifact_search_file_open(move |path| {
+        let _ = std::fs::rename(&swap_link, path);
+    });
+    let eloop = get(&host, "/v1/artifacts/art-eloop/search?query=needle").await?;
+    assert_eq!(
+        eloop.status,
+        503,
+        "M4LOW4-101: final symlink swapped before open must fail with ELOOP, got: {}",
+        String::from_utf8_lossy(&eloop.body)
+    );
+    let eloop_body = eloop.json()?;
+    assert_eq!(eloop_body["code"], json!("ARTIFACT_UNREADABLE"));
+    assert_eq!(eloop_body["details"]["reason"], json!("io"));
+    assert_eq!(
+        eloop_body["retryable"],
+        json!(false),
+        "M4LOW4-101: ELOOP must be reported with retryable=false, got: {eloop_body}"
+    );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn m4low4_102_artifact_search_keeps_post_pin_reread_record() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let bytes = b"needle valid utf8 text";
+    let (sha, _) = register_raw_artifact(dir.path(), "art-reread", bytes, "text/plain")?;
+    let db = dir.path().join(".hoh/state.db");
+    // Before the post-pin re-read, record binary text_kind in ui_object_metadata; if search_artifact
+    // keeps `now`, run_search observes `now.text_kind == Some("binary")` and returns 422 ARTIFACT_NOT_TEXT.
+    host.debug_before_artifact_search_reread(move || {
+        let _ = seed_sql(
+            &db,
+            &format!(
+                "INSERT INTO ui_object_metadata(object_sha256, bytes, text_kind, classified_at) \
+                 VALUES('{sha}', {}, 'binary', '2026-12-12T00:00:00Z') \
+                 ON CONFLICT(object_sha256) DO UPDATE SET text_kind = 'binary';",
+                bytes.len()
+            ),
+        );
+    });
+    let reply = get(&host, "/v1/artifacts/art-reread/search?query=needle").await?;
+    assert_eq!(
+        reply.status,
+        422,
+        "M4LOW4-102: post-pin re-read record (text_kind='binary') must be kept, got: {}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(reply.json()?["code"], json!("ARTIFACT_NOT_TEXT"));
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn m4low4_103_timeline_and_event_routes_name_unknown_query_parameters() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    for (url, expected_param) in [
+        ("/v1/timeline?bogus_key=1", "bogus_key"),
+        ("/v1/timeline?z_first=1&a_second=2", "z_first"),
+        ("/v1/timeline?limit=10&unknown_tail=1", "unknown_tail"),
+        ("/v1/project/events?bogus_event_key=1", "bogus_event_key"),
+        ("/v1/project/events?attempt_id=a1", "attempt_id"),
+    ] {
+        let r = get(&host, url).await?;
+        assert_eq!(
+            r.status,
+            400,
+            "url={url} body={}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let j = r.json()?;
+        assert_eq!(j["code"], json!("QUERY_INVALID"), "url={url}");
+        assert_eq!(
+            j["details"]["param"],
+            json!(expected_param),
+            "M4LOW4-103: unknown parameter must be named by its own key for url={url}, got: {j}"
+        );
+    }
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[test]
+fn m4low4_104_fifo_tests_shut_down_host_through_an_owner_guard() {
+    let source = include_str!("ui_queries.rs");
+    for name in [
+        "async fn m4t03s5_205_artifact_search_refuses_a_fifo_without_opening_it",
+        "async fn m4low4_004_artifact_search_never_blocks_on_a_fifo_renamed_onto_the_path_after_its_checks",
+    ] {
+        let body = source
+            .split(name)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .split("\n#[")
+            .next()
+            .unwrap();
+        assert!(
+            body.contains("with_fifo_host("),
+            "M4LOW4-104: {name} must run inside with_fifo_host owner guard so failure/timeout paths shut down Host before TempDir drops"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn m4t03int2_r1_artifact_search_answers_collected_when_gc_runs_between_lookup_and_open() -> R
 {
     // M4T03INT2-R1 (= M4T03I2-101/205): the route takes slice 4's read pin after its lookup and re-reads the

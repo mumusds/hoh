@@ -272,13 +272,25 @@ print(json.dumps(out))
     );
     Ok(serde_json::from_slice(&output.stdout)?)
 }
+fn fanout_tempdir_in(base: &Path) -> R<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix("m4t03-s5-impl3-host-kill-")
+        .tempdir_in(base)?)
+}
+
+async fn run_child_checked(root: &Path, target: usize, mode: &str, label: &str) -> R {
+    let status = child(root, target, mode).await?;
+    if !status.success() {
+        return Err(format!("{label}: {status}").into());
+    }
+    Ok(())
+}
+
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R {
     use std::os::unix::process::ExitStatusExt;
-    let dir = tempfile::Builder::new()
-        .prefix("m4t03-s5-impl3-host-kill-")
-        .tempdir()?;
+    let dir = fanout_tempdir_in(&std::env::temp_dir())?;
     std::fs::write(
         dir.path().join("owned.json"),
         b"{\"owner\":\"m4t03-s5-impl3-host-kill\"}",
@@ -435,7 +447,7 @@ async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R 
         Ok(root)
     };
     let baseline = clone("baseline")?;
-    assert!(child(&baseline, 0, "after").await?.success());
+    run_child_checked(&baseline, 0, "after", "baseline").await?;
     let expected = snapshot(&baseline.join(".hoh/state.db"))?;
     eprintln!("CR044_HOST_BASELINE_PROJECT_ROWS {}", expected["project"]);
     assert!(
@@ -479,7 +491,7 @@ async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R 
         "publication member fanout has a durable sub-checkpoint"
     );
     let control = clone("control")?;
-    assert!(child(&control, 0, "after").await?.success());
+    run_child_checked(&control, 0, "after", "control").await?;
     eprintln!(
         "CR044_BACKFILL_CONTROL {}",
         std::fs::read_to_string(control.join("control-evidence.json"))?
@@ -489,10 +501,7 @@ async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R 
             let root = clone(&format!("{mode}-{target}"))?;
             let killed = child(&root, target, mode).await?;
             assert_eq!(killed.signal(), Some(9), "{mode}/{target}: {killed}");
-            assert!(
-                child(&root, 0, "after").await?.success(),
-                "reopen {mode}/{target}"
-            );
+            run_child_checked(&root, 0, "after", &format!("reopen {mode}/{target}")).await?;
             assert_eq!(
                 snapshot(&root.join(".hoh/state.db"))?,
                 expected,
@@ -503,5 +512,47 @@ async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R 
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lead_low_7_fanout_temp_root_budget_and_child_stderr_reporting() -> R {
+    const SOCKET_PATH_MAX: usize = 107;
+    // (1) A 55-byte temp root (matching the Codex CR-046 reproducer) must fit `before-99/.hoh/host.sock` within 107 bytes.
+    let holder = tempfile::Builder::new().prefix("ll7-").tempdir()?;
+    let pad_len = 55usize.saturating_sub(holder.path().as_os_str().len() + 1);
+    let base55 = holder.path().join("x".repeat(pad_len));
+    std::fs::create_dir_all(&base55)?;
+    let fanout_dir = fanout_tempdir_in(&base55)?;
+    let worst = fanout_dir.path().join("before-99/.hoh/host.sock");
+    assert!(
+        worst.as_os_str().len() <= SOCKET_PATH_MAX,
+        "LEAD-LOW-7: worst socket path {} is {} bytes (> {SOCKET_PATH_MAX})",
+        worst.display(),
+        worst.as_os_str().len()
+    );
+
+    // (2) An over-budget temp root (e.g. 85+ bytes) must be refused upfront with the 107-byte socket budget.
+    let base_long = holder
+        .path()
+        .join("y".repeat(85usize.saturating_sub(holder.path().as_os_str().len() + 1)));
+    std::fs::create_dir_all(&base_long)?;
+    let budget_err = fanout_tempdir_in(&base_long)
+        .expect_err("LEAD-LOW-7: over-budget temp root must be rejected upfront");
+    assert!(
+        budget_err.to_string().contains("107"),
+        "LEAD-LOW-7: budget error must name the 107-byte socket limit, got: {budget_err}"
+    );
+
+    // (3) When a child fails (here because its host.sock exceeds 107 bytes), the parent's failure includes the child stderr.
+    let too_long_child = base_long.join("z".repeat(25));
+    std::fs::create_dir_all(too_long_child.join(".hoh"))?;
+    let err = run_child_checked(&too_long_child, 0, "after", "long-path-repro")
+        .await
+        .expect_err("Host::start must refuse >107-byte socket path");
+    assert!(
+        err.to_string().contains("longer than 107 bytes"),
+        "LEAD-LOW-7: parent error must include child stderr ('longer than 107 bytes'), got: {err}"
+    );
     Ok(())
 }

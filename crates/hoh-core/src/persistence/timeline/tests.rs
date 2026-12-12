@@ -1412,3 +1412,23 @@ async fn test_013_04_results_candidate_ready_is_an_iteration_block_with_its_real
     );
     Ok(())
 }
+
+#[test]
+fn m4t03s5_952_timeline_and_ui_share_one_h13_extractor() {
+    let source = include_str!("../timeline.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .expect("production timeline.rs");
+    assert!(
+        source.contains("h13_membership("),
+        "M4T03S5-952: timeline.rs must delegate H13 extraction to the shared ui::h13_membership extractor"
+    );
+    assert!(
+        !source.contains("fn match_handoff_prepared("),
+        "M4T03S5-952: timeline.rs must not keep a duplicate match_handoff_prepared implementation"
+    );
+    assert!(
+        !source.contains("payload[\"from\"]") && !source.contains("payload[\"to\"]"),
+        "M4T03S5-952: timeline.rs must not re-parse handoff from/to payload tuples directly"
+    );
+}

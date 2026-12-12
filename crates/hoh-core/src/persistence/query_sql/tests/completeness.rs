@@ -315,6 +315,119 @@ fn guard_testmod_completeness_walker_returns_the_classifier_error_and_reads_its_
     Ok(())
 }
 
+#[test]
+fn m4t03s5_901_guard_refuses_container_destructuring_closure_and_macro_connection_escapes() {
+    let mut missed = Vec::new();
+    for source in [
+        "fn route(conn: &Connection) { external::scan([conn]); }",
+        "fn route(conn: &Connection) { external::scan(&[conn]); }",
+        "fn route(conn: &Connection) { external::scan((conn,)); }",
+        "fn route(conn: &Connection) { let c = { conn }; external::scan(c); }",
+        "fn route(conn: &Connection) { let (c, _) = (conn, 0); external::scan(c); }",
+        "fn route(conn: &Connection) { let v = vec![conn]; external::scan(v); }",
+        "fn route(conn: &Connection) { (|c| external::scan(c))(conn); }",
+        "fn route(conn: &Connection) { external::scan(Wrapper { conn }); }",
+        "fn route(conn: &Connection) { external::scan(if ok { conn } else { conn }); }",
+        "fn route(conn: &Connection) { external_query!(conn, SQL); }",
+    ] {
+        if !unregistered(source) {
+            missed.push(source);
+        }
+    }
+    assert!(missed.is_empty(), "M4T03S5-901 guard missed: {missed:#?}");
+}
+
+#[test]
+fn m4t03s5_902_stmtid_reference_check_uses_word_boundaries_and_strips_cfg_test_items() -> R {
+    // Word boundary: `StmtId::RunSpecAtH` and `StmtId::RunSpecAfterH` must not satisfy `StmtId::RunSpec`.
+    let prefix_only = "pub fn f() { let _ = StmtId::RunSpecAtH; let _ = StmtId::RunSpecAfterH; }";
+    let missing = unreferenced(prefix_only);
+    assert!(
+        missing.contains(&StmtId::RunSpec),
+        "M4T03S5-902: RunSpecAtH/RunSpecAfterH must not count as a reference to StmtId::RunSpec"
+    );
+    assert!(!missing.contains(&StmtId::RunSpecAtH));
+    assert!(!missing.contains(&StmtId::RunSpecAfterH));
+
+    // Standalone #[cfg(test)] items outside `mod tests {` must not count as production references.
+    let dir = tempfile::tempdir()?;
+    let crates = crate::source_tree::write_tree(
+        dir.path(),
+        &[
+            ("hoh-core/src/lib.rs", "pub mod persistence;\n"),
+            ("hoh-core/src/persistence/mod.rs", "pub mod sample;\n"),
+            (
+                "hoh-core/src/persistence/sample.rs",
+                "pub fn prod() {}\n\n#[cfg(test)]\npub(super) fn helper() { let _ = StmtId::RunSpec; }\n\n#[cfg(test)]\nimpl Helper {\n    fn f() { let _ = StmtId::RunSpec; }\n}\n",
+            ),
+        ],
+    )?;
+    let prod = production_text(&crates.join("hoh-core/src/persistence"))?;
+    let missing_cfg = unreferenced(&prod);
+    assert!(
+        missing_cfg.contains(&StmtId::RunSpec),
+        "M4T03S5-902: #[cfg(test)] fn/impl items must not count as production references; prod={prod:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn m4t03s5_951_ui_writer_maintenance_statements_are_registered() {
+    let source = include_str!("../../ui.rs");
+    let slice = |start: &str, end: &str| {
+        source
+            .split(start)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {start}"))
+            .split(end)
+            .next()
+            .unwrap_or_else(|| panic!("missing {end}"))
+    };
+    let insert_live = slice("fn insert_live(", "pub(super) fn index_event(");
+    assert!(
+        insert_live.contains("StmtId::LiveBoundaryInvalidate"),
+        "insert_live must use registered LiveBoundaryInvalidate"
+    );
+    assert!(
+        !insert_live.contains("UPDATE ui_index_generations"),
+        "insert_live must not run raw generation invalidation SQL"
+    );
+
+    let backfill = slice("pub(super) fn backfill(", "fn begin_new_generation(");
+    assert!(
+        !backfill.contains("UPDATE ui_index_generations"),
+        "M4T03S5-951: backfill() must use registered StmtId::GenerationInvalidate"
+    );
+    assert!(
+        backfill.contains("StmtId::GenerationInvalidate"),
+        "M4T03S5-951: backfill() must reference StmtId::GenerationInvalidate"
+    );
+
+    let complete_boundaries = slice("fn complete_boundaries(", "fn validate(");
+    assert!(
+        !complete_boundaries.contains("UPDATE ui_index_generations"),
+        "M4T03S5-951: complete_boundaries() must use registered StmtId::GenerationInvalidate"
+    );
+    assert!(
+        !complete_boundaries.contains("SELECT EXISTS(SELECT 1 FROM events"),
+        "M4T03S5-951: complete_boundaries() must use registered StmtId::SourceEventById"
+    );
+    assert!(complete_boundaries.contains("StmtId::GenerationInvalidate"));
+    assert!(complete_boundaries.contains("StmtId::SourceEventById"));
+
+    let diagnose = slice("fn diagnose(", "pub(super) fn tail_hidden(");
+    assert!(
+        !diagnose.contains("SELECT EXISTS(SELECT 1 FROM events"),
+        "M4T03S5-951: diagnose() must use registered StmtId::SourceEventById"
+    );
+    assert!(
+        !diagnose.contains("SELECT project_id FROM events"),
+        "M4T03S5-951: diagnose() must use registered StmtId::LiveFailureProject"
+    );
+    assert!(diagnose.contains("StmtId::SourceEventById"));
+    assert!(diagnose.contains("StmtId::LiveFailureProject"));
+}
+
 /// The classifier's product files under `dir` except query_sql and except a directory with no module file: the set
 /// [`production_files`] is specified to read, computed here without calling it.
 fn classified_except_query_sql(

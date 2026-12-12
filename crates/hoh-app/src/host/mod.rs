@@ -863,6 +863,13 @@ impl Host {
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
+    /// Debug builds only (M4LOW4-102): the next `searchArtifact` request runs `hook` after acquiring the read pin
+    /// and right before the post-pin `artifact_record` re-read.
+    #[cfg(debug_assertions)]
+    pub fn debug_before_artifact_search_reread(&self, hook: impl FnOnce() + Send + 'static) {
+        self.shared.search_cache.set_before_reread(hook);
+    }
+
     /// Debug builds only (DCF35-INT-1): getRun's `projection.proof_held` lists attempt `attempt_id` of run `run_id` as
     /// held by an incomplete scan that named no process, until a scan completes its proof or getRun finds the attempt
     /// no longer starting or running: a test of getRun on attempts this host never ran, which no scan can hold.
