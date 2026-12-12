@@ -1839,8 +1839,9 @@ async fn test_064_05_group_counts_every_row_change_of_inline_parts() -> R {
     Ok(())
 }
 
-/// Parts sharing one object change eight rows each: the object's metadata is written again by every part,
-/// its occurrence and reference rows are new, and the first part registers the object (CR-028 §5.1).
+/// Parts sharing one object change seven rows each (after M4T03I-302 removed `public::body()`'s
+/// redundant `ui_object_metadata` write): its occurrence and reference rows are new, and the first
+/// part registers the object once (+1 row) (CR-028 §5.1).
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn test_064_05_group_counts_every_row_change_of_shared_object_parts() -> R {
@@ -1852,27 +1853,58 @@ async fn test_064_05_group_counts_every_row_change_of_shared_object_parts() -> R
             .map(|i| message_part(&format!("{prefix}{i}"), body.clone()))
             .collect()
     };
-    // Reviewer A's count: 100 parts sharing one object change 800 rows.
+    // Pin the per-part row change in a rolled-back transaction so any future change to the
+    // shared-object write count fails loudly instead of silently shifting the 500-row boundary.
+    let (first_part_rows, per_part_rows) = {
+        let mut conn = Connection::open(&path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let ctx = crate::persistence::writer::Ctx::quiet();
+        let tx = conn.transaction()?;
+        let probe = shared("probe", 2);
+        let b0 = tx.total_changes();
+        super::native_in(&tx, "a", 1, &probe[0], &ctx)?;
+        let b1 = tx.total_changes();
+        super::native_in(&tx, "a", 1, &probe[1], &ctx)?;
+        let b2 = tx.total_changes();
+        tx.rollback()?;
+        (b1 - b0, b2 - b1)
+    };
+    assert_eq!(
+        per_part_rows, 7,
+        "shared-object per-part row count changed from 7 to {per_part_rows} \
+         (first part changed {first_part_rows} rows); recalibrate the 500-row boundary if intentional"
+    );
+    let reg_rows = first_part_rows - per_part_rows;
+    let within_parts = ((500 - reg_rows) / per_part_rows) as usize; // (500 - 1) / 7 = 71 -> 498 rows
+    let over_parts = (500 / per_part_rows + 1) as usize; // 500 / 7 + 1 = 72 -> 504 rows
+    // Reviewer A's count: 100 parts sharing one object change 701 rows (1 registration + 100 * 7).
     let reviewers = store.record_public_group("a", 1, shared("rv", 100)).await;
-    // The object's first registration (1) and 62 parts of 8 rows: 497 rows.
-    let within = store.record_public_group("a", 1, shared("ok", 62)).await;
+    // The object's first registration (1) and 71 parts of 7 rows: 498 rows.
+    let within = store
+        .record_public_group("a", 1, shared("ok", within_parts))
+        .await;
     let events = table_count(&path, "events")?;
-    // 63 parts of 8 rows (the object is registered): 504 rows.
-    let over = store.record_public_group("a", 1, shared("over", 63)).await;
+    // 72 parts of 7 rows (the object is already registered): 504 rows.
+    let over = store
+        .record_public_group("a", 1, shared("over", over_parts))
+        .await;
     let after_over = table_count(&path, "events")?;
     assert!(
         refused(&reviewers),
-        "100 shared-object parts change 800 rows: refused, accepted={}",
+        "100 shared-object parts change {} rows: refused, accepted={}",
+        reg_rows + 100 * per_part_rows,
         reviewers.is_ok()
     );
     assert!(
         within.is_ok(),
-        "62 shared-object parts change 497 rows: within the bound, refused={}",
+        "{within_parts} shared-object parts change {} rows: within the bound, refused={}",
+        reg_rows + (within_parts as u64) * per_part_rows,
         within.is_err()
     );
     assert!(
         refused(&over),
-        "63 shared-object parts change 504 rows: refused, accepted={}",
+        "{over_parts} shared-object parts change {} rows: refused, accepted={}",
+        (over_parts as u64) * per_part_rows,
         over.is_ok()
     );
     assert_eq!(
@@ -2754,22 +2786,24 @@ async fn test_011_05_flake25_r102_ended_count_guards() -> R {
         ev_wrong.payload
     );
 
-    // Case 3: eviction before read/ended (unwritten evicted so read_snapshot is empty).
+    // Case 3: eviction AFTER read("a") (snapshot captured) and BEFORE ended().
+    // `public::ended()` must read from `read_snapshot("a")` (which still holds `landed` -> 1 unrecorded),
+    // not `of("a")` (which was evicted -> 2 unrecorded, killing rm5).
     let unwritten_ev = super::super::writer::Unwritten::default();
     unwritten_ev.keep("a", 1, vec![landed.clone(), unlanded.clone()]);
+    let _ = unwritten_ev.read("a");
     let evict: Vec<_> = (0..super::super::writer::UNWRITTEN_MAX)
         .map(|i| registration(&format!("evict-{i}"), i as u64))
         .collect();
     unwritten_ev.keep("other", 1, evict);
-    let _ = unwritten_ev.read("a");
     let mut ctx_ev = crate::persistence::writer::Ctx::quiet();
     ctx_ev.unwritten = Some(&unwritten_ev);
     let tx = conn.transaction()?;
     let ev_evicted = super::ended(&tx, "a", &end, &ctx_ev)?;
     tx.rollback()?;
     assert_eq!(
-        ev_evicted.payload["unrecorded_parts"], 2,
-        "FLAKE25-R-102: evicted unwritten facts must stay unrecorded: {}",
+        ev_evicted.payload["unrecorded_parts"], 1,
+        "FLAKE25-R-102: facts captured in read_snapshot before eviction must still be subtracted: {}",
         ev_evicted.payload
     );
     Ok(())
