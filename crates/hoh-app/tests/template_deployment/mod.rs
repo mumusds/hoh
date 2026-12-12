@@ -3,7 +3,7 @@ use crate::{installed, record, text, world};
 use installed::R;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -150,9 +150,54 @@ struct FdTables {
     next_id: usize,
     by_pid: BTreeMap<u32, usize>,
     tables: BTreeMap<usize, BTreeMap<i32, FdState>>,
+    /// Each child pid's births in trace order, from `births`: (parent, whether the table is shared by CLONE_FILES).
+    births: BTreeMap<u32, VecDeque<(u32, bool)>>,
+    /// Children whose table was taken at their first line, before the parent's return line (M4L3-200): that line
+    /// then keeps the child's table.
+    early: BTreeMap<u32, u32>,
 }
 
 impl FdTables {
+    fn with_births(births: BTreeMap<u32, VecDeque<(u32, bool)>>) -> Self {
+        Self {
+            births,
+            ..Self::default()
+        }
+    }
+
+    fn inherit(&mut self, parent: u32, child: u32, shared: bool) {
+        if shared {
+            self.share(parent, child);
+        } else {
+            self.copy_table(parent, child);
+        }
+    }
+
+    /// A line of `pid` (M4L3-200): strace 6.19 usually prints a child's first calls before its parent's fork/clone
+    /// return line. A child pid seen first here takes its parent's table now, as it was when the child began.
+    fn first_line(&mut self, pid: u32) {
+        if self.by_pid.contains_key(&pid) || self.early.contains_key(&pid) {
+            return;
+        }
+        if let Some((parent, shared)) = self.births.get_mut(&pid).and_then(VecDeque::pop_front) {
+            self.inherit(parent, pid, shared);
+            self.early.insert(pid, parent);
+        }
+    }
+
+    /// The parent's fork/clone return line naming `child`: the child's table is taken here unless its first line took
+    /// it already, which this line never overwrites.
+    fn born(&mut self, parent: u32, child: u32, shared: bool) {
+        if self.early.get(&child) == Some(&parent) {
+            self.early.remove(&child);
+            return;
+        }
+        if let Some(queue) = self.births.get_mut(&child) {
+            queue.pop_front();
+        }
+        self.inherit(parent, child, shared);
+    }
+
     fn table_id(&mut self, pid: u32) -> usize {
         if let Some(&id) = self.by_pid.get(&pid) {
             return id;
@@ -244,9 +289,60 @@ fn has_ident(text: &str, ident: &str) -> bool {
         .any(|tok| tok == ident)
 }
 
+/// Each child pid's births (parent, CLONE_FILES) in trace order: what a fork/clone/vfork call that returned a child pid
+/// says, its unfinished start joined with its resumed end. A line this cannot read is left to `audit`, which refuses it.
+fn births(trace: &str) -> BTreeMap<u32, VecDeque<(u32, bool)>> {
+    let mut found: BTreeMap<u32, VecDeque<(u32, bool)>> = BTreeMap::new();
+    let mut pending: BTreeMap<u32, String> = BTreeMap::new();
+    for line in trace.lines() {
+        let Ok((Some(pid), body)) = trace_line(line) else {
+            continue;
+        };
+        if body.starts_with("+++ ") {
+            pending.remove(&pid);
+            continue;
+        }
+        let call = if let Some(rest) = body.strip_prefix("<... ") {
+            let (Some((_, rest)), Some(start)) =
+                (rest.split_once(" resumed>"), pending.remove(&pid))
+            else {
+                continue;
+            };
+            format!("{start}{rest}")
+        } else if let Some(start) = body
+            .strip_suffix(" <unfinished ...>")
+            .or_else(|| body.strip_suffix("<unfinished ...>"))
+        {
+            pending.insert(pid, start.to_owned());
+            continue;
+        } else {
+            body.to_owned()
+        };
+        let Some((name, rest)) = call.split_once('(') else {
+            continue;
+        };
+        if !matches!(name, "clone" | "clone3" | "fork" | "vfork") {
+            continue;
+        }
+        let Some((args, result)) = rest.rsplit_once("= ") else {
+            continue;
+        };
+        if let Some(child) = result
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v > 0)
+        {
+            let shared = matches!(name, "clone" | "clone3") && has_ident(args, "CLONE_FILES");
+            found.entry(child).or_default().push_back((pid, shared));
+        }
+    }
+    found
+}
+
 fn audit(trace: &str) -> R<usize> {
     let mut count = 0;
-    let mut sockets = FdTables::default();
+    let mut sockets = FdTables::with_births(births(trace));
     let mut pending = BTreeMap::new();
     // Threads whose last call strace saw cut off by the thread's exit (pseudo result `= ?`): only that exit may follow.
     let mut exiting = BTreeSet::new();
@@ -274,6 +370,9 @@ fn audit(trace: &str) -> R<usize> {
         }
         if body.is_empty() || body.starts_with("--- ") {
             continue;
+        }
+        if let Some(pid) = pid {
+            sockets.first_line(pid);
         }
         let call = if let Some(rest) = body.strip_prefix("<... ") {
             let (name, rest) = rest.split_once(" resumed>").ok_or("undecodable resume")?;
@@ -519,28 +618,15 @@ fn check_call(
                 sockets.table_mut(pid).retain(|&fd, _| !in_range(fd));
             }
         }
-        "clone" | "clone3" => {
+        "clone" | "clone3" | "fork" | "vfork" => {
             if let (Some(parent), Some(child)) = (
                 pid,
                 result
                     .and_then(|v| u32::try_from(v).ok())
                     .filter(|&v| v > 0),
             ) {
-                if has_ident(args, "CLONE_FILES") {
-                    sockets.share(parent, child);
-                } else {
-                    sockets.copy_table(parent, child);
-                }
-            }
-        }
-        "fork" | "vfork" => {
-            if let (Some(parent), Some(child)) = (
-                pid,
-                result
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&v| v > 0),
-            ) {
-                sockets.copy_table(parent, child);
+                let shared = matches!(name, "clone" | "clone3") && has_ident(args, "CLONE_FILES");
+                sockets.born(parent, child, shared);
             }
         }
         "unshare" => {
