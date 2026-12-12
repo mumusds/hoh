@@ -255,16 +255,32 @@ pub struct Cause {
     pub auth_subject: Option<String>,
 }
 
-/// A verdict is built by [`passed`], [`failed`] or [`blocked`] only (its private field keeps literals out of other
-/// modules): a BLOCKED verdict without its cause does not compile.
+/// A verdict is built by [`passed`], [`failed`] or [`blocked`] only (its private `sealed` field keeps literals out of
+/// other modules): a BLOCKED verdict without its cause does not compile. `status`, `row`, `reasons` and `cause` are
+/// private as well (S2C-R-551): another module reads them through the accessors and cannot drop a BLOCKED cause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
-    pub status: Status,
-    pub row: Row,
-    pub reasons: Vec<String>,
+    status: Status,
+    row: Row,
+    reasons: Vec<String>,
     /// `Some` exactly for BLOCKED.
-    pub cause: Option<Cause>,
+    cause: Option<Cause>,
     sealed: (),
+}
+
+impl Verdict {
+    pub fn status(&self) -> Status {
+        self.status
+    }
+    pub fn row(&self) -> Row {
+        self.row
+    }
+    pub fn reasons(&self) -> &[String] {
+        &self.reasons
+    }
+    pub fn cause(&self) -> Option<&Cause> {
+        self.cause.as_ref()
+    }
 }
 
 /// The PASS verdict (no cause).
@@ -678,6 +694,30 @@ mod tests {
         let v = super::verdicts(turns);
         super::super::parity::exported(&super::super::parity::names_of(turns), &v).unwrap();
         v
+    }
+
+    /// S2C-R-551: `status`, `row`, `reasons` and `cause` are private to this module. A sibling can
+    /// otherwise clear `cause` on a BLOCKED verdict after `blocked` built it (the private `sealed`
+    /// field already stops a struct literal).
+    #[test]
+    fn low19_r551_verdict_fields_are_private_to_the_module() {
+        let src = include_str!("verdict.rs");
+        let start = src
+            .find("pub struct Verdict {")
+            .expect("the Verdict struct");
+        let body = &src[start..];
+        let end = body.find("\n}").expect("the end of Verdict");
+        let body = &body[..end];
+        for field in ["status", "row", "reasons", "cause"] {
+            let public = body.lines().any(|line| {
+                let t = line.trim();
+                t.starts_with("pub ") && t.contains(&format!("{field}:"))
+            });
+            assert!(
+                !public,
+                "{field} is public on Verdict; a sibling module can drop a BLOCKED cause"
+            );
+        }
     }
 
     fn frame(family: Family, id: &'static str, tag: Tag) -> Fault {
@@ -1319,6 +1359,33 @@ mod tests {
         let mut unknown = refused();
         unknown.probe = Probe::Unknown;
         assert_eq!(verdict(&unknown, None).cause, None);
+    }
+
+    /// S2C-R-552 (lead ruling): the (e) cause is F's frame. A sibling's own auth frame under a
+    /// foreign quota cancel does not become the cause (no auth_subject). (b) still applies in that
+    /// agent's own run when its auth conclusion is contradicted. The rule is not changed.
+    #[test]
+    fn low19_r552_a_siblings_own_auth_frame_under_a_foreign_quota_cancel_keeps_fs_cause() {
+        let mut sibling = quota_cancelled();
+        sibling.name = "pi".to_owned();
+        sibling.family = Family::Pi;
+        sibling.frames = vec![frame(Family::Pi, "pi.agent_end.401_403", Tag::Auth)];
+        let v = verdict(&sibling, None);
+        assert_eq!((v.status, v.row), (Status::Blocked, Row::E), "{v:?}");
+        assert_eq!(
+            v.cause,
+            cause(Origin::Sibling, CauseTag::Quota, "claude", None),
+            "the (e) cause stays F's quota frame, not the sibling's auth frame: {v:?}"
+        );
+        let mut own = sibling.clone();
+        own.cancel = Some(Cancel::Fault(own.frames[0].clone()));
+        own.same_agent_success = true;
+        let v = verdict(&own, None);
+        assert_eq!((v.status, v.row), (Status::Fail, Row::B), "{v:?}");
+        assert!(
+            v.reasons[0].contains("missing_contradicted"),
+            "the same auth frame in its own run is (b): {v:?}"
+        );
     }
 
     /// S2C-R-400: a turn's verdict is the worst of its attempts' verdicts, the first such attempt deciding.

@@ -729,7 +729,11 @@ fn verdict_of(project: &Path, run: &str, read: Read) -> R {
         for v in &verdicts {
             eprintln!(
                 "{} ({}): the verdict {:?} row {:?}: {:#?}",
-                case.task, case.family, v.status, v.row, v.reasons
+                case.task,
+                case.family,
+                v.status(),
+                v.row(),
+                v.reasons()
             );
         }
     }
@@ -740,9 +744,9 @@ fn verdict_of(project: &Path, run: &str, read: Read) -> R {
     };
     ensure!(
         verdicts.len() == 1
-            && (verdicts[0].status, verdicts[0].row) == expected
+            && (verdicts[0].status(), verdicts[0].row()) == expected
             && case.fails.iter().all(|(name, needles)| {
-                verdicts[0].reasons.iter().any(|r| {
+                verdicts[0].reasons().iter().any(|r| {
                     r.starts_with(&format!("{name}: ")) && needles.iter().all(|n| r.contains(n))
                 })
             }),
@@ -750,7 +754,7 @@ fn verdict_of(project: &Path, run: &str, read: Read) -> R {
         case.fails,
         verdicts
             .iter()
-            .map(|v| (v.status, v.row, v.reasons.clone()))
+            .map(|v| (v.status(), v.row(), v.reasons().to_vec()))
             .collect::<Vec<_>>()
     );
     Ok(())

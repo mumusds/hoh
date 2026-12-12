@@ -916,8 +916,11 @@ async fn low11_r403_e2e_a_cancel_turn_that_ends_before_its_tool_still_cancels_it
         );
         let v = turn::judge_turns(&[facts]);
         ensure!(
-            (v[0].status, v[0].row) == (Status::Fail, Row::A)
-                && v[0].reasons.iter().any(|r| r.starts_with("tool_running: ")),
+            (v[0].status(), v[0].row()) == (Status::Fail, Row::A)
+                && v[0]
+                    .reasons()
+                    .iter()
+                    .any(|r| r.starts_with("tool_running: ")),
             "the cancel turn's verdict: {v:?}"
         );
         Ok(())
@@ -1268,11 +1271,12 @@ fn cancel_judged(project: &Path, observed: driver::CancelObserved) -> R {
     facts[0].assertions.retain(|a| a.name != "closure");
     let verdicts = turn::judge_turns(&[facts]);
     ensure!(
-        verdicts.len() == 1 && (verdicts[0].status, verdicts[0].row) == (Status::Pass, Row::Pass),
+        verdicts.len() == 1
+            && (verdicts[0].status(), verdicts[0].row()) == (Status::Pass, Row::Pass),
         "the cancel turn's verdict: {:?}",
         verdicts
             .iter()
-            .map(|v| (v.status, v.row, v.reasons.clone()))
+            .map(|v| (v.status(), v.row(), v.reasons().to_vec()))
             .collect::<Vec<_>>()
     );
     Ok(())

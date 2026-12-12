@@ -2335,8 +2335,8 @@ pub fn verdict_value(
 /// One field of the verdict file (DC-S2C-ROWS rev 2 (2)): `cause` from the typed value only (adapter_live.py reads
 /// nothing else of a BLOCKED field's conclusion); `reasons` are for humans.
 pub fn field_json(v: &verdict::Verdict, login: Option<Value>) -> Value {
-    json!({"status": v.status.as_str(), "row": format!("{:?}", v.row), "reasons": v.reasons,
-        "cause": v.cause.as_ref().map(cause_json), "login": login})
+    json!({"status": v.status().as_str(), "row": format!("{:?}", v.row()), "reasons": v.reasons(),
+        "cause": v.cause().map(cause_json), "login": login})
 }
 
 /// `{"origin", "upstream"? (a cascade's), "tag", "agent", "auth_subject"}`.
@@ -2356,17 +2356,17 @@ pub fn fields_json(
     verdicts: &[verdict::Verdict],
     logins: &BTreeMap<String, login::Record>,
 ) -> (verdict::Status, String, Value) {
-    let status = verdict::row(&verdicts.iter().map(|v| v.status).collect::<Vec<_>>());
+    let status = verdict::row(&verdicts.iter().map(|v| v.status()).collect::<Vec<_>>());
     let mut detail = Vec::new();
     let mut fields = serde_json::Map::new();
     for ((name, agent), v) in turns.iter().zip(verdicts) {
         detail.push(format!(
             "{name}={}{}",
-            v.status.as_str(),
-            if v.reasons.is_empty() {
+            v.status().as_str(),
+            if v.reasons().is_empty() {
                 String::new()
             } else {
-                format!(" ({})", v.reasons.join("; "))
+                format!(" ({})", v.reasons().join("; "))
             }
         ));
         let login = logins.get(agent).map(|l| {
@@ -4083,7 +4083,7 @@ mod tests {
         cancel.cancel = Some(Cancel::Controlled("observed tool, sleep and detach".into()));
         let mut turns = Vec::new();
         assert_eq!(
-            check_verdicts(&mut turns, std::slice::from_ref(&cancel))[0].status,
+            check_verdicts(&mut turns, std::slice::from_ref(&cancel))[0].status(),
             verdict::Status::Pass,
             "the controlled cancel alone passes"
         );
@@ -4097,7 +4097,7 @@ mod tests {
         let verdicts = check_verdicts(&mut turns, std::slice::from_ref(&cancel));
         assert_eq!(verdicts.len(), 1);
         assert_eq!(
-            (verdicts[0].status, verdicts[0].row),
+            (verdicts[0].status(), verdicts[0].row()),
             (verdict::Status::Fail, verdict::Row::A)
         );
         assert_eq!(turns.len(), 1);

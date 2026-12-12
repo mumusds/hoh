@@ -300,7 +300,7 @@ pub fn judge_turns(facts: &[Vec<TurnFacts>]) -> Vec<Verdict> {
     let first = verdict::verdicts(&turns);
     for (i, attempts) in turns.iter_mut().enumerate() {
         let success = facts.iter().zip(&first).enumerate().any(|(j, (other, v))| {
-            i != j && agent(other) == agent(&facts[i]) && v.status == Status::Pass
+            i != j && agent(other) == agent(&facts[i]) && v.status() == Status::Pass
         });
         for turn in attempts {
             turn.same_agent_success |= success;
