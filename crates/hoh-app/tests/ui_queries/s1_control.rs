@@ -894,48 +894,73 @@ fn consistent_with(read: &[u8], complete: &[u8], own: &[u8]) -> bool {
     complete.starts_with(read) || is_exec_tear(read, complete, own)
 }
 
-/// The argv judged for one polled process (DC-T10S1-EXECTEAR, extending T10S1-CI-TORN).
+/// The argv judged for one polled process (DC-T10S1-EXECTEAR amendment 1, D2').
 ///
-/// No read: `fallback` (git's trace2 start of that pid). Otherwise `A` is the longest read that is not itself an
-/// exec tear, and must be consistent with `fallback` (equal or a byte-prefix of it) when `fallback` is `Some`;
-/// when every read is an exec tear and `fallback` is `Some`, `A` is `fallback`. Returns `Some(A)` when every read
-/// is consistent with `A`, otherwise `None`.
+/// Empty reads are ignored everywhere.
+/// (a) `fallback` (`T`, trace2's start argv of that pid) present: every non-empty read must be consistent
+/// with `T` under D1 (`consistent_with(r, T, own)`); otherwise `None`. Selects the longest non-empty read
+/// that is a byte-prefix of `T`, or `T` when no non-empty read is a byte-prefix of `T` (all reads are exec
+/// tears of `T`, or there are no non-empty reads).
+/// (b) `fallback` absent: candidates are the distinct non-empty reads that are not byte-prefixes of `own`.
+/// Selects the unique candidate `A` with which every non-empty read is consistent under D1; no such
+/// candidate, or more than one, -> `None`.
 fn selected_argv(reads: &[Value], fallback: Option<Value>, own: &[u8]) -> Option<Value> {
-    if reads.is_empty() {
-        return fallback;
-    }
     let mut joined = Vec::with_capacity(reads.len());
     for read in reads {
         joined.push(nul_joined(read)?);
     }
-    let traced = match &fallback {
-        Some(fb) => Some(nul_joined(fb)?),
-        None => None,
-    };
-    let candidate = joined
+    let non_empty: Vec<(usize, &[u8])> = joined
         .iter()
         .enumerate()
-        .filter(|(_, bytes)| !is_exec_tear(bytes, bytes, own))
-        .max_by_key(|(_, bytes)| bytes.len())
-        .map(|(index, _)| index);
-    let (a_value, a_bytes): (&Value, &[u8]) = match candidate {
-        Some(idx) => {
-            if let Some(ref t) = traced
-                && !t.starts_with(&joined[idx])
-            {
-                return None;
-            }
-            (&reads[idx], &joined[idx])
+        .filter(|(_, bytes)| !bytes.is_empty())
+        .map(|(idx, bytes)| (idx, bytes.as_slice()))
+        .collect();
+
+    if let Some(fb) = fallback {
+        let t = nul_joined(&fb)?;
+        if !non_empty
+            .iter()
+            .all(|(_, bytes)| consistent_with(bytes, &t, own))
+        {
+            return None;
         }
-        None => match (&fallback, &traced) {
-            (Some(fb), Some(t)) => (fb, t.as_slice()),
-            _ => return None,
-        },
-    };
-    joined
-        .iter()
-        .all(|bytes| consistent_with(bytes, a_bytes, own))
-        .then(|| a_value.clone())
+        return match non_empty
+            .iter()
+            .filter(|(_, bytes)| t.starts_with(bytes))
+            .max_by_key(|(_, bytes)| bytes.len())
+        {
+            Some(&(idx, _)) => Some(reads[idx].clone()),
+            None => Some(fb),
+        };
+    }
+
+    if non_empty.is_empty() {
+        return None;
+    }
+
+    let mut distinct_candidates: Vec<(usize, &[u8])> = Vec::new();
+    for &(idx, bytes) in &non_empty {
+        if own.starts_with(bytes) {
+            continue;
+        }
+        if !distinct_candidates
+            .iter()
+            .any(|&(prev_idx, _)| reads[prev_idx] == reads[idx])
+        {
+            distinct_candidates.push((idx, bytes));
+        }
+    }
+
+    let mut matching = distinct_candidates.into_iter().filter(|&(_, cand_bytes)| {
+        non_empty
+            .iter()
+            .all(|(_, bytes)| consistent_with(bytes, cand_bytes, own))
+    });
+    let first = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    Some(reads[first.0].clone())
 }
 
 /// The cancel workspace record's git reads (crates/hoh-app/src/host/control.rs `git` and `workspace_within`): the
@@ -1212,9 +1237,11 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
         &trace2,
         records.as_array().map_or(&[][..], Vec::as_slice),
     );
-    // Each process the watcher saw in the window, with the argv `selected_argv` judged: the longest cmdline read
-    // when every read is a byte-prefix of it, nothing when the reads are not prefixes of one another, or git's own
-    // trace2 start of that pid when no cmdline was read; and every git the stream names.
+    // Each process the watcher saw in the window, with the argv `selected_argv` judged (DC-T10S1-EXECTEAR
+    // amendment 1, D1/D2'/D3): empty reads ignored; with trace2 start `T`, every non-empty read must be
+    // consistent with `T` (byte-prefix or exec tear with `host_own`), selecting the longest byte-prefix of `T`
+    // or `T` itself; without `T`, the unique distinct non-empty read not a byte-prefix of `host_own` with
+    // which every non-empty read is consistent, else nothing; and every git the stream names.
     let traced_argv = |pid: &Value| {
         trace2
             .0
@@ -1892,8 +1919,12 @@ fn t10s1_exectear_boundary_k_values_one_len_minus_one_and_full_prefix_of_own() {
         "k = len(R) (pure prefix of O) must be consistent with A"
     );
 
-    // Mutant killer (k range off by one, 0 allowed): a complete non-tear read with no trace2 fallback
-    // must NOT be classified as an exec tear.
+    // Mutant killer (k range off by one, 0 allowed): a complete non-tear read is not an exec tear of itself
+    // (k >= 1 required by D1), and with no trace2 fallback it must be selected.
+    assert!(
+        !is_exec_tear(&full_bytes, &full_bytes, own),
+        "k = 0 must not be allowed in is_exec_tear"
+    );
     assert_eq!(
         selected_argv(std::slice::from_ref(&full), None, own),
         Some(full),
@@ -1963,10 +1994,24 @@ fn t10s1_exectear_all_tears_uses_trace2_or_none_without_trace2() {
         Some(full),
         "all reads tears + trace2 argv must select trace2's argv"
     );
+    // Without trace2, a pure prefix of O yields None; a single non-prefix tear is indistinguishable
+    // from a real argv sharing O's prefix under D2'(b), so selected_argv returns Some(tear) and
+    // workspace_git_read rejects it as non-git.
+    let pure_o = argv_from_nul_bytes(&own[..24]);
     assert_eq!(
-        selected_argv(&[tear], None, own),
+        selected_argv(&[pure_o], None, own),
         None,
-        "all reads tears and no trace2 start must return None"
+        "pure prefix of O without trace2 must return None"
+    );
+    assert_eq!(
+        selected_argv(std::slice::from_ref(&tear), None, own),
+        Some(tear.clone()),
+        "single non-prefix read without trace2 is the unique candidate under D2'(b)"
+    );
+    assert_eq!(
+        workspace_git_read(&tear),
+        None,
+        "exec-torn argv is rejected as non-git by workspace_git_read"
     );
 }
 
