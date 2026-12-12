@@ -654,7 +654,13 @@ def isolated() -> tuple[dict[str, str], Path]:
 
 
 def case(rec, name: str, scenario: str, run, notes: str, env_overrides: list[str]) -> list[dict]:
-    """Run one case against a fresh fake provider and save it with the provider's log."""
+    """Run one case against a fresh fake provider, save it, then run the closure's after_save check.
+
+    FIX1-LIM-1: pi() used to judge the child's isolation report inside the closure, before this save,
+    so a PiIsolationError kept none of that case's frames. The report check is `run.after_save` and
+    runs only after save returns. version() still checks before any case; it records no frames.
+    A check that raises leaves the saved frames in the recording (record_agent then abandon()s the
+    unpublished staging, which keeps them)."""
     provider = FakeProvider(SCENARIOS[scenario])
     try:
         argv, sent, out, err, rc, how = run(provider.url)
@@ -662,7 +668,11 @@ def case(rec, name: str, scenario: str, run, notes: str, env_overrides: list[str
         provider.close()
     extra = {'mode': 'fake-provider', 'env_overrides': env_overrides,
              'provider': {'scenario': scenario, 'answers': SCENARIOS[scenario], 'requests': provider.log}}
-    return rec.save(name, argv, sent, out, err, rc, notes, extra, stop=how)
+    saved = rec.save(name, argv, sent, out, err, rc, notes, extra, stop=how)
+    after = getattr(run, 'after_save', None)
+    if after is not None:
+        after()
+    return saved
 
 
 def snapshot_shown() -> list[str]:
@@ -871,7 +881,11 @@ def pi(rec) -> None:
         p, how = record.pi_session(iso.local(args), cwd,
                                    [{'id': 's1', 'type': 'get_state'}, {'id': 'p1', 'type': 'prompt', 'message': PROMPT}],
                                    until='agent_settled', timeout=120, env=env)
-        record.pi_reports_checked(iso, [])  # the child's ids, no_new_privs, read-only ~/.pi and environment, or PiIsolationError
+        # FIX1-LIM-1: case() saves first, then this check. A missing report is still PiIsolationError,
+        # after the frames are on disk. version() is unchanged and still checks before any case.
+        def after_save():
+            record.pi_reports_checked(iso, [])  # ids, no_new_privs, read-only ~/.pi and environment
+        run.after_save = after_save
         shown = ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', '--mode', 'rpc', '--session-dir', '<temp>/pi-sessions',
                  '--provider', 'fake', '--model', 'fake-model']
         return shown, p.sent, p.out, p.err, p.returncode, how
@@ -883,7 +897,9 @@ def pi(rec) -> None:
         p, how = record.pi_session(iso.local(args), cwd,
                                    [{'id': 's1', 'type': 'get_state'}, {'id': 'p1', 'type': 'prompt', 'message': PROMPT}],
                                    until='response', timeout=60, env=env)
-        record.pi_reports_checked(iso, [])
+        def after_save():
+            record.pi_reports_checked(iso, [])  # FIX1-LIM-1: after case() saves; same check as run()
+        no_key.after_save = after_save
         return ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', '--mode', 'rpc', '--session-dir', '<temp>/pi-sessions'], \
             p.sent, p.out, p.err, p.returncode, how
 

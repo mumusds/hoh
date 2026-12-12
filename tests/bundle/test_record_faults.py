@@ -269,7 +269,43 @@ class PiEntry(unittest.TestCase):
         self.assertEqual(seen['models']['providers']['fake']['baseUrl'],'http://127.0.0.1:9')
         self.assertEqual(shown[:2],['<node>','<pi-coding-agent>/dist/bundle/cli.js']);self.assertEqual(how,'exited')
         def no_report(argv,cwd,msgs,until,abort_on=None,timeout=120,env=None,settle=0):return Done(),faults.record.Stopped('exited')
-        with patch.object(faults.record,'pi_session',no_report),self.assertRaises(faults.record.PiIsolationError):runs[1][1]('http://127.0.0.1:9')
+        # FIX1-LIM-1: the closure returns, and the missing report is PiIsolationError from after_save
+        # (case() runs that only after save). The assertion is not dropped.
+        with patch.object(faults.record,'pi_session',no_report):
+            runs[1][1]('http://127.0.0.1:9')
+        after=getattr(runs[1][1],'after_save',None)
+        self.assertIsNotNone(after)
+        with self.assertRaises(faults.record.PiIsolationError):after()
+    def test_low16_fix1_lim_1_a_pi_isolation_failure_keeps_the_saved_case_frames(self):
+        # FIX1-LIM-1: case() must save this case's frames before the pi report check. A missing
+        # report is still PiIsolationError. Both the provider run and the no-key run.
+        captured=[]
+        def grab(rec,name,scenario,run,notes,env_overrides):
+            captured.append((name,scenario,run,notes,env_overrides))
+        with patch.object(faults,'case',grab):
+            faults.pi(None)
+        class Rec:
+            def __init__(self,dest):
+                self.dest=dest
+                self.saved=[]
+            def save(self,name,argv,sent,out,err,rc,notes,extra,stop=None):
+                d=self.dest/name
+                d.mkdir(parents=True)
+                (d/'stdout.jsonl').write_bytes(out)
+                self.saved.append(name)
+                return []
+        class Done:
+            sent=b'{}\n';out=b'';err=b'';returncode=0
+        def no_report(argv,cwd,msgs,until,abort_on=None,timeout=120,env=None,settle=0):
+            return Done(),faults.record.Stopped('exited')
+        for index in (0,7):
+            with self.subTest(index=index):
+                rec=Rec(self.d/f'fix1-{index}')
+                name,scenario,run,notes,env_overrides=captured[index]
+                with patch.object(faults.record,'pi_session',no_report),self.assertRaises(faults.record.PiIsolationError):
+                    faults.case(rec,name,scenario,run,notes,env_overrides)
+                self.assertEqual(rec.saved,[name])
+                self.assertTrue((rec.dest/name/'stdout.jsonl').is_file())
     def test_t11s1b_102_version_and_identity_come_from_the_entry(self):
         fake=FakeChildren()
         with patch.object(faults.record,'run',fake):
