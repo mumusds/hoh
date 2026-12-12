@@ -1413,9 +1413,18 @@ fn transaction_shape(trace: &DebugGetRunTrace) -> Vec<String> {
 }
 
 /// getRun's reads outside the inventory, by variant name resolved through the snapshot, with
-/// the function that runs each. They are covered by component, not read by read (ADR-041 C46-10
-/// limit 5): the whole-body oracle compares their components and B-post changes them. Made from
-/// the trace of the one-H fixture's getRun; `whole_stream` keeps it equal to that stream.
+/// the function that runs each. `whole_stream` checks set membership: every statement in the
+/// one-H read transaction is a named inventory read or one of these SQL texts, and each listed
+/// text runs at least once (M4T06S2-701). It does not compare order, and it does not compare how
+/// many times a text runs. One getRun repeats some of these statements (once per binding, role or
+/// event); those repeats share one `(function, variant)` pair, which the list records once.
+/// Entries that share one SQL text are not distinguished. Coverage is still per component, not
+/// per statement's own inputs (ADR-041 C46-10 limit 5, CR046F7-01): B-post changes the component
+/// values these reads feed, and there is no per-statement S1/S2 row self-check and no
+/// per-statement proof that that statement's rows reach the output. A same-text statement moved
+/// to another connection, while this connection still runs the listed text, stays green.
+/// `variant_stream` is the same set membership, plus "that variant's conditional read runs at
+/// least once". Made from the trace of the one-H fixture's getRun.
 const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
     (
         "activity_projection.rs binding_window",
@@ -1528,8 +1537,10 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
 
 /// The whole statement stream of the one observed getRun (already `one_read_transaction`): inside
 /// its read transaction every statement is a named read of the inventory or listed in
-/// `OUTSIDE_INVENTORY`, and every listed one runs. A read added to getRun without being named in
-/// the inventory or listed fails here, whatever its text and wherever it runs in the transaction.
+/// `OUTSIDE_INVENTORY`, and every listed text runs at least once. Order is not compared, and a
+/// listed text run again still passes (M4T06S2-701): one getRun repeats some listed statements,
+/// and a repeated run shares one `(function, variant)` pair. Shared SQL texts are not attributed
+/// to one function. `variant_stream` uses the same set membership.
 fn whole_stream(traces: &[DebugGetRunTrace]) -> Result<(), String> {
     let [trace] = traces else {
         return Err(format!(
@@ -1754,7 +1765,9 @@ const CONDITIONAL_READS: &[(&str, &str, &str)] = &[
 ];
 
 /// One DC-CR046e matrix variant's getRun stream: nothing in it neither named nor listed (base,
-/// outside or conditional), and every conditional read of this variant runs in it.
+/// outside or conditional), and every conditional read of this variant runs in it. Same bound as
+/// `whole_stream` (M4T06S2-701): set membership plus "that variant's conditional read runs at
+/// least once". Order and repeat counts are not compared.
 fn variant_stream(variant: &str, trace: &DebugGetRunTrace) -> Result<Vec<String>, String> {
     let inner = trace
         .statements
@@ -2288,6 +2301,22 @@ const RUNNING_ATTEMPT: &str = "s3fix3-att";
 /// DCF35-INT-1: an attempt of the same task that ended (FAILED) before H.
 const ENDED_ATTEMPT: &str = "dcf35-int1-ended";
 
+/// `RunLiveAttempts` for `run`, queried on its own connection: the rows that read would return,
+/// not the `proof_held` the getRun under test produced.
+fn live_attempt_ids(db: &Path, run: &str) -> R<Vec<String>> {
+    let sql: String = snapshot_sql("RunLiveAttempts")?;
+    let quoted = run.replace('\'', "''");
+    let bound = sql.replace("?1", &format!("'{quoted}'"));
+    let rows = sql_json(db, &bound)?;
+    let rows = rows
+        .as_array()
+        .ok_or("RunLiveAttempts rows are not a list")?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| row.get(0).and_then(Value::as_str).map(str::to_owned))
+        .collect())
+}
+
 /// The attempts getRun's `projection.proof_held` lists, in order, and its entries.
 fn proof_held_attempts(body: &Value) -> R<(Vec<String>, Vec<Value>)> {
     let entries = at(body, "/projection/proof_held")
@@ -2366,6 +2395,71 @@ async fn s3_dcf35_int1_get_run_holding_proofs_is_one_read_transaction() -> R {
         if attempts != [RUNNING_ATTEMPT] {
             failures.push(format!(
                 "second getRun: proof_held lists {attempts:?}: the ended attempt was not dropped"
+            ));
+        }
+        if failures.is_empty() {
+            R::Ok(())
+        } else {
+            Err(failures.join("\n").into())
+        }
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+/// INT1-03: an attempt alive at H stays in that getRun's `proof_held` until the next getRun, and
+/// that list is the `RunLiveAttempts` rows. Ending the row after the first answer does not change
+/// the saved body; the next getRun omits it. This is the answer's snapshot, not a pause inside
+/// the transaction between `BEGIN` and `run_live_attempts`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_low14_int1_03_attempt_alive_at_h_stays_listed_until_the_next_get_run() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("low14-int1-03-")
+        .tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let db = dir.path().join(".hoh/state.db");
+    let outcome = async {
+        let f = one_h_fixture(&host, &db).await?;
+        host.debug_hold_proof(&f.run, RUNNING_ATTEMPT);
+        let path = format!("/v1/runs/{}", f.run);
+        let first = body_of(get(&host, &path).await?)?;
+        let (listed, _) = proof_held_attempts(&first)?;
+        let live = live_attempt_ids(&db, &f.run)?;
+        seed_sql(
+            &db,
+            &format!(
+                "UPDATE attempts SET state='FAILED', ended_at='2026-11-30T01:05:00Z' WHERE attempt_id='{RUNNING_ATTEMPT}';"
+            ),
+        )?;
+        let (still, _) = proof_held_attempts(&first)?;
+        let second = body_of(get(&host, &path).await?)?;
+        let (after, _) = proof_held_attempts(&second)?;
+        let live_after = live_attempt_ids(&db, &f.run)?;
+        let mut failures = Vec::new();
+        if listed != [RUNNING_ATTEMPT] {
+            failures.push(format!(
+                "first getRun lists {listed:?}, not {RUNNING_ATTEMPT}"
+            ));
+        }
+        if live != listed {
+            failures.push(format!(
+                "RunLiveAttempts {live:?} is not the proof_held list {listed:?}"
+            ));
+        }
+        if still != [RUNNING_ATTEMPT] {
+            failures.push(format!(
+                "the saved answer dropped the attempt after its row ended: {still:?}"
+            ));
+        }
+        if after.iter().any(|id| id == RUNNING_ATTEMPT) {
+            failures.push(format!(
+                "next getRun still lists the ended attempt: {after:?}"
+            ));
+        }
+        if live_after.iter().any(|id| id == RUNNING_ATTEMPT) {
+            failures.push(format!(
+                "RunLiveAttempts still returns the ended attempt: {live_after:?}"
             ));
         }
         if failures.is_empty() {
@@ -2967,6 +3061,44 @@ fn json_paths(value: &Value, prefix: &mut Vec<Step>, out: &mut Vec<Vec<Step>>) {
     }
 }
 
+/// The other JSON number of the same magnitude: an integer as its exact `f64` (`56` -> `56.0`),
+/// or an integral float as that integer (`56.0` -> `56`). Absent when the value is not an exact
+/// 53-bit magnitude.
+fn same_magnitude(n: &serde_json::Number) -> Option<Value> {
+    if n.is_i64() || n.is_u64() {
+        let f = if let Some(i) = n.as_i64() {
+            let f = i as f64;
+            if f as i64 != i {
+                return None;
+            }
+            f
+        } else {
+            let u = n.as_u64()?;
+            let f = u as f64;
+            if f as u64 != u {
+                return None;
+            }
+            f
+        };
+        return serde_json::Number::from_f64(f).map(Value::Number);
+    }
+    if n.is_f64() {
+        let f = n.as_f64()?;
+        if f >= 0.0 {
+            let u = f as u64;
+            if u as f64 == f {
+                return Some(json!(u));
+            }
+        } else {
+            let i = f as i64;
+            if i as f64 == f {
+                return Some(json!(i));
+            }
+        }
+    }
+    None
+}
+
 fn node_mut<'a>(value: &'a mut Value, path: &[Step]) -> Option<&'a mut Value> {
     path.iter().try_fold(value, |node, step| match step {
         Step::Key(key) => node.get_mut(key.as_str()),
@@ -2975,8 +3107,9 @@ fn node_mut<'a>(value: &'a mut Value, path: &[Step]) -> Option<&'a mut Value> {
 }
 
 /// The perturbations of `reference` at `path` (DC-CR046f item 2), each a body that differs from
-/// the reference there: the member removed, set null, changed keeping its type; for an object an
-/// extra key (null, and a value); for an array truncated, extended, reordered.
+/// the reference there: the member removed, set null, changed keeping its type; an integer and
+/// the float of the same magnitude when that float is exact (`56` and `56.0`, CR046I-800); for an
+/// object an extra key (null, and a value); for an array truncated, extended, reordered.
 fn perturbations(reference: &Value, path: &[Step]) -> Vec<(&'static str, Value)> {
     fn edit(
         reference: &Value,
@@ -3035,6 +3168,20 @@ fn perturbations(reference: &Value, path: &[Step]) -> Vec<(&'static str, Value)>
                 Value::Null | Value::Object(_) | Value::Array(_) => None,
             };
             changed.is_some_and(|value| {
+                *node = value;
+                true
+            })
+        }),
+    );
+    // CR046I-800: 56 and 56.0 are different JSON numbers. The +1 change above never emits this pair.
+    push(
+        "same-value",
+        edit(reference, path, |node| {
+            let flipped = match &node {
+                Value::Number(n) => same_magnitude(n),
+                _ => None,
+            };
+            flipped.is_some_and(|value| {
                 *node = value;
                 true
             })
@@ -3228,6 +3375,7 @@ fn s3_cr046f_oracle_absent_and_null_are_different_answers() -> R {
                 "truncate",
                 "extend",
                 "reorder",
+                "same-value",
                 "status",
                 "not-json",
             ];
@@ -3603,16 +3751,19 @@ async fn hugging(host: &Host, db: &Path) -> R {
                 .to_owned(),
         };
         let s1 = inventory_rows(db, &measured)?;
+        // INT1-04: the RunLiveAttempts rows at S1, before B-post, on their own connection.
+        let live_s1 = live_attempt_ids(db, &f.run)?;
         b_post_in_place(host, db, &f, measured.generation, measured.h)?;
         let s2 = inventory_rows(db, &measured)?;
+        let live_s2 = live_attempt_ids(db, &f.run)?;
         // S2's answer, by a quiescent getRun.
         let post = body_of(get(host, &path).await?)?;
         drop(release_post);
-        R::<_>::Ok((reference, post, s1, s2))
+        R::<_>::Ok((reference, post, s1, s2, live_s1, live_s2))
     };
     let (reply, wrote) = tokio::join!(reader, writer);
     drop(barrier);
-    let (reference, post, s1, s2) = wrote?;
+    let (reference, post, s1, s2, live_s1, live_s2) = wrote?;
     let reply = reply?;
     let mut failures = Vec::new();
     // The oracle (DC-CR046f item 1): the whole response is S1's answer, (status, body as JSON)
@@ -3704,6 +3855,27 @@ async fn hugging(host: &Host, db: &Path) -> R {
             }
         );
     }
+    // INT1-04: B-pre and B-post do not change proof_held. This fixture holds no proof, so it stays
+    // empty. RunLiveAttempts' own rows stay non-empty and equal across B-post (the fixture's
+    // RUNNING attempt), so equality of an empty proof_held does not prove that read reaches the
+    // output. The reaching check is `s3_low14_int1_03_attempt_alive_at_h_stays_listed_until_the_next_get_run`.
+    let proof = "/projection/proof_held";
+    let proof_before = at(&before, proof);
+    let proof_ref = at(&reference, proof);
+    let proof_post = at(&post, proof);
+    if proof_before != proof_ref || proof_ref != proof_post || proof_ref != Some(&json!([])) {
+        failures.push(format!(
+            "INT1-04: proof_held is not empty and unchanged across B-pre and B-post: before {} reference {} post {}",
+            shown(proof_before),
+            shown(proof_ref),
+            shown(proof_post)
+        ));
+    }
+    if live_s1 != live_s2 || live_s1.is_empty() {
+        failures.push(format!(
+            "INT1-04: RunLiveAttempts rows are not a non-empty value B-post leaves unchanged: S1 {live_s1:?} S2 {live_s2:?}"
+        ));
+    }
     // Self-checks per named read (CR046F6-01): its own rows at the measured parameters differ
     // between S1 and S2, so a read that alone comes from S2 sees B-post's write.
     for (n, (read, (one, two))) in INVENTORY.iter().zip(s1.iter().zip(&s2)).enumerate() {
@@ -3736,55 +3908,6 @@ async fn hugging(host: &Host, db: &Path) -> R {
         );
         Err(failures.join("\n").into())
     }
-}
-
-fn low14_trace(statements: Vec<String>) -> DebugGetRunTrace {
-    DebugGetRunTrace {
-        statements,
-        ..DebugGetRunTrace::default()
-    }
-}
-
-/// M4T06S2-701: `whole_stream` is ordered multiset equality of the outside statements, not set
-/// membership. A listed statement run again, or two different listed statements swapped, is not
-/// the stream. The exact list order is.
-#[test]
-fn s3_low14_701_a_repeated_listed_statement_is_not_the_ordered_stream() {
-    let outside: Vec<String> = OUTSIDE_INVENTORY
-        .iter()
-        .map(|(_, name)| snapshot_sql(name))
-        .collect::<Result<_, _>>()
-        .expect("outside snapshot");
-    let stream = |sqls: &[String]| {
-        let mut statements = vec!["BEGIN".to_owned()];
-        statements.extend(sqls.iter().cloned());
-        statements.push("COMMIT".to_owned());
-        whole_stream(&[low14_trace(statements)])
-    };
-    let mut failures = Vec::new();
-    if let Err(error) = stream(&outside) {
-        failures.push(format!("listed order must be the stream: {error}"));
-    }
-    let mut repeated = outside.clone();
-    repeated.push(outside[0].clone());
-    if stream(&repeated).is_ok() {
-        failures.push(
-            "M4T06S2-701: a listed statement run again is still the stream (set membership)"
-                .to_owned(),
-        );
-    }
-    let swap_at = outside
-        .windows(2)
-        .position(|pair| pair[0] != pair[1])
-        .expect("two outside statements differ");
-    let mut swapped = outside;
-    swapped.swap(swap_at, swap_at + 1);
-    if stream(&swapped).is_ok() {
-        failures.push(format!(
-            "M4T06S2-701: outside statements out of order (swapped {swap_at}) are still the stream"
-        ));
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// CR046I-800: a same-magnitude integer and float (`56` and `56.0`) are different JSON numbers.

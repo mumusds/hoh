@@ -1060,7 +1060,46 @@ fn recorded_seqs(timeline: &[Value]) -> std::collections::BTreeMap<String, i64> 
     out
 }
 
+/// M4T06S2-FIX3-L2: the evidence label follows the caller's `artifact_of`. `labelled_nodes` does
+/// not look up the artifact itself.
+#[test]
+fn low14_l2_evidence_label_follows_the_callers_artifact_of() {
+    let export = serde_json::json!({
+        "spec_revision": 1,
+        "candidate_id": "C",
+        "candidates": [{"candidate_id": "C", "state": "FROZEN"}],
+        "evidence": [{"evidence_id": "E", "candidate_id": "C", "outcome": "PASS"}],
+        "results": [{
+            "ac_id": "AC",
+            "spec_revision": 1,
+            "candidate_id": "C",
+            "evidence_id": "E",
+            "status": "PASS"
+        }],
+    });
+    let label_of = |artifact_of: &dyn Fn(&str) -> bool| {
+        hoh_core::trace::labelled_nodes(&export, |_, _| None, artifact_of)
+            .into_iter()
+            .find(|n| n.kind == hoh_core::trace::NodeKind::Evidence && n.id == "E")
+            .map(|n| n.label)
+    };
+    assert_eq!(
+        label_of(&|_| true),
+        Some(hoh_core::trace::TraceLabel::Current)
+    );
+    assert_eq!(
+        label_of(&|_| false),
+        Some(hoh_core::trace::TraceLabel::Broken)
+    );
+}
+
 /// The labels of `trace` with each node's seq from `timeline`'s events.
+///
+/// M4T06S2-FIX3-L2: `labelled_nodes` does not resolve ArtifactRef. This passes the evidence
+/// route's artifact presence in as `artifact_of` (covered: a false predicate labels that evidence
+/// broken, see `low14_l2_evidence_label_follows_the_callers_artifact_of`). Not covered:
+/// `labelled_nodes` does not query artifacts; a wrong caller predicate changes the label; the
+/// export lists no ArtifactRef (ADR-039 decision 2).
 #[cfg(debug_assertions)]
 fn labels(
     trace: &Value,
@@ -1119,6 +1158,13 @@ fn node<'a>(
 /// DC-T06S2b at one watermark: the evidence route lists the export's evidence, and every trace node on an evidence (its
 /// evidence node and its result node; each evidence of this fixture has at most one result) carries the route's
 /// diagnostic for it, and each evidence is a trace node of its own. The evidence ids in the route's order.
+///
+/// M4T06S2-FIX3-L3: equality is asserted at the two live watermarks the fixture reads, "before the
+/// revision" and "after the revision" (current PASS, current FAIL, INVALID veto, orphan, and the
+/// post-revision stale chain). Not asserted: a cursor bound to an older H after the watermark
+/// moves (the evidence route's page uses `current_max` when there is no cursor, and getRun's trace
+/// export is the current watermark; comparing an old cursor after later commits needs a historical
+/// trace export). Not asserted for a REJECTED candidate: this fixture has none.
 #[cfg(debug_assertions)]
 async fn route_agrees_with_trace(
     host: &Host,

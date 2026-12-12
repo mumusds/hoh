@@ -1013,6 +1013,7 @@ fn degraded_tracking(
         .map_err(sqlite_error)?;
     rows.collect::<Result<_, _>>().map_err(sqlite_error)
 }
+
 /// The attempts of run `run_id` that are prepared, start or run (DC-FLAKE35, DCF35-INT-1): getRun's `proof_held` keeps
 /// the host's held proofs of these only.
 fn run_live_attempts(conn: &dyn Reads, run_id: &str) -> Result<Vec<String>, PersistError> {
