@@ -449,7 +449,7 @@ schema 导出 332 个文件（0.171.0 为 331，多 `v2/StartupGatewayOAuthChang
   `ThreadItem` 的 `agentMessage` 变体；`reviewed_members` 为 0.166.0 的成员 delivery、id、memoryCitation、phase、questions、
   text、type，`decision_members` 为 `moderation`；依据即上述源码与 hash）。用例由同一实现的 App Server schema 判定，不比较版本
   字符串：只有受审成员 → PASS；含 `moderation` → FAIL（exec 丢弃该决定）；有其他未受审成员、找不到唯一 `agentMessage` 变体或没有
-  schema → NOT_RUN。受审成员子图里或唯一的 `item/completed` 上嵌着判定成员则 FAIL；子图读不了、`item/completed` 有多个分支或预算耗尽则 NOT_RUN。不走读只出现在 `required` 里的名字、被比较的值，以及 `ThreadItem` 定义本身。变体只按封闭的对象 schema
+  schema → NOT_RUN。受审成员子图里或唯一的 `item/completed` 上嵌着判定成员则 FAIL；子图读不了、`item/completed` 有多个分支、预算耗尽，或引用链的发现深度超过 REF_DEPTH（64；这是深度优先走到的深度，不是最短链）则 NOT_RUN。嵌套的判定成员和读不了的部分同时存在时，行走顺序里先遇到的那个决定 FAIL 还是 NOT_RUN。不走读只出现在 `required` 里的名字、被比较的值，以及 `ThreadItem` 定义本身。变体只按封闭的对象 schema
   读取（S2B3-R-350，修复轮 2）：`type` 恰为 `"object"`、`properties` 是映射、`required`（若有）只列其中的名字，此外只允许值既非
   schema 也非实例的注解（`title`、`description`、`$comment`、`readOnly`、`writeOnly`）；任何其他关键字（`allOf`、`anyOf`、
   `oneOf`、`$ref`、`additionalProperties`、`patternProperties`、`not`、`if`/`then`/`else`、`dependencies`、`default`、

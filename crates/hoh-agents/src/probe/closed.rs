@@ -16,6 +16,7 @@ use super::*;
 use crate::compat::public::{self, DisplayDecision, SchemaFacts, Selection, Table};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 /// How the comparison reads a keyword of a schema object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,9 +425,11 @@ fn display_decision(
 /// than [`REF_DEPTH`] (LOW16-R-100).
 ///
 /// The walk is a stack. Following a `$ref` pushes that definition; it does not call back into this function, so a long
-/// chain ends in a verdict on the host thread's default stack. [`normalised`], [`references`] and [`objects`] do not
-/// follow a `$ref` into its definition (a reference is copied or recorded). [`subgraph`] reaches definitions through
-/// its own worklist. None of them recurse once per `$ref`.
+/// chain ends in a verdict on the host thread's default stack. A followed definition is normalised once
+/// (LOW16-R-201) and kept in one [`Rc`], path included (LOW16-R-200): a child is a cursor into that node, pushed
+/// only when it has its own schema to walk, never one owned path per sibling. [`normalised`], [`references`] and
+/// [`objects`] do not follow a `$ref` into its definition (a reference is copied or recorded). [`subgraph`] reaches
+/// definitions through its own worklist. None of them recurse once per `$ref`.
 fn nested_display_decision(
     rule: &DisplayDecision,
     properties: &Map<String, Value>,
@@ -437,22 +440,25 @@ fn nested_display_decision(
     let decisions: BTreeSet<&str> = rule.decision_members.iter().map(String::as_str).collect();
     let mut seen = BTreeSet::new();
     let mut stack = Vec::new();
-    // Property schemas first, in map order (pushed in reverse). `item/completed` is read only after them, and only
-    // when they did not already decide, matching the previous depth-first order.
-    for (name, schema) in properties.iter().rev() {
-        stack.push(Frame::enter(schema.clone(), name.clone(), 0));
-    }
-    // LOW16-R-200: how many path bytes and frames are live together. The batch below is the bug.
-    #[cfg(test)]
-    observe_retained(&stack, &[]);
-    if let Some(found) = drive(&mut stack, &decisions, file, &mut seen, work)? {
-        return Ok(Some(found));
+    let mut cx = Cx {
+        decisions: &decisions,
+        file,
+        seen: &mut seen,
+        work,
+    };
+    // Property schemas in map order, then the one `item/completed` branch. Each is driven to a
+    // verdict before the next is entered, which is the depth-first order of the recursive walk.
+    for (name, schema) in properties {
+        begin(&mut stack, schema, name, 0, work)?;
+        if let Some(found) = drive(&mut stack, &mut cx)? {
+            return Ok(Some(found));
+        }
     }
     match index.methods.get("item/completed").map(Vec::as_slice) {
         None => {}
         Some([branch]) => {
-            stack.push(Frame::enter((*branch).clone(), "item/completed", 0));
-            if let Some(found) = drive(&mut stack, &decisions, file, &mut seen, work)? {
+            begin(&mut stack, branch, "item/completed", 0, work)?;
+            if let Some(found) = drive(&mut stack, &mut cx)? {
                 return Ok(Some(found));
             }
         }
@@ -466,90 +472,244 @@ fn nested_display_decision(
     Ok(None)
 }
 
-/// What the stack still has to do with one schema value. `depth` is how many definitions were followed to reach it
-/// (a reviewed member's own schema is 0).
+/// One normalised schema and how far its walk has got. `path` is the definition (or the reviewed
+/// member) this schema was reached through; every cursor into the same schema shares that one
+/// allocation. `trail` selects the current sub-schema inside `root`.
 struct Frame {
-    kind: FrameKind,
-    schema: Value,
-    path: String,
+    root: Rc<Value>,
+    path: Rc<str>,
     depth: usize,
-    /// The property name ([`FrameKind::Property`]) or the keyword ([`FrameKind::Keyword`]).
-    name: String,
+    trail: Vec<At>,
+    kw: usize,
+    child: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameKind {
-    /// Normalise `schema` and queue its keywords.
-    Enter,
-    /// Read one keyword of an already-normalised object.
-    Keyword,
-    /// A property `name` whose schema is entered when the name is not a decision member.
-    Property,
+/// One step down from a schema object: keyword `kw`, and `child` when that keyword is a map or a list.
+#[derive(Clone)]
+struct At {
+    kw: usize,
+    child: Option<usize>,
+}
+
+struct Cx<'a> {
+    decisions: &'a BTreeSet<&'a str>,
+    file: &'a Value,
+    seen: &'a mut BTreeSet<String>,
+    work: &'a Work,
+}
+
+enum Action {
+    Done,
+    Found((String, String)),
+    /// `frame` stays on the stack (so the chain, and the place to resume, are both kept) and `child` is walked first.
+    Spawn(Frame),
 }
 
 impl Frame {
-    fn enter(schema: Value, path: impl Into<String>, depth: usize) -> Frame {
+    fn at(root: Rc<Value>, path: Rc<str>, depth: usize) -> Frame {
         Frame {
-            kind: FrameKind::Enter,
-            schema,
-            path: path.into(),
+            root,
+            path,
             depth,
-            name: String::new(),
+            trail: Vec::new(),
+            kw: 0,
+            child: 0,
         }
     }
 
-    fn keyword(key: &str, value: &Value, path: &str, depth: usize) -> Frame {
+    fn descend(&self, kw: usize, child: Option<usize>) -> Frame {
+        let mut trail = self.trail.clone();
+        trail.push(At { kw, child });
         Frame {
-            kind: FrameKind::Keyword,
-            schema: value.clone(),
-            path: path.to_owned(),
-            depth,
-            name: key.to_owned(),
-        }
-    }
-
-    fn property(name: &str, schema: &Value, path: &str, depth: usize) -> Frame {
-        Frame {
-            kind: FrameKind::Property,
-            schema: schema.clone(),
-            path: path.to_owned(),
-            depth,
-            name: name.to_owned(),
+            root: Rc::clone(&self.root),
+            path: Rc::clone(&self.path),
+            depth: self.depth,
+            trail,
+            kw: 0,
+            child: 0,
         }
     }
 }
 
-/// Drain `stack`. Keywords of one object are queued in reverse, so the first keyword is walked, including every
-/// schema it reaches, before the next keyword. That is the order the recursive walk used.
-fn drive(
+/// Normalise `schema` once and push it. `depth` is how many definitions were followed to reach it.
+fn begin(
     stack: &mut Vec<Frame>,
-    decisions: &BTreeSet<&str>,
-    file: &Value,
-    seen: &mut BTreeSet<String>,
+    schema: &Value,
+    path: &str,
+    depth: usize,
     work: &Work,
-) -> Result<Option<(String, String)>, String> {
-    while let Some(frame) = stack.pop() {
-        match frame.kind {
-            FrameKind::Enter => {
-                // LOW16-R-100: one step per followed definition. Past [`REF_DEPTH`] absence is unproved.
-                if frame.depth > REF_DEPTH {
-                    return Err(format!("a reference chain longer than {REF_DEPTH}"));
-                }
-                let node = normalised(&frame.schema, 0, work)?;
-                push_keywords(&node, &frame.path, frame.depth, stack);
-            }
-            FrameKind::Keyword => push_keyword(&frame, file, seen, stack)?,
-            FrameKind::Property => {
-                if decisions.contains(frame.name.as_str()) {
-                    return Ok(Some((frame.name, frame.path)));
-                }
-                stack.push(Frame::enter(frame.schema, frame.path, frame.depth));
+) -> Result<(), String> {
+    if depth > REF_DEPTH {
+        return Err(format!("a reference chain longer than {REF_DEPTH}"));
+    }
+    let node = normalised(schema, 0, work)?;
+    stack.push(Frame::at(Rc::new(node), Rc::from(path), depth));
+    #[cfg(test)]
+    retained(stack);
+    Ok(())
+}
+
+fn drive(stack: &mut Vec<Frame>, cx: &mut Cx<'_>) -> Result<Option<(String, String)>, String> {
+    while let Some(mut frame) = stack.pop() {
+        match step(&mut frame, cx)? {
+            Action::Done => {}
+            Action::Found(found) => return Ok(Some(found)),
+            Action::Spawn(child) => {
+                stack.push(frame);
+                stack.push(child);
                 #[cfg(test)]
-                observe_retained(stack, &[]);
+                retained(stack);
             }
         }
     }
     Ok(None)
+}
+
+/// The sub-schema `trail` selects, or `None` when the cursor does not match the node.
+fn locate<'a>(root: &'a Value, trail: &[At]) -> Option<&'a Value> {
+    let mut cur = root;
+    for step in trail {
+        let object = cur.as_object()?;
+        let (_, value) = object.iter().nth(step.kw)?;
+        cur = match step.child {
+            None => value,
+            Some(index) => {
+                if let Some(list) = value.as_array() {
+                    list.get(index)?
+                } else {
+                    let map = value.as_object()?;
+                    map.iter().nth(index).map(|(_, schema)| schema)?
+                }
+            }
+        };
+    }
+    Some(cur)
+}
+
+/// A boolean schema and an object of only compared keywords have nothing to walk. Any other object
+/// is walked in keyword order, so an earlier decision still wins over a later unreadable keyword.
+fn needs_walk(schema: &Value) -> bool {
+    match schema.as_object() {
+        None => false,
+        Some(object) => object
+            .keys()
+            .any(|key| read_of(key) != Some(Read::Compared)),
+    }
+}
+
+fn step(frame: &mut Frame, cx: &mut Cx<'_>) -> Result<Action, String> {
+    let root = Rc::clone(&frame.root);
+    let Some(node) = locate(&root, &frame.trail) else {
+        return Err("the walk lost its place in a normalised schema".to_owned());
+    };
+    let Some(object) = node.as_object() else {
+        return Ok(Action::Done);
+    };
+    loop {
+        let Some((key, value)) = object.iter().nth(frame.kw) else {
+            return Ok(Action::Done);
+        };
+        match read_of(key) {
+            Some(Read::Compared) => {
+                frame.kw += 1;
+                frame.child = 0;
+            }
+            Some(Read::Names) => {
+                let Some(props) = value.as_object() else {
+                    return Err(format!(
+                        "{key} is {}, not a map of schemas",
+                        json_type(value)
+                    ));
+                };
+                let mut index = 0;
+                let mut descend_at = None;
+                for (name, schema) in props {
+                    if index < frame.child {
+                        index += 1;
+                        continue;
+                    }
+                    if cx.decisions.contains(name.as_str()) {
+                        return Ok(Action::Found((name.clone(), frame.path.to_string())));
+                    }
+                    if needs_walk(schema) {
+                        descend_at = Some(index);
+                        break;
+                    }
+                    index += 1;
+                }
+                if let Some(index) = descend_at {
+                    frame.child = index + 1;
+                    let kw = frame.kw;
+                    return Ok(Action::Spawn(frame.descend(kw, Some(index))));
+                }
+                frame.kw += 1;
+                frame.child = 0;
+            }
+            Some(Read::One) => {
+                if needs_walk(value) {
+                    let kw = frame.kw;
+                    frame.kw += 1;
+                    frame.child = 0;
+                    return Ok(Action::Spawn(frame.descend(kw, None)));
+                }
+                frame.kw += 1;
+                frame.child = 0;
+            }
+            Some(Read::List) => {
+                if let Some(members) = value.as_array() {
+                    let mut index = frame.child;
+                    let mut descend_at = None;
+                    while index < members.len() {
+                        if needs_walk(&members[index]) {
+                            descend_at = Some(index);
+                            break;
+                        }
+                        index += 1;
+                    }
+                    if let Some(index) = descend_at {
+                        frame.child = index + 1;
+                        let kw = frame.kw;
+                        return Ok(Action::Spawn(frame.descend(kw, Some(index))));
+                    }
+                }
+                frame.kw += 1;
+                frame.child = 0;
+            }
+            Some(Read::Ref) => {
+                let name = value
+                    .as_str()
+                    .and_then(|refer| refer.strip_prefix("#/definitions/"))
+                    .ok_or_else(|| format!("an unsupported reference {value}"))?;
+                let name = name.to_owned();
+                frame.kw += 1;
+                frame.child = 0;
+                // ThreadItem is not entered in `seen`: its variants were read by the index, and a later
+                // reference to it is still skipped (S2B3-R-350).
+                if name == "ThreadItem" || !cx.seen.insert(name.clone()) {
+                    continue;
+                }
+                let def = cx
+                    .file
+                    .get("definitions")
+                    .and_then(|defs| defs.get(&name))
+                    .ok_or_else(|| format!("an unresolved reference #/definitions/{name}"))?;
+                let depth = frame.depth + 1;
+                if depth > REF_DEPTH {
+                    return Err(format!("a reference chain longer than {REF_DEPTH}"));
+                }
+                let node = normalised(def, 0, cx.work)?;
+                let path = Rc::<str>::from(format!("{}/{name}", frame.path));
+                return Ok(Action::Spawn(Frame::at(Rc::new(node), path, depth)));
+            }
+            None => return Err(format!("an unsupported keyword {key:?}")),
+        }
+    }
+}
+
+#[cfg(test)]
+fn retained(stack: &[Frame]) {
+    let path_bytes = stack.iter().map(|frame| frame.path.len()).sum();
+    walk_account_observe(path_bytes, stack.len());
 }
 
 /// High-water mark of path bytes and frames [`nested_display_decision`] retains at once (LOW16-R-200).
@@ -599,115 +759,6 @@ fn walk_peak_path_bytes() -> usize {
 #[cfg(test)]
 fn walk_peak_frames() -> usize {
     WALK_ACCOUNT.with(|account| account.peak_frames.get())
-}
-
-/// `extra` is a batch of child frames not yet on `stack`. Both are live at the call.
-#[cfg(test)]
-fn observe_retained(stack: &[Frame], extra: &[Frame]) {
-    let path_bytes = stack
-        .iter()
-        .chain(extra.iter())
-        .map(|frame| frame.path.len())
-        .sum();
-    walk_account_observe(path_bytes, stack.len() + extra.len());
-}
-
-/// Queue `node`'s keywords so the first one is popped next. A non-object (a boolean schema) has none.
-fn push_keywords(node: &Value, path: &str, depth: usize, stack: &mut Vec<Frame>) {
-    let Some(object) = node.as_object() else {
-        return;
-    };
-    let mut frames = Vec::new();
-    for (key, value) in object {
-        frames.push(Frame::keyword(key, value, path, depth));
-    }
-    #[cfg(test)]
-    observe_retained(stack, &frames);
-    while let Some(frame) = frames.pop() {
-        stack.push(frame);
-    }
-}
-
-/// One keyword, queued as the recursive walk would have entered it. A `$ref` pushes its definition at `depth + 1`
-/// (LOW16-R-100: not a recursive call).
-fn push_keyword(
-    frame: &Frame,
-    file: &Value,
-    seen: &mut BTreeSet<String>,
-    stack: &mut Vec<Frame>,
-) -> Result<(), String> {
-    let path = &frame.path;
-    let depth = frame.depth;
-    let key = &frame.name;
-    let value = &frame.schema;
-    match read_of(key) {
-        Some(Read::Names) => {
-            let Some(props) = value.as_object() else {
-                return Err(format!(
-                    "{key} is {}, not a map of schemas",
-                    json_type(value)
-                ));
-            };
-            let mut frames = Vec::new();
-            for (name, schema) in props {
-                frames.push(Frame::property(name, schema, path, depth));
-            }
-            // Every property frame owns its own copy of `path` (LOW16-R-200).
-            #[cfg(test)]
-            observe_retained(stack, &frames);
-            while let Some(child) = frames.pop() {
-                stack.push(child);
-            }
-            Ok(())
-        }
-        Some(Read::One) => {
-            stack.push(Frame::enter(value.clone(), path.clone(), depth));
-            #[cfg(test)]
-            observe_retained(stack, &[]);
-            Ok(())
-        }
-        Some(Read::List) => {
-            let mut frames = Vec::new();
-            for member in value.as_array().into_iter().flatten() {
-                frames.push(Frame::enter(member.clone(), path.clone(), depth));
-            }
-            // Every list frame owns its own copy of `path` (LOW16-R-200).
-            #[cfg(test)]
-            observe_retained(stack, &frames);
-            while let Some(child) = frames.pop() {
-                stack.push(child);
-            }
-            Ok(())
-        }
-        Some(Read::Ref) => {
-            let name = value
-                .as_str()
-                .and_then(|r| r.strip_prefix("#/definitions/"))
-                .ok_or_else(|| format!("an unsupported reference {value}"))?;
-            // ThreadItem's variants are already read by [`Index::members_of`]. Re-normalising them
-            // rejects `$comment`, `readOnly` and `writeOnly`, which [`closed_object`] allows on a
-            // variant (S2B3-R-350) and [`normalised`] does not. Their property schemas are walked
-            // from `properties`; ItemCompletedNotification's own properties are still walked.
-            if name == "ThreadItem" || !seen.insert(name.to_owned()) {
-                return Ok(());
-            }
-            let def = file
-                .get("definitions")
-                .and_then(|defs| defs.get(name))
-                .ok_or_else(|| format!("an unresolved reference #/definitions/{name}"))?;
-            // Queued at depth + 1. Restoring a recursive call here overflows a long chain (LOW16-R-100).
-            stack.push(Frame::enter(
-                def.clone(),
-                format!("{path}/{name}"),
-                depth + 1,
-            ));
-            #[cfg(test)]
-            observe_retained(stack, &[]);
-            Ok(())
-        }
-        Some(Read::Compared) => Ok(()),
-        None => Err(format!("an unsupported keyword {key:?}")),
-    }
 }
 
 /// DC-S2BP-CLOSED extended to the `ThreadItem` node's base object (S2BP-R-400, review B2's probe P3): its own members
@@ -2474,8 +2525,9 @@ mod tests {
         // leaf. The round-1 walk normalises that comb once (60 × 60_000 → 60_122, plus 106 steps
         // for the rest of this recorded file: 60_228). Normalising again at every wrapper is
         // about `spine * leaves` steps (3_723_952 at this size) and still under the 4_000_000
-        // budget, so the verdict stays yes while the cost does not. The cap is one comb plus
-        // 200 steps: twice the measured remainder, and far below a second copy of the leaf.
+        // budget, so the verdict stays yes while the cost does not. The walk spends exactly
+        // one comb plus the 106 steps the round-1 walk spent on the rest of this file
+        // (60_228). A second normalisation of the leaf is another ~60_122 and fails.
         let (spine, leaves) = (60_usize, 60_000_usize);
         let mut file = export("0.166.0");
         file["definitions"]["MessagePhase"] = comb(spine, leaves);
@@ -2496,8 +2548,9 @@ mod tests {
         let steps = VALIDATION_BUDGET - work.left();
         let one = u64::try_from(2 * spine + 2 + leaves).expect("comb steps fit");
         assert_eq!(found, Ok(None), "{found:?}");
-        assert!(
-            steps <= one + 200,
+        assert_eq!(
+            steps,
+            one + 106,
             "steps {steps}; one normalisation is {one}; a per-level renormalisation is about {}",
             spine * leaves
         );
