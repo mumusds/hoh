@@ -1342,3 +1342,116 @@ fn connect_audit_takes_the_childs_table_at_its_first_line_and_keeps_it_at_the_re
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+// LOW18-R-152/153. Synthetic strace lines in observation order, including PID reuse and
+// a sibling changing the shared parent table while fork is in flight.
+mod birth_order {
+    use super::audit;
+
+    const DIAG: &str = "101 socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG) = 7\n";
+    const ROUTE: &str = "101 socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) = 7\n";
+    const CONNECT: &str =
+        "102 connect(7, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12) = 0\n";
+    const EXIT: &str = "102 +++ exited with 0 +++\n";
+    const START: &str = "101 fork( <unfinished ...>\n";
+    const END: &str = "101 <... fork resumed>) = 102\n";
+    const SHARE: &str = "101 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD, stack=0x0}, 88) = 103\n";
+    const SWAP: &str =
+        "103 close(7) = 0\n103 socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG) = 7\n";
+    const SIGNAL: &str =
+        "102 --- SIGUSR1 {si_signo=SIGUSR1, si_code=SI_USER, si_pid=103, si_uid=1000} ---\n";
+
+    fn accept(trace: String) {
+        assert_eq!(audit(&trace).ok(), Some(1), "{trace}");
+    }
+
+    fn reject(trace: String) {
+        assert!(audit(&trace).is_err(), "unauthorized connect in {trace}");
+    }
+
+    #[test]
+    fn early_vfork() {
+        accept(format!(
+            "{DIAG}101 vfork( <unfinished ...>\n{CONNECT}{EXIT}101 <... vfork resumed>) = 102\n"
+        ));
+    }
+
+    #[test]
+    fn late_fork() {
+        accept(format!("{DIAG}101 fork() = 102\n{CONNECT}"));
+    }
+
+    #[test]
+    fn early_clone3_thread() {
+        accept(format!(
+            "{DIAG}101 clone3({{flags=CLONE_VM|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD}}, 88 <unfinished ...>\n{CONNECT}101 <... clone3 resumed>) = 102\n"
+        ));
+    }
+
+    #[test]
+    fn thread_close() {
+        reject(format!(
+            "{DIAG}{SHARE}103 close(7) = 0\n{}",
+            CONNECT.replace("102 ", "101 ")
+        ));
+    }
+
+    #[test]
+    fn reuse_both_traced() {
+        reject(format!(
+            "{DIAG}101 fork() = 102\n{CONNECT}{EXIT}101 close(7) = 0\n{ROUTE}{START}{CONNECT}{END}"
+        ));
+    }
+
+    #[test]
+    fn reuse_new_inherits() {
+        accept(format!(
+            "{ROUTE}101 fork() = 102\n{EXIT}101 close(7) = 0\n{DIAG}{START}{CONNECT}{END}"
+        ));
+    }
+
+    #[test]
+    fn reuse_preexisting() {
+        reject(format!(
+            "{ROUTE}101 fork() = 103\n{SWAP}{CONNECT}{EXIT}103 fork() = 102\n"
+        ));
+    }
+
+    #[test]
+    fn signal_first() {
+        reject(format!("{ROUTE}{SHARE}{START}{SIGNAL}{SWAP}{CONNECT}{END}"));
+    }
+
+    #[test]
+    fn signal_first_after_return() {
+        reject(format!("{ROUTE}{SHARE}{START}{SIGNAL}{SWAP}{END}{CONNECT}"));
+    }
+
+    #[test]
+    fn sibling_swap_after_child_call() {
+        reject(format!(
+            "{ROUTE}{SHARE}{START}102 close(9) = 0\n{SWAP}{CONNECT}{END}"
+        ));
+    }
+
+    #[test]
+    fn late_unrelated_birth() {
+        reject(format!("{DIAG}{CONNECT}101 fork() = 102\n"));
+    }
+
+    #[test]
+    fn sibling_swap_before_first_line() {
+        reject(format!("{ROUTE}{SHARE}{START}{SWAP}{CONNECT}{END}"));
+    }
+
+    #[test]
+    fn sibling_swap_before_return() {
+        reject(format!("{ROUTE}{SHARE}{START}{SWAP}{END}{CONNECT}"));
+    }
+
+    #[test]
+    fn two_pending_births_for_one_pid() {
+        reject(format!(
+            "{DIAG}{START}103 fork( <unfinished ...>\n{CONNECT}{END}103 <... fork resumed>) = 102\n"
+        ));
+    }
+}

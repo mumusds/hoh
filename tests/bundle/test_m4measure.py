@@ -828,26 +828,36 @@ class Exclusive(unittest.TestCase):
         self.assertIn('unregistered_workload',rec['cleanup']['verdict']['classes'])
         self.assertEqual((r.returncode,rec['result'],rec['reason']),(78,'SKIPPED','MEASUREMENT_NOISE'),r.stderr)
         self.assertIn('MEASUREMENT_NOISE',r.stderr);self.assertTrue(rec['proof_ok'])
-    def t502(self,fault=False):
-        """The M4T03A-502 case's workload: a child moved into a cgroup it made beside the work scope; `fault` ends it
-        with exit 3 right after the mkdir. The cgroup's path is written before the mkdir (LEAK-T502-CGROUP)."""
+    def t502(self,fault=False,identity_fault=False):
+        """The M4T03A-502 case's workload: a child moved into a cgroup it made beside the work scope.
+
+        `fault` ends it with exit 3 right after the mkdir. `identity_fault` raises after the move, where the identity
+        file used to be written (LOW18-R-154/155, LOW18-R-100). The cgroup's path is written before the mkdir
+        (LEAK-T502-CGROUP)."""
         cpu=sorted(os.sched_getaffinity(0))[0];info=self.dir/'moved.json';planned=self.dir/'sibling.json'
+        created=self.dir/'t502-created.json'
         code=('import json,os,subprocess,sys,time\n'
               'cg=open("/proc/self/cgroup").read().split("::",1)[1].strip()\n'
               f'sib=os.path.join("/sys/fs/cgroup"+os.path.dirname(cg),"hoh-m4-t502-{os.getpid()}-{time.monotonic_ns()}")\n'
+              # The path is durable before mkdir. After mkdir the directory's own identity is durable, and only then
+              # may the fault fire (LOW18-R-154). The spinner's pid and start time are durable before the move
+              # (LOW18-R-155); a fault after the move still leaves that record.
               f'open("{planned}.part","w").write(json.dumps({{"dir":sib}}));os.rename("{planned}.part","{planned}")\n'
               'os.mkdir(sib)\n'
+              'st=os.stat(sib)\n'
+              f'open("{created}.part","w").write(json.dumps({{"dir":sib,"dev":st.st_dev,"ino":st.st_ino}}));os.rename("{created}.part","{created}")\n'
               +('sys.exit(3)\n' if fault else '')+
               f'p=subprocess.Popen([sys.executable,"-c","import os\\nos.sched_setaffinity(0,{{{cpu}}})\\nwhile True:pass"],'
               'stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n'
-              'open(os.path.join(sib,"cgroup.procs"),"w").write(str(p.pid))\n'
               'start=open(f"/proc/{p.pid}/stat").read().rsplit(")",1)[1].split()[19]\n'
-              f'open("{info}.part","w").write(json.dumps({{"pid":p.pid,"start":start,"dir":sib}}));os.rename("{info}.part","{info}")\n'
+              f'open("{info}.part","w").write(json.dumps({{"pid":p.pid,"start":start,"dir":sib,"dev":st.st_dev,"ino":st.st_ino}}));'
+              f'os.rename("{info}.part","{info}")\n'
+              'open(os.path.join(sib,"cgroup.procs"),"w").write(str(p.pid))\n'
+              +('raise RuntimeError("identity write failed after the move")\n' if identity_fault else '')+
               'time.sleep(6)\n')
         def cleanup():
-            # Every path (a failure or timeout midway included): the spinner this case started, if it wrote its
-            # identity, is ended; then the planned cgroup, if it was made, is removed once empty (rmdir fails while
-            # populated), within 10 s; what stays is a failure naming it.
+            # Every path: kill the spinner by the identity written before the move, and cgroup.kill the planned
+            # cgroup when that file exists (a fault that never wrote the identity still empties it). Then rmdir.
             problems=[]
             if info.exists():
                 m=json.loads(info.read_text())
@@ -855,7 +865,11 @@ class Exclusive(unittest.TestCase):
                 try:wait_for(lambda:not alive(m['pid'],m['start']),10,'the moved spinner ended')
                 except AssertionError as exc:problems.append(str(exc))
             if planned.exists():
-                sib=Path(json.loads(planned.read_text())['dir']);end=time.monotonic()+10
+                sib=Path(json.loads(planned.read_text())['dir']);kill=sib/'cgroup.kill'
+                if kill.exists():
+                    try:kill.write_text('1')
+                    except OSError as exc:problems.append(f'{kill}: {exc}')
+                end=time.monotonic()+10
                 while True:
                     try:os.rmdir(sib);break
                     except FileNotFoundError:break
@@ -863,23 +877,53 @@ class Exclusive(unittest.TestCase):
                         if time.monotonic()>end:problems.append(f'{sib}: {exc}');break
                         time.sleep(0.05)
             if problems:raise AssertionError('; '.join(problems))
-        self.addCleanup(cleanup)
-        return cpu,code,info,planned,cleanup
+        def safety():
+            # Not the behaviour under test: if cleanup() left the cgroup, end it by cgroup.kill so a red run does not
+            # leak the spinner. Registered after cleanup(), so it runs first.
+            if not planned.exists():return
+            try:
+                sib=Path(json.loads(planned.read_text())['dir']);kill=sib/'cgroup.kill'
+                if kill.exists():kill.write_text('1')
+                os.rmdir(sib)
+            except (OSError,json.JSONDecodeError,KeyError):
+                pass
+        self.addCleanup(cleanup);self.addCleanup(safety)
+        return cpu,code,info,planned,cleanup,created
     def test_low18_leak_t502_a_case_that_fails_midway_removes_its_sibling_cgroup(self):
-        # LEAK-T502-CGROUP: the case's cleanup knew the sibling cgroup only from the file written after the move, so a
-        # workload that failed between the mkdir and that file (or a run that timed out there) left an empty
-        # hoh-m4-t502-* cgroup in the user manager's slice (2026-12-04). Its path is written before the mkdir and the
-        # cleanup removes it on every path.
-        cpu,code,_info,planned,cleanup=self.t502(fault=True)
+        # LEAK-T502-CGROUP / LOW18-R-154: the case's cleanup knew the sibling cgroup only from the file written after
+        # the move, so a workload that failed between the mkdir and that file left an empty hoh-m4-t502-* cgroup.
+        # The path is written before the mkdir. The fault point and the directory's identity are proved before cleanup
+        # (a run that never mkdir'd, or whose mkdir was refused, must not pass).
+        cpu,code,_info,planned,cleanup,created=self.t502(fault=True)
         self.wrap(sys.executable,'-c',code,extra=['--cpus',str(cpu)])
-        sib=Path(json.loads(planned.read_text())['dir'])
+        self.assertTrue(created.is_file(),'the mkdir fault point was not reached')
+        recorded=json.loads(created.read_text())
+        sib=Path(recorded['dir'])
+        self.assertEqual(sib,Path(json.loads(planned.read_text())['dir']))
+        self.assertTrue(sib.exists(),'the directory did not exist before cleanup')
+        st=sib.stat()
+        self.assertEqual((st.st_dev,st.st_ino),(recorded['dev'],recorded['ino']),recorded)
         cleanup()
         self.assertFalse(sib.exists(),f'the sibling cgroup {sib} was left behind')
+    def test_low18_r155_a_move_then_a_failed_identity_write_is_still_cleaned_up(self):
+        # LOW18-R-155 / LOW18-R-100: the spinner is moved, then the identity write fails. Cleanup must still end it
+        # (by the identity persisted before the move, or by cgroup.kill) and remove the sibling cgroup.
+        cpu,code,info,planned,cleanup,_created=self.t502(identity_fault=True)
+        self.wrap(sys.executable,'-c',code,extra=['--cpus',str(cpu)])
+        sib=Path(json.loads(planned.read_text())['dir'])
+        self.assertTrue(sib.exists(),'the moved-into cgroup did not exist before cleanup')
+        self.assertTrue(info.is_file(),'the identity was not persisted before the move')
+        moved=json.loads(info.read_text())
+        self.assertEqual(Path(moved['dir']),sib)
+        self.assertTrue(alive(moved['pid'],moved['start']),'the spinner was not alive in the sibling before cleanup')
+        cleanup()
+        self.assertFalse(sib.exists(),f'the sibling cgroup {sib} was left behind')
+        self.assertFalse(alive(moved['pid'],moved['start']),'the spinner outlived the cleanup')
     def test_a_descendant_moved_into_a_self_made_sibling_cgroup_is_unregistered_load_78(self):
         # M4T03A-502: the same user can move a child of the workload into a cgroup it made beside the work scope; the
         # cleanup cannot see it (a residual without privilege), so the noise verdict counts it as unregistered load and
         # the measurement is skipped 78, never passed.
-        cpu,code,info,_planned,_cleanup=self.t502()
+        cpu,code,info,_planned,_cleanup,_created=self.t502()
         r=self.wrap(sys.executable,'-c',code,extra=['--cpus',str(cpu)])
         moved=json.loads(info.read_text());rec=self.record()
         self.assertTrue(rec['proof_ok'],rec)
@@ -2651,14 +2695,18 @@ class GroupTeardown(unittest.TestCase):
         events=[]
         child=subprocess.Popen(['sleep','60']);self.addCleanup(lambda:child.poll() is None and child.kill());self.addCleanup(child.wait)
         fd=os.pidfd_open(child.pid)
-        g=self.guardian();root=tmpdir(self)/'root';root.mkdir()
+        g=self.guardian()
+        from fixture import disk as disk_mod
+        root=disk_mod.DISK_PARENT/'m4spec-low18-order'
         attempt,outer='/hoh-m4-attempt','/hoh-m4-outer.scope'
         g.manifest.processes.append({'pid':child.pid,'start':locks.start_time(child.pid),'role':'outer-scope-main','fd':fd,'group':'release'})
         g.manifest.cgroups.append({'path':attempt,'dev':1,'ino':1,'role':'attempt','group':'release'})
         g.manifest.units.append({'name':'hoh-m4-host.service','runtime_dir':'/run/user/test','role':'host','group':'release',
                                  'cgroup':'/hoh-m4-host.service','dev':1,'ino':2})
         g.manifest.scopes.append({'name':'hoh-m4-manager-x.scope','cgroup':outer,'dev':1,'ino':3,'role':'outer','group':'release'})
-        g.manifest.roots.append({'path':str(root),'group':'release'})
+        # The path need not exist: remove_root is mocked. It is an allow-listed name with an identity so the
+        # refusal checks still reach the mock (DC-LOW18-ROOTS); the order assertions are unchanged.
+        g.manifest.roots.append({'path':str(root),'group':'release','dev':1,'ino':1})
         killed=set()
         def fake_send(pfd,sig):
             events.append(('signal',signal.Signals(sig).name))
@@ -2672,7 +2720,7 @@ class GroupTeardown(unittest.TestCase):
             events.append(('cgroup_signal',path,signal.Signals(sig).name));return {'signalled':0,'ended':0,'skipped':0}
         def fake_systemctl(self,args,runtime_dir):
             events.append(('systemctl',tuple(args)));return {'argv':list(args),'exit':0,'stderr':''}
-        def fake_remove(path):
+        def fake_remove(path, identity=None):
             events.append(('remove_root',str(path)));return 'removed'
         with patch.object(lifecycle,'send',fake_send),patch.object(lifecycle,'cgroup_state',fake_state), \
              patch.object(lifecycle,'cgroup_kill',fake_kill),patch.object(lifecycle,'cgroup_signal',fake_csignal), \
@@ -4252,6 +4300,20 @@ class IntegrationDispatch(unittest.TestCase):
                 self.assertTrue((ev/'m4-environment.json').exists());self.assertEqual((ev/'m4-samples.jsonl').read_bytes(),b'')
                 summary=json.loads((ev/'m4-measurements.json').read_text())
                 self.assertTrue(all(p['status']=='not_executed' for p in summary['phases'][1:]))
+
+    def test_low18_r157_a_refused_start_leaves_old_evidence_byte_identical(self):
+        # LOW18-R-157: begin refuses an old execution marker, but the EXIT trap still derived and collected, so the
+        # previous evidence was rewritten under the old identity. A refused start leaves those bytes untouched.
+        d,product,ev,env,_f,_r=self.fixture()
+        (ev/'.m4-run.json').write_text(json.dumps({'exec_id':'prior','nonce':'synthetic','started':{'wall':'t','mono':0}}))
+        previous=b'{"test_id":"TEST-064-01","name":"prior_test","status":"PASS","detail":""}\n'
+        (ev/'test-results.jsonl').write_bytes(previous)
+        before={f.relative_to(ev):f.read_bytes() for f in ev.rglob('*') if f.is_file()}
+        p=subprocess.run(['bash',str(product/'cargo-tests.sh'),'integration'],env=env,capture_output=True,text=True,timeout=60)
+        self.assertEqual(p.returncode,1,p.stderr)
+        self.assertIn('old execution',p.stderr)
+        now={f.relative_to(ev):f.read_bytes() for f in ev.rglob('*') if f.is_file()}
+        self.assertEqual(before,now,(sorted(str(f) for f in now if f not in before or before[f]!=now[f]),p.stderr[-500:]))
 
     def test_wrapped_mismatch_still_runs_debug_then_empty_group_teardown(self):
         d,product,ev,env,frozen,ref=self.fixture()
@@ -7560,16 +7622,21 @@ class R23cWait(unittest.TestCase):
         import lifecycle
         from unittest import mock
         m=lifecycle.Manifest.__new__(lifecycle.Manifest);m.real_env={};m.processes=[];m.cgroups=[];m.units=[];m.scopes=[]
-        clock=[100.0];m.roots=[{'path':'/nonexistent/r23c-root','group':'release'}]
+        from fixture import disk as disk_mod
+        clock=[100.0]
+        # Allow-listed name plus an identity, so the deadline injection still runs inside remove_root (the mock).
+        # The assertions on ok / "after its deadline" are unchanged.
+        m.roots=[{'path':str(disk_mod.DISK_PARENT/'m4spec-r23c-deadline'),'group':'release','dev':1,'ino':1}]
         m.protected_paths={}  # what __init__ sets when no protected path is declared (M4T03R1-006)
-        def late_removal(path):
+        m.legacy_manifest=False
+        def late_removal(path, identity=None):
             clock[0]=130.2;return 'absent'
         with mock.patch('time.monotonic',side_effect=lambda:clock[0]),mock.patch.object(lifecycle,'remove_root',late_removal):
             rec=m.group_teardown(130.0)
         self.assertIs(rec['ok'],False,rec);self.assertIn('after its deadline',rec['problems'][0])
         clock[0]=100.0
         with mock.patch('time.monotonic',side_effect=lambda:clock[0]),\
-             mock.patch.object(lifecycle,'remove_root',lambda path:'absent'):
+             mock.patch.object(lifecycle,'remove_root',lambda path, identity=None:'absent'):
             self.assertIs(m.group_teardown(130.0)['ok'],True)
     def test_the_wait_primitives_take_the_completion_time_themselves(self):
         import deadline,threading
@@ -10709,9 +10776,15 @@ class Low18(unittest.TestCase):
         # M4T03R1-005: an exception after the group stop (here the snapshot's describe()) escaped the worker before
         # teardown_proof was set, so `teardown` polled until the segment deadline and the failure read as a timeout.
         from unittest.mock import patch
-        g=self.guardian()
+        g=self.guardian();held=[]
+        real_teardown=lifecycle.Manifest.group_teardown
+        def watching(self,*a,**k):
+            # LOW18-R-102: group_teardown runs while the cleanup gate is held. describe() itself runs after the release.
+            held.append(g.cleanup_gate.acquire(blocking=False))
+            return real_teardown(self,*a,**k)
         def broken(self):raise RuntimeError('describe failed (low18)')
-        with patch.object(lifecycle.Manifest,'describe',broken):
+        with patch.object(lifecycle.Manifest,'describe',broken), \
+             patch.object(lifecycle.Manifest,'group_teardown',watching):
             self.assertTrue(g.handle({'op':'teardown','group':'release'},[])['ok'])
             g.teardown_thread.join(5)
         self.assertFalse(g.teardown_thread.is_alive())
@@ -10723,6 +10796,19 @@ class Low18(unittest.TestCase):
         self.assertEqual(proof.get('exec_id'),'low18',proof)
         disk=json.loads((g.state/'teardown.json').read_text())
         self.assertEqual((disk['ok'],disk['reason']),(False,'TEARDOWN_WORKER_ERROR'),disk)
+        # LOW18-R-102: the cleanup gate is held across group_teardown (describe could not take it) and given back
+        # after snapshot.close(), including when close raises.
+        self.assertEqual(held,[False],held)
+        self.assertTrue(g.cleanup_gate.acquire(blocking=False),'the gate was not released after teardown')
+        g.cleanup_gate.release()
+        g2=self.guardian()
+        def raising_close(self):raise RuntimeError('close failed (low18)')
+        with patch.object(lifecycle.Manifest,'close',raising_close):
+            self.assertTrue(g2.handle({'op':'teardown','group':'release'},[])['ok'])
+            g2.teardown_thread.join(5)
+        self.assertFalse(g2.teardown_thread.is_alive())
+        self.assertTrue(g2.cleanup_gate.acquire(blocking=False),'the gate leaked when snapshot.close() raised')
+        g2.cleanup_gate.release()
 
     def protected(self):
         base=tmpdir(self).resolve()
@@ -10733,7 +10819,8 @@ class Low18(unittest.TestCase):
     def test_low18_r1_006_a_root_on_a_protected_path_is_never_registered_nor_removed(self):
         # M4T03R1-006: a registered root was rmtree'd without a look at the fixture root, the evidence directory, the
         # wrapper's --out or the checkout. A root that is one of them or holds one is refused; so is one inside the
-        # fixture root, the evidence directory or --out. A root inside the checkout (its target/ scratch) stays legal.
+        # fixture root, the evidence directory or --out. The checkout, including its target/ scratch, is not an allowed
+        # scratch parent either (DC-LOW18-ROOTS): deny by default.
         base,paths=self.protected()
         m=self.manifest();m.protected_paths={k:str(v) for k,v in paths.items()}
         refused=[base,*paths.values(),paths['out']/'keep',paths['evidence']/'keep',paths['fixture_root']/'keep']
@@ -10742,18 +10829,22 @@ class Low18(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'protected'):
                     m.register({'kind':'root','path':str(root),'group':'release'})
         self.assertEqual(m.roots,[])
+        # DC-LOW18-ROOTS: the checkout, including its target/ scratch, is not an allowed scratch parent. A root there
+        # is refused at registration and left in place. (Was registered and removed; that exception is the R-150 hole.)
         legal=paths['checkout']/'target'/'m4-low18';legal.mkdir(parents=True)
-        m.register({'kind':'root','path':str(legal),'group':'release'})
+        with self.assertRaisesRegex(ValueError,'allowed scratch|protected'):
+            m.register({'kind':'root','path':str(legal),'group':'release'})
+        self.assertFalse(any(r['path']==str(legal.resolve()) for r in m.roots),m.roots)
+        self.assertTrue(legal.is_dir())
         # A row that reached a manifest some other way (an older persisted one) is never removed either.
         m.roots.append({'path':str(paths['fixture_root']/'keep'),'group':'release'})
         snapshot=m.group_snapshot('release');self.addCleanup(snapshot.close)
         proof=snapshot.group_teardown(time.monotonic()+10)
         rows={r['path']:r['result'] for r in proof['steps']['roots']}
         self.assertTrue(rows[str(paths['fixture_root']/'keep')].startswith('refused'),rows)
-        self.assertEqual(rows[str(legal)],'removed',rows)
         self.assertFalse(proof['ok'],proof)
         self.assertTrue((paths['fixture_root']/'keep').is_dir())
-        self.assertFalse(legal.exists())
+        self.assertTrue(legal.is_dir())
         # The full cleanup and a manifest restored from its description keep the same paths.
         restored=lifecycle.Manifest.restore({},m.describe());self.addCleanup(restored.close)
         self.assertEqual(restored.protected_paths,m.protected_paths)
@@ -10771,11 +10862,18 @@ class Low18(unittest.TestCase):
         m.processes.append({'pid':child.pid,'start':locks.start_time(child.pid),'role':'outer-scope-main',
                             'fd':os.pidfd_open(child.pid),'group':'release'})
         m.cgroups.append({'path':'/hoh-m4-low18-attempt','dev':1,'ino':1,'role':'attempt','group':'release'})
-        killed=set()
+        killed=set();marks={}
         def fake_state(path,ident):return 'empty' if path in killed else 'populated'
-        def fake_kill(path,ident):killed.add(path);return 'killed'
+        def fake_kill(path,ident):
+            killed.add(path);marks['kill']=time.monotonic();return 'killed'
+        orig_send=lifecycle.send
+        def fake_send(fd,sig):
+            out=orig_send(fd,sig)
+            if sig==signal.SIGKILL:marks['send']=time.monotonic()
+            return out
         before=time.monotonic()
-        with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle,'cgroup_kill',fake_kill):
+        with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle,'cgroup_kill',fake_kill), \
+             patch.object(lifecycle,'send',fake_send):
             proof=m.group_teardown(time.monotonic()+10)
         after=time.monotonic()
         self.assertTrue(proof['ok'],proof)
@@ -10784,6 +10882,10 @@ class Low18(unittest.TestCase):
         for row in procs+cancel:
             self.assertIsInstance(row.get('ended_mono'),float,row)
             self.assertTrue(before<=row['ended_mono']<=after,(before,row,after))
+        # LOW18-R-101: the stop time is after the kill returned, not a stamp taken before it. A mutant that records
+        # ended_mono before cgroup.kill / SIGKILL fails this and still passes the window above.
+        self.assertGreaterEqual(cancel[0]['ended_mono'],marks['kill'],(cancel[0],marks))
+        self.assertGreaterEqual(procs[0]['ended_mono'],marks['send'],(procs[0],marks))
 
     def test_low18_r1_009_a_registration_records_the_serve_loop_span_it_took(self):
         # M4T03R1-009: a group unit's registration asks its manager (systemctl show, up to 15 s) inside the serve loop,
@@ -10840,6 +10942,155 @@ class Low18(unittest.TestCase):
         self.assertEqual(run(500),{'status':'PASS'})
         got=run(501)
         self.assertEqual((got['status'],got['reason'],got['p95_ns']),('FAIL','LATENCY',600_000_000),got)
+
+    def _allow(self,tag):
+        """One direct child of the project-disk parent, the only shape DC-LOW18-ROOTS allows a root to have."""
+        from fixture import disk
+        path=disk.DISK_PARENT/f'm4spec-low18g1-{os.getpid()}-{tag}'
+        path.mkdir()
+        self.addCleanup(lambda p=path: shutil.rmtree(p) if p.exists() else None)
+        return path
+
+    def test_low18_r150_an_evidence_sentinel_inside_the_checkout_survives_cleanup(self):
+        # LOW18-R-150: hello's protected set does not yet name the evidence directory run_check sets later, and a root
+        # inside the checkout was legal. Cleanup then removed the evidence parent, sentinel included.
+        base=tmpdir(self);checkout=base/'checkout'
+        ev=checkout/'.hoh-dev'/'integration'/'artifacts';ev.mkdir(parents=True);(ev/'keep').write_text('sentinel')
+        m=self.manifest()
+        m.protected_paths={'checkout':str(checkout),'out':str(checkout/'.hoh-dev'/'integration.wrapper'),
+                           'fixture_root':str(base/'fixture')}
+        parent=ev.parent;st=parent.stat()
+        m.roots.append({'path':str(parent.resolve()),'group':'release','dev':st.st_dev,'ino':st.st_ino})
+        proof=m.cleanup(time.monotonic()+10)
+        self.assertTrue((ev/'keep').exists(),'evidence sentinel removed')
+        self.assertFalse(proof['ok'],proof)
+        result=proof['steps']['roots'][0]['result']
+        self.assertTrue(result.startswith(('refused','not_proven')),result)
+        with self.assertRaisesRegex(ValueError,'allowed scratch|protected'):
+            m.register({'kind':'root','path':str(parent),'group':'release'})
+
+    def test_low18_r151_a_replaced_directory_keeps_both_inodes(self):
+        # LOW18-R-151: removal followed the path. Renaming the registered directory away and creating a new one at the
+        # same path deleted the newcomer. Both inodes stay, and the cleanup is not proven.
+        root=self._allow('swap');(root/'keep').write_text('original')
+        m=self.manifest();m.register({'kind':'root','path':str(root),'group':'release'})
+        row=m.roots[-1];st=root.stat();row['dev'],row['ino']=st.st_dev,st.st_ino
+        held=root.with_name(root.name+'-held');root.rename(held)
+        self.addCleanup(lambda: shutil.rmtree(held) if held.exists() else None)
+        root.mkdir();(root/'unrelated').write_text('replacement')
+        self.assertNotEqual(root.stat().st_ino,held.stat().st_ino)
+        proof=m.cleanup(time.monotonic()+10)
+        self.assertTrue(root.exists() and (root/'unrelated').is_file(),'the replacement directory was removed')
+        self.assertTrue(held.exists() and (held/'keep').is_file(),'the original directory was removed')
+        self.assertFalse(proof['ok'],proof)
+        self.assertTrue(proof['steps']['roots'][0]['result'].startswith('not_proven'),proof['steps']['roots'])
+
+    def test_low18_r151_a_mount_boundary_inside_the_root_is_kept(self):
+        # The same removal walks a child whose st_dev differs (a mount) and must stop before deleting anything.
+        from unittest.mock import patch
+        root=self._allow('mount');child=root/'child';child.mkdir();(child/'keep').write_text('mounted')
+        m=self.manifest();m.register({'kind':'root','path':str(root),'group':'release'})
+        row=m.roots[-1];st=root.stat();row['dev'],row['ino']=st.st_dev,st.st_ino
+        ino=child.stat().st_ino
+        def shift(st):
+            if st.st_ino!=ino:return st
+            seq=list(st);seq[2]=st.st_dev+1;return os.stat_result(tuple(seq))
+        # Patch os.stat only. Removal on the unfixed code uses lstat/fstat (shutil.rmtree) and still deletes;
+        # the fixed scan reads each child with os.stat(..., dir_fd=, follow_symlinks=False).
+        real_stat=os.stat
+        with patch.object(lifecycle.os,'stat',lambda *a,**k: shift(real_stat(*a,**k))):
+            proof=m.cleanup(time.monotonic()+10)
+        self.assertTrue((child/'keep').is_file(),'a mount boundary was deleted')
+        self.assertFalse(proof['ok'],proof)
+        self.assertTrue(proof['steps']['roots'][0]['result'].startswith('not_proven'),proof['steps']['roots'])
+
+    def test_low18_r158_a_legacy_manifest_keeps_its_roots(self):
+        # LOW18-R-158: a describe() from before protected_paths existed restores as an empty protected set and then
+        # removes the roots. Missing protected_paths, or a root row with no identity, keeps the directory.
+        legacy_dir=tmpdir(self)/'legacy';legacy_dir.mkdir();(legacy_dir/'keep').write_text('legacy')
+        m=lifecycle.Manifest.restore({},{'roots':[{'path':str(legacy_dir),'group':'release'}],'protected':[]})
+        self.addCleanup(m.close)
+        proof=m.cleanup(time.monotonic()+10)
+        self.assertTrue((legacy_dir/'keep').exists(),'a legacy manifest removed its root')
+        self.assertFalse(proof['ok'],proof)
+        self.assertTrue(proof['steps']['roots'][0]['result'].startswith('not_proven'),proof['steps']['roots'])
+        bare=self._allow('noid');(bare/'keep').write_text('noid')
+        m2=self.manifest();m2.roots.append({'path':str(bare),'group':'release'})
+        proof=m2.cleanup(time.monotonic()+10)
+        self.assertTrue((bare/'keep').exists(),'a root with no identity was removed')
+        self.assertTrue(proof['steps']['roots'][0]['result'].startswith('not_proven'),proof['steps']['roots'])
+
+    def test_low18_roots_an_allow_listed_root_records_its_identity_and_is_removed(self):
+        root=self._allow('ok');(root/'gone').write_text('x')
+        m=self.manifest();rec=m.register({'kind':'root','path':str(root),'group':'release'})
+        self.assertEqual((rec.get('dev'),rec.get('ino')),(root.stat().st_dev,root.stat().st_ino),rec)
+        proof=m.cleanup(time.monotonic()+10)
+        self.assertEqual(proof['steps']['roots'][0]['result'],'removed',proof)
+        self.assertFalse(root.exists())
+        self.assertTrue(proof['ok'],proof)
+
+    def test_low18_r159_a_sibling_prefix_symlink_or_dotdot_is_not_a_path_prefix(self):
+        # LOW18-R-159: protected-path checks resolve and compare directory containment. A sibling whose name merely
+        # starts with the protected name is not inside it; a symlink and a `..` that land on the checkout are.
+        from fixture import disk
+        guard=self._allow('guard')
+        sib=disk.DISK_PARENT/f'{guard.name}-sib'
+        sib.mkdir();self.addCleanup(lambda: shutil.rmtree(sib) if sib.exists() else None)
+        m=self.manifest();m.protected_paths={'evidence':str(guard)}
+        rec=m.register({'kind':'root','path':str(sib),'group':'release'})
+        self.assertEqual(rec['path'],str(sib.resolve()),rec)
+        link=disk.DISK_PARENT/f'm4spec-low18g1-{os.getpid()}-sym'
+        link.symlink_to(ROOT);self.addCleanup(lambda: link.unlink() if link.is_symlink() else None)
+        m.protected_paths={'checkout':str(ROOT)}
+        with self.assertRaisesRegex(ValueError,'allowed scratch|protected'):
+            m.register({'kind':'root','path':str(link),'group':'release'})
+        escaped=disk.DISK_PARENT/f'm4spec-low18g1-{os.getpid()}-dot'/ '..'/ROOT.name
+        with self.assertRaisesRegex(ValueError,'allowed scratch|protected'):
+            m.register({'kind':'root','path':str(escaped),'group':'release'})
+        # A lexical `..` that resolves to an allowed sibling is that sibling, not a path inside the checkout.
+        outside=self._allow('outside')
+        lexical=disk.DISK_PARENT/ROOT.name/'..'/outside.name
+        rec=m.register({'kind':'root','path':str(lexical),'group':'release'})
+        self.assertEqual(rec['path'],str(outside.resolve()),rec)
+
+    def test_low18_r156_an_unwrapped_start_that_loses_the_exclusive_create_is_refused(self):
+        # LOW18-R-156: FileExistsError on the starter's exclusive create used to call begin() again without start=True
+        # and join the winner. The starter is refused; a later writer of the same execution still joins.
+        import collect
+        from unittest.mock import patch
+        ev=tmpdir(self);marker=ev/'.m4-run.json'
+        real_exists,real_open=Path.exists,Path.open
+        def exists(self):
+            return real_exists(self)
+        def open_lose(self,mode='r',*a,**k):
+            if self==marker and 'x' in str(mode):
+                fd=os.open(marker,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o644)
+                os.write(fd,json.dumps({'exec_id':'winner','nonce':'n','started':{'wall':'t','mono':0}}).encode())
+                os.close(fd)
+                raise FileExistsError(str(marker))
+            return real_open(self,mode,*a,**k)
+        with patch.object(Path,'exists',exists),patch.object(Path,'open',open_lose):
+            with self.assertRaises(collect.CollectError) as caught:
+                collect.begin(ev,start=True)
+        self.assertNotIn('not completed',str(caught.exception))
+        self.assertEqual(collect.begin(ev)['exec_id'],'winner')
+
+    def test_low18_r160_a_failed_register_records_the_serve_loop_span(self):
+        # LOW18-R-160: ValueError/KeyError after a slow scope_state returned before the register line, so the sampling
+        # gap had no span to match. The failure path records the same serve_loop_mono.
+        from unittest.mock import patch
+        g=self.guardian()
+        def boom(self,item):
+            time.sleep(0.05);raise ValueError('register refused (low18)')
+        with patch.object(lifecycle.Manifest,'register',boom):
+            reply=g.handle({'op':'register','item':{'kind':'root','path':'/no/such/low18'}},[])
+        self.assertFalse(reply['ok'],reply)
+        text=(g.state/'guardian.jsonl').read_text() if (g.state/'guardian.jsonl').exists() else ''
+        regs=[json.loads(x) for x in text.splitlines() if x.strip() and json.loads(x).get('event')=='register']
+        self.assertTrue(regs,'the failure path recorded no register line')
+        span=regs[-1].get('serve_loop_mono')
+        self.assertIsInstance(span,list,regs[-1])
+        self.assertGreaterEqual(span[1]-span[0],0.05,regs[-1])
 
 
 if __name__=='__main__':unittest.main()
