@@ -3440,6 +3440,19 @@ impl Reader {
         input_page::query(&self.conn, run_id, watermark, limit, cursor)
     }
 
+    /// CR-062. With an input ID, read its state at the caller's latest applied seq.
+    pub fn inputs_page_filtered(
+        &self,
+        run_id: &str,
+        watermark: Option<i64>,
+        limit: usize,
+        cursor: Option<&str>,
+        input_id: Option<&str>,
+    ) -> Result<InputsPage, QueryError> {
+        input_page::query_filtered(&self.conn, run_id, watermark, limit, cursor, input_id)
+            .map(|(page, _)| page)
+    }
+
     /// Registered artifact metadata joined with tombstone and text classification (CR-028 §2).
     pub fn artifact_record(
         &self,

@@ -225,6 +225,14 @@ fn parse_nonempty(
     Ok(Some(raw.clone()))
 }
 
+fn parse_descending(params: &HashMap<String, String>) -> Result<bool, (&'static str, String)> {
+    match params.get("order").map(String::as_str) {
+        None | Some("asc") => Ok(false),
+        Some("desc") => Ok(true),
+        _ => Err(("order", "order must be asc or desc".to_owned())),
+    }
+}
+
 /// The timeline routes' query parameters; `run_id` only on `/v1/timeline`.
 fn timeline_param_known(key: &str, allow_run_id: bool) -> bool {
     const ALLOWED: &[&str] = &[
@@ -238,6 +246,7 @@ fn timeline_param_known(key: &str, allow_run_id: bool) -> bool {
         "session_id",
         "after_seq",
         "before_seq",
+        "order",
         "watermark",
         "run_id",
     ];
@@ -283,6 +292,7 @@ fn parse_timeline_filter(
         path_run_id
     };
     Ok(TimelineFilter {
+        descending: parse_descending(params)?,
         run_id,
         level,
         iteration_id: parse_nonempty(params, "iteration_id")?,
@@ -410,7 +420,7 @@ pub(super) async fn list_inputs(
         return no_run("");
     };
     let params = match parse_raw_query(raw_query.as_deref(), |k| {
-        matches!(k, "limit" | "cursor" | "watermark")
+        matches!(k, "limit" | "cursor" | "watermark" | "input_id")
     }) {
         Ok(p) => p,
         Err(e) => return invalid_query(false, e.route_param(), e.message()),
@@ -427,9 +437,19 @@ pub(super) async fn list_inputs(
         Ok(v) => v,
         Err((param, msg)) => return invalid_query(false, param, msg),
     };
+    let input_id = match parse_nonempty(&params, "input_id") {
+        Ok(v) => v,
+        Err((param, msg)) => return invalid_query(false, param, msg),
+    };
     let wanted = run_id.clone();
     match read(&shared, move |reader| {
-        Ok(reader.inputs_page(&wanted, watermark, limit, cursor.as_deref()))
+        Ok(reader.inputs_page_filtered(
+            &wanted,
+            watermark,
+            limit,
+            cursor.as_deref(),
+            input_id.as_deref(),
+        ))
     })
     .await
     {

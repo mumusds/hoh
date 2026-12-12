@@ -25,6 +25,7 @@ const POST_DECODE_SCAN_CAP: usize = 256;
 /// Query parameters for `/v1/timeline` and `/v1/runs/{run_id}/timeline`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TimelineFilter {
+    pub descending: bool,
     pub run_id: Option<String>,
     pub level: Option<Layer>,
     pub iteration_id: Option<String>,
@@ -96,7 +97,7 @@ struct RawIndexRow {
 }
 
 fn filter_digest(filter: &TimelineFilter) -> String {
-    query_digest(&json!({
+    let mut query = json!({
         "run_id": filter.run_id,
         "level": filter.level.map(Layer::as_str),
         "iteration_id": filter.iteration_id,
@@ -107,7 +108,12 @@ fn filter_digest(filter: &TimelineFilter) -> String {
         "after_seq": filter.after_seq,
         "before_seq": filter.before_seq,
         "limit": filter.limit,
-    }))
+    });
+    // Keep previously issued ascending cursors valid, including explicit order=asc.
+    if filter.descending {
+        query["order"] = json!("desc");
+    }
+    query_digest(&query)
 }
 
 pub(super) fn query(
@@ -269,12 +275,15 @@ fn query_in_tx(
         ));
     }
 
-    let min_exclusive = filter.after_seq.unwrap_or(0).max(cursor_seq.unwrap_or(0));
-    let max_inclusive = match filter.before_seq {
-        Some(before) => h.min(before.saturating_sub(1)),
-        None => h,
+    let mut window = SeqWindow {
+        after: filter.after_seq.unwrap_or(0),
+        through: filter.before_seq.map_or(h, |before| h.min(before - 1)),
+        descending: filter.descending,
     };
-    if min_exclusive >= max_inclusive {
+    if let Some(pos) = cursor_seq {
+        window.consume(pos);
+    }
+    if window.empty() {
         return Ok((
             TimelinePage {
                 items: Vec::new(),
@@ -325,13 +334,12 @@ fn query_in_tx(
     let mut items: Vec<BlockDescriptor> = Vec::new();
     let mut body_bytes: usize = 2; // "[]"
     let mut cursor_pos: Option<i64> = None;
-    let mut scan_after = min_exclusive;
     let mut entries_visited: usize = 0;
     let mut post_decode_checked: usize = 0;
     let mut batch_win: usize = filter.limit.saturating_add(1).min(window_cap);
 
     while cursor_pos.is_none()
-        && scan_after < max_inclusive
+        && !window.empty()
         && entries_visited < window_cap
         && post_decode_checked < decode_cap
     {
@@ -346,8 +354,8 @@ fn query_in_tx(
             filter,
             h,
             single_run_hidden,
-            scan_after,
-            max_inclusive,
+            window.after,
+            window.through,
             i64::try_from(take).unwrap_or(TIMELINE_WINDOW_ENTRIES as i64),
             &mut stats,
         )?;
@@ -355,12 +363,11 @@ fn query_in_tx(
         if batch_len == 0 {
             break;
         }
+        let last_seq = batch.last().map(|row| row.seq);
         let mut overflowed = false;
         for row in batch {
             entries_visited += 1;
-            if row.seq > scan_after {
-                scan_after = row.seq;
-            }
+            window.consume(row.seq);
             let Some(raw_payload) = row.payload_json.as_deref() else {
                 continue;
             };
@@ -401,8 +408,8 @@ fn query_in_tx(
                 &payload,
                 filter,
             ) {
-                if post_decode_checked >= decode_cap && scan_after < max_inclusive {
-                    cursor_pos = Some(scan_after);
+                if post_decode_checked >= decode_cap && !window.empty() {
+                    cursor_pos = Some(row.seq);
                     overflowed = true;
                     break;
                 }
@@ -423,8 +430,8 @@ fn query_in_tx(
             body_bytes = body_bytes.saturating_add(encoded_len);
             items.push(desc);
 
-            if post_decode_checked >= decode_cap && scan_after < max_inclusive {
-                cursor_pos = Some(scan_after);
+            if post_decode_checked >= decode_cap && !window.empty() {
+                cursor_pos = Some(row.seq);
                 overflowed = true;
                 break;
             }
@@ -433,16 +440,14 @@ fn query_in_tx(
         if overflowed {
             break;
         }
-        // Short SQL window means all index entries <= max_inclusive were exhausted.
+        // A short union means every branch exhausted its remaining range.
         if batch_len < take {
             break;
         }
-        // Exhausted the bounded seek window or decode cap before reaching max_inclusive: return a
-        // continuation cursor at scan_after rather than scanning unbounded history.
-        if (entries_visited >= window_cap || post_decode_checked >= decode_cap)
-            && scan_after < max_inclusive
-        {
-            cursor_pos = Some(scan_after);
+        // A scan or decode cap can stop either direction before the remaining range is empty.
+        // Continue at the last consumed seq, including rejected rows.
+        if (entries_visited >= window_cap || post_decode_checked >= decode_cap) && !window.empty() {
+            cursor_pos = last_seq;
             break;
         }
         batch_win = (batch_win * 2).min(window_cap);
@@ -530,10 +535,32 @@ fn validate_cross_run(
     Ok(())
 }
 
+/// SQL reads (after, through]. Move only the consumed edge so H still controls
+/// iteration visibility. No H + 1 sentinel is needed, even at i64::MAX.
+struct SeqWindow {
+    after: i64,
+    through: i64,
+    descending: bool,
+}
+
+impl SeqWindow {
+    fn consume(&mut self, seq: i64) {
+        if self.descending {
+            self.through = self.through.min(seq - 1);
+        } else {
+            self.after = self.after.max(seq);
+        }
+    }
+
+    fn empty(&self) -> bool {
+        self.after >= self.through
+    }
+}
+
 /// Seek only the named identity's history (DC-S5d). H13 branches are exact-key windows,
 /// each limited to win_limit. After a sorted union, only the first win_limit distinct seqs
 /// are consumed. The common seq cursor is every branch's consumed frontier; prefetched
-/// entries above it are re-read next time. Thus overlapping members neither skip nor repeat.
+/// entries beyond it are re-read next time. Thus overlapping members neither skip nor repeat.
 #[allow(clippy::too_many_arguments)]
 fn fetch_window(
     conn: &Connection,
@@ -562,32 +589,42 @@ fn fetch_window(
         h.into(),
         win_limit.into(),
     ];
-    let ids: &[StmtId] = if filter.attempt_id.is_some() {
-        &[StmtId::TimelineAttempt]
+    let ids: &[(StmtId, StmtId)] = if filter.attempt_id.is_some() {
+        &[(StmtId::TimelineAttempt, StmtId::TimelineAttemptDesc)]
     } else if filter.iteration_id.is_some() {
-        &[StmtId::TimelineIteration]
+        &[(StmtId::TimelineIteration, StmtId::TimelineIterationDesc)]
     } else if filter.run_id.is_some() {
-        &[StmtId::TimelineRun]
+        &[(StmtId::TimelineRun, StmtId::TimelineRunDesc)]
     } else if filter.session_id.is_some() {
         &[
-            StmtId::TimelineSession,
-            StmtId::TimelineH13Session,
-            StmtId::TimelineH13FromSession,
-            StmtId::TimelineH13ToSession,
+            (StmtId::TimelineSession, StmtId::TimelineSessionDesc),
+            (StmtId::TimelineH13Session, StmtId::TimelineH13SessionDesc),
+            (
+                StmtId::TimelineH13FromSession,
+                StmtId::TimelineH13FromSessionDesc,
+            ),
+            (
+                StmtId::TimelineH13ToSession,
+                StmtId::TimelineH13ToSessionDesc,
+            ),
         ]
     } else if filter.role.is_some() {
-        &[StmtId::TimelineRole]
+        &[(StmtId::TimelineRole, StmtId::TimelineRoleDesc)]
     } else if filter.role_epoch.is_some() {
         &[
-            StmtId::TimelineEpoch,
-            StmtId::TimelineH13FromEpoch,
-            StmtId::TimelineH13ToEpoch,
+            (StmtId::TimelineEpoch, StmtId::TimelineEpochDesc),
+            (
+                StmtId::TimelineH13FromEpoch,
+                StmtId::TimelineH13FromEpochDesc,
+            ),
+            (StmtId::TimelineH13ToEpoch, StmtId::TimelineH13ToEpochDesc),
         ]
     } else {
-        &[StmtId::TimelineProject]
+        &[(StmtId::TimelineProject, StmtId::TimelineProjectDesc)]
     };
     let mut rows = Vec::new();
-    for &id in ids {
+    for &(asc, desc) in ids {
+        let id = if filter.descending { desc } else { asc };
         let mut statement = stmt(conn, id)?;
         let branch = statement
             .query_map(params_from_iter(args.iter()), |row| {
@@ -613,6 +650,9 @@ fn fetch_window(
     }
     rows.sort_unstable_by_key(|r| r.seq);
     rows.dedup_by_key(|r| r.seq);
+    if filter.descending {
+        rows.reverse();
+    }
     rows.truncate(win_limit as usize);
     Ok(rows)
 }
