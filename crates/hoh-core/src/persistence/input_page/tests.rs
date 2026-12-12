@@ -721,4 +721,22 @@ fn cr044_long_input_identity_terminal_bound_and_fixed_h_continuation() -> R {
     Ok(())
 }
 
+#[test]
+fn t10h_r_100_query_filtered_refuses_empty_input_id() -> R {
+    let conn = seeded_db()?;
+    let err = query_filtered(&conn, "r1", None, 100, None, Some(""))
+        .expect_err("T10H-R-100: empty input_id must be refused below HTTP");
+    assert!(
+        matches!(
+            err,
+            QueryError::Invalid {
+                param: "input_id",
+                ..
+            }
+        ),
+        "expected QueryError::Invalid for input_id, got: {err:?}"
+    );
+    Ok(())
+}
+
 mod cache;

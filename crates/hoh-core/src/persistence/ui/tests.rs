@@ -1592,3 +1592,179 @@ fn test_064_01_cr044_legacy_round_closed_closes_verifiers_by_opened_identity() -
     assert_eq!(replayed, 1, "backfill projects the legacy close too");
     Ok(())
 }
+
+#[tokio::test]
+async fn m4t03s5_801_backfill_error_is_published_to_index_progress() -> R {
+    use crate::persistence::{Commit, FaultHooks, Intent, NewEvent, Options, Store, selftest};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[derive(Debug)]
+    struct FailBackfill {
+        in_backfill: AtomicBool,
+        fail: AtomicBool,
+    }
+    impl FaultHooks for FailBackfill {
+        fn before_job(&self, job: &'static str) {
+            self.in_backfill
+                .store(job == "UiBackfill", Ordering::SeqCst);
+        }
+        fn before_commit(&self) -> Result<(), PersistError> {
+            if self.in_backfill.load(Ordering::SeqCst) && self.fail.load(Ordering::SeqCst) {
+                return Err(PersistError::Storage(
+                    "injected backfill failure 801".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".hoh/state.db");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let hooks = Arc::new(FailBackfill {
+        in_backfill: AtomicBool::new(false),
+        fail: AtomicBool::new(false),
+    });
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            faults: hooks.clone(),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    store.ensure_project("p", "/repo").await?;
+    store
+        .commit(Commit {
+            events: vec![NewEvent {
+                intent: Intent::Record,
+                project_id: "p".into(),
+                run_id: None,
+                event_id: "m4t03s5-801/seed".into(),
+                kind: crate::kinds::ProducedEventKind::RunnerDiagnostic,
+                payload: json!({"reason": "seed"}),
+            }],
+            ..Commit::default()
+        })
+        .await?;
+    let ended = store.writer_ended();
+    drop(store);
+    assert!(ended.await);
+
+    // Put the store in a building (not-ready) generation so the next ui_backfill runs a real write tx.
+    {
+        let conn = Connection::open(&path)?;
+        conn.execute(
+            "UPDATE ui_index_generations SET active = 0, index_ready = 0 WHERE generation = 1",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO ui_index_generations(generation, indexed_through, target_watermark, index_ready, active, access_version) VALUES(2, 0, 1, 0, 0, 5)",
+            [],
+        )?;
+    }
+
+    hooks.fail.store(true, Ordering::SeqCst);
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            faults: hooks.clone(),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    let progress = store.ui_index_changes();
+    let err = store
+        .ui_backfill()
+        .await
+        .expect_err("injected backfill error");
+    assert!(err.to_string().contains("injected backfill failure 801"));
+
+    let observed = progress.borrow().clone();
+    assert!(
+        matches!(&observed, Err(msg) if msg.contains("backfill") && msg.contains("injected backfill failure 801")),
+        "M4T03S5-801: index_progress must carry ui_backfill()'s Err, got: {observed:?}"
+    );
+
+    // An unrelated commit while still not-ready must not erase the observed backfill error.
+    store
+        .commit(Commit {
+            events: vec![NewEvent {
+                intent: Intent::Record,
+                project_id: "p".into(),
+                run_id: None,
+                event_id: "m4t03s5-801/unrelated".into(),
+                kind: crate::kinds::ProducedEventKind::RunnerDiagnostic,
+                payload: json!({"reason": "unrelated"}),
+            }],
+            ..Commit::default()
+        })
+        .await?;
+    let after_commit = progress.borrow().clone();
+    assert!(
+        matches!(&after_commit, Err(msg) if msg.contains("injected backfill failure 801")),
+        "M4T03S5-801: unrelated commit while not ready must preserve backfill error, got: {after_commit:?}"
+    );
+
+    // Clearing the fault lets backfill succeed and restores Ok(ready) in index_progress.
+    hooks.fail.store(false, Ordering::SeqCst);
+    let mut state = store.ui_backfill().await?;
+    while !state.index_ready {
+        state = store.ui_backfill().await?;
+    }
+    let final_observed = progress.borrow().clone();
+    assert_eq!(final_observed, Ok(state));
+    let ended = store.writer_ended();
+    drop(store);
+    assert!(ended.await);
+    Ok(())
+}
+
+#[test]
+fn m4t03s5_804_missing_boundary_on_ready_caught_up_generation_does_not_rebuild() -> R {
+    let mut conn = db()?;
+    conn.execute_batch("INSERT INTO iterations VALUES('missing-close-804','r',1)")?;
+    for n in 1..=3 {
+        append(&conn, "task.started", json!({"seq_hint": n}))?;
+    }
+    let before = status(&conn)?;
+    assert!(before.index_ready);
+    assert_eq!(before.generation, 1);
+
+    let first = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    assert!(
+        !first.index_ready,
+        "missing authoritative close must refuse a ready index"
+    );
+    assert_eq!(
+        first.generation, before.generation,
+        "M4T03S5-804: ready, hole-free, caught-up generation missing only a boundary must take complete_boundaries, not rebuild into a new generation"
+    );
+    let gen_count: i64 = conn.query_row("SELECT count(*) FROM ui_index_generations", [], |r| {
+        r.get(0)
+    })?;
+    assert_eq!(gen_count, 1, "must not create a replacement generation");
+    let diag_count: i64 = conn.query_row(
+        "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.reason')='ui_missing_close'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(diag_count, 1, "one ui_missing_close diagnostic recorded");
+
+    // Retrying backfill indexes the diagnostic into the same generation without creating a new generation or duplicating the diagnostic.
+    let second = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    assert!(!second.index_ready);
+    assert_eq!(second.generation, before.generation);
+    let third = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    assert_eq!(third, second);
+    let diag_after: i64 = conn.query_row(
+        "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.reason')='ui_missing_close'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(diag_after, 1);
+    Ok(())
+}

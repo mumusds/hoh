@@ -51,13 +51,23 @@ enum CachedKind {
 /// Process-local cache of full-file SHA-256 + UTF-8/no-NUL validation keyed by stat identity (Q11).
 pub(super) struct SearchValidationCache {
     entries: Mutex<HashMap<ValidationKey, CachedKind>>,
+    /// Debug builds only (M4LOW4-102): one-shot hook run right before the post-pin `artifact_record` re-read.
+    #[cfg(debug_assertions)]
+    before_reread: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl SearchValidationCache {
     pub(super) fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            #[cfg(debug_assertions)]
+            before_reread: Mutex::new(None),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn set_before_reread(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_reread.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
     fn get(&self, key: &ValidationKey) -> Option<CachedKind> {
@@ -213,6 +223,8 @@ pub(super) async fn search_artifact(
             );
         }
     };
+    #[cfg(debug_assertions)]
+    debug_before_reread(&shared);
     let lookup_id = artifact_id.clone();
     match read(&shared, move |r| r.artifact_record(&lookup_id)).await {
         Ok(Some(now)) if now.tombstoned => {
@@ -372,6 +384,20 @@ fn debug_before_file_open(shared: &Shared, path: &Path) {
         .take();
     if let Some(hook) = hook {
         hook(path);
+    }
+}
+
+/// Debug seam (M4LOW4-102): when a test asked for it, runs once right before the post-pin `artifact_record` re-read.
+#[cfg(debug_assertions)]
+fn debug_before_reread(shared: &Shared) {
+    let hook = shared
+        .search_cache
+        .before_reread
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 

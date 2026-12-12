@@ -2384,3 +2384,44 @@ mod typed_s3_runtime {
         Ok(())
     }
 }
+
+#[test]
+fn t10h_r_200_event_page_query_in_tx_refuses_autocommit() -> R {
+    let conn = Connection::open_in_memory()?;
+    migrate(&conn, MIGRATIONS)?;
+    conn.execute_batch(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','2026-12-12T00:00:00Z');",
+    )?;
+    assert!(conn.is_autocommit(), "connection starts in autocommit");
+    let filter = EventFilter {
+        project_id: "p".into(),
+        run_id: None,
+        attempt_id: None,
+        kinds: None,
+        descending: false,
+        after_seq: None,
+        before_seq: None,
+        watermark: None,
+        limit: 10,
+        cursor: None,
+    };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        event_page::query_in_tx(&conn, &filter)
+    }));
+    if cfg!(debug_assertions) {
+        assert!(
+            outcome.is_err(),
+            "T10H-R-200: debug_assert!(!conn.is_autocommit()) must panic when query_in_tx is called in autocommit; got {outcome:?}"
+        );
+    } else {
+        assert!(
+            matches!(outcome, Ok(Err(_))),
+            "T10H-R-200: query_in_tx must refuse autocommit in release too; got {outcome:?}"
+        );
+    }
+    // Calling through event_page::query opens a read transaction and succeeds.
+    let page = event_page::query(&conn, &filter).map_err(|e| format!("{e:?}"))?;
+    assert!(page.items.is_empty());
+    assert!(conn.is_autocommit());
+    Ok(())
+}

@@ -78,7 +78,10 @@ pub(super) fn query(conn: &Connection, filter: &EventFilter) -> Result<EventPage
     query_in_tx(&tx, filter)
 }
 
-fn query_in_tx(conn: &Connection, filter: &EventFilter) -> Result<EventPage, QueryError> {
+pub(super) fn query_in_tx(
+    conn: &Connection,
+    filter: &EventFilter,
+) -> Result<EventPage, QueryError> {
     let mut stats = QueryStats::default();
     let max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;
     let route = if let Some(run) = &filter.run_id {
