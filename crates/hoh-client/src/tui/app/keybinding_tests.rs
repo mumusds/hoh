@@ -833,6 +833,46 @@ const PALETTE_EFFECTS: &[(&str, &str, &str)] = &[
         "body layer and focus_visible",
     ),
     (
+        "list.expand",
+        "a message block selected, folded, body not loaded",
+        "block expanded, action layers, body loaded",
+    ),
+    (
+        "list.fold",
+        "the selected message block expanded and loaded",
+        "block expanded, action layers, body loaded",
+    ),
+    (
+        "list.fullscreen",
+        "a message block selected, not fullscreen",
+        "fullscreen block and action layers",
+    ),
+    (
+        "list.copy",
+        "a message block selected, no copy record",
+        "copy records",
+    ),
+    (
+        "list.next",
+        "the selected block's search for X at its first match",
+        "current match offset",
+    ),
+    (
+        "list.prev",
+        "the selected block's search for X at its second match",
+        "current match offset",
+    ),
+    (
+        "list.retry",
+        "the selected task block expanded, its resolution failed",
+        "the block's rows (error view, then resolving)",
+    ),
+    (
+        "connection.reconnect",
+        "connection stale (403)",
+        "reconnect_pending",
+    ),
+    (
         "timeline",
         "focus view, split on",
         "timeline view split focus layer body",
@@ -856,6 +896,106 @@ fn drawer_observable(app: &App) -> String {
             drawer.read.kind,
             drawer.page.as_ref().is_some_and(|page| page.is_err())
         ),
+    }
+}
+
+/// The S5a block rows' fixture (rebase 2 onto T08 S3a): one message block with three `X` and one task block.
+const PALETTE_BLOCK: &str = "blk-palette";
+const PALETTE_BODY: &str = "X 第一 X 第二 X";
+const PALETTE_TASK: &str = "entity:task:T-palette";
+const PALETTE_ROOM: super::blocks::Room = super::blocks::Room {
+    width: 80,
+    rows: 12,
+};
+
+/// An attached run whose Workspace shows the message block `PALETTE_BLOCK`, selected: folded, body not loaded, no
+/// search, no copy. Its text is cached at the event, so opening it loads it in the call (no page, no job).
+fn palette_block(app: &mut App) {
+    app.attach("R-blocks", "RUNNING");
+    assert!(
+        app.event(&serde_json::json!({
+            "seq": 1,
+            "project_id": "proj-blocks",
+            "run_id": "R-blocks",
+            "kind": "public.message",
+            "payload": {"block_id": PALETTE_BLOCK, "speaker": "assistant", "role": "developer",
+                "attempt_id": "A1", "stream": "text", "first_offset": 0, "text": PALETTE_BODY,
+                "complete": true}
+        })),
+        "the message event was not folded"
+    );
+    app.blocks.select(PALETTE_BLOCK);
+    assert!(
+        app.blocks.anchored().as_deref() == Some(PALETTE_BLOCK)
+            && !app.blocks.is_expanded(PALETTE_BLOCK)
+            && app.blocks.loaded_body(PALETTE_BLOCK).is_none(),
+        "the fixture must select the folded, unloaded block"
+    );
+}
+
+/// The byte offsets of `X` in `PALETTE_BODY`: three, so `list.next` and `list.prev` go to different matches.
+fn palette_matches() -> Vec<usize> {
+    PALETTE_BODY.match_indices('X').map(|(at, _)| at).collect()
+}
+
+fn match_offset(app: &App) -> Option<usize> {
+    app.blocks
+        .search()
+        .and_then(|search| search.current_match())
+        .map(|found| found.byte_offset)
+}
+
+/// What an action leaves for the event loop besides host requests: the content blocks' jobs by kind and block, and a
+/// reconnect. Taken once.
+fn loop_work(app: &mut App) -> Vec<String> {
+    let mut work: Vec<String> = app
+        .take_block_jobs()
+        .iter()
+        .map(|job| match job {
+            super::blocks::Job::Resolve { tag, .. } => format!("resolve {}", tag.block_id),
+            super::blocks::Job::Copy { tag, .. } => format!("copy {}", tag.block_id),
+        })
+        .collect();
+    if app.take_pending_reconnect() {
+        work.push("reconnect".to_owned());
+    }
+    work
+}
+
+/// Exactly the loop work each action leaves from its precondition (kind and count): a copy job, a resolution job or a
+/// reconnect for the three S5a rows that queue one; nothing for every other row.
+fn expected_work(action: Action) -> Vec<String> {
+    match action {
+        Action::BlockCopy => vec![format!("copy {PALETTE_BLOCK}")],
+        Action::BlockRetry => vec![format!("resolve {PALETTE_TASK}")],
+        Action::Reconnect => vec!["reconnect".to_owned()],
+        Action::Workspace
+        | Action::Team
+        | Action::Focus
+        | Action::Split
+        | Action::Status
+        | Action::TeamSummary
+        | Action::BaselineDetail
+        | Action::TaskDrawer
+        | Action::IssueDrawer
+        | Action::EvidenceDrawer
+        | Action::FocusSession
+        | Action::StatuslineCycle
+        | Action::PaletteOpen
+        | Action::KeybindingsEdit
+        | Action::KeybindingsReset
+        | Action::ModeCycle
+        | Action::HistorySearch
+        | Action::AnchorNext
+        | Action::ListSearch
+        | Action::Help
+        | Action::FocusNext
+        | Action::BlockExpand
+        | Action::BlockFold
+        | Action::BlockFullscreen
+        | Action::BlockNext
+        | Action::BlockPrev
+        | Action::Timeline => Vec::new(),
     }
 }
 
@@ -900,6 +1040,72 @@ fn prepare_effect(app: &mut App, action: Action) {
             assert!(
                 !app.anchor_pinned && app.anchor_offset == 0,
                 "the fixture must not pin before AnchorNext"
+            );
+        }
+        Action::BlockExpand | Action::BlockFullscreen | Action::BlockCopy => palette_block(app),
+        Action::BlockFold => {
+            palette_block(app);
+            app.blocks.open();
+            assert!(
+                app.blocks.is_expanded(PALETTE_BLOCK)
+                    && app.blocks.loaded_body(PALETTE_BLOCK) == Some(PALETTE_BODY),
+                "the fixture must expand and load the block before list.fold"
+            );
+        }
+        Action::BlockNext | Action::BlockPrev => {
+            palette_block(app);
+            app.blocks.open();
+            app.blocks.search_for("X");
+            let at = if action == Action::BlockPrev {
+                app.blocks.next_match(true);
+                1
+            } else {
+                0
+            };
+            assert_eq!(
+                match_offset(app),
+                Some(palette_matches()[at]),
+                "the fixture's search must stand at match {at}"
+            );
+        }
+        Action::BlockRetry => {
+            // A task block is resolved by a job; its failed answer leaves the error view list.retry reads again.
+            app.attach("R-blocks", "RUNNING");
+            assert!(
+                app.event(&serde_json::json!({
+                    "seq": 2,
+                    "project_id": "proj-blocks",
+                    "run_id": "R-blocks",
+                    "kind": "task.moved",
+                    "payload": {"task_id": "T-palette", "from": "READY", "to": "RUNNING"}
+                })),
+                "the task event was not folded"
+            );
+            app.blocks.select(PALETTE_TASK);
+            app.blocks.open();
+            let jobs = app.take_block_jobs();
+            assert_eq!(
+                jobs.len(),
+                1,
+                "opening the task block resolves it: {jobs:?}"
+            );
+            app.block_job_done(jobs[0].resolved(Err(crate::block_cache::ReaderError {
+                kind: crate::block_cache::ReaderErrorKind::Transport,
+                detail: "palette fixture: the task read failed".to_owned(),
+            })));
+            assert!(
+                app.blocks
+                    .rows(PALETTE_TASK, PALETTE_ROOM)
+                    .iter()
+                    .any(|row| row.contains("status error")),
+                "the fixture must leave the task block's error view"
+            );
+        }
+        Action::Reconnect => {
+            app.set_connection(Some("403"));
+            assert!(
+                !app.reconnect_pending,
+                "the fixture must not ask for a reconnect"
             );
         }
         Action::Team
@@ -986,6 +1192,21 @@ fn effect_observable(app: &App, action: Action) -> String {
             app.stack.contains(&Layer::Body),
             app.focus_visible
         ),
+        Action::BlockExpand | Action::BlockFold => format!(
+            "expanded={} layers={:?} body_loaded={}",
+            app.blocks.is_expanded(PALETTE_BLOCK),
+            app.blocks.layers(),
+            app.blocks.loaded_body(PALETTE_BLOCK).is_some()
+        ),
+        Action::BlockFullscreen => format!(
+            "fullscreen={:?} layers={:?}",
+            app.blocks.fullscreen(),
+            app.blocks.layers()
+        ),
+        Action::BlockCopy => format!("copy_records={}", app.blocks.copy_records()),
+        Action::BlockNext | Action::BlockPrev => format!("match={:?}", match_offset(app)),
+        Action::BlockRetry => format!("rows={:?}", app.blocks.rows(PALETTE_TASK, PALETTE_ROOM)),
+        Action::Reconnect => format!("reconnect_pending={}", app.reconnect_pending),
         Action::Timeline => format!(
             "timeline={} view={:?} split={} focus_layer={} body={}",
             app.timeline_active(),
@@ -1023,6 +1244,10 @@ fn test_016_02_every_default_action_is_reachable_from_the_palette() {
         if !shown.contains(&marker) {
             failures.push(format!("{label}: palette row missing:\n{shown}"));
             continue;
+        }
+        let preamble = loop_work(&mut app);
+        if !preamble.is_empty() {
+            failures.push(format!("{label}: loop work before Enter {preamble:?}"));
         }
         let before = effect_observable(&app, action);
         let before_mode = app.mode().to_owned();
@@ -1072,11 +1297,38 @@ fn test_016_02_every_default_action_is_reachable_from_the_palette() {
             }
             Action::Help => !app.exchanges.is_empty(),
             Action::FocusNext => app.stack.contains(&Layer::Body),
+            Action::BlockExpand => {
+                app.blocks.is_expanded(PALETTE_BLOCK)
+                    && app.blocks.layers() == [crate::block_action::ActionLayer::Expand]
+                    && app.blocks.loaded_body(PALETTE_BLOCK) == Some(PALETTE_BODY)
+            }
+            Action::BlockFold => {
+                !app.blocks.is_expanded(PALETTE_BLOCK)
+                    && app.blocks.layers().is_empty()
+                    && app.blocks.anchored().as_deref() == Some(PALETTE_BLOCK)
+            }
+            Action::BlockFullscreen => app.blocks.fullscreen() == Some(PALETTE_BLOCK),
+            Action::BlockCopy => app.blocks.copy_records() == 1,
+            Action::BlockNext => match_offset(&app) == Some(palette_matches()[1]),
+            Action::BlockPrev => match_offset(&app) == Some(palette_matches()[0]),
+            Action::BlockRetry => {
+                let rows = app.blocks.rows(PALETTE_TASK, PALETTE_ROOM);
+                rows.iter().any(|row| row.contains("解析中（只读查询）"))
+                    && !rows.iter().any(|row| row.contains("status error"))
+            }
+            Action::Reconnect => app.reconnect_pending,
         };
         if !ran {
             failures.push(format!(
                 "{label}: Enter did not run it:\n{}",
                 screen(&app, 120, 40).join("\n")
+            ));
+        }
+        let work = loop_work(&mut app);
+        let want = expected_work(action);
+        if work != want {
+            failures.push(format!(
+                "{label}: loop work {work:?}, want exactly {want:?}"
             ));
         }
         if !matches!(action, Action::PaletteOpen) && app.palette.is_some() {
