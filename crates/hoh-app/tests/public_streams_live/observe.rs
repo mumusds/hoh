@@ -2970,4 +2970,69 @@ pub(super) mod tests {
             s2d1_fix2_verdict_problems(&o)
         );
     }
+
+    /// S2D1-R-500 (fix round 3): a panic while a non-dumpable fixture is held must still close stdin, wait for the
+    /// child to exit and be reaped, and only then release [`LOOKS`].
+    #[test]
+    fn s2d1_fix3_500_a_nondumpable_fixture_is_reaped_before_looks_is_released_on_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pid_in = pid.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher = None;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (child, _unseen) = nondumpable(&[], dir.path());
+            let id = child.id();
+            pid_in.store(id, std::sync::atomic::Ordering::SeqCst);
+            watcher = Some(std::thread::spawn(move || {
+                let _ = tx.send(());
+                let _guard = LOOKS.read().unwrap_or_else(PoisonError::into_inner);
+                stat_read(id)
+            }));
+            rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            panic!("simulated panic while non-dumpable fixture is held");
+        }));
+        assert!(panicked.is_err(), "premise: closure panicked");
+        let id = pid.load(std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(id, 0);
+        let seen_on_unlock = watcher.unwrap().join().unwrap();
+        let after_unwind = stat_read(id);
+        assert!(
+            seen_on_unlock.as_ref().is_ok_and(Option::is_none),
+            "LOOKS was released before child {id} was reaped: {seen_on_unlock:?}"
+        );
+        assert!(
+            after_unwind.as_ref().is_ok_and(Option::is_none),
+            "child {id} was still present (live or zombie) after unwind: {after_unwind:?}"
+        );
+    }
+
+    /// S2D1-R-500 (fix round 3): a panic while a non-dumpable descendant fixture is held must reap both root and child.
+    #[test]
+    fn s2d1_fix3_500_a_nondumpable_descendant_is_reaped_on_panic() {
+        let root_pid = std::sync::atomic::AtomicU32::new(0);
+        let child_pid = std::sync::atomic::AtomicU32::new(0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_root, rpid, cpid, _unseen) = nondumpable_descendant();
+            root_pid.store(rpid, std::sync::atomic::Ordering::SeqCst);
+            child_pid.store(cpid, std::sync::atomic::Ordering::SeqCst);
+            panic!("simulated panic while non-dumpable descendant fixture is held");
+        }));
+        assert!(panicked.is_err(), "premise: closure panicked");
+        let rpid = root_pid.load(std::sync::atomic::Ordering::SeqCst);
+        let cpid = child_pid.load(std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(rpid, 0);
+        assert_ne!(cpid, 0);
+        let root_stat = stat_read(rpid);
+        let child_stat = stat_read(cpid);
+        assert!(
+            root_stat.as_ref().is_ok_and(Option::is_none),
+            "root {rpid} was still present (live or zombie) after unwind: {root_stat:?}"
+        );
+        assert!(
+            child_stat.as_ref().is_ok_and(Option::is_none),
+            "child {cpid} was still present (live or zombie) after unwind: {child_stat:?}"
+        );
+    }
 }
