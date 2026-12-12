@@ -247,7 +247,7 @@ cgroup）；子句本身只在 release 规模判定。该组件的 fixture 留�
 ## TUI 轮的 RSS 采样与判定函数（M4-T10 S2-A，`rss_poll.py`、`tui_judge.py`）
 
 S2-A 只交付采样进程、纯判定函数与 `m4/tui/record.json` 的形状，不关闭任何 AC，integration 的五个阶段都不增加秒数（`measure`
-与 `debug_integration` 各 0 s；只有 bundle 多 37 个测试，单独运行约 2 s）。release TUI 驱动（S2-B）、百万库克隆上的 `tui` 轮与 100 MiB 块（S2-C）、事件与合并
+与 `debug_integration` 各 0 s；只有 bundle 多 66 个测试，单独运行约 3 s）。release TUI 驱动（S2-B）、百万库克隆上的 `tui` 轮与 100 MiB 块（S2-C）、事件与合并
 窗口（S3-A）都未写，下文的事实形状是它们要交来的。`derive.REQUIRED` 中 TEST-015-05 与 TEST-064-02 的 release 仍为 `None`
 （`NOT_DELIVERED`），判定结果只留在子例记录里，由 S4 接成 release 行；脱离（detach）结果是 M4-T10 `done_when` 的事实，
 永远不是 TEST 行。组件自测不是任何 AC 的验收。
@@ -262,7 +262,8 @@ S2-A 只交付采样进程、纯判定函数与 `m4/tui/record.json` 的形状�
   事实的 `ended_by` 写明 `stop` 或 `starter ended`。
 - 时间表是绝对的：第 k 次在 t0 + k×100 ms（CLOCK_MONOTONIC，S0 的 lead 转交「t0 + k×interval 的单调时间表」），不在读完后
   `sleep(interval)`（那样每次读的耗时都会累积成漂移）。迟到的一次立即采样，之后回到网格；整格错过的直接跳过（`skipped_slots`），
-  不连发补采，缺口留给 `judge.rss_bounds` 的 gap 规则判 FAIL。它一直采到被停止；驱动在最后一个窗口结束一个间隔之后才停它
+  不连发补采。缺口交给 gap 规则：相邻两次的间隔超过 200 ms 才判 FAIL（`rss_phase_ticks` 的窗口覆盖与 `judge.rss_bounds`
+  都用这条规则），跳过一格本身不一定超过 200 ms，恰好 200 ms 通过。它一直采到被停止；驱动在最后一个窗口结束一个间隔之后才停它
   （「through duration + interval」）。
 - 每次对 host 与 TUI 各读 `/proc/<pid>/stat` 的第 22 字段（启动时间，与 pid 一起是进程身份）和 `/proc/<pid>/status` 的
   VmRSS 行（单位 kB，即 KiB）。两次读经同一个 `/proc/<pid>` 目录描述符：该描述符绑定打开时的那个进程，进程结束后再读得到
@@ -277,18 +278,20 @@ S2-A 只交付采样进程、纯判定函数与 `m4/tui/record.json` 的形状�
   不判定。`RSS_INTERVAL_NS`、`RSS_SOURCE`、`ROLES` 与 `judge` 的同名常量由 bundle 测试绑定。
 
 **判定函数（`tui_judge.py`）。** 只收调用方从已核验（`collect.checked_file`）的原始文件读出的事实，不访问文件、进程或时钟；
-返回 `derive.result()`，只有事实证明了全部义务才 PASS，缺失或格式不符为 FAIL（`OBSERVATION_INVALID`、`SAMPLE_INVALID`
-或该子句自己的原因），不会以更少的事实 PASS。规格写明的数字是模块常量，不是参数。
+返回 `derive.result()`。每个函数只判定下表中它那一行写明的义务：这些义务缺事实或格式不符就 FAIL（`OBSERVATION_INVALID`、
+`SAMPLE_INVALID` 或该子句自己的原因），不会以更少的事实 PASS；行里没写的义务不由该函数证明（各行末尾写明了不判什么）。任何
+输入中任何位置出现 NaN 或无穷（Python 的 json 能读写它们，严格 JSON 没有）都是 `OBSERVATION_INVALID`（S2A-R-109）。规格写明
+的数字是模块常量，不是参数；测试用写死的协议字面值（`M4T10-`、262144、500、1000、4194304）及其两侧邻值核对它们（S2A-R-110）。
 
 | 函数 | 判定 | 规格来源 |
 | --- | --- | --- |
-| `rss_phase_ticks(ticks, windows, clocks, processes)` | 把采样进程的 tick 按驱动的窗口打上 `phase`，交给 `judge.rss_bounds`。`windows` 恰好一个 active、一个 idle，start < end，互不重叠（否则 `WINDOWS_INVALID`）；`clocks` 中采样进程与驱动的时钟身份（boot_id、时间命名空间）都在且相等，否则 `CLOCK_IDENTITY`（窗口在驱动的时钟上，tick 在采样进程的时钟上）。落在 [start, end]（两端都含）的 tick 取该阶段；不在任何窗口内的 tick 不计（`outside`），也不判其身份。窗口内某角色的进程已不在为 `RSS_PROCESS_GONE`，身份不是本轮的 host 或 TUI（同 pid 另一启动时间也算）为 `RSS_IDENTITY`。PASS 带打好阶段的 tick（原顺序）、每阶段计数与 `outside`；记录里只放 `judge.rss_bounds` 的结果，不放整串 tick | AC-064-02「idle10s采RSS」「不含Agent/浏览器，不排除TUI」；CR-028 l.269「host重启换PID时结束旧区间、登记新身份，不沿用PID数值」；计划 P2-L |
-| `marker_clause(facts)` | 事实 `{nonce, reaches: [{marker, view, via, action_mono_ns, frame_mono_ns, row, text}]}`，全在驱动的时钟上。一次到达只有在帧晚于动作（`frame_mono_ns > action_mono_ns`，同一时刻也不算）且文本恰好等于带生产者 nonce 的标记（`M4T10-FIRST-<nonce>`、`-MIDDLE-`、`-LAST-`；前缀相同的旧块标记不算）时才计。首、中、尾每个标记在 Workspace 与 Focus 各有一次计入的到达；首与尾在每个视图里另有一次经翻页（`via: page`）的到达（「末页」到尾、「往返滚动」回到首）。否则 `MARKER_UNREACHED`，写明标记、视图与（翻页时）via；格式不符为 `OBSERVATION_INVALID` | AC-064-02 Given「单块100MiB，首/中/尾唯一标记」、When「开Workspace/Focus，末页/搜索/往返滚动60s」、Then「所有标记可达」（两个视图都要，最严读法，只会多判 FAIL）；计划 P4、P5 |
-| `anchor_clause(facts)` | 事实 `{round_trips: [{view, before, after}], edits: [{before, after, committed}]}`，锚点是外层屏幕上的 `{row, text, block}`。每次往返回到同一锚点（行、文本与块都相等，不是只比行号），否则 `ANCHOR_LOST`；每次编辑前后顶行不变，事件同时提交时也一样，否则 `ANCHOR_MOVED`。必须被观测到：两个视图各至少一次往返，至少一次编辑期间有事件提交（`committed ≥ 1`），否则 `ANCHOR_UNOBSERVED` | AC-064-02 Then「锚点稳定」；AC-015-05 When「并发提交事件并编辑/滚动/resize」；计划 P5 |
-| `cache_clause(facts)` | 计数代理的事实：`requests`（`kind` 为 descriptors、body、run、events、command 或 other，`start_mono_ns`、`headers_mono_ns`、`end_mono_ns`（正文读完；null 为一直没结束）、`bytes`，descriptors 另有 `limit`、`items`，body 另有 `range: [first, last]`）、`attach {start_mono_ns, stable_mono_ns, head_seq}`、`sse_frames [{seq, body_bytes}]`。页请求（descriptors 与 body 都算）从请求开始到正文读完都在途，任何时刻至多 2 个（同一时刻一个开始、一个结束算重叠，没结束的一直在途），否则 `CACHE_IN_FLIGHT`；body 页的范围必须有界且 ≤256 KiB、字节数 ≤256 KiB，否则 `CACHE_PAGE_BYTES`；descriptors 页 limit 在 1–500、items ≤ limit，否则 `CACHE_PAGE_LIMIT`；没有任何 body 页为 `CACHE_UNOBSERVED`。附着规则（Q6）见下 | AC-064-02 Then「在途页≤2，初始不回放百万正文」；CR-028 l.96「新客户端最多缓存 1000 个块描述、4 MiB 正文、2 个在途页面请求；每页正文最多 256 KiB」「分页 limit 沿用缺省 100、合法 1–500」；lead 裁定 Q5 (i)、Q6；计划 P3 |
-| `detach_clause(samples, clocks)` | 每个样本 `{enter_mono_ns（在「脱离」上按 Enter）, exit_mono_ns（TUI 退出）, restore_mono_ns（外层屏幕的 ESC[?1049l）, lock {held_from_mono_ns, held_until_mono_ns}（锁轮询看到的 host 写锁连续持有区间）, send_input {start_mono_ns, response_mono_ns 或 null}, commands}`；`clocks` 中每个时间来源（`driver` 及其余）的时钟身份都相等，否则 `CLOCK_IDENTITY`。结束时刻取退出与屏幕恢复中较晚者。忙证明缺一即 `OBSERVATION_INVALID`（FAIL，不跳过、不重试覆盖）：锁从 Enter 之前（含）一直持有到结束之后（含），SendInput 在 Enter 之前（含）发出且到 Enter 时还没有应答。样本发出的命令恰好是那一个 SendInput，否则 `DETACH_COMMAND`（脱离发出 PauseRun 或 CancelRun 即 FAIL）。每个样本 结束 − Enter ≤1 s（含 1 s），否则 `DETACH_LATENCY`；样本数恰好 5，否则 `DETACH_SAMPLE_COUNT`。只判 release 参考样本：普通 debug 不按 1 s 判 | M4-T10 `done_when`「参考测量含writer忙时脱离≤1s，普通debug不以1s抖动判失败」；CR-028 §5.1 测量表「writer busy期间脱离」一行的「≤1s」与「记录锁/队列与PTY时钟」；lead 裁定 Q11（5 个样本，每个 ≤1 s 取最大而非 p95）；计划 P11 |
-| `start_identity(kind, samples, readers, clocks)` | 每个样本的 `start_reader {pid, start_time}` 是读 `start_mono_ns` 的进程。input：就是外层计时器本身（`readers['timer']`，两端在同一时钟上），否则 `START_READER`。event：负载 agent（`readers['agent']`），它的时钟身份 `clocks['agent']` 与驱动的 `clocks['driver']` 都在且相等（boot_id、时间命名空间，同 `derive.evaluate` 的 `CLOCK_IDENTITY`），否则 `CLOCK_IDENTITY`。renderer（`readers['renderer']`）永远不是起点读者（`RENDERER_CLOCK`）。没有样本为 `OBSERVATION_INVALID` | lead 裁定 R-106 的起点读者转交；AC-015-05「非renderer独立计时」；ADR-042 决定 2；计划 P8 |
-| `record_problems(record)` | `m4/tui/record.json` 中 `record` 的形状，见下 | 计划 §8；与 S1 的 `m4/scale/record.json` 同一做法（S1 裁定 Q7） |
+| `rss_phase_ticks(ticks, windows, clocks, processes)` | 把采样进程的 tick 按驱动的窗口打上 `phase`，交给 `judge.rss_bounds`。`windows` 恰好一个 active、一个 idle，start < end，互不重叠（否则 `WINDOWS_INVALID`）；每个窗口至少持续该阶段的时长（active ≥60 s、idle ≥10 s，`judge.RSS_PHASE_NS`），否则 `RSS_WINDOW`（S2A-R-100）。`clocks` 中采样进程与驱动的时钟身份（boot_id、时间命名空间）都在且相等，否则 `CLOCK_IDENTITY`（窗口在驱动的时钟上，tick 在采样进程的时钟上）。`processes` 中 host 与 TUI 是两个进程，`(pid, start_time)` 相同为 `ROLE_IDENTITY`（S2A-R-101）。tick 的时刻严格递增，否则 `SAMPLE_INVALID`。落在 [start, end]（两端都含）的 tick 取该阶段；不在任何窗口内的 tick 不计（`outside`），也不判其身份。窗口内某角色的进程已不在为 `RSS_PROCESS_GONE`，身份不是本轮的 host 或 TUI（同 pid 另一启动时间也算）为 `RSS_IDENTITY`。每个窗口从开始到结束都要被 tick 覆盖：窗口开始到第一次、相邻两次之间、最后一次到窗口结束，每段都不超过 200 ms（S0 的 gap 规则，恰好 200 ms 通过），否则 `RSS_COVERAGE`（`part: window`，窗口内一次都没有也是如此，S2A-R-100）。PASS 带打好阶段的 tick（原顺序）、每阶段计数与 `outside`。不判：RSS 上限、采样跨度、平均速率与 `source`，这些由随后的 `judge.rss_bounds` 判定；也不判 idle 窗口是否在克隆索引完成之后、active 与 idle 的先后（S2-C 的编排）。记录里只放 `judge.rss_bounds` 的结果，不放整串 tick | AC-064-02 When「60s ... idle10s采RSS」、Then「不含Agent/浏览器，不排除TUI」；CR-028 l.269「host重启换PID时结束旧区间、登记新身份，不沿用PID数值」；计划 P2-L；lead 裁定 S2A-R-100、R-101 |
+| `marker_clause(facts)` | 事实 `{nonce, reaches: [{marker, view, via, action_mono_ns, frame_mono_ns, row, text}]}`，全在驱动的时钟上。一次到达只有在帧晚于动作（`frame_mono_ns > action_mono_ns`，同一时刻也不算）且文本恰好等于带生产者 nonce 的标记（`M4T10-FIRST-<nonce>`、`-MIDDLE-`、`-LAST-`；前缀相同的旧块标记不算）时才计。首、中、尾每个标记在 Workspace 与 Focus 各要有一次计入的**搜索**到达（`via: search`）；首与尾在每个视图里还各要有一次计入的**翻页**到达（`via: page`，「末页」到尾、「往返滚动」回到首）。两项分别计：翻页到达不能代替搜索，搜索到达也不能代替翻页（S2A-R-102）。缺哪一项就是 `MARKER_UNREACHED`，写明标记、视图与 via。为某标记发起的搜索没有命中（`frame_mono_ns`、`row`、`text` 都为 null），或命中的帧不晚于动作、文本不是该标记，也是 `MARKER_UNREACHED`（via 为 search），即使另一次搜索已到达该标记；翻页时看到别的文本只是不计。只有部分字段为 null 的到达、没有命中的翻页到达为 `OBSERVATION_INVALID`。不判：`row` 是否在终端可见范围内、动作时刻是否落在本轮之内（驱动给出的事实） | AC-064-02 Given「单块100MiB，首/中/尾唯一标记」、When「开Workspace/Focus，末页/搜索/往返滚动60s」、Then「所有标记可达」（两个视图都要，最严读法，只会多判 FAIL）；计划 P4、P5；lead 裁定 S2A-R-102 |
+| `anchor_clause(facts)` | 事实 `{round_trips: [{view, before, after}], edits: [{before, after, committed}]}`。锚点是 `{block, grapheme_offset, text, row}`：CR-028 §1 与 docs/07 §8 的滚动锚点（块 id 与块内字素偏移，`block_action.rs` 的 `Anchor`），加上该偏移处的文本；外层屏幕的行号只作诊断（可缺或为 null），从不参与判定（S2A-R-103：重排只改行号，同块里重复的文本只改偏移）。每次往返回到同一（块、偏移、文本），否则 `ANCHOR_LOST`；每次编辑前后锚点不变（`committed = 0` 的编辑也一样），事件同时提交时也一样，否则 `ANCHOR_MOVED`。块 id 为 null 或空、偏移缺失或为负的锚点为 `OBSERVATION_INVALID`。必须被观测到：两个视图各至少一次往返，至少一次编辑期间有事件提交（`committed ≥ 1`），否则 `ANCHOR_UNOBSERVED`。不判：块 id 与偏移是否为产品内部的真值（由驱动从屏幕与块文本恢复） | AC-064-02 Then「锚点稳定」；AC-015-05 When「并发提交事件并编辑/滚动/resize」；CR-028 l.94「滚动锚点是 `(block_id, grapheme_offset)`，不使用会随流式追加改变的绝对屏幕行号」；计划 P5；lead 裁定 S2A-R-103（严格读法 2 不成立） |
+| `cache_clause(facts)` | 计数代理的事实：`requests`（`kind` 为 descriptors、body、run、events、command 或 other，`start_mono_ns`、`headers_mono_ns`、`end_mono_ns`（正文读完；null 为一直没结束）、`bytes`，descriptors 另有 `limit`、`items`，body 另有 `range: [first, last]`）、`attach {start_mono_ns, stable_mono_ns, head_seq}`、`sse_frames [{seq, body_bytes}]`。页请求（descriptors 与 body 都算）从请求开始到正文读完都在途，任何时刻至多 2 个（同一时刻一个开始、一个结束算重叠，没结束的一直在途），否则 `CACHE_IN_FLIGHT`；body 页的范围必须有界且 ≤256 KiB、字节数 ≤256 KiB，否则 `CACHE_PAGE_BYTES`；descriptors 页 limit 在 1–500、items ≤ limit，否则 `CACHE_PAGE_LIMIT`；没有任何 body 页为 `CACHE_UNOBSERVED`。`head_seq` 是附着时 getRun 的水位，必须是 ≥0 的整数，每帧 `seq` 必须是 ≥1 的整数（events 的 AUTOINCREMENT），否则 `OBSERVATION_INVALID`（S2A-R-105）；缺 `sse_frames` 也是 `OBSERVATION_INVALID`。附着规则（Q6）见下。不判：`other` 类请求的字节数、`headers_mono_ns`、水位 H 之后的重连补发（事实里只有 seq 与 body_bytes，没有帧时刻或订阅区间），以及 `head_seq` 是否等于 getRun 原始响应的水位（由代理从原始响应取） | AC-064-02 Then「在途页≤2，初始不回放百万正文」；CR-028 l.96「新客户端最多缓存 1000 个块描述、4 MiB 正文、2 个在途页面请求；每页正文最多 256 KiB」「分页 limit 沿用缺省 100、合法 1–500」；lead 裁定 Q5 (i)、Q6、S2A-R-104、R-105；计划 P3 |
+| `detach_clause(samples, clocks)` | 每个样本 `{id（样本自己的 id）, tui {pid, start_time}（这次样本新启动的 TUI）, enter_mono_ns（在「脱离」上按 Enter）, exit_mono_ns（TUI 退出）, restore_mono_ns（外层屏幕的 ESC[?1049l）, lock {held_from_mono_ns, held_until_mono_ns}（锁轮询看到的 host 写锁连续持有区间）, send_input {command_id, start_mono_ns, response_mono_ns 或 null}（那条逻辑 SendInput：命令 id、第一次请求的开始、第一个应答）, commands [{name, command_id}]（样本期间 TUI 发出的每个命令请求，传输重试也在内）}`。`clocks` 中 `driver`、`proxy`、`lock_poller` 三个时间来源都要有，且所有条目（本轮有负载 agent 时 `agent` 也算）的时钟身份都相等，否则 `CLOCK_IDENTITY`（S2A-R-106）。缺 id 或 TUI 身份、时刻或命令格式不符为 `SAMPLE_INVALID`。样本必须是不同的观测（S2A-R-107）：id 或 TUI 身份与前面某个样本相同即 `DETACH_SAMPLE_DUPLICATE`，不计数。退出与屏幕恢复都必须晚于 Enter（各自比较，不取较晚者掩盖），否则 `CLOCK_ORDER`；结束时刻取两者中较晚者。忙证明缺一即 `OBSERVATION_INVALID`（FAIL，不跳过、不重试覆盖）：锁从 Enter 之前（含）一直持有到结束之后（含），SendInput 在 Enter 之前（含）发出且到 Enter 时还没有应答。样本的命令按命令 id 归为逻辑命令后恰好是那一条 SendInput（lead 对严格读法 3 的细化：同一 id 的传输重试只算一次；第二个命令 id、PauseRun 或 CancelRun 都不行），否则 `DETACH_COMMAND`。每个样本 结束 − Enter ≤1 s（含 1 s），否则 `DETACH_LATENCY`；样本数恰好 5，否则 `DETACH_SAMPLE_COUNT`。只判 release 参考样本：普通 debug 不按 1 s 判。不判：SendInput 的 acceptance seq 是否在结束之后才提交（P11 的队列事实，S3-A） | M4-T10 `done_when`「参考测量含writer忙时脱离≤1s，普通debug不以1s抖动判失败」；CR-028 §5.1 测量表「writer busy期间脱离」一行的「≤1s」与「记录锁/队列与PTY时钟」；lead 裁定 Q11（5 个样本，每个 ≤1 s 取最大而非 p95）、S2A-R-106、R-107 与严格读法 3 的细化；计划 P11 |
+| `start_identity(kind, samples, readers, clocks)` | 每个样本的 `start_reader {pid, start_time}` 是读 `start_mono_ns` 的进程。input：就是外层计时器本身（`readers['timer']`，两端在同一时钟上），否则 `START_READER`。event：负载 agent（`readers['agent']`），它的时钟身份 `clocks['agent']` 与驱动的 `clocks['driver']` 都在且相等（boot_id、时间命名空间，同 `derive.evaluate` 的 `CLOCK_IDENTITY`），否则 `CLOCK_IDENTITY`。renderer（`readers['renderer']`）永远不是起点读者（`RENDERER_CLOCK`）。计时器（驱动）、renderer 与 agent（给出时；event 必须给出）是三个进程，任两个 `(pid, start_time)` 相同即 `ROLE_IDENTITY`（S2A-R-101）。没有样本为 `OBSERVATION_INVALID`。不判：各角色的身份是否就是驱动记录里那几个进程（由调用方从各自的进程记录取来），`start_time` 必须是整数（现有 Rust `identity()` 给出的是文本，S2-B/C 按 `scale_probe.py` 的做法换成整数） | lead 裁定 R-106 的起点读者转交、S2A-R-101；AC-015-05「非renderer独立计时」；ADR-042 决定 2；计划 P8 |
+| `record_problems(record)` | `m4/tui/record.json` 中 `record` 的形状，见下；记录中任何位置的 NaN 或无穷都是问题（S2A-R-109）。不判：各子句决定是否与原始样本相符（由 S4 接线时重新判定） | 计划 §8；与 S1 的 `m4/scale/record.json` 同一做法（S1 裁定 Q7） |
 
 **Q5：release 与 debug 的分工。** AC-064-02 的「描述≤1000/正文≤4MiB/在途页≤2」在 release 里只有在途页、每页大小与 limit
 能从 TUI 外面观察到：由 TUI 与 host 之间的字节透明计数代理记录（Q5 (i)，`cache_clause`；代理只会让事件延迟偏大，PASS 仍可靠）。
@@ -296,11 +299,13 @@ TUI 内部保留的描述数（≤1000）与正文字节（≤4 MiB）从外面�
 判定（Q5 (ii)，CR-028 l.329「功能/故障子例按该节在同一检查的 debug libtest 执行」）；release 的 RSS（idle 合计 ≤150 MiB、活动各 ≤256 MiB）只作
 佐证（Q5 (iii)），不替代这两个数。两个半边缺一不通过；审查者可以质疑这一分工。
 
-**Q6：「初始不回放百万正文」。** 从附着到第一次稳定屏幕（`attach.start_mono_ns` 到 `attach.stable_mono_ns`，按请求开始时刻
-归入），TUI 对 host 的读取至多：一次 getRun；descriptors 页（每页 ≤500 项）合计 ≤1000 个描述；body 页（每页 ≤256 KiB）合计
-≤4 MiB。超出为 `ATTACH_READS`（写明 run、descriptors 或 body_bytes）。事件流上 seq ≤ 附着时 getRun 的水位 `head_seq` 且带正文
-（`body_bytes > 0`）的帧是在回放旧正文，一帧即 `INITIAL_REPLAY`；水位之后的实时事件可以带正文，水位之前不带正文的帧不算正文
-回放。附着究竟显示什么（getRun H、有界的描述页与按需正文）由 DC-T10-TRANSCRIPT 决定；今天 main 上的附着从 seq 0 回放，
+**Q6：「初始不回放百万正文」（lead 裁定 S2A-R-104 的说法）。** 附着预算是从附着到第一次稳定屏幕这段时间
+（`attach.start_mono_ns` 到 `attach.stable_mono_ns`，两端都含，按请求开始时刻归入）内的**累计读取**：至多一次 getRun；
+descriptors 页每页 ≤500 项，合计读取 ≤1000 个描述；body 页每页 ≤256 KiB，合计读取 ≤4 MiB 正文字节；任何时刻至多 2 个页请求在途。
+这段时间里逐出之后再读的页同样计入（第一屏不需要逐出）。超出为 `ATTACH_READS`（写明 run、descriptors 或 body_bytes）。TUI
+实际**保留**的描述数与正文字节（逐出后的峰值）不是这条规则，而是 debug 半边（Q5 (ii)）。事件流上 seq ≤ 附着时 getRun 的水位
+`head_seq` 且带正文（`body_bytes > 0`）的帧是在回放旧正文，一帧即 `INITIAL_REPLAY`；水位之后的实时事件可以带正文，水位之前
+不带正文的帧不算正文回放。本条只判初始附着：水位之后的重连补发（例如 101、102、101）不在这些事实里。附着究竟显示什么（getRun H、有界的描述页与按需正文）由 DC-T10-TRANSCRIPT 决定；今天 main 上的附着从 seq 0 回放，
 在百万库上会被本规则判 FAIL（S2 计划 §5，T10S2-A-01）。
 
 **`m4/tui/record.json`。** 由 `collect.subrecord(evidence, 'tui', record, raw)` 写出（外层是 `{subcase: 'tui', at, run,
@@ -314,7 +319,7 @@ record, files}`，`files` 为原始样本文件的证据目录相对路径与 sh
 | `detach` | 一个决定（`done_when`，不成为 TEST 行） |
 | `identities` | 恰好 `timer`、`renderer`、`host`，各为 `{pid, start_time}` 或 null（会话没走到那一步时） |
 | `clocks` | 名称到 `{boot_id, time_ns}` 或 null，必须有 `driver` |
-| `seconds` | 步骤名到非负秒数 |
+| `seconds` | 步骤名到有限的非负秒数 |
 | `failures` | 字符串列表（记录下来的异常） |
 
 **限度与未做。** 采样进程每 100 ms 只读一次，两次之间的 RSS 峰值看不到（judge 的 gap 规则把缺口限在两个间隔内，峰值观测
