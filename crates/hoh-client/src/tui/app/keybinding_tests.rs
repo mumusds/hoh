@@ -864,8 +864,8 @@ const PALETTE_EFFECTS: &[(&str, &str, &str)] = &[
     ),
     (
         "list.retry",
-        "the selected task block expanded, its resolution failed",
-        "the block's rows (error view, then resolving)",
+        "the selected task block folded, its resolution failed",
+        "the block's rows, expanded, layers, fullscreen, copy records, and load state",
     ),
     (
         "connection.reconnect",
@@ -943,6 +943,30 @@ fn match_offset(app: &App) -> Option<usize> {
         .search()
         .and_then(|search| search.current_match())
         .map(|found| found.byte_offset)
+}
+
+fn retry_load_word(app: &App) -> &'static str {
+    #[cfg(debug_assertions)]
+    {
+        app.blocks.load_word()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = app;
+        "release"
+    }
+}
+
+fn retry_load_is(app: &App, want: &str) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        app.blocks.load_word() == want
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = (app, want);
+        true
+    }
 }
 
 /// What an action leaves for the event loop besides host requests: the content blocks' jobs by kind and block, and a
@@ -1069,7 +1093,8 @@ fn prepare_effect(app: &mut App, action: Action) {
             );
         }
         Action::BlockRetry => {
-            // A task block is resolved by a job; its failed answer leaves the error view list.retry reads again.
+            // A task block is resolved by a job; after failing and folding it shows a 读取失败 marker that
+            // list.retry clears without expanding, opening fullscreen, or starting a copy.
             app.attach("R-blocks", "RUNNING");
             assert!(
                 app.event(&serde_json::json!({
@@ -1099,6 +1124,20 @@ fn prepare_effect(app: &mut App, action: Action) {
                     .iter()
                     .any(|row| row.contains("status error")),
                 "the fixture must leave the task block's error view"
+            );
+            app.blocks.fold();
+            assert!(
+                !app.blocks.is_expanded(PALETTE_TASK)
+                    && app.blocks.layers().is_empty()
+                    && app.blocks.fullscreen().is_none()
+                    && app.blocks.copy_records() == 0
+                    && app
+                        .blocks
+                        .rows(PALETTE_TASK, PALETTE_ROOM)
+                        .iter()
+                        .any(|row| row.contains("读取失败"))
+                    && retry_load_is(app, "failed"),
+                "the fixture must fold the failed task block with its 读取失败 marker"
             );
         }
         Action::Reconnect => {
@@ -1205,7 +1244,15 @@ fn effect_observable(app: &App, action: Action) -> String {
         ),
         Action::BlockCopy => format!("copy_records={}", app.blocks.copy_records()),
         Action::BlockNext | Action::BlockPrev => format!("match={:?}", match_offset(app)),
-        Action::BlockRetry => format!("rows={:?}", app.blocks.rows(PALETTE_TASK, PALETTE_ROOM)),
+        Action::BlockRetry => format!(
+            "rows={:?} expanded={} layers={:?} fullscreen={:?} copy_records={} load={}",
+            app.blocks.rows(PALETTE_TASK, PALETTE_ROOM),
+            app.blocks.is_expanded(PALETTE_TASK),
+            app.blocks.layers(),
+            app.blocks.fullscreen(),
+            app.blocks.copy_records(),
+            retry_load_word(app)
+        ),
         Action::Reconnect => format!("reconnect_pending={}", app.reconnect_pending),
         Action::Timeline => format!(
             "timeline={} view={:?} split={} focus_layer={} body={}",
@@ -1313,8 +1360,17 @@ fn test_016_02_every_default_action_is_reachable_from_the_palette() {
             Action::BlockPrev => match_offset(&app) == Some(palette_matches()[0]),
             Action::BlockRetry => {
                 let rows = app.blocks.rows(PALETTE_TASK, PALETTE_ROOM);
-                rows.iter().any(|row| row.contains("解析中（只读查询）"))
+                // `Blocks::retry` retries the failed resolution without expanding, entering fullscreen, or
+                // copying; while folded, clearing the failure marker empties `rows` and moves `load_word` to
+                // `"resolving"`, while `expected_work` checks that `["resolve entity:task:T-palette"]` was queued.
+                rows.is_empty()
+                    && !rows.iter().any(|row| row.contains("读取失败"))
                     && !rows.iter().any(|row| row.contains("status error"))
+                    && !app.blocks.is_expanded(PALETTE_TASK)
+                    && app.blocks.layers().is_empty()
+                    && app.blocks.fullscreen().is_none()
+                    && app.blocks.copy_records() == 0
+                    && retry_load_is(&app, "resolving")
             }
             Action::Reconnect => app.reconnect_pending,
         };
