@@ -1,33 +1,43 @@
 """M4-T10 S2-A: pure evaluators of the TUI round (AC-064-02, AC-015-05, the M4-T10 done_when; plan P2-L, P3, P5, P11).
 
 rss_phase_ticks: label the VmRSS sampler's ticks (rss_poll.py) by the driver's active and idle windows for
-    judge.rss_bounds; the sampler's clock is the driver's (boot_id, time namespace), a tick outside every window is not
-    counted, a tick inside one belongs to the round's host and TUI (pid, start_time) and to no gone process.
-marker_clause: AC-064-02 "首/中/尾唯一标记 ... 所有标记可达": every marker, with the producer's exact nonce, reached in
-    Workspace and in Focus after the action that reached it; first and last also by paging ("末页", "往返滚动").
-anchor_clause: AC-064-02 "锚点稳定": every round trip returns to the same anchor (row, text, block), in both views; an
-    edit made while events commit leaves the top transcript row where it was.
+    judge.rss_bounds; the sampler's clock is the driver's (boot_id, time namespace), each window lasts its phase's
+    duration (active >= 60 s, idle >= 10 s) and its ticks cover it from start to end with no gap above 200 ms (S2A-R-100),
+    a tick outside every window is not counted, a tick inside one belongs to the round's host and TUI (pid, start_time:
+    two processes, S2A-R-101) and to no gone process.
+marker_clause: AC-064-02 "首/中/尾唯一标记 ... 末页/搜索/往返 ... 所有标记可达": every marker, with the producer's exact
+    nonce, reached by search in Workspace and in Focus after the action that reached it, first and last also by paging
+    ("末页", "往返滚动"); a search for a marker that ends without its hit fails (S2A-R-102).
+anchor_clause: AC-064-02 "锚点稳定": every round trip returns to the same anchor (block id, grapheme offset and the text
+    there; CR-028 §1, docs/07 §8; the screen row is a diagnostic, S2A-R-103), in both views; an edit made while events
+    commit leaves the anchor where it was.
 cache_clause: AC-064-02 "在途页≤2" and "初始不回放百万正文" as a counting proxy on the TUI's host socket observes them
     (lead ruling Q5 (i); the retained "描述≤1000/正文≤4MiB" are the debug half's at S4, Q5 (ii)): at most 2 page
     requests in flight from request start to body end, every body page <= 256 KiB, every descriptor page limit 1-500,
-    and attach to the first stable screen reads at most one getRun, <= 1000 descriptors and <= 4 MiB of body pages, with
-    no SSE replay that carries a body of an event at or before the attach head (Q6).
-detach_clause: done_when "writer忙时脱离≤1s" (lead ruling Q11): 5 samples, each <= 1 s from the Enter on 脱离 to the
-    later of the TUI's exit and the outer screen's restore; each with its busy proof (the writer's lock held across the
-    sample, a SendInput outstanding at the Enter), else OBSERVATION_INVALID; no command but that SendInput.
+    and attach to the first stable screen reads at most one getRun, <= 1000 descriptors and <= 4 MiB of body pages in
+    all (re-reads after an eviction count: Q6 as S2A-R-104 states it), with no SSE replay that carries a body of an
+    event at or before the attach head (Q6), the head a valid watermark (S2A-R-105).
+detach_clause: done_when "writer忙时脱离≤1s" (lead ruling Q11): 5 distinct samples (own id, own TUI: S2A-R-107), each
+    <= 1 s from the Enter on 脱离 to the later of the TUI's exit and the outer screen's restore, both after the Enter, on
+    the clocks of the driver, the proxy and the lock poller (S2A-R-106); each with its busy proof (the writer's lock held
+    across the sample, a SendInput outstanding at the Enter), else OBSERVATION_INVALID; no command but that one logical
+    SendInput (by command id; strict reading 3 as the lead refined it).
 start_identity: lead ruling R-106: the reader of each sample's start_mono_ns is the outer timer (input) or the load
     agent on the driver's clock (event: boot_id and time namespace, as derive.evaluate's CLOCK_IDENTITY), never the
-    renderer.
+    renderer; the timer, the renderer and the agent are three processes (S2A-R-101).
 record_problems: the shape of m4/tui/record.json's `record` (collect.subrecord(evidence, 'tui', record, raw)).
 
 Facts only: no file, process or clock access. The caller verifies each raw file (collect.checked_file) and passes what
-it read. Each evaluator returns derive.result(): PASS only when the facts prove every obligation; a missing or
-malformed fact is FAIL (OBSERVATION_INVALID, SAMPLE_INVALID or the clause's own reason), never a PASS on fewer facts.
+it read. Each evaluator returns derive.result(): PASS only when the facts prove every obligation the docstring names; a
+missing or malformed fact is FAIL (OBSERVATION_INVALID, SAMPLE_INVALID or the clause's own reason), never a PASS on
+fewer facts; a NaN or an infinity anywhere in an evaluator's input is OBSERVATION_INVALID (S2A-R-109).
 The numbers the spec states are module constants, not parameters. Nothing here registers an obligation:
 derive.REQUIRED keeps TEST-015-05 and TEST-064-02 release None (NOT_DELIVERED), and the detach result is a done_when
 fact that never becomes a test row; every result stays inside m4/tui/record.json until S4 wires the clauses.
 """
 from __future__ import annotations
+import itertools
+import math
 import judge
 from derive import result
 
@@ -52,9 +62,11 @@ REQUEST_KINDS = PAGE_KINDS + ('run', 'events', 'command', 'other')
 # limit applies to each (max, not p95), a sample without busy proof is OBSERVATION_INVALID (FAIL, no retry over it).
 DETACH_LIMIT_NS = 1_000_000_000
 DETACH_SAMPLES = 5
-DETACH_COMMANDS = ('SendInput',)   # the one command a detach sample carries: its outstanding SendInput
+DETACH_COMMAND = 'SendInput'   # the one logical command a detach sample carries: its outstanding SendInput
+DETACH_CLOCK_SOURCES = ('driver', 'proxy', 'lock_poller')   # S2A-R-106: every source of a detach sample's times
 
 START_KINDS = ('input', 'event')
+START_ROLES = ('timer', 'renderer', 'agent')   # three processes (S2A-R-101)
 
 # m4/tui/record.json: the record collect.subrecord(evidence, 'tui', record, raw) binds with the raw sample files.
 TUI_CLAUSES = ('input', 'event', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
@@ -76,6 +88,27 @@ def _identity(value):
     return value['pid'], value['start_time']
 
 
+def _text(value) -> bool:
+    return isinstance(value, str) and value != ''
+
+
+def _nonfinite(value, path='$'):
+    """The path of the first float in `value` (dicts and lists, nested) that is NaN or infinite, else None."""
+    if isinstance(value, float):
+        return None if math.isfinite(value) else path
+    if isinstance(value, dict):
+        items = ((f'{path}.{k}', v) for k, v in value.items())
+    elif isinstance(value, (list, tuple)):
+        items = ((f'{path}[{k}]', v) for k, v in enumerate(value))
+    else:
+        return None
+    for where, item in items:
+        found = _nonfinite(item, where)
+        if found:
+            return found
+    return None
+
+
 def _clock(value):
     """(boot_id, time namespace) of a clock identity {boot_id, time_ns}, or None when either is missing or empty."""
     if not isinstance(value, dict) or not isinstance(value.get('boot_id'), str) or not isinstance(value.get('time_ns'), str) \
@@ -85,6 +118,9 @@ def _clock(value):
 
 
 def _guarded(fn, *args):
+    where = _nonfinite(list(args))
+    if where:
+        return result('FAIL', 'OBSERVATION_INVALID', error=f'non-finite number at {where[:200]}')
     try:
         return fn(*args)
     except _INVALID as exc:
@@ -96,12 +132,18 @@ def rss_phase_ticks(ticks: list[dict], windows: list[dict], clocks: dict, proces
     """The sampler's ticks {t_mono_ns, slot, source, host, tui} labelled for judge.rss_bounds.
 
     `windows`: the driver's [{phase, start_mono_ns, end_mono_ns}], exactly one per phase of judge.RSS_PHASE_NS (active,
-    idle), start < end, not overlapping (else WINDOWS_INVALID). `clocks`: {'sampler', 'driver'} clock identities; both
-    present and equal, else CLOCK_IDENTITY (the windows are on the driver's clock, the ticks on the sampler's).
-    `processes`: {'host', 'tui'} the round's (pid, start_time). A tick in [start, end] (both inclusive) gets that phase;
-    a tick outside every window is not counted (`outside`). Inside a window a role whose process is gone fails
-    RSS_PROCESS_GONE and a role of another identity fails RSS_IDENTITY (a reused pid is another process). PASS carries
-    `ticks` (each tick with its phase, in order), `counted` per phase and `outside`."""
+    idle), start < end, not overlapping (else WINDOWS_INVALID); each lasts at least its phase's judge.RSS_PHASE_NS
+    (active 60 s, idle 10 s: AC-064-02 "活动60s", "idle10s"), else RSS_WINDOW (S2A-R-100). `clocks`: {'sampler',
+    'driver'} clock identities; both present and equal, else CLOCK_IDENTITY (the windows are on the driver's clock, the
+    ticks on the sampler's). `processes`: {'host', 'tui'} the round's (pid, start_time), two processes, else
+    ROLE_IDENTITY (S2A-R-101). The ticks' times strictly increase, else SAMPLE_INVALID. A tick in [start, end] (both
+    inclusive) gets that phase; a tick outside every window is not counted (`outside`). Inside a window a role whose
+    process is gone fails RSS_PROCESS_GONE and a role of another identity fails RSS_IDENTITY (a reused pid is another
+    process). Each window's ticks cover it from its start to its end under S0's gap rule: no gap above 2 x 100 ms,
+    counting the window's start to its first tick and its last tick to its end; a window with no tick, a head or tail
+    unobserved, or a gap inside fails RSS_COVERAGE (S2A-R-100). PASS carries `ticks` (each tick with its phase, in
+    order), `counted` per phase and `outside`; judge.rss_bounds then judges the bounds, the span, the rate and the
+    sources."""
     return _guarded(_rss_phase_ticks, ticks, windows, clocks, processes)
 
 
@@ -112,6 +154,8 @@ def _rss_phase_ticks(ticks, windows, clocks, processes):
     own = {role: _identity(processes.get(role)) for role in judge.RSS_ROLES}
     if any(v is None for v in own.values()):
         return result('FAIL', 'OBSERVATION_INVALID', error='host and tui identities {pid, start_time} required')
+    if own['host'] == own['tui']:
+        return result('FAIL', 'ROLE_IDENTITY', roles=['host', 'tui'], identity=list(own['host']))
     if not isinstance(windows, list) or sorted(w.get('phase') for w in windows) != sorted(judge.RSS_PHASE_NS) \
             or any(not _int(w.get('start_mono_ns')) or not _int(w.get('end_mono_ns'))
                    or w['start_mono_ns'] >= w['end_mono_ns'] for w in windows):
@@ -119,10 +163,19 @@ def _rss_phase_ticks(ticks, windows, clocks, processes):
     spans = sorted(windows, key=lambda w: w['start_mono_ns'])
     if spans[0]['end_mono_ns'] >= spans[1]['start_mono_ns']:
         return result('FAIL', 'WINDOWS_INVALID', why='windows overlap')
+    for w in spans:
+        if w['end_mono_ns'] - w['start_mono_ns'] < judge.RSS_PHASE_NS[w['phase']]:
+            return result('FAIL', 'RSS_WINDOW', phase=w['phase'], duration_ns=w['end_mono_ns'] - w['start_mono_ns'],
+                          minimum_ns=judge.RSS_PHASE_NS[w['phase']])
     labelled, counted, outside = [], dict.fromkeys(judge.RSS_PHASE_NS, 0), 0
+    times = {w['phase']: [] for w in spans}
+    previous = None
     for index, tick in enumerate(ticks):
         if not isinstance(tick, dict) or not _int(tick.get('t_mono_ns')):
             return result('FAIL', 'SAMPLE_INVALID', tick=index)
+        if previous is not None and tick['t_mono_ns'] <= previous:
+            return result('FAIL', 'SAMPLE_INVALID', tick=index, why='time not increasing')
+        previous = tick['t_mono_ns']
         inside = [w for w in spans if w['start_mono_ns'] <= tick['t_mono_ns'] <= w['end_mono_ns']]
         if not inside:
             outside += 1
@@ -139,6 +192,13 @@ def _rss_phase_ticks(ticks, windows, clocks, processes):
                               seen=[proc.get('pid'), proc.get('start_time')], expected=list(own[role]))
         labelled.append(dict(tick, phase=phase))
         counted[phase] += 1
+        times[phase].append(tick['t_mono_ns'])
+    for w in spans:
+        edges = [w['start_mono_ns']] + times[w['phase']] + [w['end_mono_ns']]
+        gap = max(b - a for a, b in zip(edges, edges[1:]))
+        if gap > 2 * judge.RSS_INTERVAL_NS:
+            return result('FAIL', 'RSS_COVERAGE', part='window', phase=w['phase'], count=len(times[w['phase']]),
+                          max_gap_ns=gap, limit_gap_ns=2 * judge.RSS_INTERVAL_NS)
     return result('PASS', ticks=labelled, counted=counted, outside=outside)
 
 
@@ -152,9 +212,14 @@ def marker_clause(facts: dict) -> dict:
     """AC-064-02 "所有标记可达" from the driver's reach facts {nonce, reaches: [{marker, view, via, action_mono_ns,
     frame_mono_ns, row, text}]} (one clock, the driver's). A reach counts only when its frame came after its action
     (frame_mono_ns > action_mono_ns: a sighting before the action does not count) and its text is exactly the marker
-    with the producer's nonce (an older block's marker does not count). Every marker needs a counted reach in Workspace
-    and in Focus, and first and last a counted reach by paging in each view; else MARKER_UNREACHED naming the marker,
-    view and (for paging) via. A malformed reach is OBSERVATION_INVALID."""
+    with the producer's nonce (an older block's marker does not count). AC-064-02 When "末页/搜索/往返" (S2A-R-102):
+    every marker needs a counted reach BY SEARCH in Workspace and in Focus, and first and last also a counted reach BY
+    PAGING in each view ("末页" to the last, the round trip back to the first); one reach by paging does not stand for
+    the search. Else MARKER_UNREACHED naming the marker, view and via. A search for a marker that ends without its hit
+    (frame_mono_ns, row and text all null: no hit; or a frame at or before its action, or another text) fails
+    MARKER_UNREACHED (via search), even when another search reached that marker; a reach by paging that showed
+    something else is only not counted. A malformed reach (a hit with a field missing, a page reach without a hit) is
+    OBSERVATION_INVALID."""
     return _guarded(_marker_clause, facts)
 
 
@@ -162,41 +227,54 @@ def _marker_clause(facts):
     nonce = facts['nonce']
     if not isinstance(nonce, str) or not nonce or any(c.isspace() for c in nonce):
         raise ValueError('nonce: the producer nonce (non-empty, no whitespace)')
-    reached, early, foreign = set(), 0, 0
+    reached, missed, early, foreign = set(), [], 0, 0
     for index, r in enumerate(facts['reaches']):
         if not isinstance(r, dict) or r.get('marker') not in MARKERS or r.get('view') not in VIEWS or r.get('via') not in VIAS \
-                or any(not _int(r.get(k)) for k in ('action_mono_ns', 'frame_mono_ns', 'row')) or r['row'] < 0 \
-                or not isinstance(r.get('text'), str):
+                or not _int(r.get('action_mono_ns')):
+            return result('FAIL', 'OBSERVATION_INVALID', error=f'reach {index} malformed')
+        if r['via'] == 'search' and all(r.get(k) is None for k in ('frame_mono_ns', 'row', 'text')):
+            missed.append(r)   # the search ended without a hit
+            continue
+        if any(not _int(r.get(k)) for k in ('frame_mono_ns', 'row')) or r['row'] < 0 or not isinstance(r.get('text'), str):
             return result('FAIL', 'OBSERVATION_INVALID', error=f'reach {index} malformed')
         if r['frame_mono_ns'] <= r['action_mono_ns']:
             early += 1
-            continue
-        if r['text'] != marker_text(r['marker'], nonce):
+        elif r['text'] != marker_text(r['marker'], nonce):
             foreign += 1
+        else:
+            reached.add((r['marker'], r['view'], r['via']))
             continue
-        reached.add((r['marker'], r['view'], r['via']))
+        if r['via'] == 'search':
+            missed.append(r)
+    if missed:
+        return result('FAIL', 'MARKER_UNREACHED', marker=missed[0]['marker'], view=missed[0]['view'], via='search',
+                      missed_searches=len(missed), early=early, foreign=foreign)
     for view in VIEWS:
         for marker in MARKERS:
-            if not any((marker, view, via) in reached for via in VIAS):
-                return result('FAIL', 'MARKER_UNREACHED', marker=marker, view=view, early=early, foreign=foreign)
-            if marker in PAGED_MARKERS and (marker, view, 'page') not in reached:
-                return result('FAIL', 'MARKER_UNREACHED', marker=marker, view=view, via='page', early=early, foreign=foreign)
+            for via in VIAS if marker in PAGED_MARKERS else ('search',):
+                if (marker, view, via) not in reached:
+                    return result('FAIL', 'MARKER_UNREACHED', marker=marker, view=view, via=via, early=early, foreign=foreign)
     return result('PASS', reached=sorted('/'.join(k) for k in reached), early=early, foreign=foreign)
 
 
 def _anchor(value):
-    if not isinstance(value, dict) or not _int(value.get('row')) or value['row'] < 0 or not isinstance(value.get('text'), str) \
-            or not (value.get('block') is None or isinstance(value.get('block'), str)):
-        raise ValueError('anchor: {row >= 0, text, block (str or null)}')
-    return value['row'], value['text'], value['block']
+    """(block id, grapheme offset, text at that offset) of an anchor {block, grapheme_offset, text, row}; the row is
+    the outer screen's, a diagnostic only (None or absent allowed)."""
+    if not isinstance(value, dict) or not _text(value.get('block')) or not _int(value.get('grapheme_offset')) \
+            or value['grapheme_offset'] < 0 or not isinstance(value.get('text'), str) \
+            or not (value.get('row') is None or (_int(value['row']) and value['row'] >= 0)):
+        raise ValueError('anchor: {block (the block id), grapheme_offset >= 0, text, row (>= 0 or null: diagnostic)}')
+    return value['block'], value['grapheme_offset'], value['text']
 
 
 def anchor_clause(facts: dict) -> dict:
     """AC-064-02 "锚点稳定" from the driver's facts {round_trips: [{view, before, after}], edits: [{before, after,
-    committed}]}; an anchor is {row, text, block} as the outer screen showed it. Every round trip returns to the same
-    anchor (row, text and block, not a row count), else ANCHOR_LOST; every edit leaves the top transcript row as it
-    was, also while events commit, else ANCHOR_MOVED. Observed, not vacuous: each view needs a round trip and at least
-    one edit needs committed >= 1 (ANCHOR_UNOBSERVED)."""
+    committed}]}. An anchor is {block, grapheme_offset, text, row}: the scroll anchor (block id, grapheme offset) of
+    CR-028 §1 and docs/07 §8 (block_action.rs Anchor) with the text at that offset; the outer screen's row is a
+    diagnostic, never a criterion (S2A-R-103: a reflow moves the row, a repeated line moves only the offset). Every
+    round trip returns to the same (block, offset, text), else ANCHOR_LOST; every edit leaves it as it was, also while
+    events commit, else ANCHOR_MOVED. An anchor without a block id or an offset is OBSERVATION_INVALID. Observed, not
+    vacuous: each view needs a round trip and at least one edit needs committed >= 1 (ANCHOR_UNOBSERVED)."""
     return _guarded(_anchor_clause, facts)
 
 
@@ -208,7 +286,8 @@ def _anchor_clause(facts):
         if trip.get('view') not in VIEWS:
             raise ValueError(f'round trip {index}: view')
         if _anchor(trip['before']) != _anchor(trip['after']):
-            return result('FAIL', 'ANCHOR_LOST', view=trip['view'], round_trip=index)
+            return result('FAIL', 'ANCHOR_LOST', view=trip['view'], round_trip=index,
+                          rows=[trip['before'].get('row'), trip['after'].get('row')])
     for view in VIEWS:
         if not any(t['view'] == view for t in trips):
             return result('FAIL', 'ANCHOR_UNOBSERVED', what='round_trip', view=view)
@@ -216,7 +295,8 @@ def _anchor_clause(facts):
         if not _int(edit.get('committed')) or edit['committed'] < 0:
             raise ValueError(f'edit {index}: committed')
         if _anchor(edit['before']) != _anchor(edit['after']):
-            return result('FAIL', 'ANCHOR_MOVED', edit=index, committed=edit['committed'])
+            return result('FAIL', 'ANCHOR_MOVED', edit=index, committed=edit['committed'],
+                          rows=[edit['before'].get('row'), edit['after'].get('row')])
     if not any(e['committed'] >= 1 for e in edits):
         return result('FAIL', 'ANCHOR_UNOBSERVED', what='edit while events commit')
     return result('PASS', round_trips=len(trips), edits=len(edits))
@@ -231,10 +311,14 @@ def cache_clause(facts: dict) -> dict:
     Pages (kind descriptors or body): at no instant more than 2 in flight, each from its request start to its body end
     (an unended page stays in flight), CACHE_IN_FLIGHT; a body page's range is bounded and <= 256 KiB, as are its bytes,
     CACHE_PAGE_BYTES; a descriptor page's limit is 1-500 and its items <= limit, CACHE_PAGE_LIMIT. Attach to the first
-    stable screen (requests that start in [attach.start, attach.stable]): at most one getRun, at most 1000 descriptors,
-    at most 4 MiB of body pages, else ATTACH_READS; an SSE frame of seq <= head_seq that carries a body is a replay of
-    a body, INITIAL_REPLAY. No body page at all is CACHE_UNOBSERVED. The retained descriptors and body bytes are not
-    observable from outside the TUI: the debug half's (Q5 (ii)), with the release RSS as corroboration (Q5 (iii))."""
+    stable screen (requests that start in [attach.start, attach.stable], both instants included) reads in all at most
+    one getRun, at most 1000 descriptors and at most 4 MiB of body pages, else ATTACH_READS: Q6 as S2A-R-104 states it,
+    a budget of reads over that interval, so a page read again after an eviction counts again (a first screen needs
+    no eviction). An SSE frame of seq <= head_seq that carries a body is a replay of a body, INITIAL_REPLAY. head_seq is
+    the getRun watermark, an integer >= 0, and every frame's seq an integer >= 1 (events' AUTOINCREMENT), else
+    OBSERVATION_INVALID (S2A-R-105). No body page at all is CACHE_UNOBSERVED. The retained descriptors and body bytes
+    (the peak after evictions) are not observable from outside the TUI: the debug half's (Q5 (ii)), with the release
+    RSS as corroboration (Q5 (iii))."""
     return _guarded(_cache_clause, facts)
 
 
@@ -243,8 +327,8 @@ def _cache_clause(facts):
     if not isinstance(requests, list) or not isinstance(frames, list):
         raise TypeError('requests and sse_frames: lists')
     if any(not _int(attach.get(k)) for k in ('start_mono_ns', 'stable_mono_ns', 'head_seq')) \
-            or attach['stable_mono_ns'] < attach['start_mono_ns']:
-        raise ValueError('attach: start_mono_ns <= stable_mono_ns, head_seq')
+            or attach['stable_mono_ns'] < attach['start_mono_ns'] or attach['head_seq'] < 0:
+        raise ValueError('attach: start_mono_ns <= stable_mono_ns, head_seq >= 0 (the getRun watermark)')
     pages = []
     for index, r in enumerate(requests):
         if not isinstance(r, dict) or r.get('kind') not in REQUEST_KINDS or not _int(r.get('start_mono_ns')) \
@@ -289,7 +373,7 @@ def _cache_clause(facts):
             return result('FAIL', 'ATTACH_READS', what=what, read=reads[what], limit=limit)
     replayed = []
     for index, f in enumerate(frames):
-        if not isinstance(f, dict) or not _int(f.get('seq')) or not _int(f.get('body_bytes')) or f['body_bytes'] < 0:
+        if not isinstance(f, dict) or not _int(f.get('seq')) or f['seq'] < 1 or not _int(f.get('body_bytes')) or f['body_bytes'] < 0:
             return result('FAIL', 'OBSERVATION_INVALID', error=f'sse frame {index} malformed')
         if f['seq'] <= attach['head_seq'] and f['body_bytes'] > 0:
             replayed.append(f)
@@ -301,46 +385,62 @@ def _cache_clause(facts):
 
 # -- P11: writer-busy detach -----------------------------------------------------------------------------------------
 def detach_clause(samples: list[dict], clocks: dict) -> dict:
-    """The done_when "writer忙时脱离≤1s" reference samples (lead ruling Q11), each {enter_mono_ns (the Enter on 脱离),
-    exit_mono_ns (the TUI's exit), restore_mono_ns (the outer screen's ESC[?1049l), lock {held_from_mono_ns,
-    held_until_mono_ns} (the lock poller's contiguous span of the host's write lock), send_input {start_mono_ns,
-    response_mono_ns or null}, commands [the command names the TUI sent during the sample]}. `clocks`: the clock
-    identity of every source of these times ('driver' and the others), all equal, else CLOCK_IDENTITY.
+    """The done_when "writer忙时脱离≤1s" reference samples (lead ruling Q11), each {id (the sample's own), tui {pid,
+    start_time} (the fresh TUI of this sample), enter_mono_ns (the Enter on 脱离), exit_mono_ns (the TUI's exit),
+    restore_mono_ns (the outer screen's ESC[?1049l), lock {held_from_mono_ns, held_until_mono_ns} (the lock poller's
+    contiguous span of the host's write lock), send_input {command_id, start_mono_ns, response_mono_ns or null} (the
+    logical SendInput: its command id, its first request's start, its first response), commands [{name, command_id}]
+    (every command request the TUI sent during the sample, transport retries included)}. `clocks`: the clock identity
+    of every source of these times: 'driver', 'proxy' and 'lock_poller' each present, and every entry (the 'agent' too
+    when the round has one) equal, else CLOCK_IDENTITY (S2A-R-106).
 
-    The end is the later of exit and restore. Busy proof, else OBSERVATION_INVALID (FAIL; never skipped or retried
-    over): the lock held from at or before the Enter to at or after the end, and the SendInput started at or before
-    the Enter and not answered by then. Its commands are exactly that SendInput, else DETACH_COMMAND (a PauseRun or
-    CancelRun from a detach fails). Each sample's end - Enter <= 1 s (inclusive), else DETACH_LATENCY. Exactly
-    DETACH_SAMPLES samples, else DETACH_SAMPLE_COUNT. A reference sample of the release run only: a debug run is never
-    judged against the 1 s (done_when "普通debug不以1s抖动判失败")."""
+    A sample without its id or a valid tui identity, or with a malformed time or command, is SAMPLE_INVALID. Distinct
+    observations (S2A-R-107): a sample whose id or TUI identity an earlier sample has is DETACH_SAMPLE_DUPLICATE and is
+    not counted. Both end points come after the Enter (exit > enter and restore > enter), else CLOCK_ORDER; the end is
+    the later of the two. Busy proof, else OBSERVATION_INVALID (FAIL; never skipped or retried over): the lock held from
+    at or before the Enter to at or after the end, and the SendInput started at or before the Enter and not answered by
+    then. Its commands are one logical command, that SendInput (strict reading 3 as the lead refined it: requests of
+    one command id count once, so a transport retry is no second command; a second command id or another command,
+    PauseRun or CancelRun, fails), else DETACH_COMMAND. Each sample's end - Enter <= 1 s (inclusive), else
+    DETACH_LATENCY. Exactly DETACH_SAMPLES samples, else DETACH_SAMPLE_COUNT. A reference sample of the release run
+    only: a debug run is never judged against the 1 s (done_when "普通debug不以1s抖动判失败")."""
     return _guarded(_detach_clause, samples, clocks)
 
 
 def _detach_clause(samples, clocks):
-    if not isinstance(clocks, dict) or _clock(clocks.get('driver')) is None \
+    if not isinstance(clocks, dict) or any(_clock(clocks.get(source)) is None for source in DETACH_CLOCK_SOURCES) \
             or any(_clock(c) != _clock(clocks['driver']) for c in clocks.values()):
-        return result('FAIL', 'CLOCK_IDENTITY')
+        return result('FAIL', 'CLOCK_IDENTITY', required=list(DETACH_CLOCK_SOURCES))
     if not isinstance(samples, list):
         raise TypeError('samples: a list')
-    durations = []
+    durations, ids, tuis = [], {}, {}
     for index, s in enumerate(samples):
-        if not isinstance(s, dict) or any(not _int(s.get(k)) for k in ('enter_mono_ns', 'exit_mono_ns', 'restore_mono_ns')) \
-                or not isinstance(s.get('commands'), list):
+        if not isinstance(s, dict) or not _text(s.get('id')) or _identity(s.get('tui')) is None \
+                or any(not _int(s.get(k)) for k in ('enter_mono_ns', 'exit_mono_ns', 'restore_mono_ns')) \
+                or not isinstance(s.get('commands'), list) \
+                or any(not isinstance(c, dict) or not _text(c.get('name')) or not _text(c.get('command_id')) for c in s['commands']):
             return result('FAIL', 'SAMPLE_INVALID', sample=index)
+        tui = _identity(s['tui'])
+        for same, seen, key in (('id', ids, s['id']), ('tui', tuis, tui)):
+            if key in seen:
+                return result('FAIL', 'DETACH_SAMPLE_DUPLICATE', sample=index, of=seen[key], same=same)
+        ids[s['id']], tuis[tui] = index, index
         enter = s['enter_mono_ns']
-        end = max(s['exit_mono_ns'], s['restore_mono_ns'])
-        if end < enter:
+        if s['exit_mono_ns'] <= enter or s['restore_mono_ns'] <= enter:
             return result('FAIL', 'CLOCK_ORDER', sample=index)
+        end = max(s['exit_mono_ns'], s['restore_mono_ns'])
         lock, send = s.get('lock'), s.get('send_input')
         if not isinstance(lock, dict) or not _int(lock.get('held_from_mono_ns')) or not _int(lock.get('held_until_mono_ns')) \
                 or not (lock['held_from_mono_ns'] <= enter and lock['held_until_mono_ns'] >= end):
             return result('FAIL', 'OBSERVATION_INVALID', sample=index, busy='lock not held across the sample')
-        if not isinstance(send, dict) or not _int(send.get('start_mono_ns')) \
+        if not isinstance(send, dict) or not _text(send.get('command_id')) or not _int(send.get('start_mono_ns')) \
                 or not (send.get('response_mono_ns') is None or _int(send['response_mono_ns'])) \
                 or not (send['start_mono_ns'] <= enter and (send['response_mono_ns'] is None or send['response_mono_ns'] > enter)):
             return result('FAIL', 'OBSERVATION_INVALID', sample=index, busy='no SendInput outstanding at the Enter')
-        if tuple(s['commands']) != DETACH_COMMANDS:
-            return result('FAIL', 'DETACH_COMMAND', sample=index, commands=[str(c)[:40] for c in s['commands']][:10])
+        logical = {(c['name'], c['command_id']) for c in s['commands']}
+        if logical != {(DETACH_COMMAND, send['command_id'])}:
+            return result('FAIL', 'DETACH_COMMAND', sample=index,
+                          commands=sorted(f'{n[:40]}:{i[:80]}' for n, i in logical)[:10])
         if end - enter > DETACH_LIMIT_NS:
             return result('FAIL', 'DETACH_LATENCY', sample=index, duration_ns=end - enter, limit_ns=DETACH_LIMIT_NS)
         durations.append(end - enter)
@@ -355,17 +455,23 @@ def start_identity(kind: str, samples: list[dict], readers: dict, clocks: dict) 
     input: the outer timer itself (readers['timer']; it reads both ends on one clock), else START_READER. event: the
     load agent (readers['agent']), whose clock is the driver's: clocks['agent'] and clocks['driver'] both present and
     equal (boot_id, time namespace; derive.evaluate's CLOCK_IDENTITY), else CLOCK_IDENTITY. The renderer
-    (readers['renderer']) is never a start reader (RENDERER_CLOCK). No samples is OBSERVATION_INVALID."""
+    (readers['renderer']) is never a start reader (RENDERER_CLOCK). The timer (the driver), the renderer and the agent
+    (when given; the event kind needs it) are three processes: two of them with one (pid, start_time) is ROLE_IDENTITY
+    (S2A-R-101). No samples is OBSERVATION_INVALID."""
     return _guarded(_start_identity, kind, samples, readers, clocks)
 
 
 def _start_identity(kind, samples, readers, clocks):
     if kind not in START_KINDS:
         return result('FAIL', 'KIND_UNKNOWN', kind=str(kind)[:80])
-    timer, renderer = _identity(readers.get('timer')), _identity(readers.get('renderer'))
-    expected = timer if kind == 'input' else _identity(readers.get('agent'))
+    roles = {role: _identity(readers.get(role)) for role in START_ROLES}
+    timer, renderer = roles['timer'], roles['renderer']
+    expected = timer if kind == 'input' else roles['agent']
     if timer is None or renderer is None or expected is None:
         return result('FAIL', 'OBSERVATION_INVALID', error='timer, renderer and (event) agent identities required')
+    for a, b in itertools.combinations([role for role in START_ROLES if roles[role] is not None], 2):
+        if roles[a] == roles[b]:
+            return result('FAIL', 'ROLE_IDENTITY', roles=[a, b], identity=list(roles[a]))
     if kind == 'event' and (_clock(clocks.get('agent')) is None or _clock(clocks['agent']) != _clock(clocks.get('driver'))):
         return result('FAIL', 'CLOCK_IDENTITY', kind=kind)
     if not isinstance(samples, list) or not samples:
@@ -397,10 +503,14 @@ def record_problems(record) -> list[str]:
     TUI_CLAUSES, each a decision (derive.result: status PASS with no reason, or FAIL/NOT_RUN with a reason; a clause
     not yet delivered is NOT_RUN with its reason); detach: a decision (done_when, never a test row); identities: timer,
     renderer and host, each {pid, start_time} or null; clocks: name -> {boot_id, time_ns} or null, 'driver' included;
-    seconds: step -> non-negative number; failures: a list of strings."""
+    seconds: step -> finite non-negative number; failures: a list of strings. No NaN or infinity anywhere in it
+    (S2A-R-109: Python's json writes and reads them, strict JSON has none)."""
     if not isinstance(record, dict):
         return ['record: a JSON object']
     problems = []
+    where = _nonfinite(record)
+    if where:
+        problems.append(f'non-finite number at {where[:200]}')
     if sorted(record) != sorted(RECORD_KEYS):
         problems.append(f'keys: exactly {list(RECORD_KEYS)}')
     if not isinstance(record.get('gate'), bool) or record.get('mode') not in ('gate', 'component') \
@@ -424,8 +534,8 @@ def record_problems(record) -> list[str]:
         problems.append('clocks: name -> {boot_id, time_ns} or null, driver included')
     seconds = record.get('seconds')
     if not isinstance(seconds, dict) or any(not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, (int, float))
-                                            or v < 0 for k, v in seconds.items()):
-        problems.append('seconds: step -> non-negative number')
+                                            or not math.isfinite(v) or v < 0 for k, v in seconds.items()):
+        problems.append('seconds: step -> finite non-negative number')
     failures = record.get('failures')
     if not isinstance(failures, list) or any(not isinstance(f, str) for f in failures):
         problems.append('failures: a list of strings')
