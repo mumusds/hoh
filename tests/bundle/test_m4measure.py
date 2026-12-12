@@ -718,6 +718,39 @@ class Exclusive(unittest.TestCase):
         self.assertGreaterEqual(released-cleanup['finished']['mono'],delay,'the seam did not delay the guardian\'s release')
         self.assertLessEqual(released,rec['released']['closed_mono'],'the wrapper closed its copies before the guardian')
         self.assertLessEqual(rec['released']['closed_mono'],returned)
+    def test_low18_r400_a_change_after_the_final_verdict_is_said_on_stderr(self):
+        # C5FIX3-R-400 (M15): Run.run() says on stderr that a declared user manager changed after the final verdict and
+        # that the verdict stands (ADR-042 decision 4b item 22); nothing tested that line. Test-only seam: the guardian
+        # starts from a shim package whose Guardian.rebind reports a change once the final verdict exists.
+        shim=self.dir/'shim';shim.mkdir();change='low18: invocation_id changed since admission'
+        (shim/'__main__.py').write_text(
+            f'import runpy,sys\nsys.path.insert(0,{str(PKG)!r})\nimport guardian\n'
+            f'def rebind(self):\n    return [{change!r}] if self.final_verdict is not None else []\n'
+            f'guardian.Guardian.rebind=rebind\nrunpy.run_path({str(PKG)!r},run_name="__main__")\n')
+        launcher=(f'import runpy,sys\nfrom pathlib import Path\nsys.path.insert(0,{str(PKG)!r})\nimport wrapper\n'
+                  f'wrapper.PKG=Path({str(shim)!r})\nsys.argv=[{str(PKG)!r},*sys.argv[1:]]\n'
+                  f'runpy.run_path({str(PKG)!r},run_name="__main__")\n')
+        work=f'{sys.executable} {PKG} teardown --group release && {sys.executable} {PKG} verdict --final'
+        r=subprocess.run([sys.executable,'-c',launcher,'exclusive','--fixture-locks',str(self.locks),'--wait-cap','2',
+                          '--out',str(self.out),'--','bash','-c',work],capture_output=True,text=True,timeout=120)
+        rec=self.record()
+        self.assertEqual(rec['cleanup']['declared_rebind'],{'changes':[change],'verdict':'frozen'},(rec['cleanup'],r.stderr))
+        self.assertIn('a declared user manager changed after the final verdict',r.stderr)
+        self.assertIn(change,r.stderr)
+    def test_low18_r1_006_the_wrapper_hands_its_guardian_the_protected_paths(self):
+        # M4T03R1-006: the guardian refuses a root on the paths the wrapper names in its hello: the checkout, --out, the
+        # evidence directory and (formal or feasibility) the fixture root.
+        ev=self.dir/'evidence';ev.mkdir();(ev/'keep').write_text('evidence')
+        rc,err=self.dir/'register.rc',self.dir/'register.err'
+        item=json.dumps({'kind':'root','path':str(ev),'group':'release'})
+        work=f'{sys.executable} {PKG} register {shlex.quote(item)} 2> {err}; echo $? > {rc}'
+        self.wrap('bash','-c',work,env=dict(os.environ,HOH_EVIDENCE_DIR=str(ev)))
+        self.assertEqual(rc.read_text().strip(),'1',err.read_text())
+        self.assertIn('protected',err.read_text())
+        self.assertTrue((ev/'keep').is_file(),'the evidence directory was removed')
+        hello=json.loads((self.out/'guardian/manifest.json').read_text())['hello']
+        self.assertEqual({k:Path(v) for k,v in hello['protected_paths'].items()},
+                         {'checkout':ROOT.resolve(),'out':self.out.resolve(),'evidence':ev.resolve()},hello['protected_paths'])
     def test_a_child_forked_during_the_kill_grace_by_a_leader_that_then_exits_is_ended(self):
         # M4T03A-300: the leader ignores the cleanup's SIGTERM, forks a child that ignores it too, and exits inside the
         # grace; only the wrapper is SIGKILLed. The guardian's proof covers the child before the locks go.
@@ -794,17 +827,19 @@ class Exclusive(unittest.TestCase):
         self.assertIn('unregistered_workload',rec['cleanup']['verdict']['classes'])
         self.assertEqual((r.returncode,rec['result'],rec['reason']),(78,'SKIPPED','MEASUREMENT_NOISE'),r.stderr)
         self.assertIn('MEASUREMENT_NOISE',r.stderr);self.assertTrue(rec['proof_ok'])
-    def test_a_descendant_moved_into_a_self_made_sibling_cgroup_is_unregistered_load_78(self):
-        # M4T03A-502: the same user can move a child of the workload into a cgroup it made beside the work scope; the
-        # cleanup cannot see it (a residual without privilege), so the noise verdict counts it as unregistered load and
-        # the measurement is skipped 78, never passed.
-        cpu=sorted(os.sched_getaffinity(0))[0];info=self.dir/'moved.json'
+    def t502(self,fault=False):
+        """The M4T03A-502 case's workload: a child moved into a cgroup it made beside the work scope; `fault` ends it
+        with exit 3 right after the mkdir. The cgroup's path is written before the mkdir (LEAK-T502-CGROUP)."""
+        cpu=sorted(os.sched_getaffinity(0))[0];info=self.dir/'moved.json';planned=self.dir/'sibling.json'
         code=('import json,os,subprocess,sys,time\n'
               'cg=open("/proc/self/cgroup").read().split("::",1)[1].strip()\n'
               f'sib=os.path.join("/sys/fs/cgroup"+os.path.dirname(cg),"hoh-m4-t502-{os.getpid()}-{time.monotonic_ns()}")\n'
+              f'open("{planned}.part","w").write(json.dumps({{"dir":sib}}));os.rename("{planned}.part","{planned}")\n'
+              'os.mkdir(sib)\n'
+              +('sys.exit(3)\n' if fault else '')+
               f'p=subprocess.Popen([sys.executable,"-c","import os\\nos.sched_setaffinity(0,{{{cpu}}})\\nwhile True:pass"],'
               'stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n'
-              'os.mkdir(sib);open(os.path.join(sib,"cgroup.procs"),"w").write(str(p.pid))\n'
+              'open(os.path.join(sib,"cgroup.procs"),"w").write(str(p.pid))\n'
               'start=open(f"/proc/{p.pid}/stat").read().rsplit(")",1)[1].split()[19]\n'
               f'open("{info}.part","w").write(json.dumps({{"pid":p.pid,"start":start,"dir":sib}}));os.rename("{info}.part","{info}")\n'
               'time.sleep(6)\n')
@@ -816,6 +851,22 @@ class Exclusive(unittest.TestCase):
             wait_for(lambda:(Path(m['dir'])/'cgroup.events').read_text().find('populated 0')>=0,10,'the sibling is empty')
             os.rmdir(m['dir'])
         self.addCleanup(cleanup)
+        return cpu,code,info,planned,cleanup
+    def test_low18_leak_t502_a_case_that_fails_midway_removes_its_sibling_cgroup(self):
+        # LEAK-T502-CGROUP: the case's cleanup knew the sibling cgroup only from the file written after the move, so a
+        # workload that failed between the mkdir and that file (or a run that timed out there) left an empty
+        # hoh-m4-t502-* cgroup in the user manager's slice (2026-12-04). Its path is written before the mkdir and the
+        # cleanup removes it on every path.
+        cpu,code,_info,planned,cleanup=self.t502(fault=True)
+        self.wrap(sys.executable,'-c',code,extra=['--cpus',str(cpu)])
+        sib=Path(json.loads(planned.read_text())['dir'])
+        cleanup()
+        self.assertFalse(sib.exists(),f'the sibling cgroup {sib} was left behind')
+    def test_a_descendant_moved_into_a_self_made_sibling_cgroup_is_unregistered_load_78(self):
+        # M4T03A-502: the same user can move a child of the workload into a cgroup it made beside the work scope; the
+        # cleanup cannot see it (a residual without privilege), so the noise verdict counts it as unregistered load and
+        # the measurement is skipped 78, never passed.
+        cpu,code,info,_planned,_cleanup=self.t502()
         r=self.wrap(sys.executable,'-c',code,extra=['--cpus',str(cpu)])
         moved=json.loads(info.read_text());rec=self.record()
         self.assertTrue(rec['proof_ok'],rec)
@@ -4012,6 +4063,19 @@ class C5Fix3UserManager(unittest.TestCase):
                 self.assertEqual((v['status'],v['classes'],src),('NOISE',['declared_identity_changed'],
                                                                  'wrapper: noise-samples.jsonl'),v)
                 self.assertEqual(rebind['verdict'],'judged',rebind);self.assertTrue(rebind['changes'],rebind)
+    def test_low18_r451_a_binding_read_that_raises_voids_the_run_at_verdict_final(self):
+        # C5FIX3-R-451 (R3-M10): Guardian.rebind goes through admission.reread, so a read that raises something other
+        # than a DeclaredError is a reason (fail closed) and never escapes handle() (the serve loop catches only OSError
+        # and ValueError, so the guardian would end).
+        from unittest.mock import patch
+        b=self.bound();g,d=self.final_guardian(b)
+        def broken(unit):raise RuntimeError('bus closed (low18)')
+        with patch.object(admission,'manager_answer',side_effect=broken), \
+             patch.object(admission,'manager_process',side_effect=self.process()):
+            reply=g.handle({'op':'verdict','final':True},[])
+        self.assertTrue(reply['ok'],reply)
+        self.assertEqual((reply['verdict']['status'],reply['verdict']['classes']),('NOISE',['declared_identity_changed']),reply)
+        self.assertIn('RuntimeError',' '.join(g.declared_changes),g.declared_changes)
     def test_c5fix3_r302_the_manager_is_asked_with_the_users_runtime_dir(self):
         # A-302: `systemctl --user` finds the user manager's bus through XDG_RUNTIME_DIR; without it (a minimal
         # environment) the question failed. manager_answer defaults it like wrapper.real_manager_env.
@@ -4072,7 +4136,8 @@ class C5Fix3UserManager(unittest.TestCase):
         valid={'old_schema_producer':reference.pin_values(),'fixture':'a'*64,'fixture_root':'/fixture',
                'phase_limits':{'fixture_verify':600}}
         self.assertEqual(reference.fixture_missing(valid),[])
-        for bad in ('A'*64,'aB'*32,'a'*63,'g'*64):
+        # C5FIX3-R-451 (R3-M9): 65 hex digits too, so a prefix match (re.match for re.fullmatch) is caught.
+        for bad in ('A'*64,'aB'*32,'a'*63,'g'*64,'a'*65):
             with self.subTest(fixture=bad):
                 self.assertEqual(reference.fixture_missing(dict(valid,fixture=bad)),['fixture'])
 
@@ -4296,6 +4361,43 @@ def cmd_release(a):
         self.assertEqual((row['status'],row['test_id']),('FAIL','TEST-064-01'))
         detail=json.loads(row['detail'])
         self.assertEqual((detail['reason'],detail['phase'],detail['cause']),('PHASE_FAILED','backfill','BACKFILL_FACILITY'))
+
+    def test_low18_r1_007_a_phase_timeout_makes_the_dispatcher_record_every_later_phase_timeout_earlier(self):
+        # M4T03R1-007: cargo-tests.sh's PHASE_TIMEOUT_EARLIER branch (it reads the failed phase's record) had no test;
+        # m4measure.rs covers the guardian's refusal only. release_build is a stub that outlives its 1 s limit; the later
+        # phases are recorded by the dispatcher itself (their phase files), never started.
+        d,product,ev,env,frozen,ref=self.fixture()
+        ref['phase_limits']=dict(ref['phase_limits'],release_build=1);frozen.write_text(json.dumps({'m4_reference':ref}))
+        main=product/'m4measure/__main__.py'
+        source=main.read_text()
+        self.assertIn('def cmd_release(',source)
+        stub='''
+_real_release = cmd_release
+def cmd_release(a):
+    if a.phase == 'release_build':
+        import time
+        time.sleep(30)
+        return 0
+    if a.phase in ('fixture_verify', 'backfill', 'measure'):
+        Path(os.environ['HOH_EVIDENCE_DIR'], 'wrong-start-' + a.phase).write_text('started')
+        return 0
+    return _real_release(a)
+'''
+        main.write_text(source.replace("if __name__ == '__main__':",stub+"\nif __name__ == '__main__':"))
+        ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls)
+        p=subprocess.run(CLI+['exclusive','--fixture-locks',str(d/'locks'),'--out',str(d/'wrapper'),
+                         '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
+                         env=env,capture_output=True,text=True,timeout=120)
+        self.assertEqual(p.returncode,1,p.stdout+p.stderr)
+        records={r['phase']:r for r in json.loads((ev/'m4-measurements.json').read_text())['phases']}
+        self.assertEqual((records['release_build']['status'],records['release_build']['reason']),('FAIL','PHASE_TIMEOUT'),
+                         records['release_build'])
+        for phase in ('fixture_verify','backfill','measure'):
+            self.assertFalse((ev/('wrong-start-'+phase)).exists(),phase)
+            self.assertEqual((records[phase]['status'],records[phase]['reason'],records[phase].get('cause_phase')),
+                             ('not_executed','PHASE_TIMEOUT_EARLIER','release_build'),records[phase])
+            written=json.loads((ev/'m4/phases'/(phase+'.json')).read_text())
+            self.assertEqual((written['status'],written['reason']),('not_executed','PHASE_TIMEOUT_EARLIER'),written)
 
 class SampleEvaluation(unittest.TestCase):
     def test_thresholds_completeness_pending_and_self_report(self):
@@ -10554,5 +10656,156 @@ class T10S1ControlObjects(unittest.TestCase):
                 self.assertEqual(claim['expected'],{'seq':10,'sha256':None},(kind,how))
                 self.assertEqual(claim['actual'],sha,(kind,how))
                 self.assertEqual([o['artifact_id'] for o in facts['control']['objects']],[artifact],(kind,how))
+
+class Low18(unittest.TestCase):
+    """M4 low package 18 (P-A10b-1, P-A10b-2): the R1 group-teardown lows and the C5 tool residuals."""
+    def manifest(self):
+        m=lifecycle.Manifest({});self.addCleanup(m.close);return m
+
+    def guardian(self):
+        import guardian
+        d=tmpdir(self);(d/'state').mkdir();g=guardian.Guardian(d/'state',d/'sock')
+        g.hello={'exec_id':'low18','deadlines':{'work_mono':time.monotonic()+10,'cleanup_mono':time.monotonic()+30,
+                  'segment_deadline_mono':time.monotonic()+20},'declared_cgroups':[]}
+        g.manifest=lifecycle.Manifest({});g.sample_start=time.monotonic()
+        self.addCleanup(g.manifest.close)
+        return g
+
+    def test_low18_r1_004_a_row_keeps_the_group_of_its_first_registration(self):
+        # M4T03R1-004: re-registering a scope registered without a group (same name and cgroup) with group=release moved
+        # it into the release group, its role with it, past group_snapshot's alias check: a teardown would then stop the
+        # work scope. The reverse let a release row's fields change while it kept its group. A row's group is the one of
+        # its first registration.
+        m=self.manifest();cg=lifecycle.cgroup_of(os.getpid())
+        m.register({'kind':'scope','name':'hoh-m4-work-x.scope','cgroup':cg,'role':'work'})
+        with self.assertRaisesRegex(ValueError,'group'):
+            m.register({'kind':'scope','name':'hoh-m4-work-x.scope','cgroup':cg,'role':'outer','group':'release'})
+        self.assertEqual((m.scopes[0].get('group'),m.scopes[0]['role']),(None,'work'),m.scopes)
+        self.assertEqual(m.group_snapshot('release').scopes,[])
+        m.register({'kind':'scope','name':'hoh-m4-manager-y.scope','role':'outer','group':'release'})
+        with self.assertRaisesRegex(ValueError,'group'):
+            m.register({'kind':'scope','name':'hoh-m4-manager-y.scope','cgroup':cg,'role':'work'})
+        y=next(s for s in m.scopes if s['name']=='hoh-m4-manager-y.scope')
+        self.assertEqual((y['group'],y['role'],y['cgroup']),('release','outer',None),y)
+        # The intent and then its cgroup, both in the release group: the legal two-step registration stays.
+        m.register({'kind':'scope','name':'hoh-m4-manager-y.scope','cgroup':cg,'role':'outer','group':'release'})
+        self.assertEqual((y['group'],y['cgroup']),('release',lifecycle.cgroup_path(cg)),y)
+
+    def test_low18_r1_005_an_exception_after_the_group_stop_still_ends_the_teardown(self):
+        # M4T03R1-005: an exception after the group stop (here the snapshot's describe()) escaped the worker before
+        # teardown_proof was set, so `teardown` polled until the segment deadline and the failure read as a timeout.
+        from unittest.mock import patch
+        g=self.guardian()
+        def broken(self):raise RuntimeError('describe failed (low18)')
+        with patch.object(lifecycle.Manifest,'describe',broken):
+            self.assertTrue(g.handle({'op':'teardown','group':'release'},[])['ok'])
+            g.teardown_thread.join(5)
+        self.assertFalse(g.teardown_thread.is_alive())
+        status=g.handle({'op':'teardown_status'},[])
+        self.assertTrue(status['done'],status)
+        proof=status['proof']
+        self.assertEqual((proof['ok'],proof.get('reason')),(False,'TEARDOWN_WORKER_ERROR'),proof)
+        self.assertIn('describe failed (low18)',' '.join(proof.get('problems',[])),proof)
+        self.assertEqual(proof.get('exec_id'),'low18',proof)
+        disk=json.loads((g.state/'teardown.json').read_text())
+        self.assertEqual((disk['ok'],disk['reason']),(False,'TEARDOWN_WORKER_ERROR'),disk)
+
+    def protected(self):
+        base=tmpdir(self).resolve()
+        paths={'checkout':base/'checkout','out':base/'out','evidence':base/'evidence','fixture_root':base/'fixture'}
+        for p in paths.values():(p/'keep').mkdir(parents=True)
+        return base,paths
+
+    def test_low18_r1_006_a_root_on_a_protected_path_is_never_registered_nor_removed(self):
+        # M4T03R1-006: a registered root was rmtree'd without a look at the fixture root, the evidence directory, the
+        # wrapper's --out or the checkout. A root that is one of them or holds one is refused; so is one inside the
+        # fixture root, the evidence directory or --out. A root inside the checkout (its target/ scratch) stays legal.
+        base,paths=self.protected()
+        m=self.manifest();m.protected_paths={k:str(v) for k,v in paths.items()}
+        refused=[base,*paths.values(),paths['out']/'keep',paths['evidence']/'keep',paths['fixture_root']/'keep']
+        for root in refused:
+            with self.subTest(root=str(root)):
+                with self.assertRaisesRegex(ValueError,'protected'):
+                    m.register({'kind':'root','path':str(root),'group':'release'})
+        self.assertEqual(m.roots,[])
+        legal=paths['checkout']/'target'/'m4-low18';legal.mkdir(parents=True)
+        m.register({'kind':'root','path':str(legal),'group':'release'})
+        # A row that reached a manifest some other way (an older persisted one) is never removed either.
+        m.roots.append({'path':str(paths['fixture_root']/'keep'),'group':'release'})
+        snapshot=m.group_snapshot('release');self.addCleanup(snapshot.close)
+        proof=snapshot.group_teardown(time.monotonic()+10)
+        rows={r['path']:r['result'] for r in proof['steps']['roots']}
+        self.assertTrue(rows[str(paths['fixture_root']/'keep')].startswith('refused'),rows)
+        self.assertEqual(rows[str(legal)],'removed',rows)
+        self.assertFalse(proof['ok'],proof)
+        self.assertTrue((paths['fixture_root']/'keep').is_dir())
+        self.assertFalse(legal.exists())
+        # The full cleanup and a manifest restored from its description keep the same paths.
+        restored=lifecycle.Manifest.restore({},m.describe());self.addCleanup(restored.close)
+        self.assertEqual(restored.protected_paths,m.protected_paths)
+        restored.roots=[{'path':str(paths['evidence']/'keep')}]
+        proof=restored.cleanup(time.monotonic()+10)
+        self.assertTrue(proof['steps']['roots'][0]['result'].startswith('refused'),proof['steps']['roots'])
+        self.assertFalse(proof['ok'],proof);self.assertTrue((paths['evidence']/'keep').is_dir())
+
+    def test_low18_r1_008_the_teardown_record_has_each_process_and_cgroup_stop_time(self):
+        # M4T03R1-008: only units carried a stop time (stopped_mono); ADR-042 decision 4 step 2 records each object's.
+        # A registered process and the attempt cgroup of the product cancel now carry theirs.
+        from unittest.mock import patch
+        child=subprocess.Popen(['sleep','60']);self.addCleanup(child.wait);self.addCleanup(lambda:child.poll() is None and child.kill())
+        m=self.manifest()
+        m.processes.append({'pid':child.pid,'start':locks.start_time(child.pid),'role':'outer-scope-main',
+                            'fd':os.pidfd_open(child.pid),'group':'release'})
+        m.cgroups.append({'path':'/hoh-m4-low18-attempt','dev':1,'ino':1,'role':'attempt','group':'release'})
+        killed=set()
+        def fake_state(path,ident):return 'empty' if path in killed else 'populated'
+        def fake_kill(path,ident):killed.add(path);return 'killed'
+        before=time.monotonic()
+        with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle,'cgroup_kill',fake_kill):
+            proof=m.group_teardown(time.monotonic()+10)
+        after=time.monotonic()
+        self.assertTrue(proof['ok'],proof)
+        procs=proof['steps']['processes'];cancel=proof['steps']['product_cancel']['cgroups']
+        self.assertEqual([r['result'] for r in procs],['ended'],procs)
+        for row in procs+cancel:
+            self.assertIsInstance(row.get('ended_mono'),float,row)
+            self.assertTrue(before<=row['ended_mono']<=after,(before,row,after))
+
+    def test_low18_r1_106_an_unwrapped_start_never_joins_an_old_execution_marker(self):
+        # M4T03R1-106: without HOH_M4_EXEC_ID, `begin` (the execution's start in cargo-tests.sh) took the exec_id of the
+        # .m4-run.json an earlier execution left in the evidence directory. The start refuses that marker; this
+        # execution's own writers still meet at the marker its start wrote (the parallel rendezvous).
+        import collect
+        from unittest.mock import patch
+        ev=tmpdir(self)
+        env={k:v for k,v in os.environ.items() if k not in ('HOH_M4_EXEC_ID','HOH_M4_LOCKS','HOH_M4_GUARDIAN','HOH_M4_OUT')}
+        env.update(HOH_EVIDENCE_DIR=str(ev),PYTHONDONTWRITEBYTECODE='1')
+        first=subprocess.run(CLI+['begin'],env=env,capture_output=True,text=True,timeout=30)
+        self.assertEqual(first.returncode,0,first.stderr)
+        run=json.loads((ev/'.m4-run.json').read_text())
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if k!='HOH_M4_EXEC_ID'},clear=True):
+            self.assertEqual(collect.begin(ev),run,'a writer of the same execution joins its marker')
+        again=subprocess.run(CLI+['begin'],env=env,capture_output=True,text=True,timeout=30)
+        self.assertEqual(again.returncode,1,again.stdout+again.stderr)
+        self.assertIn('old execution',again.stderr)
+        self.assertEqual(json.loads((ev/'.m4-run.json').read_text()),run)
+
+    def test_low18_r1_107_p95_is_the_9500th_of_10000_sorted_latencies(self):
+        # M4T03R1-107: every p95 test used one latency for all samples, so an index off by one (9500 for 9499) passed.
+        # 500 samples over the bound keep p95 at the bound (PASS); 501 put it over (FAIL LATENCY).
+        import derive
+        facts={'status':'PASS','committed_seqs':list(range(10000)),'received_seqs':list(range(10000)),
+               'inputs':[{'accepted_seq':n,'queued_seq':n+100,'rejected_seq':n+200} for n in range(100)],
+               'kinds':{'tool':1,'decision':1,'acceptance':1},'clock':{'agent_boot_id':'boot','driver_boot_id':'boot',
+               'agent_time_ns':1,'driver_time_ns':1},'auth':{'valid':200,'missing':403,'wrong':403,'host':403}}
+        def run(slow):
+            lat=lambda n:600_000_000 if n>=10000-slow else 500_000_000  # noqa: E731
+            samples=[{'seq':n,'marker':n,'emit_mono_ns':n*10**9,'receive_mono_ns':n*10**9+lat(n),'latency_ns':lat(n)}
+                     for n in range(10000)]
+            return derive.evaluate('sse_fast',samples,facts)
+        self.assertEqual(run(500),{'status':'PASS'})
+        got=run(501)
+        self.assertEqual((got['status'],got['reason'],got['p95_ns']),('FAIL','LATENCY',600_000_000),got)
+
 
 if __name__=='__main__':unittest.main()
