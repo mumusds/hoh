@@ -362,3 +362,86 @@ record, files}`，`files` 为原始样本文件的证据目录相对路径与 sh
 仍以 100 ms 为粒度，CR-028 的采样率本身如此）。`rss_phase_ticks` 不判「后台索引完成后的稳态」：S2-C 的 idle 窗口须在克隆的
 索引已完成之后开始，由该轮的记录给出。标记、锚点、代理与锁轮询的事实都还没有生产者（S2-B、S2-C、S3-A）；`/proc/locks` 能否
 看到 SQLite 的写锁要在 S3-A 第 B 步先证实，看不到就停下报告（Q11）。
+
+## release TUI 驱动与计数代理（M4-T10 S2-B，`m4_measure tui`、`m4_measure proxy`、`tui_path.py`）
+
+S2-B 只交付驱动、代理、编排侧的读回与登记和它们的组件测试，不关闭任何 AC，不接入 `measure`/`derive`（S2-C、S4）。
+`debug_integration` 多一个测试目标 `crates/hoh-app/tests/m4measure_tui.rs`（含测试内构建 example；整目标一次的秒数见 S2-B
+自测记录 `.hoh-dev/self-tests/m4t10/s2b/`），`measure` 为 0 s。组件测试用 debug `hoh` 与小项目，不是任何门禁证据。
+
+**进程布局（ADR-042 决定 1 的 TUI 行，第 B 步）。** 驱动经 `Private.launcher` 进入自己的字面 scope（启动器 service +
+`hoh-m4-driver-<exec>-<path>-run.scope`，taskset 0-3），持有 PTY master（`O_RDWR|O_NOCTTY|O_CLOEXEC`，slave 以 `O_NOCTTY` 打开），
+并把 TUI 作为自己的子进程启动在 `hoh-m4-tui-<exec>-<n>.scope`（`private.tui_unit`）中：`setsid --ctty --wait systemd-run --user
+--scope … -- taskset -c 0-3 <hoh> attach <run>`，fd 0-2 为 slave。编排侧（`tui_path.py`）的次序：
+
+1. `scope_duty`：TUI scope 按名成为该路径账本的职责（驱动会创建它），在驱动放行之前；
+2. `ready_readback`：驱动写 `D/ready.json`（自身 `{pid, start_time}`、时钟 `{boot_id, time_ns}`、PTY 路径与设备号、代理的
+   就绪记录）之后，`Private.driver_readback` 读回并登记驱动的 scope 与进程；代理须是驱动的子进程、在驱动的 cgroup 中、
+   `Cpus_allowed_list` ⊆ 0-3、start_time 与其自报相同，然后以角色 `tui-proxy` 登记；否则 `DRIVER_IDENTITY_UNREAD`；
+3. 编排者写 `D/release`；驱动在启动 TUI 之前取 `attach.start_mono_ns`，等到第一帧（顶栏、空编辑行、状态行，首个尺寸）与
+   安静的屏幕（`stable_mono_ns`），写 `D/tui.json`；
+4. `tui_readback`：TUI scope 是字面名且在 slice 内，TUI 进程在该 scope 的 cgroup 中（不是驱动的 scope）、是会话首进程、
+   `tty_nr` 等于 slave 的设备号、`tpgid` 等于其进程组且等于 master 的前台进程组、fd 0-2 是 slave、`Cpus_allowed_list` ⊆ 0-3、
+   exe 是被测 `hoh`；不符为 `TUI_IDENTITY_UNREAD`。随后 scope（unit）与进程以角色 `tui` 登记，写 `D/tui-registered.json`，
+   驱动这才发第一个输入。
+
+**闭环输入样本（计划 §4 P1）。** 外层时钟是驱动的 CLOCK_MONOTONIC（`parts::mono_ns`），计时器是驱动的 `(pid, start_time)`
+（整数），renderer 是 TUI 的。每个输入之前先应用已读到的全部输出；`start_mono_ns` 取在 `write()`（调整尺寸时是 TIOCSWINSZ）
+之前；读线程在每次 `read()` 返回后给这块输出打时刻；`visible_mono_ns` 是第一块在 start 之后读到、且应用后屏幕满足该输入谓词
+的输出的时刻。谓词只读屏幕：字符、Ctrl+J、Backspace、Enter 要求编辑行（底行之上一行）**等于** `> ` 加期望草稿的当前行
+（按两次的键显示 `> abb`，虽包含 `> ab` 也不算）；调整尺寸要求新尺寸的一帧（顶栏、编辑行、新底行上的状态行）；翻页要求计划
+给定的转写区顶行等于期望行。下一个输入只在看到之后或该输入的上限（默认 2 s）之后发出；上限内未看到的输入记为 sent 而非
+seen，从不重发：驱动等屏幕安静，从屏幕读回编辑行作为草稿的当前行再继续。输入 ID 为 `<size>/<k>`，第二个尺寸的第一个输入是
+调整尺寸；默认计划按尺寸发 `--inputs N` 个编辑键，单元为输入 `m4in:<u>`、Ctrl+J、`x`、两次 Backspace，再把词删掉（`--submits`
+时以 Enter 提交，草稿唯一）。
+
+**记录。**
+
+| 文件 | 内容 |
+| --- | --- |
+| `D/samples/tui_input-<size>.jsonl` | 每个看到的输入一行：`{kind: input, size, id, start_mono_ns, visible_mono_ns, latency_ns, clock: outer_pty, timer: {pid, start_time}, input, expected}`，即 `judge.terminal_p95` 的样本；未看到的输入不在此文件 |
+| `D/samples/tui_screen-<size>.jsonl` | 屏幕模型（vt100 0.18.1）每次变化一行：读到的时刻、各行文本与尺寸的 sha256、光标、当时在等的输入 ID |
+| `D/result.json` | `ended_by`（`done`、`signal`、`predicate: …`、`error: …`）、`sent`/`seen`（按尺寸的 ID 列表，`terminal_p95` 的 `sent`）、`unseen`（ID、期望行、当时的编辑行）、`clocks.driver`/`clocks.proxy`、`attach`、`tui`、`final_editor`、`teardown`（master 已关、TUI 与代理的退出） |
+| `D/proxy.jsonl` | 代理的日志（下） |
+
+**计数代理（Q5 (i)）。** 代理在 `<project>/.hoh/` 旁绑定 `m4px.sock`，以一次 `renameat2(RENAME_EXCHANGE)` 与 `host.sock` 互换
+名字：TUI 经 `host.json` 的 socket 路径连到代理，代理连到改名后的 host socket，两个方向的字节读到即原样转发（字节透明）。
+每个请求一行：方法、路径、解码后的 query（`limit` 等）、`Range`（`bytes=a-b` 为 `[a, b]`）、`POST /v1/commands` 正文的
+`kind` 与 `command_id`（同一 ID 的传输重试仍记为该 ID）、`start_mono_ns`（含请求第一个字节的那次读）、`headers_mono_ns`
+（响应头完整转发时）、`end_mono_ns`（正文最后一个字节转发给客户端时；被放弃的页面为关闭时刻）与 `ended_by`（`body`、
+`client_close`、`host_close`、`proxy_stop`）、正文字节数（去分块）、JSON 页的 `items` 数；SSE 响应的每个事件一行（seq、转发
+时刻、data 字节、`payload` 下名为 `text` 的字符串字节）。它从不记录头部的值（令牌不读）。SIGTERM、SIGINT、SIGHUP 或启动者
+结束（PR_SET_PDEATHSIG）时停止接受、结束转发，两个名字都还是记录的 inode 时换回，删除自己的 socket，写 `final` 行。
+`tui_path.cache_facts` 把日志转成 `tui_judge.cache_clause` 的事实（`classify`：Run 与 Timeline 的 Event/Timeline 页为
+`descriptors`，`/v1/artifacts/{id}` 为 `body`，`GET /v1/runs/{id}` 为 `run`，`/v1/events` 为 `events`，`POST /v1/commands` 为
+`command`，其余 `other`；在途区间从请求开始到正文结束或关闭）；`command_facts` 按 ID 归并命令（每次尝试从请求开始到响应头），
+供 S3-A 的脱离判定。
+
+**生命期。** 驱动启动的每个进程（TUI 及其 scope、代理）都按上文读回并登记；驱动以关闭 master（挂断）结束 TUI，等待子进程，
+再以 SIGTERM 停止代理并收割；收到 SIGTERM/SIGINT/SIGHUP、必需谓词失败（计划步骤的 `require`）或出错时走同一收尾，再写
+`result.json`，以 143 或 1 退出。
+
+**组件测试（`m4measure_tui.rs`）。** 集成检查（`cargo test --workspace --test '*'`）不构建 `m4_measure` example，持久化扫描又拒绝
+`#[path]` 模块与 `include!`，所以测试用运行它的 cargo 构建一次普通 example（`cargo build --workspace --locked --offline --example
+m4_measure`，与工作区同一特性集，只编译 example 本身），再以 `m4_measure tui` 与 `m4_measure proxy` 两个角色运行它。
+驱动测试由内嵌的 python 编排：私有 manager 与 slice、小项目的 host 与 Run（debug `hoh`，替身 agent）、`Private.launcher` 启动驱动、
+`tui_path` 读回与登记；计划步骤的 `hold_ms` 让编排在输入之前以 TCOOFF 挂起 slave 的输出、`hold_ms` 后 TCOON 并记下
+恢复时刻，所以输入的效果不可能早于该时刻到达 master。测试不提交（Run 的待答问题会把 Enter 当作回答）。
+
+| 测试 | 证明 | 杀死的变异 |
+| --- | --- | --- |
+| `t10s2_driver_input_sample_is_closed_loop_on_the_outer_clock` | 可见时刻 ≥ 输出恢复时刻，是屏幕记录中该输入的一帧；计时器是驱动，不是 renderer；两个时钟来源 | DR1：可见时刻取自 `write()` 返回 |
+| `t10s2_driver_resize_sample_ends_at_the_first_frame_of_the_new_size` | 调整尺寸的样本结束于新尺寸的第一帧（≥ 恢复时刻），其后的键在新尺寸的编辑行 | DR2：结束于 ioctl 返回 |
+| `t10s2_driver_an_input_whose_effect_never_shows_is_sent_not_seen` | 上限内未显示的输入为 sent 非 seen，无样本；下一个键从屏幕上的草稿继续，最终 `> ab` | DR3：重发 |
+| `t10s2_driver_a_doubled_key_is_seen_as_a_mismatch_not_a_pass` | 按两次的键显示 `> abb`，与期望 `> ab` 不等，未看到 | DR4：包含代替相等 |
+| `t10s2_tui_runs_in_its_own_scope_with_the_pty_as_its_ctty` | TUI 在 `hoh-m4-tui-<exec>-1.scope`（slice 内，不是驱动的 scope）、会话首进程、控制终端与 fd 0-2 是 slave、`Cpus_allowed_list` 0-3 | DR5：TUI 留在驱动的 scope 中 |
+| `t10s2_driver_sigterm_leaves_no_scope_and_no_process` | 输入被挂起时向驱动发 SIGTERM：挂断、收割、停止代理、`result.json`、143；之后 TUI、scope、代理、驱动都不在，名字换回，账本每项 ended，slice 中无进程 | 信号时不收尾直接退出 |
+| `t10s2_driver_a_failed_predicate_leaves_no_scope_and_no_process` | 必需输入未看到：同一收尾，退出 1 | 谓词失败时不收尾直接退出 |
+| `t10s2_proxy_a_page_is_in_flight_from_its_request_start_to_its_body_end` | 上游在响应头后 400 ms 才发正文：结束时刻 − 头部时刻 ≥ 300 ms，且在正文写出之后 | CB2 式：结束于响应头 |
+| `t10s2_proxy_records_the_end_of_a_page_the_client_abandoned` | 客户端读到 1000 字节后关闭：`client_close`，结束时刻 ≥ 关闭时刻，字节 1000 | 被放弃页面没有结束时刻 |
+| `t10s2_proxy_passes_every_byte_unchanged` | 300 000 字节的分块响应与请求逐字节一致 | 转发前把响应头改成小写 |
+| `t10s2_proxy_records_each_command_id_as_sent` | 同一 ID 的两次与另一 ID：记录为 `[c1, c1, c2]` | ID 由连接与序号生成 |
+
+**限度与未做。** 默认计划不含翻页（顶行的期望由 S2-C 的负载给出）；`attach.head_seq`（getRun 水位）由 S2-C 从该轮记录取；
+锁轮询的时钟与脱离场景属 S3-A；按尺寸 ≥1000 个输入、百万库克隆与 100 MiB 块属 S2-C。代理按 `Connection: close` 每次读只
+喂一个响应（客户端如此请求）；请求正文只认 `Content-Length`。
