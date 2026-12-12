@@ -177,7 +177,7 @@ hoh -p --detach 在命令持久接受后输出run_id并退出，独立host继续
 
 - 必须在StartRun事务COMMIT之后才向stdout输出run_id与提交确认并以退出码0退出；--output json时输出单个对象，含run_id、command_id、revision、status=ACCEPTED。
 - 必须由独立session（setsid、无控制终端）的Engine host执行Run；Shell退出、SSH断开、终端SIGHUP均不影响已接受任务。
-- hoh attach <run_id> 必须连接现有host并订阅该Run：先按cursor回放已提交事件再接live；attach本身不得创建Run、Task、Attempt或dispatch。
+- hoh attach <run_id> 必须连接现有host并订阅该Run，attach本身不得创建Run、Task、Attempt或dispatch。交互式TUI先读取同一水位H的Run快照与不超过H的有界最近已提交历史窗口，再按cursor从H之后接live；窗口外的已提交历史（含脱离或HUP期间提交的事件）及其公开正文全部保持可达、按需分页读取，客户端缓存淘汰不删除也不隐藏任何已提交事实。非交互的 --output stream-json 仍先按cursor完整回放该Run的已提交事件再接live；--output json 仍只返回该Run的当前快照并退出。
 - attach时host不存在则启动host并等待ready；host必须先取得项目锁、host_epoch+1、完成reconcile后才接受写命令；同项目并发启动只允许一个host存活。
 - 无TTY且存在≥2个可附着Run时，attach必须要求显式run_id，禁止自动选择最近Run；--resume <run_id> 只作为 -p 或 attach 的限定选项。
 - 长期服务由systemd --user托管（Restart=on-failure、有界StartLimit，ExecStart为隐藏daemon入口）；logout后持续运行仅在用户明确启用linger时配置，不以nohup声称可重启恢复。

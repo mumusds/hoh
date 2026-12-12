@@ -685,6 +685,9 @@
               "type": "integer",
               "minimum": 0
             }
+          },
+          {
+            "$ref": "#/components/parameters/Order"
           }
         ],
         "responses": {
@@ -720,7 +723,7 @@
             "description": "DB_BUSY/DB_FULL; rebuilding returns DB_BUSY with details.reason=index_rebuilding. No partial page claims completeness."
           }
         },
-        "description": "CR-028: all filters intersect. after_seq is exclusive, before_seq is exclusive, watermark inclusive. Cursor binds filters/H/generation; tampering or cross-Run iteration/attempt is rejected. Null project events never appear under a Run. I/A membership follows the closed producer classification and H-dependent iteration rules; absent identity is not guessed."
+        "description": "CR-028: all filters intersect. after_seq is exclusive, before_seq is exclusive, watermark inclusive. Cursor binds filters/order/H/generation; tampering or cross-Run iteration/attempt is rejected. Null project events never appear under a Run. I/A membership follows the closed producer classification and H-dependent iteration rules; absent identity is not guessed."
       }
     },
     "/v1/specs": {
@@ -843,6 +846,9 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Order"
           }
         ],
         "responses": {
@@ -882,7 +888,7 @@
             "description": "QUERY_INVALID with parameter details; malformed/tampered cursor, future watermark and cross-Run filter combinations are rejected."
           }
         },
-        "description": "CR-028: all filters intersect. after_seq is exclusive, before_seq is exclusive, watermark inclusive. Cursor binds filters/H/generation; tampering or cross-Run iteration/attempt is rejected. Null project events never appear under a Run. I/A membership follows the closed producer classification and H-dependent iteration rules; absent identity is not guessed."
+        "description": "CR-028: all filters intersect. after_seq is exclusive, before_seq is exclusive, watermark inclusive. Cursor binds filters/order/H/generation; tampering or cross-Run iteration/attempt is rejected. Null project events never appear under a Run. I/A membership follows the closed producer classification and H-dependent iteration rules; absent identity is not guessed."
       }
     },
     "/v1/artifacts/{artifact_id}/search": {
@@ -982,7 +988,15 @@
               "type": "integer",
               "minimum": 0
             },
-            "description": "H from InputStatePageRef; if omitted on the first page, choose the committed watermark. Continuation retains the same H."
+            "description": "For history pages: H from InputStatePageRef; if omitted on the first page, choose the committed watermark. Continuation retains the same H. For input_id lookups, supply the latest applied seq."
+          },
+          {
+            "name": "input_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Restrict the page to this input in the requested Run."
           }
         ],
         "responses": {
@@ -1023,7 +1037,194 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "description": "CR-028 C3, delivered by M4-T03: additive extension of the existing read model, consumed by M4-T02. Limit defaults to 100 and is 1–500; cursor binds Run/query/H/generation. Repeated cursor yields the same page. Input transitions committed after H never change an old page; SSE/new snapshots deliver them. No input writes, resubmission or state-machine change; existing routes and error meanings remain unchanged. AC-064-01: after rebuilding the index at the same H, fresh cursors reconstruct identical items; old-generation cursors return 410 CURSOR_EXPIRED with top-level snapshot_watermark. Cursor binding includes run_id/query (including limit), H and generation; changed query/H/limit or tampering returns 404 BAD_REQUEST. Empty history returns items=[], next_cursor=null and watermark=H; the final nonempty page also has next_cursor=null."
+        "description": "CR-028 C3, delivered by M4-T03: additive extension of the existing read model, consumed by M4-T02. Limit defaults to 100 and is 1–500; cursor binds Run/query/H/generation. Repeated cursor yields the same page. Input transitions committed after H never change an old page; SSE/new snapshots deliver them. No input writes, resubmission or state-machine change; existing routes and error meanings remain unchanged. AC-064-01: after rebuilding the index at the same H, fresh cursors reconstruct identical items; old-generation cursors return 410 CURSOR_EXPIRED with top-level snapshot_watermark. Cursor binding includes run_id/query (including limit), H and generation; changed query/H/limit or tampering returns 404 BAD_REQUEST. Empty history returns items=[], next_cursor=null and watermark=H; the final nonempty page also has next_cursor=null. For an input_id lookup, the client sets watermark to the latest applied seq, never the initial attach watermark H0 (TXR-R-108). The cursor binds input_id as part of the query."
+      }
+    },
+    "/v1/runs/{run_id}/events": {
+      "get": {
+        "operationId": "listRunEvents",
+        "summary": "Page through a Run’s committed events",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "name": "watermark",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "after_seq",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "before_seq",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "name": "kinds",
+            "in": "query",
+            "description": "Comma-separated event kinds",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "attempt_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Committed events at the pinned watermark, in the requested seq order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error",
+            "description": "RUN_NOT_FOUND for a missing Run. BAD_REQUEST for an invalid query or cursor, as on Run Timeline."
+          },
+          "410": {
+            "description": "Expired page generation: 410 CURSOR_EXPIRED with top-level snapshot_watermark.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CursorExpiredError"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Error",
+            "description": "DB_BUSY/DB_FULL. While indexed_through < H, return DB_BUSY with details.reason=index_rebuilding, never a partial page."
+          }
+        },
+        "description": "Only events of the specified Run. Events with run_id=null are excluded. All filters intersect. after_seq and before_seq are exclusive. watermark is inclusive. If omitted on the first page, the host pins its current committed H and returns it. Continuations retain H. The cursor binds scope, filters, order, limit, H and index generation."
+      }
+    },
+    "/v1/project/events": {
+      "get": {
+        "operationId": "listProjectEvents",
+        "summary": "Page through committed project events without a Run",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "name": "watermark",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "after_seq",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "before_seq",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "name": "kinds",
+            "in": "query",
+            "description": "Comma-separated event kinds",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "attempt_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Committed events at the pinned watermark, in the requested seq order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "QUERY_INVALID with parameter details; malformed/tampered cursor, future watermark and cross-Run filter combinations are rejected."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error",
+            "description": "As on project Timeline, RUN_NOT_FOUND applies only to an explicitly requested missing Run. This scope has no Run selector."
+          },
+          "410": {
+            "description": "Expired page generation: 410 CURSOR_EXPIRED with top-level snapshot_watermark.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CursorExpiredError"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Error",
+            "description": "DB_BUSY/DB_FULL. While indexed_through < H, return DB_BUSY with details.reason=index_rebuilding, never a partial page."
+          }
+        },
+        "description": "Only public events with run_id=null in the host project. All filters intersect. after_seq and before_seq are exclusive. watermark is inclusive. If omitted on the first page, the host pins its current committed H and returns it. Continuations retain H. The cursor binds scope, filters, order, limit, H and index generation."
       }
     }
   },
@@ -1714,6 +1915,57 @@
           "next_cursor"
         ],
         "description": "CR-028: increasing byte offsets, literal UTF-8 matches including overlaps. Cursor binds sha256/query/next unreported start/scanned offset. At most 8 MiB newly scanned per call, carrying at most query_bytes-1 tail bytes; limit resumes at last reported start+1, never skips remaining matches. No match is an empty page; continue until next_cursor is null."
+      },
+      "EventPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {
+              "$ref": "./protocol.schema.json#/$defs/Event"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "watermark": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "oversize": {
+            "type": "boolean",
+            "description": "True only when the single serialized Event exceeds 256 KiB."
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "watermark"
+        ],
+        "description": "CR-062: committed protocol Events, identical to the public data objects sent by streamEvents. At most limit items (maximum 500) and at most 256 KiB per serialized page. If a single serialized Event exceeds 256 KiB, return it alone with oversize=true. Never truncate or drop it. Return the pinned inclusive watermark H on every page and null next_cursor at the end.",
+        "if": {
+          "required": [
+            "oversize"
+          ],
+          "properties": {
+            "oversize": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "items": {
+              "minItems": 1,
+              "maxItems": 1
+            }
+          }
+        }
       }
     },
     "parameters": {
@@ -1743,6 +1995,19 @@
         "schema": {
           "type": "string"
         }
+      },
+      "Order": {
+        "name": "order",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ],
+          "default": "asc"
+        },
+        "description": "Strict event seq order. The cursor binds this direction."
       }
     }
   },
