@@ -997,8 +997,28 @@ def _list_dirfd(fd: int) -> list[str]:
     return [n for n in os.listdir(f'/proc/self/fd/{fd}') if n not in ('.', '..')]
 
 
+class _Unproven(Exception):
+    """fchmod of a directory we hold failed. remove_root keeps the root and does not raise."""
+
+
+def _open_dir(fd: int, name: str) -> tuple[int, bool]:
+    """Open one directory entry. A 0o000 directory is chmod'd through the parent first (the owner can).
+
+    The entry is a directory, never a symlink: chmod with dir_fd and follow_symlinks=False raises ValueError on a
+    symlink (Python 3.14, LOW18-R-200). The bool is true when this call changed the mode."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open(name, flags, dir_fd=fd), False
+    except PermissionError:
+        os.chmod(name, 0o700, dir_fd=fd, follow_symlinks=False)
+        return os.open(name, flags, dir_fd=fd), True
+
+
 def _one_mount(fd: int, dev: int) -> bool:
-    """False when any directory entry is on another device. Nothing is deleted while this is still running."""
+    """False when any directory entry is on another device. Nothing is deleted while this is still running.
+
+    A directory that cannot be opened (mode 0o000) is not a second device. It is opened after a temporary chmod and
+    the mode is put back, so a scan that then finds a real mount boundary has not left the tree writable."""
     for name in _list_dirfd(fd):
         try:
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -1007,39 +1027,49 @@ def _one_mount(fd: int, dev: int) -> bool:
         if st.st_dev != dev:
             return False
         if stat.S_ISDIR(st.st_mode):
+            old = stat.S_IMODE(st.st_mode)
             try:
-                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                child, changed = _open_dir(fd, name)
             except OSError:
                 return False
+            failed = False
             try:
                 if not _one_mount(child, dev):
-                    return False
+                    failed = True
             finally:
                 os.close(child)
+                if changed:
+                    try:
+                        os.chmod(name, old, dir_fd=fd, follow_symlinks=False)
+                    except OSError:
+                        failed = True
+            if failed:
+                return False
     return True
 
 
 def _rm_fd(fd: int) -> None:
-    """Delete the contents of `fd`. The directory itself is left to the caller, which re-checks it through its parent."""
+    """Delete the contents of `fd`. The directory itself is left to the caller, which re-checks it through its parent.
+
+    A non-directory is unlinked and never chmod'd (LOW18-R-200): unlink needs only the parent's permissions, and
+    chmod(dir_fd=, follow_symlinks=False) raises ValueError on a symlink. A subdirectory is fchmod'd to 0o700 on the
+    opened descriptor before the recursion (LOW18-R-201). An fchmod failure raises _Unproven; remove_root reports
+    not proven and does not let it escape."""
     for name in _list_dirfd(fd):
         st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if stat.S_ISDIR(st.st_mode):
-            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            try:
-                _rm_fd(child)
-            finally:
-                os.close(child)
-            try:
-                os.chmod(name, 0o700, dir_fd=fd, follow_symlinks=False)
-            except OSError:
-                pass
-            os.rmdir(name, dir_fd=fd)
-        else:
-            try:
-                os.chmod(name, 0o700, dir_fd=fd, follow_symlinks=False)
-            except OSError:
-                pass
+        if not stat.S_ISDIR(st.st_mode):
             os.unlink(name, dir_fd=fd)
+            continue
+        child, _changed = _open_dir(fd, name)
+        try:
+            try:
+                os.fchmod(child, 0o700)
+            except OSError as exc:
+                raise _Unproven(f'could not restore write permission: {exc}') from exc
+            _rm_fd(child)
+        finally:
+            os.close(child)
+        os.rmdir(name, dir_fd=fd)
 
 
 def remove_root(path: Path, identity=None) -> str:
@@ -1075,6 +1105,8 @@ def remove_root(path: Path, identity=None) -> str:
         st = os.fstat(fd)
         if (st.st_dev, st.st_ino) != want:
             return 'not_proven: root identity changed'
+    except _Unproven as exc:
+        return f'not_proven: {exc}'
     except OSError as exc:
         return f'error: {exc}'
     finally:
