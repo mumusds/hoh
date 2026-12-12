@@ -3200,3 +3200,58 @@ fn resolve_task(
         detail: "tasks cursor did not end".to_owned(),
     })
 }
+
+#[cfg(test)]
+mod fix5_probe_row_tests {
+    use super::*;
+    use crate::tui::icons::IconSet;
+    use serde_json::json;
+
+    #[test]
+    fn s5a_fix5_r101_m8_probe_row_uses_ascii_dot() {
+        // S5ARB-R-101: kills M8 hunk 5 (blocks.rs:2748 probe row literal '·').
+        // Renders an expanded Focus Need::Probe block before any probe job is dispatched.
+        let mut blocks = Blocks::new(Arc::new(NoHost));
+        let descriptor: hoh_core::persistence::BlockDescriptor = serde_json::from_value(json!({
+            "block_id": "blk-probe",
+            "seq": 1,
+            "run_id": "R",
+            "iteration_id": null,
+            "attempt_id": "A1",
+            "role": "developer",
+            "role_epoch": 1,
+            "session_id": "S1",
+            "spec_id": null,
+            "candidate_id": null,
+            "kind": "public.tool_completed",
+            "summary": "tool",
+            "refs": [{"type": "artifact", "id": "a_probe", "sha256": "1".repeat(64)}]
+        }))
+        .expect("descriptor");
+        assert_eq!(
+            blocks.observe_descriptor(&descriptor).as_deref(),
+            Some("blk-probe")
+        );
+        blocks.select("blk-probe");
+        blocks.act(BlockAction::Expand);
+        let rows = blocks.rows_in(
+            "blk-probe",
+            Room {
+                width: 80,
+                rows: EXPANDED_LINES,
+            },
+            IconSet::Ascii,
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row == "  未读取 - Enter 展开（先探测长度）"),
+            "probe row must use ASCII '-' under IconSet::Ascii: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .filter(|row| row.contains("先探测长度"))
+                .all(|row| !row.contains('·')),
+            "probe row must not draw literal '·' under IconSet::Ascii: {rows:?}"
+        );
+    }
+}
