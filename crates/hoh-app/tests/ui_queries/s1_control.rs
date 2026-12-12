@@ -865,6 +865,11 @@ fn children_verdict(
            "limit": CHILD_LIMIT})
 }
 
+/// The argv judged for one polled process: the last cmdline read, else `fallback` (git's trace2 start of that pid).
+fn selected_argv(reads: &[Value], fallback: Option<Value>) -> Option<Value> {
+    reads.last().cloned().or(fallback)
+}
+
 /// The cancel workspace record's git reads (crates/hoh-app/src/host/control.rs `git` and `workspace_within`): the
 /// exact argv each one runs with; `diff` names HEAD's object id (or the empty tree's) as its last argument.
 fn workspace_git_read(argv: &Value) -> Option<&'static str> {
@@ -1139,8 +1144,8 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
         &trace2,
         records.as_array().map_or(&[][..], Vec::as_slice),
     );
-    // Each process the watcher saw in the window, with the argv judged: the last one it read, else git's own trace2
-    // start of that pid; and every git the stream names.
+    // Each process the watcher saw in the window, with the argv judged: `selected_argv` (the last cmdline read),
+    // else git's own trace2 start of that pid; and every git the stream names.
     let traced_argv = |pid: &Value| {
         trace2
             .0
@@ -1177,12 +1182,11 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
         .filter(|c| c["last_ns"].as_u64().is_none_or(|l| l >= window_ns))
         .map(|c| {
             let mut c = c.clone();
-            let argv = c["argvs"]
-                .as_array()
-                .and_then(|a| a.last())
-                .cloned()
-                .or_else(|| traced_argv(&c["pid"]))
-                .unwrap_or_default();
+            let argv = selected_argv(
+                c["argvs"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+                traced_argv(&c["pid"]),
+            )
+            .unwrap_or_default();
             c["git_read"] = json!(workspace_git_read(&argv));
             c
         })
@@ -1682,4 +1686,45 @@ fn t10s1_trace2_time_reads_utc_microseconds() {
     ] {
         assert_eq!(trace2_us(bad), None, "{bad}");
     }
+}
+
+/// T10S1-CI-TORN. The reads are pid 495718's pair (a complete `rev-parse`, then a last read torn inside
+/// `core.fsmonitor`) and the two neighbours of that rule: another program, and no read at all.
+#[test]
+fn t10s1_ci_torn_a_torn_cmdline_is_the_prefix_of_the_complete_argv_never_another_process() {
+    let full = json!([
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "rev-parse",
+        "--verify",
+        "HEAD"
+    ]);
+    let torn = json!(["git", "--no-optional-locks", "-c", "core."]);
+    let other = json!(["codex", "exec"]);
+    let fallback = json!([
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain",
+        "-z"
+    ]);
+    // [full, torn] -> the complete argv. The last read is the torn one, so today's selection is not this argv.
+    assert_eq!(
+        selected_argv(&[full.clone(), torn.clone()], Some(fallback.clone())),
+        Some(full.clone()),
+        "a torn last cmdline read is a byte-prefix of the complete argv, judged as that argv"
+    );
+    // [torn, full] -> the complete argv.
+    assert_eq!(
+        selected_argv(&[torn, full.clone()], Some(fallback.clone())),
+        Some(full.clone())
+    );
+    // [git argv, another program's argv] -> nothing (the trace2 fallback is not used).
+    assert_eq!(selected_argv(&[full, other], Some(fallback.clone())), None);
+    // [] -> the trace2 fallback.
+    assert_eq!(selected_argv(&[], Some(fallback.clone())), Some(fallback));
 }
