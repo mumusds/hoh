@@ -883,7 +883,7 @@ fn nul_joined(argv: &Value) -> Option<Vec<u8>> {
 ///
 /// No read: `fallback` (git's trace2 start of that pid). Every read a byte-prefix of the NUL-joined longest read:
 /// that longest argv. Reads that are not prefixes of one another: `None`, and the fallback is not used.
-fn selected_argv(reads: &[Value], fallback: Option<Value>) -> Option<Value> {
+fn selected_argv(reads: &[Value], fallback: Option<Value>, _own: &[u8]) -> Option<Value> {
     if reads.is_empty() {
         return fallback;
     }
@@ -1219,6 +1219,7 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
             let argv = selected_argv(
                 c["argvs"].as_array().map(Vec::as_slice).unwrap_or(&[]),
                 traced_argv(&c["pid"]),
+                &[],
             )
             .unwrap_or_default();
             c["git_read"] = json!(workspace_git_read(&argv));
@@ -1746,19 +1747,207 @@ fn t10s1_ci_torn_a_torn_cmdline_is_the_prefix_of_the_complete_argv_never_another
         "--porcelain",
         "-z"
     ]);
+    let own = b"/opt/runner/work/hoh/hoh/target/debug/hoh\0__host";
     // [full, torn] -> the complete argv. The last read is the torn one, so today's selection is not this argv.
     assert_eq!(
-        selected_argv(&[full.clone(), torn.clone()], Some(fallback.clone())),
+        selected_argv(&[full.clone(), torn.clone()], Some(full.clone()), own),
         Some(full.clone()),
         "a torn last cmdline read is a byte-prefix of the complete argv, judged as that argv"
     );
     // [torn, full] -> the complete argv.
     assert_eq!(
-        selected_argv(&[torn, full.clone()], Some(fallback.clone())),
+        selected_argv(&[torn, full.clone()], Some(full.clone()), own),
         Some(full.clone())
     );
     // [git argv, another program's argv] -> nothing (the trace2 fallback is not used).
-    assert_eq!(selected_argv(&[full, other], Some(fallback.clone())), None);
+    assert_eq!(
+        selected_argv(&[full, other], Some(fallback.clone()), own),
+        None
+    );
     // [] -> the trace2 fallback.
-    assert_eq!(selected_argv(&[], Some(fallback.clone())), Some(fallback));
+    assert_eq!(
+        selected_argv(&[], Some(fallback.clone()), own),
+        Some(fallback)
+    );
+}
+
+fn synthetic_host_own() -> &'static [u8] {
+    b"/opt/runner/work/hoh/hoh/target/debug/hoh\0__host\0--root\0/var/r"
+}
+
+fn git_ls_files_argv() -> Value {
+    json!([
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard"
+    ])
+}
+
+fn argv_from_nul_bytes(bytes: &[u8]) -> Value {
+    json!(split_argv(bytes))
+}
+
+/// DC-T10S1-EXECTEAR: CI vector (pid 169164) in both read orders.
+#[test]
+fn t10s1_exectear_ci_vector_selects_complete_argv_in_either_order() {
+    let own = synthetic_host_own();
+    let full = git_ls_files_argv();
+    let tear = json!([
+        "/opt/runner/work/hoh/hoh/target/fsmonitor=false",
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard"
+    ]);
+    assert_eq!(
+        selected_argv(&[tear.clone(), full.clone()], Some(full.clone()), own),
+        Some(full.clone()),
+        "[tear, full] must select the complete argv"
+    );
+    assert_eq!(
+        selected_argv(&[full.clone(), tear], Some(full.clone()), own),
+        Some(full.clone()),
+        "[full, tear] must select the complete argv"
+    );
+}
+
+/// DC-T10S1-EXECTEAR: boundary k values (k = 1, k = len(R) - 1, k = len(R)) and k = 0 mutant killer.
+#[test]
+fn t10s1_exectear_boundary_k_values_one_len_minus_one_and_full_prefix_of_own() {
+    let own = synthetic_host_own();
+    let full = git_ls_files_argv();
+    let full_bytes = nul_joined(&full).expect("full bytes");
+
+    // k = 1: first byte from O, rest from A.
+    let mut k1_bytes = Vec::with_capacity(full_bytes.len());
+    k1_bytes.push(own[0]);
+    k1_bytes.extend_from_slice(&full_bytes[1..]);
+    let k1 = argv_from_nul_bytes(&k1_bytes);
+    assert_eq!(
+        selected_argv(&[k1, full.clone()], Some(full.clone()), own),
+        Some(full.clone()),
+        "k = 1 exec tear must be consistent with A"
+    );
+
+    // k = len(R) - 1: R[..len(R)-1] == O[..len(R)-1], last byte from A.
+    let r_len = 20;
+    let mut km1_bytes = own[..r_len - 1].to_vec();
+    km1_bytes.push(full_bytes[r_len - 1]);
+    let km1 = argv_from_nul_bytes(&km1_bytes);
+    assert_eq!(
+        selected_argv(&[km1, full.clone()], Some(full.clone()), own),
+        Some(full.clone()),
+        "k = len(R) - 1 exec tear must be consistent with A"
+    );
+
+    // k = len(R): pure prefix of O (pre-exec read).
+    let pure_o = argv_from_nul_bytes(&own[..24]);
+    assert_eq!(
+        selected_argv(&[pure_o, full.clone()], Some(full.clone()), own),
+        Some(full.clone()),
+        "k = len(R) (pure prefix of O) must be consistent with A"
+    );
+
+    // Mutant killer (k range off by one, 0 allowed): a complete non-tear read with no trace2 fallback
+    // must NOT be classified as an exec tear.
+    assert_eq!(
+        selected_argv(std::slice::from_ref(&full), None, own),
+        Some(full),
+        "complete read with no trace2 fallback must not be treated as an exec tear"
+    );
+}
+
+/// DC-T10S1-EXECTEAR: a tear whose head is NOT a prefix of O, a tear of O with another program's argv,
+/// and a read longer than A must all be rejected (None).
+#[test]
+fn t10s1_exectear_rejects_non_host_head_and_other_program_tear() {
+    let own = synthetic_host_own();
+    let full = git_ls_files_argv();
+
+    // Head is NOT a prefix of O (kills "O check removed" mutant).
+    let bad_head = json!([
+        "/other/runner/work/hoh/hoh/targefsmonitor=false",
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard"
+    ]);
+    assert_eq!(
+        selected_argv(&[bad_head, full.clone()], Some(full.clone()), own),
+        None,
+        "tear whose head is not a prefix of O must be rejected"
+    );
+
+    // Tear of O with another program's argv.
+    let other_tear = json!([
+        "/opt/runner/work/hoh/hoh/target/codex",
+        "exec",
+        "--model",
+        "gpt-5"
+    ]);
+    assert_eq!(
+        selected_argv(&[other_tear, full.clone()], Some(full.clone()), own),
+        None,
+        "tear of O with another program's argv must be rejected"
+    );
+
+    // Read longer than A (even if pure prefix of O).
+    let short_full = json!(["git", "status"]);
+    let longer_o = argv_from_nul_bytes(&own[..30]);
+    assert_eq!(
+        selected_argv(&[longer_o, short_full.clone()], Some(short_full), own),
+        None,
+        "read longer than A must be rejected"
+    );
+}
+
+/// DC-T10S1-EXECTEAR: all reads tears + trace2 argv -> trace2's argv; all reads tears and no trace2 -> None.
+#[test]
+fn t10s1_exectear_all_tears_uses_trace2_or_none_without_trace2() {
+    let own = synthetic_host_own();
+    let full = git_ls_files_argv();
+    let tear = json!([
+        "/opt/runner/work/hoh/hoh/target/fsmonitor=false",
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard"
+    ]);
+
+    assert_eq!(
+        selected_argv(std::slice::from_ref(&tear), Some(full.clone()), own),
+        Some(full),
+        "all reads tears + trace2 argv must select trace2's argv"
+    );
+    assert_eq!(
+        selected_argv(&[tear], None, own),
+        None,
+        "all reads tears and no trace2 start must return None"
+    );
+}
+
+/// DC-T10S1-EXECTEAR: kills "trace2 consistency check removed" mutant.
+#[test]
+fn t10s1_exectear_rejects_read_inconsistent_with_trace2() {
+    let own = synthetic_host_own();
+    let full = git_ls_files_argv();
+    let other_traced = json!([
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain",
+        "-z"
+    ]);
+    assert_eq!(
+        selected_argv(&[full], Some(other_traced), own),
+        None,
+        "read inconsistent with trace2 start argv must return None"
+    );
 }
