@@ -4300,7 +4300,7 @@ mod tests {
         let project_id = format!("s2d1-fix2-leak-{}", std::process::id());
         let marker = format!("{project_id}/attempt-1");
         let dir = tempfile::tempdir().unwrap();
-        let (mut hidden, _unseen) =
+        let hidden =
             observe::tests::nondumpable(&[(hoh_app::host::ATTEMPT_ENV, &marker)], dir.path());
         let mut shown = Command::new("/usr/bin/perl")
             .args(["-e", "<STDIN>"])
@@ -4310,9 +4310,8 @@ mod tests {
             .unwrap();
         let (left, problems) = marked_scan(&project_id);
         let (hidden_pid, shown_pid) = (hidden.id(), shown.id());
-        drop(hidden.stdin.take());
+        drop(hidden);
         drop(shown.stdin.take());
-        hidden.wait().unwrap();
         shown.wait().unwrap();
         assert!(left.contains(&shown_pid), "{left:?}");
         assert!(!left.contains(&hidden_pid), "{left:?}");

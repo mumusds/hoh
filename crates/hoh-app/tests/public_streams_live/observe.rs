@@ -2479,14 +2479,36 @@ pub(super) mod tests {
     /// it after the process is reaped).
     pub type Unseen = std::sync::RwLockWriteGuard<'static, ()>;
 
+    /// RAII guard for a non-dumpable child fixture and its exclusive [`LOOKS`] lock.
+    ///
+    /// Field order is load-bearing: `child` is declared before `_unseen`, and [`Drop::drop`] closes `child`'s stdin and
+    /// waits for `child` to exit and be reaped before `_unseen` drops and releases [`LOOKS`].
+    pub struct NonDumpable {
+        child: std::process::Child,
+        _unseen: Unseen,
+    }
+
+    impl NonDumpable {
+        pub fn id(&self) -> u32 {
+            self.child.id()
+        }
+    }
+
+    impl Drop for NonDumpable {
+        fn drop(&mut self) {
+            drop(self.child.stdin.take());
+            let _ = self.child.wait();
+        }
+    }
+
     fn unseen() -> Unseen {
         LOOKS.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A non-dumpable python3 ([`NONDUMPABLE`]) with `env` added to its environment, working in `cwd`; it ends when
-    /// the test closes its stdin. Its pid is checked unreadable (EACCES on its exe), the premise of every test using it.
-    /// [`LOOKS`] is held ([`Unseen`]) from before its start: a look of this test runs unlocked (`*_scan`).
-    pub fn nondumpable(env: &[(&str, &str)], cwd: &Path) -> (std::process::Child, Unseen) {
+    /// the returned [`NonDumpable`] guard drops. Its pid is checked unreadable (EACCES on its exe), the premise of
+    /// every test using it. [`LOOKS`] is held from before its start until after the child is reaped.
+    pub fn nondumpable(env: &[(&str, &str)], cwd: &Path) -> NonDumpable {
         use std::io::{BufRead as _, BufReader};
         let unseen = unseen();
         let mut child = std::process::Command::new("/usr/bin/python3")
@@ -2497,23 +2519,26 @@ pub(super) mod tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let guard = NonDumpable {
+            child,
+            _unseen: unseen,
+        };
         let mut ready = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
+        BufReader::new(stdout).read_line(&mut ready).unwrap();
         assert_eq!(ready, "ready 0\n", "prctl(PR_SET_DUMPABLE, 0) failed");
-        let exe = std::fs::read_link(format!("/proc/{}/exe", child.id()));
+        let exe = std::fs::read_link(format!("/proc/{}/exe", guard.id()));
         assert_eq!(
             exe.as_ref().map_err(io::Error::raw_os_error),
             Err(Some(EACCES)),
             "premise: a non-dumpable process's exe is unreadable to this uid"
         );
-        (child, unseen)
+        guard
     }
 
     /// A python3 (dumpable, `attempts.pid` of the test) whose child is a non-dumpable python3 ([`NONDUMPABLE`]):
-    /// `(root, its pid, the child's pid, LOOKS held)`. Both end when the test closes the root's stdin.
-    fn nondumpable_descendant() -> (std::process::Child, u32, u32, Unseen) {
+    /// `(guard, root pid, child pid)`. Both end and are reaped when the guard drops, before [`LOOKS`] is released.
+    fn nondumpable_descendant() -> (NonDumpable, u32, u32) {
         use std::io::{BufRead as _, BufReader};
         let unseen = unseen();
         let script = "import subprocess, sys\n\
@@ -2529,10 +2554,13 @@ pub(super) mod tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        let stdout = root.stdout.take().unwrap();
+        let guard = NonDumpable {
+            child: root,
+            _unseen: unseen,
+        };
         let mut ready = String::new();
-        BufReader::new(root.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
+        BufReader::new(stdout).read_line(&mut ready).unwrap();
         let fields: Vec<&str> = ready.split_whitespace().collect();
         assert_eq!(
             (fields.first(), fields.get(2)),
@@ -2546,8 +2574,8 @@ pub(super) mod tests {
             Err(Some(EACCES)),
             "premise: a non-dumpable process's exe is unreadable to this uid"
         );
-        let id = root.id();
-        (root, id, child, unseen)
+        let id = guard.id();
+        (guard, id, child)
     }
 
     /// Classes under which python3 is K2 and perl is K4b (no snapshot).
@@ -2576,7 +2604,7 @@ pub(super) mod tests {
     /// the sample reports a problem naming its pid and `exe`, never drops it in silence.
     #[test]
     fn s2d1_fix2_300_a_non_dumpable_descendant_is_a_problem_naming_its_pid_and_exe() {
-        let (mut root, pid, child, _unseen) = nondumpable_descendant();
+        let (root, pid, child) = nondumpable_descendant();
         let mut o = Observation::default();
         o.sample(
             pid,
@@ -2584,8 +2612,7 @@ pub(super) mod tests {
             &s2d1_fix2_classes("/nonexistent-snapshot"),
             Path::new("/nonexistent-gate"),
         );
-        drop(root.stdin.take());
-        root.wait().unwrap();
+        drop(root);
         let named = |p: &String| p.contains(&format!("/proc/{child}/exe"));
         assert!(o.problems.iter().any(named), "{:?}", o.problems);
         assert!(
@@ -2918,12 +2945,11 @@ pub(super) mod tests {
     #[test]
     fn s2d1_fix2_401_a_maps_read_refused_before_the_process_exits_stays_a_problem() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut child, _unseen) = nondumpable(&[], dir.path());
+        let child = nondumpable(&[], dir.path());
         let pid = child.id();
         let start = stat_read(pid).unwrap().unwrap().start;
         let refused = std::fs::read(format!("/proc/{pid}/maps"));
-        drop(child.stdin.take());
-        child.wait().unwrap();
+        drop(child);
         assert_eq!(
             refused.as_ref().map_err(io::Error::raw_os_error).err(),
             Some(Some(EACCES)),
@@ -2981,7 +3007,7 @@ pub(super) mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut watcher = None;
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (child, _unseen) = nondumpable(&[], dir.path());
+            let child = nondumpable(&[], dir.path());
             let id = child.id();
             pid_in.store(id, std::sync::atomic::Ordering::SeqCst);
             watcher = Some(std::thread::spawn(move || {
@@ -3014,7 +3040,7 @@ pub(super) mod tests {
         let root_pid = std::sync::atomic::AtomicU32::new(0);
         let child_pid = std::sync::atomic::AtomicU32::new(0);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (_root, rpid, cpid, _unseen) = nondumpable_descendant();
+            let (_root, rpid, cpid) = nondumpable_descendant();
             root_pid.store(rpid, std::sync::atomic::Ordering::SeqCst);
             child_pid.store(cpid, std::sync::atomic::Ordering::SeqCst);
             panic!("simulated panic while non-dumpable descendant fixture is held");
