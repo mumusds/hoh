@@ -4,7 +4,7 @@
 T10S2RssPoll runs the sampler on processes these tests start (python sleepers), or in-process on a /proc tree of its own
 with a clock of its own. T10S2TuiJudge feeds synthetic facts. Nothing here is measurement evidence, and no test name
 carries a TEST id: S2-A closes no AC (derive.REQUIRED keeps TEST-015-05 and TEST-064-02 release None)."""
-import json, os, shutil, signal, subprocess, sys, tempfile, time, unittest
+import copy, json, os, shutil, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 from helpers import ROOT
@@ -200,6 +200,40 @@ class T10S2RssPoll(unittest.TestCase):
         # Tick 3 sees the new TUI: its identity is not the round's, which tui_judge.rss_phase_ticks fails.
         self.assertEqual(s.errors, [])
 
+    def test_s2_rss_poll_reads_stat_and_status_through_one_dir_fd(self):
+        # S2A-R-201, kills NEW4 (status opened by path): between the stat read and the status read the path /proc/<pid>
+        # comes to name another process (the directory renamed away, a new one made in its place). Read through the one
+        # descriptor of the directory, the status is still the first process's, never the newcomer's.
+        root = tmpdir(self)
+        fake_proc(root, 4242, 111, 1000)
+        real = rss_poll._read_at
+
+        def swap_after_stat(directory, name):
+            data = real(directory, name)
+            if name == 'stat':
+                os.rename(root / '4242', root / 'ended-4242')
+                fake_proc(root, 4242, 222, 3000)
+            return data
+        with mock.patch.object(rss_poll, '_read_at', swap_after_stat):
+            got = rss_poll.read(4242, str(root))
+        self.assertEqual(got, {'pid': 4242, 'start_time': 111, 'vm_rss_kib': 1000})
+        self.assertEqual(rss_poll.read(4242, str(root)), {'pid': 4242, 'start_time': 222, 'vm_rss_kib': 3000})
+
+    def test_s2_rss_poll_flushes_each_tick_before_it_is_stopped(self):
+        # S2A-R-202, kills NEW1 (no flush per tick): once ready.json exists, and before any SIGTERM, ticks.jsonl holds
+        # the first tick as one complete line while the sampler still runs (an exit's flush did not write it), so a
+        # sampler that is killed keeps every tick it reported.
+        host, tui = self.standin(), self.standin()
+        proc, ticks, facts, ready = self.sampler(host.pid, tui.pid)
+        self.wait_ready(proc, ready)
+        text = ticks.read_text()
+        self.assertIsNone(proc.poll(), 'the sampler ended before its first tick was read')
+        self.assertIn('\n', text, repr(text[-200:]))
+        first = json.loads(text.split('\n', 1)[0])
+        self.assertEqual(first['t_mono_ns'], json.loads(ready.read_text())['first_ns'])
+        self.assertEqual(set(first), {'t_mono_ns', 'slot', 'source', 'host', 'tui'}, first)
+        self.stop(proc)
+
     def end_sampler(self, pid, start, facts):
         """Cleanup of a sampler this test's helper started: by its read identity and its own command line (the facts
         path of this test's directory), never by a name."""
@@ -285,6 +319,19 @@ class T10S2RssPoll(unittest.TestCase):
 
 
 # -- synthetic facts for the evaluators ------------------------------------------------------------------------------
+# The protocol's literal values, written out here and never read from tui_judge: a fixture built from the production
+# constant moves with it (S2A-R-108, R-110). Plan P4: M4T10-FIRST-<nonce>; CR-028 l.96: 256 KiB a body page, limit
+# 1-500, 1000 descriptors, 4 MiB of bodies; m4/tui/record.json's keys (docs/m4-fixture-verification.md).
+MARKER_PREFIX = 'M4T10-'
+PAGE_BYTES = 262144
+PAGE_LIMIT = 500
+DESCRIPTORS = 1000
+BODY_BYTES = 4194304
+CLAUSES = ('input', 'event', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
+RECORD_KEYS = ('gate', 'mode', 'clauses', 'detach', 'identities', 'clocks', 'seconds', 'failures')
+VIEWS = ('workspace', 'focus')
+MARKERS = ('first', 'middle', 'last')
+
 CLOCK = {'boot_id': '5b1c-boot', 'time_ns': 'time:[4026531834]'}
 HOST = {'pid': 100, 'start_time': 5000}
 TUI = {'pid': 200, 'start_time': 6000}
@@ -304,22 +351,34 @@ def ticks(first=5 * S, last=95 * S):
     return [tick(t) for t in range(first, last + 1, I)]
 
 
+def literal_marker(marker, nonce=NONCE):
+    return f'{MARKER_PREFIX}{marker.upper()}-{nonce}'
+
+
 def reach(marker, view, via, action=1 * S, frame=1 * S + 50 * MS, text=None):
     return {'marker': marker, 'view': view, 'via': via, 'action_mono_ns': action, 'frame_mono_ns': frame, 'row': 3,
-            'text': tui_judge.marker_text(marker, NONCE) if text is None else text}
+            'text': literal_marker(marker) if text is None else text}
+
+
+def missed_search(marker, view, action=1 * S):
+    """A search for the producer's marker that ended without a hit: no frame, row or text."""
+    return {'marker': marker, 'view': view, 'via': 'search', 'action_mono_ns': action, 'frame_mono_ns': None, 'row': None,
+            'text': None}
 
 
 def reaches():
-    out = [reach(m, v, 'search') for m in tui_judge.MARKERS for v in tui_judge.VIEWS]
-    return out + [reach(m, v, 'page') for m in ('first', 'last') for v in tui_judge.VIEWS]
+    out = [reach(m, v, 'search') for m in MARKERS for v in VIEWS]
+    return out + [reach(m, v, 'page') for m in ('first', 'last') for v in VIEWS]
 
 
-def anchor(row=4, text='12:01 developer: block A', block='blk-1'):
-    return {'row': row, 'text': text, 'block': block}
+def anchor(row=4, text='12:01 developer: block A', block='blk-1', offset=80):
+    """An anchor (block id, grapheme offset) with the text at that offset; the screen row is a diagnostic (CR-028 l.94,
+    docs/07 §8, block_action.rs Anchor)."""
+    return {'row': row, 'text': text, 'block': block, 'grapheme_offset': offset}
 
 
 def anchors():
-    return {'round_trips': [{'view': v, 'before': anchor(), 'after': anchor()} for v in tui_judge.VIEWS],
+    return {'round_trips': [{'view': v, 'before': anchor(), 'after': anchor()} for v in VIEWS],
             'edits': [{'before': anchor(0), 'after': anchor(0), 'committed': 3}]}
 
 
@@ -342,11 +401,23 @@ def cache(requests=None, frames=None, attach=None):
             'sse_frames': [{'seq': 1001, 'body_bytes': 500}, {'seq': 999, 'body_bytes': 0}] if frames is None else frames}
 
 
+def command(name, command_id):
+    return {'name': name, 'command_id': command_id}
+
+
+def send_id(enter):
+    return f'send@{enter}'
+
+
 def detach_sample(enter=10 * S, took=400 * MS, restore=None, lock=None, send=None, commands=None):
-    return {'enter_mono_ns': enter, 'exit_mono_ns': enter + took, 'restore_mono_ns': enter + (took if restore is None else restore),
+    """One detach sample: its own id and fresh TUI (pid, start_time) (R-107), and the one logical SendInput by its
+    command id (strict reading 3 refined); all derived from the Enter's time, so a replaced sample keeps its slot."""
+    return {'id': f'detach@{enter}', 'tui': {'pid': 1000 + enter // S, 'start_time': 10_000 + enter // S},
+            'enter_mono_ns': enter, 'exit_mono_ns': enter + took, 'restore_mono_ns': enter + (took if restore is None else restore),
             'lock': {'held_from_mono_ns': enter - 200 * MS, 'held_until_mono_ns': enter + 2 * S} if lock is None else lock,
-            'send_input': {'start_mono_ns': enter - 50 * MS, 'response_mono_ns': None} if send is None else send,
-            'commands': ['SendInput'] if commands is None else commands}
+            'send_input': {'command_id': send_id(enter), 'start_mono_ns': enter - 50 * MS, 'response_mono_ns': None}
+            if send is None else send,
+            'commands': [command('SendInput', send_id(enter))] if commands is None else commands}
 
 
 def detach_samples(n=5):
@@ -422,7 +493,122 @@ class T10S2TuiJudge(unittest.TestCase):
                 got = tui_judge.rss_phase_ticks(ticks(), windows, {'sampler': CLOCK, 'driver': CLOCK}, {'host': HOST, 'tui': TUI})
                 self.assertEqual(self.reason(got), ('FAIL', 'WINDOWS_INVALID'), got)
 
+    def rss(self, all_ticks, windows=WINDOWS, processes=None):
+        return tui_judge.rss_phase_ticks(all_ticks, windows, {'sampler': CLOCK, 'driver': CLOCK},
+                                         {'host': HOST, 'tui': TUI} if processes is None else processes)
+
+    def test_s2_rss_window_shorter_than_its_phase_fails_rss_window(self):
+        # S2A-R-100: each declared window lasts its phase's duration (AC-064-02 "活动60s"/"idle10s", plan P2-L): active
+        # >= 60 s, idle >= 10 s on the windows' clock. 100 ms or 1 ns short fails though the ticks cover it (Codex: 59.9 s
+        # and 9.9 s passed both layers); exactly 60 s and 10 s pass.
+        def windows(active_ns, idle_ns):
+            return [{'phase': 'active', 'start_mono_ns': 10 * S, 'end_mono_ns': 10 * S + active_ns},
+                    {'phase': 'idle', 'start_mono_ns': 80 * S, 'end_mono_ns': 80 * S + idle_ns}]
+        self.assertEqual(self.rss(ticks(), windows(60 * S, 10 * S))['status'], 'PASS')
+        for active_ns, idle_ns, phase, duration in ((60 * S - I, 10 * S - I, 'active', 60 * S - I),
+                                                    (60 * S - 1, 10 * S, 'active', 60 * S - 1),
+                                                    (60 * S, 10 * S - I, 'idle', 10 * S - I),
+                                                    (60 * S, 10 * S - 1, 'idle', 10 * S - 1)):
+            with self.subTest(active_ns=active_ns, idle_ns=idle_ns):
+                got = self.rss(ticks(), windows(active_ns, idle_ns))
+                self.assertEqual((self.reason(got), got['phase'], got['duration_ns'], got['minimum_ns']),
+                                 (('FAIL', 'RSS_WINDOW'), phase, duration, {'active': 60 * S, 'idle': 10 * S}[phase]), got)
+
+    def test_s2_rss_ticks_must_cover_each_window_from_start_to_end(self):
+        # S2A-R-100: the ticks cover each declared window from its start to its end under S0's gap rule: no gap above
+        # 200 ms, the gap from the window's start to its first tick and from its last tick to its end included.
+        long_active = [{'phase': 'active', 'start_mono_ns': 10 * S, 'end_mono_ns': 105 * S},
+                       {'phase': 'idle', 'start_mono_ns': 110 * S, 'end_mono_ns': 120 * S}]
+        idle = [tick(t) for t in range(110 * S, 120 * S + 1, I)]
+        self.assertEqual(self.rss([tick(t) for t in range(10 * S, 105 * S + 1, I)] + idle, long_active)['status'], 'PASS')
+        # A 95 s window sampled for 60 s only (Codex's longNoTail, longNoHead): 35 s of it unobserved.
+        for name, rows in (('tail', [tick(t) for t in range(10 * S, 70 * S + 1, I)]),
+                           ('head', [tick(t) for t in range(45 * S, 105 * S + 1, I)])):
+            with self.subTest(uncovered=name):
+                got = self.rss(rows + idle, long_active)
+                self.assertEqual((self.reason(got), got['phase'], got['max_gap_ns']), (('FAIL', 'RSS_COVERAGE'), 'active', 35 * S), got)
+        # At the window's ends: 200 ms passes, 200 ms + 1 ns fails.
+        idle = [tick(t) for t in range(80 * S, 90 * S + 1, I)]
+        body = [tick(t) for t in range(10 * S + 3 * I, 69 * S + 8 * I, I)]   # 10.3 s .. 69.7 s
+        for first, last, want in ((10 * S + 2 * I, 69 * S + 8 * I, 'PASS'), (10 * S + 2 * I + 1, 69 * S + 8 * I, 'FAIL'),
+                                  (10 * S + 2 * I, 69 * S + 8 * I - 1, 'FAIL')):
+            with self.subTest(first=first, last=last):
+                got = self.rss([tick(first)] + body + [tick(last)] + idle)
+                self.assertEqual(self.reason(got), (want, None if want == 'PASS' else 'RSS_COVERAGE'), got)
+                if want == 'FAIL':
+                    self.assertEqual((got['phase'], got['max_gap_ns'], got['limit_gap_ns']), ('active', 2 * I + 1, 2 * I), got)
+        # No tick in a window (Codex's empty: the labels passed, only rss_bounds failed).
+        got = self.rss([tick(t) for t in range(10 * S, 70 * S + 1, I)])
+        self.assertEqual((self.reason(got), got['phase'], got['max_gap_ns']), (('FAIL', 'RSS_COVERAGE'), 'idle', 10 * S), got)
+
+    def test_s2_rss_window_ends_are_inclusive_to_the_nanosecond(self):
+        # Kills N07 (a tick 1 ns after a window's end counted) and N05 (a tick at a window's start not counted): a tick
+        # at a window's start or end is inside it; 1 ns before its start or after its end it is outside.
+        edges = [tick(10 * S - 1), tick(70 * S + 1), tick(80 * S - 1), tick(90 * S + 1)]
+        inside = [tick(t) for t in range(10 * S, 70 * S + 1, I)] + [tick(t) for t in range(80 * S, 90 * S + 1, I)]
+        got = self.rss(sorted(edges + inside, key=lambda t: t['t_mono_ns']))
+        self.assertEqual(got['status'], 'PASS', got)
+        self.assertEqual((got['outside'], got['counted']), (4, {'active': 601, 'idle': 101}))
+        phases = {t['t_mono_ns']: t['phase'] for t in got['ticks']}
+        self.assertEqual([phases.get(t) for t in (10 * S, 70 * S, 80 * S, 90 * S, 10 * S - 1, 70 * S + 1, 80 * S - 1, 90 * S + 1)],
+                         ['active', 'active', 'idle', 'idle', None, None, None, None])
+
+    def test_s2_rss_host_and_tui_of_one_process_fail_role_identity(self):
+        # S2A-R-101: the host and the TUI are two processes; one (pid, start_time) for both measures one process twice
+        # (Codex's sameProcess passed both layers): ROLE_IDENTITY.
+        got = self.rss([tick(t, host=HOST, tui=HOST) for t in range(5 * S, 95 * S + 1, I)], processes={'host': HOST, 'tui': HOST})
+        self.assertEqual((self.reason(got), got['roles']), (('FAIL', 'ROLE_IDENTITY'), ['host', 'tui']), got)
+
     # -- P5
+    def test_s2_every_marker_needs_a_search_hit_in_each_view(self):
+        # S2A-R-102: AC-064-02 When "末页/搜索/往返": every marker is reached by search in both views, first and last also
+        # by paging; paging alone (Codex's sixPages) does not pass.
+        got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': [reach(m, v, 'page') for m in MARKERS for v in VIEWS]})
+        self.assertEqual((self.reason(got), got['marker'], got['view'], got.get('via')),
+                         (('FAIL', 'MARKER_UNREACHED'), 'first', 'workspace', 'search'), got)
+        for view in VIEWS:
+            for marker in MARKERS:
+                with self.subTest(view=view, marker=marker):
+                    rs = [r for r in reaches() if (r['marker'], r['view'], r['via']) != (marker, view, 'search')]
+                    got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': rs})
+                    self.assertEqual((self.reason(got), got['marker'], got['view'], got.get('via')),
+                                     (('FAIL', 'MARKER_UNREACHED'), marker, view, 'search'), got)
+        # A search for a producer marker that ends without a hit fails, though another search reached it: no hit at all
+        # (no frame, row or text), Codex's 'no match', or an older block's marker.
+        for missed in (missed_search('middle', 'focus'), reach('middle', 'focus', 'search', text='no match'),
+                       reach('middle', 'focus', 'search', text=literal_marker('middle', 'older1'))):
+            with self.subTest(missed=missed):
+                got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches() + [missed]})
+                self.assertEqual((self.reason(got), got['marker'], got['view'], got.get('via')),
+                                 (('FAIL', 'MARKER_UNREACHED'), 'middle', 'focus', 'search'), got)
+        # A page that showed something else is no failure; a reach with only part of a hit is malformed.
+        got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches() + [reach('middle', 'focus', 'page', text='other')]})
+        self.assertEqual(got['status'], 'PASS', got)
+        for bad in (dict(missed_search('first', 'focus'), text='x'), dict(reach('first', 'focus', 'page'), frame_mono_ns=None),
+                    dict(missed_search('first', 'focus'), via='page')):
+            with self.subTest(bad=bad):
+                got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches() + [bad]})
+                self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
+
+    def test_s2_marker_text_is_the_literal_protocol_marker(self):
+        # S2A-R-110, kills N19 (the producer's prefix changed): plan P4's literal M4T10-FIRST-<nonce>, -MIDDLE-, -LAST-,
+        # written out here; a near miss of the prefix is not the marker.
+        self.assertEqual([tui_judge.marker_text(m, NONCE) for m in MARKERS],
+                         ['M4T10-FIRST-' + NONCE, 'M4T10-MIDDLE-' + NONCE, 'M4T10-LAST-' + NONCE])
+        self.assertEqual(tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches()})['status'], 'PASS')
+        for text in ('M4X10-MIDDLE-' + NONCE, 'M4T1-MIDDLE-' + NONCE, 'M4T100-MIDDLE-' + NONCE, 'M4T10MIDDLE-' + NONCE):
+            with self.subTest(text=text):
+                rs = [r for r in reaches() if (r['marker'], r['view']) != ('middle', 'workspace')]
+                got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': rs + [reach('middle', 'workspace', 'search', text=text)]})
+                self.assertEqual((self.reason(got), got['marker'], got['view'], got['foreign']),
+                                 (('FAIL', 'MARKER_UNREACHED'), 'middle', 'workspace', 1), got)
+
+    def test_s2_a_frame_one_ns_after_the_action_counts(self):
+        # Kills N23 (a frame 1 ns after its action not counted): "after the action" is frame_mono_ns > action_mono_ns.
+        rs = [dict(r, frame_mono_ns=r['action_mono_ns'] + 1) for r in reaches()]
+        got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': rs})
+        self.assertEqual((got['status'], got['early']), ('PASS', 0), got)
+
     def test_s2_every_marker_is_reached_in_workspace_and_focus(self):
         got = tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches()})
         self.assertEqual(got['status'], 'PASS', got)
@@ -440,7 +626,7 @@ class T10S2TuiJudge(unittest.TestCase):
                                  (('FAIL', 'MARKER_UNREACHED'), 'middle', 'focus', 1), got)
 
     def test_s2_marker_must_carry_the_producers_nonce(self):
-        for text in ('M4T10-MIDDLE-older1', tui_judge.marker_text('middle', NONCE) + 'x', 'm4t10-middle-' + NONCE):
+        for text in ('M4T10-MIDDLE-older1', literal_marker('middle') + 'x', 'm4t10-middle-' + NONCE):
             with self.subTest(text=text):
                 rs = [r for r in reaches() if (r['marker'], r['view']) != ('middle', 'workspace')]
                 rs.append(reach('middle', 'workspace', 'search', text=text))
@@ -462,12 +648,44 @@ class T10S2TuiJudge(unittest.TestCase):
 
     def test_s2_round_trip_returns_to_the_same_anchor_text(self):
         self.assertEqual(tui_judge.anchor_clause(anchors())['status'], 'PASS')
-        for after in (anchor(text='12:01 developer: block B'), anchor(block='blk-2'), anchor(row=5)):
+        # S2A-R-103 (strict reading 2 rejected): the anchor is (block id, grapheme offset) with the text at that offset;
+        # the screen row is a diagnostic. The same anchor reflowed onto row 5 is kept (Codex's reflow: ANCHOR_LOST before).
+        facts = anchors()
+        facts['round_trips'][1]['after'] = anchor(row=5)
+        self.assertEqual(tui_judge.anchor_clause(facts)['status'], 'PASS')
+        # The same block and text at another offset (a repeated line further down, Codex's 80 -> 160) is lost.
+        for after in (anchor(text='12:01 developer: block B'), anchor(block='blk-2'), anchor(offset=160)):
             with self.subTest(after=after):
                 facts = anchors()
                 facts['round_trips'][1]['after'] = after
                 got = tui_judge.anchor_clause(facts)
                 self.assertEqual((self.reason(got), got['view']), (('FAIL', 'ANCHOR_LOST'), 'focus'), got)
+
+    def test_s2_anchor_is_a_block_id_and_a_grapheme_offset(self):
+        # S2A-R-103: an anchor without a block id or a grapheme offset names no position (Codex: two null or empty blocks
+        # passed): OBSERVATION_INVALID, never a PASS on two equal empty anchors.
+        no_offset = {k: v for k, v in anchor().items() if k != 'grapheme_offset'}
+        for bad in (anchor(block=None), anchor(block=''), no_offset, anchor(offset=-1), anchor(offset='80'), anchor(text=None)):
+            with self.subTest(anchor=bad):
+                facts = anchors()
+                facts['round_trips'][0]['before'] = facts['round_trips'][0]['after'] = bad
+                self.assertEqual(self.reason(tui_judge.anchor_clause(facts)), ('FAIL', 'OBSERVATION_INVALID'))
+        # The row is a diagnostic: absent or null is no malformed anchor.
+        facts = anchors()
+        facts['round_trips'][0]['before'] = facts['round_trips'][0]['after'] = {k: v for k, v in anchor().items() if k != 'row'}
+        facts['round_trips'][1]['before'] = facts['round_trips'][1]['after'] = anchor(row=None)
+        self.assertEqual(tui_judge.anchor_clause(facts)['status'], 'PASS')
+
+    def test_s2_an_edit_moves_the_anchor_by_block_and_offset_not_by_row(self):
+        # S2A-R-103 for edits while events commit: the same (block, offset, text) on another row is no move; the same
+        # block and text at another offset is ANCHOR_MOVED.
+        facts = anchors()
+        facts['edits'].append({'before': anchor(0), 'after': anchor(1), 'committed': 2})
+        self.assertEqual(tui_judge.anchor_clause(facts)['status'], 'PASS')
+        facts = anchors()
+        facts['edits'].append({'before': anchor(0), 'after': anchor(0, offset=160), 'committed': 2})
+        got = tui_judge.anchor_clause(facts)
+        self.assertEqual((self.reason(got), got['edit']), (('FAIL', 'ANCHOR_MOVED'), 1), got)
 
     def test_s2_anchor_moved_by_a_new_commit_fails(self):
         facts = anchors()
@@ -507,7 +725,7 @@ class T10S2TuiJudge(unittest.TestCase):
         self.assertEqual((self.reason(got), got['in_flight']), (('FAIL', 'CACHE_IN_FLIGHT'), 3), got)
 
     def test_s2_a_range_page_above_256_kib_fails(self):
-        limit = tui_judge.MAX_PAGE_BYTES
+        limit = PAGE_BYTES   # the literal 256 KiB (R-110), not the production constant
         self.assertEqual(tui_judge.cache_clause(cache([page('body', 0, MS, range=[0, limit - 1], bytes=limit)]))['status'], 'PASS')
         for r in ({'range': [0, limit], 'bytes': 10}, {'range': [5, limit + 5], 'bytes': limit},
                   {'range': [0, limit - 1], 'bytes': limit + 1}, {'range': [0, None], 'bytes': 10}):
@@ -544,6 +762,89 @@ class T10S2TuiJudge(unittest.TestCase):
         got = tui_judge.cache_clause(cache(frames=[{'seq': 1000, 'body_bytes': 0}, {'seq': 1001, 'body_bytes': 9000}]))
         self.assertEqual(got['status'], 'PASS', got)
 
+    def test_s2_body_page_bound_is_the_literal_256_kib(self):
+        # S2A-R-110, kills N11 (256 KiB + 1 accepted): CR-028's 262144 bytes, written out; 262143 and 262144 pass,
+        # 262145 fails, by the range's length (at offset 0 and 7) and by the bytes read.
+        for n, want in ((PAGE_BYTES - 1, 'PASS'), (PAGE_BYTES, 'PASS'), (PAGE_BYTES + 1, 'FAIL')):
+            for r in ({'range': [0, n - 1], 'bytes': 10}, {'range': [7, 7 + n - 1], 'bytes': 10}, {'range': [0, 9], 'bytes': n}):
+                with self.subTest(n=n, r=r):
+                    got = tui_judge.cache_clause(cache([page('body', 0, MS, **r)]))
+                    self.assertEqual(self.reason(got), (want, None if want == 'PASS' else 'CACHE_PAGE_BYTES'), got)
+
+    def test_s2_descriptor_page_limit_is_the_literal_1_to_500(self):
+        # S2A-R-110, kills N08 (500 refused) and CB6 (501 accepted): limit 1-500 written out, with both neighbours.
+        body = page('body', 100 * MS, 101 * MS)
+        for limit, want in ((0, 'FAIL'), (1, 'PASS'), (2, 'PASS'), (PAGE_LIMIT - 1, 'PASS'), (PAGE_LIMIT, 'PASS'),
+                            (PAGE_LIMIT + 1, 'FAIL')):
+            with self.subTest(limit=limit):
+                got = tui_judge.cache_clause(cache([page('descriptors', 0, MS, limit=limit, items=limit), body]))
+                self.assertEqual(self.reason(got), (want, None if want == 'PASS' else 'CACHE_PAGE_LIMIT'), got)
+
+    def test_s2_attach_descriptor_budget_is_the_literal_1000(self):
+        # S2A-R-110, kills N09 (1000 refused) and N10 (1001 accepted): 999 and 1000 descriptors read at attach pass, 1001
+        # fails ATTACH_READS.
+        for total, want in ((DESCRIPTORS - 1, 'PASS'), (DESCRIPTORS, 'PASS'), (DESCRIPTORS + 1, 'FAIL')):
+            with self.subTest(total=total):
+                items = [500, total - 500] if total <= 1000 else [500, 500, total - 1000]
+                pages = [page('descriptors', k * 2 * MS, k * 2 * MS + MS, limit=500, items=n) for k, n in enumerate(items)]
+                got = tui_judge.cache_clause(cache(pages + [page('body', 10 * MS, 11 * MS)]))
+                self.assertEqual(self.reason(got), (want, None if want == 'PASS' else 'ATTACH_READS'), got)
+                self.assertEqual(got.get('attach_reads', {}).get('descriptors', got.get('read')), total, got)
+
+    def test_s2_attach_body_budget_is_the_literal_4_mib(self):
+        # S2A-R-110, kills N12 (4 MiB + 1 accepted) and N13 (exactly 4 MiB refused): 4194303 and 4194304 body bytes read
+        # at attach pass, 4194305 fails ATTACH_READS.
+        for total, want in ((BODY_BYTES - 1, 'PASS'), (BODY_BYTES, 'PASS'), (BODY_BYTES + 1, 'FAIL')):
+            with self.subTest(total=total):
+                sizes = [PAGE_BYTES] * (total // PAGE_BYTES) + ([total % PAGE_BYTES] if total % PAGE_BYTES else [])
+                pages = [page('body', k * MS, k * MS + MS // 2, range=[0, n - 1], bytes=n) for k, n in enumerate(sizes)]
+                got = tui_judge.cache_clause(cache(pages))
+                self.assertEqual(self.reason(got), (want, None if want == 'PASS' else 'ATTACH_READS'), got)
+                self.assertEqual(got.get('attach_reads', {}).get('body_bytes', got.get('read')), total, got)
+
+    def test_s2_attach_window_includes_both_of_its_instants(self):
+        # Kills N14 (a request at the stable instant not the attach's) and CB5b: a second getRun that starts at the
+        # attach's start or at its first stable screen is the attach's (ATTACH_READS); 1 ns outside either it is not.
+        attach = {'start_mono_ns': 10 * MS, 'stable_mono_ns': 60 * MS, 'head_seq': 1000}
+        first = [page('run', 10 * MS, 11 * MS), page('body', 20 * MS, 21 * MS)]
+        for second, want in ((10 * MS, 'FAIL'), (60 * MS, 'FAIL'), (60 * MS + 1, 'PASS'), (10 * MS - 1, 'PASS')):
+            with self.subTest(second=second):
+                got = tui_judge.cache_clause(cache(first + [page('run', second, second + MS)], attach=attach))
+                self.assertEqual(self.reason(got), (want, None if want == 'PASS' else 'ATTACH_READS'), got)
+
+    def test_s2_a_one_byte_body_at_or_before_the_head_is_a_replay(self):
+        # Kills N15 (a one-byte replay accepted): any body (body_bytes > 0) at seq <= head_seq is a replay.
+        for seq, size, want in ((1000, 1, 'FAIL'), (999, 1, 'FAIL'), (1000, 0, 'PASS'), (1001, 1, 'PASS')):
+            with self.subTest(seq=seq, size=size):
+                got = tui_judge.cache_clause(cache(frames=[{'seq': seq, 'body_bytes': size}]))
+                self.assertEqual(self.reason(got), (want, None if want == 'PASS' else 'INITIAL_REPLAY'), got)
+
+    def test_s2_cache_without_its_sse_frames_is_observation_invalid(self):
+        # Kills N22 (missing sse_frames read as none): without the SSE observation nothing proves no replay.
+        for frames in ('missing', None, {}):
+            with self.subTest(frames=frames):
+                facts = cache()
+                if frames == 'missing':
+                    del facts['sse_frames']
+                else:
+                    facts['sse_frames'] = frames
+                self.assertEqual(self.reason(tui_judge.cache_clause(facts)), ('FAIL', 'OBSERVATION_INVALID'))
+
+    def test_s2_invalid_watermark_or_seq_is_observation_invalid(self):
+        # S2A-R-105: head_seq -1 let a body at seq 1 pass as live (Codex's negativeHead). The getRun watermark is an
+        # integer >= 0 and an event's seq an integer >= 1 (events' AUTOINCREMENT), else OBSERVATION_INVALID.
+        for head in (-1, 1.5, '1000', True, None):
+            with self.subTest(head=head):
+                attach = {'start_mono_ns': 0, 'stable_mono_ns': 60 * MS, 'head_seq': head}
+                got = tui_judge.cache_clause(cache(frames=[{'seq': 1, 'body_bytes': 5}], attach=attach))
+                self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
+        for seq in (0, -1, 1.5, '7', True, None):
+            with self.subTest(seq=seq):
+                got = tui_judge.cache_clause(cache(frames=[{'seq': seq, 'body_bytes': 0}]))
+                self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
+        attach = {'start_mono_ns': 0, 'stable_mono_ns': 60 * MS, 'head_seq': 0}   # an empty Run: every event is live
+        self.assertEqual(tui_judge.cache_clause(cache(frames=[{'seq': 1, 'body_bytes': 5}], attach=attach))['status'], 'PASS')
+
     def test_s2_cache_needs_a_body_page_and_well_formed_requests(self):
         self.assertEqual(self.reason(tui_judge.cache_clause(cache([page('run', 0, MS)]))), ('FAIL', 'CACHE_UNOBSERVED'))
         bad = dict(page('body', 0, MS), kind='bodies')
@@ -554,7 +855,7 @@ class T10S2TuiJudge(unittest.TestCase):
     def test_s3_detach_above_one_second_fails(self):
         self.assertEqual(tui_judge.detach_clause(detach_samples(), DETACH_CLOCKS)['status'], 'PASS')
         at_limit = detach_samples()
-        at_limit[2] = detach_sample(enter=20 * S, took=tui_judge.DETACH_LIMIT_NS)   # "≤1s": inclusive
+        at_limit[2] = detach_sample(enter=20 * S, took=S)   # "≤1s": inclusive
         got = tui_judge.detach_clause(at_limit, DETACH_CLOCKS)
         self.assertEqual((got['status'], got['max_ns']), ('PASS', S), got)
         for sample in (detach_sample(enter=20 * S, took=S + 1),
@@ -570,8 +871,8 @@ class T10S2TuiJudge(unittest.TestCase):
         for kw in ({'lock': {'held_from_mono_ns': enter - MS, 'held_until_mono_ns': enter + 399 * MS}},   # released early
                    {'lock': {'held_from_mono_ns': enter + 1, 'held_until_mono_ns': enter + 2 * S}},       # taken late
                    {'lock': {}},
-                   {'send': {'start_mono_ns': enter - 50 * MS, 'response_mono_ns': enter}},               # answered by then
-                   {'send': {'start_mono_ns': enter + 1, 'response_mono_ns': None}},                      # sent after
+                   {'send': {'command_id': send_id(enter), 'start_mono_ns': enter - 50 * MS, 'response_mono_ns': enter}},  # answered by then
+                   {'send': {'command_id': send_id(enter), 'start_mono_ns': enter + 1, 'response_mono_ns': None}},         # sent after
                    {'send': {}}):
             with self.subTest(kw=kw):
                 samples = detach_samples()
@@ -580,7 +881,9 @@ class T10S2TuiJudge(unittest.TestCase):
                 self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'OBSERVATION_INVALID'), 2), got)
 
     def test_s3_detach_that_sent_pause_or_cancel_fails(self):
-        for commands in (['SendInput', 'PauseRun'], ['SendInput', 'CancelRun'], ['CancelRun'], []):
+        send = command('SendInput', send_id(30 * S))
+        for commands in ([send, command('PauseRun', 'pause-1')], [send, command('CancelRun', 'cancel-1')],
+                         [command('CancelRun', 'cancel-1')], []):
             with self.subTest(commands=commands):
                 samples = detach_samples()
                 samples[4] = detach_sample(enter=30 * S, commands=commands)
@@ -599,7 +902,111 @@ class T10S2TuiJudge(unittest.TestCase):
             with self.subTest(clocks=clocks):
                 self.assertEqual(self.reason(tui_judge.detach_clause(detach_samples(), clocks)), ('FAIL', 'CLOCK_IDENTITY'))
 
+    def test_s3_detach_needs_the_clock_of_every_source(self):
+        # S2A-R-106: the clock identities of the driver, the proxy and the lock poller each present and all equal (the
+        # agent's too when the round has one); the driver's alone, or one source missing, is CLOCK_IDENTITY.
+        for clocks in ({'driver': CLOCK}, {'driver': CLOCK, 'proxy': CLOCK}, {'driver': CLOCK, 'lock_poller': CLOCK},
+                       {'proxy': CLOCK, 'lock_poller': CLOCK}, dict(DETACH_CLOCKS, agent=None),
+                       dict(DETACH_CLOCKS, agent=dict(CLOCK, boot_id='b2'))):
+            with self.subTest(clocks=clocks):
+                self.assertEqual(self.reason(tui_judge.detach_clause(detach_samples(), clocks)), ('FAIL', 'CLOCK_IDENTITY'))
+        self.assertEqual(tui_judge.detach_clause(detach_samples(), dict(DETACH_CLOCKS, agent=dict(CLOCK)))['status'], 'PASS')
+
+    def test_s3_detach_end_points_come_after_the_enter(self):
+        # S2A-R-106: the TUI's exit and the screen's restore each come after t_enter; the later of the two hid an end
+        # point at or before the Enter (Codex's exitBeforeEnter, restoreBeforeEnter): CLOCK_ORDER.
+        enter = 20 * S
+        for exit_ns, restore_ns, want in ((enter - 1, enter + 300 * MS, 'FAIL'), (enter + 300 * MS, enter - 1, 'FAIL'),
+                                          (enter, enter + 300 * MS, 'FAIL'), (enter + 300 * MS, enter, 'FAIL'),
+                                          (enter + 1, enter + 1, 'PASS')):
+            with self.subTest(exit_ns=exit_ns, restore_ns=restore_ns):
+                samples = detach_samples()
+                samples[2] = dict(detach_sample(enter=enter), exit_mono_ns=exit_ns, restore_mono_ns=restore_ns)
+                got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+                self.assertEqual(self.reason(got), (want, None if want == 'PASS' else 'CLOCK_ORDER'), got)
+                if want == 'FAIL':
+                    self.assertEqual(got['sample'], 2, got)
+
+    def test_s3_detach_samples_are_distinct_observations(self):
+        # S2A-R-107: five copies of one sample are one observation (Codex's repeated: PASS, samples=5). Each sample
+        # carries its own id and its fresh TUI's (pid, start_time); an equal id or an equal TUI is DETACH_SAMPLE_DUPLICATE.
+        one = detach_sample(enter=10 * S)
+        got = tui_judge.detach_clause([copy.deepcopy(one) for _ in range(5)], DETACH_CLOCKS)
+        self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'DETACH_SAMPLE_DUPLICATE'), 1), got)
+        for key in ('id', 'tui'):
+            with self.subTest(same=key):
+                samples = detach_samples()
+                samples[3][key] = copy.deepcopy(samples[1][key])
+                got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+                self.assertEqual((self.reason(got), got['sample'], got['of'], got['same']),
+                                 (('FAIL', 'DETACH_SAMPLE_DUPLICATE'), 3, 1, key), got)
+        # Without its id or its TUI identity a sample is no observation of its own.
+        for change in (lambda s: s.pop('id'), lambda s: s.update(id=''), lambda s: s.update(id=7), lambda s: s.pop('tui'),
+                       lambda s: s.update(tui=None), lambda s: s.update(tui={'pid': 0, 'start_time': 1})):
+            samples = detach_samples()
+            change(samples[2])
+            got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+            self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'SAMPLE_INVALID'), 2), got)
+
+    def test_s3_detach_counts_one_logical_sendinput_by_command_id(self):
+        # Strict reading 3 refined: exactly one logical SendInput, the one outstanding at t_enter (by command id);
+        # transport retries of that id count once; two command ids, or a SendInput of another id, are DETACH_COMMAND
+        # (kills N20: a duplicate SendInput accepted).
+        enter = 20 * S
+        own = command('SendInput', send_id(enter))
+        samples = detach_samples()
+        samples[2] = detach_sample(enter=enter, commands=[own, dict(own), dict(own)])
+        self.assertEqual(tui_judge.detach_clause(samples, DETACH_CLOCKS)['status'], 'PASS')
+        for commands in ([own, command('SendInput', 'send-other')], [command('SendInput', 'send-other')],
+                         [own, command('PauseRun', send_id(enter))]):
+            with self.subTest(commands=commands):
+                samples = detach_samples()
+                samples[2] = detach_sample(enter=enter, commands=commands)
+                got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+                self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'DETACH_COMMAND'), 2), got)
+        for commands in (['SendInput'], [{'name': 'SendInput'}], [command('SendInput', '')], [command('', send_id(enter))]):
+            with self.subTest(commands=commands):
+                samples = detach_samples()
+                samples[2] = detach_sample(enter=enter, commands=commands)
+                got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+                self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'SAMPLE_INVALID'), 2), got)
+        samples = detach_samples()
+        samples[2] = detach_sample(enter=enter, send={'start_mono_ns': enter - MS, 'response_mono_ns': None})   # no id
+        got = tui_judge.detach_clause(samples, DETACH_CLOCKS)
+        self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'OBSERVATION_INVALID'), 2), got)
+
+    def test_s3_detach_busy_proof_is_inclusive_at_both_ends(self):
+        # Kills N02 (a lock released exactly at the end refused) and N03 (a SendInput sent exactly at the Enter
+        # refused): the lock held over [t_enter, end] and the SendInput started at or before the Enter include equality.
+        enter, took = 20 * S, 400 * MS
+        samples = detach_samples()
+        samples[2] = detach_sample(enter=enter, took=took, lock={'held_from_mono_ns': enter, 'held_until_mono_ns': enter + took},
+                                   send={'command_id': send_id(enter), 'start_mono_ns': enter, 'response_mono_ns': None})
+        self.assertEqual(tui_judge.detach_clause(samples, DETACH_CLOCKS)['status'], 'PASS')
+
     # -- R-106
+    def test_s2_roles_of_one_process_fail_role_identity(self):
+        # S2A-R-101: the load agent and the outer timer (the driver) are two processes (Codex: agent = timer with 2000
+        # event samples passed start_identity and terminal_p95); so are the timer and the renderer, and the agent and
+        # the renderer. Equal (pid, start_time) is ROLE_IDENTITY, named by the two roles.
+        same = {'driver': CLOCK, 'agent': dict(CLOCK)}
+        for kind, readers, reader, roles in (('event', dict(READERS, agent=TIMER), TIMER, ['timer', 'agent']),
+                                             ('event', dict(READERS, renderer=TIMER), AGENT, ['timer', 'renderer']),
+                                             ('event', dict(READERS, agent=TUI), TUI, ['renderer', 'agent']),
+                                             ('input', dict(READERS, renderer=TIMER), TIMER, ['timer', 'renderer']),
+                                             ('input', dict(READERS, agent=TIMER), TIMER, ['timer', 'agent'])):
+            with self.subTest(kind=kind, roles=roles):
+                got = tui_judge.start_identity(kind, starts(kind, reader), readers, same)
+                self.assertEqual((self.reason(got), got['roles']), (('FAIL', 'ROLE_IDENTITY'), roles), got)
+        # The input kind needs no agent: absent, it conflicts with nothing.
+        readers = {k: v for k, v in READERS.items() if k != 'agent'}
+        self.assertEqual(tui_judge.start_identity('input', starts('input', TIMER), readers, {'driver': CLOCK})['status'], 'PASS')
+
+    def test_s2_input_without_samples_is_observation_invalid(self):
+        # Kills N26 (an empty input list accepted): no input sample proves no start reader.
+        got = tui_judge.start_identity('input', [], READERS, {'driver': CLOCK})
+        self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
+
     def test_s2_input_start_read_by_another_process_fails_start_reader(self):
         clocks = {'driver': CLOCK}
         self.assertEqual(tui_judge.start_identity('input', starts('input', TIMER), READERS, clocks)['status'], 'PASS')
@@ -623,7 +1030,7 @@ class T10S2TuiJudge(unittest.TestCase):
 
     # -- m4/tui/record.json
     def record(self):
-        clauses = {k: derive.result('NOT_RUN', 'NOT_DELIVERED') for k in tui_judge.TUI_CLAUSES}
+        clauses = {k: derive.result('NOT_RUN', 'NOT_DELIVERED') for k in CLAUSES}
         clauses.update(markers=tui_judge.marker_clause({'nonce': NONCE, 'reaches': reaches()}),
                        anchors=tui_judge.anchor_clause(anchors()), cache=tui_judge.cache_clause(cache([page('body', 0, MS)])),
                        start_identity=tui_judge.start_identity('input', starts('input', TUI), READERS, {'driver': CLOCK}))
@@ -660,6 +1067,126 @@ class T10S2TuiJudge(unittest.TestCase):
             broken.append(tui_judge.record_problems(r))
         self.assertTrue(all(broken), broken)
 
+    def test_s2_tui_record_keys_are_the_literal_contract(self):
+        # S2A-R-108, kills N16 (event renamed events), N17 (windows dropped) and N18 (failures renamed): the record's
+        # keys and clauses are written out here (CLAUSES, RECORD_KEYS), never read from tui_judge; each one dropped or
+        # renamed is a problem.
+        self.assertEqual(sorted(tui_judge.TUI_CLAUSES), sorted(CLAUSES))
+        self.assertEqual(sorted(tui_judge.RECORD_KEYS), sorted(RECORD_KEYS))
+        record = self.record()
+        self.assertEqual((sorted(record), sorted(record['clauses'])), (sorted(RECORD_KEYS), sorted(CLAUSES)))
+        self.assertEqual(tui_judge.record_problems(record), [])
+        for key in RECORD_KEYS:
+            for change in ('drop', 'rename'):
+                with self.subTest(key=key, change=change):
+                    r = self.record()
+                    value = r.pop(key)
+                    if change == 'rename':
+                        r[key + 's'] = value
+                    self.assertTrue(tui_judge.record_problems(r), r)
+        for clause in CLAUSES:
+            for change in ('drop', 'rename'):
+                with self.subTest(clause=clause, change=change):
+                    r = self.record()
+                    value = r['clauses'].pop(clause)
+                    if change == 'rename':
+                        r['clauses'][clause + 's'] = value
+                    self.assertTrue(tui_judge.record_problems(r), r)
+
+    def test_s2_non_finite_numbers_fail_records_and_facts(self):
+        # S2A-R-109: NaN and the infinities (which Python's json reads and writes) are no observation. record_problems
+        # names one anywhere in the record (Codex: seconds NaN or inf gave []); every evaluator fails
+        # OBSERVATION_INVALID on one anywhere in its input, also in a field it does not otherwise judge.
+        for bad in (float('nan'), float('inf'), float('-inf')):
+            for change in (lambda r: r['seconds'].update(attach=bad), lambda r: r['clauses']['cache'].update(pages=bad),
+                           lambda r: r['detach'].update(max_ns=bad)):
+                with self.subTest(bad=bad):
+                    r = self.record()
+                    change(r)
+                    self.assertTrue(any('non-finite' in p for p in tui_judge.record_problems(r)), tui_judge.record_problems(r))
+            starts_nan = starts('input', TIMER)
+            starts_nan[1]['start_mono_ns'] = bad
+            rs = reaches()
+            rs[0]['detail_ns'] = bad
+            facts = anchors()
+            facts['round_trips'][0]['after'] = dict(anchor(), row=bad)
+            samples = detach_samples()
+            samples[1]['note_s'] = bad
+            calls = {'rss': lambda: self.rss([dict(t, slot=bad) if k == 3 else t for k, t in enumerate(ticks())]),
+                     'markers': lambda: tui_judge.marker_clause({'nonce': NONCE, 'reaches': rs}),
+                     'anchors': lambda: tui_judge.anchor_clause(facts),
+                     'cache': lambda: tui_judge.cache_clause(cache([page('body', 0, MS, headers=bad)])),
+                     'detach': lambda: tui_judge.detach_clause(samples, DETACH_CLOCKS),
+                     'start': lambda: tui_judge.start_identity('input', starts_nan, READERS, {'driver': CLOCK})}
+            for name, call in calls.items():
+                with self.subTest(bad=bad, evaluator=name):
+                    got = call()
+                    self.assertEqual(self.reason(got), ('FAIL', 'OBSERVATION_INVALID'), got)
+                    self.assertIn('non-finite', got['error'], got)
+
+    def test_s2_derive_rows_identical_in_gate_mode_with_a_complete_admission(self):
+        # S2A-R-111, kills N30 (a row only in gate mode): the successful gate path (Codex's verify.py construction: the
+        # reference, admission and teardown records, all eight SSE rows, HOH_M4_LOCKS set) derives the same bytes with
+        # no TUI record and with one in gate or component mode of each status; TEST-064-02 and TEST-015-05 stay
+        # NOT_DELIVERED. Synthetic component facts, never release evidence.
+        seqs = list(range(1, derive.LOAD_COUNT + 1))
+        facts = {'status': 'PASS', 'committed_seqs': seqs, 'received_seqs': seqs,
+                 'clock': {'agent_boot_id': 'b', 'driver_boot_id': 'b', 'agent_time_ns': 'time:[1]', 'driver_time_ns': 'time:[1]'},
+                 'auth': {'valid': 200, 'missing': 403, 'wrong': 403, 'host': 403}}
+        bycase = {'sse_fast': dict(facts, inputs=[{'accepted_seq': i, 'queued_seq': i + 100, 'rejected_seq': i + 200} for i in seqs[:100]],
+                                   kinds={'tool': 1, 'decision': 1, 'acceptance': 1}),
+                  'sse_slow': dict(facts, paused_mono=10, resumed_mono=40, load_started_mono=0, eof=False, rst=False,
+                                   max_pending_items=500, max_pending_bytes=1048576, oversized_events=0),
+                  'sse_reconnect': dict(facts, last_seq=5000, last_event_id=5000, marker_at_disconnect=5000),
+                  'sse_conflict': dict(facts, after=1, last_event_id=2, http_status=409, code='CONFLICT')}
+        lines = {(sub, path): b''.join((json.dumps({'path': path, 'subscenario': sub, 'seq': n, 'marker': n, 'emit_mono_ns': n * 100,
+                                                    'receive_mono_ns': n * 100 + 9, 'latency_ns': 9}) + '\n').encode() for n in seqs)
+                 for sub in ('sse_fast', 'sse_slow') for path in derive.PATHS}
+        debug = [{'schema_version': '1.0', 'test_id': t, 'name': n, 'status': 'PASS'} for t, q in derive.REQUIRED.items()
+                 for n in q['debug']]
+
+        def derived(gate, status):
+            ev = tmpdir(self)
+            collect.begin(ev)
+            for name, more in (('reference', {'match': 'hard'}), ('admission', {'ok': True, 'verdict': {'status': 'OK'}}),
+                               ('teardown', {'ok': True})):
+                collect.subrecord(ev, name, dict(gate=True, mode='gate', **more), [])
+            for path in derive.PATHS:
+                rows = []
+                for sub, f in bycase.items():
+                    row = {'path': path, 'subscenario': sub, 'facts': f}
+                    if (sub, path) in lines:
+                        name = f'm4/sse/{sub}-{path}.jsonl'
+                        (ev / name).parent.mkdir(parents=True, exist_ok=True)
+                        (ev / name).write_bytes(lines[sub, path])
+                        row['samples'] = {'path': name, 'sha256': collect.sha256_file(ev / name)}
+                    rows.append(row)
+                collect.bound_json(ev, ev / 'm4/sse' / f'{path}.json', {'rows': rows})
+            (ev / 'test-results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in debug))
+            if status:
+                raw = ev / 'm4/tui/samples/synthetic.jsonl'
+                raw.parent.mkdir(parents=True)
+                raw.write_text('{"synthetic": true}\n')
+                record = dict(self.record(), gate=gate, mode='gate' if gate else 'component')
+                record['clauses'] = {k: derive.result(status, None if status == 'PASS' else 'RSS_IDLE') for k in CLAUSES}
+                self.assertEqual(tui_judge.record_problems(record), [])
+                collect.subrecord(ev, 'tui', record, [raw])
+            code = collect.derive_files(ev, lambda _t: None)
+            return code, (ev / 'test-results.jsonl').read_bytes()
+        keep = {k: v for k, v in os.environ.items() if k not in ('HOH_M4_EXEC_ID', 'HOH_M4_LOCKS', 'HOH_M4_STARTED_MONO')}
+        with mock.patch.dict(os.environ, dict(keep, HOH_M4_LOCKS='set'), clear=True):
+            without = derived(None, None)
+            code, data = without
+            rows = [json.loads(line) for line in data.splitlines()]
+            self.assertEqual(code, 0, rows)
+            self.assertEqual([r for r in rows if r['status'] not in ('PASS', 'SKIPPED')], [], rows)
+            skipped = {r['test_id']: json.loads(r['detail']).get('reason') for r in rows if r['status'] == 'SKIPPED'}
+            self.assertEqual((skipped.get('TEST-064-02'), skipped.get('TEST-015-05')), ('NOT_DELIVERED', 'NOT_DELIVERED'), rows)
+            for gate in (True, False):
+                for status in ('PASS', 'FAIL', 'NOT_RUN'):
+                    with self.subTest(gate=gate, status=status):
+                        self.assertEqual(derived(gate, status), without)
+
     def test_s2_derive_rows_identical_with_and_without_a_tui_subcase(self):
         # derive.REQUIRED keeps release None for TEST-015-05 and TEST-064-02, and derive_files writes the same rows
         # whether or not m4/tui/record.json holds clauses, PASS or FAIL (S4 wires them).
@@ -677,7 +1204,7 @@ class T10S2TuiJudge(unittest.TestCase):
                 raw.parent.mkdir(parents=True)
                 raw.write_text('{}\n')
                 record = self.record()
-                record['clauses'] = {k: derive.result(status, None if status == 'PASS' else 'RSS_IDLE') for k in tui_judge.TUI_CLAUSES}
+                record['clauses'] = {k: derive.result(status, None if status == 'PASS' else 'RSS_IDLE') for k in CLAUSES}
                 collect.subrecord(ev, 'tui', record, [raw])
             code = collect.derive_files(ev, lambda _t: None)
             return code, (ev / 'test-results.jsonl').read_text()
