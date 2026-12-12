@@ -243,3 +243,81 @@ cgroup）；子句本身只在 release 规模判定。该组件的 fixture 留�
 
 **已知风险与限度。** 规则 6 的限度见上文。trace2 目标在 release 上能否被 host 的 git 写入，只能由首次正式运行的记录确认：
 写不进去时 git 静默关闭跟踪（见规则 1 所引文档），子句 (3) 因此是 `OBSERVATION_INVALID`，不会 PASS。
+
+## TUI 轮的 RSS 采样与判定函数（M4-T10 S2-A，`rss_poll.py`、`tui_judge.py`）
+
+S2-A 只交付采样进程、纯判定函数与 `m4/tui/record.json` 的形状，不关闭任何 AC，integration 的五个阶段都不增加秒数（`measure`
+与 `debug_integration` 各 0 s；只有 bundle 多 37 个测试，单独运行约 2 s）。release TUI 驱动（S2-B）、百万库克隆上的 `tui` 轮与 100 MiB 块（S2-C）、事件与合并
+窗口（S3-A）都未写，下文的事实形状是它们要交来的。`derive.REQUIRED` 中 TEST-015-05 与 TEST-064-02 的 release 仍为 `None`
+（`NOT_DELIVERED`），判定结果只留在子例记录里，由 S4 接成 release 行；脱离（detach）结果是 M4-T10 `done_when` 的事实，
+永远不是 TEST 行。组件自测不是任何 AC 的验收。
+
+**采样进程 `rss_poll.py`（计划 P2）。** 编排进程经自己的 ledger（`Owned.popen`）以隔离模式启动它，位于被测 slice 之外
+（CR-028 l.269「Attempt/Agent/driver/监护者另列」），只用标准库，编排进程的线程与 GIL 不会拖慢采样：
+
+    python3 -I rss_poll.py <host pid> <tui pid> <ticks.jsonl> <facts.json> <ready.json> <starter pid>
+
+- 生命期与 `child_poll.py` 相同（T10S1-R-301）：先装 SIGTERM 处理，再经 ctypes 调 `prctl(PR_SET_PDEATHSIG, SIGTERM)`（系统
+  调用，不是 ptrace），随即以 `getppid()` 核对启动者；启动者已不在就一次也不采样。启动者被杀时它走与 SIGTERM 相同的路径，
+  事实的 `ended_by` 写明 `stop` 或 `starter ended`。
+- 时间表是绝对的：第 k 次在 t0 + k×100 ms（CLOCK_MONOTONIC，S0 的 lead 转交「t0 + k×interval 的单调时间表」），不在读完后
+  `sleep(interval)`（那样每次读的耗时都会累积成漂移）。迟到的一次立即采样，之后回到网格；整格错过的直接跳过（`skipped_slots`），
+  不连发补采，缺口留给 `judge.rss_bounds` 的 gap 规则判 FAIL。它一直采到被停止；驱动在最后一个窗口结束一个间隔之后才停它
+  （「through duration + interval」）。
+- 每次对 host 与 TUI 各读 `/proc/<pid>/stat` 的第 22 字段（启动时间，与 pid 一起是进程身份）和 `/proc/<pid>/status` 的
+  VmRSS 行（单位 kB，即 KiB）。两次读经同一个 `/proc/<pid>` 目录描述符：该描述符绑定打开时的那个进程，进程结束后再读得到
+  ESRCH，不会读到复用了这个 pid 的新进程。每次记录读到的身份；与该角色上一次不同的身份是新身份（事实
+  `roles.<role>.identities`），从不把同一个 pid 当成同一个进程接着读。进程不在了只记录不抛出：没有 `/proc/<pid>`（或在打开
+  与读之间结束）是 `gone: 'absent'`，已结束未回收（僵尸，status 没有 VmRSS 行）是 `gone: 'zombie'`。从不读 memory.current
+  （CR-028 l.269「不能把memory.current冒称RSS」）。
+- 输出：`ticks.jsonl` 每行一次，`judge.rss_bounds` 的 tick 形状去掉 `phase` 再加槽号：`{t_mono_ns, slot, source:
+  proc_status_vmrss, host: {pid, start_time, vm_rss_kib}, tui: {...}}`；第一次之后写 `ready.json`（`pid`、`t0_mono_ns`、
+  `first_ns`）；收到 SIGTERM 后写 `facts.json`（首末时刻、次数、最大间隔、跳过的槽、相对时间表的最大迟到、每角色的身份与
+  gone 次数、自身时钟身份 `{boot_id, time_ns}`、错误、`ended_by`）并以 0 退出。每个 JSON 文件先写临时名再改名。只记事实，
+  不判定。`RSS_INTERVAL_NS`、`RSS_SOURCE`、`ROLES` 与 `judge` 的同名常量由 bundle 测试绑定。
+
+**判定函数（`tui_judge.py`）。** 只收调用方从已核验（`collect.checked_file`）的原始文件读出的事实，不访问文件、进程或时钟；
+返回 `derive.result()`，只有事实证明了全部义务才 PASS，缺失或格式不符为 FAIL（`OBSERVATION_INVALID`、`SAMPLE_INVALID`
+或该子句自己的原因），不会以更少的事实 PASS。规格写明的数字是模块常量，不是参数。
+
+| 函数 | 判定 | 规格来源 |
+| --- | --- | --- |
+| `rss_phase_ticks(ticks, windows, clocks, processes)` | 把采样进程的 tick 按驱动的窗口打上 `phase`，交给 `judge.rss_bounds`。`windows` 恰好一个 active、一个 idle，start < end，互不重叠（否则 `WINDOWS_INVALID`）；`clocks` 中采样进程与驱动的时钟身份（boot_id、时间命名空间）都在且相等，否则 `CLOCK_IDENTITY`（窗口在驱动的时钟上，tick 在采样进程的时钟上）。落在 [start, end]（两端都含）的 tick 取该阶段；不在任何窗口内的 tick 不计（`outside`），也不判其身份。窗口内某角色的进程已不在为 `RSS_PROCESS_GONE`，身份不是本轮的 host 或 TUI（同 pid 另一启动时间也算）为 `RSS_IDENTITY`。PASS 带打好阶段的 tick（原顺序）、每阶段计数与 `outside`；记录里只放 `judge.rss_bounds` 的结果，不放整串 tick | AC-064-02「idle10s采RSS」「不含Agent/浏览器，不排除TUI」；CR-028 l.269「host重启换PID时结束旧区间、登记新身份，不沿用PID数值」；计划 P2-L |
+| `marker_clause(facts)` | 事实 `{nonce, reaches: [{marker, view, via, action_mono_ns, frame_mono_ns, row, text}]}`，全在驱动的时钟上。一次到达只有在帧晚于动作（`frame_mono_ns > action_mono_ns`，同一时刻也不算）且文本恰好等于带生产者 nonce 的标记（`M4T10-FIRST-<nonce>`、`-MIDDLE-`、`-LAST-`；前缀相同的旧块标记不算）时才计。首、中、尾每个标记在 Workspace 与 Focus 各有一次计入的到达；首与尾在每个视图里另有一次经翻页（`via: page`）的到达（「末页」到尾、「往返滚动」回到首）。否则 `MARKER_UNREACHED`，写明标记、视图与（翻页时）via；格式不符为 `OBSERVATION_INVALID` | AC-064-02 Given「单块100MiB，首/中/尾唯一标记」、When「开Workspace/Focus，末页/搜索/往返滚动60s」、Then「所有标记可达」（两个视图都要，最严读法，只会多判 FAIL）；计划 P4、P5 |
+| `anchor_clause(facts)` | 事实 `{round_trips: [{view, before, after}], edits: [{before, after, committed}]}`，锚点是外层屏幕上的 `{row, text, block}`。每次往返回到同一锚点（行、文本与块都相等，不是只比行号），否则 `ANCHOR_LOST`；每次编辑前后顶行不变，事件同时提交时也一样，否则 `ANCHOR_MOVED`。必须被观测到：两个视图各至少一次往返，至少一次编辑期间有事件提交（`committed ≥ 1`），否则 `ANCHOR_UNOBSERVED` | AC-064-02 Then「锚点稳定」；AC-015-05 When「并发提交事件并编辑/滚动/resize」；计划 P5 |
+| `cache_clause(facts)` | 计数代理的事实：`requests`（`kind` 为 descriptors、body、run、events、command 或 other，`start_mono_ns`、`headers_mono_ns`、`end_mono_ns`（正文读完；null 为一直没结束）、`bytes`，descriptors 另有 `limit`、`items`，body 另有 `range: [first, last]`）、`attach {start_mono_ns, stable_mono_ns, head_seq}`、`sse_frames [{seq, body_bytes}]`。页请求（descriptors 与 body 都算）从请求开始到正文读完都在途，任何时刻至多 2 个（同一时刻一个开始、一个结束算重叠，没结束的一直在途），否则 `CACHE_IN_FLIGHT`；body 页的范围必须有界且 ≤256 KiB、字节数 ≤256 KiB，否则 `CACHE_PAGE_BYTES`；descriptors 页 limit 在 1–500、items ≤ limit，否则 `CACHE_PAGE_LIMIT`；没有任何 body 页为 `CACHE_UNOBSERVED`。附着规则（Q6）见下 | AC-064-02 Then「在途页≤2，初始不回放百万正文」；CR-028 l.96「新客户端最多缓存 1000 个块描述、4 MiB 正文、2 个在途页面请求；每页正文最多 256 KiB」「分页 limit 沿用缺省 100、合法 1–500」；lead 裁定 Q5 (i)、Q6；计划 P3 |
+| `detach_clause(samples, clocks)` | 每个样本 `{enter_mono_ns（在「脱离」上按 Enter）, exit_mono_ns（TUI 退出）, restore_mono_ns（外层屏幕的 ESC[?1049l）, lock {held_from_mono_ns, held_until_mono_ns}（锁轮询看到的 host 写锁连续持有区间）, send_input {start_mono_ns, response_mono_ns 或 null}, commands}`；`clocks` 中每个时间来源（`driver` 及其余）的时钟身份都相等，否则 `CLOCK_IDENTITY`。结束时刻取退出与屏幕恢复中较晚者。忙证明缺一即 `OBSERVATION_INVALID`（FAIL，不跳过、不重试覆盖）：锁从 Enter 之前（含）一直持有到结束之后（含），SendInput 在 Enter 之前（含）发出且到 Enter 时还没有应答。样本发出的命令恰好是那一个 SendInput，否则 `DETACH_COMMAND`（脱离发出 PauseRun 或 CancelRun 即 FAIL）。每个样本 结束 − Enter ≤1 s（含 1 s），否则 `DETACH_LATENCY`；样本数恰好 5，否则 `DETACH_SAMPLE_COUNT`。只判 release 参考样本：普通 debug 不按 1 s 判 | M4-T10 `done_when`「参考测量含writer忙时脱离≤1s，普通debug不以1s抖动判失败」；CR-028 §5.1 测量表「writer busy期间脱离」一行的「≤1s」与「记录锁/队列与PTY时钟」；lead 裁定 Q11（5 个样本，每个 ≤1 s 取最大而非 p95）；计划 P11 |
+| `start_identity(kind, samples, readers, clocks)` | 每个样本的 `start_reader {pid, start_time}` 是读 `start_mono_ns` 的进程。input：就是外层计时器本身（`readers['timer']`，两端在同一时钟上），否则 `START_READER`。event：负载 agent（`readers['agent']`），它的时钟身份 `clocks['agent']` 与驱动的 `clocks['driver']` 都在且相等（boot_id、时间命名空间，同 `derive.evaluate` 的 `CLOCK_IDENTITY`），否则 `CLOCK_IDENTITY`。renderer（`readers['renderer']`）永远不是起点读者（`RENDERER_CLOCK`）。没有样本为 `OBSERVATION_INVALID` | lead 裁定 R-106 的起点读者转交；AC-015-05「非renderer独立计时」；ADR-042 决定 2；计划 P8 |
+| `record_problems(record)` | `m4/tui/record.json` 中 `record` 的形状，见下 | 计划 §8；与 S1 的 `m4/scale/record.json` 同一做法（S1 裁定 Q7） |
+
+**Q5：release 与 debug 的分工。** AC-064-02 的「描述≤1000/正文≤4MiB/在途页≤2」在 release 里只有在途页、每页大小与 limit
+能从 TUI 外面观察到：由 TUI 与 host 之间的字节透明计数代理记录（Q5 (i)，`cache_clause`；代理只会让事件延迟偏大，PASS 仍可靠）。
+TUI 内部保留的描述数（≤1000）与正文字节（≤4 MiB）从外面看不到，由 S4 在同一检查的 debug 阶段读 debug 记录里块缓存计数的行
+判定（Q5 (ii)，CR-028 l.329「功能/故障子例按该节在同一检查的 debug libtest 执行」）；release 的 RSS（idle 合计 ≤150 MiB、活动各 ≤256 MiB）只作
+佐证（Q5 (iii)），不替代这两个数。两个半边缺一不通过；审查者可以质疑这一分工。
+
+**Q6：「初始不回放百万正文」。** 从附着到第一次稳定屏幕（`attach.start_mono_ns` 到 `attach.stable_mono_ns`，按请求开始时刻
+归入），TUI 对 host 的读取至多：一次 getRun；descriptors 页（每页 ≤500 项）合计 ≤1000 个描述；body 页（每页 ≤256 KiB）合计
+≤4 MiB。超出为 `ATTACH_READS`（写明 run、descriptors 或 body_bytes）。事件流上 seq ≤ 附着时 getRun 的水位 `head_seq` 且带正文
+（`body_bytes > 0`）的帧是在回放旧正文，一帧即 `INITIAL_REPLAY`；水位之后的实时事件可以带正文，水位之前不带正文的帧不算正文
+回放。附着究竟显示什么（getRun H、有界的描述页与按需正文）由 DC-T10-TRANSCRIPT 决定；今天 main 上的附着从 seq 0 回放，
+在百万库上会被本规则判 FAIL（S2 计划 §5，T10S2-A-01）。
+
+**`m4/tui/record.json`。** 由 `collect.subrecord(evidence, 'tui', record, raw)` 写出（外层是 `{subcase: 'tui', at, run,
+record, files}`，`files` 为原始样本文件的证据目录相对路径与 sha256），`collect.read_subcases` 读回时逐个核对。`record` 恰好有
+这些键（`record_problems` 为空列表即符合）：
+
+| 键 | 内容 |
+| --- | --- |
+| `gate`、`mode` | 布尔与匹配的 `gate`/`component`（`collect.check_mode`） |
+| `clauses` | 恰好 `input`、`event`、`windows`、`start_identity`、`rss`、`markers`、`anchors`、`cache`，各为一个决定：`PASS` 不带 reason，`FAIL` 或 `NOT_RUN` 带非空 reason；尚未交付的子句为 `NOT_RUN`（如 S3 之前的 `event`、`windows`） |
+| `detach` | 一个决定（`done_when`，不成为 TEST 行） |
+| `identities` | 恰好 `timer`、`renderer`、`host`，各为 `{pid, start_time}` 或 null（会话没走到那一步时） |
+| `clocks` | 名称到 `{boot_id, time_ns}` 或 null，必须有 `driver` |
+| `seconds` | 步骤名到非负秒数 |
+| `failures` | 字符串列表（记录下来的异常） |
+
+**限度与未做。** 采样进程每 100 ms 只读一次，两次之间的 RSS 峰值看不到（judge 的 gap 规则把缺口限在两个间隔内，峰值观测
+仍以 100 ms 为粒度，CR-028 的采样率本身如此）。`rss_phase_ticks` 不判「后台索引完成后的稳态」：S2-C 的 idle 窗口须在克隆的
+索引已完成之后开始，由该轮的记录给出。标记、锚点、代理与锁轮询的事实都还没有生产者（S2-B、S2-C、S3-A）；`/proc/locks` 能否
+看到 SQLite 的写锁要在 S3-A 第 B 步先证实，看不到就停下报告（Q11）。
