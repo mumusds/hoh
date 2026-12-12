@@ -1593,3 +1593,184 @@ mod fix2;
 mod fix3;
 
 mod fix4;
+
+#[test]
+fn s5a_rebase_block_chrome_uses_icons_without_rewriting_public_text() {
+    use crate::tui::icons::{Icon, IconSet};
+    use crate::tui::style::Look;
+
+    // Pure rendering: a regular source file cannot contain project history. No directory is created or written.
+    let history_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui/icons.rs");
+    const BODY: &str = "body ·│…→↑↓";
+    for icons in [IconSet::Auto, IconSet::Ascii] {
+        let (mut app, _) = workspace(&history_root);
+        app.set_look(Look {
+            color: false,
+            icons,
+        });
+        event(
+            &mut app,
+            1,
+            "public.message",
+            json!({
+                "block_id": "m", "speaker": "assistant", "text": BODY,
+                "first_offset": 0, "complete": true
+            }),
+        );
+        select_by_keys(&mut app, "m");
+        app.key(key(KeyCode::Enter));
+        app.poll_blocks();
+        let lines: Vec<String> = app
+            .body_blocks(false)
+            .into_iter()
+            .filter_map(|b| match b {
+                BodyBlock::Owned { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        let dot = Icon::Dot.glyph(icons);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|s| s.starts_with("  展开 "))
+                .cloned()
+                .collect::<Vec<_>>(),
+            [format!("  展开 message m {dot} Space 折叠 {dot} Esc 返回")]
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|s| s.starts_with("  body "))
+                .cloned()
+                .collect::<Vec<_>>(),
+            [format!("  {BODY}")]
+        );
+        assert_eq!(app.blocks.loaded_body("m"), Some(BODY));
+        app.key(key(KeyCode::Char('f')));
+        let lines: Vec<String> = app
+            .body_blocks(false)
+            .into_iter()
+            .filter_map(|b| match b {
+                BodyBlock::Owned { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines.first(),
+            Some(&format!("全屏 message m {dot} Esc 返回"))
+        );
+        app.key(key(KeyCode::Esc));
+        event(
+            &mut app,
+            2,
+            "plan.imported",
+            json!({"tasks": [
+                {"task_id": "T", "title": BODY, "state": "BLOCKED"}
+            ]}),
+        );
+        let task_rows: Vec<String> = app
+            .body_blocks(false)
+            .into_iter()
+            .filter_map(|b| match b {
+                BodyBlock::Owned { id, text } if id == "entity:task:T" => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            task_rows,
+            [format!("  任务 T {dot} {BODY} {dot} BLOCKED [#]")]
+        );
+        assert_eq!(app.editor.text(), "甲乙");
+        assert!(app.take_requests().is_empty());
+    }
+}
+
+#[test]
+fn s5a_rebase_connection_stale_uses_the_status_presentation_in_both_bars() {
+    use crate::tui::icons::IconSet;
+    use crate::tui::style::{Look, Status};
+    use ratatui::style::{Color, Modifier};
+
+    // Pure rendering: a regular source file cannot contain project history. No directory is created or written.
+    let history_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui/icons.rs");
+    for color in [false, true] {
+        for icons in [IconSet::Auto, IconSet::Ascii] {
+            for attached in [false, true] {
+                let look = Look { color, icons };
+                let mut app = App::new("demo".to_owned(), History::load(&history_root))
+                    .with_global_root(None);
+                if attached {
+                    app.attach("R", "RUNNING");
+                }
+                for c in "甲乙".chars() {
+                    app.key(key(KeyCode::Char(c)));
+                }
+                app.set_look(look);
+                app.set_connection(Some("host answered 403"));
+                let notices: Vec<&str> = app
+                    .messages
+                    .iter()
+                    .map(|row| row.text.as_str())
+                    .filter(|text| text.starts_with("连接认证失效"))
+                    .collect();
+                assert_eq!(
+                    notices,
+                    [
+                        "连接认证失效（host answered 403） [~]：草稿与上次快照保留，不再发送任何请求；在命令面板中选「重新连接」（connection.reconnect）重新读取凭据"
+                    ]
+                );
+                let mut terminal = Terminal::new(TestBackend::new(180, 32)).expect("terminal");
+                terminal.draw(|f| app.draw_at(f, EPOCH)).expect("draw");
+                let buffer = terminal.backend().buffer();
+                for (y, word) in [(0, "认证失效"), (31, "认证失效 stale")] {
+                    let mut cells = Vec::new();
+                    let mut text = String::new();
+                    let mut x = 0;
+                    while x < 180 {
+                        let symbol = buffer[(x, y)].symbol();
+                        cells.push((text.len(), x, symbol.to_owned()));
+                        text.push_str(symbol);
+                        x += u16::try_from(symbol.width().max(1)).expect("width");
+                    }
+                    let expected = format!("{word} [~]");
+                    let at = text.find(&expected).unwrap_or_else(|| {
+                        panic!("{look:?} attached={attached}: {text:?} lacks {expected:?}")
+                    });
+                    for (byte, x, symbol) in &cells {
+                        if (*byte >= at && *byte < at + word.len())
+                            || (*byte > at + word.len() && *byte < at + expected.len())
+                        {
+                            let cell = &buffer[(*x, y)];
+                            assert!(
+                                cell.modifier.contains(Modifier::BOLD | Modifier::REVERSED),
+                                "{look:?}: {symbol}"
+                            );
+                            assert_eq!(
+                                cell.fg,
+                                if color {
+                                    look.status_style(Status::Stale).fg.unwrap()
+                                } else {
+                                    Color::Reset
+                                }
+                            );
+                        }
+                    }
+                }
+                if !color {
+                    for cell in buffer.content() {
+                        assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+                    }
+                }
+                app.key(key(KeyCode::Enter));
+                assert_eq!(
+                    app.refusal.as_deref(),
+                    Some(
+                        "未发送：连接认证失效（stale） [~]，草稿保留；在命令面板中选「重新连接」后再按 Enter"
+                    )
+                );
+                assert_eq!(app.editor.text(), "甲乙");
+                assert!(app.take_requests().is_empty());
+            }
+        }
+    }
+}
