@@ -1,10 +1,10 @@
 # CR-061 · live 闭包检查的实现身份、扩展自有根与 E-live 的 PATH（S2-d run 2 根因）
 
 ID：CR-061
-状态：DRAFT（草稿；lead 在审查记录里批准）
-批准人：待定（lead）。其中两项放宽是所有者 2026-12-11 的决定（见“依据”），本 CR 只把它们写进 ADR-045 并实现，不扩大
+状态：APPROVED
+批准人：lead（CTO）依 CR-003 D1 于 2026-12-12 在记录提交批准。实现与本 CR 经三轮互补审查（Pi 半 A、agy 半 B，编号 S2D1-R-100..699，每轮两段互不重叠），第 3 轮无 critical/high，其 medium R-500 由 Pi 先红后绿修复、lead 核查；记录见 `reports/reviews/M4-T11-S2d1.md`。其中两项放宽是所有者 2026-12-11 的决定（见“依据”），本 CR 只把它们写进 ADR-045 并实现，不扩大
 日期：2026-12-11
-基线：起草于 `task/M4-T11-s2d1`，分支起点 low 包 11 的头 `397a043d7`（审查中，未合并）。只改 `docs/adr/ADR-045.md` 的决定 1、决定 2、决定 6 第 7 项、判定表的 detail 与移交表的两行；不改受锁文件，不改 `tests/check-plan.json`、release-policy 与任何门禁或阈值，不 relock（先例 CR-057、CR-059）。
+基线：起草于 `task/M4-T11-s2d1`，分支起点 low 包 11 的头（当时审查中）；low 11 合并后分支 rebase 到 main，补丁不变（range-diff 见审查记录）。只改 `docs/adr/ADR-045.md` 的决定 1、决定 2、决定 6 第 7 项、判定表的 detail 与移交表的两行；不改受锁文件，不改 `tests/check-plan.json`、release-policy 与任何门禁或阈值，不 relock（先例 CR-057、CR-059）。
 
 ## 问题
 
