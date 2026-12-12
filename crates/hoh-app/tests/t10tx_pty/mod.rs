@@ -1,0 +1,286 @@
+//! Debug product tests with a real store, host HTTP service, PTY and client.
+use super::*;
+use hoh_core::kinds::ProducedEventKind;
+use hoh_core::persistence::{Commit, Intent, NewEvent};
+use serde_json::json;
+use std::time::Instant;
+
+struct Case<'a> {
+    project: &'a Path,
+    root: &'a Path,
+    runtime: &'a tokio::runtime::Runtime,
+    host: &'a hoh_app::host::Host,
+    project_id: String,
+}
+
+fn fixture(check: impl FnOnce(&Case<'_>) -> R) -> R {
+    let root = tempfile::Builder::new().prefix("t10c-pty-").tempdir()?;
+    let project = root.path().join("p");
+    std::fs::create_dir_all(&project)?;
+    std::fs::create_dir_all(root.path().join("home"))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(hoh_app::host::Host::start(in_process(&project)))?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R {
+        sqlite(
+            &project.join(".hoh/state.db"),
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; c.executescript(sys.stdin.read().replace(':p',repr(p))); c.commit()",
+            "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+               ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z'),
+               ('PAD', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
+        )?;
+        let case = Case {
+            project: &project,
+            root: root.path(),
+            runtime: &runtime,
+            host: &host,
+            project_id: scalar(&project, "SELECT project_id FROM projects")?,
+        };
+        check(&case)?;
+        assert_eq!(scalar(&project, "SELECT count(*) FROM commands")?, "0");
+        assert_eq!(scalar(&project, "SELECT count(*) FROM attempts")?, "0");
+        assert_eq!(scalar(&project, "SELECT count(*) FROM tasks")?, "0");
+        assert_eq!(scalar(&project, "SELECT count(*) FROM runs")?, "2");
+        Ok(())
+    }));
+    runtime.block_on(host.shutdown());
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+impl Case<'_> {
+    fn append(&self, run: &str, tag: &str, n: usize, kind: ProducedEventKind) -> R<i64> {
+        let mut last = 0;
+        for from in (0..n).step_by(200) {
+            let events = (from..n.min(from + 200))
+                .map(|i| NewEvent {
+                    project_id: self.project_id.clone(),
+                    run_id: Some(run.into()),
+                    event_id: format!("e-{tag}-{i}"),
+                    kind,
+                    payload: json!({"speaker":"system","text":format!("tx-{tag}-{i}")}),
+                    intent: Intent::Progress,
+                })
+                .collect();
+            let written = self.runtime.block_on(self.host.store().commit(Commit {
+                events,
+                ..Default::default()
+            }))?;
+            last = *written.event_seqs.last().ok_or("no event")?;
+        }
+        Ok(last)
+    }
+
+    fn open(&self) -> R<Session> {
+        let trace = self.root.join("transport");
+        let env = [
+            (
+                "HOH_DEBUG_TUI_TRANSPORT",
+                trace.to_str().ok_or("trace path")?,
+            ),
+            (
+                "HOH_DEBUG_HOLD_DIR",
+                self.root.to_str().ok_or("hold directory")?,
+            ),
+        ];
+        open_attach_with(self.project, &self.root.join("home"), &env)
+    }
+
+    fn trace(&self) -> R<Vec<String>> {
+        Ok(std::fs::read_to_string(self.root.join("transport"))?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn wait(&self, predicate: impl Fn(&[String]) -> bool) -> R<Vec<String>> {
+        let start = Instant::now();
+        loop {
+            let trace = self.trace()?;
+            if predicate(&trace) {
+                return Ok(trace);
+            }
+            if start.elapsed() > WAIT {
+                return Err(format!(
+                    "trace missing barrier: {:?}",
+                    trace.get(..trace.len().min(20))
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn held(&self, gate: &str) -> R {
+        let start = Instant::now();
+        while !self.root.join(format!("{gate}.reached")).exists() {
+            assert!(
+                start.elapsed() < WAIT,
+                "bootstrap passed {gate} without a barrier"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
+fn stream(trace: &[String], h: i64) {
+    let opens = trace
+        .iter()
+        .filter(|s| s.starts_with("GET /v1/events?"))
+        .collect::<Vec<_>>();
+    assert_eq!(opens, [&format!("GET /v1/events?run_id=R&after={h}")]);
+    assert!(
+        trace
+            .iter()
+            .filter_map(|s| s.strip_prefix("sse "))
+            .all(|n| n.parse::<i64>().is_ok_and(|seq| seq > h))
+    );
+}
+
+#[test]
+fn t10tx_attach_reads_one_snapshot_and_a_bounded_tail() -> R {
+    fixture(|case| {
+        let last = case.append("R", "tail", 1400, ProducedEventKind::PublicMessage)?;
+        let session = case.open()?;
+        let trace = case.wait(|t| t.iter().any(|s| s.starts_with("GET /v1/events?")))?;
+        stream(&trace, last);
+        let trace = case.wait(|t| t.iter().any(|s| s == "stable"))?;
+        stream(&trace, last);
+        assert_eq!(trace.iter().filter(|s| *s == "GET /v1/runs/R").count(), 1);
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|s| s.starts_with("GET /v1/runs?"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|s| s.starts_with("GET /v1/runs/R/inputs?")
+                    && s.contains(&format!("watermark={last}")))
+                .count(),
+            1
+        );
+        assert!(!trace.iter().any(|s| s.contains("cursor=")));
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|s| s.starts_with("GET /v1/runs/R/events?")
+                    && !s.contains("kinds=")
+                    && s.contains("order=desc")
+                    && s.contains(&format!("watermark={last}")))
+                .count(),
+            1
+        );
+        let mut pages = 0;
+        for line in trace.iter().filter_map(|s| s.strip_prefix("page ")) {
+            let (items, bytes) = line.split_once(' ').ok_or("bad accounting")?;
+            assert!(items.parse::<usize>()? <= 500 && bytes.parse::<usize>()? <= 256 * 1024);
+            pages += 1;
+        }
+        assert!(pages >= 2);
+        pty::screen_until(&session.pty, 30, 100, WAIT, |s| s.contains("tx-tail-1399"))?;
+        assert_eq!(session.detach()?, Some(0));
+        Ok(())
+    })
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn t10tx_sparse_run_tail_is_not_project_H_minus_window() -> R {
+    fixture(|case| {
+        let last = case.append("R", "sparse", 4, ProducedEventKind::PublicMessage)?;
+        let h = case.append("PAD", "foreign", 1200, ProducedEventKind::PublicMessage)?;
+        let session = case.open()?;
+        let trace = case.wait(|t| t.iter().any(|s| s.starts_with("GET /v1/events?")))?;
+        stream(&trace, h);
+        let screen = pty::screen_until(&session.pty, 30, 100, WAIT, |s| s.contains("tx-sparse-3"))?;
+        assert!(!screen.contains("tx-foreign") && !screen.contains("未载入"));
+        assert_eq!(status_seq(&screen), Some(last));
+        assert!(
+            !trace
+                .iter()
+                .any(|s| s.contains("after_seq=") || s.contains("cursor="))
+        );
+        assert_eq!(session.detach()?, Some(0));
+        Ok(())
+    })
+}
+
+fn barrier_case(case: &Case<'_>, kind: ProducedEventKind) -> R {
+    let h = case.append("R", "old", 2, ProducedEventKind::PublicMessage)?;
+    for name in ["tx-snapshot", "tx-tail"] {
+        std::fs::write(case.root.join(name), b"hold")?;
+    }
+    let session = case.open()?;
+    case.held("tx-snapshot")?;
+    let one = case.append("R", "one", 1, kind)?;
+    std::fs::remove_file(case.root.join("tx-snapshot"))?;
+    case.held("tx-tail")?;
+    let two = case.append("R", "two", 1, ProducedEventKind::PublicMessage)?;
+    case.append("PAD", "other", 1, ProducedEventKind::PublicMessage)?;
+    std::fs::remove_file(case.root.join("tx-tail"))?;
+    stream(
+        &case.wait(|t| t.iter().any(|s| s.starts_with("GET /v1/events?")))?,
+        h,
+    );
+    let refresh = kind == ProducedEventKind::RunWaiting;
+    let trace = case.wait(|t| {
+        t.iter().any(|s| s == "stable")
+            && (!refresh || t.iter().filter(|s| *s == "GET /v1/runs/R").count() >= 2)
+    })?;
+    stream(&trace, h);
+    let stable = trace
+        .iter()
+        .position(|s| s == "stable")
+        .ok_or("no stable marker")?;
+    assert_eq!(
+        trace[..stable]
+            .iter()
+            .filter(|s| *s == "GET /v1/runs/R")
+            .count(),
+        1
+    );
+    assert_eq!(
+        trace[stable..]
+            .iter()
+            .filter(|s| *s == "GET /v1/runs/R")
+            .count(),
+        usize::from(refresh)
+    );
+    assert_eq!(
+        trace[..stable]
+            .iter()
+            .filter_map(|s| s.strip_prefix("sse "))
+            .map(str::parse::<i64>)
+            .collect::<Result<Vec<_>, _>>()?,
+        [one, two]
+    );
+    assert!(
+        trace
+            .iter()
+            .any(|s| s.starts_with("GET /v1/runs/R/events?")
+                && s.contains(&format!("watermark={h}")))
+    );
+    let shown = pty::screen_until(&session.pty, 30, 100, WAIT, |s| {
+        s.contains("tx-two-0") && !s.contains("stale")
+    })?;
+    assert_eq!(shown.matches("tx-two-0").count(), 1);
+    assert!(shown.contains("tx-old-1"));
+    assert!(shown.contains(if refresh { "run.waiting" } else { "tx-one-0" }));
+    assert_eq!(session.detach()?, Some(0));
+    Ok(())
+}
+
+#[test]
+fn t10tx_snapshot_page_and_live_barriers_share_coverage() -> R {
+    fixture(|case| barrier_case(case, ProducedEventKind::PublicMessage))
+}
+
+#[test]
+fn t10tx_bootstrap_run_event_defers_the_second_getrun() -> R {
+    fixture(|case| barrier_case(case, ProducedEventKind::RunWaiting))
+}

@@ -14,6 +14,7 @@ mod block_queue;
 mod connection_tests;
 mod decisions;
 mod editor;
+mod feed;
 mod fold;
 mod history;
 mod icons;
@@ -25,6 +26,8 @@ mod statusline;
 mod style;
 #[cfg(test)]
 mod style_tests;
+#[cfg(test)]
+mod t10tx_tests;
 mod terminal;
 #[cfg(test)]
 mod tests;
@@ -139,18 +142,29 @@ impl Conn {
     /// and the shell drops `seq <= last`. The host's `: upto H` after each replay is passed on
     /// as [`Got::Caught`]: stale ends there, never against getRun's project-wide watermark
     /// (ADR-041 S4, decision 31).
+    fn bootstrap(&self, run: &Value, project_events: bool) -> Link {
+        self.link_scope(run["run_id"].as_str().unwrap_or_default(), project_events)
+    }
     fn link(&self, run_id: &str) -> Link {
         self.link_scope(run_id, false)
     }
 
     /// Reuse this reader and its Down/Caught/backfill path for a project Timeline.
     fn link_scope(&self, run_id: &str, project_events: bool) -> Link {
-        let (send, events) = std::sync::mpsc::channel();
+        self.resume(run_id, project_events, 0)
+    }
+
+    fn resume(&self, run_id: &str, project_events: bool, _watermark: i64) -> Link {
+        let (out, events) = std::sync::mpsc::channel();
+        let budget = Arc::new(feed::Budget::default());
+        let send = feed::Sender(out, budget.clone());
         let stop = Arc::new(AtomicBool::new(false));
         {
             let (connection, run_id, stop) =
                 (self.connection.clone(), run_id.to_owned(), stop.clone());
             std::thread::spawn(move || {
+                crate::debug_hold::at("tx-snapshot");
+                crate::debug_hold::at("tx-tail");
                 let mut last = 0i64;
                 let mut up = false;
                 // One debug drop per reader. `remove_var` is unsafe on edition 2024; this flag is the one-shot.
@@ -212,6 +226,7 @@ impl Conn {
                                 }
                             }
                             Ok(Some(crate::client::Frame::Event(event))) => {
+                                crate::client::transport(&format!("sse {}", event["seq"]));
                                 if let Some(trace) = trace.as_mut() {
                                     use std::io::Write as _;
                                     let _ = writeln!(trace, "{}", event["seq"]);
@@ -257,6 +272,7 @@ impl Conn {
             connection: self.connection.clone(),
             run_id: run_id.to_owned(),
             events,
+            budget,
             stop,
             project_events,
         }
@@ -339,6 +355,7 @@ pub struct Link {
     connection: Arc<Connection>,
     run_id: String,
     events: std::sync::mpsc::Receiver<Got>,
+    budget: Arc<feed::Budget>,
     project_events: bool,
     /// Ends the reader thread (it looks between reads, at least every 200 ms).
     stop: Arc<AtomicBool>,
@@ -573,7 +590,7 @@ pub fn attach(project: &Path, host: HostInfo, run: &Value, state: &State) -> u8 
     };
     let mut app = App::open(project);
     app.list(&runs);
-    let link = conn.link_scope(&run_id, app.timeline_active());
+    let link = conn.bootstrap(run, app.timeline_active());
     app.attach(&run_id, &label);
     app.projection(run);
     load_inputs_history(&mut app, &conn, run);
@@ -744,6 +761,7 @@ fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -
     any |= settle_stale(app, link, false);
     while let Ok(got) = link.events.try_recv() {
         any = true;
+        link.budget.release(&got);
         match got {
             Got::Up => app.mark_stream_up(),
             Got::Caught(upto) => {
@@ -2706,6 +2724,7 @@ mod debug_hooks_guard {
             "HOH_DEBUG_TUI_RESTORE_GATE",
             "HOH_DEBUG_TUI_SENDINPUT_REVISION",
             "HOH_DEBUG_TUI_SEQS",
+            "HOH_DEBUG_TUI_TRANSPORT",
             "HOH_DEBUG_TUI_SETMODE_REVISION",
             "HOH_DEBUG_TUI_SSE_LAST_EVENT_ID",
             "HOH_DEBUG_TUI_WORKER_PANIC",

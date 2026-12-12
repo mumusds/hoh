@@ -323,6 +323,20 @@ pub fn encode(text: &str) -> String {
         .collect()
 }
 
+/// A debug transport observer. Log paths and sequence numbers only, never request headers or bodies.
+pub(crate) fn transport(line: &str) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_TRANSPORT")
+        && let Ok(mut trace) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = trace.write_all(format!("{line}\n").as_bytes());
+    }
+    let _ = line;
+}
+
 /// One request and its whole response.
 pub fn call(
     host: &HostInfo,
@@ -332,6 +346,9 @@ pub fn call(
 ) -> std::io::Result<Reply> {
     crate::connection::admit(host)?;
     let mut stream = connect(host, WAIT)?;
+    if method == "GET" {
+        transport(&format!("GET {path}"));
+    }
     stream.write_all(&request(host, method, path, body, None, &[]))?;
     let mut reader = BufReader::new(stream);
     let head = head(&mut reader)?;
@@ -1586,6 +1603,7 @@ impl Events {
             Some(run_id) => format!("/v1/events?run_id={}&after={after}", encode(run_id)),
             None => format!("/v1/events?after={after}"),
         };
+        transport(&format!("GET {path}"));
         stream
             .write_all(&request(host, "GET", &path, None, last_event_id, &[]))
             .map_err(OpenFailure::Io)?;

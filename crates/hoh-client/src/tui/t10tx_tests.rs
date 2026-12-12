@@ -1,0 +1,388 @@
+//! CR-062 transport regressions. A component peer controls the point at which a socket closes.
+use super::app::blocks::SegmentFetch;
+use super::*;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Instant;
+
+type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+const WAIT: Duration = Duration::from_secs(6);
+
+struct Peer {
+    root: tempfile::TempDir,
+    listener: UnixListener,
+    conn: Conn,
+}
+
+impl Peer {
+    fn new() -> R<Self> {
+        let root = tempfile::Builder::new().prefix("t10c-feed-").tempdir()?;
+        let socket = root.path().join("stub");
+        let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let conn = Conn::new(
+            root.path(),
+            HostInfo {
+                pid: std::process::id(),
+                socket,
+                token: "fixture".into(),
+            },
+        );
+        Ok(Self {
+            root,
+            listener,
+            conn,
+        })
+    }
+
+    fn accept(&self) -> R<(UnixStream, String)> {
+        let begin = Instant::now();
+        let mut socket = loop {
+            match self.listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && begin.elapsed() < WAIT => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        socket.set_nonblocking(false)?;
+        socket.set_read_timeout(Some(WAIT))?;
+        socket.set_write_timeout(Some(WAIT))?;
+        let mut lines = BufReader::new(&mut socket).lines();
+        let request = lines.next().ok_or("no request")??;
+        for header in lines {
+            if header?.is_empty() {
+                break;
+            }
+        }
+        Ok((
+            socket,
+            request
+                .split_whitespace()
+                .nth(1)
+                .ok_or("no path")?
+                .to_owned(),
+        ))
+    }
+}
+
+fn start(s: &mut UnixStream) -> R {
+    s.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )?;
+    Ok(())
+}
+
+fn chunk(s: &mut UnixStream, data: &str) -> R {
+    write!(s, "{:x}\r\n{data}\r\n", data.len())?;
+    Ok(())
+}
+
+fn event(seq: i64, n: usize) -> String {
+    let event =
+        json!({"run_id":"R","seq":seq,"kind":"future.kind","payload":{"summary":"e".repeat(n)}});
+    format!("id: {seq}\ndata: {event}\n\n")
+}
+
+#[test]
+fn t10tx_first_reconnect_resumes_after_the_snapshot() -> R {
+    let peer = Peer::new()?;
+    let link = peer.conn.resume("R", false, 61);
+    let (mut s, path) = peer.accept()?;
+    assert_eq!(path, "/v1/events?run_id=R&after=61");
+    start(&mut s)?;
+    chunk(&mut s, &event(80, 2))?;
+    drop(s);
+    // No UI drain. The reader may have decoded 80, it may not acknowledge it.
+    let (mut again, path) = peer.accept()?;
+    assert_eq!(path, "/v1/events?run_id=R&after=61");
+    start(&mut again)?;
+    chunk(&mut again, &event(80, 2))?;
+    chunk(&mut again, ": upto 86\n\n")?;
+    let mut app =
+        App::new("project".into(), history::History::load(peer.root.path())).with_global_root(None);
+    app.attach("R", "RUNNING");
+    let begin = Instant::now();
+    loop {
+        take_events(&mut app, &link);
+        if tests::screen(&app, 120, 24)
+            .join("\n")
+            .contains("事件 1 · #80")
+            && !app.is_stale()
+        {
+            break;
+        }
+        assert!(begin.elapsed() < WAIT, "applied cursor never reached 80");
+        std::thread::yield_now();
+    }
+    drop(again);
+    let (_third, path) = peer.accept()?;
+    assert_eq!(path, "/v1/events?run_id=R&after=79");
+    Ok(())
+}
+
+#[test]
+fn t10tx_project_timeline_link_starts_after_h() -> R {
+    let peer = Peer::new()?;
+    let _link = peer.conn.resume("", true, 77);
+    assert_eq!(peer.accept()?.1, "/v1/events?after=77");
+    Ok(())
+}
+
+#[test]
+fn t10tx_slow_consumer_bounds_queue_and_detach_wakes_it() -> R {
+    for n in [1, 32768] {
+        let peer = Peer::new()?;
+        let link = peer.conn.resume("R", false, 10);
+        let (mut s, _) = peer.accept()?;
+        start(&mut s)?;
+        let count = if n == 1 { 100 } else { 15 };
+        let writer = std::thread::spawn(move || -> std::io::Result<usize> {
+            use std::io::Read;
+            for seq in 11..11 + count {
+                if chunk(&mut s, &event(seq, n)).is_err() {
+                    return Ok(0);
+                }
+            }
+            s.read(&mut [0; 1])
+        });
+        let begin = Instant::now();
+        loop {
+            let (items, bytes, waiting) = link.budget.observed();
+            assert!(
+                items <= 64 && bytes <= 256 * 1024,
+                "feed over budget: {items} messages, {bytes} bytes"
+            );
+            if waiting {
+                break;
+            }
+            assert!(begin.elapsed() < WAIT, "no backpressure");
+            std::thread::yield_now();
+        }
+        let begin = Instant::now();
+        drop(link);
+        assert!(begin.elapsed() < Duration::from_millis(250));
+        match writer.join().map_err(|_| "writer panicked")? {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("reader remained open or sent data: {result:?}"),
+        }
+        assert!(begin.elapsed() < Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+#[test]
+fn t10tx_oversized_event_keeps_following_and_stays_bounded() -> R {
+    let peer = Peer::new()?;
+    let link = peer.conn.resume("R", false, 10);
+    let (mut s, _) = peer.accept()?;
+    start(&mut s)?;
+    let writer = std::thread::spawn(move || {
+        for (seq, n) in [(11, 300 * 1024), (12, 2 * 1024 * 1024), (13, 3)] {
+            if chunk(&mut s, &event(seq, n)).is_err() {
+                break;
+            }
+        }
+        s
+    });
+    assert!(matches!(link.events.recv_timeout(WAIT)?, Got::Up));
+    link.budget.release(&Got::Up);
+    for (seq, n) in [(11, 300 * 1024), (12, 2 * 1024 * 1024), (13, 3)] {
+        if seq != 13 {
+            let begin = Instant::now();
+            loop {
+                let (items, bytes, waiting) = link.budget.observed();
+                assert!(items <= 1, "oversize must be alone, got {items}");
+                if waiting {
+                    assert!(bytes >= n);
+                    break;
+                }
+                assert!(begin.elapsed() < WAIT, "oversized event stopped the reader");
+                std::thread::yield_now();
+            }
+        }
+        let got = link.events.recv_timeout(WAIT)?;
+        let Got::Event(value) = &got else {
+            return Err("frame lost".into());
+        };
+        assert_eq!(value["seq"], seq);
+        assert_eq!(value["payload"]["summary"].as_str().map(str::len), Some(n));
+        link.budget.release(&got);
+    }
+    drop(link);
+    drop(writer.join().map_err(|_| "writer panicked")?);
+    Ok(())
+}
+
+fn reply(s: &mut UnixStream, status: u16, v: Value) -> R {
+    let data = v.to_string();
+    write!(
+        s,
+        "HTTP/1.1 {status} test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
+        data.len()
+    )?;
+    Ok(())
+}
+
+#[test]
+fn t10tx_body_reads_have_two_slots_and_no_sparse_sse_sweep() -> R {
+    let peer = Peer::new()?;
+    let paths = [
+        "/v1/runs/R/events?order=desc",
+        "/v1/timeline?level=agent",
+        "/v1/runs/R/inputs?limit=100",
+        "/v1/runs/R/issues?limit=100",
+        "/v1/artifacts/body",
+    ];
+    let mut workers = Vec::new();
+    let barrier = Arc::new(std::sync::Barrier::new(paths.len() + 1));
+    for path in paths {
+        let host = peer.conn.host();
+        let ready = barrier.clone();
+        workers.push(std::thread::spawn(move || {
+            ready.wait();
+            if path.starts_with("/v1/artifacts") {
+                crate::client::exchange(&host, "GET", path, &[("Range", "bytes=0-1")])
+                    .map(|r| r.status)
+            } else {
+                crate::client::call(&host, "GET", path, None).map(|r| r.status)
+            }
+        }));
+    }
+    barrier.wait();
+    let mut requests = vec![peer.accept()?, peer.accept()?];
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        matches!(peer.listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),
+        "third concurrent HTTP page reached the host"
+    );
+    for i in 0..paths.len() {
+        reply(&mut requests[i].0, 200, json!({}))?;
+        if i + 2 < paths.len() {
+            requests.push(peer.accept()?);
+        }
+    }
+    for path in paths {
+        assert!(requests.iter().any(|(_, seen)| seen == path));
+    }
+    for w in workers {
+        assert_eq!(w.join().map_err(|_| "reader panicked")??, 200);
+    }
+    let fetch = block_fetch(&peer.conn);
+    let read = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        fetch
+            .replay(Some("R"), &[2, 9002], &mut |e| {
+                got.push(e["seq"].clone());
+                Ok(())
+            })
+            .map(|_| got)
+    });
+    for seq in [2, 9002] {
+        let (mut s, path) = peer.accept()?;
+        assert!(
+            path.starts_with("/v1/runs/R/events?"),
+            "a sparse reread opened {path}"
+        );
+        assert!(
+            path.contains(&format!("after_seq={}", seq - 1))
+                && path.contains(&format!("before_seq={}", seq + 1))
+        );
+        reply(
+            &mut s,
+            200,
+            json!({"items":[{"seq":seq,"run_id":"R"}],"watermark":seq,"next_cursor":null}),
+        )?;
+    }
+    assert_eq!(
+        read.join()
+            .map_err(|_| "reread panicked")?
+            .expect("exact pages"),
+        [json!(2), json!(9002)]
+    );
+    Ok(())
+}
+
+#[test]
+fn t10tx_403_410_and_old_generation_reads_share_one_gate() -> R {
+    let peer = Peer::new()?;
+    let conn = &peer.conn;
+    let c = conn.connection.clone();
+    let answer = std::thread::spawn(move || {
+        crate::client::call(&c.host(), "GET", "/v1/runs/R/inputs?limit=1", None)
+    });
+    let (mut late, _) = peer.accept()?;
+    let c = conn.connection.clone();
+    let forbidden = std::thread::spawn(move || {
+        crate::client::call(&c.host(), "GET", "/v1/runs/R/events?limit=1", None)
+    });
+    let (mut early, _) = peer.accept()?;
+    reply(&mut early, 403, json!({"code":"FORBIDDEN"}))?;
+    assert_eq!(forbidden.join().map_err(|_| "403 panic")??.status, 403);
+    reply(
+        &mut late,
+        200,
+        json!({"items":[],"watermark":8,"next_cursor":null}),
+    )?;
+    let late = answer.join().map_err(|_| "late response panic")?;
+    assert!(
+        late.is_err(),
+        "a success from before the refusal escaped the gate"
+    );
+    for path in [
+        "/v1/timeline",
+        "/v1/runs/R/events",
+        "/v1/runs/R/inputs",
+        "/v1/runs/R/issues",
+        "/v1/artifacts/x",
+    ] {
+        assert!(crate::client::call(&conn.host(), "GET", path, None).is_err());
+    }
+    assert!(peer.listener.accept().is_err());
+    for status in [503, 410] {
+        let peer = Peer::new()?;
+        let mut app =
+            App::new("p".into(), history::History::load(peer.root.path())).with_global_root(None);
+        app.attach("R", "RUNNING");
+        tests::typed(&mut app, "草稿");
+        let conn = Conn {
+            connection: peer.conn.connection.clone(),
+        };
+        let run = json!({"run_id":"R","watermark":93,"projection":{"mode":"AUTO"}});
+        let worker = std::thread::spawn(move || {
+            for i in 0..4 {
+                let (mut s, req) = peer.accept().map_err(|e| e.to_string())?;
+                if req.starts_with("/v1/events?") {
+                    return Err(format!("premature SSE: {req}"));
+                }
+                if req == "/v1/runs/R" {
+                    assert_eq!(status, 410);
+                    return Ok(());
+                }
+                assert!(
+                    req.starts_with("/v1/runs/R/events?") && req.contains("watermark=93"),
+                    "{req}"
+                );
+                reply(&mut s,status,json!({"code":if status==410{"CURSOR_EXPIRED"}else{"DB_BUSY"},"snapshot_watermark":94,"details":{"reason":"index_rebuilding"}})).map_err(|e|e.to_string())?;
+                if status == 503 && i == 1 {
+                    return Ok(());
+                }
+            }
+            Err("did not retry according to status".to_owned())
+        });
+        // The initial window read and any retry use the same product entry as attach.
+        let link = conn.bootstrap(&run, false);
+        let start = Instant::now();
+        while !worker.is_finished() && start.elapsed() < WAIT {
+            take_events(&mut app, &link);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.join().map_err(|_| "test peer panicked")??;
+        take_events(&mut app, &link);
+        assert!(app.is_stale());
+        assert_eq!(app.editor_text(), "草稿");
+    }
+    Ok(())
+}

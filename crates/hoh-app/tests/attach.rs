@@ -3443,3 +3443,40 @@ async fn test_005_05_a_startrun_whose_commit_fails_prints_nothing_and_leaves_no_
     host.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t10tx_cli_output_modes_do_not_use_tui_windows() -> R {
+    let env = Env::new()?;
+    let host = Host::start(config(&env.project())).await?;
+    execute(&env.project(), &format!(
+        "INSERT INTO runs(run_id, project_id, state, mode, created_at)
+         VALUES ('R',:p,'CANCELLED','AUTO','2026-11-07T00:00:00Z');
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1050)
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+         SELECT :p,'m-'||i,'R','public.message',json_object('text','old-marker-'||i||'!','speaker','system'),'2026-11-07T00:00:02Z' FROM n;
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+         SELECT :p,'done','R','run.result',{},'2026-11-07T00:00:03Z' FROM (SELECT max(seq)+1 AS next FROM events);",
+        result_sql("R","CANCELLED",5,"next")))?;
+    let want: Vec<_> = query(
+        &env.project(),
+        "SELECT group_concat(seq,' ') FROM (SELECT seq FROM events WHERE run_id='R' ORDER BY seq)",
+    )?
+    .split_whitespace()
+    .map(|s| s.parse::<i64>().map(|n| (n, true)))
+    .collect::<Result<_, _>>()?;
+    assert_eq!(want.len(), 1051);
+    let stream = env.hoh(&["attach", "R", "--output", "stream-json"])?;
+    assert_eq!(stream.status.code(), Some(5));
+    assert_eq!(lines_of(&stream.stdout)?, want);
+    assert!(std::str::from_utf8(&stream.stdout)?.contains("old-marker-1!"));
+    let out = env.hoh(&["attach", "R", "--output", "json"])?;
+    assert_eq!(out.status.code(), Some(0));
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(result["state"], "CANCELLED");
+    assert_eq!(result["run_id"], "R");
+    assert_eq!(result["exit_code"], 5);
+    assert_eq!(result.as_object().map(|o| o.len()), Some(13));
+    assert_eq!(out.stdout.iter().filter(|b| **b == b'\n').count(), 1);
+    host.shutdown().await;
+    Ok(())
+}

@@ -32,6 +32,8 @@ mod pty;
 mod s3b_checks;
 mod s4;
 mod s5;
+#[cfg(debug_assertions)]
+mod t10tx_pty;
 mod world;
 
 use s4::{
