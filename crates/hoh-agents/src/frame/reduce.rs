@@ -75,9 +75,11 @@ impl Unit {
         self.buf.capacity()
     }
 
-    /// Feed one source byte. `Ok(None)` while the unit is still open. `Ok(Some(decoded))` when `buf` holds one
-    /// complete validated unit; the caller clears it. `Err` is the same refusal `Text::take` used to return.
-    pub fn push(&mut self, b: u8) -> Result<Option<Vec<u8>>, ()> {
+    /// Feed one source byte. `Ok(None)` while the unit is still open. `Ok(Some((decoded, n)))` when `buf` holds
+    /// one complete validated unit: `decoded[..n]` is at most 4 bytes, returned on the stack (a plain byte, a
+    /// simple escape, `\uXXXX`, or a surrogate pair). The caller clears `buf`. `Err` is the same refusal
+    /// `Text::take` used to return. ASCII does not allocate a `Vec` per byte (TSC1-R-103).
+    pub fn push(&mut self, b: u8) -> Result<Option<([u8; 4], u8)>, ()> {
         self.buf.push(b);
         let n = match self.buf[0] {
             b'\\' => {
@@ -108,18 +110,29 @@ impl Unit {
         if self.buf.len() < n {
             return Ok(None);
         }
-        if self.buf[0] == b'\\' {
+        let mut out = [0u8; 4];
+        let decoded_len = if self.buf[0] == b'\\' {
             // At most 14 bytes; serde validates escapes, hex digits and surrogate pairs, including in the suffix.
             let mut quoted = [0u8; 14];
             quoted[0] = b'"';
             quoted[1..=n].copy_from_slice(&self.buf);
             quoted[n + 1] = b'"';
-            let decoded: String = serde_json::from_slice(&quoted[..n + 2]).map_err(|_| ())?;
-            Ok(Some(decoded.into_bytes()))
+            let text: String = serde_json::from_slice(&quoted[..n + 2]).map_err(|_| ())?;
+            let bytes = text.as_bytes();
+            if bytes.len() > out.len() {
+                return Err(());
+            }
+            out[..bytes.len()].copy_from_slice(bytes);
+            bytes.len()
         } else {
             std::str::from_utf8(&self.buf).map_err(|_| ())?;
-            Ok(Some(self.buf.clone()))
-        }
+            if self.buf.len() > out.len() {
+                return Err(());
+            }
+            out[..self.buf.len()].copy_from_slice(&self.buf);
+            self.buf.len()
+        };
+        Ok(Some((out, u8::try_from(decoded_len).map_err(|_| ())?)))
     }
 }
 
@@ -147,12 +160,13 @@ impl Default for Text {
 impl Text {
     /// A complete UTF-8 code point or JSON escape (a surrogate pair is one unit), without its surrounding quotes.
     fn take(&mut self, b: u8) -> Result<(), ()> {
-        let Some(decoded) = self.unit.push(b)? else {
+        let Some((bytes, decoded_len)) = self.unit.push(b)? else {
             return Ok(());
         };
         let n = self.unit.len();
-        self.hash.update(&decoded);
-        self.length += decoded.len() as u64;
+        let decoded = &bytes[..usize::from(decoded_len)];
+        self.hash.update(decoded);
+        self.length += u64::from(decoded_len);
         if !self.truncated && self.prefix.len() + n <= PREFIX {
             self.prefix.extend_from_slice(self.unit.as_slice());
         } else {
@@ -299,13 +313,14 @@ impl Tracker {
         }
         match self.key_unit.push(b) {
             Ok(None) => {}
-            Ok(Some(decoded)) => {
+            Ok(Some((bytes, decoded_len))) => {
+                let decoded = &bytes[..usize::from(decoded_len)];
                 let start = usize::from(self.key_len);
                 let end = start + decoded.len();
                 if end > KEY_MAX {
                     self.key_long = true;
                 } else {
-                    self.key_buf[start..end].copy_from_slice(&decoded);
+                    self.key_buf[start..end].copy_from_slice(decoded);
                     self.key_len = u8::try_from(end).unwrap_or(u8::MAX);
                 }
                 self.key_unit.clear();
@@ -606,7 +621,11 @@ impl Json {
                     self.append(&s.prefix)?;
                     self.append(b"\"")?;
                 }
-                self.peak = self.peak.max(self.output.capacity() + token_capacity);
+                // `s` and the tracker are both live here. Counting only the token undercounts by
+                // `tracker.bytes()` (~500 B) for the rest of the frame (TSC1-R-102).
+                self.peak = self
+                    .peak
+                    .max(self.output.capacity() + token_capacity + self.tracker.bytes());
             } else if in_string {
                 self.string.as_mut().ok_or(())?.take(b)?;
                 self.tracker.on_key_byte(b);
