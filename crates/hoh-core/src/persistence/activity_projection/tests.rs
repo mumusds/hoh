@@ -1372,3 +1372,18 @@ fn test_014_04_a_parallel_tool_outside_a_full_window_is_not_idle() -> R {
     );
     Ok(())
 }
+
+/// REQ-014 / TSB-R-100. [`WINDOW`] (the classifier's window, aliased here) and the LIMIT of
+/// [`ReadSql::ActivityBindingWindow`] are one threshold. The projection treats `window.len() ==
+/// WINDOW` as covered because the read cannot return more; a different LIMIT would make that flag
+/// lie.
+#[test]
+fn test_014_04_the_binding_window_limit_is_the_classifier_window() {
+    assert_eq!(WINDOW, crate::verification::activity_view::WINDOW);
+    let sql = ReadSql::ActivityBindingWindow.sql();
+    let limit = format!("LIMIT {WINDOW})");
+    assert!(
+        sql.contains(&limit),
+        "ActivityBindingWindow must limit to the classifier WINDOW ({WINDOW}); sql: {sql}"
+    );
+}

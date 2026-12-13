@@ -1558,14 +1558,15 @@ mod tests {
         let commander = project(&[binding("commander", 1)], &[], &commander_window);
         let lead = row(&commander, "commander");
         assert_eq!(
-            lead.state.as_deref(),
-            Some(MONITORING),
+            (lead.state.as_deref(), lead.reason.as_deref()),
+            (Some(MONITORING), None),
             "full window, no boundary, Commander with no in-flight attempt: {lead:?}"
         );
         let none = project(&[binding("developer", 1)], &[], &window);
         let dev = row(&none, "developer");
-        assert!(
-            dev.state.is_none(),
+        assert_eq!(
+            (dev.state.as_deref(), dev.reason.as_deref()),
+            (None, None),
             "full window, no boundary, no running attempt: {dev:?}"
         );
     }
@@ -1626,10 +1627,11 @@ mod tests {
             only_x.push(tool(2 + n, "public.tool_completed", "tool/X", "tx"));
         }
         let closed = project(&[binding("developer", 1)], &[], &only_x);
+        let closed_row = row(&closed, "developer");
         assert_eq!(
-            row(&closed, "developer").state.as_deref(),
-            Some(IDLE),
-            "ten end parts of X close it once: {closed:?}"
+            (closed_row.state.as_deref(), closed_row.reason.as_deref()),
+            (Some(IDLE), None),
+            "ten end parts of X close it once: {closed_row:?}"
         );
         let mut both = vec![
             tool(1, "public.tool_started", "tool/X", "t0"),
@@ -1639,10 +1641,182 @@ mod tests {
             both.push(tool(3 + n, "public.tool_completed", "tool/X", "tx"));
         }
         let running = project(&[binding("developer", 1)], &[], &both);
+        let running_row = row(&running, "developer");
         assert_eq!(
-            row(&running, "developer").state.as_deref(),
-            Some(TOOL_RUNNING),
-            "parallel tool Y stays running: {running:?}"
+            (running_row.state.as_deref(), running_row.reason.as_deref()),
+            (Some(TOOL_RUNNING), None),
+            "parallel tool Y stays running: {running_row:?}"
+        );
+    }
+
+    /// `n` `tool_completed` rows of one block, indexed under `role` at epoch 1. No attempt move.
+    fn completions(role: &str, n: usize) -> Vec<FactInput> {
+        (1..=i64::try_from(n).expect("n fits"))
+            .map(|seq| {
+                fact(
+                    seq,
+                    "public.tool_completed",
+                    json!({"role": role, "role_epoch": 1, "block_id": "tool/B"}),
+                    "tb",
+                )
+            })
+            .collect()
+    }
+
+    /// Alternate `left` and `right`, rewriting seq so the two bindings' rows are interleaved.
+    fn interleaved(left: &[FactInput], right: &[FactInput]) -> Vec<FactInput> {
+        let mut out = Vec::with_capacity(left.len() + right.len());
+        let mut seq = 1_i64;
+        let mut i = 0;
+        let mut j = 0;
+        while i < left.len() || j < right.len() {
+            if i < left.len() {
+                let mut fact = left[i].clone();
+                fact.seq = seq;
+                seq += 1;
+                out.push(fact);
+                i += 1;
+            }
+            if j < right.len() {
+                let mut fact = right[j].clone();
+                fact.seq = seq;
+                seq += 1;
+                out.push(fact);
+                j += 1;
+            }
+        }
+        out
+    }
+
+    fn pair<'a>(view: &'a ActivityView, role: &str) -> (Option<&'a str>, Option<&'a str>) {
+        let row = row(view, role);
+        (row.state.as_deref(), row.reason.as_deref())
+    }
+
+    /// REQ-014 / TSB-R-100. Kills a full window that is only exactly [`WINDOW`] rows: 255 of one
+    /// binding's own facts are not full (`idle`); 256 and 257 with no attempt boundary stay
+    /// `unknown` / `process_alive`. `project` forwards to `project_with`, so both entry points
+    /// share this comparison.
+    #[test]
+    fn test_014_04_a_full_window_stays_full_at_256_and_257_facts() {
+        assert_eq!(WINDOW, 256, "the pinned counts below are 255, 256 and 257");
+        let running = [attempt("RUNNING")];
+        let bindings = [binding("developer", 1)];
+        let idle = project(&bindings, &running, &completions("developer", WINDOW - 1));
+        assert_eq!(
+            pair(&idle, "developer"),
+            (Some(IDLE), None),
+            "255 facts, no boundary, is not a full window: {idle:?}"
+        );
+        let full = project(&bindings, &running, &completions("developer", WINDOW));
+        assert_eq!(
+            pair(&full, "developer"),
+            (Some(UNKNOWN), Some(PROCESS_ALIVE)),
+            "256 facts, no boundary: {full:?}"
+        );
+        let past = project(&bindings, &running, &completions("developer", WINDOW + 1));
+        assert_eq!(
+            pair(&past, "developer"),
+            (Some(UNKNOWN), Some(PROCESS_ALIVE)),
+            "257 facts, no boundary, stays full: {past:?}"
+        );
+    }
+
+    /// A full window: assistant messages, then `attempt.moved` to `to`, then one tool's start and
+    /// completion. The move is the boundary under test; the completion is the close.
+    fn full_window_with_move(to: &str) -> Vec<FactInput> {
+        let mut facts = Vec::with_capacity(WINDOW);
+        for seq in 1..=(WINDOW as i64) - 3 {
+            facts.push(fact(
+                seq,
+                "public.message",
+                json!({"role": "developer", "role_epoch": 1, "speaker": "assistant", "text": "m"}),
+                "tm",
+            ));
+        }
+        facts.push(moved((WINDOW as i64) - 2, to, "tr"));
+        facts.push(tool(
+            (WINDOW as i64) - 1,
+            "public.tool_started",
+            "tool/B",
+            "ts",
+        ));
+        facts.push(tool(WINDOW as i64, "public.tool_completed", "tool/B", "te"));
+        assert_eq!(facts.len(), WINDOW, "the window is full");
+        facts
+    }
+
+    /// REQ-014 / TSB-R-101. Kills `rev-boundary-only-for-running`. A full window whose boundary is
+    /// `attempt.moved` to STARTING, SETTLED, FAILED or CANCELLED, followed by that tool's own
+    /// start and completion, is idle. UNKNOWN_EFFECT is not a boundary: the module documents the
+    /// boundary set as those five states (plus RUNNING, covered by the guard above), and
+    /// `apply_fact` leaves every other `to` unset. The same full window then stays
+    /// `unknown` / `process_alive`.
+    #[test]
+    fn test_014_04_a_full_window_boundary_is_starting_or_a_terminal_move_not_unknown_effect() {
+        let running = [attempt("RUNNING")];
+        let bindings = [binding("developer", 1)];
+        for to in ["STARTING", "SETTLED", "FAILED", "CANCELLED"] {
+            let view = project(&bindings, &running, &full_window_with_move(to));
+            assert_eq!(
+                pair(&view, "developer"),
+                (Some(IDLE), None),
+                "full window, boundary attempt.moved {to}: {view:?}"
+            );
+        }
+        let unknown = project(
+            &bindings,
+            &running,
+            &full_window_with_move("UNKNOWN_EFFECT"),
+        );
+        assert_eq!(
+            pair(&unknown, "developer"),
+            (Some(UNKNOWN), Some(PROCESS_ALIVE)),
+            "UNKNOWN_EFFECT is not a boundary: {unknown:?}"
+        );
+    }
+
+    /// REQ-014 / TSB-R-101. Kills `rev-boundary-from-another-binding` and
+    /// `rev-window-full-counts-other-binding`. Facts of two bindings are interleaved. The other
+    /// binding's `attempt.moved` does not bound this one, and its row count does not fill or
+    /// empty this one's window.
+    #[test]
+    fn test_014_04_another_binding_does_not_fill_or_bound_this_window() {
+        let running = [attempt("RUNNING")];
+        let bindings = [binding("developer", 1), binding("qa", 1)];
+        let qa_boundary = [fact(
+            1,
+            "attempt.moved",
+            json!({"role": "qa", "role_epoch": 1, "attempt_id": "a-qa", "to": "SETTLED"}),
+            "tq",
+        )];
+        let full = interleaved(&completions("developer", WINDOW), &qa_boundary);
+        assert_eq!(full.len(), WINDOW + 1, "the other binding adds a row");
+        let view = project(&bindings, &running, &full);
+        assert_eq!(
+            pair(&view, "developer"),
+            (Some(UNKNOWN), Some(PROCESS_ALIVE)),
+            "a full window stays unbounded by the other binding's move: {view:?}"
+        );
+        assert_eq!(
+            pair(&view, "qa"),
+            (Some(IDLE), None),
+            "the other binding's own terminal move is idle, and this window does not fill it: {view:?}"
+        );
+
+        let qa_one = completions("qa", 1);
+        let partial = interleaved(&completions("developer", WINDOW - 1), &qa_one);
+        assert_eq!(partial.len(), WINDOW, "together they number WINDOW");
+        let view = project(&bindings, &running, &partial);
+        assert_eq!(
+            pair(&view, "developer"),
+            (Some(IDLE), None),
+            "255 of this binding's facts are not full, whatever the other binding adds: {view:?}"
+        );
+        assert_eq!(
+            pair(&view, "qa"),
+            (Some(IDLE), None),
+            "one fact of qa is not a full window: {view:?}"
         );
     }
 }
