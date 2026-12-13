@@ -2991,6 +2991,7 @@ async fn test_011_05_writer_checks_gap_in_the_transaction_instead_of_rejecting_p
             [hits[at].row().seq],
             |row| row.get(0),
         )?;
+        assert_eq!(hits[at].row().complete, complete, "writer reply {order}");
         eprintln!("{order}: complete={complete}");
         if complete {
             errors.push(format!("{order}: stored complete=true"));
@@ -2998,6 +2999,22 @@ async fn test_011_05_writer_checks_gap_in_the_transaction_instead_of_rejecting_p
         let replay = store.record_public("a", 1, &end).await?;
         assert_eq!(replay, NativeHit::Prior(hits[at].row().clone()));
         assert_eq!(table_count(&path, "public_native_parts")?, 2);
+        if order == "single" {
+            let conn = Connection::open(&path)?;
+            let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", super::BLOCK_HAS_GAP))?;
+            let details = plan
+                .query_map(["r", "public.gap", &hits[at].row().block_id], |r| {
+                    r.get::<_, String>(3)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            eprintln!("gap lookup: {details:?}");
+            assert!(
+                details
+                    .iter()
+                    .any(|line| line.contains("SEARCH events USING INDEX events_run_kind")),
+                "{details:?}"
+            );
+        }
     }
     assert!(errors.is_empty(), "{errors:?}");
     Ok(())

@@ -2095,18 +2095,19 @@ impl Coverage {
 
     fn committed(&mut self, attempt: &str, item: &Queued, row: &Row, prior: bool) {
         let gap = ProducedEventKind::is_public_gap(&row.kind);
-        if item.kind == PublicKind::Gap
-            && (!gap
-                || row.block_id
-                    != PublicPart::block_id(attempt, &item.native_stream, &item.block_key))
-        {
-            // Even if a prior row took its place, the requested gap was lost.
+        if item.kind == PublicKind::Gap {
+            // A prior row can take the place of a gap, but cannot repair its block.
             self.break_block(&item.native_stream, &item.block_key);
         }
         if gap {
+            // Charge a matching queued and committed gap only once. A replay
+            // exposing a gap on another block must also break that stored block.
             if row.block_id.len() > Self::MAX_KEY {
                 self.gaps_overflowed = true;
-            } else {
+            } else if item.kind != PublicKind::Gap
+                || row.block_id
+                    != PublicPart::block_id(attempt, &item.native_stream, &item.block_key)
+            {
                 self.remember_gap(BrokenBlock::Stored(row.block_id.clone()));
             }
             for entry in &mut self.prefixes {
@@ -2117,7 +2118,9 @@ impl Coverage {
                 }
             }
         }
-        let Some(sha256) = &item.sha256 else { return };
+        if item.sha256.is_none() {
+            return;
+        }
         let after_gap = !self.gaps.is_empty()
             && row.block_id.len() <= Self::MAX_KEY
             && self
@@ -2131,24 +2134,11 @@ impl Coverage {
         if entry.broken {
             return;
         }
-        let matches = matches!(
-            (item.kind, ProducedEventKind::parse(&row.kind)),
-            (PublicKind::Message, Some(ProducedEventKind::PublicMessage))
-                | (
-                    PublicKind::ToolEnd,
-                    Some(ProducedEventKind::PublicToolCompleted)
-                )
-        ) && row.block_id
-            == PublicPart::block_id(attempt, &item.native_stream, &item.block_key)
-            && row.stream.as_deref() == Some(&item.stream)
-            && row.first_offset == Some(item.first_offset)
-            && row.bytes == Some(item.bytes)
-            && row.sha256.as_ref() == Some(sha256);
         let Some(end) = item.first_offset.checked_add(item.bytes) else {
             entry.broken = true;
             return;
         };
-        if !matches {
+        if !item.matches_body(attempt, row) {
             entry.broken = true;
         } else if entry.next == item.first_offset {
             entry.next = end;
@@ -2191,8 +2181,31 @@ struct Queued {
     sha256: Option<String>,
     /// The part, when its fact must survive an interrupted drain (FLAKE-25).
     fact: Option<PublicPart>,
-    /// Keep the original completion bit for FLAKE-25 even after preparing a downgraded write.
-    downgraded: bool,
+    /// Only set for a needs-coverage write. Leave the original fact intact for FLAKE-25.
+    prepared_complete: Option<bool>,
+}
+
+impl Queued {
+    fn matches_body(&self, attempt: &str, row: &Row) -> bool {
+        matches!(
+            (self.kind, ProducedEventKind::parse(&row.kind)),
+            (PublicKind::Message, Some(ProducedEventKind::PublicMessage))
+                | (
+                    PublicKind::ToolEnd,
+                    Some(ProducedEventKind::PublicToolCompleted)
+                )
+        ) && row.block_id == PublicPart::block_id(attempt, &self.native_stream, &self.block_key)
+            && row.stream.as_deref() == Some(&self.stream)
+            && row.first_offset == Some(self.first_offset)
+            && row.bytes == Some(self.bytes)
+            && row.sha256 == self.sha256
+    }
+
+    // Only a covered submission can be downgraded by the writer. During
+    // reconciliation a native key alone is not proof that this body committed.
+    fn writer_downgraded(&self, attempt: &str, row: &Row) -> bool {
+        self.prepared_complete == Some(true) && !row.complete && self.matches_body(attempt, row)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2257,7 +2270,7 @@ impl Loss {
             first_offset: part.first_offset,
             sha256,
             fact: part.is_end_fact().then(|| part.clone()),
-            downgraded: false,
+            prepared_complete: None,
         });
         Ticket {
             loss: self,
@@ -2297,6 +2310,11 @@ impl Loss {
     pub fn committed(&self, attempt: &str, hit: &NativeHit) {
         let mut state = self.state();
         if let Some(item) = state.queued.pop_front() {
+            if let NativeHit::Fresh(row) = hit
+                && item.writer_downgraded(attempt, row)
+            {
+                state.summary.downgraded += 1;
+            }
             state.coverage.committed(
                 attempt,
                 &item,
@@ -2344,6 +2362,9 @@ impl Loss {
                 coverage.unsettled(item);
                 return true;
             };
+            if item.writer_downgraded(attempt, &row.row) {
+                summary.downgraded += 1;
+            }
             coverage.committed(attempt, item, &row.row, true);
             if row.gap && item.kind != PublicKind::Gap {
                 summary.dropped += 1;
@@ -2434,9 +2455,13 @@ impl Loss {
         }
         let mut facts = Vec::new();
         for (id, part, downgraded) in lost_facts.iter_mut().map(|(id, p)| (*id, p, false)).chain(
-            queued
-                .iter_mut()
-                .filter_map(|item| Some((item.id, item.fact.as_mut()?, item.downgraded))),
+            queued.iter_mut().filter_map(|item| {
+                Some((
+                    item.id,
+                    item.fact.as_mut()?,
+                    item.prepared_complete == Some(false),
+                ))
+            }),
         ) {
             if part.complete
                 && bodies.iter().any(|(n, native, block)| {
@@ -2488,18 +2513,31 @@ pub struct Pending {
     _bytes: OwnedSemaphorePermit,
 }
 impl Pending {
-    /// Decide once before submitting, including across Busy retries and a group's single-part fallback.
+    /// Recheck the horizon on Busy and on group fallback. A downgrade is irreversible.
     pub fn prepare(&mut self, loss: &Loss) {
         if !self.part.needs_coverage() {
             return;
         }
         let mut state = loss.state();
-        if !state.coverage.covers(&self.part) {
-            self.part.complete = false;
+        // Loss::queued retains reservations through settlement. It includes the entire
+        // batch (even after this part), the stash, the channel and any waiting ticket.
+        // Under this same lock a lost or cancelled gap already broke its block.
+        let part = &mut self.part;
+        if state.queued.iter().any(|q| {
+            q.kind == PublicKind::Gap
+                && q.native_stream == part.native_stream
+                && q.block_key == part.block_key
+        }) {
+            state
+                .coverage
+                .break_block(&part.native_stream, &part.block_key);
+        }
+        if !state.coverage.covers(part) {
+            part.complete = false;
             state.summary.downgraded += 1;
-            if let Some(item) = state.queued.iter_mut().find(|q| q.id == self.id) {
-                item.downgraded = true;
-            }
+        }
+        if let Some(item) = state.queued.iter_mut().find(|q| q.id == self.id) {
+            item.prepared_complete = Some(part.complete);
         }
     }
 }

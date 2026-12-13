@@ -135,6 +135,8 @@ pub struct Row {
     pub seq: i64,
     pub kind: String,
     pub block_id: String,
+    /// The event's stored flag, including a downgrade made in the writer transaction.
+    pub complete: bool,
     pub stream: Option<String>,
     pub first_offset: Option<u64>,
     /// Length of inline UTF-8 text or the sum of segment lengths (R-400).

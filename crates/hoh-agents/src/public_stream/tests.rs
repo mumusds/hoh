@@ -2485,6 +2485,7 @@ async fn test_011_05_flake25_fix1_handover_keeps_completion_order_and_block_iden
                             row: hoh_core::public_output::Row {
                                 seq: 1,
                                 kind: body.kind.event_kind().into(),
+                                complete: body.complete,
                                 block_id: PublicPart::block_id(
                                     "a",
                                     &body.native_stream,
@@ -2778,6 +2779,7 @@ async fn test_011_05_gap_lost_before_enqueue_breaks_the_entire_block() {
         &NativeHit::Fresh(Row {
             seq: 1,
             kind: body.kind.event_kind().into(),
+            complete: body.complete,
             block_id: PublicPart::block_id("a", &body.native_stream, &body.block_key),
             stream: Some(body.stream.clone()),
             first_offset: Some(body.first_offset),
