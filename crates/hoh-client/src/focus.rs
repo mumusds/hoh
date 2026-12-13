@@ -626,6 +626,32 @@ mod tests {
     }
 
     #[test]
+    fn t10tx_focus_reopened_page_one_has_no_return_edge() {
+        let first = TimelinePage {
+            items: vec![block(42, "public.message", Some("A"), None)],
+            watermark: 50,
+            next_cursor: Some("c1".into()),
+        };
+        let initial = Edges::from_page(&first, None);
+        let up = initial.get(true).expect("continuation");
+        let empty = TimelinePage {
+            items: vec![],
+            watermark: 50,
+            next_cursor: Some("c2".into()),
+        };
+        let back = Edges::from_page(&empty, Some(&up))
+            .get(false)
+            .expect("reopen");
+        let reopened = Edges::from_page(&first, Some(&back));
+        assert_eq!(reopened.get(true), initial.get(true));
+        assert_eq!(
+            reopened.get(false),
+            None,
+            "no second PageDown beyond page one"
+        );
+    }
+
+    #[test]
     fn s6_focus_query_path_encodes_every_identity_filter() {
         let q = FocusQuery::for_attempt("r/1", "developer", 2, "a/1", Some("s/2".to_owned()))
             .with_limit(25)

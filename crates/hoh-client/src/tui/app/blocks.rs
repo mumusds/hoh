@@ -2165,14 +2165,7 @@ impl Blocks {
             if !ids.contains(&id) {
                 continue;
             }
-            let text = format!(
-                "  任务 {} {dot} {} {dot} {}",
-                crate::tui::fold::visible(task["task_id"].as_str().unwrap_or_default()),
-                crate::tui::fold::visible(task["title"].as_str().unwrap_or_default()),
-                crate::tui::style::marked(&crate::tui::fold::visible(
-                    task["state"].as_str().unwrap_or_default()
-                ))
-            );
+            let text = crate::tui::fold::event_text::plan_line(task, dot);
             rows.push((id, text));
         }
         rows

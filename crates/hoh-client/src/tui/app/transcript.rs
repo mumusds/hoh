@@ -70,6 +70,8 @@ pub(super) struct Transcript {
     pub(super) bookmark: Option<Bookmark>,
     // Descriptor count, body and metadata capacity, resident part references.
     high: [usize; 4],
+    #[cfg(test)]
+    pub(super) reserved_text: usize,
 }
 
 impl Transcript {
@@ -483,6 +485,10 @@ impl App {
             0
         };
         let rows = text + (row_text + view.kind.len() + 256).next_power_of_two();
+        #[cfg(test)]
+        {
+            self.transcript.reserved_text = rows;
+        }
         // An oversize inline body has only a locator in Blocks.
         let total = rows + preview.min(MAX_CACHED_BODY_BYTES.saturating_sub(rows));
         let meta = metadata(view)
