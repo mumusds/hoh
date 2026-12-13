@@ -9639,7 +9639,8 @@ class T10S1ChildPoll(unittest.TestCase):
             try:cmdline=Path(f'/proc/{pid}/cmdline').read_bytes()
             except OSError:return
             if str(out).encode() not in cmdline:return   # not this test's poller: the pid is another process's
-            os.kill(pid,signal.SIGTERM)
+            try:os.kill(pid,signal.SIGTERM)
+            except ProcessLookupError:return   # it ended after the checks above (FLK5152-R-101)
             end=time.monotonic()+10
             while not self.ended(pid,start) and time.monotonic()<end:time.sleep(0.005)
         self.addCleanup(end)
@@ -11198,14 +11199,15 @@ class Flake52ProcNames(unittest.TestCase):
     status as UTF-8 text raises UnicodeDecodeError (a ValueError, which some callers then take for 'gone'). The proc
     helpers read bytes: the fields after the name's last ')' are ASCII, the name keeps its odd bytes as escapes."""
     NAME=b'w\xffr'
-    def child(self):
+    def child(self,name=NAME):
         code=('import ctypes,sys,time\n'
-              f'assert ctypes.CDLL(None,use_errno=True).prctl(15,{self.NAME!r},0,0,0)==0\n'
+              f'assert ctypes.CDLL(None,use_errno=True).prctl(15,{name!r},0,0,0)==0\n'
               'sys.stdout.write("ready\\n");sys.stdout.flush();time.sleep(60)\n')
         p=subprocess.Popen([sys.executable,'-c',code],stdout=subprocess.PIPE,stdin=subprocess.DEVNULL)
-        self.addCleanup(lambda:(p.poll() is None and p.kill(),p.wait(),p.stdout.close()))
+        # Cleanups run last-registered first: kill, then wait, then close; each runs even if one before it raised.
+        self.addCleanup(p.stdout.close);self.addCleanup(p.wait);self.addCleanup(lambda:p.poll() is None and p.kill())
         self.assertEqual(p.stdout.readline(),b'ready\n')
-        with open(f'/proc/{p.pid}/comm','rb') as f:self.assertEqual(f.read(),self.NAME+b'\n','the precondition: its name is not UTF-8')
+        with open(f'/proc/{p.pid}/comm','rb') as f:self.assertEqual(f.read(),name+b'\n','the precondition: its name')
         return p.pid
     def raw_fields(self,pid,tid=None):
         path=f'/proc/{pid}/task/{tid}/stat' if tid is not None else f'/proc/{pid}/stat'
@@ -11219,6 +11221,15 @@ class Flake52ProcNames(unittest.TestCase):
                 self.assertEqual(f[19],self.raw_fields(pid,tid)[19]);self.assertEqual(int(f[1]),os.getpid())
         self.assertEqual(proc.start_time(pid),self.raw_fields(pid)[19])
         self.assertTrue(proc.alive_as(pid,self.raw_fields(pid)[19]),'a process whose name is not UTF-8 is alive')
+    def test_flake52_d_stat_fields_split_after_the_last_parenthesis_of_a_name_that_has_one(self):
+        # FLK5152-R-201: the kernel does not escape ')' or spaces in stat's name; a name that ends one field list
+        # early must not shift the fields (the first ')' would give state 'Z' and parent 1 here).
+        pid=self.child(b'a) Z 1 (b')
+        for tid in (None,pid):
+            with self.subTest(tid=tid):
+                f=proc.stat_fields(pid,tid)
+                self.assertEqual(f,self.raw_fields(pid,tid));self.assertEqual(int(f[1]),os.getpid());self.assertNotEqual(f[0],'Z')
+        self.assertTrue(proc.alive_as(pid,self.raw_fields(pid)[19]))
     def test_flake52_b_comm_of_keeps_a_name_that_is_not_utf8_as_escapes(self):
         pid=self.child()
         self.assertEqual(proc.comm_of(pid),'w\\xffr');self.assertEqual(proc.comm_of(pid,pid),'w\\xffr')

@@ -1164,7 +1164,7 @@ record.record('pi',root)
         child=json.loads(info.read_text());p.send_signal(sig);out,err=p.communicate(timeout=60)
         try:os.kill(child['pid'],0);alive=True
         except ProcessLookupError:alive=False
-        if alive:os.kill(child['pid'],signal.SIGKILL)
+        if alive:sigkill_gone_ok(child['pid'])
         self.assertFalse(alive,err.decode()[-2000:]);self.assertFalse(Path(child['cwd']).exists())
         self.assertNotEqual(p.returncode,0);self.assertFalse(any((root/'pi').glob('.recording-*')))
     def test_sigint(self):self.interrupt(signal.SIGINT)

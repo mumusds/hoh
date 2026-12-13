@@ -360,11 +360,9 @@ fn marked_tri(root: &Path, process: &Proc, marker: &[u8], me: u32) -> Option<boo
     if readable {
         return Some(false);
     }
-    match std::fs::read_to_string(dir.join("status")) {
+    match std::fs::read(dir.join("status")) {
         Ok(status) => {
-            let uid = status
-                .lines()
-                .find_map(|line| line.strip_prefix("Uid:"))
+            let uid = status_value(&status, "Uid:")
                 .and_then(|v| v.split_whitespace().next()?.parse::<u32>().ok());
             match uid {
                 Some(uid) if uid != me => Some(false),
@@ -374,6 +372,16 @@ fn marked_tri(root: &Path, process: &Proc, marker: &[u8], me: u32) -> Option<boo
         Err(e) if gone(&e) => Some(false),
         Err(_) => None,
     }
+}
+
+/// The value after `key` (`Uid:`, `NSpid:`) on a line of a `/proc/<pid>/status` read as bytes: its `Name:` line is the
+/// process's own name, copied unescaped and not necessarily UTF-8 (FLAKE-52, FLK5152-R-200); the lines read here are
+/// ASCII, and a value that is not UTF-8 is not read.
+fn status_value<'a>(status: &'a [u8], key: &str) -> Option<&'a str> {
+    status
+        .split(|b| *b == b'\n')
+        .find_map(|line| line.strip_prefix(key.as_bytes()))
+        .and_then(|value| std::str::from_utf8(value).ok())
 }
 
 /// Whether `pid`'s cgroup (`<root>/<pid>/cgroup`, readable even for a non-dumpable process) could hold a process of an
@@ -1744,6 +1752,53 @@ mod tests {
         std::fs::set_permissions(dir.join("environ"), std::fs::Permissions::from_mode(0o600))?;
         assert_eq!(found, Some(true));
         assert_eq!(other, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn flake52_a_status_whose_name_is_not_utf8_still_gives_the_real_user()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // FLK5152-R-200: the kernel copies a process's own name into `status` unescaped, and a name need not be UTF-8.
+        // A process whose environment and threads' cannot be read (directories here: reads that fail) is shown another
+        // user's by its `Uid:` line; its name must not make that line unreadable (it stayed unknown, so the tools scan
+        // never proved the attempt's processes gone).
+        let me = rustix::process::getuid().as_raw();
+        let root = tree(&[(100, LEADER, MARKED)])?;
+        let dir = root.path().join("300");
+        std::fs::create_dir_all(dir.join("environ"))?;
+        std::fs::create_dir_all(dir.join("task/300/environ"))?;
+        let stat = b"300 (w\xffr) S 1 300 300 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 900 0";
+        std::fs::write(dir.join("stat"), stat)?;
+        std::fs::write(dir.join("task/300/stat"), stat)?;
+        let process = parse_stat(300, stat).ok_or("no stat")?;
+        let marker = format!("{ATTEMPT_ENV}=p/A1").into_bytes();
+        let status = |uid: u32| {
+            [
+                b"Name:\tw\xffr\nTgid:\t300\n".as_slice(),
+                format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n").as_bytes(),
+            ]
+            .concat()
+        };
+        std::fs::write(dir.join("status"), status(me.wrapping_add(1)))?;
+        assert_eq!(
+            marked_tri(root.path(), &process, &marker, me),
+            Some(false),
+            "another user's"
+        );
+        assert_eq!(
+            tools(root.path(), (100, Some(500)), "p/A1", None),
+            Tools::Absent
+        );
+        std::fs::write(dir.join("status"), status(me))?;
+        assert_eq!(
+            marked_tri(root.path(), &process, &marker, me),
+            None,
+            "the host user's stays unknown"
+        );
+        assert_eq!(
+            tools(root.path(), (100, Some(500)), "p/A1", None),
+            Tools::Unknown
+        );
         Ok(())
     }
 
