@@ -36,7 +36,7 @@ def start_time(pid):
 
 
 def status_kib(pid, key):
-    for line in Path(f'/proc/{pid}/status').read_text().splitlines():
+    for line in Path(f'/proc/{pid}/status').read_bytes().decode('utf-8', 'backslashreplace').splitlines():
         if line.startswith(key + ':'):
             return int(line.split()[1])
     raise AssertionError(f'{key} missing for {pid}')

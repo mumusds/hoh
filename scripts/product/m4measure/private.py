@@ -25,7 +25,7 @@ import lifecycle
 import owned
 from deadline import Deadline
 from owned import Owned, all_ended
-from proc import cgroup_of, now, sha256_file, start_time
+from proc import cgroup_of, now, sha256_file, start_time, status_lines
 
 SYSTEMD = Path('/usr/lib/systemd/systemd')
 CPU_SET = frozenset({0, 1, 2, 3})
@@ -70,7 +70,7 @@ def cpu_list(text: str) -> set[int]:
 
 
 def cpus_allowed(pid: int) -> str:
-    for line in Path(f'/proc/{pid}/status').read_text().splitlines():
+    for line in status_lines(pid):
         if line.startswith('Cpus_allowed_list:'):
             return line.split(':', 1)[1].strip()
     raise ValueError(f'/proc/{pid}/status has no Cpus_allowed_list')

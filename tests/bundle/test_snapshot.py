@@ -121,7 +121,7 @@ def live_thread(test: unittest.TestCase) -> None:
 
 def alive(pid: int) -> bool:
     """A process that exists and is not a zombie."""
-    try:return Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[0]!='Z'
+    try:return Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')',1)[1].split()[0]!=b'Z'
     except (OSError,IndexError):return False
 
 def sigkill_gone_ok(pid: int) -> None:
@@ -1792,7 +1792,7 @@ class ObserveFix1(Base):
             with self.assertRaises(snap.MakeFailed) as cm:self.observe(s,c,env,{'pi':[['--help']]})
         took=time.monotonic()-t
         self.assertIn('descendants outlived the probe',str(cm.exception))
-        g=int(gc.read_text());self.assertFalse(alive(g),f'grandchild {g} left: {Path(f"/proc/{g}/status").read_text()[:200] if Path(f"/proc/{g}").exists() else ""}')
+        g=int(gc.read_text());self.assertFalse(alive(g),f'grandchild {g} left: {Path(f"/proc/{g}/status").read_bytes()[:200] if Path(f"/proc/{g}").exists() else ""}')
         self.assertIn(('kill',g,signal.SIGKILL),signalled)
         self.assertEqual([x for x in signalled if x[1]==roots[0]],[],'the root was reaped before the cleanup: never signalled')
         self.assertLess(took,8,'no reader stall: every tracee was reaped before the readers were joined')
@@ -1918,7 +1918,7 @@ class ObserveFix1(Base):
 def proc_stat(pid: int) -> tuple[str,int,int]|None:
     """(state, ppid, start time) of a process from /proc/<pid>/stat; None once it is gone (reaped)."""
     try:
-        f=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split();return f[0],int(f[1]),int(f[19])
+        f=Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')',1)[1].decode('ascii').split();return f[0],int(f[1]),int(f[19])
     except (OSError,IndexError,ValueError):return None
 
 class ObserveFix3(Base):
@@ -2087,5 +2087,27 @@ class Flake51CleanupKill(unittest.TestCase):
                 if check in line or check in before and (before.startswith('if ') or line.startswith('if ')):
                     hits.append(f'{path.name}:{n+1}')
         self.assertEqual(hits,[],'use sigkill_gone_ok after an alive() check')
+
+class Flake52ProcNameText(unittest.TestCase):
+    """FLAKE-52: no Python file of the repository decodes another process's /proc stat, comm or status as UTF-8 text:
+    the kernel copies a process's self-chosen name into all three unescaped, and a name need not be UTF-8. Reads of
+    /proc/self/ are the reader's own interpreter's name and stay as they are. A text read of these files through a
+    variable path is not visible here; the m4measure proc helpers have behavioural tests (Flake52ProcNames)."""
+    def test_flake52_no_python_file_reads_a_proc_name_file_as_text(self):
+        names='(?:'+'stat|comm|stat'+'us)'
+        patterns=[re.compile(names+r"""['"]\)\.read_text\("""),
+                  re.compile(r"""open\(\s*f?(['"])/proc/.*?/"""+names+r"""\1\s*\)"""),
+                  re.compile(r"""\b"""+names+r"""\.read_text\(""")]
+        hits=[]
+        for path in sorted(ROOT.rglob('*.py')):
+            rel=path.relative_to(ROOT)
+            if any(part.startswith('.') or part in ('target','node_modules') for part in rel.parts[:-1]):continue
+            for n,line in enumerate(path.read_text(errors='replace').splitlines(),1):
+                for pat in patterns:
+                    for m in pat.finditer(line):
+                        start=line.rfind('/proc/',0,m.end())
+                        if start>=0 and line.startswith('/proc/'+'self/',start):continue
+                        hits.append(f'{rel}:{n}')
+        self.assertEqual(sorted(set(hits)),[],'read /proc/<pid>/{stat,comm,status} as bytes (FLAKE-52)')
 
 if __name__=='__main__':unittest.main()

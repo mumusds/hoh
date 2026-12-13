@@ -2793,9 +2793,9 @@ class ProcessLifecycle(unittest.TestCase):
                 pid=int(pidfile.read_text());terminate_group(proc,grace=.4)
                 stat=Path('/proc')/str(pid)/'stat';deadline=time.monotonic()+2
                 while stat.exists() and time.monotonic()<deadline:
-                    if stat.read_text().split()[2]=='Z':break
+                    if stat.read_bytes().rsplit(b')',1)[1].split()[0]==b'Z':break
                     time.sleep(.02)
-                if stat.exists():self.assertEqual(stat.read_text().split()[2],'Z','grandchild still running')
+                if stat.exists():self.assertEqual(stat.read_bytes().rsplit(b')',1)[1].split()[0],b'Z','grandchild still running')
             finally:
                 if proc.poll() is None:terminate_group(proc,grace=.2)
     def test_path_traversal(self):
