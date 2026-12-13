@@ -213,6 +213,92 @@ fn test_027_06_reducer_records_raw_prefix_and_member_provenance() {
     );
 }
 
+/// TSC1-R-101. Sixty-five nested arrays after the watched member, and no string after the depth
+/// loss. The 65th container yields no candidate. Object nests in the test above still close
+/// string keys afterwards, which clears a watched member the depth loss forgot; pure arrays do not.
+#[test]
+fn test_027_06_sixty_five_arrays_yield_no_candidate() {
+    let body = line64().repeat(80);
+    let mut nest = String::new();
+    for _ in 0..65 {
+        nest.push('[');
+    }
+    nest.push('0');
+    for _ in 0..65 {
+        nest.push(']');
+    }
+    // Close the three objects only. A later string would hide a tracker that kept `watched`.
+    let frame = format!(
+        r#"{{"method":"item/completed","params":{{"item":{{"type":"commandExecution","id":"i","aggregatedOutput":"{body}","z":{nest}}}}}}}"#
+    );
+    let (_, prov) = run(frame.as_bytes(), true).expect("deep arrays reduce");
+    assert!(
+        prov.watched.is_none(),
+        "65 nested arrays with no following string yield no candidate: keys={:?}",
+        prov.watched_keys
+    );
+    assert!(!accepted(&prov));
+}
+
+/// TSC1-R-102. Closing a truncated string updates `peak` while the output buffer, the string
+/// token and the tracker are all live. The close line counts `output.capacity() + token` and
+/// omits `tracker.bytes()` (~500 B). The later `buffered()` update cannot repair it: the token
+/// is already dropped and was larger than the tracker.
+#[test]
+fn test_027_06_string_close_peak_counts_the_tracker() {
+    let mut parser = Json::with_watch(Some(WATCH));
+    let body = "a".repeat(PREFIX + 32);
+    let head = format!(r#"{{"k":"{body}"#);
+    parser.take(head.as_bytes()).expect("open string");
+    let token_capacity = {
+        let open = parser.string.as_ref().expect("string still open");
+        assert!(open.unit.is_empty(), "the next quote would not close");
+        open.prefix.capacity() + open.unit.capacity()
+    };
+    let tracker = parser.tracker.bytes();
+    assert!(tracker > 0 && token_capacity > tracker);
+    parser.take(br#"""#).expect("close");
+    assert_eq!(
+        parser.tracker.bytes(),
+        tracker,
+        "close does not resize the tracker"
+    );
+    let expected = parser.output.capacity() + token_capacity + tracker;
+    let gap = expected.saturating_sub(parser.peak);
+    assert_eq!(
+        parser.peak, expected,
+        "string-close peak undercounts the live tracker by {gap} B (recorded {}, token {token_capacity}, tracker {tracker})",
+        parser.peak
+    );
+}
+
+/// TSC1-R-103. An ASCII unit is a fixed stack value of at most 8 bytes. `Vec<u8>` is 24 and is
+/// what `Unit::push` clones on every plain byte today.
+#[test]
+fn test_027_06_unit_push_ascii_is_a_stack_buffer() {
+    let mut unit = Unit::default();
+    let decoded = unit.push(b'a').expect("unit").expect("one byte");
+    assert_eq!(decoded.as_slice(), b"a");
+    let width = std::mem::size_of_val(&decoded);
+    assert!(
+        width <= 8,
+        "ASCII push returned a {width}-byte value; a heap Vec is 24 and a stack buffer is at most 8"
+    );
+    unit.clear();
+    let mut out = Vec::new();
+    for &b in b"Ab0" {
+        let part = unit.push(b).expect("unit").expect("byte");
+        assert!(
+            std::mem::size_of_val(&part) <= 8,
+            "per-byte value is {} bytes",
+            std::mem::size_of_val(&part)
+        );
+        out.extend_from_slice(part.as_slice());
+        unit.clear();
+    }
+    assert_eq!(out, b"Ab0");
+}
+
 fn assert_raw_member(raw_body: &str, prefix_len: usize) {
     let frame = item(&format!(r#""aggregatedOutput":"{raw_body}""#));
     let (out, prov) = run(frame.as_bytes(), true).expect("reduced");

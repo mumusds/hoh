@@ -1363,6 +1363,126 @@ mod tests {
         Ok(())
     }
 
+    /// TSC1-R-101 / TSC1-R-100. The copy fd is opened with `O_CLOEXEC` before the child starts, so a
+    /// spawned child's `/proc/self/fd` holds no descriptor on the copy's `(st_dev, st_ino)`.
+    /// `RawCopy::len` is the tee file's length. A non-regular file, and a rule with `watched: None`
+    /// (`EXEC_REDUCE`, `SKIP`), opens no handle. Green on the production flags; dropping
+    /// `OFlags::CLOEXEC` leaks the copy into the child.
+    #[tokio::test]
+    async fn test_027_06_raw_copy_fd_is_not_inherited_and_unwatched_opens_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stdout.copy");
+        let slot = Arc::new(Mutex::new(None));
+        // List every fd the child actually holds. `stat` follows the `/proc/self/fd` symlink, so
+        // the numbers are the open file's `(st_dev, st_ino)`, not the proc symlink's.
+        let script = r#"for f in /proc/self/fd/*; do devino=$(/usr/bin/stat -c '%d %i' "$f") || continue; target=$(/usr/bin/readlink "$f" || true); printf '%s %s\n' "$devino" "$target"; done"#;
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let mut process = Process::spawn(
+            command,
+            Config {
+                stdout_copy: Some(path.clone()),
+                reduce: Some(crate::codex::app_server::REDUCE),
+                copy_observe: Some(Arc::clone(&slot)),
+                ..Config::default()
+            },
+            &hoh_core::spawn::Direct::plain(),
+            InheritedHoh::PlainInheritUnchanged,
+        )?;
+        let frames = frames_until_exit(&mut process).await;
+        let handle = slot
+            .lock()
+            .expect("observe")
+            .clone()
+            .expect("watched REDUCE opens a raw copy handle");
+        let file = std::fs::File::open(&path)?;
+        let stat = rustix::fs::fstat(&file).map_err(std::io::Error::from)?;
+        assert_eq!(handle.identity(), (stat.st_dev, stat.st_ino));
+        let reported = RawCopy::len(handle.as_ref())?;
+        let on_disk = std::fs::metadata(&path)?.len();
+        assert_eq!(reported, on_disk, "RawCopy::len is the tee file length");
+        assert!(reported > 0, "the child wrote the fd list into the copy");
+        let (dev, ino) = handle.identity();
+        let mut listed = 0usize;
+        for frame in &frames {
+            let Frame::Line(line) = frame else {
+                continue;
+            };
+            let text = std::str::from_utf8(line).unwrap_or("");
+            let mut parts = text.split_whitespace();
+            let Some(child_dev) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            let Some(child_ino) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            listed += 1;
+            let target = parts.next().unwrap_or("");
+            assert!(
+                (child_dev, child_ino) != (dev, ino),
+                "raw copy fd leaked into child process: {child_dev} {child_ino} {target}"
+            );
+            assert_ne!(
+                target,
+                path.to_str().unwrap_or(""),
+                "raw copy path leaked into child process"
+            );
+        }
+        assert!(listed > 0, "child listed no /proc/self/fd entries");
+        drop(process);
+
+        let null_slot = Arc::new(Mutex::new(None));
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "printf 'x\\n'"]);
+        let mut process = Process::spawn(
+            command,
+            Config {
+                stdout_copy: Some(std::path::PathBuf::from("/dev/null")),
+                reduce: Some(crate::codex::app_server::REDUCE),
+                copy_observe: Some(Arc::clone(&null_slot)),
+                ..Config::default()
+            },
+            &hoh_core::spawn::Direct::plain(),
+            InheritedHoh::PlainInheritUnchanged,
+        )?;
+        let _frames = frames_until_exit(&mut process).await;
+        assert!(
+            null_slot.lock().expect("observe").is_none(),
+            "a non-regular file (/dev/null) opens no raw copy handle"
+        );
+        drop(process);
+
+        for (label, reduce, skip) in [
+            ("EXEC_REDUCE", Some(crate::codex::EXEC_REDUCE), None),
+            ("SKIP", None, Some(crate::codex::app_server::SKIP)),
+        ] {
+            let quiet = dir.path().join(label);
+            let quiet_slot = Arc::new(Mutex::new(None));
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "printf 'ok\\n'"]);
+            let mut process = Process::spawn(
+                command,
+                Config {
+                    stdout_copy: Some(quiet),
+                    reduce,
+                    skip,
+                    copy_observe: Some(Arc::clone(&quiet_slot)),
+                    ..Config::default()
+                },
+                &hoh_core::spawn::Direct::plain(),
+                InheritedHoh::PlainInheritUnchanged,
+            )?;
+            let _frames = frames_until_exit(&mut process).await;
+            assert!(
+                quiet_slot.lock().expect("observe").is_none(),
+                "{label} has watched=None and opens no raw copy handle"
+            );
+            drop(process);
+        }
+        Ok(())
+    }
+
     // T09R-107 / AC-011-05: EOF belongs to the current native turn, even in a reused process.
     async fn low10_current_turn_gap(mode: crate::public_stream::Mode, start: &str, end: &str) {
         for (label, frames, expected) in [
