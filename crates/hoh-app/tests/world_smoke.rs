@@ -1739,13 +1739,12 @@ async fn attach_106_a_world_under_a_symlinked_directory_finds_and_stops_its_host
     );
     // Whatever the assertions below find, the host this test starts is stopped here, by its canonical command line
     // and its pid and start time (TERM, then KILL after 10 s). Each command line is looked at again between two
-    // reads of the start time, the one the signal goes by (`world::bound_claim`, LOW21-R-101).
-    struct Stop(String);
+    // reads of the start time, the one the signal goes by (`world::bound_claim`, LOW21-R-101). The command line is
+    // compared as bytes (`World::host_command_line`, LOW21-R-200).
+    struct Stop(Vec<u8>);
     impl Drop for Stop {
         fn drop(&mut self) {
-            let listed = || {
-                hoh_agents::identity::running_with(|c| c == self.0.as_bytes()).unwrap_or_default()
-            };
+            let listed = || hoh_agents::identity::running_with(|c| c == self.0).unwrap_or_default();
             let owned = |pids: Vec<u32>| -> Vec<(u32, String)> {
                 pids.into_iter()
                     .filter_map(|p| {
@@ -1754,7 +1753,7 @@ async fn attach_106_a_world_under_a_symlinked_directory_finds_and_stops_its_host
                             &mut |p| hoh_agents::identity::start_id(p),
                             &mut |p| {
                                 std::fs::read(format!("/proc/{p}/cmdline"))
-                                    .is_ok_and(|c| c == self.0.as_bytes())
+                                    .is_ok_and(|c| c == self.0)
                             },
                         )
                         .ok()??;
@@ -1782,7 +1781,7 @@ async fn attach_106_a_world_under_a_symlinked_directory_finds_and_stops_its_host
             }
         }
     }
-    let wanted = format!("{}\0__host\0{}\0", world::HOH, canonical.display());
+    let wanted = world.host_command_line()?;
     let _stop = Stop(wanted.clone());
     world.commit_project(&world::fixture_spec())?;
     world.register()?;
@@ -1795,7 +1794,7 @@ async fn attach_106_a_world_under_a_symlinked_directory_finds_and_stops_its_host
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let started = hoh_agents::identity::running_with(|c| c == wanted.as_bytes())?;
+    let started = hoh_agents::identity::running_with(|c| c == wanted)?;
     assert_eq!(started.len(), 1, "the detach started one host: {started:?}");
     assert_eq!(
         world.hosts()?,
@@ -1805,7 +1804,7 @@ async fn attach_106_a_world_under_a_symlinked_directory_finds_and_stops_its_host
     world.stop();
     assert!(world.hosts()?.is_empty());
     assert!(
-        hoh_agents::identity::running_with(|c| c == wanted.as_bytes())?.is_empty(),
+        hoh_agents::identity::running_with(|c| c == wanted)?.is_empty(),
         "World::stop stopped the host"
     );
     Ok(())
