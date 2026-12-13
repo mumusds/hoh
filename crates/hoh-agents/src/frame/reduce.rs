@@ -4,56 +4,93 @@
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::ops::Range;
 
 pub const PREFIX: usize = 4 << 10;
 pub const OUTPUT: usize = 512 << 10;
 
-#[derive(Debug, Default)]
+/// Copy offset of one reduced frame and the watched member the reducer saw in it (BR-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Provenance {
+    /// Copy offset of the frame's first byte (F2).
+    pub frame_start: u64,
+    /// Truncated strings in the frame (saturating).
+    pub reductions: u32,
+    /// The truncated string at the watched path, if the tracker kept one.
+    pub watched: Option<Member>,
+    /// Occurrences of the three watched keys on the matching object chain.
+    pub watched_keys: [u32; 3],
+}
+
+/// One truncated string the tracker recorded (BR-1). Ranges are frame-relative.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// String body: after the opening quote, before the closing one.
+    pub raw: Range<u64>,
+    /// `raw.start .. raw.start +` the raw prefix bytes the marker kept.
+    pub prefix: Range<u64>,
+    /// sha256 of those raw pipe bytes.
+    pub prefix_sha256: [u8; 32],
+    /// Decoded bytes (`==` the marker's `original_bytes`).
+    pub length: u64,
+    /// sha256 of the decoded bytes (`==` the marker's `sha256`).
+    pub sha256: [u8; 32],
+}
+
+#[derive(Debug)]
 pub(super) struct Json {
     output: Vec<u8>,
     string: Option<Text>,
     last_truncated: bool,
     pub truncated: bool,
     peak: usize,
+    tracker: Tracker,
 }
 
-#[derive(Debug)]
-struct Text {
-    prefix: Vec<u8>,
-    unit: Vec<u8>,
-    length: u64,
-    hash: Sha256,
-    truncated: bool,
+/// One JSON string unit (a plain byte, a simple escape, `\uXXXX`, or a surrogate pair), extracted unchanged
+/// from [`Text::take`] (BR-5). The reducer's `Text`, the provenance key buffer and later re-read passes share it.
+#[derive(Debug, Default)]
+pub struct Unit {
+    buf: Vec<u8>,
 }
 
-impl Default for Text {
-    fn default() -> Self {
-        Self {
-            prefix: Vec::new(),
-            unit: Vec::new(),
-            length: 0,
-            hash: Sha256::new(),
-            truncated: false,
-        }
+impl Unit {
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
     }
-}
 
-impl Text {
-    /// A complete UTF-8 code point or JSON escape (a surrogate pair is one unit), without its surrounding quotes.
-    fn take(&mut self, b: u8) -> Result<(), ()> {
-        self.unit.push(b);
-        let n = match self.unit[0] {
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// Feed one source byte. `Ok(None)` while the unit is still open. `Ok(Some(decoded))` when `buf` holds one
+    /// complete validated unit; the caller clears it. `Err` is the same refusal `Text::take` used to return.
+    pub fn push(&mut self, b: u8) -> Result<Option<Vec<u8>>, ()> {
+        self.buf.push(b);
+        let n = match self.buf[0] {
             b'\\' => {
-                if self.unit.len() < 2 {
-                    return Ok(());
+                if self.buf.len() < 2 {
+                    return Ok(None);
                 }
-                if self.unit[1] != b'u' {
+                if self.buf[1] != b'u' {
                     2
                 } else {
-                    if self.unit.len() < 6 {
-                        return Ok(());
+                    if self.buf.len() < 6 {
+                        return Ok(None);
                     }
-                    let digits = std::str::from_utf8(&self.unit[2..6]).map_err(|_| ())?;
+                    let digits = std::str::from_utf8(&self.buf[2..6]).map_err(|_| ())?;
                     let code = u16::from_str_radix(digits, 16).map_err(|_| ())?;
                     if (0xd800..=0xdbff).contains(&code) {
                         12
@@ -68,25 +105,56 @@ impl Text {
             0xf0..=0xf4 => 4,
             _ => return Err(()),
         };
-        if self.unit.len() < n {
-            return Ok(());
+        if self.buf.len() < n {
+            return Ok(None);
         }
-        if self.unit[0] == b'\\' {
+        if self.buf[0] == b'\\' {
             // At most 14 bytes; serde validates escapes, hex digits and surrogate pairs, including in the suffix.
             let mut quoted = [0u8; 14];
             quoted[0] = b'"';
-            quoted[1..=n].copy_from_slice(&self.unit);
+            quoted[1..=n].copy_from_slice(&self.buf);
             quoted[n + 1] = b'"';
             let decoded: String = serde_json::from_slice(&quoted[..n + 2]).map_err(|_| ())?;
-            self.hash.update(decoded.as_bytes());
-            self.length += decoded.len() as u64;
+            Ok(Some(decoded.into_bytes()))
         } else {
-            std::str::from_utf8(&self.unit).map_err(|_| ())?;
-            self.hash.update(&self.unit);
-            self.length += n as u64;
+            std::str::from_utf8(&self.buf).map_err(|_| ())?;
+            Ok(Some(self.buf.clone()))
         }
+    }
+}
+
+#[derive(Debug)]
+struct Text {
+    prefix: Vec<u8>,
+    unit: Unit,
+    length: u64,
+    hash: Sha256,
+    truncated: bool,
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self {
+            prefix: Vec::new(),
+            unit: Unit::default(),
+            length: 0,
+            hash: Sha256::new(),
+            truncated: false,
+        }
+    }
+}
+
+impl Text {
+    /// A complete UTF-8 code point or JSON escape (a surrogate pair is one unit), without its surrounding quotes.
+    fn take(&mut self, b: u8) -> Result<(), ()> {
+        let Some(decoded) = self.unit.push(b)? else {
+            return Ok(());
+        };
+        let n = self.unit.len();
+        self.hash.update(&decoded);
+        self.length += decoded.len() as u64;
         if !self.truncated && self.prefix.len() + n <= PREFIX {
-            self.prefix.extend_from_slice(&self.unit);
+            self.prefix.extend_from_slice(self.unit.as_slice());
         } else {
             self.truncated = true;
         }
@@ -95,7 +163,73 @@ impl Text {
     }
 }
 
+/// Key-path tracker beside the scan (BR-1, R-403). The red stub records nothing: old behaviour.
+#[derive(Debug)]
+struct Tracker {
+    watch: Option<[&'static str; 3]>,
+}
+
+impl Tracker {
+    fn new(watch: Option<[&'static str; 3]>) -> Self {
+        Self { watch }
+    }
+
+    fn on_quote(&mut self) {}
+
+    fn on_key_byte(&mut self, _b: u8) {}
+
+    fn on_string_close(&mut self) {}
+
+    fn observe_structural(&mut self, _b: u8) {}
+
+    fn advance(&mut self) {}
+
+    fn bytes(&self) -> usize {
+        let _ = self.watch;
+        0
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // the reader fills this on the green commit
+    fn provenance(&self, frame_start: u64) -> Provenance {
+        let _ = self.watch;
+        Provenance {
+            frame_start,
+            reductions: 0,
+            watched: None,
+            watched_keys: [0, 0, 0],
+        }
+    }
+}
+
+impl Default for Json {
+    fn default() -> Self {
+        Self::with_watch(None)
+    }
+}
+
 impl Json {
+    /// `path` is the watched key chain. `None` runs no tracker (every rule but `app_server::REDUCE`).
+    pub(super) fn with_watch(path: Option<[&'static str; 3]>) -> Self {
+        Self {
+            output: Vec::new(),
+            string: None,
+            last_truncated: false,
+            truncated: false,
+            peak: 0,
+            tracker: Tracker::new(path),
+        }
+    }
+
+    /// Provenance for a frame whose first byte is at `frame_start`. The stub reports an empty tracker.
+    #[cfg_attr(not(test), allow(dead_code))] // frame.rs calls this once the reader stores frame_start
+    pub(super) fn provenance(&self, frame_start: u64) -> Provenance {
+        self.tracker.provenance(frame_start)
+    }
+
+    fn note_string_close(&mut self) {
+        self.tracker.on_string_close();
+    }
+
     fn append(&mut self, bytes: &[u8]) -> Result<(), ()> {
         if self.output.len() + bytes.len() > OUTPUT {
             return Err(());
@@ -114,42 +248,48 @@ impl Json {
                 + self
                     .string
                     .as_ref()
-                    .map_or(0, |s| s.prefix.capacity() + s.unit.capacity()),
+                    .map_or(0, |s| s.prefix.capacity() + s.unit.capacity())
+                + self.tracker.bytes(),
         )
     }
 
     pub fn take(&mut self, bytes: &[u8]) -> Result<(), ()> {
         for &b in bytes {
-            if let Some(s) = &mut self.string {
-                if b == b'"' && s.unit.is_empty() {
-                    let s = self.string.take().ok_or(())?;
-                    let token_capacity = s.prefix.capacity() + s.unit.capacity();
-                    self.last_truncated = s.truncated;
-                    if s.truncated {
-                        self.truncated = true;
-                        self.append(b"{\"truncated\":true,\"prefix\":\"")?;
-                        self.append(&s.prefix)?;
-                        self.append(
-                            format!(
-                                "\",\"original_bytes\":{},\"sha256\":\"{}\"}}",
-                                s.length,
-                                super::hex(&s.hash.finalize())
-                            )
-                            .as_bytes(),
-                        )?;
-                    } else {
-                        self.append(b"\"")?;
-                        self.append(&s.prefix)?;
-                        self.append(b"\"")?;
-                    }
-                    self.peak = self.peak.max(self.output.capacity() + token_capacity);
+            let in_string = self.string.is_some();
+            let closing =
+                in_string && b == b'"' && self.string.as_ref().is_some_and(|s| s.unit.is_empty());
+            if closing {
+                self.note_string_close();
+                let s = self.string.take().ok_or(())?;
+                let token_capacity = s.prefix.capacity() + s.unit.capacity();
+                self.last_truncated = s.truncated;
+                if s.truncated {
+                    self.truncated = true;
+                    self.append(b"{\"truncated\":true,\"prefix\":\"")?;
+                    self.append(&s.prefix)?;
+                    self.append(
+                        format!(
+                            "\",\"original_bytes\":{},\"sha256\":\"{}\"}}",
+                            s.length,
+                            super::hex(&s.hash.finalize())
+                        )
+                        .as_bytes(),
+                    )?;
                 } else {
-                    s.take(b)?;
+                    self.append(b"\"")?;
+                    self.append(&s.prefix)?;
+                    self.append(b"\"")?;
                 }
+                self.peak = self.peak.max(self.output.capacity() + token_capacity);
+            } else if in_string {
+                self.string.as_mut().ok_or(())?.take(b)?;
+                self.tracker.on_key_byte(b);
             } else if b == b'"' {
+                self.tracker.on_quote();
                 self.last_truncated = false;
                 self.string = Some(Text::default());
             } else {
+                self.tracker.observe_structural(b);
                 // A key may never be reduced: replacing it would lose fields or change the object's meaning.
                 if b == b':' && self.last_truncated {
                     return Err(());
@@ -159,6 +299,7 @@ impl Json {
                 }
                 self.append(&[b])?;
             }
+            self.tracker.advance();
             self.peak = self.peak.max(self.buffered());
         }
         Ok(())
@@ -255,4 +396,6 @@ mod tests {
             value
         );
     }
+
+    mod reduce_c1;
 }

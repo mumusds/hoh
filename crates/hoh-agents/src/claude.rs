@@ -575,6 +575,7 @@ fn skippable(head: &[u8]) -> Option<&'static str> {
 pub const SKIP: Skip = Skip {
     known: skippable,
     max_length: crate::frame::SKIP_LIMIT,
+    watched: None,
 };
 
 /// Start one turn in the runner's mode (docs/adr/ADR-022.md decisions 12 to 14): through `gate`, held there until

@@ -40,6 +40,7 @@ fn reducible(head: &[u8]) -> Option<&'static str> {
 pub const REDUCE: crate::frame::Skip = crate::frame::Skip {
     known: reducible,
     max_length: crate::frame::SKIP_LIMIT,
+    watched: None,
 };
 
 /// The raw log files of an exec turn.
@@ -443,7 +444,11 @@ pub(super) async fn drive(
         };
         let line = match event {
             Some(Event::Frame(Frame::Line(bytes) | Frame::Partial(bytes))) => bytes,
-            Some(Event::Frame(Frame::Reduced { line, original })) => {
+            Some(Event::Frame(Frame::Reduced {
+                line,
+                original,
+                provenance: _,
+            })) => {
                 let mut payload = crate::adapter::skipped_frame(&original);
                 payload["reason"] = json!("known item strings truncated");
                 payload["attempt_id"] = json!(id);

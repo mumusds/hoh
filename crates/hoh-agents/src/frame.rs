@@ -18,6 +18,8 @@
 
 mod reduce;
 
+pub use reduce::{Member, Provenance};
+
 use sha2::{Digest, Sha256};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -45,6 +47,8 @@ pub enum Frame {
     Reduced {
         line: Vec<u8>,
         original: SkippedFrame,
+        /// Copy offset and watched-member record (BR-1). Nothing in the input JSON sets it.
+        provenance: Option<Box<Provenance>>,
     },
 }
 
@@ -52,12 +56,21 @@ pub enum Frame {
 /// reduction rules name Codex items that can preserve their fields with bounded string values (CR-041).
 pub type Known = fn(&[u8]) -> Option<&'static str>;
 
+/// A member the reducer records while it reduces a frame of `kind` (BR-1). Only `app_server::REDUCE` sets one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watched {
+    pub kind: &'static str,
+    pub path: [&'static str; 3],
+}
+
 /// Which frames over the limit are skipped rather than refused (CR-040).
 #[derive(Debug, Clone, Copy)]
 pub struct Skip {
     pub known: Known,
     /// The longest frame skipped: one that grows past it is refused.
     pub max_length: u64,
+    /// `Some` only on the App Server reduce rule. Every other rule leaves this `None` (BR-1).
+    pub watched: Option<Watched>,
 }
 
 /// The longest frame a [`Skip`] rule skips by default (CR-040).
@@ -249,6 +262,9 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 if content.len() > self.limit
                     && let Some(kind) = (rule.known)(&pending[..pending.len().min(HEAD_BYTES)])
                 {
+                    // BR-1: only a watched rule records a member. The stub reads the field and
+                    // still reduces exactly as before.
+                    let _ = rule.watched;
                     self.buf.drain(..self.start);
                     self.buf.shrink_to(self.chunk.max(self.buf.len()));
                     self.start = 0;
@@ -428,6 +444,8 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                         sha256: hex(&original.hasher.finalize()),
                         head: original.head,
                     },
+                    // Stub: the reader does not record provenance yet (old behaviour).
+                    provenance: None,
                 }));
             }
             if self.buf.is_empty() {
@@ -610,6 +628,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     mod responsiveness;
+    mod toolstream_c1;
     use super::*;
 
     type R = Result<(), Box<dyn std::error::Error>>;
@@ -769,6 +788,7 @@ mod tests {
     const RULE: Skip = Skip {
         known: big,
         max_length: 1 << 20,
+        watched: None,
     };
 
     /// Every frame of `parts` (fed as separate reads) through a reader skipping by [`RULE`], and its peak.
@@ -906,6 +926,7 @@ mod tests {
         let rule = Skip {
             known: big,
             max_length: 1000,
+            watched: None,
         };
         let frame = big_frame(5000);
         let input = [frame.clone(), b"\nnext\n".to_vec()].concat();
@@ -943,6 +964,7 @@ mod tests {
         let skip = Skip {
             known: big,
             max_length: SKIP_LIMIT,
+            watched: None,
         };
         let (got, max) = skipped(reads(&input, chunk), limit, chunk, skip).await?;
         let [first, Frame::TooLarge(refused)] = got.as_slice() else {
@@ -999,6 +1021,7 @@ mod tests {
                     .reducing(Skip {
                         known: item_head,
                         max_length: SKIP_LIMIT,
+                        watched: None,
                     });
                 assert!(
                     reader.next().await? == Some(Frame::Line(raw.clone())),
@@ -1023,6 +1046,7 @@ mod tests {
                 FrameReader::new(input.as_slice(), FRAME_LIMIT, READ_CHUNK).reducing(Skip {
                     known: item_head,
                     max_length: SKIP_LIMIT,
+                    watched: None,
                 });
             if raw.ends_with(b"\"]}") {
                 assert!(matches!(reader.next().await?, Some(Frame::TooLarge(_))));
@@ -1044,6 +1068,7 @@ mod tests {
             FrameReader::new(input.as_slice(), FRAME_LIMIT, READ_CHUNK).reducing(Skip {
                 known: item_head,
                 max_length: SKIP_LIMIT,
+                watched: None,
             });
         let Some(Frame::TooLarge(refused)) = reader.next().await? else {
             return Err("expected structure budget refusal".into());
@@ -1061,6 +1086,7 @@ mod tests {
         let mut reader = FrameReader::new(raw.as_slice(), FRAME_LIMIT, READ_CHUNK).reducing(Skip {
             known: item_head,
             max_length: SKIP_LIMIT,
+            watched: None,
         });
         assert_eq!(reader.next().await?, Some(Frame::Partial(raw.clone())));
         assert_eq!(reader.next().await?, None);
@@ -1080,6 +1106,7 @@ mod tests {
                 FrameReader::new(input.as_slice(), FRAME_LIMIT, READ_CHUNK).reducing(Skip {
                     known: item_head,
                     max_length: SKIP_LIMIT,
+                    watched: None,
                 });
             assert_eq!(reader.next().await?, Some(Frame::Line(raw)));
             assert_eq!(reader.next().await?, None);
@@ -1098,11 +1125,13 @@ mod tests {
                     .reducing(Skip {
                         known: item_head,
                         max_length: SKIP_LIMIT,
+                        watched: None,
                     });
             assert_eq!(reader.next().await?, Some(line("before")));
             let Some(Frame::Reduced {
                 line: reduced,
                 original: record,
+                provenance: _,
             }) = reader.next().await?
             else {
                 return Err("not reduced".into());
@@ -1159,6 +1188,7 @@ mod tests {
                 FrameReader::new(input.as_slice(), FRAME_LIMIT, READ_CHUNK).reducing(Skip {
                     known: item_head,
                     max_length,
+                    watched: None,
                 });
             assert!(matches!(reader.next().await?, Some(Frame::TooLarge(_))));
             assert_eq!(reader.next().await?, None);
@@ -1176,6 +1206,7 @@ mod tests {
             FrameReader::new(input.as_bytes(), FRAME_LIMIT, READ_CHUNK).reducing(Skip {
                 known: item_head,
                 max_length: SKIP_LIMIT,
+                watched: None,
             });
         assert_eq!(reader.next().await?, Some(line(&raw)));
         let raw = String::from_utf8(large_item(&"x".repeat(3 << 19)))?;
@@ -1183,6 +1214,7 @@ mod tests {
         let mut reader = FrameReader::new(raw.as_bytes(), FRAME_LIMIT, READ_CHUNK).reducing(Skip {
             known: item_head,
             max_length: SKIP_LIMIT,
+            watched: None,
         });
         assert!(matches!(reader.next().await?, Some(Frame::TooLarge(_))));
         Ok(())

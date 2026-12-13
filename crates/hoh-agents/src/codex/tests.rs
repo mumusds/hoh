@@ -1938,6 +1938,7 @@ fn test_011_05_s2bp_final_one_verdict_r652_normalise_withholds_a_reduced_or_part
             sha256: String::new(),
             head: Vec::new(),
         },
+        provenance: None,
     };
     let gap_at = |parts: &[hoh_core::public_output::PublicPart], offset: u64, why: &str| {
         parts.iter().any(|p| {

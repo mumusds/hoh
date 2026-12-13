@@ -1187,6 +1187,7 @@ fn skippable(head: &[u8]) -> Option<&'static str> {
 pub const SKIP: Skip = Skip {
     known: skippable,
     max_length: crate::frame::SKIP_LIMIT,
+    watched: None,
 };
 
 /// CR-041: native compact JSON prefix, including the item type before its potentially large content.
@@ -1213,6 +1214,7 @@ fn reducible(head: &[u8]) -> Option<&'static str> {
 pub const REDUCE: Skip = Skip {
     known: reducible,
     max_length: crate::frame::SKIP_LIMIT,
+    watched: None,
 };
 
 pub(super) async fn run(
@@ -1476,7 +1478,11 @@ pub(super) async fn drive(
         };
         let line = match event {
             Some(Event::Frame(Frame::Line(bytes) | Frame::Partial(bytes))) => bytes,
-            Some(Event::Frame(Frame::Reduced { line, original })) => {
+            Some(Event::Frame(Frame::Reduced {
+                line,
+                original,
+                provenance: _,
+            })) => {
                 let n = s.next("reduced");
                 let mut payload = crate::adapter::skipped_frame(&original);
                 payload["reason"] = json!("known item strings truncated");
