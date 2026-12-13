@@ -273,11 +273,11 @@ fn test_027_06_string_close_peak_counts_the_tracker() {
 }
 
 /// TSC1-R-103. An ASCII unit is a fixed stack value of at most 8 bytes (`Vec<u8>` is 24).
-/// `frame::Unit` is the crate-visible re-export C2b's re-read pass uses.
+/// C2b re-exports `Unit` from `frame` together with its first caller (no lint exception for an unused re-export).
 #[test]
 fn test_027_06_unit_push_ascii_is_a_stack_buffer() {
     fn push_all(raw: &[u8]) -> Vec<u8> {
-        let mut unit = crate::frame::Unit::default();
+        let mut unit = crate::frame::reduce::Unit::default();
         let mut out = Vec::new();
         for &b in raw {
             if let Some((bytes, n)) = unit.push(b).expect("unit") {
