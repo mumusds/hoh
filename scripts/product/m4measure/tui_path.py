@@ -52,10 +52,11 @@ DESCRIPTOR_ROUTES = ('events', 'timeline')
 # A descriptor page without `limit` reads the route's default: crates/hoh-app/src/host/query.rs:261 (Timeline,
 # parse_timeline_filter) and :499 (Events, parse_event_filter), both parse_limit(params, 100, 500) (:179-197).
 LIMIT_DEFAULT = 100
-# An explicit `limit` as the host parses it (R-308): query.rs:76-100 percent_decode (the proxy's `decode` does the same,
-# `+` a blank), then parse_limit :179-197, `raw.parse::<usize>()`: Rust's integer grammar, an optional `+` and ASCII
-# decimal digits only (no blank, no `_`, no other digit), at most usize::MAX; then the route's range 1..=max, which
-# tui_judge.cache_clause checks (CACHE_PAGE_LIMIT).
+# An explicit `limit` as the host parses it (R-308; the lead's Q1 ruling: the host's grammar, an erratum to DC r2's
+# 'decimal digits only'): query.rs:76-100 percent_decode (the proxy's `decode` does the same, `+` a blank), then
+# parse_limit :179-197, `raw.parse::<usize>()`, i.e. usize::from_str: Rust's integer grammar, which accepts a leading
+# `+`, then ASCII decimal digits only (no blank, no `_`, no other digit), at most usize::MAX; then the route's range
+# 1..=max, which tui_judge.cache_clause checks (CACHE_PAGE_LIMIT).
 LIMIT_GRAMMAR = re.compile(r'\+?[0-9]+')
 USIZE_MAX = 2 ** 64 - 1
 # A command attempt belongs to a detach sample when it overlaps [Enter - 1 s, the sample's end] (R-312: by time window
@@ -274,6 +275,21 @@ def _raw_limit(r: dict, kind: str, problems: list):
     return int(raw)
 
 
+def _raw_unrepeated(r: dict, problems: list) -> bool:
+    """The request's query repeats no key (fix 2b, Q5): the host refuses a repeated key after decoding it
+    (crates/hoh-app/src/host/query.rs:54-75, `Duplicate`), so a repeated `limit` (the key a converter reads) or any
+    other repeated key is a page the host never served as the record reads it; the proxy names them in
+    `query_repeated` (proxy.rs `target`), a record without that list of names is incomplete."""
+    repeated = r.get('query_repeated')
+    if not isinstance(repeated, list) or not all(isinstance(k, str) for k in repeated):
+        problems.append(f'request {_raw_name(r)}: no query_repeated fact')
+        return False
+    if repeated:
+        problems.append(f"request {_raw_name(r)}: query key(s) repeated: {', '.join(k[:20] for k in repeated[:5])}")
+        return False
+    return True
+
+
 def _raw_name(r) -> str:
     return f"{str(r.get('conn'))[:20]}/{str(r.get('seq'))[:20]}" if isinstance(r, dict) else '?'
 
@@ -354,6 +370,8 @@ def _raw_request(r: dict, line: dict, problems: list):
         return None
     if not isinstance(r.get('ended_by'), str):
         problems.append(f'request {name}: no ended_by')
+        return None
+    if not _raw_unrepeated(r, problems):
         return None
     kind = classify(method, path)
     command = r.get('command')
@@ -510,10 +528,10 @@ def evidence(proxy_lines: list, driver: dict, samples: dict | None = None, head_
     not delivered, no log error); every request one start line before its one record, the two agreeing, its end at or
     after its start, a response head (an int within its span or an explicit null), its upload delivered (E2), its
     facts readable; per connection one line whose event count equals its `sse` lines and its event streams' frames,
-    every event JSON (R-313); every command attempt's name and id, never two names for one id (R-304); an explicit
-    limit by the host's grammar (R-308); the driver done with a valid observation, one boot, the attach settled quiet,
-    every settle quiet and the first screen's and each size's end recorded (R-311); the samples those seen (F1's
-    frame index, their times in order)."""
+    every event JSON (R-313); every command attempt's name and id, never two names for one id (R-304); no repeated
+    query key (fix 2b, Q5); an explicit limit by the host's grammar (R-308); the driver done with a valid observation,
+    one boot, the attach settled quiet, every settle quiet and the first screen's and each size's end recorded (R-311);
+    the samples those seen (F1's frame index, their times in order)."""
     problems = []
     if not isinstance(proxy_lines, list):
         proxy_lines = []

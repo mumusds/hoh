@@ -29,7 +29,8 @@
 //!   start_mono_ns (the read that held the request's first byte);
 //! - `request`, when its response ended or its connection closed and its upload was written to the host (a response
 //!   that ends before its upload, R-109, waits for it; the relay's end records what is left): method, path, query
-//!   (decoded), range (`Range:
+//!   (decoded, one value per key), query_repeated (each decoded key the query repeated, once, in the order it repeated:
+//!   the host refuses a repeated key, fix 2b Q5), range (`Range:
 //!   bytes=a-b` as [a, b]), command (`kind` and `command_id` of a `POST /v1/commands` body: a transport retry of one
 //!   id is recorded with that id; null values when the body does not parse), start_mono_ns, status, headers_mono_ns
 //!   (the response head forwarded whole), end_mono_ns (the body's last byte forwarded to the client, a trailer
@@ -539,18 +540,21 @@ pub fn text_bytes(event: &Value) -> usize {
     event.get("payload").map_or(0, walk)
 }
 
-/// A request target's path and its decoded query.
-fn target(target: &str) -> (String, serde_json::Map<String, Value>) {
+/// A request target's path, its decoded query (one value per key, the last) and each decoded key that repeats, once
+/// in the order it repeated: the host refuses a repeated key after decoding it (crates/hoh-app/src/host/query.rs:54-75,
+/// `Duplicate`), so the map alone would hide a query the host never served (fix 2b, Q5).
+fn target(target: &str) -> (String, serde_json::Map<String, Value>, Vec<String>) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let query = query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            let (k, v) = p.split_once('=').unwrap_or((p, ""));
-            (decode(k), json!(decode(v)))
-        })
-        .collect();
-    (path.to_owned(), query)
+    let mut map = serde_json::Map::new();
+    let mut repeated = Vec::new();
+    for p in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = p.split_once('=').unwrap_or((p, ""));
+        let key = decode(k);
+        if map.insert(key.clone(), json!(decode(v))).is_some() && !repeated.contains(&key) {
+            repeated.push(key);
+        }
+    }
+    (path.to_owned(), map, repeated)
 }
 
 impl Requests {
@@ -586,7 +590,7 @@ impl Requests {
                 let line = String::from_utf8_lossy(&self.head[..end]).into_owned();
                 let mut words = line.split(' ');
                 let method = words.next().unwrap_or("").to_owned();
-                let (path, query) = target(words.next().unwrap_or(""));
+                let (path, query, repeated) = target(words.next().unwrap_or(""));
                 let mut record = serde_json::Map::new();
                 record.insert("type".into(), json!("request"));
                 record.insert("conn".into(), json!(relay.conn));
@@ -594,6 +598,7 @@ impl Requests {
                 record.insert("method".into(), json!(method));
                 record.insert("path".into(), json!(path));
                 record.insert("query".into(), Value::Object(query));
+                record.insert("query_repeated".into(), json!(repeated));
                 record.insert("start_mono_ns".into(), json!(self.start));
                 relay.counts.started.fetch_add(1, Ordering::SeqCst);
                 relay.log.line(

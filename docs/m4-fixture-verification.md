@@ -452,7 +452,8 @@ Backspace，再以 Enter 提交（`--submits`，每个 Enter 提交唯一的 `m4
 
 日志（每行一个 JSON 对象，整行写入并 flush；写入或 flush 失败计数）：请求行解析出来时、该次读的字节转发之前写 `start`
 （conn、seq、方法、路径、`start_mono_ns` 为含请求第一个字节的那次读）；响应结束或连接关闭时写请求记录：方法、路径、解码后的
-query（`limit` 等）、`Range`（`bytes=a-b` 为 `[a, b]`）、`POST /v1/commands` 正文的 `kind` 与 `command_id`（同一 ID 的传输
+query（`limit` 等，每个键一个值）、`query_repeated`（query 里重复出现的解码后的键，每个只记一次，按重复出现的顺序；host 拒绝重复的键：
+crates/hoh-app/src/host/query.rs:54-75 的 `Duplicate`，fix 2b Q5）、`Range`（`bytes=a-b` 为 `[a, b]`）、`POST /v1/commands` 正文的 `kind` 与 `command_id`（同一 ID 的传输
 重试仍记为该 ID；正文不能解析时为 null）、`start_mono_ns`、`headers_mono_ns`（响应头完整转发时）、`end_mono_ns`（正文最后
 一个字节转发给客户端时，分块正文的 trailer 段也在内；被放弃的页面为关闭时刻）与 `ended_by`（`body`、`client_close`、
 `host_close`、`proxy_stop`）、`body_state`（`complete`；客户端先关闭为 `cancelled`；host 先关闭或代理停止为 `truncated`）、
@@ -476,8 +477,9 @@ head_seq)` 把原始记录（`read_jsonl` 读的代理日志，不能解码的�
 是唯一的最后一行、`ok`、计数等于日志（请求开始 = 结束 = 记录数，转发线程回收 = 启动 = 连接数，无失败的连接、无未送达的上传、
 无日志错误）；每个请求恰有一个先于其记录的 `start` 行且两者一致，结束不早于开始，响应头是区间内的整数或明确的 null，上传
 `delivered`，事实可读；每条连接恰有一行 `connection`，其 `sse_frames` 等于该连接的 `sse` 行数与其事件流的帧数，每个事件 `json`；
-每次命令尝试有名称与 ID，一个 ID 从不两个名称；显式的 `limit` 按 host 的语法（query.rs:76-100 解码，`parse_limit` :179-197 为
-`raw.parse::<usize>()`：可选 `+` 与 ASCII 十进制数字，不超过 usize，然后路由范围由 `cache_clause` 判为 `CACHE_PAGE_LIMIT`），
+每次命令尝试有名称与 ID，一个 ID 从不两个名称；`query_repeated` 是名称列表且为空（重复的 `limit`，即转换函数读的键，
+或任何其他重复的键都使证据无效，fix 2b Q5）；显式的 `limit` 按 host 的语法（query.rs:76-100 解码，`parse_limit` :179-197 为
+`raw.parse::<usize>()` 即 usize::from_str：可选 `+`（lead 的 Q1 裁定：语法以 host 为准）与 ASCII 十进制数字，不超过 usize，然后路由范围由 `cache_clause` 判为 `CACHE_PAGE_LIMIT`），
 没有 `limit` 的 Descriptor 页取路由缺省 100（:261 与 :499，R-112）；驱动 `done`、观察有效、代理与驱动同一 boot、附着以 Quiet
 安静且有稳定时刻、每次安静都是 Quiet 且第一帧与每个尺寸末尾（及每个未看到的输入）的安静都有记录；样本恰是 seen 的输入
 （`frame_index`、`latency = visible − start`、`start ≤ read ≤ visible`）。每个转换函数只接受这个值：`attach_window`（Q6 附着窗口）、
@@ -515,7 +517,7 @@ m4_measure`，与工作区同一特性集，只编译 example 本身），再以
 | `t10s2b_driver_a_doubled_ctrl_j_is_retracted_at_the_next_input` | 真实 PTY 上按两次的 Ctrl+J：其后 Backspace 的核对发现编辑行不是 `> ka`，Ctrl+J 的样本撤回（O2） | 双 Ctrl+J 计为一次正确输入 |
 | `t10s2b_driver_a_tui_that_ends_early_ends_the_driver_at_once` | `--hoh /bin/false`：驱动在 10 s 内（第一帧期限 20 s）以 `the TUI ended before its first screen` 结束（R-200） | 驱动保留 slave |
 | `t10s2b_driver_sigkill_leaves_the_host_socket_restored_and_no_process` | 向驱动发 SIGKILL：没有 `result.json`，代理的 `final` 行在其后、名字换回，之后全部结束（R-202） | 代理不随启动者结束 |
-| `t10s2_driver_a_first_screen_timeout_leaves_no_scope_and_no_process` | `--first-screen-s 0`：驱动自己的期限先到，TUI 尚未发布或登记（编排的 TUI 读回随驱动结束而未读到，`DRIVER_IDENTITY_UNREAD`）；同一收尾，`ended_by` 为 `error: the TUI drew no first screen`，退出 1，之后同上全部结束 | 出错时不收尾直接退出 |
+| `t10s2_driver_a_first_screen_timeout_leaves_no_scope_and_no_process` | `--first-screen-s 0`：驱动自己的期限先到，TUI 尚未发布或登记（编排的 TUI 读回随驱动结束而未读到，`DRIVER_IDENTITY_UNREAD`）；同一收尾，`ended_by` 为 `error: the TUI drew no first screen`，退出 1，之后同上全部结束（TUI 的 scope 由编排读到离开 active/deactivating 为止，至多 2 s 单调时钟：systemd 异步停止已空的 scope，fix 2b Q3；每个驱动测试的读回都如此，`tui_scope_wait_ms` 记下等待） | 出错时不收尾直接退出；fix 2b 的 M-Q3a：scope 里留一个不受挂断影响的进程，2 s 后 scope 仍 active，断言失败 |
 | `t10s2_proxy_a_page_is_in_flight_from_its_request_start_to_its_body_end` | 上游在响应头后 400 ms 才发正文：结束时刻 − 头部时刻 ≥ 300 ms，且不早于正文写出之前读的时刻（下界，R-115） | CB2 式：结束于响应头 |
 | `t10s2_proxy_records_the_end_of_a_page_the_client_abandoned` | 客户端读到 1000 字节后关闭：等到该请求的记录（屏障，不是固定睡眠，R-115）：`client_close`，结束时刻 ≥ 关闭时刻，字节 1000 | 被放弃页面没有结束时刻 |
 | `t10s2_proxy_passes_every_byte_unchanged` | 300 000 字节的分块响应与请求逐字节一致 | 转发前把响应头改成小写 |
@@ -535,6 +537,7 @@ m4_measure`，与工作区同一特性集，只编译 example 本身），再以
 | `t10s2b_fix2_proxy_a_connect_to_a_full_listen_queue_ends_at_stop` | host 的 listen 队列满（backlog 0）：等待连接的两个转发在停止时 2 s 内结束，各有 `connect_failed`（`proxy_stop`），无未回收线程，退出 1（r2 E2，R-307） | M-E2c：阻塞的 connect |
 | `t10s2b_fix2_proxy_an_event_that_is_not_json_makes_its_request_invalid` | data 不是 JSON 的事件：`sse` 行 `json: false`，其请求 `invalid`（不是零文本），`connection` 与 `final` 的 `sse_frames` 2（R-313） | M-R313 |
 | `t10s2b_fix2_proxy_a_chunk_framing_error_keeps_framing_error` | 分块格式错误：`invalid` 之外仍有第一轮的 `framing_error: true`（R-310） | M-R310b |
+| `t10s2b_fix2b_proxy_records_the_repeated_query_keys` | 不重复的 query：`query_repeated` 为 `[]`；`limit=5&after=0&%6Cimit=200&limit=7`：`["limit"]`（解码后的键，只记一次；fix 2b Q5） | query 解码进映射、重复的键丢失（fix 2 的行为） |
 
 example 自身的单元测试（`cargo test --workspace` 运行 `m4_measure` 的 `#[cfg(test)]`）以伪 PTY 流与 Ratatui 的真实帧（同版
 `CrosstermBackend`；r2 起还有同一个 Ratatui 终端逐帧绘制的增量差异，`screen::testing::Tui`）证明 r2 F1、F2：增量帧逐字节喂入时
@@ -554,12 +557,11 @@ Quiet/Cap/Eof、第一帧不安静时没有稳定时刻、写入成功即 sent�
 Y1-Y6、Y8。`T10S2BFix2Boundary`（r2 E1）从一个有效的记录集出发（代理日志、驱动结果、两个尺寸的样本、getRun 水位），对上文的每项
 核对删除、重复、乱序或矛盾一个事实（评审 integrity.log 的 D1-D9、C1-C13 与 raw-facts.log 的情形都是表中的行），断言每个消费它的
 转换函数（cache、detach、samples）都给 `OBSERVATION_INVALID`；`limit` 为 `0`、`501` 时是 `CACHE_PAGE_LIMIT`，`+200` 是 host 接受的
-写法；替换过的正文（C12）为 `INITIAL_REPLAY`，Enter 之前就断开的 SendInput（D8）只让 detach 无效，另一个 ID 的 CancelRun 落在
+写法；`query_repeated` 非空（重复的 `limit` 或其他键）、缺失或不是名称列表时为 `OBSERVATION_INVALID`（fix 2b Q5，四行）；替换过的正文（C12）为 `INITIAL_REPLAY`，Enter 之前就断开的 SendInput（D8）只让 detach 无效，另一个 ID 的 CancelRun 落在
 样本窗口里（R-312）为 `DETACH_COMMAND`；结构测试见上。它杀死 Y1-Y6、Y8、M-O6b、M-O7a、M-O7c 与 M-E1a-l；M-O6a（不查无记录的 `start`）与 M-O6c（无效时 `requests` 不放畸形项）在 r2 下等价：无记录的 `start` 也使摘要的开始数不等于结束数或日志计数不等于摘要，无效证据的 `attach` 只有 `invalid`；去掉该事实全部守卫的 M-O6a+、M-O6c+ 被杀死。M-O7b 随按 (名称, ID) 归并一起消失（一个 ID 两个名称在边界即无效，M-O7a）。
 
 **限度与未做。** 默认计划不含翻页（顶行的期望由 S2-C 的负载给出）；`attach.head_seq`（getRun 水位）由 S2-C 从该轮记录取；
 锁轮询的时钟与脱离场景属 S3-A；按尺寸 ≥1000 个输入、百万库克隆与 100 MiB 块属 S2-C。请求正文只认 `Content-Length`。
-代理把 query 解码进一个映射，同名的 `limit` 只留最后一个（host 的取法未核对），TUI 不发重复的 `limit`。`detach_sample` 的回看窗口
-1 s 假定同一证据里两个脱离样本的命令相隔 1 s 以上（S3-A 每个样本一个新 TUI 与它自己的代理日志）。
+`detach_sample` 的回看窗口 1 s 假定同一证据里两个脱离样本的命令相隔 1 s 以上（S3-A 每个样本一个新 TUI 与它自己的代理日志）。
 计划只用可打印 ASCII（R-113：宽字形与组合序列的判定不在本驱动的可靠范围内，不改 vt100）；编辑行只显示光标所在行，所以
 多行草稿的输入只在回到单行时确认（Ctrl+J 必须紧跟 Backspace）。
