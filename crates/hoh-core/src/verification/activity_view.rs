@@ -21,11 +21,16 @@
 //! - an open compaction (`compacting` or `compaction_start`, closed by `compaction_completed` or
 //!   `compaction_end`) is `compacting`;
 //! - a tool end, a compaction end or a terminal attempt (SETTLED, FAILED, CANCELLED) with nothing
-//!   left open is `idle`; an attempt boundary closes what the attempt left open;
+//!   left open is `idle` only when the binding's window is not full, or an attempt boundary was
+//!   applied inside it. A full window ([`WINDOW`] rows, the projection's `covered` flag) with no
+//!   boundary does not report `idle`: an older tool start may lie outside the window, so
+//!   classification falls through (BR-11, REQ-014);
+//! - an attempt boundary (`attempt.moved` to STARTING, RUNNING, SETTLED, FAILED or CANCELLED)
+//!   closes what the attempt left open;
 //! - the next attempt's start (`attempt.moved` to STARTING or RUNNING) also ends that `idle`: the
 //!   previous attempt's terminal fact no longer classifies the binding (M4T06S3-500);
-//! - a RUNNING attempt that has a pid and no classifying fact since its start is `unknown` /
-//!   `process_alive`; a STARTING one has no state;
+//! - a RUNNING attempt that has a pid and no classifying fact that determined a state is
+//!   `unknown` / `process_alive`; a STARTING one has no state;
 //! - a commander binding with no PREPARED, STARTING or RUNNING attempt is `monitoring`.
 //!
 //! `last_activity_at` is the commit time of the binding's newest activity fact: a tool start or
@@ -43,7 +48,8 @@ use serde_json::Value;
 
 /// Determined activity: a tool call is open.
 pub const TOOL_RUNNING: &str = "tool_running";
-/// Determined activity: the last classifying fact closed the tool or the compaction, and nothing is open.
+/// Determined activity: the last classifying fact closed the tool or the compaction, and nothing
+/// is open. A full window without an attempt boundary does not use this state (BR-11).
 pub const IDLE: &str = "idle";
 /// Determined activity: a compaction fact is open.
 pub const COMPACTING: &str = "compacting";
@@ -57,6 +63,11 @@ pub const MONITORING: &str = "monitoring";
 pub const UNKNOWN: &str = "unknown";
 /// Why [`UNKNOWN`]: the attempt row is RUNNING and names a pid. Not a measured activity.
 pub const PROCESS_ALIVE: &str = "process_alive";
+
+/// Rows of one binding the activity window reads. `activity_projection`'s `BINDING_WINDOW` LIMIT
+/// is this value. That loader passes exactly those rows, so a binding with this many facts is its
+/// `covered` flag: the window is full and may have dropped an older tool start.
+pub(crate) const WINDOW: usize = 256;
 /// No committed fact determined the time. The string is the value, not JSON null.
 pub const UNKNOWN_TIME: &str = "unknown";
 
@@ -212,7 +223,9 @@ pub fn project(
 }
 
 /// Classify every binding from its `facts` (any order), the Run's in-flight `attempts` and the
-/// Run-level wait `marks` of its role.
+/// Run-level wait `marks` of its role. A binding with [`WINDOW`] of its own facts is a full
+/// window, the `covered` flag `activity_projection` computes when the binding window read returns
+/// that many rows.
 pub fn project_with(
     bindings: &[BindingInput],
     attempts: &[AttemptInput],
@@ -227,7 +240,14 @@ pub fn project_with(
     for binding in bindings {
         let own: Vec<&RoleMark> = marks.iter().filter(|m| m.role == binding.role).collect();
         let scan = scan_binding(binding, &ordered, &own);
-        let (state, reason, analysis) = state_of(binding, attempts, &scan);
+        // Each binding's own rows are the window the projection passed. `WINDOW` of them is
+        // its `covered` flag.
+        let window_full = ordered
+            .iter()
+            .filter(|fact| fact.role == binding.role && fact.role_epoch == binding.role_epoch)
+            .count()
+            == WINDOW;
+        let (state, reason, analysis) = state_of(binding, attempts, &scan, window_full);
         let last_activity_at = scan
             .last_activity
             .clone()
@@ -331,8 +351,10 @@ struct Scan {
     tools: Vec<OpenBlock>,
     compactions: Vec<OpenBlock>,
     /// A tool end, a compaction end or a terminal attempt was seen since the binding's latest
-    /// attempt start (idle when nothing is open).
+    /// attempt start (idle when nothing is open, and the window proves that).
     closed: bool,
+    /// An `attempt.moved` to STARTING, RUNNING or a terminal state was applied in this window.
+    boundary: bool,
     analysis: Option<String>,
     usage: Option<UsageSnap>,
     usage_mismatched: bool,
@@ -354,6 +376,7 @@ fn scan_binding(binding: &BindingInput, facts: &[&FactInput], marks: &[&RoleMark
         tools: Vec::new(),
         compactions: Vec::new(),
         closed: false,
+        boundary: false,
         analysis: None,
         usage: None,
         usage_mismatched: false,
@@ -425,12 +448,14 @@ fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
                 scan.compactions.clear();
                 scan.waiting = None;
                 scan.closed = false;
+                scan.boundary = true;
             }
             Some("SETTLED" | "FAILED" | "CANCELLED") => {
                 scan.tools.clear();
                 scan.compactions.clear();
                 scan.waiting = None;
                 scan.closed = true;
+                scan.boundary = true;
                 scan.last_activity = at();
             }
             _ => {}
@@ -471,6 +496,7 @@ fn state_of(
     binding: &BindingInput,
     attempts: &[AttemptInput],
     scan: &Scan,
+    window_full: bool,
 ) -> (Option<String>, Option<String>, Option<String>) {
     match scan.waiting {
         Some(Wait::Service) => return (Some(WAITING_SERVICE.to_owned()), None, None),
@@ -485,7 +511,10 @@ fn state_of(
     if !scan.compactions.is_empty() {
         return (Some(COMPACTING.to_owned()), None, None);
     }
-    if scan.closed {
+    // A close proves idle only when this window is the whole history, or an attempt boundary
+    // inside it cleared every older open tool. Otherwise an open start may sit outside a full
+    // window: fall through to process_alive, Commander monitoring, or no state (BR-11).
+    if scan.closed && (!window_full || scan.boundary) {
         return (Some(IDLE.to_owned()), None, None);
     }
     if running_with_pid(attempts, &binding.role, binding.role_epoch) {
@@ -1492,9 +1521,8 @@ mod tests {
         assert_eq!(mismatch.cost.missing[0].reason, "identity_mismatch");
     }
 
-    /// The activity window is 256 rows (`activity_projection::WINDOW`). A caller that passes this
-    /// many facts for one binding is passing a full window, which is that module's `covered` flag.
-    const FULL_WINDOW: i64 = 256;
+    /// One binding's facts numbering `WINDOW` are a full window: the projection's `covered` flag.
+    const FULL_WINDOW: i64 = WINDOW as i64;
 
     /// Latest `FULL_WINDOW` `tool_completed` rows of block B: tool A's start, and B's start, are
     /// outside the window the projection would pass in.
