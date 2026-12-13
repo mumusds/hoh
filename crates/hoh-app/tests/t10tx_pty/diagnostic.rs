@@ -64,7 +64,7 @@ fn resident(trace: &[String]) -> R<Vec<usize>> {
                 "{raw}"
             );
             for i in [
-                4, 6, 7, 8, 9, 15, 16, 19, 22, 23, 24, 25, 26, 27, 28, 45, 46, 50,
+                4, 5, 6, 7, 8, 9, 15, 16, 19, 22, 23, 24, 25, 26, 27, 28, 45, 46, 50,
             ] {
                 assert!(peak[i] <= 1000, "{i} in {raw}");
             }
@@ -74,7 +74,15 @@ fn resident(trace: &[String]) -> R<Vec<usize>> {
             );
             let row: Vec<usize> = serde_json::from_value(sample["resident"].clone())?;
             assert_eq!(row.len(), peak.len());
-            assert_eq!(row.len(), 66);
+            assert_eq!(row.len(), 88);
+            assert!(peak[76] <= 30, "{raw}");
+            assert!([80, 83, 85, 86].iter().all(|&i| peak[i] <= 1000), "{raw}");
+            // Layout index, decision sources, one screen of prefetch, input order.
+            assert!(
+                peak[68] <= 1000 && peak[70] <= 1000 && peak[72] <= 30 && peak[77] <= 1000,
+                "{raw}"
+            );
+            assert_eq!(row[77], row[6], "input order: {raw}");
             assert!(
                 peak[53] <= 64 && peak[55] <= 2 && peak[62] <= 60 && peak[65] <= 30,
                 "{raw}"
@@ -191,11 +199,46 @@ fn type_for(s: &mut Session, seconds: u64) -> R {
     Ok(())
 }
 
-fn other_views(case: &Case<'_>, s: &mut Session) -> R {
+// Compare like-for-like, after this scope has consumed its catch-up and
+// the associated view has finished its reads. Peak checks still see every frame.
+fn settled(case: &Case<'_>, from: usize, barrier: &str) -> R<Vec<String>> {
+    case.wait(|trace| {
+        let Some(after) = trace[from..].iter().position(|l| l == barrier) else {
+            return false;
+        };
+        let Some(last) = trace[from + after + 1..]
+            .iter()
+            .rev()
+            .find_map(|l| l.strip_prefix("owners "))
+        else {
+            return false;
+        };
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(last) else {
+            return false;
+        };
+        (53..=55).all(|i| row["resident"][i] == 0)
+    })
+}
+
+fn other_views(case: &Case<'_>, s: &mut Session, checkpoints: &mut Vec<usize>) -> R {
     let start = case.trace()?.len();
     t010_palette(&mut s.pty, 2)?;
-    pty::screen_until(&s.pty, 30, 100, WAIT, |v| {
+    // Unbound slots precede the developer in some team projections.
+    let picker = pty::screen_until(&s.pty, 30, 100, WAIT, |v| {
         v.contains("选择聚焦") && v.contains("developer")
+    })?;
+    let roles = pty::menu_rows(&picker);
+    let position = roles
+        .iter()
+        .position(|(_, r)| r == "developer")
+        .ok_or("developer missing from Focus menu")?;
+    for _ in 0..position {
+        s.pty.send(b"\x1b[B")?;
+    }
+    pty::screen_until(&s.pty, 30, 100, WAIT, |v| {
+        pty::menu_rows(v)
+            .iter()
+            .any(|(on, r)| *on && r == "developer")
     })?;
     s.pty.send(b"\r")?;
     case.wait(|t| {
@@ -205,8 +248,20 @@ fn other_views(case: &Case<'_>, s: &mut Session) -> R {
                 && l.contains("order=desc")
         })
     })?;
-    pty::screen_until(&s.pty, 30, 100, WAIT, |v| v.contains("tx-focus-mark"))?;
+    // This marker must be in the 56-column Focus pane. The Workspace
+    // on its left may independently show the very same public Event.
+    pty::screen_until(&s.pty, 30, 100, WAIT, |v| {
+        use unicode_width::UnicodeWidthStr as _;
+        v.lines().any(|l| {
+            l.match_indices("tx-focus-mark")
+                .any(|(i, _)| l[..i].width() >= 44)
+        })
+    })?;
     type_for(s, 60)?;
+    let focus = resident(&case.trace()?)?;
+    assert!(focus[15] > 0, "Focus did not load A1");
+    println!("focus resident={focus:?}");
+    checkpoints.extend(focus);
     t010_palette(&mut s.pty, 0)?;
     pty::screen_until(&s.pty, 30, 100, WAIT, |v| {
         v.contains("tx-last-0") && !v.contains("聚焦 developer")
@@ -220,24 +275,62 @@ fn other_views(case: &Case<'_>, s: &mut Session) -> R {
         })
     })?;
     pty::screen_until(&s.pty, 30, 100, WAIT, |v| {
-        v.contains("Timeline Project") && !v.contains("读取中")
+        v.contains("Timeline Project") && v.contains("tx-project-0") && !v.contains("读取中")
     })?;
+    let timeline = resident(&settled(case, start, "caught project")?)?;
+    assert!(timeline[50] > 0, "Timeline did not load Project blocks");
+    println!("timeline resident={timeline:?}");
+    checkpoints.extend(timeline);
+    let back = case.trace()?.len();
     s.pty.send(b"\x1b")?;
     pty::screen_until(&s.pty, 30, 100, WAIT, |v| {
         v.contains("tx-last-0") && !v.contains("Timeline Project")
     })?;
+    settled(case, back, "caught run")?;
     Ok(())
 }
 
+/// Incremental terminal replay keeps the observation cost per key
+/// independent of the bytes sent while reaching the preceding pages.
+fn page_until(s: &mut Session, needle: &str, key: &[u8]) -> R<String> {
+    let mut parser = vt100::Parser::new(
+        std::num::NonZeroU16::new(30).ok_or("rows")?,
+        std::num::NonZeroU16::new(100).ok_or("cols")?,
+        0,
+    );
+    let start = Instant::now();
+    let mut consumed = 0;
+    let mut keys = 0;
+    loop {
+        let bytes = s.pty.output();
+        parser.process(&bytes[consumed..]);
+        consumed = bytes.len();
+        let screen = parser.screen().contents();
+        if screen.contains(needle) {
+            println!("reached {needle} keys={keys} elapsed={:?}", start.elapsed());
+            return Ok(screen);
+        }
+        if start.elapsed() >= Duration::from_secs(65) {
+            return Err(format!("unreachable marker {needle} after {keys} keys: {screen}").into());
+        }
+        s.pty.send(key)?;
+        keys += 1;
+        s.pty.wait_for_queued(0, WAIT)?;
+        std::thread::sleep(Duration::from_millis(105));
+    }
+}
+
 fn exercise(case: &Case<'_>, s: &mut Session, h: i64) -> R<Vec<usize>> {
-    let initial = case.wait(|t| {
-        t.iter().any(|s| s == "stable")
-            && t.iter()
-                .any(|l| l.starts_with("owners ") && l.contains(&format!("\"h\":{h}")))
-    })?;
+    let initial = settled(case, 0, "stable")?;
+    assert!(
+        initial
+            .iter()
+            .any(|l| l.starts_with("owners ") && l.contains(&format!("\"h\":{h}")))
+    );
     stream(&initial, h);
     pty::screen_until(&s.pty, 30, 100, WAIT, |v| v.contains("tx-last-0"))?;
-    let _ = resident(&initial)?;
+    let mut checkpoints = resident(&initial)?;
+    println!("initial resident={checkpoints:?}");
     assert_eq!(
         initial.iter().filter(|s| s.starts_with("paged ")).count(),
         100
@@ -251,13 +344,16 @@ fn exercise(case: &Case<'_>, s: &mut Session, h: i64) -> R<Vec<usize>> {
     );
     let delta = reactivate(case, s)?;
     assert_eq!(delta, h + 1);
+    let delivered = resident(&case.trace()?)?;
+    println!("late input resident={delivered:?}");
+    checkpoints.extend(delivered);
     let active = Instant::now();
     for name in ["tx-middle-0", "tx-first-0"] {
-        let v = seek(s, name, b"\x1b[5~")?;
+        let v = page_until(s, name, b"\x1b[5~")?;
         assert_eq!(v.matches(name).count(), 1);
     }
-    seek(s, "tx-last-0", b"\x1b[6~")?;
-    other_views(case, s)?;
+    page_until(s, "tx-last-0", b"\x1b[6~")?;
+    other_views(case, s, &mut checkpoints)?;
     let mut seen = case
         .trace()?
         .into_iter()
@@ -265,12 +361,12 @@ fn exercise(case: &Case<'_>, s: &mut Session, h: i64) -> R<Vec<usize>> {
         .collect::<Vec<_>>();
     seen.sort_unstable();
     seen.dedup();
-    for seq in h - 2104..=h {
+    for seq in h - 2105..=h {
         assert!(seen.binary_search(&seq).is_ok(), "unpaged {seq}");
     }
     println!(
         "workspace covered {}..={h}, focus A1, timeline Project, reactivated {delta}",
-        h - 2104
+        h - 2105
     );
     // An oversized live Event occupies its own frame. The next marker must arrive.
     let large = NewEvent {
@@ -316,7 +412,10 @@ fn exercise(case: &Case<'_>, s: &mut Session, h: i64) -> R<Vec<usize>> {
     }));
     type_for(s, 60)?;
     assert!(active.elapsed() >= Duration::from_secs(60));
-    resident(&case.trace()?)
+    let restored = resident(&case.trace()?)?;
+    println!("reconnected resident={restored:?}");
+    checkpoints.extend(restored);
+    Ok(checkpoints)
 }
 
 fn observed(case: &Case<'_>, h: i64, n: usize, segment: bool) -> R<Vec<usize>> {
@@ -353,9 +452,20 @@ fn observed(case: &Case<'_>, h: i64, n: usize, segment: bool) -> R<Vec<usize>> {
     })?;
     let trace = case.trace()?;
     for l in &trace {
-        if l.starts_with("owners ")
+        if l.starts_with("GET /v1/") {
+            println!(
+                "{}",
+                l.split('&')
+                    .filter(|kv| !kv.contains("cursor="))
+                    .collect::<Vec<_>>()
+                    .join("&")
+            );
+        }
+        if l.starts_with("paged ")
+            || l.starts_with("owners ")
             || l.starts_with("page ")
             || l.starts_with("sse ")
+            || l.starts_with("caught ")
             || l == "stable"
         {
             println!("{l}");
@@ -366,6 +476,8 @@ fn observed(case: &Case<'_>, h: i64, n: usize, segment: bool) -> R<Vec<usize>> {
     println!(
         "debug host={hp}/{ht} tui={tp}/{tt} N={n} segment={segment} H={h} samples(ms, idle, host, tui)={samples:?}"
     );
+    // Keep the peak evidence even when a retained archive later prevents navigation.
+    resident(&trace)?;
     let counts = result.unwrap_or_else(|p| std::panic::resume_unwind(p))?;
     assert!(samples.iter().any(|v| v.1 == 1));
     if n == 10 * N {
@@ -424,7 +536,7 @@ fn run_size(n: usize, segment: bool) -> R<Vec<usize>> {
         case.append(
             "R",
             "padding",
-            n.checked_sub(counted + 2105 + if segment { 199 } else { 6399 })
+            n.checked_sub(counted + 2106 + if segment { 199 } else { 6399 })
                 .ok_or("unexpected count")?,
             ProducedEventKind::PublicMessage,
         )?;
@@ -439,7 +551,10 @@ fn run_size(n: usize, segment: bool) -> R<Vec<usize>> {
                 f13::public_part("focus-mark", PublicKind::Message, None, "tx-focus-mark"),
             ))?
             .ok_or("focus marker")?;
-        let h = case.append("R", "last", 1, ProducedEventKind::PublicMessage)?;
+        case.append("R", "last", 1, ProducedEventKind::PublicMessage)?;
+        // Public messages live on the Agent timeline. Commit one actual
+        // Project-level event in the same tail and demand its visible text.
+        let h = case.append("R", "project", 1, ProducedEventKind::RunWaiting)?;
         assert_eq!(
             scalar(&project, "SELECT count(*) FROM events WHERE run_id='R'")?,
             n.to_string()

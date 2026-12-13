@@ -190,6 +190,8 @@ pub struct Projection {
     pub pending_mode: Option<String>,
     pub seqs: BTreeMap<i64, SeqView>,
     pub inputs: BTreeMap<String, InputView>,
+    /// Order on admission so a frame can seek directly to its input band.
+    input_order: Vec<(i64, String)>,
     pub seed_watermark: Option<i64>,
     /// One independently covered base per resident ID (ADR-041 d27).
     input_facts: BTreeMap<String, InputFacts>,
@@ -204,6 +206,15 @@ pub struct Projection {
 
 #[cfg(any(test, debug_assertions))]
 impl Projection {
+    #[cfg(debug_assertions)]
+    pub(super) fn input_index_counts(&self) -> [usize; 3] {
+        [
+            self.input_order.len(),
+            self.input_order.capacity(),
+            self.input_order.iter().map(|(_, id)| id.capacity()).sum(),
+        ]
+    }
+
     pub(super) fn input_counts(&self) -> [usize; 3] {
         [
             self.input_facts.len(),
@@ -366,14 +377,14 @@ impl Projection {
         if self.inputs.len() < cap || self.inputs.contains_key(id) {
             return true;
         }
-        let Some((old, v)) = self.inputs.iter().min_by_key(|(id, v)| (v.last_seq, *id)) else {
+        let Some((first, old)) = self.input_order.first() else {
             return false;
         };
         self.evicted_inputs = self.evicted_inputs.saturating_add(1);
-        if (seq, id) <= (v.last_seq, old.as_str()) {
+        if (seq, id) <= (*first, old.as_str()) {
             return false;
         }
-        let old = old.clone();
+        let (_, old) = self.input_order.remove(0);
         self.inputs.remove(&old);
         self.seeded_inputs.remove(&old);
         self.input_facts.remove(&old);
@@ -382,9 +393,22 @@ impl Projection {
 
     fn update_input(&mut self, id: &str) {
         let view = self.input_facts[id].view(self.seeded_inputs.get(id));
+        if let Some(old) = self.inputs.get(id) {
+            let at = self
+                .input_order
+                .partition_point(|(s, key)| (*s, key.as_str()) < (old.last_seq, id));
+            self.input_order.remove(at);
+        }
+        let at = self
+            .input_order
+            .partition_point(|(s, key)| (*s, key.as_str()) < (view.last_seq, id));
+        self.input_order.insert(at, (view.last_seq, id.to_owned()));
         self.inputs.insert(id.to_owned(), view);
     }
 
+    pub(super) fn input_at(&self, i: usize) -> Option<&str> {
+        self.input_order.get(i).map(|(_, id)| id.as_str())
+    }
     pub(super) fn needs_base(&self, id: &str) -> bool {
         self.input_facts.get(id).is_some_and(|f| {
             f.base.is_none()

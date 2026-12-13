@@ -970,3 +970,53 @@ fn t10tx_explicit_reconnect_rebuilds_blocks_without_replay() -> R {
     assert!(screen(&app, 120, 30).join("\n").contains("returned-tail"));
     Ok(())
 }
+
+#[test]
+fn t10tx_bootstrap_rediscovers_an_unanswered_host_at_the_same_h() -> R {
+    // The shell can already show 已附着 while the link is still reading its tail.
+    // Lose the old socket at this exact point, before there is an SSE stream.
+    for refused in [false, true] {
+        let (dir, project) = project()?;
+        let old = Stub::start(dir.path().join("old.sock"), "old", Mode::Refuse)?;
+        let new = Stub::start(dir.path().join("ready.sock"), "ready", Mode::Serve)?;
+        new.announce(&project)?;
+        let conn = Conn::new(&project, old.host());
+        let _keep = refused.then_some(old);
+        let link = conn.bootstrap(&run_r(), false);
+        let first = link.events.recv_timeout(Duration::from_secs(5))?;
+        link.budget.release(&first);
+        if refused {
+            assert!(matches!(first, Got::Unavailable(_)));
+            assert!(conn.refused().is_some());
+            assert!(matches!(
+                link.events.recv_timeout(Duration::from_secs(2)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            ));
+            assert!(new.seen().is_empty(), "403 must not rediscover the host");
+            continue;
+        }
+        let Got::Window(window) = first else {
+            return Err("the unanswered initial tail ended the reader before its window".into());
+        };
+        assert_eq!(window.snapshot["watermark"], 5);
+        assert_eq!(window.events[0]["seq"], 5);
+        until("SSE after the original snapshot", || {
+            new.seen().iter().any(|p| p.starts_with("GET /v1/events?"))
+        })?;
+        let requests = new.seen();
+        assert!(!requests.iter().any(|p| p.starts_with("GET /v1/runs/R ")));
+        let tails: Vec<_> = requests
+            .iter()
+            .filter(|p| p.starts_with("GET /v1/runs/R/events?"))
+            .collect();
+        assert_eq!(tails.len(), 2);
+        assert!(tails.iter().all(|p| p.contains("watermark=5&")));
+        assert!(
+            requests
+                .iter()
+                .filter(|p| p.starts_with("GET /v1/events?"))
+                .all(|p| p.contains("after=5 "))
+        );
+    }
+    Ok(())
+}

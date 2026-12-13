@@ -287,6 +287,7 @@ impl App {
                 let view = fold::view_of(ev);
                 self.transcript_preview = Some(Row {
                     summary_seq: None,
+                    breaks: Default::default(),
                     id: self.next_row,
                     text: format!("锚点 #{} {}", bookmark.version, view.text),
                     block: Some(id.clone()),
@@ -695,7 +696,30 @@ impl App {
         for e in events.iter() {
             crate::client::transport(&format!("paged {}", e["seq"]));
         }
+        let seam = self
+            .transcript
+            .entries
+            .get(&query.boundary)
+            .map(|e| e.rows.start);
+        let distance = |app: &App| -> Option<usize> {
+            let id = seam?;
+            let (single, width, height) = app.pane.get()?;
+            let view = app.pane_lines(single, width, height).reveal;
+            let (w, h) = view.geometry;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            Some(app.history_index(w, h).distance_to_tail(app, id)? + view.tail_chrome)
+        };
+        let previous = distance(self);
         self.merge_history(events, Some(older), first);
+        if let (Some(was), Some(now)) = (previous, distance(self)) {
+            // Wrapped events lost to eviction and changes in the protected
+            // tail's share of input rows both shift the same visual seam.
+            self.body_scroll = self.body_scroll.saturating_add(now).saturating_sub(was);
+            self.transcript.prepended.set(Some(usize::MAX));
+            return;
+        }
         // Growth from a prepend is above the user's page. Rows evicted at the
         // opposite end have to be removed from the scroll-from-end offset.
         if older {
@@ -754,6 +778,7 @@ impl App {
         resident.extend(blocks);
         resident.extend(self.timeline_owners());
         let costs = self.paint_cost.get();
+        let queue_slot = resident.len();
         resident.extend([
             queue[0],
             queue[1],
@@ -765,8 +790,27 @@ impl App {
             self.runs.capacity(),
             self.frame_body.borrow().hits.len(),
         ]);
+        let scratch_slot = resident.len() + 2;
         resident.extend(&costs[..3]);
         resident.push(costs[4]);
+        resident.extend(self.history_index.borrow().owner_counts(self));
+        resident.extend(run.folded.input_index_counts());
+        resident.extend(self.page_heights.borrow().counts());
+        resident.extend(
+            self.focus_view
+                .as_ref()
+                .and_then(|(_, v)| v.as_ref().ok())
+                .map_or([0; 6], |v| {
+                    [
+                        v.blocks.capacity(),
+                        v.groups.len(),
+                        v.groups.capacity(),
+                        v.groups.iter().map(|g| g.blocks.len()).sum(),
+                        v.handoffs.len(),
+                        v.handoffs.capacity(),
+                    ]
+                }),
+        );
         let mut peaks = self.owner_peaks.borrow_mut();
         peaks.resize(resident.len(), 0);
         for (high, value) in peaks.iter_mut().zip(&resident) {
@@ -775,10 +819,13 @@ impl App {
         for (high, value) in peaks.iter_mut().zip(tx.high) {
             *high = (*high).max(value);
         }
-        peaks[64] = peaks[64].max(costs[3]);
-        peaks[53] = peaks[53].max(queue[2]);
-        peaks[54] = peaks[54].max(queue[3]);
-        peaks[55] = peaks[55].max(pages.1);
+        peaks[scratch_slot] = peaks[scratch_slot].max(costs[3]);
+        for (high, value) in peaks[queue_slot..]
+            .iter_mut()
+            .zip([queue[2], queue[3], pages.1])
+        {
+            *high = (*high).max(value);
+        }
         Some(
             serde_json::json!({"resident":resident,"peak":&*peaks,"paint":costs,"h":tx.h,"applied":run.last}),
         )

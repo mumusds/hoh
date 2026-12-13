@@ -663,7 +663,9 @@ fn t10tx_render_cost_tracks_viewport_not_history() -> R {
                 seq,
                 &format!(
                     "event-{seq} {} \u{1b}]x e\u{301}界 END-{seq}",
-                    "a".repeat(680)
+                    // Two full tail messages must exceed the 21-row pane.
+                    // Keep END-1997 entirely on the previous page.
+                    "a".repeat(800)
                 ),
             ));
         }
@@ -706,6 +708,24 @@ fn t10tx_render_cost_tracks_viewport_not_history() -> R {
         app.key(key(KeyCode::PageUp));
         let older = screen(&app, 80, 24).join("\n");
         assert!(older.contains("END-1997"), "{older}");
+        assert!(!again.contains("END-1997"));
+        let wrapped = app
+            .messages
+            .iter()
+            .rev()
+            .take(6)
+            .rev()
+            .flat_map(|row| wrap_text(&row.text, 80))
+            .collect::<Vec<_>>();
+        let previous = older.lines().skip(1).take(room);
+        let tail = again.lines().skip(1).take(room);
+        assert_eq!(
+            previous.chain(tail).map(str::trim_end).collect::<Vec<_>>(),
+            wrapped[wrapped.len() - 2 * room..]
+                .iter()
+                .map(|s| s.trim_end())
+                .collect::<Vec<_>>()
+        );
         app.key(key(KeyCode::PageDown));
         assert_eq!(screen(&app, 80, 24).join("\n"), again);
         // Long words and escaped, combining and double-width graphemes,
@@ -743,6 +763,11 @@ fn t10tx_render_cost_tracks_viewport_not_history() -> R {
         rows <= 2 * room && bytes <= 2 * room * 120 * 4 && peak <= 512 * 1024,
         "eager inputs or decisions: {rows} {bytes} {peak}"
     );
+    let [inputs, decisions] = app.formatted.get();
+    assert!(
+        inputs > 0 && inputs <= room && decisions == 0,
+        "eager formatting: {inputs} inputs, {decisions} decisions"
+    );
     let mut found = false;
     for _ in 0..80 {
         app.key(key(KeyCode::PageUp));
@@ -752,5 +777,103 @@ fn t10tx_render_cost_tracks_viewport_not_history() -> R {
         }
     }
     assert!(found, "offscreen decisions must remain reachable");
+    Ok(())
+}
+
+/// A full input cache is above the dialogue. It must not shift the event
+/// paging threshold by hundreds of rows or hide an entire incoming page.
+#[test]
+fn t10tx_wrapped_pages_remain_reachable_past_a_full_input_band() -> R {
+    use crate::tui::tests::key;
+    for incremental in [false, true] {
+        let (_dir, mut app) = app()?;
+        let event = |i: i64| {
+            message(
+                i,
+                &format!(
+                    "marker-{i} {}",
+                    "x".repeat(if i % 13 == 0 { 190 } else { 1 })
+                ),
+            )
+        };
+        let mut w = window(1600, (1501..=1600).map(event).collect());
+        w.older = true;
+        app.set_transcript_capacity(200);
+        app.install_window(w);
+        let items=(1..=1000).map(|n|serde_json::from_value(json!({
+        "input_id":format!("old-{n}"),"accept_seq":n,"last_seq":n,"kind":"REPLY","state":"QUEUED","role":"qa",
+        "role_epoch":3,"boundary":"turn","attempt_id":null,"rejection_reason":null,"rejection_source":null,
+        "accept_source":{"event_seq":n,"event_id":format!("e{n}"),"kind":"input.accepted"},
+        "state_source":{"event_seq":n,"event_id":format!("e{n}"),"kind":"input.queued"},"public_block_id":null
+    }))).collect::<Result<Vec<_>,_>>()?;
+        let mut pages =
+            items
+                .chunks(100)
+                .enumerate()
+                .map(|(i, items)| hoh_core::persistence::InputsPage {
+                    items: items.to_vec(),
+                    watermark: 1600,
+                    next_cursor: (i < 9).then(|| format!("next-{i}")),
+                });
+        if incremental {
+            assert!(app.apply_inputs_first_page(
+                "R",
+                1600,
+                100,
+                &pages.next().ok_or("first inputs page")?
+            ));
+        } else {
+            app.seed_inputs(1600, &items);
+        }
+        for older in [true, false] {
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..120 {
+                for row in screen(&app, 100, 30) {
+                    if let Some((_, tail)) = row.split_once("marker-")
+                        && let Some(seq) = tail.split_whitespace().next()
+                    {
+                        seen.insert(seq.parse::<i64>()?);
+                    }
+                }
+                if seen.contains(&if older { 1001 } else { 1600 }) {
+                    break;
+                }
+                app.key(key(if older {
+                    KeyCode::PageUp
+                } else {
+                    KeyCode::PageDown
+                }));
+                if let Some(req) = app.pending_inputs_page.take() {
+                    assert!(app.apply_inputs_next_page(
+                        &req,
+                        &pages.next().ok_or("unexpected inputs read")?
+                    ));
+                }
+                if let Some(read) = app.history_query() {
+                    let edge = read.boundary;
+                    let rows: Vec<_> = if older {
+                        (1001.max(edge - 100)..edge).rev().map(event).collect()
+                    } else {
+                        (edge + 1..=1600.min(edge + 100)).map(event).collect()
+                    };
+                    let next = (older && edge > 1101).then_some("next");
+                    app.install_history(
+                        json!({"items":rows,"watermark":1600,"next_cursor":next}),
+                        &read,
+                    );
+                }
+            }
+            for seq in 1001..=1600 {
+                assert!(
+                    seen.contains(&seq),
+                    "skipped marker-{seq} incremental={incremental} going older={older}, saw {} markers",
+                    seen.len()
+                );
+            }
+        }
+        if incremental {
+            assert!(pages.next().is_none());
+        }
+    }
     Ok(())
 }

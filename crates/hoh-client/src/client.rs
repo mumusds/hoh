@@ -1347,6 +1347,28 @@ pub(crate) fn input_states(
     cursor: Option<&str>,
     input_id: Option<&str>,
 ) -> Result<hoh_core::persistence::InputsPage, Failure> {
+    read_inputs(
+        |path| {
+            call(host, "GET", path, None)
+                .map_err(|e| Failure::unreachable(format!("the host did not answer: {e}")))
+        },
+        run_id,
+        watermark,
+        limit,
+        cursor,
+        input_id,
+    )
+}
+
+/// Decode a pinned page the same way for both a plain host and a link that can rediscover it.
+pub(crate) fn read_inputs(
+    get: impl FnOnce(&str) -> Result<Reply, Failure>,
+    run_id: &str,
+    watermark: Option<i64>,
+    limit: usize,
+    cursor: Option<&str>,
+    input_id: Option<&str>,
+) -> Result<hoh_core::persistence::InputsPage, Failure> {
     let mut path = format!("/v1/runs/{}/inputs?limit={limit}", encode(run_id));
     if let Some(id) = input_id {
         path.push_str(&format!("&input_id={}", encode(id)));
@@ -1357,10 +1379,10 @@ pub(crate) fn input_states(
     if let Some(cursor) = cursor {
         path.push_str(&format!("&cursor={}", encode(cursor)));
     }
-    match call(host, "GET", &path, None) {
-        Ok(reply) if reply.status == 200 => serde_json::from_slice(&reply.body)
+    match get(&path)? {
+        reply if reply.status == 200 => serde_json::from_slice(&reply.body)
             .map_err(|e| Failure::unreachable(format!("invalid inputs page json: {e}"))),
-        Ok(reply) => {
+        reply => {
             let error = reply.json();
             let code = error["code"]
                 .as_str()
@@ -1376,9 +1398,6 @@ pub(crate) fn input_states(
                 )
             })
         }
-        Err(e) => Err(Failure::unreachable(format!(
-            "the host did not answer: {e}"
-        ))),
     }
 }
 

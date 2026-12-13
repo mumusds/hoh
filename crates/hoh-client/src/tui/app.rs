@@ -14,6 +14,7 @@ mod timeline_view;
 pub(super) mod transcript;
 #[cfg(test)]
 mod transcript_tests;
+mod viewport;
 
 use super::actions::{ACTIONS, Action};
 use super::editor::{Editor, cells as grapheme_cells};
@@ -157,8 +158,17 @@ enum BodyBlock {
     Pinned(String),
     /// Run list, anchor, focus and drawer rows. The layout cuts each to one line, keeping its spans' styles.
     Prefix(Line<'static>),
-    /// One live input-state fact. The layout cuts it to one line.
-    Input(String),
+    /// A Focus/Timeline fact remains on its source page until laid out.
+    Descriptor {
+        source: viewport::Descriptor,
+        marked: bool,
+        id: Owner,
+        prefix: bool,
+    },
+    /// The live input-state band. Each visible fact takes one line.
+    Input,
+    /// The attached history, indexed by visual row without copying its text.
+    History,
     /// An event or an older message. The layout wraps it.
     Notice(String),
     /// A block with an identity on screen, wrapped like a notice; every row it is laid on carries `id`, so the frame's
@@ -408,6 +418,7 @@ struct Row {
     // Unknown summaries may themselves fill the byte budget. Keep a single
     // normalized owner and refer to it from the prefix until both are evicted.
     summary_seq: Option<i64>,
+    breaks: std::cell::RefCell<viewport::Breaks>,
     text: String,
     /// The public content block this event row belongs to (M4-T05 S5a), when its kind is one.
     block: Option<String>,
@@ -447,13 +458,20 @@ type Owner = Option<String>;
 /// scrolls its block into view from this stored layout, as a page step does (DC-M4T02c).
 #[derive(Debug, Clone, Default)]
 struct Reveal {
-    /// The block each row of the document shows, drawn or not.
-    owners: Vec<Owner>,
+    /// Owned ranges in the scrollable document, including offscreen rows.
+    owners: viewport::Owners,
     /// Rows of the document the window shows, and how far above the document's end that window ends.
     room: usize,
     from_end: usize,
     /// Question rows above the window, consumed by a scroll before the document.
     question_overflow: usize,
+    /// Rows above the dialogue (e.g. older input states) are not part
+    /// of the distance to the oldest loaded Run event.
+    before_dialogue: usize,
+    /// Input/prefix rows inside the tail also lie below every older page.
+    tail_chrome: usize,
+    /// The exact geometry after accounting for pinned lines.
+    geometry: (usize, usize),
     /// The block whose notice this frame drew under its first row (S5AF2-R-200): a notice of another block is one row
     /// the next frame adds.
     noticed: Option<String>,
@@ -568,7 +586,7 @@ struct HeldExchange {
 /// summary. The error title and the answer each keep their own share; the user text yields first.
 /// Nothing else can take the reserved row. `scroll_from_end` moves only the other rows, and the
 /// returned [`Laid::scroll_max`] is that same document.
-fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
+fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWindow) -> Laid {
     let BodyWindow {
         width,
         height,
@@ -576,6 +594,8 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         scroll_doc,
         icons,
     } = window;
+    #[cfg(not(any(debug_assertions, test)))]
+    let _ = main;
     if width == 0 || height == 0 {
         return Laid::empty(0, 1, 0);
     }
@@ -592,13 +612,11 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         let keep = rows
             .len()
             .min(height.saturating_sub(usize::from(height >= 2)).max(1));
-        let rest: Vec<BodyBlock> = blocks
-            .iter()
-            .filter(|block| !matches!(block, BodyBlock::Pinned(_)))
-            .cloned()
-            .collect();
+        blocks.retain(|b| !matches!(b, BodyBlock::Pinned(_)));
         let mut laid = layout_body(
-            &rest,
+            app,
+            main,
+            blocks,
             BodyWindow {
                 width,
                 height: height - keep,
@@ -607,6 +625,14 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
                 icons,
             },
         );
+        #[cfg(any(debug_assertions, test))]
+        {
+            let extra = viewport::strings(&pinned) + viewport::strings(&rows);
+            let mut cost = app.paint_cost.get();
+            cost[2] += extra;
+            cost[3] = cost[3].max(cost[2]);
+            app.paint_cost.set(cost);
+        }
         for row in rows[rows.len() - keep..].iter().cloned() {
             laid.push(Line::from(row), None);
         }
@@ -614,25 +640,50 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     }
     // Each row keeps the block it shows (M4-T07 S3c). Prefix and input rows are styled lines (S2);
     // an owned notice keeps its id on every row it wraps onto.
-    let mut prefix: Vec<(Line<'static>, Owner)> = Vec::new();
-    let mut inputs: Vec<(Line<'static>, Owner)> = Vec::new();
-    let mut notices: Vec<(String, Owner)> = Vec::new();
+    let mut prefix = Vec::new();
+    let mut prefix_index = viewport::Index::default();
+    let mut inputs = 0;
+    let mut plain = viewport::Index::default();
+    let mut history = None;
+    let mut descriptors = 0;
     let mut questions: Vec<Line<'static>> = Vec::new();
     let mut exchange: Option<HeldExchange> = None;
-    for block in blocks {
+    for (i, block) in blocks.iter().enumerate() {
         match block {
-            BodyBlock::Prefix(line) => {
-                prefix.push((
-                    clip(line.clone(), &cut(&line.to_string(), width, icons)),
-                    None,
-                ));
+            BodyBlock::Prefix(_) => {
+                prefix.push(i);
+                prefix_index.prefix(i, None);
             }
-            BodyBlock::Input(text) => inputs.push((Line::from(cut(text, width, icons)), None)),
-            BodyBlock::Notice(text) => notices.push((text.clone(), None)),
-            BodyBlock::Owned { id, text } => notices.push((text.clone(), Some(id.clone()))),
-            BodyBlock::OwnedPrefix { id, text } => {
-                prefix.push((Line::from(cut(text, width, icons)), Some(id.clone())))
+            BodyBlock::OwnedPrefix { id, .. } => {
+                prefix.push(i);
+                prefix_index.prefix(i, Some(id));
             }
+            BodyBlock::Descriptor {
+                id, prefix: true, ..
+            } => {
+                prefix.push(i);
+                prefix_index.prefix(i, id.as_deref());
+            }
+            BodyBlock::Descriptor {
+                source,
+                id,
+                marked,
+                prefix: false,
+            } => {
+                let measure = app.page_heights.borrow_mut().measure(
+                    app,
+                    width,
+                    descriptors,
+                    *source,
+                    *marked,
+                );
+                plain.descriptor(i, id.as_deref(), measure);
+                descriptors += 1;
+            }
+            BodyBlock::Input => inputs = app.input_count(),
+            BodyBlock::Notice(text) => plain.plain(i, text, None, width),
+            BodyBlock::Owned { id, text } => plain.plain(i, text, Some(id), width),
+            BodyBlock::History => history = Some(app.history_index(width, height)),
             BodyBlock::Questions(lines) => questions.clone_from(lines),
             BodyBlock::Pinned(_) => {}
             BodyBlock::Exchange {
@@ -650,6 +701,8 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
             }
         }
     }
+    debug_assert!(history.is_none() || plain.len() == 0);
+    let notices = history.as_deref().unwrap_or(&plain);
     let mut exchange_text = Vec::new();
     if let Some(held) = &exchange {
         exchange_text.push(held.user.clone());
@@ -709,7 +762,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     // No exchange: the newest notice blocks stay in the follow view, so a prefix cannot spend
     // every row. An exchange already owns the bottom, so the rest is not protected by position.
     let protected = if exchange.is_none() {
-        protected_tail_rows(&notices, width)
+        notices.tail().take(2).sum()
     } else {
         0
     };
@@ -723,11 +776,11 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         let window = room.saturating_mul(2);
         let mut seen = 0usize;
         let mut longest = 0usize;
-        for (text, _) in notices.iter().rev() {
+        for rows in notices.tail() {
             if window == 0 || seen >= window {
                 break;
             }
-            let rows = wrap_text(text, width).len();
+
             if rows == 0 {
                 continue;
             }
@@ -738,41 +791,23 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     } else {
         0
     };
-    let notice_rows: Vec<(Line<'static>, Owner)> = wrap_owned(&notices, width)
-        .into_iter()
-        .map(|(text, owner)| (Line::from(text), owner))
-        .collect();
-    let mut scrollable = compose_body(
-        &prefix,
-        &inputs,
-        &notice_rows,
+    let groups = [prefix.len(), inputs, notices.len()];
+    let shares = viewport_shares(
+        groups[0],
+        groups[1],
+        groups[2],
         room,
         protected,
         newest_rows,
         cap_inputs,
     );
-    if body_height == 0 {
-        scrollable.extend(
-            exchange_wrapped
-                .iter()
-                .cloned()
-                .map(|line| (Line::from(line), None)),
-        );
-    } else if summarized {
-        let at = if scrollable.len() > room {
-            scrollable.len() - room
-        } else {
-            scrollable.len()
-        };
-        for (offset, line) in exchange_wrapped.iter().cloned().enumerate() {
-            scrollable.insert(at + offset, (Line::from(line), None));
-        }
-    }
-    let max_from_end = scrollable.len().saturating_sub(room);
-    let doc_len = scrollable.len();
-    // Question overflow is consumed before the document. A page-up records rows
-    // above the tail of the document it saw. Lines that arrive afterwards are
-    // appended, so they must not pull that page back toward the new tail (M4A-150).
+    let extra = if body_height == 0 || summarized {
+        exchange_wrapped.len()
+    } else {
+        0
+    };
+    let doc_len = groups.iter().sum::<usize>() + extra;
+    let max_from_end = doc_len.saturating_sub(room);
     let doc_scroll = scroll_from_end.saturating_sub(question_overflow);
     let growth = if doc_scroll == 0 {
         0
@@ -780,28 +815,91 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         doc_len.saturating_sub(scroll_doc)
     };
     let from_end = doc_scroll.saturating_add(growth).min(max_from_end);
-    let end = scrollable.len().saturating_sub(from_end);
+    let end = doc_len.saturating_sub(from_end);
     let start = end.saturating_sub(room);
     let mut laid = Laid::empty(
         max_from_end.saturating_add(question_overflow),
-        // The exchange stays on screen, so a page is only the rows above it. A longer step
-        // would skip lines between pages (M4A-150, the wrapped head).
         room.max(1),
         doc_len,
     );
     laid.reveal = Reveal {
-        owners: scrollable.iter().map(|(_, owner)| owner.clone()).collect(),
         room,
         from_end,
         question_overflow,
-        noticed: None,
+        before_dialogue: prefix.len() - shares.0 + inputs - shares.1,
+        geometry: (width, height),
+        tail_chrome: shares.0 + shares.1 + extra,
+        ..Default::default()
     };
-    for (line, owner) in scrollable
-        .into_iter()
-        .skip(start)
-        .take(end.saturating_sub(start))
-    {
-        laid.push(line, owner);
+    // Prefer the previous page when following the tail. Near the beginning
+    // use the remaining prefetch allowance below the viewport instead.
+    let above = start.min(room);
+    let overscan = [start - above..start, end..doc_len.min(end + room - above)];
+    let mut base = 0;
+    let mut paint = viewport::Paint::default();
+    for (group, range) in viewport::bands(groups, shares, extra, room, body_height == 0) {
+        use viewport::Source;
+        if range.is_empty() {
+            continue;
+        }
+        let intersect = |view: std::ops::Range<usize>| {
+            range.start + view.start.saturating_sub(base).min(range.len())
+                ..range.start + view.end.saturating_sub(base).min(range.len())
+        };
+        let visible = intersect(start..end);
+        match group {
+            Source::Prefix => {
+                laid.reveal.owners.add(base, range.clone(), &prefix_index);
+                for &i in &prefix[visible] {
+                    match &blocks[i] {
+                        BodyBlock::Prefix(line) => laid.push(
+                            clip(line.clone(), &cut(&line.to_string(), width, icons)),
+                            None,
+                        ),
+                        BodyBlock::OwnedPrefix { id, text } => {
+                            laid.push(Line::from(cut(text, width, icons)), Some(id.clone()))
+                        }
+                        BodyBlock::Descriptor {
+                            source, id, marked, ..
+                        } => {
+                            let line = source.line(app, *marked);
+                            paint.transient = paint.transient.max(line.capacity());
+                            laid.push(Line::from(cut(&line, width, icons)), id.clone());
+                        }
+                        _ => unreachable!("prefix"),
+                    }
+                }
+            }
+            Source::Input => {
+                for i in visible {
+                    let text = app.input_line(i);
+                    paint.transient = paint.transient.max(text.capacity());
+                    laid.push(Line::from(cut(&text, width, icons)), None);
+                }
+            }
+            Source::Exchange => {
+                for text in &exchange_wrapped[visible] {
+                    laid.push(Line::from(text.clone()), None);
+                }
+            }
+            Source::Dialogue => {
+                laid.reveal.owners.add(base, range.clone(), notices);
+                notices.render(app, &blocks, width, visible, &mut paint, &mut laid);
+                paint.preview = true;
+                for view in &overscan {
+                    notices.render(
+                        app,
+                        &blocks,
+                        width,
+                        intersect(view.clone()),
+                        &mut paint,
+                        &mut laid,
+                    );
+                }
+                paint.preview = false;
+            }
+        }
+        base += range.len();
     }
     for line in question_shown {
         laid.push(line, None);
@@ -809,10 +907,64 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     for text in reserved {
         laid.push(Line::from(text), None);
     }
+    #[cfg(any(debug_assertions, test))]
+    {
+        let bytes: usize = laid
+            .lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .map(|s| s.content.len())
+            .sum();
+        let scratch = laid.lines.capacity() * size_of::<Line<'_>>()
+            + laid.lines.iter().map(viewport::line_bytes).sum::<usize>()
+            + laid.owners.capacity() * size_of::<Owner>()
+            + laid
+                .owners
+                .iter()
+                .flatten()
+                .map(String::capacity)
+                .sum::<usize>()
+            + prefix.capacity() * size_of::<usize>()
+            + prefix_index.footprint()
+            + blocks.capacity() * size_of::<BodyBlock>()
+            + blocks.iter().map(viewport::block_bytes).sum::<usize>()
+            + notices.footprint()
+            + paint.scratch(notices)
+            + question_rows.capacity() * size_of::<Line<'_>>()
+            + question_rows
+                .iter()
+                .map(viewport::line_bytes)
+                .sum::<usize>()
+            + exchange_wrapped.iter().map(String::capacity).sum::<usize>();
+        // Charge already materialized strings even if a later pass were to
+        // discard them before drawing. A second pane coexists with the main one.
+        let eager = blocks
+            .iter()
+            .filter(|b| matches!(b, BodyBlock::Owned { .. } | BodyBlock::Notice(_)))
+            .count();
+        let old = app.paint_cost.get();
+        let current = if main { scratch } else { old[2] + scratch };
+        let mut cost = if main {
+            [
+                (laid.lines.len() + paint.prepared).max(eager),
+                bytes,
+                current,
+                old[3],
+                paint.prepared,
+                height,
+            ]
+        } else {
+            old
+        };
+        cost[2] = current;
+        cost[3] = current.max(old[3]);
+        app.paint_cost.set(cost);
+    }
+    paint.finish(notices);
     laid
 }
 
-/// Display width of one grapheme, shared with the editor. Wrapping and cutting both call this.
+/// Display width of a grapheme in terminal cells.
 fn cells(g: &str) -> usize {
     grapheme_cells(g)
 }
@@ -894,18 +1046,6 @@ fn exchange_summary(
     shown.join(&separator)
 }
 
-/// Wrapped rows of the newest notice and the one before it.
-fn protected_tail_rows(notices: &[(String, Owner)], width: usize) -> usize {
-    if width == 0 || notices.is_empty() {
-        return 0;
-    }
-    let mut rows = wrap_text(&notices[notices.len() - 1].0, width).len();
-    if notices.len() >= 2 {
-        rows += wrap_text(&notices[notices.len() - 2].0, width).len();
-    }
-    rows
-}
-
 /// Wrapped rows of one group.
 fn wrap_blocks(blocks: &[String], width: usize) -> Vec<String> {
     if width == 0 {
@@ -915,57 +1055,6 @@ fn wrap_blocks(blocks: &[String], width: usize) -> Vec<String> {
         .iter()
         .flat_map(|block| wrap_text(block, width))
         .collect()
-}
-
-/// [`wrap_blocks`] keeping each block's owner on every row it wraps to (M4-T07 S3c).
-fn wrap_owned(blocks: &[(String, Owner)], width: usize) -> Vec<(String, Owner)> {
-    blocks
-        .iter()
-        .flat_map(|(text, owner)| {
-            wrap_blocks(std::slice::from_ref(text), width)
-                .into_iter()
-                .map(move |row| (row, owner.clone()))
-        })
-        .collect()
-}
-
-/// Document order, oldest first. The last `height` rows are the follow-tail view. Rows that do
-/// not fit sit above it, so PageUp reaches them.
-fn compose_body<T: Clone>(
-    prefix: &[T],
-    inputs: &[T],
-    dialogue: &[T],
-    height: usize,
-    protected: usize,
-    newest_rows: usize,
-    cap_inputs: bool,
-) -> Vec<T> {
-    let (p_show, i_show, d_show) = viewport_shares(
-        prefix.len(),
-        inputs.len(),
-        dialogue.len(),
-        height,
-        protected,
-        newest_rows,
-        cap_inputs,
-    );
-    let (p_old, p_tail) = split_tail(prefix, p_show);
-    let (i_old, i_tail) = split_tail(inputs, i_show);
-    let (d_old, d_tail) = split_tail(dialogue, d_show);
-    let mut rows = Vec::with_capacity(prefix.len() + inputs.len() + dialogue.len());
-    rows.extend_from_slice(p_old);
-    rows.extend_from_slice(i_old);
-    rows.extend_from_slice(d_old);
-    rows.extend_from_slice(p_tail);
-    rows.extend_from_slice(i_tail);
-    rows.extend_from_slice(d_tail);
-    rows
-}
-
-fn split_tail<T>(rows: &[T], show: usize) -> (&[T], &[T]) {
-    let show = show.min(rows.len());
-    let at = rows.len() - show;
-    (&rows[..at], &rows[at..])
 }
 
 /// Rows of each group inside the follow-tail view. Shares sum to `min(total, height)`.
@@ -1745,8 +1834,12 @@ pub struct App {
     menu: Option<usize>,
     messages: Vec<Row>,
     transcript: transcript::Transcript,
+    history_index: std::cell::RefCell<viewport::Index>,
+    page_heights: std::cell::RefCell<viewport::Heights>,
     #[cfg(any(debug_assertions, test))]
     paint_cost: std::cell::Cell<[usize; 6]>,
+    #[cfg(test)]
+    formatted: std::cell::Cell<[usize; 2]>,
     #[cfg(debug_assertions)]
     owner_peaks: std::cell::RefCell<Vec<usize>>,
     transcript_preview: Option<Row>,
@@ -1913,6 +2006,7 @@ impl App {
             .notice()
             .map(|text| Row {
                 summary_seq: None,
+                breaks: Default::default(),
                 id: 0,
                 text: text.to_owned(),
                 block: None,
@@ -1943,8 +2037,12 @@ impl App {
             menu: None,
             messages,
             transcript: Default::default(),
+            history_index: Default::default(),
+            page_heights: Default::default(),
             #[cfg(any(debug_assertions, test))]
             paint_cost: Default::default(),
+            #[cfg(test)]
+            formatted: Default::default(),
             #[cfg(debug_assertions)]
             owner_peaks: Default::default(),
             transcript_preview: None,
@@ -2251,6 +2349,7 @@ impl App {
         req: &InputsPageRequest,
         page: &hoh_core::persistence::InputsPage,
     ) -> bool {
+        let before = self.input_count();
         let Some(run) = self.run.as_mut() else {
             return false;
         };
@@ -2266,6 +2365,22 @@ impl App {
             .next_cursor
             .clone()
             .filter(|next| next.as_str() != req.cursor.as_str());
+        // PageUp admitted older inputs *above* an already visible
+        // dialogue. Only new events below that dialogue should shift
+        // its distance from the tail. Keep any unapplied SSE growth.
+        if self.body_scroll > 0 && self.transcript.h > 0 {
+            let frame = self.frame_body.borrow();
+            if frame.scroll_max.saturating_sub(self.body_scroll) >= frame.reveal.before_dialogue {
+                let growth = self.input_count().saturating_sub(before);
+                if let Some(baseline) = self.transcript.prepended.get() {
+                    self.transcript
+                        .prepended
+                        .set(Some(baseline.saturating_add(growth)));
+                } else {
+                    self.scroll_doc = self.scroll_doc.saturating_add(growth);
+                }
+            }
+        }
         true
     }
 
@@ -3473,7 +3588,7 @@ impl App {
         let mut ids: Vec<String> = Vec::new();
         // The Focus's blocks in its own order while it shows its slice (S5A1-002).
         if self.view == View::Focus && self.focus_target.is_some() && self.focus_at.is_none() {
-            for id in self.focus_rows().into_iter().filter_map(|(_, id)| id) {
+            for id in self.focus_items().into_iter().filter_map(|(_, id)| id) {
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -3522,16 +3637,9 @@ impl App {
     fn reveal_block(&mut self, block_id: &str) {
         let frame = self.frame_body.borrow();
         let (reveal, doc) = (&frame.reveal, frame.doc_len);
-        let mut rows = reveal
-            .owners
-            .iter()
-            .enumerate()
-            .filter(|(_, owner)| owner.as_deref() == Some(block_id))
-            .map(|(i, _)| i);
-        let Some(first) = rows.next() else {
+        let Some((first, last)) = reveal.owners.bounds(block_id) else {
             return;
         };
-        let last = rows.next_back().unwrap_or(first);
         let added = usize::from(
             self.blocks.notice_for(block_id).is_some()
                 && reveal.noticed.as_deref() != Some(block_id),
@@ -3608,6 +3716,7 @@ impl App {
         self.next_row += 1;
         self.messages.push(Row {
             summary_seq: None,
+            breaks: Default::default(),
             id,
             text,
             block: None,
@@ -3810,6 +3919,7 @@ impl App {
         self.drop_tail
     }
 
+    #[cfg(test)]
     fn row_text(&self, row: &Row) -> String {
         let mut line = row.text.clone();
         if let Some(seq) = row.summary_seq
@@ -4659,6 +4769,7 @@ impl App {
     fn scroll_body(&mut self, older: bool) {
         let frame = self.frame_body.borrow();
         let page = frame.page.max(1);
+        let leading = frame.reveal.before_dialogue;
         let max = frame.scroll_max;
         let doc = frame.doc_len;
         drop(frame);
@@ -4680,7 +4791,7 @@ impl App {
         self.transcript.prepended.set(None);
         self.scroll_doc = doc;
         let near_edge = if older {
-            max.saturating_sub(self.body_scroll) <= page * 2
+            max.saturating_sub(self.body_scroll).saturating_sub(leading) <= page * 2
         } else {
             self.body_scroll <= page * 2
         };
@@ -5671,6 +5782,7 @@ impl App {
                     self.blocks.observe_descriptor(block);
                 }
             }
+            self.page_heights.get_mut().reset();
             self.focus_view = Some((query.clone(), view));
         }
     }
@@ -5679,7 +5791,14 @@ impl App {
     /// `(role, agent, epoch, session, attempt)` until the user explicitly chooses another binding
     /// or toggles `Action::FocusSession` (AC-011-02). A displayed block's row names its block when the content blocks
     /// know it (M4-T05 S5a): its identity, else `None` (headers, boundaries, a kind that is no block).
-    fn focus_rows(&self) -> Vec<(String, Option<String>)> {
+    fn focus_items(&self) -> Vec<(viewport::Caption, Owner)> {
+        use viewport::Caption::{Header, Summary};
+        let headers = |lines: Vec<(String, Owner)>| {
+            lines
+                .into_iter()
+                .map(|(text, id)| (Header(text), id))
+                .collect::<Vec<_>>()
+        };
         if self.view != View::Focus {
             return Vec::new();
         }
@@ -5688,13 +5807,13 @@ impl App {
             .as_ref()
             .filter(|_| self.focus_at.is_none())
         else {
-            return vec![
+            return headers(vec![
                 ("聚焦内容为空".to_owned(), None),
                 (
                     format!("选择聚焦 {} 未选择", self.look.icon(Icon::Dot)),
                     None,
                 ),
-            ];
+            ]);
         };
         let current = self.members().into_iter().find(|m| m.role == target.role);
         let historical = current.as_ref().is_some_and(|cur| {
@@ -5742,55 +5861,56 @@ impl App {
         );
         if self.unresolved_focus(target) {
             lines.push(("当前 Attempt 未解析".to_owned(), None));
-            return lines;
+            return headers(lines);
         }
+        let mut lines = headers(lines);
         match &self.focus_view {
             Some((_, Ok(view))) => {
-                let groups: Vec<(Option<&str>, Vec<&hoh_core::persistence::BlockDescriptor>)> =
-                    view.groups
-                        .iter()
-                        .filter_map(|group| {
-                            let shown: Vec<&hoh_core::persistence::BlockDescriptor> = group
-                                .blocks
-                                .iter()
-                                .filter(|b| is_focus_display_block(b))
-                                .collect();
-                            (!shown.is_empty()).then_some((group.attempt_id.as_deref(), shown))
-                        })
-                        .collect();
-                let attempt_groups = groups.iter().filter(|(aid, _)| aid.is_some()).count();
+                let groups: Vec<_> = view
+                    .groups
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(gi, group)| {
+                        let shown: Vec<_> = group
+                            .blocks
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, b)| is_focus_display_block(b))
+                            .collect();
+                        (!shown.is_empty()).then_some((gi, group.attempt_id.as_deref(), shown))
+                    })
+                    .collect();
+                let attempt_groups = groups.iter().filter(|(_, aid, _)| aid.is_some()).count();
                 if groups.is_empty() {
                     if view.seek(true).is_some() {
-                        lines.push(("更早内容未载入 · PageUp".to_owned(), None));
+                        lines.push((Header("更早内容未载入 · PageUp".to_owned()), None));
                     }
                     if view.seek(false).is_some() {
-                        lines.push(("较新内容未载入 · PageDown".to_owned(), None));
+                        lines.push((Header("较新内容未载入 · PageDown".to_owned()), None));
                     }
                 }
                 let show_boundaries = target.session_filter || attempt_groups > 1;
-                for (aid, blocks) in groups {
+                for (gi, aid, blocks) in groups {
                     if show_boundaries {
                         if let Some(aid) = aid {
-                            lines.push(("Attempt 边界".to_owned(), None));
-                            lines.push((format!("边界 {aid}"), None));
+                            lines.push((Header("Attempt 边界".to_owned()), None));
+                            lines.push((Header(format!("边界 {aid}")), None));
                         } else {
-                            lines.push(("会话交接".to_owned(), None));
+                            lines.push((Header("会话交接".to_owned()), None));
                         }
                     }
-                    for block in blocks {
+                    for (bi, block) in blocks {
                         if target.session_filter {
                             lines.push((
-                                format!("块 {}", block.attempt_id.as_deref().unwrap_or("无")),
+                                Header(format!(
+                                    "块 {}",
+                                    block.attempt_id.as_deref().unwrap_or("无")
+                                )),
                                 None,
                             ));
                         }
                         lines.push((
-                            format!(
-                                "#{} {} {}",
-                                block.seq,
-                                block.kind,
-                                super::fold::visible(&block.summary)
-                            ),
+                            Summary(viewport::Descriptor::Focus(gi, bi)),
                             self.blocks
                                 .knows(&block.block_id)
                                 .then(|| block.block_id.clone()),
@@ -5799,11 +5919,28 @@ impl App {
                 }
             }
             Some((_, Err(why))) => {
-                lines.push((format!("未能读取：{}", super::fold::visible(why)), None));
+                lines.push((
+                    Header(format!("未能读取：{}", super::fold::visible(why))),
+                    None,
+                ));
             }
             None => {}
         }
         lines
+    }
+
+    #[cfg(test)]
+    fn focus_rows(&self) -> Vec<(String, Owner)> {
+        self.focus_items()
+            .into_iter()
+            .map(|(item, id)| {
+                let text = match item {
+                    viewport::Caption::Header(text) => text,
+                    viewport::Caption::Summary(row) => row.line(self, false),
+                };
+                (text, id)
+            })
+            .collect()
     }
 
     /// The Focus's rows as body blocks (M4-T05 S5a, S5A1-002): a row that names a block carries its identity, marked
@@ -5811,7 +5948,7 @@ impl App {
     /// row is plain. In the one pane (`single_pane`) they keep their place among the prefix rows; in the detail pane
     /// they wrap like its other rows.
     fn focus_body(&self, single_pane: bool, expand: impl Fn(&str) -> bool) -> Vec<BodyBlock> {
-        let rows = self.focus_rows();
+        let rows = self.focus_items();
         let anchored = self.blocks.anchored();
         let mut last = std::collections::BTreeMap::<&str, usize>::new();
         for (i, (_, id)) in rows.iter().enumerate() {
@@ -5834,15 +5971,18 @@ impl App {
         };
         let mut out = Vec::new();
         let mut first = std::collections::BTreeSet::<&str>::new();
-        for (i, (text, id)) in rows.iter().enumerate() {
+        for (i, (item, id)) in rows.iter().enumerate() {
+            let marked = id.is_some() && id.as_deref() == anchored.as_deref();
+            if let viewport::Caption::Summary(source) = item {
+                out.push(BodyBlock::Descriptor {
+                    source: *source,
+                    id: id.clone(),
+                    marked,
+                    prefix: single_pane,
+                });
+            }
             match id.as_deref() {
                 Some(id) => {
-                    let mark = if anchored.as_deref() == Some(id) {
-                        "> "
-                    } else {
-                        ""
-                    };
-                    out.push(owned(id, format!("{mark}{text}")));
                     // The notice naming this block is under its first row, as in the Workspace (FIX1-Q-NOTICE,
                     // S5AF2-R-200).
                     if first.insert(id)
@@ -5868,8 +6008,15 @@ impl App {
                         );
                     }
                 }
-                None if single_pane => out.push(BodyBlock::Prefix(Line::from(text.clone()))),
-                None => out.push(BodyBlock::Notice(text.clone())),
+                None => {
+                    if let viewport::Caption::Header(text) = item {
+                        out.push(if single_pane {
+                            BodyBlock::Prefix(Line::from(text.clone()))
+                        } else {
+                            BodyBlock::Notice(text.clone())
+                        });
+                    }
+                }
             }
         }
         out
@@ -6344,43 +6491,51 @@ impl App {
     }
 
     /// Input rows, oldest first. Order is the last committed seq of each id. The layout cuts them.
-    fn input_texts(&self) -> Vec<String> {
+    fn input_count(&self) -> usize {
         let Some(run) = &self.run else {
-            return Vec::new();
+            return 0;
         };
-        let mut ids: Vec<&str> = run.folded.inputs.keys().map(String::as_str).collect();
-        ids.sort_by_key(|id| (run.folded.inputs[*id].last_seq, *id));
-        let mut lines: Vec<String> = ids
-            .into_iter()
-            .map(|id| {
-                let mut line = run.folded.inputs[id].line_in(id, self.look.icons);
-                if run.folded.needs_base(id) {
-                    line.push_str(" 更早状态载入中");
-                }
-                line
-            })
-            .collect();
-        let has_more = run.input_paging.next_cursor.is_some() || run.input_paging.in_flight;
-        let evicted = run.folded.evicted_inputs;
-        if has_more && evicted > 0 {
-            lines.push(format!(
-                "输入历史缓存 {} 条（已淘汰更早 {} 条，保留最新；PageUp 续页）",
-                run.folded.inputs.len(),
-                evicted
-            ));
-        } else if has_more {
-            lines.push(format!(
-                "输入历史已加载 {} 条（PageUp 加载更多）",
-                run.folded.inputs.len()
-            ));
-        } else if evicted > 0 {
-            lines.push(format!(
-                "输入历史缓存已达上限 {} 条（已淘汰更早 {} 条，保留最新）",
-                run.folded.inputs.len(),
-                evicted
-            ));
+        run.folded.inputs.len()
+            + usize::from(
+                run.input_paging.next_cursor.is_some()
+                    || run.input_paging.in_flight
+                    || run.folded.evicted_inputs > 0,
+            )
+    }
+
+    fn input_line(&self, i: usize) -> String {
+        #[cfg(test)]
+        {
+            let [a, b] = self.formatted.get();
+            self.formatted.set([a + 1, b]);
         }
-        lines
+        let Some(run) = &self.run else {
+            return String::new();
+        };
+        if let Some(id) = run.folded.input_at(i) {
+            let mut line = run.folded.inputs[id].line_in(id, self.look.icons);
+            if run.folded.needs_base(id) {
+                line.push_str(" 更早状态载入中");
+            }
+            return line;
+        }
+        let count = run.folded.inputs.len();
+        let evicted = run.folded.evicted_inputs;
+        let more = run.input_paging.next_cursor.is_some() || run.input_paging.in_flight;
+        if more && evicted > 0 {
+            format!("输入历史缓存 {count} 条（已淘汰更早 {evicted} 条，保留最新；PageUp 续页）")
+        } else if more {
+            format!("输入历史已加载 {count} 条（PageUp 加载更多）")
+        } else {
+            format!("输入历史缓存已达上限 {count} 条（已淘汰更早 {evicted} 条，保留最新）")
+        }
+    }
+
+    #[cfg(test)]
+    fn input_texts(&self) -> Vec<String> {
+        (0..self.input_count())
+            .map(|i| self.input_line(i))
+            .collect()
     }
 
     /// Unanswered rows for [`BodyBlock::Questions`]. Same text the Plan choice used to draw in
@@ -6428,25 +6583,26 @@ impl App {
 
     /// The attached Run's decision rows with their basis and effects (C2, CR-051), from the
     /// committed events folded so far.
-    fn decision_lines(&self) -> Vec<String> {
+    fn decision_lines(&self, seqs: &[i64], unloaded: bool, later: bool) -> Vec<String> {
+        #[cfg(test)]
+        {
+            let [a, b] = self.formatted.get();
+            self.formatted.set([a, b + 1]);
+        }
         let Some(run) = &self.run else {
             return Vec::new();
         };
         let icons = self.look.icons;
-        let facts = run
-            .folded
-            .seqs
-            .iter()
-            .filter_map(|(seq, v)| v.decision.as_ref().map(|d| (*seq, d)));
+        let facts = seqs.iter().filter_map(|&seq| {
+            run.folded
+                .seqs
+                .get(&seq)?
+                .decision
+                .as_ref()
+                .map(|d| (seq, d))
+        });
         let rows = super::decisions::rows_in(facts.clone(), icons);
         let mut out = Vec::new();
-        let gaps = !self.transcript.gaps().is_empty();
-        let later = gaps
-            || run
-                .folded
-                .seqs
-                .last_key_value()
-                .is_some_and(|(&s, _)| s < run.last);
         for row in &rows {
             let mut lines = super::decisions::lines_in(row, icons);
             // An absent field on the decision event itself is still unknown.
@@ -6460,7 +6616,7 @@ impl App {
             }
             out.extend(lines);
         }
-        if self.transcript.older || gaps {
+        if unloaded {
             let mut named = rows
                 .iter()
                 .map(|r| r.decision_id.as_str())
@@ -6479,7 +6635,7 @@ impl App {
 
     /// Typed blocks for the main pane. Run, anchor, focus and drawer rows are prefixes. The
     /// latest unsettled exchange is one block of its own text, not a pair of message indexes.
-    fn body_blocks(&self, with_focus: bool) -> Vec<BodyBlock> {
+    fn frame_blocks(&self, with_focus: bool) -> Vec<BodyBlock> {
         if self.timeline_active() {
             return self.timeline_blocks();
         }
@@ -6523,7 +6679,7 @@ impl App {
         if let Some(anchor) = self.anchor_line() {
             blocks.push(BodyBlock::Prefix(Line::from(anchor)));
         }
-        if with_focus {
+        if with_focus && self.view == View::Focus {
             // A block the transcript below also shows expands after its last row there, once in the pane.
             let in_transcript: std::collections::BTreeSet<&str> = self
                 .messages
@@ -6533,93 +6689,12 @@ impl App {
                 .collect();
             blocks.extend(self.focus_body(true, |id| !in_transcript.contains(id)));
         }
-        blocks.extend(self.input_texts().into_iter().map(BodyBlock::Input));
+        blocks.push(BodyBlock::Input);
         let questions = self.question_lines();
         if !questions.is_empty() {
             blocks.push(BodyBlock::Questions(questions));
         }
-        // Decision rows wrap like the transcript: a source id is never cut off (C2, CR-051).
-        blocks.extend(self.decision_lines().into_iter().map(BodyBlock::Notice));
-        // Content block rows carry their identity; the selected block's rows are marked, and its expansion (or a
-        // failed block's error) follows the block's last row (M4-T05 S5a).
-        let anchored = self.blocks.anchored();
-        let mut last = std::collections::BTreeMap::<&str, usize>::new();
-        for (i, row) in self.messages.iter().enumerate() {
-            if let Some(id) = row.block.as_deref().filter(|id| self.blocks.knows(id)) {
-                last.insert(id, i);
-            }
-        }
-        let mut first = std::collections::BTreeSet::<&str>::new();
-        let gaps = self.transcript.gaps();
-        for (i, row) in self.messages.iter().enumerate() {
-            if let Some(count) = gaps.get(&row.id) {
-                blocks.push(BodyBlock::Notice(format!("未载入 {count} 条")));
-            }
-            match row.block.as_deref().filter(|id| last.contains_key(id)) {
-                Some(id) => {
-                    let mark = if anchored.as_deref() == Some(id) {
-                        "> "
-                    } else {
-                        ""
-                    };
-                    blocks.push(BodyBlock::Owned {
-                        id: id.to_owned(),
-                        text: format!("{mark}{}", row.text),
-                    });
-                    // The notice naming this block is under its first row, which a notice scrolls into view
-                    // (FIX1-Q-NOTICE).
-                    if first.insert(id)
-                        && let Some(notice) = self.blocks.notice_for(id)
-                    {
-                        blocks.push(BodyBlock::Owned {
-                            id: id.to_owned(),
-                            text: format!("  {notice}"),
-                        });
-                    }
-                    if last.get(id) == Some(&i) {
-                        let room = blocks::Room {
-                            width,
-                            rows: blocks::EXPANDED_LINES.min(height.saturating_sub(2)).max(1),
-                        };
-                        blocks.extend(
-                            self.blocks
-                                .rows_in(id, room, self.look.icons)
-                                .into_iter()
-                                .map(|text| BodyBlock::Owned {
-                                    id: id.to_owned(),
-                                    text,
-                                }),
-                        );
-                    }
-                }
-                None => blocks.push(BodyBlock::Notice(self.row_text(row))),
-            }
-        }
-        if let Some(preview) = self.transcript_preview.as_ref()
-            && let Some(id) = preview.block.as_ref()
-            && anchored.as_ref() == Some(id)
-        {
-            blocks.push(BodyBlock::Owned {
-                id: id.clone(),
-                text: preview.text.clone(),
-            });
-            blocks.extend(
-                self.blocks
-                    .rows_in(
-                        id,
-                        blocks::Room {
-                            width,
-                            rows: blocks::EXPANDED_LINES.min(height.saturating_sub(2)).max(1),
-                        },
-                        self.look.icons,
-                    )
-                    .into_iter()
-                    .map(|text| BodyBlock::Owned {
-                        id: id.clone(),
-                        text,
-                    }),
-            );
-        }
+        blocks.push(BodyBlock::History);
         if let Some(exchange) = self.latest_id.as_ref().and_then(|id| {
             self.exchanges
                 .iter()
@@ -6651,33 +6726,48 @@ impl App {
         blocks
     }
 
+    /// Resolve the same indexed rows for the block-level test assertions.
+    #[cfg(test)]
+    fn body_blocks(&self, with_focus: bool) -> Vec<BodyBlock> {
+        let mut out = Vec::new();
+        for block in self.frame_blocks(with_focus) {
+            if let BodyBlock::Descriptor {
+                source,
+                id,
+                marked,
+                prefix,
+            } = block
+            {
+                let text = source.line(self, marked);
+                out.push(match (id, prefix) {
+                    (Some(id), true) => BodyBlock::OwnedPrefix { id, text },
+                    (Some(id), false) => BodyBlock::Owned { id, text },
+                    (None, true) => BodyBlock::Prefix(Line::from(text)),
+                    (None, false) => BodyBlock::Notice(text),
+                });
+            } else if matches!(block, BodyBlock::History) {
+                let (_, width, height) = self
+                    .pane
+                    .get()
+                    .filter(|(_, w, h)| *w > 0 && *h > 0)
+                    .unwrap_or((false, usize::MAX / 4, blocks::EXPANDED_LINES + 2));
+                out.extend(self.history_index(width, height).test_blocks(self));
+            } else {
+                out.push(block);
+            }
+        }
+        out
+    }
+
     /// The main pane through the one body layout. `body_scroll` is rows above the tail.
     fn pane_lines(&self, with_focus: bool, width: usize, height: usize) -> Laid {
         self.pane.set(Some((with_focus, width, height)));
-        let blocks = self.body_blocks(with_focus);
-        #[cfg(any(debug_assertions, test))]
-        {
-            let bytes: usize = blocks
-                .iter()
-                .map(|b| match b {
-                    BodyBlock::Notice(s)
-                    | BodyBlock::Owned { text: s, .. }
-                    | BodyBlock::Input(s) => s.capacity(),
-                    _ => 0,
-                })
-                .sum();
-            let scratch = bytes + blocks.capacity() * std::mem::size_of::<BodyBlock>();
-            self.paint_cost.set([
-                blocks.len(),
-                bytes,
-                scratch,
-                scratch.max(self.paint_cost.get()[3]),
-                0,
-                height,
-            ]);
-        }
+        #[cfg(test)]
+        self.formatted.set([0, 0]);
         layout_body(
-            &blocks,
+            self,
+            true,
+            self.frame_blocks(with_focus),
             BodyWindow {
                 width,
                 height,
@@ -6842,7 +6932,9 @@ impl App {
             // The Focus's rows name their blocks here too (M4-T05 S5a): the same routing rows act on them.
             let focus = self.focus_body(false, |_| true);
             let detail_lines = layout_body(
-                &focus,
+                self,
+                false,
+                focus,
                 BodyWindow {
                     width: usize::from(detail.width),
                     height: usize::from(detail.height),
@@ -6859,7 +6951,9 @@ impl App {
         if let Some(third) = areas.get(2).copied() {
             let column = vec![BodyBlock::Notice("第三列".to_owned())];
             let third_lines = layout_body(
-                &column,
+                self,
+                false,
+                column,
                 BodyWindow {
                     width: usize::from(third.width),
                     height: usize::from(third.height),
