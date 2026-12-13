@@ -780,7 +780,7 @@ class Exclusive(unittest.TestCase):
         child,ready=self.dir/'child',self.dir/'ready';exec_id=f't{os.getpid()}-{time.monotonic_ns()}'
         code=(f'import os,signal,subprocess,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
               f'c=subprocess.Popen(["setsid","sleep","600"]).pid\n'
-              f'p=open(f"/proc/{{c}}/stat").read().rsplit(")",1)[1].split()[19]\n'
+              f'p=open(f"/proc/{{c}}/stat","rb").read().rsplit(b")",1)[1].split()[19].decode()\n'
               f'open("{child}.part","w").write(f"{{c}} {{p}}");os.rename("{child}.part","{child}")\n'
               f'open("{ready}","w").write("ok")\ntime.sleep(600)\n')
         p=self.wrap(sys.executable,'-c',code,extra=['--exec-id',exec_id,'--scope-max-s','4'],wait=False)
@@ -850,7 +850,7 @@ class Exclusive(unittest.TestCase):
               +('sys.exit(3)\n' if fault else '')+
               f'p=subprocess.Popen([sys.executable,"-c","import os\\nos.sched_setaffinity(0,{{{cpu}}})\\nwhile True:pass"],'
               'stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n'
-              'start=open(f"/proc/{p.pid}/stat").read().rsplit(")",1)[1].split()[19]\n'
+              'start=open(f"/proc/{p.pid}/stat","rb").read().rsplit(b")",1)[1].split()[19].decode()\n'
               f'open("{info}.part","w").write(json.dumps({{"pid":p.pid,"start":start,"dir":sib,"dev":st.st_dev,"ino":st.st_ino}}));'
               f'os.rename("{info}.part","{info}")\n'
               'open(os.path.join(sib,"cgroup.procs"),"w").write(str(p.pid))\n'
@@ -11192,5 +11192,41 @@ class Low18(unittest.TestCase):
         self.assertIsNotNone(held,'unresolved protected path')
         self.assertIn('protected',held);self.assertIn('evidence',held)
 
+class Flake52ProcNames(unittest.TestCase):
+    """FLAKE-52: a process may give itself any name, including bytes that are not UTF-8 (two Rust tests name one
+    b'w\\xffr' on purpose, and the test slot runs them while a bundle lane scans /proc). Reading its stat, comm or
+    status as UTF-8 text raises UnicodeDecodeError (a ValueError, which some callers then take for 'gone'). The proc
+    helpers read bytes: the fields after the name's last ')' are ASCII, the name keeps its odd bytes as escapes."""
+    NAME=b'w\xffr'
+    def child(self):
+        code=('import ctypes,sys,time\n'
+              f'assert ctypes.CDLL(None,use_errno=True).prctl(15,{self.NAME!r},0,0,0)==0\n'
+              'sys.stdout.write("ready\\n");sys.stdout.flush();time.sleep(60)\n')
+        p=subprocess.Popen([sys.executable,'-c',code],stdout=subprocess.PIPE,stdin=subprocess.DEVNULL)
+        self.addCleanup(lambda:(p.poll() is None and p.kill(),p.wait(),p.stdout.close()))
+        self.assertEqual(p.stdout.readline(),b'ready\n')
+        with open(f'/proc/{p.pid}/comm','rb') as f:self.assertEqual(f.read(),self.NAME+b'\n','the precondition: its name is not UTF-8')
+        return p.pid
+    def raw_fields(self,pid,tid=None):
+        path=f'/proc/{pid}/task/{tid}/stat' if tid is not None else f'/proc/{pid}/stat'
+        with open(path,'rb') as f:data=f.read()
+        return [x.decode('ascii') for x in data[data.rindex(b')')+1:].split()]
+    def test_flake52_a_stat_fields_of_a_process_whose_name_is_not_utf8(self):
+        pid=self.child()
+        for tid in (None,pid):
+            with self.subTest(tid=tid):
+                f=proc.stat_fields(pid,tid)
+                self.assertEqual(f[19],self.raw_fields(pid,tid)[19]);self.assertEqual(int(f[1]),os.getpid())
+        self.assertEqual(proc.start_time(pid),self.raw_fields(pid)[19])
+        self.assertTrue(proc.alive_as(pid,self.raw_fields(pid)[19]),'a process whose name is not UTF-8 is alive')
+    def test_flake52_b_comm_of_keeps_a_name_that_is_not_utf8_as_escapes(self):
+        pid=self.child()
+        self.assertEqual(proc.comm_of(pid),'w\\xffr');self.assertEqual(proc.comm_of(pid,pid),'w\\xffr')
+        self.assertEqual(proc.comm_of(os.getpid()),Path('/proc/self/comm').read_text().strip(),'a UTF-8 name unchanged')
+    def test_flake52_c_status_lines_of_a_process_whose_name_is_not_utf8(self):
+        pid=self.child()
+        lines=proc.status_lines(pid)
+        self.assertEqual(lines[0],'Name:\tw\\xffr')
+        self.assertTrue(any(x.startswith('Cpus_allowed_list:') for x in lines),lines[:4])
 
 if __name__=='__main__':unittest.main()

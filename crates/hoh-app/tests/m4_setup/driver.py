@@ -26,7 +26,7 @@ def read_json(path):
 
 
 def start_time(pid):
-    return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+    return Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[1].split()[19].decode('ascii')
 
 
 class Setup:

@@ -98,7 +98,7 @@ CONFIRM_SECONDS = 5.0  # how long terminate() waits for the kernel to report a c
 def proc_state(pid: int) -> str | None:
     """Process state letter from /proc (Z for a zombie), None when the process is gone."""
     try:
-        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+        return Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[1].split()[0].decode('ascii')
     except (OSError, IndexError):
         return None
 

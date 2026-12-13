@@ -31,7 +31,7 @@ import private
 from owned import Owned, all_ended
 import setup
 from fixture import disk
-from proc import now, sha256_file
+from proc import now, sha256_file, stat_fields
 
 PATHS = ('service', 'scope')
 LIST_UNITS_S = 30     # one `systemctl --user list-units` of the real manager (decision 10's record)
@@ -51,7 +51,7 @@ def real_state(exec_id: str) -> dict:
         if d.name.isdigit():
             try:
                 if b'__host' in (d / 'cmdline').read_bytes().split(b'\0'):
-                    hosts.append([int(d.name), (d / 'stat').read_text().rsplit(')', 1)[1].split()[19]])
+                    hosts.append([int(d.name), stat_fields(int(d.name))[19]])
             except (OSError, IndexError):
                 pass
     return {'units': {u: v for u, v in units.items() if exec_id not in u},

@@ -837,7 +837,7 @@ script,hold,lock,mode=sys.argv[1:];hold=Path(hold)
 assert ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0)==0,'PR_SET_CHILD_SUBREAPER failed'
 def stat(pid):
     try:
-        f=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+        f=Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')',1)[1].decode('ascii').split()
         return {'pid':pid,'state':f[0],'start':f[19],'pgid':int(f[2])}
     except (FileNotFoundError,ProcessLookupError):return None
 def same(r):
@@ -973,7 +973,7 @@ class AdapterLiveInterrupted(Harness):
     def process(pid):
         """Identity and group only; never read a process's environment."""
         try:
-            fields=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+            fields=Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')',1)[1].decode('ascii').split()
             return {'pid':pid,'ppid':int(fields[1]),'pgid':int(fields[2]),'start':fields[19]}
         except (OSError,ValueError):return None
     def same_process(self,record):

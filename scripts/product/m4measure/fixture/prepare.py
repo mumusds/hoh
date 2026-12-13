@@ -118,8 +118,8 @@ def check_scope(work: Path) -> dict:
         raise PrepareError(f'the scope cgroup {mine} is inode {st.st_dev}:{st.st_ino}, recorded '
                            f'{scope.get("dev")}:{scope.get("ino")}')
     try:
-        with open(f'/proc/{int(wrapper["pid"])}/stat') as f:
-            alive = f.read().rsplit(')', 1)[1].split()[19] == str(wrapper['start'])
+        with open(f'/proc/{int(wrapper["pid"])}/stat', 'rb') as f:
+            alive = f.read().rsplit(b')', 1)[1].split()[19].decode('ascii') == str(wrapper['start'])
     except (OSError, IndexError, ValueError, KeyError):
         alive = False
     if not alive:

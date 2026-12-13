@@ -20,7 +20,7 @@ import os, time
 from deadline import Deadline
 from pathlib import Path
 
-from proc import alive_as, cgroup_of as proc_cgroup_of
+from proc import alive_as, cgroup_of as proc_cgroup_of, stat_fields, status_lines
 
 CGROUP_ROOT = Path('/sys/fs/cgroup')
 UNREGISTERED_GRACE = 2.0
@@ -69,11 +69,11 @@ def scan(slice_cgroup: str) -> dict | None:
             members = []
         for pid in members:
             try:
-                stat = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-                status = Path(f'/proc/{pid}/status').read_text()
+                stat = stat_fields(pid)
+                status = status_lines(pid)
             except OSError:
                 continue  # ended between the read of cgroup.procs and its own
-            allowed = next((l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('Cpus_allowed_list:')), '')
+            allowed = next((l.split(':', 1)[1].strip() for l in status if l.startswith('Cpus_allowed_list:')), '')
             pids.append({'pid': pid, 'start': stat[19], 'cgroup': rel, 'cpus': allowed})
     return {'cgroups': cgroups, 'pids': pids}
 

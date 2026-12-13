@@ -51,7 +51,7 @@ import fcntl, json, os, re, struct, subprocess, time
 from pathlib import Path
 import lifecycle, owned
 from deadline import Deadline
-from proc import cgroup_of, lineage, start_time, stat_fields
+from proc import cgroup_of, comm_of, lineage, start_time, stat_fields
 
 PF_KTHREAD = 0x00200000
 MAX_GAP = 2.0
@@ -133,7 +133,7 @@ def manager_process(pid: int) -> dict:
     /proc/<pid>/exe (EACCES). A read that fails raises DeclaredError."""
     try:
         return {'start': start_time(pid), 'cgroup': cgroup_of(pid),
-                'comm': Path(f'/proc/{pid}/comm').read_text().strip(),
+                'comm': comm_of(pid),
                 'cmdline': Path(f'/proc/{pid}/cmdline').read_bytes().decode('utf-8', 'replace').split('\0')}
     except (OSError, ValueError, IndexError) as exc:
         raise DeclaredError(f'the user manager process {pid} cannot be read: {exc}') from None
@@ -465,7 +465,7 @@ def observe(window: dict, pid: int, start: str, cgroup: str, units: dict, seen: 
     descendant, child, lost, closing = bracket(pid, start, cgroup, units, runner, leaf)
     for tid, f in seen:
         try:
-            comm = Path(f'/proc/{pid}/task/{tid}/comm').read_text().strip()
+            comm = comm_of(pid, tid)
         except OSError:
             comm = '?'
         kthread = bool(int(f[6]) & PF_KTHREAD)

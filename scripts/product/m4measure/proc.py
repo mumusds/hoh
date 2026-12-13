@@ -9,10 +9,24 @@ def boot_id() -> str:
 
 
 def stat_fields(pid: int, tid: int | None = None) -> list[str]:
-    """The fields of /proc/<pid>/stat after the command name: index 0 is the state (field 3)."""
+    """The fields of /proc/<pid>/stat after the command name: index 0 is the state (field 3). Read as bytes: the name
+    is whatever the process called itself, not necessarily UTF-8 (FLAKE-52); the fields after its last ')' are ASCII."""
     path = f'/proc/{pid}/task/{tid}/stat' if tid is not None else f'/proc/{pid}/stat'
-    with open(path) as f:
-        return f.read().rsplit(')', 1)[1].split()
+    with open(path, 'rb') as f:
+        return f.read().rsplit(b')', 1)[1].decode('ascii').split()
+
+
+def comm_of(pid: int, tid: int | None = None) -> str:
+    """The kernel's name of a process (or of one of its tasks), as /proc/<pid>[/task/<tid>]/comm gives it; bytes that
+    are not UTF-8 kept as backslash escapes (FLAKE-52)."""
+    path = f'/proc/{pid}/task/{tid}/comm' if tid is not None else f'/proc/{pid}/comm'
+    return Path(path).read_bytes().decode('utf-8', 'backslashreplace').strip()
+
+
+def status_lines(pid: int) -> list[str]:
+    """The lines of /proc/<pid>/status; its Name line carries the process's own name unescaped, so bytes that are not
+    UTF-8 are kept as backslash escapes (FLAKE-52)."""
+    return Path(f'/proc/{pid}/status').read_bytes().decode('utf-8', 'backslashreplace').splitlines()
 
 
 def start_time(pid: int) -> str:

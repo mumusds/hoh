@@ -52,7 +52,7 @@ def stop_child(child, out: Path, name: str):
         os.killpg(child.pid, signal.SIGTERM)
         return
     try:
-        current = Path(f'/proc/{owner["pid"]}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+        current = Path(f'/proc/{owner["pid"]}/stat').read_bytes().rsplit(b') ', 1)[1].split()[19].decode('ascii')
         if current == owner['start']:
             os.kill(owner['pid'], signal.SIGTERM)
     except ProcessLookupError:
@@ -79,7 +79,7 @@ def invoke(argv, out: Path, name: str):
     print(f'{name}: starting (log {out / (name + ".log")})', flush=True)
     with (out / (name + '.log')).open('xb') as log:
         child = subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        kernel_start = Path(f'/proc/{child.pid}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+        kernel_start = Path(f'/proc/{child.pid}/stat').read_bytes().rsplit(b') ', 1)[1].split()[19].decode('ascii')
         write(out / (name + '.owner.json'), {'pid': child.pid, 'start': kernel_start, 'process_group': child.pid})
         previous = {}
         interrupted = []

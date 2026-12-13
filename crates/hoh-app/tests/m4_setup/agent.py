@@ -19,7 +19,7 @@ def record(name, value):
 
 
 def identity(pid):
-    fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    fields = Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[1].decode('ascii').split()
     return {'pid': pid, 'start_time': fields[19]}
 
 

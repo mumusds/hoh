@@ -67,7 +67,7 @@ DKILL_BOUND = 180  # dkill's work scope bound (--scope-max-s): every scope of th
 
 def alive(pid: int, start: str) -> bool:
     try:
-        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19] == start
+        return Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[1].split()[19].decode('ascii') == start
     except (OSError, IndexError):
         return False
 
@@ -133,7 +133,7 @@ def group_members(pgid: int) -> list:
         if not d.name.isdigit():
             continue
         try:
-            fields = (d / 'stat').read_text().rsplit(')', 1)[1].split()
+            fields = (d / 'stat').read_bytes().rsplit(b')', 1)[1].decode('ascii').split()
             if int(fields[2]) == pgid:
                 out.append({'pid': int(d.name), 'start': fields[19],
                             'argv': (d / 'cmdline').read_bytes().decode(errors='replace').split('\0')[:8]})
@@ -206,7 +206,7 @@ def real_state() -> dict:
         if d.name.isdigit():
             try:
                 if b'__host' in (d / 'cmdline').read_bytes().split(b'\0'):
-                    hosts.append([int(d.name), (d / 'stat').read_text().rsplit(')', 1)[1].split()[19]])
+                    hosts.append([int(d.name), (d / 'stat').read_bytes().rsplit(b')', 1)[1].split()[19].decode('ascii')])
             except OSError:
                 pass
     return {'units': units, 'hosts': hosts}
