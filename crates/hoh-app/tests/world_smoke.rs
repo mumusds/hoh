@@ -3694,6 +3694,13 @@ fn child_low21_r_406_world_processes_skip_this_process_working_in_the_world() ->
 /// `World::host_command_line` gives them), by pid and start time: SIGTERM, then SIGKILL to what is left once 10 s are
 /// out. Each command line is looked at again between two reads of the start time, the one the signal goes by
 /// (`world::bound_claim`, LOW21-R-101); the command line is compared as bytes (LOW21-R-200).
+///
+/// Its outcomes, closed (DC-LOW21-OUTCOMES C1), when dropped: each process listed with these exact bytes
+/// (`running_with`) whose command line read again (`recheck`) is these exact bytes too gets SIGTERM by that pid and start
+/// time; the guard waits, listing every 50 ms, until none is listed or [`world::STOP_DEADLINE`] (10 s) is out; then each
+/// one listed and claimed again gets SIGKILL. A process listed but not claimed (read again as other bytes, or gone) is
+/// never signalled. Nothing is reported (it runs in a destructor): a listing that fails counts as none, a signal that
+/// fails is not retried, and a process that ignores SIGTERM is SIGKILLed once the deadline is out.
 struct HostStopGuard {
     line: Vec<u8>,
     /// Reads a listed process's command line again for its claim: `/proc/<pid>/cmdline`, or a test's answers

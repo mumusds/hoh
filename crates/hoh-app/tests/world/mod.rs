@@ -2340,6 +2340,19 @@ impl World {
     /// Stop what the world's commands left running: its hosts (SIGTERM, SIGKILL after 10 s), then every other
     /// process of the world (SIGKILL). An in-process host is the test's to shut down before.
     ///
+    /// Its outcomes, closed (DC-LOW21-OUTCOMES C1); it returns nothing:
+    /// 1. SIGTERM, by pid and start time, to each of its hosts ([`World::hosts`]: `hoh __host <canonical project>` by the
+    ///    exact bytes) whose command line is those bytes again between two reads of its start time ([`bound_claim`]).
+    /// 2. It waits, listing its hosts every 50 ms, until none is left or [`STOP_DEADLINE`] (10 s from its SIGTERMs) is
+    ///    out.
+    /// 3. The SIGKILL rounds ([`kill_rounds`]): every process of the world left ([`World::processes`], a host that
+    ///    ignored its SIGTERM among them) gets SIGKILL by its pid and start time; at most 3 rounds 50 ms apart, ending at
+    ///    the first empty listing. A host that ignores SIGTERM is so SIGKILLed once the deadline is out; nothing is
+    ///    reported about it.
+    ///
+    /// A root or project that cannot be resolved, or a listing that fails, ends the stop where it happens and is recorded
+    /// on stderr (below); a signal that cannot be sent is not reported (its process gone, or not this user's).
+    ///
     /// A process is the world's only by a path component (LOW21-R-100): one of its NUL-separated argv elements is the
     /// world's root, as given or canonical, or starts with it followed by '/', or its cwd is that root or under it
     /// (compared by path component: a cwd in a world directory removed since reads `<dir> (deleted)` and is the
