@@ -425,6 +425,221 @@ fn m4t03s5_951_ui_writer_maintenance_statements_are_registered() {
     assert!(diagnose.contains("StmtId::LiveFailureProject"));
 }
 
+#[test]
+fn low20_r100_r101_guard_detects_match_cond_let_closure_field_rename_uppercase_and_live_mutants() {
+    let mut missed = Vec::new();
+    for (name, source) in [
+        (
+            "tuple_nested",
+            "fn tuple_nested(conn: &Connection, ok: bool) { let ((a,b),_) = ((0,conn),1); external::scan(b); }",
+        ),
+        (
+            "tuple_projection",
+            "fn tuple_projection(conn: &Connection, ok: bool) { let p = (conn, 0); let c = p.0; external::scan(c); }",
+        ),
+        (
+            "captured_closure",
+            "fn captured_closure(conn: &Connection, ok: bool) { let scan = || external::scan(conn); scan(); }",
+        ),
+        (
+            "closure_return",
+            "fn closure_return(conn: &Connection, ok: bool) { let pick = || conn; let c = pick(); external::scan(c); }",
+        ),
+        (
+            "field_projection",
+            "fn field_projection(conn: &Connection, ok: bool) { let w = Holder { db: conn }; external::scan(w.db); }",
+        ),
+        (
+            "field_rename",
+            "fn field_rename(conn: &Connection, ok: bool) { let w = Holder { db: conn }; let Holder { db: c } = w; external::scan(c); }",
+        ),
+        (
+            "method_chain",
+            "fn method_chain(conn: &Connection, ok: bool) { let c = [conn].first().copied().unwrap(); external::scan(c); }",
+        ),
+        (
+            "method_tx",
+            "fn method_tx(conn: &Connection, ok: bool) { let tx = conn.unchecked_transaction().unwrap(); external::scan(&tx); }",
+        ),
+        (
+            "shadow_alias",
+            "fn shadow_alias(conn: &Connection, ok: bool) { let c = 1; let c = &*conn; external::scan(c); }",
+        ),
+        (
+            "if_let_ctor",
+            "fn if_let_ctor(conn: &Connection, ok: bool) { if let Some(c) = Some(conn) { external::scan(c); } }",
+        ),
+        (
+            "if_let_slice",
+            "fn if_let_slice(conn: &Connection, ok: bool) { if let Some(c) = [conn].first().copied() { external::scan(c); } }",
+        ),
+        (
+            "if_let_pair",
+            "fn if_let_pair(conn: &Connection, ok: bool) { if let (true,c) = (ok,conn) { external::scan(c); } }",
+        ),
+        (
+            "match_bare",
+            "fn match_bare(conn: &Connection, ok: bool) { match conn { c => external::scan(c) } }",
+        ),
+        (
+            "match_pair",
+            "fn match_pair(conn: &Connection, ok: bool) { match (conn, ok) { (c,true) => external::scan(c), _=>{} } }",
+        ),
+        (
+            "match_parentheses",
+            "fn match_parentheses(conn: &Connection, ok: bool) { match (conn) { c => external::scan(c) } }",
+        ),
+        (
+            "reborrow",
+            "fn reborrow(conn: &Connection, ok: bool) { let c = &&(&*conn); external::scan(&**c); }",
+        ),
+        (
+            "macro_nested",
+            "fn macro_nested(conn: &Connection, ok: bool) { let alias = conn; escaped!{pass(&*alias)}; }",
+        ),
+        (
+            "keyword_return",
+            "fn keyword_return(conn: &Connection, ok: bool) { fn pick(db:&Connection)->&Connection { return (db); } external::scan(pick(conn)); }",
+        ),
+        (
+            "uppercase_let",
+            "fn uppercase_let(conn: &Connection, ok: bool) { let Alias = conn; external::scan(Alias); }",
+        ),
+        (
+            "local_alias",
+            "fn local_alias(conn: &Connection, ok: bool) { fn pick(db:&Connection)->&Connection { db } let c = pick(conn); external::scan(c); }",
+        ),
+        (
+            "nested_block",
+            "fn nested_block(conn: &Connection, ok: bool) { let outer = {let inner = &*conn; inner}; external::scan(outer); }",
+        ),
+    ] {
+        if !unregistered(source) {
+            missed.push(name);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "LOW20-R-100/R-101 guard missed escapes: {missed:?}"
+    );
+
+    // Reviewer live mutant canary 1 (LOW20-R-100): input_page::query_in_tx running an unregistered
+    // super::user_version read through a match-tuple escape.
+    let input_page_mutant = include_str!("../../input_page.rs").replacen(
+        "let mut stats = QueryStats::default();",
+        "let mut stats = QueryStats::default();\n    match (conn, limit) {\n        (review_db, 1..) => {\n            let _ = super::user_version(review_db)?;\n        }\n        _ => {}\n    }",
+        1,
+    );
+    assert!(
+        unregistered(&input_page_mutant),
+        "LOW20-R-100 canary: input_page::query_in_tx match-tuple escape to super::user_version must be rejected"
+    );
+
+    // Reviewer live mutant canary 2 (LOW20-R-101): insert_live running an extra pragma through
+    // a capitalised `let Alias = conn;` alias.
+    let insert_live_mutant = include_str!("../../ui.rs").replacen(
+        "if active.index_ready {",
+        "if active.index_ready {\n        let Alias = conn;\n        let _ver: i64 = Alias.pragma_query_value(None, \"user_version\", |r| r.get(0)).map_err(sqlite_error)?;",
+        1,
+    );
+    let live_slice = insert_live_mutant
+        .split("fn insert_live(")
+        .nth(1)
+        .expect("insert_live")
+        .split("pub(super) fn index_event(")
+        .next()
+        .expect("index_event");
+    assert!(
+        unregistered(&format!("fn insert_live({live_slice}")),
+        "LOW20-R-101 canary: insert_live capitalised `let Alias = conn` pragma_query_value must be rejected"
+    );
+
+    // Narrowing preserved: typed `&dyn RouteReads` and unrelated call results are not flagged.
+    for clean in [
+        "fn clean_result(conn: &Connection, ok: bool) { let ok = conn.is_autocommit(); external::record(ok); }",
+        "fn clean_local(conn: &Connection, ok: bool) { fn inspect(c:&Connection)->bool { c.is_autocommit() } let n = inspect(conn); external::record(n); }",
+        "fn clean_route_reads(conn: &Connection) { let r: &dyn RouteReads = conn; let _ = r.registered(StmtId::Watermark); }",
+    ] {
+        assert!(
+            !unregistered(clean),
+            "LOW20-R-100/R-101 narrowing regression on clean source: {clean}"
+        );
+    }
+}
+
+#[test]
+fn low20_r103_cfg_test_erasure_handles_array_semicolon_and_nested_block_comments() -> R {
+    for (name, sample) in [
+        (
+            "test_array",
+            "#[cfg(test)] fn t(data: [u8; 4]) { let _ = StmtId::RunSpec; }\n",
+        ),
+        (
+            "nested_comment",
+            "/* outer /* inner */ StmtId::RunSpec */\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let crates = crate::source_tree::write_tree(
+            dir.path(),
+            &[
+                ("hoh-core/src/lib.rs", "pub mod persistence;\n"),
+                ("hoh-core/src/persistence/mod.rs", "pub mod sample;\n"),
+                ("hoh-core/src/persistence/sample.rs", sample),
+            ],
+        )?;
+        let prod = production_text(&crates.join("hoh-core/src/persistence"))?;
+        let missing = unreferenced(&prod);
+        assert!(
+            missing.contains(&StmtId::RunSpec),
+            "LOW20-R-103 ({name}): must not count as a production reference to StmtId::RunSpec; prod={prod:?}"
+        );
+    }
+    Ok(())
+}
+
+fn has_holes_outside_backfill(ui_source: &str) -> bool {
+    let code = call_chain::without_test_items(&call_chain::code_only(ui_source));
+    let call_re = regex::Regex::new(r"\bhas_holes\s*\(").unwrap();
+    let backfill_start = code
+        .find("pub(super) fn backfill(")
+        .expect("backfill definition in ui.rs");
+    let backfill_end = code
+        .find("fn begin_new_generation(")
+        .expect("begin_new_generation in ui.rs");
+    for m in call_re.find_iter(&code) {
+        let before = code[..m.start()].trim_end();
+        if before.ends_with("fn")
+            && !before[..before.len() - 2]
+                .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        if !(backfill_start..backfill_end).contains(&m.start()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn low20_r105_has_holes_is_called_only_from_backfill() {
+    let ui_src = include_str!("../../ui.rs");
+    assert!(
+        !has_holes_outside_backfill(ui_src),
+        "LOW20-R-105: has_holes() must only be called from backfill()"
+    );
+    let mutant = ui_src.replacen(
+        "if active.index_ready {",
+        "if active.index_ready {\n        let _ = has_holes(conn, active.generation, active.indexed_through)?;",
+        1,
+    );
+    assert!(
+        has_holes_outside_backfill(&mutant),
+        "LOW20-R-105 canary: wiring has_holes() into insert_live() must be flagged"
+    );
+}
+
 /// The classifier's product files under `dir` except query_sql and except a directory with no module file: the set
 /// [`production_files`] is specified to read, computed here without calling it.
 fn classified_except_query_sql(

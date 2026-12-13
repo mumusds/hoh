@@ -1768,3 +1768,164 @@ fn m4t03s5_804_missing_boundary_on_ready_caught_up_generation_does_not_rebuild()
     assert_eq!(diag_after, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn low20_r102_failed_hole_repair_on_ready_generation_keeps_error_in_watch() -> R {
+    use super::super::FaultHooks;
+    use super::super::selftest;
+    use super::super::{Commit, Intent, NewEvent, Options, Store};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct FailBackfill {
+        in_backfill: AtomicBool,
+        fail: AtomicBool,
+    }
+    impl FaultHooks for FailBackfill {
+        fn before_job(&self, job: &'static str) {
+            self.in_backfill
+                .store(job == "UiBackfill", Ordering::SeqCst);
+        }
+        fn before_commit(&self) -> Result<(), PersistError> {
+            if self.in_backfill.load(Ordering::SeqCst) && self.fail.load(Ordering::SeqCst) {
+                return Err(PersistError::Storage(
+                    "injected backfill failure 801".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".hoh/state.db");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let hooks = Arc::new(FailBackfill {
+        in_backfill: AtomicBool::new(false),
+        fail: AtomicBool::new(false),
+    });
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            faults: hooks.clone(),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    store.ensure_project("p", "/repo").await?;
+    store
+        .commit(Commit {
+            events: vec![NewEvent {
+                intent: Intent::Record,
+                project_id: "p".into(),
+                run_id: None,
+                event_id: "low20-r102/seed".into(),
+                kind: crate::kinds::ProducedEventKind::RunnerDiagnostic,
+                payload: json!({"reason": "seed"}),
+            }],
+            ..Commit::default()
+        })
+        .await?;
+    let ready = store.ui_backfill().await?;
+    assert!(ready.index_ready);
+    assert_eq!(ready.generation, 1);
+
+    // Introduce a hole in the ready generation so the next backfill must repair it.
+    {
+        let raw = Connection::open(&path)?;
+        let deleted = raw.execute(
+            "DELETE FROM ui_event_index WHERE generation = ?1 AND seq = ?2",
+            params![ready.generation, ready.indexed_through],
+        )?;
+        assert_eq!(deleted, 1);
+        assert!(has_holes(&raw, ready.generation, ready.indexed_through)?);
+    }
+
+    hooks.fail.store(true, Ordering::SeqCst);
+    let err = store
+        .ui_backfill()
+        .await
+        .expect_err("injected backfill failure must return Err");
+    assert!(err.to_string().contains("injected backfill failure 801"));
+
+    let watched = store.ui_index_changes().borrow().clone();
+    assert!(
+        watched.is_err(),
+        "LOW20-R-102: failed hole-repair commit on an already ready generation must keep its error in ui_index_changes(), got {watched:?}"
+    );
+    // Host supervisor next-round condition: Err(_) means needs_work is true.
+    let needs_work = match &watched {
+        Ok(s) => !s.index_ready || s.indexed_through < s.target_watermark,
+        Err(_) => true,
+    };
+    assert!(
+        needs_work,
+        "LOW20-R-102: Host supervisor must still see needs_work=true after failed repair"
+    );
+
+    // Clearing the fault and retrying backfill repairs into generation 2 and publishes Ok(ready).
+    hooks.fail.store(false, Ordering::SeqCst);
+    let mut repaired = store.ui_backfill().await?;
+    for _ in 0..4 {
+        if repaired.index_ready {
+            break;
+        }
+        repaired = store.ui_backfill().await?;
+    }
+    assert!(repaired.index_ready);
+    assert!(repaired.generation > ready.generation);
+    assert_eq!(store.ui_index_changes().borrow().clone(), Ok(repaired));
+
+    let ended = store.writer_ended();
+    drop(store);
+    assert!(ended.await);
+    Ok(())
+}
+
+#[test]
+fn low20_r104_damaged_derived_close_seq_with_authoritative_close_rebuilds() -> R {
+    let mut conn = db()?;
+    conn.execute_batch("INSERT INTO iterations VALUES('round-1','r',1)")?;
+    append(&conn, "task.started", json!({"task_id": "p"}))?;
+    let close = append(&conn, "iteration.completed", json!({"iteration": 1}))?;
+    let prev = status(&conn)?;
+    assert!(prev.index_ready);
+    assert_eq!(prev.indexed_through, close);
+    assert!(missing_boundary(&conn, prev.generation)?.is_none());
+
+    // Simulate a damaged derived close_seq while the authoritative iteration.completed event
+    // remains intact and there are no index holes.
+    assert_eq!(
+        conn.execute(
+            "UPDATE ui_iteration_ranges SET close_seq = NULL WHERE generation = ?1 AND run_id = 'r' AND number = 1 AND close_seq = ?2",
+            params![prev.generation, close],
+        )?,
+        1
+    );
+    assert!(missing_boundary(&conn, prev.generation)?.is_some());
+    assert!(!has_holes(&conn, prev.generation, prev.indexed_through)?);
+
+    let mut s = prev.clone();
+    for _ in 1..=5 {
+        s = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+        if s.index_ready {
+            break;
+        }
+    }
+    assert!(
+        s.index_ready,
+        "LOW20-R-104: damaged derived close_seq with intact authoritative iteration.completed must be rebuilt, got {s:?}"
+    );
+    assert!(s.generation > prev.generation);
+    assert!(missing_boundary(&conn, s.generation)?.is_none());
+    let diag: i64 = conn.query_row(
+        "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.reason')='ui_missing_close'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        diag, 0,
+        "rebuilt derived boundary must not emit ui_missing_close"
+    );
+    Ok(())
+}
