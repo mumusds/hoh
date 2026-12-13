@@ -17,6 +17,26 @@ fn shown(client: &Client) -> R<String> {
     pty::snapshot(&client.pty.output(), S3A_ROWS, S3A_COLS)
 }
 
+/// open_s3a waits for A's title. Wait for its events too before taking a
+/// baseline (in particular the event count compared across /resume Esc).
+/// The last row carries run.last (app.rs:6694-6697), not the elapsed clock.
+fn open_attached(fixture: &Fixture, label: &str) -> R<Client> {
+    let mut client = fixture.open_s3a(label)?;
+    let last = fixture.world.query(&format!(
+        "SELECT max(seq) FROM events WHERE run_id={}",
+        quote(&fixture.run)
+    ))?;
+    let marker = format!(" - #{last} ");
+    pty::screen_until(&client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
+        screen
+            .lines()
+            .last()
+            .is_some_and(|line| line.contains("事件 ") && line.contains(&marker))
+    })?;
+    client.fence()?;
+    Ok(client)
+}
+
 fn stream_ok(client: &Client) -> R {
     stream::require(&client.pty.output())
 }
@@ -210,7 +230,7 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
         "SELECT state FROM runs WHERE run_id={}",
         quote(&fixture.run_b)
     );
-    let mut client = fixture.open_s3a("s3a-resume")?;
+    let mut client = open_attached(&fixture, "s3a-resume")?;
     client.send("甲".as_bytes())?;
     client.escaped()?;
     if client.draft()? != "甲" {
@@ -218,7 +238,8 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
     }
     let attached_status = shown(&client)?
         .lines()
-        .find(|line| line.contains("事件"))
+        .last()
+        .filter(|line| line.contains("事件"))
         .unwrap_or("")
         .trim()
         .to_owned();
