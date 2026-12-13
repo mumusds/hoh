@@ -1880,3 +1880,35 @@ fn t10s2b_fix2_proxy_a_chunk_framing_error_keeps_framing_error() -> R {
     assert!(status.success(), "{status}");
     Ok(())
 }
+
+/// Q5 (fix 2b): the host refuses a repeated query key (crates/hoh-app/src/host/query.rs:54-75, `Duplicate`, after
+/// percent-decoding the key) while the proxy's decoded query keeps one value per key: the record names every repeated
+/// decoded key once, in the order it repeated, and an empty list when no key repeats.
+#[test]
+fn t10s2b_fix2b_proxy_records_the_repeated_query_keys() -> R {
+    let fake = Fake::start()?;
+    let proxy = Proxy::start(fake.project())?;
+    for target in [
+        "/v1/timeline?limit=5&after=0",
+        "/v1/runs/r1/events?limit=5&after=0&%6Cimit=200&limit=7",
+    ] {
+        let raw = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let body = read_all(request(fake.project(), raw.as_bytes())?)?;
+        assert!(body.ends_with(br#"{"ok":true}"#), "{target}");
+    }
+    let log = proxy.stop()?;
+    let r = requests(&log);
+    assert_eq!(r.len(), 2, "{log:?}");
+    let of = |path: &str| {
+        *r.iter()
+            .find(|r| r["path"] == path)
+            .unwrap_or_else(|| panic!("no record of {path}: {log:?}"))
+    };
+    assert_eq!(of("/v1/timeline")["query_repeated"], json!([]), "{log:?}");
+    assert_eq!(
+        of("/v1/runs/r1/events")["query_repeated"],
+        json!(["limit"]),
+        "{log:?}"
+    );
+    Ok(())
+}
