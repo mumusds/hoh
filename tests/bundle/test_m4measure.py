@@ -132,11 +132,13 @@ class Facility(unittest.TestCase):
         from unittest import mock
         fd=os.open(self.ls.registry,os.O_RDWR|os.O_CREAT|os.O_CLOEXEC,0o644);self.addCleanup(os.close,fd)
         fcntl.flock(fd,fcntl.LOCK_EX)
-        t=time.monotonic()
-        with self.assertRaises(locks.RegistryBusy) as c:locks.check_facility(self.ls,deadline=time.monotonic()+0.3)
-        self.assertLess(time.monotonic()-t,2.0);self.assertIsInstance(c.exception,locks.FacilityError)
+        start=time.monotonic();deadline=start+0.3
+        with self.assertRaises(locks.RegistryBusy) as c:locks.check_facility(self.ls,deadline=deadline)
+        self.assertLess(time.monotonic()-start,2.0);self.assertIsInstance(c.exception,locks.FacilityError)
         rec=c.exception.records[0];self.assertEqual((rec['lock'],rec['acquired_mono']),('registry',None))
-        self.assertGreaterEqual(rec['waited_s'],0.3)
+        # FLAKE-57: the caller's own clock. locks.py:164 stamps requested_mono after inspect_facility, so waited_s
+        # can sit under the budget this caller already chose. The bound stays 0.3.
+        self.assertGreaterEqual(time.monotonic()-start,0.3)
         with mock.patch.object(locks,'REGISTRY_WAIT',0.3):
             t=time.monotonic()
             with self.assertRaises(locks.RegistryBusy):locks.check_facility(self.ls)
@@ -163,7 +165,8 @@ class Facility(unittest.TestCase):
                 locks.check_facility(self.ls,deadline=deadline)
         self.assertLess(time.monotonic()-start,2.0);self.assertIsInstance(c.exception,locks.FacilityError)
         rec=c.exception.records[0];self.assertEqual((rec['lock'],rec['acquired_mono']),('registry',None))
-        self.assertGreaterEqual(rec['waited_s'],0.3)
+        self.assertGreaterEqual(time.monotonic()-start,0.3)
+        self.assertLess(rec['waited_s'],0.3)  # the injected inspect delay really shortened the function clock
 
 class Admission(unittest.TestCase):
     """Slot first, then the D4 lock, both within one wait budget (C1); a busy pair is MEASUREMENT_BUSY."""
@@ -568,6 +571,7 @@ class Exclusive(unittest.TestCase):
         ids=[(work['pid'],work['start'])]+[(int(f.read_text()),locks.start_time(int(f.read_text()))) for f in (member,desc)]
         self.addCleanup(self.kill_ids,ids)
         self.assertEqual(os.getsid(ids[2][0]),ids[2][0],'the descendant is in a session of its own')
+        self.work_scope_written(p)  # FLAKE-34: ready is visible before wrapper.py:542 writes work_scope
         os.kill(p.pid,signal.SIGKILL);p.wait();killed=time.monotonic()
         # M4T03A-212: what the SIGKILLed wrapper recorded before: its locks, the handoff and the work scope; no exit.
         rec=self.record();self.assertEqual([r['lock'] for r in rec['admission']],['slot','measure'])
@@ -582,25 +586,47 @@ class Exclusive(unittest.TestCase):
         self.assertIn('SIGTERM',rows['setsid-descendant']['signals']);self.assertEqual(rows['workload']['result'],'ended')
         self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
 
+    def work_scope_written(self, p, limit=30):
+        """wrapper.json has the work_scope key (wrapper.py:542, after gate.release).
+
+        One observation of the key. Callers still judge cgroup, the unit and runtime_max_s themselves."""
+        path=self.out/'wrapper.json'
+        end=time.monotonic()+limit
+        last=None
+        while True:
+            if p.poll() is not None:
+                self.fail(f'the wrapper ended before work_scope was written ({p.returncode}); last={last!r}')
+            try:
+                last=json.loads(path.read_text())
+            except (OSError, ValueError):
+                last=None
+            else:
+                if isinstance(last, dict) and 'work_scope' in last:
+                    return
+            self.assertLess(time.monotonic(), end, f'work_scope was not written within {limit} s; last={last!r}')
+            time.sleep(0.05)
+
     def _flake34_scope(self,exec_id):
         for name in (f'hoh-m4-work-{exec_id}.scope',f'hoh-m4-guardian-{exec_id}.service'):
             self.addCleanup(lambda name=name:subprocess.run(['systemctl','--user','stop',name],capture_output=True,text=True,timeout=20))
 
     def test_flake34_kill_before_the_work_scope_write(self):
         # FLAKE-34, the killed-wrapper read. wrapper.py:538 releases the workload, wrapper.py:542 then writes
-        # work_scope; the handoff at wrapper.py:452 has none. The old test SIGKILLs on the ready file and reads at once.
+        # work_scope; the handoff at wrapper.py:452 has none. The launch sleeps inside that write. Wait for the key,
+        # then SIGKILL and read once: admission, guardian identity, a real cgroup, and no exit yet.
         ready=self.dir/'ready';exec_id=f't{os.getpid()}-{time.monotonic_ns()}';self._flake34_scope(exec_id)
         p=self.wrap('bash','-c',f'echo ok > {ready}; sleep 600',extra=['--exec-id',exec_id,'--scope-max-s','30'],
                     wait=False,launch=_delay_work_scope_write(3))
         self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
         self.ready_files(ready,p=p)
+        self.work_scope_written(p)
         os.kill(p.pid,signal.SIGKILL);p.wait()
         rec=self.record();self.assertEqual([r['lock'] for r in rec['admission']],['slot','measure'])
         self.assertIn('identity',rec['guardian']);self.assertTrue(rec['work_scope']['cgroup']);self.assertNotIn('exit',rec)
 
     def test_flake34_read_before_the_work_scope_write(self):
         # FLAKE-34, the both-died read (the equality on unit and runtime_max_s). Same window: ready and the guardian
-        # manifest exist before wrapper.py:542, and the old test reads wrapper.json immediately.
+        # manifest exist before wrapper.py:542. The launch sleeps inside that write. Wait for the key, then read once.
         ready=self.dir/'ready';exec_id=f't{os.getpid()}-{time.monotonic_ns()}';self._flake34_scope(exec_id)
         p=self.wrap(sys.executable,'-c',f'open("{ready}","w").write("ok")\nimport time;time.sleep(600)\n',
                     extra=['--exec-id',exec_id,'--scope-max-s','4'],wait=False,launch=_delay_work_scope_write(3))
@@ -609,6 +635,7 @@ class Exclusive(unittest.TestCase):
         man=json.loads((self.out/'guardian/manifest.json').read_text())['manifest']
         scope=next(x for x in man['scopes'] if x['role']=='work')
         self.assertEqual(scope['name'],f'hoh-m4-work-{exec_id}.scope')
+        self.work_scope_written(p)  # FLAKE-34: the manifest names the scope before wrapper.py:542 writes it
         rec=self.record();self.assertEqual((rec['work_scope']['unit'],rec['work_scope']['runtime_max_s']),(scope['name'],4))
 
     def test_a_phase_leader_that_leaves_its_scope_populated_is_not_pass(self):
@@ -856,6 +883,7 @@ class Exclusive(unittest.TestCase):
         self.addCleanup(self.kill_ids,ids)
         scope=next(x for x in man['scopes'] if x['role']=='work')
         self.assertEqual(scope['name'],f'hoh-m4-work-{exec_id}.scope')
+        self.work_scope_written(p)  # FLAKE-34: the manifest names the scope before wrapper.py:542 writes it
         rec=self.record();self.assertEqual((rec['work_scope']['unit'],rec['work_scope']['runtime_max_s']),(scope['name'],4))
         sock=Path(os.environ.get('XDG_RUNTIME_DIR',f'/run/user/{os.getuid()}'),'hoh-m4',f'{exec_id}.sock')
         self.addCleanup(lambda:sock.unlink(missing_ok=True))  # nobody is left to remove it

@@ -2773,6 +2773,14 @@ class ReleaseSeams(unittest.TestCase):
             (r/'dir').mkdir()
             self.assertEqual(self.run_on(r/'dir').returncode,1)
 
+def _proc_state(stat):
+    """One read of a /proc/<pid>/stat path. ENOENT or ESRCH means that pid is gone."""
+    try:
+        data=stat.read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return data.rsplit(b')',1)[1].split()[0]
+
 class ProcessLifecycle(unittest.TestCase):
     def test_stdout_stderr_backpressure(self):
         with tempfile.TemporaryDirectory() as d:
@@ -2792,23 +2800,31 @@ class ProcessLifecycle(unittest.TestCase):
                 self.assertTrue(pidfile.exists(),'child did not reach ready marker')
                 pid=int(pidfile.read_text());terminate_group(proc,grace=.4)
                 stat=Path('/proc')/str(pid)/'stat';deadline=time.monotonic()+2
-                while stat.exists() and time.monotonic()<deadline:
-                    if stat.read_bytes().rsplit(b')',1)[1].split()[0]==b'Z':break
-                    time.sleep(.02)
-                if stat.exists():self.assertEqual(stat.read_bytes().rsplit(b')',1)[1].split()[0],b'Z','grandchild still running')
+                state=_proc_state(stat)
+                while state not in (b'Z',None) and time.monotonic()<deadline:
+                    time.sleep(.02);state=_proc_state(stat)
+                if state is not None:self.assertEqual(state,b'Z','grandchild still running')
             finally:
                 if proc.poll() is None:terminate_group(proc,grace=.2)
     def test_flake58_exists_then_read_races_the_reap(self):
-        # FLAKE-58: exists() then read_bytes() on /proc/<pid>/stat. A reap between them raises ProcessLookupError
-        # (ESRCH). Gone was already a pass when exists() was false. This stat says it exists and the read raises.
+        # FLAKE-58: one read. ProcessLookupError (ESRCH) and FileNotFoundError (ENOENT) are gone, which the old
+        # exists()==False path already passed. A state other than Z is still 'grandchild still running'.
         class Gone:
-            def exists(self):return True
             def read_bytes(self):raise ProcessLookupError(3,'No such process')
-        stat=Gone();deadline=time.monotonic()+2
-        while stat.exists() and time.monotonic()<deadline:
-            if stat.read_bytes().rsplit(b')',1)[1].split()[0]==b'Z':break
-            time.sleep(.02)
-        if stat.exists():self.assertEqual(stat.read_bytes().rsplit(b')',1)[1].split()[0],b'Z','grandchild still running')
+        class Missing:
+            def read_bytes(self):raise FileNotFoundError(2,'No such file or directory')
+        class Running:
+            def read_bytes(self):return b'1 (sleep) R 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+        class Denied:
+            def read_bytes(self):raise PermissionError(13,'Permission denied')
+        self.assertIsNone(_proc_state(Gone()))
+        self.assertIsNone(_proc_state(Missing()))
+        self.assertEqual(_proc_state(Running()),b'R')
+        with self.assertRaises(PermissionError):_proc_state(Denied())
+        state=_proc_state(Running())
+        with self.assertRaises(AssertionError) as c:
+            if state is not None:self.assertEqual(state,b'Z','grandchild still running')
+        self.assertIn('grandchild still running',str(c.exception))
     def test_path_traversal(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(ValueError):safe_path(Path(d),'../outside')
