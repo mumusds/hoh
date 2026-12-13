@@ -1,0 +1,492 @@
+//! Adversarial cache, reactivation and history ordering cases for CR-062.
+use super::*;
+use crate::tui::t10tx_tests::{Peer, reply};
+use crate::tui::{
+    Conn, feed, fold, pages, take_events,
+    tests::{screen, typed},
+};
+use serde_json::json;
+use std::time::{Duration, Instant};
+type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn app() -> R<(tempfile::TempDir, App)> {
+    let dir = tempfile::Builder::new().prefix("t10c-window-").tempdir()?;
+    let mut app = App::new("test".into(), History::load(dir.path())).with_global_root(None);
+    app.attach("R", "RUNNING");
+    Ok((dir, app))
+}
+
+fn message(seq: i64, text: &str) -> Value {
+    json!({"seq":seq,"run_id":"R","project_id":"P","kind":"public.message","event_id":format!("E{seq}"),
+        "payload":{"text":text,"block_id":format!("b{seq}"),"speaker":"system"}})
+}
+
+fn window(h: i64, events: Vec<Value>) -> feed::Window {
+    feed::Window {
+        events,
+        mode: None,
+        inputs: None,
+        snapshot: json!({"run_id":"R","state":"RUNNING","watermark":h,"projection":{"mode":"AUTO","ui":{}}}),
+    }
+}
+
+#[test]
+fn t10tx_resident_bytes_include_rows_folds_and_transient_replacement() -> R {
+    let (_dir, mut app) = app()?;
+    for seq in 1..=1150 {
+        let event = if seq % 11 == 0 {
+            json!({"seq":seq,"run_id":"R","project_id":"P","kind":"future.opaque","payload":{"summary":"字".repeat(16000)}})
+        } else {
+            message(seq, &"a".repeat(16384))
+        };
+        app.event(&event);
+        let run = app.run.as_ref().expect("attached");
+        let bytes = app
+            .messages
+            .iter()
+            .map(|r| r.text.capacity())
+            .sum::<usize>()
+            + run
+                .folded
+                .seqs
+                .values()
+                .map(|v| v.text.capacity())
+                .sum::<usize>()
+            + app.blocks.held().bytes;
+        assert!(
+            bytes <= 4 * 1024 * 1024,
+            "{seq}: rows + fold + blocks hold {bytes}"
+        );
+        assert!(run.folded.seqs.len() <= 1000);
+        assert!(
+            run.folded.seqs.contains_key(&seq),
+            "unknown or current event was skipped"
+        );
+        let (descriptors, bodies, metadata, parts) = app.transcript_high_water();
+        assert!(
+            descriptors <= 1000
+                && bodies >= bytes
+                && bodies <= 4 * 1024 * 1024
+                && metadata <= 8 * 1024 * 1024
+                && parts <= 1000
+        );
+    }
+    assert!(screen(&app, 130, 32).join("\n").contains("#1150"));
+    Ok(())
+}
+
+#[test]
+fn t10tx_paged_normalization_equals_replay_for_every_field() -> R {
+    let events=(1..=1153).map(|seq|{
+        let (kind,payload)=match seq%11 {
+            0=>("future.kind",json!({"summary":"a\u{1b}]8;;link\u{7}b"})),
+            1=>("run.mode_change_pending",json!({"to":"BUILD"})),
+            2=>("run.mode_changed",json!({"to":"BUILD"})),
+            3=>("input.rejected",json!({"input_id":format!("i{seq}"),"role":"qa","role_epoch":7,"boundary":"turn","reason":"denied"})),
+            4=>("decision.applied",json!({"decision_id":format!("d{seq}"),"kind":"cancel","basis":"basis"})),
+            5=>("run.cancelled",json!({"decision_id":format!("d{}",seq-1)})),
+            _=>return message(seq,&format!("visible-{seq}")),
+        };
+        json!({"run_id":"R","project_id":"P","event_id":format!("E{seq}"),"seq":seq,"kind":kind,"payload":payload})
+    }).collect::<Vec<_>>();
+    let truth = fold::fold_events(&events);
+    assert_eq!(truth.seqs.len(), events.len());
+    for capacity in [3, 7, 17, 1000] {
+        let (_dir, mut app) = app()?;
+        app.set_transcript_capacity(capacity);
+        let mut received = std::collections::BTreeMap::new();
+        let mut seed = 0x52acf30a9014u64;
+        let mut order = (0..events.len()).collect::<Vec<_>>();
+        for i in 1..order.len() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            order.swap(i, (seed as usize) % (i + 1));
+        }
+        for chunk in order.chunks(capacity.min(9)) {
+            let mut page = chunk.iter().map(|i| events[*i].clone()).collect::<Vec<_>>();
+            page.sort_by_key(|e| e["seq"].as_i64());
+            for _ in 0..2 {
+                app.history_page(&page);
+                let run = app.run.as_ref().expect("attached");
+                assert!(
+                    run.folded.seqs.len() <= capacity,
+                    "capacity {capacity} was exceeded"
+                );
+                for event in &page {
+                    let seq = event["seq"].as_i64().ok_or("seq")?;
+                    assert_eq!(
+                        run.folded.seqs.get(&seq),
+                        truth.seqs.get(&seq),
+                        "cap={capacity}, seq={seq}"
+                    );
+                    received.insert(seq, run.folded.seqs[&seq].clone());
+                }
+            }
+        }
+        assert_eq!(received, truth.seqs);
+    }
+    Ok(())
+}
+
+#[test]
+fn t10tx_one_block_many_parts_has_bounded_reference_state() -> R {
+    for segment in [false, true] {
+        let (_dir, mut app) = app()?;
+        for offset in 0..2301 {
+            let mut event = message(offset + 1, "x");
+            let payload = &mut event["payload"];
+            payload["block_id"] = json!("stream");
+            payload["first_offset"] = json!(offset);
+            if segment {
+                payload["text"] = Value::Null;
+                payload["refs"] = json!([{"artifact_id":format!("id-{offset}"),"bytes":1,"sha256":"a".repeat(64),"mime":"text/plain"}]);
+            }
+            app.event(&event);
+            if offset % 50 == 0 {
+                let pieces = app.blocks.piece_offsets("stream");
+                assert!(
+                    !pieces.is_empty() && pieces.len() <= 1000,
+                    "offset {offset}, {} refs",
+                    pieces.len()
+                );
+                assert!(pieces.contains(&(offset as u64)));
+            }
+        }
+        assert!(app.blocks.knows("stream"));
+    }
+    Ok(())
+}
+
+#[test]
+fn t10tx_noncontiguous_loaded_ranges_show_their_gap() -> R {
+    let (_dir, mut app) = app()?;
+    // Deliberately sparse Run: three committed Run rows, not 42 missing project seqs.
+    app.set_transcript_capacity(4);
+    for s in [4, 12, 40, 77] {
+        app.event(&message(s, &format!("m{s}")));
+    }
+    app.evict_transcript_seq(12);
+    app.evict_transcript_seq(40);
+    let text = screen(&app, 130, 26).join("\n");
+    let gap = text
+        .find("未载入 2 条")
+        .ok_or_else(|| format!("adjacent ranges: {text}"))?;
+    assert!(text.find("m4").is_some_and(|i| i < gap) && text.find("m77").is_some_and(|i| i > gap));
+    app.history_page(&[message(12, "m12"), message(40, "m40")]);
+    let text = screen(&app, 130, 26).join("\n");
+    assert!(!text.contains("未载入"));
+    for s in [4, 12, 40, 77] {
+        assert_eq!(text.matches(&format!("m{s} ")).count(), 1, "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn t10tx_status_snapshot_facts_survive_history_eviction() -> R {
+    let (_dir, mut app) = app()?;
+    app.set_transcript_capacity(3);
+    let mut w = window(9900, vec![message(50, "tail")]);
+    w.mode = Some(json!({"seq":3,"kind":"run.mode_change_pending","payload":{"to":"BUILD"}}));
+    app.install_window(w);
+    for s in [9901, 9905, 9907, 9913] {
+        app.event(&message(s, "current"));
+    }
+    app.mark_stream_up();
+    app.stream_caught_up(9999);
+    app.maybe_clear_stale();
+    let text = screen(&app, 160, 32).join("\n");
+    assert!(text.contains("AUTO") && text.contains("待 BUILD"), "{text}");
+    assert!(text.contains("已载入事件 3 · #9913"), "{text}");
+    assert!(!text.contains("事件 9999") && !text.contains("#9999"));
+    assert!(text.contains("已跟到 9999"), "{text}");
+    assert_eq!(app.run.as_ref().expect("attached").folded.seqs.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn t10tx_timeline_facts_bounded_while_view_closed() -> R {
+    let (_dir, mut app) = app()?;
+    for seq in 1..=3100 {
+        app.timeline_fact(&json!({"run_id":"R","seq":seq,"kind":"candidate.frozen",
+            "payload":{"candidate_id":format!("c{seq}"),"details":"d".repeat(1024)}}));
+    }
+    assert!(!app.timeline_active());
+    assert!(
+        app.timeline_fact_count() <= 1000,
+        "{} resident facts",
+        app.timeline_fact_count()
+    );
+    Ok(())
+}
+
+#[test]
+fn t10tx_evicted_anchor_refetches_original_identity_and_version() -> R {
+    let (_dir, mut app) = app()?;
+    let peer = Peer::new()?;
+    let old = message(10, "a界e\u{301}z");
+    app.install_window(window(40, vec![old.clone()]));
+    app.blocks.select("b10");
+    app.blocks.open();
+    typed(&mut app, "草稿");
+    app.evict_transcript_seq(10);
+    app.reset_blocks();
+    app.install_window(window(2011, vec![message(2011, "new-tail")]));
+    pages::poll(&mut app, &peer.conn);
+    let (mut socket, path) = peer.accept()?;
+    assert!(
+        path.starts_with("/v1/runs/R/events?")
+            && path.contains("after_seq=9")
+            && path.contains("before_seq=11"),
+        "anchor lost: {path}"
+    );
+    reply(
+        &mut socket,
+        200,
+        json!({"items":[old],"watermark":10,"next_cursor":null}),
+    )?;
+    let start = Instant::now();
+    while !app.blocks.knows("b10") {
+        pages::poll(&mut app, &peer.conn);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+    assert_eq!(app.blocks.anchored().as_deref(), Some("b10"));
+    assert_eq!(app.editor_text(), "草稿");
+    assert!(screen(&app, 120, 30).join("\n").contains("a界"));
+    Ok(())
+}
+
+#[test]
+fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window() -> R {
+    let (_dir, mut app) = app()?;
+    let peer = Peer::new()?;
+    let conn = Conn {
+        connection: peer.conn.connection.clone(),
+    };
+    let run = json!({"run_id":"R","state":"RUNNING","watermark":3010,"projection":{"mode":"AUTO","active_roles":["developer"],
+        "team":[{"agent":"claude","role":"developer","role_epoch":1,"session_id":"same"}],"ui":{}}});
+    let link = conn.bootstrap(&run, false);
+    let thread = std::thread::spawn(move || -> Result<bool, String> {
+        let mut lifecycle = false;
+        for _ in 0..10 {
+            let (mut s, path) = peer.accept().map_err(|e| e.to_string())?;
+            if path.starts_with("/v1/events?") {
+                return Ok(lifecycle);
+            }
+            assert!(path.contains("watermark=3010"), "not pinned: {path}");
+            let events = if path.contains("attempt.created") {
+                lifecycle = true;
+                assert!(path.contains("order=desc"));
+                vec![
+                    json!({"seq":4,"run_id":"R","kind":"attempt.moved","payload":{"attempt_id":"live","to":"RUNNING"}}),
+                    json!({"seq":3,"run_id":"R","kind":"attempt.created","payload":{"attempt_id":"live","task_id":"T","session_id":"same","state":"PREPARED"}}),
+                    json!({"seq":2,"run_id":"R","kind":"attempt.moved","payload":{"attempt_id":"old","to":"COMPLETED"}}),
+                    json!({"seq":1,"run_id":"R","kind":"attempt.created","payload":{"attempt_id":"old","session_id":"same","state":"PREPARED"}}),
+                ]
+            } else if path.contains("/timeline?") {
+                vec![
+                    json!({"seq":3,"event_id":"E3","kind":"attempt.created","level":"agent","role":"developer","role_epoch":1,
+                    "session_id":"same","attempt_id":"live","run_id":"R","block_id":"b3","summary":"live","refs":[]}),
+                ]
+            } else if path.contains("kinds=") {
+                vec![]
+            } else {
+                vec![message(3010, "tail")]
+            };
+            reply(
+                &mut s,
+                200,
+                json!({"items":events,"watermark":3010,"next_cursor":null}),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Err("lifecycle probe read through the history".into())
+    });
+    let did_probe = thread.join().map_err(|_| "peer panic")??;
+    take_events(&mut app, &link);
+    drop(link);
+    assert!(did_probe, "no attempt lifecycle query at snapshot H");
+    assert_eq!(app.members()[0].active_attempt.as_deref(), Some("live"));
+    for n in 1..1100 {
+        app.event(&json!({"run_id":"R","seq":3010+n,"kind":"attempt.ended","payload":{"attempt_id":format!("other-{n}")}}));
+    }
+    let member = app.members().into_iter().next().ok_or("member")?;
+    assert_eq!(member.active_attempt.as_deref(), Some("live"));
+    app.pin_focus(member);
+    let query = app.focus_query().ok_or("focus query")?;
+    assert_eq!(query.attempt_id.as_deref(), Some("live"));
+    assert!(app.run.as_ref().expect("attached").attempts.len() <= 1000);
+    Ok(())
+}
+
+#[test]
+fn t10tx_input_reactivation_fetches_its_own_covered_base() -> R {
+    use hoh_core::persistence::InputStateItem;
+    for capacity in [3, 7, 17, 1000] {
+        let (_dir, mut app) = app()?;
+        let peer = Peer::new()?;
+        let item = |id: &str, n: i64| -> InputStateItem {
+            serde_json::from_value(json!({
+                "input_id":id,"accept_seq":n,"last_seq":n,"kind":"REPLY","state":"QUEUED","role":"qa",
+                "role_epoch":3,"boundary":"turn","attempt_id":null,"rejection_reason":null,"rejection_source":null,
+                "accept_source":{"event_seq":n,"event_id":format!("e{n}"),"kind":"input.accepted"},
+                "state_source":{"event_seq":n,"event_id":format!("e{n}"),"kind":"input.queued"},"public_block_id":null
+            })).expect("item")
+        };
+        app.run
+            .as_mut()
+            .expect("attached")
+            .folded
+            .set_input_capacity_for_test(capacity);
+        app.seed_inputs(1, &[item("A", 1)]);
+        let ids = (0..capacity)
+            .map(|i| item(&format!("i-{i}"), i as i64 + 2))
+            .collect::<Vec<_>>();
+        for page in ids.chunks(100) {
+            app.seed_inputs(1100, page);
+        }
+        assert!(
+            !app.run
+                .as_ref()
+                .expect("attached")
+                .folded
+                .inputs
+                .contains_key("A")
+        );
+        app.event(&json!({"run_id":"R","event_id":"r","seq":1201,"kind":"input.rejected","payload":{"input_id":"A","to":"REJECTED","reason":"limit"}}));
+        let line = app
+            .input_texts()
+            .into_iter()
+            .find(|l| l.contains("输入 A "))
+            .ok_or("no input row")?;
+        assert!(
+            line.contains("更早状态载入中")
+                && line.contains("REJECTED")
+                && !line.contains("QUEUED"),
+            "{line}"
+        );
+        app.event(&message(1205, "another event"));
+        pages::poll(&mut app, &peer.conn);
+        let (mut socket, path) = peer.accept()?;
+        assert!(
+            path.starts_with("/v1/runs/R/inputs?")
+                && path.contains("input_id=A")
+                && path.contains("watermark=1205"),
+            "coverage must be the last applied seq: {path}"
+        );
+        let mut covered = serde_json::to_value(item("A", 1))?;
+        covered["last_seq"] = json!(1201);
+        covered["state"] = json!("REJECTED");
+        covered["rejection_reason"] = json!("limit");
+        covered["state_source"] = json!({"event_id":"r","event_seq":1201,"kind":"input.rejected"});
+        covered["rejection_source"] = covered["state_source"].clone();
+        reply(
+            &mut socket,
+            200,
+            json!({"items":[covered],"watermark":1205,"next_cursor":null}),
+        )?;
+        let start = Instant::now();
+        loop {
+            pages::poll(&mut app, &peer.conn);
+            if !app
+                .input_texts()
+                .iter()
+                .any(|l| l.contains("更早状态载入中"))
+            {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+        app.seed_inputs(1100, &[item("A", 1)]);
+        let store = &app.run.as_ref().expect("attached").folded;
+        let a = &store.inputs["A"];
+        assert_eq!(a.path, ["QUEUED", "REJECTED"]);
+        assert_eq!(a.role.as_deref(), Some("qa"));
+        assert_eq!(a.role_epoch, Some(3));
+        assert_eq!(a.boundary.as_deref(), Some("turn"));
+        assert_eq!(a.reason.as_deref(), Some("limit"));
+        assert_eq!(a.last_seq, 1201);
+        assert_eq!(store.input_stats("A"), (capacity, 0, Some(1205), Some("r")));
+    }
+    Ok(())
+}
+
+#[test]
+fn t10tx_workspace_focus_timeline_page_without_hidden_archives() -> R {
+    use crate::{
+        focus::{FocusQuery, load_focus},
+        timeline::{
+            TimelineQuery,
+            detail::{DetailQuery, load_detail},
+            load_timeline,
+        },
+    };
+    for view in ["Focus", "Timeline", "Detail"] {
+        let peer = Peer::new()?;
+        let host = peer.conn.host();
+        let work = std::thread::spawn(move || -> Result<(), String> {
+            match view {
+                "Focus" => {
+                    load_focus(
+                        &host,
+                        &FocusQuery::for_attempt("R", "developer", 1, "A", None),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                "Timeline" => {
+                    load_timeline(&host, &TimelineQuery::default()).map_err(|e| e.to_string())?;
+                }
+                _ => {
+                    load_detail(&host, &DetailQuery { run_id: "R".into() })?;
+                }
+            }
+            Ok(())
+        });
+        let mut paths = Vec::new();
+        for _ in 0..if view == "Detail" { 3 } else { 1 } {
+            let (mut socket, path) = peer.accept()?;
+            if path == "/v1/runs/R" {
+                reply(&mut socket, 200, json!({"run_id":"R","watermark":6200}))?;
+            } else {
+                let rows = if view == "Detail" {
+                    json!([{"issue_id":"I","evidence_id":"E"}])
+                } else {
+                    json!([{"seq":6200,"event_id":"e","kind":"public.message","level":"agent","role":"developer",
+                        "role_epoch":1,"attempt_id":"A","run_id":"R","block_id":"b","summary":"tail","refs":[]}])
+                };
+                reply(
+                    &mut socket,
+                    200,
+                    json!({"watermark":6200,"items":rows,"next_cursor":"older"}),
+                )?;
+            }
+            paths.push(path);
+        }
+        let begin = Instant::now();
+        while !work.is_finished() && begin.elapsed() < Duration::from_secs(3) {
+            assert!(
+                peer.listener.accept().is_err(),
+                "{view} followed a cursor without demand: {paths:?}"
+            );
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert!(work.is_finished(), "waiting for unsolicited page");
+        work.join().map_err(|_| "read panic")??;
+        assert!(
+            !paths.iter().any(|p| p.contains("cursor=")),
+            "{view} read all: {paths:?}"
+        );
+        if view != "Detail" {
+            assert!(
+                paths[0].contains("order=desc"),
+                "{view} did not seek: {paths:?}"
+            );
+        }
+        if view == "Focus" {
+            for key in ["attempt_id=A", "role=developer", "role_epoch=1"] {
+                assert!(paths[0].contains(key));
+            }
+        }
+    }
+    Ok(())
+}

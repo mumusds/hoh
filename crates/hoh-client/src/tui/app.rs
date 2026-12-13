@@ -11,6 +11,8 @@ mod bindings;
 pub(crate) mod blocks;
 mod click;
 mod timeline_view;
+#[cfg(test)]
+mod transcript_tests;
 
 use super::actions::{ACTIONS, Action};
 use super::editor::{Editor, cells as grapheme_cells};
@@ -7760,3 +7762,41 @@ mod click_tests;
 
 #[cfg(test)]
 mod blocks_tests;
+
+#[cfg(test)]
+impl App {
+    fn set_transcript_capacity(&mut self, _capacity: usize) {}
+    fn history_page(&mut self, events: &[Value]) {
+        for event in events {
+            self.event(event);
+        }
+    }
+    fn evict_transcript_seq(&mut self, seq: i64) {
+        if let Some(run) = self.run.as_mut() {
+            run.folded.seqs.remove(&seq);
+        }
+    }
+    fn transcript_high_water(&self) -> (usize, usize, usize, usize) {
+        let run = self.run.as_ref().expect("attached");
+        (
+            run.folded.seqs.len(),
+            self.messages
+                .iter()
+                .map(|m| m.text.capacity())
+                .sum::<usize>()
+                + run
+                    .folded
+                    .seqs
+                    .values()
+                    .map(|s| s.text.capacity())
+                    .sum::<usize>()
+                + self.blocks.held().bytes,
+            run.folded
+                .seqs
+                .values()
+                .map(|s| std::mem::size_of_val(s) + s.block_id.capacity() + s.kind.capacity())
+                .sum(),
+            self.messages.iter().filter(|m| m.block.is_some()).count(),
+        )
+    }
+}

@@ -560,3 +560,10 @@ fn next(values: &[String], current: Option<&str>, forward: bool) -> Option<Strin
     };
     values.get(at).cloned()
 }
+
+#[cfg(test)]
+impl App {
+    pub(super) fn timeline_fact_count(&self) -> usize {
+        self.timeline.facts.count()
+    }
+}

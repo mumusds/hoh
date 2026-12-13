@@ -209,6 +209,22 @@ fn trim_oldest(map: &mut BTreeMap<String, InputView>, limit: usize) -> usize {
     excess
 }
 
+#[cfg(test)]
+impl Projection {
+    pub(super) fn input_stats(&self, id: &str) -> (usize, usize, Option<i64>, Option<&str>) {
+        let facts = &self.input_facts[id];
+        (
+            self.input_facts.len(),
+            facts.deltas.len(),
+            facts.base.as_ref().map(|(h, _)| *h),
+            facts
+                .base
+                .as_ref()
+                .and_then(|(_, b)| b.rejection_source.as_ref().map(|s| s.event_id.as_str())),
+        )
+    }
+}
+
 impl Projection {
     /// Exercise the same store with small caps in model tests; production always uses 1000.
     #[cfg(test)]
