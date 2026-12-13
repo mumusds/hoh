@@ -317,6 +317,125 @@ fn pattern_idents(pattern: &str) -> Vec<String> {
         .collect()
 }
 
+/// Blank non-alias function/method calls inside a `let` initializer so values returned by unrelated
+/// calls (e.g. `let result = insert_live(conn, ...);` or `r.registered(...)`) do not taint the LHS
+/// as a `Connection` binding, while direct/container/block/tuple/conditional/macro/constructor
+/// aliases (`{ conn }`, `(conn, 0)`, `vec![conn]`, `Some(conn)`, `conn.deref()`,
+/// `conn.unchecked_transaction()?`) still propagate (M4T03S5-901).
+fn strip_non_alias_calls(expr: &str) -> String {
+    let mut current = expr.to_owned();
+    let calls = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:.]*)\s*\(").unwrap();
+    loop {
+        let found = calls.captures_iter(&current).find_map(|c| {
+            let name = &c[1];
+            let m = c.get(0).unwrap();
+            let before_ok = m.start() == 0
+                || !current[..m.start()]
+                    .ends_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_');
+            if !before_ok {
+                return None;
+            }
+            let last_seg = name.rsplit([':', '.']).next().unwrap_or(name);
+            let is_lowercase_call = last_seg
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_');
+            let keeps_connection = matches!(
+                last_seg,
+                "deref"
+                    | "deref_mut"
+                    | "unchecked_transaction"
+                    | "as_ref"
+                    | "as_mut"
+                    | "borrow"
+                    | "borrow_mut"
+                    | "clone"
+            );
+            if is_lowercase_call && !keeps_connection {
+                let open = m.end() - 1;
+                Some((m.start(), matching_delim(&current, open, '(', ')')))
+            } else {
+                None
+            }
+        });
+        if let Some((start, end)) = found {
+            current.replace_range(start..end, " _ ");
+        } else {
+            return current;
+        }
+    }
+}
+
+/// Extract statement-level `let <pat> = <rhs>;` pairs from `code_only` source, skipping
+/// `if let` / `while let` / `&& let` conditions and tracking balanced delimiters in both
+/// pattern and RHS (M4T03S5-901).
+fn let_statements(code: &str) -> Vec<(&str, &str)> {
+    let kw = regex::Regex::new(r"\blet\b").unwrap();
+    let mut out = Vec::new();
+    for m in kw.find_iter(code) {
+        let before = code[..m.start()].trim_end();
+        let is_cond_let = before.ends_with("&&")
+            || ["if", "while"].iter().any(|word| {
+                before.ends_with(word)
+                    && !before[..before.len() - word.len()]
+                        .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            });
+        if is_cond_let {
+            continue;
+        }
+        let rest_start = m.end();
+        let mut depth = 0usize;
+        let mut eq_pos = None;
+        for (offset, ch) in code[rest_start..].char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ';' if depth == 0 => break,
+                '=' if depth == 0 => {
+                    let after_eq = &code[rest_start + offset + 1..];
+                    if !after_eq.starts_with('=') && !after_eq.starts_with('>') {
+                        eq_pos = Some(rest_start + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(eq_pos) = eq_pos else {
+            continue;
+        };
+        let pat = code[rest_start..eq_pos].trim();
+        let rhs_start = eq_pos + 1;
+        let mut depth = 0usize;
+        let mut semi_pos = None;
+        for (offset, ch) in code[rhs_start..].char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ';' if depth == 0 => {
+                    semi_pos = Some(rhs_start + offset);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(semi_pos) = semi_pos {
+            out.push((pat, code[rhs_start..semi_pos].trim()));
+        }
+    }
+    out
+}
+
 /// Every binding of `source` with what it holds: a parameter or a typed `let` of either type, and an untyped `let`
 /// alias (including block, tuple, container, or destructuring initializers, M4T03S5-901). A name bound as both kinds
 /// keeps both, and is held to what both allow.
@@ -324,7 +443,6 @@ fn bindings(
     source: &str,
 ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<Binding>> {
     let code = call_chain::code_only(source);
-    let local = local_route_fns(&code);
     let parameters =
         regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&(?:mut\s+)?(?:rusqlite::)?Connection")
             .unwrap();
@@ -340,12 +458,16 @@ fn bindings(
             out.entry(c[1].to_owned()).or_default().insert(kind);
         }
     }
-    let aliases = regex::Regex::new(r"\blet\s+([^=;]+?)\s*=\s*([^;]+);").unwrap();
+    let stmts = let_statements(&code);
     loop {
         let before: usize = out.values().map(std::collections::BTreeSet::len).sum();
-        for c in aliases.captures_iter(&code) {
-            let pat = c[1].trim();
-            let rhs = strip_allowed_non_tx_calls(c[2].trim(), &local);
+        for &(pat, raw_rhs) in &stmts {
+            // An explicitly typed `let r: &dyn RouteReads = conn;` narrows `&Connection` to a
+            // `RouteReads` handle (TS1-R-200) and must not inherit `Binding::Connection`.
+            if route.is_match(pat) {
+                continue;
+            }
+            let rhs = strip_non_alias_calls(raw_rhs);
             let mut matched_kinds = std::collections::BTreeSet::new();
             for (existing, kinds) in &out {
                 if contains_ident(&rhs, existing) {
@@ -472,6 +594,12 @@ fn connection_escapes(source: &str) -> bool {
     let calls = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:.]*)\s*\(").unwrap();
     for c in calls.captures_iter(&code) {
         let name = &c[1];
+        if matches!(
+            name,
+            "let" | "if" | "while" | "match" | "for" | "return" | "in" | "else"
+        ) {
+            continue;
+        }
         let begin = c.get(0).unwrap().end();
         let mut nesting = 0;
         let mut start = begin;

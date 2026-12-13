@@ -1104,6 +1104,10 @@ fn rev3_event_multiset(expect: &Expect) -> std::collections::BTreeMap<String, u6
             // Screen reads the end's event_id, then refuses it: no count change, no apply.
             frame(&mut m, true, false);
             bump(&mut m, "BackfillSourceAt", 1);
+            // M4T03S5-951: `ui::diagnose` (`crates/hoh-core/src/persistence/ui.rs:817`) checks whether the diagnostic already exists via registered `StmtId::SourceEventById`.
+            bump(&mut m, "SourceEventById", 1);
+            // M4T03S5-951: `ui::diagnose` (`crates/hoh-core/src/persistence/ui.rs:823`) looks up the source event's project via registered `StmtId::LiveFailureProject`.
+            bump(&mut m, "LiveFailureProject", 1);
             // `diagnose` writes one runner.diagnostic (run_id NULL), indexed in the same transaction.
             frame(&mut m, false, true);
             return m;

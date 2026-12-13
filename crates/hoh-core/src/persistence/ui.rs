@@ -499,33 +499,6 @@ fn activate(conn: &Connection, generation: i64, watermark: i64) -> Result<(), Pe
     exact_one(changed, "GenerationReady")
 }
 
-/// One-shot startup integrity hole check (M4T03S5-805):
-///
-/// - **When it runs**: once per Host startup on the single `hoh-db-writer` thread (when the index
-///   worker's initial `first = true` probe calls `ui_backfill()` on an already-ready generation),
-///   and on direct `Store::ui_backfill()` calls; never on live event commits or HTTP reads.
-/// - **Exact cost**: read-only (no write lock or command hook consumed), scanning `events.seq <=
-///   indexed_through` in PK order and probing `ui_event_index(generation, seq)` for each row —
-///   `O(N)` in `indexed_through` (short-circuiting on the first missing row; visiting all `N` rows
-///   on a healthy store). Coupled with `missing_boundary` (`O(|iterations|)`), this one-shot read
-///   runs on the writer thread during startup and is not O(1)-bounded at 1M events.
-/// - **What is covered**: detects any missing `ui_event_index` row for `seq <= indexed_through`
-///   and (with `missing_boundary`) any closed `iterations` row missing its `ui_iteration_ranges`
-///   close; **not covered**: column-level corruption of existing derived rows (requires explicit
-///   rebuild).
-fn has_holes(
-    conn: &Connection,
-    generation: i64,
-    indexed_through: i64,
-) -> Result<bool, PersistError> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events e LEFT JOIN ui_event_index i ON i.seq=e.seq AND i.generation=?1 WHERE e.seq<=?2 AND i.seq IS NULL)",
-        params![generation, indexed_through],
-        |r| r.get(0),
-    )
-    .map_err(sqlite_error)
-}
-
 pub(super) fn backfill(
     conn: &mut Connection,
     ctx: &super::writer::Ctx<'_>,
@@ -659,6 +632,33 @@ pub(super) fn debug_rebuild(
         }
     }
     Ok(state)
+}
+
+/// One-shot startup integrity hole check (M4T03S5-805):
+///
+/// - **When it runs**: once per Host startup on the single `hoh-db-writer` thread (when the index
+///   worker's initial `first = true` probe calls `ui_backfill()` on an already-ready generation),
+///   and on direct `Store::ui_backfill()` calls; never on live event commits or HTTP reads.
+/// - **Exact cost**: read-only (no write lock or command hook consumed), scanning `events.seq <=
+///   indexed_through` in PK order and probing `ui_event_index(generation, seq)` for each row —
+///   `O(N)` in `indexed_through` (short-circuiting on the first missing row; visiting all `N` rows
+///   on a healthy store). Coupled with `missing_boundary` (`O(|iterations|)`), this one-shot read
+///   runs on the writer thread during startup and is not O(1)-bounded at 1M events.
+/// - **What is covered**: detects any missing `ui_event_index` row for `seq <= indexed_through`
+///   and (with `missing_boundary`) any closed `iterations` row missing its `ui_iteration_ranges`
+///   close; **not covered**: column-level corruption of existing derived rows (requires explicit
+///   rebuild).
+fn has_holes(
+    conn: &Connection,
+    generation: i64,
+    indexed_through: i64,
+) -> Result<bool, PersistError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events e LEFT JOIN ui_event_index i ON i.seq=e.seq AND i.generation=?1 WHERE e.seq<=?2 AND i.seq IS NULL)",
+        params![generation, indexed_through],
+        |r| r.get(0),
+    )
+    .map_err(sqlite_error)
 }
 
 // Engineering rows are only a corruption check, never the source of an event's membership.
