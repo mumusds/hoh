@@ -122,3 +122,12 @@ accounted delay covers the whole hold. A second named test,
 (`delay.0 >= 20ms`, rc 101); both tests pass on the fix, 50 of 50 runs each. Checks: fmt, clippy (hoh-agents, all
 targets) and the runs in `.hoh-dev/m4t05/flake59/`; bundle and pre-pr on the commit. Review of the fix commit:
 a non-Claude reviewer (the fix is lead-written).
+
+Review (Grok, TSA-F59-R-100..149, `.hoh-dev/m4t05/flake59-review-grok-evidence/`): PASS, no findings. It confirmed the
+chain against tokio-macros 2.7.2 (`#[tokio::test]` is current-thread) and tokio 1.53.3 (`Sleep` fixes its deadline when
+created; a spawned task is first polled after the test yields) and the product's accounting (`since` written under the
+same lock as the first holder, added on the last drop). Every original assertion keeps its strength and `delay >= held`
+cannot fail spuriously. Mutants: the old ordering under the stall, `Drop` adding nothing, `Drop` adding a fixed 25 ms
+(only `delay >= held` catches it) and the guard dropped before the await are each killed; `since` rewritten on every
+`blocked()` call survives (one holder only) and goes to the M4 low backlog as a two-holder test. Runs: each named test 50
+of 50; `cargo test -p hoh-agents --lib` 465 passed. Pre-pr on the fix commit: all ok.
