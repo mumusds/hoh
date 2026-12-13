@@ -1013,6 +1013,33 @@ pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off(
     walk.finish(Part::Blocks)
 }
 
+fn timeline_observable(screen: &str) -> String {
+    screen.to_owned()
+}
+
+#[test]
+fn test_016_01_timeline_clock_tick_is_not_a_key_effect() {
+    let mut frame = [""; S3A_ROWS as usize];
+    frame[0] = "布局 单区 | HoH";
+    frame[1] = "Timeline Project - #59";
+    frame[2] = "p Project - i Iteration - a Agent";
+    frame[3] = "锚 event:project:1:0/0";
+    frame[27] = "  #59 decision.applied decision.applied";
+    frame[28] = " BUILD | implement | 0/1 accepted";
+    frame[29] = " blocked=0 open=0 reopened=0 | H66 | elapsed 3s";
+    frame[30] = "> 甲";
+    frame[31] = " BUILD | 事件 40 - #66";
+    let before = timeline_observable(&frame.join("\n"));
+    frame[29] = " blocked=0 open=0 reopened=0 | H66 | elapsed 4s";
+    assert_eq!(
+        before,
+        timeline_observable(&frame.join("\n")),
+        "a clock tick alone counted as a Timeline key effect"
+    );
+    frame[3] = "锚 event:project:59:0/0";
+    assert_ne!(before, timeline_observable(&frame.join("\n")));
+}
+
 /// The Timeline view: the `timeline` action and the view's own fixed keys (lead ruling Q3; `timeline_key`, T06's
 /// view-local table outside the registry), each key a UI record. Keys whose effect needs data this fixture does not
 /// have (a second iteration for `[`/`]`, a body longer than the screen for PageUp/PageDown, a pending read for `R`)
@@ -1029,7 +1056,18 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
         &is_true,
         &[],
     )?;
-    let whole = |client: &Client| shown(client);
+    // Reproduce the loaded case on a fenced frame. timeline_view.rs draws the fold's
+    // last seq in the header and the selected block in the anchor prefix.
+    pty::screen_until(&walk.client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
+        screen.contains("Timeline Project - #")
+            && !screen.contains("Timeline Project - #0")
+            && !screen.contains("读取中")
+            && screen
+                .lines()
+                .any(|line| line.starts_with("锚 event:") && line.ends_with(":1:0/0"))
+    })?;
+    walk.client.fence()?;
+    let whole = |client: &Client| shown(client).map(|screen| timeline_observable(&screen));
     let keys: &[(&[u8], &str, bool)] = &[
         (b"\x1b[H".as_slice(), "Home", true),
         (b"\x1b[F", "End", true),
@@ -1060,8 +1098,13 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
         } else {
             walk.key(bytes)?;
         }
-        let after = walk.screen(&format!("timeline-{}", name.replace(' ', "_")))?;
-        let changed = before != after;
+        let after =
+            timeline_observable(&walk.screen(&format!("timeline-{}", name.replace(' ', "_")))?);
+        // A concurrent tick must not hide Home's unchanged selection in this reproduction.
+        let changed = before != after
+            && (*name != "Home"
+                || before.lines().find(|line| line.starts_with("锚 "))
+                    != after.lines().find(|line| line.starts_with("锚 ")));
         let record = json!({
             "id": format!("timeline key {name}"), "via": format!("key {name}"),
             "state": "Timeline view", "observable": "Timeline screen",
