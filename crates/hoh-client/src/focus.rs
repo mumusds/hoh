@@ -597,6 +597,33 @@ mod tests {
     }
 
     #[test]
+    fn t10tx_focus_page_down_returns_from_empty_first_continuation() {
+        let first = TimelinePage {
+            items: vec![block(42, "public.message", Some("A"), None)],
+            watermark: 50,
+            next_cursor: Some("c1".into()),
+        };
+        let up = Edges::from_page(&first, None).get(true).expect("PageUp");
+        assert_eq!(up.seq, None, "keep the original cursor filter");
+        let empty = TimelinePage {
+            items: vec![],
+            watermark: 50,
+            next_cursor: Some("c2".into()),
+        };
+        let edges = Edges::from_page(&empty, Some(&up));
+        assert_eq!(
+            edges.get(true).expect("continue").cursor.as_deref(),
+            Some("c2")
+        );
+        let back = edges.get(false).expect("PageDown from empty page");
+        assert_eq!(back.h, 50);
+        assert!(
+            back.older && back.seq.is_none() && back.cursor.is_none(),
+            "reopen the pinned newest page without a continuation filter"
+        );
+    }
+
+    #[test]
     fn s6_focus_query_path_encodes_every_identity_filter() {
         let q = FocusQuery::for_attempt("r/1", "developer", 2, "a/1", Some("s/2".to_owned()))
             .with_limit(25)

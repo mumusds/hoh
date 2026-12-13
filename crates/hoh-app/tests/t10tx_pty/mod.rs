@@ -14,6 +14,21 @@ struct Case<'a> {
 }
 
 fn fixture(check: impl FnOnce(&Case<'_>) -> R) -> R {
+    seeded_fixture(
+        "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+           ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z'),
+           ('PAD', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
+        |case| {
+            check(case)?;
+            assert_eq!(scalar(case.project, "SELECT count(*) FROM attempts")?, "0");
+            assert_eq!(scalar(case.project, "SELECT count(*) FROM tasks")?, "0");
+            assert_eq!(scalar(case.project, "SELECT count(*) FROM runs")?, "2");
+            Ok(())
+        },
+    )
+}
+
+fn seeded_fixture(seed: &str, check: impl FnOnce(&Case<'_>) -> R) -> R {
     let root = tempfile::Builder::new().prefix("t10c-pty-").tempdir()?;
     let project = root.path().join("p");
     std::fs::create_dir_all(&project)?;
@@ -27,9 +42,7 @@ fn fixture(check: impl FnOnce(&Case<'_>) -> R) -> R {
         sqlite(
             &project.join(".hoh/state.db"),
             "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; c.executescript(sys.stdin.read().replace(':p',repr(p))); c.commit()",
-            "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
-               ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z'),
-               ('PAD', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
+            seed,
         )?;
         let case = Case {
             project: &project,
@@ -40,9 +53,6 @@ fn fixture(check: impl FnOnce(&Case<'_>) -> R) -> R {
         };
         check(&case)?;
         assert_eq!(scalar(&project, "SELECT count(*) FROM commands")?, "0");
-        assert_eq!(scalar(&project, "SELECT count(*) FROM attempts")?, "0");
-        assert_eq!(scalar(&project, "SELECT count(*) FROM tasks")?, "0");
-        assert_eq!(scalar(&project, "SELECT count(*) FROM runs")?, "2");
         Ok(())
     }));
     runtime.block_on(host.shutdown());
@@ -426,6 +436,74 @@ fn t10tx_key_ownership_survives_page_load_and_eviction() -> R {
             !s.contains("命令面板") && s.contains("草稿")
         })?;
         assert!(text.contains("run R"), "{text}");
+        assert_eq!(s.detach()?, Some(0));
+        Ok(())
+    })
+}
+
+/// The task is read-only. Drive the real Attempt lifecycle up to RUNNING
+/// and attach before the worker has emitted even its first Agent event.
+#[test]
+fn t10tx_focus_running_before_first_agent_event() -> R {
+    use hoh_core::lifecycle::AttemptState::{Prepared, Running, Starting};
+    use hoh_core::persistence::{AttemptFacts, AttemptMove};
+    let seed =
+        format!("{ATTACH_WORLD} UPDATE tasks SET state='LEASED', writer=0 WHERE task_id='T1';");
+    seeded_fixture(&seed, |case| {
+        let store = case.host.store();
+        let id = "early-attempt";
+        case.runtime
+            .block_on(store.create_attempt(f13::new_attempt(id, "T1", Some("sd"))))?;
+        for (from, to) in [(Prepared, Starting), (Starting, Running)] {
+            case.runtime.block_on(store.move_attempt(AttemptMove {
+                attempt_id: id.into(),
+                from,
+                to,
+                facts: AttemptFacts {
+                    started_at: Some("2026-11-07T00:00:01Z".into()),
+                    ..Default::default()
+                },
+            }))?;
+        }
+        sqlite(
+            &case.project.join(".hoh/state.db"),
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.executescript(sys.stdin.read()); c.commit()",
+            "UPDATE tasks SET state='RUNNING' WHERE task_id='T1';",
+        )?;
+        let running = "SELECT count(*) FROM attempts a JOIN tasks t ON a.task_id=t.task_id WHERE a.state='RUNNING' AND t.state='RUNNING'";
+        assert_eq!(scalar(case.project, running)?, "1");
+        assert_eq!(
+            scalar(
+                case.project,
+                "SELECT count(*) FROM events WHERE run_id='R' AND kind IN ('attempt.created','attempt.moved')"
+            )?,
+            "3"
+        );
+        let mut s = case.open()?;
+        let trace = case.wait(|t| t.iter().any(|l| l == "stable"))?;
+        assert!(
+            trace
+                .iter()
+                .any(|l| l.contains("/runs/R/timeline?") && l.contains("attempt_id=early-attempt"))
+        );
+        let screen = pty::focus_role(&mut s.pty, 30, 100, "developer")?;
+        assert_eq!(scalar(case.project, running)?, "1");
+        assert_eq!(
+            scalar(
+                case.project,
+                "SELECT count(*) FROM events WHERE run_id='R' AND kind NOT IN ('attempt.created','attempt.moved')"
+            )?,
+            "0"
+        );
+        // The left Workspace also contains the lifecycle rows.
+        use unicode_width::UnicodeWidthStr as _;
+        assert!(
+            !screen.contains("当前 Attempt 未解析")
+                && screen
+                    .lines()
+                    .any(|line| line.match_indices(id).any(|(i, _)| line[..i].width() >= 44)),
+            "{screen}"
+        );
         assert_eq!(s.detach()?, Some(0));
         Ok(())
     })

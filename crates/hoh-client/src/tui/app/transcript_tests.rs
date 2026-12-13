@@ -315,11 +315,12 @@ fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window() ->
                 assert!(
                     path.contains("attempt_id=live")
                         && path.contains("order=desc")
+                        && !path.contains("level=agent")
                         && path.contains("limit=1"),
                     "{path}"
                 );
                 vec![
-                    json!({"seq":3,"event_id":"E3","kind":"attempt.created","level":"agent","role":"developer","role_epoch":1,
+                    json!({"seq":3,"event_id":"E3","kind":"attempt.created","level":"iteration","role":"developer","role_epoch":1,
                     "session_id":"same","attempt_id":"live","run_id":"R","block_id":"b3","summary":"live","refs":[]}),
                 ]
             } else if path.contains("kinds=") {
@@ -877,3 +878,5 @@ fn t10tx_wrapped_pages_remain_reachable_past_a_full_input_band() -> R {
     }
     Ok(())
 }
+
+mod fix1;
