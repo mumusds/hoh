@@ -2007,6 +2007,78 @@ fn t10s2b_fix3_proxy_a_full_close_ends_its_request_at_the_close_not_the_drain() 
     Ok(())
 }
 
+/// E3 (R-403) under back pressure: the client's close comes while its last bytes still wait in the proxy's socket. The
+/// client writes a 4 MB SendInput without blocking until it has been stuck for 300 ms (the proxy's pending buffer and
+/// the host's socket are full: the host reads only 300 ms after the close), then closes. The proxy still sees the close
+/// by its hang-up and the request ends there, not after the drain; every byte the client wrote reaches the host and the
+/// upload is truncated (the body was cut). The case is checked to be this one: the proxy read the client's end of file
+/// only after the host began to read.
+#[test]
+fn t10s2b_fix3_proxy_a_close_under_back_pressure_ends_its_request_at_the_close() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let mut marks = Vec::new();
+    for k in 0..3 {
+        let raw = big_command(&format!("m4-pressed-{k}"), 4_000_000);
+        let mut client = UnixStream::connect(host.project().join(".hoh/host.sock"))?;
+        let mut server = host.accept()?;
+        client.set_nonblocking(true)?;
+        let (mut wrote, mut stuck) = (0, mono_ns());
+        while wrote < raw.len() && mono_ns() - stuck < 300 * MS {
+            match client.write(&raw[wrote..]) {
+                Ok(n) => {
+                    wrote += n;
+                    stuck = mono_ns();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        assert!(
+            wrote < raw.len(),
+            "request {k}: no back pressure: all {wrote} bytes written"
+        );
+        drop(client);
+        let closed = mono_ns();
+        std::thread::sleep(Duration::from_millis(300));
+        let drain = mono_ns();
+        let mut got = Vec::new();
+        server.read_to_end(&mut got)?;
+        assert!(
+            got[..] == raw[..wrote],
+            "request {k}: the host received {} of the {wrote} bytes written",
+            got.len()
+        );
+        marks.push((closed, drain, wrote));
+    }
+    let (_, log, _) = proxy.stop_status()?;
+    let r = requests(&log);
+    assert_eq!(r.len(), 3, "{log:?}");
+    for (k, (r, (closed, drain, wrote))) in r.iter().zip(&marks).enumerate() {
+        let conn = log
+            .iter()
+            .find(|l| l["type"] == "connection" && l["conn"] == r["conn"])
+            .unwrap_or_else(|| panic!("no connection line for {r}"));
+        assert!(
+            int(&conn["client_eof_mono_ns"]) >= *drain,
+            "request {k}: the proxy read the client's end before the drain: no back pressure at the close: {conn}"
+        );
+        assert!(
+            int(&r["end_mono_ns"]) < *drain,
+            "request {k}: ended after the drain began ({drain}), not at the client's close (by {closed}): {r}"
+        );
+        assert_eq!(r["ended_by"], "client_close", "{r}");
+        assert_eq!(
+            (&r["upload_bytes"], &r["wire_in"], &r["upload_state"]),
+            (&json!(wrote), &json!(wrote), &json!("truncated")),
+            "{r}"
+        );
+    }
+    Ok(())
+}
+
 /// E3 (R-406; the reviewer's preline case): bytes the proxy accepted that no recorded request accounts for (a request
 /// line the client cut before its CRLF and closed) make the upload truncated: one `unattributed` line with the count
 /// (never the bytes), the summary not ok, the exit non-zero. An idle connection (no byte) still ends cleanly.

@@ -1031,7 +1031,9 @@ impl Driver {
         self.last_parsed = parsed;
         let hash = self.screen.hash();
         let cursor = self.screen.cursor();
-        if hash != self.last_hash || cursor != self.last_cursor {
+        // A chunk that ends a frame always has its record (r3 F3, R-413): the visible instant's record exists however
+        // the reads cut the output, also when the frame end's bytes change neither the text nor the cursor.
+        if hash != self.last_hash || cursor != self.last_cursor || !frames.is_empty() {
             let size = self.screen.size().name();
             let mut file = std::fs::OpenOptions::new()
                 .create(true)

@@ -93,6 +93,23 @@ fn nonzero(n: u16) -> Result<NonZeroU16, String> {
     NonZeroU16::new(n).ok_or_else(|| "a terminal has at least one row and column".to_owned())
 }
 
+/// How a frame ended (DC-T10S2B-OBS r3 F3): ratatui's draw ends with `CSI ?25h` and the cursor's CUP when it shows the
+/// cursor, or with `CSI ?25l` when it hides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    ShowCup,
+    Hide,
+}
+
+impl End {
+    pub fn name(self) -> &'static str {
+        match self {
+            End::ShowCup => "show_cup",
+            End::Hide => "hide",
+        }
+    }
+}
+
 /// The screen at one frame end (F1): what every predicate reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -101,10 +118,12 @@ pub struct Frame {
     pub size: Size,
     /// Each row's text without its trailing blanks.
     pub rows: Vec<String>,
-    /// (row, column) of the cursor: the frame end's CUP.
+    /// (row, column) of the cursor: the frame end's CUP (at a hidden-cursor end, wherever the draw left it).
     pub cursor: (u16, u16),
     /// The `CSI 2J` the screen had parsed before this frame end (F2).
     pub clears: u64,
+    /// How the frame ended (r3 F3, R-409): only a shown cursor's CUP places the editor's cursor.
+    pub end: End,
 }
 
 impl Frame {
@@ -120,7 +139,8 @@ impl Frame {
     pub fn state(&self) -> serde_json::Value {
         serde_json::json!({"frame_index": self.index, "size": self.size.name(), "rows": self.rows,
                            "cursor": [self.cursor.0, self.cursor.1], "editor": self.editor_row(),
-                           "top": self.rows.first(), "status": self.rows.last(), "clears": self.clears})
+                           "top": self.rows.first(), "status": self.rows.last(), "clears": self.clears,
+                           "end": self.end.name()})
     }
 }
 
@@ -185,11 +205,11 @@ impl Screen {
         let mut ended = Vec::new();
         let mut from = 0;
         for (at, &b) in bytes.iter().enumerate() {
-            if self.scan_byte(b) {
+            if let Some(end) = self.scan_byte(b) {
                 self.parser.process(&bytes[from..=at]);
                 from = at + 1;
                 self.frames += 1;
-                let frame = self.snapshot();
+                let frame = self.snapshot(end);
                 self.last = Some(frame.clone());
                 ended.push(frame);
             }
@@ -198,8 +218,8 @@ impl Screen {
         ended
     }
 
-    /// One byte through the scanner: true when it ends a frame.
-    fn scan_byte(&mut self, b: u8) -> bool {
+    /// One byte through the scanner: how it ends a frame, when it does.
+    fn scan_byte(&mut self, b: u8) -> Option<End> {
         match (&mut self.scan, b) {
             // CAN and SUB abort a sequence; ESC starts another.
             (_, 0x18 | 0x1a) => self.scan = Scan::Ground,
@@ -218,11 +238,11 @@ impl Screen {
                     Csi::Show => self.shown = true,
                     Csi::Hide => {
                         self.shown = false;
-                        return true;
+                        return Some(End::Hide);
                     }
                     Csi::Cup if self.shown => {
                         self.shown = false;
-                        return true;
+                        return Some(End::ShowCup);
                     }
                     Csi::ClearAll => self.clears += 1,
                     Csi::Cup | Csi::Other => {}
@@ -231,16 +251,17 @@ impl Screen {
             // C0 controls inside a CSI are executed, the sequence goes on; the ground state holds text.
             (Scan::Csi(_) | Scan::Ground, _) => {}
         }
-        false
+        None
     }
 
-    fn snapshot(&self) -> Frame {
+    fn snapshot(&self, end: End) -> Frame {
         Frame {
             index: self.frames,
             size: self.size,
             rows: self.rows(),
             cursor: self.cursor(),
             clears: self.clears,
+            end,
         }
     }
 
@@ -355,8 +376,12 @@ impl Predicate {
         screen.frame().is_some_and(|frame| self.holds_at(frame))
     }
 
-    /// Holds at this frame end.
+    /// Holds at this frame end. Every predicate places the editor's cursor, so only a frame that ended with the shown
+    /// cursor's CUP can satisfy one (r3 F3, R-409: at a hidden-cursor end the cursor is wherever the draw left it).
     pub fn holds_at(&self, frame: &Frame) -> bool {
+        if frame.end != End::ShowCup {
+            return false;
+        }
         match self {
             Predicate::Editor(line) => editor_done(frame, line),
             Predicate::TopRow { row, text, line } => {
