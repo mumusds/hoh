@@ -2365,7 +2365,7 @@ impl World {
         for (pid, start) in &hosts {
             let _ = hoh_agents::identity::signal_if_same(*pid, start, Signal::TERM);
         }
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + STOP_DEADLINE;
         loop {
             match self.hosts() {
                 Ok(left) if left.is_empty() => break,
@@ -2377,20 +2377,36 @@ impl World {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        for _ in 0..3 {
-            let left = match self.owned_processes() {
-                Ok(left) => left,
-                Err(e) => return failed("its processes", &e),
-            };
-            if left.is_empty() {
-                break;
-            }
-            for (pid, start) in left {
-                let _ = hoh_agents::identity::signal_if_same(pid, &start, Signal::KILL);
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if let Err(e) = kill_rounds(&mut || self.owned_processes(), &mut |pid, start| {
+            let _ = hoh_agents::identity::signal_if_same(pid, start, Signal::KILL);
+        }) {
+            failed("its processes", &e);
         }
     }
+}
+
+/// How long [`World::stop`] (and ATTACH-106's stop guard) waits from its SIGTERMs for the hosts to end before it
+/// SIGKILLs what is left (LOW21-R-411): the policy, 10 s.
+pub const STOP_DEADLINE: Duration = Duration::from_secs(10);
+
+/// [`World::stop`]'s SIGKILL rounds: at most 3; each takes a fresh `list` (pid, start time) and, when it is empty, ends
+/// the rounds; else `kill` gets every pid of it with its start time, and the next round comes 50 ms later. A `list`
+/// that fails ends the rounds with its error (the kills of the rounds before it done).
+pub fn kill_rounds(
+    list: &mut dyn FnMut() -> R<Vec<(u32, String)>>,
+    kill: &mut dyn FnMut(u32, &str),
+) -> R {
+    for _ in 0..3 {
+        let left = list()?;
+        if left.is_empty() {
+            break;
+        }
+        for (pid, start) in left {
+            kill(pid, &start);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 /// Whether process `pid` names one of `roots` in its argv (a NUL-separated element that is the root or starts with it
