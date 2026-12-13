@@ -1423,7 +1423,7 @@ fn write_all(fd: &OwnedFd, mut bytes: &[u8]) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screen::testing::{editor, ratatui_frame};
+    use crate::screen::testing::{Tui, editor, ratatui_frame};
 
     fn size(text: &str) -> Size {
         Size::parse(text).unwrap()
@@ -2074,5 +2074,219 @@ mod tests {
         assert!(plan[0].steps.len() >= 32 && plan[1].steps.len() >= 31);
         let submits = default_plan(&sizes, 11, true);
         assert_eq!(submits[0].steps["m4in:1".len() + 2].key, Key::Enter);
+    }
+
+    /// DC-T10S2B-OBS r2 F1 (R-300): an input is seen at the chunk that ends its frame (`CSI ?25h` and the CUP after
+    /// it), not at the chunk after whose parse the cursor merely reached the target: ratatui's `a` delta cut right
+    /// after the key's cell (the editor row shows `> a`, the cursor after it, the status bar not yet redrawn). Kills
+    /// the mutant that evaluates the predicate after every chunk.
+    #[test]
+    fn t10s2b_fix2_an_input_is_seen_at_the_chunk_that_ends_its_frame() {
+        let small = size("80x24");
+        let mut h = H::new("80x24", 1000, false);
+        let mut tui = Tui::new(small);
+        h.d.screen = Screen::new(small).unwrap();
+        h.d.screen.feed(&tui.draw("", "", 1, None));
+        let delta = tui.draw("", "a", 2, None);
+        let cell = b"\x1b[23;3Ha";
+        let cut = delta.windows(cell.len()).position(|w| w == cell).unwrap() + cell.len();
+        assert!(
+            cut + 6 < delta.len(),
+            "{:?}",
+            String::from_utf8_lossy(&delta)
+        );
+        let (reads_tx, reads_rx) = mpsc::channel();
+        let fake = h.on_keys(move |key, tx| {
+            if key == b'a' {
+                for part in [&delta[..cut], &delta[cut..]] {
+                    let at = parts::mono_ns();
+                    tx.send(Chunk::Bytes(at, part.to_vec())).unwrap();
+                    reads_tx.send(at).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }
+        });
+        h.d.key("80x24", &char_step('a'), "80x24/1").unwrap();
+        end_size(&mut h.d).unwrap();
+        let reads: Vec<i64> = reads_rx.try_iter().collect();
+        let s = &h.samples("80x24")[0];
+        assert_eq!(
+            int(&s["read_mono_ns"]),
+            reads[1],
+            "seen inside the frame (its first chunk read at {}): {s}",
+            reads[0]
+        );
+        assert!(s["frame_index"].is_u64(), "{s}");
+        h.close(fake);
+    }
+
+    /// F1, R-306: a retraction records the retracted sample's own expected line untrimmed and its cursor, the state it
+    /// was first seen in (rows, cursor, frame index) and the state that retracted it: `ab ` seen with the cursor
+    /// after the space, then a late frame shows `ab` (the space gone) before the next input.
+    #[test]
+    fn t10s2b_fix2_a_retraction_keeps_the_expected_line_cursor_and_both_states() {
+        let small = size("80x24");
+        let mut h = H::new("80x24", 1000, false);
+        let mut tui = Tui::new(small);
+        h.d.screen = Screen::new(small).unwrap();
+        h.d.screen.feed(&tui.draw("", "", 1, None));
+        let (late_tx, late_rx) = mpsc::channel();
+        let mut line = String::new();
+        let mut events = 1;
+        let fake = h.on_keys(move |key, tx| {
+            line.push(char::from(key));
+            events += 1;
+            tx.send(Chunk::Bytes(
+                parts::mono_ns(),
+                tui.draw("", &line, events, None),
+            ))
+            .unwrap();
+            if key == b' ' {
+                std::thread::sleep(Duration::from_millis(50));
+                events += 1;
+                tx.send(Chunk::Bytes(
+                    parts::mono_ns(),
+                    tui.draw("", "ab", events, None),
+                ))
+                .unwrap();
+                late_tx.send(()).unwrap();
+            }
+        });
+        for (k, c) in ['a', 'b', ' '].into_iter().enumerate() {
+            h.d.key("80x24", &char_step(c), &format!("80x24/{}", k + 1))
+                .unwrap();
+        }
+        late_rx.recv().unwrap();
+        assert_invalid(
+            h.d.key("80x24", &char_step('c'), "80x24/4"),
+            "the space's sample was kept",
+        );
+        assert_eq!(h.d.retracted.len(), 1, "{:?}", h.d.retracted);
+        let r = &h.d.retracted[0];
+        assert_eq!(r["id"], "80x24/3");
+        assert_eq!(r["expected_line"], "ab ", "{r}");
+        assert_eq!(r["expected_cursor"], json!([22, 5]), "{r}");
+        let first = &r["first_seen"];
+        assert_eq!(first["cursor"], json!([22, 5]), "{r}");
+        assert_eq!(first["rows"][22], "> ab", "{r}");
+        let retracted = &r["retracted_state"];
+        assert_eq!(retracted["cursor"], json!([22, 4]), "{r}");
+        assert_eq!(retracted["rows"].as_array().map(Vec::len), Some(24), "{r}");
+        assert!(
+            int(&retracted["frame_index"]) > int(&first["frame_index"]),
+            "{r}"
+        );
+        h.close(fake);
+    }
+
+    /// F2 (R-305): a resize to the current size is rejected when the plan is built (ratatui redraws nothing for it);
+    /// a width-only resize is seen only at the first frame end after the clear that follows the TIOCSWINSZ
+    /// (clear_viewport's `CSI 2J`), never on the old layout plus an SGR (the reviewer's case).
+    #[test]
+    fn t10s2b_fix2_a_resize_is_seen_only_at_a_frame_after_its_clear() {
+        for sizes in [
+            json!([{"size": "80x24", "steps": []}, {"size": "80x24", "steps": []}]),
+            json!([{"size": "80x24", "steps": []}, {"size": "180x40", "steps": []},
+                   {"size": "180x40", "steps": []}]),
+        ] {
+            match validate_plan(&parse_plan(&sizes).unwrap()) {
+                Err(e) => assert!(e.to_string().contains("the current size"), "{e}"),
+                Ok(()) => panic!("a resize to the current size was accepted: {sizes}"),
+            }
+        }
+        let wide = size("180x24");
+        let phase = Phase {
+            size: wide,
+            resize_hold_ms: None,
+            steps: Vec::new(),
+        };
+        for (why, redraw, seen_at) in [
+            ("the old layout plus an SGR", false, None),
+            (
+                "an SGR, then the clear and the new size's frame",
+                true,
+                Some(2),
+            ),
+        ] {
+            let mut h = H::new("80x24", 300, false);
+            let master = h.d.pty.as_ref().unwrap().master().unwrap();
+            let tx = h.tx.clone().unwrap();
+            let (reads_tx, reads_rx) = mpsc::channel();
+            let fake = std::thread::spawn(move || {
+                while rustix::termios::tcgetwinsize(&*master).unwrap().ws_col != wide.cols {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let mut chunks = vec![b"\x1b[0m".to_vec()];
+                if redraw {
+                    chunks.push([&b"\x1b[2J"[..], &ratatui_frame(wide, "")].concat());
+                }
+                for c in chunks {
+                    let at = parts::mono_ns();
+                    tx.send(Chunk::Bytes(at, c)).unwrap();
+                    reads_tx.send(at).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            });
+            let r = h.d.resize(&phase, "180x24/1");
+            fake.join().unwrap();
+            let reads: Vec<i64> = reads_rx.try_iter().collect();
+            match seen_at {
+                None => {
+                    assert_invalid(r, why);
+                    assert!(
+                        h.d.seen.is_empty() && h.d.pending.is_empty(),
+                        "{why}: {:?}",
+                        h.d.pending
+                    );
+                }
+                Some(n) => {
+                    r.unwrap();
+                    end_size(&mut h.d).unwrap();
+                    let s = &h.samples("180x24")[0];
+                    assert_eq!(int(&s["read_mono_ns"]), reads[n - 1], "{why}: {s}");
+                }
+            }
+            h.close(std::thread::spawn(|| {}));
+        }
+    }
+
+    /// R-311: the TUI's end (the reader's EOF) when the driver settles after an input is OBSERVATION_INVALID, never an
+    /// error beside a valid observation; the settle's outcome is in the driver's log.
+    #[test]
+    fn t10s2b_fix2_an_eof_at_an_inputs_end_is_observation_invalid() {
+        let mut h = H::new("80x24", 200, false);
+        let fake = h.on_keys(move |key, tx| {
+            if key == b'q' {
+                tx.send(Chunk::End(parts::mono_ns())).unwrap();
+            }
+        });
+        let r = h.d.key("80x24", &char_step('q'), "80x24/1");
+        assert_invalid(r, "the TUI's end after an input");
+        assert_eq!(
+            h.d.invalid.as_ref().unwrap()["status"],
+            "OBSERVATION_INVALID"
+        );
+        assert!(
+            h.d.log
+                .iter()
+                .any(|l| l["settle"] == "80x24/1" && l["outcome"] == "eof"),
+            "{:?}",
+            h.d.log
+        );
+        h.close(fake);
+    }
+
+    /// R-310 (O9 additive): the screen record keeps `mono_ns` with its round-1 meaning, the chunk's read time, beside
+    /// the read and parse stamps.
+    #[test]
+    fn t10s2b_fix2_the_screen_record_keeps_mono_ns_as_the_read_time() {
+        let small = size("80x24");
+        let mut h = H::new("80x24", 1000, false);
+        h.d.feed(12_345, &editor(small, "z")).unwrap();
+        let frames = h.frames("80x24");
+        let last = frames.last().unwrap();
+        assert_eq!(last["mono_ns"], 12_345, "{last}");
+        assert_eq!(last["read_mono_ns"], 12_345, "{last}");
+        h.close(std::thread::spawn(|| {}));
     }
 }
