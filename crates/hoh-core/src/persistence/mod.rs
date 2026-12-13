@@ -1260,30 +1260,6 @@ impl PublicSubmission for &PublicPart {
     }
 }
 
-#[derive(Default)]
-struct PublicReceipt(Arc<std::sync::OnceLock<NativeHit>>);
-
-impl PublicReceipt {
-    fn request(part: impl PublicSubmission) -> (PublicPart, Self) {
-        let mut part = part.into_part();
-        let receipt = Self::default();
-        part.write_receipt = Some(receipt.0.clone());
-        (part, receipt)
-    }
-
-    fn read(self, seq: Option<i64>) -> Result<NativeHit, PersistError> {
-        self.0
-            .get()
-            .filter(|hit| Some(hit.row().seq) == seq)
-            .cloned()
-            .ok_or_else(|| {
-                PersistError::IntegrityViolation(
-                    "public receipt differs from writer acknowledgement".into(),
-                )
-            })
-    }
-}
-
 /// An open project database: the writer actor and the means to open readers.
 #[derive(Debug)]
 pub struct Store {
@@ -1420,12 +1396,10 @@ impl Store {
         epoch: i64,
         part: P,
     ) -> Result<P::Reply, PersistError> {
-        let (request, receipt) = PublicReceipt::request(part);
-        let seq = self
-            .writer
-            .record_public(attempt.to_owned(), epoch, request)
-            .await?;
-        receipt.read(seq).map(P::reply)
+        self.writer
+            .record_public(attempt.to_owned(), epoch, part.into_part())
+            .await
+            .map(P::reply)
     }
 
     /// Keeps `attempt`'s eligible unwritten end facts: gaps, empty parts, generated diagnostics (including held-answer
@@ -1459,22 +1433,18 @@ impl Store {
         epoch: i64,
         parts: Vec<P>,
     ) -> Result<Vec<P::Reply>, PersistError> {
-        let (requests, receipts): (Vec<_>, Vec<_>) =
-            parts.into_iter().map(PublicReceipt::request).unzip();
-        let seqs = self
+        let count = parts.len();
+        let requests = parts.into_iter().map(P::into_part).collect();
+        let hits = self
             .writer
             .record_public_group(attempt.to_owned(), epoch, requests)
             .await?;
-        if seqs.len() != receipts.len() {
+        if hits.len() != count {
             return Err(PersistError::IntegrityViolation(
                 "incomplete public group acknowledgement".into(),
             ));
         }
-        receipts
-            .into_iter()
-            .zip(seqs)
-            .map(|(receipt, seq)| receipt.read(seq).map(P::reply))
-            .collect()
+        Ok(hits.into_iter().map(P::reply).collect())
     }
 
     /// Native parts of `attempt` that a committed group already stored, each with whether it committed a gap

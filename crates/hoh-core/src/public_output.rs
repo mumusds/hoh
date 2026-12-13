@@ -67,10 +67,6 @@ pub struct PublicPart {
     pub input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld_bytes: Option<u64>,
-    /// In-process return slot on the copy submitted to the writer. Never part of a native or wire fact.
-    #[doc(hidden)]
-    #[serde(skip)]
-    pub write_receipt: Option<std::sync::Arc<std::sync::OnceLock<NativeHit>>>,
 }
 impl PublicPart {
     pub fn is_body(&self) -> bool {

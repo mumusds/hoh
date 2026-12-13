@@ -13,7 +13,7 @@ use crate::kinds::ProducedEventKind;
 use crate::lifecycle::AttemptState;
 use crate::lifecycle::{self, Lifecycle};
 use crate::protocol::{RunState, TaskState};
-use crate::public_output::PublicPart;
+use crate::public_output::{NativeHit, PublicPart};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -167,14 +167,14 @@ enum Job {
         String,
         i64,
         Box<crate::public_output::PublicPart>,
-        oneshot::Sender<Result<Option<i64>, PersistError>>,
+        oneshot::Sender<Result<NativeHit, PersistError>>,
     ),
     /// Parts already waiting, stored in one `BEGIN IMMEDIATE` … `COMMIT` (DC-C5SSE).
     PublicGroup(
         String,
         i64,
         Vec<crate::public_output::PublicPart>,
-        oneshot::Sender<Result<Vec<Option<i64>>, PersistError>>,
+        oneshot::Sender<Result<Vec<NativeHit>, PersistError>>,
     ),
     PublicGap(
         String,
@@ -1553,7 +1553,7 @@ impl Writer {
         attempt: String,
         epoch: i64,
         part: crate::public_output::PublicPart,
-    ) -> Result<Option<i64>, PersistError> {
+    ) -> Result<NativeHit, PersistError> {
         self.submit(|reply| Job::Public(attempt, epoch, Box::new(part), reply))
             .await
     }
@@ -1563,7 +1563,7 @@ impl Writer {
         attempt: String,
         epoch: i64,
         parts: Vec<crate::public_output::PublicPart>,
-    ) -> Result<Vec<Option<i64>>, PersistError> {
+    ) -> Result<Vec<NativeHit>, PersistError> {
         self.submit(|reply| Job::PublicGroup(attempt, epoch, parts, reply))
             .await
     }

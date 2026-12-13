@@ -896,7 +896,6 @@ fn tool_part(kind: PublicKind, part: u64) -> PublicPart {
         frame_kind: None,
         count: None,
         withheld_bytes: None,
-        write_receipt: None,
         input_id: None,
     }
 }
