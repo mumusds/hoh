@@ -258,6 +258,94 @@ pub(crate) mod testing {
         out
     }
 
+    /// The bytes one ratatui terminal writes, shared with the test (Send: a fake TUI thread draws).
+    #[derive(Clone, Default)]
+    pub(crate) struct Shared(pub(crate) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The TUI's standard layout drawn frame after frame by ONE ratatui terminal over the crossterm backend (the
+    /// TUI's own): the first draw is the whole frame, every later draw only the diff against the previous frame,
+    /// each ending with ratatui's cursor placement (`CSI ?25h` then the CUP; ratatui-core 0.1.2
+    /// src/terminal/render.rs:288-308). Row 1 is the transcript's top row; `mark` puts a styled blank cell on the
+    /// editor row at that column (a cell whose update needs a cursor move of its own).
+    pub(crate) struct Tui {
+        out: Shared,
+        term: Terminal<CrosstermBackend<Shared>>,
+        size: Size,
+    }
+
+    impl Tui {
+        pub(crate) fn new(size: Size) -> Tui {
+            let out = Shared::default();
+            let term = Terminal::with_options(
+                CrosstermBackend::new(out.clone()),
+                TerminalOptions {
+                    viewport: Viewport::Fixed(Rect::new(0, 0, size.cols, size.rows)),
+                },
+            )
+            .unwrap();
+            Tui { out, term, size }
+        }
+
+        pub(crate) fn draw(
+            &mut self,
+            top_row: &str,
+            line: &str,
+            events: u64,
+            mark: Option<u16>,
+        ) -> Vec<u8> {
+            let size = self.size;
+            self.term
+                .draw(|frame| {
+                    let bar = Style::new().fg(Color::Cyan).bg(Color::Blue);
+                    frame.render_widget(
+                        Paragraph::new(TOP).style(bar),
+                        Rect::new(0, 0, size.cols, 1),
+                    );
+                    frame.render_widget(Paragraph::new(top_row), Rect::new(0, 1, size.cols, 1));
+                    frame.render_widget(
+                        Paragraph::new(Line::from(vec![Span::raw(PROMPT), Span::raw(line)])),
+                        Rect::new(0, size.rows - 2, size.cols, 1),
+                    );
+                    if let Some(col) = mark {
+                        frame.render_widget(
+                            Paragraph::new(" ").style(Style::new().bg(Color::Red)),
+                            Rect::new(col, size.rows - 2, 1, 1),
+                        );
+                    }
+                    frame.render_widget(
+                        Paragraph::new(format!(
+                            " build │ 事件 {events} · #{events} │ Enter 发送 · Ctrl+C 清空/退出"
+                        ))
+                        .style(bar),
+                        Rect::new(0, size.rows - 1, size.cols, 1),
+                    );
+                    let (row, col) = size.cursor_after(line);
+                    frame.set_cursor_position((col, row));
+                })
+                .unwrap();
+            std::mem::take(
+                &mut *self
+                    .out
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        }
+    }
+
     /// A redraw of the editor row with `line` and the cursor after it (the cells of one key's frame).
     pub(crate) fn editor(size: Size, line: &str) -> Vec<u8> {
         let (row, col) = size.cursor_after(line);
@@ -370,5 +458,66 @@ mod tests {
         s.feed(&ratatui_frame(small, ""));
         s.resize(large).unwrap();
         assert!(!predicate.holds(&s));
+    }
+
+    /// DC-T10S2B-OBS r2 F1 (R-300): ratatui's incremental frames (one terminal drawing frame after frame), fed byte by
+    /// byte: a predicate holds only once the frame's end (`CSI ?25h` and the CUP after it) is parsed, never at a byte
+    /// inside the diff where the cursor merely reaches the target (the reviewer's `ab` delta held at byte 8 of 56 with
+    /// the status bar still `#1`), and never at a CUP inside the diff (a styled cell at the target column).
+    #[test]
+    fn t10s2b_fix2_an_incremental_frame_holds_only_at_its_frame_end() {
+        use super::testing::Tui;
+        let (small, _) = sizes();
+        let mut tui = Tui::new(small);
+        let mut s = Screen::new(small).unwrap();
+        s.feed(&tui.draw("old", "a", 1, None));
+        assert!(Predicate::Editor("a".into()).holds(&s));
+        // (delta, predicate, why): the reviewer's three cases and a page whose diff moves the cursor to the target.
+        let cases = [
+            (
+                tui.draw("old", "ab", 2, None),
+                Predicate::Editor("ab".into()),
+                "ab",
+            ),
+            (
+                tui.draw("new", "abc", 3, None),
+                Predicate::TopRow {
+                    row: 1,
+                    text: "new".into(),
+                    line: "abc".into(),
+                },
+                "abc and the top row",
+            ),
+            (
+                tui.draw("new", "abc ", 4, Some(6)),
+                Predicate::Editor("abc ".into()),
+                "abc (a styled cell at the target)",
+            ),
+            (
+                tui.draw("newer", "abc ", 5, None),
+                Predicate::TopRow {
+                    row: 1,
+                    text: "newer".into(),
+                    line: "abc ".into(),
+                },
+                "a page with a CUP to the target inside its diff",
+            ),
+        ];
+        for (delta, predicate, why) in cases {
+            let mut first = None;
+            for (n, b) in delta.iter().enumerate() {
+                s.feed(std::slice::from_ref(b));
+                if first.is_none() && predicate.holds(&s) {
+                    first = Some(n + 1);
+                }
+            }
+            assert_eq!(
+                first,
+                Some(delta.len()),
+                "{why}: held at byte {first:?} of {}: {:?}",
+                delta.len(),
+                String::from_utf8_lossy(&delta)
+            );
+        }
     }
 }

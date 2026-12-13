@@ -1243,6 +1243,27 @@ impl Host {
     }
 }
 
+impl Host {
+    /// The host's side of the next connection the proxy makes (blocking, 10 s read timeout), within 10 s.
+    fn accept(&self) -> R<UnixStream> {
+        let end = mono_ns() + 10_000 * MS;
+        loop {
+            match self.listener.accept() {
+                Ok((host, _)) => {
+                    host.set_nonblocking(false)?;
+                    host.set_read_timeout(Some(Duration::from_secs(10)))?;
+                    return Ok(host);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(mono_ns() < end, "the proxy did not connect within 10 s");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
 /// Exactly `n` bytes from `s` (its read timeout bounds the wait).
 fn take(s: &mut UnixStream, n: usize) -> R<Vec<u8>> {
     let mut got = vec![0u8; n];
@@ -1645,6 +1666,214 @@ fn t10s2b_proxy_reads_each_event_once_across_byte_splits() -> R {
     assert_eq!(seq, [(json!(41), json!(4)), (json!(42), json!(1))]);
     drop((client, server));
     let (status, _, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+// ---- DC-T10S2B-OBS r2 E2, E1: bytes written to the peer, a connect that observes the stop, readable facts ---------
+
+fn command_post(id: &str) -> Vec<u8> {
+    let body = format!(r#"{{"kind":"SendInput","command_id":"{id}","payload":{{"text":"x"}}}}"#);
+    format!(
+        "POST /v1/commands HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// E2 (R-301): a client that writes its request and closes at once: the proxy drains the upload it accepted to the
+/// host before it ends the connection, and records the bytes written to the host (10 requests; the round-2
+/// candidate's relay ended at the close and the host received 0 bytes of each, the log 126).
+#[test]
+fn t10s2b_fix2_proxy_an_upload_before_a_full_close_reaches_the_host() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let mut sent = Vec::new();
+    for k in 0..10 {
+        let raw = command_post(&format!("m4-close-{k}"));
+        let mut client = UnixStream::connect(host.project().join(".hoh/host.sock"))?;
+        client.write_all(&raw)?;
+        drop(client);
+        let mut server = host.accept()?;
+        let mut got = Vec::new();
+        server.read_to_end(&mut got)?;
+        assert!(
+            got == raw,
+            "request {k}: the host received {} of the {} bytes the client wrote",
+            got.len(),
+            raw.len()
+        );
+        sent.push(raw.len());
+    }
+    let (status, log, _) = proxy.stop_status()?;
+    let r = requests(&log);
+    assert_eq!(r.len(), 10, "{log:?}");
+    for (r, len) in r.iter().zip(&sent) {
+        assert_eq!(r["wire_in"], *len, "{r}");
+        assert_eq!(r["upload_bytes"], *len, "{r}");
+        assert_eq!(r["upload_state"], "delivered", "{r}");
+    }
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+/// E2 (R-301): an upload the proxy accepted but could not write to the host (the host never reads; the client wrote
+/// 400 kB and closed) is not delivered: the drain observes the stop, the request ends with its upload truncated (the
+/// bytes written to the host fewer than those accepted), the final line is not ok and the exit is non-zero.
+#[test]
+fn t10s2b_fix2_proxy_an_upload_it_could_not_deliver_is_truncated() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let mut raw =
+        b"POST /v1/upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 400000\r\n\r\n".to_vec();
+    raw.extend_from_slice(&vec![b'u'; 400_000]);
+    let mut client = UnixStream::connect(host.project().join(".hoh/host.sock"))?;
+    client.set_write_timeout(Some(Duration::from_secs(10)))?;
+    client.write_all(&raw)?;
+    drop(client);
+    // Accepted, never read: the host's socket takes what its buffer holds.
+    let server = host.accept()?;
+    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "start"))
+        .unwrap_or_else(|| panic!("no request start"));
+    let (status, log, took) = proxy.stop_status()?;
+    let r = requests(&log);
+    assert_eq!(r.len(), 1, "{log:?}");
+    assert_eq!(r[0]["upload_state"], "truncated", "{}", r[0]);
+    assert_eq!(r[0]["upload_bytes"], raw.len(), "{}", r[0]);
+    assert!(
+        int(&r[0]["wire_in"]) < int(&r[0]["upload_bytes"]),
+        "{}",
+        r[0]
+    );
+    let last = last_final(&log);
+    assert_eq!(last["uploads_truncated"], 1, "{last}");
+    assert_eq!(last["ok"], false, "{last}");
+    assert_eq!(status.code(), Some(1), "{status}");
+    assert!(took < 2_000 * MS, "the proxy took {took} ns to stop");
+    drop(server);
+    Ok(())
+}
+
+/// E2 (R-307): the proxy's connect to its upstream does not block: with the host's listen queue full (backlog 0, one
+/// connection queued), the relays waiting to connect end at the stop within a tick (the round-2 candidate's blocking
+/// connect held them past the 5 s bound, unjoined); each logs its failed connect and the exit is non-zero.
+#[test]
+fn t10s2b_fix2_proxy_a_connect_to_a_full_listen_queue_ends_at_stop() -> R {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let dir = tempfile::Builder::new().prefix("t10s2bf-q-").tempdir()?;
+    std::fs::create_dir(dir.path().join(".hoh"))?;
+    let sock = dir.path().join(".hoh/host.sock");
+    let listener = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    rustix::net::bind(&listener, &SocketAddrUnix::new(&sock)?)?;
+    rustix::net::listen(&listener, 0)?;
+    let proxy = Proxy::start(dir.path())?;
+    let clients: Vec<UnixStream> = (0..3)
+        .map(|_| UnixStream::connect(&sock))
+        .collect::<Result<_, _>>()?;
+    // A barrier: the proxy runs one relay thread per accepted client.
+    let tasks = format!("/proc/{}/task", proxy.child.id());
+    let end = mono_ns() + 10_000 * MS;
+    while std::fs::read_dir(&tasks)?.count() < 4 {
+        assert!(
+            mono_ns() < end,
+            "the proxy did not accept the three clients"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let (status, log, took) = proxy.stop_status()?;
+    assert!(
+        took < 2_000 * MS,
+        "the proxy took {took} ns to stop: {log:?}"
+    );
+    let last = last_final(&log);
+    assert_eq!(last["unjoined_relays"], 0, "{last}");
+    assert_eq!(last["connections"], 3, "{last}");
+    assert_eq!(last["connect_failed"], 2, "{last}");
+    let failed: Vec<&Value> = log
+        .iter()
+        .filter(|l| l["type"] == "connect_failed")
+        .collect();
+    assert_eq!(failed.len(), 2, "{log:?}");
+    assert!(
+        failed.iter().all(|f| f["why"] == "proxy_stop"),
+        "{failed:?}"
+    );
+    assert_eq!(status.code(), Some(1), "{status}");
+    drop((clients, listener));
+    Ok(())
+}
+
+/// R-313, E1: an event whose data is not JSON is recorded as such and makes its request's facts unreadable
+/// (`invalid`, never zero text); each connection's line and the final summary count the events recorded.
+#[test]
+fn t10s2b_fix2_proxy_an_event_that_is_not_json_makes_its_request_invalid() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let raw = get("/v1/events");
+    let (mut client, mut server) = host.pair(&raw)?;
+    take(&mut server, raw.len())?;
+    let events = b"id: 6\ndata: {\"payload\":{\"text\":\"ok\"}}\n\nid: 7\ndata: {not json\n\n";
+    let wire = [SSE_HEAD, &chunk(events), b"0\r\n\r\n"].concat();
+    server.write_all(&wire)?;
+    assert_eq!(take(&mut client, wire.len())?, wire);
+    let log = wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "request"))
+        .unwrap_or_else(|| panic!("no record after the last chunk"));
+    let sse: Vec<&Value> = log.iter().filter(|l| l["type"] == "sse").collect();
+    assert_eq!(sse.len(), 2, "{sse:?}");
+    assert_eq!(
+        (&sse[0]["json"], &sse[1]["json"]),
+        (&json!(true), &json!(false)),
+        "{sse:?}"
+    );
+    let r = requests(&log);
+    assert!(
+        r[0]["invalid"]
+            .as_str()
+            .is_some_and(|why| why.contains("not JSON")),
+        "{}",
+        r[0]
+    );
+    drop((client, server));
+    let (status, log, _) = proxy.stop_status()?;
+    let conn = log
+        .iter()
+        .find(|l| l["type"] == "connection")
+        .unwrap_or_else(|| panic!("no connection line: {log:?}"));
+    assert_eq!(conn["sse_frames"], 2, "{conn}");
+    assert_eq!(last_final(&log)["sse_frames"], 2, "{log:?}");
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+/// R-310 (O9 additive): a chunk framing error keeps the round-1 flag `framing_error` beside `invalid`.
+#[test]
+fn t10s2b_fix2_proxy_a_chunk_framing_error_keeps_framing_error() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let raw = get("/v1/artifacts/e");
+    let (mut client, mut server) = host.pair(&raw)?;
+    take(&mut server, raw.len())?;
+    let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n";
+    server.write_all(wire)?;
+    assert_eq!(take(&mut client, wire.len())?, wire);
+    drop((client, server));
+    let (status, log, _) = proxy.stop_status()?;
+    let r = requests(&log);
+    assert_eq!(r.len(), 1, "{log:?}");
+    assert!(
+        r[0]["invalid"]
+            .as_str()
+            .is_some_and(|why| why.starts_with("chunk framing")),
+        "{}",
+        r[0]
+    );
+    assert_eq!(r[0]["framing_error"], true, "{}", r[0]);
     assert!(status.success(), "{status}");
     Ok(())
 }
