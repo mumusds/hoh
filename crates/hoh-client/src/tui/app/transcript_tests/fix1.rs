@@ -253,8 +253,12 @@ fn t10tx_known_oversize_summary_is_explicit_and_bounded() -> R {
         assert!(view.code.is_none());
         let peak = app.transcript_high_water().1;
         assert!(peak <= 4 * 1024 * 1024, "body ledger {peak}");
-        assert!(view.text.starts_with("prefix") && view.text.ends_with("…[已截断]"));
-        assert!(screen(&app, 100, 30).join("\n").contains("…[已截断]"));
+        assert!(view.text.starts_with("prefix") && view.text.ends_with("…[摘要过长，仅显示前段]"));
+        assert!(
+            screen(&app, 100, 30)
+                .join("\n")
+                .contains("…[摘要过长，仅显示前段]")
+        );
         app.event(&row(92));
         assert!(resident(&app).contains(&92));
     }
