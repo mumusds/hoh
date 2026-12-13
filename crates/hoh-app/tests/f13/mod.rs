@@ -608,6 +608,7 @@ pub(crate) fn public_part(
         complete: true,
         frame_kind: None,
         count: None,
+        withheld_bytes: None,
         input_id: None,
     }
 }

@@ -2707,3 +2707,27 @@ async fn test_011_05_low10_t09r600_agent_literal_is_not_an_introduced_marker() {
     )
     .await;
 }
+
+/// A11 Red on retained length. New-interface on facts_evicted (partner: the same length regression).
+#[tokio::test]
+async fn test_011_05_lost_facts_are_capped_and_counted() {
+    let (publisher, mut receiver) = channel(Mode::Pi, &testing::admitted(Transport::Rpc));
+    let loss = publisher.loss();
+    // Full by bytes: the first loss enters Loss::lost and the unsent remainder follows.
+    let mut filler = gap(Mode::Pi, 0, "filler");
+    filler.kind = PublicKind::Message;
+    filler.text = "x".repeat(1 << 20);
+    publisher.send(filler).await.expect("fills budget");
+    try_publish(
+        &publisher,
+        (1..=5000).map(|n| gap(Mode::Pi, n, "lost")).collect(),
+    );
+    drop(receiver.recv().await.expect("filler"));
+    loss.settled();
+    let facts = loss.unsettled_facts();
+    assert_eq!(loss.summary().unrecorded, 5000);
+    assert_eq!(loss.summary().bytes, 0);
+    assert_eq!(facts.len(), 4096);
+    assert!(facts.iter().map(|p| p.received_offset).eq(905..=5000));
+    assert_eq!(loss.summary().facts_evicted, 904);
+}

@@ -56,6 +56,8 @@ pub struct PublicPart {
     pub count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_bytes: Option<u64>,
 }
 impl PublicPart {
     /// Parts eligible for an interrupted drain's end handover (FLAKE-25). Every empty part is a fact, regardless of

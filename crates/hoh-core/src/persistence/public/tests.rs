@@ -22,6 +22,7 @@ fn part(id: &str, offset: u64, part: u64) -> PublicPart {
         complete: false,
         frame_kind: None,
         count: None,
+        withheld_bytes: None,
         input_id: None,
     }
 }
@@ -901,6 +902,7 @@ fn message_part(id: &str, text: String) -> PublicPart {
         complete: false,
         frame_kind: None,
         count: None,
+        withheld_bytes: None,
         input_id: None,
     }
 }

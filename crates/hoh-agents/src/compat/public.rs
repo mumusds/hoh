@@ -690,6 +690,7 @@ impl From<ExpectedPart> for PublicPart {
             complete: e.complete,
             frame_kind: e.frame_kind,
             count: e.count,
+            withheld_bytes: None,
             input_id: e.input_id,
         }
     }
