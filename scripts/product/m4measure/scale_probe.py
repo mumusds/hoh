@@ -742,13 +742,23 @@ def finish(evidence, probe):
     return collect.subrecord(evidence, 'scale', record, paths)
 
 
-def finish_backfill(evidence):
-    """Record clause (2) once the runner has published the elapsed time. Never patch the in-phase scale record."""
+def finish_backfill(evidence, *, before_stop=False):
+    """Record clause (2) after each phase publication. Never patch the in-phase scale record."""
     import collect
     evidence = Path(evidence)
-    target = evidence / 'm4/scale/backfill-clause.json'
+    target = evidence / 'm4/scale' / ('backfill-timeout-clause.json' if before_stop else 'backfill-clause.json')
     if target.exists() or target.is_symlink():
         raise collect.CollectError('backfill clause already recorded')
+    phase_path = BACKFILL_PHASE
+    if before_stop:
+        # PHASE_TIMEOUT is published immediately, then replaced with the stop details. Keep the first bytes
+        # separately so both judgements stay verifiable and neither has to overwrite an existing clause.
+        phase_path = 'm4/scale/backfill-timeout-phase.json'
+        source = evidence / BACKFILL_PHASE
+        collect.relative(evidence, source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with (evidence / phase_path).open('xb') as snapshot:
+            snapshot.write(source.read_bytes())
     run = collect.begin(evidence)
     sources = {'.m4-run.json': collect.sha256_file(evidence / '.m4-run.json')}
 
@@ -766,7 +776,7 @@ def finish_backfill(evidence):
         return value
 
     try:
-        phase = read(BACKFILL_PHASE)
+        phase = read(phase_path)
         if phase['phase'] != 'backfill':
             raise ValueError('wrong phase')
         scale = read('m4/scale/record.json')['record']
