@@ -1014,3 +1014,98 @@ def input_samples(ev: Evidence, size: str) -> dict:
                          'start_reader': {'pid': s.start_reader[0], 'start_time': s.start_reader[1]},
                          'input': s.input, 'expected': s.expected} for s in mine],
             'sent': list(sent[size]) if isinstance(size, str) and size in sent else [], 'invalid': []}
+
+
+# -- M4-T10 S2-B fix 4 red (T10S2B-R-500..509): DC-T10S2B-OBS r4's interface with e53ac111's behaviour -------------
+# e53ac111 keeps summary records (above): no observation log grammar, no loader, no one-pass derivation, no model and
+# no generated corruptions. These stubs only let the fix-4 tests run, and fail, against it; the fix replaces them.
+BASE = ()
+GRAMMAR = {'proxy': {}, 'driver': {}}
+REGISTRATION = ()
+
+
+@dataclass(frozen=True)
+class Kind:
+    fields: tuple
+    of: tuple = ()
+
+
+@dataclass(frozen=True)
+class Line:
+    seq: int
+    mono_ns: int
+    kind: str
+    of: int | None
+    fields: tuple
+
+
+class Unplaced(Exception):
+    pass
+
+
+@dataclass
+class Detach:
+    enter: int | None = None
+    exit: int | None = None
+    restore: int | None = None
+    lock_from: int | None = None
+    lock_until: int | None = None
+
+
+@dataclass
+class Model:
+    invalid: tuple = ('fix4 red: e53ac111 derives no model from observation logs',)
+    driver: tuple | None = None
+    tui: tuple | None = None
+    proxy: tuple | None = None
+    boot: tuple | None = None
+    attach: object = None
+    requests: tuple = ()
+    events: tuple = ()
+    sent: tuple = ()
+    samples: tuple = ()
+    detach: Detach | None = None
+
+
+def registration(unit, pid, start_time) -> dict:
+    """e53ac111's D/tui-registered.json: the pid as an int, the start time as the string /proc gave."""
+    return {'unit': unit, 'pid': int(pid), 'start_time': str(start_time)}
+
+
+def _ok(f, value) -> bool:
+    return _raw_ok(f, value)
+
+
+def _out_of_range(f) -> tuple:
+    return ()
+
+
+def load(raw, producer):
+    return (), ('fix4 red: e53ac111 has no observation log grammar',)
+
+
+def derive(proxy_raw, driver_raw):
+    return Model()
+
+
+def read_run(d: Path):
+    return derive(read_jsonl(d / 'proxy.jsonl'), read_jsonl(d / 'driver.jsonl'))
+
+
+def corruptions(raw, producer):
+    return iter(())
+
+
+class _Proxy:
+    def __init__(self, lines):
+        self.lines = lines
+
+    def run(self):
+        raise Unplaced('fix4 red: e53ac111 has no proxy log pass')
+
+    def model(self):
+        return (), ()
+
+
+def input_verdict(m) -> dict:
+    return result('FAIL', 'OBSERVATION_INVALID', error=['fix4 red: e53ac111 has no input verdict on a model'])

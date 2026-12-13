@@ -1561,39 +1561,302 @@ import private, tui_path  # noqa: E402
 from private import SetupError  # noqa: E402
 
 
-def proxy_request(**kw):
-    """A request record in the shape `m4_measure proxy` writes (crates/hoh-app/examples/m4_measure/proxy.rs)."""
-    r = {'type': 'request', 'conn': 1, 'seq': 1, 'method': 'GET', 'path': '/v1/artifacts/a1', 'query': {},
-         'range': [0, 1023], 'command': None, 'start_mono_ns': 10 * MS, 'wire_in': 80, 'status': 206,
-         'headers_mono_ns': 11 * MS, 'content_type': 'application/octet-stream', 'end_mono_ns': 12 * MS,
-         'ended_by': 'body', 'bytes': 1024, 'wire_out': 1200, 'frames': 0, 'items': None,
-         # DC-T10S2B-OBS r2 E2: the request's upload as read from the client and as written to the host.
-         'body_state': 'complete', 'trailers': False, 'upload_bytes': 80, 'upload_state': 'delivered',
-         # Fix 2b (Q5): the decoded query keys the request repeated (none).
-         'query_repeated': []}
-    r.update(kw)
-    # DC-T10S2B-OBS r3 E3: when the request's upload was written to the host in full (its drain's completion on a full
-    # close); a delivered upload has it, a truncated one is null.
-    r.setdefault('upload_done_mono_ns', r['start_mono_ns'] if r['upload_state'] == 'delivered' else None)
-    return r
+# ---- S2-B fix 4 (DC-T10S2B-OBS r4): the primitive logs, their one-pass derivation, the converters ------------------
+# The fix-3 record schema (SCHEMA, RELATIONS, evidence, the summary records) is gone (P1, P2): its classes lapse with
+# it. The logs here are built line by line as proxy.rs and tui.rs write them; the real logs are the component tests'
+# (crates/hoh-app/tests/m4measure_tui.rs), which assert every converter on them and the generated corruptions.
+from dataclasses import FrozenInstanceError  # noqa: E402
+
+BOOT_ID = '5b1c0000-0000-4000-8000-000000000001'
+TIME_NS = 'time:[4026531834]'
+PROXY_ID = (900, 91)
 
 
-def EVENTS(conn, frames=1, **kw):
-    """The event stream's request (GET /v1/events) on `conn`, ended by the proxy's stop with `frames` events."""
-    return proxy_request(conn=conn, seq=1, path='/v1/events', range=None, status=200, content_type='text/event-stream',
-                         start_mono_ns=2 * MS, headers_mono_ns=3 * MS, end_mono_ns=100 * S, ended_by='proxy_stop',
-                         body_state='truncated', bytes=45, frames=frames, **kw)
+class Log:
+    """A log of primitive observations: seq from 0, mono_ns non-decreasing, `of` an earlier seq."""
+
+    def __init__(self):
+        self.lines, self.t = [], 0
+
+    def add(self, kind, at=None, of=None, **fields):
+        if at is not None:
+            assert at >= self.t, (kind, at, self.t)
+            self.t = at
+        line = {'seq': len(self.lines), 'mono_ns': self.t, 'kind': kind}
+        if of is not None:
+            line['of'] = of
+        line.update(fields)
+        self.lines.append(line)
+        return line['seq']
 
 
-def driver_sample(size, k, start, latency, timer):
-    """An input sample in the shape `m4_measure tui` writes (crates/hoh-app/examples/m4_measure/tui.rs)."""
-    return {'kind': 'input', 'size': size, 'id': f'{size}/{k}', 'start_mono_ns': start,
-            'visible_mono_ns': start + latency, 'latency_ns': latency, 'clock': 'outer_pty', 'timer': timer,
-            'read_mono_ns': start + latency, 'start_reader': timer, 'input': 'char', 'expected': '> m'}
+class ProxyLog(Log):
+    """proxy.rs's log: a connection's accept, connect, client reads and host writes as cumulative offsets, a request's
+    line, head and command, a response's head, body offsets, events and end, the connection's ends, the stop."""
+
+    def __init__(self, at=1 * S, ident=PROXY_ID):
+        super().__init__()
+        self.read, self.written = {}, {}
+        self.add('begin', at, pid=ident[0], start_time=ident[1], boot_id=BOOT_ID, time_ns=TIME_NS)
+
+    def conn(self, at=None):
+        c = self.add('accept', at)
+        self.add('connect', of=c)
+        self.read[c] = self.written[c] = 0
+        return c
+
+    def request(self, c, target, at=None, method='GET', length=100, rng=None, command=None, deliver=True):
+        path, _, q = target.partition('?')
+        query = dict(x.split('=', 1) for x in q.split('&')) if q else {}
+        self.read[c] += length
+        self.add('client_read', at, of=c, offset=self.read[c])
+        r = self.add('request', of=c, method=method, path=path, query=query, query_repeated=[])
+        self.add('request_head', of=r, length=length, range=rng)
+        if command is not None:
+            self.add('command', of=r, name=command[0], command_id=command[1])
+        if deliver:
+            self.deliver(c)
+        return r
+
+    def deliver(self, c, at=None):
+        self.written[c] = self.read[c]
+        self.add('host_write', at, of=c, offset=self.written[c])
+
+    def response(self, r, at=None, status=200, media='json', body=0, end=True, items=None, watermark=None):
+        p = self.add('response', at, of=r, status=status, media=media)
+        self.bytes = body
+        if body:
+            self.add('body', of=p, offset=body)
+        if end:
+            self.add('body_end', of=p, items=items, watermark=watermark)
+        return p
+
+    def event(self, p, ident, at=None, data=40, text=8):
+        self.bytes += data + 10
+        self.add('body', at, of=p, offset=self.bytes)
+        return self.add('event', of=p, id=ident, data_bytes=data, json=True, text_bytes=text)
+
+    def close(self, c, at=None):
+        """The client's half close passed on, then the host's end passed on, then the relay's end."""
+        self.add('client_eof', at, of=c)
+        self.add('host_shut', of=c)
+        self.add('host_eof', of=c)
+        self.add('client_shut', of=c)
+        self.add('relay_end', of=c)
+
+    def end(self, at, open_conns=()):
+        self.add('stop', at)
+        for c in open_conns:
+            self.add('relay_end', of=c)
+        self.add('swap_back', restored=True)
+        self.add('exit', status=0)
 
 
-class T10S2BTuiPathFacts(unittest.TestCase):
-    """The proxy's and the driver's records as tui_judge and judge read them (the S2-B shapes)."""
+class DriverLog(Log):
+    """tui.rs's log: the driver, its plan and proxy, the release, phases, the attach and first screen, the TUI
+    published and registered, inputs with their chunks, frames, outcomes, settles and checks, the detach's instants
+    (S3-A's), the teardown."""
+
+    def __init__(self, k=0, at=500 * MS, bound=2 * S, proxy=PROXY_ID, tui=None):
+        super().__init__()
+        self.tui = tui or {'unit': 'hoh-m4-tui-x1-1', 'pid': 500 + k, 'start_time': 77 + k}
+        self.bound, self.offset = bound, 0
+        self.add('begin', at, pid=300 + k, start_time=40 + k, boot_id=BOOT_ID, time_ns=TIME_NS)
+        self.add('plan', of=0, bound_ns=bound, settle_ns=300 * MS)
+        self.proxy = self.add('proxy', 1050 * MS, of=0, pid=proxy[0], start_time=proxy[1])
+        self.release = self.add('release', 1100 * MS, of=0)
+        self.phase('80x24')
+
+    def phase(self, size, at=None):
+        self.size = size
+        self.phase_line = self.add('phase', at, of=0, size=size)
+
+    def chunk(self, at):
+        self.offset += 100
+        return self.add('out', at, read_ns=at - MS, offset=self.offset)
+
+    def frame(self, of, editor, end='show_cup'):
+        rows = int(self.size.split('x')[1])
+        return self.add('frame', of=of, end=end, size=self.size, cursor=[rows - 2, len(editor)], editor=editor)
+
+    def attach(self, at=1200 * MS, first=1300 * MS, stable=1700 * MS, child_pid=None, registered=None):
+        self.attach_line = self.add('attach', at, of=self.release)
+        self.child = self.add('child', of=self.attach_line, pid=self.tui['pid'] if child_pid is None else child_pid)
+        self.chunk(first)
+        f = self.frame(self.phase_line, '>')
+        self.add('outcome', of=f, status='seen')
+        self.add('settle', stable, of=self.attach_line, outcome='quiet')
+        t = self.add('tui', of=self.child, **self.tui)
+        self.add('registered', of=t, **(registered or self.tui))
+        self.add('check', of=self.attach_line, ok=True)
+
+    def key(self, key, editor, at, latency=20 * MS, status='seen', check=True):
+        i = self.add('input', at, of=self.phase_line, key=key, expected=editor, single_line=True)
+        if status == 'timeout':
+            self.add('timeout', at + self.bound, of=i)
+            self.chunk(at + self.bound + 10 * MS)
+            self.frame(self.phase_line, editor)
+            self.add('settle', at + self.bound + 400 * MS, of=i, outcome='quiet')
+        else:
+            self.chunk(at + latency)
+            f = self.frame(i, editor)
+            self.add('outcome', of=f, status=status)
+            if status == 'late':
+                self.add('settle', at + latency + 400 * MS, of=i, outcome='quiet')
+        if check:
+            self.add('check', of=i, ok=True)
+        return i
+
+    def end_phase(self, at):
+        self.add('settle', at, of=self.phase_line, outcome='quiet')
+
+    def detach(self, enter, took=400 * MS):
+        self.add('lock_held', enter - 50 * MS, of=0)
+        self.add('enter', enter, of=self.phase_line)
+        self.add('restore', enter + 300 * MS, of=self.child)
+        self.exit_at = enter + took
+
+    def finish(self, proxy_end):
+        at = getattr(self, 'exit_at', None) or self.t + 2 * MS
+        self.add('hangup', at - MS, of=0, master_closed=True)
+        self.add('tui_exit', at, of=self.child, exit=0, signal=None, killed=False)
+        if any(line['kind'] == 'lock_held' for line in self.lines):
+            self.add('lock_free', at + 50 * MS, of=next(x['seq'] for x in self.lines if x['kind'] == 'lock_held'))
+        self.add('proxy_exit', max(proxy_end, self.t) + MS, of=self.proxy, exit=0, signal=None, killed=False)
+        self.add('exit', status=0)
+
+
+ENTER = 9 * S
+
+
+def valid_run(k=0, inputs=2, enter=ENTER, send='busy', ident=PROXY_ID):
+    """One run's two logs (k: the run's own driver and TUI): attach 1.2 s, first screen 1.3 s, stable 1.7 s; the
+    getRun (watermark 5), a body page, a descriptor page and the event stream (events 6 and 7) in the attach window;
+    `inputs` keys per size (80x24 then 180x40, the first of 180x40 its resize); the detach's Enter at `enter`, the
+    lock held across it, and a SendInput started 100 ms before it answered 200 ms after (`send` busy), 300 ms before
+    (idle) or never sent (None)."""
+    p, d = ProxyLog(ident=ident), DriverLog(k=k, proxy=ident)
+    d.attach()
+    a = p.conn(1250 * MS)
+    r = p.request(a, '/v1/runs/r1')
+    p.response(r, 1260 * MS, body=40, watermark=5)
+    p.close(a, 1270 * MS)
+    b = p.conn(1300 * MS)
+    r = p.request(b, '/v1/artifacts/a1', rng=[0, 1023])
+    p.response(r, 1310 * MS, status=206, media='other', body=1024)
+    p.close(b, 1320 * MS)
+    c = p.conn(1330 * MS)
+    r = p.request(c, '/v1/runs/r1/timeline?limit=200')
+    p.response(r, 1340 * MS, body=300, items=3)
+    p.close(c, 1350 * MS)
+    e = p.conn(1400 * MS)
+    r = p.request(e, '/v1/events?after=5')
+    stream = p.response(r, 1410 * MS, media='sse', end=False)
+    p.event(stream, '6', 1450 * MS)
+    p.event(stream, '7', 1500 * MS)
+    at = 2 * S
+    for size in ('80x24', '180x40'):
+        if size != '80x24':
+            d.phase(size, at)
+            d.key('resize', '> ' + 'k' * n, at + 10 * MS)
+            at += 50 * MS
+        for j in range(inputs - (size != '80x24')):
+            n = len([x for x in d.lines if x['kind'] == 'input' and x['key'] != 'resize']) + 1
+            d.key('char', '> ' + 'k' * n, at)
+            at += 50 * MS
+        d.end_phase(at)
+        at += 400 * MS
+    enter = max(enter, at + 200 * MS)
+    if send is not None:
+        s = p.conn(enter - 100 * MS)
+        r = p.request(s, '/v1/commands', method='POST', length=180, command=('SendInput', f'c{k}'))
+        p.response(r, enter + (200 if send == 'busy' else -50) * MS, body=2)
+        p.close(s, enter + 250 * MS)
+    d.detach(enter)
+    p.end(enter + 600 * MS, open_conns=(e,))
+    d.finish(p.t)
+    return p.lines, d.lines
+
+
+def model(proxy, driver):
+    return tui_path.derive(copy.deepcopy(proxy), copy.deepcopy(driver))
+
+
+def renumber(lines):
+    """`lines` with seq renumbered from 0 and every `of` pointed at its line's new seq (an edited log stays a log)."""
+    new = {line['seq']: k for k, line in enumerate(lines)}
+    out = []
+    for k, line in enumerate(lines):
+        line = dict(line, seq=k)
+        if 'of' in line:
+            line['of'] = new.get(line['of'], line['of'])
+        out.append(line)
+    return out
+
+
+def nth(lines, kind, n=0):
+    return [x for x in lines if x['kind'] == kind][n]
+
+
+def edit(lines, which, n=0, /, **fields):
+    lines = copy.deepcopy(lines)
+    nth(lines, which, n).update(fields)
+    return lines
+
+
+def drop(lines, pred):
+    return renumber([x for x in lines if not pred(x)])
+
+
+def insert(lines, after, line):
+    """`line` inserted after the line of seq `after` (its mono_ns that line's), then renumbered."""
+    k = next(i for i, x in enumerate(lines) if x['seq'] == after)
+    line = dict(line, seq=-1, mono_ns=lines[k]['mono_ns'])
+    return renumber(lines[:k + 1] + [line] + lines[k + 1:])
+
+
+def is_invalid(test, m, *words):
+    test.assertTrue(m.invalid, m)
+    text = ' '.join(m.invalid)
+    for w in words:
+        test.assertIn(w, text)
+
+
+PINNED_GRAMMAR = {
+    'proxy': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns'], ()), 'accept': ([], ()),
+              'connect': ([], ('accept',)), 'connect_failed': (['why'], ('accept',)),
+              'client_read': (['offset'], ('accept',)), 'host_write': (['offset'], ('accept',)),
+              'request': (['method', 'path', 'query', 'query_repeated'], ('accept',)),
+              'request_head': (['length', 'range'], ('request',)),
+              'command': (['name', 'command_id'], ('request',)),
+              'response': (['status', 'media'], ('request',)), 'body': (['offset'], ('response',)),
+              'event': (['id', 'data_bytes', 'json', 'text_bytes'], ('response',)),
+              'body_end': (['items', 'watermark'], ('response',)),
+              'invalid': (['why'], ('accept', 'request', 'response')),
+              'stray': (['side', 'bytes'], ('accept',)), 'client_eof': ([], ('accept',)),
+              'client_close': ([], ('accept',)), 'host_shut': ([], ('accept',)), 'host_eof': ([], ('accept',)),
+              'client_shut': ([], ('accept',)), 'relay_end': ([], ('accept',)), 'stop': ([], ()),
+              'swap_back': (['restored'], ()), 'exit': (['status'], ())},
+    'driver': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns'], ()),
+               'plan': (['bound_ns', 'settle_ns'], ('begin',)), 'proxy': (['pid', 'start_time'], ('begin',)),
+               'release': ([], ('begin',)), 'phase': (['size'], ('begin',)), 'attach': ([], ('release',)),
+               'child': (['pid'], ('attach',)), 'tui': (['unit', 'pid', 'start_time'], ('child',)),
+               'registered': (['unit', 'pid', 'start_time'], ('tui',)),
+               'input': (['key', 'expected', 'single_line'], ('phase',)), 'out': (['read_ns', 'offset'], ()),
+               'frame': (['end', 'size', 'cursor', 'editor'], ('input', 'phase')),
+               'outcome': (['status'], ('frame',)), 'timeout': ([], ('input',)),
+               'settle': (['outcome'], ('attach', 'input', 'phase')), 'check': (['ok'], ('attach', 'input')),
+               'enter': ([], ('phase',)), 'restore': ([], ('child',)), 'lock_held': ([], ('begin',)),
+               'lock_free': ([], ('lock_held',)), 'hangup': (['master_closed'], ('begin',)),
+               'tui_exit': (['exit', 'signal', 'killed'], ('child',)),
+               'proxy_exit': (['exit', 'signal', 'killed'], ('proxy',)), 'stop': (['why'], ()),
+               'exit': (['status'], ())},
+}
+
+
+class T10S2BFix4Logs(unittest.TestCase):
+    """P1: each producer's declared kinds and fields; R-509's one registration projection; `load`'s generic
+    invariants."""
 
     def test_s2b_requests_are_classified_by_route(self):
         table = {('GET', '/v1/runs/r1'): 'run', ('GET', '/v1/events'): 'events',
@@ -1606,1330 +1869,491 @@ class T10S2BTuiPathFacts(unittest.TestCase):
             with self.subTest(method=method, path=path):
                 self.assertEqual(tui_path.classify(method, path), kind)
 
-    def test_s2b_proxy_facts_feed_the_cache_clause(self):
-        lines = [proxy_request(),
-                 proxy_request(seq=2, path='/v1/runs/r1/events', query={'limit': '200', 'after': '0'}, range=None,
-                               status=200, content_type='application/json', items=150, bytes=9000,
-                               start_mono_ns=13 * MS, headers_mono_ns=14 * MS, end_mono_ns=15 * MS),
-                 proxy_request(seq=3, path='/v1/runs/r1', range=None, status=200, start_mono_ns=9 * MS,
-                               headers_mono_ns=9 * MS, end_mono_ns=10 * MS),
-                 {'type': 'sse', 'conn': 2, 'seq': 41, 'id': '41', 'mono_ns': 16 * MS, 'data_bytes': 300,
-                  'text_bytes': 0, 'json': True},
-                 # DC-T10S2B-OBS r2 E1: an event belongs to its event-stream request (its connection's frames).
-                 EVENTS(conn=2),
-                 ]
-        facts = tui_path.cache_facts(ev_of(proxy_log(lines), {'start_mono_ns': 8 * MS, 'stable_mono_ns': 20 * MS,
-                                                              'head_seq': 40}))
-        self.assertEqual([r['kind'] for r in facts['requests']], ['body', 'descriptors', 'run', 'events'])
-        self.assertEqual(facts['requests'][1]['limit'], 200)
-        self.assertEqual(facts['sse_frames'], [{'seq': 41, 'body_bytes': 0}])
-        self.assertEqual(tui_judge.cache_clause(facts)['status'], 'PASS', tui_judge.cache_clause(facts))
+    def test_s2b_fix4_the_grammar_pins_each_producers_kinds_and_fields(self):
+        # A stored summary (a total, an end, a count on a line) is a field or a kind this pin does not hold (the
+        # "stored summary read again" mutant adds one): P1 allows only primitive observations.
+        got = {producer: {kind: ([f.name for f in k.fields], k.of) for kind, k in kinds.items()}
+               for producer, kinds in tui_path.GRAMMAR.items()}
+        self.assertEqual(got, PINNED_GRAMMAR)
+        self.assertEqual(tui_path.BASE, ('seq', 'mono_ns', 'kind', 'of'))
 
-    def test_s2b_an_abandoned_page_is_in_flight_until_its_close(self):
-        # Two pages end by the client's close at 30 ms; a third starting at 20 ms is the third in flight. Ended at
-        # their response heads (11 ms) they would not overlap it.
-        pages = [proxy_request(seq=n, start_mono_ns=10 * MS, headers_mono_ns=11 * MS, end_mono_ns=30 * MS,
-                               ended_by='client_close', bytes=100) for n in (1, 2)]
-        pages.append(proxy_request(seq=3, start_mono_ns=20 * MS, headers_mono_ns=21 * MS, end_mono_ns=22 * MS))
-        attach = {'start_mono_ns': 0, 'stable_mono_ns': 5 * MS, 'head_seq': 0}
-        verdict = tui_judge.cache_clause(tui_path.cache_facts(ev_of(proxy_log(pages), attach)))
-        self.assertEqual((verdict['status'], verdict['reason']), ('FAIL', 'CACHE_IN_FLIGHT'), verdict)
-        at_head = [dict(p, end_mono_ns=p['headers_mono_ns']) for p in pages]
-        self.assertEqual(tui_judge.cache_clause(tui_path.cache_facts(ev_of(proxy_log(at_head), attach)))['status'], 'PASS')
+    def test_s2b_fix4_the_registration_is_one_projection(self):
+        # R-509: tui_readback's writer and the driver log's `registered` kind read one declaration.
+        value = tui_path.registration('hoh-m4-tui-x1-1', '500', '77')
+        self.assertEqual(value, {'unit': 'hoh-m4-tui-x1-1', 'pid': 500, 'start_time': 77})
+        self.assertEqual(list(value), [f.name for f in tui_path.REGISTRATION])
+        self.assertEqual(tui_path.GRAMMAR['driver']['registered'].fields, tui_path.REGISTRATION)
+        self.assertTrue(all(tui_path._ok(f, value[f.name]) for f in tui_path.REGISTRATION))
 
-    def test_s2b_command_attempts_are_grouped_by_their_id(self):
-        def post(seq, cid, start):
-            return proxy_request(seq=seq, method='POST', path='/v1/commands', range=None, status=200,
-                                 command={'name': 'SendInput', 'command_id': cid}, start_mono_ns=start,
-                                 headers_mono_ns=start + MS, end_mono_ns=start + 2 * MS)
-        facts = tui_path.command_facts(ev_of(proxy_log([post(1, 'c1', 10 * MS), post(2, 'c1', 20 * MS),
-                                                         post(3, 'c2', 30 * MS), proxy_request(seq=4)])))
-        self.assertEqual(facts['commands'], [{'name': 'SendInput', 'command_id': 'c1'},
-                                             {'name': 'SendInput', 'command_id': 'c2'}])
-        self.assertEqual([a['start_mono_ns'] for a in facts['by_id']['c1']['attempts']], [10 * MS, 20 * MS])
-        self.assertEqual(facts['by_id']['c1']['attempts'][0]['response_mono_ns'], 11 * MS)
-
-    def test_s2b_driver_samples_feed_terminal_p95_and_an_unseen_input_is_lost(self):
-        # DC-T10S2B-OBS r3 V1 (samples.owner): the samples are timed by the run's driver, the TUI is the run's.
-        timer, renderer = TIMER, TUI
-        with tempfile.TemporaryDirectory() as tmp:
-            d = Path(tmp)
-            (d / 'samples').mkdir()
-            sent = {}
-            for size in judge.TERMINAL_SIZES:
-                # DC-T10S2B-OBS r2 F1: each sample records its frame index.
-                rows = [dict(driver_sample(size, k, k * S, 20 * MS, timer), frame_index=k) for k in range(1, 1001)]
-                (d / 'samples' / f'tui_input-{size}.jsonl').write_text(
-                    ''.join(json.dumps(r) + '\n' for r in rows))
-                sent[size] = [r['id'] for r in rows]
-            # r2 E1: the samples pass the boundary with the driver's result.
-            ev = ev_of(proxy_log([]), sent=sent, samples={
-                size: tui_path.read_jsonl(d / 'samples' / f'tui_input-{size}.jsonl') for size in judge.TERMINAL_SIZES})
-            samples = [s for size in judge.TERMINAL_SIZES for s in tui_path.input_samples(ev, size)['samples']]
-            verdict = judge.terminal_p95('input', samples, renderer, sent, timer)
-            self.assertEqual(verdict['status'], 'PASS', verdict)
-            sent['80x24'].append('80x24/1001')
-            verdict = judge.terminal_p95('input', samples, renderer, sent, timer)
-            self.assertEqual(verdict['reason'], 'SAMPLE_LOST', verdict)
-
-
-def proxy_log(records, **final):
-    """A complete proxy log around `records` (request records and sse lines, as proxy.rs writes them): each request's
-    `start` line before its record, a `connection` line per connection after its records with the events it recorded
-    (DC-T10S2B-OBS r2 E1), the final summary last (DC-T10S2B-OBS O6)."""
-    out = []
-    for r in records:
-        if r.get('type') == 'request':
-            out.append({'type': 'start', 'conn': r['conn'], 'seq': r['seq'], 'method': r['method'], 'path': r['path'],
-                        'start_mono_ns': r['start_mono_ns'], 'mono_ns': r['start_mono_ns']})
-        out.append(r)
-    conns = []
-    for r in records:
-        if r.get('type') in ('request', 'sse') and r.get('conn') not in conns:
-            conns.append(r.get('conn'))
-    for c in conns:
-        out.append({'type': 'connection', 'conn': c, 'ended_by': 'ended', 'client_eof_mono_ns': 99 * S,
-                    'host_eof_mono_ns': 99 * S, 'sse_frames': sum(r.get('type') == 'sse' and r.get('conn') == c
-                                                                   for r in records), 'mono_ns': 99 * S})
-    n = sum(r.get('type') == 'request' for r in records)
-    summary = {'type': 'final', 'connections': len(conns), 'relays_started': len(conns), 'relays_joined': len(conns),
-               'unjoined_relays': 0, 'connect_failed': 0, 'requests_started': n, 'requests_ended': n, 'requests': n,
-               'uploads_truncated': 0, 'sse_frames': sum(r.get('type') == 'sse' for r in records), 'log_errors': 0,
-               'swap': {'restored': True, 'removed_own_socket': True}, 'ok': True, 'mono_ns': 100 * S}
-    summary.update(final)
-    return out + [summary]
-
-
-ATTACH = {'start_mono_ns': 0, 'stable_mono_ns': 5 * MS, 'head_seq': 0}
-
-
-def run_timer(k):
-    """Run k's driver (the outer timer) and TUI: one run per detach sample (DC-T10S2B-OBS r3 V1, R-402); run 0's are
-    TIMER and TUI."""
-    return {'pid': TIMER['pid'] + 10 * k, 'start_time': TIMER['start_time'] + k}
-
-
-def run_tui(k):
-    return {'pid': TUI['pid'] + 10 * k, 'start_time': TUI['start_time'] + k}
-
-
-def driver_result(attach=ATTACH, proxy_exit=0, sent=None, seen=None, run=0):
-    """The driver's result.json of a run (tui.rs `run`): done, valid, the proxy's exit, one boot, the attach settled quiet,
-    every settle quiet (the first screen's and each size's end); run `run`'s driver and TUI."""
-    sent = {} if sent is None else sent
-    seen = dict(sent) if seen is None else seen
-    return {'ended_by': 'done', 'driver': run_timer(run), 'tui': run_tui(run), 'clocks': {'driver': CLOCK, 'proxy': dict(CLOCK)},
-            'attach': {'start_mono_ns': attach['start_mono_ns'], 'first_screen_mono_ns': attach['stable_mono_ns'],
-                       'stable_mono_ns': attach['stable_mono_ns'], 'settled': 'quiet'},
-            'sent': sent, 'seen': seen, 'unseen': [], 'retracted': [], 'interrupted': [], 'unconfirmed': [],
-            'observation': {'status': 'valid'}, 'teardown': {'proxy': {'exit': proxy_exit}},
-            'log': [{'settle': at, 'outcome': 'quiet'} for at in ['first-screen'] + [f'{size}/end' for size in sent]]}
-
-
-def ev_of(log, attach=ATTACH, proxy_exit=0, samples=None, sent=None):
-    """DC-T10S2B-OBS r2 E1: the boundary's value for a proxy log, the driver's result around it and its samples (every
-    converter takes only this value)."""
-    return tui_path.evidence(log, driver_result(attach, proxy_exit, sent), samples or {}, attach['head_seq'])
-
-
-def post(seq, name, cid, start, head=None, end=None, **kw):
-    """A `POST /v1/commands` record (its response head at `head`, null when none came). Without a response the attempt
-    ended at the client's close with no body byte (DC-T10S2B-OBS r3 V1, R-401: a body end or body bytes only after a
-    response head; the detach's SendInput ends when its TUI exits)."""
-    if head is None:
-        kw = dict(dict(ended_by='client_close', body_state='cancelled', bytes=0, wire_out=0), **kw)
-    return proxy_request(seq=seq, conn=seq, method='POST', path='/v1/commands', range=None, status=None if head is None else 200,
-                         command=None if name is None else {'name': name, 'command_id': cid}, start_mono_ns=start,
-                         headers_mono_ns=head, end_mono_ns=start + 2 * MS if end is None else end, **kw)
-
-
-# DC-T10S2B-OBS r3 V1 (R-402): detach_verdict takes one run's evidence per sample. The red commit's adapter calls the
-# round-3 API (one evidence, its samples as given) on 66173c1a.
-R3_DETACH = 'runs' in inspect.signature(tui_path.detach_verdict).parameters
-
-
-def detach_judge(runs, registered, enters, clocks=DETACH_CLOCKS, readers=NO_AGENT):
-    """The round's detach samples as the round builds them (DC-T10S2B-OBS r2 E1, R-312; r3 V1, R-402): sample k from
-    run k's evidence with the TUI run k's readback registered (tui_path.detach_sample: its commands by time window and
-    ownership, never by the SendInput's id; the TUI's end, restore and the lock as detach_sample (this file) makes
-    them), judged together (tui_path.detach_verdict)."""
-    samples = []
-    for ev, tui, (enter, _) in zip(runs, registered, enters):
-        shape = detach_sample(enter=enter)
-        samples.append(tui_path.detach_sample(ev, id=shape['id'], tui=tui, enter=enter, exit=shape['exit_mono_ns'],
-                                              restore=shape['restore_mono_ns'], lock=shape['lock']))
-    if R3_DETACH:
-        return tui_path.detach_verdict(tuple(runs), samples, clocks, readers)
-    return tui_path.detach_verdict(runs[0], samples, clocks, readers)
-
-
-def detach_of(log, enters, attach=ATTACH):
-    """The detach verdict of five runs that each recorded the proxy log `log` (run k: its own driver and TUI)."""
-    runs = [tui_path.evidence(copy.deepcopy(log), driver_result(attach, run=k), {}, attach['head_seq'])
-            for k in range(len(enters))]
-    return detach_judge(runs, [run_tui(k) for k in range(len(enters))], enters)
-
-
-class T10S2BFix1Facts(unittest.TestCase):
-    """DC-T10S2B-OBS O6-O8 from raw proxy records to the final judge: complete evidence or OBSERVATION_INVALID, the
-    converted facts bound (round-1 mutants Y1-Y6, Y8), commands per attempt, the route default limit."""
-
-    def verdict(self, records, proxy_exit=0, attach=ATTACH, log=None):
-        facts = tui_path.cache_facts(ev_of(proxy_log(records) if log is None else log, attach, proxy_exit))
-        got = tui_judge.cache_clause(facts)
-        return got['status'], got.get('reason'), got
-
-    def test_s2b_fix1_incomplete_proxy_evidence_is_observation_invalid(self):
-        # R-104: three pages in flight, the third's record missing (its relay blocked at the stop): peak 2 would PASS.
-        pages = [proxy_request(conn=n, seq=n, start_mono_ns=10 * MS, end_mono_ns=50 * MS) for n in (1, 2, 3)]
-        log = proxy_log(pages)
-        self.assertEqual(self.verdict(None, log=log)[:2], ('FAIL', 'CACHE_IN_FLIGHT'))
-        cut = [line for line in log if not (line.get('type') == 'request' and line['seq'] == 3)]
-        cut[-1] = dict(cut[-1], requests_ended=2, requests=2)
-        self.assertEqual(self.verdict(None, log=cut)[:2], ('FAIL', 'OBSERVATION_INVALID'), self.verdict(None, log=cut))
-        good = [proxy_request()]
-        self.assertEqual(self.verdict(good)[:2], ('PASS', None))
-        broken = {
-            'proxy exit 1': dict(proxy_exit=1),
-            'proxy exit unknown': dict(proxy_exit=None),
-            'no final line': dict(log=proxy_log(good)[:-1]),
-            'final not last': dict(log=proxy_log(good)[-1:] + proxy_log(good)[:-1]),
-            'final not ok': dict(log=proxy_log(good, ok=False)),
-            'unjoined relay': dict(log=proxy_log(good, unjoined_relays=1)),
-            'log write error': dict(log=proxy_log(good, log_errors=2)),
-            'summary counts more': dict(log=proxy_log(good, requests_started=2)),
-            'record without start': dict(log=[line for line in proxy_log(good) if line['type'] != 'start']),
-            'stray host bytes': dict(log=proxy_log([proxy_request(), {'type': 'stray', 'conn': 1, 'side': 'host',
-                                                                       'bytes': 9, 'mono_ns': 13 * MS}])),
-            'connect failed': dict(log=proxy_log([proxy_request(), {'type': 'connect_failed', 'conn': 2,
-                                                                     'error': 'refused', 'mono_ns': 13 * MS}])),
-            'unreadable exchange': dict(log=proxy_log([proxy_request(invalid='chunk framing: chunk size')])),
-            'no end': dict(log=proxy_log([proxy_request(end_mono_ns=None)])),
-        }
-        for name, kw in broken.items():
-            with self.subTest(name):
-                status, reason, got = self.verdict(good, **kw)
-                self.assertEqual((status, reason), ('FAIL', 'OBSERVATION_INVALID'), got)
-                ev = ev_of(kw.get('log', proxy_log(good)), ATTACH, kw.get('proxy_exit', 0))
-                self.assertEqual(tui_path.cache_verdict(ev)['reason'], 'OBSERVATION_INVALID')
-
-    def test_s2b_fix1_converted_facts_keep_every_value_the_judge_reads(self):
-        # Round-1 mutants Y1-Y3, Y5, Y6, Y8: each converted value decides the verdict.
-        body = proxy_request()
+    def test_s2b_fix4_load_checks_the_generic_invariants(self):
+        proxy, driver = valid_run()
+        for producer, raw in (('proxy', proxy), ('driver', driver)):
+            lines, problems = tui_path.load(copy.deepcopy(raw), producer)
+            self.assertEqual((len(lines), problems), (len(raw), ()))
+            self.assertTrue(all(isinstance(x, tui_path.Line) for x in lines))
         cases = {
-            # Y1: an SSE frame's public text is its body bytes: a replayed body.
-            'replayed text': ([body, {'type': 'sse', 'conn': 2, 'seq': 5, 'id': '5', 'mono_ns': 4 * MS,
-                                      'data_bytes': 90, 'text_bytes': 7, 'json': True}, EVENTS(conn=2)],
-                              dict(ATTACH, head_seq=10), 'INITIAL_REPLAY'),
-            # Y2: the range as requested, over 256 KiB.
-            'range over the page': ([proxy_request(range=[0, 262144], bytes=1000)], ATTACH, 'CACHE_PAGE_BYTES'),
-            # Y3: a record without its end is no page that ended at its head.
-            'missing end': ([body, proxy_request(conn=2, seq=2, end_mono_ns=None)], ATTACH, 'OBSERVATION_INVALID'),
-            # Y5: a descriptor page's items over its limit.
-            'items over limit': ([body, proxy_request(conn=2, seq=2, path='/v1/runs/r1/events', range=None,
-                                                      query={'limit': '100'}, items=150)], ATTACH, 'CACHE_PAGE_LIMIT'),
-            # Y6: the body bytes forwarded, over 256 KiB.
-            'bytes over the page': ([proxy_request(bytes=300_000)], ATTACH, 'CACHE_PAGE_BYTES'),
-            # Y8: a page is in flight from its request start, not its response head (C's head comes after A's end).
-            'start not head': ([proxy_request(conn=1, seq=1, start_mono_ns=10 * MS, headers_mono_ns=11 * MS, end_mono_ns=50 * MS),
-                                proxy_request(conn=2, seq=2, start_mono_ns=20 * MS, headers_mono_ns=21 * MS, end_mono_ns=60 * MS),
-                                proxy_request(conn=3, seq=3, start_mono_ns=30 * MS, headers_mono_ns=55 * MS, end_mono_ns=70 * MS)],
-                               ATTACH, 'CACHE_IN_FLIGHT'),
-            # Out of order: a page that ends before it starts.
-            'end before start': ([body, proxy_request(conn=2, seq=2, start_mono_ns=30 * MS, headers_mono_ns=31 * MS,
-                                                      end_mono_ns=20 * MS)], ATTACH, 'OBSERVATION_INVALID'),
+            'not a list': None, 'empty': [],
+            'not an object': proxy[:1] + [7] + proxy[2:],
+            'undeclared kind': edit(proxy, 'accept', kind='summary'),
+            'an undeclared key': edit(proxy, 'accept', total=1),
+            'a declared key missing': [{k: v for k, v in x.items() if k != 'offset'} if x['kind'] == 'client_read'
+                                       else x for x in proxy],
+            'seq not its index': edit(proxy, 'accept', seq=99),
+            'mono_ns decreasing': edit(proxy, 'connect', mono_ns=0),
+            'of at a later line': edit(proxy, 'connect', of=len(proxy) - 1),
+            'of at a kind it may not name': edit(proxy, 'connect', of=0),
+            'a field outside its declaration': edit(proxy, 'response', status=99),
+            'exit not last': proxy + [dict(proxy[-1], seq=len(proxy))],
+            'begin not first': renumber([proxy[1], proxy[0]] + proxy[2:]),
+            'a line not JSON (read_jsonl gives None)': proxy[:3] + [None] + proxy[4:],
         }
-        for name, (records, attach, reason) in cases.items():
-            with self.subTest(name):
-                status, got_reason, got = self.verdict(records, attach=attach)
-                self.assertEqual((status, got_reason), ('FAIL', reason), got)
-
-    def test_s2b_fix1_retries_merge_only_when_their_names_agree(self):
-        # R-105: five detach samples from raw records; the third's id carries a SendInput and then a CancelRun.
-        enters = [((10 + 5 * k) * S, f'c{k}') for k in range(5)]
-        # DC-T10S2B-OBS r2 E1 (R-312, D8): a SendInput is outstanding at its Enter when an attempt spans the Enter.
-        good = [post(k + 1, 'SendInput', cid, enter - 50 * MS, end=enter + 500 * MS) for k, (enter, cid) in enumerate(enters)]
-        clash = good + [post(6, 'CancelRun', 'c2', enters[2][0] - 10 * MS)]
-        # DC-T10S2B-OBS r2 E1: invalid evidence gives no converted fact; the samples a merge by id would give, by hand.
-        merged = [detach_sample(enter=enter, send={'command_id': cid, 'start_mono_ns': enter - 50 * MS,
-                                                   'response_mono_ns': None},
-                                commands=[command('SendInput', cid)] + ([command('CancelRun', cid)] if k == 2 else []))
-                  for k, (enter, cid) in enumerate(enters)]
-        naive = tui_judge.detach_clause(merged, DETACH_CLOCKS, NO_AGENT)
-        self.assertNotEqual(naive['status'], 'PASS', f'a CancelRun merged into the SendInput of its id: {naive}')
-        self.assertEqual(naive['reason'], 'DETACH_COMMAND', naive)
-        got = detach_of(proxy_log(clash), enters)
-        self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
-        ev = ev_of(proxy_log(good))
-        facts = tui_path.command_facts(ev)
-        self.assertEqual(facts.get('invalid'), [])
-        self.assertEqual(detach_of(proxy_log(good), enters)['status'], 'PASS')
-        unparsed = good + [post(6, None, None, enters[2][0] - 10 * MS)]
-        ev = ev_of(proxy_log(unparsed))
-        facts = tui_path.command_facts(ev)
-        self.assertTrue(facts.get('invalid'), facts)
-        # r2 E1: a command that does not parse makes the evidence invalid at the boundary: no command is converted.
-        self.assertEqual(detach_of(proxy_log(unparsed), enters)['reason'], 'OBSERVATION_INVALID')
-
-    def test_s2b_fix1_an_attempt_without_a_response_has_no_response_time(self):
-        # Y4: the first attempt was cut (its end before the Enter, no response head) and the retry is outstanding:
-        # the SendInput has no response, busy. Its end is no response.
-        enter = 10 * S
-        records = [post(1, 'SendInput', 'c0', enter - 300 * MS, end=enter - 200 * MS),
-                   post(2, 'SendInput', 'c0', enter - 100 * MS, end=enter + 3 * S)]
-        facts = tui_path.command_facts(ev_of(proxy_log(records)))
-        self.assertEqual([a['response_mono_ns'] for a in facts['by_id']['c0']['attempts']], [None, None])
-        enters = [(enter, 'c0')] + [((15 + 5 * k) * S, f'c{k + 1}') for k in range(4)]
-        # r2 E1 (R-312, D8): each outstanding SendInput's attempt spans its Enter.
-        records += [post(3 + k, 'SendInput', cid, at - 50 * MS, end=at + 500 * MS) for k, (at, cid) in enumerate(enters[1:])]
-        got = detach_of(proxy_log(records), enters)
-        self.assertEqual(got['status'], 'PASS', got)
-
-    def test_s2b_fix1_a_descriptor_page_without_limit_reads_the_route_default(self):
-        # R-112: crates/hoh-app/src/host/query.rs:261 and :499, parse_limit(params, 100, 500).
-        body = proxy_request()
-        for path in ('/v1/runs/r1/timeline', '/v1/runs/r1/events', '/v1/timeline', '/v1/project/events'):
-            with self.subTest(path):
-                page = proxy_request(conn=2, seq=2, path=path, range=None, query={'after': '0'}, items=100)
-                self.assertEqual(self.verdict([body, page])[:2], ('PASS', None), self.verdict([body, page]))
-                self.assertEqual(self.verdict([body, dict(page, items=101)])[:2], ('FAIL', 'CACHE_PAGE_LIMIT'))
-        page = proxy_request(conn=2, seq=2, path='/v1/runs/r1/timeline', range=None, items=10)
-        self.assertEqual(self.verdict([body, dict(page, query={'limit': 'abc'})])[:2], ('FAIL', 'OBSERVATION_INVALID'))
-        # DC-T10S2B-OBS r3 V1 (R-408): a limit the host refuses (outside 1..=500) is no page it served as recorded.
-        self.assertEqual(self.verdict([body, dict(page, query={'limit': '0'})])[:2], ('FAIL', 'OBSERVATION_INVALID'))
-
-    def test_s2b_fix1_a_recorded_input_sample_names_its_start_reader(self):
-        # R-114 compat: the driver's sample shape (tui.rs record) carries start_reader, the timer.
-        timer, renderer = {'pid': 10, 'start_time': 5}, {'pid': 11, 'start_time': 6}
-        samples = [driver_sample('80x24', k, k * S, 20 * MS, timer) for k in range(1, 4)]
-        got = tui_judge.start_identity('input', samples, {'timer': timer, 'renderer': renderer}, DETACH_CLOCKS)
-        self.assertEqual(got['status'], 'PASS', got)
-
-
-# ---- DC-T10S2B-OBS r2 E1: one validation boundary, every converter on its validated value -------------------------
-FIX2_ENTERS = [((10 + 5 * k) * S, f'c{k}') for k in range(5)]
-FIX2_TIMER, FIX2_TUI = {'pid': 10, 'start_time': 5}, {'pid': 11, 'start_time': 6}
-FIX2_SIZES = ('80x24', '180x40')
-
-
-def fix2_set():
-    """One valid evidence set in the shapes proxy.rs and tui.rs write: the proxy's log of one TUI run (a getRun, the
-    event stream with one event, a body page, a descriptor page, five SendInputs the detach samples' Enters find in
-    flight), the driver's result.json, its input samples per size and the getRun watermark."""
-    records = [
-        proxy_request(conn=1, seq=1, path='/v1/runs/r1', range=None, status=200, content_type='application/json',
-                      start_mono_ns=9 * MS, headers_mono_ns=9 * MS, end_mono_ns=10 * MS, bytes=300),
-        EVENTS(conn=2),
-        {'type': 'sse', 'conn': 2, 'seq': 41, 'id': '41', 'mono_ns': 16 * MS, 'data_bytes': 31, 'text_bytes': 0,
-         'json': True},
-        proxy_request(conn=3, seq=1, start_mono_ns=13 * MS, headers_mono_ns=14 * MS, end_mono_ns=15 * MS),
-        proxy_request(conn=4, seq=1, path='/v1/runs/r1/events', query={'limit': '200', 'after': '0'}, range=None,
-                      status=200, content_type='application/json', items=150, bytes=9000, start_mono_ns=16 * MS,
-                      headers_mono_ns=17 * MS, end_mono_ns=18 * MS),
-    ] + [post(5 + k, 'SendInput', cid, t - 50 * MS, end=t + 500 * MS) for k, (t, cid) in enumerate(FIX2_ENTERS)]
-    samples = {size: [dict(driver_sample(size, k, (30 + k) * S + n * 100 * S, 20 * MS, FIX2_TIMER), frame_index=k + 3)
-                      for k in range(1, 4)] for n, size in enumerate(FIX2_SIZES)}
-    settles = [{'settle': 'first-screen', 'outcome': 'quiet'}] + [{'settle': f'{size}/end', 'outcome': 'quiet'}
-                                                                 for size in FIX2_SIZES]
-    driver = {'ended_by': 'done', 'driver': FIX2_TIMER, 'tui': FIX2_TUI,
-              'clocks': {'driver': CLOCK, 'proxy': dict(CLOCK)},
-              'attach': {'start_mono_ns': 8 * MS, 'first_screen_mono_ns': 19 * MS, 'stable_mono_ns': 20 * MS,
-                         'settled': 'quiet'},
-              'sent': {size: [x['id'] for x in samples[size]] for size in FIX2_SIZES},
-              'seen': {size: [x['id'] for x in samples[size]] for size in FIX2_SIZES},
-              'unseen': [], 'retracted': [], 'interrupted': [], 'unconfirmed': [],
-              'observation': {'status': 'valid'}, 'teardown': {'proxy': {'exit': 0}}, 'log': settles}
-    return {'proxy': proxy_log(records), 'driver': driver, 'samples': samples, 'head_seq': 40}
-
-
-def fix2_text(lines):
-    """The proxy log as its file holds it: objects one per line, a str line as written (a cut or a non-object)."""
-    return ''.join((line if isinstance(line, str) else json.dumps(line)) + '\n' for line in lines)
-
-
-def fix2_consumers(es):
-    """Every converter's verdict on one evidence set: `cache` (cache_verdict), `detach` (detach_verdict on the five
-    samples, its commands selected by time window), `samples` (the input samples of each size, OBSERVATION_INVALID
-    when the converter refuses them). The proxy log is read from its file by tui_path.read_jsonl."""
-    out = {}
-    with tempfile.TemporaryDirectory(prefix='t10s2bf-') as tmp:
-        log = Path(tmp) / 'proxy.jsonl'
-        log.write_text(fix2_text(es['proxy']))
-        d = Path(tmp) / 'd'
-        (d / 'samples').mkdir(parents=True)
-        for size, rows in es['samples'].items():
-            (d / 'samples' / f'tui_input-{size}.jsonl').write_text(fix2_text(rows))
-        # The boundary's API (r2 E1; the red commit's adapter called the round-2 converters on raw records). Run k
-        # (r3 V1, R-402: one run per detach sample) recorded the same files under its own driver and TUI.
-        runs = [tui_path.evidence(tui_path.read_jsonl(log), fix2_rekey(es['driver'], k), {
-            size: fix2_rekey(tui_path.read_jsonl(d / 'samples' / f'tui_input-{size}.jsonl'), k)
-            for size in es['samples']}, es['head_seq']) for k in range(len(FIX2_ENTERS))]
-        ev = runs[0]
-        for name, run in (
-                ('cache', lambda: tui_path.cache_verdict(ev)),
-                ('detach', lambda: fix2_detach(runs)),
-                ('samples', lambda: fix2_samples([tui_path.input_samples(ev, size) for size in FIX2_SIZES]))):
-            try:
-                got = run()
-                out[name] = got.get('reason') or got['status']
-            except Exception as exc:   # a converter that raises gave no verdict
-                out[name] = f'raised {type(exc).__name__}'
-    return out
-
-
-def fix2_rekey(value, k):
-    """Run k's copy of a run-0 record: FIX2_TIMER and FIX2_TUI become run k's driver and TUI (run 0 unchanged)."""
-    if k == 0:
-        return value
-    if value == FIX2_TIMER:
-        return {'pid': FIX2_TIMER['pid'] + 100 * k, 'start_time': FIX2_TIMER['start_time'] + k}
-    if value == FIX2_TUI:
-        return {'pid': FIX2_TUI['pid'] + 100 * k, 'start_time': FIX2_TUI['start_time'] + k}
-    if isinstance(value, dict):
-        return {key: fix2_rekey(v, k) for key, v in value.items()}
-    if isinstance(value, list):
-        return [fix2_rekey(v, k) for v in value]
-    return value
-
-
-def fix2_detach(runs):
-    """The detach verdict of the five runs, sample k registered with run k's TUI as its readback gave it."""
-    registered = [fix2_rekey(FIX2_TUI, k) for k in range(len(runs))]
-    return detach_judge(runs, registered, FIX2_ENTERS)
-
-
-def fix2_samples(got):
-    if any(x['invalid'] for x in got):
-        return {'status': 'FAIL', 'reason': 'OBSERVATION_INVALID'}
-    return {'status': 'PASS'} if all(x['samples'] for x in got) else {'status': 'FAIL'}
-
-
-def fix2_lines(es, kind):
-    return [line for line in es['proxy'] if isinstance(line, dict) and line.get('type') == kind]
-
-
-def fix2_request(es, conn):
-    return next(line for line in fix2_lines(es, 'request') if line.get('conn') == conn)
-
-
-def fix2_final(es):
-    return fix2_lines(es, 'final')[-1]
-
-
-def fix2_drop(es, line):
-    es['proxy'].remove(line)
-
-
-def fix2_rows():
-    """(name, the one fact changed, the expected verdict per converter; 'INVALID' for all three by default)."""
-    send0 = lambda es: fix2_request(es, 5)   # noqa: E731
-    cancel = lambda cid, at: post(10, 'CancelRun', cid, at)   # noqa: E731
-
-    def add(*records, **final):
-        def edit(es):
-            body = [line for line in es['proxy'] if line.get('type') in ('request', 'sse')] + list(records)
-            es['proxy'] = proxy_log(body, **final)
-        return edit
-
-    def setf(**kw):
-        return lambda es: fix2_final(es).update(kw)
-
-    def req(conn, **kw):
-        return lambda es: fix2_request(es, conn).update(kw)
-
-    def limit(raw):
-        return req(4, query={'limit': raw, 'after': '0'})
-
-    rows = [
-        # The proxy's exit and summary (integrity.log D1-D3, C1).
-        ('D1 no final line', lambda es: fix2_drop(es, fix2_final(es))),
-        ('D2 proxy exit 1', lambda es: es['driver']['teardown']['proxy'].update(exit=1)),
-        ('proxy exit unknown', lambda es: es['driver']['teardown']['proxy'].pop('exit')),
-        ('D3 final not ok', setf(ok=False, unjoined_relays=1)),
-        ('C1 relays_joined', setf(relays_joined=0)),
-        ('C1 relays_started', setf(relays_started=3)),
-        ('C1 connections', setf(connections=12)),
-        ('C1 requests', setf(requests=8)),
-        ('requests_started', setf(requests_started=10)),
-        ('requests_ended', setf(requests_ended=8)),
-        ('log errors', setf(log_errors=1)),
-        ('uploads truncated in the summary', setf(uploads_truncated=1)),
-        ('events in the summary', setf(sse_frames=2)),
-        ('final not last', lambda es: es['proxy'].insert(0, es['proxy'].pop())),
-        # Every request: one start, one end, start <= end, the start line agreeing (D4, D6, D7, C2-C4, raw-facts).
-        ('D4 a CancelRun start without its record, exit 1',
-         lambda es: (add(cancel('c0', FIX2_ENTERS[0][0] - MS))(es),
-                     fix2_drop(es, fix2_request(es, 10)),
-                     es['driver']['teardown']['proxy'].update(exit=1))),
-        ('D6 an attempt without its end', lambda es: send0(es).update(end_mono_ns=None)),
-        ('D7 an end before its start', lambda es: send0(es).update(end_mono_ns=1)),
-        ('C2 starts without conn and seq',
-         lambda es: [line.pop(k, None) for line in fix2_lines(es, 'start') for k in ('conn', 'seq')]),
-        ('C3 a start line of another request',
-         lambda es: fix2_lines(es, 'start')[2].update(start_mono_ns=0, method='POST', path='/v1/commands')),
-        ('C4 a record without its start time', lambda es: fix2_request(es, 3).pop('start_mono_ns')),
-        ('raw: a start line without its start time', lambda es: fix2_lines(es, 'start')[0].pop('start_mono_ns')),
-        ('raw: a record start contradicting its start line',
-         lambda es: fix2_request(es, 3).update(start_mono_ns=fix2_request(es, 3)['end_mono_ns'] - 1)),
-        ('a record twice', lambda es: es['proxy'].insert(-1, dict(fix2_request(es, 3)))),
-        ('a start line twice', lambda es: es['proxy'].insert(0, dict(fix2_lines(es, 'start')[0]))),
-        ('a record before its start line',
-         lambda es: es['proxy'].insert(0, es['proxy'].pop(es['proxy'].index(fix2_request(es, 3))))),
-        ('C6 a line of an unknown type', lambda es: fix2_request(es, 3).update(type='x')),
-        ('C7 an unhashable seq', lambda es: fix2_request(es, 3).update(seq=[])),
-        ('a request marked invalid', req(3, invalid='chunk framing: chunk size')),
-        ('one boot_id: the proxy on another boot',
-         lambda es: es['driver']['clocks']['proxy'].update(boot_id='another-boot')),
-        # Events: per connection the count the proxy recorded, each one JSON (C5, C13, raw-facts, R-313).
-        ('C5 an event-stream request without its event line', lambda es: fix2_drop(es, fix2_lines(es, 'sse')[0])),
-        ('raw: a connection line omitted', lambda es: fix2_drop(es, fix2_lines(es, 'connection')[1])),
-        ('an event line twice', lambda es: es['proxy'].insert(-1, dict(fix2_lines(es, 'sse')[0]))),
-        ('an event on a connection without its event stream', lambda es: fix2_lines(es, 'sse')[0].update(conn=3)),
-        ('R-313 an event that is not JSON', lambda es: fix2_lines(es, 'sse')[0].update(json=False)),
-        ('an event without its JSON fact', lambda es: fix2_lines(es, 'sse')[0].pop('json')),
-        # E2: an upload not delivered; a connect that failed.
-        ('E2 an upload truncated', req(3, upload_state='truncated', wire_in=40)),
-        # The client closed inside its body: every byte read was written, the upload still short of its length.
-        ('E2 an upload the client cut', req(3, upload_state='truncated')),
-        ('E2 an upload written short of the bytes read', req(3, wire_in=40)),
-        ('E2 a failed connect', lambda es: es['proxy'].insert(-1, {'type': 'connect_failed', 'conn': 11,
-                                                                   'why': 'proxy_stop', 'mono_ns': 99 * S})),
-        # Commands per attempt (D5, D9, R-304).
-        ('D5 one id, two names', add(cancel('c0', FIX2_ENTERS[0][0] - MS))),
-        ('D9 a command that does not parse', add(dict(cancel('c9', FIX2_ENTERS[0][0] - MS), command=None))),
-        ('R-304 an attempt without its response fact', lambda es: send0(es).pop('headers_mono_ns')),
-        # R-308: an explicit limit by the host's grammar (query.rs:179-197: usize::from_str, then 1..=500).
-        ('C11 limit 1_0', limit('1_0')),
-        ('C11 limit with a leading blank', limit(' 10')),
-        ('C11 limit in full-width digits', limit('１０')),
-        ('C11 limit abc', limit('abc')),
-        # DC-T10S2B-OBS r3 V1 (R-408): the host refuses a limit outside 1..=500 (query.rs parse_limit), so such a
-        # page was never served as recorded: the boundary refuses it (round 2 judged it CACHE_PAGE_LIMIT).
-        ('C11 limit 0', limit('0')),
-        ('C11 limit 501', limit('501')),
-        ('C11 limit +200', limit('+200'), {'cache': 'PASS', 'detach': 'PASS', 'samples': 'PASS'}),
-        # Fix 2b (Q5): the host refuses a repeated query key (query.rs:54-75, Duplicate), so a repeated key is never a
-        # page the host served as recorded: a repeated `limit` (the key a converter reads) or any other repeated key is
-        # OBSERVATION_INVALID, and so is a record without the fact or with a malformed one.
-        ('Q5 a repeated limit', req(4, query_repeated=['limit'])),
-        ('Q5 a repeated key no converter reads', req(4, query_repeated=['after'])),
-        ('Q5 a record without its repeated keys', lambda es: fix2_request(es, 4).pop('query_repeated')),
-        ('Q5 repeated keys that are not a list of names', req(4, query_repeated='limit')),
-        # Real verdicts on valid evidence: a replayed body (C12), the busy proof (D8), a control command of another
-        # id inside a sample's window (R-312).
-        ('C12 a replayed body', lambda es: fix2_lines(es, 'sse')[0].update(seq=40, id='40', text_bytes=7),
-         {'cache': 'INITIAL_REPLAY', 'detach': 'PASS', 'samples': 'PASS'}),
-        ('D8 the SendInput cut before its Enter',
-         lambda es: send0(es).update(end_mono_ns=FIX2_ENTERS[0][0] - MS, ended_by='client_close',
-                                     body_state='cancelled'),
-         {'cache': 'PASS', 'detach': 'OBSERVATION_INVALID', 'samples': 'PASS'}),
-        ('R-312 a CancelRun of another id in a sample\'s window', add(cancel('cancel-x', FIX2_ENTERS[2][0] - 10 * MS)),
-         {'cache': 'PASS', 'detach': 'DETACH_COMMAND', 'samples': 'PASS'}),
-        # The driver: the attach window (C8-C10), every settle (R-311), the observation, the samples.
-        ('C8 attach capped, no stable time',
-         lambda es: es['driver']['attach'].update(settled='cap') or es['driver']['attach'].pop('stable_mono_ns')),
-        ('C9 attach at the TUI\'s end, no stable time',
-         lambda es: es['driver']['attach'].update(settled='eof') or es['driver']['attach'].pop('stable_mono_ns')),
-        ('C10 attach capped with a stable time', lambda es: es['driver']['attach'].update(settled='cap')),
-        ('R-311 a size\'s end capped', lambda es: es['driver']['log'][1].update(outcome='cap')),
-        ('R-311 an input\'s end at the TUI\'s end',
-         lambda es: es['driver']['log'].append({'settle': '80x24/2', 'outcome': 'eof'})),
-        ('R-311 a size\'s end without its settle', lambda es: es['driver']['log'].pop(2)),
-        ('the observation invalid',
-         lambda es: es['driver'].update(observation={'status': 'OBSERVATION_INVALID', 'why': 'x'})),
-        ('the driver ended by a signal', lambda es: es['driver'].update(ended_by='signal')),
-        ('a sample twice', lambda es: es['samples']['80x24'].append(dict(es['samples']['80x24'][0]))),
-        ('a seen id without its sample', lambda es: es['samples']['80x24'].pop()),
-        ('a sample without its frame index', lambda es: es['samples']['80x24'][0].pop('frame_index')),
-        ('a sample whose latency is not visible - start',
-         lambda es: es['samples']['80x24'][0].update(latency_ns=1)),
-        ('a sample read after it was visible',
-         lambda es: es['samples']['80x24'][0].update(read_mono_ns=es['samples']['80x24'][0]['visible_mono_ns'] + 1)),
-        # read_jsonl: a cut line, a non-object line (raw-facts.log).
-        ('raw: a cut line', lambda es: es['proxy'].insert(-1, '{"type": "final"')),
-        ('raw: a non-object line', lambda es: es['proxy'].insert(-1, '[]')),
-    ]
-    invalid = {'cache': 'OBSERVATION_INVALID', 'detach': 'OBSERVATION_INVALID', 'samples': 'OBSERVATION_INVALID'}
-    return [(row[0], row[1], row[2] if len(row) > 2 else invalid) for row in rows]
-
-
-class T10S2BFix2Boundary(unittest.TestCase):
-    """DC-T10S2B-OBS r2 E1: one validation boundary in tui_path.py turns the raw proxy and driver records into a
-    validated evidence value or OBSERVATION_INVALID; every converter takes only that value."""
-
-    def test_s2b_fix2_the_valid_set_passes_every_converter(self):
-        self.assertEqual(fix2_consumers(fix2_set()), {'cache': 'PASS', 'detach': 'PASS', 'samples': 'PASS'})
-
-    def test_s2b_fix2_one_changed_fact_is_observation_invalid_in_every_converter(self):
-        wrong = []
-        for name, edit, expected in fix2_rows():
-            es = copy.deepcopy(fix2_set())
-            edit(es)
-            got = fix2_consumers(es)
-            if got != expected:
-                wrong.append(f'{name}: {got}')
-        self.assertEqual(wrong, [], '\n'.join(wrong))
-
-    def test_s2b_fix2_no_converter_reads_raw_records(self):
-        # Structural: outside the boundary (`evidence` and the `_raw_*` helpers only it calls) no function of the
-        # facts section reads a record (`.get(`, a subscript by a string, isinstance(.., dict)); each converter's
-        # first parameter is the validated type and a raw list is refused.
-        import ast, inspect, typing
-        source = (PKG / 'tui_path.py').read_text()
-        section = source.split('# -- the proxy\'s facts', 1)
-        self.assertEqual(len(section), 2, 'tui_path.py has no facts section')
-        tree = ast.parse(source)
-        start = source[:source.index('# -- the proxy\'s facts')].count('\n') + 1
-        boundary = {'evidence'}
-        raw_helpers = {f.name for f in tree.body if isinstance(f, ast.FunctionDef) and f.name.startswith('_raw_')}
-        found = []
-        for f in tree.body:
-            if not isinstance(f, ast.FunctionDef) or f.lineno < start or f.name in boundary | raw_helpers \
-                    or f.name == 'read_jsonl':
-                continue
-            for node in ast.walk(f):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'get':
-                    found.append(f'{f.name}:{node.lineno} .get(')
-                elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) \
-                        and isinstance(node.slice.value, str):
-                    found.append(f'{f.name}:{node.lineno} [{node.slice.value!r}]')
-                elif isinstance(node, ast.Name) and node.id in raw_helpers:
-                    found.append(f'{f.name}:{node.lineno} calls {node.id}')
-        self.assertEqual(found, [], 'raw-record access outside the boundary')
-        self.assertTrue(hasattr(tui_path, 'evidence') and hasattr(tui_path, 'Evidence'), 'no boundary function')
-        for name in ('cache_facts', 'cache_verdict', 'command_facts', 'detach_sample', 'detach_verdict',
-                     'input_samples', 'attach_window'):
-            fn = getattr(tui_path, name, None)
-            self.assertIsNotNone(fn, name)
-            first = next(iter(inspect.signature(fn).parameters))
-            # DC-T10S2B-OBS r3 V1 (R-402): the detach verdict takes one run's evidence per sample.
-            want = tuple[tui_path.Evidence, ...] if name == 'detach_verdict' else tui_path.Evidence
-            self.assertEqual(typing.get_type_hints(fn).get(first), want, name)
-
-
-# ---- DC-T10S2B-OBS r3 V1/V2/V3: the declared schema, the generated single-fact corruptions, the converters -------------
-FIX3_ALL_INVALID = {'attach': 'INVALID', 'cache_facts': 'INVALID', 'cache': 'OBSERVATION_INVALID',
-                    'commands': 'INVALID', 'detach_sample': 'INVALID', 'detach': 'OBSERVATION_INVALID',
-                    'samples': 'OBSERVATION_INVALID'}
-FIX3_ALL_VALID = {'attach': 'VALID', 'cache_facts': 'VALID', 'cache': 'PASS', 'commands': 'VALID',
-                  'detach_sample': 'VALID', 'detach': 'PASS', 'samples': 'PASS'}
-DELETE = object()      # a corruption that removes the field
-
-
-def fix3_set():
-    """The recorded evidence every converter's valid set is (fix2_set plus one record of every declared type the fix 2
-    set lacks): an input of 80x24 unseen as late (its settle before the size's end), an input of 180x40 retracted, a
-    hold released, the attach's read of the first screen and the child's pid."""
-    es = fix2_set()
-    d = es['driver']
-    d['sent']['80x24'].append('80x24/4')
-    d['sent']['180x40'].append('180x40/4')
-    d['unseen'] = [{'size': '80x24', 'id': '80x24/4', 'status': 'late'}]
-    d['retracted'] = [{'size': '180x40', 'id': '180x40/4'}]
-    d['log'] = [{'settle': 'first-screen', 'outcome': 'quiet'}, {'settle': '80x24/4', 'outcome': 'quiet'},
-                {'settle': '80x24/end', 'outcome': 'quiet'}, {'hold': 'h1', 'off': {'released_mono_ns': 33 * S}},
-                {'settle': '180x40/end', 'outcome': 'quiet'}]
-    d['attach'].update(first_screen_read_mono_ns=18 * MS, child_pid=4242)
-    return es
-
-
-def fix3_bytes(lines):
-    """A JSON-lines file's bytes: an object as JSON, a str or bytes line as written (a non-object, a non-UTF-8 line)."""
-    out = b''
-    for line in lines:
-        if isinstance(line, bytes):
-            out += line + b'\n'
-        else:
-            out += (line if isinstance(line, str) else json.dumps(line)).encode() + b'\n'
-    return out
-
-
-def fix3_files(es, tmp):
-    """Write the set's proxy log and sample files and read them back as the round does (tui_path.read_jsonl)."""
-    log = Path(tmp) / 'proxy.jsonl'
-    log.write_bytes(fix3_bytes(es['proxy']))
-    lines = tui_path.read_jsonl(log)
-    samples = {}
-    for size, rows in es['samples'].items():
-        path = Path(tmp) / f'tui_input-{size}.jsonl'
-        path.write_bytes(fix3_bytes(rows))
-        samples[size] = tui_path.read_jsonl(path)
-    return lines, samples
-
-
-def fix3_runs(es, tmp, driver_edits=None):
-    """The five runs of the round (r3 V1, R-402): run k recorded the set's files under its own driver and TUI
-    (fix2_rekey); `driver_edits` {k: edit} changes run k's driver result first."""
-    lines, samples = fix3_files(es, tmp)
-    runs = []
-    for k in range(len(FIX2_ENTERS)):
-        driver = fix2_rekey(copy.deepcopy(es['driver']), k)
-        if driver_edits and k in driver_edits:
-            driver_edits[k](driver)
-        runs.append(tui_path.evidence(copy.deepcopy(lines), driver, fix2_rekey(copy.deepcopy(samples), k),
-                                      es.get('head_seq')))
-    return runs
-
-
-def fix3_round(runs, registered=None, edit=None):
-    """The round's detach samples, sample k built by detach_sample from run k with its registered TUI, then `edit`."""
-    registered = [fix2_rekey(FIX2_TUI, k) for k in range(len(runs))] if registered is None else registered
-    samples = []
-    for ev, tui, (enter, _) in zip(runs, registered, FIX2_ENTERS):
-        shape = detach_sample(enter=enter)
-        samples.append(tui_path.detach_sample(ev, id=shape['id'], tui=tui, enter=enter, exit=shape['exit_mono_ns'],
-                                              restore=shape['restore_mono_ns'], lock=shape['lock']))
-    if edit is not None:
-        edit(samples)
-    return samples
-
-
-def fix3_detach(runs, samples):
-    if R3_DETACH:
-        return tui_path.detach_verdict(tuple(runs), samples, DETACH_CLOCKS, NO_AGENT)
-    return tui_path.detach_verdict(runs[0], samples, DETACH_CLOCKS, NO_AGENT)
-
-
-def fix3_label(got):
-    return got.get('reason') or got['status']
-
-
-def fix3_consumers(es):
-    """Every public converter on one evidence set: attach_window, cache_facts, cache_verdict, command_facts,
-    detach_sample (every sample of the round), detach_verdict (five runs) and input_samples (every size); with run 0's
-    evidence. A raised exception is the outcome `raised <type>`."""
-    out, ev = {}, None
-    with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
-        try:
-            runs = fix3_runs(es, tmp)
-        except Exception as exc:
-            return {name: f'raised {type(exc).__name__}' for name in FIX3_ALL_VALID}, None
-        ev = runs[0]
-        samples = []
-
-        def built():
-            samples[:] = fix3_round(runs)
-            return 'INVALID' if any('invalid' in s for s in samples) else 'VALID'
-
-        for name, run in (
-                ('attach', lambda: 'INVALID' if 'invalid' in tui_path.attach_window(ev) else 'VALID'),
-                ('cache_facts', lambda: 'INVALID' if tui_path.cache_facts(ev)['invalid'] else 'VALID'),
-                ('cache', lambda: fix3_label(tui_path.cache_verdict(ev))),
-                ('commands', lambda: 'INVALID' if tui_path.command_facts(ev)['invalid'] else 'VALID'),
-                ('detach_sample', built),
-                ('detach', lambda: fix3_label(fix3_detach(runs, samples))),
-                ('samples', lambda: fix3_label(fix2_samples([tui_path.input_samples(ev, size) for size in FIX2_SIZES])))):
-            try:
-                out[name] = run()
-            except Exception as exc:   # a converter that raises gave no verdict
-                out[name] = f'raised {type(exc).__name__}'
-    return out, ev
-
-
-def fix3_records(es):
-    """Every declared record type's records in the set: (type, its records, the list holding them or None)."""
-    d, proxy = es['driver'], es['proxy']
-    log = d.get('log') if isinstance(d.get('log'), list) else []
-    out = {kind: ([r for r in proxy if isinstance(r, dict) and r.get('type') == kind], proxy)
-           for kind in ('start', 'request', 'sse', 'connection', 'final')}
-    out['driver'] = ([d], None)
-    out['clock'] = ([d['clocks']['driver'], d['clocks']['proxy']], None)
-    out['attach'] = ([d['attach']], None)
-    out['observation'] = ([d['observation']], None)
-    out['teardown'] = ([d['teardown']], None)
-    out['proxy_exit'] = ([d['teardown']['proxy']], None)
-    out['settle'] = ([e for e in log if 'settle' in e], log)
-    out['hold'] = ([e for e in log if 'hold' in e], log)
-    out['state'] = ([e for name in ('retracted', 'interrupted', 'unconfirmed') for e in d[name]], d['retracted'])
-    out['unseen'] = (list(d['unseen']), d['unseen'])
-    out['sample'] = (list(es['samples']['80x24']), es['samples']['80x24'])
-    out['watermark'] = ([es], None)
-    return out
-
-
-def fix3_wrong(f, value):
-    """The out-of-declaration values of a field by its kind: (name, value) pairs."""
-    kind, out = f.kind, []
-    wrong = {'int': '1', 'str': 1, 'enum': 1, 'bool': 1, 'flag': 1, 'object': [], 'list': {}, 'entries': {},
-             'query': [], 'names': 'x', 'range': 'x', 'command': [], 'identity': [], 'ids': []}
-    out.append(('type', wrong[kind]))
-    if kind == 'int':
-        out += [('below', f.lo - 1), ('above', f.hi + 1), ('bool', True)]
-    elif kind == 'str':
-        out.append(('long', 'x' * (tui_path.TEXT_MAX + 1)))
-        if f.grammar is not None:
-            out.append(('grammar', f'{value} '))
-    elif kind == 'enum':
-        out.append(('value', f'not-{f.values[0]}'))
-    elif kind == 'flag':
-        out.append(('false', False))
-    elif kind == 'entries':
-        out.append(('item', [1]))
-    elif kind == 'query':
-        out.append(('value', {'limit': 1}))
-    elif kind == 'names':
-        out.append(('item', [1]))
-    elif kind == 'range':
-        out += [('order', [5, 1]), ('length', [1])]
-    elif kind == 'command':
-        out.append(('keys', {'name': 'SendInput'}))
-    elif kind == 'identity':
-        out += [('pid', {'pid': 0, 'start_time': 1}), ('bool', {'pid': True, 'start_time': 1})]
-    elif kind == 'ids':
-        out += [('size', {'80x24 ': []}), ('id', {'80x24': ['80x24/0']})]
-    return out
-
-
-def fix3_field_corruptions():
-    """V2: from SCHEMA, for every declared field of every record type, the single-fact corruptions of its first record
-    in the set: delete (a required field), null (a field that is not nullable), a wrong type, out of range or grammar
-    (by its kind), and for an optional refusal field its presence. Each: (key, edit, the problem tags one of which the
-    evidence's reasons must start with)."""
-    out = []
-    for kind, fields in tui_path.SCHEMA.items():
-        for f in fields:
-            tags = ('log.types',) if f.name == 'type' else (f'{kind}.{f.name}',)
-            if kind in ('settle', 'hold') and f.name in ('settle', 'hold'):
-                tags += ('settle.points',)      # the entry is then neither a settle nor a hold
-            values = []
-            if f.required:
-                values.append(('delete', DELETE))
-            if not f.nullable:
-                values.append(('null', None))
-            values += fix3_wrong(f, None)
-            if not f.required and kind == 'request':
-                values.append(('present', 'x' if f.kind == 'str' else True))
-                tags += ('request.readable',)
-            for how, bad in values:
-                def edit(es, kind=kind, name=f.name, bad=bad, how=how):
-                    record = fix3_records(es)[kind][0][0]
-                    if bad is DELETE:
-                        record.pop(name)
-                    elif how == 'grammar':
-                        record[name] = f'{record[name]} '
-                    else:
-                        record[name] = copy.deepcopy(bad)
-                out.append((f'{kind}.{f.name}:{how}', edit, tags))
-    return out
-
-
-def fix3_list_corruptions():
-    """V2: from SCHEMA, a duplicate record of every record type the set holds in a list, and a reorder of every type
-    whose order is declared (the log ends at its summary; settles and samples in order)."""
-    tags = {'start': ('start.unique',), 'request': ('request.unique',), 'sse': ('final.counts', 'connection.events'),
-            'connection': ('connection.unique',), 'final': ('final.last',), 'settle': ('settle.points',),
-            'state': ('inputs.terminal',), 'unseen': ('inputs.terminal',), 'sample': ('samples.seen',)}
-    out = []
-    for kind, tag in tags.items():
-        def dup(es, kind=kind):
-            records, holder = fix3_records(es)[kind]
-            holder.insert(holder.index(records[0]) + 1, copy.deepcopy(records[0]))
-        out.append((f'{kind}:duplicate', dup, tag))
-    for kind in ('start', 'request', 'sse', 'connection'):
-        def after_final(es, kind=kind):
-            records, holder = fix3_records(es)[kind]
-            holder.remove(records[0])
-            holder.append(records[0])
-        out.append((f'{kind}:reorder', after_final, ('final.last',)))
-    out.append(('final:reorder', lambda es: es['proxy'].insert(0, es['proxy'].pop()), ('final.last',)))
-    out.append(('settle:reorder', lambda es: es['driver']['log'].reverse(), ('settle.points',)))
-    out.append(('sample:reorder', lambda es: es['samples']['80x24'].reverse(), ('samples.seen',)))
-    return out
-
-
-def fix3_line(es, kind, **match):
-    return next(r for r in es['proxy'] if isinstance(r, dict) and r.get('type') == kind
-                and all(r.get(k) == v for k, v in match.items()))
-
-
-def fix3_set_line(kind, match, **values):
-    return lambda es: fix3_line(es, kind, **match).update(values)
-
-
-def fix3_before_final(line):
-    return lambda es: es['proxy'].insert(-1, copy.deepcopy(line))
-
-
-def fix3_final(**values):
-    return lambda es: fix2_final(es).update(values)
-
-
-def fix3_bump_final(**deltas):
-    def edit(es):
-        final = fix2_final(es)
-        for key, delta in deltas.items():
-            final[key] += delta
-    return edit
-
-
-def fix3_replay(es):
-    # p95.log "same conn/seq pair replayed, totals match": the first start line and record repeated, the summary's
-    # request totals raised to match.
-    start, record = fix3_line(es, 'start', conn=1), fix3_line(es, 'request', conn=1)
-    at = es['proxy'].index(record) + 1
-    es['proxy'][at:at] = [copy.deepcopy(start), copy.deepcopy(record)]
-    fix3_bump_final(requests=1, requests_started=1, requests_ended=1)(es)
-
-
-def fix3_conn6(es):
-    # p95.log "conn 6 absent": the first request's start line and record on a connection the log has no line for.
-    for kind in ('start', 'request'):
-        fix3_line(es, kind, conn=1)['conn'] = 12
-
-
-def fix3_drop(kind, **match):
-    return lambda es: es['proxy'].remove(fix3_line(es, kind, **match))
-
-
-def fix3_driver(edit):
-    return lambda es: edit(es['driver'])
-
-
-def fix3_sample(index, **values):
-    return lambda es: es['samples']['80x24'][index].update(values)
-
-
-def fix3_relation_corruptions():
-    """V2: per declared relation (tui_path.RELATIONS) the values that contradict a related record; the reviewer's
-    round-3 probes (raw-facts.log, extra.log, p95.log) are named rows. Each: (key, edit, tags)."""
-    other = {'pid': 77, 'start_time': 77}
-    rows = [
-        ('log.objects', 'a non-object line (raw-facts.log nonobject)', fix3_before_final('[]')),
-        ('log.objects', 'a line cut inside its object (raw-facts.log broken)', fix3_before_final('{"type":"final"')),
-        ('log.objects', 'a non-UTF-8 line (raw-facts.log nonutf8, R-407)', lambda es: es['proxy'].insert(-1, b'\xff')),
-        ('log.types', 'a line of an undeclared type', fix3_before_final({'type': 'other', 'conn': 1})),
-        ('log.refused', 'unattributed accepted bytes (R-406, extra.log partial-line)',
-         fix3_before_final({'type': 'unattributed', 'conn': 3, 'bytes': 25, 'mono_ns': 99 * S})),
-        ('log.refused', 'stray bytes', fix3_before_final({'type': 'stray', 'conn': 3, 'bytes': 4, 'mono_ns': 99 * S})),
-        ('log.refused', 'a failed connect', fix3_before_final({'type': 'connect_failed', 'conn': 11, 'mono_ns': 99 * S})),
-        ('final.last', 'a second summary', lambda es: es['proxy'].append(copy.deepcopy(fix2_final(es)))),
-        ('final.ok', 'the summary not ok', fix3_final(ok=False)),
-        ('final.ok', 'a truncated upload counted', fix3_final(uploads_truncated=1)),
-        ('final.ok', 'an unjoined relay counted', fix3_final(unjoined_relays=1)),
-        ('final.relays', 'a relay not joined', fix3_bump_final(relays_joined=-1)),
-        ('final.requests', 'a request started, not ended', fix3_bump_final(requests_started=1)),
-        ('final.counts', 'an event counted the log lacks', fix3_bump_final(sse_frames=1)),
-        ('start.time', 'a start line stamped before its start', fix3_set_line('start', {'conn': 3}, mono_ns=MS)),
-        ('start.unique', 'a start line twice', lambda es: es['proxy'].insert(1, copy.deepcopy(es['proxy'][0]))),
-        ('request.start', 'a record without its start line (raw-facts.log no start timestamp)',
-         fix3_drop('start', conn=3)),
-        ('request.start', 'a start line of another method', fix3_set_line('start', {'conn': 3}, method='HEAD')),
-        ('request.start', 'a start contradicting its record (raw-facts.log real 3 pages)',
-         fix3_set_line('request', {'conn': 3}, start_mono_ns=14 * MS)),
-        ('request.unique', 'the same (conn, seq) replayed, totals match (p95.log, R-405)', fix3_replay),
-        ('request.connection', 'a request on a connection the log lacks (p95.log conn 6 absent, R-405)', fix3_conn6),
-        ('request.span', 'an end before the start', fix3_set_line('request', {'conn': 3}, end_mono_ns=12 * MS)),
-        ('request.span', 'an upload done before the start', fix3_set_line('request', {'conn': 3}, upload_done_mono_ns=MS)),
-        ('request.head', 'the head time erased, 200 and body kept (raw-facts.log, extra.log erased, R-401)',
-         fix3_set_line('request', {'conn': 3}, headers_mono_ns=None)),
-        ('request.head', 'the status erased, the head kept (p95.log request status None)',
-         fix3_set_line('request', {'conn': 3}, status=None)),
-        ('request.head', 'no response, a body end', fix3_set_line('request', {'conn': 5}, ended_by='body')),
-        ('request.head', 'no response, body bytes', fix3_set_line('request', {'conn': 5}, bytes=10)),
-        ('request.upload', 'an upload truncated', fix3_set_line('request', {'conn': 3}, upload_state='truncated')),
-        ('request.upload', 'an upload written short', fix3_set_line('request', {'conn': 3}, wire_in=40)),
-        ('request.upload', 'an upload without its done time (E3)',
-         fix3_set_line('request', {'conn': 3}, upload_done_mono_ns=None)),
-        ('request.readable', 'the proxy could not read the request', fix3_set_line('request', {'conn': 3}, invalid='x')),
-        ('request.readable', 'an event that is not JSON (raw-facts.log conflicting json)',
-         fix3_set_line('sse', {'conn': 2}, json=False)),
-        ('request.query', 'a repeated key (Q5)', fix3_set_line('request', {'conn': 4}, query_repeated=['limit'])),
-        ('request.query', 'limit 0 (extra.log wire query, R-408)',
-         fix3_set_line('request', {'conn': 4}, query={'limit': '0', 'after': '0'})),
-        ('request.query', 'limit 501 (extra.log wire query, R-408)',
-         fix3_set_line('request', {'conn': 4}, query={'limit': '501', 'after': '0'})),
-        ('request.query', "limit ' 200' (extra.log wire query)",
-         fix3_set_line('request', {'conn': 4}, query={'limit': ' 200', 'after': '0'})),
-        ('request.query', 'limit of 4500 digits (p95.log long int, R-407)',
-         fix3_set_line('request', {'conn': 4}, query={'limit': '1' * 4500, 'after': '0'})),
-        ('request.command', 'a command without its name', fix3_set_line('request', {'conn': 5}, command={
-            'name': '', 'command_id': 'c0'})),
-        ('request.command', 'a command on a GET', fix3_set_line('request', {'conn': 3}, command={
-            'name': 'SendInput', 'command_id': 'x'})),
-        ('request.command', 'one id, two names (raw-facts.log retry conflict)', fix3_set_line('request', {'conn': 6}, command={
-            'name': 'CancelRun', 'command_id': 'c0'})),
-        ('request.range', 'a body page without its range (p95.log request range None)',
-         fix3_set_line('request', {'conn': 3}, range=None)),
-        ('request.frames', 'events counted on a body page', fix3_set_line('request', {'conn': 3}, frames=1)),
-        ('connection.unique', 'a connection line twice', lambda es: es['proxy'].insert(
-            -1, copy.deepcopy(fix3_line(es, 'connection', conn=1)))),
-        ('connection.unique', 'a connection line omitted (raw-facts.log one connection omitted)',
-         fix3_drop('connection', conn=1)),
-        ('connection.events', 'an event line omitted (raw-facts.log one sse omitted)', fix3_drop('sse', conn=2)),
-        ('connection.events', 'a connection counting another number of events',
-         fix3_set_line('connection', {'conn': 2}, sse_frames=2)),
-        ('sse.stream', 'an event before its stream\'s head', fix3_set_line('sse', {'conn': 2}, mono_ns=MS)),
-        ('sse.id', 'an id that is not its seq (raw-facts.log SSE id6 seq101, R-400)',
-         fix3_set_line('sse', {'conn': 2}, seq=101)),
-        ('sse.order', "a seq not above its stream's after (R-400)",
-         fix3_set_line('request', {'conn': 2}, query={'after': '41'})),
-        ('sse.bytes', 'more text than data (raw-facts.log SSE negative size, in range)',
-         fix3_set_line('sse', {'conn': 2}, text_bytes=32)),
-        ('run.identity', 'the TUI is the driver', fix3_driver(lambda d: d.update(tui=copy.deepcopy(d['driver'])))),
-        ('run.boot', 'the proxy on another boot', fix3_driver(lambda d: d['clocks']['proxy'].update(boot_id='other'))),
-        ('run.boot', 'the proxy in another time namespace', fix3_driver(
-            lambda d: d['clocks']['proxy'].update(time_ns='time:[1]'))),
-        ('attach.window', 'stable before the first screen', fix3_driver(
-            lambda d: d['attach'].update(stable_mono_ns=10 * MS))),
-        ('attach.window', 'the first screen read after the first screen', fix3_driver(
-            lambda d: d['attach'].update(first_screen_read_mono_ns=19 * MS + 1))),
-        ('inputs.terminal', 'a seen input also retracted (p95.log seen also retracted, R-404)', fix3_driver(
-            lambda d: d['retracted'].append({'size': '80x24', 'id': '80x24/1'}))),
-        ('inputs.terminal', 'a seen input also unconfirmed (p95.log, more.py conflicting driver observation)',
-         fix3_driver(lambda d: d['unconfirmed'].append({'size': '80x24', 'id': '80x24/1'}))),
-        ('inputs.terminal', 'an input sent twice (more.py duplicate sent)', fix3_driver(
-            lambda d: d['sent']['80x24'].append('80x24/1'))),
-        ('inputs.terminal', 'an input sent without a state', fix3_driver(lambda d: d['sent']['80x24'].append('80x24/9'))),
-        ('inputs.terminal', 'an input sent under another size', fix3_driver(
-            lambda d: d['sent']['80x24'].append('180x40/9'))),
-        ('settle.points', 'the settles reversed (p95.log reverse settlement sequence, R-404)',
-         fix3_driver(lambda d: d['log'].reverse())),
-        ('settle.points', 'a settle twice (p95.log duplicate settlement)', fix3_driver(
-            lambda d: d['log'].append(copy.deepcopy(d['log'][1])))),
-        ('settle.points', 'no first-screen settle', fix3_driver(lambda d: d['log'].pop(0))),
-        ('settle.points', 'a settle of no point', fix3_driver(lambda d: d['log'].append({'settle': 'x', 'outcome': 'quiet'}))),
-        ('settle.points', "a late input settled after its size's end", fix3_driver(
-            lambda d: d['log'].insert(3, d['log'].pop(1)))),
-        ('settle.points', 'a log entry neither a settle nor a hold', fix3_driver(lambda d: d['log'].append({'x': 1}))),
-        ('samples.seen', 'the samples reversed (p95.log reverse samples, R-404)',
-         lambda es: es['samples']['80x24'].reverse()),
-        ('samples.seen', 'a sample lost (p95.log lost control)', lambda es: es['samples']['80x24'].pop()),
-        ('samples.seen', "a sample in another size's file", lambda es: es['samples']['180x40'].append(
-            copy.deepcopy(es['samples']['80x24'][0]))),
-        ('samples.time', 'a latency that is not visible - start', fix3_sample(0, latency_ns=20 * MS + 1)),
-        ('samples.time', 'a sample started before the attach was stable', fix3_driver(
-            lambda d: d['attach'].update(stable_mono_ns=40 * S))),
-        ('samples.time', 'a read after the visible time', fix3_sample(0, read_mono_ns=31 * S + 21 * MS)),
-        ('samples.frame', 'the same frame for two inputs (p95.log, R-404)', fix3_sample(1, frame_index=4)),
-        ('samples.owner', 'a sample timed by another process (more.py missing timer, bound)', fix3_sample(0, timer=other)),
-        ('samples.owner', 'a sample whose start was read by another process', fix3_sample(0, start_reader=other)),
-    ]
-    return [(f'{rel}:{label}', edit, (rel,)) for rel, label, edit in rows]
-
-
-def fix3_round_corruptions():
-    """V2: the detach relations (detach.runs, detach.bound: R-402) over the round of five runs: each (key, runs edit,
-    registered edit, samples edit, the detach verdict's reason)."""
-    def same_run(runs):
-        return [runs[0]] * len(runs)
-
-    def drop_one(runs):
-        return runs[:-1]
-
-    def rows(es, tmp):
-        base = fix3_runs(es, tmp)
-        tuis = [fix2_rekey(FIX2_TUI, k) for k in range(len(base))]
-        shared = fix3_runs(es, tmp, {1: lambda d: d.update(driver=fix2_rekey(FIX2_TIMER, 0))})
-        shared_tui = fix3_runs(es, tmp, {1: lambda d: d.update(tui=fix2_rekey(FIX2_TUI, 0))})
-        invalid = fix3_runs(es, tmp, {2: lambda d: d['observation'].update(status='invalid')})
-        boot = fix3_runs(es, tmp, {3: lambda d: [c.update(boot_id='other-boot') for c in d['clocks'].values()]})
-        return [
-            # raw-facts.log "single proxy relabelled as five owners": one run's evidence, five registered TUIs.
-            ('detach.bound:one run relabelled as five owners (raw-facts.log, R-402)', same_run(base), tuis, None,
-             'OBSERVATION_INVALID'),
-            # raw-facts.log "bound owner repeated": one run's evidence and its TUI for all five samples.
-            ('detach.runs:one run bound five times (raw-facts.log bound owner repeated, R-402)', same_run(base),
-             [tuis[0]] * len(base), None, 'OBSERVATION_INVALID'),
-            ('detach.bound:a registered TUI not its run\'s', base, [tuis[1]] + tuis[1:], None, 'OBSERVATION_INVALID'),
-            ('detach.bound:samples swapped between runs', base, tuis,
-             lambda s: s.__setitem__(slice(0, 2), [s[1], s[0]]), 'OBSERVATION_INVALID'),
-            ('detach.bound:a sample changed after its build', base, tuis,
-             lambda s: s[0].update(enter_mono_ns=s[0]['enter_mono_ns'] + 1), 'OBSERVATION_INVALID'),
-            ('detach.bound:a sample not built by detach_sample', base, tuis,
-             lambda s: s.__setitem__(0, dict(s[0])), 'OBSERVATION_INVALID'),
-            ('detach.runs:four runs for five samples', drop_one(base) + [None], tuis, None, 'OBSERVATION_INVALID'),
-            ('detach.runs:two runs share a driver', shared, tuis, None, 'OBSERVATION_INVALID'),
-            ('detach.runs:two runs share a TUI', shared_tui, [tuis[0], tuis[0]] + tuis[2:], None,
-             'OBSERVATION_INVALID'),
-            ('detach.runs:one run invalid', invalid, tuis, None, 'OBSERVATION_INVALID'),
-            ('detach.runs:one run on another boot', boot, tuis, None, 'CLOCK_IDENTITY'),
-        ]
-    return rows
-
-
-def fix3_round_verdict(runs, registered, edit):
-    """The detach verdict of a corrupted round (a None run: the runs are one fewer than the samples)."""
-    built = [r for r in runs if r is not None]
-    samples = fix3_round([r if r is not None else built[0] for r in runs], registered, edit)
-    return fix3_label(fix3_detach(built, samples))
-
-
-def fix3_corruptions():
-    return fix3_field_corruptions() + fix3_list_corruptions() + fix3_relation_corruptions()
-
-
-class T10S2BFix3Schema(unittest.TestCase):
-    """DC-T10S2B-OBS r3 V1/V2: the boundary is a declared schema (record types, fields, relations); single-fact
-    corruptions are generated from it over the valid recorded set, and every one is OBSERVATION_INVALID in every
-    converter that consumes it, never PASS, never an exception."""
-
-    def schema(self):
-        schema = getattr(tui_path, 'SCHEMA', None)
-        self.assertIsNotNone(schema, 'tui_path declares no schema (DC-T10S2B-OBS r3 V1)')
-        return schema
-
-    def test_s2b_fix3_the_valid_set_passes_every_converter(self):
-        got, ev = fix3_consumers(fix3_set())
-        self.assertEqual(got, FIX3_ALL_VALID, ev and ev.invalid)
-
-    def test_s2b_fix3_the_schema_declares_every_type_field_and_relation(self):
-        # Completeness: every declared type has a record in the valid set, every declared field and relation at
-        # least one generated corruption; every validated value's field comes from declared fields (DERIVED) and
-        # no other field exists on it.
-        import dataclasses
-        schema = self.schema()
-        records = fix3_records(fix3_set())
-        self.assertEqual(set(records), set(schema))
-        self.assertEqual([k for k, (rs, _) in records.items() if not rs], [], 'a declared type without a record')
-        keys = [key for key, _, _ in fix3_corruptions()]
-        fields = {f'{kind}.{f.name}' for kind, fs in schema.items() for f in fs}
-        self.assertEqual(sorted(x for x in fields if not any(k.startswith(x + ':') for k in keys)), [])
-        relations = set(tui_path.RELATIONS)
-        with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
-            rounds = [row[0] for row in fix3_round_corruptions()(fix3_set(), tmp)]
-        self.assertEqual(sorted(r for r in relations if not any(k.startswith(r + ':') for k in keys + rounds)), [])
-        for cls, derived in tui_path.DERIVED.items():
-            declared = {f.name for f in dataclasses.fields(getattr(tui_path, cls))}
-            self.assertEqual(set(derived), declared, cls)
-            self.assertEqual([s for sources in derived.values() for s in sources if s not in fields], [], cls)
-        self.assertEqual({f.name for f in dataclasses.fields(tui_path.Evidence)},
-                         {'invalid', 'run', 'requests', 'events', 'attach', 'samples', 'sent'})
-
-    def test_s2b_fix3_every_generated_corruption_is_invalid_in_every_converter(self):
-        # The property over the generated corruptions (V2): each, applied alone to the valid set, makes every
-        # converter OBSERVATION_INVALID (the boundary refuses the whole set), with a reason naming its field or
-        # relation, and raises nothing.
-        self.schema()
-        wrong, counts = [], {}
-        for key, edit, tags in fix3_corruptions():
-            es = copy.deepcopy(fix3_set())
-            edit(es)
-            got, ev = fix3_consumers(es)
-            reasons = () if ev is None else ev.invalid
-            if got != FIX3_ALL_INVALID or not any(str(p).startswith(t) for p in reasons for t in tags):
-                wrong.append(f'{key}: {got} {list(reasons)[:3]}')
-            counts[key.split(':')[0].split('.')[0]] = counts.get(key.split(':')[0].split('.')[0], 0) + 1
-        self.assertEqual(wrong, [], '\n'.join(wrong))
-        print(f'\nfix3 generated corruptions: {sum(counts.values())} {json.dumps(counts, sort_keys=True)}',
-              file=sys.stderr)
-
-    def test_s2b_fix3_every_round_corruption_fails_the_detach(self):
-        # The detach relations over the round's five runs (R-402): never PASS; the other converters read one run.
-        wrong = []
-        with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
-            rows = fix3_round_corruptions()(fix3_set(), tmp)
-            for key, runs, registered, edit, reason in rows:
-                try:
-                    got = fix3_round_verdict(runs, registered, edit)
-                except Exception as exc:
-                    got = f'raised {type(exc).__name__}'
-                if got != reason:
-                    wrong.append(f'{key}: {got}')
-        self.assertEqual(wrong, [], '\n'.join(wrong))
-
-    def test_s2b_fix3_the_reviewers_probes_are_generated_rows(self):
-        # The round-3 probes (raw-facts.log, extra.log, p95.log for R-400..R-405, R-407, R-408) are generator keys.
-        self.schema()
-        keys = {key for key, _, _ in fix3_corruptions()}
-        with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
-            keys |= {row[0] for row in fix3_round_corruptions()(fix3_set(), tmp)}
-        probes = [
-            'sse.id:an id that is not its seq (raw-facts.log SSE id6 seq101, R-400)',
-            'sse.seq:delete', 'sse.seq:null', 'sse.text_bytes:below',
-            'request.readable:an event that is not JSON (raw-facts.log conflicting json)',
-            'request.conn:type', 'request.conn:delete', 'request.frames:null', 'request.bytes:null',
-            'request.head:the head time erased, 200 and body kept (raw-facts.log, extra.log erased, R-401)',
-            'request.head:the status erased, the head kept (p95.log request status None)',
-            'request.range:a body page without its range (p95.log request range None)',
-            'driver.tui:delete',
-            'detach.bound:one run relabelled as five owners (raw-facts.log, R-402)',
-            'detach.runs:one run bound five times (raw-facts.log bound owner repeated, R-402)',
-            'settle.points:the settles reversed (p95.log reverse settlement sequence, R-404)',
-            'settle.points:a settle twice (p95.log duplicate settlement)',
-            'samples.seen:the samples reversed (p95.log reverse samples, R-404)',
-            'samples.frame:the same frame for two inputs (p95.log, R-404)', 'sample.frame_index:below',
-            'inputs.terminal:a seen input also retracted (p95.log seen also retracted, R-404)',
-            'inputs.terminal:a seen input also unconfirmed (p95.log, more.py conflicting driver observation)',
-            'inputs.terminal:an input sent twice (more.py duplicate sent)', 'sample.timer:delete',
-            'attach.first_screen_mono_ns:delete',
-            'request.connection:a request on a connection the log lacks (p95.log conn 6 absent, R-405)',
-            'request.unique:the same (conn, seq) replayed, totals match (p95.log, R-405)',
-            'log.objects:a non-UTF-8 line (raw-facts.log nonutf8, R-407)',
-            'request.query:limit of 4500 digits (p95.log long int, R-407)', 'clock.boot_id:type', 'settle.settle:type',
-            'request.query:limit 0 (extra.log wire query, R-408)', 'request.query:limit 501 (extra.log wire query, R-408)',
-        ]
-        self.assertEqual([p for p in probes if p not in keys], [])
-
-    def test_s2b_fix3_the_reviewers_probes_are_observation_invalid(self):
-        # The probes as the reviewer ran them (their own edits on the valid set), each OBSERVATION_INVALID in every
-        # converter (round 3: VALID, PASS or an exception).
+        for name, raw in cases.items():
+            with self.subTest(case=name):
+                lines, problems = tui_path.load(raw, 'proxy')
+                self.assertEqual(lines, ())
+                self.assertTrue(problems, name)
+                self.assertTrue(tui_path.derive(raw, driver).invalid)
+
+
+class T10S2BFix4Generator(unittest.TestCase):
+    """P5: the corruptions the grammar generates (`tui_path.corruptions`): complete over every declared kind and
+    field, reading only the declaration, and every one OBSERVATION_INVALID on the valid logs (the component tests
+    run the same property over the real logs)."""
+
+    @staticmethod
+    def every_kind(producer):
+        """A log with one line of every declared kind (fields within their declaration; `of` an earlier line of a
+        kind it may name), not a derivable run: the completeness test reads the labels only."""
+        grammar = tui_path.GRAMMAR[producer]
+        sample = {'int': lambda f: max(f.lo, min(f.hi, 1)), 'str': lambda f: 'x', 'bool': lambda f: True,
+                  'enum': lambda f: f.values[0], 'query': lambda f: {}, 'names': lambda f: [],
+                  'range': lambda f: [0, 1], 'cell': lambda f: [0, 0]}
+        values = {'boot_id': BOOT_ID, 'time_ns': TIME_NS, 'method': 'GET', 'size': '80x24'}
+        order = ['begin'] + [k for k in grammar if k not in ('begin', 'exit')]
+        lines, placed = [], {}
+        while order:
+            kind = next(k for k in order if not grammar[k].of or any(o in placed for o in grammar[k].of))
+            order.remove(kind)
+            line = {'seq': len(lines), 'mono_ns': len(lines), 'kind': kind}
+            if grammar[kind].of:
+                line['of'] = placed[next(o for o in grammar[kind].of if o in placed)]
+            for f in grammar[kind].fields:
+                line[f.name] = values.get(f.name, sample[f.kind](f))
+            placed[kind] = line['seq']
+            lines.append(line)
+        lines.append({'seq': len(lines), 'mono_ns': len(lines), 'kind': 'exit', 'status': 0})
+        return lines
+
+    def expected(self, producer, raw):
+        """The labels the declaration asks for, computed from GRAMMAR here, not by the generator."""
+        grammar, want = tui_path.GRAMMAR[producer], set()
+        for i, line in enumerate(raw):
+            k = grammar[line['kind']]
+            ops = ['delete', 'duplicate']
+            if i + 1 < len(raw):
+                ops += ['swap with next', 'mono_ns past the next']
+            if k.of:
+                if any(raw[j]['kind'] not in k.of for j in range(i)):
+                    ops.append('of at another kind')
+                if i + 1 < len(raw):
+                    ops.append('of at a later line')
+            for f in k.fields:
+                ops.append(f'{f.name} wrong type')
+                ops += [f'{f.name} out of range {v}' for v in range(2 if f.kind == 'int' else
+                                                                    0 if (f.kind == 'bool' and f.nullable) else 1)]
+            want |= {f'{producer} line {i} ({line["kind"]}): {op}' for op in ops}
+        return want
+
+    def test_s2b_fix4_every_declared_kind_and_field_has_its_generated_corruptions(self):
+        # The "generator skipping one kind" mutant fails here: every declared kind is in the log, and each of its
+        # operations and fields must be generated.
+        for producer in ('proxy', 'driver'):
+            raw = self.every_kind(producer)
+            self.assertEqual({x['kind'] for x in raw}, set(tui_path.GRAMMAR[producer]))
+            got = [(label, kind) for label, kind, _ in tui_path.corruptions(raw, producer)]
+            self.assertEqual({label for label, _ in got}, self.expected(producer, raw), producer)
+            self.assertEqual(len(got), len({label for label, _ in got}))
+            per_kind = {k: 0 for k in tui_path.GRAMMAR[producer]}
+            for _, kind in got:
+                per_kind[kind] += 1
+            self.assertTrue(all(n >= 2 for n in per_kind.values()), per_kind)
+            for f in (f for k in tui_path.GRAMMAR[producer].values() for f in k.fields):
+                self.assertTrue(any(f'{f.name} wrong type' in label for label, _ in got), f.name)
+
+    def test_s2b_fix4_the_generator_reads_only_the_declaration(self):
+        probe = tui_path.Kind((tui_path.F('n', 'int', lo=3, hi=9), tui_path.F('w', 'str')), ('accept',))
+        grammar = dict(tui_path.GRAMMAR, proxy=dict(tui_path.GRAMMAR['proxy'], probe=probe))
+        raw = [{'seq': 0, 'mono_ns': 0, 'kind': 'begin', 'pid': 1, 'start_time': 1, 'boot_id': BOOT_ID,
+                'time_ns': TIME_NS}, {'seq': 1, 'mono_ns': 1, 'kind': 'accept'},
+               {'seq': 2, 'mono_ns': 2, 'kind': 'probe', 'of': 1, 'n': 4, 'w': 'x'},
+               {'seq': 3, 'mono_ns': 3, 'kind': 'exit', 'status': 0}]
+        with mock.patch.object(tui_path, 'GRAMMAR', grammar):
+            got = {label: value for label, _, value in tui_path.corruptions(raw, 'proxy')}
+        self.assertEqual(got['proxy line 2 (probe): n out of range 0'][2]['n'], 2)
+        self.assertEqual(got['proxy line 2 (probe): n out of range 1'][2]['n'], 10)
+        self.assertEqual(got['proxy line 2 (probe): w wrong type'][2]['w'], 1)
+        self.assertEqual(got['proxy line 2 (probe): of at another kind'][2]['of'], 0)
+        source = inspect.getsource(tui_path.corruptions) + inspect.getsource(tui_path._out_of_range)
+        for kind in set(tui_path.GRAMMAR['proxy']) | set(tui_path.GRAMMAR['driver']):
+            self.assertNotIn(repr(kind), source, kind)
+
+    def test_s2b_fix4_every_generated_corruption_of_the_valid_logs_is_observation_invalid(self):
+        proxy, driver = valid_run()
+        self.assertEqual(model(proxy, driver).invalid, ())
+        counts, valid = {}, []
+        for producer, raw in (('proxy', proxy), ('driver', driver)):
+            for label, kind, bad in tui_path.corruptions(copy.deepcopy(raw), producer):
+                m = tui_path.derive(bad, driver) if producer == 'proxy' else tui_path.derive(proxy, bad)
+                counts[(producer, kind)] = counts.get((producer, kind), 0) + 1
+                if not m.invalid:
+                    valid.append(label)
+        self.assertEqual(valid, [])
+        self.assertEqual({k for p, k in counts}, {x['kind'] for x in proxy + driver})
+
+
+class T10S2BFix4Derivation(unittest.TestCase):
+    """P2, P3, P4: the one pass places every line or names the seq it cannot place; the model is immutable and binds
+    its run; a request ends when no response can still come (R-500..R-505)."""
+
+    def test_s2b_fix4_the_valid_logs_derive_the_model(self):
+        proxy, driver = valid_run()
+        m = model(proxy, driver)
+        self.assertEqual(m.invalid, ())
+        self.assertEqual((m.driver, m.tui, m.proxy, m.boot), ((300, 40), (500, 77), PROXY_ID, (BOOT_ID, TIME_NS)))
+        self.assertEqual(m.attach, tui_path.Attach(start=1200 * MS, first_screen=1300 * MS,
+                                                   first_screen_read=1299 * MS, stable=1300 * MS, child_pid=500,
+                                                   head_seq=5))
+        self.assertEqual([(r.kind, r.status, r.ended_by, r.bytes) for r in m.requests],
+                         [('run', 200, 'body', 40), ('body', 206, 'body', 1024), ('descriptors', 200, 'body', 300),
+                          ('events', 200, 'proxy_stop', 100), ('command', 200, 'body', 2)])
+        run, body, page, events, send = m.requests
+        self.assertEqual((run.watermark, body.range, page.limit, page.items), (5, (0, 1023), 200, 3))
+        self.assertEqual((send.command, send.head - send.start), (('SendInput', 'c0'), 300 * MS))
+        self.assertEqual(events.end, nth(proxy, 'stop')['mono_ns'])
+        self.assertEqual([(e.seq, e.text_bytes) for e in m.events], [(6, 8), (7, 8)])
+        self.assertEqual(m.sent, (('80x24', ('80x24/1', '80x24/2')), ('180x40', ('180x40/1', '180x40/2'))))
+        samples = [s for _, mine in m.samples for s in mine]
+        self.assertEqual([(s.id, s.input, s.expected) for s in samples],
+                         [('80x24/1', 'char', '> k'), ('80x24/2', 'char', '> kk'),
+                          ('180x40/1', 'resize', '> kk'), ('180x40/2', 'char', '> kkk')])
+        self.assertEqual([s.visible - s.start for s in samples], [20 * MS] * 4)
+        # R-504: frames are indexed over the whole round (the first screen's is 1).
+        self.assertEqual([s.frame_index for s in samples], [2, 3, 4, 5])
+        enter = nth(driver, 'enter')['mono_ns']
+        self.assertEqual(m.detach, tui_path.Detach(enter=enter, exit=enter + 400 * MS, restore=enter + 300 * MS,
+                                                   lock_from=enter - 50 * MS, lock_until=enter + 450 * MS))
+
+    def test_s2b_fix4_the_model_is_immutable_and_binds_its_run(self):
+        # R-503: the run binding is the model's value; the "binding assignable" mutant (a model not frozen) fails.
+        m = model(*valid_run())
+        values = [m, m.attach, m.detach, m.requests[0], m.events[0], m.samples[0][1][0]]
+        for value in values:
+            with self.subTest(type=type(value).__name__):
+                field = next(iter(value.__dataclass_fields__))
+                with self.assertRaises(FrozenInstanceError):
+                    setattr(value, field, None)
+        for name in ('requests', 'events', 'sent', 'samples'):
+            self.assertIsInstance(getattr(m, name), tuple)
+        self.assertEqual(tui_path.detach_sample(m)['id'], f'{BOOT_ID}/300/40')
+        self.assertEqual(tui_path.detach_sample(m)['tui'], {'pid': 500, 'start_time': 77})
+
+    def test_s2b_fix4_the_registered_tui_is_the_child_spawned(self):
+        # R-503, R-509: the derivation compares the child, the published TUI and the registration.
+        for name, kw, word in (('control', {}, None), ('child', {'child_pid': 999}, 'R-503'),
+                               ('registered', {'registered': {'unit': 'hoh-m4-tui-x1-1', 'pid': 500,
+                                                              'start_time': 78}}, 'R-509')):
+            with self.subTest(case=name):
+                p, d = ProxyLog(), DriverLog()
+                d.attach(**kw)
+                d.end_phase(2 * S)
+                p.end(2 * S)
+                d.finish(p.t)
+                m = model(p.lines, d.lines)
+                if word is None:
+                    self.assertEqual((m.invalid, m.tui, m.attach.child_pid), ((), (500, 77), 500))
+                else:
+                    is_invalid(self, m, word)
+
+    def p4(self, order):
+        """One SendInput of 300 kB on its own connection, the host's and the client's ends in `order` (each step at its
+        own 100 ms), then the drain (the host_write of the last bytes) 200 ms later: (model, instants)."""
+        p, d = ProxyLog(), DriverLog()
+        d.attach()
+        d.end_phase(2 * S)
+        c = p.conn(3 * S)
+        r = p.request(c, '/v1/commands', method='POST', length=300_000, command=('SendInput', 'fin'), deliver=False)
+        p.add('host_write', of=c, offset=1)
+        at, marks = 3 * S, {}
+        for step in order:
+            at += 100 * MS
+            marks[step] = at
+            p.add(step, at, of=c)
+        p.deliver(c, at + 200 * MS)
+        marks['drain'] = p.t
+        if 'client_close' in order and 'host_shut' not in order:
+            p.add('host_shut', of=c)
+        p.add('relay_end', p.t + 100 * MS, of=c)
+        p.end(p.t + MS)
+        d.finish(p.t)
+        return model(p.lines, d.lines), marks, r
+
+    def test_s2b_fix4_p4_a_request_ends_when_no_response_can_still_come(self):
+        # R-500 (fin.py): the host's FIN passed on, then the client's full close: the request ends at the FIN passed
+        # on, never at the drain ("P4's end at the drain" mutant fails here and in the component tests).
+        m, marks, r = self.p4(['host_eof', 'client_shut', 'client_eof', 'client_close'])
+        self.assertEqual(m.invalid, ())
+        req = next(x for x in m.requests if x.seq == r)
+        self.assertEqual((req.end, req.ended_by), (marks['client_shut'], 'host_close'))
+        self.assertEqual(req.upload_done, marks['drain'])
+        # The client's full close first: the request ends there, the drain completes later on its own line.
+        m, marks, r = self.p4(['client_eof', 'client_close', 'host_eof', 'client_shut'])
+        req = next(x for x in m.requests if x.seq == r)
+        self.assertEqual((req.end, req.ended_by, req.upload_done), (marks['client_close'], 'client_close',
+                                                                    marks['drain']))
+        # A half close alone ends nothing (the client may still await the response): the relay's end does.
+        m, marks, r = self.p4(['client_eof'])
+        req = next(x for x in m.requests if x.seq == r)
+        self.assertEqual(req.ended_by, 'relay_end')
+        self.assertGreater(req.end, marks['drain'])
+
+    def test_s2b_fix4_a_line_the_pass_cannot_place_names_its_seq(self):
+        # R-501, R-502 and the round-4 own.py probes as far as P1 can express them.
+        proxy, driver = valid_run()
+        stream = nth(proxy, 'response', 3)['seq']
+        event = nth(proxy, 'event')['seq']
+        send = nth(proxy, 'request', 4)['seq']
         cases = {
-            'SSE id6 seq101 (R-400)': fix3_set_line('sse', {'conn': 2}, seq=101),
-            'SSE missing seq': fix3_set_line('sse', {'conn': 2}, seq=None),
-            'SSE negative size': fix3_set_line('sse', {'conn': 2}, text_bytes=-1),
-            'no request conn': lambda es: [fix3_line(es, k, conn=1).update(conn=88) for k in ('start', 'request')],
-            'unhashable conn (R-407)': lambda es: [fix3_line(es, k, conn=1).update(conn=[]) for k in ('start', 'request')],
-            'no frames': fix3_set_line('request', {'conn': 1}, frames=None),
-            'request bytes None': fix3_set_line('request', {'conn': 3}, bytes=None),
-            'request range None': fix3_set_line('request', {'conn': 3}, range=None),
-            'request status None': fix3_set_line('request', {'conn': 3}, status=None),
-            'request headers_mono_ns None (R-401)': fix3_set_line('request', {'conn': 3}, headers_mono_ns=None),
-            'erased SendInput head, 200 and body (R-401)': fix3_set_line('request', {'conn': 5}, status=200,
-                                                                         ended_by='body'),
-            'conn 6 absent (R-405)': fix3_conn6,
-            'same conn/seq pair replayed, totals match (R-405)': fix3_replay,
-            'long int (R-407)': fix3_set_line('request', {'conn': 4}, query={'limit': '1' * 4500, 'after': '0'}),
-            'boot id array (R-407)': fix3_driver(lambda d: d['clocks']['proxy'].update(boot_id=[])),
-            'settle key array (R-407)': fix3_driver(lambda d: d['log'][0].update(settle=[])),
-            'nonutf8 (R-407)': lambda es: es['proxy'].insert(-1, b'\xff'),
-            'reorder settles (R-404)': fix3_driver(lambda d: d['log'].reverse()),
-            'duplicate settle (R-404)': fix3_driver(lambda d: d['log'].append(copy.deepcopy(d['log'][1]))),
-            'duplicate sent (R-404)': fix3_driver(lambda d: d['sent']['80x24'].append('80x24/1')),
-            'reorder samples (R-404)': lambda es: es['samples']['80x24'].reverse(),
-            'missing timer (R-402)': lambda es: es['samples']['80x24'][0].pop('timer'),
-            'repeated frame (R-404)': fix3_sample(1, frame_index=4),
-            'negative frame (R-404)': fix3_sample(0, frame_index=-1),
-            'seen is also retracted (R-404)': fix3_driver(lambda d: d['retracted'].append({'size': '80x24',
-                                                                                          'id': '80x24/1'})),
-            'missing first screen': fix3_driver(lambda d: d['attach'].pop('first_screen_mono_ns')),
-            'conflicting driver observation': fix3_driver(lambda d: d['unconfirmed'].append({'size': '80x24',
-                                                                                            'id': '80x24/1'})),
-            'wire query limit 0 (R-408)': fix3_set_line('request', {'conn': 4}, query={'limit': '0', 'after': '0'}),
-            'wire query limit 501 (R-408)': fix3_set_line('request', {'conn': 4}, query={'limit': '501', 'after': '0'}),
-            'no owner (R-402)': fix3_driver(lambda d: d.pop('tui')),
+            'event in a response that is not SSE': (edit(proxy, 'response', 3, media='json'), 'event-stream'),
+            'event in a 204 response': (edit(proxy, 'response', 3, status=204), 'event-stream'),
+            'event in a zero-byte stream': (drop(proxy, lambda x: x['kind'] == 'body' and x['of'] == stream),
+                                            'beyond the body'),
+            'event data beyond its response body': (edit(proxy, 'event', data_bytes=10_000), 'beyond the body'),
+            'event not after the stream\'s after': (edit(proxy, 'event', id='5'), 'not after'),
+            'event without its seq as id': (edit(proxy, 'event', id=None), 'id'),
+            'event before its response': (renumber(proxy[:stream] + [proxy[event]] + proxy[stream:event]
+                                                   + proxy[event + 1:]), 'proxy line'),
+            'a second head on one request': (insert(proxy, stream, dict(proxy[stream])), 'second response'),
+            'a body progress of a request with no head': (insert(proxy, send, {'kind': 'body', 'of': send,
+                                                                               'offset': 1}), 'proxy line'),
+            'items of a command with no response head': (insert(proxy, send, {'kind': 'body_end', 'of': send,
+                                                                               'items': 3, 'watermark': None}),
+                                                         'proxy line'),
+            'a request on a closed connection': (insert(proxy, nth(proxy, 'client_eof')['seq'], dict(
+                nth(proxy, 'request'), of=nth(proxy, 'accept')['seq'])), 'closed connection'),
+            'a line after the terminator (an end after the final line)': (proxy + [dict(proxy[-2], seq=len(proxy))],
+                                                                          'proxy line'),
+            'the socket names not exchanged back': (edit(proxy, 'swap_back', restored=False), 'exchanged back'),
+            'accepted bytes no request accounts for': (insert(proxy, nth(proxy, 'client_read')['seq'], {
+                'kind': 'client_read', 'of': nth(proxy, 'accept')['seq'], 'offset': 150}), 'accepted'),
+            'a repeated query key': (edit(proxy, 'request', query_repeated=['limit']), 'repeated'),
+            'a stray byte': (insert(proxy, nth(proxy, 'connect')['seq'], {'kind': 'stray', 'of': 1, 'side': 'host',
+                                                                          'bytes': 1}), 'stray'),
+            'a fact the proxy could not read': (insert(proxy, stream, {'kind': 'invalid', 'of': stream,
+                                                                       'why': 'chunk framing: bad size'}),
+                                                'chunk framing'),
+            'the proxy exited 1': (edit(proxy, 'exit', status=1), 'exited 1'),
         }
-        wrong = []
-        for name, edit in cases.items():
-            es = copy.deepcopy(fix3_set())
-            edit(es)
-            got, _ = fix3_consumers(es)
-            if got != FIX3_ALL_INVALID:
-                wrong.append(f'{name}: {got}')
-        self.assertEqual(wrong, [], '\n'.join(wrong))
+        for name, (bad, word) in cases.items():
+            with self.subTest(case=name):
+                m = model(bad, driver)
+                is_invalid(self, m, word)
+                self.assertRegex(' '.join(m.invalid), r'line [0-9]+|proxy:|R-406|E2')
 
-
-class T10S2BFix3Converters(unittest.TestCase):
-    """DC-T10S2B-OBS r3 V3 (R-411): each public converter's positive test (its exact output on the valid set) and a
-    negative test per invalid path it owns; RP3 (attach always invalid), RP4 (the command end time dropped) and RP8 (a
-    raw-input entry) killed by name."""
-
-    def run0(self, es=None):
-        with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
-            return fix3_runs(fix3_set() if es is None else es, tmp)
-
-    def invalid(self):
-        es = fix3_set()
-        fix3_set_line('sse', {'conn': 2}, seq=101)(es)
-        return self.run0(es)[0]
-
-    def test_s2b_fix3_attach_window_reads_the_attach_and_refuses_invalid_evidence(self):
-        # RP3 (`if True:` in attach_window: always invalid) fails the positive half.
-        self.assertEqual(tui_path.attach_window(self.run0()[0]), {
-            'start_mono_ns': 8 * MS, 'first_screen_mono_ns': 19 * MS, 'stable_mono_ns': 20 * MS, 'head_seq': 40})
-        got = tui_path.attach_window(self.invalid())
-        self.assertEqual(list(got), ['invalid'])
-        self.assertTrue(got['invalid'] and all(isinstance(x, str) for x in got['invalid']), got)
-
-    def test_s2b_fix3_cache_facts_are_the_validated_requests_and_events(self):
-        facts = tui_path.cache_facts(self.run0()[0])
-        self.assertEqual(facts['invalid'], [])
-        self.assertEqual([r['kind'] for r in facts['requests']], ['run', 'events', 'body', 'descriptors'] + ['command'] * 5)
-        body, page = facts['requests'][2], facts['requests'][3]
-        self.assertEqual(body, {'kind': 'body', 'start_mono_ns': 13 * MS, 'headers_mono_ns': 14 * MS,
-                                'end_mono_ns': 15 * MS, 'ended_by': 'body', 'bytes': 1024, 'limit': None,
-                                'items': None, 'range': [0, 1023], 'path': '/v1/artifacts/a1', 'status': 206})
-        self.assertEqual((page['limit'], page['items'], page['end_mono_ns']), (200, 150, 18 * MS))
-        self.assertEqual(facts['sse_frames'], [{'seq': 41, 'body_bytes': 0}])
-        self.assertEqual(facts['attach'], {'start_mono_ns': 8 * MS, 'stable_mono_ns': 20 * MS, 'head_seq': 40})
-        bad = tui_path.cache_facts(self.invalid())
-        self.assertEqual((bad['requests'][0]['kind'], bad['sse_frames']), (None, []))
-        self.assertTrue(bad['invalid'], bad)
-
-    def test_s2b_fix3_cache_verdict_passes_the_valid_set_and_refuses_invalid_evidence(self):
-        self.assertEqual(tui_path.cache_verdict(self.run0()[0])['status'], 'PASS')
-        got = tui_path.cache_verdict(self.invalid())
-        self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'), got)
-        self.assertTrue(got['error'], got)
-
-    def test_s2b_fix3_command_facts_keep_each_attempts_end(self):
-        # RP4 (`_attempt` without end_mono_ns) fails here: a detach verdict reads the end (E3, R-403).
-        facts = tui_path.command_facts(self.run0()[0])
-        self.assertEqual(facts['invalid'], [])
-        want = [{'name': 'SendInput', 'command_id': cid, 'start_mono_ns': t - 50 * MS, 'response_mono_ns': None,
-                 'end_mono_ns': t + 500 * MS, 'status': None, 'ended_by': 'client_close'} for t, cid in FIX2_ENTERS]
-        self.assertEqual(facts['attempts'], want)
-        self.assertEqual(facts['commands'], [{'name': 'SendInput', 'command_id': cid} for _, cid in FIX2_ENTERS])
-        self.assertEqual(facts['by_id']['c2'], {'name': 'SendInput', 'command_id': 'c2', 'attempts': [want[2]]})
-        bad = tui_path.command_facts(self.invalid())
-        self.assertEqual((bad['commands'], bad['attempts'], bad['by_id']), ([], [], {}))
-        self.assertTrue(bad['invalid'], bad)
-
-    def test_s2b_fix3_detach_sample_is_built_from_its_own_run(self):
-        runs = self.run0()
-        shape = detach_sample(enter=FIX2_ENTERS[0][0])
-        kw = dict(id=shape['id'], enter=FIX2_ENTERS[0][0], exit=shape['exit_mono_ns'], restore=shape['restore_mono_ns'],
-                  lock=shape['lock'])
-        got = tui_path.detach_sample(runs[0], tui=dict(FIX2_TUI), **kw)
-        self.assertEqual(dict(got), {'id': shape['id'], 'tui': FIX2_TUI, 'enter_mono_ns': FIX2_ENTERS[0][0],
-                                     'exit_mono_ns': shape['exit_mono_ns'], 'restore_mono_ns': shape['restore_mono_ns'],
-                                     'lock': shape['lock'],
-                                     'send_input': {'command_id': 'c0', 'start_mono_ns': FIX2_ENTERS[0][0] - 50 * MS,
-                                                    'response_mono_ns': None},
-                                     'commands': [{'name': 'SendInput', 'command_id': 'c0'}]})
-        for name, ev, tui, extra in (('invalid evidence', self.invalid(), FIX2_TUI, {}),
-                                     ("another run's TUI (R-402)", runs[0], fix2_rekey(FIX2_TUI, 1), {}),
-                                     ('a time that is not an integer', runs[0], FIX2_TUI, {'enter': '10'})):
-            with self.subTest(name):
-                try:
-                    bad = tui_path.detach_sample(ev, tui=dict(tui), **dict(kw, **extra))
-                except Exception as exc:   # R-407: a verdict, never an exception
-                    self.fail(f'detach_sample raised {type(exc).__name__}')
-                self.assertEqual((bad['send_input'], bad['commands']), (None, []))
-                self.assertTrue(bad.get('invalid'), bad)
-
-    def test_s2b_fix3_detach_verdict_judges_five_bound_runs(self):
-        with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
-            runs = fix3_runs(fix3_set(), tmp)
-        samples = fix3_round(runs)
-        got = fix3_detach(runs, samples)
-        self.assertEqual((got['status'], got['samples']), ('PASS', 5), got)
-        if R3_DETACH:
-            got = tui_path.detach_verdict(list(runs), samples, DETACH_CLOCKS, NO_AGENT)
-            self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'), 'runs not a tuple')
-
-    def test_s2b_fix3_input_samples_are_the_declared_fields_of_one_size(self):
-        ev = self.run0()[0]
-        got = tui_path.input_samples(ev, '80x24')
-        self.assertEqual(got['invalid'], [])
-        self.assertEqual(got['sent'], ['80x24/1', '80x24/2', '80x24/3', '80x24/4'])
-        self.assertEqual(got['samples'], [dict(driver_sample('80x24', k, (30 + k) * S, 20 * MS, FIX2_TIMER),
-                                               frame_index=k + 3) for k in range(1, 4)])
-        self.assertEqual(tui_path.input_samples(ev, '99x99'), {'samples': [], 'sent': [], 'invalid': []})
-        bad = tui_path.input_samples(self.invalid(), '80x24')
-        self.assertEqual((bad['samples'], bad['sent']), ([], []))
-        self.assertTrue(bad['invalid'], bad)
-
-    def test_s2b_fix3_the_converters_take_only_the_validated_value(self):
-        # RP8 (a raw-input parameter added to a converter) fails here: the facts section's public functions and each
-        # converter's parameters are pinned; the boundary `evidence` is the one entry taking raw records.
-        import ast, inspect
-        source = (PKG / 'tui_path.py').read_text()
-        start = source[:source.index('# -- the proxy\'s facts')].count('\n') + 1
-        public = sorted(f.name for f in ast.parse(source).body
-                        if isinstance(f, ast.FunctionDef) and f.lineno >= start and not f.name.startswith('_'))
-        self.assertEqual(public, ['F', 'attach_window', 'cache_facts', 'cache_verdict', 'classify', 'command_facts',
-                                  'detach_sample', 'detach_verdict', 'evidence', 'input_samples', 'read_jsonl'])
-        P, K = inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY
-        pinned = {
-            'attach_window': [('ev', P)], 'cache_facts': [('ev', P)], 'cache_verdict': [('ev', P)],
-            'command_facts': [('ev', P)], 'input_samples': [('ev', P), ('size', P)],
-            'detach_sample': [('ev', P)] + [(n, K) for n in ('id', 'tui', 'enter', 'exit', 'restore', 'lock')],
-            'detach_verdict': [('runs', P), ('samples', P), ('clocks', P), ('readers', P)],
-            'evidence': [('proxy_lines', P), ('driver', P), ('samples', P), ('head_seq', P)],
+    def test_s2b_fix4_frames_inputs_and_settles_are_ordered_over_the_whole_round(self):
+        # R-504 and the round-4 p95.py probes as far as P1 can express them.
+        proxy, driver = valid_run()
+        inputs = [x['seq'] for x in driver if x['kind'] == 'input']
+        settles = [x['seq'] for x in driver if x['kind'] == 'settle']
+        second = nth(driver, 'phase', 1)['seq']
+        frame2 = [x for x in driver if x['kind'] == 'frame' and x.get('of') == inputs[1]][0]['seq']
+        resize = [x['seq'] for x in driver if x.get('of') == inputs[2]]          # its frame and its check
+        resize += [x['seq'] for x in driver if x['kind'] == 'outcome' and x['of'] == resize[0]]
+        resize += [inputs[2], resize[0] - 1]                                        # the input and its chunk
+        cases = {
+            'settle lines swapped': renumber(driver[:settles[1]] + [driver[settles[2]]] + driver[settles[1] + 1:
+                                                                                                settles[2]]
+                                             + [driver[settles[1]]] + driver[settles[2] + 1:]),
+            'a second settle of one phase': insert(driver, settles[1], dict(driver[settles[1]])),
+            'one frame for two inputs': edit(driver, 'outcome', 3, of=frame2),
+            'a frame of the previous phase': edit(driver, 'frame', 4, of=nth(driver, 'phase')['seq']),
+            'an invented phase without its resize': drop(driver, lambda x: x['seq'] in resize),
+            'a seen input retracted': edit(driver, 'check', 2, ok=False),
+            'no first screen': drop(driver, lambda x: x['seq'] == nth(driver, 'outcome')['seq']),
+            'a settle capped': edit(driver, 'settle', 1, outcome='cap'),
+            'a premature visible chunk': edit(driver, 'out', 1, read_ns=nth(driver, 'input')['mono_ns'] - 1),
+            'an input of an earlier phase': edit(driver, 'input', 3, of=nth(driver, 'phase')['seq']),
+            'the driver stopped': insert(driver, settles[-1], {'kind': 'stop', 'why': 'signal'}),
         }
-        for name, params in pinned.items():
-            got = [(p.name, p.kind) for p in inspect.signature(getattr(tui_path, name)).parameters.values()]
-            self.assertEqual(got, params, name)
+        for name, bad in cases.items():
+            with self.subTest(case=name):
+                is_invalid(self, model(proxy, bad), 'driver line')
+        self.assertLess(second, inputs[2])
+        # A seen input never confirmed, or one that timed out, is lost (SAMPLE_LOST), never a sample.
+        d = drop(driver, lambda x: x['kind'] == 'check' and x.get('of') == inputs[-1])
+        m = model(proxy, d)
+        self.assertEqual(m.invalid, ())
+        self.assertEqual([s.id for s in m.samples[1][1]], ['180x40/1'])
+        self.assertEqual(tui_path.input_verdict(m)['reason'], 'SAMPLE_LOST')
+
+    def test_s2b_fix4_a_counter_at_its_declared_maximum_derives(self):
+        # R-505 lapses (no counter is stored); an offset at the declared maximum derives without an exception.
+        proxy, driver = valid_run()
+        big = edit(proxy, 'body', 4, offset=tui_path.U64)
+        m = model(big, driver)
+        self.assertEqual(m.invalid, ())
+        self.assertEqual(m.requests[3].bytes, tui_path.U64)
+        self.assertTrue(model(edit(proxy, 'body', 4, offset=tui_path.U64 + 1), driver).invalid)
+
+    def test_s2b_fix4_the_cross_log_comparisons_bind_the_two_logs(self):
+        proxy, driver = valid_run()
+        cases = {
+            'run.boot': edit(proxy, 'begin', boot_id='5b1c0000-0000-4000-8000-000000000002'),
+            'run.proxy': edit(proxy, 'begin', pid=999),
+            'run.window': edit(proxy, 'begin', mono_ns=100 * MS),
+        }
+        for word, bad in cases.items():
+            with self.subTest(comparison=word):
+                is_invalid(self, model(bad, driver), word)
+        late = edit(driver, 'proxy_exit', mono_ns=proxy[-1]['mono_ns'] - 1)
+        late = edit(late, 'exit', mono_ns=proxy[-1]['mono_ns'] - 1)
+        is_invalid(self, model(proxy, late), 'run.window')
+        early = edit(proxy, 'accept', mono_ns=1100 * MS)
+        is_invalid(self, model(early, driver), 'run.window')
+        same = edit(driver, 'begin', pid=500, start_time=77)
+        is_invalid(self, model(proxy, same), 'run.identity')
+
+
+CONVERTERS = {'attach_window': 'm', 'cache_facts': 'm', 'cache_verdict': 'm', 'command_facts': 'm',
+              'detach_sample': 'm', 'detach_verdict': 'runs', 'input_samples': 'm', 'input_verdict': 'm'}
+
+
+def five(**kw):
+    return tuple(model(*valid_run(k=k, **kw)) for k in range(5))
+
+
+class T10S2BFix4Converters(unittest.TestCase):
+    """P3: every converter takes only the derived model (R-507) and is asserted on its exact output; the synthetic
+    baselines here, the real ones in the component tests (R-508)."""
+
+    def test_s2b_fix4_each_converter_takes_only_the_model(self):
+        # The "converter given an extra parameter" mutant (and round 4's RP8 raw entry) fails here.
+        for name, param in CONVERTERS.items():
+            with self.subTest(converter=name):
+                sig = inspect.signature(getattr(tui_path, name))
+                self.assertEqual(list(sig.parameters), [param])
+                p = sig.parameters[param]
+                self.assertEqual((p.kind, p.default), (p.POSITIONAL_OR_KEYWORD, p.empty))
+                self.assertEqual(p.annotation, 'tuple' if param == 'runs' else 'Model')
+
+    def test_s2b_fix4_the_converters_on_the_valid_model(self):
+        proxy, driver = valid_run()
+        m = model(proxy, driver)
+        self.assertEqual(tui_path.attach_window(m), {'start_mono_ns': 1200 * MS, 'first_screen_mono_ns': 1300 * MS,
+                                                     'stable_mono_ns': 1300 * MS, 'head_seq': 5})
+        facts = tui_path.cache_facts(m)
+        self.assertEqual(facts['invalid'], [])
+        self.assertEqual(facts['attach'], {'start_mono_ns': 1200 * MS, 'stable_mono_ns': 1300 * MS, 'head_seq': 5})
+        self.assertEqual(facts['requests'][1], {
+            'kind': 'body', 'start_mono_ns': 1300 * MS, 'headers_mono_ns': 1310 * MS, 'end_mono_ns': 1310 * MS,
+            'ended_by': 'body', 'bytes': 1024, 'limit': None, 'items': None, 'range': [0, 1023],
+            'path': '/v1/artifacts/a1', 'status': 206})
+        self.assertEqual(facts['sse_frames'], [{'seq': 6, 'body_bytes': 8}, {'seq': 7, 'body_bytes': 8}])
+        self.assertEqual(tui_path.cache_verdict(m)['status'], 'PASS', tui_path.cache_verdict(m))
+        send = m.requests[4]
+        self.assertEqual(tui_path.command_facts(m), {
+            'commands': [{'name': 'SendInput', 'command_id': 'c0'}],
+            'attempts': [{'name': 'SendInput', 'command_id': 'c0', 'start_mono_ns': send.start,
+                          'response_mono_ns': send.head, 'end_mono_ns': send.end, 'status': 200, 'ended_by': 'body',
+                          'upload_done_mono_ns': send.upload_done}],
+            'by_id': {'c0': {'name': 'SendInput', 'command_id': 'c0', 'attempts': [{
+                'name': 'SendInput', 'command_id': 'c0', 'start_mono_ns': send.start, 'response_mono_ns': send.head,
+                'end_mono_ns': send.end, 'status': 200, 'ended_by': 'body', 'upload_done_mono_ns': send.upload_done}]}},
+            'invalid': []})
+        facts = tui_path.input_samples(m)
+        self.assertEqual(facts['sent'], {'80x24': ['80x24/1', '80x24/2'], '180x40': ['180x40/1', '180x40/2']})
+        self.assertEqual([s['id'] for s in facts['samples']], ['80x24/1', '80x24/2', '180x40/1', '180x40/2'])
+        self.assertEqual((facts['timer'], facts['renderer']), ({'pid': 300, 'start_time': 40},
+                                                               {'pid': 500, 'start_time': 77}))
+        self.assertEqual(tui_path.input_verdict(m)['reason'], 'SAMPLE_COUNT')
+        sample = tui_path.detach_sample(m)
+        enter = m.detach.enter
+        self.assertEqual(sample, {
+            'id': f'{BOOT_ID}/300/40', 'tui': {'pid': 500, 'start_time': 77}, 'enter_mono_ns': enter,
+            'exit_mono_ns': enter + 400 * MS, 'restore_mono_ns': enter + 300 * MS,
+            'lock': {'held_from_mono_ns': enter - 50 * MS, 'held_until_mono_ns': enter + 450 * MS},
+            'send_input': {'command_id': 'c0', 'start_mono_ns': enter - 100 * MS, 'response_mono_ns': enter + 200 * MS},
+            'commands': [{'name': 'SendInput', 'command_id': 'c0'}]})
+
+    def test_s2b_fix4_input_verdict_passes_1000_per_size_and_a_lost_sample_is_lost(self):
+        # R-508 (synthetic half): PASS exactly with every sent id seen at both sizes; one input timed out: SAMPLE_LOST
+        # (the judge consumes the converter's sent and samples, not a copy of the test's).
+        proxy, driver = valid_run(inputs=1000)
+        m = model(proxy, driver)
+        self.assertEqual(m.invalid, ())
+        self.assertEqual(tui_path.input_verdict(m)['status'], 'PASS', tui_path.input_verdict(m))
+        p, d = ProxyLog(), DriverLog()
+        d.attach()
+        d.key('char', '> a', 2 * S)
+        d.key('char', '> ab', 3 * S, status='timeout')
+        d.key('char', '> abc', 6 * S)
+        d.end_phase(7 * S)
+        d.phase('180x40', 8 * S)
+        d.key('resize', '> abc', 8 * S)
+        d.end_phase(9 * S)
+        p.end(9 * S)
+        d.finish(p.t)
+        m = model(p.lines, d.lines)
+        self.assertEqual(m.invalid, ())
+        self.assertEqual(m.sent[0][1], ('80x24/1', '80x24/2', '80x24/3'))
+        self.assertEqual([s.id for s in m.samples[0][1]], ['80x24/1', '80x24/3'])
+        verdict = tui_path.input_verdict(m)
+        self.assertEqual((verdict['reason'], verdict['missing']), ('SAMPLE_LOST', 1), verdict)
+        late = DriverLog()
+        late.attach()
+        late.key('char', '> a', 2 * S, latency=2500 * MS, status='late')
+        late.end_phase(5 * S)
+        late.finish(p.t)
+        m = model(p.lines, late.lines)
+        self.assertEqual((m.invalid, m.sent[0][1], m.samples[0][1]), ((), ('80x24/1',), ()))
+
+    def test_s2b_fix4_detach_verdict_judges_the_rounds_models(self):
+        self.assertEqual(tui_path.detach_verdict(five())['status'], 'PASS', tui_path.detach_verdict(five()))
+        cases = {
+            'DETACH_SAMPLE_COUNT': five()[:4],
+            'OBSERVATION_INVALID': five(send='idle'),     # an idle writer: the SendInput answered before the Enter
+        }
+        for reason, runs in cases.items():
+            with self.subTest(reason=reason):
+                got = tui_path.detach_verdict(runs)
+                self.assertEqual((got['status'], got['reason']), ('FAIL', reason), got)
+        twice = tui_path.detach_verdict((model(*valid_run(k=0)),) * 2 + five()[2:])
+        self.assertEqual(twice['reason'], 'OBSERVATION_INVALID', twice)
+        self.assertIn('not two runs', ' '.join(twice['error']), twice)
+        bad = list(five())
+        bad[3] = model(*valid_run(k=3, send=None))
+        got = tui_path.detach_verdict(tuple(bad))
+        self.assertEqual(got['reason'], 'OBSERVATION_INVALID', got)
+        for runs in (list(five()), five()[:1] + (dict(),) + five()[2:], ()):
+            self.assertEqual(tui_path.detach_verdict(runs)['reason'], 'OBSERVATION_INVALID')
+        other = list(five())
+        proxy, driver = valid_run(k=4)
+        boot = '5b1c0000-0000-4000-8000-0000000000ff'
+        other[4] = model(edit(proxy, 'begin', boot_id=boot), edit(driver, 'begin', boot_id=boot))
+        self.assertEqual(tui_path.detach_verdict(tuple(other))['reason'], 'CLOCK_IDENTITY')
+
+    def test_s2b_fix4_every_converter_refuses_an_invalid_model(self):
+        # Round 4's RP3 (`if True:` in attach_window) fails the positive test above; an invalid model fails here.
+        proxy, driver = valid_run()
+        m = model(edit(proxy, 'exit', status=1), driver)
+        self.assertTrue(m.invalid)
+        self.assertEqual(list(tui_path.attach_window(m)), ['invalid'])
+        self.assertEqual(tui_path.cache_facts(m)['sse_frames'], [])
+        self.assertTrue(tui_path.cache_facts(m)['invalid'])
+        self.assertEqual(tui_path.command_facts(m)['attempts'], [])
+        self.assertEqual(tui_path.detach_sample(m)['id'], None)
+        self.assertEqual(tui_path.input_samples(m)['samples'], [])
+        for verdict in (tui_path.cache_verdict(m), tui_path.input_verdict(m), tui_path.detach_verdict((m,) * 5)):
+            self.assertEqual((verdict['status'], verdict['reason']), ('FAIL', 'OBSERVATION_INVALID'), verdict)
 
 
 class FakePrivate:
@@ -2995,7 +2419,8 @@ class T10S2BTuiPathLaunch(unittest.TestCase):
                     mock.patch.object(tui_path.os, 'readlink', readlink), \
                     mock.patch.object(tui_path.os.path, 'realpath', lambda path: '/real/hoh'):
                 read = tui_path.tui_readback(p, d, '/b/hoh')
-            return read, p, (d / 'tui-registered.json').exists()
+            registered = d / 'tui-registered.json'
+            return read, p, json.loads(registered.read_text()) if registered.exists() else None
 
     def test_s2b_tui_readback_registers_the_scope_and_the_process(self):
         read, p, released = self.readback('/s/hoh-m4-x1.slice/' + self.UNIT)
@@ -3004,7 +2429,9 @@ class T10S2BTuiPathLaunch(unittest.TestCase):
                          [('unit', 'tui', 'release'), ('process', 'tui', 'release')])
         self.assertEqual(p.registered[0]['name'], self.UNIT)
         self.assertEqual((p.registered[1]['pid'], p.registered[1]['start']), (500, '77'))
-        self.assertTrue(released)
+        # R-509: the registration is REGISTRATION's projection, the object the driver logs as its `registered` line.
+        self.assertEqual(released, {'unit': self.UNIT, 'pid': 500, 'start_time': 77})
+        self.assertEqual(released, tui_path.registration(self.UNIT, 500, '77'))
 
     def test_s2b_tui_readback_refuses_a_tui_outside_its_scope_or_without_the_slave(self):
         scope = '/s/hoh-m4-x1.slice/' + self.UNIT
