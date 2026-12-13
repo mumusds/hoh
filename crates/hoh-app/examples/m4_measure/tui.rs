@@ -12,32 +12,44 @@
 //!    so `setsid` does not fork: it makes the child a session leader and takes the slave (its fd 0) as its controlling
 //!    terminal (TIOCSCTTY), then `systemd-run` moves itself into the new literal scope and becomes `taskset`, then
 //!    `hoh`: one pid from the spawn on, the driver's child. `attach_start_mono_ns` is taken just before the spawn.
-//! 3. Waits for the first frame (top bar, empty editor, status line at the first size), then for a quiet screen
-//!    (`stable_mono_ns`); writes `D/tui.json` (identity, unit, the slave's rdev, the master's foreground group) and
-//!    waits for `D/tui-registered.json`, the orchestrator's readback and guardian registration of the TUI's scope and
-//!    process.
-//! 4. Inputs, closed loop: before each, every chunk read so far is applied; `start_mono_ns` is taken just before the
-//!    `write()` (or the TIOCSWINSZ); `visible_mono_ns` is the read time of the first chunk, read at or after the start,
-//!    after which the screen satisfies the input's predicate ([`crate::screen::Predicate`]: the editor row EQUALS the
-//!    expected draft, or the first frame of the new size). The next input goes only after that or after the per-input
-//!    bound; an input not seen within its bound is `sent`, not `seen`, never resent: the driver waits for a quiet screen
-//!    and takes the editor's line from it.
+//! 3. Waits for the first frame (top bar, empty editor, status line at the first size, the cursor after the prompt),
+//!    then for a quiet screen (`stable_mono_ns`, only when the full quiet window was observed: DC-T10S2B-OBS O4);
+//!    writes `D/tui.json` (identity, unit, the slave's rdev, the master's foreground group) and waits for
+//!    `D/tui-registered.json`, the orchestrator's readback and guardian registration of the TUI's scope and process.
+//! 4. Inputs, closed loop (DC-T10S2B-OBS O1, O2): before each, every chunk read so far is applied and the screen must
+//!    show the previous input's expected post-state (the chain precondition), else that sample is retracted and the
+//!    size's run is OBSERVATION_INVALID. `start_mono_ns` is taken just before the `write()` (or the TIOCSWINSZ) and
+//!    the input is `sent` as soon as the write succeeded. `visible_mono_ns` is a CLOCK_MONOTONIC read taken after the
+//!    parser consumed the chunk after which the screen satisfies the input's predicate ([`crate::screen::Predicate`]:
+//!    the expected editor row with the cursor where the TUI leaves it after a frame, the transcript's expected top
+//!    row, or the whole frame of the new size), by the code that ran that parse; the chunk must have been read at or
+//!    after the start (`read_mono_ns`, kept as a diagnostic) and the stamp must be within the per-input bound. An
+//!    input not seen within its bound is `sent`, not `seen`, never resent: the driver waits for a quiet screen and
+//!    checks the chain there. A seen sample is written to its file once a later check confirms the whole draft (a
+//!    single-line draft on screen); a chain break retracts every sample not yet confirmed.
 //! 5. Ends by hanging up (the master closed: the TUI's terminal is gone), waits for its child, stops the proxy (SIGTERM,
-//!    its starter's child), writes `D/result.json`. On SIGTERM, SIGINT or SIGHUP, on a failed required predicate and on
-//!    any error the same teardown runs before the exit (143 on a signal, 1 on a failure).
+//!    its starter's child), writes `D/result.json`. On SIGTERM, SIGINT or SIGHUP, on a failed required predicate, on
+//!    an OBSERVATION_INVALID chain and on any error the same teardown runs before the exit (143 on a signal, 1 on a
+//!    failure).
 //!
 //! Records: `D/samples/tui_input-<size>.jsonl` (judge.terminal_p95's sample: kind `input`, size, id `<size>/<k>`,
-//! start/visible/latency, clock `outer_pty`, timer), `D/samples/tui_screen-<size>.jsonl` (each frame the screen model
-//! changed to: read time, sha256 of the rows, cursor) and `D/result.json` (sent, seen and unseen ids per size, the
-//! clocks `{boot_id, time_ns}` of the driver and the proxy, DC-T10S2A-CLOCKS, the attach instants, the TUI's exit).
+//! start/visible/latency, read_mono_ns, clock `outer_pty`, timer, start_reader (the timer: tui_judge.start_identity)),
+//! `D/samples/tui_screen-<size>.jsonl` (each state the screen model changed to: read and parse times, sha256 of the
+//! rows, cursor) and `D/result.json` (sent, seen, unseen, retracted, interrupted and unconfirmed ids per size, the
+//! observation's validity, the clocks `{boot_id, time_ns}` of the driver and the proxy, DC-T10S2A-CLOCKS, the attach
+//! instants, the TUI's and the proxy's exits).
 //!
-//! Plans: without `--plan`, per size `--inputs N` editor keys in units `m4in:<u>` typed, Ctrl+J, `x`, Backspace twice,
-//! then the word erased by Backspace (or submitted by Enter with `--submits`: unique drafts); the second size starts
-//! with its resize. A `--plan` file (component tests) names the steps: `[{"size": "80x24", "resize_hold_ms": null,
-//! "steps": [{"key": "char", "text": "a", "hold_ms": 800, "double": false, "require": false}, ...]}, ...]`. `hold_ms`
-//! makes the driver ask the test, before the input, to suspend the slave's output (D/hold-<k>.json, then
-//! D/hold-<k>.on) and wait after the outcome for its resumption (D/hold-<k>.off); `double` sends the key's bytes twice
-//! in one write while the model takes it once; `require` fails the driver when the input is not seen.
+//! Plans (O5): edit units on ASCII text. Without `--plan`, per size whole units until `--inputs N` inputs (the resize
+//! counts as the second size's first): `m4in:<u>` typed, Ctrl+J, Backspace (rejoins the line: a doubled Ctrl+J shows
+//! at once), then the word erased by Backspace or, with `--submits`, submitted by Enter (each Enter on exactly its
+//! unique `m4in:<u>`); every size starts with an empty draft. A `--plan` file (component tests) names the steps:
+//! `[{"size": "80x24", "resize_hold_ms": null, "steps": [{"key": "char", "text": "a", "hold_ms": 800, "double": false,
+//! "require": false}, ...]}, ...]`. Every plan is checked when it is built ([`validate_plan`]): printable ASCII, every
+//! input changes what the screen shows, a Ctrl+J is followed by the Backspace that rejoins its line, a size other than
+//! the last ends with an empty draft. `hold_ms` makes the driver ask the test, before the input, to suspend the
+//! slave's output (D/hold-<k>.json, then D/hold-<k>.on) and wait after the outcome for its resumption
+//! (D/hold-<k>.off); `double` sends the key's bytes twice in one write while the model takes it once; `require` fails
+//! the driver when the input is not seen.
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -50,7 +62,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use crate::parts;
-use crate::screen::{Predicate, Screen, Size, editor_text};
+use crate::screen::{PROMPT, Predicate, Screen, Size};
 
 pub type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -179,8 +191,7 @@ pub fn wait_file(path: &Path, limit: Duration, term: &AtomicBool) -> R<Value> {
 pub enum Stop {
     Signal,
     Required(String),
-    /// Red stub (DC-T10S2B-OBS O2): never raised before the fix.
-    #[allow(dead_code)]
+    /// A chain check failed (DC-T10S2B-OBS O2): the size's run is OBSERVATION_INVALID.
     Invalid(String),
 }
 
@@ -250,16 +261,9 @@ impl Key {
             Key::PageUp { row, top } | Key::PageDown { row, top } => Predicate::TopRow {
                 row: *row,
                 text: top.clone(),
+                line: expected.line().to_owned(),
             },
             _ => Predicate::Editor(expected.line().to_owned()),
-        }
-    }
-
-    /// The text a sample records as expected.
-    pub fn expected_text(&self, expected: &Draft) -> String {
-        match self {
-            Key::PageUp { row, top } | Key::PageDown { row, top } => format!("row {row}: {top}"),
-            _ => editor_text(expected.line()),
         }
     }
 }
@@ -290,27 +294,28 @@ impl Step {
     }
 }
 
-/// The default plan: per size, `count` editor keys in units that leave the draft empty again.
+/// The default plan (DC-T10S2B-OBS O5): whole edit units, `count` inputs per size at least (the resize is the second
+/// size's first). A unit types the unique `m4in:<u>`, Ctrl+J, the Backspace that rejoins the line, then submits the
+/// draft by Enter (`submits`) or erases it by Backspace: every size starts with an empty draft.
 pub fn default_plan(sizes: &[Size], count: usize, submits: bool) -> Vec<Phase> {
     let mut unit = 0;
     sizes
         .iter()
-        .map(|&size| {
+        .enumerate()
+        .map(|(n, &size)| {
+            let resize = usize::from(n > 0);
             let mut steps = Vec::new();
-            while steps.len() < count {
+            while resize + steps.len() < count {
                 unit += 1;
                 let word = format!("m4in:{unit}");
                 steps.extend(word.chars().map(|c| Step::of(Key::Char(c))));
-                steps.extend(
-                    [Key::CtrlJ, Key::Char('x'), Key::Backspace, Key::Backspace].map(Step::of),
-                );
+                steps.extend([Key::CtrlJ, Key::Backspace].map(Step::of));
                 if submits {
                     steps.push(Step::of(Key::Enter));
                 } else {
                     steps.extend(word.chars().map(|_| Step::of(Key::Backspace)));
                 }
             }
-            steps.truncate(count);
             Phase {
                 size,
                 resize_hold_ms: None,
@@ -320,9 +325,53 @@ pub fn default_plan(sizes: &[Size], count: usize, submits: bool) -> Vec<Phase> {
         .collect()
 }
 
-/// Red stub (DC-T10S2B-OBS O2, O5): no plan is checked before the fix.
-#[allow(dead_code)]
-pub fn validate_plan(_phases: &[Phase]) -> R {
+/// A plan the driver can prove (DC-T10S2B-OBS O2, O5): typed text is printable ASCII (R-113: a grapheme the outer
+/// model cannot replay is outside the observed input range) and fits the editor row; every input's expected
+/// post-state differs from its pre-state; a Ctrl+J is followed by the Backspace that rejoins its line (a doubled
+/// Ctrl+J adds an empty line the editor row cannot show; the rejoining Backspace shows it at the next input); a size
+/// other than the last ends with an empty draft (the next size starts empty).
+pub fn validate_plan(phases: &[Phase]) -> R {
+    let mut draft = Draft::default();
+    for (n, phase) in phases.iter().enumerate() {
+        let size = phase.size.name();
+        let room = usize::from(phase.size.cols) - PROMPT.len() - 1;
+        let mut page: Option<(usize, String)> = None;
+        for (i, step) in phase.steps.iter().enumerate() {
+            let at = format!("plan {size} step {}", i + 1);
+            if let Key::Char(c) = step.key
+                && !(' '..='~').contains(&c)
+            {
+                return Err(format!("{at}: {c:?} is not printable ASCII").into());
+            }
+            let mut after = draft.clone();
+            after.apply(&step.key);
+            if after.line().len() > room {
+                return Err(format!("{at}: the line is wider than the editor row").into());
+            }
+            match &step.key {
+                Key::PageUp { row, top } | Key::PageDown { row, top } => {
+                    if page.as_ref() == Some(&(*row, top.clone())) {
+                        return Err(format!("{at}: the page shows what the screen shows").into());
+                    }
+                    page = Some((*row, top.clone()));
+                }
+                _ if after.line() == draft.line() => {
+                    return Err(format!("{at}: the input leaves the editor row as it was").into());
+                }
+                Key::CtrlJ if phase.steps.get(i + 1).map(|s| &s.key) != Some(&Key::Backspace) => {
+                    return Err(format!(
+                        "{at}: a Ctrl+J is followed by the Backspace that rejoins it"
+                    )
+                    .into());
+                }
+                _ => {}
+            }
+            draft = after;
+        }
+        if n + 1 < phases.len() && draft != Draft::default() {
+            return Err(format!("plan {size}: the size ends with a draft").into());
+        }
+    }
     Ok(())
 }
 
@@ -415,19 +464,14 @@ impl Draft {
     pub fn line(&self) -> &str {
         self.0.last().map_or("", String::as_str)
     }
-    /// Red stub: the editor row shows the whole draft.
-    #[allow(dead_code)]
+    /// The editor row shows the whole draft: a check of it confirms every effect so far.
     pub fn single_line(&self) -> bool {
         self.0.len() == 1
     }
-    /// Red stub: the draft as text (lines joined by `\n`): what an Enter submits.
+    /// The draft as text (lines joined by `\n`): what an Enter submits.
     #[cfg(test)]
     pub fn text(&self) -> String {
         self.0.join("\n")
-    }
-    /// After an unseen input: the line the screen shows replaces the cursor's line.
-    pub fn resync(&mut self, line: String) {
-        *self.last_mut() = line;
     }
 }
 
@@ -489,6 +533,7 @@ impl Pty {
     }
 }
 
+/// Reads the master and stamps each chunk with its read time (a diagnostic: the visible time is taken after the parse).
 fn reader(master: Arc<OwnedFd>, stop: Arc<AtomicBool>, tx: mpsc::Sender<Chunk>) {
     let mut buf = vec![0u8; 1 << 16];
     let tick = rustix::time::Timespec {
@@ -514,24 +559,46 @@ fn reader(master: Arc<OwnedFd>, stop: Arc<AtomicBool>, tx: mpsc::Sender<Chunk>) 
                 }
             }
             Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
-            // EIO: every slave descriptor is closed (the TUI ended and the driver closed its own).
+            // EIO: every slave descriptor is closed (the TUI ended; the driver dropped its own after the spawn).
             Err(_) => break,
         }
     }
     let _ = tx.send(Chunk::End(parts::mono_ns()));
 }
 
-/// Red stub (O4): what a settle observed; before the fix every settle is `Quiet`.
-#[allow(dead_code)]
+/// One input's outcome (O1): `read` the read time of the chunk after whose parse the predicate first held, `visible`
+/// the stamp taken after that parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Seen {
+        read: i64,
+        visible: i64,
+    },
+    /// It held only after the per-input deadline (the stamp is checked, not the read time).
+    Late {
+        read: i64,
+        visible: i64,
+    },
+    /// It first held on a chunk read before the input's start: no effect of this input (O2).
+    Premature {
+        read: i64,
+        visible: i64,
+    },
+    Unseen,
+}
+
+/// What a settle observed (O4): only `Quiet` publishes a stable time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settled {
+    /// No chunk for the full settle window; `stable_mono_ns` is the stamp after the last chunk's parse.
     Quiet { stable_mono_ns: i64 },
+    /// The bound was reached while output continued.
     Cap,
+    /// The reader ended (the TUI's terminal is gone).
     Eof,
 }
 
-/// Red stub (O2): the state the screen must show after an input; unused before the fix.
-#[allow(dead_code)]
+/// The state the screen must show after an input (the next input's precondition, O2).
 #[derive(Debug, Clone)]
 struct Expect {
     size: String,
@@ -540,10 +607,12 @@ struct Expect {
     single_line: bool,
 }
 
-/// One input's outcome.
-enum Outcome {
-    Seen(i64),
-    Unseen,
+/// A seen sample not yet confirmed by a check of the whole draft.
+#[derive(Debug, Clone)]
+struct Pending {
+    size: String,
+    id: String,
+    line: Value,
 }
 
 struct Driver {
@@ -558,6 +627,8 @@ struct Driver {
     reader: Option<std::thread::JoinHandle<()>>,
     ended_at: Option<i64>,
     last_hash: String,
+    last_cursor: (u16, u16),
+    last_parsed: i64,
     current: Option<String>,
     tui: Option<Child>,
     tui_identity: Option<Value>,
@@ -566,23 +637,16 @@ struct Driver {
     draft: Draft,
     bound_ns: i64,
     settle_ns: i64,
+    expect: Option<Expect>,
+    pending: Vec<Pending>,
     sent: BTreeMap<String, Vec<String>>,
     seen: BTreeMap<String, Vec<String>>,
     unseen: Vec<Value>,
+    retracted: Vec<Value>,
+    interrupted: Vec<Value>,
+    invalid: Option<Value>,
     attach: serde_json::Map<String, Value>,
     log: Vec<Value>,
-    // Red stubs: fields of the fix, unused before it.
-    #[allow(dead_code)]
-    expect: Option<Expect>,
-    #[allow(dead_code)]
-    pending: Vec<Value>,
-    #[allow(dead_code)]
-    retracted: Vec<Value>,
-    #[allow(dead_code)]
-    interrupted: Vec<Value>,
-    #[allow(dead_code)]
-    invalid: Option<Value>,
-    last_parsed: i64,
     /// Test builds only: the parse is delayed by this much (O1's proof).
     #[cfg(test)]
     parse_delay: Duration,
@@ -604,8 +668,6 @@ pub fn run(argv: &[String]) -> R<i32> {
         signal_hook::flag::register(signal, Arc::clone(&term))?;
     }
     let dir = PathBuf::from(opts.get("dir")?);
-    let samples = dir.join("samples");
-    std::fs::create_dir_all(&samples)?;
     let phases = match opts.opt("plan") {
         Some(plan) => parse_plan(&serde_json::from_slice(&std::fs::read(plan)?)?)?,
         None => {
@@ -618,14 +680,14 @@ pub fn run(argv: &[String]) -> R<i32> {
             default_plan(&sizes, opts.num_or("inputs", 20)?, opts.flag("submits"))
         }
     };
+    validate_plan(&phases)?;
     let first = phases.first().ok_or("an empty plan")?.size;
-    let _ = samples;
     let mut d = Driver::new(
         dir.clone(),
         first,
         opts.num_or::<i64>("bound-ms", 2000)? * MS,
         opts.num_or::<i64>("settle-ms", 300)? * MS,
-        Arc::clone(&term),
+        term,
     )?;
     let body = d.body(&opts, &phases);
     let (ended_by, code) = match &body {
@@ -633,11 +695,16 @@ pub fn run(argv: &[String]) -> R<i32> {
         Err(e) => match e.downcast_ref::<Stop>() {
             Some(Stop::Signal) => ("signal".to_owned(), 143),
             Some(stop @ Stop::Required(_)) => (format!("predicate: {stop}"), 1),
-            Some(stop @ Stop::Invalid(_)) => (format!("error: {stop}"), 1),
+            Some(stop @ Stop::Invalid(_)) => (format!("observation_invalid: {stop}"), 1),
             None => (format!("error: {e}"), 1),
         },
     };
     let teardown = d.finish();
+    let unconfirmed: Vec<Value> = d
+        .pending
+        .iter()
+        .map(|p| json!({"size": p.size, "id": p.id}))
+        .collect();
     let result = json!({
         "ended_by": ended_by,
         "driver": d.timer,
@@ -649,7 +716,12 @@ pub fn run(argv: &[String]) -> R<i32> {
         "sent": d.sent,
         "seen": d.seen,
         "unseen": d.unseen,
+        "retracted": d.retracted,
+        "interrupted": d.interrupted,
+        "unconfirmed": unconfirmed,
+        "observation": d.invalid.clone().unwrap_or_else(|| json!({"status": "valid"})),
         "final_editor": d.screen.editor_row(),
+        "final_state": d.screen.state(),
         "teardown": teardown,
         "log": d.log,
     });
@@ -658,7 +730,6 @@ pub fn run(argv: &[String]) -> R<i32> {
 }
 
 impl Driver {
-    /// Red stub: the round-1 driver's initial state (as `run` built it).
     fn new(
         dir: PathBuf,
         first: Size,
@@ -680,6 +751,8 @@ impl Driver {
             reader: None,
             ended_at: None,
             last_hash: String::new(),
+            last_cursor: (0, 0),
+            last_parsed: parts::mono_ns(),
             current: None,
             tui: None,
             tui_identity: None,
@@ -688,65 +761,21 @@ impl Driver {
             draft: Draft::default(),
             bound_ns,
             settle_ns,
+            expect: None,
+            pending: Vec::new(),
             sent: BTreeMap::new(),
             seen: BTreeMap::new(),
             unseen: Vec::new(),
-            attach: serde_json::Map::new(),
-            log: Vec::new(),
-            expect: None,
-            pending: Vec::new(),
             retracted: Vec::new(),
             interrupted: Vec::new(),
             invalid: None,
-            last_parsed: 0,
+            attach: serde_json::Map::new(),
+            log: Vec::new(),
             #[cfg(test)]
             parse_delay: Duration::ZERO,
             #[cfg(test)]
             write_delay: Duration::ZERO,
         })
-    }
-
-    /// Red stub (O2): no chain check before the fix.
-    #[allow(dead_code)]
-    fn check_chain(&mut self, _at: &str) -> R {
-        Ok(())
-    }
-
-    /// Red stub (O4): the round-1 settle, whatever it observed.
-    #[allow(dead_code)]
-    fn settled(&mut self, _at: &str) -> R {
-        self.settle(5 * SECOND).map(|_| ())
-    }
-
-    /// Red stub: the round-1 first screen (a wait for the frame, then a settle whose time is published).
-    fn first_screen(&mut self, first: Size, seconds: i64) -> R {
-        let start = self.attach_i64("start_mono_ns")?;
-        let frame = Predicate::Frame {
-            size: first,
-            line: String::new(),
-        };
-        match self.wait(&frame, start, start + seconds * SECOND)? {
-            Outcome::Seen(at) => {
-                self.attach.insert("first_screen_mono_ns".into(), json!(at));
-            }
-            Outcome::Unseen => return Err("the TUI drew no first screen".into()),
-        }
-        let Settled::Quiet { stable_mono_ns } = self.settle(5 * SECOND)? else {
-            unreachable!()
-        };
-        self.attach
-            .insert("stable_mono_ns".into(), json!(stable_mono_ns));
-        Ok(())
-    }
-
-    /// Red stub: the round-1 reader start, as `start_tui` did it.
-    fn start_reader(&mut self) -> R {
-        let (tx, rx) = mpsc::channel();
-        let master = self.pty.as_ref().ok_or("pty")?.master()?;
-        let stop = Arc::clone(&self.reader_stop);
-        self.reader = Some(std::thread::spawn(move || reader(master, stop, tx)));
-        self.rx = Some(rx);
-        Ok(())
     }
 
     fn body(&mut self, opts: &Opts, phases: &[Phase]) -> R {
@@ -773,6 +802,54 @@ impl Driver {
             Duration::from_secs(60),
             &self.term,
         )?;
+        self.plan(phases)
+    }
+
+    /// The first frame of the first size within `seconds` of the attach start, then a quiet screen (O4: only a full
+    /// quiet window gives `stable_mono_ns`; a cap or the TUI's end fails the attach).
+    fn first_screen(&mut self, first: Size, seconds: i64) -> R {
+        let start = self.attach_i64("start_mono_ns")?;
+        let frame = Predicate::Frame {
+            size: first,
+            line: String::new(),
+        };
+        match self.wait(&frame, start, start + seconds * SECOND)? {
+            Outcome::Seen { read, visible } => {
+                self.attach
+                    .insert("first_screen_mono_ns".into(), json!(visible));
+                self.attach
+                    .insert("first_screen_read_mono_ns".into(), json!(read));
+            }
+            _ if self.ended_at.is_some() => {
+                return Err("the TUI ended before its first screen".into());
+            }
+            _ => return Err("the TUI drew no first screen".into()),
+        }
+        match self.settle(5 * SECOND)? {
+            Settled::Quiet { stable_mono_ns } => {
+                self.attach.insert("settled".into(), json!("quiet"));
+                self.attach
+                    .insert("stable_mono_ns".into(), json!(stable_mono_ns));
+            }
+            Settled::Cap => {
+                self.attach.insert("settled".into(), json!("cap"));
+                return Err("the first screen did not settle within 5 s".into());
+            }
+            Settled::Eof => {
+                self.attach.insert("settled".into(), json!("eof"));
+                return Err("the TUI ended before its first screen settled".into());
+            }
+        }
+        self.expect = Some(Expect {
+            size: first.name(),
+            id: "first-screen".into(),
+            predicate: frame,
+            single_line: true,
+        });
+        Ok(())
+    }
+
+    fn plan(&mut self, phases: &[Phase]) -> R {
         for (n, phase) in phases.iter().enumerate() {
             let size = phase.size.name();
             let mut k = 0;
@@ -784,6 +861,10 @@ impl Driver {
                 k += 1;
                 self.key(&size, step, &format!("{size}/{k}"))?;
             }
+            // O2: the size's last input is checked by a final read after a quiet screen.
+            self.drain()?;
+            self.settled(&format!("{size}/end"))?;
+            self.check_chain(&format!("{size}/end"))?;
         }
         Ok(())
     }
@@ -839,9 +920,26 @@ impl Driver {
         }
     }
 
+    /// The reader thread on the master: every chunk it reads goes to the driver in order.
+    fn start_reader(&mut self) -> R {
+        let (tx, rx) = mpsc::channel();
+        let master = self.pty.as_ref().ok_or("pty")?.master()?;
+        let stop = Arc::clone(&self.reader_stop);
+        self.reader = Some(std::thread::spawn(move || reader(master, stop, tx)));
+        self.rx = Some(rx);
+        Ok(())
+    }
+
     fn start_tui(&mut self, opts: &Opts, project: &Path) -> R {
-        let pty = self.pty.as_ref().ok_or("pty")?;
-        let slave = pty.slave.as_ref().ok_or("slave")?;
+        // The driver's own slave descriptor goes with the spawn (R-200): once the TUI ends, no slave is open and the
+        // master reads EIO at once.
+        let slave = self
+            .pty
+            .as_mut()
+            .ok_or("pty")?
+            .slave
+            .take()
+            .ok_or("slave")?;
         let mut c = Command::new("setsid");
         c.args([
             "--ctty",
@@ -867,10 +965,11 @@ impl Driver {
             .env("TERM", "xterm-256color")
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
-            .stderr(Stdio::from(slave.try_clone()?));
+            .stderr(Stdio::from(slave));
         self.start_reader()?;
         let start = parts::mono_ns();
         let child = c.spawn()?;
+        drop(c);
         self.attach.insert("start_mono_ns".into(), json!(start));
         self.attach.insert("child_pid".into(), json!(child.id()));
         self.tui = Some(child);
@@ -900,16 +999,19 @@ impl Driver {
         write_json(&self.dir.join("tui.json"), &value)
     }
 
-    /// Apply one chunk to the screen; record the frame when the screen changed.
-    fn feed(&mut self, at: i64, bytes: &[u8]) -> R {
+    /// Apply one chunk to the screen and stamp the parse (O1: the CLOCK_MONOTONIC read after the parser consumed the
+    /// chunk, by the code that ran the parse); record the state when the screen or the cursor changed. The stamp.
+    fn feed(&mut self, read: i64, bytes: &[u8]) -> R<i64> {
         #[cfg(test)]
         if !self.parse_delay.is_zero() {
             std::thread::sleep(self.parse_delay);
         }
         self.screen.feed(bytes);
+        let parsed = parts::mono_ns();
+        self.last_parsed = parsed;
         let hash = self.screen.hash();
-        if hash != self.last_hash {
-            let (row, col) = self.screen.cursor();
+        let cursor = self.screen.cursor();
+        if hash != self.last_hash || cursor != self.last_cursor {
             let size = self.screen.size().name();
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
@@ -918,14 +1020,17 @@ impl Driver {
             writeln!(
                 file,
                 "{}",
-                json!({"size": size, "mono_ns": at, "hash": hash, "cursor": [row, col], "input": self.current})
+                json!({"size": size, "read_mono_ns": read, "parsed_mono_ns": parsed, "hash": hash,
+                       "cursor": [cursor.0, cursor.1], "input": self.current})
             )?;
             self.last_hash = hash;
+            self.last_cursor = cursor;
         }
-        Ok(())
+        Ok(parsed)
     }
 
-    /// Receive one chunk until `deadline`; None on the deadline or a raised term flag (checked every 50 ms).
+    /// Receive one chunk until `deadline`; None on the deadline or the reader's end; a raised term flag (checked every
+    /// 50 ms) stops.
     fn next(&mut self, deadline: i64) -> R<Option<(i64, Vec<u8>)>> {
         loop {
             if self.term.load(Ordering::SeqCst) {
@@ -966,41 +1071,100 @@ impl Driver {
         }
     }
 
-    /// Wait for the first chunk read at or after `start` after which `predicate` holds, until `deadline`.
+    /// The first parsed state after which `predicate` holds, until `deadline` (O1, O2): seen when the chunk that made
+    /// it hold was read at or after `start` and its parse stamp is within the deadline.
     fn wait(&mut self, predicate: &Predicate, start: i64, deadline: i64) -> R<Outcome> {
-        while let Some((at, bytes)) = self.next(deadline)? {
-            self.feed(at, &bytes)?;
-            if at >= start && predicate.holds(&self.screen) {
-                return Ok(Outcome::Seen(at));
+        while let Some((read, bytes)) = self.next(deadline)? {
+            let visible = self.feed(read, &bytes)?;
+            if predicate.holds(&self.screen) {
+                if read < start {
+                    return Ok(Outcome::Premature { read, visible });
+                }
+                if visible > deadline {
+                    return Ok(Outcome::Late { read, visible });
+                }
+                return Ok(Outcome::Seen { read, visible });
             }
         }
         Ok(Outcome::Unseen)
     }
 
-    /// Wait until no chunk arrived for the settle time (at most `limit`); the read time of the last chunk applied.
+    /// Wait until no chunk arrived for the settle time, at most `limit` (O4).
     fn settle(&mut self, limit: i64) -> R<Settled> {
         let end = parts::mono_ns() + limit;
-        let mut last = parts::mono_ns();
+        let mut stable = self.last_parsed;
         loop {
-            let quiet_until = (parts::mono_ns() + self.settle_ns).min(end);
+            let quiet_until = parts::mono_ns() + self.settle_ns;
+            if quiet_until > end {
+                return Ok(Settled::Cap);
+            }
             match self.next(quiet_until)? {
-                Some((at, bytes)) => {
-                    self.feed(at, &bytes)?;
-                    last = at;
-                    self.last_parsed = at;
-                }
+                Some((read, bytes)) => stable = self.feed(read, &bytes)?,
+                None if self.ended_at.is_some() => return Ok(Settled::Eof),
                 None => {
                     return Ok(Settled::Quiet {
-                        stable_mono_ns: last,
+                        stable_mono_ns: stable,
                     });
                 }
             }
-            if parts::mono_ns() >= end {
-                return Ok(Settled::Quiet {
-                    stable_mono_ns: last,
-                });
-            }
         }
+    }
+
+    /// A quiet screen where the chain is checked; a cap is OBSERVATION_INVALID, the TUI's end an error.
+    fn settled(&mut self, at: &str) -> R {
+        match self.settle(5 * SECOND)? {
+            Settled::Quiet { .. } => Ok(()),
+            Settled::Cap => self.invalidate(at, "the screen did not settle within 5 s"),
+            Settled::Eof => Err(format!("the TUI ended ({at})").into()),
+        }
+    }
+
+    /// O2: the screen shows the previous input's expected post-state. A check of a single-line draft confirms every
+    /// pending sample (written to its file, counted seen); a failed check retracts them and the size's run is
+    /// OBSERVATION_INVALID.
+    fn check_chain(&mut self, at: &str) -> R {
+        let Some(expect) = self.expect.clone() else {
+            return Ok(());
+        };
+        if expect.predicate.holds(&self.screen) {
+            if expect.single_line {
+                self.confirm()?;
+            }
+            return Ok(());
+        }
+        self.invalidate(
+            at,
+            &format!(
+                "the screen left {} after {}",
+                expect.predicate.text(),
+                expect.id
+            ),
+        )
+    }
+
+    fn invalidate(&mut self, at: &str, why: &str) -> R {
+        let expect = self.expect.as_ref();
+        let failed = json!({"status": "OBSERVATION_INVALID", "size": expect.map(|e| e.size.clone()),
+                            "after": expect.map(|e| e.id.clone()), "checked_at": at, "why": why,
+                            "expected": expect.map(|e| e.predicate.text()), "shown": self.screen.state()});
+        for p in std::mem::take(&mut self.pending) {
+            self.retracted
+                .push(json!({"size": p.size, "id": p.id, "sample": p.line, "failed": failed}));
+        }
+        self.invalid = Some(failed);
+        Err(Stop::Invalid(format!("{why} ({at})")).into())
+    }
+
+    fn confirm(&mut self) -> R {
+        for p in std::mem::take(&mut self.pending) {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.samples.join(format!("tui_input-{}.jsonl", p.size)))?;
+            writeln!(file, "{}", p.line)?;
+            self.seen.entry(p.size).or_default().push(p.id);
+        }
+        Ok(())
     }
 
     fn hold(&mut self, id: &str, k: &str, hold_ms: u64) -> R {
@@ -1023,53 +1187,113 @@ impl Driver {
         Ok(())
     }
 
-    fn sample(
-        &mut self,
-        size: &str,
-        id: &str,
-        start: i64,
-        outcome: &Outcome,
-        what: &str,
-        expected: &str,
-    ) -> R {
+    fn write_input(&self, master: &OwnedFd, bytes: &[u8]) -> R {
+        #[cfg(test)]
+        if !self.write_delay.is_zero() {
+            std::thread::sleep(self.write_delay);
+        }
+        write_all(master, bytes)
+    }
+
+    /// R-108: an input is sent as soon as its write succeeded.
+    fn mark_sent(&mut self, size: &str, id: &str) {
         self.sent
             .entry(size.to_owned())
             .or_default()
             .push(id.to_owned());
-        match *outcome {
-            Outcome::Seen(visible) => {
-                self.seen
-                    .entry(size.to_owned())
-                    .or_default()
-                    .push(id.to_owned());
-                let mut file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(self.samples.join(format!("tui_input-{size}.jsonl")))?;
-                writeln!(
-                    file,
-                    "{}",
-                    json!({"kind": "input", "size": size, "id": id, "start_mono_ns": start,
-                           "visible_mono_ns": visible, "latency_ns": visible - start, "clock": OUTER_CLOCK,
-                           "read_mono_ns": visible,
-                           "timer": self.timer, "input": what, "expected": expected})
-                )?;
+    }
+
+    /// Wait for the input's predicate; a signal during the wait leaves it sent and interrupted.
+    fn outcome(
+        &mut self,
+        size: &str,
+        id: &str,
+        what: &str,
+        start: i64,
+        predicate: &Predicate,
+    ) -> R<Outcome> {
+        match self.wait(predicate, start, start + self.bound_ns) {
+            Err(e) => {
+                if matches!(e.downcast_ref::<Stop>(), Some(Stop::Signal)) {
+                    self.interrupted.push(
+                        json!({"size": size, "id": id, "input": what, "start_mono_ns": start}),
+                    );
+                }
+                Err(e)
+            }
+            ok => ok,
+        }
+    }
+
+    /// The outcome recorded: a seen sample pends until a check confirms it; a late or unseen one is unseen.
+    fn record(
+        &mut self,
+        size: &str,
+        id: &str,
+        start: i64,
+        outcome: Outcome,
+        what: &str,
+        predicate: &Predicate,
+    ) {
+        let expected = predicate.text();
+        match outcome {
+            Outcome::Seen { read, visible } => self.pending.push(Pending {
+                size: size.to_owned(),
+                id: id.to_owned(),
+                line: json!({"kind": "input", "size": size, "id": id, "start_mono_ns": start,
+                             "visible_mono_ns": visible, "latency_ns": visible - start, "read_mono_ns": read,
+                             "clock": OUTER_CLOCK, "timer": self.timer, "start_reader": self.timer,
+                             "input": what, "expected": expected}),
+            }),
+            Outcome::Late { read, visible } | Outcome::Premature { read, visible } => {
+                let status = if matches!(outcome, Outcome::Late { .. }) {
+                    "late"
+                } else {
+                    "premature"
+                };
+                self.unseen.push(json!({"size": size, "id": id, "input": what, "start_mono_ns": start,
+                                        "status": status, "read_mono_ns": read, "visible_mono_ns": visible,
+                                        "expected": expected, "screen_editor": self.screen.editor_row()}));
             }
             Outcome::Unseen => {
                 self.unseen.push(json!({"size": size, "id": id, "input": what, "start_mono_ns": start,
-                                        "expected": expected, "screen_editor": self.screen.editor_row()}));
+                                        "status": "timeout", "expected": expected,
+                                        "screen_editor": self.screen.editor_row()}));
             }
         }
-        Ok(())
+    }
+
+    /// After the outcome: a premature state is OBSERVATION_INVALID; an input not seen is never resent: a quiet
+    /// screen, then the chain is checked at once (a doubled key or a late redraw shows at this input).
+    fn after(&mut self, id: &str, outcome: Outcome, require: bool) -> R {
+        match outcome {
+            Outcome::Seen { .. } => Ok(()),
+            Outcome::Premature { .. } => self.invalidate(
+                id,
+                "the expected state was on screen from bytes read before the input",
+            ),
+            Outcome::Late { .. } | Outcome::Unseen => {
+                self.settled(id)?;
+                self.check_chain(id)?;
+                if require {
+                    return Err(Stop::Required(id.to_owned()).into());
+                }
+                Ok(())
+            }
+        }
     }
 
     fn key(&mut self, size: &str, step: &Step, id: &str) -> R {
         let k = id.replace('/', "-");
         self.drain()?;
+        self.check_chain(id)?;
         self.current = Some(id.to_owned());
         let mut expected = self.draft.clone();
         expected.apply(&step.key);
         let predicate = step.key.predicate(&expected);
+        if predicate.holds(&self.screen) {
+            return self.invalidate(id, "the expected state is on screen before the input");
+        }
         if let Some(ms) = step.hold_ms {
             self.hold(id, &k, ms)?;
         }
@@ -1079,37 +1303,21 @@ impl Driver {
         }
         let master = self.pty.as_ref().ok_or("pty")?.master()?;
         let start = parts::mono_ns();
-        #[cfg(test)]
-        if !self.write_delay.is_zero() {
-            std::thread::sleep(self.write_delay);
-        }
-        write_all(&master, &bytes)?;
-        let outcome = self.wait(&predicate, start, start + self.bound_ns)?;
+        self.write_input(&master, &bytes)?;
+        self.mark_sent(size, id);
+        let outcome = self.outcome(size, id, step.key.name(), start, &predicate)?;
+        self.draft = expected;
+        self.expect = Some(Expect {
+            size: size.to_owned(),
+            id: id.to_owned(),
+            predicate: predicate.clone(),
+            single_line: self.draft.single_line(),
+        });
+        self.record(size, id, start, outcome, step.key.name(), &predicate);
         if let Some(ms) = step.hold_ms {
             self.unhold(&k, ms)?;
         }
-        self.sample(
-            size,
-            id,
-            start,
-            &outcome,
-            step.key.name(),
-            &step.key.expected_text(&expected),
-        )?;
-        match outcome {
-            Outcome::Seen(_) => self.draft = expected,
-            Outcome::Unseen => {
-                // Never resent: wait for a quiet screen and take the cursor's line from it.
-                let _ = self.settle(5 * SECOND)?;
-                self.draft = expected;
-                if let Some(line) = self.screen.editor_line() {
-                    self.draft.resync(line);
-                }
-                if step.require {
-                    return Err(Stop::Required(id.to_owned()).into());
-                }
-            }
-        }
+        self.after(id, outcome, step.require)?;
         self.current = None;
         Ok(())
     }
@@ -1118,6 +1326,7 @@ impl Driver {
         let size = phase.size.name();
         let k = id.replace('/', "-");
         self.drain()?;
+        self.check_chain(id)?;
         self.current = Some(id.to_owned());
         let predicate = Predicate::Frame {
             size: phase.size,
@@ -1129,22 +1338,20 @@ impl Driver {
         let master = self.pty.as_ref().ok_or("pty")?.master()?;
         let start = parts::mono_ns();
         rustix::termios::tcsetwinsize(&*master, winsize(phase.size))?;
+        self.mark_sent(&size, id);
         self.screen.resize(phase.size)?;
-        let outcome = self.wait(&predicate, start, start + self.bound_ns)?;
+        let outcome = self.outcome(&size, id, "resize", start, &predicate)?;
+        self.expect = Some(Expect {
+            size: size.clone(),
+            id: id.to_owned(),
+            predicate: predicate.clone(),
+            single_line: self.draft.single_line(),
+        });
+        self.record(&size, id, start, outcome, "resize", &predicate);
         if let Some(ms) = phase.resize_hold_ms {
             self.unhold(&k, ms)?;
         }
-        self.sample(
-            &size,
-            id,
-            start,
-            &outcome,
-            "resize",
-            &format!("frame {size}"),
-        )?;
-        if matches!(outcome, Outcome::Unseen) {
-            let _ = self.settle(5 * SECOND)?;
-        }
+        self.after(id, outcome, false)?;
         self.current = None;
         Ok(())
     }

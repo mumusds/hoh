@@ -1,14 +1,29 @@
-//! The outer terminal as the release TUI driver sees it (M4-T10 S2-B; plan §4 P1): a vt100 0.18.1 screen fed with the
-//! PTY master's bytes in the order they were read, and the predicates an input sample waits for. A predicate reads only
-//! what the screen shows, by the TUI's documented layout (the top bar on the first row, the editor `> <line>` on the
-//! row above the bottom row, the status line on the bottom row), never the TUI's internal state, so it holds for any
-//! client that draws that layout.
+//! The outer terminal as the release TUI driver sees it (M4-T10 S2-B; plan §4 P1; DC-T10S2B-OBS O2, O3): a vt100 0.18.1
+//! screen fed with the PTY master's bytes in the order they were read, and the predicates an input sample waits for. A
+//! predicate reads only what the screen shows, by the TUI's standard layout (crates/hoh-client/src/tui/app.rs
+//! plan_frame:6458-6466: the top bar on the first row, the editor `> <line>` on the row above the bottom row, the status
+//! line on the bottom row; paint_standard:6596-6759), never the TUI's internal state.
+//!
+//! Completed frame (O2): every predicate also requires the cursor where the TUI leaves it after a frame: on the editor
+//! row at column = prompt width + display width of the draft's visible line (paint_standard:6751-6758, the column from
+//! tui/editor.rs view:123-142). Ratatui moves the cursor there last, after every cell of the frame, so a frame cut in
+//! the middle (the cursor still on a cell it drew, or a CSI not yet complete) does not satisfy it, and `ab` and `ab `
+//! (one row text, trailing blanks trimmed) are told apart by the column. The typed text is printable ASCII (O5), one
+//! cell per character.
 
 use sha2::{Digest as _, Sha256};
 use std::num::NonZeroU16;
 
-/// The editor row's prompt (crates/hoh-client tui/app.rs paint_standard: `> ` then the draft's visible line).
+/// The editor row's prompt (crates/hoh-client/src/tui/app.rs paint_standard:6654: `> ` then the draft's visible line).
 pub const PROMPT: &str = "> ";
+/// The top bar's fixed text (app.rs paint_standard:6617-6621: `{layout} HoH {sep} {project} {sep} 模式 {mode} ...`).
+pub const TOP_TOKENS: [&str; 2] = ["HoH", "模式"];
+/// The status line's fixed text with a Run attached (app.rs paint_standard:6692-6697: ` {mode} {sep} 事件 {events}
+/// {dot} #{last}`).
+pub const STATUS_TOKENS: [&str; 2] = ["事件", "#"];
+/// The standard layout's least size (app.rs plan_frame:6374: narrower than 80 or lower than 12 is the compact frame).
+pub const MIN_COLS: u16 = 80;
+pub const MIN_ROWS: u16 = 12;
 
 /// A terminal size as the plan names it: `<cols>x<rows>` (judge.TERMINAL_SIZES: `80x24`, `180x40`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,9 +41,11 @@ impl Size {
             cols: cols.parse().map_err(|e| format!("size {text:?}: {e}"))?,
             rows: rows.parse().map_err(|e| format!("size {text:?}: {e}"))?,
         };
-        // The layout needs a top bar, a body row, the editor and the status line.
-        if size.cols < 20 || size.rows < 4 {
-            return Err(format!("size {text:?}: at least 20x4"));
+        // The predicates read the standard layout: a top bar, the body, the editor and the status line.
+        if size.cols < MIN_COLS || size.rows < MIN_ROWS {
+            return Err(format!(
+                "size {text:?}: at least {MIN_COLS}x{MIN_ROWS} (the standard layout)"
+            ));
         }
         Ok(size)
     }
@@ -37,12 +54,16 @@ impl Size {
         format!("{}x{}", self.cols, self.rows)
     }
 
+    /// The editor row (0-based): the row above the bottom row.
+    pub fn editor_row(self) -> u16 {
+        self.rows - 2
+    }
+
     /// Where the TUI leaves the cursor after a frame whose draft line is `line` (ASCII: one cell per character).
-    #[allow(dead_code)]
     pub fn cursor_after(self, line: &str) -> (u16, u16) {
         let column = PROMPT.len() + line.len();
         (
-            self.rows - 2,
+            self.editor_row(),
             u16::try_from(column).unwrap_or(u16::MAX).min(self.cols - 1),
         )
     }
@@ -70,12 +91,11 @@ impl Screen {
         self.parser.process(bytes);
     }
 
-    /// The terminal was resized (TIOCSWINSZ): the model takes the new size and is blank until the TUI draws, so no
-    /// row of the old size can satisfy a predicate of the new one (the first frame of the new size is the TUI's).
+    /// The terminal was resized (TIOCSWINSZ): the parser takes the new size and keeps what it shows (O3: the driver
+    /// never clears its model; the frame of the new size is recognised by its own content, not by a blank screen).
     pub fn resize(&mut self, size: Size) -> Result<(), String> {
         self.parser
             .set_size(nonzero(size.rows)?, nonzero(size.cols)?);
-        self.parser.process(b"\x1b[H\x1b[2J");
         self.size = size;
         Ok(())
     }
@@ -121,13 +141,12 @@ impl Screen {
             .unwrap_or_default()
     }
 
-    /// The draft line the editor row shows: the text after the prompt, or None when the row is not the editor.
-    pub fn editor_line(&self) -> Option<String> {
-        let row = self.editor_row();
-        if row == PROMPT.trim_end() {
-            return Some(String::new());
-        }
-        row.strip_prefix(PROMPT).map(str::to_owned)
+    /// What a check compares: the editor row, the cursor, the top and bottom rows.
+    pub fn state(&self) -> serde_json::Value {
+        let rows = self.rows();
+        let (row, col) = self.cursor();
+        serde_json::json!({"editor": self.editor_row(), "cursor": [row, col],
+                           "top": rows.first(), "status": rows.last(), "size": self.size.name()})
     }
 }
 
@@ -137,33 +156,57 @@ pub fn editor_text(line: &str) -> String {
     format!("{PROMPT}{line}").trim_end().to_owned()
 }
 
-/// What makes an input visible on the outer screen (plan §4 P1's table).
+/// The editor row shows `line` and the cursor is where the TUI leaves it after a frame (O2's completed frame).
+fn editor_done(screen: &Screen, line: &str) -> bool {
+    screen.editor_row() == editor_text(line) && screen.cursor() == screen.size().cursor_after(line)
+}
+
+/// What makes an input visible on the outer screen (plan §4 P1's table; DC-T10S2B-OBS O2, O3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Predicate {
-    /// Character, Ctrl+J, Backspace, Enter: the editor row EQUALS the prompt and the expected line. A key the TUI took
-    /// twice, or not at all, shows another text and never satisfies it.
+    /// Character, Ctrl+J, Backspace, Enter: the editor row EQUALS the prompt and the expected line, the cursor after
+    /// it. A key the TUI took twice, or not at all, shows another text or column and never satisfies it.
     Editor(String),
     /// PageUp, PageDown: the transcript's top row (screen row `row`, which the plan knows for its size and layout)
-    /// EQUALS the expected row.
-    TopRow { row: usize, text: String },
-    /// Resize: a frame of the new size: the top bar drawn, the editor row with the expected line on the row above the
-    /// new bottom row, the status line on the new bottom row.
+    /// EQUALS the expected row, in a completed frame (the editor row with the draft's line and the cursor after it).
+    TopRow {
+        row: usize,
+        text: String,
+        line: String,
+    },
+    /// Resize (O3): in one parsed state of the new size, the top bar's fixed text on the first row, the status line's
+    /// fixed text on the new bottom row, the editor row with the expected line and the cursor after it.
     Frame { size: Size, line: String },
 }
 
 impl Predicate {
     pub fn holds(&self, screen: &Screen) -> bool {
         match self {
-            Predicate::Editor(line) => screen.editor_row() == editor_text(line),
-            Predicate::TopRow { row, text } => screen.rows().get(*row) == Some(text),
+            Predicate::Editor(line) => editor_done(screen, line),
+            Predicate::TopRow { row, text, line } => {
+                screen.rows().get(*row) == Some(text) && editor_done(screen, line)
+            }
             Predicate::Frame { size, line } => {
                 let rows = screen.rows();
                 screen.size() == *size
                     && rows.len() == usize::from(size.rows)
-                    && rows.first().is_some_and(|top| !top.is_empty())
-                    && rows.last().is_some_and(|status| !status.is_empty())
-                    && screen.editor_row() == editor_text(line)
+                    && rows
+                        .first()
+                        .is_some_and(|top| TOP_TOKENS.iter().all(|t| top.contains(t)))
+                    && rows
+                        .last()
+                        .is_some_and(|status| STATUS_TOKENS.iter().all(|t| status.contains(t)))
+                    && editor_done(screen, line)
             }
+        }
+    }
+
+    /// The expected state as a sample records it.
+    pub fn text(&self) -> String {
+        match self {
+            Predicate::Editor(line) => editor_text(line),
+            Predicate::TopRow { row, text, .. } => format!("row {row}: {text}"),
+            Predicate::Frame { size, .. } => format!("frame {}", size.name()),
         }
     }
 }
