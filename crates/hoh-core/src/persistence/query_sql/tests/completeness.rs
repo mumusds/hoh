@@ -1076,6 +1076,337 @@ fn low20_r105_has_holes_is_called_only_from_backfill() {
     }
 }
 
+#[test]
+fn dc_low20_guard_r2_wti_overrun_table_and_canaries() -> R {
+    // Table of o1..o9 (review3 ev/probe-matrix.txt): production code after a #[cfg(test)] item
+    // containing `<`, `<<`, or `<=` must remain visible on BOTH pipelines (never erased to EOF).
+    let wti_table: &[(&str, &str, bool, &str)] = &[
+        (
+            "o1_test_const_shift",
+            "#[cfg(test)]\nconst SHIFT: u32 = 1 << 3;\nfn prod() { PROD_MARK(); }\n",
+            true,
+            "both",
+        ),
+        (
+            "o2_test_const_lt",
+            "#[cfg(test)]\nconst SMALL: bool = 1 < 2;\nfn prod() { PROD_MARK(); }\n",
+            true,
+            "both",
+        ),
+        (
+            "o3_test_stmt_assert_lt",
+            "fn prod(n: u32) {\n    #[cfg(test)]\n    assert!(n < 10);\n    PROD_MARK();\n}\nfn prod2() { PROD_MARK(); }\n",
+            true,
+            "both",
+        ),
+        (
+            "o4_test_const_le",
+            "#[cfg(test)]\nconst LE: bool = 1 <= 2;\nfn prod() { PROD_MARK(); }\n",
+            true,
+            "both",
+        ),
+        (
+            "o5_s7_const_generic_block",
+            "#[cfg(test)] fn t() -> Foo<{ 2 }> { TEST_MARK(); }\nfn prod() { PROD_MARK(); }\n",
+            true,
+            "both",
+        ),
+        (
+            "o6_generic_return_balanced",
+            "#[cfg(test)] fn t() -> Option<Vec<u8>> { TEST_MARK(); }\nfn prod() { PROD_MARK(); }\n",
+            true,
+            "both",
+        ),
+        (
+            "o7_test_static_shift_then_macro",
+            "#[cfg(test)]\nstatic S: usize = 1 << 20;\nmacro_rules! m { () => {}; }\n",
+            true,
+            "both",
+        ),
+        (
+            "o8_test_let_lt_in_fn",
+            "fn prod(n: u32) {\n    #[cfg(test)]\n    let _small = n < 10;\n    PROD_MARK();\n}\n",
+            true,
+            "both",
+        ),
+        (
+            "o9_test_const_gt_then_lt",
+            "#[cfg(test)]\nconst B: bool = 2 > 1 && 1 < 2;\nfn prod() { PROD_MARK(); }\n",
+            true,
+            "both",
+        ),
+    ];
+    let visible = |t: &str| t.contains("PROD_MARK") || t.contains("macro_rules");
+    for (name, src, expect_visible, _which) in wti_table {
+        let code = call_chain::without_test_items(&call_chain::code_only(src));
+        assert_eq!(
+            visible(&code),
+            *expect_visible,
+            "LOW20-R-300 WTI table ({name}): expected visible={expect_visible}, got code={code:?}"
+        );
+    }
+
+    // R-103 overrun probes p3, p4 (review3 ev/probe-matrix.txt): production StmtId::RunSpec
+    // after a #[cfg(test)] item with `<<` or `<` must remain visible (missing == false).
+    for (name, sample) in [
+        (
+            "p3_production_after_test_shift_const",
+            "#[cfg(test)]\nconst SHIFT: u32 = 1 << 3;\nfn prod() { let _ = StmtId::RunSpec; }\n",
+        ),
+        (
+            "p4_production_after_test_assert_lt",
+            "fn prod(n: u32) {\n    #[cfg(test)]\n    assert!(n < 10);\n    let _ = StmtId::RunSpec;\n}\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let crates = crate::source_tree::write_tree(
+            dir.path(),
+            &[
+                ("hoh-core/src/lib.rs", "pub mod persistence;\n"),
+                ("hoh-core/src/persistence/mod.rs", "pub mod sample;\n"),
+                ("hoh-core/src/persistence/sample.rs", sample),
+            ],
+        )?;
+        let prod = production_text(&crates.join("hoh-core/src/persistence"))?;
+        assert!(
+            !unreferenced(&prod).contains(&StmtId::RunSpec),
+            "LOW20-R-300 ({name}): production StmtId::RunSpec must stay visible; prod={prod:?}"
+        );
+    }
+
+    // Named canary m-300b: rusqlite outside persistence after `#[cfg(test)] const ... = 1 << 3;`.
+    let shift = "#[cfg(test)]\n#[allow(dead_code)]\nconst REVIEW3C_SHIFT: u32 = 1 << 3;\n";
+    {
+        let dir = tempfile::tempdir()?;
+        let text = format!(
+            "{shift}\n#[allow(dead_code)]\nfn review3c_rusqlite(c: &rusqlite::Connection) -> bool {{ c.is_autocommit() }}\n"
+        );
+        let crates =
+            crate::source_tree::declared_tree(dir.path(), "hoh-core/src/ids.rs", "pub mod", &text)?;
+        let found = call_chain::sql_outside_persistence_in(&crates.join("hoh-core/src"))?;
+        assert!(
+            !found.is_empty(),
+            "LOW20-R-300 canary m-300b: rusqlite outside persistence after 1 << 3 must be flagged"
+        );
+    }
+
+    // Named canary m-300c: has_holes in try_index after `#[cfg(test)] const ... = 1 << 3;`.
+    {
+        let ui_src = include_str!("../../ui.rs");
+        let cb_end = "    Ok(false)\n}\n\nfn validate(kind: &str, p: &Value)";
+        let try_anchor =
+            "    let classified = classification(conn, generation, seq, kind, p, run)?;\n";
+        let mutated = ui_src
+            .replacen(
+                cb_end,
+                &format!("    Ok(false)\n}}\n\n{shift}\nfn validate(kind: &str, p: &Value)"),
+                1,
+            )
+            .replacen(
+                try_anchor,
+                &format!("{try_anchor}    let _ = has_holes(conn, generation, seq)?;\n"),
+                1,
+            );
+        assert!(
+            has_holes_outside_backfill(&mutated),
+            "LOW20-R-300 canary m-300c: has_holes in try_index after 1 << 3 must be flagged"
+        );
+    }
+
+    // Named canary m-300d: macro_rules! in persistence after `#[cfg(test)] const ... = 1 << 3;`.
+    {
+        let dir = tempfile::tempdir()?;
+        let text = format!(
+            "{shift}\n#[allow(unused_macros)]\nmacro_rules! review3c_m {{\n    () => {{}};\n}}\n"
+        );
+        let crates = crate::source_tree::declared_tree(
+            dir.path(),
+            "hoh-core/src/persistence/stream.rs",
+            "pub mod",
+            &text,
+        )?;
+        let src = call_chain::sources(&crates.join("hoh-core/src/persistence"))?;
+        let found = call_chain::global_problems(&call_chain::tree(&src)?, &src);
+        assert!(
+            !found.is_empty(),
+            "LOW20-R-300 canary m-300d: macro_rules! in persistence after 1 << 3 must be flagged"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn dc_low20_guard_r2_r301_route_bindings_table() {
+    // LOW20-R-301: u1, u3, u4 RouteReads alias samples must be caught by main_baseline::bindings
+    // in both route_problems and unregistered_in.
+    let table: &[(&str, &str)] = &[
+        (
+            "u1_route_tuple_alias",
+            "fn u1(r: &dyn RouteReads) { let (x, _) = (r, 0); let mut statement = x.registered(RouteSql::ServingGeneration)?; statement.query_row([], f)?; }",
+        ),
+        (
+            "u3_route_block_alias",
+            "fn u3(r: &dyn RouteReads) { let x = { r }; let mut statement = x.registered(RouteSql::ServingGeneration)?; statement.query_row([], f)?; }",
+        ),
+        (
+            "u4_route_match_alias",
+            "fn u4(r: &dyn RouteReads) { match r { x => { x.registered(RouteSql::ServingGeneration)?.query_row([], f)?; } } }",
+        ),
+    ];
+    for (name, src) in table {
+        assert!(
+            !route_problems("", src).is_empty(),
+            "LOW20-R-301 ({name}): route_problems must flag alias via main_baseline::bindings"
+        );
+        assert!(
+            unregistered(src),
+            "LOW20-R-301 ({name}): unregistered must flag alias via main_baseline::bindings"
+        );
+    }
+}
+
+#[test]
+fn dc_low20_guard_r2_r302_ui_child_canary() -> R {
+    // LOW20-R-302 canary m-305child: super::has_holes in ui/reducer.rs::winners must be flagged
+    // by the maintenance-helper guard scanning ui.rs and all ui/** product files.
+    let ui_src = include_str!("../../ui.rs");
+    let reducer_src = include_str!("../../ui/reducer.rs");
+    let win_anchor = "pub(super) fn winners(conn: &Connection, g: i64, seq: i64) -> Result<(), PersistError> {\n";
+    assert!(
+        reducer_src.contains(win_anchor),
+        "winners anchor must exist in ui/reducer.rs"
+    );
+    let mutated_reducer = reducer_src.replacen(
+        win_anchor,
+        &format!("{win_anchor}    let _ = super::has_holes(conn, g, seq)?;\n"),
+        1,
+    );
+    let dir = tempfile::tempdir()?;
+    let crates = crate::source_tree::write_tree(
+        dir.path(),
+        &[
+            ("hoh-core/src/lib.rs", "pub mod persistence;\n"),
+            ("hoh-core/src/persistence/mod.rs", "pub mod ui;\n"),
+            ("hoh-core/src/persistence/ui.rs", ui_src),
+            ("hoh-core/src/persistence/ui/reducer.rs", &mutated_reducer),
+        ],
+    )?;
+    // On bf267115 only ui.rs is scanned; after the fix this calls the recursive ui/** scanner.
+    let flagged = has_holes_outside_backfill(&std::fs::read_to_string(
+        crates.join("hoh-core/src/persistence/ui.rs"),
+    )?);
+    assert!(
+        flagged,
+        "LOW20-R-302 canary m-305child: super::has_holes in ui/reducer.rs must be flagged"
+    );
+    Ok(())
+}
+
+#[test]
+fn dc_low20_guard_r2_every_guard_consults_both_pipelines() {
+    // Structural test (DC-LOW20-GUARD r2): verify call_chain::main_baseline exists and every
+    // guard entry point in query_sql/tests* consults both pipelines.
+    let call_chain_src = include_str!("call_chain.rs");
+    let completeness_src = include_str!("completeness.rs");
+    let tests_src = include_str!("../tests.rs");
+
+    assert!(
+        call_chain_src.contains("pub(super) mod main_baseline {"),
+        "DC-LOW20-GUARD r2: call_chain.rs must define pub(super) mod main_baseline"
+    );
+    assert!(
+        call_chain_src.contains("pub(super) enum Pipeline"),
+        "DC-LOW20-GUARD r2: call_chain.rs must define Pipeline::BOTH"
+    );
+
+    let extract_fn = |src: &str, sig: &str| -> String {
+        let start = src
+            .find(sig)
+            .unwrap_or_else(|| panic!("missing guard entry point `{sig}`"));
+        let open = src[start..].find('{').map(|n| start + n).expect("fn brace");
+        let mut depth = 0usize;
+        let mut end = src.len();
+        for (offset, byte) in src.as_bytes()[open..].iter().enumerate() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        src[start..end].to_owned()
+    };
+
+    for (file, src, sig, required_token) in [
+        (
+            "call_chain.rs",
+            call_chain_src,
+            "pub(super) fn sql_outside_persistence_in(",
+            "Pipeline::BOTH",
+        ),
+        (
+            "call_chain.rs",
+            call_chain_src,
+            "pub(super) fn global_problems(",
+            "Pipeline::BOTH",
+        ),
+        (
+            "call_chain.rs",
+            call_chain_src,
+            "fn text_guard(",
+            "Pipeline::BOTH",
+        ),
+        (
+            "call_chain.rs",
+            call_chain_src,
+            "fn connection_open_problems(",
+            "Pipeline::BOTH",
+        ),
+        (
+            "completeness.rs",
+            completeness_src,
+            "fn s5_impl5_703_every_stmtid_has_a_production_reference(",
+            "Pipeline::BOTH",
+        ),
+        (
+            "completeness.rs",
+            completeness_src,
+            "fn has_holes_outside_backfill(",
+            "Pipeline::BOTH",
+        ),
+        (
+            "tests.rs",
+            tests_src,
+            "fn route_problems(",
+            "Pipeline::BOTH",
+        ),
+        (
+            "tests.rs",
+            tests_src,
+            "fn unregistered_in(",
+            "main_baseline::bindings",
+        ),
+        (
+            "tests.rs",
+            tests_src,
+            "fn cr046_501_live_path_raw_sql(",
+            "Pipeline::BOTH",
+        ),
+    ] {
+        let body = extract_fn(src, sig);
+        assert!(
+            body.contains(required_token),
+            "DC-LOW20-GUARD r2 structural check: `{sig}` in {file} must consult both pipelines (`{required_token}`)"
+        );
+    }
+}
+
 /// The classifier's product files under `dir` except query_sql and except a directory with no module file: the set
 /// [`production_files`] is specified to read, computed here without calling it.
 fn classified_except_query_sql(

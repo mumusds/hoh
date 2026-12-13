@@ -289,7 +289,7 @@ struct Module {
 
 /// The parsed persistence sources: their functions and modules, and the crates hoh-core depends
 /// on (a path that starts with one of them is outside persistence).
-struct Tree {
+pub(super) struct Tree {
     fns: Fns,
     /// The structs, enums and unions persistence defines (not its traits).
     concrete: BTreeSet<String>,
@@ -315,7 +315,7 @@ enum Res {
 /// the guard reads these, and mutated copies of them in its own negative cases).
 type Sources = BTreeMap<PathBuf, String>;
 
-fn sources(root: &Path) -> R<Sources> {
+pub(super) fn sources(root: &Path) -> R<Sources> {
     let mut files = Vec::new();
     rs_files(root, &mut files)?;
     files
@@ -469,7 +469,7 @@ const PRELUDE: &[&str] = &[
     "i8", "i16", "i32", "i64", "i128", "isize", "str", "u8", "u16", "u32", "u64", "u128", "usize",
 ];
 
-fn tree(src: &Sources) -> R<Tree> {
+pub(super) fn tree(src: &Sources) -> R<Tree> {
     let impl_re = regex::Regex::new(
         r"\bimpl\b(?:<[^{;]*?>)?\s+(?:[\w:<>, ']+?\s+for\s+)?([A-Z]\w*)[^{;]*\{|\btrait\s+([A-Z]\w*)[^{;]*\{",
     )?;
@@ -2248,7 +2248,7 @@ const IMPLICIT: &[&str] = &[
 
 /// What no persistence source may hold, whatever the chain: a `macro_rules!` (a macro's calls are
 /// not in its caller's text), or an SQL-executing call in a trait method Rust calls implicitly.
-fn global_problems(tree: &Tree, src: &Sources) -> Vec<String> {
+pub(super) fn global_problems(tree: &Tree, src: &Sources) -> Vec<String> {
     let executes = regex::Regex::new(
         r"\.\s*(?:prepare|prepare_cached|prepare_with_flags|query_row|query_one|query_row_and_then|execute|execute_batch|query_map|query_and_then)\s*\(|\bstmt\s*\(",
     )
@@ -2296,7 +2296,7 @@ fn sql_outside_persistence() -> R<Vec<String>> {
 }
 
 /// [`sql_outside_persistence`] of the crate source directory `root` (a fixture tree in the guards' own test).
-fn sql_outside_persistence_in(root: &Path) -> R<Vec<String>> {
+pub(super) fn sql_outside_persistence_in(root: &Path) -> R<Vec<String>> {
     let root = root.to_path_buf();
     let mut files = Vec::new();
     rs_files(&root, &mut files)?;
