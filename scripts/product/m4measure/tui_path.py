@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 
 import private
+import tui_judge
 from deadline import Deadline
 from private import SetupError
 from proc import alive_as, cgroup_of, parent, start_time, stat_fields, write_json
@@ -177,7 +178,7 @@ def _int_or_none(text):
         return None
 
 
-def cache_facts(lines: list[dict], attach: dict) -> dict:
+def cache_facts(lines: list[dict], attach: dict, proxy_exit=None) -> dict:
     """The proxy's log as tui_judge.cache_clause's facts: each request from its start to its body end (the close of an
     abandoned page), its kind, limit, items, range and body bytes; each SSE frame's seq and the public text it carried.
     `attach` is {start_mono_ns, stable_mono_ns, head_seq} (the driver's attach instants, the getRun watermark)."""
@@ -194,6 +195,16 @@ def cache_facts(lines: list[dict], attach: dict) -> dict:
                          'path': r.get('path'), 'status': r.get('status')})
     frames = [{'seq': f.get('seq'), 'body_bytes': f.get('text_bytes')} for f in lines if f.get('type') == 'sse']
     return {'requests': requests, 'attach': dict(attach), 'sse_frames': frames}
+
+
+def cache_verdict(facts: dict) -> dict:
+    """Red stub (DC-T10S2B-OBS O6): cache_clause, whatever the proxy's evidence."""
+    return tui_judge.cache_clause(facts)
+
+
+def detach_verdict(samples: list[dict], clocks: dict, readers: dict, commands: dict) -> dict:
+    """Red stub (O7): detach_clause, whatever the command facts."""
+    return tui_judge.detach_clause(samples, clocks, readers)
 
 
 def command_facts(lines: list[dict]) -> dict:

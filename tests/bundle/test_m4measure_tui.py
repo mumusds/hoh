@@ -1575,7 +1575,7 @@ def driver_sample(size, k, start, latency, timer):
     """An input sample in the shape `m4_measure tui` writes (crates/hoh-app/examples/m4_measure/tui.rs)."""
     return {'kind': 'input', 'size': size, 'id': f'{size}/{k}', 'start_mono_ns': start,
             'visible_mono_ns': start + latency, 'latency_ns': latency, 'clock': 'outer_pty', 'timer': timer,
-            'input': 'char', 'expected': '> m'}
+            'read_mono_ns': start + latency, 'start_reader': timer, 'input': 'char', 'expected': '> m'}
 
 
 class T10S2BTuiPathFacts(unittest.TestCase):
@@ -1601,8 +1601,9 @@ class T10S2BTuiPathFacts(unittest.TestCase):
                                headers_mono_ns=9 * MS, end_mono_ns=10 * MS),
                  {'type': 'sse', 'conn': 2, 'seq': 41, 'id': '41', 'mono_ns': 16 * MS, 'data_bytes': 300,
                   'text_bytes': 0},
-                 {'type': 'final', 'connections': 3, 'requests': 3}]
-        facts = tui_path.cache_facts(lines, {'start_mono_ns': 8 * MS, 'stable_mono_ns': 20 * MS, 'head_seq': 40})
+                 ]
+        facts = tui_path.cache_facts(proxy_log(lines), {'start_mono_ns': 8 * MS, 'stable_mono_ns': 20 * MS, 'head_seq': 40},
+                                     0)
         self.assertEqual([r['kind'] for r in facts['requests']], ['body', 'descriptors', 'run'])
         self.assertEqual(facts['requests'][1]['limit'], 200)
         self.assertEqual(facts['sse_frames'], [{'seq': 41, 'body_bytes': 0}])
@@ -1615,10 +1616,10 @@ class T10S2BTuiPathFacts(unittest.TestCase):
                                ended_by='client_close', bytes=100) for n in (1, 2)]
         pages.append(proxy_request(seq=3, start_mono_ns=20 * MS, headers_mono_ns=21 * MS, end_mono_ns=22 * MS))
         attach = {'start_mono_ns': 0, 'stable_mono_ns': 5 * MS, 'head_seq': 0}
-        verdict = tui_judge.cache_clause(tui_path.cache_facts(pages, attach))
+        verdict = tui_judge.cache_clause(tui_path.cache_facts(proxy_log(pages), attach, 0))
         self.assertEqual((verdict['status'], verdict['reason']), ('FAIL', 'CACHE_IN_FLIGHT'), verdict)
         at_head = [dict(p, end_mono_ns=p['headers_mono_ns']) for p in pages]
-        self.assertEqual(tui_judge.cache_clause(tui_path.cache_facts(at_head, attach))['status'], 'PASS')
+        self.assertEqual(tui_judge.cache_clause(tui_path.cache_facts(proxy_log(at_head), attach, 0))['status'], 'PASS')
 
     def test_s2b_command_attempts_are_grouped_by_their_id(self):
         def post(seq, cid, start):
@@ -1649,6 +1650,174 @@ class T10S2BTuiPathFacts(unittest.TestCase):
             sent['80x24'].append('80x24/1001')
             verdict = judge.terminal_p95('input', samples, renderer, sent, timer)
             self.assertEqual(verdict['reason'], 'SAMPLE_LOST', verdict)
+
+
+def proxy_log(records, **final):
+    """A complete proxy log around `records` (request records and sse lines, as proxy.rs writes them): each request's
+    `start` line before its record, the final summary last (DC-T10S2B-OBS O6)."""
+    out = []
+    for r in records:
+        if r.get('type') == 'request':
+            out.append({'type': 'start', 'conn': r['conn'], 'seq': r['seq'], 'method': r['method'], 'path': r['path'],
+                        'start_mono_ns': r['start_mono_ns'], 'mono_ns': r['start_mono_ns']})
+        out.append(r)
+    n = sum(r.get('type') == 'request' for r in records)
+    summary = {'type': 'final', 'connections': n, 'relays_started': n, 'relays_joined': n, 'unjoined_relays': 0,
+               'requests_started': n, 'requests_ended': n, 'requests': n, 'log_errors': 0,
+               'swap': {'restored': True, 'removed_own_socket': True}, 'ok': True, 'mono_ns': 100 * S}
+    summary.update(final)
+    return out + [summary]
+
+
+ATTACH = {'start_mono_ns': 0, 'stable_mono_ns': 5 * MS, 'head_seq': 0}
+
+
+def post(seq, name, cid, start, head=None, end=None, **kw):
+    """A `POST /v1/commands` record (its response head at `head`, null when none came)."""
+    return proxy_request(seq=seq, conn=seq, method='POST', path='/v1/commands', range=None, status=None if head is None else 200,
+                         command=None if name is None else {'name': name, 'command_id': cid}, start_mono_ns=start,
+                         headers_mono_ns=head, end_mono_ns=start + 2 * MS if end is None else end, **kw)
+
+
+def samples_from(facts, enters):
+    """Detach samples as the round builds them from the proxy's command facts: per Enter, its SendInput (the attempts of
+    one id: the first's start, the first response any attempt got) and every command sent within 1 s before it."""
+    out = []
+    for enter, cid in enters:
+        attempts = facts['by_id'][cid]['attempts']
+        responses = [a['response_mono_ns'] for a in attempts if a['response_mono_ns'] is not None]
+        sample = detach_sample(enter=enter, send={'command_id': cid, 'start_mono_ns': attempts[0]['start_mono_ns'],
+                                                  'response_mono_ns': min(responses) if responses else None})
+        sample['commands'] = [c for c in facts['commands'] if c['command_id'] == cid]
+        out.append(sample)
+    return out
+
+
+class T10S2BFix1Facts(unittest.TestCase):
+    """DC-T10S2B-OBS O6-O8 from raw proxy records to the final judge: complete evidence or OBSERVATION_INVALID, the
+    converted facts bound (round-1 mutants Y1-Y6, Y8), commands per attempt, the route default limit."""
+
+    def verdict(self, records, proxy_exit=0, attach=ATTACH, log=None):
+        facts = tui_path.cache_facts(proxy_log(records) if log is None else log, attach, proxy_exit)
+        got = tui_judge.cache_clause(facts)
+        return got['status'], got.get('reason'), got
+
+    def test_s2b_fix1_incomplete_proxy_evidence_is_observation_invalid(self):
+        # R-104: three pages in flight, the third's record missing (its relay blocked at the stop): peak 2 would PASS.
+        pages = [proxy_request(conn=n, seq=n, start_mono_ns=10 * MS, end_mono_ns=50 * MS) for n in (1, 2, 3)]
+        log = proxy_log(pages)
+        self.assertEqual(self.verdict(None, log=log)[:2], ('FAIL', 'CACHE_IN_FLIGHT'))
+        cut = [line for line in log if not (line.get('type') == 'request' and line['seq'] == 3)]
+        cut[-1] = dict(cut[-1], requests_ended=2, requests=2)
+        self.assertEqual(self.verdict(None, log=cut)[:2], ('FAIL', 'OBSERVATION_INVALID'), self.verdict(None, log=cut))
+        good = [proxy_request()]
+        self.assertEqual(self.verdict(good)[:2], ('PASS', None))
+        broken = {
+            'proxy exit 1': dict(proxy_exit=1),
+            'proxy exit unknown': dict(proxy_exit=None),
+            'no final line': dict(log=proxy_log(good)[:-1]),
+            'final not last': dict(log=proxy_log(good)[-1:] + proxy_log(good)[:-1]),
+            'final not ok': dict(log=proxy_log(good, ok=False)),
+            'unjoined relay': dict(log=proxy_log(good, unjoined_relays=1)),
+            'log write error': dict(log=proxy_log(good, log_errors=2)),
+            'summary counts more': dict(log=proxy_log(good, requests_started=2)),
+            'record without start': dict(log=[line for line in proxy_log(good) if line['type'] != 'start']),
+            'stray host bytes': dict(log=proxy_log([proxy_request(), {'type': 'stray', 'conn': 1, 'side': 'host',
+                                                                       'bytes': 9, 'mono_ns': 13 * MS}])),
+            'connect failed': dict(log=proxy_log([proxy_request(), {'type': 'connect_failed', 'conn': 2,
+                                                                     'error': 'refused', 'mono_ns': 13 * MS}])),
+            'unreadable exchange': dict(log=proxy_log([proxy_request(invalid='chunk framing: chunk size')])),
+            'no end': dict(log=proxy_log([proxy_request(end_mono_ns=None)])),
+        }
+        for name, kw in broken.items():
+            with self.subTest(name):
+                status, reason, got = self.verdict(good, **kw)
+                self.assertEqual((status, reason), ('FAIL', 'OBSERVATION_INVALID'), got)
+                facts = tui_path.cache_facts(kw.get('log', proxy_log(good)), ATTACH, kw.get('proxy_exit', 0))
+                self.assertEqual(tui_path.cache_verdict(facts)['reason'], 'OBSERVATION_INVALID')
+
+    def test_s2b_fix1_converted_facts_keep_every_value_the_judge_reads(self):
+        # Round-1 mutants Y1-Y3, Y5, Y6, Y8: each converted value decides the verdict.
+        body = proxy_request()
+        cases = {
+            # Y1: an SSE frame's public text is its body bytes: a replayed body.
+            'replayed text': ([body, {'type': 'sse', 'conn': 2, 'seq': 5, 'id': '5', 'mono_ns': 4 * MS,
+                                      'data_bytes': 90, 'text_bytes': 7}], dict(ATTACH, head_seq=10), 'INITIAL_REPLAY'),
+            # Y2: the range as requested, over 256 KiB.
+            'range over the page': ([proxy_request(range=[0, 262144], bytes=1000)], ATTACH, 'CACHE_PAGE_BYTES'),
+            # Y3: a record without its end is no page that ended at its head.
+            'missing end': ([body, proxy_request(conn=2, seq=2, end_mono_ns=None)], ATTACH, 'OBSERVATION_INVALID'),
+            # Y5: a descriptor page's items over its limit.
+            'items over limit': ([body, proxy_request(conn=2, seq=2, path='/v1/runs/r1/events', range=None,
+                                                      query={'limit': '100'}, items=150)], ATTACH, 'CACHE_PAGE_LIMIT'),
+            # Y6: the body bytes forwarded, over 256 KiB.
+            'bytes over the page': ([proxy_request(bytes=300_000)], ATTACH, 'CACHE_PAGE_BYTES'),
+            # Y8: a page is in flight from its request start, not its response head (C's head comes after A's end).
+            'start not head': ([proxy_request(conn=1, seq=1, start_mono_ns=10 * MS, headers_mono_ns=11 * MS, end_mono_ns=50 * MS),
+                                proxy_request(conn=2, seq=2, start_mono_ns=20 * MS, headers_mono_ns=21 * MS, end_mono_ns=60 * MS),
+                                proxy_request(conn=3, seq=3, start_mono_ns=30 * MS, headers_mono_ns=55 * MS, end_mono_ns=70 * MS)],
+                               ATTACH, 'CACHE_IN_FLIGHT'),
+            # Out of order: a page that ends before it starts.
+            'end before start': ([body, proxy_request(conn=2, seq=2, start_mono_ns=30 * MS, headers_mono_ns=31 * MS,
+                                                      end_mono_ns=20 * MS)], ATTACH, 'OBSERVATION_INVALID'),
+        }
+        for name, (records, attach, reason) in cases.items():
+            with self.subTest(name):
+                status, got_reason, got = self.verdict(records, attach=attach)
+                self.assertEqual((status, got_reason), ('FAIL', reason), got)
+
+    def test_s2b_fix1_retries_merge_only_when_their_names_agree(self):
+        # R-105: five detach samples from raw records; the third's id carries a SendInput and then a CancelRun.
+        enters = [((10 + 5 * k) * S, f'c{k}') for k in range(5)]
+        good = [post(k + 1, 'SendInput', cid, enter - 50 * MS) for k, (enter, cid) in enumerate(enters)]
+        clash = good + [post(6, 'CancelRun', 'c2', enters[2][0] - 10 * MS)]
+        facts = tui_path.command_facts(clash)
+        naive = tui_judge.detach_clause(samples_from(facts, enters), DETACH_CLOCKS, NO_AGENT)
+        self.assertNotEqual(naive['status'], 'PASS', f'a CancelRun merged into the SendInput of its id: {naive}')
+        self.assertEqual(naive['reason'], 'DETACH_COMMAND', naive)
+        got = tui_path.detach_verdict(samples_from(facts, enters), DETACH_CLOCKS, NO_AGENT, facts)
+        self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
+        facts = tui_path.command_facts(good)
+        self.assertEqual(facts.get('invalid'), [])
+        self.assertEqual(tui_path.detach_verdict(samples_from(facts, enters), DETACH_CLOCKS, NO_AGENT, facts)['status'],
+                         'PASS')
+        unparsed = good + [post(6, None, None, enters[2][0] - 10 * MS)]
+        facts = tui_path.command_facts(unparsed)
+        self.assertTrue(facts.get('invalid'), facts)
+        self.assertIn({'name': None, 'command_id': None}, facts['commands'])
+
+    def test_s2b_fix1_an_attempt_without_a_response_has_no_response_time(self):
+        # Y4: the first attempt was cut (its end before the Enter, no response head) and the retry is outstanding:
+        # the SendInput has no response, busy. Its end is no response.
+        enter = 10 * S
+        records = [post(1, 'SendInput', 'c0', enter - 300 * MS, end=enter - 200 * MS),
+                   post(2, 'SendInput', 'c0', enter - 100 * MS, end=enter + 3 * S)]
+        facts = tui_path.command_facts(records)
+        self.assertEqual([a['response_mono_ns'] for a in facts['by_id']['c0']['attempts']], [None, None])
+        enters = [(enter, 'c0')] + [((15 + 5 * k) * S, f'c{k + 1}') for k in range(4)]
+        records += [post(3 + k, 'SendInput', cid, at - 50 * MS) for k, (at, cid) in enumerate(enters[1:])]
+        facts = tui_path.command_facts(records)
+        got = tui_path.detach_verdict(samples_from(facts, enters), DETACH_CLOCKS, NO_AGENT, facts)
+        self.assertEqual(got['status'], 'PASS', got)
+
+    def test_s2b_fix1_a_descriptor_page_without_limit_reads_the_route_default(self):
+        # R-112: crates/hoh-app/src/host/query.rs:261 and :499, parse_limit(params, 100, 500).
+        body = proxy_request()
+        for path in ('/v1/runs/r1/timeline', '/v1/runs/r1/events', '/v1/timeline', '/v1/project/events'):
+            with self.subTest(path):
+                page = proxy_request(conn=2, seq=2, path=path, range=None, query={'after': '0'}, items=100)
+                self.assertEqual(self.verdict([body, page])[:2], ('PASS', None), self.verdict([body, page]))
+                self.assertEqual(self.verdict([body, dict(page, items=101)])[:2], ('FAIL', 'CACHE_PAGE_LIMIT'))
+        page = proxy_request(conn=2, seq=2, path='/v1/runs/r1/timeline', range=None, items=10)
+        self.assertEqual(self.verdict([body, dict(page, query={'limit': 'abc'})])[:2], ('FAIL', 'OBSERVATION_INVALID'))
+        self.assertEqual(self.verdict([body, dict(page, query={'limit': '0'})])[:2], ('FAIL', 'CACHE_PAGE_LIMIT'))
+
+    def test_s2b_fix1_a_recorded_input_sample_names_its_start_reader(self):
+        # R-114 compat: the driver's sample shape (tui.rs record) carries start_reader, the timer.
+        timer, renderer = {'pid': 10, 'start_time': 5}, {'pid': 11, 'start_time': 6}
+        samples = [driver_sample('80x24', k, k * S, 20 * MS, timer) for k in range(1, 4)]
+        got = tui_judge.start_identity('input', samples, {'timer': timer, 'renderer': renderer}, DETACH_CLOCKS)
+        self.assertEqual(got['status'], 'PASS', got)
 
 
 class FakePrivate:

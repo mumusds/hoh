@@ -797,6 +797,32 @@ fn t10s2b_driver_a_tui_that_ends_early_ends_the_driver_at_once() -> R {
     Ok(())
 }
 
+/// R-202: SIGKILL to the driver: no teardown of its own runs; the kernel closes the master (the TUI hangs up) and
+/// PR_SET_PDEATHSIG stops the proxy, which exchanges the socket names back, writes its final line and ends; then
+/// nothing is left.
+#[test]
+fn t10s2b_driver_sigkill_leaves_the_host_socket_restored_and_no_process() -> R {
+    let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 5000}]}]);
+    let run = component("sigkill", &plan, &[], "sigkill")?;
+    assert_eq!(run.out["driver_exit"], "137", "{}", run.out);
+    assert!(run.out["sigkill"]["mono_ns"].is_i64(), "{}", run.out);
+    assert!(run.out["tcoon_after_hangup"].is_string(), "{}", run.out);
+    assert!(
+        !run.dir.join("result.json").exists(),
+        "a SIGKILLed driver wrote its result"
+    );
+    let proxy = lines(&run.dir.join("proxy.jsonl"));
+    let last = proxy.last().unwrap_or_else(|| panic!("an empty proxy log"));
+    assert_eq!(last["type"], "final", "{last}");
+    assert_eq!(last["swap"]["restored"], true, "{last}");
+    assert!(
+        int(&last["mono_ns"]) > int(&run.out["sigkill"]["mono_ns"]),
+        "{last}"
+    );
+    assert_all_ended(&run);
+    Ok(())
+}
+
 // ---- the counting proxy --------------------------------------------------------------------------------------------
 
 /// What the scripted upstream did, on the shared CLOCK_MONOTONIC.
@@ -808,6 +834,8 @@ struct Upstream {
     sent: Vec<Vec<u8>>,
     /// The last write of /slow's body returned at.
     body_written: Option<i64>,
+    /// Before the last write of /slow's body (a lower bound of its forwarding, R-115).
+    body_sent_before: Option<i64>,
 }
 
 struct Fake {
@@ -873,11 +901,15 @@ fn serve(mut s: UnixStream, state: &Mutex<Upstream>) {
     if path.starts_with("/slow") {
         send(&mut s, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n");
         std::thread::sleep(Duration::from_millis(400));
+        let before = mono_ns();
         send(&mut s, br#"{"items":[1]}"#);
-        state
+        // A writer preempted before it reads its clock (R-115): the proxy may forward the body before the stamp.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut st = state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .body_written = Some(mono_ns());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.body_sent_before = Some(before);
+        st.body_written = Some(mono_ns());
     } else if path.starts_with("/page") {
         send(&mut s, b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000\r\n\r\n");
         send(&mut s, &[7u8; 1000]);
@@ -953,7 +985,11 @@ struct Proxy {
 
 impl Proxy {
     fn start(project: &Path) -> R<Proxy> {
-        let log = project.join("proxy.jsonl");
+        Proxy::start_with_log(project, &project.join("proxy.jsonl"))
+    }
+
+    fn start_with_log(project: &Path, log: &Path) -> R<Proxy> {
+        let log = log.to_path_buf();
         let ready = project.join("proxy-ready.json");
         let args: Vec<String> = vec![
             "--project".into(),
@@ -1159,5 +1195,446 @@ fn t10s2_proxy_records_each_command_id_as_sent() -> R {
             json!({"name": "SendInput", "command_id": "m4-send-2"}),
         ]
     );
+    Ok(())
+}
+
+// ---- the proxy's evidence, complete or invalid (DC-T10S2B-OBS O6, O8) ----------------------------------------------
+
+/// A host socket whose connections the test serves itself: `pair` connects a client through the proxy, sends its
+/// bytes and returns the client with the host's side of that connection (both blocking, 10 s timeouts).
+struct Host {
+    dir: tempfile::TempDir,
+    listener: UnixListener,
+}
+
+impl Host {
+    fn start() -> R<Host> {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t10s2b-host-")
+            .tempdir()?;
+        std::fs::create_dir(dir.path().join(".hoh"))?;
+        let listener = UnixListener::bind(dir.path().join(".hoh/host.sock"))?;
+        listener.set_nonblocking(true)?;
+        Ok(Host { dir, listener })
+    }
+
+    fn project(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn pair(&self, raw: &[u8]) -> R<(UnixStream, UnixStream)> {
+        let mut client = UnixStream::connect(self.project().join(".hoh/host.sock"))?;
+        client.set_read_timeout(Some(Duration::from_secs(10)))?;
+        client.write_all(raw)?;
+        let end = mono_ns() + 10_000 * MS;
+        loop {
+            match self.listener.accept() {
+                Ok((host, _)) => {
+                    host.set_nonblocking(false)?;
+                    host.set_read_timeout(Some(Duration::from_secs(10)))?;
+                    return Ok((client, host));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(mono_ns() < end, "the proxy did not connect within 10 s");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+/// Exactly `n` bytes from `s` (its read timeout bounds the wait).
+fn take(s: &mut UnixStream, n: usize) -> R<Vec<u8>> {
+    let mut got = vec![0u8; n];
+    s.read_exact(&mut got)?;
+    Ok(got)
+}
+
+/// The log's complete lines once `done` holds for them (a barrier: polled up to `seconds`), else None.
+fn wait_log(log: &Path, seconds: i64, done: impl Fn(&[Value]) -> bool) -> Option<Vec<Value>> {
+    let end = mono_ns() + seconds * 1000 * MS;
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        let complete = text.rfind('\n').map_or("", |at| &text[..at]);
+        let got: Vec<Value> = complete
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        if done(&got) {
+            return Some(got);
+        }
+        if mono_ns() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn get(path: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").into_bytes()
+}
+
+/// A response with a Content-Length body.
+fn response(body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+/// One chunk of a chunked body.
+fn chunk(data: &[u8]) -> Vec<u8> {
+    let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+const SSE_HEAD: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+impl Proxy {
+    /// SIGTERM to the proxy: its exit status, its log, how long it took to end.
+    fn stop_status(mut self) -> R<(std::process::ExitStatus, Vec<Value>, i64)> {
+        let at = mono_ns();
+        rustix::process::kill_process(
+            rustix::process::Pid::from_child(&self.child),
+            rustix::process::Signal::TERM,
+        )?;
+        let status = self.child.wait()?;
+        let took = mono_ns() - at;
+        Ok((status, lines_lenient(&self.log), took))
+    }
+}
+
+/// A log's lines, any line that does not parse skipped (a log that could not be written may hold a partial one).
+fn lines_lenient(path: &Path) -> Vec<Value> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+fn last_final(log: &[Value]) -> &Value {
+    log.iter()
+        .rev()
+        .find(|l| l["type"] == "final")
+        .unwrap_or_else(|| panic!("no final line: {log:?}"))
+}
+
+/// R-104: a client that stops reading holds its relay in back-pressure; the stop still ends the relay within a tick,
+/// the request in flight is recorded (ended by the stop, its body truncated, the bytes forwarded so far), and the
+/// final line accounts for every request started and every relay.
+#[test]
+fn t10s2b_proxy_a_relay_blocked_by_back_pressure_ends_at_stop_with_its_record() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let (mut client, mut server) = host.pair(&get("/v1/artifacts/a"))?;
+    let head = b"GET /v1/artifacts/a HTTP/1.1\r\nHost: localhost\r\n\r\n".len();
+    take(&mut server, head)?;
+    server.set_write_timeout(Some(Duration::from_millis(500)))?;
+    let page = response(&vec![b'x'; 4 << 20]);
+    let mut written = 0;
+    while written < page.len() {
+        match server.write(&page[written..]) {
+            Ok(n) => written += n,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        written < page.len(),
+        "the client's back-pressure did not stop the host"
+    );
+    let mut one = [0u8; 1];
+    client.read_exact(&mut one)?;
+    let (status, log, took) = proxy.stop_status()?;
+    let r = requests(&log);
+    assert_eq!(
+        r.len(),
+        1,
+        "the blocked relay's request has no record: {log:?}"
+    );
+    assert_eq!(r[0]["ended_by"], "proxy_stop", "{}", r[0]);
+    assert_eq!(r[0]["body_state"], "truncated", "{}", r[0]);
+    assert!(int(&r[0]["bytes"]) > 0, "{}", r[0]);
+    assert!(took < 2_000 * MS, "the proxy took {took} ns to stop");
+    let last = last_final(&log);
+    assert_eq!(last["unjoined_relays"], 0, "{last}");
+    assert_eq!(last["requests_started"], 1, "{last}");
+    assert_eq!(last["requests_ended"], 1, "{last}");
+    assert_eq!(last["ok"], true, "{last}");
+    assert!(status.success(), "{status}");
+    drop((client, server));
+    Ok(())
+}
+
+/// R-104: a log line that cannot be written (or flushed) is not swallowed: the proxy exits non-zero.
+#[test]
+fn t10s2b_proxy_a_log_that_cannot_be_written_makes_the_exit_non_zero() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start_with_log(host.project(), Path::new("/dev/full"))?;
+    let (mut client, mut server) = host.pair(&get("/v1/runs/r"))?;
+    take(&mut server, get("/v1/runs/r").len())?;
+    server.write_all(&response(b"{}"))?;
+    drop(server);
+    let mut got = Vec::new();
+    client.read_to_end(&mut got)?;
+    assert!(got.ends_with(b"{}"));
+    let (status, _, _) = proxy.stop_status()?;
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "the proxy's exit with its log unwritten: {status}"
+    );
+    Ok(())
+}
+
+/// O6: a request's start is logged when its line is parsed, before its bytes are forwarded: when the host has the
+/// request, the log has its start.
+#[test]
+fn t10s2b_proxy_logs_a_request_start_before_forwarding_it() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let before = mono_ns();
+    let raw = get("/v1/timeline?limit=7");
+    let (client, mut server) = host.pair(&raw)?;
+    assert_eq!(take(&mut server, raw.len())?, raw);
+    let log = lines_lenient(&proxy.log);
+    let start = log
+        .iter()
+        .find(|l| l["type"] == "start")
+        .unwrap_or_else(|| panic!("the host has the request but the log has no start: {log:?}"));
+    assert_eq!(start["conn"], 1, "{start}");
+    assert_eq!(start["seq"], 1, "{start}");
+    assert_eq!(start["path"], "/v1/timeline", "{start}");
+    assert!(int(&start["start_mono_ns"]) >= before, "{start}");
+    drop((client, server));
+    let (status, log, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
+    let r = requests(&log);
+    assert_eq!(r.len(), 1, "{log:?}");
+    assert_eq!(r[0]["start_mono_ns"], start["start_mono_ns"]);
+    Ok(())
+}
+
+/// R-109: a client's half close still waits for the response, and its full close afterwards ends the request at that
+/// close (not at the proxy's stop).
+#[test]
+fn t10s2b_proxy_a_full_close_after_a_half_close_ends_the_request_at_that_close() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let raw = get("/v1/artifacts/b");
+    let (client, mut server) = host.pair(&raw)?;
+    take(&mut server, raw.len())?;
+    client.shutdown(std::net::Shutdown::Write)?;
+    let mut rest = Vec::new();
+    server.read_to_end(&mut rest)?;
+    assert!(rest.is_empty(), "the half close was not passed on");
+    drop(client);
+    let closed = mono_ns();
+    let log = wait_log(&proxy.log, 3, |l| l.iter().any(|v| v["type"] == "request"));
+    let log = log.unwrap_or_else(|| panic!("the client's full close did not end its request"));
+    let r = requests(&log);
+    assert_eq!(r[0]["ended_by"], "client_close", "{}", r[0]);
+    assert_eq!(r[0]["body_state"], "cancelled", "{}", r[0]);
+    assert!(int(&r[0]["end_mono_ns"]) >= closed, "{} {closed}", r[0]);
+    drop(server);
+    let (status, _, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+/// R-109: the host's half close (its response done) never cuts the rest of the client's upload.
+#[test]
+fn t10s2b_proxy_a_host_half_close_does_not_cut_the_upload() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let raw = b"POST /v1/upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n\r\nabc";
+    let (mut client, mut server) = host.pair(raw)?;
+    take(&mut server, raw.len())?;
+    let answer = response(b"ok");
+    server.write_all(&answer)?;
+    server.shutdown(std::net::Shutdown::Write)?;
+    assert_eq!(take(&mut client, answer.len())?, answer);
+    let mut end = [0u8; 1];
+    assert_eq!(
+        client.read(&mut end)?,
+        0,
+        "the host's half close was not passed on"
+    );
+    let sent = client.write_all(b"def");
+    assert!(
+        sent.is_ok(),
+        "the host's half close closed the client: {sent:?}"
+    );
+    let mut rest = [0u8; 3];
+    let got = server.read(&mut rest)?;
+    assert_eq!(&rest[..got], b"def", "the host's half close cut the upload");
+    drop((client, server));
+    let (status, log, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
+    assert_eq!(requests(&log)[0]["bytes"], 2, "{log:?}");
+    Ok(())
+}
+
+/// R-110: two pipelined responses whose heads arrive in one read: each response's bytes are counted.
+#[test]
+fn t10s2b_proxy_parses_pipelined_responses_in_one_read() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let raw = [get("/v1/artifacts/a"), get("/v1/artifacts/b")].concat();
+    let (mut client, mut server) = host.pair(&raw)?;
+    take(&mut server, raw.len())?;
+    let wire = [response(b"abc"), response(&vec![b'B'; 262_145])].concat();
+    server.write_all(&wire[..4096])?;
+    assert_eq!(take(&mut client, 4096)?, wire[..4096]);
+    for part in wire[4096..].chunks(16_384) {
+        server.write_all(part)?;
+        assert_eq!(take(&mut client, part.len())?, part);
+    }
+    drop(server);
+    let mut end = Vec::new();
+    client.read_to_end(&mut end)?;
+    assert!(end.is_empty());
+    drop(client);
+    let (status, log, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
+    let bytes: Vec<Value> = requests(&log)
+        .into_iter()
+        .map(|r| r["bytes"].clone())
+        .collect();
+    assert_eq!(bytes, vec![json!(3), json!(262_145)], "{log:?}");
+    for r in requests(&log) {
+        assert_eq!(r["body_state"], "complete", "{r}");
+    }
+    Ok(())
+}
+
+/// R-111: the body bytes a client received before cancelling in the middle of a chunk are counted.
+#[test]
+fn t10s2b_proxy_counts_the_bytes_of_a_chunk_cancelled_midway() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let raw = get("/v1/artifacts/c");
+    let (mut client, mut server) = host.pair(&raw)?;
+    take(&mut server, raw.len())?;
+    let mut wire =
+        b"HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n".to_vec();
+    wire.extend_from_slice(&[b'a'; 1000]);
+    server.write_all(&wire)?;
+    assert_eq!(take(&mut client, wire.len())?, wire);
+    drop(client);
+    let log = wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "request"))
+        .unwrap_or_else(|| panic!("no record after the client's close"));
+    let r = requests(&log);
+    assert_eq!(r[0]["bytes"], 1000, "{}", r[0]);
+    assert_eq!(r[0]["ended_by"], "client_close", "{}", r[0]);
+    assert_eq!(r[0]["body_state"], "cancelled", "{}", r[0]);
+    drop(server);
+    let (status, _, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+/// R-111: a chunked body ends after its trailer section, which is not body: the end is the trailer's last byte
+/// forwarded and the wire count holds the trailers.
+#[test]
+fn t10s2b_proxy_ends_a_chunked_body_after_its_trailers() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let raw = get("/v1/artifacts/d");
+    let (mut client, mut server) = host.pair(&raw)?;
+    take(&mut server, raw.len())?;
+    let mut wire =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Count\r\n\r\n".to_vec();
+    wire.extend_from_slice(&chunk(b"xyz"));
+    wire.extend_from_slice(b"0\r\n");
+    server.write_all(&wire)?;
+    assert_eq!(take(&mut client, wire.len())?, wire);
+    let before = mono_ns();
+    let trailer = b"X-Count: 3\r\n\r\n";
+    server.write_all(trailer)?;
+    assert_eq!(take(&mut client, trailer.len())?, trailer);
+    let log = wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "request"))
+        .unwrap_or_else(|| panic!("no record after the trailers"));
+    let r = requests(&log);
+    assert!(
+        int(&r[0]["end_mono_ns"]) >= before,
+        "the body ended before its trailers: {}",
+        r[0]
+    );
+    assert_eq!(r[0]["wire_out"], wire.len() + trailer.len(), "{}", r[0]);
+    assert_eq!(r[0]["bytes"], 3, "{}", r[0]);
+    assert_eq!(r[0]["body_state"], "complete", "{}", r[0]);
+    drop((client, server));
+    let (status, _, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+/// R-111: an event completed inside a chunk that never finishes is recorded when its bytes were forwarded.
+#[test]
+fn t10s2b_proxy_records_an_event_inside_an_unfinished_chunk() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let raw = get("/v1/events");
+    let (mut client, mut server) = host.pair(&raw)?;
+    take(&mut server, raw.len())?;
+    let event = b"id: 6\ndata: {\"payload\":{\"text\":\"replayed\"}}\n\n";
+    let wire = [SSE_HEAD, b"1000\r\n", event].concat();
+    server.write_all(&wire)?;
+    assert_eq!(take(&mut client, wire.len())?, wire);
+    let log = wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "sse"));
+    let log = log.unwrap_or_else(|| panic!("the forwarded event has no sse line"));
+    let sse: Vec<&Value> = log.iter().filter(|l| l["type"] == "sse").collect();
+    assert_eq!(sse[0]["seq"], 6, "{sse:?}");
+    assert_eq!(sse[0]["text_bytes"], 8, "{sse:?}");
+    drop((client, server));
+    let (status, _, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+/// R-116 (N04): events split byte by byte (comments, CRLF and LF lines, multi-line data, an event across two chunks)
+/// are each recorded once with their own seq and text bytes.
+#[test]
+fn t10s2b_proxy_reads_each_event_once_across_byte_splits() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let raw = get("/v1/events");
+    let (mut client, mut server) = host.pair(&raw)?;
+    take(&mut server, raw.len())?;
+    let data = ": upto 40\r\n\r\nid: 41\r\ndata: {\"payload\":\r\ndata: {\"text\":\"中a\"}}\r\n\r\nid: 42\ndata: {\"payload\":{\"text\":\"x\"}}\n\n"
+        .as_bytes();
+    let wire = [
+        SSE_HEAD,
+        &chunk(&data[..26]),
+        &chunk(&data[26..]),
+        b"0\r\n\r\n",
+    ]
+    .concat();
+    for b in &wire {
+        server.write_all(std::slice::from_ref(b))?;
+        assert_eq!(take(&mut client, 1)?, [*b]);
+    }
+    let log = wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "request"))
+        .unwrap_or_else(|| panic!("no record after the last chunk"));
+    let seq: Vec<(Value, Value)> = log
+        .iter()
+        .filter(|l| l["type"] == "sse")
+        .map(|l| (l["seq"].clone(), l["text_bytes"].clone()))
+        .collect();
+    assert_eq!(seq, [(json!(41), json!(4)), (json!(42), json!(1))]);
+    drop((client, server));
+    let (status, _, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
     Ok(())
 }
