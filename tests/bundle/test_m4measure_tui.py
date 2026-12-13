@@ -1568,7 +1568,9 @@ def proxy_request(**kw):
          'headers_mono_ns': 11 * MS, 'content_type': 'application/octet-stream', 'end_mono_ns': 12 * MS,
          'ended_by': 'body', 'bytes': 1024, 'wire_out': 1200, 'frames': 0, 'items': None,
          # DC-T10S2B-OBS r2 E2: the request's upload as read from the client and as written to the host.
-         'body_state': 'complete', 'trailers': False, 'upload_bytes': 80, 'upload_state': 'delivered'}
+         'body_state': 'complete', 'trailers': False, 'upload_bytes': 80, 'upload_state': 'delivered',
+         # Fix 2b (Q5): the decoded query keys the request repeated (none).
+         'query_repeated': []}
     r.update(kw)
     return r
 
@@ -2055,6 +2057,13 @@ def fix2_rows():
         ('C11 limit 0', limit('0'), {'cache': 'CACHE_PAGE_LIMIT', 'detach': 'PASS', 'samples': 'PASS'}),
         ('C11 limit 501', limit('501'), {'cache': 'CACHE_PAGE_LIMIT', 'detach': 'PASS', 'samples': 'PASS'}),
         ('C11 limit +200', limit('+200'), {'cache': 'PASS', 'detach': 'PASS', 'samples': 'PASS'}),
+        # Fix 2b (Q5): the host refuses a repeated query key (query.rs:54-75, Duplicate), so a repeated key is never a
+        # page the host served as recorded: a repeated `limit` (the key a converter reads) or any other repeated key is
+        # OBSERVATION_INVALID, and so is a record without the fact or with a malformed one.
+        ('Q5 a repeated limit', req(4, query_repeated=['limit'])),
+        ('Q5 a repeated key no converter reads', req(4, query_repeated=['after'])),
+        ('Q5 a record without its repeated keys', lambda es: fix2_request(es, 4).pop('query_repeated')),
+        ('Q5 repeated keys that are not a list of names', req(4, query_repeated='limit')),
         # Real verdicts on valid evidence: a replayed body (C12), the busy proof (D8), a control command of another
         # id inside a sample's window (R-312).
         ('C12 a replayed body', lambda es: fix2_lines(es, 'sse')[0].update(seq=40, id='40', text_bytes=7),
