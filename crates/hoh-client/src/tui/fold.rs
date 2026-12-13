@@ -553,7 +553,7 @@ fn shown_text(kind: &str, payload: &Value) -> (String, bool) {
             }
         }
         let mut prefix = visible(&summary[..summary.floor_char_boundary(512)]);
-        prefix.push_str("…[已截断]");
+        prefix.push_str("…[摘要过长，仅显示前段]");
         return (prefix, true);
     }
     if let Some(text) = payload_body(payload)
