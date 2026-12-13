@@ -2946,3 +2946,59 @@ async fn test_011_05_batch_limit_returns_no_hits_or_partial_writes() -> R {
     assert!(matches!(replay[1], NativeHit::Fresh(_)));
     Ok(())
 }
+
+/// DC-T05-TSA-COVER C1.1: a gap is visible to the next insert even before this group commits.
+/// A replay of that gap is an ordinary Prior hit, in either position.
+#[tokio::test]
+async fn test_011_05_writer_checks_gap_in_the_transaction_instead_of_rejecting_prior() -> R {
+    use crate::public_output::NativeHit;
+
+    let mut errors = Vec::new();
+    for order in ["fresh-first", "prior-first", "prior-last", "single"] {
+        let (_dir, store, path) = open_attempt()?;
+        let mut gap = part("block", 0, 1);
+        gap.text.clear();
+        gap.kind = PublicKind::Gap;
+        gap.stream = "stderr".into();
+        let mut end = part("block", 4, 2);
+        end.text.clear();
+        end.complete = true;
+        if order != "fresh-first" {
+            store.record_public("a", 1, &gap).await?;
+        }
+        let result = match order {
+            "single" => store.record_public("a", 1, &end).await.map(|h| vec![h]),
+            "prior-last" => store.record_public_group("a", 1, vec![&end, &gap]).await,
+            _ => store.record_public_group("a", 1, vec![&gap, &end]).await,
+        };
+        let hits = match result {
+            Ok(hits) => hits,
+            Err(err) => {
+                errors.push(format!("{order}: {err}"));
+                continue;
+            }
+        };
+        let at = usize::from(matches!(order, "fresh-first" | "prior-first"));
+        assert!(matches!(hits[at], NativeHit::Fresh(_)));
+        if order != "single" {
+            assert_eq!(
+                matches!(hits[1 - at], NativeHit::Prior(_)),
+                order != "fresh-first"
+            );
+        }
+        let complete: bool = Connection::open(&path)?.query_row(
+            "SELECT json_extract(payload_json,'$.complete') FROM events WHERE seq=?1",
+            [hits[at].row().seq],
+            |row| row.get(0),
+        )?;
+        eprintln!("{order}: complete={complete}");
+        if complete {
+            errors.push(format!("{order}: stored complete=true"));
+        }
+        let replay = store.record_public("a", 1, &end).await?;
+        assert_eq!(replay, NativeHit::Prior(hits[at].row().clone()));
+        assert_eq!(table_count(&path, "public_native_parts")?, 2);
+    }
+    assert!(errors.is_empty(), "{errors:?}");
+    Ok(())
+}

@@ -4,7 +4,7 @@ use super::*;
 use hoh_core::persistence::WritePoint;
 use hoh_core::public_output::NativeHit;
 
-fn withheld(block: &str, n: u64) -> PublicPart {
+pub(super) fn withheld(block: &str, n: u64) -> PublicPart {
     let mut gap = piece(block, n, 0, "");
     gap.kind = PublicKind::Gap;
     gap.stream = "stderr".into();
@@ -24,7 +24,7 @@ fn assert_downgraded(store: &Store, last: &PublicPart, loss: &Loss) {
     );
 }
 
-async fn store_first(store: &Store, receiver: &mut Receiver) {
+pub(super) async fn store_first(store: &Store, receiver: &mut Receiver) {
     let first = receiver.recv().await.expect("first");
     store_one(store, receiver, "a", 1, "p", "r", first).await;
 }

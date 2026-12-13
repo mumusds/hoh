@@ -2728,3 +2728,10 @@ pub(crate) fn try_publish(sender: &Publisher, parts: Vec<PublicPart>) {
         }
     }
 }
+
+/// Let the host's debug drain tests exercise the same pre-ticket loss as an abandoned reader.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn debug_try_publish(sender: &Publisher, part: PublicPart) {
+    try_publish(sender, vec![part]);
+}
