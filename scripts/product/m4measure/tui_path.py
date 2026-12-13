@@ -24,6 +24,11 @@ Here:
   Cpus_allowed_list is within 0-3, its exe the measured hoh. Then the scope (unit) and the process are registered
   with the guardian and D/tui-registered.json lets the driver send its first input.
 - The facts tui_judge reads: `classify`, `cache_facts` (tui_judge.cache_clause), `command_facts`, `read_jsonl`.
+  The proxy's evidence is complete or the round is invalid (DC-T10S2B-OBS O6): its exit status, its final summary (the
+  last line), a `start` for every request record and a record for every `start`, no stray bytes, failed connection or
+  unreadable exchange, and an end for every request. Anything else poisons the facts (`invalid`) so that
+  tui_judge.cache_clause and `detach_verdict` return OBSERVATION_INVALID, never a normal verdict (`cache_verdict`,
+  `detach_verdict` say why). Command facts are per attempt (O7).
 """
 from __future__ import annotations
 
@@ -34,6 +39,7 @@ from pathlib import Path
 import private
 import tui_judge
 from deadline import Deadline
+from derive import result
 from private import SetupError
 from proc import alive_as, cgroup_of, parent, start_time, stat_fields, write_json
 
@@ -41,6 +47,9 @@ READY_S = 60.0       # the driver's D/ready.json after its launcher started: the
 TUI_S = 120.0        # D/tui.json after the release: the TUI's first stable screen
 STEP_S = 0.02
 DESCRIPTOR_ROUTES = ('events', 'timeline')
+# A descriptor page without `limit` reads the route's default: crates/hoh-app/src/host/query.rs:261 (Timeline,
+# parse_timeline_filter) and :499 (Events, parse_event_filter), both parse_limit(params, 100, 500) (:179-197).
+LIMIT_DEFAULT = 100
 
 
 def scope_duty(p, ledger, unit: str):
@@ -178,50 +187,134 @@ def _int_or_none(text):
         return None
 
 
-def cache_facts(lines: list[dict], attach: dict, proxy_exit=None) -> dict:
+def _limit(r: dict):
+    """The page's limit: the query's value, or the route's default when a descriptor page carries none (R-112); an
+    explicit value that is not an integer stays None (OBSERVATION_INVALID)."""
+    query = r.get('query') or {}
+    if 'limit' not in query and classify(r.get('method', ''), r.get('path', '')) == 'descriptors':
+        return LIMIT_DEFAULT
+    return _int_or_none(query.get('limit'))
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def proxy_problems(lines: list[dict], proxy_exit) -> list[str]:
+    """Why the proxy's log is not complete evidence (O6), empty when it is: the exit status 0, the final summary as the
+    last line (ok, no unjoined relay, no log error, its request counts those of the log), each request's `start` and
+    its record by (conn, seq) once each, no `stray` or `connect_failed` line, no record marked `invalid`."""
+    problems = []
+    if proxy_exit != 0:
+        problems.append(f'the proxy exit is {str(proxy_exit)[:40]}, not 0')
+    rows = [line for line in lines if isinstance(line, dict)]
+    if len(rows) != len(lines):
+        problems.append('a log line is not an object')
+    starts = [(r.get('conn'), r.get('seq')) for r in rows if r.get('type') == 'start']
+    ends = [(r.get('conn'), r.get('seq')) for r in rows if r.get('type') == 'request']
+    final = rows[-1] if rows and rows[-1].get('type') == 'final' else None
+    if final is None:
+        problems.append('no final summary as the last line')
+    else:
+        if final.get('ok') is not True or final.get('unjoined_relays') != 0 or final.get('log_errors') != 0:
+            problems.append('the final summary is not ok')
+        if final.get('requests_started') != len(starts) or final.get('requests_ended') != len(ends):
+            problems.append('the final summary counts other requests than the log')
+    if len(set(starts)) != len(starts) or len(set(ends)) != len(ends):
+        problems.append('a request logged twice')
+    if set(starts) - set(ends):
+        problems.append(f'{len(set(starts) - set(ends))} request start(s) without an end')
+    if set(ends) - set(starts):
+        problems.append(f'{len(set(ends) - set(starts))} request record(s) without a start')
+    for r in rows:
+        if r.get('type') in ('stray', 'connect_failed'):
+            problems.append(f"{r['type']} on connection {str(r.get('conn'))[:20]}")
+        elif r.get('type') == 'request' and r.get('invalid'):
+            problems.append(f"request {str(r.get('conn'))[:20]}/{str(r.get('seq'))[:20]}: {str(r['invalid'])[:80]}")
+    return problems[:10]
+
+
+def cache_facts(lines: list[dict], attach: dict, proxy_exit) -> dict:
     """The proxy's log as tui_judge.cache_clause's facts: each request from its start to its body end (the close of an
     abandoned page), its kind, limit, items, range and body bytes; each SSE frame's seq and the public text it carried.
-    `attach` is {start_mono_ns, stable_mono_ns, head_seq} (the driver's attach instants, the getRun watermark)."""
+    `attach` is {start_mono_ns, stable_mono_ns, head_seq} (the driver's attach instants, the getRun watermark);
+    `proxy_exit` the proxy's exit status (the driver's result.json teardown.proxy.exit). Evidence that is not complete
+    (proxy_problems, or a converted request without its start or its end) is listed in `invalid` and poisons
+    `requests` with a malformed first entry: cache_clause returns OBSERVATION_INVALID."""
     requests = []
     for r in lines:
-        if r.get('type') != 'request':
+        if not isinstance(r, dict) or r.get('type') != 'request':
             continue
         span = r.get('range')
         requests.append({'kind': classify(r.get('method', ''), r.get('path', '')),
                          'start_mono_ns': r.get('start_mono_ns'), 'headers_mono_ns': r.get('headers_mono_ns'),
                          'end_mono_ns': r.get('end_mono_ns'), 'ended_by': r.get('ended_by'),
-                         'bytes': r.get('bytes'), 'limit': _int_or_none((r.get('query') or {}).get('limit')),
+                         'bytes': r.get('bytes'), 'limit': _limit(r),
                          'items': r.get('items'), 'range': span if isinstance(span, list) else None,
                          'path': r.get('path'), 'status': r.get('status')})
-    frames = [{'seq': f.get('seq'), 'body_bytes': f.get('text_bytes')} for f in lines if f.get('type') == 'sse']
-    return {'requests': requests, 'attach': dict(attach), 'sse_frames': frames}
+    frames = [{'seq': f.get('seq'), 'body_bytes': f.get('text_bytes')} for f in lines
+              if isinstance(f, dict) and f.get('type') == 'sse']
+    invalid = proxy_problems(lines, proxy_exit)
+    for index, r in enumerate(requests):
+        if not _is_int(r['start_mono_ns']) or not _is_int(r['end_mono_ns']):
+            invalid.append(f'request {index}: no start or no end')
+    if invalid:
+        # First, so that no verdict of a later request is returned before it.
+        requests.insert(0, {'kind': None, 'invalid': invalid[:10]})
+    return {'requests': requests, 'attach': dict(attach), 'sse_frames': frames, 'invalid': invalid[:10]}
 
 
 def cache_verdict(facts: dict) -> dict:
-    """Red stub (DC-T10S2B-OBS O6): cache_clause, whatever the proxy's evidence."""
+    """cache_clause on `facts`, or OBSERVATION_INVALID with the reasons when the proxy's evidence is not complete."""
+    if facts.get('invalid'):
+        return result('FAIL', 'OBSERVATION_INVALID', error=facts['invalid'])
     return tui_judge.cache_clause(facts)
 
 
-def detach_verdict(samples: list[dict], clocks: dict, readers: dict, commands: dict) -> dict:
-    """Red stub (O7): detach_clause, whatever the command facts."""
-    return tui_judge.detach_clause(samples, clocks, readers)
-
-
 def command_facts(lines: list[dict]) -> dict:
-    """The commands the TUI sent through the proxy, one entry per command id in first-seen order (a transport retry
-    of one id is an attempt of that id), each attempt from its request start to its response head."""
-    commands: dict = {}
+    """The commands the TUI sent through the proxy, per attempt (O7): each `POST /v1/commands` request's command name
+    and id with its start and its response head, sorted by start. Retries of one id merge in `by_id` only when their
+    names agree. `commands` lists each distinct (name, command_id) in start order (a retry of one id is no second
+    entry; two names for one id are two). Two names for one id, a command request whose body did not parse (a null name
+    or id) or an attempt without a start is listed in `invalid` (OBSERVATION_INVALID, `detach_verdict`); such a
+    command enters `commands` with a null name, which tui_judge.detach_clause refuses."""
+    attempts, problems, commands, seen = [], [], [], set()
     for r in lines:
-        c = r.get('command') if r.get('type') == 'request' else None
-        if not c:
+        if not isinstance(r, dict) or r.get('type') != 'request':
             continue
-        entry = commands.setdefault(c.get('command_id'), {'name': c.get('name'), 'command_id': c.get('command_id'),
-                                                          'attempts': []})
-        entry['attempts'].append({'start_mono_ns': r.get('start_mono_ns'),
-                                  'response_mono_ns': r.get('headers_mono_ns'), 'status': r.get('status'),
-                                  'ended_by': r.get('ended_by')})
-    return {'commands': [{'name': e['name'], 'command_id': e['command_id']} for e in commands.values()],
-            'by_id': commands}
+        c = r.get('command')
+        if not c and classify(r.get('method', ''), r.get('path', '')) != 'command':
+            continue
+        name = c.get('name') if isinstance(c, dict) else None
+        cid = c.get('command_id') if isinstance(c, dict) else None
+        if not isinstance(name, str) or not name or not isinstance(cid, str) or not cid:
+            problems.append(f"request {str(r.get('conn'))[:20]}/{str(r.get('seq'))[:20]}: a command that does not parse")
+            commands.append({'name': None, 'command_id': cid if isinstance(cid, str) else None})
+            continue
+        if not _is_int(r.get('start_mono_ns')):
+            problems.append(f'command {cid[:80]}: an attempt without its start')
+            continue
+        attempts.append({'name': name, 'command_id': cid, 'start_mono_ns': r.get('start_mono_ns'),
+                         'response_mono_ns': r.get('headers_mono_ns'), 'status': r.get('status'),
+                         'ended_by': r.get('ended_by')})
+    attempts.sort(key=lambda a: a['start_mono_ns'])
+    by_id: dict = {}
+    for a in attempts:
+        entry = by_id.setdefault(a['command_id'], {'name': a['name'], 'command_id': a['command_id'], 'attempts': []})
+        if entry['name'] != a['name']:
+            problems.append(f"command {a['command_id'][:80]}: two names, {entry['name'][:40]} and {a['name'][:40]}")
+        entry['attempts'].append(a)
+        if (a['name'], a['command_id']) not in seen:
+            seen.add((a['name'], a['command_id']))
+            commands.append({'name': a['name'], 'command_id': a['command_id']})
+    return {'commands': commands, 'attempts': attempts, 'by_id': by_id, 'invalid': problems[:10]}
+
+
+def detach_verdict(samples: list[dict], clocks: dict, readers: dict, commands: dict) -> dict:
+    """tui_judge.detach_clause, or OBSERVATION_INVALID with the reasons when the command facts are not complete."""
+    if commands.get('invalid'):
+        return result('FAIL', 'OBSERVATION_INVALID', error=commands['invalid'])
+    return tui_judge.detach_clause(samples, clocks, readers)
 
 
 def input_samples(d: Path, size: str) -> list[dict]:

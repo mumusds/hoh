@@ -1,25 +1,49 @@
-//! `m4_measure proxy`: the counting proxy on the TUI's host socket (M4-T10 S2-B; lead ruling Q5 (i); plan §4 P3).
+//! `m4_measure proxy`: the counting proxy on the TUI's host socket (M4-T10 S2-B; lead ruling Q5 (i); plan §4 P3;
+//! DC-T10S2B-OBS O6).
 //!
 //! The TUI finds its host by `<project>/.hoh/host.json`, whose socket is `<project>/.hoh/host.sock`. The proxy binds its
 //! own socket beside it (`.hoh/m4px.sock`, a name as long as `host.sock`) and exchanges the two names in one
 //! `renameat2(RENAME_EXCHANGE)`: from then on a connection to `.hoh/host.sock` reaches the proxy, which connects to the
-//! host's socket (now named `.hoh/m4px.sock`) and copies every byte both ways unchanged as soon as it is read (the TUI
-//! gets exactly the host's bytes and the host exactly the TUI's). The same fixture idea as the T05 S5a 403 test's proxy.
+//! host's socket (now named `.hoh/m4px.sock`) and copies every byte both ways unchanged (the TUI gets exactly the host's
+//! bytes and the host exactly the TUI's). A failed exchange removes the proxy's socket again (R-201). The same fixture
+//! idea as the T05 S5a 403 test's proxy.
+//!
+//! Each connection's relay is non-blocking: it reads a side only while that side's pending bytes are under a bound and
+//! writes what the other side accepts, so a client that stops reading holds the relay in its poll, never in a write,
+//! and every relay sees the stop within one tick (O6). Each direction's end of file and the full close are tracked
+//! apart: a client's half close still gets its response, its full close afterwards ends the connection at that close;
+//! the host's half close never cuts the rest of the client's upload (R-109).
+//!
 //! On SIGTERM, SIGINT, SIGHUP or its starter's end (PR_SET_PDEATHSIG, the starter checked after it is set) it stops
-//! accepting, ends its relays, exchanges the names back when both still hold the inodes it recorded, removes its own
-//! socket, writes its final line and exits 0. It never records a header's value (the token stays unread).
+//! accepting, ends its relays (each logs what was in flight), exchanges the names back when both still hold the inodes
+//! it recorded, removes its own socket, writes its final line and exits: 0 when the evidence is complete, 1 when a
+//! started request has no end record, a relay did not end within the stop bound, or a log line failed to be written or
+//! flushed (the final line also goes to stderr then). It never records a header's value (the token stays unread).
 //!
 //! The log (`--log`, one JSON object per line, written whole) on the starter's CLOCK_MONOTONIC; `--ready` reports the
 //! clock as {boot_id, time_ns} (DC-T10S2A-CLOCKS):
+//! - `start`, when a request's line was parsed, before the bytes of that read are forwarded: conn, seq, method, path,
+//!   start_mono_ns (the read that held the request's first byte);
 //! - `request`, when its response ended or its connection closed: method, path, query (decoded), range (`Range:
 //!   bytes=a-b` as [a, b]), command (`kind` and `command_id` of a `POST /v1/commands` body: a transport retry of one
-//!   id is recorded with that id), start_mono_ns (the read that held the request's first byte), status,
-//!   headers_mono_ns (the response head forwarded whole), end_mono_ns (the body's last byte forwarded to the client;
-//!   for a response cut short, the close) with ended_by (`body`, `client_close`, `host_close`, `proxy_stop`), bytes
-//!   (the body, dechunked), wire_in/wire_out, content_type, items (a JSON page's top-level `items` count), frames;
-//! - `sse`, per server-sent event of a text/event-stream response when it was forwarded: seq (its `id:`), data_bytes,
-//!   text_bytes (the string values named `text` under its `payload`);
-//! - `final`: connections, requests, whether the names were exchanged back.
+//!   id is recorded with that id; null values when the body does not parse), start_mono_ns, status, headers_mono_ns
+//!   (the response head forwarded whole), end_mono_ns (the body's last byte forwarded to the client, a trailer
+//!   section's end included; for a response cut short, the close) with ended_by (`body`, `client_close`,
+//!   `host_close`, `proxy_stop`) and body_state (`complete`; `cancelled` when the client closed first; `truncated`
+//!   when the host closed or the proxy stopped first), bytes (the body bytes forwarded so far, dechunked, trailers not
+//!   body), wire_in/wire_out (this exchange's bytes), content_type, items (a JSON page's top-level `items` count),
+//!   frames, and `invalid` (why its facts cannot be read: an unparsed head, chunk framing, an SSE stream that does not
+//!   decode) when any;
+//! - `sse`, per server-sent event of a text/event-stream response when the bytes that completed it were forwarded
+//!   (inside an unfinished chunk too): seq (its `id:`), data_bytes, text_bytes (the string values named `text` under
+//!   its `payload`);
+//! - `stray`, host bytes forwarded with no request waiting for them (a connection whose records cannot be read);
+//! - `connection`, when a relay ended: how, and when each side's end of file was read;
+//! - `final`: connections, relays started/joined/unjoined, requests started/ended, log errors, the names exchanged
+//!   back, `ok`.
+//!
+//! Pipelined responses (R-110): each response consumes exactly its framed bytes and the rest of a read starts the next
+//! one; the TUI itself sends `Connection: close` on every request (crates/hoh-client/src/client.rs:101-111).
 
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -31,7 +55,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::parts::{self, Chunked, SseParser};
+use crate::parts::{self, SseParser};
 use crate::tui::{Opts, R, clock, identity, write_json};
 
 /// The proxy's own socket beside the host's: as many bytes as `host.sock`.
@@ -39,10 +63,14 @@ pub const SIDE: &str = "m4px.sock";
 pub const HOST: &str = "host.sock";
 /// A JSON body kept to count a page's items or to read a command: at most this many bytes.
 const KEEP_BODY: usize = 8 * 1024 * 1024;
+/// A side is read only while the bytes waiting for the other side are fewer than this.
+const PENDING_MAX: usize = 256 * 1024;
 const TICK: rustix::time::Timespec = rustix::time::Timespec {
     tv_sec: 0,
     tv_nsec: 20_000_000,
 };
+/// The relays end within this bound after the stop (each sees it within one tick).
+const STOP_BOUND_NS: i64 = 5_000_000_000;
 
 fn file_id(path: &Path) -> Option<(u64, u64)> {
     std::fs::symlink_metadata(path)
@@ -60,7 +88,7 @@ struct Swap {
     swapped: bool,
 }
 
-/// Red stub: the names' exchange as round 1 did it.
+/// The names' exchange: `renameat2(RENAME_EXCHANGE)` (a parameter of `bind_with` for the failure test).
 fn exchange(a: &Path, b: &Path) -> rustix::io::Result<()> {
     rustix::fs::renameat_with(
         rustix::fs::CWD,
@@ -76,7 +104,8 @@ impl Swap {
         Swap::bind_with(project, exchange)
     }
 
-    /// Red stub: round 1's bind with the exchange as a parameter (a failed exchange returns, its side socket left).
+    /// Bind the side socket and exchange the names; when the exchange fails the side socket (still under its own
+    /// name, holding the inode bound here) is removed before the error returns (R-201).
     fn bind_with(
         project: &Path,
         exchange: fn(&Path, &Path) -> rustix::io::Result<()>,
@@ -96,7 +125,12 @@ impl Swap {
         }
         let listener = UnixListener::bind(&side)?;
         let ours = file_id(&side).ok_or("the proxy socket vanished after its bind")?;
-        exchange(&side, &host)?;
+        if let Err(e) = exchange(&side, &host) {
+            if file_id(&side) == Some(ours) {
+                let _ = std::fs::remove_file(&side);
+            }
+            return Err(format!("exchange {} and {}: {e}", side.display(), host.display()).into());
+        }
         let swap = Swap {
             host,
             side,
@@ -119,13 +153,7 @@ impl Swap {
         if file_id(&self.host) != Some(self.ours) || file_id(&self.side) != Some(self.theirs) {
             return json!({"restored": false, "why": "a name no longer holds its recorded inode"});
         }
-        if let Err(e) = rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &self.side,
-            rustix::fs::CWD,
-            &self.host,
-            rustix::fs::RenameFlags::EXCHANGE,
-        ) {
+        if let Err(e) = exchange(&self.side, &self.host) {
             return json!({"restored": false, "why": format!("exchange back: {e}")});
         }
         self.swapped = false;
@@ -141,19 +169,34 @@ impl Drop for Swap {
     }
 }
 
-/// The log: one JSON object per line, each line written whole and flushed.
+/// The log: one JSON object per line, each line written whole and flushed; a failed write or flush is counted.
 #[derive(Debug, Clone)]
-struct Log(Arc<Mutex<BufWriter<std::fs::File>>>);
+struct Log {
+    out: Arc<Mutex<BufWriter<std::fs::File>>>,
+    errors: Arc<AtomicU64>,
+}
 
 impl Log {
     fn line(&self, value: &Value) {
         let mut out = self
-            .0
+            .out
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = writeln!(out, "{value}");
-        let _ = out.flush();
+        if writeln!(out, "{value}").is_err() || out.flush().is_err() {
+            self.errors.fetch_add(1, Ordering::SeqCst);
+        }
     }
+
+    fn errors(&self) -> u64 {
+        self.errors.load(Ordering::SeqCst)
+    }
+}
+
+/// What every relay adds to: the requests started and ended.
+#[derive(Debug, Default)]
+struct Counts {
+    started: AtomicU64,
+    ended: AtomicU64,
 }
 
 /// `proxy --project P --log L --ready F --parent PID`.
@@ -174,12 +217,15 @@ pub fn run(argv: &[String]) -> R<i32> {
         signal_hook::flag::register(signal, Arc::clone(&term))?;
     }
     let project = PathBuf::from(opts.get("project")?);
-    let log = Log(Arc::new(Mutex::new(BufWriter::new(
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(opts.get("log")?)?,
-    ))));
+    let log = Log {
+        out: Arc::new(Mutex::new(BufWriter::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(opts.get("log")?)?,
+        ))),
+        errors: Arc::new(AtomicU64::new(0)),
+    };
     let (mut swap, listener) = Swap::bind(&project)?;
     listener.set_nonblocking(true)?;
     write_json(
@@ -189,7 +235,7 @@ pub fn run(argv: &[String]) -> R<i32> {
                 "theirs": [swap.theirs.0, swap.theirs.1]}),
     )?;
     let stop = Arc::new(AtomicBool::new(false));
-    let requests = Arc::new(AtomicU64::new(0));
+    let counts = Arc::new(Counts::default());
     let mut relays = Vec::new();
     let mut conn = 0u64;
     while !term.load(Ordering::SeqCst) {
@@ -209,10 +255,10 @@ pub fn run(argv: &[String]) -> R<i32> {
                     conn,
                     log: log.clone(),
                     stop: Arc::clone(&stop),
-                    requests: Arc::clone(&requests),
+                    counts: Arc::clone(&counts),
                 };
                 let upstream = swap.side.clone();
-                relays.push(std::thread::spawn(move || relay.run(&client, &upstream)));
+                relays.push(std::thread::spawn(move || relay.run(client, &upstream)));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
@@ -220,25 +266,33 @@ pub fn run(argv: &[String]) -> R<i32> {
     }
     stop.store(true, Ordering::SeqCst);
     drop(listener);
-    // Each relay looks at `stop` every tick; one that has not ended within 5 s is left to the process exit.
-    let end = parts::mono_ns() + 5_000_000_000;
-    let mut unjoined = 0;
+    let end = parts::mono_ns() + STOP_BOUND_NS;
+    let (mut joined, mut unjoined) = (0u64, 0u64);
     for relay in relays {
         while !relay.is_finished() && parts::mono_ns() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
-        if relay.is_finished() {
-            let _ = relay.join();
+        if relay.is_finished() && relay.join().is_ok() {
+            joined += 1;
         } else {
             unjoined += 1;
         }
     }
     let restored = swap.restore();
-    log.line(
-        &json!({"type": "final", "connections": conn, "requests": requests.load(Ordering::SeqCst),
-                     "unjoined_relays": unjoined, "swap": restored, "mono_ns": parts::mono_ns()}),
-    );
-    Ok(0)
+    let started = counts.started.load(Ordering::SeqCst);
+    let ended = counts.ended.load(Ordering::SeqCst);
+    let errors_before = log.errors();
+    let ok = unjoined == 0 && started == ended && errors_before == 0;
+    let summary = json!({"type": "final", "connections": conn, "relays_started": conn, "relays_joined": joined,
+                         "unjoined_relays": unjoined, "requests_started": started, "requests_ended": ended,
+                         "requests": ended, "log_errors": errors_before, "swap": restored, "ok": ok,
+                         "mono_ns": parts::mono_ns()});
+    log.line(&summary);
+    if ok && log.errors() == 0 {
+        return Ok(0);
+    }
+    eprintln!("m4_measure proxy: incomplete evidence: {summary}");
+    Ok(1)
 }
 
 // ---- one connection ------------------------------------------------------------------------------------------------
@@ -247,7 +301,7 @@ struct Relay {
     conn: u64,
     log: Log,
     stop: Arc<AtomicBool>,
-    requests: Arc<AtomicU64>,
+    counts: Arc<Counts>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,9 +324,103 @@ struct Exchange {
 struct Requests {
     head: Vec<u8>,
     start: i64,
+    /// The current request's line was parsed (its `start` line written).
+    line: Option<serde_json::Map<String, Value>>,
     body_left: usize,
-    current: Option<Exchange>,
     seq: u64,
+    /// Bytes no longer parsed (an unparsed head): why.
+    invalid: Option<String>,
+}
+
+/// HTTP/1.1 chunked transfer decoding, incremental: every data byte is delivered as it is fed, a trailer section is
+/// consumed (not body), and `feed` reports how many input bytes belong to this body.
+#[derive(Debug, Default)]
+struct Dechunk {
+    state: ChunkState,
+    line: Vec<u8>,
+    trailers: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ChunkState {
+    #[default]
+    Size,
+    Data(usize),
+    DataCr,
+    DataLf,
+    Trailer,
+    Done,
+}
+
+impl Dechunk {
+    /// Feed bytes; data goes to `out`. Ok(consumed): the bytes of this body (fewer than `input` only once done).
+    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {
+        let mut at = 0;
+        while at < input.len() && self.state != ChunkState::Done {
+            match self.state {
+                ChunkState::Size | ChunkState::Trailer => {
+                    let b = input[at];
+                    at += 1;
+                    if b != b'\n' {
+                        if self.line.len() > 4096 {
+                            return Err("a chunk line over 4096 bytes".to_owned());
+                        }
+                        self.line.push(b);
+                        continue;
+                    }
+                    let line = std::mem::take(&mut self.line);
+                    let line = line.strip_suffix(b"\r").unwrap_or(&line);
+                    if self.state == ChunkState::Trailer {
+                        if line.is_empty() {
+                            self.state = ChunkState::Done;
+                        } else {
+                            self.trailers = true;
+                        }
+                        continue;
+                    }
+                    let text = std::str::from_utf8(line).map_err(|e| e.to_string())?;
+                    let size = text.split(';').next().unwrap_or("").trim();
+                    let size = usize::from_str_radix(size, 16)
+                        .map_err(|e| format!("chunk size {size:?}: {e}"))?;
+                    self.state = if size == 0 {
+                        ChunkState::Trailer
+                    } else {
+                        ChunkState::Data(size)
+                    };
+                }
+                ChunkState::Data(left) => {
+                    let take = left.min(input.len() - at);
+                    out.extend_from_slice(&input[at..at + take]);
+                    at += take;
+                    self.state = if take == left {
+                        ChunkState::DataCr
+                    } else {
+                        ChunkState::Data(left - take)
+                    };
+                }
+                ChunkState::DataCr => {
+                    if input[at] != b'\r' {
+                        return Err("chunk data not followed by CRLF".to_owned());
+                    }
+                    at += 1;
+                    self.state = ChunkState::DataLf;
+                }
+                ChunkState::DataLf => {
+                    if input[at] != b'\n' {
+                        return Err("chunk data not followed by CRLF".to_owned());
+                    }
+                    at += 1;
+                    self.state = ChunkState::Size;
+                }
+                ChunkState::Done => {}
+            }
+        }
+        Ok(at)
+    }
+
+    fn done(&self) -> bool {
+        self.state == ChunkState::Done
+    }
 }
 
 /// The host's bytes of one response.
@@ -281,13 +429,15 @@ struct Response {
     head: Vec<u8>,
     framing: Option<Framing>,
     left: usize,
-    chunked: Chunked,
+    chunked: Dechunk,
     sse: Option<SseParser>,
     keep: bool,
     kept: Vec<u8>,
     bytes: usize,
     frames: u64,
     wire: usize,
+    /// The framing could not be read: the rest of the connection's bytes are not parsed.
+    broken: bool,
 }
 
 fn header<'a>(headers: &'a [httparse::Header<'a>], name: &str) -> Option<&'a str> {
@@ -351,79 +501,116 @@ pub fn text_bytes(event: &Value) -> usize {
     event.get("payload").map_or(0, walk)
 }
 
+/// A request target's path and its decoded query.
+fn target(target: &str) -> (String, serde_json::Map<String, Value>) {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let query = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (decode(k), json!(decode(v)))
+        })
+        .collect();
+    (path.to_owned(), query)
+}
+
 impl Requests {
-    /// Client bytes read at `at`; each request whose head and body are complete goes to `done`.
-    fn feed(&mut self, conn: u64, mut input: &[u8], at: i64, done: &mut VecDeque<Exchange>) {
-        while !input.is_empty() {
-            if let Some(current) = self.current.as_mut() {
+    /// Client bytes read at `at`, before they are forwarded: a request's line writes its `start` line; a complete head
+    /// opens its exchange in `pending`; body bytes go to the newest exchange (the one whose body is being read).
+    fn feed(&mut self, relay: &Relay, mut input: &[u8], at: i64, pending: &mut VecDeque<Exchange>) {
+        while !input.is_empty() && self.invalid.is_none() {
+            if self.body_left > 0 {
                 let take = self.body_left.min(input.len());
-                let room = KEEP_BODY.saturating_sub(current.body.len());
-                current.body.extend_from_slice(&input[..take.min(room)]);
+                if let Some(current) = pending.back_mut() {
+                    let room = KEEP_BODY.saturating_sub(current.body.len());
+                    current.body.extend_from_slice(&input[..take.min(room)]);
+                    if take == self.body_left {
+                        command(current);
+                    }
+                }
                 self.body_left -= take;
                 input = &input[take..];
-                if self.body_left == 0
-                    && let Some(mut exchange) = self.current.take()
-                {
-                    command(&mut exchange);
-                    done.push_back(exchange);
-                }
                 continue;
             }
             if self.head.is_empty() {
                 // The read that holds a request's first byte: its start.
                 self.start = at;
             }
+            let before = self.head.len();
             self.head.extend_from_slice(input);
-            input = &[];
+            if self.line.is_none()
+                && let Some(end) = self.head.windows(2).position(|w| w == b"\r\n")
+            {
+                self.seq += 1;
+                let line = String::from_utf8_lossy(&self.head[..end]).into_owned();
+                let mut words = line.split(' ');
+                let method = words.next().unwrap_or("").to_owned();
+                let (path, query) = target(words.next().unwrap_or(""));
+                let mut record = serde_json::Map::new();
+                record.insert("type".into(), json!("request"));
+                record.insert("conn".into(), json!(relay.conn));
+                record.insert("seq".into(), json!(self.seq));
+                record.insert("method".into(), json!(method));
+                record.insert("path".into(), json!(path));
+                record.insert("query".into(), Value::Object(query));
+                record.insert("start_mono_ns".into(), json!(self.start));
+                relay.counts.started.fetch_add(1, Ordering::SeqCst);
+                relay.log.line(
+                    &json!({"type": "start", "conn": relay.conn, "seq": self.seq,
+                                       "method": method, "path": path, "start_mono_ns": self.start,
+                                       "mono_ns": parts::mono_ns()}),
+                );
+                self.line = Some(record);
+            }
             let mut headers = [httparse::EMPTY_HEADER; 64];
             let mut request = httparse::Request::new(&mut headers);
-            let Ok(httparse::Status::Complete(len)) = request.parse(&self.head) else {
-                return;
+            let len = match request.parse(&self.head) {
+                Ok(httparse::Status::Complete(len)) => len,
+                Ok(httparse::Status::Partial) => return,
+                Err(e) => {
+                    self.invalid = Some(format!("request head: {e}"));
+                    return;
+                }
             };
-            self.seq += 1;
-            let target = request.path.unwrap_or("");
-            let (path, query) = target.split_once('?').unwrap_or((target, ""));
-            let query: serde_json::Map<String, Value> = query
-                .split('&')
-                .filter(|p| !p.is_empty())
-                .map(|p| {
-                    let (k, v) = p.split_once('=').unwrap_or((p, ""));
-                    (decode(k), json!(decode(v)))
-                })
-                .collect();
             let length: usize = header(request.headers, "content-length")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0);
             let mut exchange = Exchange::default();
-            let r = &mut exchange.record;
-            r.insert("type".into(), json!("request"));
-            r.insert("conn".into(), json!(conn));
-            r.insert("seq".into(), json!(self.seq));
-            r.insert("method".into(), json!(request.method.unwrap_or("")));
-            r.insert("path".into(), json!(path));
-            r.insert("query".into(), Value::Object(query));
-            r.insert(
+            let mut record = self.line.take().unwrap_or_default();
+            record.insert(
                 "range".into(),
                 header(request.headers, "range").map_or(Value::Null, range),
             );
-            r.insert("command".into(), Value::Null);
-            r.insert("start_mono_ns".into(), json!(self.start));
-            r.insert("wire_in".into(), json!(len + length));
-            let rest = self.head.split_off(len);
+            record.insert("command".into(), Value::Null);
+            record.insert("wire_in".into(), json!(len + length));
+            exchange.record = record;
+            input = &input[(len - before).min(input.len())..];
             self.head.clear();
             self.body_left = length;
             if length == 0 {
                 command(&mut exchange);
-                done.push_back(exchange);
-            } else {
-                self.current = Some(exchange);
             }
-            self.feed(conn, &rest, at, done);
+            pending.push_back(exchange);
         }
+    }
+
+    /// A request whose line was parsed but whose head never completed: its exchange, to be ended with the connection.
+    fn unfinished(&mut self) -> Option<Exchange> {
+        let mut record = self.line.take()?;
+        record.insert("range".into(), Value::Null);
+        record.insert("command".into(), Value::Null);
+        record.insert("wire_in".into(), json!(self.head.len()));
+        record.insert("head_incomplete".into(), json!(true));
+        Some(Exchange {
+            record,
+            body: Vec::new(),
+        })
     }
 }
 
-/// A `POST /v1/commands` body's command kind and id, as the request carried them.
+/// A `POST /v1/commands` body's command kind and id, as the request carried them (null values when it does not
+/// parse: tui_path makes such an attempt OBSERVATION_INVALID).
 fn command(exchange: &mut Exchange) {
     let r = &exchange.record;
     if r.get("method").and_then(Value::as_str) != Some("POST")
@@ -441,76 +628,117 @@ fn command(exchange: &mut Exchange) {
 }
 
 impl Response {
-    /// Host bytes forwarded to the client at `at`. True once the response has ended.
-    fn feed(&mut self, ex: &mut Exchange, log: &Log, conn: u64, input: &[u8], at: i64) -> bool {
-        self.wire += input.len();
-        if self.framing.is_some() {
-            return self.body(ex, log, conn, input, at);
+    /// Host bytes forwarded to the client at `at`: Ok((consumed, ended)); bytes after the response's end are left for
+    /// the next one (pipelining). An interim 1xx head (101 aside) is skipped.
+    fn feed(
+        &mut self,
+        ex: &mut Exchange,
+        log: &Log,
+        conn: u64,
+        input: &[u8],
+        at: i64,
+    ) -> (usize, bool) {
+        let mut used = 0;
+        loop {
+            if self.broken {
+                self.wire += input.len() - used;
+                return (input.len(), false);
+            }
+            if self.framing.is_some() {
+                let (n, ended) = self.body(ex, log, conn, &input[used..], at);
+                self.wire += n;
+                return (used + n, ended);
+            }
+            let before = self.head.len();
+            self.head.extend_from_slice(&input[used..]);
+            let mut headers = [httparse::EMPTY_HEADER; 64];
+            let mut response = httparse::Response::new(&mut headers);
+            let len = match response.parse(&self.head) {
+                Ok(httparse::Status::Complete(len)) => len,
+                Ok(httparse::Status::Partial) => {
+                    self.wire += input.len() - used;
+                    return (input.len(), false);
+                }
+                Err(e) => {
+                    invalid(ex, format!("response head: {e}"));
+                    self.broken = true;
+                    continue;
+                }
+            };
+            let head_bytes = len - before;
+            used += head_bytes;
+            self.wire += head_bytes;
+            let status = response.code.unwrap_or(0);
+            if (100..200).contains(&status) && status != 101 {
+                // An interim response: the final head follows.
+                self.head.clear();
+                continue;
+            }
+            let content_type = header(response.headers, "content-type")
+                .unwrap_or("")
+                .to_owned();
+            let head_only = ex.record.get("method").and_then(Value::as_str) == Some("HEAD");
+            let framing = if head_only || status == 204 || status == 304 {
+                Framing::Empty
+            } else if header(response.headers, "transfer-encoding")
+                .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+            {
+                Framing::Chunked
+            } else if let Some(n) =
+                header(response.headers, "content-length").and_then(|v| v.trim().parse().ok())
+            {
+                Framing::Length(n)
+            } else {
+                Framing::Close
+            };
+            ex.record.insert("status".into(), json!(status));
+            ex.record.insert("headers_mono_ns".into(), json!(at));
+            ex.record.insert("content_type".into(), json!(content_type));
+            if content_type.starts_with("text/event-stream") {
+                self.sse = Some(SseParser::default());
+            }
+            self.keep = content_type.starts_with("application/json");
+            self.framing = Some(framing);
+            self.head.clear();
+            if let Framing::Length(n) = framing {
+                self.left = n;
+            }
+            if framing == Framing::Empty || framing == Framing::Length(0) {
+                return (used, true);
+            }
         }
-        self.head.extend_from_slice(input);
-        let mut headers = [httparse::EMPTY_HEADER; 64];
-        let mut response = httparse::Response::new(&mut headers);
-        let Ok(httparse::Status::Complete(len)) = response.parse(&self.head) else {
-            return false;
-        };
-        let status = response.code.unwrap_or(0);
-        let content_type = header(response.headers, "content-type")
-            .unwrap_or("")
-            .to_owned();
-        let head_only = ex.record.get("method").and_then(Value::as_str) == Some("HEAD");
-        let framing = if head_only || (100..200).contains(&status) || status == 204 || status == 304
-        {
-            Framing::Empty
-        } else if header(response.headers, "transfer-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-        {
-            Framing::Chunked
-        } else if let Some(n) =
-            header(response.headers, "content-length").and_then(|v| v.trim().parse().ok())
-        {
-            Framing::Length(n)
-        } else {
-            Framing::Close
-        };
-        ex.record.insert("status".into(), json!(status));
-        ex.record.insert("headers_mono_ns".into(), json!(at));
-        ex.record.insert("content_type".into(), json!(content_type));
-        if content_type.starts_with("text/event-stream") {
-            self.sse = Some(SseParser::default());
-        }
-        self.keep = content_type.starts_with("application/json");
-        self.framing = Some(framing);
-        if let Framing::Length(n) = framing {
-            self.left = n;
-        }
-        if framing == Framing::Empty || framing == Framing::Length(0) {
-            return true;
-        }
-        let rest = self.head.split_off(len);
-        self.head.clear();
-        self.body(ex, log, conn, &rest, at)
     }
 
-    fn body(&mut self, ex: &mut Exchange, log: &Log, conn: u64, input: &[u8], at: i64) -> bool {
+    /// Body bytes: Ok((consumed, ended)); the decoded bytes are counted as forwarded.
+    fn body(
+        &mut self,
+        ex: &mut Exchange,
+        log: &Log,
+        conn: u64,
+        input: &[u8],
+        at: i64,
+    ) -> (usize, bool) {
         let mut decoded = Vec::new();
-        let ended = match self.framing {
+        let (used, ended) = match self.framing {
             Some(Framing::Length(_)) => {
                 let take = self.left.min(input.len());
                 decoded.extend_from_slice(&input[..take]);
                 self.left -= take;
-                self.left == 0
+                (take, self.left == 0)
             }
-            Some(Framing::Chunked) => {
-                if self.chunked.feed(input, &mut decoded).is_err() {
-                    ex.record.insert("framing_error".into(), json!(true));
+            Some(Framing::Chunked) => match self.chunked.feed(input, &mut decoded) {
+                Ok(n) => (n, self.chunked.done()),
+                Err(e) => {
+                    invalid(ex, format!("chunk framing: {e}"));
+                    self.broken = true;
+                    (input.len(), false)
                 }
-                self.chunked.done
-            }
+            },
             Some(Framing::Close) => {
                 decoded.extend_from_slice(input);
-                false
+                (input.len(), false)
             }
-            Some(Framing::Empty) | None => true,
+            Some(Framing::Empty) | None => (0, true),
         };
         self.bytes += decoded.len();
         if self.keep && self.kept.len() < KEEP_BODY {
@@ -519,19 +747,27 @@ impl Response {
                 .extend_from_slice(&decoded[..decoded.len().min(room)]);
         }
         if let Some(sse) = self.sse.as_mut() {
-            for frame in sse.feed(&decoded).unwrap_or_default() {
-                self.frames += 1;
-                let event: Value = serde_json::from_str(&frame.data).unwrap_or(Value::Null);
-                log.line(&json!({"type": "sse", "conn": conn,
-                                 "seq": frame.id.as_deref().and_then(|i| i.parse::<u64>().ok()),
-                                 "id": frame.id, "mono_ns": at, "data_bytes": frame.data.len(),
-                                 "text_bytes": text_bytes(&event)}));
+            match sse.feed(&decoded) {
+                Ok(frames) => {
+                    for frame in frames {
+                        self.frames += 1;
+                        let event: Value = serde_json::from_str(&frame.data).unwrap_or(Value::Null);
+                        log.line(&json!({"type": "sse", "conn": conn,
+                                         "seq": frame.id.as_deref().and_then(|i| i.parse::<u64>().ok()),
+                                         "id": frame.id, "mono_ns": at, "data_bytes": frame.data.len(),
+                                         "text_bytes": text_bytes(&event)}));
+                    }
+                }
+                Err(e) => {
+                    invalid(ex, format!("event stream: {e}"));
+                    self.sse = None;
+                }
             }
         }
-        ended
+        (used, ended)
     }
 
-    /// Complete the record: the end, how it ended, the counts.
+    /// Complete the record: the end, how it ended, the body's state, the counts.
     fn close(&self, ex: &mut Exchange, end: i64, ended_by: &str) {
         let items = if self.keep {
             serde_json::from_slice::<Value>(&self.kept)
@@ -540,21 +776,69 @@ impl Response {
         } else {
             None
         };
+        let state = match ended_by {
+            "body" => "complete",
+            "client_close" => "cancelled",
+            _ => "truncated",
+        };
         let r = &mut ex.record;
         r.insert("end_mono_ns".into(), json!(end));
         r.insert("ended_by".into(), json!(ended_by));
+        r.insert("body_state".into(), json!(state));
         r.insert("bytes".into(), json!(self.bytes));
         r.insert("wire_out".into(), json!(self.wire));
         r.insert("frames".into(), json!(self.frames));
         r.insert("items".into(), json!(items));
+        r.insert("trailers".into(), json!(self.chunked.trailers));
         r.entry("status").or_insert(Value::Null);
         r.entry("headers_mono_ns").or_insert(Value::Null);
         r.entry("content_type").or_insert(Value::Null);
     }
 }
 
+/// An exchange whose facts cannot be read, and why (the first reason kept).
+fn invalid(ex: &mut Exchange, why: String) {
+    ex.record.entry("invalid").or_insert(json!(why));
+}
+
+/// One direction's bytes read and not yet written.
+#[derive(Debug, Default)]
+struct Pipe {
+    pending: Vec<u8>,
+    /// End of file read from the source (its half close or full close), when.
+    eof: Option<i64>,
+    /// The destination's write side was shut after the source's end of file was passed on.
+    shut: bool,
+}
+
+fn readable(fd: &UnixStream, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
+    match (&*fd).read(buf) {
+        Ok(n) => Ok(Some(n)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::Interrupted =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn writable(fd: &UnixStream, bytes: &[u8]) -> std::io::Result<usize> {
+    match (&*fd).write(bytes) {
+        Ok(n) => Ok(n),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::Interrupted =>
+        {
+            Ok(0)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 impl Relay {
-    fn run(self, client: &UnixStream, upstream: &Path) {
+    fn run(self, client: UnixStream, upstream: &Path) {
         let host = match UnixStream::connect(upstream) {
             Ok(host) => host,
             Err(e) => {
@@ -568,69 +852,17 @@ impl Relay {
         let mut requests = Requests::default();
         let mut pending: VecDeque<Exchange> = VecDeque::new();
         let mut response = Response::default();
-        let mut client_reads = true;
-        let mut buf = vec![0u8; 1 << 16];
-        let ended_by = loop {
-            if self.stop.load(Ordering::SeqCst) {
-                break "proxy_stop";
+        let ended_by = match (client.set_nonblocking(true), host.set_nonblocking(true)) {
+            (Ok(()), Ok(())) => {
+                self.relay(&client, &host, &mut requests, &mut pending, &mut response)
             }
-            let (host_rev, client_rev) = {
-                let mut fds = [
-                    rustix::event::PollFd::new(&host, rustix::event::PollFlags::IN),
-                    rustix::event::PollFd::new(client, rustix::event::PollFlags::IN),
-                ];
-                let n = if client_reads { 2 } else { 1 };
-                match rustix::event::poll(&mut fds[..n], Some(&TICK)) {
-                    Ok(0) | Err(rustix::io::Errno::INTR) => continue,
-                    Ok(_) => {}
-                    Err(_) => break "proxy_stop",
-                }
-                let client_rev = if client_reads {
-                    fds[1].revents()
-                } else {
-                    rustix::event::PollFlags::empty()
-                };
-                (fds[0].revents(), client_rev)
-            };
-            if !client_rev.is_empty() {
-                match (&*client).read(&mut buf) {
-                    Ok(0) | Err(_) => {
-                        // A full close abandons what is in flight; a half close still reads the response.
-                        if client_rev.contains(rustix::event::PollFlags::HUP) {
-                            break "client_close";
-                        }
-                        client_reads = false;
-                        let _ = host.shutdown(std::net::Shutdown::Write);
-                    }
-                    Ok(n) => {
-                        requests.feed(self.conn, &buf[..n], parts::mono_ns(), &mut pending);
-                        if (&host).write_all(&buf[..n]).is_err() {
-                            break "host_close";
-                        }
-                    }
-                }
-            }
-            if !host_rev.is_empty() {
-                match (&host).read(&mut buf) {
-                    Ok(0) | Err(_) => {
-                        // A response framed by the close ends here.
-                        if response.framing == Some(Framing::Close)
-                            && let Some(mut ex) = pending.pop_front()
-                        {
-                            response.close(&mut ex, parts::mono_ns(), "body");
-                            self.done(ex);
-                        }
-                        break "host_close";
-                    }
-                    Ok(n) => {
-                        if (&*client).write_all(&buf[..n]).is_err() {
-                            break "client_close";
-                        }
-                        let at = parts::mono_ns();
-                        self.forwarded(&mut pending, &mut response, &buf[..n], at);
-                    }
-                }
-            }
+            _ => "proxy_stop",
+        };
+        // Both sides ended without completing a response: the host closed first.
+        let ended_by = if ended_by == "ended" {
+            "host_close"
+        } else {
+            ended_by
         };
         // What is still in flight ends at the close.
         let end = parts::mono_ns();
@@ -638,35 +870,181 @@ impl Relay {
             response.close(&mut ex, end, ended_by);
             self.done(ex);
         }
-        for mut ex in pending.into_iter().chain(requests.current.take()) {
+        for mut ex in pending.into_iter().chain(requests.unfinished()) {
             Response::default().close(&mut ex, end, ended_by);
             self.done(ex);
         }
+        if let Some(why) = requests.invalid {
+            self.log.line(
+                &json!({"type": "stray", "conn": self.conn, "side": "client", "why": why,
+                                  "mono_ns": end}),
+            );
+        }
     }
 
-    /// Host bytes forwarded at `at` feed the response of the oldest pending request; a response that ended is
-    /// recorded (one response per connection read: the client asks `Connection: close`).
+    /// Relay until both sides ended, the client closed, the host closed under an upload, or the stop; how it ended.
+    fn relay(
+        &self,
+        client: &UnixStream,
+        host: &UnixStream,
+        requests: &mut Requests,
+        pending: &mut VecDeque<Exchange>,
+        response: &mut Response,
+    ) -> &'static str {
+        use rustix::event::PollFlags as P;
+        let mut up = Pipe::default();
+        let mut down = Pipe::default();
+        let mut buf = vec![0u8; 1 << 16];
+        let ended_by = loop {
+            if self.stop.load(Ordering::SeqCst) {
+                break "proxy_stop";
+            }
+            if up.shut && down.shut {
+                break "ended";
+            }
+            let mut client_events = P::empty();
+            if up.eof.is_none() && up.pending.len() < PENDING_MAX {
+                client_events |= P::IN;
+            }
+            if !down.pending.is_empty() {
+                client_events |= P::OUT;
+            }
+            let mut host_events = P::empty();
+            if down.eof.is_none() && down.pending.len() < PENDING_MAX {
+                host_events |= P::IN;
+            }
+            if !up.pending.is_empty() {
+                host_events |= P::OUT;
+            }
+            // A side is polled only for what the relay waits for: a hang-up is reported whatever the events, so a
+            // side with nothing to wait for would wake the poll at once. After the client's end of file its full
+            // close is waited for (a hang-up) until the proxy shut the client's write side.
+            let want_client = !client_events.is_empty() || (up.eof.is_some() && !down.shut);
+            let want_host = !host_events.is_empty();
+            let (client_rev, host_rev) = {
+                let mut fds = Vec::with_capacity(2);
+                if want_client {
+                    fds.push(rustix::event::PollFd::new(client, client_events));
+                }
+                if want_host {
+                    fds.push(rustix::event::PollFd::new(host, host_events));
+                }
+                match rustix::event::poll(&mut fds, Some(&TICK)) {
+                    Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                    Ok(_) => {}
+                    Err(_) => break "proxy_stop",
+                }
+                let mut revents = fds.iter().map(rustix::event::PollFd::revents);
+                let client_rev = if want_client {
+                    revents.next().unwrap_or(P::empty())
+                } else {
+                    P::empty()
+                };
+                (client_rev, revents.next().unwrap_or(P::empty()))
+            };
+            // The client: its bytes, its end of file, its full close.
+            if up.eof.is_none() && client_rev.intersects(P::IN | P::HUP | P::ERR) {
+                match readable(client, &mut buf) {
+                    Ok(Some(0)) => up.eof = Some(parts::mono_ns()),
+                    Ok(Some(n)) => {
+                        requests.feed(self, &buf[..n], parts::mono_ns(), pending);
+                        up.pending.extend_from_slice(&buf[..n]);
+                    }
+                    Ok(None) => {}
+                    Err(_) => break "client_close",
+                }
+            }
+            // HUP before the proxy shut the client's write side: the client closed both directions (a half close
+            // alone is an end of file); what is in flight is abandoned.
+            if client_rev.intersects(P::HUP | P::ERR) && up.eof.is_some() && !down.shut {
+                break "client_close";
+            }
+            if !down.pending.is_empty() && client_rev.contains(P::OUT) {
+                match writable(client, &down.pending) {
+                    Ok(n) => {
+                        let at = parts::mono_ns();
+                        let sent: Vec<u8> = down.pending.drain(..n).collect();
+                        self.forwarded(pending, response, &sent, at);
+                    }
+                    Err(_) => break "client_close",
+                }
+            }
+            // The host: its bytes, its end of file.
+            if down.eof.is_none() && host_rev.intersects(P::IN | P::HUP | P::ERR) {
+                match readable(host, &mut buf) {
+                    Ok(Some(0)) => down.eof = Some(parts::mono_ns()),
+                    Ok(Some(n)) => down.pending.extend_from_slice(&buf[..n]),
+                    Ok(None) => {}
+                    Err(_) => break "host_close",
+                }
+            }
+            if !up.pending.is_empty() && host_rev.contains(P::OUT) {
+                match writable(host, &up.pending) {
+                    Ok(n) => {
+                        up.pending.drain(..n);
+                    }
+                    Err(_) => break "host_close",
+                }
+            }
+            if !up.pending.is_empty() && host_rev.intersects(P::ERR) {
+                break "host_close";
+            }
+            // An end of file is passed on once its direction's bytes are written.
+            if up.eof.is_some() && up.pending.is_empty() && !up.shut {
+                let _ = host.shutdown(std::net::Shutdown::Write);
+                up.shut = true;
+            }
+            if down.eof.is_some() && down.pending.is_empty() && !down.shut {
+                // A response framed by the close ends here.
+                if response.framing == Some(Framing::Close)
+                    && let Some(mut ex) = pending.pop_front()
+                {
+                    response.close(&mut ex, parts::mono_ns(), "body");
+                    self.done(ex);
+                    *response = Response::default();
+                }
+                let _ = client.shutdown(std::net::Shutdown::Write);
+                down.shut = true;
+            }
+        };
+        self.log.line(
+            &json!({"type": "connection", "conn": self.conn, "ended_by": ended_by,
+                              "client_eof_mono_ns": up.eof, "host_eof_mono_ns": down.eof,
+                              "mono_ns": parts::mono_ns()}),
+        );
+        ended_by
+    }
+
+    /// Host bytes forwarded at `at` feed the responses of the pending requests in order: each consumes its framed
+    /// bytes, the rest starts the next (R-110); bytes with no request waiting are logged as stray.
     fn forwarded(
         &self,
         pending: &mut VecDeque<Exchange>,
         response: &mut Response,
-        bytes: &[u8],
+        mut bytes: &[u8],
         at: i64,
     ) {
-        let Some(ex) = pending.front_mut() else {
-            return;
-        };
-        if response.feed(ex, &self.log, self.conn, bytes, at)
-            && let Some(mut ex) = pending.pop_front()
-        {
-            response.close(&mut ex, at, "body");
-            self.done(ex);
-            *response = Response::default();
+        while !bytes.is_empty() {
+            let Some(ex) = pending.front_mut() else {
+                self.log
+                    .line(&json!({"type": "stray", "conn": self.conn, "side": "host",
+                                      "bytes": bytes.len(), "mono_ns": at}));
+                return;
+            };
+            let (used, ended) = response.feed(ex, &self.log, self.conn, bytes, at);
+            bytes = &bytes[used..];
+            if ended && let Some(mut ex) = pending.pop_front() {
+                response.close(&mut ex, at, "body");
+                self.done(ex);
+                *response = Response::default();
+            } else if !ended {
+                return;
+            }
         }
     }
 
     fn done(&self, ex: Exchange) {
-        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.counts.ended.fetch_add(1, Ordering::SeqCst);
         self.log.line(&Value::Object(ex.record));
     }
 }
@@ -674,6 +1052,35 @@ impl Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dechunk_all(pieces: &[&[u8]]) -> (Vec<u8>, usize, bool, bool) {
+        let mut d = Dechunk::default();
+        let mut out = Vec::new();
+        let mut used = 0;
+        for piece in pieces {
+            used += d.feed(piece, &mut out).unwrap();
+        }
+        (out, used, d.done(), d.trailers)
+    }
+
+    /// R-111: data inside an unfinished chunk is delivered as it arrives; a trailer section ends the body and is not
+    /// body; bytes after the end are not consumed (the next response's).
+    #[test]
+    fn t10s2b_dechunk_counts_bytes_as_they_pass_and_trailers_are_not_body() {
+        let (out, used, done, _) = dechunk_all(&[b"1000\r\n", &[b'a'; 1000]]);
+        assert_eq!((out.len(), used, done), (1000, 1006, false));
+        let wire = b"3\r\nxyz\r\n0\r\nX-Count: 3\r\n\r\nHTTP/1.1";
+        let (out, used, done, trailers) = dechunk_all(&[wire]);
+        assert_eq!(out, b"xyz");
+        assert_eq!(used, wire.len() - b"HTTP/1.1".len());
+        assert!(done && trailers);
+        let split: Vec<&[u8]> = wire[..wire.len() - 8].chunks(1).collect();
+        let (out, used, done, _) = dechunk_all(&split);
+        assert_eq!(
+            (out.as_slice(), used, done),
+            (&b"xyz"[..], wire.len() - 8, true)
+        );
+    }
 
     /// R-201: a failed exchange leaves no side socket behind.
     #[test]
