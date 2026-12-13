@@ -184,17 +184,33 @@ pub fn proc_read<T>(
 }
 
 /// The real uid of `pid` (started at `start`) from `/proc/<pid>/status` (readable for any process), through
-/// [`proc_read`]; `None` when it has gone.
-fn real_uid(pid: u32, start: u64) -> Result<Option<String>, String> {
-    let Some(status) = proc_read(&Procfs, pid, start, "status", Procfs.read(pid, "status"))? else {
+/// [`proc_read`], parsed strictly from raw OS bytes as an ASCII decimal `u32` (no lossy UTF-8 conversion on the
+/// ownership decision path); `None` when it has gone.
+fn real_uid_by(reads: &impl Reads, pid: u32, start: u64) -> Result<Option<u32>, String> {
+    let Some(status) = proc_read(reads, pid, start, "status", reads.read(pid, "status"))? else {
         return Ok(None);
     };
-    String::from_utf8_lossy(&status)
-        .lines()
-        .find_map(|line| line.strip_prefix("Uid:"))
-        .and_then(|ids| ids.split_whitespace().next())
-        .map(|uid| Some(uid.to_owned()))
-        .ok_or_else(|| format!("process_observation: /proc/{pid}/status has no Uid line"))
+    status
+        .split(|b| *b == b'\n')
+        .find_map(|line| line.strip_prefix(b"Uid:"))
+        .and_then(|ids| {
+            ids.split(u8::is_ascii_whitespace)
+                .find(|tok| !tok.is_empty())
+        })
+        .and_then(|uid| {
+            uid.iter().try_fold(0u32, |acc, &b| {
+                b.is_ascii_digit()
+                    .then(|| acc.checked_mul(10)?.checked_add(u32::from(b - b'0')))
+                    .flatten()
+            })
+        })
+        .map(Some)
+        .ok_or_else(|| format!("process_observation: /proc/{pid}/status has no valid Uid line"))
+}
+
+/// [`real_uid_by`] of the kernel's `/proc`.
+fn real_uid(pid: u32, start: u64) -> Result<Option<u32>, String> {
+    real_uid_by(&Procfs, pid, start)
 }
 
 /// Whether `pid` (started at `start`), one of whose `/proc` reads was refused, may be one of this test's turns'
@@ -215,7 +231,8 @@ pub fn may_be_ours(pid: u32, start: u64) -> Result<bool, String> {
 }
 
 /// `root` and every process descending from it, from one scan of /proc.
-pub fn tree(root: u32) -> Vec<u32> {
+#[cfg(test)]
+fn tree(root: u32) -> Vec<u32> {
     family_by(&Procfs, root)
         .0
         .into_iter()
@@ -387,8 +404,8 @@ fn resolved(image: Mapped) -> Mapped {
     }
 }
 
-/// The names of an environment and, for the two claude switches only, whether the value is `1`.
-type EnvironFacts = (Vec<String>, BTreeMap<&'static str, bool>);
+/// The raw OS-byte names of an environment and, for the two claude switches only, whether the value is `1`.
+type EnvironFacts = (Vec<Vec<u8>>, BTreeMap<&'static str, bool>);
 
 /// The names (and, for the two claude switches only, whether the value is `1`) of `pid`'s environment, by `reads`
 /// through [`proc_read`]. Its content is required: an empty environment of a process still running is a problem, never
@@ -415,13 +432,12 @@ fn environ_by(reads: &impl Reads, pid: u32, start: u64) -> Result<Option<Environ
             Some(i) => (&entry[..i], &entry[i + 1..]),
             None => (entry, &b""[..]),
         };
-        let name = String::from_utf8_lossy(name).into_owned();
         for switch in ["DISABLE_AUTOUPDATER", "DISABLE_UPDATES"] {
-            if name == switch {
+            if name == switch.as_bytes() {
                 switches.insert(switch, value == b"1");
             }
         }
-        names.push(name);
+        names.push(name.to_vec());
     }
     Ok(Some((names, switches)))
 }
@@ -534,12 +550,16 @@ impl Observation {
                         let both = switches.len() == 2 && switches.values().all(|v| *v);
                         self.switches = Some(self.switches.unwrap_or(true) && both);
                     }
-                    if agent == "pi" && names.iter().any(|n| n == "PI_MANAGED_INSTALL_ROOT") {
+                    if agent == "pi"
+                        && names
+                            .iter()
+                            .any(|n| n.as_slice() == b"PI_MANAGED_INSTALL_ROOT")
+                    {
                         self.managed_root_seen = true;
                     }
                     let node_env = names
                         .iter()
-                        .any(|n| n == "NODE_OPTIONS" || n == "NODE_PATH");
+                        .any(|n| n.as_slice() == b"NODE_OPTIONS" || n.as_slice() == b"NODE_PATH");
                     self.node_env = Some(self.node_env.unwrap_or(false) || node_env);
                 }
             }
@@ -727,12 +747,13 @@ impl Observation {
         node: &Path,
         gate: &GateFacts,
     ) -> Result<Proof, String> {
+        use std::os::unix::ffi::OsStrExt as _;
         let Some(identity) = &self.identity else {
             return Err("no identity sample".to_owned());
         };
         let argv1 = identity
             .field(1)
-            .map(|a| PathBuf::from(String::from_utf8_lossy(a).into_owned()));
+            .map(|a| PathBuf::from(std::ffi::OsStr::from_bytes(a)));
         let seen = format!("exe {} argv[1] {:?}", identity.exe.display(), argv1);
         if agent != "pi" {
             return if identity.exe == implementation {
@@ -3384,5 +3405,54 @@ pub(super) mod tests {
                 "{label}: raw-0xFF path must not alias U+FFFD root"
             );
         }
+    }
+
+    /// Audit (2) / DC-LOW21-OWN-FRAME O1 (observe.rs:192): `real_uid_by` enters the `may_be_ours` ownership decision;
+    /// it parses `/proc/<pid>/status` strictly from raw OS bytes as an ASCII decimal `u32` (never via
+    /// `String::from_utf8_lossy`), tolerating non-UTF-8 bytes in `Name:` while rejecting non-numeric or lossy `Uid:`
+    /// values.
+    #[test]
+    fn s2d1_low22_real_uid_parses_raw_status_bytes_without_lossy_conversion() {
+        let me = std::process::id();
+        let start = stat_read(me).unwrap().unwrap().start;
+        assert_eq!(
+            real_uid_by(
+                &Faulty::bytes(
+                    me,
+                    "status",
+                    b"Name:\tw\xffr\nUid:\t1000\t1000\t1000\t1000\n"
+                ),
+                me,
+                start
+            ),
+            Ok(Some(1000))
+        );
+        assert_eq!(
+            real_uid_by(
+                &Faulty::bytes(
+                    me,
+                    "status",
+                    b"Name:\tUid:\t0\nUid:\t2042\t2042\t2042\t2042\n"
+                ),
+                me,
+                start
+            ),
+            Ok(Some(2042))
+        );
+        for bad in [
+            &b"Name:\tx\nUid:\t1000\xff\t1000\t1000\t1000\n"[..],
+            &b"Name:\tx\nUid:\t1000\xef\xbf\xbd\t1000\t1000\t1000\n"[..],
+            &b"Name:\tx\nUid:\t\n"[..],
+            &b"Name:\tx\n"[..],
+        ] {
+            let got = real_uid_by(&Faulty::bytes(me, "status", bad), me, start);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|p| p.contains(&format!("/proc/{me}/status"))),
+                "{bad:?}: {got:?}"
+            );
+        }
+        assert!(real_uid(me, start).unwrap().is_some());
+        assert_eq!(may_be_ours(me, start), Ok(true));
     }
 }
