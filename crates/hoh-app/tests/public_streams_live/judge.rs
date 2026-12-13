@@ -188,16 +188,18 @@ fn summaries_hold<'a>(
             .iter()
             .filter(|p| p.native_stream == s.native_stream)
             .collect();
+        // DC-T05-TOOLSTREAM BR-12.5: the table and the guard judge a B' block's frame by its verdict.
+        let log = native::Log::with_parts(family, raw(s), &stream);
         // Every frame is unsupported without a grant: no guard ran.
         let guard = if activity == "public_stream_unsupported" {
             Default::default()
         } else {
-            match native::guard_of(family_id, raw(s)) {
+            match log.guard_of(family_id, raw(s)) {
                 Ok(guard) => guard,
                 Err(e) => return why(e),
             }
         };
-        let counted = native::Log::new(family, raw(s)).counted(activity, kind, &stream, &guard);
+        let counted = log.counted(activity, kind, &stream, &guard);
         if counted.last().copied() != s.received_offset {
             return why(format!(
                 "is not at the last counted frame of its kind ({:?})",
@@ -244,19 +246,80 @@ pub fn judged_family<'a>(stream: &'a str, granted: &'a [&'a str]) -> &'a str {
         .unwrap_or(stream)
 }
 
-/// As [`parts_locate_frames`], each part judged under the family `granted` names for its native stream (DC-S2C-HELD).
+/// The family id of the App Server family whose reduced command output the product re-reads (DC-T05-TOOLSTREAM).
+const REREAD_FAMILY: &str = "codex-app-server-v2";
+
+/// DC-T05-TOOLSTREAM BR-12.3, BR-12.5: the B' parts of an attempt's parts and their blocks' verdicts. A part is judged
+/// here only when its native stream's family under the grant is [`REREAD_FAMILY`] and its own fields may make it a B'
+/// part ([`reread::candidate`]); each raw log is read once, its table built with the parts of its native stream
+/// ([`native::Log::with_parts`]).
+struct Rereads<'p, 'a> {
+    parts: &'p [Part],
+    granted: &'p [&'p str],
+    logs: Vec<(&'p str, &'a [u8], native::Log)>,
+}
+
+impl<'p, 'a> Rereads<'p, 'a> {
+    fn new(parts: &'p [Part], granted: &'p [&'p str]) -> Self {
+        Rereads {
+            parts,
+            granted,
+            logs: Vec::new(),
+        }
+    }
+    /// The verdict of `p`'s block when `p` is a B' part of the raw log `raw`; `None` for every other part, which the
+    /// existing rules judge as before (BR-12.2: never a fallback).
+    fn verdict(&mut self, p: &'p Part, raw: &'a [u8]) -> Option<Result<&reread::Verified, &str>> {
+        if judged_family(&p.native_stream, self.granted) != REREAD_FAMILY {
+            return None;
+        }
+        reread::candidate(p)?;
+        let stream = p.native_stream.as_str();
+        let at = match self
+            .logs
+            .iter()
+            .position(|(s, r, _)| *s == stream && std::ptr::eq(*r, raw))
+        {
+            Some(at) => at,
+            None => {
+                let parts: Vec<&Part> = self
+                    .parts
+                    .iter()
+                    .filter(|q| q.native_stream == stream)
+                    .collect();
+                let log = native::Log::with_parts(native::Family::CodexHeld, raw, &parts);
+                self.logs.push((stream, raw, log));
+                self.logs.len() - 1
+            }
+        };
+        self.logs[at].2.reread.verdict(p)
+    }
+}
+
+/// As [`parts_locate_frames`], each part judged under the family `granted` names for its native stream (DC-S2C-HELD);
+/// a B' part only by its block's verdict (DC-T05-TOOLSTREAM BR-12.5).
 pub fn parts_locate_frames_by<'a>(
     parts: &[Part],
     granted: &[&str],
     raw: impl Fn(&Part) -> &'a [u8],
 ) -> Result<(), String> {
+    let mut rereads = Rereads::new(parts, granted);
     for p in parts {
         // Terminal gaps are created by persistence, with no received native frame.
         if p.received_offset.is_none() && p.kind == "public.gap" {
             continue;
         }
-        let located = native::Family::of(judged_family(&p.native_stream, granted))
-            .is_some_and(|family| native::Log::new(family, raw(p)).identity_holds(p));
+        let located = match rereads.verdict(p, raw(p)) {
+            Some(Ok(_)) => true,
+            Some(Err(why)) => {
+                return Err(format!(
+                    "frame_identity: {} {} item {} at {:?} is a B' part whose block fails BR-12.4: {why}",
+                    p.kind, p.seq, p.native_item_id, p.received_offset
+                ));
+            }
+            None => native::Family::of(judged_family(&p.native_stream, granted))
+                .is_some_and(|family| native::Log::new(family, raw(p)).identity_holds(p)),
+        };
         if !located {
             return Err(format!(
                 "frame_identity: {} {} item {} at {:?} has no matching parsed native identity",
@@ -381,6 +444,7 @@ pub fn markers_hold_by<'a>(
     files: &[(&str, &str)],
 ) -> Result<(), String> {
     marker_origins_hold_by(parts, granted, &raw, reply, files)?;
+    let mut rereads = Rereads::new(parts, granted);
     let mut assistant: Vec<&Part> = parts
         .iter()
         .filter(|p| p.kind == "public.message" && p.speaker.as_deref() == Some("assistant"))
@@ -413,6 +477,11 @@ pub fn markers_hold_by<'a>(
                         && start.block_id == done.block_id
                         && start.text.contains(*file)
                 })
+                // DC-T05-TOOLSTREAM BR-12.5 (AC-027-06): a B' part reads its file only when its block passed BR-12.4
+                // as a success with no withheld entry.
+                && rereads
+                    .verdict(done, raw(done))
+                    .is_none_or(|block| block.is_ok_and(reread::Verified::reads_file))
         });
         if !read {
             return Err(format!(
@@ -423,10 +492,13 @@ pub fn markers_hold_by<'a>(
     Ok(())
 }
 
-/// A marker already committed is a pre-F fact even when later agent output is unavailable.
+/// A marker already committed is a pre-F fact even when later agent output is unavailable. A part is judged under its
+/// own native stream's family (`Family::of`); a B' part only by its block's verdict under the grant
+/// (DC-T05-TOOLSTREAM BR-12.5): its marker is carried iff its block passed BR-12.4 and the marker lies in its verified
+/// text.
 pub fn marker_origins_hold_by<'a>(
     parts: &[Part],
-    _granted: &[&str],
+    granted: &[&str],
     raw: impl Fn(&Part) -> &'a [u8],
     reply: &str,
     files: &[(&str, &str)],
@@ -434,10 +506,14 @@ pub fn marker_origins_hold_by<'a>(
     let all: Vec<&str> = std::iter::once(reply)
         .chain(files.iter().map(|(_, m)| *m))
         .collect();
+    let mut rereads = Rereads::new(parts, granted);
     for p in parts {
         for marker in all.iter().filter(|m| p.text.contains(**m)) {
-            let carried = native::Family::of(&p.native_stream)
-                .is_some_and(|family| native::Log::new(family, raw(p)).carries_text(p, marker));
+            let carried = match rereads.verdict(p, raw(p)) {
+                Some(block) => block.is_ok_and(|block| block.carries(p, marker)),
+                None => native::Family::of(&p.native_stream)
+                    .is_some_and(|family| native::Log::new(family, raw(p)).carries_text(p, marker)),
+            };
             if !carried {
                 return Err(format!(
                     "marker_invented: {marker} in {} {} is not in its raw frame",
@@ -506,10 +582,13 @@ pub fn native_end_in(granted: &[&str], part: &Part, raw: &[u8]) -> bool {
     native::Family::of(judged_family(&part.native_stream, granted))
         .is_some_and(|family| native::Log::new(family, raw).ended(part))
 }
-/// BR-12.5 (slice D red): [`native_end_in`] judged together with the attempt's `parts`. Until the B' branch lands it
-/// is [`native_end_in`].
-pub fn native_end_by(_parts: &[Part], granted: &[&str], part: &Part, raw: &[u8]) -> bool {
-    native_end_in(granted, part, raw)
+/// [`native_end_in`] judged together with the attempt's `parts` (DC-T05-TOOLSTREAM BR-12.5): a B' part ends iff its
+/// block passed BR-12.4; every other part as [`native_end_in`] judges it.
+pub fn native_end_by(parts: &[Part], granted: &[&str], part: &Part, raw: &[u8]) -> bool {
+    match Rereads::new(parts, granted).verdict(part, raw) {
+        Some(block) => block.is_ok(),
+        None => native_end_in(granted, part, raw),
+    }
 }
 
 /// Mapped usage is checked field for field against the parsed raw numbers. The same closed table supplies
