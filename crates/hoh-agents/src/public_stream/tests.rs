@@ -121,6 +121,16 @@ fn test_011_05_hidden_fields_and_tool_credentials_never_cross_public_boundary() 
 }
 #[tokio::test]
 async fn test_011_05_queue_accounts_for_inflight_body_and_marks_only_actual_backpressure() {
+    accounts_the_blocked_interval(std::time::Duration::ZERO).await;
+}
+/// FLAKE-59: the runtime thread descheduled after the spawn, before the blocked send's first poll (modelled by a
+/// blocking stall). The interval the test holds the reservation is timed from the registered block, so the stall
+/// cannot shorten what the accounting must cover.
+#[tokio::test]
+async fn test_011_05_flake59_a_stall_before_the_block_registers_does_not_shorten_the_interval() {
+    accounts_the_blocked_interval(std::time::Duration::from_millis(25)).await;
+}
+async fn accounts_the_blocked_interval(stall: std::time::Duration) {
     let (sender, mut receiver) = channel(Mode::Claude, &admission(Mode::Claude, "2.1.318"));
     let mut n = admitted(Mode::Claude, "2.1.318");
     let mut part=n.feed(&json!({"type":"assistant","uuid":"q","message":{"id":"q","content":[{"type":"text","text":"q"}]}}),0).remove(0);
@@ -131,17 +141,29 @@ async fn test_011_05_queue_accounts_for_inflight_body_and_marks_only_actual_back
     let second = receiver.recv().await.unwrap();
     let publishing = sender.clone();
     let blocked = tokio::spawn(async move { publishing.send(part).await });
+    std::thread::sleep(stall);
+    let bound = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !sender.backpressure().snapshot().1 {
+        assert!(
+            std::time::Instant::now() < bound,
+            "the third send never blocked"
+        );
+        tokio::task::yield_now().await;
+    }
+    let registered = std::time::Instant::now();
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     assert!(
         !blocked.is_finished(),
         "in-flight bodies still hold the 1 MiB reservation"
     );
     assert!(sender.backpressure().snapshot().1);
+    let held = registered.elapsed();
     drop(first);
     blocked.await.unwrap().unwrap();
     let delay = sender.backpressure().snapshot();
     assert!(!delay.1);
     assert!(delay.0 >= std::time::Duration::from_millis(20));
+    assert!(delay.0 >= held, "{:?} < {held:?}", delay.0);
     drop(second);
 }
 #[test]
