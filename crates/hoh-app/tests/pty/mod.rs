@@ -406,8 +406,15 @@ impl Pty {
     }
 
     /// [`Pty::send_and_wait_until_read`] for the program in the terminal's foreground ([`foreground_child`]),
-    /// signalled by its pid and start time: for a caller that holds no [`Hoh`] (T06S4-F8-L1).
-    fn send_and_wait_until_read_by_foreground(&mut self, bytes: &[u8], timeout: Duration) -> R {
+    /// signalled by its pid and start time: for a caller that holds no [`Hoh`] (T06S4-F8-L1). Returns the read point:
+    /// the output's length taken while the program is stopped with `bytes` queued and all it wrote before is drained
+    /// ([`Pty::drained`]), so every byte after it was written once the program had resumed to read them (LOW21-R-104).
+    /// Bytes still queued at `timeout` after it resumed are [`ScrollStepError::NotRead`] (LOW21-R-105).
+    fn send_and_wait_until_read_by_foreground(
+        &mut self,
+        bytes: &[u8],
+        timeout: Duration,
+    ) -> R<usize> {
         use rustix::process::Signal;
         let (pid, start) = foreground_child(self)?;
         if !hoh_agents::identity::signal_if_same(pid, &start, Signal::STOP)? {
@@ -416,16 +423,26 @@ impl Pty {
         let continued = (|| {
             wait_for_pid_state(pid, 'T', timeout)?;
             self.send(bytes)?;
-            self.wait_for_queued(u64::try_from(bytes.len())?, timeout)
+            self.wait_for_queued(u64::try_from(bytes.len())?, timeout)?;
+            self.drained(timeout)?;
+            Ok::<usize, Box<dyn std::error::Error>>(self.output().len())
         })();
         let resumed = hoh_agents::identity::signal_if_same(pid, &start, Signal::CONT);
-        continued?;
+        let read_at = continued?;
         if !resumed? {
             return Err(
                 format!("the terminal's foreground program {pid} ended while stopped").into(),
             );
         }
-        self.wait_for_queued(0, timeout)
+        if self.wait_for_queued(0, timeout).is_err() {
+            let slave = self.slave.as_ref().ok_or("the PTY is closed")?;
+            return Err(Box::new(ScrollStepError::NotRead {
+                key: bytes.to_vec(),
+                queued: rustix::io::ioctl_fionread(slave)?,
+                timeout,
+            }));
+        }
+        Ok(read_at)
     }
 
     /// Type `bytes` as the user would.
@@ -1142,12 +1159,15 @@ impl std::fmt::Display for ScrollStepError {
 
 impl std::error::Error for ScrollStepError {}
 
-/// Send one scroll key (`key`) and wait for the rendered screen to change from `prev`, or—when
-/// clamped at the boundary—for a complete frame (`SHOW_CURSOR`) after the key was read to settle
-/// unchanged for 150 ms. Returns `(screen, changed)`. The key is proven read by the foreground
-/// program ([`foreground_child`], stopped while it is typed, then seen gone from the input queue),
-/// and only a frame whose end arrives after that read point counts (T06S4-F8-L1). No such frame
-/// within `timeout` is an error, never "unchanged". Never breaks prematurely on a fixed sleep.
+/// Send one scroll key (`key`) and answer from the first complete frame drawn after the key was read: `(screen,
+/// true)` when that frame's screen differs from `prev`, `(screen, false)` when the last complete frame still equals
+/// `prev` 150 ms after the first one was seen (clamped at the boundary). The key is proven read by the foreground
+/// program ([`foreground_child`], stopped while it is typed, then seen gone from the input queue), and only a frame
+/// whose end (`SHOW_CURSOR`) comes after the read point counts, on both answers: the screen is judged up to that end,
+/// never from a half-drawn frame (T06S4-F8-L1, LOW21-R-104). A key not read within `timeout` is
+/// [`ScrollStepError::NotRead`]; no complete frame after the read within `timeout` is [`ScrollStepError::NoFrame`],
+/// never "unchanged". Never breaks prematurely on a fixed sleep. A frame the program was in the middle of writing
+/// when it was stopped, and ends once resumed, counts as after the read point; the 150 ms settle covers "unchanged".
 pub fn scroll_step_checked(
     pty: &mut Pty,
     rows: u16,
@@ -1159,29 +1179,29 @@ pub fn scroll_step_checked(
 ) -> R<(String, bool)> {
     check()?;
     let end = Instant::now() + timeout;
-    pty.send_and_wait_until_read_by_foreground(key, timeout)?;
-    let read_at = pty.output().len();
+    let read_at = pty.send_and_wait_until_read_by_foreground(key, timeout)?;
     let mut frame_seen_at: Option<Instant> = None;
     loop {
         check()?;
         let out = pty.output();
-        let screen = snapshot(&out, rows, cols)?;
-        if screen != prev {
-            check()?;
-            return Ok((screen, true));
-        }
-        if frame_seen_at.is_none() && find(&out, SHOW_CURSOR, read_at).is_some() {
-            frame_seen_at = Some(Instant::now());
-        }
-        if frame_seen_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(150)) {
-            check()?;
-            return Ok((screen, false));
+        if let Some(frame_end) = last_frame_end(&out, read_at) {
+            let screen = snapshot(&out[..frame_end], rows, cols)?;
+            if screen != prev {
+                check()?;
+                return Ok((screen, true));
+            }
+            let seen = *frame_seen_at.get_or_insert_with(Instant::now);
+            if seen.elapsed() >= Duration::from_millis(150) {
+                check()?;
+                return Ok((screen, false));
+            }
         }
         if Instant::now() > end {
-            return Err(format!(
-                "scroll key {key:?}: no complete frame after it was read within {timeout:?}; screen:\n{screen}"
-            )
-            .into());
+            return Err(Box::new(ScrollStepError::NoFrame {
+                key: key.to_vec(),
+                timeout,
+                screen: snapshot(&out, rows, cols)?,
+            }));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1215,6 +1235,18 @@ fn press_down_to_the_end(
         "status page {rows}x{cols}: {max_rows} Down presses without reaching the end of the page"
     )
     .into())
+}
+
+/// The end (just past its `SHOW_CURSOR`) of the last complete frame in `out` whose frame end starts at or after byte
+/// `from`.
+fn last_frame_end(out: &[u8], from: usize) -> Option<usize> {
+    let mut last = None;
+    let mut at = from;
+    while let Some(found) = find(out, SHOW_CURSOR, at) {
+        last = Some(found + SHOW_CURSOR.len());
+        at = found + 1;
+    }
+    last
 }
 
 /// Open Ctrl+P -> Status page (index 4), scroll through every line with frame synchronisation,

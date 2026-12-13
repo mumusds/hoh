@@ -2251,27 +2251,66 @@ impl World {
 
     /// The `hoh __host <project>` processes of the project (hosts its commands started), by their command lines. The
     /// client starts its host with the project's canonical path, so that is the path matched: a world under a symlinked
-    /// TMPDIR finds its hosts too (ATTACH-106).
+    /// TMPDIR finds its hosts too (ATTACH-106). A project path that cannot be resolved is an error, never "none"
+    /// (LOW21-R-100).
     pub fn hosts(&self) -> R<Vec<u32>> {
-        let project = std::fs::canonicalize(self.project()).unwrap_or_else(|_| self.project());
-        let wanted = format!("{HOH}\0__host\0{}\0", project.display());
+        let wanted = self.host_command_line()?;
         Ok(hoh_agents::identity::running_with(|c| {
             c == wanted.as_bytes()
         })?)
     }
 
-    /// Every process of the world but this one: its command line names the world's directory, or it works in it.
-    pub fn processes(&self) -> R<Vec<u32>> {
-        self.listed_processes()
+    /// The command line (NUL-terminated arguments) of the project's host: `hoh __host <canonical project>`.
+    fn host_command_line(&self) -> R<String> {
+        let project = std::fs::canonicalize(self.project()).map_err(|e| {
+            format!(
+                "the world's project {} has no canonical path: {e}",
+                self.project().display()
+            )
+        })?;
+        Ok(format!("{HOH}\0__host\0{}\0", project.display()))
     }
 
-    /// [`World::processes`], a failed listing of /proc an error. The directory is matched as given and canonical: the
-    /// client gives its host the canonical project path (ATTACH-106).
-    fn listed_processes(&self) -> R<Vec<u32>> {
+    /// [`World::hosts`], each with the start time its command line was looked at again under ([`bound_claim`]).
+    fn owned_hosts(&self) -> R<Vec<(u32, String)>> {
+        let wanted = self.host_command_line()?;
+        let mut found = Vec::new();
+        for pid in self.hosts()? {
+            if let Some(start) = bound_claim(
+                pid,
+                &mut |pid| hoh_agents::identity::start_id(pid),
+                &mut |pid| {
+                    std::fs::read(format!("/proc/{pid}/cmdline"))
+                        .is_ok_and(|c| c == wanted.as_bytes())
+                },
+            )? {
+                found.push((pid, start));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Every process of the world but this one (see [`World::stop`] for what makes one the world's). A root that
+    /// cannot be resolved, or a listing of /proc that fails, is an error, never "none".
+    pub fn processes(&self) -> R<Vec<u32>> {
+        Ok(self
+            .owned_processes()?
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect())
+    }
+
+    /// [`World::processes`], each with the start time its claim was bound to ([`bound_claim`]).
+    fn owned_processes(&self) -> R<Vec<(u32, String)>> {
         let me = std::process::id();
-        let root = self.root().display().to_string();
-        let canonical = std::fs::canonicalize(self.root()).unwrap_or_else(|_| self.root().into());
-        let canonical_text = canonical.display().to_string();
+        let root = self.root().to_path_buf();
+        let canonical = std::fs::canonicalize(&root).map_err(|e| {
+            format!(
+                "the world's directory {} has no canonical path: {e}",
+                root.display()
+            )
+        })?;
+        let roots = [root, canonical];
         let mut found = Vec::new();
         for entry in std::fs::read_dir("/proc")? {
             let Some(pid) = entry?
@@ -2284,15 +2323,12 @@ impl World {
             if pid == me {
                 continue;
             }
-            let named = std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| {
-                let c = String::from_utf8_lossy(&c);
-                c.contains(&root) || c.contains(&canonical_text)
-            });
-            if named
-                || std::fs::read_link(format!("/proc/{pid}/cwd"))
-                    .is_ok_and(|cwd| cwd.starts_with(&canonical) || cwd.starts_with(self.root()))
-            {
-                found.push(pid);
+            if let Some(start) = bound_claim(
+                pid,
+                &mut |pid| hoh_agents::identity::start_id(pid),
+                &mut |pid| names_or_works_in(pid, &roots),
+            )? {
+                found.push((pid, start));
             }
         }
         Ok(found)
@@ -2301,25 +2337,26 @@ impl World {
     /// Stop what the world's commands left running: its hosts (SIGTERM, SIGKILL after 10 s), then every other
     /// process of the world (SIGKILL). An in-process host is the test's to shut down before.
     ///
-    /// Each process is signalled by its pid and the start time read when it was listed, so a pid reused meanwhile is
-    /// never signalled (T07S3B-A-104). A listing that fails ends the stop at once and is recorded on stderr with the
-    /// world's directory and the error (ATTACH-103): what cannot be listed cannot be stopped, and waiting out the bound
-    /// would list nothing more.
+    /// A process is the world's only by a path component (LOW21-R-100): one of its NUL-separated argv elements is the
+    /// world's root, as given or canonical, or starts with it followed by '/', or its cwd is that root or under it
+    /// (compared by path component: a cwd in a world directory removed since reads `<dir> (deleted)` and is the
+    /// world's; one in the removed root itself, `<root> (deleted)`, is not taken). A sibling `<root>-other`, or the
+    /// root inside a longer argv element (`--dir=<root>/x`), is never the world's. Each claim is bound to the process
+    /// it was made of ([`bound_claim`]: start time, claim, start time again; LOW21-R-101), and the signal goes by that
+    /// pid and start time ([`hoh_agents::identity::signal_if_same`]), so a pid taken again meanwhile is never
+    /// signalled (T07S3B-A-104). A root that cannot be resolved, or a listing that fails, ends the stop at once and is
+    /// recorded on stderr with the world's directory and the error (ATTACH-103): what cannot be listed cannot be
+    /// stopped, and waiting out the bound would list nothing more.
     pub fn stop(&self) {
         use rustix::process::Signal;
-        let owned = |pids: Vec<u32>| -> Vec<(u32, String)> {
-            pids.into_iter()
-                .filter_map(|pid| Some((pid, hoh_agents::identity::start_id(pid).ok()??)))
-                .collect()
-        };
         let failed = |what: &str, e: &dyn std::fmt::Display| {
             eprintln!(
                 "World::stop {}: listing {what} failed, stopping nothing more: {e}",
                 self.root().display()
             );
         };
-        let hosts = match self.hosts() {
-            Ok(hosts) => owned(hosts),
+        let hosts = match self.owned_hosts() {
+            Ok(hosts) => hosts,
             Err(e) => return failed("its hosts", &e),
         };
         for (pid, start) in &hosts {
@@ -2338,8 +2375,8 @@ impl World {
             std::thread::sleep(Duration::from_millis(50));
         }
         for _ in 0..3 {
-            let left = match self.listed_processes() {
-                Ok(left) => owned(left),
+            let left = match self.owned_processes() {
+                Ok(left) => left,
                 Err(e) => return failed("its processes", &e),
             };
             if left.is_empty() {
@@ -2353,18 +2390,42 @@ impl World {
     }
 }
 
-/// The start time of process `pid` when `claims` holds of it (LOW21-R-101). `start_of` is
-/// [`hoh_agents::identity::start_id`] but in the tests of this order. This is the order [`World::stop`] has: the claim
-/// (its command line or cwd), then one read of the start time.
+/// Whether process `pid` names one of `roots` in its argv (a NUL-separated element that is the root or starts with it
+/// followed by '/') or works in one (its cwd is the root or under it, by path component). What cannot be read (a
+/// process gone meanwhile, another user's cwd) is no claim.
+fn names_or_works_in(pid: u32, roots: &[std::path::PathBuf]) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let named = std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+        cmdline.split(|b| *b == 0).any(|arg| {
+            roots.iter().any(|root| {
+                let root = root.as_os_str().as_bytes();
+                arg == root || (arg.starts_with(root) && arg.get(root.len()) == Some(&b'/'))
+            })
+        })
+    });
+    named
+        || std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .is_ok_and(|cwd| roots.iter().any(|root| cwd.starts_with(root)))
+}
+
+/// The start time of process `pid` when `claims` holds of it, bound to the process the claim looked at (LOW21-R-101):
+/// the start time is read, then `claims` looks at the process (its command line or cwd), then the start time is read
+/// again. A pid that ended and was taken by another between the two reads has another start time (or none) at the
+/// second, and is no answer. The start time returned is the one a signal then goes by
+/// ([`hoh_agents::identity::signal_if_same`]), so a pid taken again after it is never signalled. `start_of` is
+/// [`hoh_agents::identity::start_id`] but in the test of this order; a read of it that fails is an error.
 pub fn bound_claim(
     pid: u32,
     start_of: &mut dyn FnMut(u32) -> std::io::Result<Option<String>>,
     claims: &mut dyn FnMut(u32) -> bool,
 ) -> std::io::Result<Option<String>> {
+    let Some(before) = start_of(pid)? else {
+        return Ok(None);
+    };
     if !claims(pid) {
         return Ok(None);
     }
-    start_of(pid)
+    Ok(start_of(pid)?.filter(|after| *after == before))
 }
 
 impl Drop for World {

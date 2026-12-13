@@ -1304,7 +1304,8 @@ async fn attach_106_a_world_under_a_symlinked_directory_finds_and_stops_its_host
         "the world is reached through the symlink"
     );
     // Whatever the assertions below find, the host this test starts is stopped here, by its canonical command line
-    // and its pid and start time (TERM, then KILL after 10 s).
+    // and its pid and start time (TERM, then KILL after 10 s). Each command line is looked at again between two
+    // reads of the start time, the one the signal goes by (`world::bound_claim`, LOW21-R-101).
     struct Stop(String);
     impl Drop for Stop {
         fn drop(&mut self) {
@@ -1313,7 +1314,18 @@ async fn attach_106_a_world_under_a_symlinked_directory_finds_and_stops_its_host
             };
             let owned = |pids: Vec<u32>| -> Vec<(u32, String)> {
                 pids.into_iter()
-                    .filter_map(|p| Some((p, hoh_agents::identity::start_id(p).ok()??)))
+                    .filter_map(|p| {
+                        let start = world::bound_claim(
+                            p,
+                            &mut |p| hoh_agents::identity::start_id(p),
+                            &mut |p| {
+                                std::fs::read(format!("/proc/{p}/cmdline"))
+                                    .is_ok_and(|c| c == self.0.as_bytes())
+                            },
+                        )
+                        .ok()??;
+                        Some((p, start))
+                    })
                     .collect()
             };
             for (pid, start) in owned(listed()) {

@@ -10,13 +10,21 @@
 //! PR_SET_PDEATHSIG (`setpriv --pdeathsig TERM`), and the pane's foreman follows the test process
 //! and ends its application when the test is gone (see `FOREMAN_PY`).
 //!
-//! Two kill windows are stated, not probed (S3b fix-3 residuals). (1) Between the spawn of `setpriv` and its
-//! `prctl(PR_SET_PDEATHSIG)` (about a millisecond, by reading setpriv: it sets the flag, then execs) a SIGKILL of the
-//! test gives that process no death signal: the test sshd, started before any foreman exists, then keeps listening
-//! on its loopback port until it is ended by hand. Its owned directory is removed by the next [`OwnedTemp`] once the
-//! sshd is gone (the sweep never signals it). (2) The ssh client killed at hoh's start on ssh_tmux: by reading, the
-//! client's PDEATHSIG ends the SSH session, and the pane's foreman, which checks the test process before and after it
-//! forks hoh, ends hoh and cleans up; no probe kills the test at that point.
+//! Two kill windows are stated, not probed (S3b fix-3 residuals). (1) The test sshd. Between the spawn of `setpriv`
+//! and its `prctl(PR_SET_PDEATHSIG)` (about a millisecond, by reading setpriv: it sets the flag, then execs) a SIGKILL
+//! of the test gives that process no death signal: the test sshd, started before any foreman exists, then keeps
+//! listening on its loopback port until it is ended by hand. The test can also die after the sshd started and before
+//! `sshd.ident` is published (`start_sshd`): no record names that sshd then, so no foreman can end it by its
+//! identity; only its PDEATHSIG does, when set. Either way the test's owned directory is left: nothing removes the
+//! directory of a test that died (no record there proves whose it is; the sweep was withdrawn, LOW21-R-102), so a
+//! `m4t07-s3b-*` directory left in TMPDIR is a person's to remove once its processes are gone. (2) Around the ssh
+//! client on ssh_tmux at hoh's start, two different deaths, by reading. The ssh client killed alone (the test lives):
+//! the SSH session ends and the remote tmux client with it, but the tmux server and its pane run on (no
+//! `destroy-unattached`), so the foreman gets no hangup and finds the test alive; hoh runs until the test's drop
+//! ends the tmux server, which ends the pane and its foreman (which ends hoh first), and the owned directory goes once
+//! the foreman is gone. The test process dying: the ssh client's PDEATHSIG ends the SSH session the same way, and the
+//! foreman, which checks the test process before it forks hoh and while hoh runs, finds it gone, ends hoh, TERMs the
+//! sshd `sshd.ident` names and removes the owned directory (by its device and inode). No probe kills either there.
 //!
 //! Each test binary uses a subset of this module (the direct suite does not measure every path).
 #![allow(dead_code)]
@@ -356,7 +364,6 @@ struct OwnedTemp {
 
 impl OwnedTemp {
     fn new() -> R<Self> {
-        sweep_owned_dirs_of_gone_tests();
         // Parent is `env::temp_dir()` (TMPDIR), as the keyboard Fixture's. A literal home path fails the
         // machine-path scan. The path is made absolute: the tmux pane (`-c project`) and the SSH remote
         // (its login directory) resolve it from another cwd than this test's (T07S3B-R-100).
@@ -421,93 +428,133 @@ pub(crate) fn owned_temp_path() -> R<PathBuf> {
     Ok(owned.path.clone())
 }
 
-/// The test process that made an owned directory (`owner.json`, written by [`OwnedTemp::new`]) is gone: its pid no
-/// longer has the recorded start time. `None` when that cannot be told (no or no readable record, a failed look).
-fn owner_gone(dir: &Path) -> Option<bool> {
-    let owner: Value = serde_json::from_slice(&fs::read(dir.join("owner.json")).ok()?).ok()?;
-    if owner["task"] != "M4-T07-s3b" {
-        return None;
-    }
-    let pid = u32::try_from(owner["pid"].as_u64()?).ok()?;
-    let start = owner["start"].as_str().filter(|s| !s.is_empty())?;
-    let now = hoh_agents::identity::start_id(pid).ok()?;
-    Some(now.as_deref() != Some(start))
+/// What `foreman.ident` in an owned directory says of the foreman that published it (LOW21-R-103).
+#[derive(Debug, PartialEq)]
+enum Foreman {
+    /// No `foreman.ident`: none published yet, or none started ([`OwnedTemp::foreman`] tells).
+    Absent,
+    /// The recorded process runs: the same start time, not a zombie.
+    Alive(u32, String),
+    /// The recorded process has ended: its pid is free, another process's (another start time), or a zombie's.
+    Gone,
+    /// The record cannot be read or parsed, or the process cannot be looked at: nothing is proven.
+    Unknown(String),
 }
 
-/// Whether the process `<pid> <start>` recorded in `file` (`sshd.ident`, `foreman.ident`) still runs: same start
-/// time, not a zombie. An unreadable record is none.
-fn recorded_alive(file: &Path) -> Option<(u32, String)> {
-    let text = fs::read_to_string(file).ok()?;
-    let mut parts = text.split_whitespace();
-    let pid = parts.next()?.parse::<u32>().ok()?;
-    let start = parts.next()?.to_owned();
-    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let fields: Vec<&str> = hoh_agents::identity::after_command_name(&stat)?
-        .split_whitespace()
-        .collect();
-    let running = !matches!(fields.first(), Some(&"Z") | Some(&"X"));
-    (running && fields.get(19) == Some(&start.as_str())).then_some((pid, start))
-}
-
-/// Owned directories of tests that are gone (T07S3B-A-104): a test SIGKILLed before its foreman started leaves its
-/// `OwnedTemp` with no process to remove it. Each `m4t07-s3b-*` directory under TMPDIR is removed only by ownership:
-/// its `owner.json` names a test process that is gone, and no sshd or foreman it recorded still runs. A directory with
-/// no owner record (one being made, or a World's) stays; nothing is signalled.
-fn sweep_owned_dirs_of_gone_tests() {
-    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
-        return;
+/// The state of the foreman `dir/foreman.ident` records: exactly `<pid> <start>\n`, which [`FOREMAN_PY`] publishes
+/// whole (written to a file of its own, then renamed over that name).
+fn foreman_state(dir: &Path) -> Foreman {
+    let text = match fs::read_to_string(dir.join("foreman.ident")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Foreman::Absent,
+        Err(e) => return Foreman::Unknown(format!("foreman.ident not readable: {e}")),
     };
-    for entry in entries.flatten() {
-        if !entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("m4t07-s3b-")
+    let recorded = text
+        .strip_suffix('\n')
+        .and_then(|line| line.split_once(' '))
+        .and_then(|(pid, start)| {
+            let pid = pid.parse::<u32>().ok().filter(|pid| *pid > 1)?;
+            (!start.is_empty() && start.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| (pid, start.to_owned()))
+        });
+    let Some((pid, start)) = recorded else {
+        return Foreman::Unknown(format!("foreman.ident not `<pid> <start>`: {text:?}"));
+    };
+    let stat = match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
         {
-            continue;
+            return Foreman::Gone;
         }
-        let dir = entry.path();
-        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
-            continue;
-        }
-        if owner_gone(&dir) == Some(true)
-            && recorded_alive(&dir.join("sshd.ident")).is_none()
-            && recorded_alive(&dir.join("foreman.ident")).is_none()
-        {
-            let _ = fs::remove_dir_all(&dir);
-        }
+        Err(e) => return Foreman::Unknown(format!("/proc/{pid}/stat: {e}")),
+    };
+    let fields: Vec<&str> = hoh_agents::identity::after_command_name(&stat)
+        .map(|rest| rest.split_whitespace().collect())
+        .unwrap_or_default();
+    match (fields.first(), fields.get(19)) {
+        (Some(&("Z" | "X")), _) => Foreman::Gone,
+        (Some(_), Some(now)) if *now == start => Foreman::Alive(pid, start),
+        (Some(_), Some(_)) => Foreman::Gone,
+        _ => Foreman::Unknown(format!("/proc/{pid}/stat has no state or start time")),
     }
 }
 
-/// Wait until the foreman recorded in `dir` (`foreman.ident`, which it writes first) has ended, at most 5 s, then
-/// KILL it by its pid and start time. It writes its status files after its child ends, which may be after the test's
-/// last step: removing the directory meanwhile once left a `rec.status` behind (T08S2-R-201).
-fn wait_for_foreman(dir: &Path) {
-    let end = Instant::now() + Duration::from_secs(5);
-    while let Some((pid, start)) = recorded_alive(&dir.join("foreman.ident")) {
-        if Instant::now() >= end {
-            let _ =
-                hoh_agents::identity::signal_if_same(pid, &start, rustix::process::Signal::KILL);
-            let killed = Instant::now() + Duration::from_secs(2);
-            while recorded_alive(&dir.join("foreman.ident")).is_some() && Instant::now() < killed {
-                std::thread::sleep(Duration::from_millis(20));
+/// How long an owned directory's drop waits for its foreman before it KILLs it (then 2 s more).
+const FOREMAN_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the owned directory `dir` may go as far as its foreman is concerned (T08S2-R-201, LOW21-R-103): the foreman
+/// `foreman.ident` records is proven gone, or none was started for it (`started` false: the two launches that start a
+/// pane running [`FOREMAN_PY`], `launch_wrapped` and `measure`, set it before they start one) and none is recorded. A
+/// foreman writes its status files after its child ends, which may be after the test's last step: removing the
+/// directory meanwhile once left a `rec.status` behind. It waits up to `wait`; a foreman alive then is KILLed by its
+/// pid and start time and waited for 2 s more. Alive, unknown, or (one started) absent at that deadline keeps the
+/// directory: its exact path and the state are written to stderr.
+fn foreman_settled(dir: &Path, started: bool, wait: Duration) -> bool {
+    let mut deadline = Instant::now() + wait;
+    let mut killed = false;
+    loop {
+        let state = foreman_state(dir);
+        match &state {
+            Foreman::Gone => return true,
+            Foreman::Absent if !started => return true,
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            if let Foreman::Alive(pid, start) = &state
+                && !killed
+            {
+                let _ = hoh_agents::identity::signal_if_same(
+                    *pid,
+                    start,
+                    rustix::process::Signal::KILL,
+                );
+                killed = true;
+                deadline = Instant::now() + Duration::from_secs(2);
+                continue;
             }
-            return;
+            eprintln!(
+                "owned temp {} kept: its foreman is not proven gone at the deadline: {state:?}",
+                dir.display()
+            );
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether `child` was reaped within `bound`, polled: never a blocking wait, which a KILL that failed would make
+/// endless (LOW21-R-109).
+fn reaped_within(child: &mut std::process::Child, bound: Duration) -> bool {
+    let end = Instant::now() + bound;
+    loop {
+        if child.try_wait().ok().flatten().is_some() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
 impl Drop for OwnedTemp {
-    /// Removed when it is still the directory made (device and inode). A removal that fails is recorded on stderr
-    /// with the exact path, the error and what is left (T08S2-R-201).
+    /// Removed when it is still the directory made (device and inode, looked at before and after the wait) and its
+    /// foreman is proven gone or none was started ([`foreman_settled`]); else kept, its path and why on stderr. A
+    /// removal that fails is recorded on stderr with the exact path, the error and what is left (T08S2-R-201).
     fn drop(&mut self) {
-        let Ok(meta) = fs::symlink_metadata(&self.path) else {
-            return;
+        let same = |path: &Path| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.dev() == self.dev && meta.ino() == self.ino)
         };
-        if meta.dev() == self.dev
-            && meta.ino() == self.ino
-            && let Err(e) = fs::remove_dir_all(&self.path)
+        if !same(&self.path)
+            || !foreman_settled(&self.path, self.foreman, FOREMAN_WAIT)
+            || !same(&self.path)
         {
+            return;
+        }
+        if let Err(e) = fs::remove_dir_all(&self.path) {
             let left: Vec<String> = fs::read_dir(&self.path)
                 .map(|d| {
                     d.flatten()
@@ -588,15 +635,19 @@ impl Drop for Supervision {
                                 rustix::process::Signal::KILL,
                             );
                         }
-                        let _ = child.wait();
+                        if !reaped_within(child, Duration::from_secs(2)) {
+                            eprintln!(
+                                "test sshd {pid} not reaped 2 s after its KILL: left, not waited on"
+                            );
+                        }
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
         }
-        // Last, after the tmux server and sshd are ended (which ends the pane), before the owned directory goes.
-        wait_for_foreman(&self.temp.path);
+        // The owned directory goes last (its drop, after this): it waits for the foreman, which the end of the tmux
+        // server and the sshd ends (`foreman_settled`).
     }
 }
 
@@ -939,8 +990,12 @@ for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
     signal.signal(s, lambda n, f: stop.append(n))
 owner = int(os.environ["HOH_OWNER_PID"])
 owner_start = os.environ["HOH_OWNER_START"]
-# The test waits for this process by its identity before it removes the owned dir (T08S2-R-201).
-pathlib.Path(os.environ["HOH_OWNED_DIR"], "foreman.ident").write_text(f"{os.getpid()} {start_of(os.getpid())}\n")
+# The test waits for this process by its identity before it removes the owned dir (T08S2-R-201). Published whole:
+# written to a file of its own in the same directory, then renamed over the name the test reads (LOW21-R-103).
+ident = pathlib.Path(os.environ["HOH_OWNED_DIR"], "foreman.ident")
+staged = ident.with_name(f"foreman.ident.{os.getpid()}")
+staged.write_text(f"{os.getpid()} {start_of(os.getpid())}\n")
+os.replace(staged, ident)
 def clean_up_after_the_test():
     # A hangup (SSH, the tmux client's terminal) often comes because the test died: decide by the test,
     # also when the hangup ended the application before the foreman saw anything (the SSH path).
@@ -1166,6 +1221,8 @@ fn launch_wrapped(
     let script = dir.join("pane.sh");
     let foreman = dir.join("foreman.py");
     fs::write(&foreman, FOREMAN_PY)?;
+    // From here a pane running the foreman may start: the owned dir then waits for it (`foreman_settled`).
+    sup.temp.foreman = true;
     let mut foreman_env = foreman_exports(&sup, &[world::HOH, "attach", run], &pidfile, &status)?;
     // With a tap the foreman starts hoh only once the tap is in place.
     let go = dir.join("go");
@@ -1492,6 +1549,8 @@ pub(crate) fn measure(kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
     fs::write(&rec, REC_PY)?;
     let foreman = dir.join("foreman.py");
     fs::write(&foreman, FOREMAN_PY)?;
+    // From here a pane running the foreman may start: the owned dir then waits for it (`foreman_settled`).
+    sup.temp.foreman = true;
     let script = dir.join("pane.sh");
     // The recorder is the foreman's child, as hoh is in the keyboard phase: a STOPped recorder is
     // CONTed and ended when the test dies (T07S3B-R-101).
@@ -2095,6 +2154,89 @@ try:\n    (d / 'rec.status').write_text('143')\nexcept FileNotFoundError:\n    s
         Ok(())
     }
 
+    /// LOW21-R-103. What `foreman.ident` says, in four states, and what each does to the owned directory: absent
+    /// with no foreman started lets it go at once; absent with one started, or a record that cannot be read or
+    /// parsed, keeps it at the deadline; a recorded process that has ended lets it go; one alive at the deadline is
+    /// KILLed by its pid and start time and, once proven gone, lets it go.
+    #[test]
+    fn low21_r_103_foreman_states_absent_alive_gone_and_unknown() -> R {
+        use super::{Foreman, foreman_settled, foreman_state};
+        let bound = Duration::from_millis(300);
+        let (sup, dir) = supervised("r103s", false)?;
+        assert_eq!(foreman_state(&dir), Foreman::Absent);
+        let started = Instant::now();
+        assert!(foreman_settled(&dir, false, bound), "absent, none started");
+        assert!(started.elapsed() < bound, "none started: no wait");
+        assert!(
+            !foreman_settled(&dir, true, bound),
+            "absent, one started: kept"
+        );
+        assert!(started.elapsed() >= bound, "one started: waited for it");
+        for text in [
+            "",
+            "123",
+            "123 456",
+            "x 456\n",
+            "123 4x6\n",
+            "1 456\n",
+            "123\n",
+        ] {
+            fs::write(dir.join("foreman.ident"), text)?;
+            match foreman_state(&dir) {
+                Foreman::Unknown(_) => {}
+                other => return Err(format!("{text:?}: {other:?}").into()),
+            }
+            assert!(!foreman_settled(&dir, false, bound), "{text:?}: kept");
+        }
+        let mut gone = Command::new("true").spawn()?;
+        let gone_start =
+            hoh_agents::identity::start_id(gone.id())?.ok_or("the ended child's start time")?;
+        gone.wait()?;
+        fs::write(
+            dir.join("foreman.ident"),
+            format!("{} {gone_start}\n", gone.id()),
+        )?;
+        assert_eq!(foreman_state(&dir), Foreman::Gone);
+        assert!(foreman_settled(&dir, true, bound), "gone");
+        let mut alive = Own(Command::new("/bin/sleep").arg("30").spawn()?);
+        let pid = alive.0.id();
+        let start = hoh_agents::identity::start_id(pid)?.ok_or("the child's start time")?;
+        fs::write(dir.join("foreman.ident"), format!("{pid} {start}\n"))?;
+        assert_eq!(foreman_state(&dir), Foreman::Alive(pid, start));
+        assert!(
+            foreman_settled(&dir, true, bound),
+            "alive, then KILLed and gone"
+        );
+        let status = alive.0.wait()?;
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "KILLed at the deadline"
+        );
+        drop(sup);
+        assert!(!dir.exists(), "{} is left", dir.display());
+        Ok(())
+    }
+
+    /// LOW21-R-109. The sshd reap in `Supervision`'s drop is bounded: a child still running at the bound (as one is
+    /// after a KILL that failed) is not waited on past it; a child that ends within it is reaped.
+    #[test]
+    fn low21_r_109_a_child_alive_at_the_reap_bound_is_left_not_waited_on() -> R {
+        let mut child = Own(Command::new("/bin/sleep").arg("30").spawn()?);
+        let bound = Duration::from_millis(300);
+        let started = Instant::now();
+        let reaped = super::reaped_within(&mut child.0, bound);
+        let took = started.elapsed();
+        assert!(!reaped, "a running child was reaped");
+        assert!(took >= bound && took < Duration::from_secs(3), "{took:?}");
+        child.0.kill()?;
+        assert!(
+            super::reaped_within(&mut child.0, Duration::from_secs(5)),
+            "a KILLed child is reaped within the bound"
+        );
+        Ok(())
+    }
+
     /// LOW21-R-106. The real `FOREMAN_PY` publishes its identity (`foreman.ident`: its pid and start time) before it
     /// starts the application, and `Supervision`'s drop waits for that foreman: its last status write lands, it has
     /// ended when the drop returns, and only then is the directory gone.
@@ -2222,50 +2364,6 @@ try:\n    (d / 'rec.status').write_text('143')\nexcept OSError:\n    sys.exit(3)
             "the owned dir was removed before the foreman's last write"
         );
         assert!(!dir.exists(), "{} is left", dir.display());
-        Ok(())
-    }
-
-    /// T07S3B-A-104. A test SIGKILLed before its foreman started leaves its owned directory with no process to remove
-    /// it. The next `OwnedTemp` removes it by ownership: its recorded test process is gone. A directory whose test
-    /// lives stays.
-    #[test]
-    fn t07s3b_a_104_an_owned_dir_whose_test_is_gone_is_removed_by_the_next_owned_temp() -> R {
-        let mut gone = Command::new("true").spawn()?;
-        let pid = gone.id();
-        let start = hoh_agents::identity::start_id(pid)?.ok_or("the stand-in's start time")?;
-        gone.wait()?;
-        let stale = tempfile::Builder::new()
-            .prefix("m4t07-s3b-")
-            .tempdir()?
-            .keep();
-        fs::write(
-            stale.join("owner.json"),
-            serde_json::to_vec(&json!({"pid": pid, "start": start, "task": "M4-T07-s3b"}))?,
-        )?;
-        fs::write(stale.join("rec.status"), "143")?;
-        let live = tempfile::Builder::new().prefix("m4t07-s3b-").tempdir()?;
-        let me = std::process::id();
-        fs::write(
-            live.path().join("owner.json"),
-            serde_json::to_vec(&json!({"pid": me,
-                "start": hoh_agents::identity::start_id(me)?.ok_or("this test's start time")?,
-                "task": "M4-T07-s3b"}))?,
-        )?;
-        let made = OwnedTemp::new()?;
-        let swept = !stale.exists();
-        if !swept {
-            fs::remove_dir_all(&stale)?;
-        }
-        assert!(
-            swept,
-            "the owned dir of a gone test was not removed: {}",
-            stale.display()
-        );
-        assert!(
-            live.path().join("owner.json").exists(),
-            "an owned dir whose test lives was removed"
-        );
-        drop(made);
         Ok(())
     }
 }
