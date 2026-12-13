@@ -2261,9 +2261,8 @@ impl World {
     }
 
     /// Every process of the world but this one: its command line names the world's directory, or it works in it.
-    /// A listing of /proc that fails is none here; [`World::stop`] uses the fallible listing.
-    pub fn processes(&self) -> Vec<u32> {
-        self.listed_processes().unwrap_or_default()
+    pub fn processes(&self) -> R<Vec<u32>> {
+        self.listed_processes()
     }
 
     /// [`World::processes`], a failed listing of /proc an error. The directory is matched as given and canonical: the
@@ -2352,6 +2351,20 @@ impl World {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// The start time of process `pid` when `claims` holds of it (LOW21-R-101). `start_of` is
+/// [`hoh_agents::identity::start_id`] but in the tests of this order. This is the order [`World::stop`] has: the claim
+/// (its command line or cwd), then one read of the start time.
+pub fn bound_claim(
+    pid: u32,
+    start_of: &mut dyn FnMut(u32) -> std::io::Result<Option<String>>,
+    claims: &mut dyn FnMut(u32) -> bool,
+) -> std::io::Result<Option<String>> {
+    if !claims(pid) {
+        return Ok(None);
+    }
+    start_of(pid)
 }
 
 impl Drop for World {

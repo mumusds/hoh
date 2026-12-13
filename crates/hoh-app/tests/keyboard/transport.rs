@@ -350,6 +350,8 @@ struct OwnedTemp {
     path: PathBuf,
     dev: u64,
     ino: u64,
+    /// A pane running [`FOREMAN_PY`] was started for this directory.
+    foreman: bool,
 }
 
 impl OwnedTemp {
@@ -371,6 +373,7 @@ impl OwnedTemp {
             path,
             dev: meta.dev(),
             ino: meta.ino(),
+            foreman: false,
         };
         let start = hoh_agents::identity::start_id(std::process::id())?.unwrap_or_default();
         fs::write(
@@ -2005,11 +2008,151 @@ pub(crate) fn table_diff(committed: &Value, measured_hex: &[(&str, &str)]) -> Op
 
 #[cfg(test)]
 mod low21_tests {
-    use super::{OwnedTemp, R, Supervision, read_infra_at};
+    use super::{FOREMAN_PY, OwnedTemp, R, Supervision, read_infra_at};
     use serde_json::json;
     use std::fs;
-    use std::process::Command;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    /// A `Supervision` of a fresh directory under TMPDIR (made here, not by `OwnedTemp::new`), which its drop removes;
+    /// `foreman`: a foreman was started for it.
+    fn supervised(label: &str, foreman: bool) -> R<(Supervision, PathBuf)> {
+        let made = tempfile::Builder::new()
+            .prefix(&format!("low21-{label}-"))
+            .tempdir()?
+            .keep();
+        let path = fs::canonicalize(&made)?;
+        let meta = fs::symlink_metadata(&path)?;
+        let sup = Supervision {
+            temp: OwnedTemp {
+                path: path.clone(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                foreman,
+            },
+            sshd: None,
+            sshd_start: None,
+            tmux_socket: None,
+            tmux_server: None,
+        };
+        Ok((sup, path))
+    }
+
+    /// This test's own child, killed and reaped when the test leaves early.
+    struct Own(std::process::Child);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    /// LOW21-R-103. A foreman's identity file seen empty (opened, its line not yet written: a writer that does not
+    /// publish it atomically) is no proof the foreman is gone. `Supervision`'s drop keeps the owned directory while
+    /// that foreman lives, so its last write lands; the directory goes once it has ended.
+    #[test]
+    fn low21_r_103_a_partial_foreman_ident_keeps_the_dir_until_its_foreman_ended() -> R {
+        use std::io::BufRead as _;
+        let (sup, dir) = supervised("r103", true)?;
+        let script = "import os, pathlib, sys, time\n\
+d = pathlib.Path(sys.argv[1])\n\
+s = pathlib.Path('/proc/self/stat').read_bytes()\n\
+start = s[s.rfind(b')') + 1:].split()[19].decode()\n\
+with (d / 'foreman.ident').open('w') as f:\n    print('opened', flush=True)\n    time.sleep(0.45)\n    f.write(f'{os.getpid()} {start}\\n')\n\
+try:\n    (d / 'rec.status').write_text('143')\nexcept FileNotFoundError:\n    sys.exit(3)\n";
+        let mut foreman = Own(Command::new("/usr/bin/python3")
+            .args(["-c", script])
+            .arg(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?);
+        let mut ready = String::new();
+        std::io::BufReader::new(foreman.0.stdout.take().ok_or("stdout")?).read_line(&mut ready)?;
+        assert_eq!(ready.trim(), "opened");
+        assert_eq!(
+            fs::metadata(dir.join("foreman.ident"))?.len(),
+            0,
+            "the identity file is still empty at the drop"
+        );
+        let started = Instant::now();
+        drop(sup);
+        let took = started.elapsed();
+        let code = foreman.0.wait()?.code();
+        assert_eq!(
+            code,
+            Some(0),
+            "the foreman's last write (rec.status) failed: the dir went while it lived (drop took {took:?})"
+        );
+        assert!(
+            !dir.exists(),
+            "{} is left after its foreman ended",
+            dir.display()
+        );
+        Ok(())
+    }
+
+    /// LOW21-R-106. The real `FOREMAN_PY` publishes its identity (`foreman.ident`: its pid and start time) before it
+    /// starts the application, and `Supervision`'s drop waits for that foreman: its last status write lands, it has
+    /// ended when the drop returns, and only then is the directory gone.
+    #[test]
+    fn low21_r_106_the_real_foreman_publishes_its_ident_and_ends_before_its_dir_goes() -> R {
+        let (sup, dir) = supervised("r106", true)?;
+        let me = std::process::id();
+        let my_start = hoh_agents::identity::start_id(me)?.ok_or("this test's start time")?;
+        let meta = fs::symlink_metadata(&dir)?;
+        fs::write(dir.join("foreman.py"), FOREMAN_PY)?;
+        let pidfile = dir.join("app.pid");
+        let mut foreman = Own(Command::new("/usr/bin/python3")
+            .arg(dir.join("foreman.py"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOH_CHILD_ARGV", json!(["/bin/sleep", "0.5"]).to_string())
+            .env("HOH_PIDFILE", &pidfile)
+            .env("HOH_STATUS", dir.join("app.status"))
+            .env("HOH_OWNER_PID", me.to_string())
+            .env("HOH_OWNER_START", &my_start)
+            .env("HOH_OWNED_DIR", &dir)
+            .env("HOH_OWNED_DEV", meta.dev().to_string())
+            .env("HOH_OWNED_INO", meta.ino().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()?);
+        let pid = foreman.0.id();
+        let start = hoh_agents::identity::start_id(pid)?.ok_or("the foreman's start time")?;
+        let end = Instant::now() + Duration::from_secs(10);
+        while !pidfile.exists() {
+            if Instant::now() > end {
+                return Err("the foreman started no application".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ident = fs::read_to_string(dir.join("foreman.ident")).map_err(|e| {
+            format!("the foreman published no foreman.ident before its application: {e}")
+        })?;
+        assert_eq!(
+            ident,
+            format!("{pid} {start}\n"),
+            "foreman.ident is the foreman's pid and start time"
+        );
+        drop(sup);
+        let ended_by_then = foreman.0.try_wait()?;
+        let code = foreman.0.wait()?.code();
+        assert!(
+            ended_by_then.is_some(),
+            "the drop returned while the foreman lived"
+        );
+        assert_eq!(code, Some(0), "the foreman's last status write failed");
+        assert!(
+            !dir.exists(),
+            "{} is left after its foreman ended",
+            dir.display()
+        );
+        Ok(())
+    }
 
     /// S5D-004. A test infrastructure record that cannot be read says how to get one: the script that writes it and
     /// the variable that names another. A path the variable gave is not printed.

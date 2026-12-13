@@ -950,6 +950,57 @@ mod omission_hint_tests {
             );
         }
     }
+
+    /// LOW21-R-151. The omitted-field hint gets a row of its own only while the row budget has one and the row fits the
+    /// width. At every width from 1 to 200 the rows keep to the budget (the rows the mandatory fields take, at least
+    /// `MAX_FACT_LINES`), a hint row is never wider than the width, and widths exist where the budget is full and the
+    /// hint is left out, and where the width is narrower than the hint's own row.
+    #[test]
+    fn low21_r_151_the_own_row_hint_keeps_to_a_full_row_budget_and_a_narrow_width() {
+        let branch = format!("branch-{}-END", "x".repeat(600));
+        let snapshot = json!({"watermark": 40, "projection": {"status": {"git_branch": branch}}});
+        for icons in [IconSet::Auto, IconSet::Ascii] {
+            let hint = format!("{} 状态页", super::Icon::Ellipsis.glyph(icons));
+            let own_row_width = text_width(&format!(" {hint}"));
+            let (mut full_budget, mut narrow) = (0, 0);
+            for width in 1..=200 {
+                let mandatory = StatusInput {
+                    level: "minimal",
+                    ..input(&snapshot, icons)
+                };
+                let budget = render_factual_lines(&mandatory, width)
+                    .0
+                    .len()
+                    .max(MAX_FACT_LINES);
+                let (rows, omitted) = render_factual_lines(&input(&snapshot, icons), width);
+                assert!(omitted.contains(&"git".to_owned()), "{icons:?} at {width}");
+                assert!(
+                    rows.len() <= budget,
+                    "{icons:?} at {width}: {} rows, a budget of {budget}: {rows:?}",
+                    rows.len()
+                );
+                assert!(
+                    rows.iter()
+                        .filter(|r| r.trim() == hint)
+                        .all(|r| text_width(r) <= width),
+                    "{icons:?} at {width}: a hint row wider than the width: {rows:?}"
+                );
+                let hinted = rows.iter().any(|r| r.ends_with(&hint));
+                if rows.len() == budget && !hinted {
+                    full_budget += 1;
+                }
+                if width < own_row_width {
+                    narrow += 1;
+                    assert!(
+                        rows.iter().all(|r| r.trim() != hint),
+                        "{icons:?} at {width}: the hint on a row it does not fit: {rows:?}"
+                    );
+                }
+            }
+            assert!(full_budget > 0, "{icons:?}: no width filled the budget");
+            assert!(narrow > 0, "{icons:?}: no width under {own_row_width}");
+        }
+    }
 }
 
 #[cfg(test)]
