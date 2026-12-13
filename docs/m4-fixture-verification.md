@@ -366,8 +366,8 @@ record, files}`，`files` 为原始样本文件的证据目录相对路径与 sh
 ## release TUI 驱动与计数代理（M4-T10 S2-B，`m4_measure tui`、`m4_measure proxy`、`tui_path.py`）
 
 S2-B 只交付驱动、代理、编排侧的读回与登记和它们的组件测试，不关闭任何 AC，不接入 `measure`/`derive`（S2-C、S4）。
-`debug_integration` 多一个测试目标 `crates/hoh-app/tests/m4measure_tui.rs`（含测试内构建 example；整目标一次的秒数见 S2-B
-自测记录 `.hoh-dev/self-tests/m4t10/s2b/`），`measure` 为 0 s。组件测试用 debug `hoh` 与小项目，不是任何门禁证据。
+`debug_integration` 多一个测试目标 `crates/hoh-app/tests/m4measure_tui.rs`：12 个测试，本机整目标一次 17.0 s（含测试内构建
+example；example 单独冷编译约 1.1 s，2026-12-13 S2-B 槽位会话），`measure` 为 0 s。组件测试用 debug `hoh` 与小项目，不是任何门禁证据。
 
 **进程布局（ADR-042 决定 1 的 TUI 行，第 B 步）。** 驱动经 `Private.launcher` 进入自己的字面 scope（启动器 service +
 `hoh-m4-driver-<exec>-<path>-run.scope`，taskset 0-3），持有 PTY master（`O_RDWR|O_NOCTTY|O_CLOEXEC`，slave 以 `O_NOCTTY` 打开），
