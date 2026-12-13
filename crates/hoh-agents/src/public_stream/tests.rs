@@ -2479,12 +2479,28 @@ async fn test_011_05_flake25_fix1_handover_keeps_completion_order_and_block_iden
                         2,
                         "filtering never settles a part"
                     );
-                    loss.settle_native(&[hoh_core::public_output::CommittedPart {
-                        native_stream: body.native_stream,
-                        native_item_id: body.native_item_id,
-                        part: body.part,
-                        gap: false,
-                    }]);
+                    loss.settle_native(
+                        "a",
+                        &[hoh_core::public_output::CommittedPart {
+                            row: hoh_core::public_output::Row {
+                                seq: 1,
+                                kind: body.kind.event_kind().into(),
+                                block_id: PublicPart::block_id(
+                                    "a",
+                                    &body.native_stream,
+                                    &body.block_key,
+                                ),
+                                stream: Some(body.stream.clone()),
+                                first_offset: Some(body.first_offset),
+                                bytes: Some(body.text.len() as u64),
+                                sha256: Some(body.digest()),
+                            },
+                            native_stream: body.native_stream,
+                            native_item_id: body.native_item_id,
+                            part: body.part,
+                            gap: false,
+                        }],
+                    );
                     assert_eq!(loss.unsettled_facts(), vec![fact]);
                     assert_eq!(loss.summary().unrecorded, 1);
                 }

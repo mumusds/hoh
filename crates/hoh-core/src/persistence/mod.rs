@@ -1231,6 +1231,59 @@ pub const LASTING_BUSY_TIMEOUTS: u32 = 2;
 /// The pause before a [`Store::lasting`] write is made again.
 const LASTING_PAUSE: Duration = Duration::from_millis(20);
 
+use crate::public_output::{NativeHit, PublicPart};
+
+/// The drain borrows its pending parts for a row reply. Existing owned submissions take a seq only.
+pub trait PublicSubmission {
+    type Reply;
+    fn into_part(self) -> PublicPart;
+    fn reply(hit: NativeHit) -> Self::Reply;
+}
+
+impl PublicSubmission for PublicPart {
+    type Reply = Option<i64>;
+    fn into_part(self) -> PublicPart {
+        self
+    }
+    fn reply(hit: NativeHit) -> Self::Reply {
+        Some(hit.row().seq)
+    }
+}
+
+impl PublicSubmission for &PublicPart {
+    type Reply = NativeHit;
+    fn into_part(self) -> PublicPart {
+        self.clone()
+    }
+    fn reply(hit: NativeHit) -> Self::Reply {
+        hit
+    }
+}
+
+#[derive(Default)]
+struct PublicReceipt(Arc<std::sync::OnceLock<NativeHit>>);
+
+impl PublicReceipt {
+    fn request(part: impl PublicSubmission) -> (PublicPart, Self) {
+        let mut part = part.into_part();
+        let receipt = Self::default();
+        part.write_receipt = Some(receipt.0.clone());
+        (part, receipt)
+    }
+
+    fn read(self, seq: Option<i64>) -> Result<NativeHit, PersistError> {
+        self.0
+            .get()
+            .filter(|hit| Some(hit.row().seq) == seq)
+            .cloned()
+            .ok_or_else(|| {
+                PersistError::IntegrityViolation(
+                    "public receipt differs from writer acknowledgement".into(),
+                )
+            })
+    }
+}
+
 /// An open project database: the writer actor and the means to open readers.
 #[derive(Debug)]
 pub struct Store {
@@ -1360,16 +1413,19 @@ impl Store {
         }
     }
 
-    /// Commit `commit` in one IMMEDIATE transaction on the writer: all of it or nothing.
-    pub async fn record_public(
+    /// Commit one native occurrence. A borrowed part returns the linked event and whether it was fresh.
+    pub async fn record_public<P: PublicSubmission>(
         &self,
         attempt: &str,
         epoch: i64,
-        part: crate::public_output::PublicPart,
-    ) -> Result<Option<i64>, PersistError> {
-        self.writer
-            .record_public(attempt.to_owned(), epoch, part)
-            .await
+        part: P,
+    ) -> Result<P::Reply, PersistError> {
+        let (request, receipt) = PublicReceipt::request(part);
+        let seq = self
+            .writer
+            .record_public(attempt.to_owned(), epoch, request)
+            .await?;
+        receipt.read(seq).map(P::reply)
     }
 
     /// Keeps `attempt`'s eligible unwritten end facts: gaps, empty parts, generated diagnostics (including held-answer
@@ -1397,15 +1453,28 @@ impl Store {
     }
 
     /// Store parts already waiting in one `BEGIN IMMEDIATE` … `COMMIT` (DC-C5SSE). Each part keeps its own event.
-    pub async fn record_public_group(
+    pub async fn record_public_group<P: PublicSubmission>(
         &self,
         attempt: &str,
         epoch: i64,
-        parts: Vec<crate::public_output::PublicPart>,
-    ) -> Result<Vec<Option<i64>>, PersistError> {
-        self.writer
-            .record_public_group(attempt.to_owned(), epoch, parts)
-            .await
+        parts: Vec<P>,
+    ) -> Result<Vec<P::Reply>, PersistError> {
+        let (requests, receipts): (Vec<_>, Vec<_>) =
+            parts.into_iter().map(PublicReceipt::request).unzip();
+        let seqs = self
+            .writer
+            .record_public_group(attempt.to_owned(), epoch, requests)
+            .await?;
+        if seqs.len() != receipts.len() {
+            return Err(PersistError::IntegrityViolation(
+                "incomplete public group acknowledgement".into(),
+            ));
+        }
+        receipts
+            .into_iter()
+            .zip(seqs)
+            .map(|(receipt, seq)| receipt.read(seq).map(P::reply))
+            .collect()
     }
 
     /// Native parts of `attempt` that a committed group already stored, each with whether it committed a gap

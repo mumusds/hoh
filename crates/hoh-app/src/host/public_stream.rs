@@ -27,6 +27,7 @@ fn end_gap(
         dropped_parts: loss.dropped,
         unrecorded_parts: loss.unrecorded,
         dropped_bytes: loss.bytes,
+        facts_evicted: loss.facts_evicted,
         frames_after_close: loss.frames_after_close,
         unrecorded_upper_bound: upper_bound,
     }
@@ -128,7 +129,7 @@ impl Drain {
                     .await
                     {
                         Ok(Ok(committed)) => {
-                            self.loss.settle_native(&committed);
+                            self.loss.settle_native(&self.work.attempt_id, &committed);
                             None
                         }
                         Ok(Err(err)) => Some(format!("reconciliation_failed: {err}")),
@@ -139,6 +140,7 @@ impl Drain {
         }
         let loss = self.loss.summary();
         if let Some(why) = &upper_bound {
+            self.loss.interrupted();
             upper_bound_line(&self.work.attempt_id, loss.unrecorded, why);
         }
         match reason {
@@ -234,7 +236,8 @@ async fn drain_limited(
     max_parts: usize,
     max_bytes: usize,
 ) -> Result<(), &'static str> {
-    // try_recv cannot put a part back. A part that would pass the byte cap waits here for the next group.
+    // try_recv cannot put a part back. Wait here for the next group if the byte cap would
+    // be exceeded, or an earlier body or block gap must settle before deciding completion.
     let mut stashed: Option<hoh_agents::public_stream::Pending> = None;
     loop {
         let first = if let Some(pending) = stashed.take() {
@@ -252,7 +255,18 @@ async fn drain_limited(
                 break;
             };
             let add = next.part.text.len();
-            if bytes + add > max_bytes {
+            let depends_on_batch = next.part.needs_coverage()
+                && (batch.iter().any(|item| {
+                    let before = &item.part;
+                    before.native_stream == next.part.native_stream
+                        && before.block_key == next.part.block_key
+                        && (before.kind == hoh_core::public_output::PublicKind::Gap
+                            || (before.is_body() && before.stream == next.part.stream))
+                }) || receiver.loss.prefix_at_risk(
+                    &next.part,
+                    batch.iter().filter(|p| p.part.is_body()).count(),
+                ));
+            if bytes + add > max_bytes || depends_on_batch {
                 stashed = Some(next);
                 break;
             }
@@ -286,19 +300,22 @@ async fn store_group(
     epoch: i64,
     project: &str,
     run: &str,
-    pending: Vec<hoh_agents::public_stream::Pending>,
+    mut pending: Vec<hoh_agents::public_stream::Pending>,
 ) {
+    for item in &mut pending {
+        item.prepare(&receiver.loss);
+    }
     let parts: Vec<_> = pending.iter().map(|item| item.part.clone()).collect();
     let mut blocked = None;
     let mut since = None;
     loop {
         match store
-            .record_public_group(attempt, epoch, parts.clone())
+            .record_public_group(attempt, epoch, parts.iter().collect())
             .await
         {
-            Ok(_) => {
-                for _ in &pending {
-                    receiver.loss.settled();
+            Ok(hits) => {
+                for hit in &hits {
+                    receiver.loss.committed(attempt, hit);
                 }
                 let blocked_since = since;
                 drop(blocked);
@@ -372,15 +389,17 @@ async fn store_one(
     epoch: i64,
     project: &str,
     run: &str,
-    pending: hoh_agents::public_stream::Pending,
+    mut pending: hoh_agents::public_stream::Pending,
 ) {
+    pending.prepare(&receiver.loss);
     let part = &pending.part;
     let mut blocked = None;
     let mut since = None;
     let mut persisted = false;
     loop {
-        match store.record_public(attempt, epoch, part.clone()).await {
-            Ok(_) => {
+        match store.record_public(attempt, epoch, part).await {
+            Ok(hit) => {
+                receiver.loss.committed(attempt, &hit);
                 persisted = true;
                 break;
             }
@@ -428,7 +447,9 @@ async fn store_one(
             }
         }
     }
-    receiver.loss.settled();
+    if !persisted {
+        receiver.loss.settled();
+    }
     drop(blocked);
     if persisted && let Some(since) = since {
         record_backpressure(store, attempt, epoch, project, run, part, since).await;
@@ -753,6 +774,7 @@ mod tests {
                 frame_kind: None,
                 count: None,
                 withheld_bytes: None,
+                write_receipt: None,
                 input_id: None,
             }
         }

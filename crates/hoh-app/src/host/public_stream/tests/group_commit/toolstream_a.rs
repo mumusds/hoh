@@ -554,3 +554,82 @@ async fn test_011_05_reconciliation_compares_the_committed_row() {
     }
     assert_eq!(got, [true, false], "matching and wrong first_offset");
 }
+
+/// A2 New-interface (partner A2): overlapping a covered range is not an idempotent replay. A gap on another stream
+/// also breaks the prefix, even when the end offset equals the previous next byte.
+#[tokio::test]
+async fn test_011_05_partial_replay_and_committed_gap_break_the_prefix() {
+    let mut got = Vec::new();
+    for gap in [false, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        let (store, _) = open_store(&dir, Arc::new(PublicJobs::new())).await;
+        let mut other = piece("x", 2, 2, "cdef");
+        if gap {
+            other.kind = PublicKind::Gap;
+            other.text.clear();
+            other.stream = "stderr".into();
+        } else {
+            use hoh_core::public_output::NativeHit;
+            let inserted = store
+                .record_public("a", 1, &other)
+                .await
+                .expect("prior overlap");
+            assert!(matches!(inserted, NativeHit::Fresh(_)));
+            let replay = store
+                .record_public("a", 1, &other)
+                .await
+                .expect("replayed overlap");
+            assert!(matches!(replay, NativeHit::Prior(_)));
+            assert_eq!(inserted.row(), replay.row());
+        }
+        let last = end("x", 3, 4);
+        let loss = drain(
+            &store,
+            vec![piece("x", 1, 0, "abcd"), other, last.clone()],
+            8,
+        )
+        .await;
+        assert_eq!(loss.summary().downgraded, 1);
+        assert_eq!((loss.summary().unrecorded, loss.summary().bytes), (0, 0));
+        got.push(row(&store, &last)["complete"].clone());
+    }
+    assert_eq!(got, [false, false], "partial prior, committed gap");
+}
+
+/// A11 New-interface (partner A11 retained length): overflow stays in the process-end accounting.
+#[tokio::test]
+async fn test_011_05_evictions_survive_in_the_end_gap() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (store, _) = open_store(&dir, Arc::new(PublicJobs::new())).await;
+    let (publisher, receiver) = open_channel();
+    drop(receiver);
+    for n in 1..=5000 {
+        assert!(publisher.send(end("evicted", n, 0)).await.is_err());
+    }
+    let loss = publisher.loss();
+    let facts = loss.unsettled_facts();
+    assert_eq!(facts.len(), 4096);
+    assert!(facts.iter().map(|p| p.part).eq(905..=5000));
+    store.keep_unwritten_public("a", 1, facts);
+    let gap = super::super::super::end_gap("cut", &loss.summary(), None);
+    let payload = takeover(&store, gap).await;
+    assert_eq!(payload["facts_evicted"], 904);
+    assert_eq!(payload["unrecorded_parts"], 904);
+    assert_eq!(payload["dropped_bytes"], 0);
+}
+
+/// A6 New-interface (partner A6): a prepared end still cannot overtake a queued body of
+/// its block on a different stream if the group is abandoned before commit (FLAKE-25).
+#[tokio::test]
+async fn test_011_05_preparing_a_batch_preserves_handover_exclusion() {
+    let mut other_stream = piece("x", 1, 0, "queued");
+    other_stream.stream = "stderr".into();
+    let mut receiver = queue([other_stream, end("x", 2, 4)]).await;
+    let _body = receiver.recv().await.expect("body");
+    let mut completion = receiver.recv().await.expect("completion");
+    completion.prepare(&receiver.loss);
+    assert!(!completion.part.complete);
+    assert!(receiver.loss.unsettled_facts().is_empty());
+    assert_eq!(receiver.loss.summary().unrecorded, 2);
+    assert_eq!(receiver.loss.summary().downgraded, 1);
+}
