@@ -86,3 +86,18 @@ Fix 2 (Codex, `.hoh-dev/self-tests/m4t05/ts-a/fix2/` of the worktree): four reds
 green; four mutants rc 101; `hoh-core persistence::` 1104 passed, `hoh-agents` 619 passed, hoh-app
 `host::public_stream::` 64 passed, db_faults 22 passed, f13 1 passed; static and bundle rc 0. Branch rebased by the
 lead onto main 1b355a1f (6/6 '='). Pre-pr on this record commit.
+
+## Pre-pr failure and lead fix
+
+The first pre-pr on the record commit failed (`.hoh-dev/m4t05/tsa-final/pre-pr.log`, workspace step):
+`hoh-client --test ui_glyph_inventory` refused the dev MIR of `persistence::public::GAP_KIND` ("computed text
+constant: MIR contains its computation, not the evaluated text; make it a static or a literal"). Fix 1 had extracted
+main's inline `PublicKind::Gap.produced_kind()` into a `const` evaluated by a `const fn`; the inventory, which scans
+every product crate's MIR, cannot evaluate such a constant and fails closed. Neither the developer's crate-local runs
+nor the reviews ran that hoh-client target (the same gap as slice C1's). The lead's first fix (the constant removed,
+`PublicKind::Gap.produced_kind()` called at its two uses) passed the inventory but failed the DC-M4T09c source guard
+`test_011_05_public_gap_events_have_one_builder` (it allows exactly one `PublicKind::Gap.produced_kind()` and three
+`.produced_kind()` in persistence/public.rs; `.hoh-dev/m4t05/tsa-leadfix/`). The kept fix declares `GAP_KIND` a
+`static` instead of a `const` (the inventory's own advice; `ProducedEventKind` is `Copy`): the text the source guard
+counts is the reviewed one, the uses are unchanged, behaviour unchanged. Checks: fmt, clippy and the guard test
+(`.hoh-dev/m4t05/tsa-leadfix2/`); the inventory and the whole suite run in pre-pr on that commit.
