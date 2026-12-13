@@ -290,6 +290,17 @@ pub fn emit_message_block(
     })
 }
 
+/// Write `record` to `path`.
+pub fn write_record_atomic(
+    path: &Path,
+    record: &BlockRecord,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(record)?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
 /// Entry point for `m4_measure agent --mode block ...`.
 pub fn run_agent(
     kind: &str,
@@ -310,9 +321,7 @@ pub fn run_agent(
     let record = emit_message_block(&mut out, &spec)?;
     out.flush()?;
     if let Some(path) = record_path {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&record)?)?;
-        std::fs::rename(tmp, path)?;
+        write_record_atomic(path, &record)?;
     }
     Ok(())
 }
@@ -427,36 +436,207 @@ mod tests {
         };
         let rec = emit_message_block(&mut buf, &spec).expect("emit_message_block");
         let (body, _, _) = parse_pi_rpc_body(&buf);
+        // Independently derive expected marker texts and exact offsets from (N, P) (R-104, kills M5).
+        let exp_first = format!("{}-FIRST", spec.marker_prefix);
+        let exp_middle = format!("{}-MIDDLE", spec.marker_prefix);
+        let exp_last = format!("{}-LAST", spec.marker_prefix);
+        let exp_first_off = 0usize;
+        let exp_middle_off = spec.bytes / 2;
+        let exp_last_off = spec.bytes - exp_last.len();
+
         assert_eq!(rec.markers.len(), 3);
-        let first = &rec.markers[0];
-        let middle = &rec.markers[1];
-        let last = &rec.markers[2];
-        assert_eq!(first.name, "first");
-        assert_eq!(first.byte_offset, 0);
-        assert_eq!(middle.name, "middle");
-        assert!(
-            middle.byte_offset <= spec.bytes / 2 && (spec.bytes / 2 - middle.byte_offset) < 4,
-            "middle offset {} not at floor(N/2) char boundary for N={}",
-            middle.byte_offset,
-            spec.bytes
-        );
-        assert_eq!(last.name, "last");
-        assert_eq!(last.byte_offset, spec.bytes - last.text.len());
-        for m in &rec.markers {
+        let expected = [
+            ("first", exp_first.as_str(), exp_first_off),
+            ("middle", exp_middle.as_str(), exp_middle_off),
+            ("last", exp_last.as_str(), exp_last_off),
+        ];
+        for (m, (name, text, off)) in rec.markers.iter().zip(expected.iter()) {
+            assert_eq!(m.name, *name);
+            assert_eq!(m.text, *text);
             assert_eq!(
-                &body[m.byte_offset..m.byte_offset + m.text.len()],
-                m.text.as_str(),
-                "marker {} not at declared offset {}",
-                m.name,
+                m.byte_offset, *off,
+                "marker {name} offset {} != expected {off}",
                 m.byte_offset
             );
             assert_eq!(
-                body.matches(&m.text).count(),
+                &body[*off..*off + text.len()],
+                *text,
+                "marker {name} not at expected offset {off}"
+            );
+            assert_eq!(
+                body.as_bytes()
+                    .windows(text.len())
+                    .filter(|w| *w == text.as_bytes())
+                    .count(),
                 1,
-                "marker {} must be unique",
-                m.name
+                "marker {name} must occur exactly once (including overlapping)"
             );
         }
+    }
+
+    #[test]
+    fn s5bp_block_four_byte_utf8_every_cut_position() {
+        // R-105 (kills M6): exercise every cut position (1, 2, 3 bytes) inside a 4-byte UTF-8 char.
+        for prefix in ["😀", "a😀", "ab😀", "abc😀"] {
+            for delta_bytes in [4usize, 5, 6, 7] {
+                let mut buf = Vec::new();
+                let spec = BlockSpec {
+                    kind: "message".into(),
+                    bytes: 256,
+                    delta_bytes,
+                    marker_prefix: prefix.into(),
+                    response_id: format!("resp-4b-{delta_bytes}"),
+                };
+                let rec = emit_message_block(&mut buf, &spec).expect("emit_message_block");
+                let (body, deltas, _) = parse_pi_rpc_body(&buf);
+                assert_eq!(body.len(), spec.bytes);
+                for d in &deltas {
+                    assert!(d.len() <= delta_bytes);
+                    assert!(std::str::from_utf8(d.as_bytes()).is_ok());
+                }
+                assert_eq!(rec.sha256, sha256_hex(body.as_bytes()));
+            }
+        }
+    }
+
+    #[test]
+    fn s5bp_block_exact_frame_limit_and_limit_plus_one_including_lf() {
+        // R-106 (kills M7): compute exact overhead of a message_update frame + LF, then test
+        // delta_bytes producing a line of exactly FRAME_LIMIT (must succeed) and FRAME_LIMIT + 1
+        // (must fail and never write the over-limit line).
+        let response_id = "resp-frame-exact";
+        let empty_frame = json!({
+            "type": "message_update",
+            "message": {
+                "role": "assistant",
+                "responseId": response_id
+            },
+            "assistantMessageEvent": {
+                "type": "text_delta",
+                "contentIndex": 0,
+                "delta": ""
+            }
+        })
+        .to_string();
+        let overhead_with_lf = empty_frame.len() + 1;
+        // Choose ASCII-only first chunk by making marker_prefix long? No, filler has 3-byte em-dash
+        // which is unescaped in serde_json (3 bytes UTF-8 -> 3 bytes JSON), so JSON byte length of
+        // any ASCII/UTF-8 chunk without quotes/backslashes/control chars equals chunk.len().
+        let exact_delta = FRAME_LIMIT - overhead_with_lf;
+
+        let mut ok_buf = Vec::new();
+        let ok_spec = BlockSpec {
+            kind: "message".into(),
+            bytes: exact_delta + 1024,
+            delta_bytes: exact_delta,
+            marker_prefix: "EXACT".into(),
+            response_id: response_id.into(),
+        };
+        let rec = emit_message_block(&mut ok_buf, &ok_spec)
+            .expect("line of exact FRAME_LIMIT including LF must succeed");
+        let (_, _, max_line) = parse_pi_rpc_body(&ok_buf);
+        assert_eq!(max_line, FRAME_LIMIT);
+        assert_eq!(rec.max_line_bytes, FRAME_LIMIT);
+
+        let mut err_buf = Vec::new();
+        let err_spec = BlockSpec {
+            kind: "message".into(),
+            bytes: exact_delta + 1024,
+            delta_bytes: exact_delta + 1,
+            marker_prefix: "OVER".into(),
+            response_id: response_id.into(),
+        };
+        let err = emit_message_block(&mut err_buf, &err_spec)
+            .expect_err("line of FRAME_LIMIT + 1 including LF must be rejected");
+        assert!(
+            err.to_string().contains("FRAME_LIMIT") || err.to_string().contains("1 MiB"),
+            "unexpected error: {err}"
+        );
+        // Verify no over-limit line was written to err_buf.
+        let written = std::str::from_utf8(&err_buf).expect("written bytes must be UTF-8");
+        for line in written.split_inclusive('\n') {
+            assert!(
+                line.len() <= FRAME_LIMIT,
+                "over-limit line ({} B) must never be written",
+                line.len()
+            );
+        }
+    }
+
+    #[test]
+    fn s5bp_block_rejects_unplaceable_middle_and_overlapping_markers() {
+        // R-108 case 1: N=35, P="a😀" cannot place MIDDLE at floor(35/2)=17 without colliding with LAST.
+        let mut buf1 = Vec::new();
+        let spec1 = BlockSpec {
+            kind: "message".into(),
+            bytes: 35,
+            delta_bytes: 16,
+            marker_prefix: "a😀".into(),
+            response_id: "resp-tight".into(),
+        };
+        let err1 = emit_message_block(&mut buf1, &spec1)
+            .expect_err("must reject N=35, P=a😀 where MIDDLE cannot sit at floor(N/2)");
+        assert!(
+            buf1.is_empty(),
+            "must refuse before writing any line: {err1}"
+        );
+
+        // R-108 case 2: N=52, P="-MIDDLE" produces overlapping occurrences of "-MIDDLE-MIDDLE".
+        let mut buf2 = Vec::new();
+        let spec2 = BlockSpec {
+            kind: "message".into(),
+            bytes: 52,
+            delta_bytes: 16,
+            marker_prefix: "-MIDDLE".into(),
+            response_id: "resp-overlap".into(),
+        };
+        let err2 = emit_message_block(&mut buf2, &spec2)
+            .expect_err("must reject N=52, P=-MIDDLE where MIDDLE marker overlaps");
+        assert!(
+            buf2.is_empty(),
+            "must refuse before writing any line: {err2}"
+        );
+    }
+
+    #[test]
+    fn s5bp_block_rejects_redacted_marker_prefix() {
+        // R-109: prefix triggering product redaction ("S5BP-NO-SECRET") must be refused before any line is written.
+        let mut buf = Vec::new();
+        let spec = BlockSpec {
+            kind: "message".into(),
+            bytes: 4096,
+            delta_bytes: 1024,
+            marker_prefix: "S5BP-NO-SECRET".into(),
+            response_id: "resp-secret".into(),
+        };
+        let err = emit_message_block(&mut buf, &spec)
+            .expect_err("must reject marker prefix that triggers product redaction");
+        assert!(buf.is_empty(), "must refuse before writing any line: {err}");
+    }
+
+    #[test]
+    fn s5bp_block_record_write_does_not_clobber_sibling_tmp() {
+        // R-112: writing a record must use a unique O_EXCL temp file and not overwrite an existing .tmp sibling.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rec_path = dir.path().join("rec.json");
+        let sibling_tmp = rec_path.with_extension("tmp");
+        std::fs::write(&sibling_tmp, b"preexisting-sibling").expect("write sibling");
+        let mut buf = Vec::new();
+        let spec = BlockSpec {
+            kind: "message".into(),
+            bytes: 256,
+            delta_bytes: 64,
+            marker_prefix: "ATOMIC".into(),
+            response_id: "resp-atomic".into(),
+        };
+        let rec = emit_message_block(&mut buf, &spec).expect("emit");
+        write_record_atomic(&rec_path, &rec).expect("write_record_atomic");
+        assert_eq!(
+            std::fs::read(&sibling_tmp).expect("read sibling"),
+            b"preexisting-sibling",
+            "existing .tmp sibling must not be overwritten"
+        );
+        assert!(rec_path.is_file());
     }
 
     #[test]
