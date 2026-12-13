@@ -619,8 +619,8 @@ fn probe_word(path: &Path) -> &'static str {
 
 /// T08S1-R-350. The writers' lock is held exclusively when the seam right before `rename(2)` runs, on the committed
 /// path and on the `CasConflict` path (a file appearing after an absent snapshot), and it is free once the save
-/// returns. That it is still held at the rename itself is pinned by type: `rename_into_place` takes `&WritersLock`,
-/// so dropping the lock before the rename does not compile.
+/// returns. That it is still held at the rename itself is pinned by type: `rename_into_place` takes the `Rechecked`
+/// that borrows the lock the recheck ran under, so dropping that lock before the rename does not compile (T08S1-R-402).
 #[test]
 fn test_016_03_writers_lock_is_held_exclusively_at_rename() -> R {
     let created = "config_version = '1.0'\n# created while the lock is held\n";
@@ -724,7 +724,55 @@ fn blocked_in_flock(tid: &str) -> bool {
     std::fs::read_to_string(format!("/proc/{tid}/syscall"))
         .ok()
         .and_then(|text| text.split_whitespace().next().map(str::to_owned))
-        == Some("73".to_owned())
+        == Some(flock_syscall_number())
+}
+
+/// The number `/proc/<tid>/syscall` shows for `flock(2)` on this machine, observed instead of written per architecture
+/// (T08S1-R-400: the literal 73 held on x86_64 only): once per test process, a helper thread blocks in `flock` on a
+/// lock this thread holds, and the number its entry shows while its first two arguments are that thread's descriptor
+/// and `LOCK_EX` is taken.
+fn flock_syscall_number() -> String {
+    static NUMBER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NUMBER
+        .get_or_init(|| {
+            observed_flock_number().unwrap_or_else(|e| panic!("the flock syscall number: {e}"))
+        })
+        .clone()
+}
+
+fn observed_flock_number() -> Result<String, Box<dyn std::error::Error>> {
+    use std::os::fd::AsRawFd as _;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("probe.lock");
+    let holder = std::fs::File::create(&path)?;
+    rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive)?;
+    let waiter = std::fs::File::open(&path)?;
+    let want = (
+        format!("0x{:x}", waiter.as_raw_fd()),
+        format!("0x{:x}", rustix::fs::FlockOperation::LockExclusive as u32),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let blocked = std::thread::spawn(move || {
+        let _ = tx.send(thread_tid().map_err(|e| e.to_string()));
+        rustix::fs::flock(&waiter, rustix::fs::FlockOperation::LockExclusive)
+    });
+    let tid = rx.recv()??;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let seen = loop {
+        if let Ok(text) = std::fs::read_to_string(format!("/proc/{tid}/syscall")) {
+            let fields: Vec<&str> = text.split_whitespace().collect();
+            if fields.len() > 2 && (fields[1], fields[2]) == (want.0.as_str(), want.1.as_str()) {
+                break Some(fields[0].to_owned());
+            }
+        }
+        if std::time::Instant::now() > end {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    rustix::fs::flock(&holder, rustix::fs::FlockOperation::Unlock)?;
+    blocked.join().map_err(|_| "the probe thread panicked")??;
+    seen.ok_or_else(|| "no probe thread was seen blocked in flock within 5 s".into())
 }
 
 /// Wait until `tid` is inside `flock` or `done` is set. `Ok(true)` means the thread blocked on the lock.

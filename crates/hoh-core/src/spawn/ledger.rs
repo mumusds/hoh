@@ -168,6 +168,10 @@ impl Drop for Registration {
 
 /// The owner of a start of `command`: the [`OWNER_ENV`] the child gets, set on `command`, removed from it (none), or
 /// inherited from this process.
+///
+/// `Command::get_envs` does not show `Command::env_clear()` (DCF35I-204): after `env_clear()` alone the child gets no
+/// [`OWNER_ENV`], yet this falls back to the one this process has. A start that clears the environment therefore also
+/// names its owner on the command: `env_remove(OWNER_ENV)` for none, or `env(OWNER_ENV, ..)` for an Attempt's.
 pub fn owner_of(command: &Command) -> Option<String> {
     for (key, value) in command.get_envs() {
         if key == OWNER_ENV {

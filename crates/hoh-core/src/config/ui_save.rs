@@ -420,7 +420,7 @@ fn recheck_unchanged<E>(
         None
     };
     let actual = match &lock {
-        Some(lock) => digest_under_lock(lock, &target)?,
+        Some(lock) => digest_under_lock(lock, &target)?.digest,
         // No `.hoh/`, so no lock file: a no-op never creates `.hoh/`, and a cooperating writer creates it first.
         None => current_digest(&target)?,
     };
@@ -592,23 +592,24 @@ fn commit_atomic_with_seams<E>(
             return Err(err);
         }
     };
-    let actual_digest = match digest_under_lock(&lock, &target) {
-        Ok(digest) => digest,
+    let rechecked = match digest_under_lock(&lock, &target) {
+        Ok(rechecked) => rechecked,
         Err(err) => {
             let _ = std::fs::remove_file(&temp_path);
             return Err(err);
         }
     };
-    if actual_digest != expected.digest {
+    if rechecked.digest != expected.digest {
         let _ = std::fs::remove_file(&temp_path);
         return Err(UiSaveError::CasConflict {
             expected: expected.digest.clone(),
-            actual: actual_digest,
+            actual: rechecked.digest,
         });
     }
 
     (seams.before_rename)();
-    if let Err(err) = rename_into_place(&lock, &temp_path, &target, expected.digest.is_none()) {
+    if let Err(err) = rename_into_place(&rechecked, &temp_path, &target, expected.digest.is_none())
+    {
         let _ = std::fs::remove_file(&temp_path);
         if err.raw_os_error() == Some(rustix::io::Errno::EXIST.raw_os_error()) {
             // A file appeared after an absent snapshot (a writer outside the lock): never replace it.
@@ -640,7 +641,8 @@ fn commit_atomic_with_seams<E>(
 const LOCK_FILE_NAME: &str = "config.toml.lock";
 
 /// The writers' exclusive advisory `flock` on `.hoh/<LOCK_FILE_NAME>`, held until this is dropped. Each step that must
-/// run under the lock takes `&WritersLock`, so releasing the lock before such a step does not compile (T08S1-R-350).
+/// run under the lock takes `&WritersLock` or a [`Rechecked`] borrowing it, so releasing the lock before such a step
+/// does not compile (T08S1-R-350).
 /// Dropping it unlocks explicitly: the lock belongs to the open file description, which a child another thread forked
 /// holds a copy of until it execs, so closing this descriptor alone could leave the lock held meanwhile (FLAKE-29).
 struct WritersLock {
@@ -685,11 +687,19 @@ fn lock_writers<E>(hoh_dir: &Path) -> Result<WritersLock, UiSaveError<E>> {
     }
 }
 
+/// The target's digest as the recheck read it under the writers' lock. It borrows that lock, so the rename that relies
+/// on the recheck runs under the very lock the recheck ran under: `drop(lock); let lock = lock_writers(..)?;
+/// rename_into_place(&rechecked, ..)` does not compile (T08S1-R-402).
+struct Rechecked<'a> {
+    _held: &'a WritersLock,
+    digest: Option<String>,
+}
+
 /// Renames the temp file onto the target. After an absent snapshot the rename never replaces a file
 /// (`renameat2(RENAME_NOREPLACE)`, `EEXIST` when one appeared); a filesystem without `RENAME_NOREPLACE` (`EINVAL`)
 /// falls back to `rename(2)`, which the writers' lock still serialises against cooperating writers.
 fn rename_into_place(
-    _held: &WritersLock,
+    _rechecked: &Rechecked<'_>,
     temp: &Path,
     target: &Path,
     no_replace: bool,
@@ -773,11 +783,14 @@ fn current_digest<E>(target: &Path) -> Result<Option<String>, UiSaveError<E>> {
 }
 
 /// [`current_digest`] for a recheck that must run while the writers' lock is held (decision Q8).
-fn digest_under_lock<E>(
-    _held: &WritersLock,
+fn digest_under_lock<'a, E>(
+    held: &'a WritersLock,
     target: &Path,
-) -> Result<Option<String>, UiSaveError<E>> {
-    current_digest(target)
+) -> Result<Rechecked<'a>, UiSaveError<E>> {
+    Ok(Rechecked {
+        _held: held,
+        digest: current_digest(target)?,
+    })
 }
 
 fn unique_temp_path<E>(dir: &Path) -> Result<PathBuf, UiSaveError<E>> {

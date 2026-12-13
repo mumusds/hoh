@@ -10,6 +10,14 @@
 //! PR_SET_PDEATHSIG (`setpriv --pdeathsig TERM`), and the pane's foreman follows the test process
 //! and ends its application when the test is gone (see `FOREMAN_PY`).
 //!
+//! Two kill windows are stated, not probed (S3b fix-3 residuals). (1) Between the spawn of `setpriv` and its
+//! `prctl(PR_SET_PDEATHSIG)` (about a millisecond, by reading setpriv: it sets the flag, then execs) a SIGKILL of the
+//! test gives that process no death signal: the test sshd, started before any foreman exists, then keeps listening
+//! on its loopback port until it is ended by hand. Its owned directory is removed by the next [`OwnedTemp`] once the
+//! sshd is gone (the sweep never signals it). (2) The ssh client killed at hoh's start on ssh_tmux: by reading, the
+//! client's PDEATHSIG ends the SSH session, and the pane's foreman, which checks the test process before and after it
+//! forks hoh, ends hoh and cleans up; no probe kills the test at that point.
+//!
 //! Each test binary uses a subset of this module (the direct suite does not measure every path).
 #![allow(dead_code)]
 
@@ -346,6 +354,7 @@ struct OwnedTemp {
 
 impl OwnedTemp {
     fn new() -> R<Self> {
+        sweep_owned_dirs_of_gone_tests();
         // Parent is `env::temp_dir()` (TMPDIR), as the keyboard Fixture's. A literal home path fails the
         // machine-path scan. The path is made absolute: the tmux pane (`-c project`) and the SSH remote
         // (its login directory) resolve it from another cwd than this test's (T07S3B-R-100).
@@ -409,13 +418,104 @@ pub(crate) fn owned_temp_path() -> R<PathBuf> {
     Ok(owned.path.clone())
 }
 
+/// The test process that made an owned directory (`owner.json`, written by [`OwnedTemp::new`]) is gone: its pid no
+/// longer has the recorded start time. `None` when that cannot be told (no or no readable record, a failed look).
+fn owner_gone(dir: &Path) -> Option<bool> {
+    let owner: Value = serde_json::from_slice(&fs::read(dir.join("owner.json")).ok()?).ok()?;
+    if owner["task"] != "M4-T07-s3b" {
+        return None;
+    }
+    let pid = u32::try_from(owner["pid"].as_u64()?).ok()?;
+    let start = owner["start"].as_str().filter(|s| !s.is_empty())?;
+    let now = hoh_agents::identity::start_id(pid).ok()?;
+    Some(now.as_deref() != Some(start))
+}
+
+/// Whether the process `<pid> <start>` recorded in `file` (`sshd.ident`, `foreman.ident`) still runs: same start
+/// time, not a zombie. An unreadable record is none.
+fn recorded_alive(file: &Path) -> Option<(u32, String)> {
+    let text = fs::read_to_string(file).ok()?;
+    let mut parts = text.split_whitespace();
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let start = parts.next()?.to_owned();
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<&str> = hoh_agents::identity::after_command_name(&stat)?
+        .split_whitespace()
+        .collect();
+    let running = !matches!(fields.first(), Some(&"Z") | Some(&"X"));
+    (running && fields.get(19) == Some(&start.as_str())).then_some((pid, start))
+}
+
+/// Owned directories of tests that are gone (T07S3B-A-104): a test SIGKILLed before its foreman started leaves its
+/// `OwnedTemp` with no process to remove it. Each `m4t07-s3b-*` directory under TMPDIR is removed only by ownership:
+/// its `owner.json` names a test process that is gone, and no sshd or foreman it recorded still runs. A directory with
+/// no owner record (one being made, or a World's) stays; nothing is signalled.
+fn sweep_owned_dirs_of_gone_tests() {
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("m4t07-s3b-")
+        {
+            continue;
+        }
+        let dir = entry.path();
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        if owner_gone(&dir) == Some(true)
+            && recorded_alive(&dir.join("sshd.ident")).is_none()
+            && recorded_alive(&dir.join("foreman.ident")).is_none()
+        {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Wait until the foreman recorded in `dir` (`foreman.ident`, which it writes first) has ended, at most 5 s, then
+/// KILL it by its pid and start time. It writes its status files after its child ends, which may be after the test's
+/// last step: removing the directory meanwhile once left a `rec.status` behind (T08S2-R-201).
+fn wait_for_foreman(dir: &Path) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while let Some((pid, start)) = recorded_alive(&dir.join("foreman.ident")) {
+        if Instant::now() >= end {
+            let _ =
+                hoh_agents::identity::signal_if_same(pid, &start, rustix::process::Signal::KILL);
+            let killed = Instant::now() + Duration::from_secs(2);
+            while recorded_alive(&dir.join("foreman.ident")).is_some() && Instant::now() < killed {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 impl Drop for OwnedTemp {
+    /// Removed when it is still the directory made (device and inode). A removal that fails is recorded on stderr
+    /// with the exact path, the error and what is left (T08S2-R-201).
     fn drop(&mut self) {
         let Ok(meta) = fs::symlink_metadata(&self.path) else {
             return;
         };
-        if meta.dev() == self.dev && meta.ino() == self.ino {
-            let _ = fs::remove_dir_all(&self.path);
+        if meta.dev() == self.dev
+            && meta.ino() == self.ino
+            && let Err(e) = fs::remove_dir_all(&self.path)
+        {
+            let left: Vec<String> = fs::read_dir(&self.path)
+                .map(|d| {
+                    d.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            eprintln!(
+                "owned temp {} not removed: {e}; left: {left:?}",
+                self.path.display()
+            );
         }
     }
 }
@@ -492,6 +592,8 @@ impl Drop for Supervision {
                 }
             }
         }
+        // Last, after the tmux server and sshd are ended (which ends the pane), before the owned directory goes.
+        wait_for_foreman(&self.temp.path);
     }
 }
 
@@ -603,9 +705,22 @@ pub(crate) fn read_infra() -> R<Value> {
     read_infra_at(&infra_path(), std::env::var_os("HOH_TEST_INFRA").is_some())
 }
 
-/// The record at `path`.
-fn read_infra_at(path: &Path, _named_by_env: bool) -> R<Value> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+/// The record at `path`. One that cannot be read says how to get it (S5D-004): a fresh clone has no
+/// `.hoh-dev/test-infra.json` until `scripts/dev/test-infra.sh` writes it, or `HOH_TEST_INFRA` names one. A path that
+/// variable gave is not printed (variable names only).
+fn read_infra_at(path: &Path, named_by_env: bool) -> R<Value> {
+    let bytes = fs::read(path).map_err(|e| {
+        let what = if named_by_env {
+            "the file HOH_TEST_INFRA names".to_owned()
+        } else {
+            path.display().to_string()
+        };
+        format!(
+            "test infrastructure record {what} not readable ({e}): run scripts/dev/test-infra.sh in this checkout, \
+             or set HOH_TEST_INFRA to the test-infra.json it wrote"
+        )
+    })?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 pub(crate) fn infra_path() -> PathBuf {
@@ -821,6 +936,8 @@ for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
     signal.signal(s, lambda n, f: stop.append(n))
 owner = int(os.environ["HOH_OWNER_PID"])
 owner_start = os.environ["HOH_OWNER_START"]
+# The test waits for this process by its identity before it removes the owned dir (T08S2-R-201).
+pathlib.Path(os.environ["HOH_OWNED_DIR"], "foreman.ident").write_text(f"{os.getpid()} {start_of(os.getpid())}\n")
 def clean_up_after_the_test():
     # A hangup (SSH, the tmux client's terminal) often comes because the test died: decide by the test,
     # also when the hangup ended the application before the foreman saw anything (the SSH path).
