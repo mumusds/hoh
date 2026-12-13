@@ -1428,16 +1428,9 @@ impl Writer {
                     // observers and the Host supervisor, never converted to ready.
                     let index_state = match recovery_error {
                         Some(error) => Err(error),
-                        None => match super::ui::status(&conn) {
-                            Ok(status) if status.index_ready => {
-                                last_backfill_error = None;
-                                Ok(status)
-                            }
-                            Ok(status) => match last_backfill_error.as_ref() {
-                                Some(error) => Err(error.clone()),
-                                None => Ok(status),
-                            },
-                            Err(error) => Err(error.to_string()),
+                        None => match last_backfill_error.as_ref() {
+                            Some(error) => Err(error.clone()),
+                            None => super::ui::status(&conn).map_err(|error| error.to_string()),
                         },
                     };
                     index_changed.send_if_modified(|previous| {

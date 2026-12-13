@@ -1797,19 +1797,22 @@ async fn with_fifo_host<F>(host: Host, body: F) -> R
 where
     F: AsyncFnOnce(&Host, &mut FifoUnblockGuard) -> R,
 {
+    use futures_util::FutureExt;
     let mut unblock = FifoUnblockGuard(None);
-    let outcome = body(&host, &mut unblock).await;
+    let outcome = std::panic::AssertUnwindSafe(body(&host, &mut unblock))
+        .catch_unwind()
+        .await;
+    // LOW20-R-150: on every path (Ok, Err, panic), first unblock the FIFO, then await
+    // Host::shutdown until begun searches reach zero, and only then return or resume panic.
+    unblock.unblock();
+    let clean = host.shutdown().await;
     match outcome {
-        Ok(()) => {
-            unblock.0 = None;
-            assert!(host.shutdown().await, "no search thread is left blocked");
+        Ok(Ok(())) => {
+            assert!(clean, "no search thread is left blocked");
             Ok(())
         }
-        Err(err) => {
-            unblock.unblock();
-            let _ = tokio::time::timeout(Duration::from_secs(2), host.shutdown()).await;
-            Err(err)
-        }
+        Ok(Err(err)) => Err(err),
+        Err(payload) => std::panic::resume_unwind(payload),
     }
 }
 
