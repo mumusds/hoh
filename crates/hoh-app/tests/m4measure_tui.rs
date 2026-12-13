@@ -158,12 +158,13 @@ try:
     out.update(ready=ready['ready'], driver_readback=ready['driver'], proxy_readback=ready['proxy'],
                tui_unit=unit, slice=p.records['slice'])
     (d / 'release').write_text(json.dumps({'released_mono_ns': mono()}))
-    def stop_driver(why):
+    def stop_driver(why, sig=signal.SIGTERM):
+        name = 'sigkill' if sig == signal.SIGKILL else 'sigterm'
         if not alive_as(int(driver['pid']), str(driver['start_time'])):
-            out['sigterm'] = {'why': why, 'skipped': 'the driver read back has ended'}
+            out[name] = {'why': why, 'skipped': 'the driver read back has ended'}
             return
-        os.kill(int(driver['pid']), signal.SIGTERM)
-        out['sigterm'] = {'why': why, 'mono_ns': mono()}
+        os.kill(int(driver['pid']), sig)
+        out[name] = {'why': why, 'mono_ns': mono()}
     try:
         tui = tui_path.tui_readback(p, d, hoh, until=exit_file.exists)
         out['tui_readback'] = tui
@@ -186,9 +187,9 @@ try:
                 termios.tcflow(fd, termios.TCOOFF)
                 on = mono()
                 (d / f'hold-{k}.on').write_text('{}')
-                if action == 'sigterm':
+                if action in ('sigterm', 'sigkill'):
                     time.sleep(0.3)
-                    stop_driver('test')
+                    stop_driver('test', signal.SIGKILL if action == 'sigkill' else signal.SIGTERM)
                     while not exit_file.exists() and time.monotonic() < end:
                         time.sleep(0.02)
                 else:
@@ -198,7 +199,7 @@ try:
                     termios.tcflow(fd, termios.TCOON)
                 except termios.error as exc:
                     # After the driver's hangup the slave answers EIO: the hold ended with the terminal.
-                    if action != 'sigterm':
+                    if action not in ('sigterm', 'sigkill'):
                         raise
                     out['tcoon_after_hangup'] = str(exc)
             finally:
@@ -208,6 +209,12 @@ try:
         time.sleep(0.02)
     out['driver_exit'] = exit_file.read_text().strip() if exit_file.exists() else None
     proxy = ready['proxy']
+    if action == 'sigkill':
+        # No teardown of the driver's own: the proxy ends by PR_SET_PDEATHSIG, the TUI by the master's close.
+        end = time.monotonic() + 15
+        while time.monotonic() < end and (alive_as(proxy['pid'], proxy['start_time']) or (
+                tui is not None and alive_as(int(tui['tui']['pid']), str(tui['tui']['start_time'])))):
+            time.sleep(0.02)
     after = {'driver_alive': alive_as(int(driver['pid']), str(driver['start_time'])),
              'proxy_alive': alive_as(proxy['pid'], proxy['start_time']),
              'tui_scope': unit_state(p, unit + '.scope'),
@@ -382,9 +389,39 @@ fn assert_driver_teardown(run: &Run, result: &Value) {
     );
 }
 
-/// DR1: an input's visible time is the read time of the first chunk, read after the write, after which the outer
-/// screen shows the expected draft: never the write's return or a sleep. Output held back for 800 ms makes the
-/// effect reach the PTY master only after its TCOON instant.
+/// tui_judge.start_identity on the driver's recorded input samples (R-114): the timer is the driver, the renderer the
+/// TUI, no load agent; the clocks the driver's and the proxy's (the lock poller's, S3-A's, stands in as the driver's).
+fn start_identity(run: &Run, result: &Value, size: &str) -> R<Value> {
+    let script = r#"
+import json, sys
+sys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')
+import tui_judge
+samples = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+readers, clocks = json.loads(sys.argv[3]), json.loads(sys.argv[4])
+print(json.dumps(tui_judge.start_identity('input', samples, readers, clocks)))
+"#;
+    let clocks = &result["clocks"];
+    let out = Command::new("python3")
+        .args(["-c", script])
+        .arg(repository())
+        .arg(run.dir.join(format!("samples/tui_input-{size}.jsonl")))
+        .arg(json!({"timer": result["driver"], "renderer": result["tui"], "agent": null}).to_string())
+        .arg(json!({"driver": clocks["driver"], "proxy": clocks["proxy"], "lock_poller": clocks["driver"]}).to_string())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// DR1: an input's visible time is the stamp taken after the parse of the first chunk, read after the write, after
+/// which the outer screen shows the expected draft with the cursor after it (DC-T10S2B-OBS O1, O2): never the write's
+/// return, a sleep or the chunk's read time. Output held back for 800 ms makes the effect reach the PTY master only
+/// after its TCOON instant.
 #[test]
 fn t10s2_driver_input_sample_is_closed_loop_on_the_outer_clock() -> R {
     let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "q", "hold_ms": 800}]}]);
@@ -407,6 +444,12 @@ fn t10s2_driver_input_sample_is_closed_loop_on_the_outer_clock() -> R {
         int(&s["visible_mono_ns"]) >= int(&hold["released_mono_ns"]),
         "visible before the output could reach the outer terminal: {s} {hold}"
     );
+    // O1: the qualifying chunk was read after the resume and parsed before the visible stamp.
+    assert!(
+        int(&s["read_mono_ns"]) >= int(&hold["released_mono_ns"])
+            && int(&s["visible_mono_ns"]) >= int(&s["read_mono_ns"]),
+        "{s} {hold}"
+    );
     assert_eq!(
         int(&s["latency_ns"]),
         int(&s["visible_mono_ns"]) - int(&s["start_mono_ns"])
@@ -417,14 +460,22 @@ fn t10s2_driver_input_sample_is_closed_loop_on_the_outer_clock() -> R {
     assert_eq!(s["timer"], *driver);
     assert!(driver["start_time"].is_u64());
     assert_ne!(s["timer"]["pid"], run.out["tui_readback"]["tui"]["pid"]);
-    // The screen record has the frame at the visible instant, of this input.
+    // The screen record has the frame of this input parsed at the visible instant, read at the sample's read time
+    // (O1: the record's read and parse stamps are separate; the round-1 record had one `mono_ns`, the read time).
     let frames = run.frames("80x24");
     assert!(
         frames
             .iter()
-            .any(|f| f["mono_ns"] == s["visible_mono_ns"] && f["input"] == "80x24/1"),
-        "no frame at the visible instant"
+            .any(|f| f["parsed_mono_ns"] == s["visible_mono_ns"]
+                && f["read_mono_ns"] == s["read_mono_ns"]
+                && f["input"] == "80x24/1"
+                && f["cursor"] == json!([22, 3])),
+        "no frame at the visible instant: {frames:?}"
     );
+    // R-114: the recorded sample names its start reader, the timer: start_identity accepts it.
+    assert_eq!(s["start_reader"], *driver);
+    let verdict = start_identity(&run, &result, "80x24")?;
+    assert_eq!(verdict["status"], "PASS", "{verdict}");
     assert_eq!(result["sent"]["80x24"], json!(["80x24/1"]));
     assert_eq!(result["seen"]["80x24"], json!(["80x24/1"]));
     for name in ["driver", "proxy"] {
@@ -438,8 +489,9 @@ fn t10s2_driver_input_sample_is_closed_loop_on_the_outer_clock() -> R {
     Ok(())
 }
 
-/// DR2: a resize sample starts just before the TIOCSWINSZ and ends at the first frame of the new size read from the
-/// master (top bar, editor row, status line on the new bottom row), never at the ioctl's return.
+/// DR2: a resize sample starts just before the TIOCSWINSZ and ends at the first completed frame of the new size read
+/// from the master (DC-T10S2B-OBS O3: the top bar's and the status line's fixed text, the editor row, the cursor after
+/// the prompt, in one parsed state), never at the ioctl's return or at a chunk that only starts the frame.
 #[test]
 fn t10s2_driver_resize_sample_ends_at_the_first_frame_of_the_new_size() -> R {
     let plan = json!([{"size": "80x24", "steps": []},
@@ -458,12 +510,21 @@ fn t10s2_driver_resize_sample_ends_at_the_first_frame_of_the_new_size() -> R {
         int(&resize["visible_mono_ns"]) >= int(&hold["released_mono_ns"]),
         "the resize sample ended before the new size's frame could be read: {resize} {hold}"
     );
-    let first = run
-        .frames("180x40")
-        .into_iter()
-        .find(|f| int(&f["mono_ns"]) >= int(&hold["released_mono_ns"]))
-        .expect("a 180x40 frame after the resume");
-    assert!(int(&resize["visible_mono_ns"]) >= int(&first["mono_ns"]));
+    // O3: the sample is the first state of the new size whose cursor is back on the new editor row after the
+    // resume, parsed at its visible instant; no earlier state after the resume had it.
+    let frames = run.frames("180x40");
+    let first = frames
+        .iter()
+        .find(|f| {
+            int(&f["read_mono_ns"]) >= int(&hold["released_mono_ns"])
+                && f["cursor"] == json!([38, 2])
+        })
+        .unwrap_or_else(|| panic!("no completed 180x40 frame after the resume: {frames:?}"));
+    assert_eq!(
+        first["parsed_mono_ns"], resize["visible_mono_ns"],
+        "{resize} {frames:?}"
+    );
+    assert_eq!(first["read_mono_ns"], resize["read_mono_ns"]);
     // The key after the resize is drawn at the new size's editor row.
     assert!(
         samples
@@ -506,20 +567,28 @@ fn t10s2_driver_an_input_whose_effect_never_shows_is_sent_not_seen() -> R {
 }
 
 /// DR4: the editor row must EQUAL the expected draft: a key the TUI took twice shows `> abb`, which contains the
-/// expected `> ab` but is a mismatch, so the input is unseen.
+/// expected `> ab` but is a mismatch, so the input is never counted seen. DC-T10S2B-OBS O2 changed the outcome: the
+/// chain check after the input (whether its first chunk showed `> ab` or not) finds `> abb`, the size's run is
+/// OBSERVATION_INVALID and the driver stops (round 1: `done` with the input unseen).
 #[test]
 fn t10s2_driver_a_doubled_key_is_seen_as_a_mismatch_not_a_pass() -> R {
     let plan = json!([{"size": "80x24", "steps": [step("char", Some("a")),
                                                   {"key": "char", "text": "b", "double": true}]}]);
     let run = component("dr4", &plan, &["--bound-ms", "1500"], "none")?;
     let result = run.result()?;
-    assert_eq!(result["ended_by"], "done", "{result}");
+    assert_eq!(run.out["driver_exit"], "1", "{}", run.out);
+    assert!(
+        result["ended_by"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("observation_invalid")),
+        "{result}"
+    );
     assert_eq!(result["seen"]["80x24"], json!(["80x24/1"]));
-    let unseen = result["unseen"].as_array().expect("unseen");
-    assert_eq!(unseen.len(), 1, "{result}");
-    assert_eq!(unseen[0]["id"], "80x24/2");
-    assert_eq!(unseen[0]["expected"], "> ab");
-    assert_eq!(unseen[0]["screen_editor"], "> abb");
+    let invalid = &result["observation"];
+    assert_eq!(invalid["status"], "OBSERVATION_INVALID", "{result}");
+    assert_eq!(invalid["after"], "80x24/2");
+    assert_eq!(invalid["expected"], "> ab");
+    assert_eq!(invalid["shown"]["editor"], "> abb");
     assert_eq!(result["final_editor"], "> abb");
     assert_all_ended(&run);
     Ok(())
@@ -605,15 +674,19 @@ fn t10s2_driver_sigterm_leaves_no_scope_and_no_process() -> R {
     assert!(run.out["tcoon_after_hangup"].is_string(), "{}", run.out);
     let result = run.result()?;
     assert_eq!(result["ended_by"], "signal", "{result}");
+    // R-108: the input written before the signal is sent (and interrupted), not lost.
+    assert_eq!(result["sent"]["80x24"], json!(["80x24/1"]), "{result}");
+    assert_eq!(result["interrupted"][0]["id"], "80x24/1", "{result}");
     assert_driver_teardown(&run, &result);
     assert_all_ended(&run);
     Ok(())
 }
 
-/// Lifetime: a required input that is not seen fails the driver (exit 1) after the same teardown.
+/// Lifetime: a required input that is not seen fails the driver (exit 1) after the same teardown. Its output is held
+/// past the bound (DC-T10S2B-OBS O2: a doubled key, round 1's way to miss it, may now end as OBSERVATION_INVALID).
 #[test]
 fn t10s2_driver_a_failed_predicate_leaves_no_scope_and_no_process() -> R {
-    let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "double": true, "require": true}]}]);
+    let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 2500, "require": true}]}]);
     let run = component("predicate", &plan, &["--bound-ms", "1000"], "none")?;
     assert_eq!(run.out["driver_exit"], "1", "{}", run.out);
     let result = run.result()?;
@@ -647,6 +720,77 @@ fn t10s2_driver_a_first_screen_timeout_leaves_no_scope_and_no_process() -> R {
         "{result}"
     );
     assert_eq!(result["tui"], Value::Null, "{result}");
+    assert_eq!(result["sent"], json!({}), "{result}");
+    assert_driver_teardown(&run, &result);
+    assert_all_ended(&run);
+    Ok(())
+}
+
+/// O2 (R-101) on the real TUI: a Ctrl+J the TUI took twice adds an empty line the editor row cannot show; the
+/// rejoining Backspace (the next input) shows `>` instead of `> ka`, the chain check after it retracts the Ctrl+J's
+/// sample and the size's run is OBSERVATION_INVALID: at the next input, not at a later Backspace.
+#[test]
+fn t10s2b_driver_a_doubled_ctrl_j_is_retracted_at_the_next_input() -> R {
+    let plan = json!([{"size": "80x24", "steps": [step("char", Some("k")), step("char", Some("a")),
+                                                  {"key": "ctrl_j", "double": true}, step("backspace", None)]}]);
+    let run = component("ctrlj", &plan, &["--bound-ms", "1000"], "none")?;
+    let result = run.result()?;
+    assert_eq!(run.out["driver_exit"], "1", "{}", run.out);
+    assert!(
+        result["ended_by"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("observation_invalid")),
+        "{result}"
+    );
+    assert_eq!(
+        result["sent"]["80x24"],
+        json!(["80x24/1", "80x24/2", "80x24/3", "80x24/4"])
+    );
+    assert_eq!(
+        result["seen"]["80x24"],
+        json!(["80x24/1", "80x24/2"]),
+        "{result}"
+    );
+    let retracted = result["retracted"].as_array().expect("retracted");
+    assert_eq!(retracted.len(), 1, "{result}");
+    assert_eq!(retracted[0]["id"], "80x24/3");
+    assert_eq!(retracted[0]["failed"]["after"], "80x24/4");
+    assert_eq!(retracted[0]["failed"]["expected"], "> ka");
+    assert_eq!(retracted[0]["failed"]["shown"]["editor"], ">");
+    assert_eq!(result["observation"]["status"], "OBSERVATION_INVALID");
+    assert!(
+        run.samples("80x24").iter().all(|s| s["id"] != "80x24/3"),
+        "a retracted sample is in the samples file"
+    );
+    assert_driver_teardown(&run, &result);
+    assert_all_ended(&run);
+    Ok(())
+}
+
+/// R-200: the driver keeps no slave descriptor after the TUI's spawn, so a TUI that ends before its first screen
+/// reaches the master as EIO at once: the driver ends then, not at its first-screen deadline (20 s here).
+#[test]
+fn t10s2b_driver_a_tui_that_ends_early_ends_the_driver_at_once() -> R {
+    let plan = json!([{"size": "80x24", "steps": [step("char", Some("a"))]}]);
+    let run = component(
+        "early",
+        &plan,
+        &["--first-screen-s", "20", "--hoh", "/bin/false"],
+        "none",
+    )?;
+    assert_eq!(run.out["driver_exit"], "1", "{}", run.out);
+    let result = run.result()?;
+    assert_eq!(
+        result["ended_by"], "error: the TUI ended before its first screen",
+        "{result}"
+    );
+    let waited =
+        int(&result["teardown"]["hangup_mono_ns"]) - int(&result["attach"]["start_mono_ns"]);
+    assert!(
+        waited < 10_000 * MS,
+        "the driver waited {waited} ns: {result}"
+    );
+    assert_eq!(result["teardown"]["tui"]["exit"], 1, "{result}");
     assert_eq!(result["sent"], json!({}), "{result}");
     assert_driver_teardown(&run, &result);
     assert_all_ended(&run);

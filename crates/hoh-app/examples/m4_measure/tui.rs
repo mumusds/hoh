@@ -179,6 +179,9 @@ pub fn wait_file(path: &Path, limit: Duration, term: &AtomicBool) -> R<Value> {
 pub enum Stop {
     Signal,
     Required(String),
+    /// Red stub (DC-T10S2B-OBS O2): never raised before the fix.
+    #[allow(dead_code)]
+    Invalid(String),
 }
 
 impl std::fmt::Display for Stop {
@@ -186,6 +189,7 @@ impl std::fmt::Display for Stop {
         match self {
             Stop::Signal => write!(f, "signal"),
             Stop::Required(id) => write!(f, "required input {id} not seen"),
+            Stop::Invalid(why) => write!(f, "{why}"),
         }
     }
 }
@@ -316,6 +320,12 @@ pub fn default_plan(sizes: &[Size], count: usize, submits: bool) -> Vec<Phase> {
         .collect()
 }
 
+/// Red stub (DC-T10S2B-OBS O2, O5): no plan is checked before the fix.
+#[allow(dead_code)]
+pub fn validate_plan(_phases: &[Phase]) -> R {
+    Ok(())
+}
+
 pub fn parse_plan(value: &Value) -> R<Vec<Phase>> {
     let phases = value.as_array().ok_or("plan: a list of phases")?;
     phases
@@ -404,6 +414,16 @@ impl Draft {
     }
     pub fn line(&self) -> &str {
         self.0.last().map_or("", String::as_str)
+    }
+    /// Red stub: the editor row shows the whole draft.
+    #[allow(dead_code)]
+    pub fn single_line(&self) -> bool {
+        self.0.len() == 1
+    }
+    /// Red stub: the draft as text (lines joined by `\n`): what an Enter submits.
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        self.0.join("\n")
     }
     /// After an unseen input: the line the screen shows replaces the cursor's line.
     pub fn resync(&mut self, line: String) {
@@ -501,6 +521,25 @@ fn reader(master: Arc<OwnedFd>, stop: Arc<AtomicBool>, tx: mpsc::Sender<Chunk>) 
     let _ = tx.send(Chunk::End(parts::mono_ns()));
 }
 
+/// Red stub (O4): what a settle observed; before the fix every settle is `Quiet`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    Quiet { stable_mono_ns: i64 },
+    Cap,
+    Eof,
+}
+
+/// Red stub (O2): the state the screen must show after an input; unused before the fix.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+struct Expect {
+    size: String,
+    id: String,
+    predicate: Predicate,
+    single_line: bool,
+}
+
 /// One input's outcome.
 enum Outcome {
     Seen(i64),
@@ -532,6 +571,24 @@ struct Driver {
     unseen: Vec<Value>,
     attach: serde_json::Map<String, Value>,
     log: Vec<Value>,
+    // Red stubs: fields of the fix, unused before it.
+    #[allow(dead_code)]
+    expect: Option<Expect>,
+    #[allow(dead_code)]
+    pending: Vec<Value>,
+    #[allow(dead_code)]
+    retracted: Vec<Value>,
+    #[allow(dead_code)]
+    interrupted: Vec<Value>,
+    #[allow(dead_code)]
+    invalid: Option<Value>,
+    last_parsed: i64,
+    /// Test builds only: the parse is delayed by this much (O1's proof).
+    #[cfg(test)]
+    parse_delay: Duration,
+    /// Test builds only: the input's write takes this much longer.
+    #[cfg(test)]
+    write_delay: Duration,
 }
 
 /// `tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S [--no-expansion] [--sizes 80x24,180x40]
@@ -562,38 +619,21 @@ pub fn run(argv: &[String]) -> R<i32> {
         }
     };
     let first = phases.first().ok_or("an empty plan")?.size;
-    let mut d = Driver {
-        dir: dir.clone(),
-        samples,
-        term: Arc::clone(&term),
-        timer: identity(std::process::id())?,
-        pty: None,
-        screen: Screen::new(first)?,
-        rx: None,
-        reader_stop: Arc::new(AtomicBool::new(false)),
-        reader: None,
-        ended_at: None,
-        last_hash: String::new(),
-        current: None,
-        tui: None,
-        tui_identity: None,
-        proxy: None,
-        proxy_ready: None,
-        draft: Draft::default(),
-        bound_ns: opts.num_or::<i64>("bound-ms", 2000)? * MS,
-        settle_ns: opts.num_or::<i64>("settle-ms", 300)? * MS,
-        sent: BTreeMap::new(),
-        seen: BTreeMap::new(),
-        unseen: Vec::new(),
-        attach: serde_json::Map::new(),
-        log: Vec::new(),
-    };
+    let _ = samples;
+    let mut d = Driver::new(
+        dir.clone(),
+        first,
+        opts.num_or::<i64>("bound-ms", 2000)? * MS,
+        opts.num_or::<i64>("settle-ms", 300)? * MS,
+        Arc::clone(&term),
+    )?;
     let body = d.body(&opts, &phases);
     let (ended_by, code) = match &body {
         Ok(()) => ("done".to_owned(), 0),
         Err(e) => match e.downcast_ref::<Stop>() {
             Some(Stop::Signal) => ("signal".to_owned(), 143),
             Some(stop @ Stop::Required(_)) => (format!("predicate: {stop}"), 1),
+            Some(stop @ Stop::Invalid(_)) => (format!("error: {stop}"), 1),
             None => (format!("error: {e}"), 1),
         },
     };
@@ -618,6 +658,97 @@ pub fn run(argv: &[String]) -> R<i32> {
 }
 
 impl Driver {
+    /// Red stub: the round-1 driver's initial state (as `run` built it).
+    fn new(
+        dir: PathBuf,
+        first: Size,
+        bound_ns: i64,
+        settle_ns: i64,
+        term: Arc<AtomicBool>,
+    ) -> R<Driver> {
+        let samples = dir.join("samples");
+        std::fs::create_dir_all(&samples)?;
+        Ok(Driver {
+            dir,
+            samples,
+            term,
+            timer: identity(std::process::id())?,
+            pty: None,
+            screen: Screen::new(first)?,
+            rx: None,
+            reader_stop: Arc::new(AtomicBool::new(false)),
+            reader: None,
+            ended_at: None,
+            last_hash: String::new(),
+            current: None,
+            tui: None,
+            tui_identity: None,
+            proxy: None,
+            proxy_ready: None,
+            draft: Draft::default(),
+            bound_ns,
+            settle_ns,
+            sent: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            unseen: Vec::new(),
+            attach: serde_json::Map::new(),
+            log: Vec::new(),
+            expect: None,
+            pending: Vec::new(),
+            retracted: Vec::new(),
+            interrupted: Vec::new(),
+            invalid: None,
+            last_parsed: 0,
+            #[cfg(test)]
+            parse_delay: Duration::ZERO,
+            #[cfg(test)]
+            write_delay: Duration::ZERO,
+        })
+    }
+
+    /// Red stub (O2): no chain check before the fix.
+    #[allow(dead_code)]
+    fn check_chain(&mut self, _at: &str) -> R {
+        Ok(())
+    }
+
+    /// Red stub (O4): the round-1 settle, whatever it observed.
+    #[allow(dead_code)]
+    fn settled(&mut self, _at: &str) -> R {
+        self.settle(5 * SECOND).map(|_| ())
+    }
+
+    /// Red stub: the round-1 first screen (a wait for the frame, then a settle whose time is published).
+    fn first_screen(&mut self, first: Size, seconds: i64) -> R {
+        let start = self.attach_i64("start_mono_ns")?;
+        let frame = Predicate::Frame {
+            size: first,
+            line: String::new(),
+        };
+        match self.wait(&frame, start, start + seconds * SECOND)? {
+            Outcome::Seen(at) => {
+                self.attach.insert("first_screen_mono_ns".into(), json!(at));
+            }
+            Outcome::Unseen => return Err("the TUI drew no first screen".into()),
+        }
+        let Settled::Quiet { stable_mono_ns } = self.settle(5 * SECOND)? else {
+            unreachable!()
+        };
+        self.attach
+            .insert("stable_mono_ns".into(), json!(stable_mono_ns));
+        Ok(())
+    }
+
+    /// Red stub: the round-1 reader start, as `start_tui` did it.
+    fn start_reader(&mut self) -> R {
+        let (tx, rx) = mpsc::channel();
+        let master = self.pty.as_ref().ok_or("pty")?.master()?;
+        let stop = Arc::clone(&self.reader_stop);
+        self.reader = Some(std::thread::spawn(move || reader(master, stop, tx)));
+        self.rx = Some(rx);
+        Ok(())
+    }
+
     fn body(&mut self, opts: &Opts, phases: &[Phase]) -> R {
         let first = phases[0].size;
         let project = PathBuf::from(opts.get("project")?);
@@ -635,20 +766,7 @@ impl Driver {
             &self.term,
         )?;
         self.start_tui(opts, &project)?;
-        let first_screen_s: i64 = opts.num_or("first-screen-s", 60)?;
-        let start = self.attach_i64("start_mono_ns")?;
-        let frame = Predicate::Frame {
-            size: first,
-            line: String::new(),
-        };
-        match self.wait(&frame, start, start + first_screen_s * SECOND)? {
-            Outcome::Seen(at) => {
-                self.attach.insert("first_screen_mono_ns".into(), json!(at));
-            }
-            Outcome::Unseen => return Err("the TUI drew no first screen".into()),
-        }
-        let stable = self.settle(5 * SECOND)?;
-        self.attach.insert("stable_mono_ns".into(), json!(stable));
+        self.first_screen(first, opts.num_or("first-screen-s", 60)?)?;
         self.publish_tui(opts)?;
         wait_file(
             &self.dir.join("tui-registered.json"),
@@ -750,11 +868,7 @@ impl Driver {
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave.try_clone()?));
-        let (tx, rx) = mpsc::channel();
-        let master = pty.master()?;
-        let stop = Arc::clone(&self.reader_stop);
-        self.reader = Some(std::thread::spawn(move || reader(master, stop, tx)));
-        self.rx = Some(rx);
+        self.start_reader()?;
         let start = parts::mono_ns();
         let child = c.spawn()?;
         self.attach.insert("start_mono_ns".into(), json!(start));
@@ -788,6 +902,10 @@ impl Driver {
 
     /// Apply one chunk to the screen; record the frame when the screen changed.
     fn feed(&mut self, at: i64, bytes: &[u8]) -> R {
+        #[cfg(test)]
+        if !self.parse_delay.is_zero() {
+            std::thread::sleep(self.parse_delay);
+        }
         self.screen.feed(bytes);
         let hash = self.screen.hash();
         if hash != self.last_hash {
@@ -860,7 +978,7 @@ impl Driver {
     }
 
     /// Wait until no chunk arrived for the settle time (at most `limit`); the read time of the last chunk applied.
-    fn settle(&mut self, limit: i64) -> R<i64> {
+    fn settle(&mut self, limit: i64) -> R<Settled> {
         let end = parts::mono_ns() + limit;
         let mut last = parts::mono_ns();
         loop {
@@ -869,11 +987,18 @@ impl Driver {
                 Some((at, bytes)) => {
                     self.feed(at, &bytes)?;
                     last = at;
+                    self.last_parsed = at;
                 }
-                None => return Ok(last),
+                None => {
+                    return Ok(Settled::Quiet {
+                        stable_mono_ns: last,
+                    });
+                }
             }
             if parts::mono_ns() >= end {
-                return Ok(last);
+                return Ok(Settled::Quiet {
+                    stable_mono_ns: last,
+                });
             }
         }
     }
@@ -926,6 +1051,7 @@ impl Driver {
                     "{}",
                     json!({"kind": "input", "size": size, "id": id, "start_mono_ns": start,
                            "visible_mono_ns": visible, "latency_ns": visible - start, "clock": OUTER_CLOCK,
+                           "read_mono_ns": visible,
                            "timer": self.timer, "input": what, "expected": expected})
                 )?;
             }
@@ -953,6 +1079,10 @@ impl Driver {
         }
         let master = self.pty.as_ref().ok_or("pty")?.master()?;
         let start = parts::mono_ns();
+        #[cfg(test)]
+        if !self.write_delay.is_zero() {
+            std::thread::sleep(self.write_delay);
+        }
         write_all(&master, &bytes)?;
         let outcome = self.wait(&predicate, start, start + self.bound_ns)?;
         if let Some(ms) = step.hold_ms {
@@ -970,7 +1100,7 @@ impl Driver {
             Outcome::Seen(_) => self.draft = expected,
             Outcome::Unseen => {
                 // Never resent: wait for a quiet screen and take the cursor's line from it.
-                self.settle(5 * SECOND)?;
+                let _ = self.settle(5 * SECOND)?;
                 self.draft = expected;
                 if let Some(line) = self.screen.editor_line() {
                     self.draft.resync(line);
@@ -1013,7 +1143,7 @@ impl Driver {
             &format!("frame {size}"),
         )?;
         if matches!(outcome, Outcome::Unseen) {
-            self.settle(5 * SECOND)?;
+            let _ = self.settle(5 * SECOND)?;
         }
         self.current = None;
         Ok(())
@@ -1086,6 +1216,622 @@ fn write_all(fd: &OwnedFd, mut bytes: &[u8]) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::testing::{editor, ratatui_frame};
+
+    fn size(text: &str) -> Size {
+        Size::parse(text).unwrap()
+    }
+
+    fn raw(fd: &OwnedFd) {
+        let mut t = rustix::termios::tcgetattr(fd).unwrap();
+        t.make_raw();
+        rustix::termios::tcsetattr(fd, rustix::termios::OptionalActions::Now, &t).unwrap();
+    }
+
+    fn int(v: &Value) -> i64 {
+        v.as_i64().unwrap_or_else(|| panic!("not an integer: {v}"))
+    }
+
+    fn char_step(c: char) -> Step {
+        Step::of(Key::Char(c))
+    }
+
+    /// The driver stopped with OBSERVATION_INVALID, else a failure naming `what`.
+    fn assert_invalid(r: R, what: &str) {
+        match r {
+            Err(e) if matches!(e.downcast_ref::<Stop>(), Some(Stop::Invalid(_))) => {}
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+
+    /// A driver on a real PTY (the slave raw, as the TUI sets it) whose screen shows the first frame. With
+    /// `own_reader` the driver's reader thread reads the master; else the test hands the driver its chunks and their
+    /// read times (`tx`) and reads the keys from the slave itself.
+    struct H {
+        d: Driver,
+        slave: Option<OwnedFd>,
+        tx: Option<mpsc::Sender<Chunk>>,
+        dir: tempfile::TempDir,
+    }
+
+    impl H {
+        fn new(first: &str, bound_ms: i64, own_reader: bool) -> H {
+            let dir = tempfile::Builder::new()
+                .prefix("t10s2bf-")
+                .tempdir()
+                .unwrap();
+            let first = size(first);
+            let term = Arc::new(AtomicBool::new(false));
+            let mut d = Driver::new(
+                dir.path().to_path_buf(),
+                first,
+                bound_ms * MS,
+                100 * MS,
+                term,
+            )
+            .unwrap();
+            let mut pty = Pty::open(first).unwrap();
+            let slave = pty.slave.take().unwrap();
+            raw(&slave);
+            d.pty = Some(pty);
+            let tx = if own_reader {
+                d.start_reader().unwrap();
+                None
+            } else {
+                let (tx, rx) = mpsc::channel();
+                d.rx = Some(rx);
+                Some(tx)
+            };
+            d.screen.feed(&ratatui_frame(first, ""));
+            d.expect = Some(Expect {
+                size: first.name(),
+                id: "first-screen".into(),
+                predicate: Predicate::Frame {
+                    size: first,
+                    line: String::new(),
+                },
+                single_line: true,
+            });
+            H {
+                d,
+                slave: Some(slave),
+                tx,
+                dir,
+            }
+        }
+
+        fn lines(&self, name: &str) -> Vec<Value> {
+            std::fs::read_to_string(self.dir.path().join("samples").join(name))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+
+        fn samples(&self, size: &str) -> Vec<Value> {
+            self.lines(&format!("tui_input-{size}.jsonl"))
+        }
+
+        fn frames(&self, size: &str) -> Vec<Value> {
+            self.lines(&format!("tui_screen-{size}.jsonl"))
+        }
+
+        /// The fake TUI: each key it reads from the slave goes to `on_key` with the driver's channel.
+        fn on_keys(
+            &mut self,
+            mut on_key: impl FnMut(u8, &mpsc::Sender<Chunk>) + Send + 'static,
+        ) -> std::thread::JoinHandle<()> {
+            let slave = self.slave.take().unwrap();
+            let tx = self.tx.clone().unwrap();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                while let Ok(n) = rustix::io::read(&slave, &mut buf) {
+                    if n == 0 {
+                        return;
+                    }
+                    for &b in &buf[..n] {
+                        on_key(b, &tx);
+                    }
+                }
+            })
+        }
+
+        /// The fake TUI on the slave with the driver's own reader: it draws the editor row after each key.
+        fn echo(&mut self, at: Size) -> std::thread::JoinHandle<()> {
+            let slave = self.slave.take().unwrap();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let mut buf = [0u8; 64];
+                while let Ok(n) = rustix::io::read(&slave, &mut buf) {
+                    if n == 0 {
+                        return;
+                    }
+                    for &b in &buf[..n] {
+                        match b {
+                            0x7f => {
+                                line.pop();
+                            }
+                            b' '..=b'~' => line.push(char::from(b)),
+                            _ => {}
+                        }
+                    }
+                    if write_all(&slave, &editor(at, &line)).is_err() {
+                        return;
+                    }
+                }
+            })
+        }
+
+        /// Stop the driver's reader and close the master: the fake's slave reads end.
+        fn close(mut self, fake: std::thread::JoinHandle<()>) {
+            self.d.reader_stop.store(true, Ordering::SeqCst);
+            if let Some(r) = self.d.reader.take() {
+                r.join().unwrap();
+            }
+            self.d.rx = None;
+            self.d.pty = None;
+            self.tx = None;
+            fake.join().unwrap();
+        }
+    }
+
+    /// The end of a size: a quiet screen, then the chain's final check (it confirms the pending samples).
+    fn end_size(d: &mut Driver) -> R {
+        d.drain()?;
+        d.settled("end")?;
+        d.check_chain("end")
+    }
+
+    /// O1 (R-100): the visible time is the stamp after the parse, not the read time: a parse delayed by D makes the
+    /// sample D later (the read time stays as a diagnostic), and the screen record has the frame at that stamp.
+    /// Kills N10 (a parse delay with the read time kept as the visible time).
+    #[test]
+    fn t10s2b_visible_is_stamped_after_the_parse_not_at_the_read() {
+        let small = size("80x24");
+        let mut h = H::new("80x24", 2000, true);
+        let fake = h.echo(small);
+        h.d.parse_delay = Duration::from_millis(120);
+        h.d.key("80x24", &char_step('q'), "80x24/1").unwrap();
+        let returned = parts::mono_ns();
+        end_size(&mut h.d).unwrap();
+        let samples = h.samples("80x24");
+        assert_eq!(samples.len(), 1, "{samples:?}");
+        let s = &samples[0];
+        let (start, read, visible) = (
+            int(&s["start_mono_ns"]),
+            int(&s["read_mono_ns"]),
+            int(&s["visible_mono_ns"]),
+        );
+        assert!(read >= start, "{s}");
+        assert!(
+            visible - read >= 120 * MS,
+            "the visible time is not after the delayed parse: {s}"
+        );
+        assert!(visible - start >= 120 * MS, "{s}");
+        assert!(visible <= returned, "{s}");
+        assert_eq!(int(&s["latency_ns"]), visible - start);
+        // R-114: the recorder names the start's reader, the timer.
+        assert_eq!(s["start_reader"], h.d.timer, "{s}");
+        assert!(
+            h.frames("80x24")
+                .iter()
+                .any(|f| f["parsed_mono_ns"] == s["visible_mono_ns"]
+                    && f["read_mono_ns"] == s["read_mono_ns"]
+                    && f["input"] == "80x24/1"),
+            "no screen record at the visible instant: {:?}",
+            h.frames("80x24")
+        );
+        h.close(fake);
+    }
+
+    /// O1: the per-input deadline is checked against the stamp after the parse: a chunk read within the bound whose
+    /// parse ends after it is late, not seen.
+    #[test]
+    fn t10s2b_the_deadline_is_checked_against_the_parse_stamp() {
+        let small = size("80x24");
+        let mut h = H::new("80x24", 100, true);
+        let fake = h.echo(small);
+        h.d.parse_delay = Duration::from_millis(250);
+        h.d.key("80x24", &char_step('q'), "80x24/1").unwrap();
+        end_size(&mut h.d).unwrap();
+        assert_eq!(h.d.sent["80x24"], ["80x24/1"]);
+        assert!(h.d.seen.is_empty(), "{:?}", h.d.seen);
+        assert!(h.samples("80x24").is_empty());
+        assert_eq!(h.d.unseen.len(), 1, "{:?}", h.d.unseen);
+        assert_eq!(h.d.unseen[0]["status"], "late", "{:?}", h.d.unseen);
+        h.close(fake);
+    }
+
+    /// O1: the start is taken before the write: a write that takes 150 ms is inside the sample. Kills N06 (the start
+    /// taken after the write returned).
+    #[test]
+    fn t10s2b_the_write_is_inside_the_sample() {
+        let small = size("80x24");
+        let mut h = H::new("80x24", 2000, true);
+        let fake = h.echo(small);
+        h.d.write_delay = Duration::from_millis(150);
+        h.d.key("80x24", &char_step('w'), "80x24/1").unwrap();
+        end_size(&mut h.d).unwrap();
+        let s = &h.samples("80x24")[0];
+        assert!(int(&s["latency_ns"]) >= 150 * MS, "{s}");
+        h.close(fake);
+    }
+
+    /// O3 (R-102): after TIOCSWINSZ the model keeps its rows (no clear); the resize is seen at the chunk that
+    /// completes the new size's frame (top bar, status line on the new bottom row, editor row, cursor), never at an
+    /// earlier chunk that only starts it, and its visible time is that chunk's parse stamp. Kills N01 (500 ms added to
+    /// the visible time) and N03 (the first chunk after the resize accepted).
+    #[test]
+    fn t10s2b_a_resize_sample_ends_at_the_completed_frame_of_the_new_size() {
+        let (small, large) = (size("80x24"), size("180x40"));
+        let mut h = H::new("80x24", 2000, false);
+        let frame = ratatui_frame(large, "");
+        // Cut inside the status line: the top bar, the editor row and a bottom row's first cells are drawn.
+        let status = String::from_utf8_lossy(&frame).find(" build").unwrap();
+        let cut = status + " build".len();
+        let (done_tx, done_rx) = mpsc::channel();
+        let pty = h.d.pty.as_ref().unwrap();
+        let master = pty.master().unwrap();
+        let tx = h.tx.clone().unwrap();
+        let fake = std::thread::spawn(move || {
+            // The resize reaches the fake as the master's new window size.
+            while rustix::termios::tcgetwinsize(&*master).unwrap().ws_col != large.cols {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let first = parts::mono_ns();
+            tx.send(Chunk::Bytes(first, frame[..cut].to_vec())).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let second = parts::mono_ns();
+            tx.send(Chunk::Bytes(second, frame[cut..].to_vec()))
+                .unwrap();
+            done_tx.send((first, second)).unwrap();
+        });
+        let phase = Phase {
+            size: large,
+            resize_hold_ms: None,
+            steps: Vec::new(),
+        };
+        h.d.resize(&phase, "180x40/1").unwrap();
+        let returned = parts::mono_ns();
+        let (first, second) = done_rx.recv().unwrap();
+        end_size(&mut h.d).unwrap();
+        let s = &h.samples("180x40")[0];
+        assert_eq!(s["input"], "resize");
+        assert_eq!(
+            int(&s["read_mono_ns"]),
+            second,
+            "seen at the chunk that started the frame ({first}): {s}"
+        );
+        assert!(int(&s["visible_mono_ns"]) >= second, "{s}");
+        assert!(
+            int(&s["visible_mono_ns"]) <= returned,
+            "the visible time is after the resize returned: {s}"
+        );
+        assert!(
+            h.frames("180x40")
+                .iter()
+                .any(|f| f["parsed_mono_ns"] == s["visible_mono_ns"]
+                    && f["cursor"] == json!([38, 2])),
+            "{:?}",
+            h.frames("180x40")
+        );
+        let _ = small;
+        fake.join().unwrap();
+        h.close(std::thread::spawn(|| {}));
+    }
+
+    /// O2 (R-101): bytes read before the input's write never make it seen, even when a later chunk (an SGR) arrives
+    /// after the write: the expected state was on screen before the input could have made it, OBSERVATION_INVALID.
+    /// Kills N07 (the check of the read time against the start removed).
+    #[test]
+    fn t10s2b_bytes_read_before_the_write_never_make_an_input_seen() {
+        let small = size("80x24");
+        let mut h = H::new("80x24", 500, false);
+        let fake = h.on_keys(move |key, tx| {
+            if key == b'c' {
+                // Read "before the write" (a stale chunk still queued), then an SGR read after it.
+                tx.send(Chunk::Bytes(1, editor(small, "c"))).unwrap();
+                tx.send(Chunk::Bytes(parts::mono_ns(), b"\x1b[0m".to_vec()))
+                    .unwrap();
+            }
+        });
+        let r = h.d.key("80x24", &char_step('c'), "80x24/1");
+        assert_invalid(r, "seen from bytes read before the write");
+        assert_eq!(h.d.sent["80x24"], ["80x24/1"]);
+        assert!(
+            h.d.seen.is_empty() && h.d.pending.is_empty(),
+            "{:?}",
+            h.d.seen
+        );
+        assert_eq!(h.d.unseen[0]["status"], "premature", "{:?}", h.d.unseen);
+        assert_eq!(
+            h.d.invalid.as_ref().unwrap()["status"],
+            "OBSERVATION_INVALID"
+        );
+        h.close(fake);
+    }
+
+    /// O2 (R-101): a page step whose expected top row is already on screen cannot prove an effect and is never sent;
+    /// with a different top row, an incomplete CSI or the new row with the cursor still on it is not the frame: the
+    /// step is seen at the chunk that returns the cursor to the editor.
+    #[test]
+    fn t10s2b_a_stale_top_row_and_an_incomplete_csi_are_not_an_effect() {
+        let small = size("80x24");
+        let mut h = H::new("80x24", 1000, false);
+        h.d.screen.feed(b"\x1b[2;1Hold\x1b[23;3H");
+        let stale = Step::of(Key::PageUp {
+            row: 1,
+            top: "old".into(),
+        });
+        let r = h.d.key("80x24", &stale, "80x24/1");
+        assert_invalid(
+            r,
+            "a page step whose top row is already on screen was taken",
+        );
+        assert!(!h.d.sent.contains_key("80x24"), "{:?}", h.d.sent);
+
+        let mut h = H::new("80x24", 1000, false);
+        h.d.screen.feed(b"\x1b[2;1Hold\x1b[23;3H");
+        let (done_tx, done_rx) = mpsc::channel();
+        let fake = h.on_keys(move |key, tx| {
+            if key == b'~' {
+                for part in [&b"\x1b[2"[..], b";1Hnew", b"\x1b[23;3H"] {
+                    std::thread::sleep(Duration::from_millis(30));
+                    let at = parts::mono_ns();
+                    tx.send(Chunk::Bytes(at, part.to_vec())).unwrap();
+                    done_tx.send(at).unwrap();
+                }
+            }
+        });
+        let page = Step::of(Key::PageUp {
+            row: 1,
+            top: "new".into(),
+        });
+        h.d.key("80x24", &page, "80x24/1").unwrap();
+        end_size(&mut h.d).unwrap();
+        let reads: Vec<i64> = done_rx.try_iter().collect();
+        let s = &h.samples("80x24")[0];
+        assert_eq!(int(&s["read_mono_ns"]), reads[2], "{s} {reads:?}");
+        let _ = small;
+        h.close(fake);
+    }
+
+    /// O2 (R-101): a key the TUI took twice, drawn in two chunks (the first shows the expected row, the second the
+    /// doubled one), is retracted at the next input's check, and at the size's final check when it was the last.
+    #[test]
+    fn t10s2b_a_doubled_key_split_over_two_chunks_is_retracted() {
+        let small = size("80x24");
+        for at_end in [false, true] {
+            let mut h = H::new("80x24", 1000, false);
+            let (late_tx, late_rx) = mpsc::channel();
+            let fake = h.on_keys(move |key, tx| {
+                if key == b'c' {
+                    tx.send(Chunk::Bytes(parts::mono_ns(), editor(small, "c")))
+                        .unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                    tx.send(Chunk::Bytes(parts::mono_ns(), editor(small, "cc")))
+                        .unwrap();
+                    late_tx.send(()).unwrap();
+                }
+            });
+            h.d.key("80x24", &char_step('c'), "80x24/1").unwrap();
+            late_rx.recv().unwrap();
+            let r = if at_end {
+                end_size(&mut h.d)
+            } else {
+                h.d.key("80x24", &char_step('d'), "80x24/2")
+            };
+            assert_invalid(
+                r,
+                &format!(
+                    "a doubled key kept (at the end: {at_end}): seen {:?}",
+                    h.d.seen
+                ),
+            );
+            assert_eq!(h.d.retracted.len(), 1, "{:?}", h.d.retracted);
+            let r = &h.d.retracted[0];
+            assert_eq!(r["id"], "80x24/1");
+            assert_eq!(r["failed"]["expected"], "> c");
+            assert_eq!(r["failed"]["shown"]["editor"], "> cc");
+            assert!(h.d.seen.is_empty(), "{:?}", h.d.seen);
+            assert!(h.samples("80x24").is_empty());
+            assert_eq!(h.d.sent["80x24"], ["80x24/1"], "the next input is not sent");
+            h.close(fake);
+        }
+    }
+
+    /// O4 (R-107): settle tells the full quiet window (stable time: the last parse), the cap reached while output
+    /// continued, and the reader's end apart.
+    #[test]
+    fn t10s2b_settle_tells_quiet_cap_and_eof_apart() {
+        let mut h = H::new("80x24", 1000, false);
+        // The test keeps a sender: the stream's end is no reader's end.
+        let tx = h.tx.clone().unwrap();
+        let stream = std::thread::spawn(move || {
+            for i in 0..60 {
+                if tx
+                    .send(Chunk::Bytes(
+                        parts::mono_ns(),
+                        format!("\x1b[5;1H{i}").into_bytes(),
+                    ))
+                    .is_err()
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        // 100 ms quiet windows within 600 ms while a chunk comes every 20 ms: the cap.
+        assert_eq!(h.d.settle(600 * MS).unwrap(), Settled::Cap);
+        stream.join().unwrap();
+        // The stream ended: quiet, stable at the last chunk's parse.
+        let Settled::Quiet { stable_mono_ns } = h.d.settle(2 * SECOND).unwrap() else {
+            panic!("not quiet");
+        };
+        assert_eq!(stable_mono_ns, h.d.last_parsed);
+        assert!(stable_mono_ns <= parts::mono_ns() - 100 * MS);
+        // The reader's end.
+        let (tx, rx) = mpsc::channel();
+        h.d.rx = Some(rx);
+        tx.send(Chunk::End(parts::mono_ns())).unwrap();
+        assert_eq!(h.d.settle(2 * SECOND).unwrap(), Settled::Eof);
+        h.close(std::thread::spawn(|| {}));
+    }
+
+    /// O4 (R-107): a first screen that keeps changing past the cap has no stable time; the attach fails.
+    #[test]
+    fn t10s2b_a_first_screen_that_never_settles_has_no_stable_time() {
+        let small = size("80x24");
+        let mut h = H::new("80x24", 1000, false);
+        h.d.screen = Screen::new(small).unwrap();
+        h.d.expect = None;
+        let tx = h.tx.take().unwrap();
+        let start = parts::mono_ns();
+        h.d.attach.insert("start_mono_ns".into(), json!(start));
+        let stream = std::thread::spawn(move || {
+            let _ = tx.send(Chunk::Bytes(parts::mono_ns(), ratatui_frame(small, "")));
+            for i in 0..400 {
+                if tx
+                    .send(Chunk::Bytes(
+                        parts::mono_ns(),
+                        format!("\x1b[5;1H{i}\x1b[23;3H").into_bytes(),
+                    ))
+                    .is_err()
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        match h.d.first_screen(small, 10) {
+            Err(e) => assert_eq!(e.to_string(), "the first screen did not settle within 5 s"),
+            Ok(()) => panic!("a stable time was published: {:?}", h.d.attach),
+        }
+        assert!(h.d.attach.contains_key("first_screen_mono_ns"));
+        assert!(
+            !h.d.attach.contains_key("stable_mono_ns"),
+            "{:?}",
+            h.d.attach
+        );
+        assert_eq!(h.d.attach["settled"], "cap");
+        h.d.rx = None;
+        stream.join().unwrap();
+        h.close(std::thread::spawn(|| {}));
+    }
+
+    /// R-108: an input is sent as soon as its write succeeded: a signal after the TUI received it leaves it sent and
+    /// interrupted.
+    #[test]
+    fn t10s2b_an_input_is_sent_when_its_write_succeeded() {
+        let mut h = H::new("80x24", 2000, false);
+        let term = Arc::clone(&h.d.term);
+        let fake = h.on_keys(move |key, _| {
+            if key == b'u' {
+                term.store(true, Ordering::SeqCst);
+            }
+        });
+        let err = h.d.key("80x24", &char_step('u'), "80x24/1").unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<Stop>(), Some(Stop::Signal)),
+            "{err}"
+        );
+        assert_eq!(
+            h.d.sent.get("80x24").map(Vec::as_slice),
+            Some(&["80x24/1".to_owned()][..]),
+            "the written input is not sent"
+        );
+        assert_eq!(h.d.interrupted.len(), 1, "{:?}", h.d.interrupted);
+        assert_eq!(h.d.interrupted[0]["id"], "80x24/1");
+        h.close(fake);
+    }
+
+    /// The submitted drafts of a plan: each Enter's draft, per size.
+    fn submits(plan: &[Phase]) -> Vec<(String, String)> {
+        let mut draft = Draft::default();
+        let mut out = Vec::new();
+        for phase in plan {
+            assert_eq!(
+                draft,
+                Draft::default(),
+                "{} starts with a draft",
+                phase.size.name()
+            );
+            for step in &phase.steps {
+                if step.key == Key::Enter {
+                    out.push((phase.size.name(), draft.text()));
+                }
+                draft.apply(&step.key);
+            }
+        }
+        out
+    }
+
+    /// O5 (R-103): the default plan is whole edit units; every size starts with an empty draft and has at least its
+    /// count of inputs; each Enter submits exactly one unique `m4in:<k>`. Kills N08 (every draft `m4in:1`).
+    #[test]
+    fn t10s2b_default_plan_submits_each_unique_draft_once() {
+        let sizes = [size("80x24"), size("180x40")];
+        for count in [20, 1000] {
+            let plan = default_plan(&sizes, count, true);
+            validate_plan(&plan).unwrap();
+            for (n, phase) in plan.iter().enumerate() {
+                assert!(usize::from(n > 0) + phase.steps.len() >= count);
+            }
+            let sent = submits(&plan);
+            let mut seen = std::collections::BTreeSet::new();
+            for (k, (size, draft)) in sent.iter().enumerate() {
+                assert_eq!(*draft, format!("m4in:{}", k + 1), "{size}: submit {k}");
+                assert!(seen.insert(draft.clone()), "{size}: {draft} twice");
+            }
+            assert!(
+                sent.iter().any(|(s, _)| s == "80x24") && sent.iter().any(|(s, _)| s == "180x40")
+            );
+        }
+    }
+
+    /// O5, O2 (R-113): a plan is printable ASCII, every input changes the screen, a Ctrl+J is followed by the
+    /// Backspace that rejoins it, a size other than the last ends with an empty draft.
+    #[test]
+    fn t10s2b_plans_are_ascii_and_every_input_changes_the_screen() {
+        let plan = |steps: Value| {
+            parse_plan(&json!([{"size": "80x24", "steps": steps}, {"size": "180x40", "steps": []}]))
+                .unwrap()
+        };
+        let char_ = |t: &str| json!({"key": "char", "text": t});
+        let key = |k: &str| json!({"key": k});
+        let page = |t: &str| json!({"key": "page_up", "row": 1, "top": t});
+        for (why, steps) in [
+            (
+                "not printable ASCII",
+                json!([char_("中"), key("backspace")]),
+            ),
+            ("leaves the editor row", json!([key("backspace")])),
+            (
+                "leaves the editor row",
+                json!([key("ctrl_j"), key("backspace")]),
+            ),
+            (
+                "followed by the Backspace",
+                json!([char_("a"), key("ctrl_j"), char_("x")]),
+            ),
+            ("shows what the screen shows", json!([page("t"), page("t")])),
+            ("ends with a draft", json!([char_("a")])),
+        ] {
+            match validate_plan(&plan(steps.clone())) {
+                Err(e) => assert!(e.to_string().contains(why), "{steps}: {e}"),
+                Ok(()) => panic!("{steps}: accepted ({why})"),
+            }
+        }
+        validate_plan(&plan(json!([
+            char_("a"),
+            key("ctrl_j"),
+            key("backspace"),
+            key("backspace"),
+            page("t"),
+            page("u")
+        ])))
+        .unwrap();
+    }
 
     #[test]
     fn t10s2_draft_follows_the_editor_keys() {
@@ -1102,6 +1848,8 @@ mod tests {
         assert_eq!(d, Draft::default());
     }
 
+    /// The default plan's units leave the draft empty. O5 changed the unit (`m4in:<u>`, Ctrl+J, the rejoining
+    /// Backspace, the erase or Enter) and the split (whole units per size, so a size has at least its count).
     #[test]
     fn t10s2_default_plan_units_leave_the_draft_empty() {
         let sizes = [
@@ -1111,13 +1859,13 @@ mod tests {
         let plan = default_plan(&sizes, 32, false);
         assert_eq!(plan.len(), 2);
         let mut d = Draft::default();
-        let unit = "m4in:1".len() + 4 + "m4in:1".len();
+        let unit = "m4in:1".len() + 2 + "m4in:1".len();
         for step in &plan[0].steps[..unit] {
             d.apply(&step.key);
         }
         assert_eq!(d, Draft::default());
-        assert!(plan.iter().all(|p| p.steps.len() == 32));
+        assert!(plan[0].steps.len() >= 32 && plan[1].steps.len() >= 31);
         let submits = default_plan(&sizes, 11, true);
-        assert_eq!(submits[0].steps[10].key, Key::Enter);
+        assert_eq!(submits[0].steps["m4in:1".len() + 2].key, Key::Enter);
     }
 }

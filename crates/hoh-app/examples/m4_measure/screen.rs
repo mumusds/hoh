@@ -36,6 +36,16 @@ impl Size {
     pub fn name(self) -> String {
         format!("{}x{}", self.cols, self.rows)
     }
+
+    /// Where the TUI leaves the cursor after a frame whose draft line is `line` (ASCII: one cell per character).
+    #[allow(dead_code)]
+    pub fn cursor_after(self, line: &str) -> (u16, u16) {
+        let column = PROMPT.len() + line.len();
+        (
+            self.rows - 2,
+            u16::try_from(column).unwrap_or(u16::MAX).min(self.cols - 1),
+        )
+    }
 }
 
 fn nonzero(n: u16) -> Result<NonZeroU16, String> {
@@ -155,5 +165,162 @@ impl Predicate {
                     && screen.editor_row() == editor_text(line)
             }
         }
+    }
+}
+
+/// Frames of the TUI's standard layout for the driver's tests.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{PROMPT, Size};
+    use ratatui::layout::Rect;
+    use ratatui::style::{Color, Style};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::Paragraph;
+    use ratatui::{Terminal, TerminalOptions, Viewport, backend::CrosstermBackend};
+
+    pub(crate) const TOP: &str = "布局 1 栏 │ HoH │ p │ 模式 build │ run r1";
+    pub(crate) const STATUS: &str = " build │ 事件 1 · #1 │ Enter 发送 · Ctrl+C 清空/退出";
+
+    /// One frame of the TUI's standard layout drawn by ratatui's crossterm backend (the TUI's own backend): the top
+    /// bar, the editor `> <line>`, the status line, the cursor after the line (app.rs paint_standard).
+    pub(crate) fn ratatui_frame(size: Size, line: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let area = Rect::new(0, 0, size.cols, size.rows);
+        let mut t = Terminal::with_options(
+            CrosstermBackend::new(&mut out),
+            TerminalOptions {
+                viewport: Viewport::Fixed(area),
+            },
+        )
+        .unwrap();
+        t.draw(|frame| {
+            let bar = Style::new().fg(Color::Cyan).bg(Color::Blue);
+            frame.render_widget(
+                Paragraph::new(TOP).style(bar),
+                Rect::new(0, 0, size.cols, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![Span::raw(PROMPT), Span::raw(line)])),
+                Rect::new(0, size.rows - 2, size.cols, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(STATUS).style(bar),
+                Rect::new(0, size.rows - 1, size.cols, 1),
+            );
+            let (row, col) = size.cursor_after(line);
+            frame.set_cursor_position((col, row));
+        })
+        .unwrap();
+        drop(t);
+        out
+    }
+
+    /// A redraw of the editor row with `line` and the cursor after it (the cells of one key's frame).
+    pub(crate) fn editor(size: Size, line: &str) -> Vec<u8> {
+        let (row, col) = size.cursor_after(line);
+        format!(
+            "\x1b[{};1H\x1b[2K{PROMPT}{line}\x1b[{};{}H",
+            row + 1,
+            row + 1,
+            col + 1
+        )
+        .into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::ratatui_frame;
+    use super::*;
+
+    fn sizes() -> (Size, Size) {
+        (
+            Size::parse("80x24").unwrap(),
+            Size::parse("180x40").unwrap(),
+        )
+    }
+
+    /// O2: `ab` and `ab ` show one row text; the cursor's column tells them apart.
+    #[test]
+    fn t10s2b_editor_predicate_tells_ab_from_ab_space_by_the_cursor() {
+        let (small, _) = sizes();
+        for (line, other) in [("ab", "ab "), ("ab ", "ab")] {
+            let mut s = Screen::new(small).unwrap();
+            s.feed(&ratatui_frame(small, line));
+            assert!(Predicate::Editor(line.into()).holds(&s), "{line:?}");
+            assert!(
+                !Predicate::Editor(other.into()).holds(&s),
+                "{line:?} drawn, {other:?} accepted"
+            );
+        }
+    }
+
+    /// O2: a frame cut before the cursor returns to the editor row does not satisfy the editor predicate: the row
+    /// text may already be there, the frame is not complete.
+    #[test]
+    fn t10s2b_editor_predicate_needs_the_frame_completed() {
+        let (small, _) = sizes();
+        let mut s = Screen::new(small).unwrap();
+        s.feed(&ratatui_frame(small, "a"));
+        // The key's cells drawn and the status row redrawn after them; the cursor still on the status row.
+        s.feed(b"\x1b[23;4Hb\x1b[24;1H build");
+        assert_eq!(s.editor_row(), "> ab");
+        assert!(!Predicate::Editor("ab".into()).holds(&s));
+        s.feed(b"\x1b[23;5H");
+        assert!(Predicate::Editor("ab".into()).holds(&s));
+    }
+
+    /// O3: the frame of the new size is the TUI's frame: every prefix of ratatui's frame before its cursor move fails
+    /// (the reviewer's 708-byte frame passed the old predicate at byte 463 with ` B` on the bottom row); a bottom row
+    /// without the status line's fixed text never passes.
+    #[test]
+    fn t10s2b_frame_predicate_needs_the_whole_frame_of_the_new_size() {
+        let (small, large) = sizes();
+        let frame = ratatui_frame(large, "");
+        let predicate = Predicate::Frame {
+            size: large,
+            line: String::new(),
+        };
+        let mut first_pass = None;
+        let mut weak_pass = None;
+        for cut in 1..=frame.len() {
+            let mut s = Screen::new(small).unwrap();
+            s.feed(&ratatui_frame(small, ""));
+            s.resize(large).unwrap();
+            s.feed(&frame[..cut]);
+            let rows = s.rows();
+            // The round-1 predicate: non-empty top and bottom rows, the editor row.
+            if weak_pass.is_none()
+                && rows.first().is_some_and(|r| !r.is_empty())
+                && rows.last().is_some_and(|r| !r.is_empty())
+                && s.editor_row() == ">"
+            {
+                weak_pass = Some(cut);
+            }
+            if first_pass.is_none() && predicate.holds(&s) {
+                first_pass = Some(cut);
+            }
+        }
+        let weak = weak_pass.expect("the round-1 predicate passes some prefix");
+        assert!(weak < frame.len() - 10, "{weak} of {}", frame.len());
+        // Ratatui's frame ends with its cursor move to the editor (`ESC[?25h ESC[39;3H`): only the whole frame passes.
+        let first = first_pass.expect("the whole frame passes");
+        assert_eq!(
+            first,
+            frame.len(),
+            "the frame passed at byte {first} of {} before its end: {:?}",
+            frame.len(),
+            String::from_utf8_lossy(&frame[first..])
+        );
+        // The new size's frame with another bottom row: not the TUI's status line.
+        let mut s = Screen::new(large).unwrap();
+        s.feed(&frame);
+        s.feed(b"\x1b[40;1H\x1b[2K B\x1b[39;3H");
+        assert!(!predicate.holds(&s), "{:?}", s.rows().last());
+        // And the old size's frame, resized without a redraw: the bottom row of the new size is blank.
+        let mut s = Screen::new(small).unwrap();
+        s.feed(&ratatui_frame(small, ""));
+        s.resize(large).unwrap();
+        assert!(!predicate.holds(&s));
     }
 }
