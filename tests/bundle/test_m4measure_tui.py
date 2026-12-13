@@ -246,7 +246,10 @@ class T10S2RssPoll(unittest.TestCase):
                 return
             if str(facts).encode() not in cmdline:
                 return
-            os.kill(pid, signal.SIGTERM)
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return  # it ended after the checks above (FLK5152-R-101)
             stop = time.monotonic() + 10
             while not ended(pid, start) and time.monotonic() < stop:
                 time.sleep(0.005)

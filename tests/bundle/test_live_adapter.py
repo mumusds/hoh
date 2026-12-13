@@ -1049,8 +1049,10 @@ class AdapterLiveInterrupted(Harness):
             (hold/'release').touch()
             if formal_thread:formal_thread.join(timeout=3)
             for record in reversed(owned):
+                # The identity was just checked; signal_owned would assert it again and fail the cleanup of a process
+                # that ended in between (FLK5152-R-102).
                 if self.same_process(record):
-                    try:self.signal_owned(record,signal.SIGKILL)
+                    try:os.kill(record['pid'],signal.SIGKILL)
                     except ProcessLookupError:pass
             p.wait(timeout=5);p.stdin.close()
             end=time.monotonic()+5

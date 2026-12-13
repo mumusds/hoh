@@ -449,8 +449,8 @@ impl Look<'_> {
 
 /// The pids of a `status`'s `NSpid:` line, innermost last; `None` when it cannot be read or has none.
 fn ns_pids(status: &Path) -> Option<Vec<u32>> {
-    let text = std::fs::read_to_string(status).ok()?;
-    let line = text.lines().find_map(|line| line.strip_prefix("NSpid:"))?;
+    let status = std::fs::read(status).ok()?;
+    let line = super::status_value(&status, "NSpid:")?;
     let pids = line
         .split_whitespace()
         .map(|p| p.parse::<u32>().ok())
@@ -542,6 +542,19 @@ mod tests {
     use std::sync::Mutex;
 
     type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn flake52_ns_pids_of_a_status_whose_name_is_not_utf8() -> R {
+        // FLK5152-R-200: the `Name:` line is the process's own name, which need not be UTF-8; the `NSpid:` line is
+        // ASCII and still read. A value that is not ASCII is not read.
+        let dir = tempfile::tempdir()?;
+        let status = dir.path().join("status");
+        std::fs::write(&status, b"Name:\tw\xffr\nTgid:\t300\nNSpid:\t300\t7\n")?;
+        assert_eq!(ns_pids(&status), Some(vec![300, 7]));
+        std::fs::write(&status, b"Name:\tw\xffr\nNSpid:\t3\xff0\n")?;
+        assert_eq!(ns_pids(&status), None);
+        Ok(())
+    }
 
     const BOOT: &str = "boot-1";
     /// This process, as the lineage sees it: pid 50, started at tick 40.

@@ -1,6 +1,6 @@
 """ADR-045 S2-b: tools/agent_snapshot.py (make / verify / delete, root rule, snapshot.json) and preflight
 --agent-snapshot, with stand-in installation trees. Synthetic: no real agent installation is read or run."""
-import contextlib,errno,fcntl,functools,hashlib,io,json,os,re,signal,stat,subprocess,sys,tempfile,threading,time,unittest
+import ast,contextlib,errno,fcntl,functools,hashlib,io,json,os,re,signal,stat,subprocess,sys,tempfile,textwrap,threading,time,unittest
 from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
@@ -130,6 +130,82 @@ def sigkill_gone_ok(pid: int) -> None:
     still raises."""
     try:os.kill(pid,signal.SIGKILL)
     except ProcessLookupError:pass
+
+CHECKS=frozenset({'alive','alive_as','same_process','ended'})
+
+def check_then_signal_lines(source: str) -> list[int]:
+    """The lines of `source` that signal a process after the same function (or lambda, or module) checked whether it is
+    there, without tolerating ESRCH (FLAKE-51, FLK5152-R-103): the process can exit between the check and the signal.
+    A check is a call of alive, alive_as, same_process or ended (exact names) or an os.kill(pid, 0) probe, outside an
+    assertion (a test's own step after an assertion that it is alive keeps ESRCH a finding). A signal is os.kill or
+    os.killpg (not signal 0), tolerated inside a try with a ProcessLookupError/OSError handler or under
+    contextlib.suppress of one; or signal_owned, which asserts the identity again, so only an AssertionError
+    handler tolerates it."""
+    tree=ast.parse(source)
+    parent={child:node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    def ancestors(node):
+        while node in parent:
+            node=parent[node];yield node
+    def name(call):
+        f=call.func
+        return f.id if isinstance(f,ast.Name) else f.attr if isinstance(f,ast.Attribute) else None
+    def os_signal(call):
+        f=call.func
+        return isinstance(f,ast.Attribute) and f.attr in ('kill','killpg') and isinstance(f.value,ast.Name) and f.value.id=='os'
+    def probe(call):
+        return os_signal(call) and call.func.attr=='kill' and len(call.args)==2 and isinstance(call.args[1],ast.Constant) \
+            and call.args[1].value==0
+    def scope(node):
+        return next(a for a in ancestors(node) if isinstance(a,(ast.FunctionDef,ast.AsyncFunctionDef,ast.Lambda,ast.Module)))
+    def asserted(node):
+        for a in ancestors(node):
+            if isinstance(a,ast.Assert) or isinstance(a,ast.Call) and (name(a) or '').startswith('assert'):return True
+            if isinstance(a,ast.stmt):return False
+        return False
+    def names_of(handler_type):
+        types=handler_type.elts if isinstance(handler_type,ast.Tuple) else [handler_type]
+        return {t.id if isinstance(t,ast.Name) else getattr(t,'attr',None) for t in types}
+    def tolerated(node,errors):
+        child=node
+        for a in ancestors(node):
+            if isinstance(a,(ast.FunctionDef,ast.AsyncFunctionDef,ast.Lambda)):return False
+            if isinstance(a,ast.Try) and child in a.body and any(h.type is None or names_of(h.type)&errors for h in a.handlers):
+                return True
+            if isinstance(a,ast.With) and child in a.body and any(
+                    isinstance(i.context_expr,ast.Call) and name(i.context_expr)=='suppress'
+                    and any(names_of(x)&errors for x in i.context_expr.args) for i in a.items):
+                return True
+            child=a
+        return False
+    at=lambda node:(node.lineno,node.col_offset)
+    checks={}
+    for node in ast.walk(tree):
+        if isinstance(node,ast.Call) and (name(node) in CHECKS or probe(node)) and not asserted(node):
+            checks.setdefault(scope(node),[]).append(at(node))
+    lines=set()
+    for node in ast.walk(tree):
+        if not isinstance(node,ast.Call) or probe(node):continue
+        if os_signal(node):errors={'ProcessLookupError','OSError','Exception','BaseException'}
+        elif name(node)=='signal_owned':errors={'AssertionError','Exception','BaseException'}
+        else:continue
+        if any(c<at(node) for c in checks.get(scope(node),())) and not tolerated(node,errors):lines.add(node.lineno)
+    return sorted(lines)
+
+def proc_name_text_lines(text: str) -> list[int]:
+    """The lines of `text` (Python source) that read a /proc stat, comm or status file as text (FLAKE-52), except one
+    of /proc/self/, the reader's own name, as long as the path does not leave it with '..' (FLK5152-R-202)."""
+    names='(?:'+'stat|comm|stat'+'us)'
+    patterns=[re.compile(names+r"""['"]\)\.read_text\("""),
+              re.compile(r"""open\(\s*f?(['"])/proc/.*?/"""+names+r"""\1\s*\)"""),
+              re.compile(r"""\b"""+names+r"""\.read_text\(""")]
+    lines=set()
+    for n,line in enumerate(text.splitlines(),1):
+        for pat in patterns:
+            for m in pat.finditer(line):
+                start=line.rfind('/proc/',0,m.end())
+                if start>=0 and line.startswith('/proc/'+'self/',start) and '/..' not in line[start:m.end()]:continue
+                lines.add(n)
+    return sorted(lines)
 
 def outside_mode(path: Path) -> tuple[int,int]:
     st=path.stat();return stat.S_IMODE(st.st_mode),st.st_nlink
@@ -2074,19 +2150,72 @@ class Flake51CleanupKill(unittest.TestCase):
     def test_flake51_any_other_signal_error_still_raises(self):
         with patch.object(os,'kill',side_effect=PermissionError(errno.EPERM,'Operation not permitted')):
             with self.assertRaises(PermissionError):sigkill_gone_ok(4242)
-    def test_flake51_no_bundle_test_checks_alive_then_sends_sigkill_itself(self):
-        # A SIGKILL sent because alive() said so: on the check's line, or right after an `if` on it. A kill that is the
-        # test's own step after an assertion that the process is alive (an ESRCH there is a real finding) is not one.
-        kill,sig,check='os.'+'kill(','SIG'+'KILL','alive'+'('
-        hits=[]
-        for path in sorted((ROOT/'tests/bundle').glob('*.py')):
-            lines=[x.strip() for x in path.read_text().splitlines()]
-            for n,line in enumerate(lines):
-                if kill not in line or sig not in line:continue
-                before=lines[n-1] if n else ''
-                if check in line or check in before and (before.startswith('if ') or line.startswith('if ')):
-                    hits.append(f'{path.name}:{n+1}')
-        self.assertEqual(hits,[],'use sigkill_gone_ok after an alive() check')
+    def test_flake51_no_test_signals_a_process_its_own_liveness_check_found_without_tolerating_it_gone(self):
+        # FLK5152-R-103: over every Python file of tests/bundle and tests/fixtures, by syntax (comments and strings
+        # do not count, a call split over lines does).
+        hits=[f'{path.relative_to(ROOT)}:{n}' for d in ('tests/bundle','tests/fixtures')
+              for path in sorted((ROOT/d).rglob('*.py')) for n in check_then_signal_lines(path.read_text())]
+        self.assertEqual(hits,[],'tolerate ESRCH (sigkill_gone_ok, or a ProcessLookupError handler) after a liveness check')
+    def assert_lines(self,source,lines):
+        self.assertEqual(check_then_signal_lines(textwrap.dedent(source)),lines,source)
+    def test_flake51_check_then_signal_cases(self):
+        # The patterns round 1 named: a check kept in a name, a kill(pid, 0) probe, an early return on ended(), a
+        # killpg, a call split over lines, a check in a lambda's `and`, signal_owned (it asserts the identity again).
+        self.assert_lines('''
+            def f(pid):
+                still=alive(pid)
+                if still:os.kill(pid,signal.SIGKILL)
+            ''',[4])
+        self.assert_lines('''
+            try:os.kill(pid,0);up=True
+            except ProcessLookupError:up=False
+            if up:os.kill(pid,signal.SIGKILL)
+            ''',[4])
+        self.assert_lines('''
+            def end(self):
+                if self.ended(pid,start):return
+                os.kill(pid,
+                        signal.SIGTERM)
+            ''',[4])
+        self.assert_lines('''
+            def f(pid):
+                if alive_as(pid,start):os.killpg(pid,signal.SIGKILL)
+            ''',[3])
+        self.assert_lines('self.addCleanup(lambda:alive(pid) and os.kill(pid,signal.SIGKILL))\n',[1])
+        self.assert_lines('''
+            def f(self,record):
+                if self.same_process(record):
+                    try:self.signal_owned(record,signal.SIGKILL)
+                    except ProcessLookupError:pass
+            ''',[4])
+    def test_flake51_tolerated_or_unchecked_signals_are_not_hits(self):
+        self.assert_lines('''
+            def f(pid):
+                if alive(pid):sigkill_gone_ok(pid)
+                if alive(pid):
+                    try:os.kill(pid,signal.SIGKILL)
+                    except ProcessLookupError:pass
+                if ended(pid,start):return
+                with contextlib.suppress(ProcessLookupError):os.kill(pid,signal.SIGTERM)
+            ''',[])
+        # A kill that is the test's own step after an assertion that the process is alive: an ESRCH there is a
+        # finding. A check that only appears in a comment or a string, a thread's is_alive, a signal before the
+        # check, and a probe with signal 0 are not hits either.
+        self.assert_lines('''
+            def g(self,pid,t):
+                os.kill(pid,signal.SIGTERM)  # if alive(pid)
+                self.assertTrue(alive(pid));os.kill(pid,signal.SIGKILL)
+                assert same_process(r);os.kill(pid,signal.SIGKILL)
+                if t.is_alive():os.kill(pid,signal.SIGKILL)
+                if 'alive(pid)':os.kill(pid,signal.SIGKILL)
+                os.kill(pid,0)
+            ''',[])
+        self.assert_lines('''
+            def h(self,record):
+                if self.same_process(record):
+                    try:self.signal_owned(record,signal.SIGKILL)
+                    except (ProcessLookupError,AssertionError):pass
+            ''',[])
 
 class Flake52ProcNameText(unittest.TestCase):
     """FLAKE-52: no Python file of the repository decodes another process's /proc stat, comm or status as UTF-8 text:
@@ -2094,20 +2223,18 @@ class Flake52ProcNameText(unittest.TestCase):
     /proc/self/ are the reader's own interpreter's name and stay as they are. A text read of these files through a
     variable path is not visible here; the m4measure proc helpers have behavioural tests (Flake52ProcNames)."""
     def test_flake52_no_python_file_reads_a_proc_name_file_as_text(self):
-        names='(?:'+'stat|comm|stat'+'us)'
-        patterns=[re.compile(names+r"""['"]\)\.read_text\("""),
-                  re.compile(r"""open\(\s*f?(['"])/proc/.*?/"""+names+r"""\1\s*\)"""),
-                  re.compile(r"""\b"""+names+r"""\.read_text\(""")]
         hits=[]
         for path in sorted(ROOT.rglob('*.py')):
             rel=path.relative_to(ROOT)
             if any(part.startswith('.') or part in ('target','node_modules') for part in rel.parts[:-1]):continue
-            for n,line in enumerate(path.read_text(errors='replace').splitlines(),1):
-                for pat in patterns:
-                    for m in pat.finditer(line):
-                        start=line.rfind('/proc/',0,m.end())
-                        if start>=0 and line.startswith('/proc/'+'self/',start):continue
-                        hits.append(f'{rel}:{n}')
-        self.assertEqual(sorted(set(hits)),[],'read /proc/<pid>/{stat,comm,status} as bytes (FLAKE-52)')
+            hits+=[f'{rel}:{n}' for n in proc_name_text_lines(path.read_text(errors='replace'))]
+        self.assertEqual(hits,[],'read /proc/<pid>/{stat,comm,status} as bytes (FLAKE-52)')
+    def test_flake52_the_own_process_exemption_does_not_cover_a_path_that_leaves_proc_self(self):
+        # FLK5152-R-202: /proc/self/../<pid>/ names another process. (The file names are joined in so that this
+        # file's own source holds no such read.)
+        stat,status,comm='stat','stat'+'us','comm'
+        self.assertEqual(proc_name_text_lines(f"open('/proc/self/../42/{stat}')\nPath('/proc/self/./../42/{status}').read_text()\n"),[1,2])
+        self.assertEqual(proc_name_text_lines(f"open('/proc/self/{stat}')\nPath('/proc/self/task/7/{comm}').read_text()\n"),[])
+        self.assertEqual(proc_name_text_lines(f"open(f'/proc/{{pid}}/{stat}')\nPath(f'/proc/{{pid}}/{comm}').read_text()\n"),[1,2])
 
 if __name__=='__main__':unittest.main()
