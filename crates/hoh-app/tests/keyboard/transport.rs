@@ -598,6 +598,16 @@ pub(crate) fn platform_id() -> R<String> {
     ))
 }
 
+/// The test infrastructure record ([`infra_path`]), parsed.
+pub(crate) fn read_infra() -> R<Value> {
+    read_infra_at(&infra_path(), std::env::var_os("HOH_TEST_INFRA").is_some())
+}
+
+/// The record at `path`.
+fn read_infra_at(path: &Path, _named_by_env: bool) -> R<Value> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
 pub(crate) fn infra_path() -> PathBuf {
     if let Some(path) = std::env::var_os("HOH_TEST_INFRA") {
         return PathBuf::from(path);
@@ -1254,8 +1264,7 @@ fn start_sshd(sup: &mut Supervision) -> R<u16> {
             return Err("ssh-keygen failed".into());
         }
     }
-    let infra_path = infra_path();
-    let infra: Value = serde_json::from_slice(&fs::read(&infra_path)?)?;
+    let infra = read_infra()?;
     let sshd = infra["test_sshd"]["sshd"]["path"]
         .as_str()
         .ok_or("test sshd path")?;
@@ -1779,8 +1788,7 @@ fn path_meta(kind: Kind) -> R<Value> {
             "version": command_version(&ssh, &["-V"])?,
             "sha256": digest_file(&ssh)?,
         });
-        let infra_path = infra_path();
-        let infra: Value = serde_json::from_slice(&fs::read(infra_path)?)?;
+        let infra = read_infra()?;
         meta["sshd"] = sshd_identity(&infra);
     }
     if matches!(kind, Kind::Direct) {
@@ -1876,4 +1884,128 @@ pub(crate) fn table_diff(committed: &Value, measured_hex: &[(&str, &str)]) -> Op
         }
     }
     None
+}
+
+#[cfg(test)]
+mod low21_tests {
+    use super::{OwnedTemp, R, Supervision, read_infra_at};
+    use serde_json::json;
+    use std::fs;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    /// S5D-004. A test infrastructure record that cannot be read says how to get one: the script that writes it and
+    /// the variable that names another. A path the variable gave is not printed.
+    #[test]
+    fn s5d_004_a_missing_test_infra_record_names_hoh_test_infra() -> R {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("test-infra.json");
+        for named_by_env in [false, true] {
+            let err = read_infra_at(&missing, named_by_env)
+                .err()
+                .ok_or("a missing record was read")?
+                .to_string();
+            assert!(err.contains("HOH_TEST_INFRA"), "{named_by_env}: {err}");
+            assert!(
+                err.contains("scripts/dev/test-infra.sh"),
+                "{named_by_env}: {err}"
+            );
+            assert_eq!(
+                err.contains(&missing.display().to_string()),
+                !named_by_env,
+                "the path is printed only when no variable gave it: {err}"
+            );
+        }
+        Ok(())
+    }
+
+    /// T08S2-R-201. A foreman writes its status files after its child ends, which may come after the test's last
+    /// step. `Supervision`'s drop waits for the foreman it recorded (`foreman.ident`) before the owned directory goes:
+    /// the foreman's last write lands, and nothing is written into a directory being removed (where a `rec.status`
+    /// was once left behind).
+    #[test]
+    fn t08s2_r_201_the_owned_dir_goes_only_after_its_foreman_ended() -> R {
+        let sup = Supervision {
+            temp: OwnedTemp::new()?,
+            sshd: None,
+            sshd_start: None,
+            tmux_socket: None,
+            tmux_server: None,
+        };
+        let dir = sup.temp.path.clone();
+        // The foreman's last steps: it records itself, its child ends a moment later, it writes the status.
+        let script = "import os, pathlib, sys, time\n\
+d = pathlib.Path(sys.argv[1])\n\
+stat = pathlib.Path('/proc/self/stat').read_bytes()\n\
+start = stat[stat.rfind(b')') + 1:].split()[19].decode()\n\
+(d / 'foreman.ident').write_text(f'{os.getpid()} {start}\\n')\n\
+time.sleep(0.3)\n\
+try:\n    (d / 'rec.status').write_text('143')\nexcept OSError:\n    sys.exit(3)\n";
+        let mut foreman = Command::new("/usr/bin/python3")
+            .args(["-c", script])
+            .arg(&dir)
+            .spawn()?;
+        let end = Instant::now() + Duration::from_secs(10);
+        while !dir.join("foreman.ident").exists() {
+            if Instant::now() > end {
+                let _ = foreman.kill();
+                let _ = foreman.wait();
+                return Err("the stand-in foreman did not record itself".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(sup);
+        let status = foreman.wait()?;
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the owned dir was removed before the foreman's last write"
+        );
+        assert!(!dir.exists(), "{} is left", dir.display());
+        Ok(())
+    }
+
+    /// T07S3B-A-104. A test SIGKILLed before its foreman started leaves its owned directory with no process to remove
+    /// it. The next `OwnedTemp` removes it by ownership: its recorded test process is gone. A directory whose test
+    /// lives stays.
+    #[test]
+    fn t07s3b_a_104_an_owned_dir_whose_test_is_gone_is_removed_by_the_next_owned_temp() -> R {
+        let mut gone = Command::new("true").spawn()?;
+        let pid = gone.id();
+        let start = hoh_agents::identity::start_id(pid)?.ok_or("the stand-in's start time")?;
+        gone.wait()?;
+        let stale = tempfile::Builder::new()
+            .prefix("m4t07-s3b-")
+            .tempdir()?
+            .keep();
+        fs::write(
+            stale.join("owner.json"),
+            serde_json::to_vec(&json!({"pid": pid, "start": start, "task": "M4-T07-s3b"}))?,
+        )?;
+        fs::write(stale.join("rec.status"), "143")?;
+        let live = tempfile::Builder::new().prefix("m4t07-s3b-").tempdir()?;
+        let me = std::process::id();
+        fs::write(
+            live.path().join("owner.json"),
+            serde_json::to_vec(&json!({"pid": me,
+                "start": hoh_agents::identity::start_id(me)?.ok_or("this test's start time")?,
+                "task": "M4-T07-s3b"}))?,
+        )?;
+        let made = OwnedTemp::new()?;
+        let swept = !stale.exists();
+        if !swept {
+            fs::remove_dir_all(&stale)?;
+        }
+        assert!(
+            swept,
+            "the owned dir of a gone test was not removed: {}",
+            stale.display()
+        );
+        assert!(
+            live.path().join("owner.json").exists(),
+            "an owned dir whose test lives was removed"
+        );
+        drop(made);
+        Ok(())
+    }
 }

@@ -887,6 +887,66 @@ pub(super) fn diagnosis_line(input: &StatusInput<'_>) -> String {
 }
 
 #[cfg(test)]
+mod omission_hint_tests {
+    use super::{IconSet, MAX_FACT_LINES, StatusInput, render_factual_lines, text_width};
+    use serde_json::json;
+
+    fn input<'a>(snapshot: &'a serde_json::Value, icons: IconSet) -> StatusInput<'a> {
+        StatusInput {
+            mode_label: "BUILD",
+            mode_plain: "BUILD",
+            level: "standard",
+            fields: &[],
+            snapshot: Some(snapshot),
+            run_label: None,
+            last_applied_seq: None,
+            focused: None,
+            now_epoch_secs: None,
+            icons,
+        }
+    }
+
+    /// T08S2-R-200. A git field too long for any row is left out; the hint that the Status page has it is on the last
+    /// row where it fits there, and on a row of its own when that row is full and the row budget has one: never left
+    /// out silently while a row is free. Every row keeps to the width and the budget.
+    #[test]
+    fn t08s2_r_200_an_omitted_field_is_hinted_on_a_row_of_its_own_when_the_last_row_is_full() {
+        let branch = format!("branch-{}-END", "x".repeat(600));
+        let snapshot = json!({"watermark": 40, "projection": {"status": {"git_branch": branch}}});
+        for icons in [IconSet::Auto, IconSet::Ascii] {
+            let ellipsis = super::Icon::Ellipsis.glyph(icons);
+            let hint = format!("{ellipsis} 状态页");
+            // Wide: everything but the branch on one row, the hint at its end.
+            let (wide, omitted) = render_factual_lines(&input(&snapshot, icons), 400);
+            assert_eq!(omitted, vec!["git".to_owned()], "{icons:?}");
+            assert_eq!(wide.len(), 1, "{icons:?}: {wide:?}");
+            assert!(wide[0].ends_with(&hint), "{icons:?}: {wide:?}");
+            // Exactly as wide as that row without the hint: the row is full.
+            let full = wide[0].strip_suffix(&hint).expect("hint").trim_end();
+            let sep_tail = format!(" {}", super::Icon::Bar.glyph(icons));
+            let full = full.strip_suffix(&sep_tail).unwrap_or(full);
+            let width = text_width(full);
+            let (rows, omitted) = render_factual_lines(&input(&snapshot, icons), width);
+            assert_eq!(omitted, vec!["git".to_owned()], "{icons:?}");
+            assert!(rows.len() <= MAX_FACT_LINES, "{icons:?}: {rows:?}");
+            assert!(
+                rows.iter().all(|r| text_width(r) <= width),
+                "{icons:?} at {width}: {rows:?}"
+            );
+            assert!(
+                rows.iter().all(|r| !r.contains("branch-")),
+                "{icons:?}: {rows:?}"
+            );
+            assert_eq!(
+                rows.last().map(|r| r.trim()),
+                Some(hint.as_str()),
+                "{icons:?} at {width}: the omitted git field is not hinted: {rows:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) mod test_clock {
     use std::cell::RefCell;
     use std::collections::VecDeque;
