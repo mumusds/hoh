@@ -293,11 +293,15 @@ print(json.dumps(out))
 }
 /// Unix domain socket limit enforced by `Host::start` (`SOCKET_PATH_MAX = 107`, LEAD-LOW-7).
 const HOST_SOCKET_PATH_MAX: usize = 107;
-/// Longest child socket path relative to the fanout test's temporary root (`before-99/.hoh/host.sock`).
-const WORST_CHILD_SOCKET: &str = "before-99/.hoh/host.sock";
 
-fn check_fanout_socket_budget(root: &Path, _max_target: usize) -> R {
-    let worst = root.join(WORST_CHILD_SOCKET);
+/// Longest child socket path relative to the fanout test's temporary root for `1..=max_target`
+/// (`before-<max_target>/.hoh/host.sock`, LOW20-R-151).
+fn worst_child_socket(max_target: usize) -> String {
+    format!("before-{}/.hoh/host.sock", max_target.max(1))
+}
+
+fn check_fanout_socket_budget(root: &Path, max_target: usize) -> R {
+    let worst = root.join(worst_child_socket(max_target));
     let len = worst.as_os_str().len();
     if len > HOST_SOCKET_PATH_MAX {
         return Err(format!(
@@ -531,6 +535,7 @@ async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R 
         traces.iter().any(|t| t["key"]["phase"] == "publications"),
         "publication member fanout has a durable sub-checkpoint"
     );
+    check_fanout_socket_budget(dir.path(), traces.len())?;
     let control = clone("control")?;
     run_child_checked(&control, 0, "after", "control").await?;
     eprintln!(

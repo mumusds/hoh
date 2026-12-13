@@ -304,25 +304,74 @@ fn strip_allowed_non_tx_calls(expr: &str, local: &std::collections::BTreeSet<Str
     }
 }
 
-/// Extract every bound variable identifier from a `let` pattern (including destructuring patterns
-/// like `let (c, _) = ...`, M4T03S5-901).
+/// Extract every bound variable identifier from a `let` or `match` arm pattern (including
+/// destructuring patterns like `let (c, _) = ...`, struct field renames `Holder { db: c }`,
+/// and capitalised bindings like `let Alias = conn`, M4T03S5-901 / LOW20-R-100 / LOW20-R-101).
 fn pattern_idents(pattern: &str) -> Vec<String> {
-    // Drop any trailing `: Type` annotation at top-level.
-    let head = pattern.split(':').next().unwrap_or(pattern);
-    let ident_re = regex::Regex::new(r"\b([a-z_][A-Za-z0-9_]*)\b").unwrap();
+    // Drop any trailing `: Type` annotation at top-level (depth 0 only, never inside `{ ... }`).
+    let mut depth = 0usize;
+    let mut top_colon = None;
+    for (i, ch) in pattern.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => {
+                let bytes = pattern.as_bytes();
+                let prev_colon = i > 0 && bytes[i - 1] == b':';
+                let next_colon = bytes.get(i + 1) == Some(&b':');
+                if !prev_colon && !next_colon {
+                    top_colon = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let head = top_colon.map_or(pattern, |i| &pattern[..i]);
+    let ident_re = regex::Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
     ident_re
         .captures_iter(head)
-        .map(|c| c[1].to_owned())
-        .filter(|name| !matches!(name.as_str(), "_" | "mut" | "ref" | "let"))
+        .filter_map(|c| {
+            let m = c.get(1)?;
+            let name = m.as_str();
+            if matches!(
+                name,
+                "_" | "mut" | "ref" | "let" | "true" | "false" | "if" | "match"
+            ) {
+                return None;
+            }
+            let after = head[m.end()..].trim_start();
+            // Skip path prefixes and struct/enum constructors (`Holder {`, `Some(`, `std::...`).
+            if after.starts_with("::") || after.starts_with('{') || after.starts_with('(') {
+                return None;
+            }
+            // In `Holder { db: c }`, `db:` is a field name rather than a binding.
+            if after.starts_with(':') && !after.starts_with("::") {
+                return None;
+            }
+            Some(name.to_owned())
+        })
         .collect()
 }
 
-/// Blank non-alias function/method calls inside a `let` initializer so values returned by unrelated
-/// calls (e.g. `let result = insert_live(conn, ...);` or `r.registered(...)`) do not taint the LHS
-/// as a `Connection` binding, while direct/container/block/tuple/conditional/macro/constructor
-/// aliases (`{ conn }`, `(conn, 0)`, `vec![conn]`, `Some(conn)`, `conn.deref()`,
-/// `conn.unchecked_transaction()?`) still propagate (M4T03S5-901).
-fn strip_non_alias_calls(expr: &str) -> String {
+/// Local functions whose return type mentions `Connection` or `Transaction` (LOW20-R-100).
+fn conn_returning_fns(code: &str) -> std::collections::BTreeSet<String> {
+    let re = regex::Regex::new(
+        r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*->\s*([^{;]+)",
+    )
+    .unwrap();
+    re.captures_iter(code)
+        .filter(|c| c[2].contains("Connection") || c[2].contains("Transaction"))
+        .map(|c| c[1].to_owned())
+        .collect()
+}
+
+/// Blank non-alias function/method calls inside an initializer/scrutinee so values returned by
+/// unrelated calls (e.g. `let result = insert_live(conn, ...);` or `r.registered(...)`) do not
+/// taint the LHS as a `Connection` binding, while direct/container/block/tuple/conditional/macro/
+/// constructor aliases and calls to known connection-carrying closures or connection-returning
+/// local functions still propagate (M4T03S5-901 / LOW20-R-100).
+fn strip_non_alias_calls(expr: &str, keep_callees: &std::collections::BTreeSet<String>) -> String {
     let mut current = expr.to_owned();
     let calls = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:.]*)\s*\(").unwrap();
     loop {
@@ -340,17 +389,19 @@ fn strip_non_alias_calls(expr: &str) -> String {
                 .chars()
                 .next()
                 .is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_');
-            let keeps_connection = matches!(
-                last_seg,
-                "deref"
-                    | "deref_mut"
-                    | "unchecked_transaction"
-                    | "as_ref"
-                    | "as_mut"
-                    | "borrow"
-                    | "borrow_mut"
-                    | "clone"
-            );
+            let keeps_connection = keep_callees.contains(name)
+                || keep_callees.contains(last_seg)
+                || matches!(
+                    last_seg,
+                    "deref"
+                        | "deref_mut"
+                        | "unchecked_transaction"
+                        | "as_ref"
+                        | "as_mut"
+                        | "borrow"
+                        | "borrow_mut"
+                        | "clone"
+                );
             if is_lowercase_call && !keeps_connection {
                 let open = m.end() - 1;
                 Some((m.start(), matching_delim(&current, open, '(', ')')))
@@ -366,9 +417,9 @@ fn strip_non_alias_calls(expr: &str) -> String {
     }
 }
 
-/// Extract statement-level `let <pat> = <rhs>;` pairs from `code_only` source, skipping
-/// `if let` / `while let` / `&& let` conditions and tracking balanced delimiters in both
-/// pattern and RHS (M4T03S5-901).
+/// Extract statement-level `let <pat> = <rhs>;` and conditional `if let` / `while let` / `&& let`
+/// `<pat> = <rhs>` pairs from `code_only` source, tracking balanced delimiters in both pattern
+/// and RHS (M4T03S5-901 / LOW20-R-100).
 fn let_statements(code: &str) -> Vec<(&str, &str)> {
     let kw = regex::Regex::new(r"\blet\b").unwrap();
     let mut out = Vec::new();
@@ -380,9 +431,6 @@ fn let_statements(code: &str) -> Vec<(&str, &str)> {
                     && !before[..before.len() - word.len()]
                         .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
             });
-        if is_cond_let {
-            continue;
-        }
         let rest_start = m.end();
         let mut depth = 0usize;
         let mut eq_pos = None;
@@ -412,8 +460,17 @@ fn let_statements(code: &str) -> Vec<(&str, &str)> {
         let pat = code[rest_start..eq_pos].trim();
         let rhs_start = eq_pos + 1;
         let mut depth = 0usize;
-        let mut semi_pos = None;
+        let mut end_pos = None;
+        let bytes = code.as_bytes();
         for (offset, ch) in code[rhs_start..].char_indices() {
+            let at = rhs_start + offset;
+            if is_cond_let
+                && depth == 0
+                && (ch == '{' || (ch == '&' && bytes.get(at + 1) == Some(&b'&')) || ch == ';')
+            {
+                end_pos = Some(at);
+                break;
+            }
             match ch {
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' | '}' => {
@@ -423,22 +480,102 @@ fn let_statements(code: &str) -> Vec<(&str, &str)> {
                     depth -= 1;
                 }
                 ';' if depth == 0 => {
-                    semi_pos = Some(rhs_start + offset);
+                    end_pos = Some(at);
                     break;
                 }
                 _ => {}
             }
         }
-        if let Some(semi_pos) = semi_pos {
-            out.push((pat, code[rhs_start..semi_pos].trim()));
+        if let Some(end_pos) = end_pos {
+            out.push((pat, code[rhs_start..end_pos].trim()));
+        }
+    }
+    out
+}
+
+/// Extract `(scrutinee, arm_patterns)` from every `match <scrutinee> { <pat> => ... }` in
+/// `code_only` source (LOW20-R-100).
+fn match_arm_bindings(code: &str) -> Vec<(&str, Vec<&str>)> {
+    let kw = regex::Regex::new(r"\bmatch\b").unwrap();
+    let mut out = Vec::new();
+    for m in kw.find_iter(code) {
+        let rest_start = m.end();
+        let mut depth = 0usize;
+        let mut brace_pos = None;
+        for (offset, ch) in code[rest_start..].char_indices() {
+            match ch {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                '{' if depth == 0 => {
+                    brace_pos = Some(rest_start + offset);
+                    break;
+                }
+                ';' if depth == 0 => break,
+                _ => {}
+            }
+        }
+        let Some(brace_pos) = brace_pos else {
+            continue;
+        };
+        let scrutinee = code[rest_start..brace_pos].trim();
+        let block_end = matching_delim(code, brace_pos, '{', '}');
+        if block_end <= brace_pos + 1 {
+            continue;
+        }
+        let body = &code[brace_pos + 1..block_end - 1];
+        let mut pats = Vec::new();
+        let mut depth = 0usize;
+        let mut arm_start = 0usize;
+        let mut in_pat = true;
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    if depth == 0 && !in_pat {
+                        // A block arm `{ ... }` ends without requiring a trailing comma.
+                        in_pat = true;
+                        arm_start = i;
+                    }
+                }
+                b'=' if depth == 0 && in_pat && bytes.get(i + 1) == Some(&b'>') => {
+                    let raw_pat = body[arm_start..i].trim();
+                    // Drop any `if <guard>` suffix at depth 0.
+                    let pat = raw_pat.split(" if ").next().unwrap_or(raw_pat).trim();
+                    if !pat.is_empty() {
+                        pats.push(pat);
+                    }
+                    in_pat = false;
+                    i += 2;
+                }
+                b',' if depth == 0 && !in_pat => {
+                    in_pat = true;
+                    arm_start = i + 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if !pats.is_empty() {
+            out.push((scrutinee, pats));
         }
     }
     out
 }
 
 /// Every binding of `source` with what it holds: a parameter or a typed `let` of either type, and an untyped `let`
-/// alias (including block, tuple, container, or destructuring initializers, M4T03S5-901). A name bound as both kinds
-/// keeps both, and is held to what both allow.
+/// alias (including block, tuple, container, conditional `let`, `match` arm, or destructuring initializers,
+/// M4T03S5-901 / LOW20-R-100 / LOW20-R-101). A name bound as both kinds keeps both, and is held to what both allow.
 fn bindings(
     source: &str,
 ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<Binding>> {
@@ -459,15 +596,19 @@ fn bindings(
         }
     }
     let stmts = let_statements(&code);
+    let matches = match_arm_bindings(&code);
+    let conn_ret = conn_returning_fns(&code);
     loop {
         let before: usize = out.values().map(std::collections::BTreeSet::len).sum();
+        let mut keep_callees = conn_ret.clone();
+        keep_callees.extend(out.keys().cloned());
         for &(pat, raw_rhs) in &stmts {
             // An explicitly typed `let r: &dyn RouteReads = conn;` narrows `&Connection` to a
             // `RouteReads` handle (TS1-R-200) and must not inherit `Binding::Connection`.
             if route.is_match(pat) {
                 continue;
             }
-            let rhs = strip_non_alias_calls(raw_rhs);
+            let rhs = strip_non_alias_calls(raw_rhs, &keep_callees);
             let mut matched_kinds = std::collections::BTreeSet::new();
             for (existing, kinds) in &out {
                 if contains_ident(&rhs, existing) {
@@ -479,6 +620,24 @@ fn bindings(
                     out.entry(name)
                         .or_default()
                         .extend(matched_kinds.iter().copied());
+                }
+            }
+        }
+        for (raw_scrutinee, arm_pats) in &matches {
+            let scrutinee = strip_non_alias_calls(raw_scrutinee, &keep_callees);
+            let mut matched_kinds = std::collections::BTreeSet::new();
+            for (existing, kinds) in &out {
+                if contains_ident(&scrutinee, existing) {
+                    matched_kinds.extend(kinds.iter().copied());
+                }
+            }
+            if !matched_kinds.is_empty() {
+                for pat in arm_pats {
+                    for name in pattern_idents(pat) {
+                        out.entry(name)
+                            .or_default()
+                            .extend(matched_kinds.iter().copied());
+                    }
                 }
             }
         }
@@ -558,7 +717,10 @@ fn connection_escapes(source: &str) -> bool {
     if connections.is_empty() {
         return false;
     }
-    let local = local_route_fns(&code);
+    let mut local = local_route_fns(&code);
+    for fn_name in conn_returning_fns(&code) {
+        local.remove(&fn_name);
+    }
 
     // M4T03S5-901: refuse any non-allowlisted macro invocation carrying a connection binding identifier.
     let macros = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:]*)\s*!\s*([(\[{])").unwrap();

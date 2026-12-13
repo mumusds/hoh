@@ -29,7 +29,20 @@ pub(super) fn code_only(src: &str) -> String {
             blank(&mut out, i, end, b' ');
             i = end;
         } else if b[i..].starts_with(b"/*") {
-            let end = src[i + 2..].find("*/").map_or(b.len(), |n| i + 2 + n + 2);
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j + 1 < b.len() && depth > 0 {
+                if b[j] == b'/' && b[j + 1] == b'*' {
+                    depth += 1;
+                    j += 2;
+                } else if b[j] == b'*' && b[j + 1] == b'/' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            let end = if depth == 0 { j } else { b.len() };
             blank(&mut out, i, end, b' ');
             i = end;
         } else if !ident_before && (b[i] == b'r' || (b[i] == b'b' && b.get(i + 1) == Some(&b'r'))) {
@@ -102,14 +115,26 @@ pub(super) fn without_test_items(code: &str) -> String {
     while let Some(found) = attr.find(&code) {
         let at = found.start();
         let after = found.end();
-        let semi = code[after..].find(';').map(|n| after + n);
-        let brace = code[after..].find('{').map(|n| after + n);
-        let end = match (semi, brace) {
-            (Some(s), Some(b)) if s < b => s + 1,
-            (_, Some(b)) => block_end(&code, b),
-            (Some(s), None) => s + 1,
-            (None, None) => code.len(),
-        };
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut end = code.len();
+        for (offset, byte) in code.as_bytes()[after..].iter().enumerate() {
+            match byte {
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b';' if paren_depth == 0 && bracket_depth == 0 => {
+                    end = after + offset + 1;
+                    break;
+                }
+                b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                    end = block_end(&code, after + offset);
+                    break;
+                }
+                _ => {}
+            }
+        }
         // Keep byte offsets: every byte of the item becomes a space, newlines stay.
         let filler: String = code[at..end]
             .chars()

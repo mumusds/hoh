@@ -558,7 +558,7 @@ fn low20_r100_r101_guard_detects_match_cond_let_closure_field_rename_uppercase_a
     for clean in [
         "fn clean_result(conn: &Connection, ok: bool) { let ok = conn.is_autocommit(); external::record(ok); }",
         "fn clean_local(conn: &Connection, ok: bool) { fn inspect(c:&Connection)->bool { c.is_autocommit() } let n = inspect(conn); external::record(n); }",
-        "fn clean_route_reads(conn: &Connection) { let r: &dyn RouteReads = conn; let _ = r.registered(StmtId::Watermark); }",
+        "fn clean_route_reads(conn: &Connection) { let r: &dyn RouteReads = conn; let _ = r.registered(RouteSql::ServingGeneration); }",
     ] {
         assert!(
             !unregistered(clean),

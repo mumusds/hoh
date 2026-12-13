@@ -533,12 +533,15 @@ pub(super) fn backfill(
     // A damaged active generation must stop serving, whereas an explicitly requested
     // later v4 rebuild retains its healthy predecessor until the final atomic switch.
     if state.index_ready {
-        // M4T03S5-804: a ready, hole-free, caught-up generation that only fails `missing_boundary`
-        // takes `complete_boundaries` directly (invalidate + one diagnostic) instead of creating a
-        // new generation and rebuilding the whole history only to stop in the same not-ready state.
+        // M4T03S5-804 / LOW20-R-104: a ready, hole-free, caught-up generation that only fails
+        // `missing_boundary` because the authoritative `iteration.completed` event is genuinely
+        // absent takes `complete_boundaries` directly (invalidate + one diagnostic) instead of
+        // rebuilding. If the authoritative close event IS present, only the derived `close_seq`
+        // was damaged, so fall through and rebuild a new generation.
         if state.indexed_through == max
             && !has_holes(&tx, state.generation, state.indexed_through)?
-            && missing_boundary(&tx, state.generation)?.is_some()
+            && let Some((_, run, number)) = missing_boundary(&tx, state.generation)?
+            && !has_authoritative_close(&tx, &run, number)?
         {
             complete_boundaries(&tx, state.generation)?;
             super::writer::commit(tx, ctx)?;
@@ -670,6 +673,18 @@ fn missing_boundary(
         "SELECT r.project_id,i.run_id,i.number FROM iterations i JOIN runs r USING(run_id) WHERE NOT EXISTS(SELECT 1 FROM ui_iteration_ranges u WHERE u.generation=?1 AND u.run_id=i.run_id AND u.number=i.number AND u.close_seq IS NOT NULL) ORDER BY i.run_id,i.number LIMIT 1",
         [generation], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).optional().map_err(sqlite_error)
+}
+fn has_authoritative_close(
+    conn: &Connection,
+    run_id: &str,
+    number: i64,
+) -> Result<bool, PersistError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND kind='iteration.completed' AND json_extract(payload_json,'$.iteration')=?2)",
+        params![run_id, number],
+        |r| r.get(0),
+    )
+    .map_err(sqlite_error)
 }
 fn complete_boundaries(conn: &Connection, generation: i64) -> Result<bool, PersistError> {
     let Some((project, run, number)) = missing_boundary(conn, generation)? else {
