@@ -1461,10 +1461,167 @@ fn drawer_row(kind: DrawerKind, item: &Value, icons: IconSet) -> DrawerRow {
     }
 }
 
+/// A decoded event owns these strings only until admission. Both live
+/// and history move the exact same allocations into the transcript.
+struct EventRows {
+    pending: Option<String>,
+    line: Option<String>,
+    summary_seq: Option<i64>,
+    tasks: Vec<(String, String)>,
+    outcome: Option<String>,
+    echo: bool,
+}
+
+#[cfg_attr(test, track_caller)]
+fn display_field(text: &str) -> std::borrow::Cow<'_, str> {
+    super::fold::shown_text(text, super::fold::DISPLAY_LIMIT)
+}
+
+impl EventRows {
+    fn strings(&mut self) -> impl Iterator<Item = &mut String> {
+        self.pending
+            .iter_mut()
+            .chain(&mut self.line)
+            .chain(self.tasks.iter_mut().map(|(_, line)| line))
+            .chain(&mut self.outcome)
+    }
+
+    /// Finish formatting before pricing. Bound the combined event too:
+    /// several individually legal fields may exceed the ledger together.
+    fn charge(&mut self, view: &super::fold::SeqView) -> usize {
+        let available =
+            crate::block_action::MAX_CACHED_BODY_BYTES.saturating_sub(view.text.capacity());
+        let limit = if self.strings().map(|s| s.len()).sum::<usize>() > available {
+            (available / self.strings().count().max(1)).saturating_sub(64)
+        } else {
+            available
+        };
+        view.text.capacity()
+            + self
+                .strings()
+                .map(|s| {
+                    if let std::borrow::Cow::Owned(cut) = super::fold::shown_text(s, limit) {
+                        *s = cut;
+                    }
+                    s.shrink_to_fit();
+                    s.len()
+                })
+                .sum::<usize>()
+    }
+}
+
+/// The single builder for payload-derived transcript rows. Bound each
+/// displayed field before joining or escaping, retaining raw routing ids.
+fn event_rows(
+    seq: i64,
+    view: &super::fold::SeqView,
+    payload: &Value,
+    icons: IconSet,
+    live: bool,
+) -> EventRows {
+    let kind = view.kind.as_str();
+    let summary = &view.text;
+    let dot = Icon::Dot.glyph(icons);
+    let echo = live && kind == "public.message" && payload["speaker"] == "user";
+    let line = if view.code.is_some() {
+        format!("#{seq} {kind} UI_UNKNOWN_EVENT ")
+    } else if view.summary_truncated {
+        format!("#{seq} {kind} ")
+    } else if echo {
+        format!("你：{summary}")
+    } else if kind == "public.message" && payload["speaker"] == "assistant" {
+        let role = super::fold::visible(&display_field(payload["role"].as_str().unwrap_or("无")));
+        format!("助手 {role} {dot} #{seq} {kind} {summary}")
+    } else if kind == "public.message" {
+        format!("#{seq} {kind} {summary}")
+    } else if let Some(detail) = activity_detail(kind, payload, icons) {
+        format!("#{seq} {kind} {detail}")
+    } else if let Some(attempt) = payload["attempt_id"].as_str()
+        && kind == "attempt.tracking"
+        && payload["tracking"] == "proc"
+    {
+        let reason = display_field(payload["reason"].as_str().unwrap_or("原因未记录"));
+        let attempt = display_field(attempt);
+        format!("#{seq} {kind}：{attempt} 的进程跟踪降级为 proc（{reason}）")
+    } else if let Some(attempt) = payload["attempt_id"].as_str()
+        && payload["holders"].is_array()
+    {
+        let attempt = display_field(attempt);
+        format!(
+            "#{seq} {kind}：{attempt} 的终结证明{}",
+            holders_line(payload)
+        )
+    } else {
+        format!("#{seq} {kind}")
+    };
+    let mut tasks = Vec::new();
+    if kind == "plan.imported" {
+        let ids = crate::block_kinds::block_identities(
+            "",
+            seq,
+            crate::block_action::BlockKind::Task,
+            payload,
+        );
+        for task in payload["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["task_id"].as_str().is_some_and(|s| !s.is_empty()))
+        {
+            let id = crate::block_kinds::block_identity(
+                "",
+                seq,
+                crate::block_action::BlockKind::Task,
+                task,
+            );
+            if !ids.contains(&id) {
+                continue;
+            }
+            let show =
+                |v: &Value| super::fold::visible(&display_field(v.as_str().unwrap_or_default()));
+            let text = format!(
+                "  任务 {} {dot} {} {dot} {}",
+                show(&task["task_id"]),
+                show(&task["title"]),
+                marked(&show(&task["state"]))
+            );
+            tasks.push((id, text));
+        }
+    }
+    let pending = if kind == "run.mode_change_pending" {
+        payload["to"]
+            .as_str()
+            .map(|s| format!("模式 {} 待当前写任务结束后生效", display_field(s)))
+    } else {
+        None
+    };
+    let outcome = match kind {
+        "input.applied" => payload["answer"]
+            .as_str()
+            .map(|s| format!("Commander：{}", display_field(s))),
+        "input.rejected" => payload["reason"]
+            .as_str()
+            .map(|s| format!("输入未应用：{}", display_field(s))),
+        _ => None,
+    };
+    EventRows {
+        pending,
+        line: Some(line),
+        summary_seq: (view.code.is_some() || view.summary_truncated).then_some(seq),
+        tasks,
+        outcome,
+        echo,
+    }
+}
+
 /// What a task, attempt, candidate, plan or public activity event says beyond its kind: the ids
 /// it names and the state it moves to, as committed. `None` for other kinds.
 fn activity_detail(kind: &str, payload: &Value, icons: IconSet) -> Option<String> {
-    let text = |value: &Value| value.as_str().map(super::fold::visible);
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(|s| super::fold::visible(&display_field(s)))
+    };
     let arrow = Icon::Arrow.glyph(icons);
     // Each state through the status presentation (`RUNNING→BLOCKED [#]`, ADR-041 decision 80).
     let moved = || match (text(&payload["from"]), text(&payload["to"])) {
@@ -1490,7 +1647,14 @@ fn activity_detail(kind: &str, payload: &Value, icons: IconSet) -> Option<String
         } else if kind.starts_with("candidate.") {
             [
                 text(&payload["candidate_id"]),
-                text(&payload["git_commit"]).map(|commit| commit.chars().take(12).collect()),
+                payload["git_commit"].as_str().map(|s| {
+                    let commit = super::fold::visible(&display_field(s));
+                    if s.len() > super::fold::DISPLAY_LIMIT {
+                        commit
+                    } else {
+                        commit.chars().take(12).collect()
+                    }
+                }),
                 moved(),
             ]
             .into_iter()
@@ -1758,7 +1922,8 @@ fn holders_count(value: &Value) -> usize {
 /// host's cleaned name shown with any control character as `?` all the same (DC-FLAKE35).
 fn holders_line(payload: &Value) -> String {
     let shown = |text: &str| -> String {
-        text.chars()
+        display_field(text)
+            .chars()
             .map(|c| if c.is_control() { '?' } else { c })
             .collect()
     };
@@ -2875,9 +3040,19 @@ impl App {
     /// the follow view. A settled acceptance receipt passes `announce` false: the receipt stays on
     /// the exchange and is not quoted onto the tail (M4A-250).
     fn record_outcome(&mut self, exchange_id: &str, outcome: Outcome, announce: bool) {
+        if let Some(line) = self.outcome_notice(exchange_id, outcome, announce) {
+            self.note(line);
+        }
+    }
+
+    fn outcome_notice(
+        &mut self,
+        exchange_id: &str,
+        outcome: Outcome,
+        announce: bool,
+    ) -> Option<String> {
         let Some(index) = self.exchange_index(exchange_id) else {
-            self.say(outcome.text);
-            return;
+            return Some(outcome.text);
         };
         let latest = self.latest_id.clone();
         let dot = self.look.icon(Icon::Dot);
@@ -2887,7 +3062,7 @@ impl App {
             exchange.error = Some(outcome.text.clone());
             outcome.text
         } else if exchange.answer.as_deref() == Some(outcome.text.as_str()) {
-            return;
+            return None;
         } else if let Some(existing) = exchange.answer.clone() {
             let line = outcome.text;
             exchange.answer = Some(format!("{existing} {dot} {line}"));
@@ -2900,7 +3075,9 @@ impl App {
         let settled = self.exchanges[index].settled;
         let user = self.exchanges[index].user.clone();
         if announce && (latest.as_deref() != Some(id.as_str()) || settled) {
-            self.note(attribute_late(&user, &line, self.look.icons));
+            Some(attribute_late(&user, &line, self.look.icons))
+        } else {
+            None
         }
     }
 
@@ -2917,10 +3094,10 @@ impl App {
     /// An event of the attached run: shown and counted once (its seq past the latest one's); the acceptance of an
     /// input sent says whether it answered a question. True for a new `run.*` event (the run's label may change).
     pub fn event(&mut self, event: &Value) -> bool {
-        let Some((applied_seq, ordinal, start, reading)) = self.begin_event(event) else {
+        let Some((applied_seq, ordinal, reading)) = self.begin_event(event) else {
             return false;
         };
-        let applied = {
+        let kind = {
             let Some(run) = self.run.as_mut() else {
                 return false;
             };
@@ -2942,13 +3119,8 @@ impl App {
                     let run_id = own_run.unwrap_or(&run.run_id).to_owned();
                     let kind = event["kind"].as_str().unwrap_or_default();
                     if kind == "plan.imported" {
-                        self.blocks.observe_plan(
-                            &project,
-                            Some(&run_id),
-                            seq,
-                            &event["payload"],
-                            self.look.icons,
-                        );
+                        self.blocks
+                            .observe_plan(&project, Some(&run_id), seq, &event["payload"]);
                     } else {
                         self.blocks.observe_event(
                             &project,
@@ -3010,79 +3182,26 @@ impl App {
                     state,
                 );
             }
-            let pending_mode = if let Some(mode) = payload["to"].as_str() {
+            if let Some(mode) = payload["to"].as_str() {
                 if kind == "run.mode_changed" {
                     run.mode = mode.to_owned();
                     run.pending_mode = None;
-                    None
                 } else if kind == "run.mode_change_pending" {
                     run.pending_mode = Some(mode.to_owned());
-                    Some(mode.to_owned())
-                } else {
-                    None
                 }
-            } else {
-                None
-            };
-            let (summary, unknown, truncated) = match run.folded.seqs.get(&seq) {
-                Some(view) => (
-                    view.text.as_str(),
-                    view.code == Some("UI_UNKNOWN_EVENT"),
-                    view.summary_truncated,
-                ),
-                None => (kind, false, false),
-            };
-            // Unknown kinds stay visible: the code, the seq, the kind and the public summary.
-            // A public message shows its inline text, or a block reference when the body is external.
-            // A speaker=user message is the accepted input: folded below, not this event row.
-            let user_echo = (kind == "public.message"
-                && payload["speaker"].as_str() == Some("user"))
-            .then(|| format!("你：{summary}"));
-            let line = if unknown {
-                format!("#{seq} {kind} UI_UNKNOWN_EVENT ")
-            } else if truncated {
-                format!("#{seq} {kind} ")
-            } else if kind == "public.message" {
-                // A: an assistant's public message names its role before its event row.
-                match payload["speaker"].as_str() {
-                    Some("assistant") => format!(
-                        "助手 {} {} #{seq} {kind} {summary}",
-                        payload["role"]
-                            .as_str()
-                            .map_or_else(|| "无".to_owned(), super::fold::visible),
-                        self.look.icon(Icon::Dot)
-                    ),
-                    _ => format!("#{seq} {kind} {summary}"),
+            }
+            if let Some(attempt) = payload["attempt_id"].as_str() {
+                if kind == "attempt.tracking" && payload["tracking"] == "proc" {
+                    run.degraded.insert(attempt.to_owned());
+                } else if payload["holders"].is_array() {
+                    let count = holders_count(payload);
+                    if count == 0 {
+                        run.held.remove(attempt);
+                    } else {
+                        run.held.insert(attempt.to_owned(), count);
+                    }
                 }
-            } else if let Some(detail) = activity_detail(kind, payload, self.look.icons) {
-                format!("#{seq} {kind} {detail}")
-            } else if let Some(attempt) = payload["attempt_id"].as_str()
-                && kind == "attempt.tracking"
-                && payload["tracking"] == "proc"
-            {
-                // An attempt tracked by the degraded /proc scan: said with which and why, and counted on the status bar.
-                run.degraded.insert(attempt.to_owned());
-                format!(
-                    "#{seq} {kind}：{attempt} 的进程跟踪降级为 proc（{}）",
-                    payload["reason"].as_str().unwrap_or("原因未记录")
-                )
-            } else if let Some(attempt) = payload["attempt_id"].as_str()
-                && payload["holders"].is_array()
-            {
-                // What holds an attempt's termination proof (DC-FLAKE35): its count replaced, and which processes said.
-                let count = holders_count(payload);
-                if count == 0 {
-                    run.held.remove(attempt);
-                } else {
-                    run.held.insert(attempt.to_owned(), count);
-                }
-                format!(
-                    "#{seq} {kind}：{attempt} 的终结证明{}",
-                    holders_line(payload)
-                )
-            } else {
-                format!("#{seq} {kind}")
-            };
+            }
             // An attempt's proof ended (proven, or its end recorded without holders), or an unreaped record of it names
             // no holder (DCF35I-202: kept incomplete by no unreadable process), or the run ended: nothing waits.
             if let Some(attempt) = payload["attempt_id"].as_str()
@@ -3103,110 +3222,37 @@ impl App {
             {
                 run.held.clear();
             }
-            (
-                kind.to_owned(),
-                (unknown || truncated).then_some(seq),
-                line,
-                user_echo,
-                payload["command_id"].as_str().map(str::to_owned),
-                payload["input_id"].as_str().map(str::to_owned),
-                payload["answer"].as_str().map(str::to_owned),
-                payload["reason"].as_str().map(str::to_owned),
-                payload["question_id"].as_str().map(str::to_owned),
-                pending_mode,
-                payload["attempt_id"].as_str().map(str::to_owned),
-                payload["session_id"].as_str().map(str::to_owned),
-                payload["role"].as_str().map(str::to_owned),
-            )
+            kind
         };
-        let (
-            kind,
-            summary_seq,
-            line,
-            user_echo,
-            command_id,
-            input_id,
-            answer,
-            reason,
-            question,
-            pending_mode,
-            ev_attempt_id,
-            ev_session_id,
-            ev_role,
-        ) = applied;
-        if let Some(mode) = pending_mode {
-            self.note(format!("模式 {mode} 待当前写任务结束后生效"));
-        }
+        let payload = &event["payload"];
+        let view = super::fold::view_of(event);
+        let mut rows = event_rows(applied_seq, &view, payload, self.look.icons, true);
+        let command_id = payload["command_id"].as_str();
+        let input_id = payload["input_id"].as_str();
+        let question = payload["question_id"].as_str();
+        let ev_attempt_id = payload["attempt_id"].as_str();
+        let ev_session_id = payload["session_id"].as_str();
+        let ev_role = payload["role"].as_str();
         // A committed event that carries one of the submission's ids is its acceptance, whatever
         // its text; any other event changes nothing (DC-M4T02S4b item 1).
         self.settle(
             "",
             Fact::Event {
-                command_id: command_id.clone(),
-                input_id: input_id.clone(),
+                command_id: command_id.map(str::to_owned),
+                input_id: input_id.map(str::to_owned),
             },
         );
-        if let Some(echo) = user_echo {
-            self.fold_user_public_message(&echo, input_id.as_deref());
-        } else {
-            // A content block's row carries its identity (M4-T05 S5a); every other event stays a notice row.
-            let project = event["project_id"]
-                .as_str()
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned)
-                .or_else(|| self.run.as_ref().and_then(|r| r.project_id.clone()))
-                .unwrap_or_default();
-            let run_id = event["run_id"]
-                .as_str()
-                .filter(|r| !r.is_empty())
-                .map(str::to_owned)
-                .or_else(|| self.run.as_ref().map(|r| r.run_id.clone()));
-            if kind == "plan.imported" {
-                // One task row per task of the plan, each its task's block (DC-T05S5A-FIX1 rule 6).
-                let tasks = event["seq"].as_i64().map_or_else(Vec::new, |seq| {
-                    self.blocks.observe_plan(
-                        &project,
-                        run_id.as_deref(),
-                        seq,
-                        &event["payload"],
-                        self.look.icons,
-                    )
-                });
-                self.note_row(line);
-                if let Some(row) = self.messages.last_mut() {
-                    row.summary_seq = summary_seq;
-                }
-                for (block, text) in tasks {
-                    let id = self.note_row(text);
-                    if let Some(row) = self.messages.iter_mut().rev().find(|row| row.id == id) {
-                        row.block = Some(block);
-                    }
-                }
-            } else {
-                // An inline part is read again from its own Run's events (S5AMEM-R-101).
-                let own_run = event["run_id"].as_str().filter(|r| !r.is_empty());
-                let block = event["seq"].as_i64().and_then(|seq| {
-                    self.blocks.observe_event(
-                        &project,
-                        run_id.as_deref(),
-                        own_run,
-                        seq,
-                        &kind,
-                        &event["payload"],
-                    )
-                });
-                let id = self.note_row(line);
-                if let Some(row) = self.messages.iter_mut().rev().find(|row| row.id == id) {
-                    row.block = block;
-                    row.summary_seq = summary_seq;
-                }
-            }
-            self.flush_block_notes();
+        if rows.echo
+            && let Some(id) = input_id.filter(|id| !id.is_empty())
+            && self.exchange_index(id).is_some()
+        {
+            self.fold_user_public_message(id);
+            rows.line = None;
         }
-        if let (Some(command_id), Some(input_id)) = (command_id.as_deref(), input_id.as_deref()) {
+        if let (Some(command_id), Some(input_id)) = (command_id, input_id) {
             self.alias(command_id, input_id);
         }
-        let key = input_id.as_deref().or(command_id.as_deref()).unwrap_or("");
+        let key = input_id.or(command_id).unwrap_or("");
         // An intake result of an id a refusal retired is only a host fact, on its own event row
         // above: the submission has no exchange for it, and `outcome` would say it as an
         // unattributed notice beside the pinned refusal (the rule of `receipt` below; M4T02S4-601,
@@ -3217,21 +3263,18 @@ impl App {
                 .attempt(key)
                 .is_some_and(|attempt| attempt.receipt == Receipt::Retired)
         });
-        if kind == "input.applied"
-            && let Some(answer) = answer
+        if let Some(text) = rows.outcome.take()
             && !retired
         {
-            self.outcome(key, Outcome::answer(format!("Commander：{answer}")));
+            let outcome = if kind == "input.applied" {
+                Outcome::answer(text)
+            } else {
+                Outcome::error("输入未应用", text)
+            };
+            rows.outcome = self.outcome_notice(key, outcome, true);
         }
-        if kind == "input.rejected"
-            && let Some(reason) = reason
-            && !retired
-        {
-            self.outcome(
-                key,
-                Outcome::error("输入未应用", format!("输入未应用：{reason}")),
-            );
-        }
+        self.store_live(event, view, rows, ordinal, reading);
+        self.flush_block_notes();
         if kind == "input.rejected"
             && let Some(index) = self.exchange_index(key)
         {
@@ -3239,21 +3282,21 @@ impl App {
             self.retire_receipts(&id);
         }
         if kind != "run.result"
-            && let Some(command) = command_id.as_deref().filter(|id| !id.is_empty())
+            && let Some(command) = command_id.filter(|id| !id.is_empty())
         {
-            let text = match question.as_deref() {
+            let text = match question {
                 Some(question) => format!("已答复 {question}"),
                 None => "已排队".to_owned(),
             };
             self.receipt(command, &text);
         }
         if self.view == View::Focus
-            && is_focus_display_kind(&kind)
+            && is_focus_display_kind(kind)
             && let Some(target) = &self.focus_target
         {
             let matches = if target.session_filter {
-                ev_session_id.as_deref() == Some(target.session.as_str())
-                    || ev_attempt_id.as_deref().is_some_and(|aid| {
+                ev_session_id == Some(target.session.as_str())
+                    || ev_attempt_id.is_some_and(|aid| {
                         self.run
                             .as_ref()
                             .and_then(|r| r.attempts.get(aid))
@@ -3261,16 +3304,15 @@ impl App {
                             == Some(target.session.as_str())
                     })
             } else if let Some(aid) = &target.attempt_id {
-                ev_attempt_id.as_deref() == Some(aid.as_str())
+                ev_attempt_id == Some(aid.as_str())
             } else {
-                ev_role.as_deref() == Some(target.role.as_str())
-                    && ev_session_id.as_deref() == Some(target.session.as_str())
+                ev_role == Some(target.role.as_str())
+                    && ev_session_id == Some(target.session.as_str())
             };
             if matches {
                 self.request_focus_read();
             }
         }
-        self.finish_event(applied_seq, ordinal, start);
         self.reanchor(reading);
         kind.starts_with("question.")
             || kind.starts_with("run.")
@@ -3280,7 +3322,7 @@ impl App {
             || kind.starts_with("spec.")
             || kind.starts_with("budget.")
             || matches!(
-                kind.as_str(),
+                kind,
                 "attempt.created"
                     | "attempt.moved"
                     | "attempt.ended"
@@ -3395,19 +3437,7 @@ impl App {
     /// 202) is the host fact it is, drawn once as a user block and remembered until a 202 links
     /// its id, when the exchange binds to that block instead of drawing a second one
     /// (DC-M4T02S4b items 1 and 2; M4T02S4-109, 300, 302).
-    fn fold_user_public_message(&mut self, echo: &str, input_id: Option<&str>) {
-        let Some(id) = input_id.filter(|id| !id.is_empty()) else {
-            self.note(echo.to_owned());
-            return;
-        };
-        if self.exchange_index(id).is_none() {
-            let row = self.note_row(echo.to_owned());
-            self.unlinked.push(Unlinked {
-                input_id: id.to_owned(),
-                row,
-            });
-            return;
-        }
+    fn fold_user_public_message(&mut self, id: &str) {
         let index = self.exchange_index(id).unwrap_or(0);
         let already = self.exchanges[index]
             .answer
@@ -4782,7 +4812,12 @@ impl App {
         } else {
             current.saturating_sub(page)
         };
-        self.body_scroll = next.min(max);
+        let (next, at_gap) = if self.view != View::Focus && !self.timeline_active() {
+            self.history_scroll(older, current, next.min(max))
+        } else {
+            (next.min(max), false)
+        };
+        self.body_scroll = next;
         self.scroll_doc = doc;
         let near_edge = if older {
             max.saturating_sub(self.body_scroll).saturating_sub(leading) <= page * 2
@@ -4814,7 +4849,7 @@ impl App {
                 self.focus_seek = Some(edge);
                 self.pending_focus_read = Some(query.clone());
             }
-        } else if !self.timeline_active() && (near_edge || self.transcript.has_gap()) {
+        } else if !self.timeline_active() && (at_gap || near_edge) {
             self.transcript.demand = Some(older);
         }
         // CTO Q6 (M4T02S3-102): scrolling through history lazily fetches the next inputs page at H.

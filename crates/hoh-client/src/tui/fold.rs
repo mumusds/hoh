@@ -4,7 +4,8 @@
 //! A seq already folded is left as the first write (at-least-once delivery of the same event).
 
 pub(super) mod event_text;
-use event_text::shown_text;
+use event_text::display_text;
+pub(super) use event_text::{DISPLAY_LIMIT, shown_text};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -434,16 +435,20 @@ impl Projection {
     /// advances the per-input state and the applied/pending mode.
     pub(super) fn insert_view(&mut self, seq: i64, view: SeqView, live: bool) {
         if live {
-            self.remember_input(seq, &view);
-            if let Some(mode) = &view.mode_to {
-                self.applied_mode = Some(mode.clone());
-                self.pending_mode = None;
-            }
-            if let Some(mode) = &view.pending_to {
-                self.pending_mode = Some(mode.clone());
-            }
+            self.advance(seq, &view);
         }
         self.seqs.insert(seq, view);
+    }
+
+    pub(super) fn advance(&mut self, seq: i64, view: &SeqView) {
+        self.remember_input(seq, view);
+        if let Some(mode) = &view.mode_to {
+            self.applied_mode = Some(mode.clone());
+            self.pending_mode = None;
+        }
+        if let Some(mode) = &view.pending_to {
+            self.pending_mode = Some(mode.clone());
+        }
     }
 }
 
@@ -462,7 +467,8 @@ const INLINE_BYTES: usize = 16 * 1024;
 pub(super) fn view_of(event: &Value) -> SeqView {
     let kind = event["kind"].as_str().unwrap_or("").to_owned();
     let payload = &event["payload"];
-    let (text, summary_truncated) = shown_text(&kind, payload);
+    let (mut text, summary_truncated) = display_text(&kind, payload);
+    text.shrink_to_fit();
     let known = !hoh_core::kinds::EventKind::from_wire(&kind).is_unknown();
     // Reservation and release are routing activity. They are not QUEUED, DELIVERED,
     // APPLIED or REJECTED, even when the payload carries `to` or a release reason.

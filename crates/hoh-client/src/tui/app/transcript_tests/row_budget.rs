@@ -247,12 +247,12 @@ fn t10tx_row_field_enumeration_covers_builder_sites() -> R {
     // nested plan tasks and holder records. Selectors/metadata aren't text.
     let mut keys = BTreeSet::new();
     for body in [
-        section(app_src, "fn activity_detail(", "enum View"),
+        section(app_src, "fn event_rows(", "enum View"),
         section(app_src, "fn holders_line(", "\n}"),
         section(
             app_src,
             "pub fn event(&mut self, event:",
-            "self.finish_event(",
+            "self.reanchor(reading)",
         ),
         text_src,
     ] {
@@ -288,10 +288,26 @@ fn t10tx_row_field_enumeration_covers_builder_sites() -> R {
         }
     }
     assert_eq!(keys, fields, "uncovered row source");
+    // Match actual caller locations too: a new call even for a reused
+    // key needs a corresponding probe on each path.
+    use fold::event_text::DISPLAY_SITES;
+    let mut expected = BTreeSet::new();
+    for (file, source) in [("app.rs", app_src), ("event_text.rs", text_src)] {
+        for (i, line) in source.lines().enumerate() {
+            if (line.contains("display_field(") || line.contains("shown_text("))
+                && !line.contains("fn display_field(")
+                && !line.contains("fn shown_text(")
+                && !line.trim().starts_with("super::fold::shown_text(text,")
+            {
+                expected.insert((file, (i + 1) as u32));
+            }
+        }
+    }
     let (dir, _) = app()?;
-    for case in rows {
-        let ev = case.event("SENTINEL".into());
-        for history in [false, true] {
+    for history in [false, true] {
+        DISPLAY_SITES.with_borrow_mut(|s| s.clear());
+        for &case in &rows {
+            let ev = case.event("SENTINEL".into());
             let mut a = App::new("test".into(), History::load(dir.path())).with_global_root(None);
             a.attach("R", "RUNNING");
             install(&mut a, &ev, history);
@@ -305,7 +321,41 @@ fn t10tx_row_field_enumeration_covers_builder_sites() -> R {
                     "unreached {case:?} history={history}"
                 );
             }
+            if case.field == "tasks.task_id" {
+                assert_eq!(
+                    a.notices()
+                        .iter()
+                        .filter(|s| s.contains("SENTINEL"))
+                        .count(),
+                    2,
+                    "plan heading and task line"
+                );
+            }
+            if case.field == "text" {
+                let mut a =
+                    App::new("test".into(), History::load(dir.path())).with_global_root(None);
+                a.attach("R", "RUNNING");
+                install(
+                    &mut a,
+                    &case.event("x".repeat(MAX_CACHED_BODY_BYTES + 1)),
+                    history,
+                );
+                assert!(a.notices().iter().any(|s| s.contains(MARKER)));
+            }
         }
+        let actual = DISPLAY_SITES.with_borrow(|sites| {
+            sites
+                .iter()
+                .map(|(file, line)| (file.rsplit('/').next().unwrap(), *line))
+                .collect::<BTreeSet<_>>()
+        });
+        assert_eq!(actual, expected, "unreached display call history={history}");
+        println!(
+            "history={history} sites={} fields={} paths={}",
+            actual.len(),
+            fields.len(),
+            rows.len()
+        );
     }
     Ok(())
 }

@@ -2139,36 +2139,24 @@ impl Blocks {
         }
     }
 
-    /// A committed `plan.imported` (DC-T05S5A-FIX1 rule 6): one task block per task of its payload
-    /// ([`crate::block_kinds::block_identities`]), each the same block as its task's later `task.*` events, its body
-    /// read through the tasks route. Returns each block with its row's text, in the payload's order.
+    /// Register the plan's blocks only. The transcript has already
+    /// constructed and priced their task rows before calling this.
     pub(crate) fn observe_plan(
         &mut self,
         project_id: &str,
         run_id: Option<&str>,
         seq: i64,
         payload: &Value,
-        icons: IconSet,
-    ) -> Vec<(String, String)> {
+    ) {
         self.layout_revision += 1;
-        let dot = Icon::Dot.glyph(icons);
-        let ids = crate::block_kinds::block_identities(project_id, seq, BlockKind::Task, payload);
-        let tasks = payload["tasks"].as_array().cloned().unwrap_or_default();
-        let mut rows = Vec::new();
-        for task in tasks
-            .iter()
+        for task in payload["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .filter(|t| t["task_id"].as_str().is_some_and(|id| !id.is_empty()))
         {
-            let Some(id) = self.observe(project_id, run_id, seq, "plan.imported", task) else {
-                continue;
-            };
-            if !ids.contains(&id) {
-                continue;
-            }
-            let text = crate::tui::fold::event_text::plan_line(task, dot);
-            rows.push((id, text));
+            self.observe(project_id, run_id, seq, "plan.imported", task);
         }
-        rows
     }
 
     /// A block the Focus shows: one timeline descriptor of the attached Run. A block the Workspace's events already
